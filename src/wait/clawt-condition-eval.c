@@ -2598,9 +2598,24 @@ prior_leaf(JsonObject *prior, const gchar *path)
 static ClawtConditionResult
 walk_tree(ClawtCondition *self, const gchar *path, ClawtConditionContext *ctx,
           JsonObject *prior, JsonArray *leaves, JsonObject *next_prior,
-          gchar **tree_error)
+          gchar **tree_error, guint depth)
 {
 	guint i;
+
+	/*
+	 * The same cap parse_object() enforces.  A tree that arrived
+	 * without being parsed -- a hand-built one -- still stops here,
+	 * and the child past the cap is not evaluated.
+	 */
+	if (depth > CLAWT_CONDITION_MAX_DEPTH) {
+		if (tree_error != NULL && *tree_error == NULL)
+			*tree_error = g_strdup_printf(
+				"%s: is nested more than %d conditions deep",
+				path != NULL ? path : "when",
+				CLAWT_CONDITION_MAX_DEPTH);
+
+		return CLAWT_CONDITION_ERROR;
+	}
 
 	if (self->op == CLAWT_CONDITION_OP_LEAF) {
 		ClawtLeafOps ops;
@@ -2693,7 +2708,7 @@ walk_tree(ClawtCondition *self, const gchar *path, ClawtConditionContext *ctx,
 
 			child_result = walk_tree(g_ptr_array_index(self->children, i),
 			                         child_path, ctx, prior, leaves,
-			                         next_prior, tree_error);
+			                         next_prior, tree_error, depth + 1);
 
 			if (child_result == CLAWT_CONDITION_TRUE)
 				saw_true = TRUE;
@@ -2757,7 +2772,7 @@ clawt_condition_evaluate(ClawtCondition *self, ClawtConditionContext *ctx,
 	leaves = json_array_new();
 	next_prior = json_object_new();
 	result = walk_tree(self, "when", ctx, prior, leaves, next_prior,
-	                   &tree_error);
+	                   &tree_error, 1);
 	json_object_set_string_member(object, "result",
 	                              clawt_condition_result_nick(result));
 

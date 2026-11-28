@@ -1508,6 +1508,73 @@ test_once_and_the_daily_cap(void)
 	fix_teardown(&fix);
 }
 
+/*
+ * Eleven `not`s around a leaf is depth 12, the deepest a tree may be.
+ * Twelve is depth 13 and is refused.  A document larger than 64 KiB is
+ * refused before the parser is asked, even when the tree inside it
+ * would otherwise be a valid command leaf.
+ */
+static gchar *
+nested_nots(
+	guint n_nots
+){
+	GString *yaml = g_string_new(NULL);
+	guint i;
+	guint pad;
+
+	for (i = 0; i < n_nots; i++) {
+		for (pad = 0; pad < i; pad++)
+			g_string_append(yaml, "  ");
+
+		g_string_append(yaml, "not:\n");
+	}
+
+	for (pad = 0; pad < n_nots; pad++)
+		g_string_append(yaml, "  ");
+
+	g_string_append(yaml, "kind: command\n");
+
+	for (pad = 0; pad < n_nots; pad++)
+		g_string_append(yaml, "  ");
+
+	g_string_append(yaml, "command: \"true\"\n");
+
+	return g_string_free(yaml, FALSE);
+}
+
+static void
+test_depth_and_size_are_capped(void)
+{
+	g_autofree gchar *ok_yaml = nested_nots(11);
+	g_autofree gchar *deep_yaml = nested_nots(12);
+	g_autofree gchar *body = g_strnfill((64 * 1024) + 1, 'A');
+	g_autofree gchar *huge = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+
+	tree = clawt_condition_parse_yaml(ok_yaml, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(tree);
+	g_assert_true(clawt_condition_validate(tree, "when", &error));
+	g_assert_no_error(error);
+	g_clear_pointer(&tree, clawt_condition_unref);
+
+	tree = clawt_condition_parse_yaml(deep_yaml, &error);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message,
+	                        "is nested more than 12 conditions deep"));
+	g_clear_error(&error);
+	g_assert_null(tree);
+
+	huge = g_strdup_printf("kind: command\ncommand: \"%s\"\n", body);
+	g_assert_cmpuint(strlen(huge), >, (guint)(64 * 1024));
+	tree = clawt_condition_parse_yaml(huge, &error);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message,
+	                        "refused before parsing"));
+	g_assert_null(tree);
+}
+
 int
 main(
 	int    argc,
@@ -1516,6 +1583,8 @@ main(
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/condition/round-trip", test_yaml_and_json_round_trip);
+	g_test_add_func("/condition/depth-and-size",
+	                test_depth_and_size_are_capped);
 	g_test_add_func("/condition/bad-regex", test_a_bad_regex_names_its_path);
 	g_test_add_func("/condition/simple-default",
 	                test_simple_is_the_default_and_does_not_check);

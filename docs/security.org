@@ -1428,6 +1428,12 @@ summed with the agent's saved routines: a wait repeats, and a one-shot
 test of an unsaved tree must not be a way around a full budget.  A leaf
 that starts nothing (a mailbox, a file) is not part of either check.
 
+A ~when~ document larger than 64 KiB (~CLAWT_CONDITION_WHEN_MAX~) is
+refused before it is parsed.  A tree deeper than 12
+(~CLAWT_CONDITION_MAX_DEPTH~, the root counting as 1) is refused at
+parse and again while it is evaluated, so a document that arrived
+without the parser still cannot walk off the end of the stack.
+
 ~tools.manage_fleet~ is off by default: an agent that can create agents
 can create agents that create agents, and the hop limit does not apply to
 that.  It also means giving one a container or a VM, which is a machine

@@ -391,11 +391,12 @@ object_only(JsonObject *object, const gchar *const *allowed,
 }
 
 static ClawtCondition *
-parse_object(JsonObject *object, const gchar *path, GError **error);
+parse_object(JsonObject *object, const gchar *path, guint depth,
+             GError **error);
 
 static gboolean
 parse_children(JsonObject *object, const gchar *key, const gchar *path,
-               ClawtCondition *parent, GError **error)
+               ClawtCondition *parent, guint depth, GError **error)
 {
 	JsonNode *node = json_object_get_member(object, key);
 	JsonArray *array;
@@ -426,7 +427,7 @@ parse_children(JsonObject *object, const gchar *key, const gchar *path,
 		}
 
 		child = parse_object(json_node_get_object(element), child_path,
-		                     error);
+		                     depth + 1, error);
 
 		if (child == NULL)
 			return FALSE;
@@ -473,15 +474,36 @@ parse_for(JsonObject *object, const gchar *path, gint *out_n,
 }
 
 static ClawtCondition *
-parse_object(JsonObject *object, const gchar *path, GError **error)
+parse_object(JsonObject *object, const gchar *path, guint depth,
+             GError **error)
 {
-	gboolean has_all = json_object_has_member(object, "all");
-	gboolean has_any = json_object_has_member(object, "any");
-	gboolean has_not = json_object_has_member(object, "not");
-	gboolean has_kind = json_object_has_member(object, "kind");
-	gint which = (has_all ? 1 : 0) + (has_any ? 1 : 0) +
-	             (has_not ? 1 : 0) + (has_kind ? 1 : 0);
+	gboolean has_all;
+	gboolean has_any;
+	gboolean has_not;
+	gboolean has_kind;
+	gint which;
 	ClawtCondition *self;
+
+	/*
+	 * Before any field is read.  Depth 12 is the leaf under eleven
+	 * `not`s; the twelfth `not` would put its child past the cap, and
+	 * that child is not parsed.
+	 */
+	if (depth > CLAWT_CONDITION_MAX_DEPTH) {
+		g_autofree gchar *what = g_strdup_printf(
+			"is nested more than %d conditions deep",
+			CLAWT_CONDITION_MAX_DEPTH);
+
+		fail_at(error, path, what);
+		return NULL;
+	}
+
+	has_all = json_object_has_member(object, "all");
+	has_any = json_object_has_member(object, "any");
+	has_not = json_object_has_member(object, "not");
+	has_kind = json_object_has_member(object, "kind");
+	which = (has_all ? 1 : 0) + (has_any ? 1 : 0) +
+	        (has_not ? 1 : 0) + (has_kind ? 1 : 0);
 
 	if (which != 1) {
 		fail_at(error, path,
@@ -503,7 +525,7 @@ parse_object(JsonObject *object, const gchar *path, GError **error)
 		self = condition_new(has_all ? CLAWT_CONDITION_OP_ALL
 		                             : CLAWT_CONDITION_OP_ANY);
 
-		if (!parse_children(object, key, child_path, self, error)) {
+		if (!parse_children(object, key, child_path, self, depth, error)) {
 			clawt_condition_unref(self);
 			return NULL;
 		}
@@ -525,7 +547,8 @@ parse_object(JsonObject *object, const gchar *path, GError **error)
 			return NULL;
 		}
 
-		child = parse_object(json_node_get_object(node), child_path, error);
+		child = parse_object(json_node_get_object(node), child_path,
+		                     depth + 1, error);
 
 		if (child == NULL)
 			return NULL;
@@ -579,7 +602,7 @@ clawt_condition_parse_json(JsonNode *node, const gchar *path, GError **error)
 		return NULL;
 	}
 
-	return parse_object(json_node_get_object(node), at, error);
+	return parse_object(json_node_get_object(node), at, 1, error);
 }
 
 static JsonNode *
@@ -657,6 +680,17 @@ clawt_condition_parse_yaml(const gchar *yaml, GError **error)
 
 	if (yaml == NULL) {
 		fail_at(error, "when", "a condition is a mapping");
+		return NULL;
+	}
+
+	/*
+	 * Before the parser is built.  A document past the cap is refused
+	 * as text; nothing in it is turned into a node.
+	 */
+	if (strlen(yaml) > CLAWT_CONDITION_WHEN_MAX) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "when is larger than 64 KiB; it was refused before "
+		            "parsing");
 		return NULL;
 	}
 

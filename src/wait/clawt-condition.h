@@ -115,6 +115,22 @@ GType clawt_condition_result_get_type(void) G_GNUC_CONST;
 #define CLAWT_CONDITION_TIMEOUT_DEFAULT (30)
 
 /**
+ * CLAWT_CONDITION_MAX_DEPTH:
+ *
+ * How deep a condition tree may be.  The root counts as 1.  A deeper
+ * tree is refused while it is parsed and again while it is evaluated.
+ */
+#define CLAWT_CONDITION_MAX_DEPTH (12)
+
+/**
+ * CLAWT_CONDITION_WHEN_MAX:
+ *
+ * How large a `when` document may be, in bytes, before it is parsed.
+ * A larger document is refused and the parser is not asked.
+ */
+#define CLAWT_CONDITION_WHEN_MAX (64 * 1024)
+
+/**
  * CLAWT_CONDITION_LOG_KEEP:
  *
  * How many checks one routine's evaluation log keeps.

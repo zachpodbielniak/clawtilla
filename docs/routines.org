@@ -146,6 +146,14 @@ starts with the path of the field, for example
 =when.any[1].stdout_matches: bad regex=. =clawtilla config validate=
 covers it.
 
+A tree may be 12 conditions deep (=CLAWT_CONDITION_MAX_DEPTH=). The root
+counts as 1, so eleven =not=s around a leaf is accepted and a twelfth is
+refused, at parse and again while the tree is evaluated, with "is nested
+more than 12 conditions deep". A =when= document larger than 64 KiB
+(=CLAWT_CONDITION_WHEN_MAX=) is refused before it is parsed: "when is
+larger than 64 KiB; it was refused before parsing". The cap is on the
+document, not on a field inside a document that was already parsed.
+
 **** Text that looks like another type
 
 In YAML a plain =true=, =no=, =42= or =1.0= is a boolean or a number, and
