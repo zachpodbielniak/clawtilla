@@ -42,7 +42,7 @@ requested_routine_string(ClawtRoutine *routine, JsonObject *payload,
 /*
  * tools.condition_exec_limit, for a routine about to be added or to
  * change its `when` or its `agent`.  The count is the new tree's
- * command, script_file and crispy leaves plus those of every other
+ * command, script_file, git and crispy leaves plus those of every other
  * routine on the same agent, the operator's included: the bound is on
  * what checking costs that computer, not on who wrote the check.  A
  * change to anything else is not refused, so an operator's file that
@@ -114,7 +114,7 @@ exec_leaves_allowed(ClawtDaemon *self, ClawtRoutine *routine,
         return TRUE;
 
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                "routine %s would give %s %u command, script_file and crispy "
+                "routine %s would give %s %u command, script_file, git and crispy "
                 "leaves (%u here, %u in its other routines), and "
                 "tools.condition_exec_limit allows %" G_GINT64_FORMAT
                 ". Each starts a process on the agent's computer at every "

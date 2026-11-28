@@ -7925,7 +7925,7 @@ arranged it. Routines you add are never refused for it.
 - Default :: =10=
 - Since :: 0.78.0
 
-How many command, script_file and crispy leaves this agent's
+How many command, script_file, git and crispy leaves this agent's
 conditional routines may hold between them. -1 is no limit.
 
 Each of those leaves starts a process on the agent's computer at

@@ -1425,8 +1425,9 @@ holds a ~command~, ~script_file~, ~git~ or ~crispy~ leaf.  Withholding
 that tool refuses them, with the sentence a command wait already uses.
 Those leaves also count against ~agents.tools.condition_exec_limit~,
 summed with the agent's saved routines: a wait repeats, and a one-shot
-test of an unsaved tree must not be a way around a full budget.  A leaf
-that starts nothing (a mailbox, a file) is not part of either check.
+test of an unsaved tree must not be a way around a full budget.  A
+saved routine counts a git leaf in that same budget.  A leaf that
+starts nothing (a mailbox, a file) is not part of either check.
 
 A ~when~ document larger than 64 KiB (~CLAWT_CONDITION_WHEN_MAX~) is
 refused before it is parsed.  A tree deeper than 12

@@ -538,7 +538,7 @@ save(
 	"{\"kind\": \"crispy\", \"code\": \"return 0;\"}}"
 
 /*
- * tools.condition_exec_limit counts every command, script_file and
+ * tools.condition_exec_limit counts every command, script_file, git and
  * crispy leaf on the agent, at add and at a change of when or agent, and
  * the refusal names the key.  Anything else still saves.
  */
@@ -557,11 +557,23 @@ test_exec_leaves_are_capped(void)
 	g_assert_false(save(&fixture, "third", ONE_CRISPY, TRUE, &error));
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
 	g_assert_nonnull(strstr(error->message, "tools.condition_exec_limit"));
-	g_assert_nonnull(strstr(error->message, "3 command, script_file and "
+	g_assert_nonnull(strstr(error->message, "3 command, script_file, git and "
 	                                        "crispy leaves (1 here, 2 in its "
 	                                        "other routines)"));
 	g_clear_error(&error);
 	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "third"));
+
+	/* a git leaf is the same budget: the two commands already fill it */
+	g_assert_false(save(&fixture, "gitter",
+	                   "{\"agent\": \"worker\", \"instructions\": \"look\", "
+	                   "\"kind\": \"conditional\", \"every\": \"1h\", "
+	                   "\"when\": {\"kind\": \"git\", \"repo\": \"src\", "
+	                   "\"moved\": true}}",
+	                   TRUE, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_assert_nonnull(strstr(error->message, "git"));
+	g_clear_error(&error);
+	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "gitter"));
 
 	/* not a process: no cap */
 	g_assert_true(save(&fixture, "quiet",

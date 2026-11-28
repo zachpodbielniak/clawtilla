@@ -65,20 +65,17 @@ gboolean clawt_condition_result_from_nick(const gchar           *nick,
 void clawt_condition_register_service_leaves(void);
 
 /*
- * How many command, script_file and crispy leaves @self holds: the
- * leaves that start a process on the agent's computer at every check.
- * tools.condition_exec_limit caps them per agent, at routine.add and
- * routine.update (daemon-routine.c).
+ * How many command, script_file, git and crispy leaves @self holds:
+ * the leaves that start a process on the agent's computer at every
+ * check.  tools.condition_exec_limit caps them per agent, at
+ * routine.add and routine.update (daemon-routine.c).
  */
 guint clawt_condition_count_exec_leaves(ClawtCondition *self);
 
 /*
- * command, script_file, git and crispy.  A condition wait and an
- * unsaved routine.test count these against the same
- * tools.condition_exec_limit.  git is here and not in
- * clawt_condition_count_exec_leaves() until that counter grows to
- * match: a saved routine's budget must not change in the same commit
- * as the wait check.
+ * The same four kinds.  A condition wait and an unsaved routine.test
+ * count these against the same tools.condition_exec_limit, summed with
+ * the agent's saved routines.
  */
 guint clawt_condition_count_process_leaves(ClawtCondition *self);
 

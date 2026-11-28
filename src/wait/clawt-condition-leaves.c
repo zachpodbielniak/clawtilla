@@ -1401,10 +1401,11 @@ eval_connector(
 /* ── How many leaves start a process ─────────────────────────────── */
 
 /*
- * command, script_file and crispy each start a process on the agent's
- * computer at every check, and crispy a compiler too on a cold cache.
- * tools.condition_exec_limit bounds how many of them one agent's
- * routines hold.
+ * command, script_file, git and crispy each start a process on the
+ * agent's computer at every check, and crispy a compiler too on a cold
+ * cache.  tools.condition_exec_limit bounds how many of them one agent's
+ * routines hold.  A git leaf is one of them: rev-parse and tag --list
+ * are processes, the same as a command leaf.
  */
 static gboolean
 kind_starts_a_process(
@@ -1412,6 +1413,7 @@ kind_starts_a_process(
 ){
 	return g_strcmp0(kind, "command") == 0 ||
 	       g_strcmp0(kind, "script_file") == 0 ||
+	       g_strcmp0(kind, "git") == 0 ||
 	       g_strcmp0(kind, "crispy") == 0;
 }
 
@@ -1436,20 +1438,17 @@ clawt_condition_count_exec_leaves(
 }
 
 /*
- * The same walk, plus a git leaf.  A condition wait and a routine.test
- * of an unsaved tree count these: a wait repeats on an interval and a
- * test must not be a way around a budget the saved routines already
- * filled.  Saved routines still use clawt_condition_count_exec_leaves()
- * until git joins that count.
+ * The same walk.  A condition wait and a routine.test of an unsaved
+ * tree count these: a wait repeats on an interval and a test must not
+ * be a way around a budget the saved routines already filled.  Saved
+ * routines use clawt_condition_count_exec_leaves(), which counts the
+ * same four kinds.
  */
 static gboolean
 kind_is_process_leaf(
 	const gchar *kind
 ){
-	return g_strcmp0(kind, "command") == 0 ||
-	       g_strcmp0(kind, "script_file") == 0 ||
-	       g_strcmp0(kind, "git") == 0 ||
-	       g_strcmp0(kind, "crispy") == 0;
+	return kind_starts_a_process(kind);
 }
 
 guint

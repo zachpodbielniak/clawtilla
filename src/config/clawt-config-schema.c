@@ -5681,7 +5681,7 @@ static const ClawtSchemaEntry schema[] = {
 
 { "agents.tools.condition_exec_limit", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_NONE, "10", NULL,
-  "How many command, script_file and crispy leaves this agent's\n"
+  "How many command, script_file, git and crispy leaves this agent's\n"
   "conditional routines may hold between them. -1 is no limit.\n"
   "\n"
   "Each of those leaves starts a process on the agent's computer at\n"

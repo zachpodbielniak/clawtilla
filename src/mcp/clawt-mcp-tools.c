@@ -5616,11 +5616,10 @@ static gchar *wait_exec_refusal(ClawtMcpTools *self,
                                 ClawtAgent    *agent);
 
 /*
- * command, script_file and crispy leaves already saved on @agent_id,
- * skipping @exclude_id.  git is not in this sum: a saved routine still
- * counts with clawt_condition_count_exec_leaves(), and that counter
- * does not include git yet.  The unsaved tree counts its own git leaf,
- * so a wait cannot hide one.
+ * command, script_file, git and crispy leaves already saved on
+ * @agent_id, skipping @exclude_id.  clawt_condition_count_exec_leaves()
+ * counts a git leaf, so a saved routine and an unsaved wait share one
+ * budget.
  */
 static guint
 saved_exec_leaves(ClawtConfig *config, const gchar *agent_id,

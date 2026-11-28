@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "wait/clawt-condition-private.h"
 
 typedef struct {
 	gint         exit_code;
@@ -1339,6 +1340,30 @@ test_exec_timeout_is_within_an_hour(void)
 	                        "must be from 1 to 3599 seconds"));
 }
 
+/* A git leaf starts a process, so it counts toward the exec budget. */
+static void
+test_a_git_leaf_counts_as_an_exec_leaf(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+
+	tree = clawt_condition_parse_yaml(
+		"kind: git\n"
+		"repo: src\n"
+		"moved: true\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_condition_count_exec_leaves(tree), ==, 1);
+
+	g_clear_pointer(&tree, clawt_condition_unref);
+	tree = clawt_condition_parse_yaml(
+		"kind: mailbox\n"
+		"depth: 1\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_condition_count_exec_leaves(tree), ==, 0);
+}
+
 static void
 test_fleet_read_is_explicit(void)
 {
@@ -1832,6 +1857,8 @@ main(
 	                test_a_routine_leaf_stays_on_its_agent);
 	g_test_add_func("/condition/exec-timeout",
 	                test_exec_timeout_is_within_an_hour);
+	g_test_add_func("/condition/git-counts-as-exec",
+	                test_a_git_leaf_counts_as_an_exec_leaf);
 	g_test_add_func("/condition/fleet-read", test_fleet_read_is_explicit);
 	g_test_add_func("/condition/on-change", test_on_change_wakes_once_per_edge);
 	g_test_add_func("/condition/on-change-error",
