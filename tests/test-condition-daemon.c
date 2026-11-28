@@ -710,6 +710,47 @@ add_through_the_tool(
 	return tool_text(response, is_error);
 }
 
+/* clawtilla_routine_update as @agent, answered synchronously. */
+static gchar *
+update_through_the_tool(
+	Fixture     *fixture,
+	const gchar *agent,
+	const gchar *arguments,
+	gboolean    *is_error
+){
+	g_autoptr(JsonNode) request = tool_request("clawtilla_routine_update",
+	                                           arguments);
+	g_autoptr(JsonNode) response = NULL;
+
+	response = clawt_mcp_tools_call(fixture->daemon->mcp_tools, agent, NULL,
+	                                request);
+	g_assert_nonnull(response);
+
+	return tool_text(response, is_error);
+}
+
+/*
+ * Withhold clawtilla_computer_exec on the live agent config. A later
+ * save reloads that config from the file, which does not have this
+ * deny, so the caller applies it again after any save that succeeds.
+ */
+static void
+deny_computer_exec(
+	Fixture     *fixture,
+	const gchar *agent_id
+){
+	ClawtAgent *agent;
+	static const gchar *const deny[] = {
+		"clawtilla_computer_exec",
+		NULL
+	};
+
+	agent = clawt_agent_manager_get(fixture->daemon->agents, agent_id);
+	g_assert_nonnull(agent);
+	g_assert_true(clawt_agent_config_set_string_list(
+		clawt_agent_get_config(agent), "tools.deny", deny));
+}
+
 /*
  * VENTURE #46 G2: a command leaf whose text is a YAML boolean word.
  *
@@ -1919,6 +1960,161 @@ test_url_timeout_is_a_duration(void)
 	                 CLAWT_CONDITION_TIMEOUT_DEFAULT);
 }
 
+/*
+ * The sentence a command wait uses when clawtilla_computer_exec is
+ * withheld. routine_add, routine_update and the runner share it.
+ */
+static const gchar EXEC_WITHHELD[] =
+	"You may not run commands (clawtilla_computer_exec), so you "
+	"may not have clawtilla run one for you either.";
+
+/*
+ * Saving a when that starts a process is the same act as running the
+ * command. With the tool withheld, add and update refuse and save
+ * nothing of that tree. A mailbox leaf still saves.
+ */
+static void
+test_saved_routine_refuses_exec_without_computer_exec(void)
+{
+	Fixture fixture;
+	g_autofree gchar *text = NULL;
+	g_autoptr(JsonNode) when = NULL;
+	gboolean is_error = FALSE;
+	ClawtRoutine *routine;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+	deny_computer_exec(&fixture, "worker");
+
+	text = add_through_the_tool(
+		&fixture, "worker",
+		"{\"id\": \"gate\", \"instructions\": \"look\", "
+		"\"kind\": \"conditional\", \"every\": \"1h\", "
+		"\"when\": {\"kind\": \"command\", \"command\": \"true\"}}",
+		&is_error);
+
+	if (!is_error || strstr(text, EXEC_WITHHELD) == NULL)
+		g_error("denied routine_add: is_error=%d text=%s",
+		        is_error, text);
+
+	g_assert_null(clawt_config_get_routine(fixture.daemon->config,
+	                                       "gate"));
+	g_clear_pointer(&text, g_free);
+
+	/* the save above was refused, so the deny is still on the agent */
+	text = add_through_the_tool(
+		&fixture, "worker",
+		"{\"id\": \"quiet\", \"instructions\": \"look\", "
+		"\"kind\": \"conditional\", \"every\": \"1h\", "
+		"\"when\": {\"kind\": \"mailbox\", \"depth\": 1}}",
+		&is_error);
+
+	if (is_error)
+		g_error("mailbox routine_add: %s", text);
+
+	g_assert_false(is_error);
+	g_clear_pointer(&text, g_free);
+
+	/*
+	 * That save reloaded the config from the file, which has no deny.
+	 * Put it back, then an update that plants a command leaf is the
+	 * same refusal and leaves the mailbox tree in place.
+	 */
+	deny_computer_exec(&fixture, "worker");
+	text = update_through_the_tool(
+		&fixture, "worker",
+		"{\"id\": \"quiet\", "
+		"\"when\": {\"kind\": \"command\", \"command\": \"true\"}}",
+		&is_error);
+
+	if (!is_error || strstr(text, EXEC_WITHHELD) == NULL)
+		g_error("denied routine_update: is_error=%d text=%s",
+		        is_error, text);
+
+	routine = clawt_config_get_routine(fixture.daemon->config, "quiet");
+	g_assert_nonnull(routine);
+	when = clawt_routine_get_json(routine, "when");
+	g_assert_nonnull(when);
+	g_assert_cmpstr(json_object_get_string_member(
+		                json_node_get_object(when), "kind"),
+	                ==, "mailbox");
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A routine saved while the agent may run commands is checked again
+ * when it runs. Withdrawing clawtilla_computer_exec makes that leaf
+ * ERROR, and the computer is not asked: the marker stays absent and
+ * the timeout seam stays 0. A git leaf takes the same path.
+ */
+static void
+test_withdrawn_exec_permission_refuses_at_evaluation(void)
+{
+	Fixture fixture;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *marker = NULL;
+	g_autoptr(JsonNode) ran = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) git = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean is_error = TRUE;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+
+	workspace = clawt_agent_config_get_workspace(
+		clawt_config_get_agent(fixture.daemon->config, "worker"));
+	g_assert_nonnull(workspace);
+	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+	marker = g_build_filename(workspace, "ran-marker", NULL);
+	g_unlink(marker);
+
+	text = add_through_the_tool(
+		&fixture, "worker",
+		"{\"id\": \"touchy\", \"instructions\": \"look\", "
+		"\"kind\": \"conditional\", \"every\": \"1h\", "
+		"\"when\": {\"kind\": \"command\", "
+		"\"command\": \"touch ran-marker\"}}",
+		&is_error);
+
+	if (is_error)
+		g_error("routine_add while permitted: %s", text);
+
+	clawt_daemon_condition_exec_test_reset_timeout();
+	ran = clawt_routine_runner_test(fixture.daemon->routines, "touchy",
+	                                NULL, "worker", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(ran);
+	g_assert_cmpstr(result_of(ran), ==, "true");
+	g_assert_true(g_file_test(marker, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(clawt_daemon_condition_exec_test_last_timeout(), >, 0);
+
+	g_assert_cmpint(g_unlink(marker), ==, 0);
+	deny_computer_exec(&fixture, "worker");
+	clawt_daemon_condition_exec_test_reset_timeout();
+
+	refused = clawt_routine_runner_test(fixture.daemon->routines, "touchy",
+	                                    NULL, "worker", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(refused);
+	g_assert_cmpstr(result_of(refused), ==, "error");
+	g_assert_nonnull(strstr(leaf_error(refused), EXEC_WITHHELD));
+	g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(clawt_daemon_condition_exec_test_last_timeout(), ==, 0);
+
+	clawt_daemon_condition_exec_test_reset_timeout();
+	git = test_tree(&fixture, "worker",
+	                "{\"kind\": \"git\", \"repo\": \"src\", "
+	                "\"moved\": true}");
+	g_assert_cmpstr(result_of(git), ==, "error");
+	g_assert_nonnull(strstr(leaf_error(git), EXEC_WITHHELD));
+	g_assert_cmpuint(clawt_daemon_condition_exec_test_last_timeout(), ==, 0);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(
 	int    argc,
@@ -1965,6 +2161,10 @@ main(
 	                test_crispy_through_the_daemon);
 	g_test_add_func("/condition-daemon/exec-cap",
 	                test_exec_leaves_are_capped);
+	g_test_add_func("/condition-daemon/saved-exec-needs-computer-exec",
+	                test_saved_routine_refuses_exec_without_computer_exec);
+	g_test_add_func("/condition-daemon/withdrawn-exec-refuses-at-eval",
+	                test_withdrawn_exec_permission_refuses_at_evaluation);
 
 	return g_test_run();
 }

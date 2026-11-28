@@ -5172,6 +5172,68 @@ routine_field_problem(JsonObject *arguments, gboolean adding)
     return NULL;
 }
 
+/*
+ * Whether this agent may have the daemon start a process for it.
+ *
+ * The same two sentences as a command wait: no computer, or
+ * clawtilla_computer_exec withheld.  NULL when it may, and NULL when
+ * there is no tool object to ask -- a library embedded without one
+ * cannot apply the list.  The caller frees the sentence.
+ */
+gchar *
+clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
+{
+    ClawtAgent *agent;
+
+    if (self == NULL)
+        return NULL;
+
+    agent = (self->agents != NULL)
+            ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+
+    if (agent == NULL ||
+        (clawt_agent_get_caps(agent) & CLAWT_AGENT_CAPS_COMPUTER) == 0 ||
+        clawt_agent_get_computer(agent) == NULL)
+        return g_strdup("You have no computer, so there is nothing for a "
+                        "computer or command wait to check.");
+
+    if (!clawt_mcp_tools_is_permitted(self, agent_id,
+                                      "clawtilla_computer_exec"))
+        return g_strdup("You may not run commands "
+                        "(clawtilla_computer_exec), so you may not have "
+                        "clawtilla run one for you either.");
+
+    return NULL;
+}
+
+/*
+ * command, script_file, git and crispy leaves in a when this call is
+ * about to save.  Zero when the call carries no when, or it does not
+ * parse: routine_field_problem() already refused a bad tree.
+ */
+static guint
+saved_when_process_leaves(JsonObject *arguments)
+{
+    JsonNode *when;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtCondition) tree = NULL;
+
+    if (arguments == NULL || !json_object_has_member(arguments, "when"))
+        return 0;
+
+    when = json_object_get_member(arguments, "when");
+
+    if (when == NULL || !JSON_NODE_HOLDS_OBJECT(when))
+        return 0;
+
+    tree = clawt_condition_parse_json(when, "when", &error);
+
+    if (tree == NULL)
+        return 0;
+
+    return clawt_condition_count_process_leaves(tree);
+}
+
 static gchar *
 tool_routine_list(ClawtMcpTools *self, const gchar *agent_id)
 {
@@ -5289,6 +5351,18 @@ tool_routine_add(ClawtMcpTools *self, const gchar *agent_id,
     if (too_often != NULL)
         return g_steal_pointer(&too_often);
 
+    /*
+     * A when that starts a process is clawtilla_computer_exec, saved
+     * so the scheduler runs it later.  The same sentence as a command
+     * wait, before anything is written.
+     */
+    if (saved_when_process_leaves(arguments) > 0) {
+        g_autofree gchar *refusal = clawt_mcp_exec_refusal(self, agent_id);
+
+        if (refusal != NULL)
+            return g_steal_pointer(&refusal);
+    }
+
     payload = routine_payload(arguments, routine_add_params,
                               G_N_ELEMENTS(routine_add_params));
     json_object_set_string_member(payload, "agent", agent_id);
@@ -5349,6 +5423,14 @@ tool_routine_update(ClawtMcpTools *self, const gchar *agent_id,
 
     if (too_often != NULL)
         return g_steal_pointer(&too_often);
+
+    /* Same rule as add, and only for a when this call is saving. */
+    if (saved_when_process_leaves(arguments) > 0) {
+        g_autofree gchar *refusal = clawt_mcp_exec_refusal(self, agent_id);
+
+        if (refusal != NULL)
+            return g_steal_pointer(&refusal);
+    }
 
     payload = routine_payload(arguments, routine_update_params,
                               G_N_ELEMENTS(routine_update_params));
@@ -10343,18 +10425,9 @@ wait_exec_refusal(
 	const gchar   *agent_id,
 	ClawtAgent    *agent
 ){
-	if ((clawt_agent_get_caps(agent) & CLAWT_AGENT_CAPS_COMPUTER) == 0 ||
-	    clawt_agent_get_computer(agent) == NULL)
-		return g_strdup("You have no computer, so there is nothing for a "
-		                "computer or command wait to check.");
+	(void)agent;
 
-	if (!clawt_mcp_tools_is_permitted(self, agent_id,
-	                                  "clawtilla_computer_exec"))
-		return g_strdup("You may not run commands "
-		                "(clawtilla_computer_exec), so you may not have "
-		                "clawtilla run one for you either.");
-
-	return NULL;
+	return clawt_mcp_exec_refusal(self, agent_id);
 }
 
 /*

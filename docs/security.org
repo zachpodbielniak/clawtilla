@@ -1424,6 +1424,13 @@ A condition wait, and ~clawtilla_routine_test~ of a tree the caller just
 handed over, are the same act as ~clawtilla_computer_exec~ when the tree
 holds a ~command~, ~script_file~, ~git~ or ~crispy~ leaf.  Withholding
 that tool refuses them, with the sentence a command wait already uses.
+~clawtilla_routine_add~ and ~clawtilla_routine_update~ use that same
+sentence when the ~when~ they save holds one of those four leaves.
+A routine already saved is checked again when it runs: if
+~clawtilla_computer_exec~ has been withdrawn, that leaf is ERROR and
+the computer is not asked to run it.  The operator's own save path
+does not apply the tool list; the check at run time is what holds for
+a tree saved that way, or saved before the deny.
 Those leaves also count against ~agents.tools.condition_exec_limit~,
 summed with the agent's saved routines: a wait repeats, and a one-shot
 test of an unsaved tree must not be a way around a full budget.  A

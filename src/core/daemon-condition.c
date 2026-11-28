@@ -358,6 +358,34 @@ run_on_computer(
 	return TRUE;
 }
 
+/*
+ * A command, script_file, crispy or git leaf is clawtilla_computer_exec
+ * repeated by the scheduler.  Withheld, or no computer, is ERROR and
+ * the computer is not asked.  Checked before run_on_computer(), so the
+ * timeout seam stays 0 and proves nothing was started.  No tool object
+ * means the list cannot be applied, and the caller still runs.
+ */
+static gboolean
+exec_permission_refused(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	GError      **error
+){
+	g_autofree gchar *refusal = NULL;
+
+	if (self == NULL)
+		return FALSE;
+
+	refusal = clawt_mcp_exec_refusal(self->mcp_tools, agent_id);
+
+	if (refusal == NULL)
+		return FALSE;
+
+	g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+	                    refusal);
+	return TRUE;
+}
+
 static gboolean
 daemon_command(
 	const gchar         *agent_id,
@@ -380,6 +408,13 @@ daemon_command(
 		                    "the check was cancelled");
 		return FALSE;
 	}
+
+	/*
+	 * Before run_on_computer(), which records the timeout seam as soon
+	 * as it is entered.  A refusal must leave that seam at 0.
+	 */
+	if (exec_permission_refused(user_data, agent_id, error))
+		return FALSE;
 
 	return run_on_computer(user_data, agent_id, argv, timeout_seconds,
 	                       already_wrapped, cancellable, out_exit,
@@ -1324,6 +1359,14 @@ query_git(
 	}
 
 	agent_id = clawt_condition_context_get_agent(ctx);
+
+	/*
+	 * git does not go through daemon_command().  The same permission,
+	 * before either git process, for the same reason: a withdrawn
+	 * clawtilla_computer_exec must not start one.
+	 */
+	if (exec_permission_refused(self, agent_id, error))
+		return NULL;
 
 	/*
 	 * The leaf's own timeout, inside the same 1..3599 clamp validation

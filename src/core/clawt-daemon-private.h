@@ -2354,6 +2354,14 @@ void clawt_daemon_condition_url_test_allow_private(gboolean allow);
 void clawt_daemon_condition_url_test_reset_bytes(void);
 guint64 clawt_daemon_condition_url_test_bytes_read(void);
 /*
+ * The command-wait sentence when @agent_id may not have the daemon
+ * start a process: no computer, or clawtilla_computer_exec withheld.
+ * NULL when it may.  NULL when @self is NULL -- there is no tool list
+ * to apply.  The caller frees the sentence.
+ */
+gchar *clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id);
+
+/*
  * Test seam: the timeout, in seconds, of the last command a condition
  * leaf handed to a computer.  0 after a reset means nothing ran.
  */

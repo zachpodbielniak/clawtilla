@@ -5665,10 +5665,15 @@ static const ClawtSchemaEntry schema[] = {
   "them. Only ever routines that run on this agent, never another's,\n"
   "and never one you marked `locked`.\n"
   "\n"
-  "On by default because a routine opens nothing -- unlike a trigger,\n"
-  "which is an address on your network and stays yours to create. What\n"
-  "it can cost is bounded by `tools.schedule_limit` and\n"
-  "`tools.schedule_min_minutes`.", "0.7.1" },
+  "On by default. A conditional routine whose when holds a command,\n"
+  "script_file, git or crispy leaf is the same act as\n"
+  "clawtilla_computer_exec: clawtilla_routine_add and _update refuse\n"
+  "that tree when the tool is withheld, and the check refuses it again\n"
+  "if the permission is withdrawn later. A routine that starts no\n"
+  "process is not that act. Unlike a trigger, which is an address on\n"
+  "your network and stays yours to create, what a routine can cost is\n"
+  "bounded by `tools.schedule_limit`, `tools.schedule_min_minutes` and\n"
+  "`tools.condition_exec_limit`.", "0.7.1" },
 
 { "agents.tools.schedule_limit", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "8", NULL,

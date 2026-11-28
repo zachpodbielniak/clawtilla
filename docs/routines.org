@@ -427,7 +427,12 @@ routines, which count those same four kinds. A wait repeats on an
 interval, and a one-shot test must not be a way around a full budget.
 The same two calls refuse those four leaves when
 ~clawtilla_computer_exec~ is withheld, with the sentence a command wait
-already uses.
+already uses. ~clawtilla_routine_add~ and ~clawtilla_routine_update~
+refuse a ~when~ that holds one of those four leaves with that same
+sentence. A routine saved while the tool was allowed is refused again
+when the check runs, if the permission has been withdrawn: the leaf is
+ERROR and the computer is not asked. The operator's save path does not
+read the tool list; the check at run time covers a tree saved that way.
 
 A command and a script run only on the routine agent's own computer:
 never the host, never another agent's. Fleet-wide task, agent, mailbox,

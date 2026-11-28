@@ -7901,10 +7901,15 @@ would ask a colleague to remind themselves rather than doing it for
 them. Only ever routines that run on this agent, never another's,
 and never one you marked `locked`.
 
-On by default because a routine opens nothing -- unlike a trigger,
-which is an address on your network and stays yours to create. What
-it can cost is bounded by `tools.schedule_limit` and
-`tools.schedule_min_minutes`.
+On by default. A conditional routine whose when holds a command,
+script_file, git or crispy leaf is the same act as
+clawtilla_computer_exec: clawtilla_routine_add and _update refuse
+that tree when the tool is withheld, and the check refuses it again
+if the permission is withdrawn later. A routine that starts no
+process is not that act. Unlike a trigger, which is an address on
+your network and stays yours to create, what a routine can cost is
+bounded by `tools.schedule_limit`, `tools.schedule_min_minutes` and
+`tools.condition_exec_limit`.
 
 *** =agents.tools.schedule_limit=
 
