@@ -21,6 +21,7 @@
 #include "clawtilla.h"
 #include "wait/clawt-condition-private.h"
 #include "wait/clawt-wait.h"
+#include "integration/clawt-venture-query.h"
 
 #include <string.h>
 
@@ -413,13 +414,263 @@ eval_crispy(
 	clawt_condition_leaf_set(out_leaf, answer, NULL, g_steal_pointer(&value));
 }
 
+/* ── venture ─────────────────────────────────────────────────────── */
+
+/* The longest LQL filter a venture leaf may carry, in bytes. */
+#define VENTURE_Q_MAX (4 * 1024)
+
+/* The longest a VENTURE read may take, in seconds. */
+#define VENTURE_TIMEOUT_MAX (120)
+
+static const gchar *const VENTURE_FIELDS[] = {
+	"kind", "for", "type", "filter", "q", "older_than", "count", "op",
+	"connector", "timeout", NULL
+};
+
+/*
+ * A venture leaf counts records of one `type` matching `filter` (field
+ * or field__op to a value, VENTURE's own query parameters) and `q` (an
+ * LQL filter), at least `older_than` old, and compares the count with
+ * `count` by `op` (gte when absent).  `type: confirmation` counts the
+ * staged changes waiting for approval instead; it takes `older_than`
+ * and no filter.  `connector` picks one of the agent's venture
+ * connectors by name when it has more than one.
+ */
+static gboolean
+valid_venture(
+	JsonObject   *fields,
+	const gchar  *path,
+	GError      **error
+){
+	g_autoptr(GError) local = NULL;
+	const gchar *type;
+	const gchar *text;
+	gboolean confirmations;
+	gboolean set = FALSE;
+	gint64 count = 0;
+
+	if (!clawt_condition_leaf_known(fields, path, VENTURE_FIELDS, error))
+		return FALSE;
+
+	type = clawt_condition_leaf_need_string(fields, "type", path, error);
+
+	if (type == NULL)
+		return FALSE;
+
+	if (!clawt_venture_query_type_is_valid(type)) {
+		clawt_condition_leaf_fail(error, path, "type",
+		                          "must be a VENTURE record type (ticket, "
+		                          "invoice, ...) or confirmation");
+		return FALSE;
+	}
+
+	confirmations = g_strcmp0(type, CLAWT_VENTURE_QUERY_CONFIRMATIONS) == 0;
+
+	if (json_object_has_member(fields, "filter")) {
+		JsonNode *node = json_object_get_member(fields, "filter");
+		g_autoptr(GList) keys = NULL;
+		GList *link;
+
+		if (confirmations) {
+			clawt_condition_leaf_fail(error, path, "filter",
+			                          "does not apply to confirmation");
+			return FALSE;
+		}
+
+		if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node)) {
+			clawt_condition_leaf_fail(error, path, "filter",
+			                          "must be a mapping of field to value");
+			return FALSE;
+		}
+
+		keys = json_object_get_members(json_node_get_object(node));
+
+		for (link = keys; link != NULL; link = link->next) {
+			JsonNode *value = json_object_get_member(
+				json_node_get_object(node), link->data);
+			g_autofree gchar *field = g_strdup_printf("filter.%s",
+			                                          (gchar *)link->data);
+
+			if (!clawt_venture_query_filter_key_is_valid(link->data)) {
+				clawt_condition_leaf_fail(
+					error, path, field,
+					"is not a field (or field__op); limit, offset, order, "
+					"stage and q are not filters");
+				return FALSE;
+			}
+
+			if (value == NULL || !JSON_NODE_HOLDS_VALUE(value) ||
+			    (json_node_get_value_type(value) != G_TYPE_STRING &&
+			     json_node_get_value_type(value) != G_TYPE_INT64 &&
+			     json_node_get_value_type(value) != G_TYPE_DOUBLE &&
+			     json_node_get_value_type(value) != G_TYPE_BOOLEAN)) {
+				clawt_condition_leaf_fail(error, path, field,
+				                          "must be a string, a number or "
+				                          "true/false");
+				return FALSE;
+			}
+		}
+	}
+
+	text = clawt_condition_leaf_opt_string(fields, "q", path, &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (text != NULL && confirmations) {
+		clawt_condition_leaf_fail(error, path, "q",
+		                          "does not apply to confirmation");
+		return FALSE;
+	}
+
+	if (text != NULL && strlen(text) > VENTURE_Q_MAX) {
+		clawt_condition_leaf_fail(error, path, "q", "is longer than 4 KiB");
+		return FALSE;
+	}
+
+	text = clawt_condition_leaf_opt_string(fields, "older_than", path,
+	                                       &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (text != NULL) {
+		gint64 seconds = 0;
+
+		if (!clawt_condition_parse_duration(text, &seconds, NULL) ||
+		    seconds < 1) {
+			clawt_condition_leaf_fail(error, path, "older_than",
+			                          "must be a duration (1h, 2d)");
+			return FALSE;
+		}
+	}
+
+	if (!clawt_condition_leaf_opt_int(fields, "count", path, &set, &count,
+	                                  error))
+		return FALSE;
+
+	if (!set) {
+		clawt_condition_leaf_fail(error, path, "count", "is required");
+		return FALSE;
+	}
+
+	if (count < 0) {
+		clawt_condition_leaf_fail(error, path, "count",
+		                          "must be 0 or more");
+		return FALSE;
+	}
+
+	text = clawt_condition_leaf_opt_string(fields, "op", path, &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (text != NULL && (!clawt_condition_leaf_op_is_known(text) ||
+	                     g_strcmp0(text, "contains") == 0)) {
+		clawt_condition_leaf_fail(error, path, "op",
+		                          "must be eq, ne, gt, gte, lt or lte");
+		return FALSE;
+	}
+
+	clawt_condition_leaf_opt_string(fields, "connector", path, &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (!clawt_condition_leaf_check_timeout(fields, path, error))
+		return FALSE;
+
+	if (clawt_condition_leaf_timeout(fields) > VENTURE_TIMEOUT_MAX) {
+		clawt_condition_leaf_fail(error, path, "timeout",
+		                          "must be at most 120 seconds for venture");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * Compares @actual with the leaf's `count` by its `op`, gte when absent:
+ * the same rule the task leaf counts by.
+ */
+static gboolean
+count_holds(
+	JsonObject *fields,
+	gint64      actual
+){
+	g_autoptr(JsonNode) left = json_node_new(JSON_NODE_VALUE);
+	g_autoptr(JsonNode) right = json_node_new(JSON_NODE_VALUE);
+	const gchar *op = "gte";
+
+	if (json_object_has_member(fields, "op"))
+		op = json_object_get_string_member(fields, "op");
+
+	json_node_set_int(left, actual);
+	json_node_set_int(right, json_object_get_int_member(fields, "count"));
+
+	return clawt_condition_leaf_compare(left, op, right);
+}
+
+/*
+ * The daemon reads as the routine agent's own venture connector, the
+ * token its venture tools are started with, and answers `count`.  No
+ * fleet check: VENTURE's access policy is what decides what that token
+ * may count, and it is the agent's own.
+ */
+static void
+eval_venture(
+	ClawtConditionContext *ctx,
+	JsonObject            *fields,
+	const gchar           *path,
+	JsonObject            *prior,
+	JsonObject            *out_leaf,
+	JsonObject            *out_prior
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) fact = NULL;
+	JsonObject *value;
+	gint64 count;
+
+	(void)path;
+	(void)prior;
+	(void)out_prior;
+
+	fact = clawt_condition_leaf_ask(ctx, "venture", fields, &error);
+
+	if (fact == NULL || !json_object_has_member(fact, "count")) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         error != NULL ? error->message
+		                                       : "VENTURE was not read",
+		                         NULL);
+		return;
+	}
+
+	count = json_object_get_int_member(fact, "count");
+	value = json_object_new();
+	json_object_set_int_member(value, "count", count);
+	clawt_condition_leaf_set(out_leaf,
+	                         count_holds(fields, count)
+	                             ? CLAWT_CONDITION_TRUE
+	                             : CLAWT_CONDITION_FALSE,
+	                         NULL, value);
+}
+
 /* ── Registration ────────────────────────────────────────────────── */
 
 void
 clawt_condition_register_service_leaves(void)
 {
 	static const ClawtLeafOps rows[] = {
-		{ "crispy", TRUE, valid_crispy, eval_crispy }
+		{ "crispy", TRUE, valid_crispy, eval_crispy },
+		{ "venture", TRUE, valid_venture, eval_venture }
 	};
 	guint i;
 

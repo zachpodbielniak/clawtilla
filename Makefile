@@ -385,6 +385,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/integration/clawt-integration.c \
 	$(SRCDIR)/integration/clawt-integration-field.c \
 	$(SRCDIR)/integration/clawt-venture.c \
+	$(SRCDIR)/integration/clawt-venture-query.c \
 	$(SRCDIR)/integration/clawt-venture-bridge.c \
 	$(SRCDIR)/integration/clawt-venture-mirror.c \
 	$(SRCDIR)/integration/clawt-grok.c \

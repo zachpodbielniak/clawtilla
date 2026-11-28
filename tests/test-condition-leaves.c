@@ -22,6 +22,9 @@
 #include <unistd.h>
 
 #include "clawt-test-util.h"
+#include "integration/clawt-venture-query.h"
+
+#include <libsoup/soup.h>
 
 /* ── A command runner and a fact table ───────────────────────────── */
 
@@ -595,6 +598,460 @@ test_crispy_real_loop_is_killed(void)
 	real_runner_clear(&runner);
 }
 
+
+/* ── venture ─────────────────────────────────────────────────────── */
+
+static void
+test_venture_validates(void)
+{
+	static const gchar *const refused[][2] = {
+		{ "kind: venture\ncount: 1\n", "when.type" },
+		{ "kind: venture\ntype: \"../x\"\ncount: 1\n", "record type" },
+		{ "kind: venture\ntype: ticket\n", "when.count: is required" },
+		{ "kind: venture\ntype: ticket\ncount: -1\n", "0 or more" },
+		{ "kind: venture\ntype: ticket\ncount: 1\nfilter: {limit: 5}\n",
+		  "when.filter.limit" },
+		{ "kind: venture\ntype: ticket\ncount: 1\nfilter: {a__b__c: 5}\n",
+		  "when.filter.a__b__c" },
+		{ "kind: venture\ntype: ticket\ncount: 1\nfilter: {status: [a]}\n",
+		  "when.filter.status" },
+		{ "kind: venture\ntype: confirmation\ncount: 1\nq: \"x\"\n",
+		  "does not apply" },
+		{ "kind: venture\ntype: ticket\ncount: 1\nop: contains\n",
+		  "when.op" },
+		{ "kind: venture\ntype: ticket\ncount: 1\nolder_than: soon\n",
+		  "when.older_than" },
+		{ "kind: venture\ntype: ticket\ncount: 1\ntimeout: 121\n",
+		  "at most 120" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		GError *error = NULL;
+		JsonNode *node = eval_leaf(refused[i][0], NULL, NULL, FALSE, &error);
+
+		g_assert_null(node);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+
+		if (strstr(error->message, refused[i][1]) == NULL)
+			g_error("case %u: \"%s\" does not mention \"%s\"", i,
+			        error->message, refused[i][1]);
+
+		g_clear_error(&error);
+	}
+}
+
+static void
+test_venture_compares_the_count(void)
+{
+	g_autoptr(JsonObject) three = facts_from("{\"venture\": {\"count\": 3}}");
+	g_autoptr(JsonObject) none = facts_from("{\"venture\": {\"count\": 0}}");
+	GError *error = NULL;
+	JsonNode *node;
+
+	/* op defaults to gte */
+	node = eval_leaf("kind: venture\ntype: ticket\ncount: 1\n"
+	                 "filter: {status: todo, assignee: researcher}\n",
+	                 NULL, three, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	g_assert_cmpint(json_object_get_int_member(leaf_value(node), "count"),
+	                ==, 3);
+	json_node_unref(node);
+
+	node = eval_leaf("kind: venture\ntype: ticket\ncount: 0\nop: gt\n",
+	                 NULL, none, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: venture\ntype: confirmation\ncount: 1\n"
+	                 "older_than: 1h\nop: lt\n",
+	                 NULL, none, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+
+	/* no fact (no connector, no token, VENTURE down) is ERROR */
+	node = eval_leaf("kind: venture\ntype: ticket\ncount: 1\n",
+	                 NULL, NULL, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	json_node_unref(node);
+}
+
+static void
+test_venture_url(void)
+{
+	g_autoptr(JsonObject) filter = facts_from(
+		"{\"status\": \"todo\", \"assignee\": \"wild build\", "
+		"\"priority__in\": \"high,urgent\", \"estimate__gt\": 2, "
+		"\"blocked\": false}");
+	g_autofree gchar *url = NULL;
+
+	url = clawt_venture_query_url("http://books.test:8747/", "ticket", filter,
+	                              "assignee == me()",
+	                              "2026-11-28T10:00:00Z");
+	/* sorted keys, every value escaped, the q last */
+	g_assert_cmpstr(url, ==,
+	                "http://books.test:8747/api/v1/ticket?limit=1"
+	                "&assignee=wild%20build&blocked=false&estimate__gt=2"
+	                "&priority__in=high%2Curgent&status=todo"
+	                "&created_at__lt=2026-11-28T10%3A00%3A00Z"
+	                "&q=assignee%20%3D%3D%20me%28%29");
+	g_clear_pointer(&url, g_free);
+
+	url = clawt_venture_query_url("http://books.test", "confirmation", filter,
+	                              "x", "y");
+	g_assert_cmpstr(url, ==, "http://books.test/api/v1/confirmations");
+
+	g_assert_true(clawt_venture_query_type_is_valid("ticket_comment"));
+	g_assert_false(clawt_venture_query_type_is_valid("ticket/1"));
+	g_assert_false(clawt_venture_query_type_is_valid("Ticket"));
+	g_assert_false(clawt_venture_query_type_is_valid(""));
+	g_assert_true(clawt_venture_query_filter_key_is_valid("due_at__lt"));
+	g_assert_false(clawt_venture_query_filter_key_is_valid("stage"));
+	g_assert_false(clawt_venture_query_filter_key_is_valid("a&b"));
+}
+
+/*
+ * The list answer the leaf reads is the one VENTURE's API contract
+ * fixture describes: `total` is there, and it is an integer.  A rename
+ * on VENTURE's side breaks this before it breaks a routine.
+ */
+static void
+test_venture_contract_has_a_total(void)
+{
+	g_autofree gchar *path = g_build_filename(CLAWT_TEST_FIXTURES, "venture",
+	                                          "ticket-list.json", NULL);
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+	JsonObject *shape;
+
+	g_assert_true(json_parser_load_from_file(parser, path, &error));
+	g_assert_no_error(error);
+	shape = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(shape, "total"), ==, "int");
+}
+
+/* A fake VENTURE: records what it was asked, answers what it is told. */
+typedef struct {
+	SoupServer *server;
+	gchar      *base;
+	gchar      *path;
+	gchar      *query;
+	gchar      *authorization;
+	guint       status;
+	gchar      *body;
+	guint       requests;
+} FakeVenture;
+
+static void
+fake_venture_handler(
+	SoupServer        *server,
+	SoupServerMessage *message,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	FakeVenture *fake = user_data;
+	GUri *uri = soup_server_message_get_uri(message);
+	const gchar *bearer;
+
+	(void)server;
+	(void)query;
+
+	fake->requests++;
+	g_free(fake->path);
+	fake->path = g_strdup(path);
+	g_free(fake->query);
+	fake->query = g_strdup(g_uri_get_query(uri));
+	bearer = soup_message_headers_get_one(
+		soup_server_message_get_request_headers(message), "Authorization");
+	g_free(fake->authorization);
+	fake->authorization = g_strdup(bearer);
+
+	soup_server_message_set_status(message, fake->status, NULL);
+	soup_server_message_set_response(message, "application/json",
+	                                 SOUP_MEMORY_COPY, fake->body,
+	                                 strlen(fake->body));
+}
+
+static void
+fake_venture_start(
+	FakeVenture *fake
+){
+	g_autoptr(GError) error = NULL;
+	GSList *uris;
+
+	memset(fake, 0, sizeof(*fake));
+	fake->server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(fake->server, NULL, fake_venture_handler, fake,
+	                        NULL);
+	g_assert_true(soup_server_listen_local(fake->server, 0,
+	                                       SOUP_SERVER_LISTEN_IPV4_ONLY,
+	                                       &error));
+	g_assert_no_error(error);
+	uris = soup_server_get_uris(fake->server);
+	fake->base = g_uri_to_string(uris->data);
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+}
+
+static void
+fake_venture_stop(
+	FakeVenture *fake
+){
+	g_clear_object(&fake->server);
+	g_free(fake->base);
+	g_free(fake->path);
+	g_free(fake->query);
+	g_free(fake->authorization);
+	g_free(fake->body);
+}
+
+/* The count runs on a thread, as a check does; the server is on this one. */
+typedef struct {
+	FakeVenture *fake;
+	const gchar *token;
+	const gchar *type;
+	JsonObject  *filter;
+	const gchar *q;
+	gint64       older;
+	gint64       now;
+	gint64       count;
+	gboolean     ok;
+	GError      *error;
+	gint         done;
+} CountRun;
+
+static gpointer
+count_thread(
+	gpointer data
+){
+	CountRun *run = data;
+
+	run->ok = clawt_venture_query_count(run->fake->base, run->token,
+	                                    run->type, run->filter, run->q,
+	                                    run->older, run->now, 10, NULL,
+	                                    &run->count, &run->error);
+	g_atomic_int_set(&run->done, 1);
+	g_main_context_wakeup(NULL);
+
+	return NULL;
+}
+
+static void
+count_now(
+	CountRun *run
+){
+	GThread *thread = g_thread_new("count", count_thread, run);
+
+	while (!g_atomic_int_get(&run->done))
+		g_main_context_iteration(NULL, TRUE);
+
+	g_thread_join(thread);
+}
+
+static void
+test_venture_counts_over_http(void)
+{
+	FakeVenture fake;
+	g_autoptr(JsonObject) filter = facts_from(
+		"{\"status\": \"todo\", \"assignee\": \"researcher\"}");
+	CountRun run;
+	g_autoptr(GDateTime) now = g_date_time_new_utc(2026, 11, 28, 12, 0, 0);
+
+	fake_venture_start(&fake);
+
+	/* a record count: one row over the wire, the total read */
+	fake.status = 200;
+	fake.body = g_strdup("{\"total\": 7, \"count\": 1, \"records\": [{}]}");
+	memset(&run, 0, sizeof(run));
+	run.fake = &fake;
+	run.token = "vt_agent_own";
+	run.type = "ticket";
+	run.filter = filter;
+	run.q = "priority == \"high\"";
+	run.older = 2 * 3600;
+	run.now = g_date_time_to_unix(now);
+	count_now(&run);
+	g_assert_no_error(run.error);
+	g_assert_true(run.ok);
+	g_assert_cmpint(run.count, ==, 7);
+	g_assert_cmpstr(fake.path, ==, "/api/v1/ticket");
+	g_assert_cmpstr(fake.authorization, ==, "Bearer vt_agent_own");
+	g_assert_nonnull(strstr(fake.query, "limit=1"));
+	g_assert_nonnull(strstr(fake.query, "status=todo"));
+	g_assert_nonnull(strstr(fake.query, "assignee=researcher"));
+	g_assert_nonnull(strstr(fake.query,
+	                        "created_at__lt=2026-11-28T10%3A00%3A00Z"));
+	g_assert_nonnull(strstr(fake.query, "q=priority"));
+
+	/* an answer with no total is not zero */
+	g_free(fake.body);
+	fake.body = g_strdup("{\"records\": []}");
+	memset(&run.done, 0, sizeof(run.done));
+	run.ok = TRUE;
+	count_now(&run);
+	g_assert_false(run.ok);
+	g_assert_error(run.error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+	g_assert_nonnull(strstr(run.error->message, "no total"));
+	g_clear_error(&run.error);
+
+	/* a refusal says so, in VENTURE's words */
+	fake.status = 403;
+	g_free(fake.body);
+	fake.body = g_strdup("{\"error\": \"forbidden\", "
+	                     "\"message\": \"viewer role required\"}");
+	run.done = 0;
+	count_now(&run);
+	g_assert_false(run.ok);
+	g_assert_error(run.error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(run.error->message, "viewer role required"));
+	g_clear_error(&run.error);
+
+	/* the change queue: pending cards at least an hour old */
+	fake.status = 200;
+	g_free(fake.body);
+	fake.body = g_strdup(
+		"[{\"id\": \"a\", \"state\": \"pending\", "
+		"\"created_at\": \"2026-11-28T09:00:00Z\"},"
+		" {\"id\": \"b\", \"state\": \"pending\", "
+		"\"created_at\": \"2026-11-28T11:30:00Z\"},"
+		" {\"id\": \"c\", \"state\": \"approved\", "
+		"\"created_at\": \"2026-11-27T09:00:00Z\"},"
+		" {\"id\": \"d\", \"state\": \"pending\", "
+		"\"created_at\": \"not a time\"},"
+		" {\"id\": \"e\", \"state\": \"pending\", "
+		"\"created_at\": \"2026-11-28T10:59:00Z\"}]");
+	run.type = CLAWT_VENTURE_QUERY_CONFIRMATIONS;
+	run.filter = NULL;
+	run.q = NULL;
+	run.older = 3600;
+	run.done = 0;
+	count_now(&run);
+	g_assert_no_error(run.error);
+	g_assert_true(run.ok);
+	g_assert_cmpstr(fake.path, ==, "/api/v1/confirmations");
+	g_assert_null(fake.query);
+	/* a and e: b is too new, c is answered, d's age cannot be read */
+	g_assert_cmpint(run.count, ==, 2);
+
+	/* and every pending one when no age is asked */
+	run.older = 0;
+	run.done = 0;
+	count_now(&run);
+	g_assert_cmpint(run.count, ==, 4);
+
+	fake_venture_stop(&fake);
+}
+
+static gchar *
+write_token(
+	const gchar *dir,
+	const gchar *name,
+	const gchar *token
+){
+	gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *json = g_strdup_printf("{\"access_token\": \"%s\"}",
+	                                         token);
+
+	g_assert_true(g_file_set_contents(path, json, -1, NULL));
+	g_chmod(path, 0600);
+
+	return path;
+}
+
+/*
+ * Whose token: the routine agent's own connector's, never the
+ * operator's service_token_file and never another agent's.
+ */
+static void
+test_venture_reads_as_the_agent(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-vq-XXXXXX", NULL);
+	g_autofree gchar *mine = write_token(dir, "mine.json", "vt_mine");
+	g_autofree gchar *theirs = write_token(dir, "theirs.json", "vt_theirs");
+	g_autofree gchar *operator_token = write_token(dir, "operator.json",
+	                                               "vt_operator");
+	g_autofree gchar *missing = g_build_filename(dir, "missing.json", NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *base = NULL;
+	gchar *token = NULL;
+
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s/state\"\n"
+		"integrations:\n"
+		"  - name: books-mine\n"
+		"    type: connector\n"
+		"    provider: venture\n"
+		"    instance: \"http://books.test:8747\"\n"
+		"    scope: selected\n"
+		"    agents: [researcher]\n"
+		"    token_file: \"%s\"\n"
+		"    service_token_file: \"%s\"\n"
+		"  - name: books-theirs\n"
+		"    type: connector\n"
+		"    provider: venture\n"
+		"    instance: \"http://books.test:8747\"\n"
+		"    scope: selected\n"
+		"    agents: [other]\n"
+		"    token_file: \"%s\"\n"
+		"  - name: books-unsigned\n"
+		"    type: connector\n"
+		"    provider: venture\n"
+		"    instance: \"http://books.test:8747\"\n"
+		"    scope: selected\n"
+		"    agents: [unsigned]\n"
+		"    token_file: \"%s\"\n"
+		"    service_token_file: \"%s\"\n"
+		"agents:\n"
+		"  - id: researcher\n"
+		"  - id: other\n"
+		"  - id: unsigned\n"
+		"  - id: nobody\n",
+		dir, mine, operator_token, theirs, missing, operator_token);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+
+	g_assert_true(clawt_venture_query_account(config, "researcher", NULL,
+	                                          &base, &token, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(token, ==, "vt_mine");
+	g_assert_nonnull(strstr(base, "books.test:8747"));
+	g_clear_pointer(&base, g_free);
+	g_clear_pointer(&token, g_free);
+
+	g_assert_true(clawt_venture_query_account(config, "other", NULL,
+	                                          &base, &token, &error));
+	g_assert_cmpstr(token, ==, "vt_theirs");
+	g_clear_pointer(&base, g_free);
+	g_clear_pointer(&token, g_free);
+
+	/* naming somebody else's connector finds nothing */
+	g_assert_false(clawt_venture_query_account(config, "researcher",
+	                                           "books-theirs", &base, &token,
+	                                           &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+	g_assert_null(token);
+	g_clear_error(&error);
+
+	/* no token of its own: refused, though the operator's file is there */
+	g_assert_false(clawt_venture_query_account(config, "unsigned", NULL,
+	                                           &base, &token, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_null(token);
+	g_clear_error(&error);
+
+	g_assert_false(clawt_venture_query_account(config, "nobody", NULL,
+	                                           &base, &token, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+	g_clear_error(&error);
+
+	clawt_test_remove_tree(dir);
+}
+
 int
 main(
 	int    argc,
@@ -612,6 +1069,17 @@ main(
 	                test_crispy_real_answers);
 	g_test_add_func("/condition-leaves/crispy/real-loop",
 	                test_crispy_real_loop_is_killed);
+	g_test_add_func("/condition-leaves/venture/validates",
+	                test_venture_validates);
+	g_test_add_func("/condition-leaves/venture/compares",
+	                test_venture_compares_the_count);
+	g_test_add_func("/condition-leaves/venture/url", test_venture_url);
+	g_test_add_func("/condition-leaves/venture/contract",
+	                test_venture_contract_has_a_total);
+	g_test_add_func("/condition-leaves/venture/http",
+	                test_venture_counts_over_http);
+	g_test_add_func("/condition-leaves/venture/own-token",
+	                test_venture_reads_as_the_agent);
 
 	return g_test_run();
 }
