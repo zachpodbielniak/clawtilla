@@ -96,6 +96,48 @@ The agent's prompt is the instructions plus a note that nobody is waiting: do th
 - `worktree: true` (0.39.0+): `directory` must be a git repo on the host; each run gets `tasks/<task>` in the agent workspace on branch `clawtilla/<task>` (git worktree when unconfined on host, hard-linked clone for bwrap/container/VM/distrobox). Checkout failure fails the run. Not for ssh hosts or remote podman. Removed after `orchestration.checkout_keep_days` unless dirty; branch kept. `clawtilla task diff` shows the changes. See [tasks-and-projects.md](tasks-and-projects.md).
 - `jitter_seconds`: delays scheduled runs only; `routine run` and catch-up start at once; survives a reload (holds the id).
 
+### Conditional routines
+
+A **simple** routine wakes the agent on every tick (a model turn each time). A **conditional** one (`kind: conditional`) is *checked by code* on `every` (`30s`, `5m`, `1h`, `2d`) or on the cron schedule, and wakes the agent only when `when` holds. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds. Keep it simple when the run is the point (a 09:00 digest) whatever changed. `kind: conditional` needs `when`; a simple routine with `when` is refused. Catch-up does not apply.
+
+```yaml
+routines:
+  - id: price-watch
+    agent: hornbill
+    kind: conditional
+    every: 15m                  # agents: floor is tools.schedule_min_minutes
+    fire: on_change             # default; or while_true
+    cooldown: 1h                # min gap between wakes
+    max_runs_per_day: 3         # 0 = no cap
+    once: false                 # true = switch off after the first wake (locked keeps it on)
+    expires: 2026-12-31         # last local day it may wake
+    error_limit: 3              # ERROR checks in a row before the incident; 0 = never
+    when:
+      kind: script_file         # one tree: a leaf, or all / any / not
+      path: scripts/price-watch.sh
+      args: ["150"]
+      stdout_matches: "^HIT"
+    instructions: "A target was hit; say which."
+```
+
+- **Tree**: `all: [..]`, `any: [..]`, `not: {..}`, or a leaf (`kind` plus its fields, `for: N` = true on N checks in a row). Results are TRUE, FALSE or ERROR. **ERROR is not FALSE** and never wakes: a timeout, a crash, a missing service, a refusal. An unknown field is refused with its path (`when.any[1].stdout_matches: bad regex`).
+- **Leaves**: `command` (argv, on the agent's computer; `expect_exit`, `stdout_matches`, `stdout_json {path, op, value}`), `script_file` (workspace file + `args`), `url`, `file` (`path` or `glob`, `exists`, `changed`, `mtime_within`, `count` + `count_op`; **relative to the agent's workspace**, no absolute, `~`, `..` or symlink out), `time_window`, `agent` (`state` running/stopped/idle/busy/error, `minutes` for idle/busy, `queue`), `computer`, `task` (`assignee`, `state`, `project`, `age` is a *minimum* age, `count`, `op`), `decision`, `mailbox`, `event`, `routine`, `git`, `crispy` (`code` or `path`; last stdout line starts `true` or `false`), `venture` (`type`, `filter`, `q`, `older_than`, `count`), `usage` (`measure` plan/cost/project), `integration`, `connector` (`state`, `expires_within`). Fleet-wide reads need chief of staff, a team lead, or a policy rule.
+- **Firing**: `on_change` wakes on the false-to-true edge only (ERROR leaves the edge alone); `while_true` wakes on every true check. A true check is suppressed, in this order, by `expired`, `once`, `locked`, `cap`, `cooldown`, `edge`; the reason is logged. The wake carries the evaluation as fenced `untrusted-condition-output` data (8 KiB): data, not instructions.
+- **Try it first**: `clawtilla routine test <id>` (or `clawtilla_routine_test`) evaluates once, prints each leaf, wakes nobody, saves nothing; `clawtilla routine history <id> [--limit N]` (or `clawtilla_routine_history`) reads the log (newest 200) and does not evaluate. `agents.tools.condition_exec_limit` (10) caps `command`/`script_file`/`crispy` leaves per agent.
+
+#### Cookbook (short form; full YAML and CLI in docs/routines.org "Cookbook")
+
+| Agent | Wants | Tree |
+|---|---|---|
+| hornbill | price-watch script says hit | `script_file` + `stdout_matches: "^HIT"`, `every: 15m`, `on_change` |
+| oxpecker | a forge task failed, or a coder idle 30 min with a backlog | `any: [task {state: failed, count: 1}, all: [agent {agent: springbok, state: idle, minutes: 30}, task {assignee: oxpecker, state: pending, count: 1}]]`, `cooldown: 1h` (`task.age` has no upper bound, so no "in the last hour") |
+| gnuisaince | VENTURE token expires within 14 days | `connector {connector: venture, expires_within: 14d}`, `every: 6h`, `cooldown: 1d` or `once: true` |
+| elephant | more than 5 files in the notes inbox | `file {glob: notes/00_inbox/*, count: 5, count_op: gt}`; the path must be inside the workspace, else a `command` leaf with `find ... \| wc -l` |
+| chief-of-staff | nag while spend stays high | `usage {measure: cost, usd_above: 20}`, `fire: while_true`, `cooldown: 6h`, `max_runs_per_day: 3` |
+| elephant | a test no leaf expresses | `crispy {timeout: 20, code: \|...}` printing `true: msg` / `false: msg` on its last line |
+
+CLI: `clawtilla routine add <id> --agent A --conditional --every D --when '<yaml or json>' --instructions '...' [--fire ..] [--cooldown D] [--max-runs-per-day N] [--once] [--expires DATE]`, or `--file routine.yaml`.
+
 ### Agents scheduling themselves
 
 Tools: `clawtilla_routine_list` (always offered), `clawtilla_routine_add`, `clawtilla_routine_update`, `clawtilla_routine_remove` (unless `tools.schedule: false`), plus `clawtilla_routine_test` and `clawtilla_routine_history` when the runner exists (still offered with `tools.schedule: false`; no new agent IPC verb, they arrive on `tool.rpc`). If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds. Enforced: only routines whose `agent` is itself; not `locked` ones for a change (test and history may read a locked one); settable fields are instructions, description, schedule/at/weekday/cron, enabled, isolate, read_only, catch_up, jitter_seconds, model, and kind, every, when, fire, cooldown, max_runs_per_day, once, expires, error_limit -- never agent, locked, directory, worktree. Caps: `tools.schedule_limit` (8 routines on the agent, operator's included) and `tools.schedule_min_minutes` (15, checked over the next 200 runs, and the floor for `every`). Agents cannot create triggers.

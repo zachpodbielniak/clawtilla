@@ -97,6 +97,22 @@ See [security.md](security.md).
   `clawtilla_task_complete` (how the answer is reported).
 - **Read-only routine runs** deny every non-`read` tool; report with
   `clawtilla_ask_decision` instead.
+- **Conditional routines.** `clawtilla_routine_add` and `_update` take
+  `kind` (`simple` or `conditional`), `every`, `when` (a condition object:
+  a leaf, or `all` / `any` / `not`), `fire` (`on_change` or `while_true`),
+  `cooldown`, `max_runs_per_day`, `once`, `expires` and `error_limit`. A
+  conditional routine is checked by code and wakes you only when `when`
+  holds: if you will only check something and usually find nothing, make it
+  conditional, because it costs no turn until the condition holds. Passing
+  `when` alone makes the routine conditional; a simple routine with `when`
+  is refused, with the path of the bad field. `clawtilla_routine_test`
+  (`id`, or `when` for a tree that is not saved) evaluates once and wakes
+  nobody; `clawtilla_routine_history` (`id`, `limit`) reads the log of
+  checks and the suppress reason (`expired`, `once`, `locked`, `cap`,
+  `cooldown`, `edge`) and does not evaluate. Both are `read` class, gated
+  by *routine-runner* (offered even with `tools.schedule: false`), and only
+  for your own routines. The same tree is what `clawtilla_wait_until` takes
+  as `kind: condition`. Trees and a cookbook: [routines-and-triggers.md](routines-and-triggers.md).
 - **`turn_room`**: an agent can have a turn running in several rooms at once.
   Tools that depend on turn state accept `turn_room`, copied from the
   `[clawtilla]` line of the message being handled. Only needed with more than

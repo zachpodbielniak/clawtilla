@@ -100,6 +100,10 @@ every routine written before the key existed stays a simple routine.
 =conditional= requires =routines.when=. A simple routine that carries
 =routines.when= is a validation error.
 
+*** Simple or conditional?
+
+Make it simple when the work is the point: the agent should run at 09:00 whatever happens (a standup, a digest, a weekly review). Make it conditional when the routine is a look that usually finds nothing. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds. A simple routine that checks and finds nothing still spent a model turn, once per tick, for ever. Two tests: if the answer to "would I want this run if nothing had changed?" is no, it is conditional; and if the thing to look at can be decided by a command, a file, a count or a clock, code can decide it for free and the model is only needed for what to do about it. Use ~clawtilla routine test~ (or ~clawtilla_routine_test~) before trusting a tree, and ~clawtilla routine history~ (or ~clawtilla_routine_history~) to see why a true check did not wake anyone.
+
 *** The check clock
 
 =routines.every= is a duration: =30s=, =5m=, =1h=, =2d=, or a bare number
@@ -410,6 +414,240 @@ leaf kind, or =condition= with a =when= object. The five older wait kinds
 (=url=, =file=, =task=, =computer=, =command=) stay on their own path
 and keep their own behaviour. A condition wait that answers ERROR does
 not satisfy the wait.
+
+*** Cookbook
+
+Each recipe is a whole routine as it sits under =routines:= in the config, then the same routine through ~clawtilla routine add~. The agents are the ones from the fleet this was written for; the ids, scripts and paths are examples to change. Run ~clawtilla routine test <id>~ on any of them before leaving it on: it prints every leaf and wakes nobody.
+
+**** A price-watch script says a target is hit (hornbill)
+
+#+begin_src yaml
+routines:
+  - id: price-watch
+    agent: hornbill
+    description: Wake only when the price-watch script reports a hit
+    kind: conditional
+    every: 15m
+    fire: on_change
+    when:
+      kind: script_file
+      path: scripts/price-watch.sh
+      args: ["150"]
+      stdout_matches: "^HIT"
+    instructions: >-
+      The price-watch script reported a hit. Read the output below, say
+      which target was reached and at what price, and propose the order.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add price-watch --agent hornbill --conditional \
+    --every 15m --fire on_change \
+    --when 'kind: script_file
+path: scripts/price-watch.sh
+args: ["150"]
+stdout_matches: "^HIT"' \
+    --instructions 'The price-watch script reported a hit. Read the output below, say which target was reached and at what price, and propose the order.'
+#+end_src
+
+~script_file~ runs a file in hornbill's workspace on hornbill's own computer; use =kind: command= with an argv for a program that is already installed. =on_change= wakes on the edge, so the target staying hit for a week is one wake and not six hundred and seventy-two. Conditional beats simple here because a simple every-15-minutes routine is ninety-six model turns a day to read the word "nothing".
+
+**** Any forge task failed, or a coder is idle while there is a backlog (oxpecker)
+
+#+begin_src yaml
+routines:
+  - id: forge-attention
+    agent: oxpecker
+    description: Wake when a forge task failed, or a coder sits idle with work queued
+    kind: conditional
+    every: 10m
+    fire: on_change
+    cooldown: 1h
+    when:
+      any:
+        - kind: task
+          state: failed
+          count: 1
+        - all:
+            - kind: agent
+              agent: springbok
+              state: idle
+              minutes: 30
+            - kind: task
+              assignee: oxpecker
+              state: pending
+              count: 1
+    instructions: >-
+      Something on the forge needs you: a failed task, or springbok idle
+      while your backlog is not empty. Look at the leaves below, then
+      triage the failure or hand springbok work.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add forge-attention --agent oxpecker --conditional \
+    --every 10m --fire on_change --cooldown 1h \
+    --when 'any:
+  - kind: task
+    state: failed
+    count: 1
+  - all:
+      - kind: agent
+        agent: springbok
+        state: idle
+        minutes: 30
+      - kind: task
+        assignee: oxpecker
+        state: pending
+        count: 1' \
+    --instructions 'Something on the forge needs you. Look at the leaves below, then triage the failure or hand springbok work.'
+#+end_src
+
+Two limits to know. The =task= leaf has an =age= that is a minimum (a row at least that old) and no upper bound, so it cannot say "failed in the last hour": it counts every failed task the store still holds, and =on_change= plus =cooldown= is what keeps it from waking every check. Put a =project= or =assignee= on it to narrow it. And a lookup past oxpecker's own tasks, or at another agent's state, is a fleet read, which a team lead (oxpecker leads forge) may make and anybody else needs a policy rule for; see [[*Who may read what][Who may read what]]. Conditional beats simple because the interesting case is a conjunction of two fleet facts, and the model should see it only when both hold.
+
+**** A VENTURE connector token expires within 14 days (gnuisaince)
+
+#+begin_src yaml
+routines:
+  - id: venture-token-expiry
+    agent: gnuisaince
+    description: Wake when the VENTURE connector token is within 14 days of expiring
+    kind: conditional
+    every: 6h
+    fire: on_change
+    cooldown: 1d
+    when:
+      kind: connector
+      connector: venture
+      expires_within: 14d
+    instructions: >-
+      The VENTURE connector token is close to expiring. Ask the operator to
+      renew it, and say how many days are left.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add venture-token-expiry --agent gnuisaince --conditional \
+    --every 6h --fire on_change --cooldown 1d \
+    --when 'kind: connector
+connector: venture
+expires_within: 14d' \
+    --instructions 'The VENTURE connector token is close to expiring. Ask the operator to renew it, and say how many days are left.'
+#+end_src
+
+=connector= is the name of one of gnuisaince's own connectors, so change =venture= to whatever it is called in the agent's config. For a one-shot reminder swap =cooldown: 1d= for =once: true=: the first wake still happens and then the routine switches itself off (add =locked: true= to keep it enabled). A token that renews itself never holds =expires_within=. Conditional beats simple because the answer is "no" for 350 days a year, and the check is a lookup of a date the daemon already has.
+
+**** More than five files in the notes inbox (elephant)
+
+#+begin_src yaml
+routines:
+  - id: inbox-pileup
+    agent: elephant
+    description: Wake when the notes inbox has more than five files
+    kind: conditional
+    every: 1h
+    fire: on_change
+    when:
+      kind: file
+      glob: notes/00_inbox/*
+      count: 5
+      count_op: gt
+    instructions: >-
+      The notes inbox has piled up. Triage the files listed below into
+      the PARA folders, and leave an index entry for each.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add inbox-pileup --agent elephant --conditional \
+    --every 1h --fire on_change \
+    --when 'kind: file
+glob: notes/00_inbox/*
+count: 5
+count_op: gt' \
+    --instructions 'The notes inbox has piled up. Triage the files listed below into the PARA folders.'
+#+end_src
+
+*The path must be readable from elephant's computer, and for a =file= leaf it must be inside elephant's workspace.* The leaf refuses an absolute path, one starting with a tilde, one with =..=, and one that leads out of the workspace through a symlink, so a real ~/Documents/notes/00_inbox~ has to be mounted or copied into the workspace as ~notes/00_inbox~ for this form. When it cannot be, count it with a =command= leaf, which runs on the computer wherever the path is visible there:
+
+#+begin_src yaml
+when:
+  kind: command
+  command: ["bash", "-c", "find /data/notes/00_inbox -maxdepth 1 -type f | wc -l"]
+  stdout_matches: "^([6-9]|[1-9][0-9]+)$"
+#+end_src
+
+A glob counts the names in one directory and does not walk into children. Conditional beats simple because an hourly triage turn on an empty inbox is the cost of reading nothing, every hour.
+
+**** Keep telling me while it stays true: =while_true= with a cooldown
+
+#+begin_src yaml
+routines:
+  - id: spend-nag
+    agent: chief-of-staff
+    description: Remind about today's spend, at most three times a day
+    kind: conditional
+    every: 30m
+    fire: while_true
+    cooldown: 6h
+    max_runs_per_day: 3
+    when:
+      kind: usage
+      measure: cost
+      usd_above: 20
+    instructions: >-
+      Today's fleet spend is above twenty dollars. Say who spent it and
+      whether anything is looping.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add spend-nag --agent chief-of-staff --conditional \
+    --every 30m --fire while_true --cooldown 6h --max-runs-per-day 3 \
+    --when 'kind: usage
+measure: cost
+usd_above: 20' \
+    --instructions 'Todays fleet spend is above twenty dollars. Say who spent it and whether anything is looping.'
+#+end_src
+
+=on_change= would say it once and then be silent for the rest of a day that stays above the line; =while_true= wakes on every true check, and the =cooldown= and =max_runs_per_day= are what turn that from a firehose into a nag. Conditional beats simple because the routine costs nothing on every day the spend stays low, and a =usage= leaf is a fleet read the chief of staff is allowed.
+
+**** A crispy snippet when the test is not a leaf
+
+#+begin_src yaml
+routines:
+  - id: stale-locks
+    agent: elephant
+    description: Wake when the incoming directory holds stale lock files
+    kind: conditional
+    every: 30m
+    fire: on_change
+    when:
+      kind: crispy
+      timeout: 20
+      code: |
+        GDir *dir = g_dir_open("incoming", 0, NULL);
+        const gchar *name;
+        gint stale = 0;
+
+        if (dir == NULL) {
+            g_print("false: there is no incoming directory\n");
+            return 0;
+        }
+
+        while ((name = g_dir_read_name(dir)) != NULL)
+            stale += g_str_has_suffix(name, ".lock");
+
+        g_dir_close(dir);
+        g_print("%s: %d stale lock files\n", stale > 0 ? "true" : "false", stale);
+        return 0;
+    instructions: >-
+      Lock files are left in incoming. List them from the message below and
+      say which job each belongs to.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add stale-locks --agent elephant --conditional \
+    --every 30m --fire on_change \
+    --file stale-locks.yaml
+#+end_src
+
+A snippet is more than a command line is comfortable with, so put the one routine mapping above (without the =routines:= wrapper, or with it when it holds exactly one routine) in a file and give it to ~--file~; flags and =key=value= override what the file says. The last non-empty line of the snippet's stdout must start with =true= or =false=; the rest of that line is the message the agent sees. It runs on elephant's own computer under =timeout=, so see [[*crispy][crispy]] for which computers allow it, and each one counts against =agents.tools.condition_exec_limit=. Conditional beats simple because the comparison is arithmetic the model would otherwise be paid to do thirty times an hour.
 
 ** Read-only and proactive routines
 
