@@ -205,8 +205,11 @@ after it.
 =routines.fire= is =on_change= (the default) or =while_true=.
 
 =on_change= wakes on the false-to-true edge and not again until the tree
-goes FALSE or ERROR and then TRUE. A true check that is suppressed still
-counts as having been true, so the next true check is not a fresh edge.
+goes FALSE and then TRUE. An ERROR check leaves the edge where it was:
+the check could not be judged, which is not the condition having stopped,
+so TRUE, ERROR, TRUE is one edge and one wake. A true check that is
+suppressed still counts as having been true, so the next true check is
+not a fresh edge.
 
 =while_true= wakes on every true check, subject to the other limits.
 

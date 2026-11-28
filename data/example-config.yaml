@@ -3064,7 +3064,8 @@ routines:
     # When a true check wakes the agent.
     #
     # on_change wakes on the false-to-true edge, and not again until the
-    # tree goes false (or ERROR) and then true. while_true wakes on every
+    # tree goes false and then true. An ERROR check leaves the edge as it
+    # was, so true, ERROR, true is one wake. while_true wakes on every
     # true check, subject to cooldown and max_runs_per_day.
     #
     # Absent means on_change.

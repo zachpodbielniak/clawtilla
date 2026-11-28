@@ -3340,7 +3340,8 @@ static const ClawtSchemaEntry schema[] = {
   "When a true check wakes the agent.\n"
   "\n"
   "on_change wakes on the false-to-true edge, and not again until the\n"
-  "tree goes false (or ERROR) and then true. while_true wakes on every\n"
+  "tree goes false and then true. An ERROR check leaves the edge as it\n"
+  "was, so true, ERROR, true is one wake. while_true wakes on every\n"
   "true check, subject to cooldown and max_runs_per_day.\n"
   "\n"
   "Absent means on_change.",

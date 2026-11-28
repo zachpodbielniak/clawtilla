@@ -1213,6 +1213,69 @@ test_on_change_wakes_once_per_edge(void)
 	fix_teardown(&fix);
 }
 
+/*
+ * on_change re-arms on FALSE only.  TRUE, ERROR, TRUE is one edge: the
+ * ERROR in the middle could not judge the condition, so it must not
+ * read as the condition having stopped.  TRUE, FALSE, TRUE is the
+ * control, and wakes twice.
+ */
+static void
+test_on_change_error_keeps_the_edge(void)
+{
+	Fix fix;
+	JsonNode *node;
+
+	fix_setup(&fix, GATE, FALSE);
+	fix.exit_code = 0;
+	fix.stdout_text = g_strdup("OPEN");
+
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix.run = FALSE;
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "error");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix.run = TRUE;
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_false(json_object_get_boolean_member(json_node_get_object(node),
+	                                              "fired"));
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(node),
+	                                              "suppress"), ==, "edge");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+
+	/* The control: a real FALSE between the two is a second edge. */
+	fix_setup(&fix, GATE, FALSE);
+	fix.exit_code = 0;
+	fix.stdout_text = g_strdup("OPEN");
+
+	node = fix_check(&fix, "gate");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix.exit_code = 1;
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	fix.exit_code = 0;
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 2);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+}
+
 static void
 test_while_true_honours_the_cooldown(void)
 {
@@ -1468,6 +1531,8 @@ main(
 	                test_decision_event_routine_git);
 	g_test_add_func("/condition/fleet-read", test_fleet_read_is_explicit);
 	g_test_add_func("/condition/on-change", test_on_change_wakes_once_per_edge);
+	g_test_add_func("/condition/on-change-error",
+	                test_on_change_error_keeps_the_edge);
 	g_test_add_func("/condition/cooldown", test_while_true_honours_the_cooldown);
 	g_test_add_func("/condition/errors",
 	                test_errors_raise_an_incident_and_do_not_wake);

@@ -531,9 +531,16 @@ apply_check(ClawtRoutineRunner *self, ClawtRoutine *routine, JsonNode *eval,
 			suppress = NULL;
 	}
 
+	/*
+	 * Only FALSE re-arms the on_change edge.  ERROR says the check could
+	 * not be judged, not that the condition stopped holding, so it
+	 * leaves was_true where it was: TRUE, ERROR, TRUE is one edge and
+	 * one wake.  Re-arming on ERROR would wake the agent again every
+	 * time a flaky leaf failed once between two true checks.
+	 */
 	if (result == CLAWT_CONDITION_TRUE)
 		json_object_set_boolean_member(state, "was_true", TRUE);
-	else
+	else if (result == CLAWT_CONDITION_FALSE)
 		json_object_set_boolean_member(state, "was_true", FALSE);
 
 	streak = (gint)state_int(state, "consecutive_errors");
