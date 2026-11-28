@@ -176,15 +176,178 @@ kept on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
 | =event= | A daemon event of kind =event= since the previous check, optionally filtered by =agent= or =team=. The first check stores a cursor and does not fire. |
 | =routine= | Another routine's last run =succeeded= or =failed=. Never-run is FALSE for both, not ERROR. |
 | =git= | In a repo the agent can read: =moved= or =commits= (both mean the ref's sha changed since the last check; this is not a merge-base) and/or =tag= (the tag is listed now and was not listed last check). The first look records the tip and does not fire. =repo= and =ref= must not start with =-= or contain a newline. |
+| =crispy= | A C snippet run with crispy on the routine agent's own computer. =code= (inline, as =crispy -i=) or =path= (a file in the workspace, relative, no =..=), never both; =args= a list of strings; =timeout= at most 300 seconds. The snippet's last non-empty line of stdout starts with =true= or =false=; whatever follows the word (after an optional =:=) is the message. See [[*crispy][crispy]]. |
+| =venture= | A count of VENTURE records, read with the routine agent's own connector token. =type= (a record type, or =confirmation=), =filter=, =q=, =older_than=, =count= with =op= (default =gte=), =connector=, =timeout= (at most 120 seconds). See [[*venture][venture]]. |
+| =usage= | =measure: plan= (a provider plan window with less than =left_below= percent left), =cost= (today's spend above =usd_above= dollars) or =project= (=project= has spent at least =spent_above= percent of this month's budget). A fleet read. See [[*usage][usage]]. |
+| =integration= | =integration= (an instance or binding name, or a type for an agent's inline block) is =state: active= or =inactive= for the routine agent, or for =agent=. |
+| =connector= | =connector= (one of the agent's connectors) is =state: connected=, =disconnected= or =expired=, and/or its token stops working within =expires_within= (a duration). |
 
-=crispy=, =venture=, =usage=, =integration= and =connector= are accepted
-by the schema and evaluate to ERROR "not available yet".
-=clawt_condition_register_leaf()= replaces a row of the same kind. That
-is the registration point: a =ClawtLeafOps= of =kind=, =available=,
-=validate= and =evaluate=. Builtins are registered the first time the
-type is used. wildebuild's leaves call that rather than growing a second
-engine, and they call =clawt_condition_may_read_fleet()= for a fleet-wide
-read rather than growing a second permission check.
+Every kind the schema accepts is a real leaf. The registration point is
+=clawt_condition_register_leaf()=, which replaces the row of the same
+kind: a =ClawtLeafOps= of =kind=, =available=, =validate= and
+=evaluate=. The builtins in =clawt-condition-eval.c= register first, and
+=clawt_condition_register_service_leaves()= (=clawt-condition-leaves.c=)
+then registers crispy, venture, usage, integration and connector, whose
+facts the daemon answers in =daemon-condition-services.c=.
+
+**** crispy
+
+The snippet runs on the routine agent's own computer, never in the
+daemon. crispy compiles a snippet to a shared object and runs its
+=main()= inside the process that loaded it; in the daemon that would put
+agent code in the daemon's address space, beside every agent's
+credentials, with no way to stop a loop short of killing the daemon. As
+a child process on the agent's computer it is held by that computer's
+own confinement, like the agent's own commands and the =command= leaf,
+and it can be killed.
+
+The computer must not share the daemon's files, because a snippet is
+native code and argument checks cannot see into it:
+
+| Computer | crispy |
+|----------+--------|
+| =container=, =vm=, =ssh= | runs |
+| =host= or =display= with =confine: bwrap= | runs |
+| =host= or =display= with any other confinement | ERROR: the other modes check the paths a command names, and a compiled snippet names none |
+| =distrobox= | ERROR: it shares the operator's home directory |
+| none | ERROR |
+
+What runs is
+
+#+begin_example
+timeout --kill-after=2 N crispy --no-config --inline=CODE -- ARGS...
+timeout --kill-after=2 N crispy --no-config -- PATH ARGS...
+#+end_example
+
+with =N= the leaf's timeout. The kill happens on the computer. A
+container's or a distrobox's exec is a call that runs to completion, and
+the daemon's deadline only stops waiting for it; without =timeout= a
+snippet that loops would go on running in the container, and go on
+holding the thread that asked, for ever. =timeout= sends TERM to the
+snippet's process group at =N= seconds and KILL two seconds later. The
+daemon's own deadline is =N + 12= seconds, a backstop. =--inline=CODE=
+is one argument and =--= ends crispy's options, so no snippet, argument
+or path that starts with =-= is read as a crispy flag. =--no-config=
+keeps the check independent of the computer's crispy config.
+
+Inline, crispy passes the arguments alone: =argv[0]= is the first of
+=args=, and =argc= counts them. A file gets its path as =argv[0]=.
+
+ERROR, never FALSE: a computer from the ERROR rows above; =crispy= or
+=timeout= not installed (exit 127); a snippet that does not compile or
+returns non-zero (crispy exits with =main()='s value and with 1 for its
+own failures, so the two cannot be told apart); the timeout (124, or 137
+after the KILL); and a last line that is neither =true= nor =false=.
+=trueish= is not =true=. The value records =exit=, =stdout= (capped like
+any leaf's) and =message=.
+
+#+begin_src yaml
+when:
+  kind: crispy
+  timeout: 20
+  code: |
+    gchar *text = NULL;
+    gsize length = 0;
+    gsize i;
+    gint queued = 0;
+
+    if (!g_file_get_contents("queue.txt", &text, &length, NULL)) {
+        g_print("false: there is no queue.txt\n");
+        return 0;
+    }
+
+    for (i = 0; i < length; i++)
+        queued += text[i] == '\n';
+
+    g_print("%s: %d queued\n", queued > 10 ? "true" : "false", queued);
+    g_free(text);
+    return 0;
+#+end_src
+
+**** venture
+
+One request per check, as the routine agent: =GET /api/v1/TYPE?limit=1=
+with =filter= as VENTURE's own query parameters (=field= or
+=field__op=, values a string, number or boolean; =limit=, =offset=,
+=order=, =stage=, =q=, =search=, =fields= and =format= are refused as
+filter keys), =q= as its =?q== LQL filter (4 KiB at most), and
+=older_than= as =created_at__lt=. The count is the answer's =total=, so
+counting fifty thousand tickets moves one record. An answer with no
+=total= is ERROR, not zero: an older VENTURE, a proxy or a login page.
+401 and 403 are ERROR with VENTURE's own message.
+
+=type: confirmation= counts the staged changes waiting for approval:
+=GET /api/v1/confirmations=, the cards in state =pending=, at least
+=older_than= old when it is set. That queue has no total and VENTURE
+caps it (=ai.confirmation_limit=, 200 by default), so it is read whole.
+A card whose =created_at= cannot be read is not counted as old.
+=filter= and =q= do not apply to it.
+
+The account is the routine agent's own: its first venture connector, or
+the one =connector= names, and that binding's =token_file= -- the token
+its venture tools are started with. =service_token_file=, the
+operator's, is never read, and a connector bound to another agent is not
+found. No connector, or a connector with no token yet, is ERROR. There
+is no fleet check: what the token may count is VENTURE's access policy
+to decide, and the token is the agent's. The binding is resolved on the
+daemon's main loop and the request runs on the check's worker thread on
+a private main context, so a slow VENTURE never stalls the daemon.
+
+#+begin_src yaml
+# tickets assigned to me and waiting
+when:
+  kind: venture
+  type: ticket
+  filter: {status: todo}
+  q: assignee == me()
+  count: 1
+---
+# a staged change nobody has answered for an hour
+when:
+  kind: venture
+  type: confirmation
+  older_than: 1h
+  count: 1
+#+end_src
+
+**** usage
+
+| =measure= | Fields | Holds when | Reads |
+|-----------+--------+------------+-------|
+| =plan= | =left_below= (percent), optional =provider=, =login=, =window= (a window's label, any case) | some selected window has less than =left_below= percent left; the lowest is reported | ~usage.providers~, with a refresh started behind the read (throttled per login, as the verb is) |
+| =cost= | =usd_above= (dollars), optional =agent= | today's spend, the local day, is above =usd_above= | the figure the daily budget (=orchestration.daily_fleet_budget_micros=) counts: recorded turns, reset-conversation archives and paid media, for the fleet or one agent |
+| =project= | =project=, =spent_above= (percent) | the project has spent at least =spent_above= percent of this month's =monthly_budget_usd= | the same monthly spend =budget_warn_percent= and =budget_hard_stop= use |
+
+A field of another measure is refused. No selected plan window that says
+how much is left is ERROR (a provider not read yet, or one whose window
+has a number and no direction): silence is not a plan with room in it.
+A project with no monthly budget is ERROR.
+
+*** Who may read what
+
+| Leaf | Rule |
+|------+------|
+| =command=, =script_file=, =crispy= | the routine agent's own computer only; never the host for another agent, never another agent's |
+| =venture= | the routine agent's own connector token; VENTURE decides what it may see |
+| =usage= | always a fleet read |
+| =integration=, =connector= | the agent's own; with =agent= naming somebody else, a fleet read |
+| the builtin fleet reads (=task=, =agent=, =mailbox=, =computer=, =event=, =decision=) | a fleet read when they look past the routine's own agent |
+
+Every leaf decides a fleet read with the one check,
+=clawt_condition_may_read_fleet()=, whose rule is in the paragraph after
+the next; its refusal is the leaf's ERROR, never FALSE.
+
+=agents.tools.condition_exec_limit= (default 10, =-1= for none) caps how
+many =command=, =script_file= and =crispy= leaves one agent's routines
+hold between them, because each starts a process on that computer at
+every check. It counts every routine on the agent, the operator's
+included, and is enforced when a routine is added or its =when= or
+=agent= changes -- by ~routine.add~ and ~routine.update~ and so by the
+agent's own ~clawtilla_routine_add~ and ~_update~, which save through
+the same function. The refusal names the count, the split and the key.
+Changing any other field is not refused, so a hand-edited config that
+is already over the limit does not block a cooldown edit. Condition
+waits are not counted: they expire.
 
 A command and a script run only on the routine agent's own computer:
 never the host, never another agent's. Fleet-wide task, agent, mailbox,
