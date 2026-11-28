@@ -15,6 +15,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "wait/clawt-condition-private.h"
 
 /* Read the proposed effective value without changing the live YAML mapping.
  * Explicit null removes an override, so validate the schema default in that
@@ -35,6 +36,91 @@ requested_routine_string(ClawtRoutine *routine, JsonObject *payload,
 	schema_key = g_strconcat("routines.", key, NULL);
 	entry = clawt_config_schema_lookup(schema_key);
 	return entry != NULL ? entry->default_value : NULL;
+}
+
+/*
+ * tools.condition_exec_limit, for a routine about to be added or to
+ * change its `when` or its `agent`.  The count is the new tree's
+ * command, script_file and crispy leaves plus those of every other
+ * routine on the same agent, the operator's included: the bound is on
+ * what checking costs that computer, not on who wrote the check.  A
+ * change to anything else is not refused, so an operator's file that
+ * is already over the limit does not stop a cooldown edit.
+ */
+static gboolean
+exec_leaves_allowed(ClawtDaemon *self, ClawtRoutine *routine,
+                    const gchar *id, JsonObject *payload, gboolean adding,
+                    GError **error)
+{
+    g_autoptr(ClawtCondition) tree = NULL;
+    const gchar *agent_id;
+    ClawtAgentConfig *agent;
+    GPtrArray *routines;
+    JsonNode *when;
+    gint64 limit;
+    guint mine;
+    guint others = 0;
+    guint i;
+
+    if (!adding && !json_object_has_member(payload, "when") &&
+        !json_object_has_member(payload, "agent"))
+        return TRUE;
+
+    agent_id = requested_routine_string(routine, payload, "agent");
+    agent = (agent_id != NULL) ? clawt_config_get_agent(self->config,
+                                                         agent_id)
+                               : NULL;
+
+    /* no such agent is the config's validation to refuse, not this */
+    if (agent == NULL)
+        return TRUE;
+
+    limit = clawt_agent_config_get_int(agent, "tools.condition_exec_limit");
+
+    if (limit < 0)
+        return TRUE;
+
+    when = json_object_has_member(payload, "when")
+           ? json_object_get_member(payload, "when") : NULL;
+
+    if (when != NULL && JSON_NODE_HOLDS_OBJECT(when))
+        tree = clawt_condition_parse_json(when, "when", NULL);
+    else if (!adding)
+        tree = clawt_condition_from_routine(routine, NULL);
+
+    /* an unreadable tree is refused by validation, with its path */
+    mine = clawt_condition_count_exec_leaves(tree);
+
+    if (mine == 0)
+        return TRUE;
+
+    routines = clawt_config_get_routines(self->config);
+
+    for (i = 0; routines != NULL && i < routines->len; i++) {
+        ClawtRoutine *other = g_ptr_array_index(routines, i);
+        g_autoptr(ClawtCondition) theirs = NULL;
+
+        if (g_strcmp0(clawt_routine_get_id(other), id) == 0 ||
+            g_strcmp0(clawt_routine_get_string(other, "agent"),
+                      agent_id) != 0)
+            continue;
+
+        theirs = clawt_condition_from_routine(other, NULL);
+        others += clawt_condition_count_exec_leaves(theirs);
+    }
+
+    if ((gint64)(mine + others) <= limit)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                "routine %s would give %s %u command, script_file and crispy "
+                "leaves (%u here, %u in its other routines), and "
+                "tools.condition_exec_limit allows %" G_GINT64_FORMAT
+                ". Each starts a process on the agent's computer at every "
+                "check: fold checks into fewer leaves, or raise the limit.",
+                id != NULL ? id : "(new)", agent_id, mine + others, mine,
+                others, limit);
+    return FALSE;
 }
 
 /*
@@ -93,6 +179,13 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
                                 CLAWT_ERROR_INVALID_ARGUMENT, invalid->message);
             return FALSE;
         }
+    }
+
+    if (!exec_leaves_allowed(self, routine, id, payload, adding, error)) {
+        if (adding)
+            clawt_config_remove_routine(self->config, id);
+
+        return FALSE;
     }
 
     entries = clawt_config_schema_get(&n_entries);

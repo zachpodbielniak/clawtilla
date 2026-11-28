@@ -5679,6 +5679,20 @@ static const ClawtSchemaEntry schema[] = {
   "wrote: the bound is on how often the agent is woken, not on who\n"
   "arranged it. Routines you add are never refused for it.", "0.7.1" },
 
+{ "agents.tools.condition_exec_limit", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_NONE, "10", NULL,
+  "How many command, script_file and crispy leaves this agent's\n"
+  "conditional routines may hold between them. -1 is no limit.\n"
+  "\n"
+  "Each of those leaves starts a process on the agent's computer at\n"
+  "every check (crispy a compiler, too, when its cache is cold), so\n"
+  "this bounds what checking costs the computer, whoever wrote the\n"
+  "routine. Enforced when a routine is added or its `when` or `agent`\n"
+  "changes, by routine.add and routine.update and by the agent's own\n"
+  "clawtilla_routine_add and _update; a hand-edited config is not\n"
+  "refused for it. Condition waits are not counted: they expire.",
+  "0.78.0" },
+
 { "agents.tools.schedule_min_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_NONE, "15", NULL,
   "The shortest gap between two runs of a routine this agent schedules,\n"

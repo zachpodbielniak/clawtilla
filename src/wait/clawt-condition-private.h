@@ -65,6 +65,14 @@ gboolean clawt_condition_result_from_nick(const gchar           *nick,
 void clawt_condition_register_service_leaves(void);
 
 /*
+ * How many command, script_file and crispy leaves @self holds: the
+ * leaves that start a process on the agent's computer at every check.
+ * tools.condition_exec_limit caps them per agent, at routine.add and
+ * routine.update (daemon-routine.c).
+ */
+guint clawt_condition_count_exec_leaves(ClawtCondition *self);
+
+/*
  * The readers clawt-condition-eval.c judges its own leaves with, for a
  * leaf defined in another file.  Each behaves exactly as the static one
  * of the same purpose there: a failure is CLAWT_ERROR_CONFIG_INVALID and

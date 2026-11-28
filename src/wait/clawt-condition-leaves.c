@@ -1393,6 +1393,43 @@ eval_connector(
 	                         NULL, value);
 }
 
+/* ── How many leaves start a process ─────────────────────────────── */
+
+/*
+ * command, script_file and crispy each start a process on the agent's
+ * computer at every check, and crispy a compiler too on a cold cache.
+ * tools.condition_exec_limit bounds how many of them one agent's
+ * routines hold.
+ */
+static gboolean
+kind_starts_a_process(
+	const gchar *kind
+){
+	return g_strcmp0(kind, "command") == 0 ||
+	       g_strcmp0(kind, "script_file") == 0 ||
+	       g_strcmp0(kind, "crispy") == 0;
+}
+
+guint
+clawt_condition_count_exec_leaves(
+	ClawtCondition *self
+){
+	guint count = 0;
+	guint i;
+
+	if (self == NULL)
+		return 0;
+
+	if (self->op == CLAWT_CONDITION_OP_LEAF)
+		return kind_starts_a_process(self->kind) ? 1 : 0;
+
+	for (i = 0; self->children != NULL && i < self->children->len; i++)
+		count += clawt_condition_count_exec_leaves(
+			g_ptr_array_index(self->children, i));
+
+	return count;
+}
+
 /* ── Registration ────────────────────────────────────────────────── */
 
 void

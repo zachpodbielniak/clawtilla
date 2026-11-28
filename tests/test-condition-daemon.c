@@ -205,7 +205,12 @@ fixture_setup(
 		"    token_file: \"%s\"\n"
 		"agents:\n"
 		"  - id: chief\n"
-		"  - id: worker\n",
+		"  - id: worker\n"
+		"    tools:\n"
+		"      condition_exec_limit: 2\n"
+		"  - id: free\n"
+		"    tools:\n"
+		"      condition_exec_limit: -1\n",
 		fixture->dir, fixture->dir, fixture->dir, secrets, fixture->dir,
 		fixture->dir, fixture->books.base, mine, operator_token,
 		fixture->books.base, expiring);
@@ -485,6 +490,122 @@ test_crispy_through_the_daemon(void)
 	fixture_teardown(&fixture);
 }
 
+/* A routine.add/update payload. */
+static JsonObject *
+payload_of(
+	const gchar *json
+){
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(json_parser_load_from_data(parser, json, -1, &error));
+	g_assert_no_error(error);
+
+	return json_object_ref(json_node_get_object(
+		json_parser_get_root(parser)));
+}
+
+static gboolean
+save(
+	Fixture      *fixture,
+	const gchar  *id,
+	const gchar  *json,
+	gboolean      adding,
+	GError      **error
+){
+	g_autoptr(JsonObject) payload = payload_of(json);
+
+	return clawt_daemon_routine_save(fixture->daemon, id, payload, adding,
+	                                 error);
+}
+
+#define TWO_COMMANDS \
+	"{\"agent\": \"worker\", \"instructions\": \"look\", " \
+	"\"kind\": \"conditional\", \"every\": \"1h\", \"when\": {\"all\": [" \
+	"{\"kind\": \"command\", \"command\": \"true\"}, " \
+	"{\"kind\": \"script_file\", \"path\": \"check.sh\"}]}}"
+
+#define ONE_CRISPY \
+	"{\"agent\": \"worker\", \"instructions\": \"look\", " \
+	"\"kind\": \"conditional\", \"every\": \"1h\", \"when\": " \
+	"{\"kind\": \"crispy\", \"code\": \"return 0;\"}}"
+
+/*
+ * tools.condition_exec_limit counts every command, script_file and
+ * crispy leaf on the agent, at add and at a change of when or agent, and
+ * the refusal names the key.  Anything else still saves.
+ */
+static void
+test_exec_leaves_are_capped(void)
+{
+	Fixture fixture;
+	GError *error = NULL;
+
+	fixture_setup(&fixture);
+
+	g_assert_true(save(&fixture, "two", TWO_COMMANDS, TRUE, &error));
+	g_assert_no_error(error);
+
+	/* a third, on the same agent */
+	g_assert_false(save(&fixture, "third", ONE_CRISPY, TRUE, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_assert_nonnull(strstr(error->message, "tools.condition_exec_limit"));
+	g_assert_nonnull(strstr(error->message, "3 command, script_file and "
+	                                        "crispy leaves (1 here, 2 in its "
+	                                        "other routines)"));
+	g_clear_error(&error);
+	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "third"));
+
+	/* not a process: no cap */
+	g_assert_true(save(&fixture, "quiet",
+	                   "{\"agent\": \"worker\", \"instructions\": \"look\", "
+	                   "\"kind\": \"conditional\", \"every\": \"1h\", "
+	                   "\"when\": {\"kind\": \"mailbox\", \"depth\": 1}}",
+	                   TRUE, &error));
+	g_assert_no_error(error);
+
+	/* moving a process leaf onto the full agent is refused too */
+	g_assert_false(save(&fixture, "quiet",
+	                    "{\"when\": {\"kind\": \"command\", "
+	                    "\"command\": \"true\"}}",
+	                    FALSE, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	/* a change that is not when or agent is never refused for it */
+	g_assert_true(save(&fixture, "two", "{\"cooldown\": \"2h\"}", FALSE,
+	                   &error));
+	g_assert_no_error(error);
+
+	/* shrink the first, and the crispy fits */
+	g_assert_true(save(&fixture, "two",
+	                   "{\"when\": {\"kind\": \"command\", "
+	                   "\"command\": \"true\"}}",
+	                   FALSE, &error));
+	g_assert_no_error(error);
+	g_assert_true(save(&fixture, "third", ONE_CRISPY, TRUE, &error));
+	g_assert_no_error(error);
+
+	/* -1 is no limit */
+	g_assert_true(save(&fixture, "free-a",
+	                   "{\"agent\": \"free\", \"instructions\": \"look\", "
+	                   "\"kind\": \"conditional\", \"every\": \"1h\", "
+	                   "\"when\": {\"all\": ["
+	                   "{\"kind\": \"command\", \"command\": \"true\"}, "
+	                   "{\"kind\": \"command\", \"command\": \"true\"}, "
+	                   "{\"kind\": \"command\", \"command\": \"true\"}]}}",
+	                   TRUE, &error));
+	g_assert_no_error(error);
+
+	/* and moving a routine to the full agent counts there */
+	g_assert_false(save(&fixture, "free-a", "{\"agent\": \"worker\"}", FALSE,
+	                    &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(
 	int    argc,
@@ -499,6 +620,8 @@ main(
 	                test_integration_through_the_daemon);
 	g_test_add_func("/condition-daemon/crispy",
 	                test_crispy_through_the_daemon);
+	g_test_add_func("/condition-daemon/exec-cap",
+	                test_exec_leaves_are_capped);
 
 	return g_test_run();
 }
