@@ -922,8 +922,27 @@ clawt_daemon_handle_routine(
 
                 case CLAWT_SCHEMA_MAPPING:
                     if (g_strcmp0(leaf, "when") == 0) {
-                        g_autoptr(JsonNode) when =
-                            clawt_routine_get_json(routine, leaf);
+                        const gchar *caller = NULL;
+                        const gchar *owner =
+                            clawt_routine_get_string(routine, "agent");
+                        g_autoptr(JsonNode) when = NULL;
+
+                        /*
+                         * The roster and the schedule are fleet state.
+                         * The tree is the command, the script, the
+                         * crispy source and the URL, so an agent socket
+                         * gets its own and not anybody else's.  No
+                         * current agent is the operator socket, which
+                         * keeps every tree.
+                         */
+                        if (self->ipc_server != NULL)
+                            caller = clawt_ipc_server_get_current_agent(
+                                self->ipc_server);
+
+                        if (caller != NULL && g_strcmp0(caller, owner) != 0)
+                            break;
+
+                        when = clawt_routine_get_json(routine, leaf);
 
                         if (when != NULL && JSON_NODE_HOLDS_OBJECT(when)) {
                             json_builder_set_member_name(builder, leaf);

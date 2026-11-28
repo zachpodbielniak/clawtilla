@@ -1947,7 +1947,9 @@ Reply: ~allowed~ (boolean) and, when refused, ~reason~. ~allow~ and ~deny~ answe
 daemon works out: ~expression~ (what the schedule *means* as cron),
 ~next_run~ (ISO 8601) and ~last_run~ / ~last_state~ / ~last_detail~.  A
 client that had to turn "weekdays at 09:00" into an expression itself
-would be a second implementation of the schedule.
+would be a second implementation of the schedule.  On an agent socket
+the reply omits every other agent's ~when~ tree; the operator socket
+keeps it, and an agent still receives its own.
 
 From the start-failure guard (=routines.max_start_failures=): ~start_failures~,
 the runs in a row whose computer did not start, and -- only while the

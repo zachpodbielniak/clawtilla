@@ -400,7 +400,7 @@ The act rows are exactly what the agent's own clients send, each for the connect
 | ~connector.result_trimmed~, ~connector.app~ | the connector relay |
 | ~computer.desktop~, ~computer.control~ | the desktop relay |
 
-The read rows report state, change nothing, carry no secret, and answer with what the operator would get:
+The read rows report state and change nothing. They answer with what the operator would get, except ~routine.list~: on an agent socket that reply omits every other agent's ~when~ tree (the command, the script, the crispy source, the URL). The operator socket still returns the full tree, and an agent still sees its own. The roster, the schedule and the other fields stay.
 
 | Verb | What it reports |
 |------+-----------------|
@@ -411,12 +411,13 @@ The read rows report state, change nothing, carry no secret, and answer with wha
 | ~incident.list~ | incidents raised on tasks and routines |
 | ~decision.list~ | decisions waiting on the operator (answering one is refused) |
 | ~wait.list~ | pending waits |
-| ~routine.list~, ~routine.upcoming~, ~routine.occurrences~ | routines and when they run |
+| ~routine.list~ | the roster and the schedules; another agent's ~when~ is omitted |
+| ~routine.upcoming~, ~routine.occurrences~ | the next runs, and runs in a window |
 | ~project.list~ | projects and their budgets |
 | ~usage.summary~ | spend and token counts |
 | ~skill.list~ | the skill library's names and descriptions |
 
-*What the read rows do show.*  They hide no secrets by structure -- none of them is a configuration, credential or connector read -- but they return whatever a person or an agent wrote into them: task prompts, results and notes; wait conditions and their ~last_result~; the summaries policy asks carry; and decisions, the operator's answers included (~decision.list~ with ~room=~ returns every decision of one conversation).  Everything on the read list is visible to every agent, per decision ba0011f1, so do not put into a task, a wait or an answer what one agent should not see.  And the ~command~ secret backend's locator is the command line itself, which is shown wherever the reference is: a secret written inline into it (~{command: "echo hunter2"}~) is no longer a reference but the secret, so never write one there -- point the command at a store instead (~pass show ...~).
+*What the read rows do show.*  They hide no secrets by structure -- none of them is a configuration, credential or connector read -- but they return whatever a person or an agent wrote into them: task prompts, results and notes; wait conditions and their ~last_result~; the summaries policy asks carry; and decisions, the operator's answers included (~decision.list~ with ~room=~ returns every decision of one conversation).  A conditional routine's ~when~ tree is the exception on ~routine.list~: an agent socket does not receive another agent's tree.  Everything else on the read list is visible to every agent, per decision ba0011f1, so do not put into a task, a wait or an answer what one agent should not see.  And the ~command~ secret backend's locator is the command line itself, which is shown wherever the reference is: a secret written inline into it (~{command: "echo hunter2"}~) is no longer a reference but the secret, so never write one there -- point the command at a store instead (~pass show ...~).
 
 Refused although they only read, because a reply can carry a secret or another agent's private conversations: ~config.show~ (the configuration, secret references included), ~agent.show~ (every setting, ~env:~ values included), ~connector.list~, ~integration.list~, ~account.list~, ~vault.list~, ~trigger.list~ (a webhook's address is a bearer capability), ~room.history~, ~room.list~ (each room's last message body), ~event.list~, ~notice.list~, ~mailbox.list~, ~memory.list~, ~memory.search~ and ~operator.get~.  An agent reads its own rooms, mail and memories through its tools, which already scope them to it.  Refused although they look like reads, because they write: ~model.list~ (a refresh warms the catalogue), ~steps.list~, ~orchestration.get~, ~notice.read~ and ~room.read~ (marking read is a change).  None of these is redacted to make it fit: a verb that mixes safe fields with secrets stays out until it has a reply that does not.
 

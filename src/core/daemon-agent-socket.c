@@ -82,10 +82,13 @@ typedef struct {
  *   starts send today (VENTURE #72's trace): clawtilla-mcp-server, the
  *   policy hook, and the connector and desktop relays.  Each acts for the
  *   connection's agent only (AGENT_VERB_SELF / AGENT_VERB_CONNECTOR).
- * - The read rows report state and change nothing, and answer with what
- *   the operator would get.  None of them names an agent whose private
- *   data it would reveal: an `agent` in task.list or wait.list is a
- *   filter over fleet state, not an identity.
+ * - The read rows report state and change nothing.  They answer with
+ *   what the operator would get, except routine.list: on an agent
+ *   socket another agent's `when` tree is left out.  The operator
+ *   socket still returns it, and an agent still sees its own.  None of
+ *   the other rows names an agent whose private data it would reveal:
+ *   an `agent` in task.list or wait.list is a filter over fleet state,
+ *   not an identity.
  *
  * Refused although they read, because a reply can carry a secret or
  * another agent's private data (docs/security.org, "The agent socket"):
@@ -142,7 +145,7 @@ static const AgentVerb agent_verbs[] = {
     { "wait.list",                AGENT_VERB_READ, AGENT_VERB_BARE,
       "pending waits" },
     { "routine.list",             AGENT_VERB_READ, AGENT_VERB_BARE,
-      "routines and their schedules" },
+      "the roster; another agent's when tree is omitted" },
     { "routine.upcoming",         AGENT_VERB_READ, AGENT_VERB_BARE,
       "the next runs" },
     { "routine.occurrences",      AGENT_VERB_READ, AGENT_VERB_BARE,

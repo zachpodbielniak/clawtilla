@@ -40,6 +40,7 @@ typedef struct {
     gchar        *config_path;
     gchar        *bin;          /* holds the stub bwrap */
     gchar        *saved_path;
+    const gchar  *extra;        /* appended to the config, or NULL */
     ClawtDaemon  *daemon;
     GMainContext *context;
 } Fixture;
@@ -49,6 +50,7 @@ write_config(Fixture *fixture)
 {
     g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
                                                 "fake-libreclaw", NULL);
+    g_autofree gchar *body = NULL;
     g_autofree gchar *yaml = NULL;
     g_autoptr(GError) error = NULL;
 
@@ -57,7 +59,7 @@ write_config(Fixture *fixture)
      * test-daemon.c: the sockets, the state, the pods, the skills and
      * the workspaces, so nothing here reaches a real fleet.
      */
-    yaml = g_strdup_printf(
+    body = g_strdup_printf(
         "daemon:\n"
         "  tailscale: false\n"
         "  state_dir: \"%s/state\"\n"
@@ -82,6 +84,11 @@ write_config(Fixture *fixture)
         "      type: none\n",
         fixture->dir, fixture->dir, fixture->dir, fixture->dir,
         fixture->dir, binary);
+
+    if (fixture->extra != NULL)
+        yaml = g_strconcat(body, fixture->extra, NULL);
+    else
+        yaml = g_steal_pointer(&body);
 
     g_file_set_contents(fixture->config_path, yaml, -1, &error);
     g_assert_no_error(error);
@@ -865,6 +872,130 @@ test_socket_lifecycle(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * routine.list on the agent socket used to copy every routine's `when`,
+ * and that tree is the command, the script, the crispy source and the
+ * URL.  Alpha may see its own tree and beta's schedule.  It may not see
+ * beta's tree.  The operator socket still has both.
+ */
+static const gchar WHEN_ROUTINES[] =
+    "routines:\n"
+    "  - id: alpha-watch\n"
+    "    agent: alpha\n"
+    "    instructions: \"Watch alpha.\"\n"
+    "    kind: conditional\n"
+    "    every: 1m\n"
+    "    when:\n"
+    "      kind: command\n"
+    "      command: \"alpha-secret-cmd\"\n"
+    "      expect_exit: 0\n"
+    "  - id: beta-watch\n"
+    "    agent: beta\n"
+    "    instructions: \"Watch beta.\"\n"
+    "    kind: conditional\n"
+    "    every: 1m\n"
+    "    when:\n"
+    "      kind: command\n"
+    "      command: \"beta-secret-cmd\"\n"
+    "      expect_exit: 0\n";
+
+static JsonObject *
+listed_routine(JsonNode *reply, const gchar *id)
+{
+    JsonArray *routines;
+    guint i;
+
+    g_assert_nonnull(reply);
+    g_assert_true(JSON_NODE_HOLDS_OBJECT(reply));
+    routines = json_object_get_array_member(json_node_get_object(reply),
+                                            "routines");
+    g_assert_nonnull(routines);
+
+    for (i = 0; i < json_array_get_length(routines); i++) {
+        JsonObject *one = json_array_get_object_element(routines, i);
+
+        if (g_strcmp0(json_object_get_string_member(one, "id"), id) == 0)
+            return one;
+    }
+
+    return NULL;
+}
+
+static gchar *
+reply_text(JsonNode *reply)
+{
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+
+    json_generator_set_root(generator, reply);
+
+    return json_generator_to_data(generator, NULL);
+}
+
+static void
+test_routine_list_hides_another_agents_when(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *operator_path = NULL;
+    g_autofree gchar *alpha_path = NULL;
+    g_autofree gchar *beta_path = NULL;
+    g_autoptr(ClawtClient) operator = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+    g_autoptr(ClawtClient) beta = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) as_operator = NULL;
+    g_autoptr(JsonNode) as_alpha = NULL;
+    g_autoptr(JsonNode) as_beta = NULL;
+    g_autofree gchar *operator_text = NULL;
+    g_autofree gchar *alpha_text = NULL;
+    g_autofree gchar *beta_text = NULL;
+    JsonObject *row;
+
+    fixture.extra = WHEN_ROUTINES;
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+
+    operator_path = operator_socket(&fixture);
+    alpha_path = agent_socket(&fixture, "alpha");
+    beta_path = agent_socket(&fixture, "beta");
+    operator = connect_to(operator_path);
+    alpha = connect_to(alpha_path);
+    beta = connect_to(beta_path);
+
+    as_operator = ask(operator, "routine.list", NULL, &error);
+    g_assert_no_error(error);
+    as_alpha = ask(alpha, "routine.list", NULL, &error);
+    g_assert_no_error(error);
+    as_beta = ask(beta, "routine.list", NULL, &error);
+    g_assert_no_error(error);
+
+    operator_text = reply_text(as_operator);
+    alpha_text = reply_text(as_alpha);
+    beta_text = reply_text(as_beta);
+
+    g_assert_nonnull(strstr(operator_text, "alpha-secret-cmd"));
+    g_assert_nonnull(strstr(operator_text, "beta-secret-cmd"));
+
+    row = listed_routine(as_alpha, "alpha-watch");
+    g_assert_nonnull(row);
+    g_assert_true(json_object_has_member(row, "when"));
+    row = listed_routine(as_alpha, "beta-watch");
+    g_assert_nonnull(row);
+    g_assert_false(json_object_has_member(row, "when"));
+    g_assert_nonnull(strstr(alpha_text, "alpha-secret-cmd"));
+    g_assert_null(strstr(alpha_text, "beta-secret-cmd"));
+
+    row = listed_routine(as_beta, "beta-watch");
+    g_assert_nonnull(row);
+    g_assert_true(json_object_has_member(row, "when"));
+    row = listed_routine(as_beta, "alpha-watch");
+    g_assert_nonnull(row);
+    g_assert_false(json_object_has_member(row, "when"));
+    g_assert_nonnull(strstr(beta_text, "beta-secret-cmd"));
+    g_assert_null(strstr(beta_text, "alpha-secret-cmd"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -883,6 +1014,8 @@ main(int argc, char *argv[])
     g_test_add_func("/agent-socket/acting-agent-is-the-connection",
                     test_acting_agent_is_the_connection);
     g_test_add_func("/agent-socket/lifecycle", test_socket_lifecycle);
+    g_test_add_func("/agent-socket/routine-list-when",
+                    test_routine_list_hides_another_agents_when);
 
     return g_test_run();
 }
