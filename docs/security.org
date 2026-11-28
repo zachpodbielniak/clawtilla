@@ -1441,6 +1441,16 @@ or more (~CLAWT_CONDITION_TIMEOUT_MAX~ is 3599).  A URL leaf still
 treats an hour or more as its 30-second default.  A git leaf runs git
 for the leaf's own timeout inside that clamp, not a fixed 30 seconds.
 
+On a container or a distrobox computer that same leaf is wrapped in
+~timeout --kill-after=2 N~, and the shell under ~timeout~ signals every
+other member of ~timeout~'s process group when the command returns.
+~timeout~ is the group leader and is not signalled.  ~timeout~ itself
+signals the group only when the deadline fires, so a command that
+exits after backgrounding a child would otherwise leave the child
+running.  A deadline's TERM still kills that shell, and an exit of
+124 or 137 is still the timeout.  Crispy says it is already wrapped,
+so it is not wrapped again.
+
 A leaf's ~for~ above 2147483647 (~CLAWT_CONDITION_FOR_MAX~) is refused
 at parse.  The streak is a gint, and a wrapped negative count would
 report TRUE on the first check.

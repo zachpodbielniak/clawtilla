@@ -2361,13 +2361,17 @@ void clawt_daemon_condition_exec_test_reset_timeout(void);
 guint clawt_daemon_condition_exec_test_last_timeout(void);
 /*
  * The argv a command, script_file or git leaf runs on @computer:
- * wrapped in `timeout --kill-after=2 N` on a container or a distrobox,
- * whose exec runs to completion, and as it stands elsewhere.
- * @already_wrapped is the caller's own statement that @argv already
- * carries timeout --kill-after (the crispy leaf).  The argv is not
- * sniffed.  @out_deadline is how long the daemon waits, @out_wrapped
- * whether the timeout was added here.  NULL-terminated; free with
- * g_ptr_array_unref().
+ * wrapped in `timeout --kill-after=2 N bash -c REAP bash` on a
+ * container or a distrobox, whose exec runs to completion, and as it
+ * stands elsewhere.  REAP runs the argv and then signals every other
+ * member of timeout's process group, so a child the command
+ * backgrounded does not outlive the check.  timeout is the group
+ * leader and is not signalled.  @already_wrapped is the caller's own
+ * statement that @argv
+ * already carries timeout --kill-after (the crispy leaf).  The argv is
+ * not sniffed.  @out_deadline is how long the daemon waits,
+ * @out_wrapped whether the timeout was added here.  NULL-terminated;
+ * free with g_ptr_array_unref().
  */
 GPtrArray *clawt_daemon_condition_exec_argv(ClawtComputer       *computer,
                                             const gchar *const  *argv,

@@ -208,16 +208,23 @@ of seconds or a duration (=30s=, =2m=). A =command=, =script_file= or
 on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
 
 On a =container= or =distrobox= computer a =command=, =script_file= or
-=git= leaf runs as =timeout --kill-after=2 N ARGV...=, with =N= its
-timeout, the way a crispy leaf does (see [[*crispy][crispy]]): those
-computers' exec runs to completion, and the daemon's deadline only stops
-waiting for it, so without =timeout= the command and the bridge thread
-that asked for it would go on past the check. The daemon waits =N + 12=
-seconds as a backstop. An exit of 124 or 137 there is ERROR, "ran past
-its timeout and was killed", so a command that exits 124 of its own
-accord reads the same on those computers. Crispy says it is already
-wrapped, so its own =timeout --kill-after= is not doubled. Other
-computers run the argv as it stands and stop it at the deadline
+=git= leaf runs as =timeout --kill-after=2 N bash -c REAP bash ARGV...=,
+with =N= its timeout. Those computers' exec runs to completion, and the
+daemon's deadline only stops waiting for it, so without =timeout= the
+command and the bridge thread that asked for it would go on past the
+check. =timeout= signals the process group only when that deadline
+fires, so a command that returns after backgrounding a child would
+leave the child running. REAP runs the argv and then signals every
+other member of =timeout='s process group. =timeout= is the group
+leader and is not signalled, so that child does not outlive the check
+and the command's own status still comes back. The trap is armed after
+the argv, so during the command a deadline's TERM still kills the shell
+and =timeout= still exits 124. The daemon waits =N + 12= seconds as a
+backstop. An exit of 124 or 137 there is ERROR, "ran past its timeout
+and was killed", so a command that exits 124 of its own accord reads
+the same on those computers. Crispy says it is already wrapped, so its
+own =timeout --kill-after= is not doubled and it does not get REAP.
+Other computers run the argv as it stands and stop it at the deadline
 themselves.
 
 | kind | Holds when |

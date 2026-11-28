@@ -19,7 +19,9 @@
 
 #include <glib/gstdio.h>
 #include <libsoup/soup.h>
+#include <signal.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
@@ -1309,6 +1311,42 @@ process_with(
 	return FALSE;
 }
 
+/* SIGKILL anything whose command line still carries @marker.  A failed
+ * assertion must not leave the background sleep this test starts. */
+static void
+kill_marked(
+	const gchar *marker
+){
+	g_autoptr(GDir) proc = g_dir_open("/proc", 0, NULL);
+	const gchar *name;
+
+	if (proc == NULL)
+		return;
+
+	while ((name = g_dir_read_name(proc)) != NULL) {
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *cmdline = NULL;
+		gsize length = 0;
+		gsize i;
+
+		if (!g_ascii_isdigit(name[0]))
+			continue;
+
+		path = g_build_filename("/proc", name, "cmdline", NULL);
+
+		if (!g_file_get_contents(path, &cmdline, &length, NULL))
+			continue;
+
+		for (i = 0; i + 1 < length; i++) {
+			if (cmdline[i] == '\0')
+				cmdline[i] = ' ';
+		}
+
+		if (strstr(cmdline, marker) != NULL)
+			kill((pid_t)g_ascii_strtoll(name, NULL, 10), SIGKILL);
+	}
+}
+
 /* Runs the daemon's context until @marker is (or is not) running. */
 static gboolean
 wait_for_process(
@@ -1423,17 +1461,22 @@ test_a_timeout_command_still_gets_the_outer_wrap(void)
 	g_assert_true(added);
 	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "timeout");
 	g_assert_cmpstr(g_ptr_array_index(wrapped, 1), ==, "--kill-after=2");
-	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "timeout");
-	g_assert_cmpstr(g_ptr_array_index(wrapped, 4), ==, "--kill-after=86400");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "bash");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 4), ==, "-c");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 6), ==, "bash");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 7), ==, "timeout");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 8), ==, "--kill-after=86400");
 	g_assert_cmpuint(deadline, ==, 30 + 2 + 10);
 }
 
 /*
  * A container's or a distrobox's exec runs to completion; the daemon's
  * deadline only stops waiting.  So on those two the argv is wrapped in
- * timeout --kill-after=2 N, and the daemon waits N + 12 seconds.  A host
- * computer kills its own child and runs the argv as it stands.  Crispy
- * passes already-wrapped and is not wrapped twice.
+ * timeout --kill-after=2 N bash -c REAP bash, and the daemon waits
+ * N + 12 seconds.  REAP signals the other members of timeout's
+ * process group when the command returns.  A host computer kills its
+ * own child and runs the argv as
+ * it stands.  Crispy passes already-wrapped and is not wrapped twice.
  */
 static void
 test_pod_commands_are_killed_on_the_computer(void)
@@ -1455,13 +1498,14 @@ test_pod_commands_are_killed_on_the_computer(void)
 	                                           &deadline, &added);
 	g_assert_true(added);
 	g_assert_cmpuint(deadline, ==, 30 + 2 + 10);
-	g_assert_cmpuint(wrapped->len, ==, 6);
+	g_assert_cmpuint(wrapped->len, ==, 10);
 	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "timeout");
 	g_assert_cmpstr(g_ptr_array_index(wrapped, 1), ==, "--kill-after=2");
 	g_assert_cmpstr(g_ptr_array_index(wrapped, 2), ==, "30");
-	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "sleep");
-	g_assert_cmpstr(g_ptr_array_index(wrapped, 4), ==, "5");
-	g_assert_null(g_ptr_array_index(wrapped, 5));
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "bash");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 7), ==, "sleep");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 8), ==, "5");
+	g_assert_null(g_ptr_array_index(wrapped, 9));
 	g_clear_pointer(&wrapped, g_ptr_array_unref);
 
 	wrapped = clawt_daemon_condition_exec_argv(pod, crispy, TRUE, 32,
@@ -1526,8 +1570,14 @@ test_the_wrapped_command_is_really_gone(void)
 	                                           &deadline, &added);
 	g_assert_true(added);
 
+	/*
+	 * No confinement.  The wrap reads /proc to find timeout's process
+	 * group, and a workspace sandbox refuses that path in an argument.
+	 * The argv is still the one a distrobox is given; this host only
+	 * runs it.
+	 */
 	dir = g_dir_make_tmp("clawt-cond-kill-XXXXXX", NULL);
-	sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, dir);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, dir);
 	host = clawt_host_computer_new("scribe", sandbox);
 	g_assert_true(clawt_computer_start(host, NULL));
 
@@ -1542,6 +1592,90 @@ test_the_wrapped_command_is_really_gone(void)
 	g_assert_cmpint(elapsed_ms, <, 12000);
 	g_assert_false(process_with(marker));
 
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * timeout signals the group only when its own deadline fires.  A
+ * command that returns at once after backgrounding a child
+ * (`bash -c 'sleep 42 &'`) used to leave that child running, because
+ * the outer timeout returned success and never signalled.  The wrapped
+ * argv has to end the group when the command returns.  Run on a host
+ * computer: that is the one this machine has, and the argv is the one
+ * a distrobox is given.
+ */
+static void
+test_a_background_child_dies_when_the_wrap_returns(void)
+{
+	g_autofree gchar *timeout_bin = g_find_program_in_path("timeout");
+	g_autofree gchar *bash_bin = g_find_program_in_path("bash");
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[4];
+	guint deadline = 0;
+	gboolean added = FALSE;
+	gboolean alive;
+	gint64 until;
+
+	if (timeout_bin == NULL || bash_bin == NULL) {
+		g_test_skip("timeout or bash is not installed here");
+		return;
+	}
+
+	/*
+	 * The redirect is the sleep's own, and it is a relative name: the
+	 * host computer refuses an argument that names a path outside the
+	 * workspace, and /dev/null is one.  Without a redirect the orphan
+	 * keeps the exec pipes open and the call hits its deadline instead
+	 * of returning the command's status.
+	 */
+	marker = g_strdup_printf("84.%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	script = g_strdup_printf("sleep %s >out 2>&1 &", marker);
+	argv[0] = "bash";
+	argv[1] = "-c";
+	argv[2] = script;
+	argv[3] = NULL;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, FALSE, 30,
+	                                           &deadline, &added);
+	g_assert_true(added);
+
+	/*
+	 * No confinement.  REAP reads /proc, and a workspace sandbox
+	 * refuses that path in an argument.  The argv is still the one a
+	 * distrobox is given; this host only runs it.
+	 */
+	dir = g_dir_make_tmp("clawt-cond-reap-XXXXXX", NULL);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, dir);
+	host = clawt_host_computer_new("scribe", sandbox);
+	g_assert_true(clawt_computer_start(host, NULL));
+
+	result = clawt_computer_exec(host, (const gchar *const *)wrapped->pdata,
+	                             dir, deadline, NULL, &error);
+
+	until = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
+
+	while (process_with(marker) && g_get_monotonic_time() < until)
+		g_usleep(20 * 1000);
+
+	alive = process_with(marker);
+
+	if (alive)
+		kill_marked(marker);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 0);
+	g_assert_false(alive);
 	clawt_test_remove_tree(dir);
 }
 
@@ -1804,6 +1938,8 @@ main(
 	                test_pod_commands_are_killed_on_the_computer);
 	g_test_add_func("/condition-daemon/pod-command-killed",
 	                test_the_wrapped_command_is_really_gone);
+	g_test_add_func("/condition-daemon/background-child-reaped",
+	                test_a_background_child_dies_when_the_wrap_returns);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-timeout",
