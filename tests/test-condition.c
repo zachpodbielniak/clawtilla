@@ -1844,7 +1844,8 @@ test_depth_and_size_are_capped(void)
 
 /* 2147483648 does not fit in the gint the streak is stored in.  The
  * cast used to wrap it negative, and a negative streak reports TRUE
- * on the first check.  G_MAXINT is accepted. */
+ * on the first check.  A negative count is the same refusal.  G_MAXINT
+ * is accepted. */
 static void
 test_for_above_g_maxint_is_refused(void)
 {
@@ -1855,6 +1856,16 @@ test_for_above_g_maxint_is_refused(void)
 		"kind: mailbox\n"
 		"depth: 1\n"
 		"for: 2147483648\n",
+		&error);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, "must be from 1 to 2147483647"));
+	g_assert_null(tree);
+	g_clear_error(&error);
+
+	tree = clawt_condition_parse_yaml(
+		"kind: mailbox\n"
+		"depth: 1\n"
+		"for: -1\n",
 		&error);
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
 	g_assert_nonnull(strstr(error->message, "must be from 1 to 2147483647"));
