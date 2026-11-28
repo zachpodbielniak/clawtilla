@@ -1434,6 +1434,13 @@ refused before it is parsed.  A tree deeper than 12
 parse and again while it is evaluated, so a document that arrived
 without the parser still cannot walk off the end of the stack.
 
+A file leaf and a file wait open the workspace once, then each path
+component with ~O_NOFOLLOW~ from that directory fd, and ~fstat~ or
+~fdopendir~ the final fd.  A symlink is refused ("a condition does not
+follow links"), including one swapped in after the workspace fd is
+open and before the component walk.  The walk never sees the names
+inside the link's target.
+
 ~tools.manage_fleet~ is off by default: an agent that can create agents
 can create agents that create agents, and the hop limit does not apply to
 that.  It also means giving one a container or a VM, which is a machine

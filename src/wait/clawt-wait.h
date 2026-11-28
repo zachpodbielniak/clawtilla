@@ -431,9 +431,9 @@ clawt_wait_decide_exec(
  * @path: (nullable): a path an agent supplied
  *
  * Why @path cannot name a file in a workspace, judged from its spelling:
- * empty, absolute, or with a `..` component.  Symbolic links are the
- * other way out and are caught by clawt_wait_stat_in_workspace(), which
- * looks at what the path resolves to when it is looked at.
+ * empty, absolute, or with a `..` component.  Symbolic links are not
+ * followed at all: clawt_wait_open_in_workspace() opens each component
+ * with %O_NOFOLLOW.
  *
  * Returns: (transfer full) (nullable): a sentence, or %NULL when the
  *   spelling is acceptable
@@ -442,6 +442,40 @@ gchar *
 clawt_wait_path_refusal(
 	const gchar *path
 );
+
+/**
+ * clawt_wait_set_open_seam: (skip)
+ * @seam: (scope forever) (nullable): called after the workspace
+ *   directory is opened and before any component is walked, or %NULL
+ *
+ * Test seam.  A test uses it to swap a path for a symlink between the
+ * root open and the component walk.  Production does not set one.
+ */
+void clawt_wait_set_open_seam(void (*seam)(void));
+
+/**
+ * clawt_wait_open_in_workspace: (skip)
+ * @workspace: the agent's workspace directory
+ * @path: a path relative to it that clawt_wait_path_refusal() accepts
+ * @want_directory: open the final component as a directory
+ * @out_missing: (out) (optional): set when the path is not there
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Opens @path from a directory fd on @workspace, one component at a
+ * time, with %O_NOFOLLOW.  A symbolic link is refused rather than
+ * followed, including one swapped in after the workspace fd is open.
+ * The workspace directory itself may be a symlink and is followed once,
+ * when that fd is opened.  The caller owns the returned fd.
+ *
+ * Returns: a file descriptor, or -1.  A missing path is -1 with
+ *   @out_missing set and no error.  A link is -1 with
+ *   %CLAWT_ERROR_PERMISSION_DENIED.
+ */
+int clawt_wait_open_in_workspace(const gchar *workspace,
+                                 const gchar *path,
+                                 gboolean     want_directory,
+                                 gboolean    *out_missing,
+                                 GError     **error);
 
 /**
  * clawt_wait_stat_in_workspace:
@@ -454,12 +488,12 @@ clawt_wait_path_refusal(
  *
  * Looks at one file in a workspace, refusing to look anywhere else.
  *
- * The path is resolved, links and all, and must still be inside the
- * resolved workspace -- a link the agent planted pointing at
- * `~/.ssh/id_ed25519` is a path whose spelling is innocent and whose
- * target is not, and a wait would otherwise tell the agent when that
- * file changed.  A file that is not there is not an error: it is the
- * "not yet" most file waits begin with.
+ * The file is opened with clawt_wait_open_in_workspace() and then
+ * fstat() on that fd.  A symbolic link is not followed, in the
+ * workspace or out of it, and a link swapped in between the root open
+ * and the component walk is the same refusal.  A file that is not
+ * there is not an error: it is the "not yet" most file waits begin
+ * with.
  *
  * Returns: %TRUE when the question was answered; %FALSE with @error set
  *   when @path leads out of the workspace or cannot be examined

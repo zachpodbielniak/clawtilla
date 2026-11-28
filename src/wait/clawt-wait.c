@@ -11,12 +11,20 @@
 #include "wait/clawt-wait.h"
 #include "chat/clawt-preamble.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <glib/gstdio.h>
+
+/* Called after the workspace directory fd is open and before any
+ * component is walked.  Tests swap a directory for a symlink in that
+ * gap.  Production leaves it NULL. */
+static void (*wait_open_seam)(void) = NULL;
 
 /* The base gap for each kind, before any backoff. */
 #define WAIT_CHEAP_SECONDS (15)
@@ -365,6 +373,152 @@ clawt_wait_path_refusal(
 	return NULL;
 }
 
+void
+clawt_wait_set_open_seam(
+	void (*seam)(void)
+){
+	wait_open_seam = seam;
+}
+
+static gboolean
+component_skipped(
+	const gchar *part
+){
+	return part[0] == '\0' || g_strcmp0(part, ".") == 0;
+}
+
+static gboolean
+component_is_last(
+	gchar **parts,
+	guint   index
+){
+	guint j;
+
+	for (j = index + 1; parts[j] != NULL; j++) {
+		if (!component_skipped(parts[j]))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+int
+clawt_wait_open_in_workspace(
+	const gchar  *workspace,
+	const gchar  *path,
+	gboolean      want_directory,
+	gboolean     *out_missing,
+	GError      **error
+){
+	g_autofree gchar *refusal = NULL;
+	g_auto(GStrv) parts = NULL;
+	int fd = -1;
+	guint i;
+
+	if (out_missing != NULL)
+		*out_missing = FALSE;
+
+	refusal = clawt_wait_path_refusal(path);
+
+	if (refusal != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR,
+		                    CLAWT_ERROR_PERMISSION_DENIED, refusal);
+		return -1;
+	}
+
+	if (workspace == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		                    "there is no workspace to look in");
+		return -1;
+	}
+
+	/*
+	 * The workspace directory itself may be a symlink and is followed
+	 * once, here.  Every component under it is opened with O_NOFOLLOW.
+	 */
+	fd = open(workspace, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+	if (fd < 0) {
+		gint saved = errno;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "the workspace %s cannot be read: %s", workspace,
+		            g_strerror(saved));
+		return -1;
+	}
+
+	if (wait_open_seam != NULL)
+		wait_open_seam();
+
+	parts = g_strsplit(path, "/", -1);
+
+	for (i = 0; parts[i] != NULL; i++) {
+		int next;
+		int flags;
+		gboolean last;
+
+		if (component_skipped(parts[i]))
+			continue;
+
+		last = component_is_last(parts, i);
+		flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+
+		if (!last || want_directory)
+			flags |= O_DIRECTORY;
+
+		do {
+			next = openat(fd, parts[i], flags);
+		} while (next < 0 && errno == EINTR);
+
+		if (next < 0) {
+			gint saved = errno;
+			gboolean is_link = FALSE;
+
+			/*
+			 * O_NOFOLLOW on a symlink is ELOOP.  O_DIRECTORY as
+			 * well can be ENOTDIR, because the link itself is not
+			 * a directory and was not followed.  fstatat tells
+			 * those apart from a real non-directory.
+			 */
+			if (saved == ELOOP || saved == EMLINK || saved == ENOTDIR) {
+				GStatBuf linked;
+
+				if (fstatat(fd, parts[i], &linked,
+				            AT_SYMLINK_NOFOLLOW) == 0 &&
+				    S_ISLNK(linked.st_mode))
+					is_link = TRUE;
+			}
+
+			close(fd);
+
+			if (is_link) {
+				g_set_error(error, CLAWT_ERROR,
+				            CLAWT_ERROR_PERMISSION_DENIED,
+				            "%s is a symbolic link, and a condition does "
+				            "not follow links", path);
+				return -1;
+			}
+
+			if (saved == ENOENT || saved == ENOTDIR) {
+				if (out_missing != NULL)
+					*out_missing = TRUE;
+
+				return -1;
+			}
+
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "%s cannot be examined: %s", path,
+			            g_strerror(saved));
+			return -1;
+		}
+
+		close(fd);
+		fd = next;
+	}
+
+	return fd;
+}
+
 gboolean
 clawt_wait_stat_in_workspace(
 	const gchar  *workspace,
@@ -374,10 +528,8 @@ clawt_wait_stat_in_workspace(
 	gint64       *out_mtime,
 	GError      **error
 ){
-	g_autofree gchar *refusal = NULL;
-	g_autofree gchar *joined = NULL;
-	g_autofree gchar *root = NULL;
-	g_autofree gchar *resolved = NULL;
+	gboolean missing = FALSE;
+	int fd;
 	GStatBuf info;
 
 	g_return_val_if_fail(out_exists != NULL, FALSE);
@@ -388,67 +540,16 @@ clawt_wait_stat_in_workspace(
 	*out_size = 0;
 	*out_mtime = 0;
 
-	refusal = clawt_wait_path_refusal(path);
+	fd = clawt_wait_open_in_workspace(workspace, path, FALSE, &missing,
+	                                  error);
 
-	if (refusal != NULL) {
-		g_set_error_literal(error, CLAWT_ERROR,
-		                    CLAWT_ERROR_PERMISSION_DENIED, refusal);
-		return FALSE;
-	}
+	if (fd < 0)
+		return missing;
 
-	if (workspace == NULL) {
-		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		                    "there is no workspace to look in");
-		return FALSE;
-	}
-
-	root = realpath(workspace, NULL);
-
-	if (root == NULL) {
+	if (fstat(fd, &info) != 0) {
 		gint saved = errno;
 
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		            "the workspace %s cannot be read: %s", workspace,
-		            g_strerror(saved));
-		return FALSE;
-	}
-
-	joined = g_build_filename(root, path, NULL);
-	resolved = realpath(joined, NULL);
-
-	if (resolved == NULL) {
-		gint saved = errno;
-
-		/*
-		 * Not there -- or a link to somewhere not there, which from
-		 * inside the workspace is the same answer and reveals nothing.
-		 */
-		if (saved == ENOENT || saved == ENOTDIR)
-			return TRUE;
-
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "%s cannot be examined: %s", path, g_strerror(saved));
-		return FALSE;
-	}
-
-	/*
-	 * Inside means the root itself or below it with a separator -- a
-	 * bare prefix test would let /agents/kudu-evil pass for
-	 * /agents/kudu.
-	 */
-	if (g_strcmp0(resolved, root) != 0) {
-		g_autofree gchar *prefix = g_strconcat(root, "/", NULL);
-
-		if (!g_str_has_prefix(resolved, prefix)) {
-			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-			            "%s leads out of the workspace, so it cannot be "
-			            "watched", path);
-			return FALSE;
-		}
-	}
-
-	if (g_stat(resolved, &info) != 0) {
-		gint saved = errno;
+		close(fd);
 
 		if (saved == ENOENT)
 			return TRUE;
@@ -458,6 +559,7 @@ clawt_wait_stat_in_workspace(
 		return FALSE;
 	}
 
+	close(fd);
 	*out_exists = TRUE;
 	*out_size = (gint64)info.st_size;
 	*out_mtime = (gint64)info.st_mtim.tv_sec * G_USEC_PER_SEC +

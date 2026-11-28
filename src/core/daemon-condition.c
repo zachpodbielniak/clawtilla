@@ -24,6 +24,10 @@
 
 #include "clawtilla.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <unistd.h>
+
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-http.h"
@@ -765,78 +769,6 @@ query_url(
 
 /* ── Files, on the host workspace the file wait already uses ────── */
 
-static gchar *
-resolve_inside(
-	const gchar  *workspace,
-	const gchar  *path,
-	gboolean     *missing,
-	GError      **error
-){
-	g_autofree gchar *refusal = NULL;
-	g_autofree gchar *root = NULL;
-	g_autofree gchar *joined = NULL;
-	gchar *resolved;
-
-	if (missing != NULL)
-		*missing = FALSE;
-
-	refusal = clawt_wait_path_refusal(path);
-
-	if (refusal != NULL) {
-		g_set_error_literal(error, CLAWT_ERROR,
-		                    CLAWT_ERROR_PERMISSION_DENIED, refusal);
-		return NULL;
-	}
-
-	if (workspace == NULL) {
-		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		                    "there is no workspace to look in");
-		return NULL;
-	}
-
-	root = realpath(workspace, NULL);
-
-	if (root == NULL) {
-		gint saved = errno;
-
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		            "the workspace %s cannot be read: %s", workspace,
-		            g_strerror(saved));
-		return NULL;
-	}
-
-	joined = g_build_filename(root, path, NULL);
-	resolved = realpath(joined, NULL);
-
-	if (resolved == NULL) {
-		gint saved = errno;
-
-		if (saved == ENOENT || saved == ENOTDIR) {
-			if (missing != NULL)
-				*missing = TRUE;
-
-			return NULL;
-		}
-
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "%s cannot be examined: %s", path, g_strerror(saved));
-		return NULL;
-	}
-
-	if (g_strcmp0(resolved, root) != 0) {
-		g_autofree gchar *prefix = g_strconcat(root, "/", NULL);
-
-		if (!g_str_has_prefix(resolved, prefix)) {
-			g_free(resolved);
-			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-			            "%s leads out of the workspace", path);
-			return NULL;
-		}
-	}
-
-	return resolved;
-}
-
 static JsonObject *
 query_file(
 	ClawtDaemon  *self,
@@ -862,9 +794,9 @@ query_file(
 		gchar *slash = strrchr(copy, '/');
 		const gchar *pattern;
 		const gchar *dir_rel;
-		g_autofree gchar *dir_path = NULL;
 		gboolean missing = FALSE;
-		g_autoptr(GDir) dir = NULL;
+		int fd;
+		DIR *listing = NULL;
 
 		if (slash == NULL) {
 			pattern = copy;
@@ -876,30 +808,43 @@ query_file(
 		}
 
 		/*
-		 * One directory.  A glob counts names in that directory and
+		 * One directory, opened from the workspace fd with
+		 * O_NOFOLLOW.  A glob counts names in that directory and
 		 * does not walk into children.  A missing directory is a
-		 * count of zero.
+		 * count of zero.  A symlink, including one swapped in after
+		 * the workspace fd is open, is a refusal and lists nothing.
 		 */
-		dir_path = resolve_inside(workspace, dir_rel, &missing, error);
+		fd = clawt_wait_open_in_workspace(workspace, dir_rel, TRUE,
+		                                  &missing, error);
 
-		if (dir_path == NULL && !missing)
+		if (fd < 0 && !missing)
 			return NULL;
 
-		if (dir_path != NULL) {
-			dir = g_dir_open(dir_path, 0, error);
+		if (fd >= 0) {
+			struct dirent *ent;
 
-			if (dir == NULL)
+			listing = fdopendir(fd);
+
+			if (listing == NULL) {
+				gint saved = errno;
+
+				close(fd);
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				            "%s cannot be examined: %s", dir_rel,
+				            g_strerror(saved));
 				return NULL;
+			}
 
-			for (;;) {
-				const gchar *name = g_dir_read_name(dir);
+			while ((ent = readdir(listing)) != NULL) {
+				if (g_strcmp0(ent->d_name, ".") == 0 ||
+				    g_strcmp0(ent->d_name, "..") == 0)
+					continue;
 
-				if (name == NULL)
-					break;
-
-				if (g_pattern_match_simple(pattern, name))
+				if (g_pattern_match_simple(pattern, ent->d_name))
 					count++;
 			}
+
+			closedir(listing);
 		}
 
 		fact = json_object_new();

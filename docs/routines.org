@@ -644,7 +644,7 @@ count_op: gt' \
     --instructions 'The notes inbox has piled up. Triage the files listed below into the PARA folders.'
 #+end_src
 
-*The path must be readable from elephant's computer, and for a =file= leaf it must be inside elephant's workspace.* The leaf refuses an absolute path, one starting with a tilde, one with =..=, and one that leads out of the workspace through a symlink, so a real ~/Documents/notes/00_inbox~ has to be mounted or copied into the workspace as ~notes/00_inbox~ for this form. When it cannot be, count it with a =command= leaf, which runs on the computer wherever the path is visible there:
+*The path must be readable from elephant's computer, and for a =file= leaf it must be inside elephant's workspace.* The leaf refuses an absolute path, one starting with a tilde, one with =..=, and any symbolic link: each component is opened from the workspace directory with =O_NOFOLLOW=, so a link is not followed whether it points outside the workspace or at another name inside it, and a link swapped in after the workspace is opened is the same refusal. A real ~/Documents/notes/00_inbox~ has to be mounted or copied into the workspace as ~notes/00_inbox~ for this form, not linked. When it cannot be, count it with a =command= leaf, which runs on the computer wherever the path is visible there:
 
 #+begin_src yaml
 when:

@@ -30,6 +30,7 @@
 
 #include <clawtilla.h>
 
+#include <dirent.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -352,6 +353,110 @@ test_a_file_wait_stays_in_the_workspace(void)
 	                                            &error));
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
 	g_assert_false(exists);
+
+	clawt_test_remove_tree(dir);
+}
+
+/* The directory the seam renames out from under the open. */
+static gchar *swap_workspace = NULL;
+
+static void
+swap_door_for_etc(void)
+{
+	g_autofree gchar *door = g_build_filename(swap_workspace, "door", NULL);
+	g_autofree gchar *real = g_build_filename(swap_workspace, "door.real",
+	                                          NULL);
+
+	g_assert_cmpint(rename(door, real), ==, 0);
+	g_assert_cmpint(symlink("/etc", door), ==, 0);
+}
+
+/*
+ * door/ is a real directory until the open.  The seam then replaces it
+ * with a symlink to /etc.  A stat that followed the path string would
+ * report /etc.  The open must refuse the link and must not see passwd.
+ */
+static void
+test_a_swapped_symlink_is_not_followed(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-waitswap-XXXXXX", NULL);
+	g_autofree gchar *workspace = g_build_filename(dir, "ws", NULL);
+	g_autofree gchar *door = g_build_filename(workspace, "door", NULL);
+	g_autofree gchar *mine = g_build_filename(door, "mine", NULL);
+	g_autoptr(GError) error = NULL;
+	GStatBuf etc_info;
+	gboolean exists = FALSE;
+	gint64 size = 0;
+	gint64 mtime = 0;
+	gboolean ok;
+
+	g_assert_cmpint(g_mkdir_with_parents(door, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(mine, "x", -1, NULL));
+	g_assert_cmpint(stat("/etc", &etc_info), ==, 0);
+
+	swap_workspace = workspace;
+	clawt_wait_set_open_seam(swap_door_for_etc);
+
+	ok = clawt_wait_stat_in_workspace(workspace, "door", &exists, &size,
+	                                  &mtime, &error);
+
+	clawt_wait_set_open_seam(NULL);
+	swap_workspace = NULL;
+
+	if (ok || exists || size == (gint64)etc_info.st_size)
+		g_error("followed the swap: ok=%d exists=%d size=%" G_GINT64_FORMAT
+		        " etc=%" G_GINT64_FORMAT " err=%s",
+		        ok, exists, size, (gint64)etc_info.st_size,
+		        error != NULL ? error->message : "(none)");
+
+	g_assert_false(ok);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_false(exists);
+	g_assert_cmpint(size, ==, 0);
+	g_assert_nonnull(strstr(error->message, "does not follow links"));
+	g_clear_error(&error);
+
+	/*
+	 * Put the real directory back and swap it again under the
+	 * directory open.  A follow would list /etc and see passwd.
+	 */
+	{
+		g_autofree gchar *real = g_build_filename(workspace, "door.real",
+		                                          NULL);
+		gboolean missing = FALSE;
+		gboolean saw_passwd = FALSE;
+		int fd;
+
+		g_assert_cmpint(unlink(door), ==, 0);
+		g_assert_cmpint(rename(real, door), ==, 0);
+
+		swap_workspace = workspace;
+		clawt_wait_set_open_seam(swap_door_for_etc);
+		fd = clawt_wait_open_in_workspace(workspace, "door", TRUE,
+		                                  &missing, &error);
+		clawt_wait_set_open_seam(NULL);
+		swap_workspace = NULL;
+
+		if (fd >= 0) {
+			DIR *listing = fdopendir(fd);
+			struct dirent *ent;
+
+			if (listing == NULL)
+				close(fd);
+
+			while (listing != NULL && (ent = readdir(listing)) != NULL) {
+				if (g_strcmp0(ent->d_name, "passwd") == 0)
+					saw_passwd = TRUE;
+			}
+
+			if (listing != NULL)
+				closedir(listing);
+		}
+
+		g_assert_false(saw_passwd);
+		g_assert_cmpint(fd, <, 0);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	}
 
 	clawt_test_remove_tree(dir);
 }
@@ -1830,6 +1935,8 @@ main(int argc, char *argv[])
 	                test_the_task_and_exec_decisions);
 	g_test_add_func("/waits/file-stays-in-workspace",
 	                test_a_file_wait_stays_in_the_workspace);
+	g_test_add_func("/waits/symlink-swap",
+	                test_a_swapped_symlink_is_not_followed);
 	g_test_add_func("/waits/manager/restart", test_a_wait_survives_a_restart);
 	g_test_add_func("/waits/manager/limit",
 	                test_the_per_agent_limit_is_reached);
