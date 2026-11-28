@@ -631,7 +631,9 @@ static const ClawtSchemaEntry schema[] = {
   "600", NULL,
   "How long an `ask` waits for a person before it is refused. The\n"
   "decision is then settled as defaulted, so the inbox says nobody\n"
-  "chose rather than that somebody said no.", "0.3.0" },
+  "chose rather than that somebody said no. The Claude Code policy\n"
+  "hook refuses on its own 30 seconds after it, and Claude Code is\n"
+  "told to kill the hook 60 seconds after it.", "0.3.0" },
 
 { "defaults.policy.reviewer", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,

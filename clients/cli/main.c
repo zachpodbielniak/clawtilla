@@ -29,6 +29,7 @@
 
 #include <stdarg.h>
 #include <errno.h>
+#include <signal.h>
 #include <ai-glib.h>
 #include <stdio.h>
 #include <locale.h>
@@ -3575,8 +3576,71 @@ account_login(const gchar *provider, const gchar *config_dir)
  * daemon still cannot be reached: the answer is known, and an agent that
  * cannot even read cannot look into why its daemon is not answering.
  * Everything else still fails closed.
+ *
+ * And one bound on the whole of it.  --deadline is written beside the
+ * settings' `timeout` from the same ask timeout, and always below it
+ * (clawt_policy_hook_deadline_seconds(), clawt_policy_hook_timeout_seconds()):
+ * Claude Code kills a hook at its timeout and treats that as a failure,
+ * and a PreToolUse failure lets the tool run unless the settings say
+ * `onFailure: "block"`.  So the hook refuses first.  The connect and the
+ * question are each given only what is left of the deadline, and an
+ * alarm at the deadline exits 2 whatever is still waiting -- a hello
+ * that never comes back, a read of stdin, anything this did not think
+ * of.  A read the daemon was never asked about because it timed out is
+ * refused too: --offline-reads is for a daemon that cannot be reached,
+ * not for one that was reached and did not answer.
  */
-#define POLICY_HOOK_CONNECT_BUDGET_MS 5000
+
+/*
+ * What the alarm writes, made before the alarm is armed: the handler may
+ * only call what is async-signal-safe, and that rules out formatting.
+ */
+static gchar policy_hook_expired_message[256];
+static gsize policy_hook_expired_length;
+
+static void
+on_policy_hook_deadline(int signum)
+{
+    ssize_t written;
+
+    (void)signum;
+
+    written = write(STDERR_FILENO, policy_hook_expired_message,
+                    policy_hook_expired_length);
+    (void)written;
+    _exit(2);
+}
+
+/*
+ * The hook's deadline, armed.  Returns the monotonic time it falls at,
+ * so each wait can be given what is left of it.
+ */
+static gint64
+policy_hook_arm_deadline(gint deadline_seconds)
+{
+    struct sigaction action;
+
+    g_snprintf(policy_hook_expired_message, sizeof policy_hook_expired_message,
+               "Blocked: the clawtilla daemon did not say within %d seconds "
+               "whether this call is allowed (the policy hook's deadline), "
+               "so it was not run.\n", deadline_seconds);
+    policy_hook_expired_length = strlen(policy_hook_expired_message);
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_policy_hook_deadline;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, NULL);
+    alarm((guint)deadline_seconds);
+
+    return g_get_monotonic_time() + (gint64)deadline_seconds * G_USEC_PER_SEC;
+}
+
+/* What is left before @deadline_us, in milliseconds, never below 1. */
+static gint64
+policy_hook_left_ms(gint64 deadline_us)
+{
+    return MAX((deadline_us - g_get_monotonic_time()) / 1000, 1);
+}
 
 static gint
 cmd_policy_hook(int argc, char *argv[])
@@ -3593,12 +3657,16 @@ cmd_policy_hook(int argc, char *argv[])
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(JsonBuilder) builder = json_builder_new();
     gboolean offline_reads = FALSE;
+    gint deadline_seconds = 0;
+    gint64 deadline_us;
     GOptionEntry hook_entries[] = {
         { "agent", 0, 0, G_OPTION_ARG_STRING, &agent, "Which agent", "ID" },
         { "token-file", 0, 0, G_OPTION_ARG_FILENAME, &token_file, "The agent's token", "PATH" },
         { "socket", 0, 0, G_OPTION_ARG_FILENAME, &socket_path, "The daemon's socket", "PATH" },
         { "offline-reads", 0, 0, G_OPTION_ARG_NONE, &offline_reads,
           "Let local reads run when the daemon cannot be reached", NULL },
+        { "deadline", 0, 0, G_OPTION_ARG_INT, &deadline_seconds,
+          "Refuse the call if the daemon has not answered within this long", "SECONDS" },
         { NULL, 0, 0, G_OPTION_ARG_NONE, NULL, NULL, NULL }
     };
     g_autoptr(GOptionContext) context = g_option_context_new("- judge one tool call");
@@ -3615,6 +3683,15 @@ cmd_policy_hook(int argc, char *argv[])
                    error != NULL ? error->message : "--agent and --token-file are required");
         return 2;
     }
+
+    /*
+     * Settings written before --deadline existed carry none: the default
+     * ask timeout's deadline is below the default timeout they were
+     * written with.
+     */
+    if (deadline_seconds <= 0)
+        deadline_seconds = clawt_policy_hook_deadline_seconds(0);
+    deadline_us = policy_hook_arm_deadline(deadline_seconds);
 
     if (!g_file_get_contents(token_file, &token, NULL, &error)) {
         g_printerr("Blocked: the policy hook could not read this agent's token (%s), "
@@ -3652,7 +3729,10 @@ cmd_policy_hook(int argc, char *argv[])
     }
 
     client = clawt_client_new(socket_path);
-    if (!clawt_client_connect_with_retry(client, POLICY_HOOK_CONNECT_BUDGET_MS, &error)) {
+    if (!clawt_client_connect_with_retry(client,
+                                         (guint)MIN(policy_hook_left_ms(deadline_us),
+                                                    CLAWT_POLICY_HOOK_CONNECT_BUDGET_MS),
+                                         &error)) {
         if (offline_reads && clawt_policy_tool_reads_locally(tool)) {
             g_printerr("clawtilla policy-hook: the daemon could not be reached (%s); "
                        "%s runs because this agent's rules allow every local read.\n",
@@ -3663,7 +3743,7 @@ cmd_policy_hook(int argc, char *argv[])
         g_printerr("Blocked: the policy hook could not reach the clawtilla daemon (%s) "
                    "after trying for %d seconds, and a rule that lapses when the daemon "
                    "is away is not a rule.\n",
-                   error->message, POLICY_HOOK_CONNECT_BUDGET_MS / 1000);
+                   error->message, CLAWT_POLICY_HOOK_CONNECT_BUDGET_MS / 1000);
         return 2;
     }
 
@@ -3682,9 +3762,14 @@ cmd_policy_hook(int argc, char *argv[])
     }
     json_builder_end_object(builder);
 
-    /* As long as a person may take to answer an `ask`, and a margin. */
+    /*
+     * What is left of the deadline, rounded up: the alarm is the exact
+     * bound, and this is what gives the refusal the client's own reason
+     * when it gets there first.
+     */
     reply = clawt_client_request_full(client, "policy.check", json_builder_get_root(builder),
-                                      3600, &error);
+                                      (gint)((policy_hook_left_ms(deadline_us) + 999) / 1000),
+                                      &error);
     if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply)) {
         g_printerr("Blocked: the daemon did not answer whether this call is allowed: %s\n",
                    error != NULL ? error->message : "no answer");
@@ -14899,7 +14984,7 @@ static const ClawtVerb verbs[] = {
       cmd_fleet },
     { "account", "<verb>",   "Separate logins for an agent CLI",
       cmd_account },
-    { "policy-hook", "--agent ID --token-file PATH", "Claude Code's PreToolUse hook (run by the daemon's settings)",
+    { "policy-hook", "--agent ID --token-file PATH [--deadline SECONDS]", "Claude Code's PreToolUse hook (run by the daemon's settings)",
       cmd_policy_hook },
     { "task",    "<verb>",   "Tasks: list, board, show, create, assign, comment, link, unlink, review, diff, checkout-remove, venture-retry, cancel, unblock, retry, incidents",
       cmd_task },

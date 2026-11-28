@@ -1102,7 +1102,8 @@ static gchar *sibling_binary_path(const gchar *name);
  * The Claude settings that put an agent's own tool calls (Bash, Write,
  * ...) through its action rules: a PreToolUse hook running
  * `clawtilla policy-hook`, which asks the daemon and blocks the call on a
- * refusal.
+ * refusal -- and on no answer by its own deadline, and on any failure of
+ * the hook itself (`onFailure: "block"`).
  *
  * Written only for an agent that has rules, and removed when it has none,
  * so an agent nobody restricted pays nothing per call. Outside the
@@ -1122,6 +1123,8 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
     g_autofree gchar *existing = NULL;
     g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(JsonNode) root = NULL;
+    gint ask_timeout;
+    gint deadline;
     gint timeout;
 
     if (!clawt_policy_agent_needs_hook(agent)) {
@@ -1129,6 +1132,17 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
             g_unlink(path);
         return TRUE;
     }
+
+    /*
+     * Two clocks from one number.  The hook refuses on its own at
+     * --deadline; Claude Code kills it at `timeout`, which is always
+     * later (clawt_policy_hook_timeout_seconds()), because a killed hook
+     * is a failure and Claude Code runs the tool after a failure.  Both
+     * are long enough for a person to answer an `ask`.
+     */
+    ask_timeout = clawt_agent_config_get_int(agent, "policy.ask_timeout_seconds");
+    deadline = clawt_policy_hook_deadline_seconds(ask_timeout);
+    timeout = clawt_policy_hook_timeout_seconds(ask_timeout);
 
     cli = sibling_binary_path("clawtilla");
     token_file = g_build_filename(state_dir, "token", NULL);
@@ -1143,17 +1157,14 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
          * read, so the hook's answer without the daemon is the one the
          * daemon would have given (clawt_policy_agent_reads_without_daemon).
          */
-        command = g_strdup_printf("%s policy-hook --agent %s --token-file %s%s%s%s",
-                                  q_cli, q_agent, q_token,
+        command = g_strdup_printf("%s policy-hook --agent %s --token-file %s "
+                                  "--deadline %d%s%s%s",
+                                  q_cli, q_agent, q_token, deadline,
                                   q_socket != NULL ? " --socket " : "",
                                   q_socket != NULL ? q_socket : "",
                                   clawt_policy_agent_reads_without_daemon(agent)
                                       ? " --offline-reads" : "");
     }
-
-    /* Long enough for a person to answer an `ask`, then a margin. */
-    timeout = clawt_agent_config_get_int(agent, "policy.ask_timeout_seconds");
-    timeout = (timeout > 0 ? timeout : 600) + 60;
 
     builder = json_builder_new();
     json_builder_begin_object(builder);
@@ -1173,6 +1184,17 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
     json_builder_add_string_value(builder, command);
     json_builder_set_member_name(builder, "timeout");
     json_builder_add_int_value(builder, timeout);
+    /*
+     * A hook that fails -- killed at its timeout, cannot start, exits
+     * with anything but 0 or 2 -- blocks the call instead of letting it
+     * run (Claude Code v2.1.295 and later).  Written unconditionally:
+     * clawtilla does not know which CLI an agent runs, and the minimum
+     * is stated in docs/security.org.  The deadline above is the first
+     * layer and holds on any CLI; this is the second, for a hook that
+     * fails anyway.
+     */
+    json_builder_set_member_name(builder, "onFailure");
+    json_builder_add_string_value(builder, "block");
     json_builder_end_object(builder);
     json_builder_end_array(builder);
     json_builder_end_object(builder);

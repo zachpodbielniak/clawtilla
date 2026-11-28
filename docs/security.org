@@ -1382,16 +1382,37 @@ A routine with ~read_only~ or ~proactive~ set runs in a room where every non-~re
 
 For an agent with any rules, the daemon writes =<state_dir>/claude-settings.json= with a =PreToolUse= hook and names it as ~ai.claude.settings_path~ in the agent's generated config; libreclaw hands it to claude-code as =--settings= and merges it into claude-tmux's own settings. With no rules, no file is written and nothing runs per call.
 
-The hook asks ~policy.check~ with the agent's token and waits as long as an ~ask~ can take. It *fails closed*: no daemon, no token, or an unreadable call blocks the tool with the reason, because a rule that lapses while the daemon restarts is not a rule. Two allowances soften that for a daemon that is alive but behind, which is not the same as a daemon that is gone:
+The hook asks ~policy.check~ with the agent's token and waits as long as an ~ask~ can take. It *fails closed*: no daemon, no token, or an unreadable call blocks the tool with the reason, because a rule that lapses while the daemon restarts is not a rule. A daemon that hangs up while the hook waits blocks the call the same way.
+
+**** Two clocks, and why the hook's runs out first
+
+Claude Code kills a hook at the =timeout= in its settings, and a killed or timed-out =PreToolUse= hook is a /failure/, not a refusal: the tool -- =Bash= and =Write= included -- goes on through the normal permission flow and runs. So the hook must refuse before it is killed. Both numbers are written from the agent's ~policy.ask_timeout_seconds~ (600 when unset) by one helper pair in =src/policy/clawt-policy.c=, which the daemon's own ask wait uses too:
+
+| Clock | Value | Written as | Helper |
+|-------+-------+------------+--------|
+| the hook's own deadline | ask timeout + 30 (630 s by default) | ~--deadline~ on the hook's command | ~clawt_policy_hook_deadline_seconds()~ |
+| Claude Code's kill | ask timeout + 60 (660 s by default) | the handler's =timeout= | ~clawt_policy_hook_timeout_seconds()~ |
+
+The 30 seconds before the deadline cover the five-second connect budget below and one 15-second tick of the daemon's ask settling, so an ask nobody answers is normally refused by the daemon, with its own reason, before the hook gives up; compile-time assertions beside the helpers keep that order. The 30 after it are for the hook to print its reason and exit.
+
+From its start the hook gives each wait only what is left of the deadline -- the connect, the hello, ~policy.check~ -- and arms an alarm at the deadline that exits 2 with a one-line reason whatever is still waiting: a hello that never comes back, a stalled read, anything else. A hook run from settings written before ~--deadline~ existed uses the default deadline, 630 s, which is still below the default timeout those settings carry.
+
+The deadline is the first layer, and the one that holds everywhere. The second is =onFailure: "block"= on the handler, which Claude Code reads as "a hook that fails -- killed at its timeout, fails to start, exits with anything but 0 or 2 -- blocks the call as exit 2 would". The deadline keeps the hook from failing; =onFailure= is what holds if it fails anyway, for example when the binary cannot be started at all.
+
+- *Minimum version.* =onFailure= is read by Claude Code v2.1.295 and later. clawtilla does not learn which Claude Code an agent runs, so the key is written for every agent with rules. Below v2.1.295 the key is not part of Claude Code's settings; whether such a CLI skips it or refuses the settings file has not been tried, and a refused settings file would mean no hook at all. Run v2.1.295 or later for any agent with rules.
+- *Restricted configuration.* With =CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG= set, Claude Code may not honour this key from a =--settings= file. Only the hook's own deadline then protects the call.
+- *What is left.* With the key ignored, a hook that is killed before its deadline, or cannot start, lets the call through. The margins above make the first unlikely; the second is a broken install.
+
+Two allowances soften failing closed for a daemon that is alive but behind, which is not the same as a daemon that is gone:
 
 - *The connect is retried for five seconds* while it fails as a full listen backlog (=EAGAIN=) or a restart (refused, no socket) fails, waiting 50 ms and doubling to a second. The control socket is accepted on the daemon's main loop, and GLib's backlog holds about ten connections, so a loop that is a second late used to refuse every hook behind them. Any other failure is returned at once.
-- *Local reads run when the daemon still cannot be reached*, for an agent whose rules already allow them: =Read=, =Glob=, =Grep= and =LS=, never =WebFetch=, =WebSearch= or =Bash=. The daemon writes =--offline-reads= into the hook's command only when every one of those four is allowed by the agent's rules and federation is off -- a linked fleet's grant can cap a turn by what only the daemon knows. So the answer given without the daemon is the one it would have given. The cost: while the daemon is unreachable, these four tools are judged by the hook written when the agent's session started. A change to policy.rules takes effect for those offline reads after the agent's next session, and =agent set= reports that change as needing a restart. An agent that cannot read cannot even look into why its daemon is not answering; an agent that cannot run =Bash= still cannot restart it, and that stays an operator's job.
+- *Local reads run when the daemon still cannot be reached*, for an agent whose rules already allow them: =Read=, =Glob=, =Grep= and =LS=, never =WebFetch=, =WebSearch= or =Bash=. The daemon writes =--offline-reads= into the hook's command only when every one of those four is allowed by the agent's rules and federation is off -- a linked fleet's grant can cap a turn by what only the daemon knows. So the answer given without the daemon is the one it would have given. The cost: while the daemon is unreachable, these four tools are judged by the hook written when the agent's session started. A change to policy.rules takes effect for those offline reads after the agent's next session, and =agent set= reports that change as needing a restart. An agent that cannot read cannot even look into why its daemon is not answering; an agent that cannot run =Bash= still cannot restart it, and that stays an operator's job. This is for a daemon that /cannot be reached/: one that was reached and did not answer by the deadline refuses a read like any other call.
 
 clawtilla's own tools reached through the CLI (~mcp__clawtilla__*~) are passed through, since the daemon gates them itself and asking twice would ask a person twice.
 
 The file lives in the agent's state directory, not its workspace, and is 0600. An agent running unconfined on the host could still find it and change it: the hook stops mistakes and well-meaning overreach, not an adversary. Under ~confine: bwrap~ the state directory is not in the agent's namespace.
 
-The relays fail open when the daemon cannot be reached, as the desktop gate always has: the daemon supervises the agent, so an absent daemon is a restart in progress.
+The relays fail open when the daemon cannot be reached, as the desktop gate always has: the daemon supervises the agent, so an absent daemon is a restart in progress. A daemon that was reached and asked but gave no answer within an hour (the relay's wait on ~policy.check~) is not absent, and the call is refused. Before the client enforced its request deadline that wait never ended, so the call never ran; letting it run once the deadline fired would have turned a stalled daemon into an open gate.
 
 ** Tool permissions
 

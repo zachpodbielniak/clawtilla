@@ -21,9 +21,6 @@
 #include <ai-glib.h>
 #include <string.h>
 
-/* How often open decisions are checked for a lapsed deadline. */
-#define POLICY_DEFAULT_TICK_SECONDS 15
-
 /* A review at or above this is let through; anything less asks a person. */
 #define POLICY_REVIEW_THRESHOLD 0.8
 
@@ -54,7 +51,8 @@ ask_timeout_seconds(ClawtDaemon *self, const gchar *agent_id)
         ? clawt_agent_config_get_int(config, "policy.ask_timeout_seconds")
         : clawt_config_get_int(self->config, "defaults.policy.ask_timeout_seconds");
 
-    return seconds > 0 ? seconds : 600;
+    /* The same number the hook's deadline and timeout are made from. */
+    return clawt_policy_ask_timeout_seconds(seconds);
 }
 
 static void
@@ -506,7 +504,7 @@ clawt_daemon_policy_setup(ClawtDaemon *self)
     if (self->policy_tick == NULL) {
         if (self->main_context != NULL)
             g_main_context_push_thread_default(self->main_context);
-        self->policy_tick = clawt_timeout_add_seconds(POLICY_DEFAULT_TICK_SECONDS,
+        self->policy_tick = clawt_timeout_add_seconds(CLAWT_POLICY_DEFAULT_TICK_SECONDS,
                                                       on_default_tick, self);
         if (self->main_context != NULL)
             g_main_context_pop_thread_default(self->main_context);

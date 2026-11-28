@@ -167,4 +167,89 @@ gboolean clawt_policy_tool_reads_locally(const gchar *tool);
  */
 gboolean clawt_policy_agent_reads_without_daemon(ClawtAgentConfig *agent);
 
+/* ── The policy hook's clocks ─────────────────────────────────────── */
+
+/**
+ * CLAWT_POLICY_ASK_TIMEOUT_DEFAULT_SECONDS:
+ *
+ * How long an `ask` waits for a person when the agent's
+ * `policy.ask_timeout_seconds` is unset or not positive.
+ */
+#define CLAWT_POLICY_ASK_TIMEOUT_DEFAULT_SECONDS (600)
+
+/**
+ * CLAWT_POLICY_DEFAULT_TICK_SECONDS:
+ *
+ * How often the daemon settles the decisions whose deadline has passed,
+ * so the longest an unanswered `ask` can outlive its deadline.
+ */
+#define CLAWT_POLICY_DEFAULT_TICK_SECONDS (15)
+
+/**
+ * CLAWT_POLICY_HOOK_CONNECT_BUDGET_MS:
+ *
+ * How long the policy hook keeps retrying a connect that fails the way a
+ * full listen backlog or a restarting daemon fails.
+ */
+#define CLAWT_POLICY_HOOK_CONNECT_BUDGET_MS (5000)
+
+/**
+ * CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS:
+ *
+ * What the policy hook's own deadline adds to the ask timeout: room for
+ * the connect budget and one settling tick, so an `ask` nobody answers is
+ * normally refused by the daemon, with its reason, before the hook gives
+ * up on its own.
+ */
+#define CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS (30)
+
+/**
+ * CLAWT_POLICY_HOOK_TIMEOUT_MARGIN_SECONDS:
+ *
+ * What the `timeout` written into the Claude Code settings adds to the
+ * ask timeout.  Larger than %CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS,
+ * so the hook always refuses before Claude Code kills it: a killed hook
+ * is a failure, not a refusal, and Claude Code runs the tool after one
+ * unless the hook is marked to block on failure.
+ */
+#define CLAWT_POLICY_HOOK_TIMEOUT_MARGIN_SECONDS (60)
+
+/**
+ * clawt_policy_ask_timeout_seconds:
+ * @configured: the agent's `policy.ask_timeout_seconds`, or 0 when unset
+ *
+ * How long an `ask` waits for a person: @configured when it is positive,
+ * %CLAWT_POLICY_ASK_TIMEOUT_DEFAULT_SECONDS otherwise.  Kept below
+ * %G_MAXINT less the hook's margins, so the two numbers derived from it
+ * cannot overflow.
+ *
+ * Returns: the ask timeout, in seconds
+ */
+gint clawt_policy_ask_timeout_seconds(gint configured);
+
+/**
+ * clawt_policy_hook_deadline_seconds:
+ * @configured: the agent's `policy.ask_timeout_seconds`, or 0 when unset
+ *
+ * The policy hook's own deadline: the longest `clawtilla policy-hook` waits,
+ * from its start, for the daemon to say whether a call may run before it
+ * refuses the call itself.  Always below
+ * clawt_policy_hook_timeout_seconds() for the same @configured.
+ *
+ * Returns: the deadline, in seconds
+ */
+gint clawt_policy_hook_deadline_seconds(gint configured);
+
+/**
+ * clawt_policy_hook_timeout_seconds:
+ * @configured: the agent's `policy.ask_timeout_seconds`, or 0 when unset
+ *
+ * The `timeout` written into the Claude Code settings for the policy hook:
+ * when Claude Code kills the hook.  Always above
+ * clawt_policy_hook_deadline_seconds() for the same @configured.
+ *
+ * Returns: the timeout, in seconds
+ */
+gint clawt_policy_hook_timeout_seconds(gint configured);
+
 G_END_DECLS

@@ -277,3 +277,40 @@ clawt_policy_agent_reads_without_daemon(ClawtAgentConfig *agent)
 
     return TRUE;
 }
+
+/* ── The policy hook's clocks ─────────────────────────────────────── */
+
+/*
+ * The order the numbers must keep, checked where they are defined rather
+ * than trusted to a comment: the daemon refuses an unanswered ask (after
+ * the connect and up to one tick late) before the hook's own deadline,
+ * and the hook's deadline comes before Claude Code's kill.
+ */
+G_STATIC_ASSERT(CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS >
+                CLAWT_POLICY_DEFAULT_TICK_SECONDS +
+                CLAWT_POLICY_HOOK_CONNECT_BUDGET_MS / 1000);
+G_STATIC_ASSERT(CLAWT_POLICY_HOOK_TIMEOUT_MARGIN_SECONDS >
+                CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS);
+
+gint
+clawt_policy_ask_timeout_seconds(gint configured)
+{
+    if (configured <= 0)
+        return CLAWT_POLICY_ASK_TIMEOUT_DEFAULT_SECONDS;
+
+    return MIN(configured, G_MAXINT - CLAWT_POLICY_HOOK_TIMEOUT_MARGIN_SECONDS);
+}
+
+gint
+clawt_policy_hook_deadline_seconds(gint configured)
+{
+    return clawt_policy_ask_timeout_seconds(configured) +
+           CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS;
+}
+
+gint
+clawt_policy_hook_timeout_seconds(gint configured)
+{
+    return clawt_policy_ask_timeout_seconds(configured) +
+           CLAWT_POLICY_HOOK_TIMEOUT_MARGIN_SECONDS;
+}

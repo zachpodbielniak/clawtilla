@@ -476,7 +476,9 @@ defaults:
 
     # How long an `ask` waits for a person before it is refused. The
     # decision is then settled as defaulted, so the inbox says nobody
-    # chose rather than that somebody said no.
+    # chose rather than that somebody said no. The Claude Code policy
+    # hook refuses on its own 30 seconds after it, and Claude Code is
+    # told to kill the hook 60 seconds after it.
     ask_timeout_seconds: 600
 
     # The decision model `review` asks: typesafe, ollama or laya (ai-glib's

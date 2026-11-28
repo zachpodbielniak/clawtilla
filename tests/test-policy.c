@@ -699,6 +699,87 @@ test_hook_reads_offline_only_when_rules_allow(void)
     g_assert_null(strstr(federated, "--offline-reads"));
 }
 
+/*
+ * The hook's own deadline and Claude Code's timeout, as rendered.
+ *
+ * Claude Code kills the hook at `timeout` and runs the tool after a
+ * killed hook unless `onFailure` says block, so the deadline the hook is
+ * given on its command line must fall before it -- for the default ask
+ * timeout and for a configured one -- and both must come from the one
+ * helper pair the daemon's ask timeout uses.
+ */
+static void
+check_rendered_clocks(const gchar *settings, gint configured)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GRegex) regex = g_regex_new("--deadline ([0-9]+)", 0, 0, NULL);
+    g_autoptr(GMatchInfo) match = NULL;
+    g_autofree gchar *digits = NULL;
+    JsonObject *root;
+    JsonArray *pre;
+    JsonObject *handler;
+    const gchar *command;
+    gint64 deadline;
+    gint64 timeout;
+
+    g_assert_true(json_parser_load_from_data(parser, settings, -1, &error));
+    g_assert_no_error(error);
+    root = json_node_get_object(json_parser_get_root(parser));
+    pre = json_object_get_array_member(json_object_get_object_member(root, "hooks"),
+                                       "PreToolUse");
+    handler = json_array_get_object_element(
+        json_object_get_array_member(json_array_get_object_element(pre, 0), "hooks"), 0);
+
+    command = json_object_get_string_member(handler, "command");
+    timeout = json_object_get_int_member(handler, "timeout");
+    g_assert_true(g_regex_match(regex, command, 0, &match));
+    digits = g_match_info_fetch(match, 1);
+    deadline = g_ascii_strtoll(digits, NULL, 10);
+
+    g_assert_cmpint(deadline, ==, clawt_policy_hook_deadline_seconds(configured));
+    g_assert_cmpint(timeout, ==, clawt_policy_hook_timeout_seconds(configured));
+    g_assert_cmpint(deadline, <, timeout);
+
+    /* Long enough for a person, and for the daemon's own refusal. */
+    g_assert_cmpint(deadline, >, clawt_policy_ask_timeout_seconds(configured) +
+                                 CLAWT_POLICY_DEFAULT_TICK_SECONDS);
+
+    /* A hook that fails anyway blocks the call instead of running it. */
+    g_assert_cmpstr(json_object_get_string_member(handler, "onFailure"), ==, "block");
+}
+
+static void
+test_hook_deadline_below_timeout(void)
+{
+    const gchar *agents =
+        "agents:\n"
+        "  - id: quick\n    policy:\n      rules: [\"exec=ask\"]\n"
+        "      ask_timeout_seconds: 1\n"
+        "  - id: plain\n    policy:\n      rules: [\"exec=ask\"]\n";
+    g_autofree gchar *quick = hook_command_for(agents, "quick");
+    g_autofree gchar *plain = hook_command_for(agents, "plain");
+    static const gint configured[] = { -5, 0, 1, 600, 86400, G_MAXINT - 1, G_MAXINT };
+    gsize i;
+
+    check_rendered_clocks(quick, 1);
+    check_rendered_clocks(plain, 0);
+
+    /* The documented defaults: 630 seconds to answer, killed at 660. */
+    g_assert_cmpint(clawt_policy_hook_deadline_seconds(0), ==, 630);
+    g_assert_cmpint(clawt_policy_hook_timeout_seconds(0), ==, 660);
+
+    /* The order holds everywhere, overflow included. */
+    for (i = 0; i < G_N_ELEMENTS(configured); i++) {
+        gint ask = clawt_policy_ask_timeout_seconds(configured[i]);
+
+        g_assert_cmpint(ask, >, 0);
+        g_assert_cmpint(clawt_policy_hook_deadline_seconds(configured[i]), >, ask);
+        g_assert_cmpint(clawt_policy_hook_deadline_seconds(configured[i]), <,
+                        clawt_policy_hook_timeout_seconds(configured[i]));
+    }
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -723,6 +804,7 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/daemon/agent-decision-defaults", test_agent_decision_defaults);
     g_test_add_func("/policy/daemon/hand-back", test_hand_back_refuses_and_files);
     g_test_add_func("/policy/hook-settings-follow-rules", test_hook_settings_follow_rules);
+    g_test_add_func("/policy/hook-deadline-below-timeout", test_hook_deadline_below_timeout);
 
     return g_test_run();
 }
