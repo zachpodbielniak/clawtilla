@@ -930,7 +930,8 @@ static const ClawtParamInfo wait_until_params[] = {
 	  "\"the deploy finishes\". It heads the notice you get and the "
 	  "\"Waiting for\" list your operator sees.", TRUE },
 	{ "kind", "string",
-	  "url, file, task, computer or command.", TRUE },
+	  "url, file, task, computer, command or condition. A leaf name is "
+	  "condition too.", TRUE },
 	{ "url", "string",
 	  "For url: the page, http or https on the public internet. Checked "
 	  "at most once a minute, without credentials; private and local "
@@ -952,6 +953,10 @@ static const ClawtParamInfo wait_until_params[] = {
 	  "For command: the program and its arguments, run on your computer "
 	  "once a minute. Not run through a shell -- use bash -c \"...\" for "
 	  "a pipe or a redirection.", FALSE },
+	{ "when", "object",
+	  "For condition: the condition tree, the same object a conditional "
+	  "routine stores. Omit it when kind names one leaf and the other "
+	  "arguments are that leaf's fields.", FALSE },
 	{ "exit_status", "integer",
 	  "For command: the exit status to wait for. Defaults to 0.", FALSE },
 	{ "hours", "integer",
@@ -1937,10 +1942,13 @@ static const ToolDefinition tools[] = {
      */
     TOOL("clawtilla_wait_until",
          "Have clawtilla tell you when something happens, instead of "
-         "checking yourself. Code checks the condition -- a URL's status "
-         "or text, a file in your workspace existing or changing, a task "
-         "settling, your computer answering, a command's exit status -- "
-         "and a pending wait costs nothing: no turns, no tokens, however "
+         "checking yourself. Code checks it -- a URL's status or text, a "
+         "file in your workspace existing or changing, a task settling, "
+         "your computer answering, a command's exit status, or a "
+         "condition tree (kind condition, or a when object: the same "
+         "tree a conditional routine uses, which costs no turn until it "
+         "holds) -- and a pending wait costs nothing: no turns, no "
+         "tokens, however "
          "long it runs. When it holds you get one notice in this "
          "conversation; if it has not held by its deadline (24 hours "
          "unless you say, at most 7 days) you get an expiry notice "

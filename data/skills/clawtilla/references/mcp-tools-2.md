@@ -42,7 +42,7 @@ fleet admin). Hand it work with `clawtilla_delegate`; reap it when done. See
 | `clawtilla_routine_test` | evaluate one conditional routine once; wakes nobody and queues no turn | id, when (optional tree, nothing saved) | routine-runner | read |
 | `clawtilla_routine_history` | recent checks, fires, and the suppress reason; does not evaluate | id*, limit | routine-runner | read |
 | `clawtilla_trigger_list` | triggers that can wake you (operator-made only) | -- | none | read |
-| `clawtilla_wait_until` | be told when a condition holds; a pending wait costs nothing | label*, kind* (url/file/task/computer/command), url, status, contains, path, changed, task_id, command, exit_status, hours, note, turn_room | waits | write |
+| `clawtilla_wait_until` | be told when something holds; a pending wait costs nothing. kind condition, or a when object, is a condition tree and costs no turn until it holds | label*, kind* (url/file/task/computer/command/condition), url, status, contains, path, changed, task_id, command, when, exit_status, hours, note, job, turn_room | waits | write |
 | `clawtilla_wait_list` | your pending waits and what the last check saw | -- | waits | read |
 | `clawtilla_wait_cancel` | stop a pending wait (no notice follows) | wait_id* | waits | delete |
 

@@ -159,6 +159,7 @@ Set: `clawtilla agent set <id> steer peers`.
 | `task` | `task_id` settles | 15 s |
 | `computer` | the agent's computer runs `true` | 60 s |
 | `command` | `command` on its computer exits `exit_status` (no shell syntax) | 60 s |
+| `condition` | `when` is a condition tree, the same one a conditional routine stores; or `kind` is a leaf name and the other arguments are that leaf's fields | 60 s |
 
 `label` in the operator's words, `hours` default 24, max 168, optional `note`. A pending wait costs nothing; the agent is woken once with a closed-exchange notice into the room it set it from. Limit `orchestration.max_waits_per_agent` (10; per agent `max_waits`). Files: `<state_dir>/waits/<id>.json`. Operator: `clawtilla wait list [agent]`, `clawtilla wait cancel <id>`. Prefer a wait over a routine that polls.
 
