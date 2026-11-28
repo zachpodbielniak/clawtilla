@@ -20,6 +20,7 @@
 #include "clawt-window-private.h"
 
 #include "../lrg/clawt-lrg-schedule-model.h"
+#include "../lrg/clawt-lrg-condition-model.h"
 
 /* A month cell shows this many cards, then "+N more". */
 #define MONTH_FIT (3)
@@ -58,6 +59,7 @@ static struct {
 	gboolean		filling;
 	gboolean		filters_ready;
 	JsonNode	       *cached;
+	GPtrArray	       *marks;
 } sched;
 
 static void load_schedule(ClawtWindow *self, gboolean allow_realign);
@@ -422,6 +424,25 @@ draw_month(ClawtWindow *self, GPtrArray *rows, const gchar *from)
 			gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
 			gtk_widget_add_css_class(heading, "heading");
 			gtk_box_append(GTK_BOX(cell), heading);
+			{
+				g_autofree gchar *ticks =
+					clawt_lrg_condition_marks_line(sched.marks,
+								       ymd);
+				GtkWidget *caption;
+
+				if (ticks != NULL) {
+					caption = gtk_label_new(ticks);
+					gtk_label_set_wrap(GTK_LABEL(caption),
+							   TRUE);
+					gtk_label_set_xalign(GTK_LABEL(caption),
+							     0.0f);
+					gtk_widget_add_css_class(caption,
+								 "caption");
+					gtk_widget_add_css_class(caption,
+								 "dim-label");
+					gtk_box_append(GTK_BOX(cell), caption);
+				}
+			}
 			gtk_widget_add_css_class(cell, "card");
 			gtk_widget_set_margin_top(cell, 2);
 			gtk_widget_set_margin_bottom(cell, 2);
@@ -464,25 +485,85 @@ draw_month(ClawtWindow *self, GPtrArray *rows, const gchar *from)
 }
 
 static void
+remember_day(GPtrArray *days, const gchar *day)
+{
+	guint i;
+
+	if (day == NULL || *day == '\0')
+		return;
+
+	for (i = 0; i < days->len; i++) {
+		if (g_strcmp0(g_ptr_array_index(days, i), day) == 0)
+			return;
+	}
+
+	g_ptr_array_add(days, g_strdup(day));
+}
+
+static gint
+day_order(gconstpointer left, gconstpointer right)
+{
+	const gchar *const *a = left;
+	const gchar *const *b = right;
+
+	return g_strcmp0(*a, *b);
+}
+
+static void
+append_ticks(const gchar *day)
+{
+	g_autofree gchar *ticks = clawt_lrg_condition_marks_line(sched.marks,
+								day);
+	GtkWidget *caption;
+
+	if (ticks == NULL)
+		return;
+
+	caption = gtk_label_new(ticks);
+	gtk_label_set_wrap(GTK_LABEL(caption), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(caption), 0.0f);
+	gtk_widget_add_css_class(caption, "caption");
+	gtk_widget_add_css_class(caption, "dim-label");
+	gtk_box_append(GTK_BOX(sched.list), caption);
+}
+
+static void
 draw_list(ClawtWindow *self, GPtrArray *rows)
 {
-	const gchar *last = NULL;
+	g_autoptr(GPtrArray) days = g_ptr_array_new_with_free_func(g_free);
 	guint i;
 
 	for (i = 0; i < rows->len; i++) {
 		const ClawtLrgSchedRow *row = g_ptr_array_index(rows, i);
 
-		if (g_strcmp0(row->day, last) != 0 && row->day != NULL) {
-			GtkWidget *heading = gtk_label_new(row->day);
+		remember_day(days, row->day);
+	}
 
-			gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
-			gtk_widget_add_css_class(heading, "heading");
-			gtk_widget_set_margin_top(heading, 8);
-			gtk_box_append(GTK_BOX(sched.list), heading);
-			last = row->day;
+	for (i = 0; sched.marks != NULL && i < sched.marks->len; i++) {
+		ClawtLrgCondMark *mark = g_ptr_array_index(sched.marks, i);
+
+		remember_day(days, mark->day);
+	}
+
+	g_ptr_array_sort(days, day_order);
+
+	for (i = 0; i < days->len; i++) {
+		const gchar *day = g_ptr_array_index(days, i);
+		GtkWidget *heading = gtk_label_new(day);
+		guint r;
+
+		gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
+		gtk_widget_add_css_class(heading, "heading");
+		gtk_widget_set_margin_top(heading, 8);
+		gtk_box_append(GTK_BOX(sched.list), heading);
+		append_ticks(day);
+
+		for (r = 0; r < rows->len; r++) {
+			const ClawtLrgSchedRow *row = g_ptr_array_index(rows, r);
+
+			if (g_strcmp0(row->day, day) == 0)
+				append_row(self, sched.list, row, FALSE);
 		}
-
-		append_row(self, sched.list, row, FALSE);
 	}
 
 	if (rows->len == 0) {
@@ -577,6 +658,55 @@ set_banner(const gchar *text)
 }
 
 static void
+collect_marks(ClawtWindow *self)
+{
+	g_autoptr(JsonNode) listed = NULL;
+	JsonObject *root;
+	JsonArray *routines;
+	const gchar *agent = selected_id(sched.agent, sched.agent_ids);
+	guint i;
+
+	g_clear_pointer(&sched.marks, g_ptr_array_unref);
+	sched.marks = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_lrg_condition_mark_free);
+	listed = clawt_window_request_quiet(self, "routine.list", NULL);
+	root = (listed != NULL) ? clawt_payload_of(listed) : NULL;
+	routines = (root != NULL && json_object_has_member(root, "routines"))
+		? json_object_get_array_member(root, "routines") : NULL;
+
+	for (i = 0; routines != NULL && i < json_array_get_length(routines);
+	     i++) {
+		JsonObject *routine = json_array_get_object_element(routines, i);
+		const gchar *id = clawt_json_string(routine, "id", NULL);
+		JsonObject *body;
+		JsonNode *node;
+		g_autoptr(JsonNode) history = NULL;
+		g_autoptr(GPtrArray) marks = NULL;
+
+		if (!clawt_lrg_condition_is_conditional(routine) || id == NULL)
+			continue;
+
+		if (agent != NULL && *agent != '\0' &&
+		    g_strcmp0(clawt_json_string(routine, "agent", ""),
+			      agent) != 0)
+			continue;
+
+		body = json_object_new();
+		json_object_set_string_member(body, "id", id);
+		json_object_set_int_member(body, "limit", 200);
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(node, body);
+		history = clawt_window_request_quiet(self, "routine.history",
+						     node);
+		marks = clawt_lrg_condition_marks(history, sched.zone_name, id);
+
+		while (marks->len > 0)
+			g_ptr_array_add(sched.marks,
+					g_ptr_array_steal_index(marks, 0));
+	}
+}
+
+static void
 load_schedule(ClawtWindow *self, gboolean allow_realign)
 {
 	g_autoptr(GError) error = NULL;
@@ -624,6 +754,7 @@ load_schedule(ClawtWindow *self, gboolean allow_realign)
 
 		set_banner(text);
 		g_clear_pointer(&sched.cached, json_node_unref);
+		g_clear_pointer(&sched.marks, g_ptr_array_unref);
 		draw_schedule(self);
 		return;
 	}
@@ -656,6 +787,7 @@ load_schedule(ClawtWindow *self, gboolean allow_realign)
 
 	g_clear_pointer(&sched.cached, json_node_unref);
 	sched.cached = g_steal_pointer(&reply);
+	collect_marks(self);
 	draw_schedule(self);
 }
 

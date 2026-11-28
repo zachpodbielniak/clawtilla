@@ -23,6 +23,8 @@
 
 #include "clawt-lrg.h"
 #include "clawt-lrg-work-model.h"
+#include "clawt-lrg-condition-model.h"
+#include "lrg-routine-builder.h"
 
 typedef struct {
     ClawtLrgApp *app;
@@ -717,10 +719,85 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
 
 /* ── The list ─────────────────────────────────────────────────────── */
 
+typedef struct {
+    ClawtLrgApp *app;
+    LrgDialog   *dialog;
+} RoutinePick;
+
+static void
+on_pick_simple(LrgButton *button, gpointer user_data)
+{
+    RoutinePick *pick = user_data;
+    ClawtLrgApp *app = pick->app;
+    LrgDialog *dialog = pick->dialog;
+
+    (void)button;
+
+    if (dialog != NULL)
+        lrg_dialog_close(dialog);
+
+    open_editor(app, NULL);
+}
+
+static void
+on_pick_conditional(LrgButton *button, gpointer user_data)
+{
+    RoutinePick *pick = user_data;
+    ClawtLrgApp *app = pick->app;
+    LrgDialog *dialog = pick->dialog;
+
+    (void)button;
+
+    if (dialog != NULL)
+        lrg_dialog_close(dialog);
+
+    clawt_lrg_open_conditional(app, NULL);
+}
+
+static gboolean
+on_pick_cancel(ClawtLrgApp *app, LrgDialog *dialog, gint response,
+               gpointer user_data)
+{
+    (void)app;
+    (void)dialog;
+    (void)response;
+    (void)user_data;
+
+    return TRUE;
+}
+
 static void
 on_new_clicked(LrgButton *button, gpointer user_data)
 {
-    open_editor(user_data, NULL);
+    RoutinePick *pick = g_new0(RoutinePick, 1);
+    LrgWidget *box = clawt_lrg_vbox(8.0f);
+    LrgDialog *dialog;
+
+    (void)button;
+    pick->app = user_data;
+    clawt_lrg_take(box, clawt_lrg_paragraph(
+        "Simple is today's form. Conditional is checked on a schedule "
+        "and runs only when the condition holds.",
+        "muted"));
+    clawt_lrg_take(box, clawt_lrg_button("Simple", "primary",
+                                         G_CALLBACK(on_pick_simple), pick));
+    clawt_lrg_take(box, clawt_lrg_button("Conditional", NULL,
+                                         G_CALLBACK(on_pick_conditional),
+                                         pick));
+    dialog = clawt_lrg_dialog(pick->app, "New routine", NULL, box, "Cancel",
+                              FALSE, on_pick_cancel, pick, g_free);
+    pick->dialog = dialog;
+    g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&pick->dialog);
+    g_object_unref(dialog);
+}
+
+static void
+open_routine(ClawtLrgApp *app, JsonObject *routine)
+{
+    if (clawt_lrg_condition_is_conditional(routine))
+        clawt_lrg_open_conditional(app, routine);
+    else
+        open_editor(app, routine);
 }
 
 static void
@@ -728,8 +805,10 @@ on_edit_clicked(LrgButton *button, gpointer user_data)
 {
     JsonObject *routine = g_object_get_data(G_OBJECT(button), "routine");
 
+    (void)user_data;
+
     if (routine != NULL)
-        open_editor(routines.app, routine);
+        open_routine(routines.app, routine);
 }
 
 static void
@@ -754,7 +833,7 @@ on_edit_found(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         JsonObject *routine = json_array_get_object_element(items, i);
 
         if (g_strcmp0(clawt_ipc_payload_string(routine, "id"), id) == 0) {
-            open_editor(app, routine);
+            open_routine(app, routine);
             return;
         }
     }
@@ -823,14 +902,51 @@ on_row_run_clicked(LrgButton *button, gpointer user_data)
         run_routine(routines.app, id);
 }
 
+typedef struct {
+    guint      seq;
+    LrgWidget *line;
+} HistSlot;
+
+static void
+hist_slot_free(gpointer data)
+{
+    HistSlot *slot = data;
+
+    if (slot->line != NULL)
+        g_object_remove_weak_pointer(G_OBJECT(slot->line),
+                                      (gpointer *)&slot->line);
+
+    g_free(slot);
+}
+
+static void
+on_list_history(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                gpointer user_data)
+{
+    HistSlot *slot = user_data;
+    g_autofree gchar *line = NULL;
+
+    (void)error;
+
+    if (slot->seq != routines.seq || slot->line == NULL)
+        return;
+
+    line = clawt_lrg_condition_list_line(reply);
+    clawt_lrg_paragraph_set_text(slot->line, line);
+    clawt_lrg_app_wake(app);
+}
+
 static LrgWidget *
-routine_card(ClawtLrgApp *app, JsonObject *routine, gint64 now_us)
+routine_card(ClawtLrgApp *app, JsonObject *routine, gint64 now_us, guint seq)
 {
     const gchar *agent = clawt_ipc_payload_string(routine, "agent");
     const gchar *detail = clawt_ipc_payload_string(routine, "last_detail");
+    const gchar *kind = clawt_lrg_condition_is_conditional(routine)
+        ? "conditional" : "simple";
     g_autofree gchar *when = clawt_lrg_routine_when(routine);
     g_autofree gchar *subtitle = g_strdup_printf(
-        "%s \342\200\224 %s", (agent != NULL) ? agent : "?", when);
+        "%s \342\200\224 %s \342\200\224 %s", kind,
+        (agent != NULL) ? agent : "?", when);
     const gchar *tone = NULL;
     g_autofree gchar *last = clawt_lrg_routine_last_run(routine, now_us,
                                                         &tone);
@@ -872,6 +988,25 @@ routine_card(ClawtLrgApp *app, JsonObject *routine, gint64 now_us)
     clawt_lrg_row_add_suffix(row, edit);
 
     clawt_lrg_take(body, row);
+
+    if (clawt_lrg_condition_is_conditional(routine)) {
+        const gchar *id = clawt_ipc_payload_string(routine, "id");
+        LrgWidget *line = clawt_lrg_paragraph("check never, fire never",
+                                              "muted");
+        HistSlot *slot = g_new0(HistSlot, 1);
+        JsonObject *ask = json_object_new();
+        JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+
+        clawt_lrg_take(body, line);
+        slot->seq = seq;
+        slot->line = line;
+        g_object_add_weak_pointer(G_OBJECT(line), (gpointer *)&slot->line);
+        json_object_set_string_member(ask, "id", id != NULL ? id : "");
+        json_object_set_int_member(ask, "limit", 200);
+        json_node_take_object(node, ask);
+        clawt_lrg_request(app, "routine.history", node, CLAWT_LRG_QUIET,
+                          on_list_history, slot, hist_slot_free);
+    }
 
     /* what the last run said about itself -- a failure's reason */
     if (detail != NULL && *detail != '\0')
@@ -951,7 +1086,7 @@ on_routines(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         if (routine == NULL)
             continue;
 
-        card = routine_card(app, routine, now_us);
+        card = routine_card(app, routine, now_us, seq);
         clawt_lrg_appear(app, card, i);
         clawt_lrg_take(routines.list, card);
     }
@@ -966,6 +1101,12 @@ refresh_list(ClawtLrgApp *app, ClawtLrgRequestFlags flags)
     routines.seq++;
     clawt_lrg_request(app, "routine.list", NULL, flags, on_routines,
                       GUINT_TO_POINTER(routines.seq), NULL);
+}
+
+void
+clawt_lrg_routines_refresh(ClawtLrgApp *app)
+{
+    refresh_list(app, CLAWT_LRG_QUIET);
 }
 
 /* ── The page ─────────────────────────────────────────────────────── */

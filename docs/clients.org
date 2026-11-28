@@ -2154,6 +2154,21 @@ Commands, regexes, URLs, paths and a check's output are untrusted text.  Text go
 
 ~routine.test~ and ~routine.history~ are the same IPC verbs the CLI and the MCP tools use (see [[file:ipc-protocol.org][ipc-protocol.org]]); the web client adds no verb.
 
+*** The GTK and lrg conditional routine builder
+
+New routine asks first. *Simple* opens the form that was already there, unchanged. *Conditional* ("checked on a schedule, runs only when…") opens the builder. Editing a routine whose ~kind~ is ~conditional~ opens the same builder; a simple routine still opens the simple editor. Code: ~clients/gtk/gtk-routine-builder.c~ and ~clients/lrg/lrg-routine-builder.c~. The rows, the YAML round trip and the validation line are ~clients/lrg/lrg-condition-model.c~ (and ~clients/lrg/clawt-lrg-condition-model.h~), which GTK links and ~tests/test-lrg-models-condition.c~ feeds. The web builder above is a separate page and is not this one.
+
+- *Cadence.* The schedule, at, weekday and cron, plus ~every~ (30s, 5m, 1h, 2d, or a bare number of seconds). A non-empty ~every~ is the check clock. An empty one uses the schedule. Catch-up does not apply to a conditional check.
+- *The tree.* A row is all, any, not, or a leaf. The kind picker shows that kind's fields: an agent, a connector, a command, a crispy snippet, a URL, a regex, and the rest of the leaf's keys. all and any nest. not wraps one child. Each leaf has *for N checks*. A command and a snippet are a monospace editor (GTK: a ~GtkTextView~; lrg: ~clawt_lrg_editor()~). GtkSourceView is not a dependency, so GTK does not highlight.
+- *Firing.* ~on_change~ or ~while_true~, cooldown, max runs a day, once, expires, and the error limit. Then the instructions.
+- *Test now* sends the unsaved tree to ~routine.test~ and prints each leaf's result and value. It does not save and it does not wake anyone.
+- *Checks* reads ~routine.history~ (newest 200) for a saved routine and prints one line per check, oldest first. A routine that has not been saved yet has nothing to read.
+- *YAML.* GTK keeps a form page and a YAML page of the whole routine. Switching serialises or parses through the engine (~clawt_condition_mapping_to_yaml()~ / ~clawt_condition_mapping_from_yaml()~, then the condition's own parse and validate). lrg stacks both and converts with *Form to YAML* and *YAML to form*. The web builder's YAML is the ~when~ tree only; these two are the whole routine on purpose.
+- *The list.* A row says simple or conditional, then the agent and when. A conditional row also says the last check, its result and value, and the last fire, from ~routine.history~ (newest 200). No history yet is "check never, fire never".
+- *The Schedule page* draws the same checks on top of the occurrence cards: a small tick per check and a distinct fire marker, in the daemon's zone. A day that only has checks still gets a heading. The marks come from ~routine.history~, not from ~routine.occurrences~.
+
+lrg leaves out the live agent and connector pickers (those fields are text entries) and the page switcher (two buttons instead). It has the same tree, the same firing policy, Test now, and the same YAML round trip.
+
 *** The Schedule page: what the daemon gives a client (since 0.78.0)
 
 The Schedule page -- Day, Week and Month views of the fleet's routines, with an *Upcoming runs* panel (VENTURE #35) -- draws two frames and works nothing out itself.  The fields are in [[file:ipc-protocol.org][ipc-protocol.org]] under ~routine.occurrences~; this is how a client is meant to use them, so GTK, web and lrg draw one calendar.

@@ -59,6 +59,19 @@ A section's tab shows the sum of its pages' badges (Decisions waiting surface on
 
 Appearance is per client machine, not in the fleet config: `$XDG_CONFIG_HOME/clawtilla/appearance.yaml`, shared by gtk and lrg (lrg also reads its own `lrg_*` keys: motion, material, background, accent, scale).
 
+## Conditional routines (GTK and lrg)
+
+New routine asks Simple or Conditional. Simple is the existing editor. Conditional is `clients/gtk/gtk-routine-builder.c` and `clients/lrg/lrg-routine-builder.c`. Rows, YAML and the validation line are `clients/lrg/lrg-condition-model.c` (`tests/test-lrg-models-condition.c`). The web builder is separate (`clients/web/web-routine-builder.c`) and its YAML is the `when` tree only; GTK and lrg round-trip the whole routine through `clawt_condition_mapping_to_yaml()` / `clawt_condition_mapping_from_yaml()`.
+
+- Cadence: schedule keys plus `every`. A non-empty `every` is the check clock.
+- Rows: all / any / not, nested, a not toggle, for-N on a leaf, and a kind picker that shows that kind's fields.
+- Firing: `on_change` or `while_true`, cooldown, max runs a day, once, expires.
+- Test now calls `routine.test` on the unsaved tree and shows each leaf. It never wakes anyone.
+- The routine list shows kind, last check, result, value and last fire from `routine.history`. Editing a conditional routine opens this builder.
+- The Schedule page draws check ticks and fire markers from `routine.history`, including days with no occurrence card.
+
+lrg leaves out live agent and connector pickers (plain entries) and GTK's form/YAML stack (two convert buttons). GTK uses a monospace `GtkTextView`, not GtkSourceView. lrg uses `clawt_lrg_editor()`.
+
 ## Parity rule
 
 A capability added to one graphical client must exist in all three (gtk, web, lrg). `make parity` (also run by `make docs-check` and `make test`) compares five layers: IPC frame kinds sent, slash commands answered, library enumerations walked, library vocabulary spelled out, and declared affordances (a marker per client). It cannot see a frame kind built with `g_strconcat()` (write kinds as literals) nor a feature nobody declared. Deliberate exceptions live in the map in `tools/clawt-client-parity.sh`, each with a reason. Rules both clients apply belong in libclawt (e.g. `clawt_unread_should_count()`, `clawt_ipc_reply_refusal_text()`), not in a client.

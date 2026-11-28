@@ -185,6 +185,38 @@ gchar *clawt_condition_to_yaml(ClawtCondition  *self,
                                GError         **error);
 
 /**
+ * clawt_condition_mapping_to_yaml:
+ * @node: a JSON object
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Writes one mapping with the same YAML generator a condition tree
+ * uses, and the same quoting: a string YAML would read back as a
+ * boolean or a number (`true`, `no`, `42`, `1.0`) is written quoted.
+ * A client editing a routine as YAML calls this rather than keeping a
+ * writer of its own, so the document and the tree cannot drift into
+ * two dialects.
+ *
+ * Returns: (transfer full) (nullable): the YAML text
+ */
+gchar *clawt_condition_mapping_to_yaml(JsonNode  *node,
+                                       GError   **error);
+
+/**
+ * clawt_condition_mapping_from_yaml:
+ * @yaml: a YAML mapping
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Reads one mapping with the same parser a condition tree uses. A
+ * quoted or block scalar stays a string; a plain scalar is what YAML
+ * says it is. The `when` member is not judged here: the caller parses
+ * that with clawt_condition_parse_json().
+ *
+ * Returns: (transfer full) (nullable): a JSON object
+ */
+JsonNode *clawt_condition_mapping_from_yaml(const gchar  *yaml,
+                                            GError      **error);
+
+/**
  * clawt_condition_validate:
  * @self: a #ClawtCondition
  * @path: the path of the root, usually `when`

@@ -14,6 +14,7 @@
 
 #include "clawt-lrg.h"
 #include "clawt-lrg-schedule-model.h"
+#include "clawt-lrg-condition-model.h"
 
 #define MONTH_FIT (3)
 
@@ -43,7 +44,9 @@ static struct {
 	gboolean		filling;
 	gboolean		filters_ready;
 	guint			seq;
+	guint			hist_left;
 	JsonNode	       *cached;
+	GPtrArray	       *marks;
 } sched;
 
 static void ask(ClawtLrgApp *app, gboolean allow_realign);
@@ -269,6 +272,31 @@ noon_of(const gchar *ymd)
 }
 
 static void
+remember_day(GPtrArray *days, const gchar *day)
+{
+	guint i;
+
+	if (day == NULL || *day == '\0')
+		return;
+
+	for (i = 0; i < days->len; i++) {
+		if (g_strcmp0(g_ptr_array_index(days, i), day) == 0)
+			return;
+	}
+
+	g_ptr_array_add(days, g_strdup(day));
+}
+
+static gint
+day_order(gconstpointer left, gconstpointer right)
+{
+	const gchar *const *a = left;
+	const gchar *const *b = right;
+
+	return g_strcmp0(*a, *b);
+}
+
+static void
 rows_for_day(GPtrArray *rows, const gchar *day, GPtrArray *out)
 {
 	guint i;
@@ -308,6 +336,18 @@ draw_month(ClawtLrgApp *app, GPtrArray *rows, const gchar *from)
 			ymd = g_date_time_format(day, "%Y-%m-%d");
 			num = g_date_time_format(day, "%-d");
 			clawt_lrg_take(cell, clawt_lrg_label(num, "heading"));
+
+			{
+				g_autofree gchar *ticks =
+					clawt_lrg_condition_marks_line(sched.marks,
+								       ymd);
+
+				if (ticks != NULL)
+					clawt_lrg_take(cell, clawt_lrg_label(
+								       ticks,
+								       "muted"));
+			}
+
 			rows_for_day(rows, ymd, mine);
 			more_key = g_strdup_printf("more\t%s", ymd);
 			shown = mine->len;
@@ -342,22 +382,45 @@ draw_month(ClawtLrgApp *app, GPtrArray *rows, const gchar *from)
 static void
 draw_list(ClawtLrgApp *app, GPtrArray *rows)
 {
-	const gchar *last = NULL;
+	g_autoptr(GPtrArray) days = g_ptr_array_new_with_free_func(g_free);
 	guint i;
 
 	for (i = 0; i < rows->len; i++) {
 		const ClawtLrgSchedRow *row = g_ptr_array_index(rows, i);
 
-		if (g_strcmp0(row->day, last) != 0 && row->day != NULL) {
-			clawt_lrg_take(sched.list,
-				       clawt_lrg_section(row->day));
-			last = row->day;
-		}
-
-		append_row(app, sched.list, row);
+		remember_day(days, row->day);
 	}
 
-	if (rows->len == 0)
+	for (i = 0; sched.marks != NULL && i < sched.marks->len; i++) {
+		ClawtLrgCondMark *mark = g_ptr_array_index(sched.marks, i);
+
+		remember_day(days, mark->day);
+	}
+
+	g_ptr_array_sort(days, day_order);
+
+	for (i = 0; i < days->len; i++) {
+		const gchar *day = g_ptr_array_index(days, i);
+		g_autofree gchar *ticks = clawt_lrg_condition_marks_line(
+			sched.marks, day);
+		guint r;
+
+		clawt_lrg_take(sched.list, clawt_lrg_section(day));
+
+		if (ticks != NULL)
+			clawt_lrg_take(sched.list,
+				       clawt_lrg_paragraph(ticks, "muted"));
+
+		for (r = 0; r < rows->len; r++) {
+			const ClawtLrgSchedRow *row = g_ptr_array_index(rows,
+									 r);
+
+			if (g_strcmp0(row->day, day) == 0)
+				append_row(app, sched.list, row);
+		}
+	}
+
+	if (days->len == 0)
 		clawt_lrg_take(sched.list,
 			       clawt_lrg_empty_state("Nothing in this window",
 						     "This range has no runs."));
@@ -424,6 +487,125 @@ set_banner(const gchar *text)
 	clawt_lrg_paragraph_set_text(sched.banner, text != NULL ? text : "");
 }
 
+typedef struct {
+	guint  token;
+	gchar *id;
+} MarkAsk;
+
+static void
+mark_ask_free(gpointer data)
+{
+	MarkAsk *ask = data;
+
+	g_free(ask->id);
+	g_free(ask);
+}
+
+static void begin_marks(ClawtLrgApp *app, guint token);
+
+static void
+on_mark_one(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+	    gpointer user_data)
+{
+	MarkAsk *ask = user_data;
+	g_autoptr(GPtrArray) marks = NULL;
+
+	(void)error;
+
+	if (ask->token != sched.seq || sched.list == NULL)
+		return;
+
+	marks = clawt_lrg_condition_marks(reply, sched.zone_name, ask->id);
+
+	while (marks->len > 0)
+		g_ptr_array_add(sched.marks,
+				g_ptr_array_steal_index(marks, 0));
+
+	if (sched.hist_left > 0)
+		sched.hist_left--;
+
+	if (sched.hist_left == 0)
+		draw(app);
+}
+
+static void
+on_mark_list(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+	     gpointer user_data)
+{
+	guint token = GPOINTER_TO_UINT(user_data);
+	JsonObject *root = clawt_ipc_reply_object(reply);
+	JsonArray *routines;
+	const gchar *agent = filter_id(sched.agent);
+	guint i;
+
+	(void)error;
+
+	if (token != sched.seq || sched.list == NULL)
+		return;
+
+	routines = (root != NULL && json_object_has_member(root, "routines"))
+		? json_object_get_array_member(root, "routines") : NULL;
+	sched.hist_left = 0;
+
+	for (i = 0; routines != NULL && i < json_array_get_length(routines);
+	     i++) {
+		JsonObject *routine = json_array_get_object_element(routines,
+								     i);
+		const gchar *id = clawt_ipc_payload_string(routine, "id");
+		const gchar *owner = clawt_ipc_payload_string(routine, "agent");
+
+		if (!clawt_lrg_condition_is_conditional(routine) || id == NULL)
+			continue;
+
+		if (agent != NULL && g_strcmp0(owner, agent) != 0)
+			continue;
+
+		sched.hist_left++;
+	}
+
+	if (sched.hist_left == 0)
+		return;
+
+	for (i = 0; routines != NULL && i < json_array_get_length(routines);
+	     i++) {
+		JsonObject *routine = json_array_get_object_element(routines,
+								     i);
+		const gchar *id = clawt_ipc_payload_string(routine, "id");
+		const gchar *owner = clawt_ipc_payload_string(routine, "agent");
+		JsonObject *body;
+		JsonNode *node;
+		MarkAsk *ask;
+
+		if (!clawt_lrg_condition_is_conditional(routine) || id == NULL)
+			continue;
+
+		if (agent != NULL && g_strcmp0(owner, agent) != 0)
+			continue;
+
+		body = json_object_new();
+		json_object_set_string_member(body, "id", id);
+		json_object_set_int_member(body, "limit", 200);
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(node, body);
+		ask = g_new0(MarkAsk, 1);
+		ask->token = token;
+		ask->id = g_strdup(id);
+		clawt_lrg_request(app, "routine.history", node, CLAWT_LRG_QUIET,
+				  on_mark_one, ask, mark_ask_free);
+	}
+}
+
+static void
+begin_marks(ClawtLrgApp *app, guint token)
+{
+	g_clear_pointer(&sched.marks, g_ptr_array_unref);
+	sched.marks = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_lrg_condition_mark_free);
+	sched.hist_left = 0;
+	clawt_lrg_request(app, "routine.list", NULL, CLAWT_LRG_QUIET,
+			  on_mark_list, GUINT_TO_POINTER(token), NULL);
+}
+
 static void
 on_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 	 gpointer user_data)
@@ -442,6 +624,7 @@ on_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
 		set_banner(text);
 		g_clear_pointer(&sched.cached, json_node_unref);
+		g_clear_pointer(&sched.marks, g_ptr_array_unref);
 		draw(app);
 		return;
 	}
@@ -475,6 +658,7 @@ on_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 	g_clear_pointer(&sched.cached, json_node_unref);
 	sched.cached = json_node_ref(reply);
 	draw(app);
+	begin_marks(app, token);
 }
 
 static void

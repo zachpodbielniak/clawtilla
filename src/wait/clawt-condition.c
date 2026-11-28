@@ -695,6 +695,69 @@ clawt_condition_to_yaml(ClawtCondition *self, GError **error)
 	return yaml_generator_to_data(generator, NULL, error);
 }
 
+gchar *
+clawt_condition_mapping_to_yaml(JsonNode *node, GError **error)
+{
+	g_autoptr(YamlNode) yaml = NULL;
+	g_autoptr(YamlGenerator) generator = NULL;
+
+	if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "a routine document is a mapping");
+		return NULL;
+	}
+
+	/*
+	 * Same converter as the tree.  yaml_node_from_json_node() would
+	 * write the string "true" as a plain scalar, and the load would
+	 * read a boolean.
+	 */
+	yaml = clawt_config_yaml_from_json(node);
+	generator = yaml_generator_new();
+	yaml_generator_set_root(generator, yaml);
+
+	return yaml_generator_to_data(generator, NULL, error);
+}
+
+JsonNode *
+clawt_condition_mapping_from_yaml(const gchar *yaml, GError **error)
+{
+	g_autoptr(YamlParser) parser = NULL;
+	JsonNode *json;
+	YamlNode *root;
+
+	if (yaml == NULL || *yaml == '\0') {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "a routine document is a mapping");
+		return NULL;
+	}
+
+	parser = yaml_parser_new();
+
+	if (!yaml_parser_load_from_data(parser, yaml, -1, error))
+		return NULL;
+
+	root = yaml_parser_get_root(parser);
+
+	if (root == NULL ||
+	    yaml_node_get_node_type(root) != YAML_NODE_MAPPING) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "a routine document is a mapping");
+		return NULL;
+	}
+
+	json = clawt_config_json_from_yaml(root);
+
+	if (json == NULL || !JSON_NODE_HOLDS_OBJECT(json)) {
+		g_clear_pointer(&json, json_node_unref);
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "a routine document is a mapping");
+		return NULL;
+	}
+
+	return json;
+}
+
 ClawtCondition *
 clawt_condition_from_routine(ClawtRoutine *routine, GError **error)
 {

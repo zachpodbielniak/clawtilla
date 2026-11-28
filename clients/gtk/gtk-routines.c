@@ -14,6 +14,9 @@
  */
 
 #include "clawt-window-private.h"
+#include "gtk-routine-builder.h"
+
+#include "../lrg/clawt-lrg-condition-model.h"
 
 /* ── Routines ────────────────────────────────────────────────────── */
 
@@ -760,11 +763,64 @@ on_routine_turn_on(
 }
 
 static void
+on_pick_simple(GtkButton *button, gpointer user_data)
+{
+	GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button),
+						    ADW_TYPE_DIALOG);
+
+	if (dialog != NULL)
+		adw_dialog_close(ADW_DIALOG(dialog));
+
+	open_routine_editor(user_data, NULL);
+}
+
+static void
+on_pick_conditional(GtkButton *button, gpointer user_data)
+{
+	GtkWidget *dialog = gtk_widget_get_ancestor(GTK_WIDGET(button),
+						    ADW_TYPE_DIALOG);
+
+	if (dialog != NULL)
+		adw_dialog_close(ADW_DIALOG(dialog));
+
+	clawt_gtk_open_conditional_routine(user_data, NULL);
+}
+
+void
+clawt_gtk_choose_new_routine(ClawtWindow *self)
+{
+	AdwDialog *window = adw_dialog_new();
+	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+	GtkWidget *simple = gtk_button_new_with_label("Simple");
+	GtkWidget *conditional = gtk_button_new_with_label("Conditional");
+	GtkWidget *note = gtk_label_new(
+		"Conditional: checked on a schedule, runs only when the "
+		"condition holds.");
+
+	adw_dialog_set_title(window, "New routine");
+	adw_dialog_set_content_width(window, 440);
+	gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+	gtk_widget_add_css_class(simple, "suggested-action");
+	g_signal_connect(simple, "clicked", G_CALLBACK(on_pick_simple), self);
+	g_signal_connect(conditional, "clicked",
+			 G_CALLBACK(on_pick_conditional), self);
+	gtk_widget_set_margin_top(box, 12);
+	gtk_widget_set_margin_bottom(box, 12);
+	gtk_widget_set_margin_start(box, 12);
+	gtk_widget_set_margin_end(box, 12);
+	gtk_box_append(GTK_BOX(box), note);
+	gtk_box_append(GTK_BOX(box), simple);
+	gtk_box_append(GTK_BOX(box), conditional);
+	adw_dialog_set_child(window, box);
+	adw_dialog_present(window, GTK_WIDGET(self));
+}
+
+static void
 on_add_routine(GtkButton *button, gpointer user_data)
 {
     (void)button;
 
-    open_routine_editor(user_data, NULL);
+    clawt_gtk_choose_new_routine(user_data);
 }
 
 static void
@@ -783,7 +839,10 @@ on_routine_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
     if (routine == NULL)
         return;
 
-    open_routine_editor(self, routine);
+    if (clawt_lrg_condition_is_conditional(routine))
+        clawt_gtk_open_conditional_routine(self, routine);
+    else
+        open_routine_editor(self, routine);
 }
 
 void
@@ -810,7 +869,10 @@ clawt_gtk_edit_routine(ClawtWindow *self, const gchar *id)
         JsonObject *routine = json_array_get_object_element(routines, i);
 
         if (g_strcmp0(clawt_json_string(routine, "id", NULL), id) == 0) {
-            open_routine_editor(self, routine);
+            if (clawt_lrg_condition_is_conditional(routine))
+                clawt_gtk_open_conditional_routine(self, routine);
+            else
+                open_routine_editor(self, routine);
             return;
         }
     }
@@ -891,14 +953,38 @@ clawt_gtk_refresh_routines(ClawtWindow *self)
                 when = g_strdup("off");
             }
 
-            subtitle = g_strdup_printf(
-                "%s \342\200\224 %s%s%s",
-                clawt_json_string(routine, "agent", "?"), when,
-                g_strcmp0(clawt_json_string(routine, "last_state", "never"),
-                          "never") == 0 ? "" : ", last run ",
-                g_strcmp0(clawt_json_string(routine, "last_state", "never"),
-                          "never") == 0
-                    ? "" : clawt_json_string(routine, "last_state", ""));
+            {
+                const gchar *kind = clawt_json_string(routine, "kind",
+                                                     "simple");
+                g_autofree gchar *check = NULL;
+
+                if (clawt_lrg_condition_is_conditional(routine)) {
+                    JsonObject *body = json_object_new();
+                    JsonNode *node;
+                    g_autoptr(JsonNode) history = NULL;
+
+                    json_object_set_string_member(
+                        body, "id", clawt_json_string(routine, "id", ""));
+                    json_object_set_int_member(body, "limit", 200);
+                    node = json_node_new(JSON_NODE_OBJECT);
+                    json_node_take_object(node, body);
+                    history = clawt_window_request_quiet(self, "routine.history",
+                                                         node);
+                    check = clawt_lrg_condition_list_line(history);
+                }
+
+                subtitle = g_strdup_printf(
+                    "%s \342\200\224 %s \342\200\224 %s%s%s%s%s",
+                    kind,
+                    clawt_json_string(routine, "agent", "?"), when,
+                    check != NULL ? " \342\200\224 " : "",
+                    check != NULL ? check : "",
+                    g_strcmp0(clawt_json_string(routine, "last_state", "never"),
+                              "never") == 0 ? "" : ", last run ",
+                    g_strcmp0(clawt_json_string(routine, "last_state", "never"),
+                              "never") == 0
+                        ? "" : clawt_json_string(routine, "last_state", ""));
+            }
 
             adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row),
                                                FALSE);
