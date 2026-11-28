@@ -13,6 +13,7 @@
 #include "interfaces/clawt-tool-provider.h"
 #include "plugin/clawt-param-info.h"
 #include "wait/clawt-wait-manager.h"
+#include "wait/clawt-condition-private.h"
 #include "clawt-net.h"
 
 #include <string.h>
@@ -5610,6 +5611,116 @@ format_routine_history(JsonObject *reply)
     return g_string_free(out, FALSE);
 }
 
+static gchar *wait_exec_refusal(ClawtMcpTools *self,
+                                const gchar   *agent_id,
+                                ClawtAgent    *agent);
+
+/*
+ * command, script_file and crispy leaves already saved on @agent_id,
+ * skipping @exclude_id.  git is not in this sum: a saved routine still
+ * counts with clawt_condition_count_exec_leaves(), and that counter
+ * does not include git yet.  The unsaved tree counts its own git leaf,
+ * so a wait cannot hide one.
+ */
+static guint
+saved_exec_leaves(ClawtConfig *config, const gchar *agent_id,
+                  const gchar *exclude_id)
+{
+    GPtrArray *routines;
+    guint others = 0;
+    guint i;
+
+    if (config == NULL || agent_id == NULL)
+        return 0;
+
+    routines = clawt_config_get_routines(config);
+
+    for (i = 0; routines != NULL && i < routines->len; i++) {
+        ClawtRoutine *other = g_ptr_array_index(routines, i);
+        g_autoptr(ClawtCondition) theirs = NULL;
+
+        if (g_strcmp0(clawt_routine_get_id(other), exclude_id) == 0 ||
+            g_strcmp0(clawt_routine_get_string(other, "agent"),
+                      agent_id) != 0)
+            continue;
+
+        theirs = clawt_condition_from_routine(other, NULL);
+        others += clawt_condition_count_exec_leaves(theirs);
+    }
+
+    return others;
+}
+
+/*
+ * A condition wait, and a routine.test of a tree the caller just handed
+ * over.  A leaf that starts a process is the same act as
+ * clawtilla_computer_exec, refused with that wait's sentence, and it
+ * counts against the same tools.condition_exec_limit as the agent's
+ * saved routines.  The limit is summed with those routines because a
+ * wait repeats and a one-shot test must not be a way around a full
+ * budget.  -1 is no limit.  @exclude_id is a saved routine whose tree
+ * this check replaces, so its old leaves are not counted twice.
+ */
+static gchar *
+unsaved_process_refusal(ClawtMcpTools  *self,
+                        const gchar    *agent_id,
+                        ClawtCondition *tree,
+                        const gchar    *limit_agent_id,
+                        const gchar    *exclude_id)
+{
+    guint mine;
+    guint others;
+    gint64 limit;
+    ClawtAgent *agent;
+    ClawtConfig *config;
+    ClawtAgentConfig *limit_cfg;
+    gchar *refusal;
+
+    mine = clawt_condition_count_process_leaves(tree);
+
+    if (mine == 0)
+        return NULL;
+
+    agent = (self->agents != NULL)
+            ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+
+    if (agent == NULL)
+        return g_strdup("You have no computer, so there is nothing for a "
+                        "computer or command wait to check.");
+
+    refusal = wait_exec_refusal(self, agent_id, agent);
+
+    if (refusal != NULL)
+        return refusal;
+
+    config = tools_config(self);
+    limit_cfg = (config != NULL && limit_agent_id != NULL)
+                ? clawt_config_get_agent(config, limit_agent_id) : NULL;
+
+    if (limit_cfg == NULL)
+        return NULL;
+
+    limit = clawt_agent_config_get_int(limit_cfg,
+                                       "tools.condition_exec_limit");
+
+    if (limit < 0)
+        return NULL;
+
+    others = saved_exec_leaves(config, limit_agent_id, exclude_id);
+
+    if ((gint64)(mine + others) <= limit)
+        return NULL;
+
+    return g_strdup_printf(
+        "tools.condition_exec_limit allows %" G_GINT64_FORMAT
+        " command, script_file, git and crispy leaves, and this check "
+        "has %u plus %u in %s's other routines. A condition wait "
+        "repeats, and a routine.test of an unsaved tree uses the same "
+        "budget, so neither is a way around a full one.",
+        limit, mine, others,
+        limit_agent_id != NULL ? limit_agent_id : "this agent");
+}
+
 /*
  * What clawtilla_routine_test checks before anything is evaluated, for
  * both routes: the synchronous one below and the deferred one
@@ -5665,6 +5776,33 @@ routine_test_refusal(ClawtMcpTools *self, const gchar *agent_id,
 
         if (!has_when && !clawt_routine_has_key(routine, "when"))
             return g_strdup_printf("%s has no condition.", id);
+    }
+
+    /*
+     * An unsaved tree (the caller passed `when`) can start a process
+     * the saved-routine check never saw.  Permission is the caller's.
+     * The limit is the agent the tree will run as: the routine's agent
+     * when one is being overridden, otherwise the caller.
+     */
+    if (has_when) {
+        const gchar *limit_agent = agent_id;
+        const gchar *exclude = NULL;
+        gchar *process;
+
+        if (routine != NULL) {
+            const gchar *owner = clawt_routine_get_string(routine, "agent");
+
+            if (owner != NULL && owner[0] != '\0')
+                limit_agent = owner;
+
+            exclude = clawt_routine_get_id(routine);
+        }
+
+        process = unsaved_process_refusal(self, agent_id, tree,
+                                          limit_agent, exclude);
+
+        if (process != NULL)
+            return process;
     }
 
     /*
@@ -10401,6 +10539,14 @@ wait_condition(
 		if (parsed == NULL || !clawt_condition_validate(parsed, "when", &error))
 			return g_strdup(error != NULL ? error->message
 			                              : "the condition is not valid");
+
+		{
+			gchar *process = unsaved_process_refusal(
+				self, agent_id, parsed, agent_id, NULL);
+
+			if (process != NULL)
+				return process;
+		}
 
 		generator = json_generator_new();
 		json_generator_set_root(generator, tree);

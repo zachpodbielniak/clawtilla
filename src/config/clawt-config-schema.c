@@ -5690,7 +5690,10 @@ static const ClawtSchemaEntry schema[] = {
   "routine. Enforced when a routine is added or its `when` or `agent`\n"
   "changes, by routine.add and routine.update and by the agent's own\n"
   "clawtilla_routine_add and _update; a hand-edited config is not\n"
-  "refused for it. Condition waits are not counted: they expire.",
+  "refused for it. A condition wait and a routine.test of an unsaved\n"
+  "tree count too: their command, script_file, git and crispy leaves,\n"
+  "added to this agent's other routines. A wait repeats, and a one-shot\n"
+  "test must not be a way around a full budget.",
   "0.78.0" },
 
 { "agents.tools.schedule_min_minutes", CLAWT_SCHEMA_INT,

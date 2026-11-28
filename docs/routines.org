@@ -389,8 +389,15 @@ included, and is enforced when a routine is added or its =when= or
 agent's own ~clawtilla_routine_add~ and ~_update~, which save through
 the same function. The refusal names the count, the split and the key.
 Changing any other field is not refused, so a hand-edited config that
-is already over the limit does not block a cooldown edit. Condition
-waits are not counted: they expire.
+is already over the limit does not block a cooldown edit. A condition
+wait and a ~clawtilla_routine_test~ of an unsaved tree (one that passes
+=when=) count against the same limit: their =command=, =script_file=,
+=git= and =crispy= leaves, added to that agent's other routines. A wait
+repeats on an interval, and a one-shot test must not be a way around a
+full budget. The same two calls refuse those four leaves when
+~clawtilla_computer_exec~ is withheld, with the sentence a command wait
+already uses. A saved routine's own budget still counts =command=,
+=script_file= and =crispy= only, until =git= joins that count.
 
 A command and a script run only on the routine agent's own computer:
 never the host, never another agent's. Fleet-wide task, agent, mailbox,

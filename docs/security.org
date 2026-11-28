@@ -1419,6 +1419,15 @@ The relays fail open when the daemon cannot be reached, as the desktop gate alwa
 Per agent, ~deny~ after ~allow~ so a broad allow cannot re-enable
 something specifically turned off.  Plugin tools obey the same lists.
 
+A condition wait, and ~clawtilla_routine_test~ of a tree the caller just
+handed over, are the same act as ~clawtilla_computer_exec~ when the tree
+holds a ~command~, ~script_file~, ~git~ or ~crispy~ leaf.  Withholding
+that tool refuses them, with the sentence a command wait already uses.
+Those leaves also count against ~agents.tools.condition_exec_limit~,
+summed with the agent's saved routines: a wait repeats, and a one-shot
+test of an unsaved tree must not be a way around a full budget.  A leaf
+that starts nothing (a mailbox, a file) is not part of either check.
+
 ~tools.manage_fleet~ is off by default: an agent that can create agents
 can create agents that create agents, and the hop limit does not apply to
 that.  It also means giving one a container or a VM, which is a machine

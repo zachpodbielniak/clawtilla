@@ -73,6 +73,16 @@ void clawt_condition_register_service_leaves(void);
 guint clawt_condition_count_exec_leaves(ClawtCondition *self);
 
 /*
+ * command, script_file, git and crispy.  A condition wait and an
+ * unsaved routine.test count these against the same
+ * tools.condition_exec_limit.  git is here and not in
+ * clawt_condition_count_exec_leaves() until that counter grows to
+ * match: a saved routine's budget must not change in the same commit
+ * as the wait check.
+ */
+guint clawt_condition_count_process_leaves(ClawtCondition *self);
+
+/*
  * The readers clawt-condition-eval.c judges its own leaves with, for a
  * leaf defined in another file.  Each behaves exactly as the static one
  * of the same purpose there: a failure is CLAWT_ERROR_CONFIG_INVALID and
