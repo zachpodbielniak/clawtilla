@@ -44,8 +44,19 @@ static gchar    *opt_socket = NULL;
 static gchar    *opt_agent = NULL;
 static gchar    *opt_token_file = NULL;
 
-/* The longest any tool call may take: computer_exec's own ceiling, plus a margin. */
-#define TOOL_RPC_TIMEOUT_SECONDS (3600 + 60)
+/*
+ * The longest any tool call may take.  computer_exec's own ceiling is an
+ * hour, counted from the command's start; before it can come an action
+ * rule's ask (policy.ask_timeout_seconds, 600 by default) and a first-use
+ * boot of the machine (up to fifteen minutes).  So two hours and a
+ * margin.  This number was not enforced until the client's deadline
+ * timer -- the bridge's context has only the reader on it -- and an
+ * hour and a minute would now cut off an hour's command that followed an
+ * ask or a boot.  An ask configured longer than the rest of the two hours
+ * still ends here, as a tool error; the daemon then refuses it at its own
+ * ask timeout, with nobody waiting.
+ */
+#define TOOL_RPC_TIMEOUT_SECONDS (2 * 3600 + 60)
 static gboolean  opt_version = FALSE;
 static gboolean  opt_license = FALSE;
 
@@ -274,9 +285,10 @@ forward(Bridge *bridge, JsonNode *request, JsonNode *id)
      * unreferenced a node the request had already freed.
      */
     /*
-     * An hour, not the client's default two minutes: a tool call may be
-     * a research run, a command the agent gave an hour to, or a call an
-     * action rule holds until a person answers. Giving up first reports a
+     * Two hours (TOOL_RPC_TIMEOUT_SECONDS), not the client's default two
+     * minutes: a tool call may be a research run, a command the agent
+     * gave an hour to, or a call an action rule holds until a person
+     * answers. Giving up first reports a
      * timeout for work that is about to succeed -- or that the daemon then
      * does with nobody listening.
      */

@@ -1483,6 +1483,19 @@ clawt_client_request(ClawtClient  *self,
                                      REQUEST_TIMEOUT_SECONDS, error);
 }
 
+/*
+ * Only wakes the context: the waiting loop reads the clock itself.
+ * Kept armed, since a second wake-up after a spurious one is harmless
+ * and the loop destroys the source when it is done either way.
+ */
+static gboolean
+wake_at_deadline(gpointer user_data)
+{
+    (void)user_data;
+
+    return G_SOURCE_CONTINUE;
+}
+
 JsonNode *
 clawt_client_request_full(ClawtClient  *self,
                           const gchar  *kind,
@@ -1491,6 +1504,7 @@ clawt_client_request_full(ClawtClient  *self,
                           GError      **error)
 {
     g_autofree gchar *id = NULL;
+    g_autoptr(GSource) wake = NULL;
     Pending *pending;
     gint64 deadline;
 
@@ -1507,6 +1521,23 @@ clawt_client_request_full(ClawtClient  *self,
 
     deadline = g_get_monotonic_time() +
                ((gint64)timeout_seconds * G_USEC_PER_SEC);
+
+    /*
+     * Something on the context has to fire at the deadline, or the
+     * deadline is never looked at.  The blocking iteration below sleeps
+     * until a source is ready, and the reader's is the only one here: a
+     * daemon that took the request and never answered held the caller
+     * for ever, whatever timeout it asked for -- the policy hook's 3600
+     * seconds among them, which is why Claude Code's own timeout was
+     * all that ever ended it.  Milliseconds, not
+     * g_timeout_source_new_seconds(): that one rounds its expiry to a
+     * shared mark within the second and can fire a little early, and an
+     * early wake-up would sleep again until the next.
+     */
+    wake = g_timeout_source_new((guint)MIN((guint64)timeout_seconds * 1000,
+                                           (guint64)G_MAXUINT));
+    g_source_set_callback(wake, wake_at_deadline, NULL, NULL);
+    g_source_attach(wake, self->context);
 
     /*
      * Iterate the context rather than reading the socket.
@@ -1533,6 +1564,8 @@ clawt_client_request_full(ClawtClient  *self,
         if (pending == NULL)
             break;
     }
+
+    g_source_destroy(wake);
 
     return finish_request(self, id, kind, timeout_seconds, error);
 }

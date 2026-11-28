@@ -287,6 +287,12 @@ void clawt_client_start_reconnecting(ClawtClient *self);
  * timeout for a flow that was about to succeed -- and then leave the
  * daemon holding a credential nobody was told about.
  *
+ * The deadline is kept whether or not anything else happens on the
+ * client's context: a daemon that takes the request and never answers
+ * fails it with %CLAWT_ERROR_TIMEOUT once @timeout_seconds have passed.
+ * A caller that must wait longer says so here; none may count on the
+ * deadline being missed.
+ *
  * Returns: (transfer full) (nullable): the reply payload, or %NULL
  */
 JsonNode *clawt_client_request_full(ClawtClient  *self,

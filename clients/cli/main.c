@@ -448,6 +448,45 @@ call(ClawtClient *client, const gchar *kind, JsonNode *payload)
 }
 
 /*
+ * How long the verbs below wait for an answer that is slow by nature.
+ *
+ * call() gives every request the client's two minutes.  That used to be
+ * a number nothing enforced -- the CLI's context has only the reader on
+ * it, so nothing woke the wait to look at the clock, and a slow answer
+ * simply arrived late.  Now that the deadline fires, a verb whose daemon
+ * side can honestly take longer names its own wait here, or a request
+ * that was about to succeed is reported as a timeout.
+ *
+ * CLI_BOOT_WAIT_SECONDS: a machine started on first use, or with an image
+ * still to pull, is booted by the request itself (the desktop relay's
+ * first use waits the same).  CLI_MODEL_WAIT_SECONDS: a model call the
+ * daemon makes before it answers, with no deadline of its own.
+ * CLI_SLOW_WAIT_SECONDS: work that is a sequence of bounded network steps
+ * with no bound on how many (health checks, registry pages), or a whole
+ * file carried to or from a machine.
+ */
+#define CLI_BOOT_WAIT_SECONDS  (900)
+#define CLI_MODEL_WAIT_SECONDS (900)
+#define CLI_SLOW_WAIT_SECONDS  (600)
+
+/* As call(), waiting @wait_seconds for the answer. */
+static JsonNode *
+call_for(ClawtClient *client, const gchar *kind, JsonNode *payload,
+         gint wait_seconds)
+{
+    g_autoptr(GError) error = NULL;
+    JsonNode *reply;
+
+    reply = clawt_client_request_full(client, kind, payload, wait_seconds,
+                                      &error);
+
+    if (reply == NULL)
+        g_printerr("clawtilla: %s\n", error->message);
+
+    return reply;
+}
+
+/*
  * Names every agent a command left running against a stale config.yaml.
  *
  * Seven handlers re-render the fleet's agent files, and any of them can
@@ -1582,7 +1621,9 @@ cmd_agent(int argc, char *argv[])
 
         json_builder_end_object(builder);
 
-        reply = call(client, "design.agent", json_builder_get_root(builder));
+        /* A model conversation of up to ai_assist.max_turns turns. */
+        reply = call_for(client, "design.agent", json_builder_get_root(builder),
+                         CLI_MODEL_WAIT_SECONDS);
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -5690,7 +5731,11 @@ cmd_federation(int argc, char *argv[])
             json_builder_add_int_value(b, g_ascii_strtoll(limit, NULL, 10));
         }
         json_builder_end_object(b);
-        reply = fed_call(client, "federation.transcript", json_builder_get_root(b), 30);
+        /*
+         * Longer than the link's own 30-second exchange, so its error --
+         * not this end giving up the same second -- is what is printed.
+         */
+        reply = fed_call(client, "federation.transcript", json_builder_get_root(b), 45);
         if (reply == NULL)
             return EXIT_FAILURE;
         o = json_node_get_object(reply);
@@ -8182,6 +8227,17 @@ desktop_control_gate(const gchar *tool, JsonObject *arguments,
 
 /* ── computers ───────────────────────────────────────────────────── */
 
+/*
+ * How long `computer exec` waits for its answer: a first-use boot, which
+ * the daemon runs before the command (clawt_computer_exec_async()), then
+ * the daemon's default deadline for the command (computer.exec's
+ * `timeout`, 120 seconds, counted from the command's start), which this
+ * does not override, and a margin for the reply.  It shared the client's
+ * 120-second default with every other verb, and so raced the daemon to
+ * the same second -- and lost outright after a boot.
+ */
+#define CLI_COMPUTER_EXEC_WAIT_SECONDS (CLI_BOOT_WAIT_SECONDS + 120 + 60)
+
 static gint
 cmd_computer(int argc, char *argv[])
 {
@@ -8413,8 +8469,14 @@ cmd_computer(int argc, char *argv[])
         json_builder_add_boolean_value(payload, remove_it);
         json_builder_end_object(payload);
 
-        reply = call(client, frame,
-                     json_node_ref(json_builder_get_root(payload)));
+        /*
+         * A start (or restart) can pull an image and boot a VM before it
+         * answers; a stop is bounded by the machine's shutdown grace.
+         */
+        reply = call_for(client, frame,
+                         json_node_ref(json_builder_get_root(payload)),
+                         g_strcmp0(verb, "stop") == 0 ? 0
+                                                      : CLI_BOOT_WAIT_SECONDS);
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -8518,8 +8580,21 @@ cmd_computer(int argc, char *argv[])
             json_builder_end_array(builder);
             json_builder_end_object(builder);
 
-            reply = call(client, "computer.exec",
-                         json_builder_get_root(builder));
+            /*
+             * Longer than the daemon's own deadline for the command, so
+             * the answer -- the output, or "timed out" -- is the
+             * daemon's, not this end giving up a moment before it.
+             */
+            {
+                g_autoptr(GError) exec_error = NULL;
+
+                reply = clawt_client_request_full(client, "computer.exec",
+                                                  json_builder_get_root(builder),
+                                                  CLI_COMPUTER_EXEC_WAIT_SECONDS,
+                                                  &exec_error);
+                if (reply == NULL)
+                    g_printerr("clawtilla: %s\n", exec_error->message);
+            }
         }
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -9599,6 +9674,7 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
 {
     g_autoptr(ClawtClient) client = connect_to_daemon();
     g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
     JsonObject *result;
 
     if (client == NULL)
@@ -9623,8 +9699,22 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
                           "room", (origin != NULL) ? NULL
                                   : g_getenv("CLAWTILLA_ROOM_ID"),
                           NULL),
-            3600, NULL);
+            3600, &error);
     }
+
+    /*
+     * A daemon that was reached and asked, and gave no answer in an
+     * hour, is not one that cannot be reached: refused.  This wait used
+     * to have no end -- nothing woke the loop to look at the clock -- so
+     * the call simply never ran; letting it run now that the deadline
+     * fires would turn a stalled daemon into an open gate.
+     */
+    if (reply == NULL && g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT)) {
+        *refusal = g_strdup_printf("Refused: the clawtilla daemon did not say whether "
+                                   "%s is allowed (%s).", tool, error->message);
+        return FALSE;
+    }
+
     if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply))
         return TRUE;
 
@@ -10419,7 +10509,9 @@ cmd_connector(int argc, char *argv[])
         JsonObject *object;
         gint64 imported;
 
-        reply = call(client, "connector.registry_refresh", NULL);
+        /* Every page of the registry, one after another. */
+        reply = call_for(client, "connector.registry_refresh", NULL,
+                         CLI_SLOW_WAIT_SECONDS);
 
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -11153,9 +11245,11 @@ cmd_integration(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
-        reply = call(client, "integration.health",
-                     build_payload("agent", name, "integration",
-                                   argc > 4 ? argv[4] : NULL, NULL));
+        /* Each integration is checked in turn, up to ten seconds each. */
+        reply = call_for(client, "integration.health",
+                         build_payload("agent", name, "integration",
+                                       argc > 4 ? argv[4] : NULL, NULL),
+                         CLI_SLOW_WAIT_SECONDS);
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -11987,9 +12081,11 @@ cmd_teach(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
-        reply = call(client, "teach.synthesize",
-                     build_payload("id", id, "provider",
-                                   (argc > 4) ? argv[4] : NULL, NULL));
+        /* The skill is written by a model before the answer comes. */
+        reply = call_for(client, "teach.synthesize",
+                         build_payload("id", id, "provider",
+                                       (argc > 4) ? argv[4] : NULL, NULL),
+                         CLI_MODEL_WAIT_SECONDS);
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -14728,8 +14824,10 @@ cmd_cp(int argc, char *argv[])
     if (client == NULL)
         return EXIT_FAILURE;
 
-    reply = call(client, "computer.copy",
-                 build_payload("src", argv[2], "dst", argv[3], NULL));
+    /* A whole file, both ways, over whatever link the machine has. */
+    reply = call_for(client, "computer.copy",
+                     build_payload("src", argv[2], "dst", argv[3], NULL),
+                     CLI_SLOW_WAIT_SECONDS);
 
     return (reply != NULL) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
