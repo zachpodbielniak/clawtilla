@@ -837,6 +837,13 @@ $(OUTDIR)/tests/test-lrg-models: $(LRG_MODEL_SOURCES) \
 $(OUTDIR)/tests/test-lrg-models-%: $(LRG_MODEL_SOURCES) \
         $(wildcard $(LRG_SRCDIR)/*-model.h)
 
+# test-routine-cli.c #includes clients/cli/routine.c. The generic rule
+# compiles only the test file, so the header path and the dependency
+# are named here: a change to the builder must relink the test.
+$(OUTDIR)/tests/test-routine-cli: $(CLI_SRCDIR)/routine.c \
+        $(CLI_SRCDIR)/routine.h
+$(OUTDIR)/tests/test-routine-cli: CFLAGS += -I$(CLI_SRCDIR)
+
 # The libregnum-linked tests compile the whole client except main.c into
 # themselves: they build pages against a canvas with no window, which is
 # the client's own code and not a copy of it.  The client's shared code

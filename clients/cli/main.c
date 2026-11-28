@@ -15,6 +15,7 @@
 
 #include <clawtilla.h>
 #include "backup.h"
+#include "routine.h"
 
 #include <unistd.h>
 #include <termios.h>
@@ -12215,17 +12216,28 @@ print_routine_usage(gboolean asked_for)
     static const gchar *text =
         "Usage: clawtilla routine <verb> [...]\n"
         "\n"
-        "  list                           what is scheduled, and when next\n"
+        "  list                           what is scheduled, and when next;\n"
+        "                                 a conditional routine also shows\n"
+        "                                 its last check and its last fire\n"
         "  add <id> <agent> [key=value]   add one\n"
+        "  add <id> --agent A --conditional --every 10m --when TREE\n"
+        "      --instructions TEXT        a check that wakes only when it holds\n"
         "  set <id> [key=value ...]       change one\n"
         "  rm <id>                        remove it\n"
         "  run <id>                       run it now, schedule or not\n"
+        "  test <id>                      evaluate a conditional routine once;\n"
+        "                                 prints each leaf and wakes nobody\n"
+        "  history <id> [--limit N]       checks and fires, and why a true\n"
+        "                                 check did not wake the agent\n"
         "  calendar [--from D] [--to D] [--agent A] [--team T]\n"
         "           [--disabled] [--expand] [--ics [-o FILE]]\n"
         "                                 every routine's runs in a window:\n"
         "                                 what ran, how, and what is next\n"
         "\n"
         "Schedules: manual, hourly, daily, weekdays, weekly, custom.\n"
+        "--when is YAML, or JSON when the text starts with {. --file is\n"
+        "one routine mapping; flags override it. `routine add --help`\n"
+        "lists --fire, --cooldown, --max-runs-per-day, --once, --expires.\n"
         "\n"
         "Examples:\n"
         "  clawtilla routine add standup chief-of-staff \\\n"
@@ -12234,6 +12246,12 @@ print_routine_usage(gboolean asked_for)
         "      schedule=weekdays at=09:00\n"
         "  clawtilla routine add sweep researcher schedule=custom \\\n"
         "      cron=\"0 */6 * * *\" instructions=\"Check the queue.\"\n"
+        "  clawtilla routine add gate --agent researcher --conditional \\\n"
+        "      --every 10m --when 'kind: command\n"
+        "      command: \"true\"' --instructions 'Look.'\n"
+        "  clawtilla routine add gate --agent researcher --file routine.yaml\n"
+        "  clawtilla routine test gate\n"
+        "  clawtilla routine history gate --limit 20\n"
         "  clawtilla routine run standup\n"
         "  clawtilla routine calendar                  # this week\n"
         "  clawtilla routine calendar --from 2026-11-23 --to 2026-11-30 \\\n"
@@ -12594,6 +12612,119 @@ cmd_routine(int argc, char *argv[])
     if (g_strcmp0(verb, "calendar") == 0)
         return cmd_routine_calendar(argc, argv);
 
+    /*
+     * add, set, test and history answer --help and a bad tree with no
+     * daemon. The payload is the IPC object, already checked.
+     */
+    if (g_strcmp0(verb, "add") == 0 || g_strcmp0(verb, "set") == 0) {
+        g_autoptr(JsonNode) payload = NULL;
+        g_autoptr(GError) error = NULL;
+        const gchar *method = NULL;
+        gint parsed;
+
+        parsed = clawt_cli_routine_change_payload(argc, argv, &payload,
+                                                   &method, &error);
+
+        if (parsed == CLAWT_CLI_ROUTINE_HELP) {
+            g_autofree gchar *help = clawt_cli_routine_change_help();
+
+            g_print("%s", help);
+            return EXIT_SUCCESS;
+        }
+
+        if (parsed == CLAWT_CLI_ROUTINE_LICENSE) {
+            print_license();
+            return EXIT_SUCCESS;
+        }
+
+        if (parsed != CLAWT_CLI_ROUTINE_OK) {
+            g_printerr("clawtilla: %s\n",
+                       error != NULL ? error->message : "could not parse");
+            return EXIT_FAILURE;
+        }
+
+        client = connect_to_daemon();
+        if (client == NULL)
+            return EXIT_FAILURE;
+
+        reply = call(client, method, payload);
+        return reply != NULL ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    if (g_strcmp0(verb, "test") == 0) {
+        g_autofree gchar *text = NULL;
+        int a;
+
+        for (a = 3; a < argc; a++) {
+            if (g_strcmp0(argv[a], "--help") == 0 ||
+                g_strcmp0(argv[a], "-h") == 0) {
+                print_routine_usage(TRUE);
+                return EXIT_SUCCESS;
+            }
+
+            if (g_strcmp0(argv[a], "--license") == 0) {
+                print_license();
+                return EXIT_SUCCESS;
+            }
+        }
+
+        if (id == NULL) {
+            g_printerr("Usage: clawtilla routine test <id>\n");
+            return EXIT_FAILURE;
+        }
+
+        client = connect_to_daemon();
+        if (client == NULL)
+            return EXIT_FAILURE;
+
+        reply = call(client, "routine.test", build_payload("id", id, NULL));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        text = clawt_cli_routine_format_test(json_node_get_object(reply));
+        g_print("%s", text);
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "history") == 0) {
+        g_autoptr(JsonNode) payload = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *text = NULL;
+        int a;
+
+        for (a = 3; a < argc; a++) {
+            if (g_strcmp0(argv[a], "--help") == 0 ||
+                g_strcmp0(argv[a], "-h") == 0) {
+                print_routine_usage(TRUE);
+                return EXIT_SUCCESS;
+            }
+
+            if (g_strcmp0(argv[a], "--license") == 0) {
+                print_license();
+                return EXIT_SUCCESS;
+            }
+        }
+
+        if (!clawt_cli_routine_history_payload(argc, argv, &payload, &error)) {
+            g_printerr("clawtilla: %s\n", error->message);
+            return EXIT_FAILURE;
+        }
+
+        client = connect_to_daemon();
+        if (client == NULL)
+            return EXIT_FAILURE;
+
+        reply = call(client, "routine.history", payload);
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        text = clawt_cli_routine_format_history(json_node_get_object(reply));
+        g_print("%s", text);
+        return EXIT_SUCCESS;
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
@@ -12614,12 +12745,13 @@ cmd_routine(int argc, char *argv[])
             return EXIT_SUCCESS;
         }
 
-        g_print("%-18s %-16s %-16s %-20s %s\n", "ID", "AGENT", "SCHEDULE",
-                "NEXT", "LAST");
+        g_print("%-18s %-16s %-12s %-16s %-20s %s\n",
+                "ID", "AGENT", "KIND", "SCHEDULE", "NEXT", "LAST");
 
         for (i = 0; i < json_array_get_length(routines); i++) {
             JsonObject *routine = json_array_get_object_element(routines, i);
             const gchar *next = member_or(routine, "next_run", NULL);
+            const gchar *kind = member_or(routine, "kind", "simple");
             g_autofree gchar *when = NULL;
             g_autofree gchar *schedule = NULL;
 
@@ -12659,13 +12791,35 @@ cmd_routine(int argc, char *argv[])
                 when = g_strdup("-");
             }
 
-            g_print("%-18s %-16s %-16s %-20s %s%s%s\n",
+            g_print("%-18s %-16s %-12s %-16s %-20s %s%s%s\n",
                     member_or(routine, "id", "?"),
-                    member_or(routine, "agent", "?"), schedule, when,
+                    member_or(routine, "agent", "?"), kind, schedule, when,
                     member_or(routine, "last_state", "never"),
                     member_or(routine, "last_detail", NULL) != NULL
                         ? ": " : "",
                     member_or(routine, "last_detail", ""));
+
+            /*
+             * The list reply has no check log. One history read per
+             * conditional routine supplies the last check and the last
+             * fire; a failure is already on stderr and does not hide
+             * the rest of the table.
+             */
+            if (g_strcmp0(kind, "conditional") == 0) {
+                g_autoptr(JsonNode) history = NULL;
+                g_autofree gchar *line = NULL;
+
+                history = call(client, "routine.history",
+                               build_payload("id",
+                                             member_or(routine, "id", ""),
+                                             NULL));
+
+                if (history != NULL) {
+                    line = clawt_cli_routine_format_list_check(
+                        json_node_get_object(history));
+                    g_print("%s", line);
+                }
+            }
 
             /*
              * On its own line, at full width: the message names the
@@ -12697,75 +12851,6 @@ cmd_routine(int argc, char *argv[])
         }
 
         return EXIT_SUCCESS;
-    }
-
-    if (g_strcmp0(verb, "add") == 0 || g_strcmp0(verb, "set") == 0) {
-        gboolean adding = g_strcmp0(verb, "add") == 0;
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-        int first = adding ? 5 : 4;
-        int a;
-
-        if (id == NULL || (adding && argc < 5)) {
-            g_printerr("Usage: clawtilla routine %s <id>%s [key=value ...]\n",
-                       verb, adding ? " <agent>" : "");
-            return EXIT_FAILURE;
-        }
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_string_value(builder, id);
-
-        if (adding) {
-            json_builder_set_member_name(builder, "agent");
-            json_builder_add_string_value(builder, argv[4]);
-        }
-
-        for (a = first; a < argc; a++) {
-            g_auto(GStrv) parts = g_strsplit(argv[a], "=", 2);
-            g_autofree gchar *schema_key = NULL;
-            const ClawtSchemaEntry *entry;
-
-            if (parts[0] == NULL || parts[1] == NULL) {
-                g_printerr("clawtilla: '%s' is not key=value\n", argv[a]);
-                return EXIT_FAILURE;
-            }
-
-            schema_key = g_strdup_printf("routines.%s", parts[0]);
-            entry = clawt_config_schema_lookup(schema_key);
-
-            if (entry == NULL) {
-                g_printerr("clawtilla: '%s' is not something a routine "
-                           "holds\n", parts[0]);
-                return EXIT_FAILURE;
-            }
-
-            json_builder_set_member_name(builder, parts[0]);
-
-            switch (entry->type) {
-            case CLAWT_SCHEMA_BOOLEAN:
-                json_builder_add_boolean_value(
-                    builder, g_strcmp0(parts[1], "true") == 0 ||
-                             g_strcmp0(parts[1], "yes") == 0 ||
-                             g_strcmp0(parts[1], "1") == 0);
-                break;
-
-            case CLAWT_SCHEMA_INT:
-                json_builder_add_int_value(
-                    builder, g_ascii_strtoll(parts[1], NULL, 10));
-                break;
-
-            default:
-                json_builder_add_string_value(builder, parts[1]);
-                break;
-            }
-        }
-
-        json_builder_end_object(builder);
-
-        reply = call(client, adding ? "routine.add" : "routine.update",
-                     json_builder_get_root(builder));
-
-        return reply != NULL ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (g_strcmp0(verb, "rm") == 0) {
