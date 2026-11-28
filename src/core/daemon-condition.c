@@ -1,0 +1,1237 @@
+/*
+ * daemon-condition.c - Facts a conditional check reads
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * A conditional routine's tree is evaluated by the wait engine.  This
+ * file is the daemon's half of that: a command runs on the routine's
+ * own computer, and every other leaf asks this query for one fact.
+ * Comparing the fact is the leaf's job, in clawt-condition-eval.c.
+ *
+ * Fleet-wide reads are not decided here.  The leaf calls
+ * clawt_condition_may_read_fleet() (clawt_condition_context_may_fleet())
+ * before it asks, and wildebuild's leaves call the same function.
+ * Nothing in this file grants a fleet read.
+ *
+ * A worker thread calls these.  The task store, the decision store and
+ * the event log are read without the main loop, and a row can move
+ * under the read.  A check that races a write sees one of the two
+ * states, not a torn one the store would refuse to return.
+ */
+
+#include "clawtilla.h"
+
+#include "core/clawt-daemon.h"
+#include "core/clawt-daemon-private.h"
+#include "clawt-http.h"
+#include "clawt-net.h"
+#include "net/clawt-egress-gate.h"
+#include "wait/clawt-condition-private.h"
+
+/*
+ * How many tasks one check will page through, and how many events.
+ * Past the cap the count is of what was read, and the leaf says so
+ * only by being short of the truth.  Documented in docs/routines.org.
+ */
+#define CONDITION_TASK_CAP  (1000)
+#define CONDITION_EVENT_CAP (500)
+
+static const gchar *
+field_string(
+	JsonObject  *fields,
+	const gchar *key
+){
+	JsonNode *node;
+
+	if (fields == NULL || key == NULL || !json_object_has_member(fields, key))
+		return NULL;
+
+	node = json_object_get_member(fields, key);
+
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING)
+		return NULL;
+
+	return json_node_get_string(node);
+}
+
+static gchar *
+cap_stdout(
+	const gchar *text
+){
+	gsize length;
+	gsize keep;
+
+	if (text == NULL)
+		return g_strdup("");
+
+	length = strlen(text);
+	keep = length;
+
+	if (keep > CLAWT_CONDITION_STDOUT_CAP)
+		keep = CLAWT_CONDITION_STDOUT_CAP;
+
+	while (keep > 0 && (text[keep] & 0xc0) == 0x80)
+		keep--;
+
+	return g_strndup(text, keep);
+}
+
+static gchar *
+workspace_of(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	ClawtAgentConfig *config;
+
+	if (self == NULL || self->config == NULL || agent_id == NULL)
+		return NULL;
+
+	config = clawt_config_get_agent(self->config, agent_id);
+
+	if (config == NULL)
+		return NULL;
+
+	return clawt_agent_config_get_workspace(config);
+}
+
+static const gchar *
+team_of(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	ClawtAgentConfig *config;
+
+	if (self == NULL || self->config == NULL || agent_id == NULL)
+		return NULL;
+
+	config = clawt_config_get_agent(self->config, agent_id);
+
+	if (config == NULL)
+		return NULL;
+
+	return clawt_agent_config_get_string(config, "team");
+}
+
+static ClawtComputer *
+computer_of(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	ClawtAgent *agent;
+
+	if (self == NULL || self->agents == NULL || agent_id == NULL)
+		return NULL;
+
+	agent = clawt_agent_manager_get(self->agents, agent_id);
+
+	if (agent == NULL)
+		return NULL;
+
+	return clawt_agent_get_computer(agent);
+}
+
+/*
+ * Runs argv on that agent's computer and nowhere else.  A missing
+ * computer or an exec that never started is FALSE, which a command
+ * leaf turns into ERROR.  A command that ran is TRUE at any exit.
+ */
+static gboolean
+run_on_computer(
+	ClawtDaemon          *self,
+	const gchar          *agent_id,
+	const gchar *const   *argv,
+	guint                 timeout_seconds,
+	GCancellable         *cancellable,
+	gint                 *out_exit,
+	gchar               **out_stdout,
+	GError              **error
+){
+	ClawtComputer *computer;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autofree gchar *workspace = NULL;
+
+	if (out_exit != NULL)
+		*out_exit = -1;
+
+	if (out_stdout != NULL)
+		*out_stdout = NULL;
+
+	computer = computer_of(self, agent_id);
+
+	if (computer == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "agent %s has no computer",
+		            agent_id != NULL ? agent_id : "(none)");
+		return FALSE;
+	}
+
+	workspace = workspace_of(self, agent_id);
+	result = clawt_computer_exec(computer, argv, workspace,
+	                             timeout_seconds > 0
+	                                 ? timeout_seconds
+	                                 : CLAWT_CONDITION_TIMEOUT_DEFAULT,
+	                             cancellable, error);
+
+	if (result == NULL)
+		return FALSE;
+
+	if (out_exit != NULL)
+		*out_exit = clawt_exec_result_get_exit_status(result);
+
+	if (out_stdout != NULL)
+		*out_stdout = cap_stdout(clawt_exec_result_get_stdout(result));
+
+	return TRUE;
+}
+
+static gboolean
+daemon_command(
+	const gchar         *agent_id,
+	const gchar *const  *argv,
+	guint                timeout_seconds,
+	GCancellable        *cancellable,
+	gint                *out_exit,
+	gchar              **out_stdout,
+	gpointer             user_data,
+	GError             **error
+){
+	return run_on_computer(user_data, agent_id, argv, timeout_seconds,
+	                       cancellable, out_exit, out_stdout, error);
+}
+
+/* ── URL ─────────────────────────────────────────────────────────── */
+
+typedef struct {
+	const gchar  *host;
+	gchar        *refused;
+	GCancellable *cancel;
+} UrlGuard;
+
+static void
+on_condition_network(
+	SoupMessage        *message,
+	GSocketClientEvent  event,
+	GIOStream          *connection,
+	gpointer            user_data
+){
+	UrlGuard *guard = user_data;
+	g_autoptr(GSocketAddress) remote = NULL;
+	GInetAddress *address;
+
+	(void)message;
+
+	if (event != G_SOCKET_CLIENT_CONNECTED ||
+	    !G_IS_SOCKET_CONNECTION(connection))
+		return;
+
+	remote = g_socket_connection_get_remote_address(
+		G_SOCKET_CONNECTION(connection), NULL);
+
+	if (remote == NULL || !G_IS_INET_SOCKET_ADDRESS(remote)) {
+		g_free(guard->refused);
+		guard->refused = g_strdup(
+			"the connection reached something that is not an internet address");
+		g_cancellable_cancel(guard->cancel);
+		return;
+	}
+
+	address = g_inet_socket_address_get_address(
+		G_INET_SOCKET_ADDRESS(remote));
+
+	if (!clawt_net_address_is_public(address)) {
+		g_autofree gchar *text = g_inet_address_to_string(address);
+
+		g_free(guard->refused);
+		guard->refused = g_strdup_printf(
+			"%s reached the private or reserved address %s, which "
+			"clawtilla does not fetch from", guard->host, text);
+		g_cancellable_cancel(guard->cancel);
+	}
+}
+
+static gboolean
+host_is_public(
+	const gchar   *host,
+	GCancellable  *cancellable,
+	GError       **error
+){
+	g_autoptr(GInetAddress) literal = NULL;
+	g_autoptr(GResolver) resolver = NULL;
+	GList *addresses;
+	GList *link;
+
+	literal = g_inet_address_new_from_string(host);
+
+	if (literal != NULL) {
+		if (clawt_net_address_is_public(literal))
+			return TRUE;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		            "%s is a private or reserved address, which "
+		            "clawtilla does not fetch from", host);
+		return FALSE;
+	}
+
+	resolver = g_resolver_get_default();
+	addresses = g_resolver_lookup_by_name(resolver, host, cancellable, error);
+
+	if (addresses == NULL)
+		return FALSE;
+
+	for (link = addresses; link != NULL; link = link->next) {
+		GInetAddress *address = link->data;
+
+		if (!clawt_net_address_is_public(address)) {
+			g_autofree gchar *text = g_inet_address_to_string(address);
+
+			g_resolver_free_addresses(addresses);
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+			            "%s resolves to the private or reserved address %s, "
+			            "which clawtilla does not fetch from", host, text);
+			return FALSE;
+		}
+	}
+
+	g_resolver_free_addresses(addresses);
+	return TRUE;
+}
+
+static JsonObject *
+query_url(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	GError                **error
+){
+	const gchar *url;
+	const gchar *agent_id;
+	g_autofree gchar *refusal = NULL;
+	g_autoptr(GUri) uri = NULL;
+	g_autoptr(GMainContext) mine = NULL;
+	g_autoptr(SoupSession) session = NULL;
+	g_autoptr(SoupMessage) message = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GError) local = NULL;
+	UrlGuard guard;
+	JsonObject *fact;
+	gsize size = 0;
+	const guint8 *data;
+	guint timeout;
+	guint status;
+
+	url = field_string(fields, "url");
+
+	if (url == NULL || *url == '\0') {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "the URL leaf has no url");
+		return NULL;
+	}
+
+	refusal = clawt_net_url_refusal(url);
+
+	if (refusal != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		                    refusal);
+		return NULL;
+	}
+
+	agent_id = clawt_condition_context_get_agent(ctx);
+
+	{
+		ClawtAgent *agent = (self->agents != NULL && agent_id != NULL)
+			? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+		const gchar *network = NULL;
+		const gchar *gated;
+
+		if (agent != NULL)
+			network = clawt_enum_to_nick(
+				CLAWT_TYPE_RUNTIME_NETWORK,
+				clawt_agent_config_get_enum(
+					clawt_agent_get_config(agent), "runtime.network"));
+
+		gated = clawt_egress_url_wait_refusal(network);
+
+		if (gated != NULL) {
+			g_set_error_literal(error, CLAWT_ERROR,
+			                    CLAWT_ERROR_PERMISSION_DENIED, gated);
+			return NULL;
+		}
+	}
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+
+	if (uri == NULL || g_uri_get_host(uri) == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "the URL has no host");
+		return NULL;
+	}
+
+	timeout = CLAWT_CONDITION_TIMEOUT_DEFAULT;
+
+	if (fields != NULL && json_object_has_member(fields, "timeout")) {
+		gint64 asked = json_object_get_int_member(fields, "timeout");
+
+		if (asked > 0 && asked < 3600)
+			timeout = (guint)asked;
+	}
+
+	/*
+	 * A context of our own, not the daemon's.  The synchronous send
+	 * runs a loop on the thread-default context, and the thread-default
+	 * of a worker that was given none is the process default -- the
+	 * daemon's loop, which this thread must not iterate.
+	 */
+	mine = g_main_context_new();
+	g_main_context_push_thread_default(mine);
+
+	guard.host = g_uri_get_host(uri);
+	guard.refused = NULL;
+	guard.cancel = (ctx != NULL && ctx->cancellable != NULL)
+		? ctx->cancellable : g_cancellable_new();
+
+	if (!host_is_public(guard.host, guard.cancel, &local)) {
+		if (ctx == NULL || ctx->cancellable == NULL)
+			g_object_unref(guard.cancel);
+
+		g_main_context_pop_thread_default(mine);
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+
+	session = soup_session_new_with_options(
+		"timeout", timeout,
+		"idle-timeout", timeout,
+		"user-agent", "clawtilla-wait",
+		"proxy-resolver", NULL,
+		NULL);
+	message = clawt_http_message_new("GET", url, CLAWT_HTTP_NO_CREDENTIALS);
+
+	if (message == NULL) {
+		if (ctx == NULL || ctx->cancellable == NULL)
+			g_object_unref(guard.cancel);
+
+		g_main_context_pop_thread_default(mine);
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "the URL cannot be requested");
+		return NULL;
+	}
+
+	g_signal_connect(message, "network-event",
+	                 G_CALLBACK(on_condition_network), &guard);
+	body = clawt_http_send_and_read(session, message, guard.cancel, &local);
+	g_signal_handlers_disconnect_by_data(message, &guard);
+	status = soup_message_get_status(message);
+
+	if (ctx == NULL || ctx->cancellable == NULL)
+		g_object_unref(guard.cancel);
+
+	g_main_context_pop_thread_default(mine);
+
+	if (guard.refused != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		                    guard.refused);
+		g_free(guard.refused);
+		return NULL;
+	}
+
+	g_free(guard.refused);
+
+	if (body == NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+
+	data = g_bytes_get_data(body, &size);
+
+	if (size > CLAWT_CONDITION_STDOUT_CAP)
+		size = CLAWT_CONDITION_STDOUT_CAP;
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "status", (gint64)status);
+	{
+		g_autofree gchar *raw = g_strndup((const gchar *)data, size);
+		g_autofree gchar *valid = g_utf8_make_valid(raw, -1);
+
+		json_object_set_string_member(fact, "body", valid);
+	}
+
+	return fact;
+}
+
+/* ── Files, on the host workspace the file wait already uses ────── */
+
+static gchar *
+resolve_inside(
+	const gchar  *workspace,
+	const gchar  *path,
+	gboolean     *missing,
+	GError      **error
+){
+	g_autofree gchar *refusal = NULL;
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *joined = NULL;
+	gchar *resolved;
+
+	if (missing != NULL)
+		*missing = FALSE;
+
+	refusal = clawt_wait_path_refusal(path);
+
+	if (refusal != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR,
+		                    CLAWT_ERROR_PERMISSION_DENIED, refusal);
+		return NULL;
+	}
+
+	if (workspace == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		                    "there is no workspace to look in");
+		return NULL;
+	}
+
+	root = realpath(workspace, NULL);
+
+	if (root == NULL) {
+		gint saved = errno;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "the workspace %s cannot be read: %s", workspace,
+		            g_strerror(saved));
+		return NULL;
+	}
+
+	joined = g_build_filename(root, path, NULL);
+	resolved = realpath(joined, NULL);
+
+	if (resolved == NULL) {
+		gint saved = errno;
+
+		if (saved == ENOENT || saved == ENOTDIR) {
+			if (missing != NULL)
+				*missing = TRUE;
+
+			return NULL;
+		}
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s cannot be examined: %s", path, g_strerror(saved));
+		return NULL;
+	}
+
+	if (g_strcmp0(resolved, root) != 0) {
+		g_autofree gchar *prefix = g_strconcat(root, "/", NULL);
+
+		if (!g_str_has_prefix(resolved, prefix)) {
+			g_free(resolved);
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+			            "%s leads out of the workspace", path);
+			return NULL;
+		}
+	}
+
+	return resolved;
+}
+
+static JsonObject *
+query_file(
+	ClawtDaemon  *self,
+	JsonObject   *fields,
+	const gchar  *agent_id,
+	GError      **error
+){
+	const gchar *path;
+	const gchar *glob;
+	g_autofree gchar *workspace = NULL;
+	JsonObject *fact;
+	gboolean exists = FALSE;
+	gint64 size = 0;
+	gint64 mtime = 0;
+	gint64 count = 0;
+
+	path = field_string(fields, "path");
+	glob = field_string(fields, "glob");
+	workspace = workspace_of(self, agent_id);
+
+	if (glob != NULL && *glob != '\0') {
+		g_autofree gchar *copy = g_strdup(glob);
+		gchar *slash = strrchr(copy, '/');
+		const gchar *pattern;
+		const gchar *dir_rel;
+		g_autofree gchar *dir_path = NULL;
+		gboolean missing = FALSE;
+		g_autoptr(GDir) dir = NULL;
+
+		if (slash == NULL) {
+			pattern = copy;
+			dir_rel = ".";
+		} else {
+			*slash = '\0';
+			pattern = slash + 1;
+			dir_rel = (*copy != '\0') ? copy : ".";
+		}
+
+		/*
+		 * One directory.  A glob counts names in that directory and
+		 * does not walk into children.  A missing directory is a
+		 * count of zero.
+		 */
+		dir_path = resolve_inside(workspace, dir_rel, &missing, error);
+
+		if (dir_path == NULL && !missing)
+			return NULL;
+
+		if (dir_path != NULL) {
+			dir = g_dir_open(dir_path, 0, error);
+
+			if (dir == NULL)
+				return NULL;
+
+			for (;;) {
+				const gchar *name = g_dir_read_name(dir);
+
+				if (name == NULL)
+					break;
+
+				if (g_pattern_match_simple(pattern, name))
+					count++;
+			}
+		}
+
+		fact = json_object_new();
+		json_object_set_boolean_member(fact, "exists", count > 0);
+		json_object_set_int_member(fact, "count", count);
+		json_object_set_int_member(fact, "size", 0);
+		json_object_set_int_member(fact, "mtime", 0);
+		return fact;
+	}
+
+	if (!clawt_wait_stat_in_workspace(workspace, path, &exists, &size,
+	                                  &mtime, error))
+		return NULL;
+
+	fact = json_object_new();
+	json_object_set_boolean_member(fact, "exists", exists);
+	json_object_set_int_member(fact, "size", size);
+	json_object_set_int_member(fact, "mtime", mtime);
+	json_object_set_int_member(fact, "count", exists ? 1 : 0);
+	return fact;
+}
+
+/* ── Agents, computers, mailboxes ────────────────────────────────── */
+
+static const gchar *
+agent_fact_state(
+	ClawtAgent *agent
+){
+	ClawtAgentState state;
+
+	if (agent == NULL)
+		return "stopped";
+
+	state = clawt_agent_get_state(agent);
+
+	if (state == CLAWT_AGENT_STATE_ERROR)
+		return "error";
+
+	if (state == CLAWT_AGENT_STATE_RUNNING ||
+	    state == CLAWT_AGENT_STATE_DEGRADED) {
+		if (clawt_agent_get_busy(agent))
+			return "busy";
+
+		return "idle";
+	}
+
+	return "stopped";
+}
+
+static JsonObject *
+query_agent(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	ClawtAgent *agent = NULL;
+	ClawtMailbox *mailbox;
+	JsonObject *fact;
+	guint depth = 0;
+
+	if (self->agents != NULL && agent_id != NULL)
+		agent = clawt_agent_manager_get(self->agents, agent_id);
+
+	if (agent != NULL) {
+		mailbox = clawt_agent_get_mailbox(agent);
+
+		if (mailbox != NULL)
+			depth = clawt_mailbox_depth(mailbox);
+	}
+
+	fact = json_object_new();
+	json_object_set_string_member(fact, "state", agent_fact_state(agent));
+	json_object_set_int_member(fact, "queue", (gint64)depth);
+	return fact;
+}
+
+static JsonObject *
+query_computer(
+	ClawtDaemon    *self,
+	const gchar    *agent_id,
+	GCancellable   *cancellable
+){
+	static const gchar *const argv[] = { "true", NULL };
+	JsonObject *fact;
+	gint exit_status = -1;
+	gboolean reachable = FALSE;
+
+	/*
+	 * No computer, or a command that did not run, is unreachable.
+	 * That is the fact.  It is not an error: the leaf is asking
+	 * whether the computer answers, and "no" is an answer.
+	 */
+	if (computer_of(self, agent_id) != NULL &&
+	    run_on_computer(self, agent_id, argv, CLAWT_CONDITION_TIMEOUT_DEFAULT,
+	                    cancellable, &exit_status, NULL, NULL))
+		reachable = exit_status == 0;
+
+	fact = json_object_new();
+	json_object_set_boolean_member(fact, "reachable", reachable);
+	return fact;
+}
+
+static JsonObject *
+query_mailbox(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	GError     **error
+){
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	JsonObject *fact;
+
+	if (self->agents == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+		                    "there is no agent manager");
+		return NULL;
+	}
+
+	agent = clawt_agent_manager_get(self->agents, agent_id);
+
+	if (agent == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "there is no agent called %s",
+		            agent_id != NULL ? agent_id : "(none)");
+		return NULL;
+	}
+
+	mailbox = clawt_agent_get_mailbox(agent);
+	fact = json_object_new();
+	json_object_set_int_member(fact, "depth",
+	                           mailbox != NULL
+	                               ? (gint64)clawt_mailbox_depth(mailbox)
+	                               : 0);
+	return fact;
+}
+
+/* ── Tasks, decisions, events, routines, git ─────────────────────── */
+
+static JsonObject *
+query_task(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	GError                **error
+){
+	JsonObject *fact;
+	JsonArray *rows;
+	gint64 now_sec;
+	gint64 previous = 0;
+
+	if (self->task_store == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+		                    "the task store is not open");
+		return NULL;
+	}
+
+	rows = json_array_new();
+	now_sec = clawt_condition_context_get_now(ctx) / G_USEC_PER_SEC;
+
+	/*
+	 * Pages of 100 until a short page, a cursor that does not move,
+	 * or CONDITION_TASK_CAP.  The store is also written on the main
+	 * thread; this read can race that write.
+	 */
+	while (json_array_get_length(rows) < CONDITION_TASK_CAP) {
+		ClawtTaskQuery query;
+		g_autoptr(GPtrArray) page = NULL;
+		guint i;
+		gint64 cursor;
+
+		memset(&query, 0, sizeof(query));
+		query.state = -1;
+		query.before = previous;
+		query.limit = CLAWT_TASK_STORE_PAGE;
+		page = clawt_task_store_list(self->task_store, &query, error);
+
+		if (page == NULL) {
+			json_array_unref(rows);
+			return NULL;
+		}
+
+		if (page->len == 0)
+			break;
+
+		cursor = previous;
+
+		for (i = 0; i < page->len &&
+		     json_array_get_length(rows) < CONDITION_TASK_CAP; i++) {
+			ClawtTask *task = g_ptr_array_index(page, i);
+			g_autoptr(JsonObject) row = json_object_new();
+			JsonNode *node;
+			const gchar *assignee;
+			const gchar *project;
+			gint64 created;
+			gint64 age;
+
+			assignee = clawt_task_get_assignee(task);
+			project = clawt_task_get_project(task);
+			created = clawt_task_get_created_at(task);
+			age = now_sec - created;
+
+			if (age < 0)
+				age = 0;
+
+			json_object_set_string_member(row, "assignee",
+			                              assignee != NULL ? assignee : "");
+			json_object_set_string_member(
+				row, "state",
+				clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+				                   (gint)clawt_task_get_state(task)));
+			json_object_set_string_member(row, "project",
+			                              project != NULL ? project : "");
+			json_object_set_int_member(row, "age_seconds", age);
+			node = json_node_new(JSON_NODE_OBJECT);
+			json_node_set_object(node, row);
+			json_array_add_element(rows, node);
+			cursor = created;
+		}
+
+		if (page->len < CLAWT_TASK_STORE_PAGE)
+			break;
+
+		if (cursor == previous)
+			break;
+
+		previous = cursor;
+	}
+
+	fact = json_object_new();
+	{
+		JsonNode *node = json_node_new(JSON_NODE_ARRAY);
+
+		json_node_set_array(node, rows);
+		json_object_set_member(fact, "rows", node);
+	}
+	json_array_unref(rows);
+	return fact;
+}
+
+static JsonObject *
+query_decision(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	GError                **error
+){
+	g_autoptr(GPtrArray) open = NULL;
+	JsonObject *fact;
+	gint64 now_sec;
+	gint64 oldest = 0;
+	guint i;
+
+	if (self->decisions == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+		                    "the decision store is not open");
+		return NULL;
+	}
+
+	/* Same race as the task read: the operator can settle one mid-count. */
+	open = clawt_decision_store_list(self->decisions, TRUE);
+	now_sec = clawt_condition_context_get_now(ctx) / G_USEC_PER_SEC;
+
+	for (i = 0; open != NULL && i < open->len; i++) {
+		ClawtDecision *decision = g_ptr_array_index(open, i);
+		gint64 age = now_sec - clawt_decision_get_created_at(decision);
+
+		if (age > oldest)
+			oldest = age;
+	}
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "pending",
+	                           open != NULL ? (gint64)open->len : 0);
+	json_object_set_int_member(fact, "oldest_age_seconds", oldest);
+	(void)error;
+	return fact;
+}
+
+static gboolean
+event_matches(
+	ClawtDaemon *self,
+	ClawtEvent  *event,
+	JsonObject  *fields,
+	gint64       since_us
+){
+	const gchar *kind;
+	const gchar *agent;
+	const gchar *team;
+	const gchar *subject;
+	gint64 when;
+
+	kind = field_string(fields, "event");
+	when = clawt_event_get_timestamp(event);
+
+	if (when <= since_us)
+		return FALSE;
+
+	if (kind != NULL && g_strcmp0(kind, clawt_event_get_kind(event)) != 0)
+		return FALSE;
+
+	agent = field_string(fields, "agent");
+	subject = clawt_event_get_subject(event);
+
+	if (agent != NULL &&
+	    g_strcmp0(agent, subject) != 0 &&
+	    g_strcmp0(agent, clawt_event_get_detail(event, "agent")) != 0)
+		return FALSE;
+
+	team = field_string(fields, "team");
+
+	if (team != NULL && g_strcmp0(team, team_of(self, subject)) != 0)
+		return FALSE;
+
+	return TRUE;
+}
+
+static JsonObject *
+query_event(
+	ClawtDaemon  *self,
+	JsonObject   *fields,
+	GError      **error
+){
+	const gchar *agent;
+	g_autoptr(GPtrArray) events = NULL;
+	JsonObject *fact;
+	gint64 since_us = 0;
+	gint64 count = 0;
+	guint i;
+
+	if (self->log == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+		                    "the event log is not open");
+		return NULL;
+	}
+
+	if (fields != NULL && json_object_has_member(fields, "since_us"))
+		since_us = json_object_get_int_member(fields, "since_us");
+
+	/*
+	 * The log's subject filter is the agent, when the leaf named one.
+	 * A team filter has to see every subject, so it reads unfiltered
+	 * and stops at CONDITION_EVENT_CAP of the most recent.
+	 */
+	agent = field_string(fields, "agent");
+	events = clawt_event_log_read(self->log,
+	                              (agent != NULL &&
+	                               !json_object_has_member(fields, "team"))
+	                                  ? agent : NULL,
+	                              CONDITION_EVENT_CAP);
+
+	for (i = 0; events != NULL && i < events->len; i++) {
+		if (event_matches(self, g_ptr_array_index(events, i), fields,
+		                  since_us))
+			count++;
+	}
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "count", count);
+	return fact;
+}
+
+static JsonObject *
+query_routine(
+	ClawtDaemon  *self,
+	JsonObject   *fields,
+	GError      **error
+){
+	const gchar *id;
+	ClawtRunState state = CLAWT_RUN_NEVER;
+	JsonObject *fact;
+	const gchar *last = "never";
+
+	id = field_string(fields, "routine");
+
+	if (id == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "the routine leaf has no routine");
+		return NULL;
+	}
+
+	if (self->routines != NULL)
+		clawt_routine_runner_last_run(self->routines, id, &state, NULL);
+
+	if (state == CLAWT_RUN_OK)
+		last = "succeeded";
+	else if (state == CLAWT_RUN_FAILED)
+		last = "failed";
+
+	fact = json_object_new();
+	json_object_set_string_member(fact, "last", last);
+	return fact;
+}
+
+static JsonObject *
+query_git(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	GError                **error
+){
+	const gchar *repo;
+	const gchar *ref;
+	const gchar *agent_id;
+	g_autofree gchar *sha = NULL;
+	g_autofree gchar *tags_text = NULL;
+	g_auto(GStrv) lines = NULL;
+	JsonObject *fact;
+	JsonArray *tags;
+	gint exit_status = -1;
+	guint i;
+
+	repo = field_string(fields, "repo");
+	ref = field_string(fields, "ref");
+
+	if (repo == NULL || *repo == '\0') {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "the git leaf has no repo");
+		return NULL;
+	}
+
+	if (ref == NULL || *ref == '\0')
+		ref = "HEAD";
+
+	if (repo[0] == '-' || ref[0] == '-' ||
+	    strchr(repo, '\n') != NULL || strchr(ref, '\n') != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "the git repo or ref is not a path git can be given");
+		return NULL;
+	}
+
+	agent_id = clawt_condition_context_get_agent(ctx);
+
+	{
+		const gchar *rev_argv[] = {
+			"git", "-C", repo, "rev-parse", ref, NULL
+		};
+
+		if (!run_on_computer(self, agent_id, rev_argv,
+		                     CLAWT_CONDITION_TIMEOUT_DEFAULT,
+		                     ctx != NULL ? ctx->cancellable : NULL,
+		                     &exit_status, &sha, error))
+			return NULL;
+	}
+
+	if (exit_status != 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git could not read %s in %s", ref, repo);
+		return NULL;
+	}
+
+	g_strchomp(sha);
+
+	{
+		const gchar *tag_argv[] = {
+			"git", "-C", repo, "tag", "--list", NULL
+		};
+		g_autoptr(GError) local = NULL;
+
+		if (!run_on_computer(self, agent_id, tag_argv,
+		                     CLAWT_CONDITION_TIMEOUT_DEFAULT,
+		                     ctx != NULL ? ctx->cancellable : NULL,
+		                     &exit_status, &tags_text, &local) ||
+		    exit_status != 0) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "git could not list tags in %s%s%s", repo,
+			            local != NULL ? ": " : "",
+			            local != NULL ? local->message : "");
+			return NULL;
+		}
+	}
+
+	tags = json_array_new();
+	lines = g_strsplit(tags_text, "\n", -1);
+
+	for (i = 0; lines[i] != NULL; i++) {
+		if (lines[i][0] == '\0')
+			continue;
+
+		json_array_add_string_element(tags, lines[i]);
+	}
+
+	fact = json_object_new();
+	json_object_set_string_member(fact, "sha", sha);
+	{
+		JsonNode *node = json_node_new(JSON_NODE_ARRAY);
+
+		json_node_set_array(node, tags);
+		json_object_set_member(fact, "tags", node);
+	}
+	json_array_unref(tags);
+	return fact;
+}
+
+static const gchar *
+subject_agent(
+	ClawtConditionContext *ctx,
+	JsonObject            *fields
+){
+	const gchar *named = field_string(fields, "agent");
+
+	if (named != NULL && *named != '\0')
+		return named;
+
+	return clawt_condition_context_get_agent(ctx);
+}
+
+static JsonObject *
+daemon_query(
+	ClawtConditionContext *ctx,
+	const gchar           *kind,
+	JsonObject            *fields,
+	gpointer               user_data,
+	GError               **error
+){
+	ClawtDaemon *self = user_data;
+
+	if (g_strcmp0(kind, "url") == 0)
+		return query_url(self, ctx, fields, error);
+
+	if (g_strcmp0(kind, "file") == 0)
+		return query_file(self, fields, subject_agent(ctx, fields), error);
+
+	if (g_strcmp0(kind, "agent") == 0)
+		return query_agent(self, subject_agent(ctx, fields));
+
+	if (g_strcmp0(kind, "computer") == 0)
+		return query_computer(self, subject_agent(ctx, fields),
+		                      ctx != NULL ? ctx->cancellable : NULL);
+
+	if (g_strcmp0(kind, "mailbox") == 0)
+		return query_mailbox(self, subject_agent(ctx, fields), error);
+
+	if (g_strcmp0(kind, "task") == 0)
+		return query_task(self, ctx, error);
+
+	if (g_strcmp0(kind, "decision") == 0)
+		return query_decision(self, ctx, error);
+
+	if (g_strcmp0(kind, "event") == 0)
+		return query_event(self, fields, error);
+
+	if (g_strcmp0(kind, "routine") == 0)
+		return query_routine(self, fields, error);
+
+	if (g_strcmp0(kind, "git") == 0)
+		return query_git(self, ctx, fields, error);
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+	            "there is no fact called %s",
+	            kind != NULL ? kind : "(none)");
+	return NULL;
+}
+
+/* ── What the runner is given ────────────────────────────────────── */
+
+ClawtConditionContext *
+clawt_daemon_condition_context(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	ClawtConditionContext *ctx;
+
+	ctx = clawt_condition_context_new(agent_id);
+	clawt_condition_context_set_command(ctx, daemon_command, self);
+	clawt_condition_context_set_query(ctx, daemon_query, self);
+	clawt_condition_context_set_config(ctx, self->config);
+
+	/*
+	 * Fleet reads stay on clawt_condition_may_read_fleet().  Setting
+	 * allow-fleet here would skip that check for every routine.
+	 */
+	return ctx;
+}
+
+ClawtConditionContext *
+clawt_daemon_routine_context(
+	ClawtRoutineRunner *runner,
+	const gchar        *agent_id,
+	gpointer            user_data
+){
+	(void)runner;
+
+	return clawt_daemon_condition_context(user_data, agent_id);
+}
+
+void
+clawt_daemon_condition_incident(
+	ClawtRoutineRunner *runner,
+	const gchar        *routine_id,
+	const gchar        *agent_id,
+	const gchar        *reason,
+	gpointer            user_data
+){
+	ClawtDaemon *self = user_data;
+
+	(void)runner;
+
+	if (self->incidents == NULL)
+		return;
+
+	clawt_incident_desk_raise(self->incidents, CLAWT_INCIDENT_ROUTINE_FAILED,
+	                          agent_id, NULL, routine_id, reason);
+}
+
+void
+clawt_daemon_condition_disable(
+	ClawtRoutineRunner *runner,
+	const gchar        *routine_id,
+	gpointer            user_data
+){
+	ClawtDaemon *self = user_data;
+	ClawtRoutine *routine;
+	g_autoptr(GError) error = NULL;
+
+	(void)runner;
+
+	if (self->config == NULL || routine_id == NULL)
+		return;
+
+	routine = clawt_config_get_routine(self->config, routine_id);
+
+	if (routine == NULL)
+		return;
+
+	/*
+	 * A lock the operator set between the check and this callback
+	 * wins.  The runner already refused to call this when it saw the
+	 * lock; this is the second look, at save time.
+	 */
+	if (clawt_routine_get_boolean(routine, "locked"))
+		return;
+
+	clawt_routine_set_boolean(routine, "enabled", FALSE);
+
+	if (!clawt_config_save(self->config, &error))
+		g_warning("routine %s: could not save enabled false: %s",
+		          routine_id,
+		          error != NULL ? error->message : "no reason");
+}

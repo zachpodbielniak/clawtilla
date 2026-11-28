@@ -20,9 +20,12 @@
 #endif
 
 #include <glib-object.h>
+#include <json-glib/json-glib.h>
 
 #include "clawt-types.h"
 #include "config/clawt-config.h"
+#include "task/clawt-task-store.h"
+#include "wait/clawt-condition.h"
 
 G_BEGIN_DECLS
 
@@ -435,5 +438,205 @@ gchar *clawt_routine_turned_off_alert(
  * Returns: (transfer none): the sentence
  */
 const gchar *clawt_routine_start_failures_hint(void);
+
+/**
+ * ClawtRoutineClockFunc:
+ * @user_data: what was passed to the setter
+ *
+ * The clock a conditional check uses, in microseconds since the epoch.
+ * A test injects one.  The daemon leaves it unset and the check uses
+ * the real clock.
+ *
+ * Returns: microseconds since the epoch
+ */
+typedef gint64 (*ClawtRoutineClockFunc)(gpointer user_data);
+
+/**
+ * ClawtRoutineContextFunc:
+ * @runner: the runner asking
+ * @agent_id: the routine's agent
+ * @user_data: what was passed to the setter
+ *
+ * Builds the services a check runs against.  The daemon wires the real
+ * computer, the task store and the event log.  A test wires fakes
+ * through clawt_routine_runner_set_command() instead, and this stays
+ * unset.
+ *
+ * Returns: (transfer full): the context
+ */
+typedef ClawtConditionContext *(*ClawtRoutineContextFunc)(
+	ClawtRoutineRunner *runner,
+	const gchar        *agent_id,
+	gpointer            user_data);
+
+/**
+ * ClawtRoutineIncidentFunc:
+ * @runner: the runner
+ * @routine_id: the routine whose checks failed
+ * @agent_id: that routine's agent
+ * @reason: why the incident is being raised
+ * @user_data: what was passed to the setter
+ *
+ * Raised after `routines.error_limit` consecutive ERRORs.  The agent
+ * is not woken.
+ */
+typedef void (*ClawtRoutineIncidentFunc)(ClawtRoutineRunner *runner,
+                                         const gchar        *routine_id,
+                                         const gchar        *agent_id,
+                                         const gchar        *reason,
+                                         gpointer            user_data);
+
+/**
+ * ClawtRoutineDisableFunc:
+ * @runner: the runner
+ * @routine_id: the routine that fired once
+ * @user_data: what was passed to the setter
+ *
+ * A `once` routine that is not locked, after it has woken the agent.
+ * The runner has already set `enabled` false.  This persists that.
+ */
+typedef void (*ClawtRoutineDisableFunc)(ClawtRoutineRunner *runner,
+                                        const gchar        *routine_id,
+                                        gpointer            user_data);
+
+/**
+ * clawt_routine_runner_set_clock:
+ * @self: a #ClawtRoutineRunner
+ * @func: (scope forever): the clock, or %NULL for the real one
+ * @user_data: data for @func
+ *
+ * A test injects the clock.  The tick and check_now both read it.
+ */
+void clawt_routine_runner_set_clock(ClawtRoutineRunner    *self,
+                                    ClawtRoutineClockFunc  func,
+                                    gpointer               user_data);
+
+/**
+ * clawt_routine_runner_set_context_func:
+ * @self: a #ClawtRoutineRunner
+ * @func: (scope forever): builds a check's services
+ * @user_data: data for @func
+ *
+ * The daemon sets this.  A test leaves it unset and sets the command
+ * and the query instead.
+ */
+void clawt_routine_runner_set_context_func(ClawtRoutineRunner      *self,
+                                           ClawtRoutineContextFunc  func,
+                                           gpointer                 user_data);
+
+/**
+ * clawt_routine_runner_set_command:
+ * @self: a #ClawtRoutineRunner
+ * @func: (scope forever): runs a command on the routine's own computer
+ * @user_data: data for @func
+ *
+ * Applied to a context the runner builds itself.  A context function
+ * that already set a command is left alone when this is %NULL.
+ */
+void clawt_routine_runner_set_command(ClawtRoutineRunner        *self,
+                                      ClawtConditionCommandFunc  func,
+                                      gpointer                   user_data);
+
+/**
+ * clawt_routine_runner_set_query:
+ * @self: a #ClawtRoutineRunner
+ * @func: (scope forever): gathers one fact for a leaf
+ * @user_data: data for @func
+ */
+void clawt_routine_runner_set_query(ClawtRoutineRunner      *self,
+                                    ClawtConditionQueryFunc  func,
+                                    gpointer                 user_data);
+
+/**
+ * clawt_routine_runner_set_store:
+ * @self: a #ClawtRoutineRunner
+ * @store: (nullable) (transfer none): the task store
+ *
+ * Where a conditional routine's edge, counters and evaluation log are
+ * kept.  Not referenced: the caller keeps the store alive for longer
+ * than the runner.  %NULL keeps them in memory, which is what a firing
+ * test wants.
+ */
+void clawt_routine_runner_set_store(ClawtRoutineRunner *self,
+                                    ClawtTaskStore     *store);
+
+/**
+ * clawt_routine_runner_set_incident_func:
+ * @self: a #ClawtRoutineRunner
+ * @func: (scope forever): files the incident
+ * @user_data: data for @func
+ *
+ * Called once when consecutive ERRORs reach the routine's limit, and
+ * not again until a check is not an error.
+ */
+void clawt_routine_runner_set_incident_func(ClawtRoutineRunner       *self,
+                                            ClawtRoutineIncidentFunc  func,
+                                            gpointer                  user_data);
+
+/**
+ * clawt_routine_runner_set_disable_func:
+ * @self: a #ClawtRoutineRunner
+ * @func: (scope forever): persists `enabled: false`
+ * @user_data: data for @func
+ *
+ * A locked routine is not passed here and is not disabled.
+ */
+void clawt_routine_runner_set_disable_func(ClawtRoutineRunner      *self,
+                                           ClawtRoutineDisableFunc  func,
+                                           gpointer                 user_data);
+
+/**
+ * clawt_routine_runner_check_now:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: which routine
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Evaluates a conditional routine now, ignoring its schedule, and wakes
+ * the agent when the firing policy says so.  A simple routine is an
+ * error and does not wake.
+ *
+ * The object is the evaluation (`result`, `leaves`, `prior`) plus
+ * `fired` and, when a true check did not wake, `suppress`.
+ *
+ * Returns: (transfer full) (nullable): the check, or %NULL with @error
+ */
+JsonNode *clawt_routine_runner_check_now(ClawtRoutineRunner *self,
+                                         const gchar        *routine_id,
+                                         GError            **error);
+
+/**
+ * clawt_routine_runner_test:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: (nullable): a routine, for its agent and its tree
+ * @when: (nullable): a tree that overrides the routine's
+ * @agent_id: (nullable): the agent, when there is no routine
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Evaluates once and wakes nobody.  Nothing is persisted and the edge
+ * is not moved.  `fired` on the result is false.
+ *
+ * Returns: (transfer full) (nullable): the evaluation
+ */
+JsonNode *clawt_routine_runner_test(ClawtRoutineRunner *self,
+                                    const gchar        *routine_id,
+                                    JsonNode           *when,
+                                    const gchar        *agent_id,
+                                    GError            **error);
+
+/**
+ * clawt_routine_runner_history:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: which routine
+ * @limit: how many of the newest checks, or 0 for the ones kept
+ *
+ * The checks, oldest first among the ones returned.  Each is `at`,
+ * `result`, `fired`, `suppress` when a true check did not wake, and
+ * `leaves`.
+ *
+ * Returns: (transfer full) (nullable): `{id, checks}`
+ */
+JsonNode *clawt_routine_runner_history(ClawtRoutineRunner *self,
+                                       const gchar        *routine_id,
+                                       guint               limit);
 
 G_END_DECLS

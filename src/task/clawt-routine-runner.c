@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "task/clawt-routine-runner.h"
+#include "task/clawt-routine-runner-private.h"
 
 #include <yaml-glib.h>
 
@@ -184,47 +185,6 @@ history_of(
 
 	return record->history;
 }
-
-struct _ClawtRoutineRunner {
-    GObject parent_instance;
-
-    ClawtConfig *config;         /* owned */
-    gchar       *state_path;
-
-    /*
-     * What has run, kept beside the config rather than in it.
-     *
-     * A last-run time is state, not configuration: writing it into
-     * clawtilla.yaml would rewrite somebody's file every time a routine
-     * fired, and a file that rewrites itself is one people stop keeping
-     * in git.
-     */
-    GHashTable *records;         /* routine id -> RunRecord* */
-
-    /*
-     * The last schedule failure announced for each routine, so the same
-     * one is not announced again.
-     *
-     * A malformed schedule is re-derived on every tick -- next_run() and
-     * the due check both ask for the cron -- and each failure used to
-     * take a g_warning() with it.  One routine whose `at:` could not be
-     * read produced roughly a line a minute for as long as the daemon
-     * was up: 1,368 a day, on a daemon nobody restarts, and it was the
-     * dominant line in the unit's log while somebody was diagnosing an
-     * unrelated fault.
-     *
-     * Keyed by routine and holding the message rather than a flag,
-     * because an edit that changes *how* a schedule is wrong is news
-     * and must not be swallowed by "already said something about this
-     * one".
-     */
-    GHashTable *announced;       /* routine id -> gchar* message */
-
-    ClawtRoutineRunFunc run_func;
-    gpointer            run_data;
-
-    GSource *tick;
-};
 
 G_DEFINE_FINAL_TYPE(ClawtRoutineRunner, clawt_routine_runner, G_TYPE_OBJECT)
 
@@ -655,9 +615,28 @@ routine_fingerprint(
 
 		switch (entries[i].type) {
 		case CLAWT_SCHEMA_SECTION:
-		case CLAWT_SCHEMA_MAPPING:
 		case CLAWT_SCHEMA_LIST_OF:
 			continue;
+
+		case CLAWT_SCHEMA_MAPPING: {
+			g_autoptr(JsonNode) mapped = NULL;
+			g_autofree gchar *mapped_text = NULL;
+
+			/*
+			 * `when` is the tree.  A string getter cannot see it, and
+			 * an edit of the tree that did not change the fingerprint
+			 * would keep a start-failure count that belonged to the
+			 * previous condition.
+			 */
+			if (g_strcmp0(leaf, "when") != 0)
+				continue;
+
+			mapped = clawt_routine_get_json(routine, leaf);
+			mapped_text = (mapped != NULL) ? json_to_string(mapped, FALSE)
+			                               : g_strdup("");
+			line = g_strdup_printf("%s=%s\n", leaf, mapped_text);
+			break;
+		}
 
 		case CLAWT_SCHEMA_BOOLEAN:
 			line = g_strdup_printf("%s=%d\n", leaf,
@@ -762,6 +741,10 @@ clawt_routine_runner_finalize(GObject *object)
     g_clear_pointer(&self->state_path, g_free);
     g_clear_pointer(&self->records, g_hash_table_unref);
     g_clear_pointer(&self->announced, g_hash_table_unref);
+    g_clear_pointer(&self->cond_state, g_hash_table_unref);
+    g_clear_pointer(&self->cond_log, g_hash_table_unref);
+    g_clear_pointer(&self->in_flight, g_hash_table_unref);
+    g_clear_pointer(&self->prompt_extra, g_free);
 
     G_OBJECT_CLASS(clawt_routine_runner_parent_class)->finalize(object);
 }
@@ -779,6 +762,12 @@ clawt_routine_runner_init(ClawtRoutineRunner *self)
                                           (GDestroyNotify)run_record_free);
     self->announced = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                             g_free);
+    self->cond_state = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+    self->cond_log = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
+    self->in_flight = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            NULL);
 }
 
 ClawtRoutineRunner *
@@ -1095,10 +1084,13 @@ start_run(ClawtRoutineRunner *self, ClawtRoutine *routine, gboolean by_hand,
           gint64 slot, GError **error)
 {
     g_autofree gchar *prompt = NULL;
+    g_autofree gchar *extra = NULL;
     RunRecord *record;
     const gchar *task_id;
     const gchar *agent = clawt_routine_get_string(routine, "agent");
     const gchar *id = clawt_routine_get_id(routine);
+
+    extra = g_steal_pointer(&self->prompt_extra);
 
     record = record_for(self, id);
 
@@ -1140,6 +1132,13 @@ start_run(ClawtRoutineRunner *self, ClawtRoutine *routine, gboolean by_hand,
     }
 
     prompt = build_prompt(routine);
+
+    if (extra != NULL && *extra != '\0') {
+        g_autofree gchar *base = g_steal_pointer(&prompt);
+
+        prompt = g_strconcat(base, extra, NULL);
+    }
+
     task_id = self->run_func(id, agent, prompt, by_hand, self->run_data,
                              error);
 
@@ -1176,6 +1175,19 @@ start_run(ClawtRoutineRunner *self, ClawtRoutine *routine, gboolean by_hand,
     g_message("routine '%s' started as task %s", id, task_id);
 
     return record->task_id;
+}
+
+const gchar *
+clawt_routine_runner_wake(ClawtRoutineRunner *self, ClawtRoutine *routine,
+                          const gchar *extra, GError **error)
+{
+    g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+    g_return_val_if_fail(routine != NULL, NULL);
+
+    g_free(self->prompt_extra);
+    self->prompt_extra = g_strdup(extra);
+
+    return start_run(self, routine, FALSE, 0, error);
 }
 
 const gchar *
@@ -1429,6 +1441,17 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
         if (!clawt_routine_get_boolean(routine, "enabled"))
             continue;
 
+        /*
+         * A conditional routine is checked, not woken, and it does not
+         * take the cron path below.  Jitter is a model-wake delay; a
+         * check has nothing to delay.
+         */
+        if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                      "conditional") == 0) {
+            clawt_routine_runner_consider(self, routine);
+            continue;
+        }
+
         cron = cron_for(self, routine);
 
         if (cron == NULL)
@@ -1559,6 +1582,15 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
         const gchar *id = clawt_routine_get_id(routine);
 
         if (!clawt_routine_get_boolean(routine, "enabled"))
+            continue;
+
+        /*
+         * A conditional check is cheap and must not become a model wake
+         * because the daemon was down.  Its own check clock does that
+         * work on the next tick.
+         */
+        if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                      "conditional") == 0)
             continue;
 
         cron = cron_for(self, routine);

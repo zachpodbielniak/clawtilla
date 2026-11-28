@@ -1,0 +1,1023 @@
+/*
+ * clawt-routine-condition.c - Check a routine without waking its agent
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * A conditional routine is due on the same clock as a simple one (`every`,
+ * or the cron it already had).  Being due evaluates the tree.  It wakes
+ * the agent only when the firing policy says so, and a check that does
+ * not wake queues no turn and records no usage.
+ *
+ * The edge, the for-N observations, the day's fire count and the log are
+ * written before the function returns when a store was given, so a daemon
+ * that dies between the check and the next tick does not wake the agent
+ * again for a condition that was already true.
+ */
+
+#include "clawtilla.h"
+#include "task/clawt-routine-runner-private.h"
+#include "wait/clawt-condition-private.h"
+
+#include <string.h>
+
+typedef struct {
+	ClawtRoutineRunner    *runner;
+	gchar                 *id;
+	ClawtCondition        *tree;
+	ClawtConditionContext *ctx;
+	JsonObject            *prior;
+	gint64                 now_us;
+} CondJob;
+
+static gint64
+now_of(ClawtRoutineRunner *self)
+{
+	if (self->clock_func != NULL)
+		return self->clock_func(self->clock_data);
+
+	return g_get_real_time();
+}
+
+static gboolean
+is_conditional(ClawtRoutine *routine)
+{
+	return g_strcmp0(clawt_routine_get_string(routine, "kind"),
+	                 "conditional") == 0;
+}
+
+static gboolean
+state_flag(JsonObject *state, const gchar *key)
+{
+	if (state == NULL || !json_object_has_member(state, key))
+		return FALSE;
+
+	return json_object_get_boolean_member(state, key);
+}
+
+static gint64
+state_int(JsonObject *state, const gchar *key)
+{
+	if (state == NULL || !json_object_has_member(state, key))
+		return 0;
+
+	return json_object_get_int_member(state, key);
+}
+
+static JsonObject *
+state_load(ClawtRoutineRunner *self, const gchar *id)
+{
+	JsonObject *found;
+
+	if (self->condition_store != NULL)
+		return clawt_task_store_condition_get(self->condition_store, id);
+
+	found = g_hash_table_lookup(self->cond_state, id);
+
+	if (found != NULL)
+		return json_object_ref(found);
+
+	return json_object_new();
+}
+
+static void
+state_save(ClawtRoutineRunner *self, const gchar *id, JsonObject *state)
+{
+	if (self->condition_store != NULL) {
+		clawt_task_store_condition_put(self->condition_store, id, state,
+		                               NULL);
+		return;
+	}
+
+	g_hash_table_insert(self->cond_state, g_strdup(id),
+	                    json_object_ref(state));
+}
+
+static gchar *
+local_day(gint64 now_us)
+{
+	g_autoptr(GDateTime) local = NULL;
+
+	local = g_date_time_new_from_unix_local(now_us / G_USEC_PER_SEC);
+
+	if (local == NULL)
+		return g_strdup("");
+
+	return g_date_time_format(local, "%Y-%m-%d");
+}
+
+static gboolean
+date_passed(const gchar *text, gint64 now_us)
+{
+	gint year = 0;
+	gint month = 0;
+	gint day = 0;
+	g_autoptr(GDateTime) local = NULL;
+	gint now_year;
+	gint now_month;
+	gint now_day;
+
+	if (text == NULL || *text == '\0')
+		return FALSE;
+
+	if (!clawt_condition_parse_date(text, &year, &month, &day, NULL))
+		return FALSE;
+
+	local = g_date_time_new_from_unix_local(now_us / G_USEC_PER_SEC);
+
+	if (local == NULL)
+		return FALSE;
+
+	now_year = g_date_time_get_year(local);
+	now_month = g_date_time_get_month(local);
+	now_day = g_date_time_get_day_of_month(local);
+
+	if (now_year != year)
+		return now_year > year;
+
+	if (now_month != month)
+		return now_month > month;
+
+	return now_day > day;
+}
+
+static gchar *
+cap_utf8(const gchar *text, gsize cap)
+{
+	gsize len;
+	gchar *out;
+
+	if (text == NULL)
+		return g_strdup("");
+
+	len = strlen(text);
+
+	if (len <= cap)
+		return g_strdup(text);
+
+	while (cap > 0 && ((guchar)text[cap] & 0xc0) == 0x80)
+		cap--;
+
+	out = g_strndup(text, cap);
+	return out;
+}
+
+static gchar *
+fence_values(JsonNode *node)
+{
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *capped = NULL;
+	g_autofree gchar *fenced = NULL;
+
+	text = (node != NULL) ? json_to_string(node, FALSE) : g_strdup("");
+	capped = cap_utf8(text, CLAWT_CONDITION_PROMPT_CAP);
+	fenced = clawt_incident_fence("untrusted-condition-output", capped);
+
+	return g_strdup_printf("\n\n%s\n", fenced != NULL ? fenced : "");
+}
+
+static const gchar *
+result_nick_of(JsonNode *node)
+{
+	JsonObject *object;
+
+	if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+		return "error";
+
+	object = json_node_get_object(node);
+
+	if (object == NULL || !json_object_has_member(object, "result"))
+		return "error";
+
+	return json_object_get_string_member(object, "result");
+}
+
+static ClawtConditionResult
+result_of(JsonNode *node)
+{
+	ClawtConditionResult result = CLAWT_CONDITION_ERROR;
+
+	if (!clawt_condition_result_from_nick(result_nick_of(node), &result))
+		return CLAWT_CONDITION_ERROR;
+
+	return result;
+}
+
+static JsonObject *
+prior_from_state(JsonObject *state)
+{
+	JsonNode *node;
+	g_autofree gchar *text = NULL;
+	g_autoptr(JsonNode) parsed = NULL;
+
+	if (state == NULL || !json_object_has_member(state, "prior"))
+		return NULL;
+
+	node = json_object_get_member(state, "prior");
+
+	if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+		return NULL;
+
+	/*
+	 * A copy, not the stored object: a leaf that wrote into the prior
+	 * it was handed would change the edge before the check had decided
+	 * whether to keep it.
+	 */
+	text = json_to_string(node, FALSE);
+	parsed = json_from_string(text, NULL);
+
+	if (parsed == NULL || !JSON_NODE_HOLDS_OBJECT(parsed))
+		return NULL;
+
+	return json_object_ref(json_node_get_object(parsed));
+}
+
+static void
+keep_prior(JsonObject *state, JsonNode *eval)
+{
+	JsonObject *object;
+	JsonNode *prior;
+
+	if (state == NULL || eval == NULL || !JSON_NODE_HOLDS_OBJECT(eval))
+		return;
+
+	object = json_node_get_object(eval);
+	prior = json_object_get_member(object, "prior");
+
+	if (prior == NULL || !JSON_NODE_HOLDS_OBJECT(prior))
+		return;
+
+	json_object_set_object_member(state, "prior",
+	                              json_object_ref(
+	                                  json_node_get_object(prior)));
+}
+
+static void
+annotate(JsonNode *node, gboolean fired, const gchar *suppress)
+{
+	JsonObject *object;
+
+	if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+		return;
+
+	object = json_node_get_object(node);
+	json_object_set_boolean_member(object, "fired", fired);
+
+	if (suppress != NULL)
+		json_object_set_string_member(object, "suppress", suppress);
+}
+
+static ClawtConditionContext *
+make_context(ClawtRoutineRunner *self, const gchar *agent, gint64 now_us)
+{
+	ClawtConditionContext *ctx = NULL;
+
+	if (self->context_func != NULL)
+		ctx = self->context_func(self, agent, self->context_data);
+
+	if (ctx == NULL)
+		ctx = clawt_condition_context_new(agent);
+
+	clawt_condition_context_set_now(ctx, now_us);
+	clawt_condition_context_set_config(ctx, self->config);
+
+	if (self->command_func != NULL)
+		clawt_condition_context_set_command(ctx, self->command_func,
+		                                    self->command_data);
+
+	if (self->query_func != NULL)
+		clawt_condition_context_set_query(ctx, self->query_func,
+		                                  self->query_data);
+
+	return ctx;
+}
+
+static gboolean
+cron_is_due(ClawtRoutine *routine, gint64 last_check_us, gint64 now_us)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *expression = NULL;
+	g_autoptr(ClawtCron) cron = NULL;
+	g_autoptr(GDateTime) since = NULL;
+	g_autoptr(GDateTime) due = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	gint64 since_s;
+
+	expression = clawt_routine_get_cron(routine, &error);
+
+	if (expression == NULL)
+		return FALSE;
+
+	cron = clawt_cron_parse(expression, &error);
+
+	if (cron == NULL)
+		return FALSE;
+
+	now = g_date_time_new_from_unix_local(now_us / G_USEC_PER_SEC);
+
+	/*
+	 * The same first look a simple routine gets: a daily one added
+	 * this afternoon is not checked for this morning.
+	 */
+	since_s = (last_check_us > 0) ? last_check_us / G_USEC_PER_SEC
+	                              : (now_us / G_USEC_PER_SEC) - 60;
+	since = g_date_time_new_from_unix_local(since_s);
+	due = clawt_cron_next(cron, since);
+
+	if (due == NULL || now == NULL)
+		return FALSE;
+
+	return g_date_time_compare(due, now) <= 0;
+}
+
+static gboolean
+check_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
+{
+	const gchar *every;
+	const gchar *id;
+	gint64 seconds = 0;
+	gint64 last;
+	g_autoptr(JsonObject) state = NULL;
+
+	every = clawt_routine_get_string(routine, "every");
+	id = clawt_routine_get_id(routine);
+	state = state_load(self, id);
+	last = state_int(state, "last_check_us");
+
+	if (every != NULL && *every != '\0') {
+		if (!clawt_condition_parse_duration(every, &seconds, NULL))
+			return FALSE;
+
+		if (last <= 0)
+			return TRUE;
+
+		return now_us >= last + seconds * G_USEC_PER_SEC;
+	}
+
+	return cron_is_due(routine, last, now_us);
+}
+
+static void
+log_check(ClawtRoutineRunner *self, const gchar *id, gint64 now_us,
+          JsonNode *eval, gboolean fired, const gchar *suppress)
+{
+	const gchar *result = result_nick_of(eval);
+	g_autofree gchar *detail = NULL;
+	GPtrArray *rows;
+	JsonObject *row;
+
+	detail = (eval != NULL) ? json_to_string(eval, FALSE) : g_strdup("{}");
+
+	if (self->condition_store != NULL) {
+		clawt_task_store_condition_log(self->condition_store, id, now_us,
+		                               result, fired, suppress, detail,
+		                               NULL);
+		return;
+	}
+
+	rows = g_hash_table_lookup(self->cond_log, id);
+
+	if (rows == NULL) {
+		rows = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)json_object_unref);
+		g_hash_table_insert(self->cond_log, g_strdup(id), rows);
+	}
+
+	row = json_object_new();
+	json_object_set_int_member(row, "at", now_us);
+	json_object_set_string_member(row, "result", result);
+	json_object_set_boolean_member(row, "fired", fired);
+
+	if (suppress != NULL)
+		json_object_set_string_member(row, "suppress", suppress);
+
+	if (eval != NULL && JSON_NODE_HOLDS_OBJECT(eval) &&
+	    json_object_has_member(json_node_get_object(eval), "leaves"))
+		json_object_set_member(
+			row, "leaves",
+			json_node_copy(json_object_get_member(
+				json_node_get_object(eval), "leaves")));
+
+	g_ptr_array_add(rows, row);
+
+	while (rows->len > CLAWT_CONDITION_LOG_KEEP)
+		g_ptr_array_remove_index(rows, 0);
+}
+
+static void
+raise_incident(ClawtRoutineRunner *self, ClawtRoutine *routine,
+               const gchar *id, gint streak)
+{
+	const gchar *agent = clawt_routine_get_string(routine, "agent");
+	g_autofree gchar *reason = NULL;
+
+	reason = g_strdup_printf(
+		"routine '%s' checked ERROR %d times in a row; the agent was "
+		"not woken", id, streak);
+
+	if (self->incident_func != NULL)
+		self->incident_func(self, id, agent, reason, self->incident_data);
+}
+
+/*
+ * Fold one evaluation into the firing state.
+ *
+ * @persist is false for routine.test: the edge, the log and the agent
+ * all stay where they were.  @may_wake is false for the same call.
+ * A true result that is suppressed still records was_true, or the next
+ * on_change check would look like an edge.
+ */
+static void
+apply_check(ClawtRoutineRunner *self, ClawtRoutine *routine, JsonNode *eval,
+            gint64 now_us, gboolean persist, gboolean may_wake)
+{
+	const gchar *id = clawt_routine_get_id(routine);
+	ClawtConditionResult result;
+	g_autoptr(JsonObject) state = NULL;
+	g_autofree gchar *day = NULL;
+	const gchar *suppress = NULL;
+	gboolean fired = FALSE;
+	gboolean wake = FALSE;
+	gint fires;
+	gint limit;
+	gint streak;
+	gint64 cooldown_us = 0;
+	ClawtRoutineFire fire = CLAWT_ROUTINE_FIRE_ON_CHANGE;
+	gboolean once;
+	gboolean locked;
+	gboolean once_fired;
+	gboolean expired;
+
+	result = result_of(eval);
+	annotate(eval, FALSE, NULL);
+
+	if (!persist)
+		return;
+
+	state = state_load(self, id);
+	day = local_day(now_us);
+	fires = (gint)state_int(state, "fires_count");
+
+	if (g_strcmp0(day, json_object_has_member(state, "fires_day")
+	                       ? json_object_get_string_member(state, "fires_day")
+	                       : NULL) != 0)
+		fires = 0;
+
+	{
+		const gchar *cooldown = clawt_routine_get_string(routine, "cooldown");
+		const gchar *fire_nick = clawt_routine_get_string(routine, "fire");
+		gint64 seconds = 0;
+		gint fire_value = CLAWT_ROUTINE_FIRE_ON_CHANGE;
+
+		if (cooldown != NULL && *cooldown != '\0' &&
+		    clawt_condition_parse_duration(cooldown, &seconds, NULL))
+			cooldown_us = seconds * G_USEC_PER_SEC;
+
+		if (clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_FIRE, fire_nick,
+		                         &fire_value))
+			fire = (ClawtRoutineFire)fire_value;
+	}
+
+	once = clawt_routine_get_boolean(routine, "once");
+	locked = clawt_routine_get_boolean(routine, "locked");
+	once_fired = state_flag(state, "once_fired");
+	expired = date_passed(clawt_routine_get_string(routine, "expires"),
+	                      now_us);
+	limit = (gint)clawt_routine_get_int(routine, "error_limit");
+
+	if (result == CLAWT_CONDITION_TRUE && once && once_fired && !locked)
+		suppress = "once";
+	else if (may_wake &&
+	         clawt_routine_get_boolean(routine, "enabled"))
+		wake = clawt_condition_decide_fire(
+			result, fire, state_flag(state, "was_true"), now_us,
+			state_int(state, "last_fire_us"), cooldown_us, fires,
+			(gint)clawt_routine_get_int(routine, "max_runs_per_day"),
+			expired, locked && once && once_fired, &suppress);
+
+	if (wake) {
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *extra = fence_values(eval);
+		const gchar *task_id;
+
+		task_id = clawt_routine_runner_wake(self, routine, extra, &error);
+		fired = task_id != NULL;
+
+		if (fired) {
+			fires++;
+			json_object_set_int_member(state, "last_fire_us", now_us);
+
+			if (once) {
+				json_object_set_boolean_member(state, "once_fired", TRUE);
+
+				if (!locked) {
+					clawt_routine_set_boolean(routine, "enabled", FALSE);
+
+					if (self->disable_func != NULL)
+						self->disable_func(self, id,
+						                   self->disable_data);
+				}
+			}
+		}
+
+		/*
+		 * A wake that did not start still counts as having been true,
+		 * below.  Counting the fire would let a failing start burn the
+		 * day's cap without the agent ever seeing the turn.
+		 */
+		if (!fired)
+			suppress = NULL;
+	}
+
+	if (result == CLAWT_CONDITION_TRUE)
+		json_object_set_boolean_member(state, "was_true", TRUE);
+	else
+		json_object_set_boolean_member(state, "was_true", FALSE);
+
+	streak = (gint)state_int(state, "consecutive_errors");
+
+	if (result == CLAWT_CONDITION_ERROR) {
+		streak++;
+
+		if (limit > 0 && streak >= limit &&
+		    !state_flag(state, "incident_open")) {
+			json_object_set_boolean_member(state, "incident_open", TRUE);
+			raise_incident(self, routine, id, streak);
+		}
+	} else {
+		streak = 0;
+		json_object_set_boolean_member(state, "incident_open", FALSE);
+	}
+
+	json_object_set_int_member(state, "consecutive_errors", streak);
+	json_object_set_int_member(state, "fires_count", fires);
+	json_object_set_string_member(state, "fires_day", day);
+	json_object_set_int_member(state, "last_check_us", now_us);
+	keep_prior(state, eval);
+	state_save(self, id, state);
+	annotate(eval, fired, fired ? NULL : suppress);
+	log_check(self, id, now_us, eval, fired, fired ? NULL : suppress);
+}
+
+static JsonNode *
+error_node(const gchar *message)
+{
+	JsonObject *object = json_object_new();
+	JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+
+	json_object_set_string_member(object, "result", "error");
+	json_object_set_string_member(object, "error",
+	                              message != NULL ? message
+	                                              : "the check did not run");
+	json_object_set_array_member(object, "leaves", json_array_new());
+	json_node_set_object(node, object);
+	json_object_unref(object);
+	return node;
+}
+
+static JsonNode *
+evaluate_routine(ClawtRoutineRunner *self, ClawtRoutine *routine,
+                 ClawtCondition *tree, gint64 now_us, gboolean persist,
+                 gboolean may_wake, GError **error)
+{
+	const gchar *agent = clawt_routine_get_string(routine, "agent");
+	g_autoptr(ClawtConditionContext) ctx = NULL;
+	g_autoptr(JsonObject) state = NULL;
+	g_autoptr(JsonObject) prior = NULL;
+	JsonNode *eval;
+
+	if (agent == NULL || *agent == '\0') {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "routine '%s' has no agent",
+		            clawt_routine_get_id(routine));
+		return NULL;
+	}
+
+	ctx = make_context(self, agent, now_us);
+	state = state_load(self, clawt_routine_get_id(routine));
+	prior = prior_from_state(state);
+	eval = clawt_condition_evaluate(tree, ctx, prior, error);
+
+	if (eval == NULL)
+		return NULL;
+
+	apply_check(self, routine, eval, now_us, persist, may_wake);
+	return eval;
+}
+
+static void
+cond_job_free(CondJob *job)
+{
+	if (job == NULL)
+		return;
+
+	g_clear_object(&job->runner);
+	g_free(job->id);
+	g_clear_pointer(&job->tree, clawt_condition_unref);
+	g_clear_pointer(&job->ctx, clawt_condition_context_unref);
+	g_clear_pointer(&job->prior, json_object_unref);
+	g_free(job);
+}
+
+static void
+cond_thread(GTask *task, gpointer source, gpointer data,
+            GCancellable *cancellable)
+{
+	CondJob *job = data;
+	g_autoptr(GError) error = NULL;
+	JsonNode *node;
+
+	(void)source;
+	(void)cancellable;
+
+	node = clawt_condition_evaluate(job->tree, job->ctx, job->prior, &error);
+
+	if (node == NULL)
+		g_task_return_error(task, g_steal_pointer(&error));
+	else
+		g_task_return_pointer(task, node, (GDestroyNotify)json_node_unref);
+}
+
+static void
+cond_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+	CondJob *job = data;
+	g_autoptr(GError) error = NULL;
+	JsonNode *node;
+	ClawtRoutine *routine;
+
+	(void)source;
+
+	node = g_task_propagate_pointer(G_TASK(result), &error);
+	g_hash_table_remove(job->runner->in_flight, job->id);
+	routine = (job->runner->config != NULL)
+	          ? clawt_config_get_routine(job->runner->config, job->id)
+	          : NULL;
+
+	if (node == NULL)
+		node = error_node(error != NULL ? error->message : NULL);
+
+	if (routine != NULL)
+		apply_check(job->runner, routine, node, job->now_us, TRUE, TRUE);
+
+	json_node_unref(node);
+	cond_job_free(job);
+}
+
+static void
+launch_check(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
+{
+	const gchar *id = clawt_routine_get_id(routine);
+	const gchar *agent = clawt_routine_get_string(routine, "agent");
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(JsonObject) state = NULL;
+	CondJob *job;
+	GTask *task;
+
+	tree = clawt_condition_from_routine(routine, &error);
+
+	if (tree == NULL) {
+		g_warning("routine '%s': %s", id,
+		          error != NULL ? error->message : "no condition");
+		return;
+	}
+
+	job = g_new0(CondJob, 1);
+	job->runner = g_object_ref(self);
+	job->id = g_strdup(id);
+	job->tree = g_steal_pointer(&tree);
+	job->ctx = make_context(self, agent, now_us);
+	state = state_load(self, id);
+	job->prior = prior_from_state(state);
+	job->now_us = now_us;
+
+	g_hash_table_insert(self->in_flight, g_strdup(id), GINT_TO_POINTER(1));
+
+	task = g_task_new(NULL, NULL, cond_done, job);
+	g_task_set_task_data(task, job, NULL);
+	g_task_run_in_thread(task, cond_thread);
+	g_object_unref(task);
+}
+
+void
+clawt_routine_runner_consider(ClawtRoutineRunner *self, ClawtRoutine *routine)
+{
+	const gchar *id;
+	gint64 now_us;
+
+	if (routine == NULL || !is_conditional(routine))
+		return;
+
+	if (!clawt_routine_get_boolean(routine, "enabled"))
+		return;
+
+	id = clawt_routine_get_id(routine);
+
+	if (id == NULL || g_hash_table_lookup(self->in_flight, id) != NULL)
+		return;
+
+	now_us = now_of(self);
+
+	if (!check_is_due(self, routine, now_us))
+		return;
+
+	/*
+	 * A test injects the clock and calls check_now.  The tick takes
+	 * the same synchronous path then, so the test does not need a
+	 * main loop to see the wake.  The daemon leaves the clock unset
+	 * and the look runs off the loop.
+	 */
+	if (self->clock_func != NULL) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(ClawtCondition) tree = NULL;
+		JsonNode *eval;
+
+		tree = clawt_condition_from_routine(routine, &error);
+
+		if (tree == NULL) {
+			g_warning("routine '%s': %s", id,
+			          error != NULL ? error->message : "no condition");
+			return;
+		}
+
+		g_hash_table_insert(self->in_flight, g_strdup(id),
+		                    GINT_TO_POINTER(1));
+		eval = evaluate_routine(self, routine, tree, now_us, TRUE, TRUE,
+		                        &error);
+		g_hash_table_remove(self->in_flight, id);
+
+		if (eval == NULL)
+			g_warning("routine '%s': %s", id,
+			          error != NULL ? error->message : "the check failed");
+		else
+			json_node_unref(eval);
+
+		return;
+	}
+
+	launch_check(self, routine, now_us);
+}
+
+/* ── What a test and the operator call ───────────────────────────── */
+
+static JsonNode *
+check_existing(ClawtRoutineRunner *self, const gchar *routine_id,
+               gboolean persist, gboolean may_wake, GError **error)
+{
+	ClawtRoutine *routine;
+	g_autoptr(ClawtCondition) tree = NULL;
+	gint64 now_us;
+	JsonNode *eval;
+
+	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+
+	if (routine_id == NULL || *routine_id == '\0') {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "a routine id is required");
+		return NULL;
+	}
+
+	routine = (self->config != NULL)
+	          ? clawt_config_get_routine(self->config, routine_id) : NULL;
+
+	if (routine == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "there is no routine called '%s'", routine_id);
+		return NULL;
+	}
+
+	if (!is_conditional(routine)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "routine '%s' is not conditional", routine_id);
+		return NULL;
+	}
+
+	if (g_hash_table_lookup(self->in_flight, routine_id) != NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "routine '%s' is already being checked", routine_id);
+		return NULL;
+	}
+
+	tree = clawt_condition_from_routine(routine, error);
+
+	if (tree == NULL)
+		return NULL;
+
+	now_us = now_of(self);
+	g_hash_table_insert(self->in_flight, g_strdup(routine_id),
+	                    GINT_TO_POINTER(1));
+	eval = evaluate_routine(self, routine, tree, now_us, persist, may_wake,
+	                        error);
+	g_hash_table_remove(self->in_flight, routine_id);
+	return eval;
+}
+
+JsonNode *
+clawt_routine_runner_check_now(ClawtRoutineRunner *self,
+                               const gchar *routine_id, GError **error)
+{
+	return check_existing(self, routine_id, TRUE, TRUE, error);
+}
+
+JsonNode *
+clawt_routine_runner_test(ClawtRoutineRunner *self, const gchar *routine_id,
+                          JsonNode *when, const gchar *agent_id,
+                          GError **error)
+{
+	ClawtRoutine *routine = NULL;
+	const gchar *agent = agent_id;
+	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(ClawtConditionContext) ctx = NULL;
+	g_autoptr(JsonObject) state = NULL;
+	g_autoptr(JsonObject) prior = NULL;
+	JsonNode *eval;
+	gint64 now_us;
+
+	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+
+	if (routine_id != NULL && self->config != NULL)
+		routine = clawt_config_get_routine(self->config, routine_id);
+
+	if (when == NULL) {
+		if (routine == NULL) {
+			g_set_error_literal(error, CLAWT_ERROR,
+			                    CLAWT_ERROR_INVALID_ARGUMENT,
+			                    "routine.test needs a routine or a tree");
+			return NULL;
+		}
+
+		tree = clawt_condition_from_routine(routine, error);
+
+		if (tree == NULL)
+			return NULL;
+	} else {
+		tree = clawt_condition_parse_json(when, "when", error);
+
+		if (tree == NULL)
+			return NULL;
+
+		if (!clawt_condition_validate(tree, "when", error))
+			return NULL;
+	}
+
+	if (agent == NULL && routine != NULL)
+		agent = clawt_routine_get_string(routine, "agent");
+
+	if (agent == NULL || *agent == '\0') {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "routine.test needs an agent");
+		return NULL;
+	}
+
+	now_us = now_of(self);
+	ctx = make_context(self, agent, now_us);
+
+	if (routine_id != NULL) {
+		state = state_load(self, routine_id);
+		prior = prior_from_state(state);
+	}
+
+	eval = clawt_condition_evaluate(tree, ctx, prior, error);
+
+	if (eval == NULL)
+		return NULL;
+
+	/*
+	 * Look, do not touch.  The edge, the log and the agent stay as
+	 * they were; fired is false so a caller cannot mistake it for a
+	 * wake.
+	 */
+	annotate(eval, FALSE, NULL);
+	return eval;
+}
+
+static void
+add_check_row(JsonBuilder *builder, JsonObject *row)
+{
+	JsonNode *node;
+
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_init_object(node, row);
+	json_builder_add_value(builder, node);
+}
+
+JsonNode *
+clawt_routine_runner_history(ClawtRoutineRunner *self,
+                             const gchar *routine_id, guint limit)
+{
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(GPtrArray) stored = NULL;
+	GPtrArray *rows;
+	guint i;
+	guint start;
+
+	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+	g_return_val_if_fail(routine_id != NULL, NULL);
+
+	if (limit == 0 || limit > CLAWT_CONDITION_LOG_KEEP)
+		limit = CLAWT_CONDITION_LOG_KEEP;
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "id");
+	json_builder_add_string_value(builder, routine_id);
+	json_builder_set_member_name(builder, "checks");
+	json_builder_begin_array(builder);
+
+	if (self->condition_store != NULL) {
+		stored = clawt_task_store_condition_history(self->condition_store,
+		                                            routine_id, limit);
+
+		for (i = 0; stored != NULL && i < stored->len; i++)
+			add_check_row(builder, g_ptr_array_index(stored, i));
+	} else {
+		rows = g_hash_table_lookup(self->cond_log, routine_id);
+		start = 0;
+
+		if (rows != NULL && rows->len > limit)
+			start = rows->len - limit;
+
+		for (i = start; rows != NULL && i < rows->len; i++)
+			add_check_row(builder, g_ptr_array_index(rows, i));
+	}
+
+	json_builder_end_array(builder);
+	json_builder_end_object(builder);
+	return json_builder_get_root(builder);
+}
+
+void
+clawt_routine_runner_set_clock(ClawtRoutineRunner *self,
+                               ClawtRoutineClockFunc func, gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->clock_func = func;
+	self->clock_data = user_data;
+}
+
+void
+clawt_routine_runner_set_context_func(ClawtRoutineRunner *self,
+                                      ClawtRoutineContextFunc func,
+                                      gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->context_func = func;
+	self->context_data = user_data;
+}
+
+void
+clawt_routine_runner_set_command(ClawtRoutineRunner *self,
+                                 ClawtConditionCommandFunc func,
+                                 gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->command_func = func;
+	self->command_data = user_data;
+}
+
+void
+clawt_routine_runner_set_query(ClawtRoutineRunner *self,
+                               ClawtConditionQueryFunc func,
+                               gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->query_func = func;
+	self->query_data = user_data;
+}
+
+void
+clawt_routine_runner_set_store(ClawtRoutineRunner *self, ClawtTaskStore *store)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->condition_store = store;
+}
+
+void
+clawt_routine_runner_set_incident_func(ClawtRoutineRunner *self,
+                                       ClawtRoutineIncidentFunc func,
+                                       gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->incident_func = func;
+	self->incident_data = user_data;
+}
+
+void
+clawt_routine_runner_set_disable_func(ClawtRoutineRunner *self,
+                                      ClawtRoutineDisableFunc func,
+                                      gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->disable_func = func;
+	self->disable_data = user_data;
+}

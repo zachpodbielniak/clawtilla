@@ -248,6 +248,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/task/clawt-routine-runner.h \
 	$(SRCDIR)/task/clawt-routine-calendar.h \
 	$(SRCDIR)/task/clawt-incident.h \
+	$(SRCDIR)/wait/clawt-condition.h \
 	$(SRCDIR)/trigger/clawt-trigger-event.h \
 	$(SRCDIR)/trigger/clawt-trigger-provider.h \
 	$(SRCDIR)/trigger/clawt-trigger.h \
@@ -349,6 +350,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-integration.c \
 	$(SRCDIR)/core/daemon-routine.c \
 	$(SRCDIR)/core/daemon-wait.c \
+	$(SRCDIR)/core/daemon-condition.c \
 	$(SRCDIR)/core/daemon-trigger.c \
 	$(SRCDIR)/core/daemon-venture.c \
 	$(SRCDIR)/core/daemon-venture-mirror.c \
@@ -533,9 +535,12 @@ LIB_SOURCES = \
 	$(SRCDIR)/task/clawt-task-checkout.c \
 	$(SRCDIR)/task/clawt-project.c \
 	$(SRCDIR)/task/clawt-routine-runner.c \
+	$(SRCDIR)/task/clawt-routine-condition.c \
 	$(SRCDIR)/task/clawt-routine-calendar.c \
 	$(SRCDIR)/task/clawt-incident.c \
 	$(SRCDIR)/wait/clawt-wait.c \
+	$(SRCDIR)/wait/clawt-condition.c \
+	$(SRCDIR)/wait/clawt-condition-eval.c \
 	$(SRCDIR)/wait/clawt-wait-manager.c \
 	$(SRCDIR)/trigger/clawt-trigger-event.c \
 	$(SRCDIR)/trigger/clawt-trigger-provider.c \

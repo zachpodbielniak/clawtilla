@@ -3294,6 +3294,107 @@ static const ClawtSchemaEntry schema[] = {
   "is told why a change was refused rather than left guessing. Only a\n"
   "client or the config can set or clear this; an agent cannot.", "0.7.1" },
 
+{ "routines.kind", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "simple", clawt_routine_kind_get_type,
+  "Whether the schedule wakes the agent, or only checks a condition.\n"
+  "\n"
+  "simple is every routine that existed before this key: the schedule\n"
+  "wakes the agent, and the model runs. conditional checks `when` on\n"
+  "the same schedule (or on `every`) and wakes the agent only when the\n"
+  "firing policy says the condition holds. A check costs no model turn.\n"
+  "\n"
+  "Absent means simple, so a file written by an older daemon is unchanged.",
+  "0.78.0" },
+
+{ "routines.every", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "How often a conditional routine is checked, as a duration (5m, 1h).\n"
+  "\n"
+  "When this is set, it replaces the cron wake for the check clock: the\n"
+  "routine is checked when `every` has elapsed since the last check, and\n"
+  "the schedule keys are not also a wake. When it is absent, the existing\n"
+  "schedule is the check clock.\n"
+  "\n"
+  "An agent-made `every` is bounded by tools.schedule_min_minutes. The\n"
+  "daemon's tick floor is one minute, so a shorter duration is checked\n"
+  "on the next tick rather than sooner than that. The operator's own\n"
+  "config is not capped.",
+  "0.78.0" },
+
+{ "routines.when", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "The condition tree a conditional routine checks.\n"
+  "\n"
+  "A tree is one of `all` (a list), `any` (a list), `not` (one tree), or\n"
+  "a leaf. A leaf has `kind` and that kind's fields, and may carry `for`\n"
+  "(it must hold this many checks in a row). Required when kind is\n"
+  "conditional, and an error on a simple routine.\n"
+  "\n"
+  "The same tree is JSON on the MCP tools and YAML here. A validation\n"
+  "error names the path inside the tree, for example\n"
+  "when.any[1].stdout_matches.",
+  "0.78.0" },
+
+{ "routines.fire", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "on_change", clawt_routine_fire_get_type,
+  "When a true check wakes the agent.\n"
+  "\n"
+  "on_change wakes on the false-to-true edge, and not again until the\n"
+  "tree goes false (or ERROR) and then true. while_true wakes on every\n"
+  "true check, subject to cooldown and max_runs_per_day.\n"
+  "\n"
+  "Absent means on_change.",
+  "0.78.0" },
+
+{ "routines.cooldown", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "The minimum time between wakes, as a duration (1h).\n"
+  "\n"
+  "Applies to both firing policies. A true check inside the cooldown is\n"
+  "suppressed with reason cooldown and does not wake the agent.",
+  "0.78.0" },
+
+{ "routines.max_runs_per_day", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "0", NULL,
+  "How many times a conditional routine may wake the agent on one local\n"
+  "day. 0 means no cap.\n"
+  "\n"
+  "A true check past the cap is suppressed with reason cap. The count is\n"
+  "run state, kept in tasks.db, and it resets on the next local day.",
+  "0.78.0" },
+
+{ "routines.once", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Switch the routine off after it fires once.\n"
+  "\n"
+  "The first wake still happens. After that the routine is set\n"
+  "enabled: false, unless it is locked: a locked routine stays locked\n"
+  "and stays enabled, and later true checks are suppressed with reason\n"
+  "locked. The operator turns it back on the same way as any other\n"
+  "routine.",
+  "0.78.0" },
+
+{ "routines.expires", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "The last local day the routine may fire, as YYYY-MM-DD.\n"
+  "\n"
+  "It is valid through that day and expired at the next local midnight.\n"
+  "A true check after that is suppressed with reason expired and does\n"
+  "not wake the agent. The routine stays enabled, so clearing the date\n"
+  "is what turns it back into a check.",
+  "0.78.0" },
+
+{ "routines.error_limit", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "3", NULL,
+  "Raise an incident after this many ERROR checks in a row. 0 never\n"
+  "raises one.\n"
+  "\n"
+  "ERROR is not FALSE: a timeout, a crash, or a command that exits\n"
+  "non-zero when no expect_* was given. The incident is the existing\n"
+  "routine-failed desk entry, and the agent is not woken. A later check\n"
+  "that is TRUE or FALSE clears the count.",
+  "0.78.0" },
+
 /* ── agents ──────────────────────────────────────────────────────── */
 /* ── triggers ────────────────────────────────────────────────────── */
 { "triggers", CLAWT_SCHEMA_LIST_OF, CLAWT_SCHEMA_FLAG_COMMENTED, NULL, NULL,

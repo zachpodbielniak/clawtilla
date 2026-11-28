@@ -42,6 +42,7 @@ wait_clear(
 	g_free(self->path);
 	g_free(self->task_id);
 	g_free(self->command);
+	g_free(self->condition);
 	g_free(self->last_result);
 	g_free(self->quoted);
 }
@@ -83,7 +84,7 @@ clawt_wait_unref(
  * same way because they all ask here.
  */
 static const gchar *const kind_nicks[] = {
-	"url", "file", "task", "computer", "command"
+	"url", "file", "task", "computer", "command", "condition"
 };
 
 static const gchar *const state_nicks[] = {
@@ -197,6 +198,7 @@ clawt_wait_interval_seconds(
 
 	case CLAWT_WAIT_COMPUTER:
 	case CLAWT_WAIT_COMMAND:
+	case CLAWT_WAIT_CONDITION:
 		base = WAIT_COSTLY_SECONDS;
 		break;
 	}
@@ -563,6 +565,10 @@ clawt_wait_describe(
 		                       self->command != NULL ? self->command : "?",
 		                       self->exit_status);
 		break;
+
+	case CLAWT_WAIT_CONDITION:
+		g_string_append(out, "a condition holds");
+		break;
 	}
 
 	return g_string_free(out, FALSE);
@@ -750,6 +756,7 @@ clawt_wait_to_json(
 
 	add_string(builder, "command", self->command);
 	add_int(builder, "exit_status", self->exit_status);
+	add_string(builder, "condition", self->condition);
 
 	add_int(builder, "created_at", self->created_at);
 	add_int(builder, "expires_at", self->expires_at);
@@ -831,11 +838,24 @@ clawt_wait_from_json(
 	object = json_node_get_object(node);
 	kind_nick = dup_member(object, "kind");
 
+	/*
+	 * A nick the five original kinds and "condition" know wins.  A
+	 * leaf name, or a record that carries a `when` object, is the
+	 * condition kind.  Anything else is still an unknown kind.
+	 */
 	if (!clawt_wait_kind_from_nick(kind_nick, &kind)) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-		            "a wait record has an unknown kind '%s'",
-		            kind_nick != NULL ? kind_nick : "(none)");
-		return NULL;
+		JsonNode *when = json_object_get_member(object, "when");
+		gboolean leaf = kind_nick != NULL &&
+		                clawt_condition_leaf_lookup(kind_nick) != NULL;
+
+		if (leaf || (when != NULL && JSON_NODE_HOLDS_OBJECT(when)))
+			kind = CLAWT_WAIT_CONDITION;
+		else {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "a wait record has an unknown kind '%s'",
+			            kind_nick != NULL ? kind_nick : "(none)");
+			return NULL;
+		}
 	}
 
 	state_nick = dup_member(object, "state");
@@ -870,6 +890,21 @@ clawt_wait_from_json(
 
 	wait->command = dup_member(object, "command");
 	wait->exit_status = (gint)int_member(object, "exit_status");
+	wait->condition = dup_member(object, "condition");
+
+	if (wait->kind == CLAWT_WAIT_CONDITION && wait->condition == NULL) {
+		JsonNode *when = json_object_get_member(object, "when");
+		g_autoptr(JsonGenerator) generator = json_generator_new();
+		JsonNode *held = NULL;
+
+		if (when != NULL && JSON_NODE_HOLDS_OBJECT(when))
+			held = when;
+		else
+			held = node;
+
+		json_generator_set_root(generator, held);
+		wait->condition = json_generator_to_data(generator, NULL);
+	}
 
 	wait->created_at = int_member(object, "created_at");
 	wait->expires_at = int_member(object, "expires_at");

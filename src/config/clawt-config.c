@@ -4809,6 +4809,145 @@ validate_container_limits(ClawtConfig *self, GError **error)
     return TRUE;
 }
 
+/*
+ * A conditional routine is a schedule plus a tree.  The schema accepts
+ * the keys; this is the part a type cannot say: `when` is required
+ * exactly when kind is conditional, a duration is a duration, and the
+ * tree's own fields validate with a path (`when.any[1].stdout_matches`).
+ */
+static gboolean
+validate_routine_duration(const gchar *id, const gchar *key,
+                          const gchar *text, GError **error)
+{
+    gint64 seconds = 0;
+
+    if (text == NULL || *text == '\0')
+        return TRUE;
+
+    if (clawt_condition_parse_duration(text, &seconds, NULL))
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "routine %s: %s: must be a duration (30s, 5m, 1h)",
+                id, key);
+
+    return FALSE;
+}
+
+static gboolean
+validate_conditional_routines(ClawtConfig *self, GError **error)
+{
+    guint i;
+
+    for (i = 0; i < self->routines->len; i++) {
+        ClawtRoutine *routine = g_ptr_array_index(self->routines, i);
+        const gchar *id = clawt_routine_get_id(routine);
+        const gchar *kind = clawt_routine_get_string(routine, "kind");
+        const gchar *fire = clawt_routine_get_string(routine, "fire");
+        const gchar *every = NULL;
+        const gchar *cooldown = NULL;
+        gboolean conditional;
+
+        if (g_strcmp0(kind, "simple") != 0 &&
+            g_strcmp0(kind, "conditional") != 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: kind: must be simple or conditional",
+                        id);
+            return FALSE;
+        }
+
+        if (g_strcmp0(fire, "on_change") != 0 &&
+            g_strcmp0(fire, "while_true") != 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: fire: must be on_change or while_true",
+                        id);
+            return FALSE;
+        }
+
+        conditional = (g_strcmp0(kind, "conditional") == 0);
+
+        if (conditional && !clawt_routine_has_key(routine, "when")) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: a conditional routine needs when", id);
+            return FALSE;
+        }
+
+        if (!conditional && clawt_routine_has_key(routine, "when")) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: when belongs on a conditional routine",
+                        id);
+            return FALSE;
+        }
+
+        if (clawt_routine_has_key(routine, "every"))
+            every = clawt_routine_get_string(routine, "every");
+
+        if (clawt_routine_has_key(routine, "cooldown"))
+            cooldown = clawt_routine_get_string(routine, "cooldown");
+
+        if (!validate_routine_duration(id, "every", every, error) ||
+            !validate_routine_duration(id, "cooldown", cooldown, error))
+            return FALSE;
+
+        if (clawt_routine_get_int(routine, "max_runs_per_day") < 0 ||
+            clawt_routine_get_int(routine, "error_limit") < 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: max_runs_per_day and error_limit "
+                        "must not be negative", id);
+            return FALSE;
+        }
+
+        if (clawt_routine_has_key(routine, "expires")) {
+            const gchar *expires = clawt_routine_get_string(routine,
+                                                            "expires");
+
+            if (!clawt_condition_parse_date(expires, NULL, NULL, NULL,
+                                            NULL)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "routine %s: expires: must be YYYY-MM-DD", id);
+                return FALSE;
+            }
+        }
+
+        if (!conditional)
+            continue;
+
+        {
+            g_autoptr(GError) local = NULL;
+            g_autoptr(ClawtCondition) tree = NULL;
+            g_autoptr(GError) cron_error = NULL;
+            g_autofree gchar *cron = NULL;
+
+            tree = clawt_condition_from_routine(routine, &local);
+
+            if (tree == NULL ||
+                !clawt_condition_validate(tree, "when", &local)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "routine %s: %s", id,
+                            local != NULL ? local->message
+                                          : "when could not be read");
+                return FALSE;
+            }
+
+            if (every != NULL && *every != '\0')
+                continue;
+
+            cron = clawt_routine_get_cron(routine, &cron_error);
+
+            if (cron == NULL) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "routine %s: %s", id,
+                            cron_error != NULL
+                            ? cron_error->message
+                            : "needs every or a schedule");
+                return FALSE;
+            }
+        }
+    }
+
+    return TRUE;
+}
+
 gboolean
 clawt_config_validate_file(const gchar *path,
                           gboolean strict,
@@ -5002,6 +5141,9 @@ clawt_config_validate(ClawtConfig *self, GError **error)
                             "at all");
         return FALSE;
     }
+
+    if (!validate_conditional_routines(self, error))
+        return FALSE;
 
     return TRUE;
 }
@@ -7304,6 +7446,49 @@ clawt_routine_set_int(ClawtRoutine *self, const gchar *key, gint64 value)
     g_return_val_if_fail(key != NULL, FALSE);
 
     node = yaml_node_new_int(value);
+    schema_key = routine_schema_key(key);
+
+    return set_scalar(self->node, key, node, schema_key);
+}
+
+JsonNode *
+clawt_routine_get_json(ClawtRoutine *self, const gchar *key)
+{
+    YamlNode *node;
+
+    g_return_val_if_fail(self != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    node = node_at_path(self->node, key, FALSE);
+
+    if (node == NULL)
+        return NULL;
+
+    return yaml_node_to_json_node(node);
+}
+
+gboolean
+clawt_routine_set_json(ClawtRoutine *self, const gchar *key, JsonNode *value)
+{
+    g_autoptr(YamlNode) node = NULL;
+    g_autofree gchar *schema_key = NULL;
+    YamlMapping *mapping;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(key != NULL, FALSE);
+
+    if (value == NULL) {
+        mapping = yaml_node_get_mapping(self->node);
+
+        if (yaml_mapping_get_member(mapping, key) == NULL)
+            return FALSE;
+
+        yaml_mapping_remove_member(mapping, key);
+
+        return TRUE;
+    }
+
+    node = yaml_node_from_json_node(value);
     schema_key = routine_schema_key(key);
 
     return set_scalar(self->node, key, node, schema_key);

@@ -126,7 +126,38 @@ static const gchar *SCHEMA_SQL =
     "  team TEXT PRIMARY KEY,"
     "  level TEXT NOT NULL UNIQUE,"
     "  created_at INTEGER NOT NULL"
-    ");";
+    ");"
+    /*
+     * Conditional-routine state (0.78.0).  A check's edge, its for-N
+     * counters and its daily cap live here rather than in routines.yaml,
+     * so a restart does not wake the agent again for a condition that
+     * was already true.  The log is one row per check, pruned to the
+     * newest 200 per routine.
+     */
+    "CREATE TABLE IF NOT EXISTS condition_state ("
+    "  owner TEXT PRIMARY KEY,"
+    "  was_true INTEGER NOT NULL DEFAULT 0,"
+    "  consecutive_errors INTEGER NOT NULL DEFAULT 0,"
+    "  incident_open INTEGER NOT NULL DEFAULT 0,"
+    "  fires_day TEXT,"
+    "  fires_count INTEGER NOT NULL DEFAULT 0,"
+    "  last_fire_us INTEGER NOT NULL DEFAULT 0,"
+    "  once_fired INTEGER NOT NULL DEFAULT 0,"
+    "  last_check_us INTEGER NOT NULL DEFAULT 0,"
+    "  leaf_json TEXT NOT NULL DEFAULT '{}',"
+    "  updated_us INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE TABLE IF NOT EXISTS condition_log ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  owner TEXT NOT NULL,"
+    "  at_us INTEGER NOT NULL,"
+    "  result TEXT NOT NULL,"
+    "  fired INTEGER NOT NULL,"
+    "  suppress TEXT,"
+    "  detail TEXT NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS condition_log_owner "
+    "  ON condition_log(owner, id);";
 
 struct _ClawtTaskStore {
     GObject  parent_instance;
@@ -1737,6 +1768,311 @@ clawt_task_store_put_venture_comment(ClawtTaskStore *self, gint64 note_id,
     ok = sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
     return ok;
+}
+
+/*
+ * Conditional-routine state.  One row per routine, overwritten whole:
+ * the edge, the error streak and the day's fire count are one fact, and
+ * a restart that kept half of them would wake an agent for a condition
+ * that was already true.
+ */
+
+static gboolean
+condition_flag(JsonObject *state, const gchar *key)
+{
+    if (state == NULL || !json_object_has_member(state, key))
+        return FALSE;
+
+    return json_object_get_boolean_member(state, key);
+}
+
+static gint64
+condition_int(JsonObject *state, const gchar *key)
+{
+    if (state == NULL || !json_object_has_member(state, key))
+        return 0;
+
+    return json_object_get_int_member(state, key);
+}
+
+static gchar *
+condition_prior_text(JsonObject *state)
+{
+    JsonNode *node;
+
+    if (state == NULL || !json_object_has_member(state, "prior"))
+        return g_strdup("{}");
+
+    node = json_object_get_member(state, "prior");
+
+    if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+        return g_strdup("{}");
+
+    return json_to_string(node, FALSE);
+}
+
+JsonObject *
+clawt_task_store_condition_get(ClawtTaskStore *self, const gchar *owner)
+{
+    sqlite3_stmt *stmt = NULL;
+    JsonObject *out;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(owner != NULL, NULL);
+
+    out = json_object_new();
+
+    if (sqlite3_prepare_v2(self->db,
+            "SELECT was_true, consecutive_errors, incident_open, fires_day, "
+            "fires_count, last_fire_us, once_fired, last_check_us, leaf_json "
+            "FROM condition_state WHERE owner = ?",
+            -1, &stmt, NULL) != SQLITE_OK)
+        return out;
+
+    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
+
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const gchar *day = (const gchar *)sqlite3_column_text(stmt, 3);
+        const gchar *leaf = (const gchar *)sqlite3_column_text(stmt, 8);
+        g_autoptr(JsonNode) prior = NULL;
+
+        json_object_set_boolean_member(out, "was_true",
+                                       sqlite3_column_int(stmt, 0) != 0);
+        json_object_set_int_member(out, "consecutive_errors",
+                                   sqlite3_column_int64(stmt, 1));
+        json_object_set_boolean_member(out, "incident_open",
+                                       sqlite3_column_int(stmt, 2) != 0);
+
+        if (day != NULL)
+            json_object_set_string_member(out, "fires_day", day);
+
+        json_object_set_int_member(out, "fires_count",
+                                   sqlite3_column_int64(stmt, 4));
+        json_object_set_int_member(out, "last_fire_us",
+                                   sqlite3_column_int64(stmt, 5));
+        json_object_set_boolean_member(out, "once_fired",
+                                       sqlite3_column_int(stmt, 6) != 0);
+        json_object_set_int_member(out, "last_check_us",
+                                   sqlite3_column_int64(stmt, 7));
+
+        prior = (leaf != NULL) ? json_from_string(leaf, NULL) : NULL;
+
+        if (prior != NULL && JSON_NODE_HOLDS_OBJECT(prior))
+            json_object_set_object_member(out, "prior",
+                                          json_object_ref(
+                                              json_node_get_object(prior)));
+    }
+
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+gboolean
+clawt_task_store_condition_put(ClawtTaskStore *self, const gchar *owner,
+                               JsonObject *state, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    g_autofree gchar *prior = NULL;
+    const gchar *day = NULL;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(owner != NULL, FALSE);
+    g_return_val_if_fail(state != NULL, FALSE);
+
+    prior = condition_prior_text(state);
+
+    if (json_object_has_member(state, "fires_day"))
+        day = json_object_get_string_member(state, "fires_day");
+
+    if (sqlite3_prepare_v2(self->db,
+            "INSERT INTO condition_state ("
+            "  owner, was_true, consecutive_errors, incident_open, fires_day, "
+            "  fires_count, last_fire_us, once_fired, last_check_us, "
+            "  leaf_json, updated_us) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(owner) DO UPDATE SET "
+            "  was_true = excluded.was_true, "
+            "  consecutive_errors = excluded.consecutive_errors, "
+            "  incident_open = excluded.incident_open, "
+            "  fires_day = excluded.fires_day, "
+            "  fires_count = excluded.fires_count, "
+            "  last_fire_us = excluded.last_fire_us, "
+            "  once_fired = excluded.once_fired, "
+            "  last_check_us = excluded.last_check_us, "
+            "  leaf_json = excluded.leaf_json, "
+            "  updated_us = excluded.updated_us",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "preparing condition state");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, condition_flag(state, "was_true") ? 1 : 0);
+    sqlite3_bind_int64(stmt, 3, condition_int(state, "consecutive_errors"));
+    sqlite3_bind_int(stmt, 4, condition_flag(state, "incident_open") ? 1 : 0);
+
+    if (day != NULL)
+        sqlite3_bind_text(stmt, 5, day, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 5);
+
+    sqlite3_bind_int64(stmt, 6, condition_int(state, "fires_count"));
+    sqlite3_bind_int64(stmt, 7, condition_int(state, "last_fire_us"));
+    sqlite3_bind_int(stmt, 8, condition_flag(state, "once_fired") ? 1 : 0);
+    sqlite3_bind_int64(stmt, 9, condition_int(state, "last_check_us"));
+    sqlite3_bind_text(stmt, 10, prior, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 11, g_get_real_time());
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+
+    if (!ok)
+        set_sqlite_error(error, self->db, "saving condition state");
+
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+gboolean
+clawt_task_store_condition_log(ClawtTaskStore *self, const gchar *owner,
+                               gint64 at_us, const gchar *result,
+                               gboolean fired, const gchar *suppress,
+                               const gchar *detail, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(owner != NULL, FALSE);
+    g_return_val_if_fail(result != NULL, FALSE);
+
+    if (detail == NULL)
+        detail = "{}";
+
+    if (sqlite3_prepare_v2(self->db,
+            "INSERT INTO condition_log "
+            "(owner, at_us, result, fired, suppress, detail) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "preparing a condition log row");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, at_us);
+    sqlite3_bind_text(stmt, 3, result, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, fired ? 1 : 0);
+
+    if (suppress != NULL)
+        sqlite3_bind_text(stmt, 5, suppress, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 5);
+
+    sqlite3_bind_text(stmt, 6, detail, -1, SQLITE_TRANSIENT);
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+
+    if (!ok) {
+        set_sqlite_error(error, self->db, "adding a condition log row");
+        return FALSE;
+    }
+
+    /*
+     * Keep the newest 200 for this routine.  The bound is per owner, so
+     * one noisy check cannot push another routine's log out.
+     */
+    stmt = NULL;
+
+    if (sqlite3_prepare_v2(self->db,
+            "DELETE FROM condition_log WHERE owner = ? AND id NOT IN ("
+            "  SELECT id FROM condition_log WHERE owner = ? "
+            "  ORDER BY id DESC LIMIT ?)",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "pruning the condition log");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, CLAWT_CONDITION_LOG_KEEP);
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+
+    if (!ok)
+        set_sqlite_error(error, self->db, "pruning the condition log");
+
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+GPtrArray *
+clawt_task_store_condition_history(ClawtTaskStore *self, const gchar *owner,
+                                   guint limit)
+{
+    sqlite3_stmt *stmt = NULL;
+    GPtrArray *newest;
+    GPtrArray *out;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(owner != NULL, NULL);
+
+    if (limit == 0 || limit > CLAWT_CONDITION_LOG_KEEP)
+        limit = CLAWT_CONDITION_LOG_KEEP;
+
+    out = g_ptr_array_new_with_free_func((GDestroyNotify)json_object_unref);
+
+    if (sqlite3_prepare_v2(self->db,
+            "SELECT at_us, result, fired, suppress, detail "
+            "FROM condition_log WHERE owner = ? ORDER BY id DESC LIMIT ?",
+            -1, &stmt, NULL) != SQLITE_OK)
+        return out;
+
+    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, (gint)limit);
+
+    newest = g_ptr_array_new_with_free_func((GDestroyNotify)json_object_unref);
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        JsonObject *row = json_object_new();
+        const gchar *result = (const gchar *)sqlite3_column_text(stmt, 1);
+        const gchar *suppress = (const gchar *)sqlite3_column_text(stmt, 3);
+        const gchar *detail = (const gchar *)sqlite3_column_text(stmt, 4);
+        g_autoptr(JsonNode) parsed = NULL;
+
+        json_object_set_int_member(row, "at", sqlite3_column_int64(stmt, 0));
+        json_object_set_string_member(row, "result",
+                                      result != NULL ? result : "error");
+        json_object_set_boolean_member(row, "fired",
+                                       sqlite3_column_int(stmt, 2) != 0);
+
+        if (suppress != NULL)
+            json_object_set_string_member(row, "suppress", suppress);
+
+        parsed = (detail != NULL) ? json_from_string(detail, NULL) : NULL;
+
+        if (parsed != NULL && JSON_NODE_HOLDS_OBJECT(parsed) &&
+            json_object_has_member(json_node_get_object(parsed), "leaves"))
+            json_object_set_member(
+                row, "leaves",
+                json_node_copy(json_object_get_member(
+                    json_node_get_object(parsed), "leaves")));
+        else if (parsed != NULL && JSON_NODE_HOLDS_ARRAY(parsed))
+            json_object_set_member(row, "leaves", json_node_copy(parsed));
+
+        g_ptr_array_add(newest, row);
+    }
+
+    sqlite3_finalize(stmt);
+
+    /* The query is newest first.  The caller reads a check in order. */
+    for (i = newest->len; i > 0; i--)
+        g_ptr_array_add(out, json_object_ref(
+            g_ptr_array_index(newest, i - 1)));
+
+    g_ptr_array_unref(newest);
+    return out;
 }
 
 static void

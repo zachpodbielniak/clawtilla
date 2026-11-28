@@ -120,6 +120,20 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
                                   clawt_ipc_payload_int(payload, leaf, 0));
             break;
 
+        case CLAWT_SCHEMA_MAPPING:
+            /*
+             * `when` is a tree.  The string path would drop a mapping,
+             * and the clients (YAML config, JSON IPC, the GTK builder)
+             * all round-trip it as an object.
+             */
+            if (g_strcmp0(leaf, "when") == 0) {
+                JsonNode *node = json_object_get_member(payload, leaf);
+
+                if (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+                    clawt_routine_set_json(routine, leaf, node);
+            }
+            break;
+
         default:
             clawt_routine_set_string(routine, leaf,
                                      clawt_ipc_payload_string(payload, leaf));
@@ -757,6 +771,19 @@ clawt_daemon_handle_routine(
                         builder, clawt_routine_get_int(routine, leaf));
                     break;
 
+                case CLAWT_SCHEMA_MAPPING:
+                    if (g_strcmp0(leaf, "when") == 0) {
+                        g_autoptr(JsonNode) when =
+                            clawt_routine_get_json(routine, leaf);
+
+                        if (when != NULL && JSON_NODE_HOLDS_OBJECT(when)) {
+                            json_builder_set_member_name(builder, leaf);
+                            json_builder_add_value(builder,
+                                                   json_node_copy(when));
+                        }
+                    }
+                    break;
+
                 default: {
                     const gchar *value =
                         clawt_routine_get_string(routine, leaf);
@@ -902,6 +929,56 @@ clawt_daemon_handle_routine(
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
+    }
+
+    if (g_strcmp0(kind, "routine.history") == 0) {
+        const gchar *id = clawt_ipc_payload_string(payload, "id");
+        gint64 limit = clawt_ipc_payload_int(payload, "limit", 0);
+        JsonNode *history;
+
+        if (self->routines == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       "this daemon has no scheduler");
+
+        if (id == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "routine.history needs an id");
+
+        history = clawt_routine_runner_history(
+            self->routines, id, limit > 0 ? (guint)limit : 0);
+
+        if (history == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "the check history could not be read");
+
+        return clawt_ipc_response_new(request, history);
+    }
+
+    /*
+     * Evaluates once.  Never calls the run function, never writes the
+     * edge, and the reply's fired is false.  `when` overrides the
+     * routine's tree; `agent` overrides the routine's agent.
+     */
+    if (g_strcmp0(kind, "routine.test") == 0) {
+        const gchar *id = clawt_ipc_payload_string(payload, "id");
+        const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+        JsonNode *when = NULL;
+        JsonNode *result;
+
+        if (self->routines == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       "this daemon has no scheduler");
+
+        if (payload != NULL && json_object_has_member(payload, "when"))
+            when = json_object_get_member(payload, "when");
+
+        result = clawt_routine_runner_test(self->routines, id, when, agent,
+                                           &error);
+
+        if (result == NULL)
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        return clawt_ipc_response_new(request, result);
     }
 
     *handled = FALSE;

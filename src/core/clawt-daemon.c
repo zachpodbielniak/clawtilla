@@ -8027,11 +8027,20 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
         self->routines = clawt_routine_runner_new(self->config,
                                                   routine_state);
         clawt_routine_runner_set_run_func(self->routines, run_routine, self);
+        clawt_routine_runner_set_store(self->routines, self->task_store);
+        clawt_routine_runner_set_context_func(self->routines,
+                                              clawt_daemon_routine_context,
+                                              self);
+        clawt_routine_runner_set_incident_func(
+            self->routines, clawt_daemon_condition_incident, self);
+        clawt_routine_runner_set_disable_func(
+            self->routines, clawt_daemon_condition_disable, self);
 
         /*
          * Before the tick starts, so a routine whose time passed while
          * the daemon was down is dealt with once rather than found by
-         * the first tick and treated as due right now.
+         * the first tick and treated as due right now.  Conditional
+         * routines are not caught up: a check is not a model wake.
          */
         clawt_routine_runner_catch_up(self->routines);
         clawt_routine_runner_start(self->routines, self->main_context);

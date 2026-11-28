@@ -2332,6 +2332,22 @@ gboolean clawt_daemon_routine_for_tools(const gchar *verb, const gchar *id,
                                         JsonObject *payload,
                                         gpointer user_data, GError **error);
 
+/* daemon-condition.c: facts for a conditional check.  Fleet reads are
+ * decided by clawt_condition_may_read_fleet(), not here. */
+ClawtConditionContext *clawt_daemon_condition_context(ClawtDaemon *self,
+                                                      const gchar *agent_id);
+ClawtConditionContext *clawt_daemon_routine_context(ClawtRoutineRunner *runner,
+                                                    const gchar        *agent_id,
+                                                    gpointer            user_data);
+void clawt_daemon_condition_incident(ClawtRoutineRunner *runner,
+                                     const gchar        *routine_id,
+                                     const gchar        *agent_id,
+                                     const gchar        *reason,
+                                     gpointer            user_data);
+void clawt_daemon_condition_disable(ClawtRoutineRunner *runner,
+                                    const gchar        *routine_id,
+                                    gpointer            user_data);
+
 /*
  * daemon-routine.c: routines.max_start_failures.  A run is watched from
  * delivery until its agent's computer either comes up or refuses to;

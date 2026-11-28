@@ -26,6 +26,7 @@
 #endif
 
 #include <glib-object.h>
+#include <json-glib/json-glib.h>
 
 #include "clawt-types.h"
 #include "config/clawt-secret-ref.h"
@@ -2064,6 +2065,29 @@ gboolean clawt_routine_set_boolean(ClawtRoutine *self, const gchar *key,
                                    gboolean value);
 gboolean clawt_routine_set_int(ClawtRoutine *self, const gchar *key,
                                gint64 value);
+
+/**
+ * clawt_routine_get_json:
+ * @self: a #ClawtRoutine
+ * @key: a key inside the routine's mapping
+ *
+ * The value at @key as JSON, including a mapping or a sequence.  A
+ * scalar getter cannot carry `routines.when`.
+ *
+ * Returns: (transfer full) (nullable): the value, or %NULL when absent
+ */
+JsonNode *clawt_routine_get_json(ClawtRoutine *self, const gchar *key);
+
+/**
+ * clawt_routine_set_json:
+ * @self: a #ClawtRoutine
+ * @key: a key inside the routine's mapping
+ * @value: (nullable): the value to store; %NULL removes the key
+ *
+ * Returns: %TRUE when the mapping changed
+ */
+gboolean clawt_routine_set_json(ClawtRoutine *self, const gchar *key,
+                                JsonNode *value);
 
 /**
  * clawt_routine_get_cron:

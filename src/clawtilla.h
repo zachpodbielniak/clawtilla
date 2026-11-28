@@ -133,6 +133,7 @@
 #include "task/clawt-board.h"
 #include "task/clawt-handoff.h"
 #include "task/clawt-handoff-store.h"
+#include "wait/clawt-condition.h"
 #include "task/clawt-routine-runner.h"
 #include "task/clawt-routine-calendar.h"
 #include "task/clawt-incident.h"

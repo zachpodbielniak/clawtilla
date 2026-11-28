@@ -1,0 +1,1479 @@
+/*
+ * test-condition.c - Conditional routines: the tree, the leaves, the wake
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * A conditional routine is checked by code.  These cases hold the
+ * engine to the rules the other leaves and the CLI will be written
+ * against: ERROR is not FALSE, on_change wakes once per edge, and a
+ * check that does not hold never queues a turn.
+ */
+
+#include <clawtilla.h>
+
+#include <glib/gstdio.h>
+#include <string.h>
+
+#include "clawt-test-util.h"
+
+typedef struct {
+	gint         exit_code;
+	const gchar *stdout_text;
+	gboolean     run;
+	gchar       *argv0;
+	gchar       *agent;
+} Cmd;
+
+typedef struct {
+	gchar              *dir;
+	gchar              *state_path;
+	ClawtConfig        *config;
+	ClawtRoutineRunner *runner;
+	ClawtTaskStore     *store;
+	GPtrArray          *started;
+	gchar              *prompt;
+	gint                exit_code;
+	gchar              *stdout_text;
+	gboolean            run;
+	gchar              *argv0;
+	gint                incidents;
+	gint64              now_us;
+	gchar              *disabled;
+} Fix;
+
+static gboolean
+run_cmd(
+	const gchar        *agent_id,
+	const gchar *const *argv,
+	guint               timeout_seconds,
+	GCancellable       *cancellable,
+	gint               *out_exit,
+	gchar             **out_stdout,
+	gpointer            user_data,
+	GError            **error
+){
+	Cmd *cmd = user_data;
+	const gchar *argv0;
+
+	(void)timeout_seconds;
+	(void)cancellable;
+
+	argv0 = (argv != NULL && argv[0] != NULL) ? argv[0] : "";
+	g_free(cmd->agent);
+	cmd->agent = g_strdup(agent_id);
+	g_free(cmd->argv0);
+	cmd->argv0 = g_strdup(argv0);
+
+	if (!cmd->run || g_strcmp0(argv0, "boom") == 0) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "timed out");
+		return FALSE;
+	}
+
+	if (g_strcmp0(argv0, "fail") == 0)
+		*out_exit = 1;
+	else if (g_strcmp0(argv0, "pass") == 0)
+		*out_exit = 0;
+	else
+		*out_exit = cmd->exit_code;
+
+	*out_stdout = g_strdup(cmd->stdout_text != NULL ? cmd->stdout_text : "");
+
+	return TRUE;
+}
+
+static JsonObject *
+query_fact(
+	ClawtConditionContext *ctx,
+	const gchar           *kind,
+	JsonObject            *fields,
+	gpointer               user_data,
+	GError               **error
+){
+	JsonObject *table = user_data;
+
+	(void)ctx;
+	(void)fields;
+
+	if (table == NULL || !json_object_has_member(table, kind)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "no %s fact", kind);
+		return NULL;
+	}
+
+	return json_object_ref(json_object_get_object_member(table, kind));
+}
+
+static gint64
+monday_at_us(
+	gint hour
+){
+	GDateTime *cursor;
+	gint64 us;
+
+	cursor = g_date_time_new_utc(2026, 11, 30, hour, 0, 0.0);
+
+	while (g_date_time_get_day_of_week(cursor) != G_DATE_MONDAY) {
+		GDateTime *next = g_date_time_add_days(cursor, 1);
+
+		g_date_time_unref(cursor);
+		cursor = next;
+	}
+
+	us = g_date_time_to_unix(cursor) * G_USEC_PER_SEC;
+	g_date_time_unref(cursor);
+
+	return us;
+}
+
+static JsonNode *
+eval_tree(
+	const gchar  *yaml,
+	Cmd          *cmd,
+	JsonObject   *facts,
+	JsonObject   *prior,
+	gint64        now_us,
+	gboolean      fleet,
+	GError      **error
+){
+	ClawtCondition *tree;
+	ClawtConditionContext *ctx;
+	JsonNode *node;
+
+	tree = clawt_condition_parse_yaml(yaml, error);
+
+	if (tree == NULL)
+		return NULL;
+
+	if (!clawt_condition_validate(tree, "when", error)) {
+		clawt_condition_unref(tree);
+		return NULL;
+	}
+
+	ctx = clawt_condition_context_new("researcher");
+	clawt_condition_context_set_now(ctx, now_us);
+
+	if (fleet)
+		clawt_condition_context_set_allow_fleet(ctx, TRUE);
+
+	if (cmd != NULL)
+		clawt_condition_context_set_command(ctx, run_cmd, cmd);
+
+	if (facts != NULL)
+		clawt_condition_context_set_query(ctx, query_fact, facts);
+
+	node = clawt_condition_evaluate(tree, ctx, prior, error);
+	clawt_condition_unref(tree);
+	clawt_condition_context_unref(ctx);
+
+	return node;
+}
+
+static const gchar *
+result_text(
+	JsonNode *node
+){
+	return json_object_get_string_member(json_node_get_object(node),
+	                                     "result");
+}
+
+static JsonObject *
+prior_take(
+	JsonNode *node
+){
+	JsonNode *prior = json_object_get_member(json_node_get_object(node),
+	                                         "prior");
+
+	return json_object_ref(json_node_get_object(prior));
+}
+
+static JsonObject *
+leaf_at(
+	JsonNode *node,
+	guint     index
+){
+	JsonArray *leaves = json_object_get_array_member(
+		json_node_get_object(node), "leaves");
+
+	return json_array_get_object_element(leaves, index);
+}
+
+static gboolean
+fix_command(
+	const gchar        *agent_id,
+	const gchar *const *argv,
+	guint               timeout_seconds,
+	GCancellable       *cancellable,
+	gint               *out_exit,
+	gchar             **out_stdout,
+	gpointer            user_data,
+	GError            **error
+){
+	Fix *fix = user_data;
+	const gchar *argv0;
+
+	(void)timeout_seconds;
+	(void)cancellable;
+
+	argv0 = (argv != NULL && argv[0] != NULL) ? argv[0] : "";
+	g_free(fix->argv0);
+	fix->argv0 = g_strdup(argv0);
+
+	if (g_strcmp0(agent_id, "researcher") != 0) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		                    "wrong computer");
+		return FALSE;
+	}
+
+	if (!fix->run) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "timed out");
+		return FALSE;
+	}
+
+	*out_exit = fix->exit_code;
+	*out_stdout = g_strdup(fix->stdout_text != NULL ? fix->stdout_text : "");
+
+	return TRUE;
+}
+
+static const gchar *
+on_run(
+	const gchar *routine_id,
+	const gchar *agent_id,
+	const gchar *prompt,
+	gboolean     by_hand,
+	gpointer     user_data,
+	GError     **error
+){
+	Fix *fix = user_data;
+
+	(void)agent_id;
+	(void)error;
+
+	g_assert_false(by_hand);
+	g_free(fix->prompt);
+	fix->prompt = g_strdup(prompt);
+	g_ptr_array_add(fix->started, g_strdup(routine_id));
+
+	return "task-1";
+}
+
+static void
+on_incident(
+	ClawtRoutineRunner *runner,
+	const gchar        *routine_id,
+	const gchar        *agent_id,
+	const gchar        *reason,
+	gpointer            user_data
+){
+	Fix *fix = user_data;
+
+	(void)runner;
+	(void)routine_id;
+	(void)agent_id;
+
+	g_assert_nonnull(strstr(reason, "not woken"));
+	fix->incidents++;
+}
+
+static void
+on_disable(
+	ClawtRoutineRunner *runner,
+	const gchar        *routine_id,
+	gpointer            user_data
+){
+	Fix *fix = user_data;
+
+	(void)runner;
+
+	g_free(fix->disabled);
+	fix->disabled = g_strdup(routine_id);
+}
+
+static gint64
+fix_clock(
+	gpointer user_data
+){
+	Fix *fix = user_data;
+
+	return fix->now_us;
+}
+
+static void
+fix_setup(
+	Fix         *fix,
+	const gchar *routines,
+	gboolean     with_store
+){
+	gchar *yaml;
+	GError *error = NULL;
+	GDateTime *noon;
+
+	memset(fix, 0, sizeof(*fix));
+	fix->dir = g_dir_make_tmp("clawt-condition-XXXXXX", NULL);
+	fix->state_path = g_build_filename(fix->dir, "routines.yaml", NULL);
+	fix->started = g_ptr_array_new_with_free_func(g_free);
+	fix->stdout_text = g_strdup("");
+	fix->run = TRUE;
+	noon = g_date_time_new_utc(2026, 6, 15, 12, 0, 0.0);
+	fix->now_us = g_date_time_to_unix(noon) * G_USEC_PER_SEC;
+	g_date_time_unref(noon);
+
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s/state\"\n"
+		"agents:\n"
+		"  - id: researcher\n"
+		"%s",
+		fix->dir, routines);
+	fix->config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	g_free(yaml);
+
+	fix->runner = clawt_routine_runner_new(fix->config, fix->state_path);
+	clawt_routine_runner_set_run_func(fix->runner, on_run, fix);
+	clawt_routine_runner_set_command(fix->runner, fix_command, fix);
+	clawt_routine_runner_set_clock(fix->runner, fix_clock, fix);
+	clawt_routine_runner_set_incident_func(fix->runner, on_incident, fix);
+	clawt_routine_runner_set_disable_func(fix->runner, on_disable, fix);
+
+	if (with_store) {
+		gchar *db = g_build_filename(fix->dir, "tasks.db", NULL);
+
+		fix->store = clawt_task_store_new(db, &error);
+		g_assert_no_error(error);
+		clawt_routine_runner_set_store(fix->runner, fix->store);
+		g_free(db);
+	}
+}
+
+static void
+fix_teardown(
+	Fix *fix
+){
+	g_clear_object(&fix->runner);
+	g_clear_object(&fix->store);
+	g_clear_object(&fix->config);
+	g_clear_pointer(&fix->started, g_ptr_array_unref);
+	g_clear_pointer(&fix->state_path, g_free);
+	g_free(fix->prompt);
+	g_free(fix->stdout_text);
+	g_free(fix->argv0);
+	g_free(fix->disabled);
+
+	if (fix->dir != NULL)
+		clawt_test_remove_tree(fix->dir);
+
+	g_clear_pointer(&fix->dir, g_free);
+}
+
+static JsonNode *
+fix_check(
+	Fix         *fix,
+	const gchar *id
+){
+	GError *error = NULL;
+	JsonNode *node;
+
+	node = clawt_routine_runner_check_now(fix->runner, id, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(node);
+
+	return node;
+}
+
+static const gchar GATE[] =
+	"routines:\n"
+	"  - id: gate\n"
+	"    agent: researcher\n"
+	"    instructions: \"Look at the gate.\"\n"
+	"    kind: conditional\n"
+	"    every: 1m\n"
+	"    error_limit: 0\n"
+	"    when:\n"
+	"      kind: command\n"
+	"      command: \"echo\"\n"
+	"      expect_exit: 0\n";
+
+static const gchar WEEKDAY_WINDOW[] =
+	"kind: time_window\n"
+	"days: weekdays\n"
+	"start: \"08:00\"\n"
+	"end: \"18:00\"\n"
+	"timezone: UTC\n";
+
+/* ── The tree ────────────────────────────────────────────────────── */
+
+static void
+test_yaml_and_json_round_trip(void)
+{
+	GError *error = NULL;
+	ClawtCondition *tree;
+	ClawtCondition *again;
+	gchar *yaml;
+	JsonNode *json;
+	gchar *text;
+
+	tree = clawt_condition_parse_yaml(
+		"all:\n"
+		"  - kind: command\n"
+		"    command: \"echo\"\n"
+		"    expect_exit: 0\n"
+		"    for: 2\n"
+		"  - kind: url\n"
+		"    url: \"https://example.com/health\"\n"
+		"    status: 200\n",
+		&error);
+	g_assert_no_error(error);
+
+	g_assert_true(clawt_condition_validate(tree, "when", &error));
+
+	yaml = clawt_condition_to_yaml(tree, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(yaml, "command"));
+	again = clawt_condition_parse_yaml(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_condition_validate(again, "when", &error));
+
+	json = clawt_condition_to_json(again);
+	text = json_to_string(json, FALSE);
+	g_assert_nonnull(strstr(text, "\"all\""));
+	g_assert_nonnull(strstr(text, "\"for\""));
+	json_node_unref(json);
+	g_free(text);
+	g_free(yaml);
+	clawt_condition_unref(again);
+	clawt_condition_unref(tree);
+}
+
+static void
+test_a_bad_regex_names_its_path(void)
+{
+	gchar *dir;
+	gchar *yaml;
+	GError *error = NULL;
+	ClawtConfig *config;
+
+	dir = g_dir_make_tmp("clawt-condition-XXXXXX", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s/state\"\n"
+		"agents:\n"
+		"  - id: researcher\n"
+		"routines:\n"
+		"  - id: bad\n"
+		"    agent: researcher\n"
+		"    kind: conditional\n"
+		"    every: 5m\n"
+		"    when:\n"
+		"      any:\n"
+		"        - kind: command\n"
+		"          command: \"echo\"\n"
+		"        - kind: command\n"
+		"          command: \"echo\"\n"
+		"          stdout_matches: \"(\"\n",
+		dir);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_nonnull(error);
+	g_assert_nonnull(strstr(error->message, "when.any[1].stdout_matches"));
+	g_assert_nonnull(strstr(error->message, "bad regex"));
+
+	g_clear_error(&error);
+	g_object_unref(config);
+	g_free(yaml);
+	clawt_test_remove_tree(dir);
+	g_free(dir);
+}
+
+static void
+test_simple_is_the_default_and_does_not_check(void)
+{
+	Fix fix;
+	ClawtRoutine *routine;
+	GError *error = NULL;
+
+	fix_setup(&fix,
+		"routines:\n"
+		"  - id: standup\n"
+		"    agent: researcher\n"
+		"    instructions: \"Summarise.\"\n"
+		"    schedule: daily\n"
+		"    at: \"09:00\"\n",
+		FALSE);
+
+	routine = clawt_config_get_routine(fix.config, "standup");
+	g_assert_cmpstr(clawt_routine_get_string(routine, "kind"), ==, "simple");
+	g_assert_cmpstr(clawt_routine_get_string(routine, "fire"), ==,
+	                "on_change");
+	g_assert_null(clawt_routine_runner_check_now(fix.runner, "standup",
+	                                             &error));
+	g_assert_nonnull(strstr(error->message, "not conditional"));
+	g_assert_cmpuint(fix.started->len, ==, 0);
+	g_assert_true(clawt_config_validate(fix.config, NULL));
+
+	fix_teardown(&fix);
+}
+
+static void
+test_stubs_are_accepted_and_answer_error(void)
+{
+	const ClawtLeafOps *ops;
+	GError *error = NULL;
+	JsonNode *node;
+
+	ops = clawt_condition_leaf_lookup("command");
+	g_assert_nonnull(ops);
+	g_assert_true(ops->available);
+	ops = clawt_condition_leaf_lookup("crispy");
+	g_assert_nonnull(ops);
+	g_assert_false(ops->available);
+	ops = clawt_condition_leaf_lookup("venture");
+	g_assert_false(ops->available);
+	ops = clawt_condition_leaf_lookup("usage");
+	g_assert_false(ops->available);
+	ops = clawt_condition_leaf_lookup("integration");
+	g_assert_false(ops->available);
+	ops = clawt_condition_leaf_lookup("connector");
+	g_assert_false(ops->available);
+	g_assert_null(clawt_condition_leaf_lookup("no-such-leaf"));
+
+	node = eval_tree("kind: crispy\n", NULL, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	g_assert_nonnull(strstr(
+		json_object_get_string_member(json_node_get_object(node), "error"),
+		"not available yet"));
+	json_node_unref(node);
+}
+
+static void
+test_command_exit_and_json(void)
+{
+	Cmd cmd = { 0 };
+	GError *error = NULL;
+	JsonNode *node;
+	JsonObject *value;
+
+	cmd.run = TRUE;
+	cmd.exit_code = 1;
+	cmd.stdout_text = "nope";
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	g_assert_nonnull(strstr(
+		json_object_get_string_member(json_node_get_object(node), "error"),
+		"non-zero"));
+	g_assert_cmpstr(cmd.agent, ==, "researcher");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	cmd.exit_code = 0;
+	cmd.stdout_text = "{\"n\": 1}";
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n"
+		"stdout_matches: \"n\"\n"
+		"stdout_json: \"n eq 1\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	value = json_object_get_object_member(leaf_at(node, 0), "value");
+	g_assert_cmpint(json_object_get_int_member(value, "exit"), ==, 0);
+	g_assert_nonnull(strstr(json_object_get_string_member(value, "stdout"),
+	                        "\"n\""));
+	json_node_unref(node);
+
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n"
+		"stdout_json: \"n eq 2\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+	g_free(cmd.argv0);
+	g_free(cmd.agent);
+}
+
+static void
+test_script_file_uses_the_path(void)
+{
+	Cmd cmd = { 0 };
+	GError *error = NULL;
+	JsonNode *node;
+
+	cmd.run = TRUE;
+	cmd.exit_code = 0;
+	cmd.stdout_text = "ran";
+	node = eval_tree(
+		"kind: script_file\n"
+		"path: bin/check\n"
+		"args: [\"--ok\"]\n"
+		"expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_cmpstr(cmd.argv0, ==, "bin/check");
+	json_node_unref(node);
+	g_free(cmd.argv0);
+	g_free(cmd.agent);
+}
+
+static void
+test_combinators_and_for_n(void)
+{
+	Cmd cmd = { 0 };
+	GError *error = NULL;
+	JsonNode *node;
+	JsonObject *prior = NULL;
+	gint64 monday;
+	gint i;
+
+	cmd.run = TRUE;
+	cmd.exit_code = 0;
+	cmd.stdout_text = "";
+
+	node = eval_tree(
+		"all:\n"
+		"  - kind: command\n"
+		"    command: \"pass\"\n"
+		"    expect_exit: 0\n"
+		"  - kind: command\n"
+		"    command: \"fail\"\n"
+		"    expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"all:\n"
+		"  - kind: command\n"
+		"    command: \"pass\"\n"
+		"    expect_exit: 0\n"
+		"  - kind: command\n"
+		"    command: \"boom\"\n"
+		"    expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"all:\n"
+		"  - kind: command\n"
+		"    command: \"fail\"\n"
+		"    expect_exit: 0\n"
+		"  - kind: command\n"
+		"    command: \"boom\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"any:\n"
+		"  - kind: command\n"
+		"    command: \"fail\"\n"
+		"    expect_exit: 0\n"
+		"  - kind: command\n"
+		"    command: \"pass\"\n"
+		"    expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"any:\n"
+		"  - kind: command\n"
+		"    command: \"fail\"\n"
+		"    expect_exit: 0\n"
+		"  - kind: command\n"
+		"    command: \"boom\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"any:\n"
+		"  - kind: command\n"
+		"    command: \"pass\"\n"
+		"    expect_exit: 0\n"
+		"  - kind: command\n"
+		"    command: \"boom\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"not:\n"
+		"  kind: command\n"
+		"  command: \"pass\"\n"
+		"  expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"not:\n"
+		"  kind: command\n"
+		"  command: \"fail\"\n"
+		"  expect_exit: 0\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"not:\n"
+		"  kind: crispy\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	json_node_unref(node);
+
+	monday = monday_at_us(10);
+
+	for (i = 1; i <= 3; i++) {
+		node = eval_tree(
+			"kind: time_window\n"
+			"days: weekdays\n"
+			"start: \"08:00\"\n"
+			"end: \"18:00\"\n"
+			"timezone: UTC\n"
+			"for: 3\n",
+			NULL, NULL, prior, monday, FALSE, &error);
+		g_assert_no_error(error);
+
+		if (i < 3)
+			g_assert_cmpstr(result_text(node), ==, "false");
+		else
+			g_assert_cmpstr(result_text(node), ==, "true");
+
+		g_assert_cmpint(json_object_get_int_member(leaf_at(node, 0),
+		                                           "consecutive"), ==, i);
+		g_clear_pointer(&prior, json_object_unref);
+		prior = prior_take(node);
+		json_node_unref(node);
+	}
+
+	json_object_unref(prior);
+	g_free(cmd.argv0);
+	g_free(cmd.agent);
+}
+
+static void
+test_time_window(void)
+{
+	GError *error = NULL;
+	JsonNode *node;
+	gint64 monday;
+
+	monday = monday_at_us(10);
+	node = eval_tree(WEEKDAY_WINDOW, NULL, NULL, NULL, monday, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_tree(WEEKDAY_WINDOW, NULL, NULL, NULL, monday_at_us(7),
+	                 FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_tree(WEEKDAY_WINDOW, NULL, NULL, NULL,
+	                 monday + (gint64)5 * 24 * 3600 * G_USEC_PER_SEC,
+	                 FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+}
+
+static JsonObject *
+object_with(
+	const gchar *kind,
+	JsonObject  *fact
+){
+	JsonObject *table = json_object_new();
+
+	json_object_set_object_member(table, kind, fact);
+
+	return table;
+}
+
+static void
+test_url_file_computer_mailbox(void)
+{
+	JsonObject *table;
+	JsonObject *fact;
+	GError *error = NULL;
+	JsonNode *node;
+	JsonObject *prior = NULL;
+	gint64 now_us = 1 * G_TIME_SPAN_HOUR;
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "status", 200);
+	json_object_set_string_member(fact, "body", "{\"ok\": \"yes\"}");
+	table = object_with("url", fact);
+	node = eval_tree(
+		"kind: url\n"
+		"url: \"https://example.com/health\"\n"
+		"status: 200\n"
+		"contains: \"ok\"\n"
+		"json: \"ok eq yes\"\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "status", 500);
+	json_object_set_string_member(fact, "body", "down");
+	table = object_with("url", fact);
+	node = eval_tree(
+		"kind: url\n"
+		"url: \"https://example.com/health\"\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_boolean_member(fact, "exists", TRUE);
+	json_object_set_int_member(fact, "size", 4);
+	json_object_set_int_member(fact, "mtime", now_us - G_TIME_SPAN_SECOND);
+	json_object_set_int_member(fact, "count", 2);
+	table = object_with("file", fact);
+	node = eval_tree(
+		"kind: file\n"
+		"path: notes.org\n"
+		"exists: true\n"
+		"mtime_within: 1m\n",
+		NULL, table, NULL, now_us, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	prior = prior_take(node);
+	json_node_unref(node);
+
+	json_object_set_int_member(fact, "size", 9);
+	json_object_set_int_member(fact, "mtime", now_us);
+	node = eval_tree(
+		"kind: file\n"
+		"path: notes.org\n"
+		"changed: true\n",
+		NULL, table, prior, now_us, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(prior);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "count", 3);
+	table = object_with("file", fact);
+	node = eval_tree(
+		"kind: file\n"
+		"glob: \"logs/*.log\"\n"
+		"count: 2\n"
+		"count_op: gte\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_boolean_member(fact, "reachable", FALSE);
+	table = object_with("computer", fact);
+	node = eval_tree(
+		"kind: computer\n"
+		"reachable: false\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "depth", 4);
+	table = object_with("mailbox", fact);
+	node = eval_tree(
+		"kind: mailbox\n"
+		"depth: 2\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_set_int_member(fact, "depth", 1);
+	node = eval_tree(
+		"kind: mailbox\n"
+		"depth: 2\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+	json_object_unref(table);
+}
+
+static void
+test_agent_and_task(void)
+{
+	JsonObject *table;
+	JsonObject *fact;
+	JsonObject *row;
+	JsonArray *rows;
+	JsonObject *prior = NULL;
+	GError *error = NULL;
+	JsonNode *node;
+	gint64 now_us = 10 * G_TIME_SPAN_MINUTE;
+
+	fact = json_object_new();
+	json_object_set_string_member(fact, "state", "idle");
+	json_object_set_int_member(fact, "queue", 1);
+	table = object_with("agent", fact);
+	node = eval_tree(
+		"kind: agent\n"
+		"state: idle\n"
+		"minutes: 5\n",
+		NULL, table, NULL, now_us, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	prior = prior_take(node);
+	json_node_unref(node);
+
+	node = eval_tree(
+		"kind: agent\n"
+		"state: idle\n"
+		"minutes: 5\n",
+		NULL, table, prior, now_us + 6 * G_TIME_SPAN_MINUTE, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(prior);
+
+	node = eval_tree(
+		"kind: agent\n"
+		"state: running\n"
+		"queue: 1\n",
+		NULL, table, NULL, now_us, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_string_member(fact, "state", "stopped");
+	json_object_set_int_member(fact, "queue", 0);
+	table = object_with("agent", fact);
+	node = eval_tree(
+		"kind: agent\n"
+		"state: running\n",
+		NULL, table, NULL, now_us, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	row = json_object_new();
+	json_object_set_string_member(row, "assignee", "researcher");
+	json_object_set_string_member(row, "state", "running");
+	json_object_set_string_member(row, "project", "clawtilla");
+	json_object_set_int_member(row, "age_seconds", 7200);
+	rows = json_array_new();
+	json_array_add_object_element(rows, row);
+	fact = json_object_new();
+	json_object_set_array_member(fact, "rows", rows);
+	table = object_with("task", fact);
+	node = eval_tree(
+		"kind: task\n"
+		"assignee: researcher\n"
+		"state: running\n"
+		"project: clawtilla\n"
+		"age: 1h\n"
+		"count: 1\n",
+		NULL, table, NULL, now_us, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"kind: task\n"
+		"assignee: researcher\n"
+		"count: 2\n",
+		NULL, table, NULL, now_us, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+	json_object_unref(table);
+}
+
+static void
+test_decision_event_routine_git(void)
+{
+	JsonObject *table;
+	JsonObject *fact;
+	JsonArray *tags;
+	JsonObject *prior = NULL;
+	GError *error = NULL;
+	JsonNode *node;
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "pending", 4);
+	json_object_set_int_member(fact, "oldest_age_seconds", 7200);
+	table = object_with("decision", fact);
+	node = eval_tree(
+		"kind: decision\n"
+		"pending_gt: 2\n"
+		"older_than: 1h\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	json_node_unref(node);
+	node = eval_tree(
+		"kind: decision\n"
+		"pending_gt: 2\n"
+		"older_than: 1h\n",
+		NULL, table, NULL, 0, TRUE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "count", 2);
+	table = object_with("event", fact);
+	node = eval_tree(
+		"kind: event\n"
+		"event: task.settled\n"
+		"agent: researcher\n",
+		NULL, table, NULL, 1000, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	prior = prior_take(node);
+	json_node_unref(node);
+	node = eval_tree(
+		"kind: event\n"
+		"event: task.settled\n"
+		"agent: researcher\n",
+		NULL, table, prior, 2000, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(prior);
+	json_object_unref(table);
+
+	fact = json_object_new();
+	json_object_set_string_member(fact, "last", "succeeded");
+	table = object_with("routine", fact);
+	node = eval_tree(
+		"kind: routine\n"
+		"routine: standup\n"
+		"last: succeeded\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_set_string_member(fact, "last", "never");
+	node = eval_tree(
+		"kind: routine\n"
+		"routine: standup\n"
+		"last: failed\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+	json_object_unref(table);
+
+	tags = json_array_new();
+	json_array_add_string_element(tags, "v1");
+	fact = json_object_new();
+	json_object_set_string_member(fact, "sha", "aaa");
+	json_object_set_array_member(fact, "tags", tags);
+	table = object_with("git", fact);
+	node = eval_tree(
+		"kind: git\n"
+		"repo: src\n"
+		"ref: master\n"
+		"moved: true\n",
+		NULL, table, NULL, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	prior = prior_take(node);
+	json_node_unref(node);
+	json_object_set_string_member(fact, "sha", "bbb");
+	node = eval_tree(
+		"kind: git\n"
+		"repo: src\n"
+		"ref: master\n"
+		"commits: true\n",
+		NULL, table, prior, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	json_object_unref(prior);
+	json_object_unref(table);
+}
+
+static void
+test_fleet_read_is_explicit(void)
+{
+	gchar *dir;
+	gchar *yaml;
+	GError *error = NULL;
+	ClawtConfig *config;
+
+	dir = g_dir_make_tmp("clawt-condition-XXXXXX", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s/state\"\n"
+		"orchestration:\n"
+		"  chief_of_staff: chief\n"
+		"agents:\n"
+		"  - id: researcher\n"
+		"  - id: chief\n"
+		"    chief_of_staff: true\n"
+		"  - id: lead\n"
+		"    team: forge\n"
+		"    team_role: lead\n"
+		"  - id: reader\n"
+		"    policy:\n"
+		"      rules:\n"
+		"        - condition.fleet=allow\n",
+		dir);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_condition_may_read_fleet(config, "researcher",
+	                                              &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_clear_error(&error);
+	g_assert_true(clawt_condition_may_read_fleet(config, "chief", &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_condition_may_read_fleet(config, "lead", &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_condition_may_read_fleet(config, "reader", &error));
+	g_assert_no_error(error);
+
+	g_object_unref(config);
+	g_free(yaml);
+	clawt_test_remove_tree(dir);
+	g_free(dir);
+}
+
+/* ── Waking ──────────────────────────────────────────────────────── */
+
+static void
+test_on_change_wakes_once_per_edge(void)
+{
+	Fix fix;
+	JsonNode *node;
+	JsonObject *object;
+
+	fix_setup(&fix, GATE, FALSE);
+	fix.exit_code = 1;
+	fix.stdout_text = g_strdup("closed");
+
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "false");
+	g_assert_false(json_object_get_boolean_member(json_node_get_object(node),
+	                                              "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 0);
+	g_assert_cmpint(fix.incidents, ==, 0);
+	json_node_unref(node);
+
+	fix.exit_code = 0;
+	g_free(fix.stdout_text);
+	fix.stdout_text = g_strdup("OPEN");
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	g_assert_nonnull(strstr(fix.prompt, "untrusted-condition-output"));
+	g_assert_nonnull(strstr(fix.prompt, "OPEN"));
+	g_assert_nonnull(strstr(fix.prompt, "Look at the gate."));
+	json_node_unref(node);
+
+	node = fix_check(&fix, "gate");
+	object = json_node_get_object(node);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_false(json_object_get_boolean_member(object, "fired"));
+	g_assert_cmpstr(json_object_get_string_member(object, "suppress"), ==,
+	                "edge");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix.exit_code = 1;
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "false");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix.exit_code = 0;
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 2);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+}
+
+static void
+test_while_true_honours_the_cooldown(void)
+{
+	Fix fix;
+	JsonNode *node;
+	gint64 start;
+
+	fix_setup(&fix,
+		"routines:\n"
+		"  - id: gate\n"
+		"    agent: researcher\n"
+		"    instructions: \"Still up.\"\n"
+		"    kind: conditional\n"
+		"    every: 1m\n"
+		"    fire: while_true\n"
+		"    cooldown: 1h\n"
+		"    error_limit: 0\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: \"echo\"\n"
+		"      expect_exit: 0\n",
+		FALSE);
+	fix.exit_code = 0;
+	g_free(fix.stdout_text);
+	fix.stdout_text = g_strdup("up");
+	start = fix.now_us;
+
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	json_node_unref(node);
+
+	fix.now_us = start + 30 * G_TIME_SPAN_MINUTE;
+	node = fix_check(&fix, "gate");
+	g_assert_false(json_object_get_boolean_member(json_node_get_object(node),
+	                                              "fired"));
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(node),
+	                                              "suppress"), ==, "cooldown");
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix.now_us = start + 60 * G_TIME_SPAN_MINUTE;
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 2);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+}
+
+static void
+test_errors_raise_an_incident_and_do_not_wake(void)
+{
+	Fix fix;
+	JsonNode *node;
+	gint i;
+
+	fix_setup(&fix,
+		"routines:\n"
+		"  - id: gate\n"
+		"    agent: researcher\n"
+		"    instructions: \"Look.\"\n"
+		"    kind: conditional\n"
+		"    every: 1m\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: \"echo\"\n",
+		FALSE);
+	fix.run = FALSE;
+
+	for (i = 0; i < 4; i++) {
+		node = fix_check(&fix, "gate");
+		g_assert_cmpstr(result_text(node), ==, "error");
+		g_assert_false(json_object_get_boolean_member(
+			json_node_get_object(node), "fired"));
+		json_node_unref(node);
+	}
+
+	g_assert_cmpuint(fix.started->len, ==, 0);
+	g_assert_cmpint(fix.incidents, ==, 1);
+
+	fix.run = TRUE;
+	fix.exit_code = 0;
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	g_assert_cmpint(fix.incidents, ==, 1);
+
+	fix_teardown(&fix);
+}
+
+static void
+test_state_survives_a_new_runner(void)
+{
+	Fix fix;
+	JsonNode *node;
+	JsonObject *state;
+	ClawtRoutineRunner *second;
+
+	fix_setup(&fix, GATE, TRUE);
+	fix.exit_code = 0;
+	g_free(fix.stdout_text);
+	fix.stdout_text = g_strdup("OPEN");
+
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	json_node_unref(node);
+
+	state = clawt_task_store_condition_get(fix.store, "gate");
+	g_assert_true(json_object_get_boolean_member(state, "was_true"));
+	json_object_unref(state);
+
+	g_clear_object(&fix.runner);
+	g_ptr_array_set_size(fix.started, 0);
+	second = clawt_routine_runner_new(fix.config, fix.state_path);
+	clawt_routine_runner_set_run_func(second, on_run, &fix);
+	clawt_routine_runner_set_command(second, fix_command, &fix);
+	clawt_routine_runner_set_clock(second, fix_clock, &fix);
+	clawt_routine_runner_set_store(second, fix.store);
+	fix.runner = second;
+
+	node = fix_check(&fix, "gate");
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_false(json_object_get_boolean_member(json_node_get_object(node),
+	                                              "fired"));
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(node),
+	                                              "suppress"), ==, "edge");
+	g_assert_cmpuint(fix.started->len, ==, 0);
+	json_node_unref(node);
+
+	node = clawt_routine_runner_history(fix.runner, "gate", 0);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+		json_node_get_object(node), "checks")), ==, 2);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+}
+
+static void
+test_routine_test_does_not_wake(void)
+{
+	Fix fix;
+	GError *error = NULL;
+	JsonNode *node;
+
+	fix_setup(&fix, GATE, FALSE);
+	fix.exit_code = 0;
+	g_free(fix.stdout_text);
+	fix.stdout_text = g_strdup("OPEN");
+
+	node = clawt_routine_runner_test(fix.runner, "gate", NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_false(json_object_get_boolean_member(json_node_get_object(node),
+	                                              "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 0);
+	json_node_unref(node);
+
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	g_assert_cmpuint(fix.started->len, ==, 1);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+}
+
+static void
+test_once_and_the_daily_cap(void)
+{
+	Fix fix;
+	JsonNode *node;
+	ClawtRoutine *routine;
+
+	fix_setup(&fix,
+		"routines:\n"
+		"  - id: once\n"
+		"    agent: researcher\n"
+		"    instructions: \"Once.\"\n"
+		"    kind: conditional\n"
+		"    every: 1m\n"
+		"    once: true\n"
+		"    error_limit: 0\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: \"echo\"\n"
+		"      expect_exit: 0\n"
+		"  - id: capped\n"
+		"    agent: researcher\n"
+		"    instructions: \"Capped.\"\n"
+		"    kind: conditional\n"
+		"    every: 1m\n"
+		"    fire: while_true\n"
+		"    max_runs_per_day: 1\n"
+		"    error_limit: 0\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: \"echo\"\n"
+		"      expect_exit: 0\n",
+		FALSE);
+	fix.exit_code = 0;
+
+	node = fix_check(&fix, "once");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	json_node_unref(node);
+	routine = clawt_config_get_routine(fix.config, "once");
+	g_assert_false(clawt_routine_get_boolean(routine, "enabled"));
+	g_assert_cmpstr(fix.disabled, ==, "once");
+
+	node = fix_check(&fix, "once");
+	g_assert_false(json_object_get_boolean_member(json_node_get_object(node),
+	                                              "fired"));
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(node),
+	                                              "suppress"), ==, "once");
+	json_node_unref(node);
+
+	node = fix_check(&fix, "capped");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	json_node_unref(node);
+	node = fix_check(&fix, "capped");
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(node),
+	                                              "suppress"), ==, "cap");
+	g_assert_cmpuint(fix.started->len, ==, 2);
+	json_node_unref(node);
+
+	fix_teardown(&fix);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/condition/round-trip", test_yaml_and_json_round_trip);
+	g_test_add_func("/condition/bad-regex", test_a_bad_regex_names_its_path);
+	g_test_add_func("/condition/simple-default",
+	                test_simple_is_the_default_and_does_not_check);
+	g_test_add_func("/condition/stubs", test_stubs_are_accepted_and_answer_error);
+	g_test_add_func("/condition/command", test_command_exit_and_json);
+	g_test_add_func("/condition/script", test_script_file_uses_the_path);
+	g_test_add_func("/condition/combinators", test_combinators_and_for_n);
+	g_test_add_func("/condition/time-window", test_time_window);
+	g_test_add_func("/condition/url-file-computer-mail",
+	                test_url_file_computer_mailbox);
+	g_test_add_func("/condition/agent-task", test_agent_and_task);
+	g_test_add_func("/condition/decision-event-routine-git",
+	                test_decision_event_routine_git);
+	g_test_add_func("/condition/fleet-read", test_fleet_read_is_explicit);
+	g_test_add_func("/condition/on-change", test_on_change_wakes_once_per_edge);
+	g_test_add_func("/condition/cooldown", test_while_true_honours_the_cooldown);
+	g_test_add_func("/condition/errors",
+	                test_errors_raise_an_incident_and_do_not_wake);
+	g_test_add_func("/condition/persists", test_state_survives_a_new_runner);
+	g_test_add_func("/condition/test-verb", test_routine_test_does_not_wake);
+	g_test_add_func("/condition/once-and-cap", test_once_and_the_daily_cap);
+
+	return g_test_run();
+}

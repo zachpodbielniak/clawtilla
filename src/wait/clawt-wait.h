@@ -85,6 +85,9 @@ G_BEGIN_DECLS
  * @CLAWT_WAIT_COMPUTER: the agent's computer answers a command
  * @CLAWT_WAIT_COMMAND: a command on the agent's computer exits with a
  *   given status
+ * @CLAWT_WAIT_CONDITION: a condition tree, the same one a conditional
+ *   routine evaluates (since 0.78.0).  The five kinds above keep their
+ *   own probes; this one is how a wait uses any leaf.
  *
  * What a wait looks at.
  */
@@ -93,7 +96,8 @@ typedef enum {
 	CLAWT_WAIT_FILE,
 	CLAWT_WAIT_TASK,
 	CLAWT_WAIT_COMPUTER,
-	CLAWT_WAIT_COMMAND
+	CLAWT_WAIT_COMMAND,
+	CLAWT_WAIT_CONDITION
 } ClawtWaitKind;
 
 /**
@@ -164,6 +168,7 @@ typedef struct _ClawtWait ClawtWait;
  * @task_id: (nullable): for %CLAWT_WAIT_TASK
  * @command: (nullable): for %CLAWT_WAIT_COMMAND, as the agent wrote it
  * @exit_status: for %CLAWT_WAIT_COMMAND, the exit status wanted
+ * @condition: (nullable): for %CLAWT_WAIT_CONDITION, the tree as JSON text
  * @created_at: when it was set, in µs since the epoch
  * @expires_at: when it gives up, in µs
  * @last_check_at: the last look, in µs, or 0 for none yet
@@ -204,6 +209,11 @@ struct _ClawtWait {
 
 	gchar           *command;
 	gint             exit_status;
+
+	/* JSON text of a condition tree.  NULL for every older kind, and
+	 * omitted from the stored object then, so a record written before
+	 * this field existed still round-trips. */
+	gchar           *condition;
 
 	gint64           created_at;
 	gint64           expires_at;

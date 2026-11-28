@@ -841,7 +841,30 @@ static const ClawtParamInfo routine_add_params[] = {
       "seconds.", FALSE },
     { "model", "string", "A model for each run instead of your own -- a "
       "cheaper one for a check that only compares a number. A model name "
-      "for your provider; leave it out to use yours.", FALSE }
+      "for your provider; leave it out to use yours.", FALSE },
+    { "kind", "string", "simple (the default: the model runs on every "
+      "tick) or conditional (code checks, and the model runs only when "
+      "the condition holds).", FALSE },
+    { "every", "string", "How often a conditional routine is checked, "
+      "as a duration (5m, 1h). Bounded by tools.schedule_min_minutes. "
+      "Leave it out to check on the cron schedule instead.", FALSE },
+    { "when", "object", "The condition tree: {\"kind\": \"command\", "
+      "\"command\": \"true\"}, or {\"all\": [...]} / {\"any\": [...]} / "
+      "{\"not\": {...}}.", FALSE },
+    { "fire", "string", "on_change (the default: wake on a false-to-true "
+      "edge) or while_true (wake on every true check, subject to "
+      "cooldown).", FALSE },
+    { "cooldown", "string", "Minimum gap between wakes, as a duration.",
+      FALSE },
+    { "max_runs_per_day", "integer", "At most this many wakes per local "
+      "day. 0 means no cap.", FALSE },
+    { "once", "boolean", "Switch the routine off after it wakes once.",
+      FALSE },
+    { "expires", "string", "Last local day it may wake, YYYY-MM-DD.",
+      FALSE },
+    { "error_limit", "integer", "Consecutive ERRORs before an incident "
+      "is raised and the agent is not woken. 0 never raises. Defaults "
+      "to 3.", FALSE }
 };
 
 static const ClawtParamInfo routine_update_params[] = {
@@ -859,6 +882,19 @@ static const ClawtParamInfo routine_update_params[] = {
     { "catch_up", "boolean", "Run once after a missed time.", FALSE },
     { "jitter_seconds", "integer", "Random delay, in seconds.", FALSE },
     { "model", "string", "The model each run uses; empty for your own.",
+      FALSE },
+    { "kind", "string", "simple or conditional.", FALSE },
+    { "every", "string", "How often a conditional routine is checked.",
+      FALSE },
+    { "when", "object", "The condition tree.", FALSE },
+    { "fire", "string", "on_change or while_true.", FALSE },
+    { "cooldown", "string", "Minimum gap between wakes.", FALSE },
+    { "max_runs_per_day", "integer", "At most this many wakes per day.",
+      FALSE },
+    { "once", "boolean", "Switch it off after one wake.", FALSE },
+    { "expires", "string", "Last local day it may wake, YYYY-MM-DD.",
+      FALSE },
+    { "error_limit", "integer", "Consecutive ERRORs before an incident.",
       FALSE }
 };
 
@@ -4872,6 +4908,43 @@ routine_too_often(ClawtAgent *agent, const gchar *expression)
 }
 
 /*
+ * `every` is a check interval, not a model wake, and it is bounded by
+ * the same floor.  Present on any kind: a simple routine ignores it,
+ * and an agent must not be able to sneak a one-second check in beside
+ * a legal cron.
+ */
+static gchar *
+every_too_often(ClawtAgent *agent, JsonObject *arguments)
+{
+    const gchar *every;
+    gint64 seconds = 0;
+    gint64 minutes;
+
+    if (arguments == NULL || !json_object_has_member(arguments, "every"))
+        return NULL;
+
+    every = argument_string(arguments, "every");
+
+    if (every == NULL ||
+        !clawt_condition_parse_duration(every, &seconds, NULL) ||
+        seconds < 0) {
+        return g_strdup("every must be a duration (30s, 5m, 1h, 2d).");
+    }
+
+    minutes = clawt_agent_config_get_int(clawt_agent_get_config(agent),
+                                         "tools.schedule_min_minutes");
+
+    if (minutes <= 0 || seconds >= minutes * 60)
+        return NULL;
+
+    return g_strdup_printf(
+        "That check runs every %" G_GINT64_FORMAT " minute(s); routines "
+        "you schedule must be at least %" G_GINT64_FORMAT " minutes apart "
+        "(tools.schedule_min_minutes).",
+        seconds / 60, minutes);
+}
+
+/*
  * The routine @id if @agent_id may change it, else NULL with the reason
  * in @why: it does not exist, it runs on somebody else, or it is locked.
  */
@@ -5035,6 +5108,9 @@ tool_routine_add(ClawtMcpTools *self, const gchar *agent_id,
     expression = routine_expression(NULL, arguments);
     too_often = routine_too_often(agent, expression);
 
+    if (too_often == NULL)
+        too_often = every_too_often(agent, arguments);
+
     if (too_often != NULL)
         return g_steal_pointer(&too_often);
 
@@ -5087,6 +5163,9 @@ tool_routine_update(ClawtMcpTools *self, const gchar *agent_id,
 
     expression = routine_expression(routine, arguments);
     too_often = routine_too_often(agent, expression);
+
+    if (too_often == NULL)
+        too_often = every_too_often(agent, arguments);
 
     if (too_often != NULL)
         return g_steal_pointer(&too_often);
@@ -9668,6 +9747,37 @@ wait_condition(
 		wait->exit_status = (gint)argument_int(arguments, "exit_status", 0);
 		return NULL;
 	}
+
+	case CLAWT_WAIT_CONDITION: {
+		JsonNode *when_node = json_object_get_member(arguments, "when");
+		g_autoptr(JsonNode) tree = NULL;
+		g_autoptr(ClawtCondition) parsed = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonGenerator) generator = NULL;
+
+		/*
+		 * `when` is the tree.  Without it the arguments themselves
+		 * are a one-leaf tree (kind names the leaf).  The node refs
+		 * the borrowed object; it does not take it.
+		 */
+		tree = json_node_new(JSON_NODE_OBJECT);
+
+		if (when_node != NULL && JSON_NODE_HOLDS_OBJECT(when_node))
+			json_node_set_object(tree, json_node_get_object(when_node));
+		else
+			json_node_set_object(tree, arguments);
+
+		parsed = clawt_condition_parse_json(tree, "when", &error);
+
+		if (parsed == NULL || !clawt_condition_validate(parsed, "when", &error))
+			return g_strdup(error != NULL ? error->message
+			                              : "the condition is not valid");
+
+		generator = json_generator_new();
+		json_generator_set_root(generator, tree);
+		wait->condition = json_generator_to_data(generator, NULL);
+		return NULL;
+	}
 	}
 
 	return g_strdup("That kind of wait is not known.");
@@ -9707,10 +9817,27 @@ tool_wait_until(
 		return g_strdup("label is needed: say what you are waiting for, "
 		                "in the words your operator would use.");
 
-	if (!clawt_wait_kind_from_nick(argument_string(arguments, "kind"),
-	                               &kind))
-		return g_strdup("kind must be url, file, task, computer or "
-		                "command.");
+	{
+		const gchar *kind_text = argument_string(arguments, "kind");
+		JsonNode *when_node = (arguments != NULL)
+			? json_object_get_member(arguments, "when") : NULL;
+
+		/*
+		 * The five original nicks stay on their own path.  A leaf
+		 * name, kind "condition", or a `when` object uses the
+		 * condition engine.  Anything else keeps the sentence the
+		 * existing tests look for.
+		 */
+		if (!clawt_wait_kind_from_nick(kind_text, &kind)) {
+			if ((kind_text != NULL &&
+			     clawt_condition_leaf_lookup(kind_text) != NULL) ||
+			    (when_node != NULL && JSON_NODE_HOLDS_OBJECT(when_node)))
+				kind = CLAWT_WAIT_CONDITION;
+			else
+				return g_strdup("kind must be url, file, task, computer or "
+				                "command.");
+		}
+	}
 
 	wait = clawt_wait_new(kind);
 	refusal = wait_condition(self, agent_id, agent, arguments, wait,

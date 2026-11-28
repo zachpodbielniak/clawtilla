@@ -631,6 +631,127 @@ probe_url(
 		g_main_context_pop_thread_default(self->main_context);
 }
 
+/* ── A condition tree, the same engine a routine uses ───────────── */
+
+typedef struct {
+	ClawtDaemon           *daemon;
+	ClawtWait             *wait;
+	ClawtCondition        *tree;
+	ClawtConditionContext *ctx;
+} CondProbe;
+
+static void
+cond_probe_free(
+	CondProbe *probe
+){
+	g_clear_pointer(&probe->tree, clawt_condition_unref);
+	g_clear_pointer(&probe->ctx, clawt_condition_context_unref);
+	g_clear_pointer(&probe->wait, clawt_wait_unref);
+	g_clear_object(&probe->daemon);
+	g_free(probe);
+}
+
+static void
+on_condition_probed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	CondProbe *probe = user_data;
+	g_autoptr(JsonNode) eval = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *nick = NULL;
+	ClawtWaitVerdict verdict;
+
+	(void)source;
+
+	eval = clawt_condition_evaluate_finish(probe->tree, result, &error);
+
+	if (eval != NULL && JSON_NODE_HOLDS_OBJECT(eval)) {
+		JsonObject *object = json_node_get_object(eval);
+
+		if (json_object_has_member(object, "result"))
+			nick = json_object_get_string_member(object, "result");
+	}
+
+	/*
+	 * TRUE meets the wait.  FALSE is not yet.  ERROR, including a
+	 * stub leaf, is unanswered: the condition might hold on a later
+	 * look, and a stub must not end the wait as impossible.
+	 */
+	if (g_strcmp0(nick, "true") == 0)
+		verdict = CLAWT_WAIT_MET;
+	else if (g_strcmp0(nick, "false") == 0)
+		verdict = CLAWT_WAIT_NOT_YET;
+	else
+		verdict = CLAWT_WAIT_UNANSWERED;
+
+	report(probe->daemon, probe->wait, verdict,
+	       nick != NULL ? nick
+	                    : (error != NULL ? error->message
+	                                     : "the condition was not evaluated"),
+	       NULL);
+	cond_probe_free(probe);
+}
+
+static void
+probe_condition(
+	ClawtDaemon *self,
+	ClawtWait   *wait
+){
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+	ClawtConditionContext *ctx;
+	CondProbe *probe;
+
+	if (wait->condition == NULL || *wait->condition == '\0') {
+		report(self, wait, CLAWT_WAIT_IMPOSSIBLE,
+		       "the wait has no condition", NULL);
+		return;
+	}
+
+	parser = json_parser_new();
+
+	if (!json_parser_load_from_data(parser, wait->condition, -1, &error)) {
+		report(self, wait, CLAWT_WAIT_IMPOSSIBLE,
+		       error != NULL ? error->message : "the condition is not JSON",
+		       NULL);
+		return;
+	}
+
+	tree = clawt_condition_parse_json(json_parser_get_root(parser), "when",
+	                                  &error);
+
+	if (tree == NULL || !clawt_condition_validate(tree, "when", &error)) {
+		report(self, wait, CLAWT_WAIT_IMPOSSIBLE,
+		       error != NULL ? error->message : "the condition is not valid",
+		       NULL);
+		return;
+	}
+
+	ctx = clawt_daemon_condition_context(self, wait->agent_id);
+	probe = g_new0(CondProbe, 1);
+	probe->daemon = g_object_ref(self);
+	probe->wait = clawt_wait_ref(wait);
+	probe->tree = g_steal_pointer(&tree);
+	probe->ctx = ctx;
+
+	/*
+	 * The callback has to land on the daemon's loop.  A timer does
+	 * not push a context, so name it here, the same way a URL probe
+	 * does, and pop it before returning.
+	 */
+	if (self->main_context != NULL)
+		g_main_context_push_thread_default(self->main_context);
+
+	clawt_condition_evaluate_async(probe->tree, probe->ctx, NULL, NULL,
+	                               on_condition_probed, probe);
+
+	if (self->main_context != NULL)
+		g_main_context_pop_thread_default(self->main_context);
+}
+
 /* ── The probe the manager calls ─────────────────────────────────── */
 
 static void
@@ -677,6 +798,10 @@ on_probe(
 	case CLAWT_WAIT_COMPUTER:
 	case CLAWT_WAIT_COMMAND:
 		probe_exec(self, agent, wait);
+		return;
+
+	case CLAWT_WAIT_CONDITION:
+		probe_condition(self, wait);
 		return;
 	}
 

@@ -733,4 +733,72 @@ gboolean clawt_task_store_put_venture_comment(ClawtTaskStore *self,
                                               const gchar *task_id,
                                               gint64 comment_id);
 
+/**
+ * clawt_task_store_condition_get:
+ * @self: a #ClawtTaskStore
+ * @owner: the routine id
+ *
+ * The condition state for @owner.  A routine that has never been checked
+ * comes back as an empty object, which is the same shape as a stored one
+ * with every field at its default.
+ *
+ * Returns: (transfer full): the state
+ */
+JsonObject *clawt_task_store_condition_get(ClawtTaskStore *self,
+                                           const gchar *owner);
+
+/**
+ * clawt_task_store_condition_put:
+ * @self: a #ClawtTaskStore
+ * @owner: the routine id
+ * @state: the state object
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Writes @state over the row for @owner.
+ *
+ * Returns: %TRUE when written
+ */
+gboolean clawt_task_store_condition_put(ClawtTaskStore *self,
+                                        const gchar *owner,
+                                        JsonObject *state,
+                                        GError **error);
+
+/**
+ * clawt_task_store_condition_log:
+ * @self: a #ClawtTaskStore
+ * @owner: the routine id
+ * @at_us: when the check ran, in microseconds
+ * @result: `true`, `false` or `error`
+ * @fired: whether the agent was woken
+ * @suppress: (nullable): why a true check did not wake
+ * @detail: the leaves, as JSON text
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Appends one check and drops rows older than the newest 200 for @owner.
+ *
+ * Returns: %TRUE when written
+ */
+gboolean clawt_task_store_condition_log(ClawtTaskStore *self,
+                                        const gchar *owner,
+                                        gint64 at_us,
+                                        const gchar *result,
+                                        gboolean fired,
+                                        const gchar *suppress,
+                                        const gchar *detail,
+                                        GError **error);
+
+/**
+ * clawt_task_store_condition_history:
+ * @self: a #ClawtTaskStore
+ * @owner: the routine id
+ * @limit: how many of the newest to return, or 0 for the 200 kept
+ *
+ * The checks, oldest first among the ones returned.
+ *
+ * Returns: (transfer full) (element-type JsonObject): the checks
+ */
+GPtrArray *clawt_task_store_condition_history(ClawtTaskStore *self,
+                                              const gchar *owner,
+                                              guint limit);
+
 G_END_DECLS

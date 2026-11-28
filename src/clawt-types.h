@@ -80,6 +80,8 @@ typedef struct _ClawtAgentConfig    ClawtAgentConfig;
 typedef struct _ClawtComputerConfig ClawtComputerConfig;
 typedef struct _ClawtIntegrationConfig ClawtIntegrationConfig;
 typedef struct _ClawtRoutine        ClawtRoutine;
+typedef struct _ClawtCondition      ClawtCondition;
+typedef struct _ClawtConditionContext ClawtConditionContext;
 typedef struct _ClawtTrigger        ClawtTrigger;
 typedef struct _ClawtSecretRef      ClawtSecretRef;
 
