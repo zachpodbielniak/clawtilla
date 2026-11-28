@@ -16,6 +16,7 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "wait/clawt-condition-private.h"
+#include "config/clawt-yaml-json.h"
 
 /* Read the proposed effective value without changing the live YAML mapping.
  * Explicit null removes an override, so validate the schema default in that
@@ -186,6 +187,27 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
             clawt_config_remove_routine(self->config, id);
 
         return FALSE;
+    }
+
+    /*
+     * A string the YAML config would read back as null is refused here,
+     * while somebody is looking at what they sent: saved, it would come
+     * back as nothing and the leaf would stop being the one they wrote.
+     * Every other string survives, quoted where it has to be
+     * (clawt_config_yaml_from_json()).
+     */
+    if (json_object_has_member(payload, "when")) {
+        g_autofree gchar *refusal = clawt_config_yaml_json_refusal(
+            json_object_get_member(payload, "when"), "when");
+
+        if (refusal != NULL) {
+            if (adding)
+                clawt_config_remove_routine(self->config, id);
+
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT, refusal);
+            return FALSE;
+        }
     }
 
     entries = clawt_config_schema_get(&n_entries);
@@ -791,6 +813,40 @@ handle_upcoming(
 	return clawt_ipc_response_new(request, reply);
 }
 
+/*
+ * routine.test's answer, on the daemon's main context.  Only the pending
+ * reply is held -- it holds the client -- so an answer that arrives
+ * after the daemon stopped touches nothing of it; the runner, the source
+ * of the task, is kept alive by the task itself.
+ */
+static void
+on_routine_test_answered(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+)
+{
+    ClawtIpcPending *pending = user_data;
+    JsonNode *request = clawt_ipc_pending_get_request(pending);
+    g_autoptr(GError) error = NULL;
+    JsonNode *node;
+
+    node = clawt_routine_runner_test_finish(CLAWT_ROUTINE_RUNNER(source),
+                                            result, &error);
+
+    if (node == NULL)
+        clawt_ipc_pending_respond(
+            pending,
+            clawt_ipc_error_new(request,
+                                error != NULL ? error->code
+                                              : CLAWT_ERROR_FAILED,
+                                error != NULL ? error->message
+                                              : "the check did not run"));
+    else
+        clawt_ipc_pending_respond(pending,
+                                  clawt_ipc_response_new(request, node));
+}
+
 JsonNode *
 clawt_daemon_handle_routine(
     ClawtDaemon  *self,
@@ -1056,7 +1112,7 @@ clawt_daemon_handle_routine(
         const gchar *id = clawt_ipc_payload_string(payload, "id");
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
         JsonNode *when = NULL;
-        JsonNode *result;
+        ClawtIpcPending *pending;
 
         if (self->routines == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
@@ -1065,13 +1121,29 @@ clawt_daemon_handle_routine(
         if (payload != NULL && json_object_has_member(payload, "when"))
             when = json_object_get_member(payload, "when");
 
-        result = clawt_routine_runner_test(self->routines, id, when, agent,
-                                           &error);
+        /*
+         * Answered later.  A leaf can wait on a command for its whole
+         * timeout, and this handler runs on the daemon's main context:
+         * evaluating here held every client, every agent link and the
+         * routine tick for that long.  The reply is the same frame.
+         */
+        pending = clawt_ipc_server_defer(self->ipc_server, request);
 
-        if (result == NULL)
-            return clawt_ipc_error_new(request, error->code, error->message);
+        if (pending == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "this request cannot be answered "
+                                       "later");
 
-        return clawt_ipc_response_new(request, result);
+        if (self->main_context != NULL)
+            g_main_context_push_thread_default(self->main_context);
+
+        clawt_routine_runner_test_async(self->routines, id, when, agent, NULL,
+                                        on_routine_test_answered, pending);
+
+        if (self->main_context != NULL)
+            g_main_context_pop_thread_default(self->main_context);
+
+        return NULL;
     }
 
     *handled = FALSE;

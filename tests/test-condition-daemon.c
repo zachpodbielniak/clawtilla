@@ -210,7 +210,9 @@ fixture_setup(
 		"      condition_exec_limit: 2\n"
 		"  - id: free\n"
 		"    tools:\n"
-		"      condition_exec_limit: -1\n",
+		"      condition_exec_limit: -1\n"
+		"  - id: spare-a\n"
+		"  - id: spare-b\n",
 		fixture->dir, fixture->dir, fixture->dir, secrets, fixture->dir,
 		fixture->dir, fixture->books.base, mine, operator_token,
 		fixture->books.base, expiring);
@@ -227,9 +229,11 @@ fixture_setup(
 	g_assert_nonnull(fixture->daemon->routines);
 
 	/*
-	 * routine.test runs on the daemon's loop.  Owning its context here
-	 * is that: the services read main-loop state in place, as they do
-	 * for the IPC verb, rather than handing it to a loop nobody runs.
+	 * test_tree() calls the synchronous clawt_routine_runner_test() on
+	 * this thread.  Owning the daemon's context here is what lets the
+	 * services read main-loop state in place, rather than handing it to
+	 * a loop nobody runs.  The IPC verb and the MCP tool evaluate on a
+	 * worker instead; the cases that use them run this context's loop.
 	 */
 	g_assert_true(g_main_context_acquire(fixture->context));
 	g_main_context_push_thread_default(fixture->context);
@@ -242,7 +246,10 @@ fixture_teardown(
 	g_main_context_pop_thread_default(fixture->context);
 	g_main_context_release(fixture->context);
 
-	clawt_daemon_stop(fixture->daemon);
+	/* the shutdown case stops and drops the daemon itself */
+	if (fixture->daemon != NULL)
+		clawt_daemon_stop(fixture->daemon);
+
 	g_clear_object(&fixture->daemon);
 
 	while (g_main_context_iteration(fixture->context, FALSE))
@@ -606,12 +613,961 @@ test_exec_leaves_are_capped(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A computer for an agent, and tool calls as that agent ────────── */
+
+/*
+ * The daemon in this fixture starts no agent, so nobody has a computer.
+ * A host computer confined to the fixture's directory is enough to run
+ * `true` and `sleep`.
+ */
+static void
+give_computer(
+	Fixture     *fixture,
+	const gchar *agent_id
+){
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(ClawtComputer) computer = NULL;
+	ClawtAgent *agent;
+
+	agent = clawt_agent_manager_get(fixture->daemon->agents, agent_id);
+	g_assert_nonnull(agent);
+
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, fixture->dir);
+	computer = clawt_host_computer_new(agent_id, sandbox);
+	g_assert_true(clawt_computer_start(computer, NULL));
+	clawt_agent_set_computer(agent, computer);
+}
+
+/* A tools/call request for @tool with @arguments (JSON text). */
+static JsonNode *
+tool_request(
+	const gchar *tool,
+	const gchar *arguments
+){
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+
+	text = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"%s\",\"arguments\":%s}}",
+		tool, arguments);
+	g_assert_true(json_parser_load_from_data(parser, text, -1, &error));
+	g_assert_no_error(error);
+
+	return json_node_ref(json_parser_get_root(parser));
+}
+
+/* The text of a tools/call answer, and whether it is an error. */
+static gchar *
+tool_text(
+	JsonNode *response,
+	gboolean *is_error
+){
+	JsonObject *result;
+	JsonArray *content;
+
+	result = json_object_get_object_member(json_node_get_object(response),
+	                                       "result");
+	g_assert_nonnull(result);
+	*is_error = json_object_get_boolean_member(result, "isError");
+	content = json_object_get_array_member(result, "content");
+
+	return g_strdup(json_object_get_string_member(
+		json_array_get_object_element(content, 0), "text"));
+}
+
+/* clawtilla_routine_add as @agent, answered synchronously. */
+static gchar *
+add_through_the_tool(
+	Fixture     *fixture,
+	const gchar *agent,
+	const gchar *arguments,
+	gboolean    *is_error
+){
+	g_autoptr(JsonNode) request = tool_request("clawtilla_routine_add",
+	                                           arguments);
+	g_autoptr(JsonNode) response = NULL;
+
+	response = clawt_mcp_tools_call(fixture->daemon->mcp_tools, agent, NULL,
+	                                request);
+	g_assert_nonnull(response);
+
+	return tool_text(response, is_error);
+}
+
+/*
+ * VENTURE #46 G2: a command leaf whose text is a YAML boolean word.
+ *
+ * clawtilla_routine_add saves the routine to the YAML config and the
+ * daemon reloads it.  Written as a bare `command: true`, the reload read
+ * a boolean where the leaf wants text, and eval_command handed
+ * json_object_get_string_member()'s NULL to g_shell_parse_argv().  The
+ * text has to come back as the text it went in as, and the check has to
+ * run it.
+ */
+static void
+test_a_boolean_word_command_survives_a_reload(void)
+{
+	Fixture fixture;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *saved = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) when = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	gboolean is_error = TRUE;
+	JsonNode *command;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+
+	text = add_through_the_tool(&fixture, "worker",
+		"{\"id\": \"gate\", \"instructions\": \"look\", "
+		"\"kind\": \"conditional\", \"every\": \"1h\", "
+		"\"when\": {\"kind\": \"command\", \"command\": \"true\"}}",
+		&is_error);
+	g_assert_false(is_error);
+
+	/* the file says it is text */
+	g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+	                                  NULL));
+	g_assert_null(strstr(saved, "command: true\n"));
+
+	/* a second reload, as a daemon restart would make */
+	g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	when = clawt_routine_get_json(
+		clawt_config_get_routine(fixture.daemon->config, "gate"), "when");
+	g_assert_nonnull(when);
+	command = json_object_get_member(json_node_get_object(when), "command");
+	g_assert_nonnull(command);
+	g_assert_true(JSON_NODE_HOLDS_VALUE(command));
+	g_assert_cmpint(json_node_get_value_type(command), ==, G_TYPE_STRING);
+	g_assert_cmpstr(json_node_get_string(command), ==, "true");
+
+	node = clawt_routine_runner_test(fixture.daemon->routines, "gate", NULL,
+	                                 NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(node);
+	g_assert_cmpstr(result_of(node), ==, "true");
+
+	fixture_teardown(&fixture);
+}
+
+static JsonNode *parse_json(const gchar *json);
+
+/*
+ * Every string a leaf holds, written as something YAML would otherwise
+ * read as a boolean, a number or a float, through the save and a reload
+ * from the file: what comes back is what went in, types and all.  The
+ * numbers and booleans that are meant (expect_exit, count, exists,
+ * status, timeout, for) stay numbers and booleans.
+ */
+#define ROUND_TRIP_TREE \
+	"{\"all\": [" \
+	"{\"kind\": \"command\", \"command\": \"yes\", " \
+	" \"stdout_matches\": \"42\", \"expect_exit\": 0}, " \
+	"{\"kind\": \"command\", \"command\": \"no\", " \
+	" \"stdout_json\": {\"path\": \"ok\", \"op\": \"eq\", \"value\": \"true\"}}, " \
+	"{\"kind\": \"script_file\", \"path\": \"1.5\", \"args\": " \
+	" [\"true\", \"no\", \"007\", \"-3\", \"1e3\", \"0x10\", \"nan\", " \
+	"  \"on\", \"Off\", \"TRUE\", \"inf\"]}, " \
+	"{\"kind\": \"url\", \"url\": \"https://example.com/42\", " \
+	" \"contains\": \"YES\", \"status\": 200, \"timeout\": \"30s\"}, " \
+	"{\"kind\": \"time_window\", \"days\": [\"mon\"], \"start\": \"09:00\", " \
+	" \"end\": \"17:00\", \"timezone\": \"UTC\"}, " \
+	"{\"kind\": \"git\", \"repo\": \"2026\", \"ref\": \"1234\", " \
+	" \"tag\": \"1.0\"}, " \
+	"{\"kind\": \"task\", \"assignee\": \"true\", \"state\": \"no\", " \
+	" \"project\": \"42\", \"count\": 1}, " \
+	"{\"kind\": \"file\", \"path\": \"true\", \"exists\": true}, " \
+	"{\"kind\": \"crispy\", \"code\": \"true\", \"args\": [\"false\"], " \
+	" \"timeout\": 20}, " \
+	"{\"kind\": \"venture\", \"type\": \"ticket\", " \
+	" \"filter\": {\"status\": \"yes\", \"priority\": \"3\"}, " \
+	" \"q\": \"true\", \"count\": 1}, " \
+	"{\"kind\": \"mailbox\", \"depth\": 2, \"for\": 2}" \
+	"]}"
+
+static void
+test_every_string_field_survives_a_reload(void)
+{
+	Fixture fixture;
+	g_autofree gchar *payload = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) back = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fixture_setup(&fixture);
+
+	payload = g_strdup("{\"agent\": \"free\", \"instructions\": \"look\", "
+	                   "\"kind\": \"conditional\", \"every\": \"1h\", "
+	                   "\"when\": " ROUND_TRIP_TREE "}");
+	g_assert_true(save(&fixture, "trip", payload, TRUE, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	sent = parse_json(ROUND_TRIP_TREE);
+	back = clawt_routine_get_json(
+		clawt_config_get_routine(fixture.daemon->config, "trip"), "when");
+	g_assert_nonnull(back);
+
+	if (!json_node_equal(sent, back)) {
+		g_autofree gchar *a = json_to_string(sent, FALSE);
+		g_autofree gchar *b = json_to_string(back, FALSE);
+
+		g_test_message("sent %s\nback %s", a, b);
+	}
+
+	g_assert_true(json_node_equal(sent, back));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The three strings yaml-glib reads back as null however they are
+ * quoted -- empty, ~ and null -- cannot be kept, so saving one is
+ * refused at once with the field's path rather than lost on the reload.
+ */
+static void
+test_a_string_yaml_cannot_keep_is_refused(void)
+{
+	Fixture fixture;
+	g_autoptr(GError) error = NULL;
+
+	fixture_setup(&fixture);
+
+	g_assert_false(save(&fixture, "lost",
+	                    "{\"agent\": \"worker\", \"instructions\": \"look\", "
+	                    "\"kind\": \"conditional\", \"every\": \"1h\", "
+	                    "\"when\": {\"any\": [{\"kind\": \"mailbox\", "
+	                    "\"depth\": 1}, {\"kind\": \"url\", "
+	                    "\"url\": \"https://example.com\", "
+	                    "\"contains\": \"null\"}]}}",
+	                    TRUE, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_assert_nonnull(strstr(error->message, "when.any[1].contains"));
+	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "lost"));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A config written by hand.  `command: 'true'` is text in YAML and is
+ * run.  `command: true` is a boolean in YAML: the load keeps it as one,
+ * and the check is ERROR naming the field -- not a NULL handed to
+ * g_shell_parse_argv(), which on 5ebf9df0 was a GLib critical in the
+ * daemon and in this suite a crash.
+ */
+static void
+test_a_hand_written_when_is_read_as_yaml_says(void)
+{
+	Fixture fixture;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *more = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) quoted = NULL;
+	g_autoptr(JsonNode) plain = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(JsonNode) tree_json = NULL;
+	JsonObject *leaf;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+
+	g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL,
+	                                  NULL));
+	more = g_strconcat(text,
+		"routines:\n"
+		"  - id: quoted\n"
+		"    agent: worker\n"
+		"    instructions: look\n"
+		"    kind: conditional\n"
+		"    every: 1h\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: 'true'\n"
+		"  - id: plain\n"
+		"    agent: worker\n"
+		"    instructions: look\n"
+		"    kind: conditional\n"
+		"    every: 1h\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: true\n", NULL);
+	g_assert_true(g_file_set_contents(fixture.config_path, more, -1, NULL));
+	g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	quoted = clawt_routine_runner_test(fixture.daemon->routines, "quoted",
+	                                   NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(quoted), ==, "true");
+
+	plain = clawt_routine_runner_test(fixture.daemon->routines, "plain",
+	                                  NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(plain), ==, "error");
+	g_assert_cmpstr(leaf_error(plain), ==, "when.command: must be a string");
+
+	/* clawt_condition_parse_yaml() keeps quoted text as text too */
+	tree = clawt_condition_parse_yaml("kind: command\ncommand: 'no'\n",
+	                                  &error);
+	g_assert_no_error(error);
+	tree_json = clawt_condition_to_json(tree);
+	leaf = json_node_get_object(tree_json);
+	g_assert_cmpstr(json_object_get_string_member(leaf, "command"), ==, "no");
+
+	fixture_teardown(&fixture);
+}
+
+/* ── routine.test off the main loop (VENTURE #46 G1) ─────────────── */
+
+/* The agent's token, as the daemon checks it for tool.rpc. */
+static gchar *
+write_agent_token(
+	Fixture     *fixture,
+	const gchar *agent_id
+){
+	g_autofree gchar *dir = clawt_config_agent_state_dir(
+		fixture->daemon->config, agent_id);
+	g_autofree gchar *path = g_build_filename(dir, "token", NULL);
+	gchar *token = g_strdup_printf("tok-%s", agent_id);
+
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(path, token, -1, NULL));
+	g_chmod(path, 0600);
+
+	return token;
+}
+
+static ClawtClient *
+connect_client(
+	Fixture *fixture
+){
+	g_autofree gchar *socket = g_build_filename(fixture->dir, "daemon.sock",
+	                                            NULL);
+	g_autoptr(GError) error = NULL;
+	ClawtClient *client = clawt_client_new(socket);
+
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+
+	return client;
+}
+
+static JsonNode *
+parse_json(
+	const gchar *json
+){
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(json_parser_load_from_data(parser, json, -1, &error));
+	g_assert_no_error(error);
+
+	return json_node_copy(json_parser_get_root(parser));
+}
+
+/*
+ * One answer being waited for, and a clock beside it: `ticks` counts a
+ * 100 ms timer on the daemon's own context, and `ticks_at_answer` is
+ * where it stood when the answer came.  A main loop held by the
+ * evaluation does not tick.
+ */
+typedef struct {
+	gboolean  done;
+	guint     ticks;
+	guint     ticks_at_answer;
+	JsonNode *reply;
+	GError   *error;
+} Probe;
+
+static void
+probe_clear(
+	Probe *probe
+){
+	g_clear_pointer(&probe->reply, json_node_unref);
+	g_clear_error(&probe->error);
+	memset(probe, 0, sizeof(*probe));
+}
+
+static gboolean
+on_probe_tick(
+	gpointer data
+){
+	Probe *probe = data;
+
+	probe->ticks++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+on_client_answer(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	Probe *probe = data;
+
+	probe->reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+	                                           &probe->error);
+	probe->ticks_at_answer = probe->ticks;
+	probe->done = TRUE;
+}
+
+static void
+on_runner_answer(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	Probe *probe = data;
+
+	probe->reply = clawt_routine_runner_test_finish(
+		CLAWT_ROUTINE_RUNNER(source), result, &probe->error);
+	probe->ticks_at_answer = probe->ticks;
+	probe->done = TRUE;
+}
+
+/* Runs the daemon's context until @probe is answered, or fails. */
+static void
+wait_for(
+	Fixture *fixture,
+	Probe   *probe,
+	gint     seconds
+){
+	gint64 deadline = g_get_monotonic_time() + seconds * G_TIME_SPAN_SECOND;
+
+	while (!probe->done && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_assert_true(probe->done);
+}
+
+static GSource *
+start_ticking(
+	Fixture *fixture,
+	Probe   *probe
+){
+	GSource *tick = g_timeout_source_new(100);
+
+	g_source_set_callback(tick, on_probe_tick, probe, NULL);
+	g_source_attach(tick, fixture->context);
+
+	return tick;
+}
+
+/* clawtilla_routine_test as @agent over tool.rpc, as clawtilla-mcp-server sends it. */
+static JsonNode *
+tool_rpc_payload(
+	const gchar *agent,
+	const gchar *token,
+	const gchar *arguments
+){
+	g_autofree gchar *text = g_strdup_printf(
+		"{\"agent\": \"%s\", \"token\": \"%s\", \"request\": "
+		"{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"tools/call\", "
+		"\"params\": {\"name\": \"clawtilla_routine_test\", "
+		"\"arguments\": %s}}}",
+		agent, token, arguments);
+
+	return parse_json(text);
+}
+
+/* The text of a tool.rpc answer. */
+static gchar *
+tool_rpc_text(
+	JsonNode *reply,
+	gboolean *is_error
+){
+	JsonNode *response = json_object_get_member(json_node_get_object(reply),
+	                                            "response");
+
+	g_assert_nonnull(response);
+
+	return tool_text(response, is_error);
+}
+
+#define SLEEP_TWO \
+	"{\"kind\": \"command\", \"command\": \"sleep 2\", \"timeout\": 30}"
+
+/*
+ * routine.test and clawtilla_routine_test evaluate on a worker: a
+ * command leaf that sleeps two seconds is answered after two seconds,
+ * and the daemon's loop goes on ticking the whole time.  On 5ebf9df0
+ * both evaluated in the handler, on the loop, and the timer stood still
+ * until the answer had been sent.
+ */
+static void
+test_routine_test_leaves_the_loop_running(void)
+{
+	Fixture fixture;
+	g_autoptr(ClawtClient) client = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *text = NULL;
+	Probe probe = { 0 };
+	GSource *tick;
+	gboolean is_error = TRUE;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+	token = write_agent_token(&fixture, "worker");
+	client = connect_client(&fixture);
+	tick = start_ticking(&fixture, &probe);
+
+	/* the operator's verb */
+	clawt_client_request_async(
+		client, "routine.test",
+		parse_json("{\"agent\": \"worker\", \"when\": " SLEEP_TWO "}"),
+		NULL, on_client_answer, &probe);
+	wait_for(&fixture, &probe, 30);
+	g_assert_no_error(probe.error);
+	g_assert_nonnull(probe.reply);
+	g_assert_cmpstr(result_of(probe.reply), ==, "true");
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(probe.reply), "fired"));
+	g_assert_cmpuint(probe.ticks_at_answer, >=, 8);
+
+	/* the agent's tool, the way clawtilla-mcp-server reaches it */
+	probe_clear(&probe);
+	clawt_client_request_async(
+		client, "tool.rpc",
+		tool_rpc_payload("worker", token, "{\"when\": " SLEEP_TWO "}"),
+		NULL, on_client_answer, &probe);
+	wait_for(&fixture, &probe, 30);
+	g_assert_no_error(probe.error);
+	text = tool_rpc_text(probe.reply, &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(text, "result: true"));
+	g_assert_nonnull(strstr(text, "woke nobody"));
+	g_assert_cmpuint(probe.ticks_at_answer, >=, 8);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+	probe_clear(&probe);
+	clawt_client_disconnect(client);
+	fixture_teardown(&fixture);
+}
+
+#define SLEEP_THREE \
+	"{\"kind\": \"command\", \"command\": \"sleep 3\", \"timeout\": 30}"
+
+static void
+start_runner_test(
+	Fixture     *fixture,
+	const gchar *agent,
+	const gchar *when,
+	Probe       *probe
+){
+	g_autoptr(JsonNode) tree = parse_json(when);
+
+	clawt_routine_runner_test_async(fixture->daemon->routines, NULL, tree,
+	                                agent, NULL, on_runner_answer, probe);
+}
+
+/*
+ * One test at a time per agent, CLAWT_ROUTINE_TEST_MAX in all, and over
+ * either limit a plain refusal at once -- never a queue.  The refusal
+ * reaches an IPC client as the error frame.
+ */
+static void
+test_routine_tests_are_capped(void)
+{
+	Fixture fixture;
+	g_autoptr(ClawtClient) client = NULL;
+	static const gchar *const agents[] = {
+		"worker", "chief", "free", "spare-a", "spare-b"
+	};
+	Probe running[4];
+	Probe refused = { 0 };
+	guint i;
+
+	G_STATIC_ASSERT(CLAWT_ROUTINE_TEST_MAX == 4);
+
+	fixture_setup(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(agents); i++)
+		give_computer(&fixture, agents[i]);
+
+	client = connect_client(&fixture);
+	memset(running, 0, sizeof(running));
+
+	/* the first as worker is running; a second as worker is refused */
+	start_runner_test(&fixture, "worker", SLEEP_THREE, &running[0]);
+	g_assert_cmpuint(clawt_routine_runner_tests_running(
+		fixture.daemon->routines), ==, 1);
+
+	start_runner_test(&fixture, "worker", SLEEP_THREE, &refused);
+	wait_for(&fixture, &refused, 5);
+	g_assert_null(refused.reply);
+	g_assert_error(refused.error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+	g_assert_nonnull(strstr(refused.error->message,
+	                        "one at a time per agent"));
+	g_assert_false(running[0].done);
+
+	/* and over IPC, as the error frame */
+	probe_clear(&refused);
+	clawt_client_request_async(
+		client, "routine.test",
+		parse_json("{\"agent\": \"worker\", \"when\": " SLEEP_THREE "}"),
+		NULL, on_client_answer, &refused);
+	wait_for(&fixture, &refused, 5);
+	g_assert_null(refused.reply);
+	g_assert_nonnull(refused.error);
+	g_assert_nonnull(strstr(refused.error->message,
+	                        "one at a time per agent"));
+	g_assert_false(running[0].done);
+
+	/* three more agents fill the daemon; a fifth is refused */
+	for (i = 1; i < 4; i++)
+		start_runner_test(&fixture, agents[i], SLEEP_THREE, &running[i]);
+
+	g_assert_cmpuint(clawt_routine_runner_tests_running(
+		fixture.daemon->routines), ==, CLAWT_ROUTINE_TEST_MAX);
+
+	probe_clear(&refused);
+	start_runner_test(&fixture, "spare-b", SLEEP_THREE, &refused);
+	wait_for(&fixture, &refused, 5);
+	g_assert_error(refused.error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+	g_assert_nonnull(strstr(refused.error->message,
+	                        "4 routine tests are already running"));
+
+	/* every one that ran answers; then there is room again */
+	for (i = 0; i < 4; i++) {
+		wait_for(&fixture, &running[i], 30);
+		g_assert_no_error(running[i].error);
+		g_assert_cmpstr(result_of(running[i].reply), ==, "true");
+		probe_clear(&running[i]);
+	}
+
+	g_assert_cmpuint(clawt_routine_runner_tests_running(
+		fixture.daemon->routines), ==, 0);
+
+	probe_clear(&refused);
+	start_runner_test(&fixture, "spare-b",
+	                  "{\"kind\": \"command\", \"command\": \"true\"}",
+	                  &refused);
+	wait_for(&fixture, &refused, 30);
+	g_assert_no_error(refused.error);
+	g_assert_cmpstr(result_of(refused.reply), ==, "true");
+
+	probe_clear(&refused);
+	clawt_client_disconnect(client);
+	fixture_teardown(&fixture);
+}
+
+/* Whether any process here has @marker in its command line. */
+static gboolean
+process_with(
+	const gchar *marker
+){
+	g_autoptr(GDir) proc = g_dir_open("/proc", 0, NULL);
+	const gchar *name;
+
+	if (proc == NULL)
+		return FALSE;
+
+	while ((name = g_dir_read_name(proc)) != NULL) {
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *cmdline = NULL;
+		gsize length = 0;
+		gsize i;
+
+		if (!g_ascii_isdigit(name[0]))
+			continue;
+
+		path = g_build_filename("/proc", name, "cmdline", NULL);
+
+		if (!g_file_get_contents(path, &cmdline, &length, NULL))
+			continue;
+
+		for (i = 0; i + 1 < length; i++) {
+			if (cmdline[i] == '\0')
+				cmdline[i] = ' ';
+		}
+
+		if (strstr(cmdline, marker) != NULL)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* Runs the daemon's context until @marker is (or is not) running. */
+static gboolean
+wait_for_process(
+	Fixture     *fixture,
+	const gchar *marker,
+	gboolean     running,
+	gint         seconds
+){
+	gint64 deadline = g_get_monotonic_time() + seconds * G_TIME_SPAN_SECOND;
+
+	while (process_with(marker) != running) {
+		if (g_get_monotonic_time() >= deadline)
+			return FALSE;
+
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(20 * 1000);
+	}
+
+	return TRUE;
+}
+
+/*
+ * The daemon stops with a routine.test in flight.  The stop cancels the
+ * check and waits for its worker, well inside the drain's five seconds
+ * (past them the drain warns, and a warning fails this suite).  The
+ * test's answer is handed back after the daemon has been freed and
+ * touches only the runner, which its task holds, and the reply it
+ * holds.
+ */
+static void
+test_routine_test_survives_shutdown(void)
+{
+	Fixture fixture;
+	g_autoptr(ClawtClient) client = NULL;
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *payload = NULL;
+	g_autoptr(ClawtRoutineRunner) runner = NULL;
+	Probe probe = { 0 };
+	gint64 started;
+	gint64 elapsed_ms;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+	client = connect_client(&fixture);
+
+	/* a number of seconds nothing else here is sleeping for */
+	marker = g_strdup_printf("41.%06u", (guint)g_random_int_range(0, 999999));
+	payload = g_strdup_printf(
+		"{\"agent\": \"worker\", \"when\": {\"kind\": \"command\", "
+		"\"command\": \"sleep %s\", \"timeout\": 60}}", marker);
+	clawt_client_request_async(client, "routine.test", parse_json(payload),
+	                           NULL, on_client_answer, &probe);
+	g_assert_true(wait_for_process(&fixture, marker, TRUE, 10));
+	g_assert_false(probe.done);
+
+	/* kept past the daemon, as the test's own task would keep it */
+	runner = g_object_ref(fixture.daemon->routines);
+
+	started = g_get_monotonic_time();
+	clawt_daemon_stop(fixture.daemon);
+	elapsed_ms = (g_get_monotonic_time() - started) / 1000;
+	g_assert_cmpint(elapsed_ms, <, 4000);
+	g_assert_cmpuint(clawt_routine_runner_tests_running(runner), <=, 1);
+
+	/*
+	 * Not asserted: that the sleep is gone.  A host computer's exec
+	 * stops *waiting* at a cancel and leaves its child to finish
+	 * (clawt-host-computer.c, on_caller_cancelled()); that is the
+	 * computer's behaviour for every caller, not this check's.
+	 */
+
+	/* the daemon goes; whatever was still queued for it runs after */
+	g_clear_object(&fixture.daemon);
+
+	{
+		gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+		while (g_get_monotonic_time() < deadline &&
+		       clawt_routine_runner_tests_running(runner) > 0)
+			g_main_context_iteration(fixture.context, FALSE);
+	}
+
+	g_assert_cmpuint(clawt_routine_runner_tests_running(runner), ==, 0);
+
+	clawt_client_disconnect(client);
+	probe_clear(&probe);
+	fixture_teardown(&fixture);
+}
+
+/* ── command and script_file on a pod computer (G3a) ─────────────── */
+
+/*
+ * A container's or a distrobox's exec runs to completion; the daemon's
+ * deadline only stops waiting.  So on those two the argv is wrapped in
+ * timeout --kill-after=2 N, and the daemon waits N + 12 seconds.  A host
+ * computer kills its own child and runs the argv as it stands.  An argv
+ * that already carries its own timeout (the crispy leaf's) is not
+ * wrapped twice.
+ */
+static void
+test_pod_commands_are_killed_on_the_computer(void)
+{
+	static const gchar *const argv[] = { "sleep", "5", NULL };
+	static const gchar *const crispy[] = {
+		"timeout", "--kill-after=2", "20", "crispy", "--no-config", NULL
+	};
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
+	g_autofree gchar *dir = NULL;
+	guint deadline = 0;
+	gboolean added = FALSE;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, 30, &deadline,
+	                                           &added);
+	g_assert_true(added);
+	g_assert_cmpuint(deadline, ==, 30 + 2 + 10);
+	g_assert_cmpuint(wrapped->len, ==, 6);
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "timeout");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 1), ==, "--kill-after=2");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 2), ==, "30");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "sleep");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 4), ==, "5");
+	g_assert_null(g_ptr_array_index(wrapped, 5));
+	g_clear_pointer(&wrapped, g_ptr_array_unref);
+
+	wrapped = clawt_daemon_condition_exec_argv(pod, crispy, 32, &deadline,
+	                                           &added);
+	g_assert_false(added);
+	g_assert_cmpuint(deadline, ==, 32);
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "timeout");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "crispy");
+	g_clear_pointer(&wrapped, g_ptr_array_unref);
+
+	dir = g_dir_make_tmp("clawt-cond-pod-XXXXXX", NULL);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, dir);
+	host = clawt_host_computer_new("scribe", sandbox);
+	wrapped = clawt_daemon_condition_exec_argv(host, argv, 30, &deadline,
+	                                           &added);
+	g_assert_false(added);
+	g_assert_cmpuint(deadline, ==, 30);
+	g_assert_cmpuint(wrapped->len, ==, 3);
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "sleep");
+	g_clear_pointer(&wrapped, g_ptr_array_unref);
+
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * The wrapped argv, really run: a command that would sleep for a minute
+ * is gone at the two-second timeout, with timeout's own 124, long before
+ * the daemon's 14-second backstop.  Run on a host computer, because
+ * that is the computer this machine has; the argv is the one a
+ * distrobox is given.
+ */
+static void
+test_the_wrapped_command_is_really_gone(void)
+{
+	g_autofree gchar *timeout_bin = g_find_program_in_path("timeout");
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[3];
+	guint deadline = 0;
+	gboolean added = FALSE;
+	gint64 started;
+	gint64 elapsed_ms;
+
+	if (timeout_bin == NULL) {
+		g_test_skip("timeout is not installed here");
+		return;
+	}
+
+	marker = g_strdup_printf("57.%06u", (guint)g_random_int_range(0, 999999));
+	argv[0] = "sleep";
+	argv[1] = marker;
+	argv[2] = NULL;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, 2, &deadline,
+	                                           &added);
+	g_assert_true(added);
+
+	dir = g_dir_make_tmp("clawt-cond-kill-XXXXXX", NULL);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, dir);
+	host = clawt_host_computer_new("scribe", sandbox);
+	g_assert_true(clawt_computer_start(host, NULL));
+
+	started = g_get_monotonic_time();
+	result = clawt_computer_exec(host, (const gchar *const *)wrapped->pdata,
+	                             dir, deadline, NULL, &error);
+	elapsed_ms = (g_get_monotonic_time() - started) / 1000;
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 124);
+	g_assert_cmpint(elapsed_ms, >=, 1900);
+	g_assert_cmpint(elapsed_ms, <, 12000);
+	g_assert_false(process_with(marker));
+
+	clawt_test_remove_tree(dir);
+}
+
+/* ── The URL leaf's timeout (G3b) ────────────────────────────────── */
+
+/*
+ * The url leaf reads its timeout as every leaf does: seconds or a
+ * duration.  Read as an int, "45s" was 0 and became the 30-second
+ * default without a word.
+ */
+static void
+test_url_timeout_is_a_duration(void)
+{
+	g_autoptr(JsonObject) fields = NULL;
+
+	fields = json_object_new();
+	g_assert_cmpuint(clawt_daemon_condition_url_timeout(fields), ==,
+	                 CLAWT_CONDITION_TIMEOUT_DEFAULT);
+
+	json_object_set_string_member(fields, "timeout", "30s");
+	g_assert_cmpuint(clawt_daemon_condition_url_timeout(fields), ==, 30);
+
+	json_object_set_string_member(fields, "timeout", "45s");
+	g_assert_cmpuint(clawt_daemon_condition_url_timeout(fields), ==, 45);
+
+	json_object_set_string_member(fields, "timeout", "2m");
+	g_assert_cmpuint(clawt_daemon_condition_url_timeout(fields), ==, 120);
+
+	json_object_set_int_member(fields, "timeout", 50);
+	g_assert_cmpuint(clawt_daemon_condition_url_timeout(fields), ==, 50);
+
+	/* an hour or more is the default, as it always was */
+	json_object_set_string_member(fields, "timeout", "2h");
+	g_assert_cmpuint(clawt_daemon_condition_url_timeout(fields), ==,
+	                 CLAWT_CONDITION_TIMEOUT_DEFAULT);
+}
+
 int
 main(
 	int    argc,
 	char **argv
 ){
 	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/condition-daemon/test-leaves-the-loop-running",
+	                test_routine_test_leaves_the_loop_running);
+	g_test_add_func("/condition-daemon/test-caps",
+	                test_routine_tests_are_capped);
+	g_test_add_func("/condition-daemon/test-shutdown",
+	                test_routine_test_survives_shutdown);
+	g_test_add_func("/condition-daemon/pod-command-argv",
+	                test_pod_commands_are_killed_on_the_computer);
+	g_test_add_func("/condition-daemon/pod-command-killed",
+	                test_the_wrapped_command_is_really_gone);
+	g_test_add_func("/condition-daemon/url-timeout",
+	                test_url_timeout_is_a_duration);
+
+	g_test_add_func("/condition-daemon/yaml-boolean-command",
+	                test_a_boolean_word_command_survives_a_reload);
+	g_test_add_func("/condition-daemon/yaml-round-trip",
+	                test_every_string_field_survives_a_reload);
+	g_test_add_func("/condition-daemon/yaml-null-refused",
+	                test_a_string_yaml_cannot_keep_is_refused);
+	g_test_add_func("/condition-daemon/yaml-hand-written",
+	                test_a_hand_written_when_is_read_as_yaml_says);
 
 	g_test_add_func("/condition-daemon/venture",
 	                test_venture_through_the_daemon);

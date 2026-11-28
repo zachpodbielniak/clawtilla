@@ -2341,6 +2341,21 @@ ClawtConditionContext *clawt_daemon_condition_context(ClawtDaemon *self,
 ClawtConditionContext *clawt_daemon_routine_context(ClawtRoutineRunner *runner,
                                                     const gchar        *agent_id,
                                                     gpointer            user_data);
+/* The URL leaf's timeout in seconds, read as every leaf reads one. */
+guint clawt_daemon_condition_url_timeout(JsonObject *fields);
+/*
+ * The argv a command or script_file leaf runs on @computer: wrapped in
+ * `timeout --kill-after=2 N` on a container or a distrobox, whose exec
+ * runs to completion, and as it stands elsewhere or when it already
+ * starts with its own timeout --kill-after (the crispy leaf's).
+ * @out_deadline is how long the daemon waits, @out_wrapped whether the
+ * timeout was added here.  NULL-terminated; free with g_ptr_array_unref().
+ */
+GPtrArray *clawt_daemon_condition_exec_argv(ClawtComputer       *computer,
+                                            const gchar *const  *argv,
+                                            guint                timeout_seconds,
+                                            guint               *out_deadline,
+                                            gboolean            *out_wrapped);
 void clawt_daemon_condition_incident(ClawtRoutineRunner *runner,
                                      const gchar        *routine_id,
                                      const gchar        *agent_id,

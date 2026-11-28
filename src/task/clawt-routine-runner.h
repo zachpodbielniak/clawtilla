@@ -624,6 +624,71 @@ JsonNode *clawt_routine_runner_test(ClawtRoutineRunner *self,
                                     GError            **error);
 
 /**
+ * CLAWT_ROUTINE_TEST_PER_AGENT:
+ *
+ * How many routine tests may run at once as one agent.
+ */
+#define CLAWT_ROUTINE_TEST_PER_AGENT (1)
+
+/**
+ * CLAWT_ROUTINE_TEST_MAX:
+ *
+ * How many routine tests may run at once in the whole daemon.
+ */
+#define CLAWT_ROUTINE_TEST_MAX (4)
+
+/**
+ * clawt_routine_runner_test_async:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: (nullable): a routine, for its agent and its tree
+ * @when: (nullable): a tree that overrides the routine's
+ * @agent_id: (nullable): the agent, when there is no routine
+ * @cancellable: (nullable): cancels the evaluation
+ * @callback: (scope async): called with the answer
+ * @user_data: data for @callback
+ *
+ * clawt_routine_runner_test(), with the evaluation on a worker thread so
+ * the caller's main loop goes on running while a leaf waits on a
+ * command, a URL or a service.  The tree and the agent are resolved
+ * before this returns; @callback is called on the thread-default main
+ * context of this call.
+ *
+ * Refused, not queued, with %CLAWT_ERROR_LOOP_LIMIT when a test is
+ * already running as the same agent (%CLAWT_ROUTINE_TEST_PER_AGENT) or
+ * %CLAWT_ROUTINE_TEST_MAX are running in all.
+ * clawt_routine_runner_stop() cancels a test in flight, which then
+ * answers with what its leaves could judge.
+ */
+void clawt_routine_runner_test_async(ClawtRoutineRunner  *self,
+                                     const gchar         *routine_id,
+                                     JsonNode            *when,
+                                     const gchar         *agent_id,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data);
+
+/**
+ * clawt_routine_runner_test_finish:
+ * @self: a #ClawtRoutineRunner
+ * @result: the result passed to the callback
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the evaluation, as
+ *   clawt_routine_runner_test() returns it
+ */
+JsonNode *clawt_routine_runner_test_finish(ClawtRoutineRunner  *self,
+                                           GAsyncResult        *result,
+                                           GError             **error);
+
+/**
+ * clawt_routine_runner_tests_running:
+ * @self: a #ClawtRoutineRunner
+ *
+ * Returns: how many routine tests are in flight
+ */
+guint clawt_routine_runner_tests_running(ClawtRoutineRunner *self);
+
+/**
  * clawt_routine_runner_history:
  * @self: a #ClawtRoutineRunner
  * @routine_id: which routine

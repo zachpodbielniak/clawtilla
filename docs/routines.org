@@ -146,6 +146,31 @@ starts with the path of the field, for example
 =when.any[1].stdout_matches: bad regex=. =clawtilla config validate=
 covers it.
 
+**** Text that looks like another type
+
+In YAML a plain =true=, =no=, =42= or =1.0= is a boolean or a number, and
+the same word in quotes is text. The tree follows YAML:
+
+- *A string sent as JSON keeps its type.* A command leaf of
+  ={"command": "true"}= saved through ~clawtilla_routine_add~,
+  ~routine.add~ or a client is written as =command: 'true'=, and reads
+  back as the command =true=. Only a string YAML would read as something
+  else is quoted; the rest of the file keeps the plain style.
+- *A quoted or block scalar is text.* =command: 'true'=, =tag: "1.0"= and
+  a =|= block are strings when the file is loaded, whatever they spell.
+- *A plain scalar is what YAML says it is.* =command: true= written by
+  hand is the boolean true, and a command leaf whose command is a boolean
+  is ERROR at the check, =when.command: must be a string=. Quote it.
+- *Three strings cannot be kept at all.* The YAML reader takes an empty
+  string, =~= and =null= (in any case) to be null however they are
+  quoted, so a tree holding one as text is refused when it is saved, with
+  the field's path: =when.any[1].contains: 'null' cannot be kept in the
+  YAML config=.
+
+Every leaf's fields are validated again at every check, before the leaf
+runs, because a config is not validated when it is loaded. A field of the
+wrong type is ERROR naming its path, never a crash.
+
 *** ERROR is not FALSE
 
 A leaf answers TRUE, FALSE or ERROR. ERROR means the check could not be
@@ -162,8 +187,22 @@ or FALSE, which clears the count.
 *** Leaves
 
 Each leaf has =kind= and its own fields. An unknown field is a validation
-error. A command or URL leaf's =timeout= defaults to 30 seconds. Output
+error. A command or URL leaf's =timeout= defaults to 30 seconds and is a
+whole number of seconds or a duration (=30s=, =2m=), the same for every
+leaf; a URL leaf's =timeout= of an hour or more is the default. Output
 kept on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
+
+On a =container= or =distrobox= computer a =command= or =script_file=
+leaf runs as =timeout --kill-after=2 N ARGV...=, with =N= its timeout, the
+way a crispy leaf does (see [[*crispy][crispy]]): those two computers' exec runs to
+completion, and the daemon's deadline only stops waiting for it, so
+without =timeout= the command and the bridge thread that asked for it
+would go on past the check. The daemon waits =N + 12= seconds as a
+backstop. An exit of 124 or 137 there is ERROR, "ran past its timeout
+and was killed", so a command that exits 124 of its own accord reads the
+same on those computers. An argv that already starts with
+=timeout --kill-after== is not wrapped again. Other computers run the
+argv as it stands and stop it at the deadline themselves.
 
 | kind | Holds when |
 |------+------------|
@@ -402,6 +441,31 @@ newest 200 checks per routine. ~routine.history~ reads it.
 ~routine.test~ evaluates once and writes none of it, and it never wakes
 anyone. Both verbs are in [[file:ipc-protocol.org][ipc-protocol.org]].
 
+**** A test is answered later
+
+~routine.test~ and ~clawtilla_routine_test~ evaluate on a worker thread
+and answer when the tree has been judged, the way a scheduled check does.
+They used to evaluate in the handler, on the daemon's main loop, so one
+command leaf of =sleep 290= from any agent held every client, every agent
+link and the routine tick for the leaf's whole timeout. The request and
+the reply are unchanged; the reply simply comes when it is ready.
+
+- *One test at a time per agent* (the agent the tree runs as), and *four
+  in the whole daemon* (=CLAWT_ROUTINE_TEST_PER_AGENT=,
+  =CLAWT_ROUTINE_TEST_MAX=). Over either is a plain refusal at once --
+  "a routine test is already running as worker; one at a time per agent"
+  -- never a queue: a test is somebody waiting for an answer, and a
+  queued one would answer a question asked minutes ago.
+- *A stop cancels it.* The daemon cancels every check on a worker,
+  scheduled or test, and waits up to five seconds for the workers to
+  leave the evaluation. A cancelled check reads nothing more of the
+  daemon. A host computer's command is cancelled; a container's or a
+  distrobox's runs to its =timeout=. A test cancelled this way answers
+  with what its leaves could judge, if anybody is still there to hear it.
+- The reads a service leaf makes on the main loop are handed to it and
+  waited for, never made from the worker, and that wait ends at a cancel
+  as well as at its ten seconds.
+
 *** What the wake carries
 
 The turn is the routine's ordinary prompt, then the evaluation as fenced
@@ -413,7 +477,8 @@ The same tree is what =clawtilla_wait_until= checks when its kind is a
 leaf kind, or =condition= with a =when= object. The five older wait kinds
 (=url=, =file=, =task=, =computer=, =command=) stay on their own path
 and keep their own behaviour. A condition wait that answers ERROR does
-not satisfy the wait.
+not satisfy the wait. An unknown kind is refused, and the refusal names
+the five older kinds and every condition kind.
 
 *** Cookbook
 
@@ -1029,7 +1094,7 @@ Six tools. ~clawtilla_routine_add~, ~clawtilla_routine_update~ and ~clawtilla_ro
 | ~clawtilla_routine_add~ | schedules a new routine on the agent. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds |
 | ~clawtilla_routine_update~ | changes one of its routines; only the fields passed change |
 | ~clawtilla_routine_remove~ | removes one of its routines |
-| ~clawtilla_routine_test~ | evaluates one conditional routine once and wakes nobody. Each leaf comes back with its kind, result and value. Nothing is saved and no turn is queued |
+| ~clawtilla_routine_test~ | evaluates one conditional routine once and wakes nobody. Each leaf comes back with its kind, result and value. Nothing is saved and no turn is queued. It is answered from a worker: one at a time per agent and four in the daemon, and another is refused rather than queued (see [[*A test is answered later][A test is answered later]]) |
 | ~clawtilla_routine_history~ | the recent checks: each result, whether it fired, and the suppress reason when a true check did not wake the agent. It reads the log and does not evaluate |
 
 What it may and may not do, all enforced in ~src/mcp/clawt-mcp-tools.c~ before anything is saved:

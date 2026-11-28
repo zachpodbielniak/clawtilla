@@ -745,6 +745,10 @@ clawt_routine_runner_finalize(GObject *object)
     g_clear_pointer(&self->cond_log, g_hash_table_unref);
     g_clear_pointer(&self->in_flight, g_hash_table_unref);
     g_clear_pointer(&self->prompt_extra, g_free);
+    g_clear_pointer(&self->job_cancels, g_ptr_array_unref);
+    g_clear_pointer(&self->tests_by_agent, g_hash_table_unref);
+    g_mutex_clear(&self->jobs_lock);
+    g_cond_clear(&self->jobs_cond);
 
     G_OBJECT_CLASS(clawt_routine_runner_parent_class)->finalize(object);
 }
@@ -768,6 +772,11 @@ clawt_routine_runner_init(ClawtRoutineRunner *self)
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
     self->in_flight = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                             NULL);
+    g_mutex_init(&self->jobs_lock);
+    g_cond_init(&self->jobs_cond);
+    self->job_cancels = g_ptr_array_new_with_free_func(g_object_unref);
+    self->tests_by_agent = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, NULL);
 }
 
 ClawtRoutineRunner *
@@ -1552,6 +1561,14 @@ clawt_routine_runner_stop(ClawtRoutineRunner *self)
 
     while (g_hash_table_iter_next(&iter, NULL, &value))
         clear_jitter(value);
+
+    /*
+     * Checks on worker threads too, and also before the early return:
+     * a routine.test can be in flight on a runner whose tick was never
+     * started.  A worker reads the daemon through raw pointers, so the
+     * daemon must not be taken apart under one (VENTURE #46).
+     */
+    clawt_routine_runner_drain(self);
 
     if (self->tick == NULL)
         return;

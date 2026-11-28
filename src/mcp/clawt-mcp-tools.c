@@ -5610,9 +5610,17 @@ format_routine_history(JsonObject *reply)
     return g_string_free(out, FALSE);
 }
 
+/*
+ * What clawtilla_routine_test checks before anything is evaluated, for
+ * both routes: the synchronous one below and the deferred one
+ * (routine_test_call_start()).  Returns a refusal, or %NULL with the
+ * routine id, the tree and the agent override to test with.  @out_when
+ * points into @arguments.
+ */
 static gchar *
-tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
-                  JsonObject *arguments, gboolean *is_error)
+routine_test_refusal(ClawtMcpTools *self, const gchar *agent_id,
+                     JsonObject *arguments, const gchar **out_id,
+                     JsonNode **out_when, const gchar **out_agent)
 {
     ClawtConfig *config = tools_config(self);
     const gchar *id = argument_string(arguments, "id");
@@ -5622,9 +5630,10 @@ tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
     g_autofree gchar *why = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(ClawtCondition) tree = NULL;
-    g_autoptr(JsonNode) eval = NULL;
 
-    *is_error = TRUE;
+    *out_id = NULL;
+    *out_when = NULL;
+    *out_agent = NULL;
 
     if (self->routine_runner == NULL)
         return g_strdup("Conditional routines are not checked from here.");
@@ -5663,10 +5672,39 @@ tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
      * routine's own agent. The caller is the agent only for a tree that
      * is not saved on a routine.
      */
-    eval = clawt_routine_runner_test(self->routine_runner,
-                                     (id != NULL && id[0] != '\0') ? id : NULL,
-                                     has_when ? when : NULL,
-                                     routine != NULL ? NULL : agent_id,
+    *out_id = (id != NULL && id[0] != '\0') ? id : NULL;
+    *out_when = has_when ? when : NULL;
+    *out_agent = (routine != NULL) ? NULL : agent_id;
+
+    return NULL;
+}
+
+/*
+ * The synchronous route, for a caller that may block: the embedding
+ * library's clawt_mcp_tools_call().  The daemon never takes it for this
+ * tool -- clawt_mcp_tools_call_defers() names it -- because a leaf can
+ * wait on a command for its whole timeout.
+ */
+static gchar *
+tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
+                  JsonObject *arguments, gboolean *is_error)
+{
+    const gchar *id = NULL;
+    JsonNode *when = NULL;
+    const gchar *agent = NULL;
+    gchar *refusal;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) eval = NULL;
+
+    *is_error = TRUE;
+
+    refusal = routine_test_refusal(self, agent_id, arguments, &id, &when,
+                                   &agent);
+
+    if (refusal != NULL)
+        return refusal;
+
+    eval = clawt_routine_runner_test(self->routine_runner, id, when, agent,
                                      &error);
 
     if (eval == NULL)
@@ -5676,6 +5714,85 @@ tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
     *is_error = FALSE;
 
     return format_routine_test(json_node_get_object(eval));
+}
+
+/* A deferred clawtilla_routine_test, waiting for the runner's answer. */
+typedef struct {
+    GTask    *outer;       /* owned: the answer this call is waiting on */
+    JsonNode *request_id;  /* owned, nullable */
+} RoutineTestCall;
+
+static void
+on_routine_test_call_done(GObject *source, GAsyncResult *result,
+                          gpointer user_data)
+{
+    RoutineTestCall *call = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) eval = NULL;
+    g_autofree gchar *text = NULL;
+    gboolean is_error = TRUE;
+
+    eval = clawt_routine_runner_test_finish(CLAWT_ROUTINE_RUNNER(source),
+                                            result, &error);
+
+    if (eval != NULL) {
+        text = format_routine_test(json_node_get_object(eval));
+        is_error = FALSE;
+    } else {
+        text = g_strdup(error != NULL && error->message != NULL
+                        ? error->message : "The check did not run.");
+    }
+
+    g_task_return_pointer(call->outer,
+                          make_response(call->request_id, text, is_error),
+                          (GDestroyNotify)json_node_unref);
+    g_object_unref(call->outer);
+    g_clear_pointer(&call->request_id, json_node_unref);
+    g_free(call);
+}
+
+/*
+ * The deferred route.  The same checks as the synchronous one, then the
+ * evaluation on the runner's worker (clawt_routine_runner_test_async()),
+ * answered through @outer on the tools' own context.  The runner is held
+ * by its task for as long as the test runs, so a daemon that drops it
+ * from this object (clawt_mcp_tools_set_routine_runner(NULL) at
+ * shutdown) does not free it under the answer.
+ */
+static void
+routine_test_call_start(ClawtMcpTools *self, const gchar *agent_id,
+                        JsonObject *arguments, JsonNode *request_id,
+                        GTask *outer)
+{
+    const gchar *id = NULL;
+    JsonNode *when = NULL;
+    const gchar *agent = NULL;
+    g_autofree gchar *refusal = NULL;
+    RoutineTestCall *call;
+
+    refusal = routine_test_refusal(self, agent_id, arguments, &id, &when,
+                                   &agent);
+
+    if (refusal != NULL) {
+        g_task_return_pointer(outer, make_response(request_id, refusal, TRUE),
+                              (GDestroyNotify)json_node_unref);
+        g_object_unref(outer);
+        return;
+    }
+
+    call = g_new0(RoutineTestCall, 1);
+    call->outer = outer;
+    call->request_id = (request_id != NULL) ? json_node_ref(request_id)
+                                            : NULL;
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    clawt_routine_runner_test_async(self->routine_runner, id, when, agent,
+                                    NULL, on_routine_test_call_done, call);
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
 }
 
 static gchar *
@@ -10337,17 +10454,25 @@ tool_wait_until(
 		/*
 		 * The five original nicks stay on their own path.  A leaf
 		 * name, kind "condition", or a `when` object uses the
-		 * condition engine.  Anything else keeps the sentence the
-		 * existing tests look for.
+		 * condition engine.  Anything else is refused, and the
+		 * refusal names the condition kinds as well as the five
+		 * nicks: "command" alone does not say that crispy or
+		 * venture is a kind.
 		 */
 		if (!clawt_wait_kind_from_nick(kind_text, &kind)) {
 			if ((kind_text != NULL &&
 			     clawt_condition_leaf_lookup(kind_text) != NULL) ||
 			    (when_node != NULL && JSON_NODE_HOLDS_OBJECT(when_node)))
 				kind = CLAWT_WAIT_CONDITION;
-			else
-				return g_strdup("kind must be url, file, task, computer or "
-				                "command.");
+			else {
+				g_autofree gchar *kinds = clawt_condition_leaf_kinds();
+
+				return g_strdup_printf(
+					"kind must be url, file, task, computer or command, "
+					"or a condition kind (%s). A leaf name is condition "
+					"too; kind condition needs a when object.",
+					kinds);
+			}
 		}
 	}
 
@@ -10540,6 +10665,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
 
     if (g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         clawt_media_service_for_tool(tool_name) == NULL &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_web_") &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_browser_") &&
@@ -10952,10 +11078,10 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
 
     /*
      * Taken and not used.  clawt_mcp_tools_call_defers() answers TRUE for
-     * clawtilla_computer_exec alone, and running a command on a computer
-     * does not read the turn state.  It is on the signature so that a
-     * deferred tool added later is handed the room rather than having to
-     * discover that this path silently dropped it.
+     * clawtilla_computer_exec, clawtilla_routine_test and the other tools
+     * it names, and none of those reads the turn state.  It is on the
+     * signature so that a deferred tool added later is handed the room
+     * rather than having to discover that this path silently dropped it.
      */
     (void)room_id;
 
@@ -12025,6 +12151,18 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
     if (g_strcmp0(tool, "clawtilla_grok_dispatch") == 0) {
         grok_call_start(self, agent_id, room_id, arguments, request_id,
                         outer);
+        return;
+    }
+
+    /*
+     * A routine test evaluates leaves that wait on commands, URLs and
+     * services.  Answered here it held the daemon's main loop for a
+     * leaf's whole timeout: a command leaf of `sleep 290` from any
+     * agent stalled the fleet.
+     */
+    if (g_strcmp0(tool, "clawtilla_routine_test") == 0) {
+        routine_test_call_start(self, agent_id, arguments, request_id,
+                                outer);
         return;
     }
 

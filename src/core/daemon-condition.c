@@ -135,9 +135,98 @@ computer_of(
 }
 
 /*
+ * How long after the TERM at the timeout a command on a container or a
+ * distrobox is sent KILL, and how much longer than that the daemon waits
+ * for the computer to say so.  The crispy leaf uses the same two
+ * numbers (clawt-condition-leaves.c).
+ */
+#define CONDITION_KILL_AFTER_SECONDS (2)
+#define CONDITION_EXEC_SLACK_SECONDS (10)
+
+/*
+ * Whether a command on @computer goes on running after the daemon stops
+ * waiting for it.  A container's and a distrobox's exec is a pod-bridge
+ * call that runs to completion: the deadline passed to
+ * clawt_computer_exec() only ends the wait, so the process, and the
+ * bridge thread that asked for it, are left behind.  A host computer
+ * kills its child at the deadline itself.
+ */
+static gboolean
+exec_outlives_its_deadline(
+	ClawtComputer *computer
+){
+	return CLAWT_IS_CONTAINER_COMPUTER(computer) ||
+	       CLAWT_IS_DISTROBOX_COMPUTER(computer);
+}
+
+/*
+ * Whether @argv already carries its own kill: the crispy leaf builds
+ * timeout --kill-after=2 N crispy ... itself and reads timeout's exit
+ * statuses itself, so a second timeout round it would only report the
+ * snippet's timeout as the wrong one.
+ */
+static gboolean
+argv_kills_itself(
+	const gchar *const *argv
+){
+	return argv != NULL && argv[0] != NULL && argv[1] != NULL &&
+	       g_strcmp0(argv[0], "timeout") == 0 &&
+	       g_str_has_prefix(argv[1], "--kill-after=");
+}
+
+GPtrArray *
+clawt_daemon_condition_exec_argv(
+	ClawtComputer       *computer,
+	const gchar *const  *argv,
+	guint                timeout_seconds,
+	guint               *out_deadline,
+	gboolean            *out_wrapped
+){
+	GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+	guint timeout = (timeout_seconds > 0) ? timeout_seconds
+	                                      : CLAWT_CONDITION_TIMEOUT_DEFAULT;
+	gboolean wrap;
+	guint i;
+
+	wrap = computer != NULL && exec_outlives_its_deadline(computer) &&
+	       !argv_kills_itself(argv);
+
+	if (out_wrapped != NULL)
+		*out_wrapped = wrap;
+
+	/*
+	 * timeout --kill-after=2 N ARGV...: coreutils' timeout sends TERM
+	 * at N seconds and KILL two seconds later, on the computer, so the
+	 * check is over there when the leaf says it is.  The daemon waits
+	 * N + 12 seconds as a backstop.  Nothing of ARGV is re-read: it is
+	 * appended as it stands, after timeout's own two arguments.
+	 */
+	if (wrap) {
+		g_ptr_array_add(out, g_strdup("timeout"));
+		g_ptr_array_add(out, g_strdup_printf(
+			"--kill-after=%u", (guint)CONDITION_KILL_AFTER_SECONDS));
+		g_ptr_array_add(out, g_strdup_printf("%u", timeout));
+
+		if (out_deadline != NULL)
+			*out_deadline = timeout + CONDITION_KILL_AFTER_SECONDS +
+			                CONDITION_EXEC_SLACK_SECONDS;
+	} else if (out_deadline != NULL) {
+		*out_deadline = timeout;
+	}
+
+	for (i = 0; argv != NULL && argv[i] != NULL; i++)
+		g_ptr_array_add(out, g_strdup(argv[i]));
+
+	g_ptr_array_add(out, NULL);
+
+	return out;
+}
+
+/*
  * Runs argv on that agent's computer and nowhere else.  A missing
  * computer or an exec that never started is FALSE, which a command
- * leaf turns into ERROR.  A command that ran is TRUE at any exit.
+ * leaf turns into ERROR.  A command that ran is TRUE at any exit, except
+ * the exit of the timeout this function put round it.
  */
 static gboolean
 run_on_computer(
@@ -152,7 +241,11 @@ run_on_computer(
 ){
 	ClawtComputer *computer;
 	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
 	g_autofree gchar *workspace = NULL;
+	guint deadline = 0;
+	gboolean wrapped_here = FALSE;
+	gint status;
 
 	if (out_exit != NULL)
 		*out_exit = -1;
@@ -169,18 +262,36 @@ run_on_computer(
 		return FALSE;
 	}
 
+	if (timeout_seconds == 0)
+		timeout_seconds = CLAWT_CONDITION_TIMEOUT_DEFAULT;
+
+	wrapped = clawt_daemon_condition_exec_argv(computer, argv,
+	                                           timeout_seconds, &deadline,
+	                                           &wrapped_here);
 	workspace = workspace_of(self, agent_id);
-	result = clawt_computer_exec(computer, argv, workspace,
-	                             timeout_seconds > 0
-	                                 ? timeout_seconds
-	                                 : CLAWT_CONDITION_TIMEOUT_DEFAULT,
-	                             cancellable, error);
+	result = clawt_computer_exec(computer,
+	                             (const gchar *const *)wrapped->pdata,
+	                             workspace, deadline, cancellable, error);
 
 	if (result == NULL)
 		return FALSE;
 
+	status = clawt_exec_result_get_exit_status(result);
+
+	/*
+	 * 124 is timeout's TERM, 137 its KILL.  A command that exits 124 of
+	 * its own accord on one of these computers reads the same; the
+	 * crispy leaf has the same ambiguity, and it is documented.
+	 */
+	if (wrapped_here && (status == 124 || status == 128 + 9)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+		            "the command ran past its %u-second timeout and was "
+		            "killed", timeout_seconds);
+		return FALSE;
+	}
+
 	if (out_exit != NULL)
-		*out_exit = clawt_exec_result_get_exit_status(result);
+		*out_exit = status;
 
 	if (out_stdout != NULL)
 		*out_stdout = cap_stdout(clawt_exec_result_get_stdout(result));
@@ -199,6 +310,17 @@ daemon_command(
 	gpointer             user_data,
 	GError             **error
 ){
+	/*
+	 * A check the routine runner has cancelled -- the daemon is stopping
+	 * -- touches nothing of the daemon from here on.  The runner waits
+	 * for its workers, but not for ever (clawt_routine_runner_drain()).
+	 */
+	if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+		                    "the check was cancelled");
+		return FALSE;
+	}
+
 	return run_on_computer(user_data, agent_id, argv, timeout_seconds,
 	                       cancellable, out_exit, out_stdout, error);
 }
@@ -300,6 +422,30 @@ host_is_public(
 	return TRUE;
 }
 
+/*
+ * The URL leaf's timeout in seconds.  The reader every other leaf uses:
+ * a whole number of seconds or a duration ("30s", "5m"), which is what
+ * validation accepts.  Reading it as an int read "45s" as 0 and fell
+ * back to the default without saying so.  An hour or more is the
+ * default too, as it always was.
+ */
+guint
+clawt_daemon_condition_url_timeout(
+	JsonObject *fields
+){
+	guint timeout;
+
+	if (fields == NULL)
+		return CLAWT_CONDITION_TIMEOUT_DEFAULT;
+
+	timeout = clawt_condition_leaf_timeout(fields);
+
+	if (timeout < 1 || timeout >= 3600)
+		return CLAWT_CONDITION_TIMEOUT_DEFAULT;
+
+	return timeout;
+}
+
 static JsonObject *
 query_url(
 	ClawtDaemon            *self,
@@ -370,14 +516,7 @@ query_url(
 		return NULL;
 	}
 
-	timeout = CLAWT_CONDITION_TIMEOUT_DEFAULT;
-
-	if (fields != NULL && json_object_has_member(fields, "timeout")) {
-		gint64 asked = json_object_get_int_member(fields, "timeout");
-
-		if (asked > 0 && asked < 3600)
-			timeout = (guint)asked;
-	}
+	timeout = clawt_daemon_condition_url_timeout(fields);
 
 	/*
 	 * A context of our own, not the daemon's.  The synchronous send
@@ -1111,6 +1250,14 @@ daemon_query(
 	GError               **error
 ){
 	ClawtDaemon *self = user_data;
+
+	/* As daemon_command(): a cancelled check reads nothing more. */
+	if (ctx != NULL && ctx->cancellable != NULL &&
+	    g_cancellable_is_cancelled(ctx->cancellable)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+		                    "the check was cancelled");
+		return NULL;
+	}
 
 	if (g_strcmp0(kind, "url") == 0)
 		return query_url(self, ctx, fields, error);

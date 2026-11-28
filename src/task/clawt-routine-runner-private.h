@@ -55,7 +55,30 @@ struct _ClawtRoutineRunner {
 	GHashTable                 *cond_log;   /* id -> GPtrArray of JsonObject */
 	GHashTable                 *in_flight;  /* id set */
 	gchar                      *prompt_extra;
+
+	/*
+	 * Checks evaluating on a worker thread: scheduled ones and
+	 * routine.test alike.  jobs_running is counted under jobs_lock by
+	 * the workers themselves, so clawt_routine_runner_stop() can wait
+	 * for them without the main loop; job_cancels and the two test
+	 * counts are main-thread state.  generation moves at every stop,
+	 * and a check that finishes into a newer one is dropped rather
+	 * than applied to a daemon that has gone.
+	 */
+	GMutex                      jobs_lock;
+	GCond                       jobs_cond;
+	guint                       jobs_running;
+	GPtrArray                  *job_cancels; /* GCancellable*, owned */
+	GHashTable                 *tests_by_agent; /* agent -> count */
+	guint                       tests_running;
+	guint                       generation;
 };
+
+/*
+ * Cancels every check on a worker and waits, bounded, for the workers
+ * to leave the evaluation.  Called by clawt_routine_runner_stop().
+ */
+void clawt_routine_runner_drain(ClawtRoutineRunner *self);
 
 /* The schedule's start, with the fence text consumed and cleared. */
 const gchar *clawt_routine_runner_wake(ClawtRoutineRunner *self,

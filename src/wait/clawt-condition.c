@@ -14,6 +14,7 @@
 
 #include "clawtilla.h"
 #include "wait/clawt-condition-private.h"
+#include "config/clawt-yaml-json.h"
 
 #include "yaml-parser.h"
 #include "yaml-generator.h"
@@ -276,6 +277,30 @@ clawt_condition_leaf_lookup(const gchar *kind)
 	g_mutex_unlock(&leaf_lock);
 
 	return NULL;
+}
+
+gchar *
+clawt_condition_leaf_kinds(void)
+{
+	GString *joined;
+	guint i;
+
+	ensure_builtins();
+	joined = g_string_new(NULL);
+	g_mutex_lock(&leaf_lock);
+
+	for (i = 0; i < leaf_rows->len; i++) {
+		LeafRow *row = g_ptr_array_index(leaf_rows, i);
+
+		if (joined->len > 0)
+			g_string_append(joined, ", ");
+
+		g_string_append(joined, row->kind);
+	}
+
+	g_mutex_unlock(&leaf_lock);
+
+	return g_string_free(joined, FALSE);
 }
 
 /* ── The tree ────────────────────────────────────────────────────── */
@@ -647,7 +672,8 @@ clawt_condition_parse_yaml(const gchar *yaml, GError **error)
 		return NULL;
 	}
 
-	json = yaml_node_to_json_node(root);
+	/* Quoted text stays text: `command: 'true'` is a command. */
+	json = clawt_config_json_from_yaml(root);
 
 	return clawt_condition_parse_json(json, "when", error);
 }
@@ -662,7 +688,7 @@ clawt_condition_to_yaml(ClawtCondition *self, GError **error)
 	g_return_val_if_fail(self != NULL, NULL);
 
 	json = clawt_condition_to_json(self);
-	yaml = yaml_node_from_json_node(json);
+	yaml = clawt_config_yaml_from_json(json);
 	generator = yaml_generator_new();
 	yaml_generator_set_root(generator, yaml);
 

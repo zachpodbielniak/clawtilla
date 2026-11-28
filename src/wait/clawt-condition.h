@@ -377,6 +377,16 @@ void clawt_condition_register_leaf(const ClawtLeafOps *ops);
  */
 const ClawtLeafOps *clawt_condition_leaf_lookup(const gchar *kind);
 
+/**
+ * clawt_condition_leaf_kinds: (skip)
+ *
+ * The registered leaf kinds, in registration order, separated by ", ".
+ * Builtins are registered on the first call.
+ *
+ * Returns: (transfer full): the list
+ */
+gchar *clawt_condition_leaf_kinds(void);
+
 /* ── The services an evaluation runs against ─────────────────────── */
 
 #define CLAWT_TYPE_CONDITION_CONTEXT (clawt_condition_context_get_type())

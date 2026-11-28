@@ -17,6 +17,7 @@
 
 #include "yaml-parser.h"
 #include "yaml-node.h"
+#include "config/clawt-yaml-json.h"
 
 #include <string.h>
 
@@ -327,7 +328,8 @@ load_routine_file(JsonObject *payload, const gchar *path, GError **error)
 		return FALSE;
 	}
 
-	json = yaml_node_to_json_node(yaml_root);
+	/* Quoted text stays text, as the daemon's own loader keeps it. */
+	json = clawt_config_json_from_yaml(yaml_root);
 
 	if (json == NULL || !JSON_NODE_HOLDS_OBJECT(json)) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,

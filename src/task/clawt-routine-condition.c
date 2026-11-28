@@ -30,7 +30,103 @@ typedef struct {
 	ClawtConditionContext *ctx;
 	JsonObject            *prior;
 	gint64                 now_us;
+	GCancellable          *cancel;     /* the job's own; stop cancels it */
+	guint                  generation; /* the runner's, when it started */
 } CondJob;
+
+/*
+ * How long clawt_routine_runner_stop() waits for checks on worker
+ * threads to leave the evaluation once they are cancelled.  A host
+ * command, a URL, a VENTURE request and a read through the main loop all
+ * end at the cancel; a container's or a distrobox's exec does not, and
+ * past this the stop goes on without it (see job_started()).
+ */
+#define DRAIN_WAIT_SECONDS (5)
+
+/* ── Checks on worker threads ────────────────────────────────────── */
+
+/*
+ * A check that is about to go to a worker: counted, so a stop can wait
+ * for it, and given a cancellable of its own that the stop cancels.
+ * The daemon's query and command look at that cancellable before they
+ * touch the daemon, so a worker the stop could not wait for still reads
+ * nothing of it once the stop has begun.  Main thread.
+ */
+static GCancellable *
+job_started(ClawtRoutineRunner *self)
+{
+	GCancellable *cancel = g_cancellable_new();
+
+	g_ptr_array_add(self->job_cancels, g_object_ref(cancel));
+
+	g_mutex_lock(&self->jobs_lock);
+	self->jobs_running++;
+	g_mutex_unlock(&self->jobs_lock);
+
+	return cancel;
+}
+
+/* The worker has left the evaluation.  Worker thread. */
+static void
+job_left(ClawtRoutineRunner *self)
+{
+	g_mutex_lock(&self->jobs_lock);
+
+	if (self->jobs_running > 0)
+		self->jobs_running--;
+
+	g_cond_broadcast(&self->jobs_cond);
+	g_mutex_unlock(&self->jobs_lock);
+}
+
+/* The answer is back on the main thread: forget the cancellable. */
+static void
+job_finished(ClawtRoutineRunner *self, GCancellable *cancel)
+{
+	if (cancel != NULL)
+		g_ptr_array_remove(self->job_cancels, cancel);
+}
+
+void
+clawt_routine_runner_drain(ClawtRoutineRunner *self)
+{
+	gint64 deadline;
+	guint i;
+	guint left;
+
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	/*
+	 * A check that finishes after this is one for a daemon that has
+	 * stopped: its answer is dropped, never applied.
+	 */
+	self->generation++;
+
+	for (i = 0; i < self->job_cancels->len; i++)
+		g_cancellable_cancel(g_ptr_array_index(self->job_cancels, i));
+
+	/*
+	 * Waited for here, on the main thread, without the loop: a worker
+	 * that needs the loop (a read through on_main() in
+	 * daemon-condition-services.c) stops waiting for it at the cancel.
+	 */
+	deadline = g_get_monotonic_time() + DRAIN_WAIT_SECONDS * G_TIME_SPAN_SECOND;
+	g_mutex_lock(&self->jobs_lock);
+
+	while (self->jobs_running > 0) {
+		if (!g_cond_wait_until(&self->jobs_cond, &self->jobs_lock, deadline))
+			break;
+	}
+
+	left = self->jobs_running;
+	g_mutex_unlock(&self->jobs_lock);
+
+	if (left > 0)
+		g_warning("routines: %u condition check%s still running after "
+		          "%d seconds; %s cancelled and will read nothing more of "
+		          "the daemon", left, left == 1 ? " is" : "s are",
+		          DRAIN_WAIT_SECONDS, left == 1 ? "it is" : "they are");
+}
 
 static gint64
 now_of(ClawtRoutineRunner *self)
@@ -625,6 +721,7 @@ cond_job_free(CondJob *job)
 	g_clear_pointer(&job->tree, clawt_condition_unref);
 	g_clear_pointer(&job->ctx, clawt_condition_context_unref);
 	g_clear_pointer(&job->prior, json_object_unref);
+	g_clear_object(&job->cancel);
 	g_free(job);
 }
 
@@ -640,6 +737,7 @@ cond_thread(GTask *task, gpointer source, gpointer data,
 	(void)cancellable;
 
 	node = clawt_condition_evaluate(job->tree, job->ctx, job->prior, &error);
+	job_left(job->runner);
 
 	if (node == NULL)
 		g_task_return_error(task, g_steal_pointer(&error));
@@ -659,6 +757,20 @@ cond_done(GObject *source, GAsyncResult *result, gpointer data)
 
 	node = g_task_propagate_pointer(G_TASK(result), &error);
 	g_hash_table_remove(job->runner->in_flight, job->id);
+	job_finished(job->runner, job->cancel);
+
+	/*
+	 * Started before the last stop: the wake it might ask for would go
+	 * to a daemon that has stopped, or into the next generation of one.
+	 */
+	if (job->generation != job->runner->generation) {
+		if (node != NULL)
+			json_node_unref(node);
+
+		cond_job_free(job);
+		return;
+	}
+
 	routine = (job->runner->config != NULL)
 	          ? clawt_config_get_routine(job->runner->config, job->id)
 	          : NULL;
@@ -700,6 +812,9 @@ launch_check(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
 	state = state_load(self, id);
 	job->prior = prior_from_state(state);
 	job->now_us = now_us;
+	job->generation = self->generation;
+	job->cancel = job_started(self);
+	clawt_condition_context_set_cancellable(job->ctx, job->cancel);
 
 	g_hash_table_insert(self->in_flight, g_strdup(id), GINT_TO_POINTER(1));
 
@@ -829,21 +944,35 @@ clawt_routine_runner_check_now(ClawtRoutineRunner *self,
 	return check_existing(self, routine_id, TRUE, TRUE, error);
 }
 
-JsonNode *
-clawt_routine_runner_test(ClawtRoutineRunner *self, const gchar *routine_id,
-                          JsonNode *when, const gchar *agent_id,
-                          GError **error)
+/*
+ * Everything routine.test decides before it evaluates: the tree, the
+ * agent it runs as and the prior it reads.  Main thread, both forms.
+ */
+typedef struct {
+	ClawtCondition        *tree;
+	gchar                 *agent;
+	ClawtConditionContext *ctx;
+	JsonObject            *prior;
+} TestPlan;
+
+static void
+test_plan_clear(TestPlan *plan)
+{
+	g_clear_pointer(&plan->tree, clawt_condition_unref);
+	g_clear_pointer(&plan->agent, g_free);
+	g_clear_pointer(&plan->ctx, clawt_condition_context_unref);
+	g_clear_pointer(&plan->prior, json_object_unref);
+}
+
+static gboolean
+test_plan(ClawtRoutineRunner *self, const gchar *routine_id, JsonNode *when,
+          const gchar *agent_id, TestPlan *plan, GError **error)
 {
 	ClawtRoutine *routine = NULL;
 	const gchar *agent = agent_id;
-	g_autoptr(ClawtCondition) tree = NULL;
-	g_autoptr(ClawtConditionContext) ctx = NULL;
 	g_autoptr(JsonObject) state = NULL;
-	g_autoptr(JsonObject) prior = NULL;
-	JsonNode *eval;
-	gint64 now_us;
 
-	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+	memset(plan, 0, sizeof(*plan));
 
 	if (routine_id != NULL && self->config != NULL)
 		routine = clawt_config_get_routine(self->config, routine_id);
@@ -853,21 +982,23 @@ clawt_routine_runner_test(ClawtRoutineRunner *self, const gchar *routine_id,
 			g_set_error_literal(error, CLAWT_ERROR,
 			                    CLAWT_ERROR_INVALID_ARGUMENT,
 			                    "routine.test needs a routine or a tree");
-			return NULL;
+			return FALSE;
 		}
 
-		tree = clawt_condition_from_routine(routine, error);
+		plan->tree = clawt_condition_from_routine(routine, error);
 
-		if (tree == NULL)
-			return NULL;
+		if (plan->tree == NULL)
+			return FALSE;
 	} else {
-		tree = clawt_condition_parse_json(when, "when", error);
+		plan->tree = clawt_condition_parse_json(when, "when", error);
 
-		if (tree == NULL)
-			return NULL;
+		if (plan->tree == NULL)
+			return FALSE;
 
-		if (!clawt_condition_validate(tree, "when", error))
-			return NULL;
+		if (!clawt_condition_validate(plan->tree, "when", error)) {
+			test_plan_clear(plan);
+			return FALSE;
+		}
 	}
 
 	if (agent == NULL && routine != NULL)
@@ -876,18 +1007,36 @@ clawt_routine_runner_test(ClawtRoutineRunner *self, const gchar *routine_id,
 	if (agent == NULL || *agent == '\0') {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		                    "routine.test needs an agent");
-		return NULL;
+		test_plan_clear(plan);
+		return FALSE;
 	}
 
-	now_us = now_of(self);
-	ctx = make_context(self, agent, now_us);
+	plan->agent = g_strdup(agent);
+	plan->ctx = make_context(self, agent, now_of(self));
 
 	if (routine_id != NULL) {
 		state = state_load(self, routine_id);
-		prior = prior_from_state(state);
+		plan->prior = prior_from_state(state);
 	}
 
-	eval = clawt_condition_evaluate(tree, ctx, prior, error);
+	return TRUE;
+}
+
+JsonNode *
+clawt_routine_runner_test(ClawtRoutineRunner *self, const gchar *routine_id,
+                          JsonNode *when, const gchar *agent_id,
+                          GError **error)
+{
+	TestPlan plan;
+	JsonNode *eval;
+
+	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+
+	if (!test_plan(self, routine_id, when, agent_id, &plan, error))
+		return NULL;
+
+	eval = clawt_condition_evaluate(plan.tree, plan.ctx, plan.prior, error);
+	test_plan_clear(&plan);
 
 	if (eval == NULL)
 		return NULL;
@@ -899,6 +1048,209 @@ clawt_routine_runner_test(ClawtRoutineRunner *self, const gchar *routine_id,
 	 */
 	annotate(eval, FALSE, NULL);
 	return eval;
+}
+
+/* ── routine.test off the main loop ──────────────────────────────── */
+
+/*
+ * One routine.test on a worker.  `outer` is the caller's task and is
+ * answered from test_done() on the main thread, after the caps are
+ * given back; the worker only evaluates.  The runner is held by both
+ * tasks (their source object), so it outlives the job.
+ */
+typedef struct {
+	ClawtRoutineRunner *runner;  /* not owned: the tasks hold it */
+	GTask              *outer;   /* owned */
+	TestPlan            plan;
+	GCancellable       *cancel;  /* owned: stop and the caller cancel it */
+	GCancellable       *caller;  /* owned, nullable */
+	gulong              linked;  /* on caller, or 0 */
+} TestJob;
+
+static void
+test_job_free(TestJob *job)
+{
+	if (job->linked != 0)
+		g_cancellable_disconnect(job->caller, job->linked);
+
+	g_clear_object(&job->caller);
+	g_clear_object(&job->cancel);
+	g_clear_object(&job->outer);
+	test_plan_clear(&job->plan);
+	g_free(job);
+}
+
+/* The caller gave up: so does the evaluation. */
+static void
+on_test_caller_cancelled(GCancellable *caller, gpointer data)
+{
+	GCancellable *cancel = data;
+
+	(void)caller;
+
+	g_cancellable_cancel(cancel);
+}
+
+static void
+test_thread(GTask *task, gpointer source, gpointer data,
+            GCancellable *cancellable)
+{
+	TestJob *job = data;
+	g_autoptr(GError) error = NULL;
+	JsonNode *node;
+
+	(void)source;
+	(void)cancellable;
+
+	node = clawt_condition_evaluate(job->plan.tree, job->plan.ctx,
+	                                job->plan.prior, &error);
+	job_left(job->runner);
+
+	if (node == NULL)
+		g_task_return_error(task, g_steal_pointer(&error));
+	else
+		g_task_return_pointer(task, node, (GDestroyNotify)json_node_unref);
+}
+
+/* Main thread: give the caps back, then answer the caller. */
+static void
+test_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+	TestJob *job = data;
+	ClawtRoutineRunner *self = job->runner;
+	g_autoptr(GError) error = NULL;
+	JsonNode *node;
+	guint count;
+
+	(void)source;
+
+	node = g_task_propagate_pointer(G_TASK(result), &error);
+	job_finished(self, job->cancel);
+
+	count = GPOINTER_TO_UINT(g_hash_table_lookup(self->tests_by_agent,
+	                                             job->plan.agent));
+
+	if (count <= 1)
+		g_hash_table_remove(self->tests_by_agent, job->plan.agent);
+	else
+		g_hash_table_insert(self->tests_by_agent, g_strdup(job->plan.agent),
+		                    GUINT_TO_POINTER(count - 1));
+
+	if (self->tests_running > 0)
+		self->tests_running--;
+
+	if (node != NULL) {
+		annotate(node, FALSE, NULL);
+		g_task_return_pointer(job->outer, node,
+		                      (GDestroyNotify)json_node_unref);
+	} else {
+		g_task_return_error(job->outer, g_steal_pointer(&error));
+	}
+
+	test_job_free(job);
+}
+
+void
+clawt_routine_runner_test_async(ClawtRoutineRunner  *self,
+                                const gchar         *routine_id,
+                                JsonNode            *when,
+                                const gchar         *agent_id,
+                                GCancellable        *cancellable,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data)
+{
+	g_autoptr(GTask) outer = NULL;
+	g_autoptr(GTask) inner = NULL;
+	g_autoptr(GError) error = NULL;
+	TestJob *job;
+	guint mine;
+
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	outer = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(outer, clawt_routine_runner_test_async);
+
+	job = g_new0(TestJob, 1);
+	job->runner = self;
+
+	if (!test_plan(self, routine_id, when, agent_id, &job->plan, &error)) {
+		test_job_free(job);
+		g_task_return_error(outer, g_steal_pointer(&error));
+		return;
+	}
+
+	/*
+	 * A plain refusal, never a queue: a test is somebody waiting at a
+	 * prompt, and a queued one would answer a question asked minutes
+	 * ago.  One per agent, because each can hold a worker for its
+	 * leaves' whole timeout; a few in all, because the workers are the
+	 * same ones every scheduled check runs on.
+	 */
+	mine = GPOINTER_TO_UINT(g_hash_table_lookup(self->tests_by_agent,
+	                                            job->plan.agent));
+
+	if (mine >= CLAWT_ROUTINE_TEST_PER_AGENT) {
+		g_task_return_new_error(outer, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+		                        "a routine test is already running as %s; "
+		                        "one at a time per agent, so wait for its "
+		                        "answer before asking again",
+		                        job->plan.agent);
+		test_job_free(job);
+		return;
+	}
+
+	if (self->tests_running >= CLAWT_ROUTINE_TEST_MAX) {
+		g_task_return_new_error(outer, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+		                        "%u routine tests are already running, the "
+		                        "most there may be at once; try again when "
+		                        "one has answered",
+		                        (guint)CLAWT_ROUTINE_TEST_MAX);
+		test_job_free(job);
+		return;
+	}
+
+	g_hash_table_insert(self->tests_by_agent, g_strdup(job->plan.agent),
+	                    GUINT_TO_POINTER(mine + 1));
+	self->tests_running++;
+
+	job->outer = g_steal_pointer(&outer);
+	job->cancel = job_started(self);
+	clawt_condition_context_set_cancellable(job->plan.ctx, job->cancel);
+
+	if (cancellable != NULL) {
+		job->caller = g_object_ref(cancellable);
+		job->linked = g_cancellable_connect(
+			cancellable, G_CALLBACK(on_test_caller_cancelled),
+			job->cancel, NULL);
+	}
+
+	/*
+	 * Completes on the thread-default context of this call, as the
+	 * outer task does: the caller pushes the daemon's own around it.
+	 */
+	inner = g_task_new(self, NULL, test_done, job);
+	g_task_set_source_tag(inner, clawt_routine_runner_test_async);
+	g_task_set_task_data(inner, job, NULL);
+	g_task_run_in_thread(inner, test_thread);
+}
+
+JsonNode *
+clawt_routine_runner_test_finish(ClawtRoutineRunner  *self,
+                                 GAsyncResult        *result,
+                                 GError             **error)
+{
+	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+guint
+clawt_routine_runner_tests_running(ClawtRoutineRunner *self)
+{
+	g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), 0);
+
+	return self->tests_running;
 }
 
 static void

@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "config/clawt-config.h"
 #include "config/clawt-config-schema.h"
+#include "config/clawt-yaml-json.h"
 #include "computer/clawt-mount.h"
 
 #include <yaml-glib.h>
@@ -7451,6 +7452,225 @@ clawt_routine_set_int(ClawtRoutine *self, const gchar *key, gint64 value)
     return set_scalar(self->node, key, node, schema_key);
 }
 
+/* ── JSON and YAML, keeping text as text ─────────────────────────── */
+
+/*
+ * yaml-glib keeps a scalar as its text plus a type it guessed from that
+ * text, and yaml_node_to_json_node() reports the guess.  The guess does
+ * not look at how the scalar was written, so `command: 'true'` -- which
+ * YAML itself says is a string -- came back as the boolean true, and a
+ * command leaf whose command was `true` handed NULL to
+ * g_shell_parse_argv() after a reload (VENTURE #46).  The style is kept
+ * by the parser, so the two functions below read it.
+ */
+
+/* Whether yaml-glib would read @text back as something other than text. */
+static gboolean
+yaml_text_is_ambiguous(const gchar *text)
+{
+    g_autoptr(YamlNode) probe = NULL;
+    g_autoptr(JsonNode) read = NULL;
+
+    if (text == NULL)
+        return FALSE;
+
+    probe = yaml_node_new_string(text);
+    read = yaml_node_to_json_node(probe);
+
+    return read == NULL || !JSON_NODE_HOLDS_VALUE(read) ||
+           json_node_get_value_type(read) != G_TYPE_STRING;
+}
+
+/*
+ * The parser turns these into null before it looks at the quotes
+ * (yaml-parser.c), so no spelling of them comes back as a string.
+ */
+static gboolean
+yaml_text_reads_as_null(const gchar *text)
+{
+    return text == NULL || *text == '\0' || g_strcmp0(text, "~") == 0 ||
+           g_ascii_strcasecmp(text, "null") == 0;
+}
+
+YamlNode *
+clawt_config_yaml_from_json(JsonNode *node)
+{
+    g_return_val_if_fail(node != NULL, NULL);
+
+    if (JSON_NODE_HOLDS_OBJECT(node)) {
+        JsonObject *object = json_node_get_object(node);
+        g_autoptr(YamlMapping) mapping = yaml_mapping_new();
+        g_autoptr(GList) members = json_object_get_members(object);
+        GList *link;
+
+        for (link = members; link != NULL; link = link->next) {
+            const gchar *name = link->data;
+            g_autoptr(YamlNode) child = clawt_config_yaml_from_json(
+                json_object_get_member(object, name));
+
+            yaml_mapping_set_member(mapping, name, child);
+        }
+
+        return yaml_node_new_mapping(mapping);
+    }
+
+    if (JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *array = json_node_get_array(node);
+        g_autoptr(YamlSequence) sequence = yaml_sequence_new();
+        guint i;
+
+        for (i = 0; i < json_array_get_length(array); i++) {
+            g_autoptr(YamlNode) child = clawt_config_yaml_from_json(
+                json_array_get_element(array, i));
+
+            yaml_sequence_add_element(sequence, child);
+        }
+
+        return yaml_node_new_sequence(sequence);
+    }
+
+    if (JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_STRING) {
+        const gchar *text = json_node_get_string(node);
+        YamlNode *scalar = yaml_node_new_string(text);
+
+        /*
+         * Quoted only when it has to be, so the rest of the file keeps
+         * the plain style a person wrote it in.  The generator would
+         * quote this text on its own; marking the node is what makes
+         * the copy in memory read back as text before any save.
+         */
+        if (yaml_text_is_ambiguous(text))
+            yaml_node_set_scalar_style(scalar, YAML_SCALAR_STYLE_SINGLE_QUOTED);
+
+        return scalar;
+    }
+
+    /* Numbers, booleans and null mean what they say in both. */
+    return yaml_node_from_json_node(node);
+}
+
+JsonNode *
+clawt_config_json_from_yaml(YamlNode *node)
+{
+    g_return_val_if_fail(node != NULL, NULL);
+
+    switch (yaml_node_get_node_type(node)) {
+    case YAML_NODE_MAPPING: {
+        YamlMapping *mapping = yaml_node_get_mapping(node);
+        g_autoptr(GList) members = yaml_mapping_get_members(mapping);
+        JsonObject *object = json_object_new();
+        JsonNode *json = json_node_new(JSON_NODE_OBJECT);
+        GList *link;
+
+        for (link = members; link != NULL; link = link->next) {
+            const gchar *name = link->data;
+
+            json_object_set_member(object, name,
+                                   clawt_config_json_from_yaml(
+                                       yaml_mapping_get_member(mapping,
+                                                               name)));
+        }
+
+        json_node_take_object(json, object);
+        return json;
+    }
+
+    case YAML_NODE_SEQUENCE: {
+        YamlSequence *sequence = yaml_node_get_sequence(node);
+        JsonArray *array = json_array_new();
+        JsonNode *json = json_node_new(JSON_NODE_ARRAY);
+        guint i;
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++)
+            json_array_add_element(array,
+                                   clawt_config_json_from_yaml(
+                                       yaml_sequence_get_element(sequence,
+                                                                 i)));
+
+        json_node_take_array(json, array);
+        return json;
+    }
+
+    case YAML_NODE_SCALAR:
+        switch (yaml_node_get_scalar_style(node)) {
+        case YAML_SCALAR_STYLE_SINGLE_QUOTED:
+        case YAML_SCALAR_STYLE_DOUBLE_QUOTED:
+        case YAML_SCALAR_STYLE_LITERAL:
+        case YAML_SCALAR_STYLE_FOLDED: {
+            /* Written as text: never resolved to a number or a boolean. */
+            JsonNode *json = json_node_new(JSON_NODE_VALUE);
+            const gchar *text = yaml_node_get_scalar(node);
+
+            json_node_set_string(json, text != NULL ? text : "");
+            return json;
+        }
+
+        case YAML_SCALAR_STYLE_ANY:
+        case YAML_SCALAR_STYLE_PLAIN:
+        default:
+            return yaml_node_to_json_node(node);
+        }
+
+    case YAML_NODE_NULL:
+    default:
+        return yaml_node_to_json_node(node);
+    }
+}
+
+gchar *
+clawt_config_yaml_json_refusal(JsonNode *node, const gchar *path)
+{
+    const gchar *where = (path != NULL) ? path : "value";
+
+    g_return_val_if_fail(node != NULL, NULL);
+
+    if (JSON_NODE_HOLDS_OBJECT(node)) {
+        JsonObject *object = json_node_get_object(node);
+        g_autoptr(GList) members = json_object_get_members(object);
+        GList *link;
+
+        for (link = members; link != NULL; link = link->next) {
+            const gchar *name = link->data;
+            g_autofree gchar *child_path = g_strdup_printf("%s.%s", where,
+                                                           name);
+            gchar *refusal = clawt_config_yaml_json_refusal(
+                json_object_get_member(object, name), child_path);
+
+            if (refusal != NULL)
+                return refusal;
+        }
+
+        return NULL;
+    }
+
+    if (JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *array = json_node_get_array(node);
+        guint i;
+
+        for (i = 0; i < json_array_get_length(array); i++) {
+            g_autofree gchar *child_path = g_strdup_printf("%s[%u]", where, i);
+            gchar *refusal = clawt_config_yaml_json_refusal(
+                json_array_get_element(array, i), child_path);
+
+            if (refusal != NULL)
+                return refusal;
+        }
+
+        return NULL;
+    }
+
+    if (JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_STRING &&
+        yaml_text_reads_as_null(json_node_get_string(node)))
+        return g_strdup_printf(
+            "%s: '%s' cannot be kept in the YAML config, which reads an "
+            "empty string, ~ and null back as nothing however they are "
+            "quoted", where, json_node_get_string(node));
+
+    return NULL;
+}
+
 JsonNode *
 clawt_routine_get_json(ClawtRoutine *self, const gchar *key)
 {
@@ -7464,7 +7684,7 @@ clawt_routine_get_json(ClawtRoutine *self, const gchar *key)
     if (node == NULL)
         return NULL;
 
-    return yaml_node_to_json_node(node);
+    return clawt_config_json_from_yaml(node);
 }
 
 gboolean
@@ -7488,7 +7708,7 @@ clawt_routine_set_json(ClawtRoutine *self, const gchar *key, JsonNode *value)
         return TRUE;
     }
 
-    node = yaml_node_from_json_node(value);
+    node = clawt_config_yaml_from_json(value);
     schema_key = routine_schema_key(key);
 
     return set_scalar(self->node, key, node, schema_key);

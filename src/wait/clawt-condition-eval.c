@@ -893,15 +893,31 @@ eval_command(ClawtConditionContext *ctx, JsonObject *fields,
              const gchar *path, JsonObject *prior, JsonObject *out_leaf,
              JsonObject *out_prior)
 {
-	const gchar *command = json_object_get_string_member(fields, "command");
+	const gchar *command = NULL;
 	g_auto(GStrv) argv = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *stdout_text = NULL;
 	gint exit_status = 0;
 
-	(void)path;
 	(void)prior;
 	(void)out_prior;
+
+	/*
+	 * walk_tree() has validated the fields, so this is a second look:
+	 * it keeps a NULL out of g_shell_parse_argv() if a caller ever
+	 * reaches the evaluator another way.
+	 */
+	if (json_object_has_member(fields, "command") &&
+	    is_string_node(json_object_get_member(fields, "command")))
+		command = json_object_get_string_member(fields, "command");
+
+	if (command == NULL) {
+		g_autofree gchar *why = g_strdup_printf("%s.command: must be a string",
+		                                        path);
+
+		leaf_set(out_leaf, CLAWT_CONDITION_ERROR, why, NULL);
+		return;
+	}
 
 	if (!g_shell_parse_argv(command, NULL, &argv, &error) ||
 	    !run_argv(ctx, (const gchar *const *)argv, timeout_of(fields),
@@ -920,27 +936,49 @@ eval_script(ClawtConditionContext *ctx, JsonObject *fields,
             const gchar *path, JsonObject *prior, JsonObject *out_leaf,
             JsonObject *out_prior)
 {
-	const gchar *script = json_object_get_string_member(fields, "path");
+	const gchar *script = NULL;
 	g_autoptr(GPtrArray) argv = g_ptr_array_new();
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *stdout_text = NULL;
 	gint exit_status = 0;
 	guint i;
 
-	(void)path;
 	(void)prior;
 	(void)out_prior;
+
+	/* A second look after walk_tree()'s validation, as in eval_command(). */
+	if (json_object_has_member(fields, "path") &&
+	    is_string_node(json_object_get_member(fields, "path")))
+		script = json_object_get_string_member(fields, "path");
+
+	if (script == NULL) {
+		g_autofree gchar *why = g_strdup_printf("%s.path: must be a string",
+		                                        path);
+
+		leaf_set(out_leaf, CLAWT_CONDITION_ERROR, why, NULL);
+		return;
+	}
 
 	g_ptr_array_add(argv, (gpointer)script);
 
 	if (json_object_has_member(fields, "args")) {
-		JsonArray *args = json_node_get_array(
-			json_object_get_member(fields, "args"));
+		JsonNode *list = json_object_get_member(fields, "args");
+		JsonArray *args = (list != NULL && JSON_NODE_HOLDS_ARRAY(list))
+		                  ? json_node_get_array(list) : NULL;
 
-		for (i = 0; i < json_array_get_length(args); i++)
-			g_ptr_array_add(
-				argv,
-				(gpointer)json_array_get_string_element(args, i));
+		for (i = 0; args != NULL && i < json_array_get_length(args); i++) {
+			JsonNode *element = json_array_get_element(args, i);
+
+			if (!is_string_node(element)) {
+				g_autofree gchar *why = g_strdup_printf(
+					"%s.args[%u]: must be a string", path, i);
+
+				leaf_set(out_leaf, CLAWT_CONDITION_ERROR, why, NULL);
+				return;
+			}
+
+			g_ptr_array_add(argv, (gpointer)json_node_get_string(element));
+		}
 	}
 
 	g_ptr_array_add(argv, NULL);
@@ -1027,8 +1065,13 @@ eval_url(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 		body = json_object_get_string_member(fact, "body");
 
 	json_object_set_int_member(value, "status", status);
-	json_object_set_string_member(value, "body",
-	                              cap_text(body, CLAWT_CONDITION_STDOUT_CAP));
+	{
+		/* set_string_member copies, so the capped text is ours to free */
+		g_autofree gchar *capped_body = cap_text(body,
+		                                         CLAWT_CONDITION_STDOUT_CAP);
+
+		json_object_set_string_member(value, "body", capped_body);
+	}
 
 	opt_int(fields, "status", "when", &status_set, &wanted, NULL);
 
@@ -2563,8 +2606,29 @@ walk_tree(ClawtCondition *self, const gchar *path, ClawtConditionContext *ctx,
 		if (!clawt_condition_leaf_ops(self->kind, &ops)) {
 			leaf_set(out_leaf, CLAWT_CONDITION_ERROR, "unknown leaf", NULL);
 		} else {
-			ops.evaluate(ctx, self->fields, path, leaf_prior, out_leaf,
-			             out_prior);
+			g_autoptr(GError) invalid = NULL;
+
+			/*
+			 * The leaf's own validator, again, before its evaluator.
+			 * A tree is validated when it is saved, but not when a
+			 * config is loaded, and an evaluator reads its fields as
+			 * the types the validator promised: a hand-edited
+			 * `command: true` is a boolean, and
+			 * json_object_get_string_member() of a boolean is NULL.
+			 * A field of the wrong type is ERROR naming its path
+			 * (when.command: must be a string), never a NULL handed
+			 * on.  Every leaf goes through here, the service leaves
+			 * included, so none of them needs its own copy.
+			 */
+			if (ops.validate != NULL &&
+			    !ops.validate(self->fields, path, &invalid))
+				leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+				         invalid != NULL ? invalid->message
+				                         : "the leaf is not valid",
+				         NULL);
+			else
+				ops.evaluate(ctx, self->fields, path, leaf_prior, out_leaf,
+				             out_prior);
 		}
 
 		raw = leaf_raw(out_leaf);

@@ -1989,7 +1989,12 @@ evaluation: ~result~, ~error~ when the result is ~error~, ~leaves~,
 ~prior~ (the observations the next real check would store) and ~fired~
 (always false).  A bad tree is ~CONFIG_INVALID~ and the message starts
 with the path of the field.  A daemon with no scheduler answers
-~NOT_SUPPORTED~.
+~NOT_SUPPORTED~.  The answer is deferred: the tree is evaluated on a
+worker thread and the reply sent when it is judged, so a slow leaf holds
+nothing else up.  One test runs at a time per agent (the agent the tree
+runs as) and four in the daemon; a test over either is refused at once
+with ~LOOP_LIMIT~, not queued.  ~clawtilla_routine_test~ over ~tool.rpc~
+is deferred and capped the same way.
 
 ~routine.ran~, ~routine.changed~ and ~routine.turned_off~ are published
 as events; the last carries ~agent~, ~failures~ and ~error~ and is an

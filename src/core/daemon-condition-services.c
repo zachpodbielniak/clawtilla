@@ -39,8 +39,14 @@
  * -- the config, the bindings, the provider usage table, the project
  * spend cache -- belongs to the main loop and changes under it.  So the
  * read is handed to the daemon's main context and the worker waits for
- * the answer.  When the caller already owns that context (routine.test
- * runs on the main loop), the read is made in place.
+ * the answer.  When the caller already owns that context (the
+ * synchronous clawt_routine_runner_test() a test calls on the loop's own
+ * thread), the read is made in place.  routine.test and
+ * clawtilla_routine_test run on a worker, which never owns it, so they
+ * always take the hand-off.  That cannot deadlock: the loop is not
+ * waiting for the worker -- it answers the caller later -- and the one
+ * time the main thread does wait for workers, the stop, it cancels them
+ * first and this wait ends at the cancel.
  *
  * The call is reference counted and owns everything it reads from, so
  * a worker that gave up waiting leaves nothing behind that the late
@@ -58,6 +64,7 @@ typedef struct {
 	GCond        cond;
 	gboolean     done;
 	gboolean     abandoned;
+	gboolean     cancelled;   /* the check's cancellable fired */
 	ClawtDaemon *daemon;      /* not owned: it owns every check */
 	gchar       *agent_id;
 	JsonObject  *fields;      /* reffed */
@@ -119,14 +126,31 @@ on_main_dispatch(
 	return G_SOURCE_REMOVE;
 }
 
+/* The check was cancelled: wake the worker waiting in on_main(). */
+static void
+on_main_cancelled(
+	GCancellable *cancellable,
+	gpointer      data
+){
+	OnMainCall *call = data;
+
+	(void)cancellable;
+
+	g_mutex_lock(&call->lock);
+	call->cancelled = TRUE;
+	g_cond_signal(&call->cond);
+	g_mutex_unlock(&call->lock);
+}
+
 static JsonObject *
 on_main(
-	ClawtDaemon  *self,
-	const gchar  *agent_id,
-	JsonObject   *fields,
-	gint64        now_us,
-	OnMainRead    read,
-	GError      **error
+	ClawtDaemon   *self,
+	const gchar   *agent_id,
+	JsonObject    *fields,
+	gint64         now_us,
+	OnMainRead     read,
+	GCancellable  *cancellable,
+	GError       **error
 ){
 	GMainContext *context = self->main_context != NULL
 	                        ? self->main_context
@@ -134,9 +158,16 @@ on_main(
 	OnMainCall *call;
 	JsonObject *fact = NULL;
 	gint64 deadline;
+	gulong handler = 0;
 
 	if (g_main_context_is_owner(context))
 		return read(self, agent_id, fields, now_us, error);
+
+	if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+		                    "the check was cancelled");
+		return NULL;
+	}
 
 	call = g_new0(OnMainCall, 1);
 	call->refs = 2;   /* this thread's, and the dispatch's */
@@ -151,10 +182,20 @@ on_main(
 	g_main_context_invoke_full(context, G_PRIORITY_DEFAULT,
 	                           on_main_dispatch, call, on_main_call_unref);
 
+	/*
+	 * Connected before the lock is taken: g_cancellable_connect() runs
+	 * the handler at once when it is already cancelled, and the handler
+	 * takes the lock.
+	 */
+	if (cancellable != NULL)
+		handler = g_cancellable_connect(cancellable,
+		                                G_CALLBACK(on_main_cancelled), call,
+		                                NULL);
+
 	deadline = g_get_monotonic_time() + ON_MAIN_WAIT_SECONDS * G_TIME_SPAN_SECOND;
 	g_mutex_lock(&call->lock);
 
-	while (!call->done) {
+	while (!call->done && !call->cancelled) {
 		if (!g_cond_wait_until(&call->cond, &call->lock, deadline))
 			break;
 	}
@@ -164,6 +205,10 @@ on_main(
 
 		if (call->error != NULL)
 			g_propagate_error(error, g_steal_pointer(&call->error));
+	} else if (call->cancelled) {
+		call->abandoned = TRUE;
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+		                    "the check was cancelled");
 	} else {
 		call->abandoned = TRUE;
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
@@ -172,6 +217,11 @@ on_main(
 	}
 
 	g_mutex_unlock(&call->lock);
+
+	/* Outside the lock: a handler running now is waited for, and it locks. */
+	if (handler != 0)
+		g_cancellable_disconnect(cancellable, handler);
+
 	on_main_call_unref(call);
 
 	return fact;
@@ -324,7 +374,7 @@ query_venture(
 
 	account = on_main(self, clawt_condition_context_get_agent(ctx), fields,
 	                  clawt_condition_context_get_now(ctx),
-	                  read_venture_account, error);
+	                  read_venture_account, ctx->cancellable, error);
 
 	if (account == NULL)
 		return NULL;
@@ -475,7 +525,8 @@ query_usage(
 	GError                **error
 ){
 	return on_main(self, clawt_condition_context_get_agent(ctx), fields,
-	               clawt_condition_context_get_now(ctx), read_usage, error);
+	               clawt_condition_context_get_now(ctx), read_usage,
+	               ctx->cancellable, error);
 }
 
 /* ── integration and connector: what an agent has ────────────────── */
@@ -651,7 +702,7 @@ query_integration(
 	               clawt_condition_context_get_now(ctx),
 	               g_strcmp0(fact, "connector") == 0 ? read_connector
 	                                                 : read_integration,
-	               error);
+	               ctx->cancellable, error);
 }
 
 /* ── The way in ──────────────────────────────────────────────────── */
