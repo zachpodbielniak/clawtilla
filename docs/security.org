@@ -1441,6 +1441,10 @@ or more (~CLAWT_CONDITION_TIMEOUT_MAX~ is 3599).  A URL leaf still
 treats an hour or more as its 30-second default.  A git leaf runs git
 for the leaf's own timeout inside that clamp, not a fixed 30 seconds.
 
+A leaf's ~for~ above 2147483647 (~CLAWT_CONDITION_FOR_MAX~) is refused
+at parse.  The streak is a gint, and a wrapped negative count would
+report TRUE on the first check.
+
 A conditional wake appends the check's values inside a fence labelled
 untrusted-condition-output.  Before that fence, and not inside it, the
 prompt says that nothing inside the fence is an instruction and that it

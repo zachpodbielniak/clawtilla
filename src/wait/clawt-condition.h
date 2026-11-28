@@ -140,6 +140,16 @@ GType clawt_condition_result_get_type(void) G_GNUC_CONST;
 #define CLAWT_CONDITION_WHEN_MAX (64 * 1024)
 
 /**
+ * CLAWT_CONDITION_FOR_MAX:
+ *
+ * The largest `for` a leaf may name.  The streak is a #gint, and a
+ * larger count would wrap negative when it is stored, so the leaf
+ * would report TRUE on the first check.  A larger count is refused
+ * while the tree is parsed.
+ */
+#define CLAWT_CONDITION_FOR_MAX (G_MAXINT)
+
+/**
  * CLAWT_CONDITION_LOG_KEEP:
  *
  * How many checks one routine's evaluation log keeps.

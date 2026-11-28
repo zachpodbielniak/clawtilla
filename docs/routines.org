@@ -135,10 +135,14 @@ Every child is evaluated, including the ones a short-circuit would have
 skipped, so the log of a false =all= still shows the sibling that was an
 error. Combinators carry only their own key. =for= belongs on a leaf.
 
-=for= is a whole number, at least 1, default 1. A leaf reports TRUE only
-after it has been TRUE on this many checks in a row. FALSE or ERROR
-resets the count. The count is per leaf, keyed by the leaf's path
-(=when.all[0]=), and it lives in the routine's condition state.
+=for= is a whole number from 1 to 2147483647 (=CLAWT_CONDITION_FOR_MAX=,
+G_MAXINT), default 1. A larger count is refused at parse, "must be from
+1 to 2147483647": it does not fit in the gint the streak is stored in,
+and the cast would wrap it negative so the leaf would report TRUE on
+the first check. A leaf reports TRUE only after it has been TRUE on
+this many checks in a row. FALSE or ERROR resets the count. The count
+is per leaf, keyed by the leaf's path (=when.all[0]=), and it lives in
+the routine's condition state.
 
 The same tree parses from YAML (this file, and a GTK builder round-trip)
 and from JSON (the MCP tools and ~routine.test~). A validation error

@@ -461,9 +461,15 @@ parse_for(JsonObject *object, const gchar *path, gint *out_n,
 
 	value = json_node_get_int(node);
 
-	if (value < 1) {
+	/*
+	 * G_MAXINT is the gint the streak is stored in.  2147483648 used to
+	 * pass this check and wrap negative, and a negative streak reports
+	 * TRUE on the first check.
+	 */
+	if (value < 1 || value > (gint64)CLAWT_CONDITION_FOR_MAX) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-		            "%s.for: must be at least 1", path);
+		            "%s.for: must be from 1 to %d", path,
+		            CLAWT_CONDITION_FOR_MAX);
 		return FALSE;
 	}
 
