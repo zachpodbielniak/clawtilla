@@ -195,22 +195,26 @@ or FALSE, which clears the count.
 *** Leaves
 
 Each leaf has =kind= and its own fields. An unknown field is a validation
-error. A command or URL leaf's =timeout= defaults to 30 seconds and is a
-whole number of seconds or a duration (=30s=, =2m=), the same for every
-leaf; a URL leaf's =timeout= of an hour or more is the default. Output
-kept on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
+error. A leaf's =timeout= defaults to 30 seconds and is a whole number
+of seconds or a duration (=30s=, =2m=). A =command=, =script_file= or
+=git= leaf refuses a timeout outside 1 to 3599 seconds
+(=CLAWT_CONDITION_TIMEOUT_MAX=), "must be from 1 to 3599 seconds", and a
+=git= leaf runs each git command for that many seconds. A URL leaf's
+=timeout= of an hour or more stays the 30-second default. Output kept
+on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
 
-On a =container= or =distrobox= computer a =command= or =script_file=
-leaf runs as =timeout --kill-after=2 N ARGV...=, with =N= its timeout, the
-way a crispy leaf does (see [[*crispy][crispy]]): those two computers' exec runs to
-completion, and the daemon's deadline only stops waiting for it, so
-without =timeout= the command and the bridge thread that asked for it
-would go on past the check. The daemon waits =N + 12= seconds as a
-backstop. An exit of 124 or 137 there is ERROR, "ran past its timeout
-and was killed", so a command that exits 124 of its own accord reads the
-same on those computers. An argv that already starts with
-=timeout --kill-after== is not wrapped again. Other computers run the
-argv as it stands and stop it at the deadline themselves.
+On a =container= or =distrobox= computer a =command=, =script_file= or
+=git= leaf runs as =timeout --kill-after=2 N ARGV...=, with =N= its
+timeout, the way a crispy leaf does (see [[*crispy][crispy]]): those
+computers' exec runs to completion, and the daemon's deadline only stops
+waiting for it, so without =timeout= the command and the bridge thread
+that asked for it would go on past the check. The daemon waits =N + 12=
+seconds as a backstop. An exit of 124 or 137 there is ERROR, "ran past
+its timeout and was killed", so a command that exits 124 of its own
+accord reads the same on those computers. Crispy says it is already
+wrapped, so its own =timeout --kill-after= is not doubled. Other
+computers run the argv as it stands and stop it at the deadline
+themselves.
 
 | kind | Holds when |
 |------+------------|
@@ -226,7 +230,7 @@ argv as it stands and stop it at the deadline themselves.
 | =mailbox= | =depth= at least N. |
 | =event= | A daemon event of kind =event= since the previous check, optionally filtered by =agent= or =team=. The first check stores a cursor and does not fire. |
 | =routine= | Another routine's last run =succeeded= or =failed=. Never-run is FALSE for both, not ERROR. |
-| =git= | In a repo the agent can read: =moved= or =commits= (both mean the ref's sha changed since the last check; this is not a merge-base) and/or =tag= (the tag is listed now and was not listed last check). The first look records the tip and does not fire. =repo= and =ref= must not start with =-= or contain a newline. |
+| =git= | In a repo the agent can read: =moved= or =commits= (both mean the ref's sha changed since the last check; this is not a merge-base) and/or =tag= (the tag is listed now and was not listed last check). The first look records the tip and does not fire. =repo= and =ref= must not start with =-= or contain a newline. =timeout= is 1 to 3599 seconds (default 30) and is how long each git command may run. |
 | =crispy= | A C snippet run with crispy on the routine agent's own computer. =code= (inline, as =crispy -i=) or =path= (a file in the workspace, relative, no =..=), never both; =args= a list of strings; =timeout= at most 300 seconds. The snippet's last non-empty line of stdout starts with =true= or =false=; whatever follows the word (after an optional =:=) is the message. See [[*crispy][crispy]]. |
 | =venture= | A count of VENTURE records, read with the routine agent's own connector token. =type= (a record type, or =confirmation=), =filter=, =q=, =older_than=, =count= with =op= (default =gte=), =connector=, =timeout= (at most 120 seconds). See [[*venture][venture]]. |
 | =usage= | =measure: plan= (a provider plan window with less than =left_below= percent left), =cost= (today's spend above =usd_above= dollars) or =project= (=project= has spent at least =spent_above= percent of this month's budget). A fleet read. See [[*usage][usage]]. |

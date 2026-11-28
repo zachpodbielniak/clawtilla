@@ -1692,6 +1692,53 @@ test_url_body_stops_at_the_cap(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A git leaf runs git for the timeout on the leaf.  3600 is refused
+ * before git starts.  45 has to be the timeout the computer was given,
+ * not the 30-second default query_git used to pass for both commands.
+ */
+static void
+test_git_leaf_uses_its_timeout(void)
+{
+	Fixture fixture;
+	JsonNode *node;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+
+	if (g_find_program_in_path("git") == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+	clawt_daemon_condition_exec_test_reset_timeout();
+
+	node = test_tree(&fixture, "worker",
+	                 "{\"kind\": \"git\", \"repo\": \".\", \"ref\": \"HEAD\", "
+	                 "\"moved\": true, \"timeout\": 45}");
+	g_assert_cmpuint(clawt_daemon_condition_exec_test_last_timeout(), ==, 45);
+	json_node_unref(node);
+
+	clawt_daemon_condition_exec_test_reset_timeout();
+	g_assert_true(json_parser_load_from_data(
+		parser,
+		"{\"kind\": \"git\", \"repo\": \".\", \"ref\": \"HEAD\", "
+		"\"moved\": true, \"timeout\": 3600}",
+		-1, &error));
+	g_assert_no_error(error);
+	node = clawt_routine_runner_test(fixture.daemon->routines, NULL,
+	                                 json_parser_get_root(parser), "worker",
+	                                 &error);
+	g_assert_null(node);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message,
+	                        "must be from 1 to 3599 seconds"));
+	g_assert_cmpuint(clawt_daemon_condition_exec_test_last_timeout(), ==, 0);
+
+	fixture_teardown(&fixture);
+}
+
 /* ── The URL leaf's timeout (G3b) ────────────────────────────────── */
 
 /*
@@ -1749,6 +1796,8 @@ main(
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-timeout",
 	                test_url_timeout_is_a_duration);
+	g_test_add_func("/condition-daemon/git-timeout",
+	                test_git_leaf_uses_its_timeout);
 
 	g_test_add_func("/condition-daemon/yaml-boolean-command",
 	                test_a_boolean_word_command_survives_a_reload);

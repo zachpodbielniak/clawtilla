@@ -115,6 +115,15 @@ GType clawt_condition_result_get_type(void) G_GNUC_CONST;
 #define CLAWT_CONDITION_TIMEOUT_DEFAULT (30)
 
 /**
+ * CLAWT_CONDITION_TIMEOUT_MAX:
+ *
+ * The longest a command, script_file or git leaf may run, in seconds.
+ * An hour or more is refused.  A URL leaf does not use this ceiling:
+ * an hour or more there is the default.
+ */
+#define CLAWT_CONDITION_TIMEOUT_MAX (3599)
+
+/**
  * CLAWT_CONDITION_MAX_DEPTH:
  *
  * How deep a condition tree may be.  The root counts as 1.  A deeper

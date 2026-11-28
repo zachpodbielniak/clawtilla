@@ -2354,6 +2354,12 @@ void clawt_daemon_condition_url_test_allow_private(gboolean allow);
 void clawt_daemon_condition_url_test_reset_bytes(void);
 guint64 clawt_daemon_condition_url_test_bytes_read(void);
 /*
+ * Test seam: the timeout, in seconds, of the last command a condition
+ * leaf handed to a computer.  0 after a reset means nothing ran.
+ */
+void clawt_daemon_condition_exec_test_reset_timeout(void);
+guint clawt_daemon_condition_exec_test_last_timeout(void);
+/*
  * The argv a command, script_file or git leaf runs on @computer:
  * wrapped in `timeout --kill-after=2 N` on a container or a distrobox,
  * whose exec runs to completion, and as it stands elsewhere.

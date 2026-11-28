@@ -1270,6 +1270,75 @@ test_a_routine_leaf_stays_on_its_agent(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* command, script_file and git take 1..3599 seconds.  3600 is refused.
+ * The url leaf still accepts an hour and maps it to the default when
+ * it runs. */
+static void
+test_exec_timeout_is_within_an_hour(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+
+	tree = clawt_condition_parse_yaml(
+		"kind: command\n"
+		"command: \"true\"\n"
+		"timeout: 3600\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_condition_validate(tree, "when", &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message,
+	                        "must be from 1 to 3599 seconds"));
+	g_clear_error(&error);
+	g_clear_pointer(&tree, clawt_condition_unref);
+
+	tree = clawt_condition_parse_yaml(
+		"kind: command\n"
+		"command: \"true\"\n"
+		"timeout: 3599\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_condition_validate(tree, "when", &error));
+	g_assert_no_error(error);
+	g_clear_pointer(&tree, clawt_condition_unref);
+
+	tree = clawt_condition_parse_yaml(
+		"kind: script_file\n"
+		"path: run.sh\n"
+		"timeout: 1h\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_condition_validate(tree, "when", &error));
+	g_assert_nonnull(strstr(error->message,
+	                        "must be from 1 to 3599 seconds"));
+	g_clear_error(&error);
+	g_clear_pointer(&tree, clawt_condition_unref);
+
+	tree = clawt_condition_parse_yaml(
+		"kind: git\n"
+		"repo: src\n"
+		"ref: master\n"
+		"moved: true\n"
+		"timeout: 45\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_condition_validate(tree, "when", &error));
+	g_assert_no_error(error);
+	g_clear_pointer(&tree, clawt_condition_unref);
+
+	tree = clawt_condition_parse_yaml(
+		"kind: git\n"
+		"repo: src\n"
+		"ref: master\n"
+		"moved: true\n"
+		"timeout: 3600\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_condition_validate(tree, "when", &error));
+	g_assert_nonnull(strstr(error->message,
+	                        "must be from 1 to 3599 seconds"));
+}
+
 static void
 test_fleet_read_is_explicit(void)
 {
@@ -1761,6 +1830,8 @@ main(
 	                test_decision_event_routine_git);
 	g_test_add_func("/condition/routine-owner",
 	                test_a_routine_leaf_stays_on_its_agent);
+	g_test_add_func("/condition/exec-timeout",
+	                test_exec_timeout_is_within_an_hour);
 	g_test_add_func("/condition/fleet-read", test_fleet_read_is_explicit);
 	g_test_add_func("/condition/on-change", test_on_change_wakes_once_per_edge);
 	g_test_add_func("/condition/on-change-error",

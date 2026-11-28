@@ -207,6 +207,42 @@ check_timeout(JsonObject *fields, const gchar *path, GError **error)
 	return TRUE;
 }
 
+/*
+ * command, script_file and git refuse an hour or more.  check_timeout()
+ * does not: a URL leaf still accepts one and the daemon maps it back to
+ * the default, and crispy and venture clamp lower after that shared check.
+ */
+static gboolean
+check_exec_timeout(JsonObject *fields, const gchar *path, GError **error)
+{
+	JsonNode *node;
+	gint64 seconds = 0;
+
+	if (!check_timeout(fields, path, error))
+		return FALSE;
+
+	if (!json_object_has_member(fields, "timeout"))
+		return TRUE;
+
+	node = json_object_get_member(fields, "timeout");
+
+	if (is_int_node(node))
+		seconds = json_node_get_int(node);
+	else if (is_string_node(node))
+		clawt_condition_parse_duration(json_node_get_string(node),
+		                               &seconds, NULL);
+	else
+		return TRUE;
+
+	if (seconds > CLAWT_CONDITION_TIMEOUT_MAX) {
+		fail_field(error, path, "timeout",
+		           "must be from 1 to 3599 seconds");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 static guint
 timeout_of(JsonObject *fields)
 {
@@ -228,6 +264,19 @@ timeout_of(JsonObject *fields)
 		seconds = CLAWT_CONDITION_TIMEOUT_DEFAULT;
 
 	return (guint)seconds;
+}
+
+/* The same reading, then the command/script/git ceiling.  An hour or
+ * more that skipped validation is the default, not a multi-hour run. */
+static guint
+exec_timeout_of(JsonObject *fields)
+{
+	guint seconds = timeout_of(fields);
+
+	if (seconds < 1 || seconds > CLAWT_CONDITION_TIMEOUT_MAX)
+		return CLAWT_CONDITION_TIMEOUT_DEFAULT;
+
+	return seconds;
 }
 
 static gboolean
@@ -742,7 +791,7 @@ valid_command(JsonObject *fields, const gchar *path, GError **error)
 		return FALSE;
 	}
 
-	if (!check_timeout(fields, path, error) ||
+	if (!check_exec_timeout(fields, path, error) ||
 	    !opt_int(fields, "expect_exit", path, &exit_set, &exit_wanted,
 	             error) ||
 	    !check_regex_field(fields, "stdout_matches", path, error) ||
@@ -800,7 +849,7 @@ valid_script(JsonObject *fields, const gchar *path, GError **error)
 		}
 	}
 
-	return check_timeout(fields, path, error) &&
+	return check_exec_timeout(fields, path, error) &&
 	       opt_int(fields, "expect_exit", path, &exit_set, &exit_wanted,
 	               error) &&
 	       check_regex_field(fields, "stdout_matches", path, error) &&
@@ -922,7 +971,7 @@ eval_command(ClawtConditionContext *ctx, JsonObject *fields,
 	}
 
 	if (!g_shell_parse_argv(command, NULL, &argv, &error) ||
-	    !run_argv(ctx, (const gchar *const *)argv, timeout_of(fields),
+	    !run_argv(ctx, (const gchar *const *)argv, exec_timeout_of(fields),
 	              FALSE, &exit_status, &stdout_text, &error)) {
 		leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
 		         error != NULL ? error->message : "the command did not run",
@@ -985,7 +1034,8 @@ eval_script(ClawtConditionContext *ctx, JsonObject *fields,
 
 	g_ptr_array_add(argv, NULL);
 
-	if (!run_argv(ctx, (const gchar *const *)argv->pdata, timeout_of(fields),
+	if (!run_argv(ctx, (const gchar *const *)argv->pdata,
+	              exec_timeout_of(fields),
 	              FALSE, &exit_status, &stdout_text, &error)) {
 		leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
 		         error != NULL ? error->message : "the script did not run",
@@ -2400,7 +2450,7 @@ eval_routine_leaf(ClawtConditionContext *ctx, JsonObject *fields,
 }
 
 static const gchar *const GIT_FIELDS[] = {
-	"kind", "for", "repo", "ref", "moved", "commits", "tag", NULL
+	"kind", "for", "repo", "ref", "moved", "commits", "tag", "timeout", NULL
 };
 
 static gboolean
@@ -2413,6 +2463,11 @@ valid_git(JsonObject *fields, const gchar *path, GError **error)
 	const gchar *tag;
 
 	if (!known_fields(fields, path, GIT_FIELDS, error))
+		return FALSE;
+
+	/* Before moved/commits/tag, so an hour-long timeout is this
+	 * refusal and not "moved or commits or tag is required". */
+	if (!check_exec_timeout(fields, path, error))
 		return FALSE;
 
 	if (need_string(fields, "repo", path, error) == NULL)

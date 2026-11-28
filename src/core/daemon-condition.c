@@ -153,6 +153,7 @@ computer_of(
  */
 static gboolean condition_url_allow_private = FALSE;
 static guint64 condition_url_bytes_read = 0;
+static guint condition_exec_last_timeout = 0;
 
 void
 clawt_daemon_condition_url_test_allow_private(
@@ -171,6 +172,18 @@ guint64
 clawt_daemon_condition_url_test_bytes_read(void)
 {
 	return condition_url_bytes_read;
+}
+
+void
+clawt_daemon_condition_exec_test_reset_timeout(void)
+{
+	condition_exec_last_timeout = 0;
+}
+
+guint
+clawt_daemon_condition_exec_test_last_timeout(void)
+{
+	return condition_exec_last_timeout;
 }
 
 /*
@@ -286,6 +299,8 @@ run_on_computer(
 
 	if (timeout_seconds == 0)
 		timeout_seconds = CLAWT_CONDITION_TIMEOUT_DEFAULT;
+
+	condition_exec_last_timeout = timeout_seconds;
 
 	wrapped = clawt_daemon_condition_exec_argv(computer, argv,
 	                                           already_wrapped,
@@ -1289,42 +1304,52 @@ query_git(
 
 	agent_id = clawt_condition_context_get_agent(ctx);
 
+	/*
+	 * The leaf's own timeout, inside the same 1..3599 clamp validation
+	 * enforces.  An hour or more that reached here is the default, not
+	 * a multi-hour git.  Both git commands share it.
+	 */
 	{
-		const gchar *rev_argv[] = {
-			"git", "-C", repo, "rev-parse", ref, NULL
-		};
+		guint timeout = clawt_condition_leaf_timeout(fields);
 
-		if (!run_on_computer(self, agent_id, rev_argv,
-		                     CLAWT_CONDITION_TIMEOUT_DEFAULT, FALSE,
-		                     ctx != NULL ? ctx->cancellable : NULL,
-		                     &exit_status, &sha, error))
-			return NULL;
-	}
+		if (timeout < 1 || timeout > CLAWT_CONDITION_TIMEOUT_MAX)
+			timeout = CLAWT_CONDITION_TIMEOUT_DEFAULT;
 
-	if (exit_status != 0) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "git could not read %s in %s", ref, repo);
-		return NULL;
-	}
+		{
+			const gchar *rev_argv[] = {
+				"git", "-C", repo, "rev-parse", ref, NULL
+			};
 
-	g_strchomp(sha);
+			if (!run_on_computer(self, agent_id, rev_argv, timeout, FALSE,
+			                     ctx != NULL ? ctx->cancellable : NULL,
+			                     &exit_status, &sha, error))
+				return NULL;
+		}
 
-	{
-		const gchar *tag_argv[] = {
-			"git", "-C", repo, "tag", "--list", NULL
-		};
-		g_autoptr(GError) local = NULL;
-
-		if (!run_on_computer(self, agent_id, tag_argv,
-		                     CLAWT_CONDITION_TIMEOUT_DEFAULT, FALSE,
-		                     ctx != NULL ? ctx->cancellable : NULL,
-		                     &exit_status, &tags_text, &local) ||
-		    exit_status != 0) {
+		if (exit_status != 0) {
 			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			            "git could not list tags in %s%s%s", repo,
-			            local != NULL ? ": " : "",
-			            local != NULL ? local->message : "");
+			            "git could not read %s in %s", ref, repo);
 			return NULL;
+		}
+
+		g_strchomp(sha);
+
+		{
+			const gchar *tag_argv[] = {
+				"git", "-C", repo, "tag", "--list", NULL
+			};
+			g_autoptr(GError) local = NULL;
+
+			if (!run_on_computer(self, agent_id, tag_argv, timeout, FALSE,
+			                     ctx != NULL ? ctx->cancellable : NULL,
+			                     &exit_status, &tags_text, &local) ||
+			    exit_status != 0) {
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				            "git could not list tags in %s%s%s", repo,
+				            local != NULL ? ": " : "",
+				            local != NULL ? local->message : "");
+				return NULL;
+			}
 		}
 	}
 
