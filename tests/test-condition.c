@@ -532,7 +532,7 @@ test_stubs_are_accepted_and_answer_error(void)
 	g_assert_true(ops->available);
 	ops = clawt_condition_leaf_lookup("crispy");
 	g_assert_nonnull(ops);
-	g_assert_false(ops->available);
+	g_assert_true(ops->available);
 	ops = clawt_condition_leaf_lookup("venture");
 	g_assert_false(ops->available);
 	ops = clawt_condition_leaf_lookup("usage");
@@ -543,7 +543,7 @@ test_stubs_are_accepted_and_answer_error(void)
 	g_assert_false(ops->available);
 	g_assert_null(clawt_condition_leaf_lookup("no-such-leaf"));
 
-	node = eval_tree("kind: crispy\n", NULL, NULL, NULL, 0, FALSE, &error);
+	node = eval_tree("kind: venture\n", NULL, NULL, NULL, 0, FALSE, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(result_text(node), ==, "error");
 	g_assert_nonnull(strstr(
@@ -740,7 +740,8 @@ test_combinators_and_for_n(void)
 
 	node = eval_tree(
 		"not:\n"
-		"  kind: crispy\n",
+		"  kind: command\n"
+		"  command: \"boom\"\n",
 		&cmd, NULL, NULL, 0, FALSE, &error);
 	g_assert_cmpstr(result_text(node), ==, "error");
 	json_node_unref(node);

@@ -2349,6 +2349,19 @@ void clawt_daemon_condition_disable(ClawtRoutineRunner *runner,
                                     gpointer            user_data);
 
 /*
+ * daemon-condition-services.c: the facts behind the crispy, venture,
+ * usage, integration and connector leaves.  %TRUE when @kind is one of
+ * its facts, with @out_fact set (or %NULL and @error); %FALSE when it
+ * is not, and daemon-condition.c says there is no such fact.
+ */
+gboolean clawt_daemon_condition_service_query(ClawtDaemon            *self,
+                                              ClawtConditionContext  *ctx,
+                                              const gchar            *kind,
+                                              JsonObject             *fields,
+                                              JsonObject            **out_fact,
+                                              GError                **error);
+
+/*
  * daemon-routine.c: routines.max_start_failures.  A run is watched from
  * delivery until its agent's computer either comes up or refuses to;
  * every start path settles it, whoever began the start.

@@ -57,4 +57,86 @@ const gchar *clawt_condition_result_nick(ClawtConditionResult result);
 gboolean clawt_condition_result_from_nick(const gchar           *nick,
                                           ClawtConditionResult  *out);
 
+/*
+ * The leaves in clawt-condition-leaves.c: crispy, venture, usage,
+ * integration and connector.  Called by clawt_condition_register_builtins()
+ * after the stubs, so these rows replace them.
+ */
+void clawt_condition_register_service_leaves(void);
+
+/*
+ * The readers clawt-condition-eval.c judges its own leaves with, for a
+ * leaf defined in another file.  Each behaves exactly as the static one
+ * of the same purpose there: a failure is CLAWT_ERROR_CONFIG_INVALID and
+ * starts with "@path.@field: ".
+ */
+void clawt_condition_leaf_fail(GError      **error,
+                               const gchar  *path,
+                               const gchar  *field,
+                               const gchar  *what);
+
+gboolean clawt_condition_leaf_known(JsonObject         *fields,
+                                    const gchar        *path,
+                                    const gchar *const *allowed,
+                                    GError            **error);
+
+const gchar *clawt_condition_leaf_need_string(JsonObject   *fields,
+                                              const gchar  *key,
+                                              const gchar  *path,
+                                              GError      **error);
+
+const gchar *clawt_condition_leaf_opt_string(JsonObject   *fields,
+                                             const gchar  *key,
+                                             const gchar  *path,
+                                             GError      **error);
+
+gboolean clawt_condition_leaf_opt_int(JsonObject   *fields,
+                                      const gchar  *key,
+                                      const gchar  *path,
+                                      gboolean     *out_set,
+                                      gint64       *out_value,
+                                      GError      **error);
+
+gboolean clawt_condition_leaf_opt_bool(JsonObject   *fields,
+                                       const gchar  *key,
+                                       const gchar  *path,
+                                       gboolean     *out_set,
+                                       gboolean     *out_value,
+                                       GError      **error);
+
+gboolean clawt_condition_leaf_check_timeout(JsonObject   *fields,
+                                            const gchar  *path,
+                                            GError      **error);
+
+guint clawt_condition_leaf_timeout(JsonObject *fields);
+
+gboolean clawt_condition_leaf_op_is_known(const gchar *op);
+
+gboolean clawt_condition_leaf_compare(JsonNode    *actual,
+                                      const gchar *op,
+                                      JsonNode    *expect);
+
+gchar *clawt_condition_leaf_cap_text(const gchar *text,
+                                     gsize        cap);
+
+void clawt_condition_leaf_set(JsonObject           *out,
+                              ClawtConditionResult  result,
+                              const gchar          *why,
+                              JsonObject           *value);
+
+JsonObject *clawt_condition_leaf_ask(ClawtConditionContext  *ctx,
+                                     const gchar            *kind,
+                                     JsonObject             *fields,
+                                     GError                **error);
+
+gboolean clawt_condition_leaf_run(ClawtConditionContext  *ctx,
+                                  const gchar *const     *argv,
+                                  guint                   timeout,
+                                  gint                   *out_exit,
+                                  gchar                 **out_stdout,
+                                  GError                **error);
+
+gboolean clawt_condition_leaf_same_agent(JsonObject            *fields,
+                                         ClawtConditionContext *ctx);
+
 G_END_DECLS

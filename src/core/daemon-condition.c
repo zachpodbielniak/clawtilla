@@ -1143,6 +1143,15 @@ daemon_query(
 	if (g_strcmp0(kind, "git") == 0)
 		return query_git(self, ctx, fields, error);
 
+	/* crispy, venture, usage, integration, connector: their own file. */
+	{
+		JsonObject *fact = NULL;
+
+		if (clawt_daemon_condition_service_query(self, ctx, kind, fields,
+		                                         &fact, error))
+			return fact;
+	}
+
 	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
 	            "there is no fact called %s",
 	            kind != NULL ? kind : "(none)");

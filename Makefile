@@ -351,6 +351,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-routine.c \
 	$(SRCDIR)/core/daemon-wait.c \
 	$(SRCDIR)/core/daemon-condition.c \
+	$(SRCDIR)/core/daemon-condition-services.c \
 	$(SRCDIR)/core/daemon-trigger.c \
 	$(SRCDIR)/core/daemon-venture.c \
 	$(SRCDIR)/core/daemon-venture-mirror.c \
@@ -541,6 +542,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/wait/clawt-wait.c \
 	$(SRCDIR)/wait/clawt-condition.c \
 	$(SRCDIR)/wait/clawt-condition-eval.c \
+	$(SRCDIR)/wait/clawt-condition-leaves.c \
 	$(SRCDIR)/wait/clawt-wait-manager.c \
 	$(SRCDIR)/trigger/clawt-trigger-event.c \
 	$(SRCDIR)/trigger/clawt-trigger-provider.c \

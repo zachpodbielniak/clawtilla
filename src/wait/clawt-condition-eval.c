@@ -2799,4 +2799,123 @@ clawt_condition_register_builtins(void)
 
 	for (i = 0; i < G_N_ELEMENTS(rows); i++)
 		clawt_condition_register_leaf(&rows[i]);
+
+	/*
+	 * The leaves that need a service of the daemon's (crispy, venture,
+	 * usage, integration, connector) live in clawt-condition-leaves.c
+	 * and replace the stubs above through the same table.
+	 */
+	clawt_condition_register_service_leaves();
+}
+
+/* ── For leaves defined outside this file ────────────────────────── */
+
+/*
+ * Thin, non-static names for the readers above, so a leaf in another
+ * file validates and reports exactly as these do rather than growing a
+ * second copy of each.  Declared in clawt-condition-private.h.
+ */
+
+void
+clawt_condition_leaf_fail(GError **error, const gchar *path,
+                          const gchar *field, const gchar *what)
+{
+	fail_field(error, path, field, what);
+}
+
+gboolean
+clawt_condition_leaf_known(JsonObject *fields, const gchar *path,
+                           const gchar *const *allowed, GError **error)
+{
+	return known_fields(fields, path, allowed, error);
+}
+
+const gchar *
+clawt_condition_leaf_need_string(JsonObject *fields, const gchar *key,
+                                 const gchar *path, GError **error)
+{
+	return need_string(fields, key, path, error);
+}
+
+const gchar *
+clawt_condition_leaf_opt_string(JsonObject *fields, const gchar *key,
+                                const gchar *path, GError **error)
+{
+	return opt_string(fields, key, path, error);
+}
+
+gboolean
+clawt_condition_leaf_opt_int(JsonObject *fields, const gchar *key,
+                             const gchar *path, gboolean *out_set,
+                             gint64 *out_value, GError **error)
+{
+	return opt_int(fields, key, path, out_set, out_value, error);
+}
+
+gboolean
+clawt_condition_leaf_opt_bool(JsonObject *fields, const gchar *key,
+                              const gchar *path, gboolean *out_set,
+                              gboolean *out_value, GError **error)
+{
+	return opt_bool(fields, key, path, out_set, out_value, error);
+}
+
+gboolean
+clawt_condition_leaf_check_timeout(JsonObject *fields, const gchar *path,
+                                   GError **error)
+{
+	return check_timeout(fields, path, error);
+}
+
+guint
+clawt_condition_leaf_timeout(JsonObject *fields)
+{
+	return timeout_of(fields);
+}
+
+gboolean
+clawt_condition_leaf_op_is_known(const gchar *op)
+{
+	return op_is_known(op);
+}
+
+gboolean
+clawt_condition_leaf_compare(JsonNode *actual, const gchar *op,
+                             JsonNode *expect)
+{
+	return compare_nodes(actual, op, expect);
+}
+
+gchar *
+clawt_condition_leaf_cap_text(const gchar *text, gsize cap)
+{
+	return cap_text(text, cap);
+}
+
+void
+clawt_condition_leaf_set(JsonObject *out, ClawtConditionResult result,
+                         const gchar *why, JsonObject *value)
+{
+	leaf_set(out, result, why, value);
+}
+
+JsonObject *
+clawt_condition_leaf_ask(ClawtConditionContext *ctx, const gchar *kind,
+                         JsonObject *fields, GError **error)
+{
+	return ask(ctx, kind, fields, error);
+}
+
+gboolean
+clawt_condition_leaf_run(ClawtConditionContext *ctx, const gchar *const *argv,
+                         guint timeout, gint *out_exit, gchar **out_stdout,
+                         GError **error)
+{
+	return run_argv(ctx, argv, timeout, out_exit, out_stdout, error);
+}
+
+gboolean
+clawt_condition_leaf_same_agent(JsonObject *fields, ClawtConditionContext *ctx)
+{
+	return same_agent(fields, ctx);
 }
