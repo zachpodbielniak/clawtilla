@@ -2356,6 +2356,24 @@ eval_routine_leaf(ClawtConditionContext *ctx, JsonObject *fields,
 	(void)prior;
 	(void)out_prior;
 
+	/*
+	 * Another agent's routine is a fleet read.  A missing routine is
+	 * "never", decided below, and a context with no config (a unit
+	 * test injecting the fact) keeps that path.
+	 */
+	if (ctx != NULL && ctx->config != NULL) {
+		const gchar *id = json_object_get_string_member(fields, "routine");
+		ClawtRoutine *routine = clawt_config_get_routine(ctx->config, id);
+
+		if (routine != NULL &&
+		    g_strcmp0(clawt_routine_get_string(routine, "agent"),
+		              clawt_condition_context_get_agent(ctx)) != 0 &&
+		    !clawt_condition_context_may_fleet(ctx, &error)) {
+			leaf_set(out_leaf, CLAWT_CONDITION_ERROR, error->message, NULL);
+			return;
+		}
+	}
+
 	fact = ask(ctx, "routine", fields, &error);
 
 	if (fact == NULL) {

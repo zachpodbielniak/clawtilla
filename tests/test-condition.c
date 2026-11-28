@@ -1109,6 +1109,167 @@ test_decision_event_routine_git(void)
 	json_object_unref(table);
 }
 
+static guint routine_leaf_queries = 0;
+
+static JsonObject *
+answer_routine(
+	ClawtConditionContext *ctx,
+	const gchar           *kind,
+	JsonObject            *fields,
+	gpointer               user_data,
+	GError               **error
+){
+	const gchar *id = NULL;
+
+	(void)ctx;
+	(void)kind;
+	(void)error;
+
+	routine_leaf_queries++;
+
+	if (fields != NULL && json_object_has_member(fields, "routine"))
+		id = json_object_get_string_member(fields, "routine");
+
+	/* The daemon's fact for a routine with no saved run. */
+	if (g_strcmp0(id, "nobody") == 0) {
+		JsonObject *never = json_object_new();
+
+		json_object_set_string_member(never, "last", "never");
+		return never;
+	}
+
+	return json_object_ref(user_data);
+}
+
+static JsonNode *
+eval_routine_as(
+	ClawtConfig  *config,
+	const gchar  *agent,
+	const gchar  *yaml,
+	gboolean      fleet,
+	JsonObject   *fact,
+	GError      **error
+){
+	ClawtCondition *tree;
+	ClawtConditionContext *ctx;
+	JsonNode *node;
+
+	tree = clawt_condition_parse_yaml(yaml, error);
+
+	if (tree == NULL)
+		return NULL;
+
+	if (!clawt_condition_validate(tree, "when", error)) {
+		clawt_condition_unref(tree);
+		return NULL;
+	}
+
+	ctx = clawt_condition_context_new(agent);
+	clawt_condition_context_set_config(ctx, config);
+
+	if (fleet)
+		clawt_condition_context_set_allow_fleet(ctx, TRUE);
+
+	clawt_condition_context_set_query(ctx, answer_routine, fact);
+	node = clawt_condition_evaluate(tree, ctx, NULL, error);
+	clawt_condition_unref(tree);
+	clawt_condition_context_unref(ctx);
+
+	return node;
+}
+
+/*
+ * A routine leaf reads another agent's routine only with a fleet read.
+ * The caller's own routine needs nothing extra.  A routine that is not
+ * in the config stays "never", which is FALSE, not an error.  No config
+ * on the context keeps the old injected-fact behaviour.
+ */
+static void
+test_a_routine_leaf_stays_on_its_agent(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-condition-XXXXXX", NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(JsonObject) fact = json_object_new();
+	g_autoptr(JsonNode) node = NULL;
+	const gchar *foreign =
+		"kind: routine\n"
+		"routine: theirs\n"
+		"last: succeeded\n";
+	const gchar *own =
+		"kind: routine\n"
+		"routine: mine\n"
+		"last: succeeded\n";
+	const gchar *missing =
+		"kind: routine\n"
+		"routine: nobody\n"
+		"last: succeeded\n";
+
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s/state\"\n"
+		"agents:\n"
+		"  - id: researcher\n"
+		"  - id: other\n"
+		"routines:\n"
+		"  - id: mine\n"
+		"    agent: researcher\n"
+		"    instructions: look\n"
+		"    kind: conditional\n"
+		"    every: 1h\n"
+		"    when:\n"
+		"      kind: mailbox\n"
+		"      depth: 1\n"
+		"  - id: theirs\n"
+		"    agent: other\n"
+		"    instructions: look\n"
+		"    kind: conditional\n"
+		"    every: 1h\n"
+		"    when:\n"
+		"      kind: mailbox\n"
+		"      depth: 1\n",
+		dir);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	json_object_set_string_member(fact, "last", "succeeded");
+
+	routine_leaf_queries = 0;
+	node = eval_routine_as(config, "researcher", foreign, FALSE, fact,
+	                       &error);
+	g_assert_no_error(error);
+
+	if (g_strcmp0(result_text(node), "error") != 0)
+		g_error("foreign routine: %s", result_text(node));
+
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_node_get_object(node), "error"),
+		"reading across the fleet"));
+	g_assert_cmpuint(routine_leaf_queries, ==, 0);
+	g_clear_pointer(&node, json_node_unref);
+
+	node = eval_routine_as(config, "researcher", foreign, TRUE, fact,
+	                       &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_cmpuint(routine_leaf_queries, ==, 1);
+	g_clear_pointer(&node, json_node_unref);
+
+	node = eval_routine_as(config, "researcher", own, FALSE, fact, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	g_assert_cmpuint(routine_leaf_queries, ==, 2);
+	g_clear_pointer(&node, json_node_unref);
+
+	node = eval_routine_as(config, "researcher", missing, FALSE, fact,
+	                       &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	g_assert_cmpuint(routine_leaf_queries, ==, 3);
+
+	clawt_test_remove_tree(dir);
+}
+
 static void
 test_fleet_read_is_explicit(void)
 {
@@ -1598,6 +1759,8 @@ main(
 	g_test_add_func("/condition/agent-task", test_agent_and_task);
 	g_test_add_func("/condition/decision-event-routine-git",
 	                test_decision_event_routine_git);
+	g_test_add_func("/condition/routine-owner",
+	                test_a_routine_leaf_stays_on_its_agent);
 	g_test_add_func("/condition/fleet-read", test_fleet_read_is_explicit);
 	g_test_add_func("/condition/on-change", test_on_change_wakes_once_per_edge);
 	g_test_add_func("/condition/on-change-error",

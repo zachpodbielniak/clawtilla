@@ -383,6 +383,7 @@ A project with no monthly budget is ERROR.
 | =usage= | always a fleet read |
 | =integration=, =connector= | the agent's own; with =agent= naming somebody else, a fleet read |
 | the builtin fleet reads (=task=, =agent=, =mailbox=, =computer=, =event=, =decision=) | a fleet read when they look past the routine's own agent |
+| =routine= | a fleet read when the named routine's agent is not the caller; a routine that is not saved stays =never= |
 
 Every leaf decides a fleet read with the one check,
 =clawt_condition_may_read_fleet()=, whose rule is in the paragraph after

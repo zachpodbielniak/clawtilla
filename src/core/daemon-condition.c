@@ -1205,9 +1205,10 @@ query_event(
 
 static JsonObject *
 query_routine(
-	ClawtDaemon  *self,
-	JsonObject   *fields,
-	GError      **error
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	GError                **error
 ){
 	const gchar *id;
 	ClawtRunState state = CLAWT_RUN_NEVER;
@@ -1220,6 +1221,20 @@ query_routine(
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 		                    "the routine leaf has no routine");
 		return NULL;
+	}
+
+	/*
+	 * The same rule as the leaf: another agent's routine is a fleet
+	 * read.  A routine that is not saved is "never", not a refusal.
+	 */
+	if (ctx != NULL && ctx->config != NULL) {
+		ClawtRoutine *routine = clawt_config_get_routine(ctx->config, id);
+
+		if (routine != NULL &&
+		    g_strcmp0(clawt_routine_get_string(routine, "agent"),
+		              clawt_condition_context_get_agent(ctx)) != 0 &&
+		    !clawt_condition_context_may_fleet(ctx, error))
+			return NULL;
 	}
 
 	if (self->routines != NULL)
@@ -1392,7 +1407,7 @@ daemon_query(
 		return query_event(self, fields, error);
 
 	if (g_strcmp0(kind, "routine") == 0)
-		return query_routine(self, fields, error);
+		return query_routine(self, ctx, fields, error);
 
 	if (g_strcmp0(kind, "git") == 0)
 		return query_git(self, ctx, fields, error);
