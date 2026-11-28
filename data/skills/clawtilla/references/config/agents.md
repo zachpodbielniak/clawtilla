@@ -2862,7 +2862,7 @@ arranged it. Routines you add are never refused for it.
 - Default: `10`
 - Since: 0.78.0
 
-How many command, script_file and crispy leaves this agent's
+How many command, script_file, git and crispy leaves this agent's
 conditional routines may hold between them. -1 is no limit.
 
 Each of those leaves starts a process on the agent's computer at
@@ -2871,7 +2871,10 @@ this bounds what checking costs the computer, whoever wrote the
 routine. Enforced when a routine is added or its `when` or `agent`
 changes, by routine.add and routine.update and by the agent's own
 clawtilla_routine_add and _update; a hand-edited config is not
-refused for it. Condition waits are not counted: they expire.
+refused for it. A condition wait and a routine.test of an unsaved
+tree count too: their command, script_file, git and crispy leaves,
+added to this agent's other routines. A wait repeats, and a one-shot
+test must not be a way around a full budget.
 
 ### `agents.tools.schedule_min_minutes`
 

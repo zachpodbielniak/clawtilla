@@ -737,7 +737,7 @@ see security.md).
 | `agents.tools.office` | boolean | `false` |  | Whether this agent may read, change and apply the office's world packs and import assets into them (clawtilla_office_*). |
 | `agents.tools.schedule` | boolean | `true` |  | Whether this agent may schedule its own routines. |
 | `agents.tools.schedule_limit` | integer | `8` |  | How many routines may run on this agent before it can add no more of its own. |
-| `agents.tools.condition_exec_limit` | integer | `10` |  | How many command, script_file and crispy leaves this agent's conditional routines may hold between them. |
+| `agents.tools.condition_exec_limit` | integer | `10` |  | How many command, script_file, git and crispy leaves this agent's conditional routines may hold between them. |
 | `agents.tools.schedule_min_minutes` | integer | `15` |  | The shortest gap between two runs of a routine this agent schedules, in minutes. |
 | `agents.mailbox` | section |  |  | Per-agent overrides of orchestration.mailbox. |
 | `agents.libreclaw` | mapping |  |  | Merged verbatim into this agent's generated libreclaw config.yaml. |
