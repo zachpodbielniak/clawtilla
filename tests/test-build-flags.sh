@@ -50,11 +50,16 @@ MAKEFILE
 
 # Both modes must notice a changed flag and preserve unchanged objects.
 # Keeping the source untouched is essential: touching it would hide the bug.
+#
+# BUILDDIR=build is explicit.  `make test BUILDDIR=<dir>` exports that
+# directory into this fixture, and the object path checked below is
+# build/$mode/obj.  An inherited directory builds the object somewhere
+# else and stat fails on a file that was never missing.
 for debug in 0 1
  do
 	for value in 1 2
 	 do
-		actual="$(make --no-print-directory -s -C "$test_dir" probe DEBUG="$debug" FLAG_VALUE="$value")"
+		actual="$(make --no-print-directory -s -C "$test_dir" probe DEBUG="$debug" FLAG_VALUE="$value" BUILDDIR=build)"
 		if [[ "$actual" != "$value" ]]
 		then
 			printf 'DEBUG=%s: expected compiled value %s, got %s\n' "$debug" "$value" "$actual" >&2
@@ -65,7 +70,7 @@ for debug in 0 1
 	if [[ "$debug" == 1 ]]; then mode=debug; fi
 	object="$test_dir/build/$mode/obj/probe.o"
 	before="$(stat -c '%y' "$object")"
-	make --no-print-directory -s -C "$test_dir" probe DEBUG="$debug" FLAG_VALUE=2 > /dev/null
+	make --no-print-directory -s -C "$test_dir" probe DEBUG="$debug" FLAG_VALUE=2 BUILDDIR=build > /dev/null
 	[[ "$(stat -c '%y' "$object")" == "$before" ]]
  done
 printf 'build flag regressions passed\n'
