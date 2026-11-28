@@ -25,6 +25,7 @@
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "wait/clawt-condition-private.h"
 
 /* ── A fake VENTURE, on a thread of its own ──────────────────────── */
 
@@ -1514,9 +1515,10 @@ test_a_timeout_command_still_gets_the_outer_wrap(void)
 /*
  * A container's or a distrobox's exec runs to completion; the daemon's
  * deadline only stops waiting.  So on those two the argv is wrapped in
- * timeout --kill-after=2 N bash -c REAP bash, and the daemon waits
- * N + 12 seconds.  REAP signals the other members of timeout's
- * process group when the command returns.  A host computer kills its
+ * timeout --kill-after=2 N bash -c SUPERVISOR bash, and the daemon
+ * waits N + 12 seconds.  SUPERVISOR SIGKILLs every descendant when
+ * the command returns, and again if the deadline's TERM arrives
+ * first.  A host computer kills its
  * own child and runs the argv as
  * it stands.  Crispy passes already-wrapped and is not wrapped twice.
  */
@@ -1719,6 +1721,224 @@ test_a_background_child_dies_when_the_wrap_returns(void)
 	g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 0);
 	g_assert_false(alive);
 	clawt_test_remove_tree(dir);
+}
+
+/*
+ * Run the argv a distrobox is given, on this host with no confinement,
+ * and say whether @marker is still in any command line once that
+ * returns.  A survivor is killed before the assertion, so a failure
+ * does not leave the sleep behind.
+ */
+static void
+assert_wrap_reaps(const gchar *const *argv, guint timeout_seconds,
+                  gint expect_exit, const gchar *marker)
+{
+	g_autofree gchar *dir = NULL;
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	guint deadline = 0;
+	gboolean added = FALSE;
+	gboolean alive;
+	gint64 until;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, FALSE,
+	                                           timeout_seconds, &deadline,
+	                                           &added);
+	g_assert_true(added);
+
+	dir = g_dir_make_tmp("clawt-cond-reap4-XXXXXX", NULL);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, dir);
+	host = clawt_host_computer_new("scribe", sandbox);
+	g_assert_true(clawt_computer_start(host, NULL));
+
+	result = clawt_computer_exec(host, (const gchar *const *)wrapped->pdata,
+	                             dir, deadline, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==,
+	                expect_exit);
+
+	until = g_get_monotonic_time() + 1500 * G_TIME_SPAN_MILLISECOND;
+
+	while (process_with(marker) && g_get_monotonic_time() < until)
+		g_usleep(20 * 1000);
+
+	alive = process_with(marker);
+
+	if (alive)
+		kill_marked(marker);
+
+	clawt_test_remove_tree(dir);
+
+	if (alive)
+		g_error("SURVIVED marker %s", marker);
+}
+
+/* setsid changes the group. A same-pgid TERM does not reach it. */
+static void
+test_a_setsid_child_dies_when_the_wrap_returns(void)
+{
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *script = NULL;
+	const gchar *argv[4];
+
+	if (g_find_program_in_path("setsid") == NULL ||
+	    g_find_program_in_path("python3") == NULL) {
+		g_test_skip("setsid or python3 is not installed here");
+		return;
+	}
+
+	marker = g_strdup_printf("91.%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	script = g_strdup_printf("setsid sleep %s >out 2>&1 &", marker);
+	argv[0] = "bash";
+	argv[1] = "-c";
+	argv[2] = script;
+	argv[3] = NULL;
+
+	assert_wrap_reaps(argv, 30, 0, marker);
+}
+
+/* SIG_IGN survives the TERM. Only SIGKILL reaches it. */
+static void
+test_a_term_ignoring_child_dies_when_the_wrap_returns(void)
+{
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *code = NULL;
+	const gchar *argv[4];
+
+	if (g_find_program_in_path("python3") == NULL) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	marker = g_strdup_printf("92.%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	code = g_strdup_printf(
+		"import os, signal\n"
+		"signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+		"pid = os.fork()\n"
+		"if pid == 0:\n"
+		"    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+		"    os.execvp('sleep', ['sleep', '%s'])\n"
+		"os._exit(0)\n",
+		marker);
+	argv[0] = "python3";
+	argv[1] = "-c";
+	argv[2] = code;
+	argv[3] = NULL;
+
+	assert_wrap_reaps(argv, 30, 0, marker);
+}
+
+/*
+ * The leaf's own argv is timeout, which puts its sleep in a new group.
+ * The outer deadline's group kill misses that group, so the supervisor
+ * has to kill descendants itself when the deadline's TERM arrives.
+ */
+static void
+test_an_inner_timeout_dies_at_the_outer_deadline(void)
+{
+	g_autofree gchar *marker = NULL;
+	const gchar *argv[6];
+	gint64 started;
+	gint64 elapsed_ms;
+
+	marker = g_strdup_printf("93.%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	argv[0] = "timeout";
+	argv[1] = "--kill-after=30";
+	argv[2] = "30";
+	argv[3] = "sleep";
+	argv[4] = marker;
+	argv[5] = NULL;
+
+	started = g_get_monotonic_time();
+	assert_wrap_reaps(argv, 2, 124, marker);
+	elapsed_ms = (g_get_monotonic_time() - started) / 1000;
+	g_assert_cmpint(elapsed_ms, <, 12000);
+}
+
+/*
+ * Crispy builds its own timeout and says it is already wrapped, so the
+ * daemon must not wrap it again -- and that argv still has to reap.
+ * Before the supervisor, index 3 is crispy and nothing walks descendants.
+ */
+static void
+test_crispy_reaps_a_setsid_child(void)
+{
+	g_autoptr(JsonObject) fields = json_object_new();
+	g_autoptr(GPtrArray) argv = NULL;
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *reap;
+	gboolean alive;
+	gint64 until;
+	guint deadline;
+
+	json_object_set_string_member(fields, "code", "return 0;");
+	argv = clawt_condition_crispy_argv(fields, 5);
+	g_assert_cmpstr(g_ptr_array_index(argv, 0), ==, "timeout");
+	g_assert_cmpstr(g_ptr_array_index(argv, 1), ==, "--kill-after=2");
+	g_assert_cmpstr(g_ptr_array_index(argv, 3), ==, "bash");
+	g_assert_cmpstr(g_ptr_array_index(argv, 4), ==, "-c");
+	reap = g_ptr_array_index(argv, 5);
+	g_assert_nonnull(reap);
+	g_assert_nonnull(strstr(reap, "prctl"));
+	g_assert_nonnull(strstr(reap, "KILL"));
+
+	if (g_find_program_in_path("setsid") == NULL ||
+	    g_find_program_in_path("python3") == NULL) {
+		g_test_skip("setsid or python3 is not installed here");
+		return;
+	}
+
+	marker = g_strdup_printf("94.%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	script = g_strdup_printf("setsid sleep %s >out 2>&1 &", marker);
+	/* timeout N bash -c REAP bash bash -c 'setsid ...' */
+	{
+		const gchar *full[] = {
+			"timeout", "--kill-after=2", "30", "bash", "-c", reap,
+			"bash", "bash", "-c", script, NULL
+		};
+
+		dir = g_dir_make_tmp("clawt-cond-crispy-reap-XXXXXX", NULL);
+		sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, dir);
+		host = clawt_host_computer_new("scribe", sandbox);
+		g_assert_true(clawt_computer_start(host, NULL));
+		deadline = 30 + 2 + 10;
+		result = clawt_computer_exec(host, full, dir, deadline, NULL,
+		                             &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(result);
+		g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 0);
+
+		until = g_get_monotonic_time() + 1500 * G_TIME_SPAN_MILLISECOND;
+
+		while (process_with(marker) && g_get_monotonic_time() < until)
+			g_usleep(20 * 1000);
+
+		alive = process_with(marker);
+
+		if (alive)
+			kill_marked(marker);
+	}
+
+	clawt_test_remove_tree(dir);
+
+	if (alive)
+		g_error("SURVIVED crispy marker %s", marker);
 }
 
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
@@ -2137,6 +2357,14 @@ main(
 	                test_the_wrapped_command_is_really_gone);
 	g_test_add_func("/condition-daemon/background-child-reaped",
 	                test_a_background_child_dies_when_the_wrap_returns);
+	g_test_add_func("/condition-daemon/setsid-child-reaped",
+	                test_a_setsid_child_dies_when_the_wrap_returns);
+	g_test_add_func("/condition-daemon/term-ignoring-child-reaped",
+	                test_a_term_ignoring_child_dies_when_the_wrap_returns);
+	g_test_add_func("/condition-daemon/inner-timeout-reaped",
+	                test_an_inner_timeout_dies_at_the_outer_deadline);
+	g_test_add_func("/condition-daemon/crispy-reaps-setsid",
+	                test_crispy_reaps_a_setsid_child);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-timeout",

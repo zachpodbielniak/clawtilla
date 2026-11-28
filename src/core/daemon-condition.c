@@ -229,18 +229,20 @@ clawt_daemon_condition_exec_argv(
 		*out_wrapped = wrap;
 
 	/*
-	 * timeout --kill-after=2 N bash -c REAP bash ARGV...
-	 * coreutils' timeout sends TERM at N seconds and KILL two seconds
-	 * later, and only then: a command that returns after backgrounding
-	 * a child (sleep 42 &) makes timeout return success and leave the
-	 * child running.  On this timeout the child is not the process
-	 * group leader, timeout is, so signalling -$$ names no group.
-	 * REAP runs ARGV and then signals every other member of that
-	 * group except timeout.  The trap is armed after ARGV, so a
-	 * deadline's TERM still kills this shell and timeout still exits
-	 * 124.  Nothing of ARGV is re-read: it is appended as it stands,
-	 * as the shell's positional parameters.  The daemon waits N + 12
-	 * seconds as a backstop.
+	 * timeout --kill-after=2 N bash -c SUPERVISOR bash ARGV...
+	 * coreutils' timeout sends TERM to its own group at N seconds and
+	 * KILL two seconds later, and only then.  A same-group TERM is
+	 * not enough: a setsid child has left the group, a child can
+	 * ignore TERM, and an argv that is itself timeout puts its
+	 * command in a new group the outer kill never sees.  SUPERVISOR
+	 * (clawt_condition_reap_script) is a child subreaper.  It runs
+	 * ARGV in the background and waits, so the deadline's TERM runs
+	 * its trap instead of being deferred, and it SIGKILLs every
+	 * descendant then and again after ARGV returns.  Nothing of ARGV
+	 * is re-read: it is appended as it stands, as the shell's
+	 * positional parameters.  The daemon waits N + 12 seconds as a
+	 * backstop.  Crispy builds this same supervisor into its own
+	 * argv and passes already_wrapped, so it is not wrapped twice.
 	 */
 	if (wrap) {
 		g_ptr_array_add(out, g_strdup("timeout"));
@@ -249,17 +251,7 @@ clawt_daemon_condition_exec_argv(
 		g_ptr_array_add(out, g_strdup_printf("%u", timeout));
 		g_ptr_array_add(out, g_strdup("bash"));
 		g_ptr_array_add(out, g_strdup("-c"));
-		g_ptr_array_add(out, g_strdup(
-			"\"$@\"; st=$?; trap '' TERM; "
-			"read -r _ _ _ _ pgid _ < /proc/$$/stat; "
-			"for d in /proc/[0-9]*; do "
-			"p=${d#/proc/}; "
-			"[ \"$p\" = \"$$\" ] && continue; "
-			"[ \"$p\" = \"$pgid\" ] && continue; "
-			"read -r _ _ _ _ g _ < \"$d/stat\" || continue; "
-			"[ \"$g\" = \"$pgid\" ] || continue; "
-			"kill -TERM \"$p\"; "
-			"done; exit $st"));
+		g_ptr_array_add(out, g_strdup(clawt_condition_reap_script()));
 		g_ptr_array_add(out, g_strdup("bash"));
 
 		if (out_deadline != NULL)

@@ -208,24 +208,28 @@ of seconds or a duration (=30s=, =2m=). A =command=, =script_file= or
 on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
 
 On a =container= or =distrobox= computer a =command=, =script_file= or
-=git= leaf runs as =timeout --kill-after=2 N bash -c REAP bash ARGV...=,
+=git= leaf runs as =timeout --kill-after=2 N bash -c SUPERVISOR bash ARGV...=,
 with =N= its timeout. Those computers' exec runs to completion, and the
 daemon's deadline only stops waiting for it, so without =timeout= the
 command and the bridge thread that asked for it would go on past the
-check. =timeout= signals the process group only when that deadline
-fires, so a command that returns after backgrounding a child would
-leave the child running. REAP runs the argv and then signals every
-other member of =timeout='s process group. =timeout= is the group
-leader and is not signalled, so that child does not outlive the check
-and the command's own status still comes back. The trap is armed after
-the argv, so during the command a deadline's TERM still kills the shell
-and =timeout= still exits 124. The daemon waits =N + 12= seconds as a
-backstop. An exit of 124 or 137 there is ERROR, "ran past its timeout
-and was killed", so a command that exits 124 of its own accord reads
-the same on those computers. Crispy says it is already wrapped, so its
-own =timeout --kill-after= is not doubled and it does not get REAP.
-Other computers run the argv as it stands and stop it at the deadline
-themselves.
+check. =timeout= signals its own process group only when that deadline
+fires. A same-group TERM misses a =setsid= child, a child that ignores
+TERM, and an argv that is itself =timeout= (that inner timeout puts its
+command in a new group). SUPERVISOR is a child subreaper. It runs the
+argv in the background and waits, so the deadline's TERM runs its trap
+instead of being deferred, and it SIGKILLs every descendant then and
+again when the argv returns. The command's own status still comes back
+on a normal return. The daemon waits =N + 12= seconds as a backstop.
+An exit of 124 or 137 there is ERROR, "ran past its timeout and was
+killed", so a command that exits 124 of its own accord reads the same
+on those computers. Crispy builds the same supervisor into its own
+=timeout --kill-after= and says it is already wrapped, so that timeout
+is not doubled. Other computers run the argv as it stands and stop it
+at the deadline themselves. A process that daemonises out of the
+descendant tree is not reached: a double-fork reparented to init
+because the subreaper was not set (=python3= missing, or =prctl=
+failed), or a process that moved into a pid namespace the walk cannot
+see. That limit is stated again in =security.org=.
 
 | kind | Holds when |
 |------+------------|
@@ -281,17 +285,19 @@ native code and argument checks cannot see into it:
 What runs is
 
 #+begin_example
-timeout --kill-after=2 N crispy --no-config --inline=CODE -- ARGS...
-timeout --kill-after=2 N crispy --no-config -- PATH ARGS...
+timeout --kill-after=2 N bash -c SUPERVISOR bash crispy --no-config --inline=CODE -- ARGS...
+timeout --kill-after=2 N bash -c SUPERVISOR bash crispy --no-config -- PATH ARGS...
 #+end_example
 
 with =N= the leaf's timeout. The kill happens on the computer. A
 container's or a distrobox's exec is a call that runs to completion, and
 the daemon's deadline only stops waiting for it; without =timeout= a
 snippet that loops would go on running in the container, and go on
-holding the thread that asked, for ever. =timeout= sends TERM to the
-snippet's process group at =N= seconds and KILL two seconds later. The
-daemon's own deadline is =N + 12= seconds, a backstop. =--inline=CODE=
+holding the thread that asked, for ever. =timeout= sends TERM to its
+process group at =N= seconds. SUPERVISOR is the same child-subreaper
+script a command leaf uses: it SIGKILLs every descendant on that TERM
+and again when the snippet returns, which a group signal does not.
+The daemon's own deadline is =N + 12= seconds, a backstop. =--inline=CODE=
 is one argument and =--= ends crispy's options, so no snippet, argument
 or path that starts with =-= is read as a crispy flag. =--no-config=
 keeps the check independent of the computer's crispy config.

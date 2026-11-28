@@ -253,17 +253,22 @@ test_crispy_argv_and_answers(void)
 	                 &runner, facts, FALSE, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(result_of(node), ==, "true");
-	g_assert_cmpuint(runner.argv->len, ==, 9);
+	g_assert_cmpuint(runner.argv->len, ==, 13);
 	g_assert_cmpstr(g_ptr_array_index(runner.argv, 0), ==, "timeout");
 	g_assert_cmpstr(g_ptr_array_index(runner.argv, 1), ==, "--kill-after=2");
 	g_assert_cmpstr(g_ptr_array_index(runner.argv, 2), ==, "5");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 3), ==, "crispy");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 4), ==, "--no-config");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 5), ==,
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 3), ==, "bash");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 4), ==, "-c");
+	g_assert_nonnull(strstr(g_ptr_array_index(runner.argv, 5), "prctl"));
+	g_assert_nonnull(strstr(g_ptr_array_index(runner.argv, 5), "KILL"));
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 6), ==, "bash");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 7), ==, "crispy");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 8), ==, "--no-config");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 9), ==,
 	                "--inline=g_print(\"true\\n\"); return 0;");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 6), ==, "--");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 7), ==, "-n");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 8), ==, "two");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 10), ==, "--");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 11), ==, "-n");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 12), ==, "two");
 	/* the daemon waits past the kill; the kill is the computer's */
 	g_assert_cmpuint(runner.timeout, ==, 5 + 2 + 10);
 	json_node_unref(node);
@@ -273,8 +278,9 @@ test_crispy_argv_and_answers(void)
 	                 &runner, facts, FALSE, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(g_ptr_array_index(runner.argv, 2), ==, "30");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 5), ==, "--");
-	g_assert_cmpstr(g_ptr_array_index(runner.argv, 6), ==, "checks/gate.c");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 7), ==, "crispy");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 9), ==, "--");
+	g_assert_cmpstr(g_ptr_array_index(runner.argv, 10), ==, "checks/gate.c");
 	json_node_unref(node);
 
 	/* false, and a message after the word */
@@ -381,9 +387,13 @@ test_crispy_needs_an_isolated_computer(void)
 /* ── crispy, for real ────────────────────────────────────────────── */
 
 /*
- * A host computer confined to a temporary workspace.  The daemon would
- * refuse crispy on it (it is not bwrap), so the isolation fact is
- * injected; what these cases test is crispy's answer and the kill.
+ * A host computer with no confinement.  The daemon would refuse crispy
+ * on it (it is not bwrap), so the isolation fact is injected; what
+ * these cases test is crispy's answer and the kill.  A workspace
+ * sandbox cannot be the stand-in: the supervisor script names /proc,
+ * and that sandbox treats an argument containing "/" as a path and
+ * refuses it.  Production crispy runs under bwrap, which does not scan
+ * arguments, or in a container.
  */
 static gboolean
 real_runner(
@@ -400,7 +410,7 @@ real_runner(
 
 	memset(runner, 0, sizeof(*runner));
 	runner->workspace = g_dir_make_tmp("clawt-crispy-XXXXXX", NULL);
-	sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, runner->workspace);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, runner->workspace);
 	runner->computer = clawt_host_computer_new("researcher", sandbox);
 
 	return TRUE;

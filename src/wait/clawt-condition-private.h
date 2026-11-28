@@ -80,6 +80,23 @@ guint clawt_condition_count_exec_leaves(ClawtCondition *self);
 guint clawt_condition_count_process_leaves(ClawtCondition *self);
 
 /*
+ * The shell under timeout --kill-after for a command, script_file, git
+ * or crispy leaf.  It becomes a child subreaper and, on the deadline's
+ * TERM or after the argv returns, SIGKILLs every descendant.  One
+ * script: the pod wrap and crispy both run it, so the two cannot drift.
+ */
+const gchar *clawt_condition_reap_script(void);
+
+/*
+ * The argv a crispy leaf runs.  NULL-terminated; free with
+ * g_ptr_array_unref().  @timeout is the leaf's timeout, already
+ * clamped to CRISPY_TIMEOUT_MAX by the caller.  The argv carries
+ * clawt_condition_reap_script() under its own timeout --kill-after,
+ * then crispy.
+ */
+GPtrArray *clawt_condition_crispy_argv(JsonObject *fields, guint timeout);
+
+/*
  * The readers clawt-condition-eval.c judges its own leaves with, for a
  * leaf defined in another file.  Each behaves exactly as the static one
  * of the same purpose there: a failure is CLAWT_ERROR_CONFIG_INVALID and

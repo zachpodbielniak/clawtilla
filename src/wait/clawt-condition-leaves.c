@@ -155,25 +155,223 @@ valid_crispy(
 }
 
 /*
+ * Supervisor under timeout --kill-after.  The pod wrap
+ * (clawt_daemon_condition_exec_argv) and the crispy argv both run this
+ * text, so a command leaf and a crispy leaf reap the same way.
+ *
+ * Why not a same-pgid TERM.  timeout signals its own group, and only
+ * when its deadline fires.  Four processes survive that:
+ *
+ * A setsid child has left the group.  Its parent is still this shell,
+ * or this shell is the child subreaper it was reparented to, so a
+ * walk of PPid finds it.  setsid does not change the parent.
+ *
+ * A child that ignores TERM (SIG_IGN, then exec) is found the same
+ * way.  SIGKILL cannot be caught, so the second pass kills it.  The
+ * first pass is TERM, then a short grace, so a process that does die
+ * on TERM can leave.
+ *
+ * An argv that is itself `timeout` puts its command in a new group.
+ * The outer group's TERM misses that group.  The command is still a
+ * descendant.  The argv is forked and the supervisor waits, so the
+ * deadline's TERM is handled now instead of being deferred until that
+ * timeout exits.  The handler KILLs the inner timeout and its command.
+ *
+ * Crispy used to pass already_wrapped and skip this script entirely.
+ * It runs the script itself, under the timeout it already built.
+ *
+ * The walk reads /proc/PID/status (PPid), not /proc/PID/stat: the
+ * command name in stat is free-form and a parse of it splits wrong.
+ * It signals pids, never a group with kill -- -pgid: this shell and
+ * timeout share that group, and a group kill would kill both.
+ *
+ * PR_SET_CHILD_SUBREAPER is prctl 36.  The shell execs python3, and
+ * that python3 calls prctl on itself and stays the supervisor.  A
+ * helper that calls prctl and exits does not make the shell a
+ * subreaper, and a setsid child is then reparented to init.  Without
+ * python3 the fallback still SIGKILLs descendants and same-group
+ * processes, and a setsid child reparented to init is not reached.
+ * A process that moved into a pid namespace this walk cannot see is
+ * not reached either.
+ */
+const gchar *
+clawt_condition_reap_script(void)
+{
+	return
+		"if command -v python3 >/dev/null 2>&1; then\n"
+		"exec python3 -c '\n"
+		"import ctypes, os, signal, time, sys\n"
+		"libc = ctypes.CDLL(None)\n"
+		"libc.prctl(36, 1)\n"
+		"def read_ppid(pid):\n"
+		"    try:\n"
+		"        f = open(\"/proc/%d/status\" % pid)\n"
+		"    except OSError:\n"
+		"        return None\n"
+		"    try:\n"
+		"        for line in f:\n"
+		"            if line.startswith(\"PPid:\"):\n"
+		"                return int(line.split()[1])\n"
+		"    finally:\n"
+		"        f.close()\n"
+		"    return None\n"
+		"def is_descendant(pid, root):\n"
+		"    guard = 0\n"
+		"    while guard < 40:\n"
+		"        ppid = read_ppid(pid)\n"
+		"        if ppid is None:\n"
+		"            return False\n"
+		"        if ppid == root:\n"
+		"            return True\n"
+		"        if ppid == 0 or ppid == 1:\n"
+		"            return False\n"
+		"        pid = ppid\n"
+		"        guard = guard + 1\n"
+		"    return False\n"
+		"def reap(sig, root):\n"
+		"    try:\n"
+		"        names = os.listdir(\"/proc\")\n"
+		"    except OSError:\n"
+		"        return\n"
+		"    for name in names:\n"
+		"        if not name.isdigit():\n"
+		"            continue\n"
+		"        pid = int(name)\n"
+		"        if pid == root:\n"
+		"            continue\n"
+		"        if is_descendant(pid, root):\n"
+		"            try:\n"
+		"                os.kill(pid, sig)\n"
+		"            except OSError:\n"
+		"                pass\n"
+		"root = os.getpid()\n"
+		"def on_term(signum, frame):\n"
+		"    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+		"    reap(signal.SIGTERM, root)\n"
+		"    time.sleep(0.2)\n"
+		"    reap(signal.SIGKILL, root)\n"
+		"    os._exit(124)\n"
+		"signal.signal(signal.SIGTERM, on_term)\n"
+		"if len(sys.argv) < 2:\n"
+		"    os._exit(0)\n"
+		"pid = os.fork()\n"
+		"if pid == 0:\n"
+		"    signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+		"    try:\n"
+		"        os.execvp(sys.argv[1], sys.argv[1:])\n"
+		"    except OSError:\n"
+		"        os._exit(127)\n"
+		"while True:\n"
+		"    try:\n"
+		"        wpid, status = os.waitpid(pid, 0)\n"
+		"        break\n"
+		"    except InterruptedError:\n"
+		"        continue\n"
+		"reap(signal.SIGTERM, root)\n"
+		"time.sleep(0.2)\n"
+		"reap(signal.SIGKILL, root)\n"
+		"if os.WIFEXITED(status):\n"
+		"    os._exit(os.WEXITSTATUS(status))\n"
+		"if os.WIFSIGNALED(status):\n"
+		"    os._exit(128 + os.WTERMSIG(status))\n"
+		"os._exit(1)\n"
+		"' \"$@\"\n"
+		"fi\n"
+		"set +e\n"
+		"read_field() {\n"
+		"\tlocal pid=\"$1\"\n"
+		"\tlocal key=\"$2\"\n"
+		"\tlocal line\n"
+		"\tlocal file=\"/proc/${pid}/status\"\n"
+		"\t[ -r \"$file\" ] || return 1\n"
+		"\twhile IFS= read -r line || [ -n \"$line\" ]; do\n"
+		"\t\tcase \"$line\" in\n"
+		"\t\t\t\"${key}:\"*)\n"
+		"\t\t\t\tline=\"${line#\"${key}:\"}\"\n"
+		"\t\t\t\tline=\"${line#\"${line%%[![:space:]]*}\"}\"\n"
+		"\t\t\t\tprintf '%s' \"$line\"\n"
+		"\t\t\t\treturn 0\n"
+		"\t\t\t\t;;\n"
+		"\t\tesac\n"
+		"\tdone < \"$file\"\n"
+		"\treturn 1\n"
+		"}\n"
+		"is_descendant() {\n"
+		"\tlocal pid=\"$1\"\n"
+		"\tlocal guard=0\n"
+		"\tlocal ppid\n"
+		"\twhile [ \"$guard\" -lt 40 ]; do\n"
+		"\t\tppid=\"$(read_field \"$pid\" PPid)\" || return 1\n"
+		"\t\t[ -n \"$ppid\" ] || return 1\n"
+		"\t\tif [ \"$ppid\" = \"$$\" ]; then\n"
+		"\t\t\treturn 0\n"
+		"\t\tfi\n"
+		"\t\tcase \"$ppid\" in\n"
+		"\t\t\t0|1) return 1 ;;\n"
+		"\t\tesac\n"
+		"\t\tpid=\"$ppid\"\n"
+		"\t\tguard=$((guard + 1))\n"
+		"\tdone\n"
+		"\treturn 1\n"
+		"}\n"
+		"reap() {\n"
+		"\tlocal sig=\"$1\"\n"
+		"\tlocal d p g pgid\n"
+		"\tpgid=\"$(read_field \"$$\" NSpgid)\" || pgid=\n"
+		"\tfor d in /proc/[0-9]*; do\n"
+		"\t\tp=\"${d#/proc/}\"\n"
+		"\t\t[ \"$p\" = \"$$\" ] && continue\n"
+		"\t\tcase \"$p\" in\n"
+		"\t\t\t*[!0-9]*) continue ;;\n"
+		"\t\tesac\n"
+		"\t\tif is_descendant \"$p\"; then\n"
+		"\t\t\tkill \"-${sig}\" \"$p\" 2>/dev/null || true\n"
+		"\t\t\tcontinue\n"
+		"\t\tfi\n"
+		"\t\t[ -n \"$pgid\" ] || continue\n"
+		"\t\t[ \"$p\" = \"$pgid\" ] && continue\n"
+		"\t\tg=\"$(read_field \"$p\" NSpgid)\" || continue\n"
+		"\t\t[ \"$g\" = \"$pgid\" ] || continue\n"
+		"\t\tkill \"-${sig}\" \"$p\" 2>/dev/null || true\n"
+		"\tdone\n"
+		"}\n"
+		"trap 'trap \"\" TERM; reap TERM; sleep 0.2; reap KILL; exit 124' "
+		"TERM\n"
+		"\"$@\" &\n"
+		"child=$!\n"
+		"wait \"$child\"\n"
+		"st=$?\n"
+		"reap TERM\n"
+		"sleep 0.2\n"
+		"reap KILL\n"
+		"exit \"$st\"\n";
+}
+
+/*
  * The argv a crispy leaf runs, on the agent's computer:
  *
- *   timeout --kill-after=2 N crispy --no-config --inline=CODE -- ARGS...
- *   timeout --kill-after=2 N crispy --no-config -- PATH ARGS...
+ *   timeout --kill-after=2 N bash -c SUPERVISOR bash \
+ *       crispy --no-config --inline=CODE -- ARGS...
+ *   timeout --kill-after=2 N bash -c SUPERVISOR bash \
+ *       crispy --no-config -- PATH ARGS...
  *
  * `timeout` is there because the kill has to happen on the computer.
  * A container's or a distrobox's exec is a pod-bridge call that runs to
  * completion; the daemon's deadline only stops *waiting* for it, so a
  * snippet that loops would keep running in the container, and keep a
- * bridge thread, for ever.  coreutils' timeout signals the whole
- * process group: TERM at N seconds, KILL two seconds later.
+ * bridge thread, for ever.  timeout signals its group at N seconds.
+ * That misses a setsid child, a child that ignores TERM, and a snippet
+ * that starts its own timeout.  SUPERVISOR is clawt_condition_reap_script():
+ * it is a subreaper, and it SIGKILLs every descendant on that TERM and
+ * again when the snippet returns.
  *
  * `--inline=CODE` is one argument, and `--` ends crispy's options, so
  * neither a snippet nor an argument nor a path that starts with `-` is
  * read as one of crispy's flags.  `--no-config` keeps the check from
  * depending on whatever crispy config the computer happens to have.
  */
-static GPtrArray *
-crispy_argv(
+GPtrArray *
+clawt_condition_crispy_argv(
 	JsonObject *fields,
 	guint       timeout
 ){
@@ -183,6 +381,10 @@ crispy_argv(
 	g_ptr_array_add(argv, g_strdup_printf("--kill-after=%u",
 	                                      (guint)CRISPY_KILL_AFTER_SECONDS));
 	g_ptr_array_add(argv, g_strdup_printf("%u", timeout));
+	g_ptr_array_add(argv, g_strdup("bash"));
+	g_ptr_array_add(argv, g_strdup("-c"));
+	g_ptr_array_add(argv, g_strdup(clawt_condition_reap_script()));
+	g_ptr_array_add(argv, g_strdup("bash"));
 	g_ptr_array_add(argv, g_strdup("crispy"));
 	g_ptr_array_add(argv, g_strdup("--no-config"));
 
@@ -353,7 +555,7 @@ eval_crispy(
 	if (timeout > CRISPY_TIMEOUT_MAX)
 		timeout = CRISPY_TIMEOUT_MAX;
 
-	argv = crispy_argv(fields, timeout);
+	argv = clawt_condition_crispy_argv(fields, timeout);
 
 	/*
 	 * TRUE: crispy_argv() already built timeout --kill-after.  The
