@@ -4628,6 +4628,26 @@ schedule_fixture(Fixture *fixture, const gchar *extra_yaml)
                                      NULL);
 }
 
+/*
+ * A saved command leaf is clawtilla_computer_exec.  An agent with no
+ * computer is refused before the routine is written, which is what
+ * these tests are not about.  The computer is only the permission.
+ */
+static void
+give_hornbill_a_computer(Fixture *fixture)
+{
+    ClawtAgent *agent;
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(ClawtComputer) computer = NULL;
+
+    agent = clawt_agent_manager_get(fixture->agents, "hornbill");
+    g_assert_nonnull(agent);
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, fixture->dir);
+    computer = clawt_host_computer_new("hornbill", sandbox);
+    g_assert_true(clawt_computer_start(computer, NULL));
+    clawt_agent_set_computer(agent, computer);
+}
+
 static void
 test_scheduling_is_offered_by_default_and_can_be_withheld(void)
 {
@@ -4928,6 +4948,7 @@ test_a_condition_round_trips_and_a_bad_tree_names_its_path(void)
     JsonObject *tree;
 
     schedule_fixture(&fixture, NULL);
+    give_hornbill_a_computer(&fixture);
 
     added = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
         "{\"id\":\"gate\",\"instructions\":\"Look\","
@@ -5001,6 +5022,7 @@ test_routine_test_wakes_nobody_and_history_reads_the_log(void)
     gint commands = 0;
 
     schedule_fixture(&fixture, NULL);
+    give_hornbill_a_computer(&fixture);
     added = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
         "{\"id\":\"gate\",\"instructions\":\"Look\","
         "\"kind\":\"conditional\",\"every\":\"30m\","
@@ -5059,6 +5081,7 @@ test_every_is_held_to_the_schedule_floor(void)
     const gchar *text;
 
     schedule_fixture(&fixture, NULL);
+    give_hornbill_a_computer(&fixture);
 
     too_soon = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
         "{\"id\":\"fast\",\"instructions\":\"x\",\"kind\":\"conditional\","
