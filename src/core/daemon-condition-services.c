@@ -643,13 +643,13 @@ static JsonObject *
 query_integration(
 	ClawtDaemon            *self,
 	ClawtConditionContext  *ctx,
-	const gchar            *kind,
+	const gchar            *fact,
 	JsonObject             *fields,
 	GError                **error
 ){
 	return on_main(self, clawt_condition_context_get_agent(ctx), fields,
 	               clawt_condition_context_get_now(ctx),
-	               g_strcmp0(kind, "connector") == 0 ? read_connector
+	               g_strcmp0(fact, "connector") == 0 ? read_connector
 	                                                 : read_integration,
 	               error);
 }
@@ -660,30 +660,30 @@ gboolean
 clawt_daemon_condition_service_query(
 	ClawtDaemon            *self,
 	ClawtConditionContext  *ctx,
-	const gchar            *kind,
+	const gchar            *fact,
 	JsonObject             *fields,
 	JsonObject            **out_fact,
 	GError                **error
 ){
 	*out_fact = NULL;
 
-	if (g_strcmp0(kind, "integration") == 0 ||
-	    g_strcmp0(kind, "connector") == 0) {
-		*out_fact = query_integration(self, ctx, kind, fields, error);
+	if (g_strcmp0(fact, "integration") == 0 ||
+	    g_strcmp0(fact, "connector") == 0) {
+		*out_fact = query_integration(self, ctx, fact, fields, error);
 		return TRUE;
 	}
 
-	if (g_strcmp0(kind, "usage") == 0) {
+	if (g_strcmp0(fact, "usage") == 0) {
 		*out_fact = query_usage(self, ctx, fields, error);
 		return TRUE;
 	}
 
-	if (g_strcmp0(kind, "venture") == 0) {
+	if (g_strcmp0(fact, "venture") == 0) {
 		*out_fact = query_venture(self, ctx, fields, error);
 		return TRUE;
 	}
 
-	if (g_strcmp0(kind, "crispy_host") == 0) {
+	if (g_strcmp0(fact, "crispy_host") == 0) {
 		*out_fact = query_crispy_host(
 			self, clawt_condition_context_get_agent(ctx));
 		return TRUE;

@@ -279,7 +279,7 @@ counting fifty thousand tickets moves one record. An answer with no
 =type: confirmation= counts the staged changes waiting for approval:
 =GET /api/v1/confirmations=, the cards in state =pending=, at least
 =older_than= old when it is set. That queue has no total and VENTURE
-caps it (=ai.confirmation_limit=, 200 by default), so it is read whole.
+caps it itself (200 waiting at once by default, a VENTURE setting), so it is read whole.
 A card whose =created_at= cannot be read is not counted as old.
 =filter= and =q= do not apply to it.
 
