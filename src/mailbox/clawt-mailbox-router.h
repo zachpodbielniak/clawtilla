@@ -50,6 +50,28 @@ gboolean clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
                                                 GError **error);
 
 /**
+ * clawt_mailbox_router_spend_since: (skip)
+ * @config: the fleet configuration
+ * @agent_id: whose spending
+ * @since: Unix seconds to count from
+ * @out_micros: (out): what it spent since then, in micro-dollars
+ * @error: (out) (optional): why it could not be read
+ *
+ * The figure clawt_mailbox_router_check_daily_budget() holds an agent
+ * to: its recorded turns, its conversation-reset archives and its paid
+ * media, from @since.  The usage condition leaf reads the same number,
+ * so "the fleet spent more than $X today" and the daily cap agree.  A
+ * database that cannot be read is an error, not zero.
+ *
+ * Returns: %TRUE with @out_micros set
+ */
+gboolean clawt_mailbox_router_spend_since(ClawtConfig  *config,
+                                          const gchar  *agent_id,
+                                          gint64        since,
+                                          gint64       *out_micros,
+                                          GError      **error);
+
+/**
  * clawt_mailbox_router_new:
  * @agents: (transfer none): the fleet
  * @rooms: (transfer none): the rooms

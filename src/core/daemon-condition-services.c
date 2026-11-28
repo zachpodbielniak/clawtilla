@@ -49,6 +49,7 @@
 typedef JsonObject *(*OnMainRead)(ClawtDaemon  *self,
                                   const gchar  *agent_id,
                                   JsonObject   *fields,
+                                  gint64        now_us,
                                   GError      **error);
 
 typedef struct {
@@ -60,6 +61,7 @@ typedef struct {
 	ClawtDaemon *daemon;      /* not owned: it owns every check */
 	gchar       *agent_id;
 	JsonObject  *fields;      /* reffed */
+	gint64       now_us;
 	OnMainRead   read;
 	JsonObject  *fact;
 	GError      *error;
@@ -104,7 +106,8 @@ on_main_dispatch(
 	if (abandoned)
 		return G_SOURCE_REMOVE;
 
-	fact = call->read(call->daemon, call->agent_id, call->fields, &error);
+	fact = call->read(call->daemon, call->agent_id, call->fields,
+	                  call->now_us, &error);
 
 	g_mutex_lock(&call->lock);
 	call->fact = fact;
@@ -121,6 +124,7 @@ on_main(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
 	JsonObject   *fields,
+	gint64        now_us,
 	OnMainRead    read,
 	GError      **error
 ){
@@ -132,7 +136,7 @@ on_main(
 	gint64 deadline;
 
 	if (g_main_context_is_owner(context))
-		return read(self, agent_id, fields, error);
+		return read(self, agent_id, fields, now_us, error);
 
 	call = g_new0(OnMainCall, 1);
 	call->refs = 2;   /* this thread's, and the dispatch's */
@@ -141,6 +145,7 @@ on_main(
 	call->daemon = self;
 	call->agent_id = g_strdup(agent_id);
 	call->fields = (fields != NULL) ? json_object_ref(fields) : NULL;
+	call->now_us = now_us;
 	call->read = read;
 
 	g_main_context_invoke_full(context, G_PRIORITY_DEFAULT,
@@ -274,11 +279,14 @@ read_venture_account(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
 	JsonObject   *fields,
+	gint64        now_us,
 	GError      **error
 ){
 	g_autofree gchar *base = NULL;
 	g_autofree gchar *token = NULL;
 	JsonObject *account;
+
+	(void)now_us;
 
 	if (!clawt_venture_query_account(self->config, agent_id,
 	                                 field_text(fields, "connector"), &base,
@@ -315,6 +323,7 @@ query_venture(
 	gchar *token;
 
 	account = on_main(self, clawt_condition_context_get_agent(ctx), fields,
+	                  clawt_condition_context_get_now(ctx),
 	                  read_venture_account, error);
 
 	if (account == NULL)
@@ -348,6 +357,127 @@ query_venture(
 	return fact;
 }
 
+/* ── usage: plan windows, the day's spend, a project's budget ────── */
+
+/*
+ * On the main loop: every login's windows (and a refresh started behind
+ * the answer, throttled per login), the day's spend, or a project's
+ * month.  The leaf compares; the permission check was the leaf's, before
+ * it asked.
+ */
+static JsonObject *
+read_usage(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	const gchar *measure = field_text(fields, "measure");
+	gint64 now = now_us / G_USEC_PER_SEC;
+	JsonObject *fact;
+
+	(void)agent_id;
+
+	if (g_strcmp0(measure, "plan") == 0) {
+		g_autoptr(JsonNode) snapshot =
+			clawt_daemon_provider_usage_snapshot(self, TRUE);
+
+		if (snapshot == NULL || !JSON_NODE_HOLDS_OBJECT(snapshot)) {
+			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                    "the provider usage could not be read");
+			return NULL;
+		}
+
+		return json_object_ref(json_node_get_object(snapshot));
+	}
+
+	if (g_strcmp0(measure, "cost") == 0) {
+		const gchar *one = field_text(fields, "agent");
+		g_autoptr(GDateTime) local = g_date_time_new_from_unix_local(now);
+		g_autoptr(GDateTime) midnight = NULL;
+		GPtrArray *agents;
+		gint64 since;
+		gint64 total = 0;
+		guint i;
+
+		if (local == NULL) {
+			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                    "the clock is not a date");
+			return NULL;
+		}
+
+		/* the local day, as orchestration.daily_fleet_budget_micros counts it */
+		midnight = g_date_time_new_local(g_date_time_get_year(local),
+		                                 g_date_time_get_month(local),
+		                                 g_date_time_get_day_of_month(local),
+		                                 0, 0, 0);
+		since = g_date_time_to_unix(midnight);
+
+		if (one != NULL && clawt_config_get_agent(self->config, one) == NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			            "there is no agent called %s", one);
+			return NULL;
+		}
+
+		agents = clawt_config_get_agents(self->config);
+
+		for (i = 0; agents != NULL && i < agents->len; i++) {
+			const gchar *id = clawt_agent_config_get_id(
+				g_ptr_array_index(agents, i));
+			gint64 micros = 0;
+
+			if (one != NULL && g_strcmp0(id, one) != 0)
+				continue;
+
+			if (!clawt_mailbox_router_spend_since(self->config, id, since,
+			                                      &micros, error))
+				return NULL;
+
+			total = (micros > G_MAXINT64 - total) ? G_MAXINT64
+			                                      : total + micros;
+		}
+
+		fact = json_object_new();
+		json_object_set_int_member(fact, "micros", total);
+		return fact;
+	}
+
+	{
+		const gchar *id = field_text(fields, "project");
+		g_autoptr(ClawtProjectSpec) spec = NULL;
+
+		spec = (id != NULL) ? clawt_config_get_project(self->config, id)
+		                    : NULL;
+
+		if (spec == NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			            "there is no project called %s",
+			            id != NULL ? id : "(none)");
+			return NULL;
+		}
+
+		fact = json_object_new();
+		json_object_set_int_member(
+			fact, "budget_micros",
+			(gint64)(spec->monthly_budget_usd * 1000000.0));
+		json_object_set_int_member(fact, "spent_micros",
+		                           clawt_daemon_project_spend(self, id, now));
+		return fact;
+	}
+}
+
+static JsonObject *
+query_usage(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	GError                **error
+){
+	return on_main(self, clawt_condition_context_get_agent(ctx), fields,
+	               clawt_condition_context_get_now(ctx), read_usage, error);
+}
+
 /* ── The way in ──────────────────────────────────────────────────── */
 
 gboolean
@@ -360,6 +490,11 @@ clawt_daemon_condition_service_query(
 	GError                **error
 ){
 	*out_fact = NULL;
+
+	if (g_strcmp0(kind, "usage") == 0) {
+		*out_fact = query_usage(self, ctx, fields, error);
+		return TRUE;
+	}
 
 	if (g_strcmp0(kind, "venture") == 0) {
 		*out_fact = query_venture(self, ctx, fields, error);

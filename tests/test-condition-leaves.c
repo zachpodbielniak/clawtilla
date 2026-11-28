@@ -1052,6 +1052,215 @@ test_venture_reads_as_the_agent(void)
 	clawt_test_remove_tree(dir);
 }
 
+
+/* ── usage ───────────────────────────────────────────────────────── */
+
+static void
+test_usage_validates(void)
+{
+	static const gchar *const refused[][2] = {
+		{ "kind: usage\nleft_below: 5\n", "when.measure" },
+		{ "kind: usage\nmeasure: tokens\n", "plan, cost or project" },
+		{ "kind: usage\nmeasure: plan\n", "when.left_below: is required" },
+		{ "kind: usage\nmeasure: plan\nleft_below: 101\n", "0 to 100" },
+		{ "kind: usage\nmeasure: plan\nleft_below: 5\nusd_above: 1\n",
+		  "when.usd_above: does not apply to measure plan" },
+		{ "kind: usage\nmeasure: cost\nusd_above: -1\n", "0 or more" },
+		{ "kind: usage\nmeasure: cost\nusd_above: \"lots\"\n",
+		  "is a number" },
+		{ "kind: usage\nmeasure: cost\nusd_above: 5\nproject: x\n",
+		  "does not apply" },
+		{ "kind: usage\nmeasure: project\nspent_above: 80\n",
+		  "when.project: is required" },
+		{ "kind: usage\nmeasure: project\nproject: 7\nspent_above: 80\n",
+		  "when.project: must be a string" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		GError *error = NULL;
+		JsonNode *node = eval_leaf(refused[i][0], NULL, NULL, TRUE, &error);
+
+		g_assert_null(node);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+
+		if (strstr(error->message, refused[i][1]) == NULL)
+			g_error("case %u: \"%s\" does not mention \"%s\"", i,
+			        error->message, refused[i][1]);
+
+		g_clear_error(&error);
+	}
+}
+
+/*
+ * The shape usage.providers answers (one login per CLI account), with a
+ * window that says how much is left and one that gives a number with no
+ * direction.
+ */
+static const gchar PLAN_FACT[] =
+	"{\"usage\": {\"now\": 1, \"logins\": ["
+	" {\"id\": \"claude-max\", \"provider\": \"claude-code\", \"state\": \"ok\","
+	"  \"windows\": [{\"label\": \"5h\", \"remaining_percent\": 12.5},"
+	"               {\"label\": \"Weekly\", \"remaining_percent\": 64}]},"
+	" {\"id\": \"codex-pro\", \"provider\": \"codex\", \"state\": \"ok\","
+	"  \"windows\": [{\"label\": \"5h\", \"percent\": 40}]},"
+	" {\"id\": \"never-read\", \"provider\": \"gemini\", \"state\": \"idle\","
+	"  \"windows\": []}]}}";
+
+static void
+test_usage_measures(void)
+{
+	g_autoptr(JsonObject) plan = facts_from(PLAN_FACT);
+	g_autoptr(JsonObject) cost = facts_from(
+		"{\"usage\": {\"micros\": 30500000}}");
+	g_autoptr(JsonObject) project = facts_from(
+		"{\"usage\": {\"spent_micros\": 80000000, "
+		"\"budget_micros\": 100000000}}");
+	g_autoptr(JsonObject) unbudgeted = facts_from(
+		"{\"usage\": {\"spent_micros\": 5, \"budget_micros\": 0}}");
+	GError *error = NULL;
+	JsonNode *node;
+
+	/* the lowest selected window is what counts */
+	node = eval_leaf("kind: usage\nmeasure: plan\nleft_below: 20\n",
+	                 NULL, plan, TRUE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	g_assert_cmpstr(json_object_get_string_member(leaf_value(node), "login"),
+	                ==, "claude-max");
+	g_assert_cmpstr(json_object_get_string_member(leaf_value(node),
+	                                              "window"), ==, "5h");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: plan\nleft_below: 20\n"
+	                 "window: weekly\n",
+	                 NULL, plan, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "false");
+	json_node_unref(node);
+
+	/* a number with no direction, or nothing read yet, is not "fine" */
+	node = eval_leaf("kind: usage\nmeasure: plan\nleft_below: 20\n"
+	                 "provider: codex\n",
+	                 NULL, plan, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: plan\nleft_below: 20\n"
+	                 "login: never-read\n",
+	                 NULL, plan, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: cost\nusd_above: 25\n",
+	                 NULL, cost, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	g_assert_cmpint(json_object_get_int_member(leaf_value(node), "micros"),
+	                ==, 30500000);
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: cost\nusd_above: 30.5\n",
+	                 NULL, cost, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: project\nproject: site\n"
+	                 "spent_above: 80\n",
+	                 NULL, project, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: project\nproject: site\n"
+	                 "spent_above: 90\n",
+	                 NULL, project, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: usage\nmeasure: project\nproject: site\n"
+	                 "spent_above: 1\n",
+	                 NULL, unbudgeted, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(leaf_error(node), "no monthly budget"));
+	json_node_unref(node);
+}
+
+/* Every usage leaf is a fleet read, refused before anything is asked. */
+static void
+test_usage_is_a_fleet_read(void)
+{
+	g_autoptr(JsonObject) cost = facts_from(
+		"{\"usage\": {\"micros\": 30500000}}");
+	GError *error = NULL;
+	JsonNode *node;
+
+	node = eval_leaf("kind: usage\nmeasure: cost\nusd_above: 1\n",
+	                 NULL, cost, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(leaf_error(node), "condition.fleet=allow"));
+	json_node_unref(node);
+}
+
+/* A real usage database, as test-daily-budgets.c writes one. */
+static void
+add_cost(
+	ClawtConfig *config,
+	const gchar *agent,
+	const gchar *session,
+	gint64       cost,
+	gint64       time
+){
+	g_autofree gchar *state = clawt_config_agent_state_dir(config, agent);
+	g_autofree gchar *dir = g_build_filename(state, session, NULL);
+	g_autofree gchar *path = g_build_filename(dir, "libreclaw.db", NULL);
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(lc_database_open(db, path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "s", "clawtilla", "r",
+	                                          "test", "test", 1, 1, cost,
+	                                          time, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+}
+
+/*
+ * The cost the usage leaf reads is the daily cap's: turns since the
+ * moment asked for, a reset conversation's archive included.
+ */
+static void
+test_usage_spend_is_the_caps_figure(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-usage-XXXXXX", NULL);
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n  state_dir: '%s'\n"
+		"defaults:\n  workspace_root: '%s/work'\n"
+		"agents:\n  - id: alice\n  - id: bob\n", dir, dir);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(yaml,
+	                                                              &error);
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 micros = -1;
+
+	g_assert_no_error(error);
+	add_cost(config, "alice", "sessions", 1200000, now);
+	add_cost(config, "alice", "sessions.reset-1", 300000, now);
+	add_cost(config, "alice", "sessions", 9000000, now - 3 * 86400);
+	add_cost(config, "bob", "sessions", 50, now);
+
+	g_assert_true(clawt_mailbox_router_spend_since(config, "alice",
+	                                               now - 3600, &micros,
+	                                               &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(micros, ==, 1500000);
+
+	g_assert_true(clawt_mailbox_router_spend_since(config, "bob", now - 3600,
+	                                               &micros, &error));
+	g_assert_cmpint(micros, ==, 50);
+
+	clawt_test_remove_tree(dir);
+}
+
 int
 main(
 	int    argc,
@@ -1080,6 +1289,13 @@ main(
 	                test_venture_counts_over_http);
 	g_test_add_func("/condition-leaves/venture/own-token",
 	                test_venture_reads_as_the_agent);
+	g_test_add_func("/condition-leaves/usage/validates",
+	                test_usage_validates);
+	g_test_add_func("/condition-leaves/usage/measures", test_usage_measures);
+	g_test_add_func("/condition-leaves/usage/fleet-read",
+	                test_usage_is_a_fleet_read);
+	g_test_add_func("/condition-leaves/usage/spend",
+	                test_usage_spend_is_the_caps_figure);
 
 	return g_test_run();
 }

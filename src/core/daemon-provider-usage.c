@@ -463,26 +463,20 @@ add_login(JsonBuilder *builder, ClawtProviderUsageLogin *login)
     json_builder_end_object(builder);
 }
 
+/*
+ * The `usage.providers` answer, `now` and `logins`, for the IPC verb and
+ * for the usage condition leaf; with @refresh, a query is started
+ * behind it for each login not asked in the last USAGE_REFRESH_SECONDS.
+ * Main loop only: the logins table is the loop's.
+ */
 JsonNode *
-clawt_daemon_handle_provider_usage(ClawtDaemon *self,
-                                   const gchar *kind,
-                                   JsonNode    *request,
-                                   JsonObject  *payload,
-                                   gboolean    *handled)
+clawt_daemon_provider_usage_snapshot(ClawtDaemon *self, gboolean refresh)
 {
     g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(GPtrArray) logins = NULL;
-    gboolean refresh;
     gint64 now = g_get_real_time() / G_USEC_PER_SEC;
     guint i;
 
-    if (g_strcmp0(kind, "usage.providers") != 0) {
-        *handled = FALSE;
-        return NULL;
-    }
-    *handled = TRUE;
-
-    refresh = clawt_ipc_payload_boolean(payload, "refresh", FALSE);
     logins = collect_logins(self);
 
     /* behind the reply, never during it: the caller gets what is known now */
@@ -509,7 +503,26 @@ clawt_daemon_handle_provider_usage(ClawtDaemon *self,
     json_builder_end_array(builder);
     json_builder_end_object(builder);
 
-    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+    return json_builder_get_root(builder);
+}
+
+JsonNode *
+clawt_daemon_handle_provider_usage(ClawtDaemon *self,
+                                   const gchar *kind,
+                                   JsonNode    *request,
+                                   JsonObject  *payload,
+                                   gboolean    *handled)
+{
+    if (g_strcmp0(kind, "usage.providers") != 0) {
+        *handled = FALSE;
+        return NULL;
+    }
+    *handled = TRUE;
+
+    return clawt_ipc_response_new(
+        request,
+        clawt_daemon_provider_usage_snapshot(
+            self, clawt_ipc_payload_boolean(payload, "refresh", FALSE)));
 }
 
 void

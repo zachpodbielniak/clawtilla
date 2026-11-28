@@ -536,14 +536,14 @@ test_stubs_are_accepted_and_answer_error(void)
 	ops = clawt_condition_leaf_lookup("venture");
 	g_assert_true(ops->available);
 	ops = clawt_condition_leaf_lookup("usage");
-	g_assert_false(ops->available);
+	g_assert_true(ops->available);
 	ops = clawt_condition_leaf_lookup("integration");
 	g_assert_false(ops->available);
 	ops = clawt_condition_leaf_lookup("connector");
 	g_assert_false(ops->available);
 	g_assert_null(clawt_condition_leaf_lookup("no-such-leaf"));
 
-	node = eval_tree("kind: usage\n", NULL, NULL, NULL, 0, FALSE, &error);
+	node = eval_tree("kind: integration\n", NULL, NULL, NULL, 0, FALSE, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(result_text(node), ==, "error");
 	g_assert_nonnull(strstr(

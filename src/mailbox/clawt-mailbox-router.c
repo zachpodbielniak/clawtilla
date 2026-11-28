@@ -120,6 +120,18 @@ daily_cost(ClawtConfig *config, const gchar *id, gint64 since,
 	return TRUE;
 }
 
+gboolean
+clawt_mailbox_router_spend_since(ClawtConfig *config, const gchar *agent_id,
+                                 gint64 since, gint64 *out_micros,
+                                 GError **error)
+{
+	g_return_val_if_fail(config != NULL, FALSE);
+	g_return_val_if_fail(agent_id != NULL, FALSE);
+	g_return_val_if_fail(out_micros != NULL, FALSE);
+
+	return daily_cost(config, agent_id, since, out_micros, error);
+}
+
 /* An edge is retained until midnight, even if an operator raises the cap. */
 static void
 budget_alert(ClawtMailboxRouter *self, const gchar *scope,

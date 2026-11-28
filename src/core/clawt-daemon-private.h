@@ -1614,6 +1614,8 @@ gchar *clawt_daemon_grok_handle(ClawtDaemon        *self,
                                 guint              *out_status,
                                 const gchar       **out_content_type);
 
+JsonNode *clawt_daemon_provider_usage_snapshot(ClawtDaemon *self,
+                                               gboolean     refresh);
 JsonNode *clawt_daemon_handle_provider_usage(ClawtDaemon *self,
                                              const gchar *kind,
                                              JsonNode    *request,

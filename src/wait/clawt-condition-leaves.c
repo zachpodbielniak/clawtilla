@@ -663,6 +663,416 @@ eval_venture(
 	                         NULL, value);
 }
 
+/* ── usage ───────────────────────────────────────────────────────── */
+
+static const gchar *const USAGE_FIELDS[] = {
+	"kind", "for", "measure", "provider", "login", "window", "left_below",
+	"agent", "usd_above", "project", "spent_above", NULL
+};
+
+/* Which fields each measure takes, beside kind, for and measure. */
+static const gchar *const USAGE_PLAN_FIELDS[] = {
+	"provider", "login", "window", "left_below", NULL
+};
+static const gchar *const USAGE_COST_FIELDS[] = {
+	"agent", "usd_above", NULL
+};
+static const gchar *const USAGE_PROJECT_FIELDS[] = {
+	"project", "spent_above", NULL
+};
+
+/* A number field, whole or not; @out is set only when it is one. */
+static gboolean
+number_field(
+	JsonObject  *fields,
+	const gchar *key,
+	gdouble     *out
+){
+	JsonNode *node;
+
+	if (!json_object_has_member(fields, key))
+		return FALSE;
+
+	node = json_object_get_member(fields, key);
+
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node))
+		return FALSE;
+
+	if (json_node_get_value_type(node) == G_TYPE_INT64) {
+		*out = (gdouble)json_node_get_int(node);
+		return TRUE;
+	}
+
+	if (json_node_get_value_type(node) == G_TYPE_DOUBLE) {
+		*out = json_node_get_double(node);
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+static gboolean
+in_list(
+	const gchar        *name,
+	const gchar *const *list
+){
+	guint i;
+
+	for (i = 0; list[i] != NULL; i++) {
+		if (g_strcmp0(name, list[i]) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * A usage leaf is one of three measures:
+ *
+ *   plan     a provider plan window with less than `left_below` percent
+ *            left; `provider`, `login` and `window` (its label) narrow
+ *            which windows count
+ *   cost     today's spend (local day) above `usd_above` dollars, the
+ *            fleet's, or one `agent`'s
+ *   project  `project` has spent at least `spent_above` percent of this
+ *            month's budget
+ *
+ * A field of another measure is refused rather than ignored.
+ */
+static gboolean
+valid_usage(
+	JsonObject   *fields,
+	const gchar  *path,
+	GError      **error
+){
+	g_autoptr(GError) local = NULL;
+	g_autoptr(GList) members = NULL;
+	const gchar *const *own;
+	const gchar *measure;
+	const gchar *needed;
+	GList *link;
+	gdouble number = 0.0;
+
+	if (!clawt_condition_leaf_known(fields, path, USAGE_FIELDS, error))
+		return FALSE;
+
+	measure = clawt_condition_leaf_need_string(fields, "measure", path,
+	                                           error);
+
+	if (measure == NULL)
+		return FALSE;
+
+	if (g_strcmp0(measure, "plan") == 0) {
+		own = USAGE_PLAN_FIELDS;
+		needed = "left_below";
+	} else if (g_strcmp0(measure, "cost") == 0) {
+		own = USAGE_COST_FIELDS;
+		needed = "usd_above";
+	} else if (g_strcmp0(measure, "project") == 0) {
+		own = USAGE_PROJECT_FIELDS;
+		needed = "spent_above";
+	} else {
+		clawt_condition_leaf_fail(error, path, "measure",
+		                          "must be plan, cost or project");
+		return FALSE;
+	}
+
+	members = json_object_get_members(fields);
+
+	for (link = members; link != NULL; link = link->next) {
+		const gchar *name = link->data;
+
+		if (g_strcmp0(name, "kind") == 0 || g_strcmp0(name, "for") == 0 ||
+		    g_strcmp0(name, "measure") == 0 || in_list(name, own))
+			continue;
+
+		{
+			g_autofree gchar *why = g_strdup_printf(
+				"does not apply to measure %s", measure);
+
+			clawt_condition_leaf_fail(error, path, name, why);
+		}
+		return FALSE;
+	}
+
+	if (!number_field(fields, needed, &number)) {
+		clawt_condition_leaf_fail(error, path, needed,
+		                          "is required, and is a number");
+		return FALSE;
+	}
+
+	if (number < 0.0 ||
+	    (g_strcmp0(needed, "usd_above") != 0 && number > 100.0)) {
+		clawt_condition_leaf_fail(error, path, needed,
+		                          g_strcmp0(needed, "usd_above") == 0
+		                              ? "must be 0 or more"
+		                              : "must be a percentage, 0 to 100");
+		return FALSE;
+	}
+
+	for (link = members; link != NULL; link = link->next) {
+		const gchar *name = link->data;
+
+		if (g_strcmp0(name, "provider") != 0 &&
+		    g_strcmp0(name, "login") != 0 &&
+		    g_strcmp0(name, "window") != 0 &&
+		    g_strcmp0(name, "agent") != 0 &&
+		    g_strcmp0(name, "project") != 0)
+			continue;
+
+		if (clawt_condition_leaf_need_string(fields, name, path,
+		                                     &local) == NULL) {
+			g_propagate_error(error, g_steal_pointer(&local));
+			return FALSE;
+		}
+	}
+
+	if (g_strcmp0(measure, "project") == 0 &&
+	    !json_object_has_member(fields, "project")) {
+		clawt_condition_leaf_fail(error, path, "project", "is required");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/* Whether @login and @window are among the ones the leaf names. */
+static gboolean
+window_selected(
+	JsonObject *fields,
+	JsonObject *login,
+	JsonObject *window
+){
+	const gchar *wanted;
+
+	if (json_object_has_member(fields, "provider")) {
+		wanted = json_object_get_string_member(fields, "provider");
+
+		if (!json_object_has_member(login, "provider") ||
+		    g_strcmp0(json_object_get_string_member(login, "provider"),
+		              wanted) != 0)
+			return FALSE;
+	}
+
+	if (json_object_has_member(fields, "login")) {
+		wanted = json_object_get_string_member(fields, "login");
+
+		if (!json_object_has_member(login, "id") ||
+		    g_strcmp0(json_object_get_string_member(login, "id"),
+		              wanted) != 0)
+			return FALSE;
+	}
+
+	if (json_object_has_member(fields, "window")) {
+		wanted = json_object_get_string_member(fields, "window");
+
+		if (!json_object_has_member(window, "label") ||
+		    g_ascii_strcasecmp(json_object_get_string_member(window,
+		                                                     "label"),
+		                       wanted) != 0)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * plan: TRUE when any selected window has less than `left_below`
+ * percent left.  The lowest is reported.  No selected window that says
+ * how much is left is ERROR: a provider that has not been read, or that
+ * gives no direction, has not said the plan is fine.
+ */
+static void
+judge_plan(
+	JsonObject *fields,
+	JsonObject *fact,
+	JsonObject *out_leaf
+){
+	JsonArray *logins = NULL;
+	JsonObject *value;
+	gdouble threshold = 0.0;
+	gdouble lowest = 101.0;
+	const gchar *lowest_label = NULL;
+	const gchar *lowest_login = NULL;
+	guint i;
+
+	number_field(fields, "left_below", &threshold);
+
+	if (json_object_has_member(fact, "logins") &&
+	    JSON_NODE_HOLDS_ARRAY(json_object_get_member(fact, "logins")))
+		logins = json_object_get_array_member(fact, "logins");
+
+	for (i = 0; logins != NULL && i < json_array_get_length(logins); i++) {
+		JsonNode *node = json_array_get_element(logins, i);
+		JsonObject *login;
+		JsonArray *windows;
+		guint w;
+
+		if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+			continue;
+
+		login = json_node_get_object(node);
+
+		if (!json_object_has_member(login, "windows") ||
+		    !JSON_NODE_HOLDS_ARRAY(json_object_get_member(login,
+		                                                  "windows")))
+			continue;
+
+		windows = json_object_get_array_member(login, "windows");
+
+		for (w = 0; w < json_array_get_length(windows); w++) {
+			JsonNode *wnode = json_array_get_element(windows, w);
+			JsonObject *window;
+			gdouble left = 0.0;
+
+			if (wnode == NULL || !JSON_NODE_HOLDS_OBJECT(wnode))
+				continue;
+
+			window = json_node_get_object(wnode);
+
+			if (!window_selected(fields, login, window) ||
+			    !clawt_usage_window_remaining(window, &left))
+				continue;
+
+			if (left < lowest) {
+				lowest = left;
+				lowest_label = json_object_has_member(window, "label")
+				               ? json_object_get_string_member(window,
+				                                               "label")
+				               : NULL;
+				lowest_login = json_object_has_member(login, "id")
+				               ? json_object_get_string_member(login, "id")
+				               : NULL;
+			}
+		}
+	}
+
+	if (lowest > 100.0) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         "no provider plan window that matches says "
+		                         "how much is left (it may not have been "
+		                         "read yet)",
+		                         NULL);
+		return;
+	}
+
+	value = json_object_new();
+	json_object_set_double_member(value, "left_percent", lowest);
+
+	if (lowest_label != NULL)
+		json_object_set_string_member(value, "window", lowest_label);
+
+	if (lowest_login != NULL)
+		json_object_set_string_member(value, "login", lowest_login);
+
+	clawt_condition_leaf_set(out_leaf,
+	                         lowest < threshold ? CLAWT_CONDITION_TRUE
+	                                            : CLAWT_CONDITION_FALSE,
+	                         NULL, value);
+}
+
+/*
+ * Every usage leaf is a fleet read: plan windows are the fleet's
+ * logins, a project's spend is every agent's work on it, and a day's
+ * cost -- even one agent's -- is the operator's money.  So the chief of
+ * staff and team leads may, and anybody else needs condition.fleet=allow
+ * (clawt_condition_context_may_fleet(), the check the other fleet reads
+ * use).
+ */
+static void
+eval_usage(
+	ClawtConditionContext *ctx,
+	JsonObject            *fields,
+	const gchar           *path,
+	JsonObject            *prior,
+	JsonObject            *out_leaf,
+	JsonObject            *out_prior
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) fact = NULL;
+	const gchar *measure = json_object_get_string_member(fields, "measure");
+	JsonObject *value;
+
+	(void)path;
+	(void)prior;
+	(void)out_prior;
+
+	if (!clawt_condition_context_may_fleet(ctx, &error)) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         error->message, NULL);
+		return;
+	}
+
+	fact = clawt_condition_leaf_ask(ctx, "usage", fields, &error);
+
+	if (fact == NULL) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         error != NULL ? error->message
+		                                       : "usage was not read",
+		                         NULL);
+		return;
+	}
+
+	if (g_strcmp0(measure, "plan") == 0) {
+		judge_plan(fields, fact, out_leaf);
+		return;
+	}
+
+	if (g_strcmp0(measure, "cost") == 0) {
+		gdouble above = 0.0;
+		gint64 micros;
+
+		if (!json_object_has_member(fact, "micros")) {
+			clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+			                         "the day's spend was not read", NULL);
+			return;
+		}
+
+		number_field(fields, "usd_above", &above);
+		micros = json_object_get_int_member(fact, "micros");
+		value = json_object_new();
+		json_object_set_int_member(value, "micros", micros);
+		json_object_set_double_member(value, "usd",
+		                              (gdouble)micros / 1000000.0);
+		clawt_condition_leaf_set(out_leaf,
+		                         (gdouble)micros > above * 1000000.0
+		                             ? CLAWT_CONDITION_TRUE
+		                             : CLAWT_CONDITION_FALSE,
+		                         NULL, value);
+		return;
+	}
+
+	{
+		gdouble spent_above = 0.0;
+		gint64 spent;
+		gint64 budget;
+		gdouble percent;
+
+		if (!json_object_has_member(fact, "spent_micros") ||
+		    !json_object_has_member(fact, "budget_micros") ||
+		    json_object_get_int_member(fact, "budget_micros") <= 0) {
+			clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+			                         "the project has no monthly budget to "
+			                         "measure against", NULL);
+			return;
+		}
+
+		number_field(fields, "spent_above", &spent_above);
+		spent = json_object_get_int_member(fact, "spent_micros");
+		budget = json_object_get_int_member(fact, "budget_micros");
+		percent = 100.0 * (gdouble)spent / (gdouble)budget;
+		value = json_object_new();
+		json_object_set_int_member(value, "spent_micros", spent);
+		json_object_set_int_member(value, "budget_micros", budget);
+		json_object_set_double_member(value, "spent_percent", percent);
+		clawt_condition_leaf_set(out_leaf,
+		                         percent >= spent_above
+		                             ? CLAWT_CONDITION_TRUE
+		                             : CLAWT_CONDITION_FALSE,
+		                         NULL, value);
+	}
+}
+
 /* ── Registration ────────────────────────────────────────────────── */
 
 void
@@ -670,7 +1080,8 @@ clawt_condition_register_service_leaves(void)
 {
 	static const ClawtLeafOps rows[] = {
 		{ "crispy", TRUE, valid_crispy, eval_crispy },
-		{ "venture", TRUE, valid_venture, eval_venture }
+		{ "venture", TRUE, valid_venture, eval_venture },
+		{ "usage", TRUE, valid_usage, eval_usage }
 	};
 	guint i;
 
