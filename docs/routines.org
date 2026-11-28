@@ -783,20 +783,22 @@ cannot exempt itself.
 
 An agent can arrange its own checks.  Asked to keep an eye on something, it does not have to be told when to look: it can schedule a routine on itself, move one to a better time, split a long watchlist into several smaller checks at different hours, or drop one it no longer needs -- the way you would ask a colleague to remind themselves rather than putting it in their calendar for them.
 
-Four tools, offered to every agent unless its ~tools.schedule~ is ~false~:
+Six tools. ~clawtilla_routine_add~, ~clawtilla_routine_update~ and ~clawtilla_routine_remove~ are offered unless ~tools.schedule~ is ~false~. ~clawtilla_routine_list~, ~clawtilla_routine_test~ and ~clawtilla_routine_history~ stay offered when scheduling is off. Test and history need the daemon's routine runner, and they add no agent IPC verb: an agent reaches them through ~tool.rpc~.
 
 | Tool | What it does |
 |------+--------------|
-| ~clawtilla_routine_list~ | the routines that run on the agent: what each asks, when it next runs, whether it is on and whether it may change it.  Always offered, even with ~tools.schedule~ off |
-| ~clawtilla_routine_add~ | schedules a new routine on the agent |
+| ~clawtilla_routine_list~ | the routines that run on the agent: what each asks, when it next runs, whether it is on and whether it may change it. A conditional one is marked. Always offered, even with ~tools.schedule~ off |
+| ~clawtilla_routine_add~ | schedules a new routine on the agent. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds |
 | ~clawtilla_routine_update~ | changes one of its routines; only the fields passed change |
 | ~clawtilla_routine_remove~ | removes one of its routines |
+| ~clawtilla_routine_test~ | evaluates one conditional routine once and wakes nobody. Each leaf comes back with its kind, result and value. Nothing is saved and no turn is queued |
+| ~clawtilla_routine_history~ | the recent checks: each result, whether it fired, and the suppress reason when a true check did not wake the agent. It reads the log and does not evaluate |
 
 What it may and may not do, all enforced in ~src/mcp/clawt-mcp-tools.c~ before anything is saved:
 
 - *Only routines that run on it.*  A routine's ~agent~ is always the agent that added it, whatever it asks for, and another agent's routines cannot be changed, removed -- or read, beyond being told they exist.
 - *Not one you locked.*  ~routines.locked: true~ keeps a routine yours: the agent can read it and is told why a change was refused.  Only a client or the config sets or clears it; an agent cannot.  Every client's routine editor has the switch.
-- *Only some fields.*  The tools' parameters are the whole of what an agent can set: instructions, description, the schedule (~schedule~, ~at~, ~weekday~, ~cron~), ~enabled~, ~isolate~, ~read_only~, ~catch_up~, ~jitter_seconds~.  ~agent~, ~locked~, ~directory~ and ~worktree~ are not among them, so a routine an agent writes runs in its own workspace, as itself.
+- *Only some fields.*  The tools' parameters are the whole of what an agent can set: instructions, description, the schedule (~schedule~, ~at~, ~weekday~, ~cron~), ~enabled~, ~isolate~, ~read_only~, ~catch_up~, ~jitter_seconds~, and for a conditional routine ~kind~, ~every~, ~when~, ~fire~, ~cooldown~, ~max_runs_per_day~, ~once~, ~expires~ and ~error_limit~.  ~when~ is a JSON object of the same shape as the YAML tree.  ~agent~, ~locked~, ~directory~ and ~worktree~ are not among them, so a routine an agent writes runs in its own workspace, as itself.  ~every~ below ~tools.schedule_min_minutes~ is refused, the same floor as a cron.
 - *Not too many.*  ~tools.schedule_limit~ (8) caps the routines that run on the agent -- yours included, because the bound is on how often it is woken, not on who arranged it.  Routines you add are never refused for it.
 - *Not too often.*  ~tools.schedule_min_minutes~ (15) is the shortest gap allowed between two runs, checked across the schedule's next 200 runs, so ~*/5 * * * *~ is refused and so is ~0,1,2 9 * * *~ -- once a day by its hour, every minute by its minutes.  This is the cost bound: a turn a minute is a bill, not a schedule.
 

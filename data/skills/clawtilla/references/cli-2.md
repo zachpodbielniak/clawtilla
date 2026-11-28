@@ -83,8 +83,10 @@ See [integrations.md](integrations.md), [connectors.md](connectors.md).
 
 | Command | What it does |
 |---|---|
-| `clawtilla routine list` | schedules and next runs |
-| `clawtilla routine add <id> <agent> [key=value...]` / `set <id> [key=value...]` | keys from `routines.*`: description, instructions, schedule (manual, hourly, daily, weekdays, weekly, custom), at, weekday, cron, model, enabled, catch_up, ... |
+| `clawtilla routine list` | schedules, kind, next runs; a conditional routine also shows its last check and last fire |
+| `clawtilla routine add <id> <agent> [key=value...]` / `set <id> [key=value...]` | keys from `routines.*`. Also `--conditional --every D --when TREE --instructions TEXT --fire on_change\|while_true --cooldown D --max-runs-per-day N --once --expires DATE --file routine.yaml` (`routine add --help`) |
+| `clawtilla routine test <id>` | evaluate a conditional routine once; prints each leaf; wakes nobody |
+| `clawtilla routine history <id> [--limit N]` | checks and fires, with the suppress reason |
 | `clawtilla routine rm <id>` / `run <id>` | remove; run now |
 | `clawtilla routine calendar [--from D] [--to D] [--agent A] [--team T] [--disabled] [--expand] [--ics [-o FILE]]` | every routine's runs in a window (default today + 6 days), past ones with ok/failed/skipped/running, folded per day unless `--expand`; `--ics` writes RFC 5545 |
 | `clawtilla trigger list` | webhooks that can start a run |

@@ -1,7 +1,7 @@
 # clawtilla MCP tools (1/2): how tools reach an agent, messaging, tasks, decisions
 
 Every `clawtilla_*` orchestration tool registered in the `tools[]` table of
-src/mcp/clawt-mcp-tools.c (98 names). This file covers the mechanics, the
+src/mcp/clawt-mcp-tools.c (100 names). This file covers the mechanics, the
 permission gates, messaging, rooms, mailbox, delegation and tasks, and
 decisions. [mcp-tools-2.md](mcp-tools-2.md) covers fleet management,
 ephemeral helpers, routines and waits, memories, skills, computers, the
@@ -52,6 +52,7 @@ spells them `agents.<key>` (see [config-keys.md](config-keys.md)).
 | ephemeral-parent | `tools.ephemeral` true, or the agent still has helpers |
 | office | `tools.office` true and not a helper |
 | schedule | `tools.schedule` true (default true) and the routine store exists |
+| routine-runner | the routine runner exists (a read; not withheld by `tools.schedule: false`) |
 | waits | the wait manager exists |
 | memory | the agent has a memory store (`memories.enabled`) |
 | recall | `memories.recall` true and the transcript index exists |

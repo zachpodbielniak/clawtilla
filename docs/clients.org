@@ -120,11 +120,21 @@ licence, send nothing, and exit 0.
 | ~integration matrix-login <name> <homeserver> <user>~ | password from stdin |
 | ~integration matrix-rooms <name>~ | |
 | ~integration test <name>~ | send one notification now |
-| ~routine list/add/set/rm/run~ | standing work on a schedule |
+| ~routine list/add/set/rm/run/test/history~ | standing work on a schedule; ~test~ evaluates a conditional routine once and wakes nobody, ~history~ is the checks and why a true one did not fire |
 | ~routine calendar [--from D] [--to D] [--agent A] [--team T] [--disabled] [--expand] [--ics [-o FILE]]~ | every routine's runs in a window -- how past ones went, what is next -- as a table or an iCalendar file (~routine.occurrences~) |
 | ~attachment list <agent or room>~ | every file a conversation carried, newest first: kind, size, sender, date, name, and the id (or old host path) |
 | ~attachment get <id> [-o FILE]~ | the daemon's copy of one file, written to its own name (or FILE; ~-o -~ for stdout) |
 | ~computer rebuild <agent>~ | destroy the guest and build it again from the image |
+
+*** Conditional routines
+
+~clawtilla routine add gate --agent researcher --conditional --every 10m --when '{"kind":"command","command":"true"}' --instructions 'Look.'~ adds a routine the daemon checks in code. The agent runs only when the condition holds. ~--when~ is JSON when the text starts with ~{~, and YAML otherwise. ~--file routine.yaml~ is one routine mapping (or a document whose ~routines:~ list holds exactly one); flags and ~key=value~ override the file, and the positional id overrides the file's id.
+
+~--fire~ is ~on_change~ (the default) or ~while_true~. ~--cooldown~ is a duration, ~--max-runs-per-day~ caps wakes, ~--once~ switches the routine off after one wake, and ~--expires~ is the last local day ~YYYY-MM-DD~. ~routine add --help~ lists them with examples. The old form still works: ~clawtilla routine add standup chief schedule=weekdays at=09:00 instructions='Summarise.'~
+
+~clawtilla routine test gate~ evaluates once and prints each leaf as kind, result and value. It wakes nobody. ~clawtilla routine history gate --limit 20~ prints the checks, oldest first, and the suppress reason (~expired~, ~once~, ~locked~, ~cap~, ~cooldown~, ~edge~) when a true check did not fire. ~routine list~ adds a KIND column and, for a conditional routine, a line with the last check, its result and the last fire.
+
+The operator's CLI is not capped by ~tools.schedule_min_minutes~. An agent scheduling itself still is. ~clawtilla_routine_add~, ~clawtilla_routine_update~, ~clawtilla_routine_test~ and ~clawtilla_routine_history~ are the agent tools; test and history go through ~tool.rpc~ and add no agent IPC verb.
 
 *** The agent board: ~task board~
 

@@ -36,17 +36,21 @@ fleet admin). Hand it work with `clawtilla_delegate`; reap it when done. See
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
 | `clawtilla_routine_list` | routines that run on you, next run, locked or not | -- | none | read |
-| `clawtilla_routine_add` | schedule a check on yourself | id*, instructions*, description, schedule (manual/hourly/daily/weekdays/weekly/custom), at, weekday, cron, enabled, isolate, read_only, catch_up, jitter_seconds, model | schedule | write |
+| `clawtilla_routine_add` | schedule a check on yourself. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds | id*, instructions*, description, schedule (manual/hourly/daily/weekdays/weekly/custom), at, weekday, cron, enabled, isolate, read_only, catch_up, jitter_seconds, model, kind (simple/conditional), every, when (condition object), fire (on_change/while_true), cooldown, max_runs_per_day, once, expires, error_limit | schedule | write |
 | `clawtilla_routine_update` | change one of your routines (only fields passed) | id*, then as routine_add | schedule | write |
 | `clawtilla_routine_remove` | remove one of your routines | id* | schedule | write |
+| `clawtilla_routine_test` | evaluate one conditional routine once; wakes nobody and queues no turn | id, when (optional tree, nothing saved) | routine-runner | read |
+| `clawtilla_routine_history` | recent checks, fires, and the suppress reason; does not evaluate | id*, limit | routine-runner | read |
 | `clawtilla_trigger_list` | triggers that can wake you (operator-made only) | -- | none | read |
 | `clawtilla_wait_until` | be told when a condition holds; a pending wait costs nothing | label*, kind* (url/file/task/computer/command), url, status, contains, path, changed, task_id, command, exit_status, hours, note, turn_room | waits | write |
 | `clawtilla_wait_list` | your pending waits and what the last check saw | -- | waits | read |
 | `clawtilla_wait_cancel` | stop a pending wait (no notice follows) | wait_id* | waits | delete |
 
-Limits: `tools.schedule_limit`, `tools.schedule_min_minutes`; a routine the
-operator marked locked cannot be changed. A `command` wait also needs the
-computer. See [routines-and-triggers.md](routines-and-triggers.md).
+Limits: `tools.schedule_limit`, `tools.schedule_min_minutes` (also the floor
+for `every`). A routine the operator marked locked cannot be changed; test
+and history can still read it. Test and history add no agent IPC verb.
+A `command` wait also needs the computer. See
+[routines-and-triggers.md](routines-and-triggers.md).
 
 ## Memories and recall
 

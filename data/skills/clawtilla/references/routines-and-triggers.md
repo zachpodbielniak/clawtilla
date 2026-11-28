@@ -7,7 +7,13 @@ A **routine** is a clock: a prompt, an agent, a schedule. A **trigger** is an ev
 ```bash
 clawtilla routine list                         # NEXT / LAST columns, problems
 clawtilla routine add <id> <agent> [key=value ...]
+clawtilla routine add <id> --agent A --conditional --every 10m \
+    --when '<yaml or json>' --instructions '...' \
+    [--fire on_change|while_true] [--cooldown D] [--max-runs-per-day N] \
+    [--once] [--expires DATE] [--file routine.yaml]
 clawtilla routine set <id> [key=value ...]     # keys are routines.* schema keys
+clawtilla routine test <id>                    # one evaluation; wakes nobody
+clawtilla routine history <id> [--limit N]     # checks, fires, suppress reason
 clawtilla routine rm <id>
 clawtilla routine run <id>                     # now; ignores schedule AND enabled
 clawtilla routine calendar [--from D] [--to D] [--agent A] [--team T] [--disabled] [--expand]
@@ -92,7 +98,7 @@ The agent's prompt is the instructions plus a note that nobody is waiting: do th
 
 ### Agents scheduling themselves
 
-Tools: `clawtilla_routine_list` (always offered), `clawtilla_routine_add`, `clawtilla_routine_update`, `clawtilla_routine_remove` (unless `tools.schedule: false`). Enforced: only routines whose `agent` is itself; not `locked` ones; settable fields are instructions, description, schedule/at/weekday/cron, enabled, isolate, read_only, catch_up, jitter_seconds (also `model`) -- never agent, locked, directory, worktree. Caps: `tools.schedule_limit` (8 routines on the agent, operator's included) and `tools.schedule_min_minutes` (15, checked over the next 200 runs). Agents cannot create triggers.
+Tools: `clawtilla_routine_list` (always offered), `clawtilla_routine_add`, `clawtilla_routine_update`, `clawtilla_routine_remove` (unless `tools.schedule: false`), plus `clawtilla_routine_test` and `clawtilla_routine_history` when the runner exists (still offered with `tools.schedule: false`; no new agent IPC verb, they arrive on `tool.rpc`). If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds. Enforced: only routines whose `agent` is itself; not `locked` ones for a change (test and history may read a locked one); settable fields are instructions, description, schedule/at/weekday/cron, enabled, isolate, read_only, catch_up, jitter_seconds, model, and kind, every, when, fire, cooldown, max_runs_per_day, once, expires, error_limit -- never agent, locked, directory, worktree. Caps: `tools.schedule_limit` (8 routines on the agent, operator's included) and `tools.schedule_min_minutes` (15, checked over the next 200 runs, and the floor for `every`). Agents cannot create triggers.
 
 ### Failure handling
 
