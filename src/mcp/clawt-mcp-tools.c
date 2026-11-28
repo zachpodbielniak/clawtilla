@@ -38,6 +38,10 @@ typedef enum {
     NEEDS_HANDOFF,
     NEEDS_WEB_RESEARCH,
     NEEDS_SCHEDULE,
+    /* Read a conditional routine's check. Not the schedule grant: a
+     * routine the operator wrote is still readable when the agent may
+     * not add one, and there is nothing to read without the runner. */
+    NEEDS_ROUTINE_RUNNER,
     NEEDS_BROWSER,
     NEEDS_BROWSER_SCRIPTS,
     NEEDS_BROWSER_SECRETS,
@@ -902,6 +906,19 @@ static const ClawtParamInfo routine_id_params[] = {
     { "id", "string", "Which of your routines.", TRUE }
 };
 
+static const ClawtParamInfo routine_test_params[] = {
+    { "id", "string", "Which of your conditional routines. Omit it only "
+      "to try a tree that is not saved.", FALSE },
+    { "when", "object", "A condition tree to evaluate instead of the "
+      "saved one. Nothing is saved.", FALSE }
+};
+
+static const ClawtParamInfo routine_history_params[] = {
+    { "id", "string", "Which of your conditional routines.", TRUE },
+    { "limit", "integer", "How many of the newest checks. Absent means "
+      "the 200 that are kept.", FALSE }
+};
+
 /*
  * One flat table for every kind of wait, rather than a nested object per
  * kind: a model fills in flat parameters reliably and a union of shapes
@@ -1446,19 +1463,41 @@ static const ToolDefinition tools[] = {
          "watch, or to split a long watchlist into several smaller checks "
          "at different times. It runs on you and nobody else. There is a "
          "limit on how many you may have and how close together runs may "
-         "be; the refusal says which you reached.",
+         "be; the refusal says which you reached. If you will only check "
+         "something and usually find nothing, make it conditional: it costs "
+         "no turn until the condition holds.",
          NEEDS_SCHEDULE, routine_add_params, CLAWT_ACTION_WRITE),
 
     TOOL("clawtilla_routine_update",
          "Change one of your routines -- its time, its instructions, or "
          "switch it off. Only the fields you pass change. A routine the "
-         "operator locked cannot be changed; ask them instead.",
+         "operator locked cannot be changed; ask them instead. If you will "
+         "only check something and usually find nothing, make it "
+         "conditional: it costs no turn until the condition holds.",
          NEEDS_SCHEDULE, routine_update_params, CLAWT_ACTION_WRITE),
 
     TOOL("clawtilla_routine_remove",
          "Remove one of your routines you no longer need. A routine the "
          "operator locked cannot be removed.",
          NEEDS_SCHEDULE, routine_id_params, CLAWT_ACTION_WRITE),
+
+    TOOL("clawtilla_routine_test",
+         "Evaluate one of your conditional routines once and wake nobody. "
+         "Each leaf comes back with its kind, result and value. Nothing is "
+         "saved and no turn is queued. Use this before you trust a tree. "
+         "If you will only check something and usually find nothing, make "
+         "the routine conditional: it costs no turn until the condition "
+         "holds.",
+         NEEDS_ROUTINE_RUNNER, routine_test_params, CLAWT_ACTION_READ),
+
+    TOOL("clawtilla_routine_history",
+         "The recent checks of one of your conditional routines: each "
+         "result, whether it fired, and the suppress reason when a true "
+         "check did not wake you (expired, locked, once, cap, cooldown or "
+         "edge). It reads the log and does not evaluate. If you will only "
+         "check something and usually find nothing, make the routine "
+         "conditional: it costs no turn until the condition holds.",
+         NEEDS_ROUTINE_RUNNER, routine_history_params, CLAWT_ACTION_READ),
 
     TOOL("clawtilla_trigger_list",
          "The triggers that can wake you: what event each waits for, from "
@@ -1984,6 +2023,14 @@ struct _ClawtMcpTools {
     ClawtMcpRoutineFunc     routine;
     gpointer                routine_data;
     GDestroyNotify          routine_destroy;
+
+    /*
+     * The checker for clawtilla_routine_test and _history. Unowned, and
+     * NULL when this process has no runner: the tools are then not
+     * offered, rather than offered and failing. Not the schedule hook.
+     * A read does not save a routine.
+     */
+    ClawtRoutineRunner     *routine_runner;
 
     ClawtMcpAskDecisionFunc ask_decision;
     gpointer                ask_decision_data;
@@ -2675,6 +2722,15 @@ clawt_mcp_tools_set_waits(
 	g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
 
 	self->waits = waits;
+}
+
+void
+clawt_mcp_tools_set_routine_runner(ClawtMcpTools      *self,
+                                   ClawtRoutineRunner *runner)
+{
+	g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+	self->routine_runner = runner;
 }
 
 void
@@ -3407,6 +3463,17 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
 
         if (!clawt_agent_config_get_boolean(clawt_agent_get_config(agent),
                                             "tools.schedule"))
+            return FALSE;
+        break;
+
+    case NEEDS_ROUTINE_RUNNER:
+        /*
+         * A read of a check the runner already did, or one evaluation
+         * that wakes nobody. Offered with tools.schedule off: the agent
+         * can still be shown a routine it cannot change. Withheld when
+         * there is no runner, which is a library with no daemon.
+         */
+        if (self->routine_runner == NULL)
             return FALSE;
         break;
 
@@ -5005,6 +5072,97 @@ routine_payload(JsonObject *arguments, const ClawtParamInfo *params,
     return payload;
 }
 
+/*
+ * kind, when, fire, cooldown and expires, checked before the hook so a
+ * bad tree is refused with its path and nothing is saved. An update that
+ * says kind conditional without a when in the same call is allowed: the
+ * routine may already have one, and the save checks the result.
+ * Passing when with no kind makes the routine conditional.
+ */
+static gchar *
+routine_field_problem(JsonObject *arguments, gboolean adding)
+{
+    const gchar *kind;
+    const gchar *fire;
+    const gchar *cooldown;
+    const gchar *expires;
+    JsonNode *when = NULL;
+    gboolean has_when;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtCondition) tree = NULL;
+    gint64 seconds = 0;
+    gint year = 0;
+    gint month = 0;
+    gint day = 0;
+
+    if (arguments == NULL)
+        return NULL;
+
+    kind = argument_string(arguments, "kind");
+    has_when = json_object_has_member(arguments, "when");
+
+    if (json_object_has_member(arguments, "kind") && kind == NULL)
+        return g_strdup("kind is simple or conditional.");
+
+    if (kind != NULL &&
+        g_strcmp0(kind, "simple") != 0 &&
+        g_strcmp0(kind, "conditional") != 0)
+        return g_strdup("kind is simple or conditional.");
+
+    if (has_when) {
+        when = json_object_get_member(arguments, "when");
+
+        if (when == NULL || !JSON_NODE_HOLDS_OBJECT(when))
+            return g_strdup("when: a condition is a mapping");
+    }
+
+    if (g_strcmp0(kind, "simple") == 0 && has_when)
+        return g_strdup("a simple routine cannot have when");
+
+    if (has_when && kind == NULL) {
+        json_object_set_string_member(arguments, "kind", "conditional");
+        kind = "conditional";
+    }
+
+    if (adding && g_strcmp0(kind, "conditional") == 0 && !has_when)
+        return g_strdup("a conditional routine needs when");
+
+    if (has_when) {
+        tree = clawt_condition_parse_json(when, "when", &error);
+
+        if (tree == NULL || !clawt_condition_validate(tree, "when", &error))
+            return g_strdup(error != NULL && error->message != NULL
+                            ? error->message : "when is not a condition");
+    }
+
+    fire = argument_string(arguments, "fire");
+
+    if (json_object_has_member(arguments, "fire") &&
+        (fire == NULL ||
+         (g_strcmp0(fire, "on_change") != 0 &&
+          g_strcmp0(fire, "while_true") != 0)))
+        return g_strdup("fire is on_change or while_true.");
+
+    cooldown = argument_string(arguments, "cooldown");
+
+    if (json_object_has_member(arguments, "cooldown") &&
+        (cooldown == NULL ||
+         !clawt_condition_parse_duration(cooldown, &seconds, &error)))
+        return g_strdup(error != NULL && error->message != NULL
+                        ? error->message
+                        : "cooldown must be a duration (30s, 5m, 1h, 2d).");
+
+    expires = argument_string(arguments, "expires");
+
+    if (json_object_has_member(arguments, "expires") &&
+        (expires == NULL ||
+         !clawt_condition_parse_date(expires, &year, &month, &day, &error)))
+        return g_strdup(error != NULL && error->message != NULL
+                        ? error->message : "expires is a date, YYYY-MM-DD.");
+
+    return NULL;
+}
+
 static gchar *
 tool_routine_list(ClawtMcpTools *self, const gchar *agent_id)
 {
@@ -5036,10 +5194,13 @@ tool_routine_list(ClawtMcpTools *self, const gchar *agent_id)
         description = clawt_routine_get_string(routine, "description");
         instructions = clawt_routine_get_string(routine, "instructions");
 
-        g_string_append_printf(out, "- %s%s%s: %s%s%s\n",
-                               clawt_routine_get_id(routine),
-                               description != NULL ? " -- " : "",
-                               description != NULL ? description : "",
+        g_string_append_printf(
+            out, "- %s%s%s%s: %s%s%s\n",
+            clawt_routine_get_id(routine),
+            g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                      "conditional") == 0 ? " [conditional]" : "",
+            description != NULL ? " -- " : "",
+            description != NULL ? description : "",
                                next,
                                clawt_routine_get_boolean(routine, "enabled")
                                    ? "" : " (switched off)",
@@ -5114,6 +5275,11 @@ tool_routine_add(ClawtMcpTools *self, const gchar *agent_id,
     if (too_often != NULL)
         return g_steal_pointer(&too_often);
 
+    too_often = routine_field_problem(arguments, TRUE);
+
+    if (too_often != NULL)
+        return g_steal_pointer(&too_often);
+
     payload = routine_payload(arguments, routine_add_params,
                               G_N_ELEMENTS(routine_add_params));
     json_object_set_string_member(payload, "agent", agent_id);
@@ -5170,6 +5336,11 @@ tool_routine_update(ClawtMcpTools *self, const gchar *agent_id,
     if (too_often != NULL)
         return g_steal_pointer(&too_often);
 
+    too_often = routine_field_problem(arguments, FALSE);
+
+    if (too_often != NULL)
+        return g_steal_pointer(&too_often);
+
     payload = routine_payload(arguments, routine_update_params,
                               G_N_ELEMENTS(routine_update_params));
 
@@ -5212,6 +5383,339 @@ tool_routine_remove(ClawtMcpTools *self, const gchar *agent_id,
 
     *is_error = FALSE;
     return g_strdup_printf("Removed %s; it will not wake you again.", id);
+}
+
+/*
+ * As own_routine(), including one the operator locked. test and history
+ * read. They do not change the routine, so the lock does not apply.
+ */
+static ClawtRoutine *
+visible_routine(ClawtConfig *config, const gchar *agent_id, const gchar *id,
+                gchar **why)
+{
+    ClawtRoutine *routine = (id != NULL)
+        ? clawt_config_get_routine(config, id) : NULL;
+
+    if (routine == NULL) {
+        *why = g_strdup_printf("There is no routine called %s. "
+                               "clawtilla_routine_list shows yours.",
+                               id != NULL ? id : "that");
+        return NULL;
+    }
+
+    if (g_strcmp0(clawt_routine_get_string(routine, "agent"), agent_id) != 0) {
+        *why = g_strdup_printf("%s runs on another agent; you can only "
+                               "read routines that run on you.", id);
+        return NULL;
+    }
+
+    return routine;
+}
+
+/* How much of one leaf value is printed. A page of stdout is not a line. */
+#define CLAWT_MCP_VALUE_CAP (80)
+
+/* One scalar, or a JSON blob, flattened and cut. */
+static gchar *
+leaf_scalar_text(JsonNode *node)
+{
+    gchar *text = NULL;
+    gchar *p;
+
+    if (node == NULL)
+        return g_strdup("");
+
+    if (JSON_NODE_HOLDS_VALUE(node)) {
+        if (json_node_get_value_type(node) == G_TYPE_STRING)
+            text = g_strdup(json_node_get_string(node));
+        else if (json_node_get_value_type(node) == G_TYPE_BOOLEAN)
+            text = g_strdup(json_node_get_boolean(node) ? "true" : "false");
+        else if (json_node_get_value_type(node) == G_TYPE_INT64)
+            text = g_strdup_printf("%" G_GINT64_FORMAT,
+                                   json_node_get_int(node));
+        else if (json_node_get_value_type(node) == G_TYPE_DOUBLE)
+            text = g_strdup_printf("%g", json_node_get_double(node));
+    }
+
+    if (text == NULL) {
+        g_autoptr(JsonGenerator) generator = json_generator_new();
+
+        json_generator_set_root(generator, node);
+        text = json_generator_to_data(generator, NULL);
+    }
+
+    if (text == NULL)
+        text = g_strdup("");
+
+    for (p = text; *p != '\0'; p++) {
+        if (*p == '\n' || *p == '\r' || *p == '\t')
+            *p = ' ';
+    }
+
+    if (strlen(text) > CLAWT_MCP_VALUE_CAP) {
+        text[CLAWT_MCP_VALUE_CAP - 3] = '.';
+        text[CLAWT_MCP_VALUE_CAP - 2] = '.';
+        text[CLAWT_MCP_VALUE_CAP - 1] = '.';
+        text[CLAWT_MCP_VALUE_CAP] = '\0';
+    }
+
+    return text;
+}
+
+/* key=value for an object value; anything else is one blob. */
+static void
+append_leaf_value(GString *out, JsonNode *node)
+{
+    JsonObject *value;
+    GList *members;
+    GList *l;
+
+    if (node == NULL)
+        return;
+
+    if (!JSON_NODE_HOLDS_OBJECT(node)) {
+        g_autofree gchar *text = leaf_scalar_text(node);
+
+        g_string_append_printf(out, "  %s", text);
+        return;
+    }
+
+    value = json_node_get_object(node);
+    members = json_object_get_members(value);
+
+    for (l = members; l != NULL; l = l->next) {
+        g_autofree gchar *text = NULL;
+
+        text = leaf_scalar_text(json_object_get_member(value, l->data));
+        g_string_append_printf(out, "  %s=%s", (const gchar *)l->data, text);
+    }
+
+    g_list_free(members);
+}
+
+/* The lines an agent reads back from one evaluation or one logged check. */
+static void
+append_condition_leaves(GString *out, JsonObject *check)
+{
+    JsonArray *leaves;
+    guint i;
+
+    if (check == NULL || !json_object_has_member(check, "leaves") ||
+        !JSON_NODE_HOLDS_ARRAY(json_object_get_member(check, "leaves")))
+        return;
+
+    leaves = json_object_get_array_member(check, "leaves");
+
+    for (i = 0; i < json_array_get_length(leaves); i++) {
+        JsonObject *leaf;
+        const gchar *problem;
+
+        if (!JSON_NODE_HOLDS_OBJECT(json_array_get_element(leaves, i)))
+            continue;
+
+        leaf = json_array_get_object_element(leaves, i);
+        g_string_append_printf(
+            out, "  %s  %s  %s",
+            argument_string(leaf, "path") != NULL
+                ? argument_string(leaf, "path") : "?",
+            argument_string(leaf, "kind") != NULL
+                ? argument_string(leaf, "kind") : "?",
+            argument_string(leaf, "result") != NULL
+                ? argument_string(leaf, "result") : "?");
+
+        if (json_object_has_member(leaf, "value"))
+            append_leaf_value(out, json_object_get_member(leaf, "value"));
+
+        problem = argument_string(leaf, "error");
+
+        if (problem != NULL)
+            g_string_append_printf(out, "  error=%s", problem);
+
+        g_string_append_c(out, '\n');
+    }
+}
+
+static gchar *
+format_routine_test(JsonObject *reply)
+{
+    GString *out = g_string_new(NULL);
+    const gchar *result = argument_string(reply, "result");
+    const gchar *problem = argument_string(reply, "error");
+    gboolean fired = argument_boolean(reply, "fired", FALSE);
+
+    g_string_append_printf(out, "result: %s\n",
+                           result != NULL ? result : "?");
+
+    if (problem != NULL)
+        g_string_append_printf(out, "error: %s\n", problem);
+
+    g_string_append_printf(out, "fired: %s\n", fired ? "true" : "false");
+
+    if (!fired)
+        g_string_append(out, "woke nobody\n");
+
+    append_condition_leaves(out, reply);
+
+    return g_string_free(out, FALSE);
+}
+
+static gchar *
+format_routine_history(JsonObject *reply)
+{
+    GString *out = g_string_new(NULL);
+    JsonArray *checks = NULL;
+    guint i;
+
+    if (reply != NULL && json_object_has_member(reply, "checks") &&
+        JSON_NODE_HOLDS_ARRAY(json_object_get_member(reply, "checks")))
+        checks = json_object_get_array_member(reply, "checks");
+
+    if (checks == NULL || json_array_get_length(checks) == 0) {
+        g_string_free(out, TRUE);
+        return g_strdup("no checks\n");
+    }
+
+    for (i = 0; i < json_array_get_length(checks); i++) {
+        JsonObject *check;
+        const gchar *suppress;
+        gboolean fired;
+
+        if (!JSON_NODE_HOLDS_OBJECT(json_array_get_element(checks, i)))
+            continue;
+
+        check = json_array_get_object_element(checks, i);
+        suppress = argument_string(check, "suppress");
+        fired = argument_boolean(check, "fired", FALSE);
+        g_string_append_printf(out, "%s",
+                               argument_string(check, "result") != NULL
+                                   ? argument_string(check, "result") : "?");
+
+        if (fired)
+            g_string_append(out, "  fired");
+        else if (suppress != NULL)
+            g_string_append_printf(out, "  suppress: %s", suppress);
+
+        g_string_append_c(out, '\n');
+        append_condition_leaves(out, check);
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+static gchar *
+tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
+                  JsonObject *arguments, gboolean *is_error)
+{
+    ClawtConfig *config = tools_config(self);
+    const gchar *id = argument_string(arguments, "id");
+    JsonNode *when = NULL;
+    gboolean has_when;
+    ClawtRoutine *routine = NULL;
+    g_autofree gchar *why = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtCondition) tree = NULL;
+    g_autoptr(JsonNode) eval = NULL;
+
+    *is_error = TRUE;
+
+    if (self->routine_runner == NULL)
+        return g_strdup("Conditional routines are not checked from here.");
+
+    has_when = arguments != NULL && json_object_has_member(arguments, "when");
+
+    if (has_when) {
+        when = json_object_get_member(arguments, "when");
+        tree = clawt_condition_parse_json(when, "when", &error);
+
+        if (tree == NULL || !clawt_condition_validate(tree, "when", &error))
+            return g_strdup(error != NULL && error->message != NULL
+                            ? error->message : "when is not a condition");
+    }
+
+    if ((id == NULL || id[0] == '\0') && !has_when)
+        return g_strdup("id or when is required.");
+
+    if (id != NULL && id[0] != '\0') {
+        routine = visible_routine(config, agent_id, id, &why);
+
+        if (routine == NULL)
+            return g_steal_pointer(&why);
+
+        if (!has_when &&
+            g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                      "conditional") != 0)
+            return g_strdup_printf("%s is not a conditional routine.", id);
+
+        if (!has_when && !clawt_routine_has_key(routine, "when"))
+            return g_strdup_printf("%s has no condition.", id);
+    }
+
+    /*
+     * No agent override when the routine exists: the tree runs as that
+     * routine's own agent. The caller is the agent only for a tree that
+     * is not saved on a routine.
+     */
+    eval = clawt_routine_runner_test(self->routine_runner,
+                                     (id != NULL && id[0] != '\0') ? id : NULL,
+                                     has_when ? when : NULL,
+                                     routine != NULL ? NULL : agent_id,
+                                     &error);
+
+    if (eval == NULL)
+        return g_strdup(error != NULL && error->message != NULL
+                        ? error->message : "The check did not run.");
+
+    *is_error = FALSE;
+
+    return format_routine_test(json_node_get_object(eval));
+}
+
+static gchar *
+tool_routine_history(ClawtMcpTools *self, const gchar *agent_id,
+                     JsonObject *arguments, gboolean *is_error)
+{
+    ClawtConfig *config = tools_config(self);
+    const gchar *id = argument_string(arguments, "id");
+    ClawtRoutine *routine;
+    g_autofree gchar *why = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    gint64 limit = 0;
+
+    *is_error = TRUE;
+
+    if (self->routine_runner == NULL)
+        return g_strdup("Conditional routines are not checked from here.");
+
+    routine = visible_routine(config, agent_id, id, &why);
+
+    if (routine == NULL)
+        return g_steal_pointer(&why);
+
+    if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                  "conditional") != 0)
+        return g_strdup_printf("%s is not a conditional routine.", id);
+
+    if (arguments != NULL && json_object_has_member(arguments, "limit")) {
+        if (json_node_get_value_type(json_object_get_member(arguments,
+                                                            "limit")) !=
+            G_TYPE_INT64)
+            return g_strdup("limit is a number of checks.");
+
+        limit = json_object_get_int_member(arguments, "limit");
+
+        if (limit < 0)
+            return g_strdup("limit cannot be negative.");
+    }
+
+    reply = clawt_routine_runner_history(self->routine_runner, id,
+                                         (guint)limit);
+
+    if (reply == NULL)
+        return g_strdup("The check log could not be read.");
+
+    *is_error = FALSE;
+
+    return format_routine_history(json_node_get_object(reply));
 }
 
 
@@ -11807,6 +12311,10 @@ tools_call_run(ClawtMcpTools *self,
         text = tool_routine_update(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_routine_remove") == 0)
         text = tool_routine_remove(self, agent_id, arguments, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_routine_test") == 0)
+        text = tool_routine_test(self, agent_id, arguments, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_routine_history") == 0)
+        text = tool_routine_history(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_task_list") == 0)
         text = tool_task_list(self, agent_id, arguments);
     else if (g_strcmp0(tool_name, "clawtilla_task_status") == 0)

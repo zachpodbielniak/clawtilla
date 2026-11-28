@@ -509,6 +509,19 @@ void clawt_mcp_tools_set_routine_func(ClawtMcpTools       *self,
                                       GDestroyNotify       destroy);
 
 /**
+ * clawt_mcp_tools_set_routine_runner:
+ * @self: a #ClawtMcpTools
+ * @runner: (nullable) (transfer none): the daemon's routine runner
+ *
+ * Where clawtilla_routine_test and clawtilla_routine_history evaluate
+ * and read. Not referenced: the runner outlives the tools, and is
+ * cleared here before the runner is released. Unset, those two tools
+ * are offered to nobody.
+ */
+void clawt_mcp_tools_set_routine_runner(ClawtMcpTools      *self,
+                                        ClawtRoutineRunner *runner);
+
+/**
  * clawt_mcp_tools_set_browsers:
  * @self: a #ClawtMcpTools
  * @browsers: (nullable): the daemon's browser sessions

@@ -4585,7 +4585,10 @@ fake_routine(const gchar *verb, const gchar *id, JsonObject *payload,
         JsonNode *node = json_object_get_member(payload, key);
         GType type = json_node_get_value_type(node);
 
-        if (type == G_TYPE_BOOLEAN)
+        if (JSON_NODE_HOLDS_OBJECT(node) || JSON_NODE_HOLDS_ARRAY(node)) {
+            /* Same path as clawt_daemon_routine_save() for routines.when. */
+            clawt_routine_set_json(routine, key, node);
+        } else if (type == G_TYPE_BOOLEAN)
             clawt_routine_set_boolean(routine, key,
                                       json_node_get_boolean(node));
         else if (type == G_TYPE_INT64)
@@ -4868,6 +4871,255 @@ test_what_an_agent_may_set_is_a_routine_field(void)
     }
 
     fixture_teardown(&fixture);
+}
+
+static const gchar *
+conditional_probe_run(const gchar *routine_id, const gchar *agent_id,
+                      const gchar *prompt, gboolean by_hand,
+                      gpointer user_data, GError **error)
+{
+    gint *wakes = user_data;
+
+    (void)routine_id;
+    (void)agent_id;
+    (void)prompt;
+    (void)by_hand;
+    (void)error;
+
+    (*wakes)++;
+
+    return "task-probe";
+}
+
+static gboolean
+conditional_probe_command(const gchar *agent_id, const gchar *const *argv,
+                          guint timeout_seconds, GCancellable *cancellable,
+                          gint *out_exit, gchar **out_stdout,
+                          gpointer user_data, GError **error)
+{
+    gint *commands = user_data;
+
+    (void)agent_id;
+    (void)argv;
+    (void)timeout_seconds;
+    (void)cancellable;
+    (void)error;
+
+    (*commands)++;
+    *out_exit = 0;
+    *out_stdout = g_strdup("");
+
+    return TRUE;
+}
+
+static void
+test_a_condition_round_trips_and_a_bad_tree_names_its_path(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) updated = NULL;
+    g_autoptr(JsonNode) bad = NULL;
+    g_autoptr(JsonNode) when = NULL;
+    gboolean is_error = FALSE;
+    const gchar *text;
+    ClawtRoutine *routine;
+    JsonObject *tree;
+
+    schedule_fixture(&fixture, NULL);
+
+    added = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
+        "{\"id\":\"gate\",\"instructions\":\"Look\","
+        "\"kind\":\"conditional\",\"every\":\"30m\","
+        "\"fire\":\"while_true\",\"cooldown\":\"1h\","
+        "\"max_runs_per_day\":3,\"once\":true,"
+        "\"expires\":\"2026-12-01\","
+        "\"when\":{\"kind\":\"command\",\"command\":\"echo\"}}");
+    text = response_text(added, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(text);
+
+    routine = clawt_config_get_routine(fixture.config, "gate");
+    g_assert_nonnull(routine);
+    g_assert_cmpstr(clawt_routine_get_string(routine, "agent"), ==, "hornbill");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "kind"), ==,
+                    "conditional");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "every"), ==, "30m");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "fire"), ==,
+                    "while_true");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "cooldown"), ==, "1h");
+    g_assert_cmpint(clawt_routine_get_int(routine, "max_runs_per_day"), ==, 3);
+    g_assert_true(clawt_routine_get_boolean(routine, "once"));
+    g_assert_cmpstr(clawt_routine_get_string(routine, "expires"), ==,
+                    "2026-12-01");
+
+    when = clawt_routine_get_json(routine, "when");
+    g_assert_nonnull(when);
+    tree = json_node_get_object(when);
+    g_assert_cmpstr(json_object_get_string_member(tree, "command"), ==,
+                    "echo");
+
+    updated = call_tool(&fixture, "hornbill", "clawtilla_routine_update",
+        "{\"id\":\"gate\",\"when\":{\"all\":[{\"kind\":\"command\","
+        "\"command\":\"echo\"}]}}");
+    response_text(updated, &is_error);
+    g_assert_false(is_error);
+
+    g_clear_pointer(&when, json_node_unref);
+    when = clawt_routine_get_json(
+        clawt_config_get_routine(fixture.config, "gate"), "when");
+    g_assert_true(json_object_has_member(json_node_get_object(when), "all"));
+
+    bad = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
+        "{\"id\":\"bad\",\"instructions\":\"x\",\"kind\":\"conditional\","
+        "\"every\":\"30m\",\"when\":{\"kind\":\"command\",\"command\":\"true\","
+        "\"stdout_matches\":\"[\"}}");
+    text = response_text(bad, &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, "when.stdout_matches"));
+    g_assert_null(clawt_config_get_routine(fixture.config, "bad"));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_routine_test_wakes_nobody_and_history_reads_the_log(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) tested = NULL;
+    g_autoptr(JsonNode) before = NULL;
+    g_autoptr(JsonNode) after = NULL;
+    g_autoptr(JsonNode) checked = NULL;
+    g_autoptr(ClawtRoutineRunner) runner = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    g_autofree gchar *state = NULL;
+    gboolean is_error = TRUE;
+    const gchar *text;
+    gint wakes = 0;
+    gint commands = 0;
+
+    schedule_fixture(&fixture, NULL);
+    added = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
+        "{\"id\":\"gate\",\"instructions\":\"Look\","
+        "\"kind\":\"conditional\",\"every\":\"30m\","
+        "\"when\":{\"kind\":\"command\",\"command\":\"echo\"}}");
+    response_text(added, &is_error);
+    g_assert_false(is_error);
+
+    state = g_build_filename(fixture.dir, "routines.yaml", NULL);
+    runner = clawt_routine_runner_new(fixture.config, state);
+    clawt_routine_runner_set_run_func(runner, conditional_probe_run, &wakes);
+    clawt_routine_runner_set_command(runner, conditional_probe_command,
+                                     &commands);
+    clawt_mcp_tools_set_routine_runner(fixture.tools, runner);
+
+    tested = call_tool(&fixture, "hornbill", "clawtilla_routine_test",
+                       "{\"id\":\"gate\"}");
+    text = response_text(tested, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(strstr(text, "result: true"));
+    g_assert_nonnull(strstr(text, "fired: false"));
+    g_assert_nonnull(strstr(text, "woke nobody"));
+    g_assert_cmpint(wakes, ==, 0);
+    g_assert_cmpint(commands, >, 0);
+    g_assert_null(fixture.last_body);
+
+    tasks = clawt_task_manager_list(fixture.tasks, NULL, TRUE);
+    g_assert_cmpuint(tasks->len, ==, 0);
+
+    before = call_tool(&fixture, "hornbill", "clawtilla_routine_history",
+                       "{\"id\":\"gate\"}");
+    text = response_text(before, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(strstr(text, "no checks"));
+
+    checked = clawt_routine_runner_check_now(runner, "gate", NULL);
+    g_assert_nonnull(checked);
+    g_assert_cmpint(wakes, ==, 1);
+
+    after = call_tool(&fixture, "hornbill", "clawtilla_routine_history",
+                      "{\"id\":\"gate\"}");
+    text = response_text(after, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(strstr(text, "fired"));
+
+    clawt_mcp_tools_set_routine_runner(fixture.tools, NULL);
+    fixture_teardown(&fixture);
+}
+
+static void
+test_every_is_held_to_the_schedule_floor(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) too_soon = NULL;
+    g_autoptr(JsonNode) accepted = NULL;
+    gboolean is_error = FALSE;
+    const gchar *text;
+
+    schedule_fixture(&fixture, NULL);
+
+    too_soon = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
+        "{\"id\":\"fast\",\"instructions\":\"x\",\"kind\":\"conditional\","
+        "\"every\":\"5m\",\"when\":{\"kind\":\"command\",\"command\":\"true\"}}");
+    text = response_text(too_soon, &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, "schedule_min_minutes"));
+    g_assert_null(clawt_config_get_routine(fixture.config, "fast"));
+
+    accepted = call_tool(&fixture, "hornbill", "clawtilla_routine_add",
+        "{\"id\":\"slow\",\"instructions\":\"x\",\"kind\":\"conditional\","
+        "\"every\":\"30m\",\"when\":{\"kind\":\"command\",\"command\":\"true\"}}");
+    response_text(accepted, &is_error);
+    g_assert_false(is_error);
+    g_assert_cmpstr(clawt_routine_get_string(
+                        clawt_config_get_routine(fixture.config, "slow"),
+                        "every"), ==, "30m");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_routine_test_is_offered_without_the_schedule_grant(void)
+{
+    Fixture fixture = { 0 };
+    Fixture quiet = { 0 };
+    g_autoptr(ClawtRoutineRunner) runner = NULL;
+    g_autoptr(ClawtRoutineRunner) quiet_runner = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *quiet_state = NULL;
+
+    schedule_fixture(&fixture, NULL);
+    g_assert_false(clawt_mcp_tools_is_permitted(fixture.tools, "hornbill",
+                                                "clawtilla_routine_test"));
+    g_assert_false(clawt_mcp_tools_is_permitted(fixture.tools, "hornbill",
+                                                "clawtilla_routine_history"));
+
+    state = g_build_filename(fixture.dir, "routines.yaml", NULL);
+    runner = clawt_routine_runner_new(fixture.config, state);
+    clawt_mcp_tools_set_routine_runner(fixture.tools, runner);
+    g_assert_true(clawt_mcp_tools_is_permitted(fixture.tools, "hornbill",
+                                               "clawtilla_routine_test"));
+    g_assert_true(clawt_mcp_tools_is_permitted(fixture.tools, "hornbill",
+                                               "clawtilla_routine_history"));
+    g_assert_true(clawt_mcp_tools_is_permitted(fixture.tools, "hornbill",
+                                               "clawtilla_routine_add"));
+    clawt_mcp_tools_set_routine_runner(fixture.tools, NULL);
+    fixture_teardown(&fixture);
+
+    schedule_fixture(&quiet, "    tools:\n      schedule: false\n");
+    quiet_state = g_build_filename(quiet.dir, "routines.yaml", NULL);
+    quiet_runner = clawt_routine_runner_new(quiet.config, quiet_state);
+    clawt_mcp_tools_set_routine_runner(quiet.tools, quiet_runner);
+    g_assert_false(clawt_mcp_tools_is_permitted(quiet.tools, "hornbill",
+                                                "clawtilla_routine_add"));
+    g_assert_true(clawt_mcp_tools_is_permitted(quiet.tools, "hornbill",
+                                               "clawtilla_routine_list"));
+    g_assert_true(clawt_mcp_tools_is_permitted(quiet.tools, "hornbill",
+                                               "clawtilla_routine_test"));
+    g_assert_true(clawt_mcp_tools_is_permitted(quiet.tools, "hornbill",
+                                               "clawtilla_routine_history"));
+    clawt_mcp_tools_set_routine_runner(quiet.tools, NULL);
+    fixture_teardown(&quiet);
 }
 
 /* ── Quoted text cannot speak as clawtilla ──────────────────────── */
@@ -5192,6 +5444,14 @@ main(int argc, char *argv[])
                     test_the_list_shows_only_its_own);
     g_test_add_func("/mcp-tools/routines/fields-are-routine-keys",
                     test_what_an_agent_may_set_is_a_routine_field);
+    g_test_add_func("/mcp-tools/routines/condition-round-trip",
+                    test_a_condition_round_trips_and_a_bad_tree_names_its_path);
+    g_test_add_func("/mcp-tools/routines/test-wakes-nobody",
+                    test_routine_test_wakes_nobody_and_history_reads_the_log);
+    g_test_add_func("/mcp-tools/routines/every-floor",
+                    test_every_is_held_to_the_schedule_floor);
+    g_test_add_func("/mcp-tools/routines/test-offered-without-schedule",
+                    test_routine_test_is_offered_without_the_schedule_grant);
     g_test_add_func("/mcp-tools/exec-timeout-is-bounded",
                     test_the_exec_timeout_is_bounded);
     g_test_add_func("/mcp-tools/quoted-text-cannot-speak-as-clawtilla",

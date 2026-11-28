@@ -6046,6 +6046,15 @@ release_components(ClawtDaemon *self)
     if (self->routines != NULL)
         clawt_routine_runner_stop(self->routines);
 
+    /*
+     * The tools hold the runner unowned. Drop that before the runner
+     * itself, while the tools object is still alive (it is released
+     * further down). A call that arrived during teardown then sees no
+     * runner rather than a freed one.
+     */
+    if (self->mcp_tools != NULL)
+        clawt_mcp_tools_set_routine_runner(self->mcp_tools, NULL);
+
     g_clear_object(&self->routines);
 
     /*
@@ -8228,6 +8237,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_mcp_tools_set_routine_func(self->mcp_tools,
                                      clawt_daemon_routine_for_tools, self,
                                      NULL);
+    clawt_mcp_tools_set_routine_runner(self->mcp_tools, self->routines);
     clawt_mcp_tools_set_ask_decision_func(self->mcp_tools,
                                           file_decision_for_tools, self,
                                           NULL);
