@@ -1073,6 +1073,326 @@ eval_usage(
 	}
 }
 
+/* ── integration and connector ───────────────────────────────────── */
+
+static const gchar *const INTEGRATION_FIELDS[] = {
+	"kind", "for", "integration", "agent", "state", NULL
+};
+
+static const gchar *const CONNECTOR_FIELDS[] = {
+	"kind", "for", "connector", "agent", "state", "expires_within", NULL
+};
+
+/* A string field that must be one of @allowed, when present. */
+static gboolean
+one_of(
+	JsonObject          *fields,
+	const gchar         *key,
+	const gchar         *path,
+	const gchar *const  *allowed,
+	const gchar         *say,
+	gboolean             required,
+	GError             **error
+){
+	g_autoptr(GError) local = NULL;
+	const gchar *text;
+
+	if (!json_object_has_member(fields, key)) {
+		if (!required)
+			return TRUE;
+
+		clawt_condition_leaf_fail(error, path, key, "is required");
+		return FALSE;
+	}
+
+	text = clawt_condition_leaf_need_string(fields, key, path, &local);
+
+	if (text == NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (!in_list(text, allowed)) {
+		clawt_condition_leaf_fail(error, path, key, say);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * `integration` names an instance or a binding (or a type, for an
+ * agent's own inline block); `state` is active or inactive; `agent`
+ * looks at another agent's, which is a fleet read.
+ */
+static gboolean
+valid_integration(
+	JsonObject   *fields,
+	const gchar  *path,
+	GError      **error
+){
+	static const gchar *const states[] = { "active", "inactive", NULL };
+	g_autoptr(GError) local = NULL;
+
+	if (!clawt_condition_leaf_known(fields, path, INTEGRATION_FIELDS, error))
+		return FALSE;
+
+	if (clawt_condition_leaf_need_string(fields, "integration", path,
+	                                     error) == NULL)
+		return FALSE;
+
+	clawt_condition_leaf_opt_string(fields, "agent", path, &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	return one_of(fields, "state", path, states,
+	              "must be active or inactive", TRUE, error);
+}
+
+/*
+ * `connector` names one of the agent's connectors; `state` is
+ * connected, disconnected or expired, and/or `expires_within` is a
+ * duration.  At least one of the two.
+ */
+static gboolean
+valid_connector(
+	JsonObject   *fields,
+	const gchar  *path,
+	GError      **error
+){
+	static const gchar *const states[] = {
+		"connected", "disconnected", "expired", NULL
+	};
+	g_autoptr(GError) local = NULL;
+	const gchar *within;
+
+	if (!clawt_condition_leaf_known(fields, path, CONNECTOR_FIELDS, error))
+		return FALSE;
+
+	if (clawt_condition_leaf_need_string(fields, "connector", path,
+	                                     error) == NULL)
+		return FALSE;
+
+	clawt_condition_leaf_opt_string(fields, "agent", path, &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (!one_of(fields, "state", path, states,
+	            "must be connected, disconnected or expired", FALSE, error))
+		return FALSE;
+
+	within = clawt_condition_leaf_opt_string(fields, "expires_within", path,
+	                                         &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	if (within != NULL) {
+		gint64 seconds = 0;
+
+		if (!clawt_condition_parse_duration(within, &seconds, NULL) ||
+		    seconds < 1) {
+			clawt_condition_leaf_fail(error, path, "expires_within",
+			                          "must be a duration (7d, 12h)");
+			return FALSE;
+		}
+	}
+
+	if (!json_object_has_member(fields, "state") && within == NULL) {
+		clawt_condition_leaf_fail(error, path, "state",
+		                          "give state, expires_within, or both");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * The fleet gate both leaves share: looking at your own is yours;
+ * looking at another agent's goes through the same check every other
+ * fleet read does.
+ */
+static gboolean
+own_or_fleet(
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	JsonObject             *out_leaf
+){
+	g_autoptr(GError) error = NULL;
+
+	if (clawt_condition_leaf_same_agent(fields, ctx) ||
+	    clawt_condition_context_may_fleet(ctx, &error))
+		return TRUE;
+
+	clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+	                         error != NULL ? error->message
+	                                       : "that is a fleet read",
+	                         NULL);
+	return FALSE;
+}
+
+static gboolean
+fact_flag(
+	JsonObject  *fact,
+	const gchar *key
+){
+	return json_object_has_member(fact, key) &&
+	       json_object_get_boolean_member(fact, key);
+}
+
+/*
+ * active is the integration reaching the agent and switched on.  A name
+ * that is nowhere in the fleet is ERROR, not inactive: a typo must not
+ * read as a fact about an integration.
+ */
+static void
+eval_integration(
+	ClawtConditionContext *ctx,
+	JsonObject            *fields,
+	const gchar           *path,
+	JsonObject            *prior,
+	JsonObject            *out_leaf,
+	JsonObject            *out_prior
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) fact = NULL;
+	const gchar *wanted = json_object_get_string_member(fields, "state");
+	JsonObject *value;
+	gboolean active;
+
+	(void)path;
+	(void)prior;
+	(void)out_prior;
+
+	if (!own_or_fleet(ctx, fields, out_leaf))
+		return;
+
+	fact = clawt_condition_leaf_ask(ctx, "integration", fields, &error);
+
+	if (fact == NULL) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         error != NULL ? error->message
+		                                       : "the integration was not "
+		                                         "read",
+		                         NULL);
+		return;
+	}
+
+	if (!fact_flag(fact, "exists")) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         "there is no integration by that name",
+		                         NULL);
+		return;
+	}
+
+	active = fact_flag(fact, "bound") && fact_flag(fact, "enabled");
+	value = json_object_new();
+	json_object_set_string_member(value, "state",
+	                              active ? "active" : "inactive");
+	clawt_condition_leaf_set(out_leaf,
+	                         (g_strcmp0(wanted, "active") == 0) == active
+	                             ? CLAWT_CONDITION_TRUE
+	                             : CLAWT_CONDITION_FALSE,
+	                         NULL, value);
+}
+
+/*
+ * connected is a token the connector can use now; expired is one past
+ * its expiry with nothing to renew it; disconnected is no token, or a
+ * connector switched off.  expires_within holds for a token that will
+ * stop working within the window, or already has: one that renews
+ * itself never does (clawt_connector_state() reads it the same way).
+ * With both fields, both must hold.
+ */
+static void
+eval_connector(
+	ClawtConditionContext *ctx,
+	JsonObject            *fields,
+	const gchar           *path,
+	JsonObject            *prior,
+	JsonObject            *out_leaf,
+	JsonObject            *out_prior
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) fact = NULL;
+	JsonObject *value;
+	const gchar *state;
+	gint64 now = clawt_condition_context_get_now(ctx) / G_USEC_PER_SEC;
+	gint64 expires_at = 0;
+	gboolean renewable;
+	gboolean holds = TRUE;
+
+	(void)path;
+	(void)prior;
+	(void)out_prior;
+
+	if (!own_or_fleet(ctx, fields, out_leaf))
+		return;
+
+	fact = clawt_condition_leaf_ask(ctx, "connector", fields, &error);
+
+	if (fact == NULL) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         error != NULL ? error->message
+		                                       : "the connector was not read",
+		                         NULL);
+		return;
+	}
+
+	if (!fact_flag(fact, "exists")) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         "there is no connector by that name", NULL);
+		return;
+	}
+
+	if (json_object_has_member(fact, "expires_at"))
+		expires_at = json_object_get_int_member(fact, "expires_at");
+
+	renewable = fact_flag(fact, "renewable");
+
+	if (!fact_flag(fact, "bound") || !fact_flag(fact, "enabled") ||
+	    !fact_flag(fact, "connected"))
+		state = "disconnected";
+	else if (clawt_connector_state(TRUE, expires_at, renewable, now) ==
+	         CLAWT_CONNECTOR_EXPIRED)
+		state = "expired";
+	else
+		state = "connected";
+
+	if (json_object_has_member(fields, "state"))
+		holds = g_strcmp0(json_object_get_string_member(fields, "state"),
+		                  state) == 0;
+
+	if (json_object_has_member(fields, "expires_within")) {
+		gint64 window = 0;
+
+		clawt_condition_parse_duration(
+			json_object_get_string_member(fields, "expires_within"),
+			&window, NULL);
+
+		if (g_strcmp0(state, "disconnected") == 0 || expires_at <= 0 ||
+		    renewable || expires_at - now > window)
+			holds = FALSE;
+	}
+
+	value = json_object_new();
+	json_object_set_string_member(value, "state", state);
+	json_object_set_int_member(value, "expires_at", expires_at);
+	json_object_set_boolean_member(value, "renewable", renewable);
+	clawt_condition_leaf_set(out_leaf,
+	                         holds ? CLAWT_CONDITION_TRUE
+	                               : CLAWT_CONDITION_FALSE,
+	                         NULL, value);
+}
+
 /* ── Registration ────────────────────────────────────────────────── */
 
 void
@@ -1081,7 +1401,9 @@ clawt_condition_register_service_leaves(void)
 	static const ClawtLeafOps rows[] = {
 		{ "crispy", TRUE, valid_crispy, eval_crispy },
 		{ "venture", TRUE, valid_venture, eval_venture },
-		{ "usage", TRUE, valid_usage, eval_usage }
+		{ "usage", TRUE, valid_usage, eval_usage },
+		{ "integration", TRUE, valid_integration, eval_integration },
+		{ "connector", TRUE, valid_connector, eval_connector }
 	};
 	guint i;
 

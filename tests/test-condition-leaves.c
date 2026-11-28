@@ -1261,6 +1261,202 @@ test_usage_spend_is_the_caps_figure(void)
 	clawt_test_remove_tree(dir);
 }
 
+
+/* ── integration and connector ───────────────────────────────────── */
+
+static void
+test_integration_validates(void)
+{
+	static const gchar *const refused[][2] = {
+		{ "kind: integration\nstate: active\n", "when.integration" },
+		{ "kind: integration\nintegration: phone\n", "when.state: is required" },
+		{ "kind: integration\nintegration: phone\nstate: running\n",
+		  "active or inactive" },
+		{ "kind: connector\nconnector: books\n",
+		  "give state, expires_within, or both" },
+		{ "kind: connector\nconnector: books\nstate: ready\n",
+		  "connected, disconnected or expired" },
+		{ "kind: connector\nconnector: books\nexpires_within: soon\n",
+		  "when.expires_within" },
+		{ "kind: connector\nconnector: books\nstate: connected\n"
+		  "token: x\n", "unknown field" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		GError *error = NULL;
+		JsonNode *node = eval_leaf(refused[i][0], NULL, NULL, TRUE, &error);
+
+		g_assert_null(node);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+
+		if (strstr(error->message, refused[i][1]) == NULL)
+			g_error("case %u: \"%s\" does not mention \"%s\"", i,
+			        error->message, refused[i][1]);
+
+		g_clear_error(&error);
+	}
+}
+
+static void
+test_integration_states(void)
+{
+	g_autoptr(JsonObject) on = facts_from(
+		"{\"integration\": {\"exists\": true, \"bound\": true, "
+		"\"enabled\": true}}");
+	g_autoptr(JsonObject) off = facts_from(
+		"{\"integration\": {\"exists\": true, \"bound\": true, "
+		"\"enabled\": false}}");
+	g_autoptr(JsonObject) elsewhere = facts_from(
+		"{\"integration\": {\"exists\": true, \"bound\": false, "
+		"\"enabled\": true}}");
+	g_autoptr(JsonObject) nowhere = facts_from(
+		"{\"integration\": {\"exists\": false}}");
+	GError *error = NULL;
+	JsonNode *node;
+
+	node = eval_leaf("kind: integration\nintegration: phone\nstate: active\n",
+	                 NULL, on, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: integration\nintegration: phone\n"
+	                 "state: inactive\n",
+	                 NULL, on, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: integration\nintegration: phone\n"
+	                 "state: inactive\n",
+	                 NULL, off, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: integration\nintegration: phone\n"
+	                 "state: inactive\n",
+	                 NULL, elsewhere, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+
+	/* a name nobody has is not "inactive" */
+	node = eval_leaf("kind: integration\nintegration: phnoe\n"
+	                 "state: inactive\n",
+	                 NULL, nowhere, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	json_node_unref(node);
+
+	/* your own is yours; somebody else's is a fleet read */
+	node = eval_leaf("kind: integration\nintegration: phone\n"
+	                 "agent: researcher\nstate: active\n",
+	                 NULL, on, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_leaf("kind: integration\nintegration: phone\n"
+	                 "agent: other\nstate: active\n",
+	                 NULL, on, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(leaf_error(node), "condition.fleet=allow"));
+	json_node_unref(node);
+
+	node = eval_leaf("kind: integration\nintegration: phone\n"
+	                 "agent: other\nstate: active\n",
+	                 NULL, on, TRUE, &error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	json_node_unref(node);
+}
+
+/* A connector fact whose token expires @in_seconds from now (0: never). */
+static JsonObject *
+connector_fact(
+	gboolean connected,
+	gboolean enabled,
+	gint64   in_seconds,
+	gboolean renewable
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	g_autofree gchar *json = g_strdup_printf(
+		"{\"connector\": {\"exists\": true, \"bound\": true, "
+		"\"enabled\": %s, \"connected\": %s, \"expires_at\": %"
+		G_GINT64_FORMAT ", \"renewable\": %s}}",
+		enabled ? "true" : "false", connected ? "true" : "false",
+		in_seconds != 0 ? now + in_seconds : (gint64)0,
+		renewable ? "true" : "false");
+
+	return facts_from(json);
+}
+
+static const gchar *
+connector_state(
+	JsonObject  *facts,
+	const gchar *yaml
+){
+	GError *error = NULL;
+	JsonNode *node = eval_leaf(yaml, NULL, facts, FALSE, &error);
+	static gchar answer[64];
+
+	g_assert_no_error(error);
+	g_snprintf(answer, sizeof(answer), "%s/%s", result_of(node),
+	           json_object_get_string_member(leaf_value(node), "state"));
+	json_node_unref(node);
+
+	return answer;
+}
+
+static void
+test_connector_states(void)
+{
+	static const gchar connected[] =
+		"kind: connector\nconnector: books\nstate: connected\n";
+	static const gchar week[] =
+		"kind: connector\nconnector: books\nexpires_within: 7d\n";
+	g_autoptr(JsonObject) forever = connector_fact(TRUE, TRUE, 0, FALSE);
+	g_autoptr(JsonObject) soon = connector_fact(TRUE, TRUE, 3 * 86400, FALSE);
+	g_autoptr(JsonObject) later = connector_fact(TRUE, TRUE, 30 * 86400,
+	                                             FALSE);
+	g_autoptr(JsonObject) renews = connector_fact(TRUE, TRUE, 3 * 86400,
+	                                              TRUE);
+	g_autoptr(JsonObject) gone = connector_fact(TRUE, TRUE, -3600, FALSE);
+	g_autoptr(JsonObject) unsigned_in = connector_fact(FALSE, TRUE, 0, FALSE);
+	g_autoptr(JsonObject) switched_off = connector_fact(TRUE, FALSE, 0, FALSE);
+	g_autoptr(JsonObject) nowhere = facts_from(
+		"{\"connector\": {\"exists\": false}}");
+	GError *error = NULL;
+	JsonNode *node;
+
+	g_assert_cmpstr(connector_state(forever, connected), ==, "true/connected");
+	g_assert_cmpstr(connector_state(forever, week), ==, "false/connected");
+	g_assert_cmpstr(connector_state(soon, connected), ==, "true/connected");
+	g_assert_cmpstr(connector_state(soon, week), ==, "true/connected");
+	g_assert_cmpstr(connector_state(later, week), ==, "false/connected");
+	/* a token that renews itself is not about to stop */
+	g_assert_cmpstr(connector_state(renews, week), ==, "false/connected");
+	g_assert_cmpstr(connector_state(gone, connected), ==, "false/expired");
+	g_assert_cmpstr(connector_state(gone, week), ==, "true/expired");
+	g_assert_cmpstr(connector_state(gone,
+	                                "kind: connector\nconnector: books\n"
+	                                "state: expired\n"),
+	                ==, "true/expired");
+	g_assert_cmpstr(connector_state(unsigned_in,
+	                                "kind: connector\nconnector: books\n"
+	                                "state: disconnected\n"),
+	                ==, "true/disconnected");
+	g_assert_cmpstr(connector_state(unsigned_in, week), ==,
+	                "false/disconnected");
+	g_assert_cmpstr(connector_state(switched_off, connected), ==,
+	                "false/disconnected");
+	/* both: both must hold */
+	g_assert_cmpstr(connector_state(soon,
+	                                "kind: connector\nconnector: books\n"
+	                                "state: connected\nexpires_within: 1d\n"),
+	                ==, "false/connected");
+
+	node = eval_leaf(connected, NULL, nowhere, FALSE, &error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	json_node_unref(node);
+}
+
 int
 main(
 	int    argc,
@@ -1296,6 +1492,12 @@ main(
 	                test_usage_is_a_fleet_read);
 	g_test_add_func("/condition-leaves/usage/spend",
 	                test_usage_spend_is_the_caps_figure);
+	g_test_add_func("/condition-leaves/integration/validates",
+	                test_integration_validates);
+	g_test_add_func("/condition-leaves/integration/states",
+	                test_integration_states);
+	g_test_add_func("/condition-leaves/connector/states",
+	                test_connector_states);
 
 	return g_test_run();
 }

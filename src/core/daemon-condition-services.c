@@ -478,6 +478,182 @@ query_usage(
 	               clawt_condition_context_get_now(ctx), read_usage, error);
 }
 
+/* ── integration and connector: what an agent has ────────────────── */
+
+/* The leaf's subject: its `agent`, or the routine's own. */
+static const gchar *
+subject_of(
+	JsonObject  *fields,
+	const gchar *agent_id
+){
+	const gchar *named = field_text(fields, "agent");
+
+	return (named != NULL && *named != '\0') ? named : agent_id;
+}
+
+/*
+ * The binding called @name among @agent's, by its name or (for an
+ * agent's own inline block) its type; of type @type_id when that is
+ * not %NULL.
+ */
+static ClawtIntegrationBinding *
+binding_named(
+	ClawtConfig *config,
+	const gchar *agent_id,
+	const gchar *name,
+	const gchar *type_id,
+	GError     **error
+){
+	ClawtAgentConfig *agent = clawt_config_get_agent(config, agent_id);
+	g_autoptr(GPtrArray) bindings = NULL;
+	guint i;
+
+	if (agent == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "there is no agent called %s",
+		            agent_id != NULL ? agent_id : "(none)");
+		return NULL;
+	}
+
+	bindings = clawt_integration_resolve_for_agent(config, agent);
+
+	for (i = 0; bindings != NULL && i < bindings->len; i++) {
+		ClawtIntegrationBinding *binding = g_ptr_array_index(bindings, i);
+		const gchar *type = clawt_integration_binding_get_info(binding)->id;
+
+		if (type_id != NULL && g_strcmp0(type, type_id) != 0)
+			continue;
+
+		if (g_strcmp0(clawt_integration_binding_get_name(binding),
+		              name) == 0 ||
+		    g_strcmp0(type, name) == 0)
+			return clawt_integration_binding_ref(binding);
+	}
+
+	return NULL;
+}
+
+/*
+ * On the main loop.  `exists` is whether anything in the fleet is called
+ * that, `bound` whether it reaches the subject, `enabled` whether its
+ * instance is switched on (an inline block is on by being there).
+ */
+static JsonObject *
+read_integration(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	const gchar *name = field_text(fields, "integration");
+	const gchar *subject = subject_of(fields, agent_id);
+	g_autoptr(ClawtIntegrationBinding) binding = NULL;
+	g_autoptr(GError) local = NULL;
+	ClawtIntegrationConfig *instance;
+	JsonObject *fact;
+
+	(void)now_us;
+
+	binding = binding_named(self->config, subject, name, NULL, &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+
+	instance = clawt_config_get_integration(self->config, name);
+	fact = json_object_new();
+	json_object_set_boolean_member(fact, "exists",
+	                               binding != NULL || instance != NULL);
+	json_object_set_boolean_member(fact, "bound", binding != NULL);
+	json_object_set_boolean_member(
+		fact, "enabled",
+		instance != NULL ? clawt_integration_config_get_enabled(instance)
+		                 : binding != NULL);
+	return fact;
+}
+
+/*
+ * On the main loop.  Everything about the credential except the
+ * credential, as connector.list reports it: whether a token is there,
+ * when it stops working, whether it can renew itself.
+ */
+static JsonObject *
+read_connector(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	const gchar *name = field_text(fields, "connector");
+	const gchar *subject = subject_of(fields, agent_id);
+	g_autoptr(ClawtIntegrationBinding) binding = NULL;
+	g_autoptr(ClawtOauthToken) token = NULL;
+	g_autoptr(GError) local = NULL;
+	ClawtIntegrationConfig *instance;
+	const gchar *token_file;
+	JsonObject *fact;
+
+	(void)now_us;
+
+	binding = binding_named(self->config, subject, name, "connector", &local);
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+
+	instance = clawt_config_get_integration(self->config, name);
+
+	if (instance != NULL &&
+	    g_strcmp0(clawt_integration_config_get_type_id(instance),
+	              "connector") != 0)
+		instance = NULL;
+
+	fact = json_object_new();
+	json_object_set_boolean_member(fact, "exists",
+	                               binding != NULL || instance != NULL);
+	json_object_set_boolean_member(fact, "bound", binding != NULL);
+	json_object_set_boolean_member(
+		fact, "enabled",
+		instance != NULL ? clawt_integration_config_get_enabled(instance)
+		                 : binding != NULL);
+
+	token_file = (binding != NULL)
+	             ? clawt_integration_binding_get_string(binding, "token_file")
+	             : NULL;
+	token = (token_file != NULL) ? clawt_oauth_token_load(token_file, NULL)
+	                             : NULL;
+
+	json_object_set_boolean_member(fact, "connected",
+	                               token != NULL &&
+	                               token->access_token != NULL &&
+	                               *token->access_token != '\0');
+	json_object_set_int_member(fact, "expires_at",
+	                           token != NULL ? token->expires_at : 0);
+	json_object_set_boolean_member(fact, "renewable",
+	                               token != NULL &&
+	                               token->refresh_token != NULL);
+	return fact;
+}
+
+static JsonObject *
+query_integration(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	const gchar            *kind,
+	JsonObject             *fields,
+	GError                **error
+){
+	return on_main(self, clawt_condition_context_get_agent(ctx), fields,
+	               clawt_condition_context_get_now(ctx),
+	               g_strcmp0(kind, "connector") == 0 ? read_connector
+	                                                 : read_integration,
+	               error);
+}
+
 /* ── The way in ──────────────────────────────────────────────────── */
 
 gboolean
@@ -490,6 +666,12 @@ clawt_daemon_condition_service_query(
 	GError                **error
 ){
 	*out_fact = NULL;
+
+	if (g_strcmp0(kind, "integration") == 0 ||
+	    g_strcmp0(kind, "connector") == 0) {
+		*out_fact = query_integration(self, ctx, kind, fields, error);
+		return TRUE;
+	}
 
 	if (g_strcmp0(kind, "usage") == 0) {
 		*out_fact = query_usage(self, ctx, fields, error);

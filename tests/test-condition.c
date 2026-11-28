@@ -524,8 +524,6 @@ static void
 test_stubs_are_accepted_and_answer_error(void)
 {
 	const ClawtLeafOps *ops;
-	GError *error = NULL;
-	JsonNode *node;
 
 	ops = clawt_condition_leaf_lookup("command");
 	g_assert_nonnull(ops);
@@ -538,18 +536,15 @@ test_stubs_are_accepted_and_answer_error(void)
 	ops = clawt_condition_leaf_lookup("usage");
 	g_assert_true(ops->available);
 	ops = clawt_condition_leaf_lookup("integration");
-	g_assert_false(ops->available);
+	g_assert_true(ops->available);
 	ops = clawt_condition_leaf_lookup("connector");
-	g_assert_false(ops->available);
+	g_assert_true(ops->available);
 	g_assert_null(clawt_condition_leaf_lookup("no-such-leaf"));
 
-	node = eval_tree("kind: integration\n", NULL, NULL, NULL, 0, FALSE, &error);
-	g_assert_no_error(error);
-	g_assert_cmpstr(result_text(node), ==, "error");
-	g_assert_nonnull(strstr(
-		json_object_get_string_member(json_node_get_object(node), "error"),
-		"not available yet"));
-	json_node_unref(node);
+	/*
+	 * Every stub has been replaced (clawt-condition-leaves.c), so no kind
+	 * the schema accepts answers "not available yet" any more.
+	 */
 }
 
 static void
