@@ -670,7 +670,8 @@ ask(ClawtConditionContext *ctx, const gchar *kind, JsonObject *fields,
 
 static gboolean
 run_argv(ClawtConditionContext *ctx, const gchar *const *argv, guint timeout,
-         gint *out_exit, gchar **out_stdout, GError **error)
+         gboolean already_wrapped, gint *out_exit, gchar **out_stdout,
+         GError **error)
 {
 	if (ctx->command == NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
@@ -678,8 +679,9 @@ run_argv(ClawtConditionContext *ctx, const gchar *const *argv, guint timeout,
 		return FALSE;
 	}
 
-	return ctx->command(ctx->agent_id, argv, timeout, ctx->cancellable,
-	                    out_exit, out_stdout, ctx->command_data, error);
+	return ctx->command(ctx->agent_id, argv, timeout, already_wrapped,
+	                    ctx->cancellable, out_exit, out_stdout,
+	                    ctx->command_data, error);
 }
 
 static gboolean
@@ -921,7 +923,7 @@ eval_command(ClawtConditionContext *ctx, JsonObject *fields,
 
 	if (!g_shell_parse_argv(command, NULL, &argv, &error) ||
 	    !run_argv(ctx, (const gchar *const *)argv, timeout_of(fields),
-	              &exit_status, &stdout_text, &error)) {
+	              FALSE, &exit_status, &stdout_text, &error)) {
 		leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
 		         error != NULL ? error->message : "the command did not run",
 		         NULL);
@@ -984,7 +986,7 @@ eval_script(ClawtConditionContext *ctx, JsonObject *fields,
 	g_ptr_array_add(argv, NULL);
 
 	if (!run_argv(ctx, (const gchar *const *)argv->pdata, timeout_of(fields),
-	              &exit_status, &stdout_text, &error)) {
+	              FALSE, &exit_status, &stdout_text, &error)) {
 		leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
 		         error != NULL ? error->message : "the script did not run",
 		         NULL);
@@ -2982,10 +2984,11 @@ clawt_condition_leaf_ask(ClawtConditionContext *ctx, const gchar *kind,
 
 gboolean
 clawt_condition_leaf_run(ClawtConditionContext *ctx, const gchar *const *argv,
-                         guint timeout, gint *out_exit, gchar **out_stdout,
-                         GError **error)
+                         guint timeout, gboolean already_wrapped,
+                         gint *out_exit, gchar **out_stdout, GError **error)
 {
-	return run_argv(ctx, argv, timeout, out_exit, out_stdout, error);
+	return run_argv(ctx, argv, timeout, already_wrapped, out_exit,
+	                out_stdout, error);
 }
 
 gboolean

@@ -140,6 +140,7 @@ JsonObject *clawt_condition_leaf_ask(ClawtConditionContext  *ctx,
 gboolean clawt_condition_leaf_run(ClawtConditionContext  *ctx,
                                   const gchar *const     *argv,
                                   guint                   timeout,
+                                  gboolean                already_wrapped,
                                   gint                   *out_exit,
                                   gchar                 **out_stdout,
                                   GError                **error);

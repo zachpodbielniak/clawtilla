@@ -49,6 +49,7 @@ run_cmd(
 	const gchar        *agent_id,
 	const gchar *const *argv,
 	guint               timeout_seconds,
+	gboolean            already_wrapped,
 	GCancellable       *cancellable,
 	gint               *out_exit,
 	gchar             **out_stdout,
@@ -59,6 +60,7 @@ run_cmd(
 	const gchar *argv0;
 
 	(void)timeout_seconds;
+	(void)already_wrapped;
 	(void)cancellable;
 
 	argv0 = (argv != NULL && argv[0] != NULL) ? argv[0] : "";
@@ -206,6 +208,7 @@ fix_command(
 	const gchar        *agent_id,
 	const gchar *const *argv,
 	guint               timeout_seconds,
+	gboolean            already_wrapped,
 	GCancellable       *cancellable,
 	gint               *out_exit,
 	gchar             **out_stdout,
@@ -216,6 +219,7 @@ fix_command(
 	const gchar *argv0;
 
 	(void)timeout_seconds;
+	(void)already_wrapped;
 	(void)cancellable;
 
 	argv0 = (argv != NULL && argv[0] != NULL) ? argv[0] : "";

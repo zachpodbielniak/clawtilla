@@ -4893,15 +4893,17 @@ conditional_probe_run(const gchar *routine_id, const gchar *agent_id,
 
 static gboolean
 conditional_probe_command(const gchar *agent_id, const gchar *const *argv,
-                          guint timeout_seconds, GCancellable *cancellable,
-                          gint *out_exit, gchar **out_stdout,
-                          gpointer user_data, GError **error)
+                          guint timeout_seconds, gboolean already_wrapped,
+                          GCancellable *cancellable, gint *out_exit,
+                          gchar **out_stdout, gpointer user_data,
+                          GError **error)
 {
     gint *commands = user_data;
 
     (void)agent_id;
     (void)argv;
     (void)timeout_seconds;
+    (void)already_wrapped;
     (void)cancellable;
     (void)error;
 

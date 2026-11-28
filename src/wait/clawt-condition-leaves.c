@@ -355,10 +355,15 @@ eval_crispy(
 
 	argv = crispy_argv(fields, timeout);
 
+	/*
+	 * TRUE: crispy_argv() already built timeout --kill-after.  The
+	 * daemon must not put a second one round it.
+	 */
 	if (!clawt_condition_leaf_run(ctx, (const gchar *const *)argv->pdata,
 	                              timeout + CRISPY_KILL_AFTER_SECONDS +
 	                                  CRISPY_EXEC_SLACK_SECONDS,
-	                              &exit_status, &stdout_text, &error)) {
+	                              TRUE, &exit_status, &stdout_text,
+	                              &error)) {
 		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
 		                         error != NULL ? error->message
 		                                       : "crispy did not run",

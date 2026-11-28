@@ -1389,12 +1389,39 @@ test_routine_test_survives_shutdown(void)
 /* ── command and script_file on a pod computer (G3a) ─────────────── */
 
 /*
+ * The sniff used to see argv[0] == timeout and skip the outer wrap.
+ * A command leaf whose command is itself `timeout --kill-after=86400`
+ * must still get the outer timeout.  Crispy is the one caller that
+ * says it is already wrapped, and that case is the next test.
+ */
+static void
+test_a_timeout_command_still_gets_the_outer_wrap(void)
+{
+	static const gchar *const argv[] = {
+		"timeout", "--kill-after=86400", "86400", "sleep", "86400", NULL
+	};
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
+	guint deadline = 0;
+	gboolean added = FALSE;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, FALSE, 30,
+	                                           &deadline, &added);
+	g_assert_true(added);
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "timeout");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 1), ==, "--kill-after=2");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 3), ==, "timeout");
+	g_assert_cmpstr(g_ptr_array_index(wrapped, 4), ==, "--kill-after=86400");
+	g_assert_cmpuint(deadline, ==, 30 + 2 + 10);
+}
+
+/*
  * A container's or a distrobox's exec runs to completion; the daemon's
  * deadline only stops waiting.  So on those two the argv is wrapped in
  * timeout --kill-after=2 N, and the daemon waits N + 12 seconds.  A host
- * computer kills its own child and runs the argv as it stands.  An argv
- * that already carries its own timeout (the crispy leaf's) is not
- * wrapped twice.
+ * computer kills its own child and runs the argv as it stands.  Crispy
+ * passes already-wrapped and is not wrapped twice.
  */
 static void
 test_pod_commands_are_killed_on_the_computer(void)
@@ -1412,8 +1439,8 @@ test_pod_commands_are_killed_on_the_computer(void)
 	gboolean added = FALSE;
 
 	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
-	wrapped = clawt_daemon_condition_exec_argv(pod, argv, 30, &deadline,
-	                                           &added);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, FALSE, 30,
+	                                           &deadline, &added);
 	g_assert_true(added);
 	g_assert_cmpuint(deadline, ==, 30 + 2 + 10);
 	g_assert_cmpuint(wrapped->len, ==, 6);
@@ -1425,8 +1452,8 @@ test_pod_commands_are_killed_on_the_computer(void)
 	g_assert_null(g_ptr_array_index(wrapped, 5));
 	g_clear_pointer(&wrapped, g_ptr_array_unref);
 
-	wrapped = clawt_daemon_condition_exec_argv(pod, crispy, 32, &deadline,
-	                                           &added);
+	wrapped = clawt_daemon_condition_exec_argv(pod, crispy, TRUE, 32,
+	                                           &deadline, &added);
 	g_assert_false(added);
 	g_assert_cmpuint(deadline, ==, 32);
 	g_assert_cmpstr(g_ptr_array_index(wrapped, 0), ==, "timeout");
@@ -1436,8 +1463,8 @@ test_pod_commands_are_killed_on_the_computer(void)
 	dir = g_dir_make_tmp("clawt-cond-pod-XXXXXX", NULL);
 	sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, dir);
 	host = clawt_host_computer_new("scribe", sandbox);
-	wrapped = clawt_daemon_condition_exec_argv(host, argv, 30, &deadline,
-	                                           &added);
+	wrapped = clawt_daemon_condition_exec_argv(host, argv, FALSE, 30,
+	                                           &deadline, &added);
 	g_assert_false(added);
 	g_assert_cmpuint(deadline, ==, 30);
 	g_assert_cmpuint(wrapped->len, ==, 3);
@@ -1483,8 +1510,8 @@ test_the_wrapped_command_is_really_gone(void)
 	argv[2] = NULL;
 
 	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
-	wrapped = clawt_daemon_condition_exec_argv(pod, argv, 2, &deadline,
-	                                           &added);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, FALSE, 2,
+	                                           &deadline, &added);
 	g_assert_true(added);
 
 	dir = g_dir_make_tmp("clawt-cond-kill-XXXXXX", NULL);
@@ -1712,6 +1739,8 @@ main(
 	                test_routine_tests_are_capped);
 	g_test_add_func("/condition-daemon/test-shutdown",
 	                test_routine_test_survives_shutdown);
+	g_test_add_func("/condition-daemon/timeout-command-wrap",
+	                test_a_timeout_command_still_gets_the_outer_wrap);
 	g_test_add_func("/condition-daemon/pod-command-argv",
 	                test_pod_commands_are_killed_on_the_computer);
 	g_test_add_func("/condition-daemon/pod-command-killed",

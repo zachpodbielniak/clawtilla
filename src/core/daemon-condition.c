@@ -185,25 +185,11 @@ exec_outlives_its_deadline(
 	       CLAWT_IS_DISTROBOX_COMPUTER(computer);
 }
 
-/*
- * Whether @argv already carries its own kill: the crispy leaf builds
- * timeout --kill-after=2 N crispy ... itself and reads timeout's exit
- * statuses itself, so a second timeout round it would only report the
- * snippet's timeout as the wrong one.
- */
-static gboolean
-argv_kills_itself(
-	const gchar *const *argv
-){
-	return argv != NULL && argv[0] != NULL && argv[1] != NULL &&
-	       g_strcmp0(argv[0], "timeout") == 0 &&
-	       g_str_has_prefix(argv[1], "--kill-after=");
-}
-
 GPtrArray *
 clawt_daemon_condition_exec_argv(
 	ClawtComputer       *computer,
 	const gchar *const  *argv,
+	gboolean             already_wrapped,
 	guint                timeout_seconds,
 	guint               *out_deadline,
 	gboolean            *out_wrapped
@@ -214,8 +200,13 @@ clawt_daemon_condition_exec_argv(
 	gboolean wrap;
 	guint i;
 
+	/*
+	 * already_wrapped is the caller's statement, not a look at argv[0].
+	 * A command leaf whose command is itself `timeout --kill-after`
+	 * still gets this outer timeout.  Crispy builds its own and says so.
+	 */
 	wrap = computer != NULL && exec_outlives_its_deadline(computer) &&
-	       !argv_kills_itself(argv);
+	       !already_wrapped;
 
 	if (out_wrapped != NULL)
 		*out_wrapped = wrap;
@@ -260,6 +251,7 @@ run_on_computer(
 	const gchar          *agent_id,
 	const gchar *const   *argv,
 	guint                 timeout_seconds,
+	gboolean              already_wrapped,
 	GCancellable         *cancellable,
 	gint                 *out_exit,
 	gchar               **out_stdout,
@@ -292,6 +284,7 @@ run_on_computer(
 		timeout_seconds = CLAWT_CONDITION_TIMEOUT_DEFAULT;
 
 	wrapped = clawt_daemon_condition_exec_argv(computer, argv,
+	                                           already_wrapped,
 	                                           timeout_seconds, &deadline,
 	                                           &wrapped_here);
 	workspace = workspace_of(self, agent_id);
@@ -330,6 +323,7 @@ daemon_command(
 	const gchar         *agent_id,
 	const gchar *const  *argv,
 	guint                timeout_seconds,
+	gboolean             already_wrapped,
 	GCancellable        *cancellable,
 	gint                *out_exit,
 	gchar              **out_stdout,
@@ -348,7 +342,8 @@ daemon_command(
 	}
 
 	return run_on_computer(user_data, agent_id, argv, timeout_seconds,
-	                       cancellable, out_exit, out_stdout, error);
+	                       already_wrapped, cancellable, out_exit,
+	                       out_stdout, error);
 }
 
 /* ── URL ─────────────────────────────────────────────────────────── */
@@ -998,7 +993,7 @@ query_computer(
 	 */
 	if (computer_of(self, agent_id) != NULL &&
 	    run_on_computer(self, agent_id, argv, CLAWT_CONDITION_TIMEOUT_DEFAULT,
-	                    cancellable, &exit_status, NULL, NULL))
+	                    FALSE, cancellable, &exit_status, NULL, NULL))
 		reachable = exit_status == 0;
 
 	fact = json_object_new();
@@ -1340,7 +1335,7 @@ query_git(
 		};
 
 		if (!run_on_computer(self, agent_id, rev_argv,
-		                     CLAWT_CONDITION_TIMEOUT_DEFAULT,
+		                     CLAWT_CONDITION_TIMEOUT_DEFAULT, FALSE,
 		                     ctx != NULL ? ctx->cancellable : NULL,
 		                     &exit_status, &sha, error))
 			return NULL;
@@ -1361,7 +1356,7 @@ query_git(
 		g_autoptr(GError) local = NULL;
 
 		if (!run_on_computer(self, agent_id, tag_argv,
-		                     CLAWT_CONDITION_TIMEOUT_DEFAULT,
+		                     CLAWT_CONDITION_TIMEOUT_DEFAULT, FALSE,
 		                     ctx != NULL ? ctx->cancellable : NULL,
 		                     &exit_status, &tags_text, &local) ||
 		    exit_status != 0) {

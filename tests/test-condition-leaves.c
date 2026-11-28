@@ -43,6 +43,7 @@ run_fake(
 	const gchar         *agent_id,
 	const gchar *const  *argv,
 	guint                timeout_seconds,
+	gboolean             already_wrapped,
 	GCancellable        *cancellable,
 	gint                *out_exit,
 	gchar              **out_stdout,
@@ -52,6 +53,7 @@ run_fake(
 	Runner *runner = user_data;
 	guint i;
 
+	(void)already_wrapped;
 	g_assert_cmpstr(agent_id, ==, "researcher");
 
 	g_clear_pointer(&runner->argv, g_ptr_array_unref);

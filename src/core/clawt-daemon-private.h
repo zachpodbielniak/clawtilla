@@ -2354,15 +2354,18 @@ void clawt_daemon_condition_url_test_allow_private(gboolean allow);
 void clawt_daemon_condition_url_test_reset_bytes(void);
 guint64 clawt_daemon_condition_url_test_bytes_read(void);
 /*
- * The argv a command or script_file leaf runs on @computer: wrapped in
- * `timeout --kill-after=2 N` on a container or a distrobox, whose exec
- * runs to completion, and as it stands elsewhere or when it already
- * starts with its own timeout --kill-after (the crispy leaf's).
- * @out_deadline is how long the daemon waits, @out_wrapped whether the
- * timeout was added here.  NULL-terminated; free with g_ptr_array_unref().
+ * The argv a command, script_file or git leaf runs on @computer:
+ * wrapped in `timeout --kill-after=2 N` on a container or a distrobox,
+ * whose exec runs to completion, and as it stands elsewhere.
+ * @already_wrapped is the caller's own statement that @argv already
+ * carries timeout --kill-after (the crispy leaf).  The argv is not
+ * sniffed.  @out_deadline is how long the daemon waits, @out_wrapped
+ * whether the timeout was added here.  NULL-terminated; free with
+ * g_ptr_array_unref().
  */
 GPtrArray *clawt_daemon_condition_exec_argv(ClawtComputer       *computer,
                                             const gchar *const  *argv,
+                                            gboolean             already_wrapped,
                                             guint                timeout_seconds,
                                             guint               *out_deadline,
                                             gboolean            *out_wrapped);

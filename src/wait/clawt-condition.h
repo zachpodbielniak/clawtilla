@@ -327,6 +327,11 @@ gboolean clawt_condition_may_read_fleet(ClawtConfig  *config,
  * @agent_id: the routine's own agent; never another, never the host
  * @argv: (array zero-terminated=1): the command
  * @timeout_seconds: give up after this long
+ * @already_wrapped: %TRUE when @argv already starts with its own
+ *   `timeout --kill-after`.  The crispy leaf passes %TRUE.  A command,
+ *   script_file or git leaf passes %FALSE, and a container or a
+ *   distrobox then wraps it.  The argv is not sniffed: a command that
+ *   is itself `timeout` is still wrapped.
  * @cancellable: (nullable): a #GCancellable
  * @out_exit: (out): the exit status, when it ran
  * @out_stdout: (out) (transfer full): the stdout, when it ran
@@ -341,6 +346,7 @@ gboolean clawt_condition_may_read_fleet(ClawtConfig  *config,
 typedef gboolean (*ClawtConditionCommandFunc)(const gchar         *agent_id,
                                               const gchar *const  *argv,
                                               guint                timeout_seconds,
+                                              gboolean             already_wrapped,
                                               GCancellable        *cancellable,
                                               gint                *out_exit,
                                               gchar              **out_stdout,
