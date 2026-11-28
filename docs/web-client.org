@@ -104,7 +104,7 @@ The same seven the GTK client's view switcher has, in the same order.
 | Agent    | every setting, the workspace files, the memory store       |
 | Mailbox  | what is waiting, what died, purge and requeue              |
 | Computer | exec console, the screen (for a ~display~ computer, its virtual display and which server draws it, from =clawt_display_status_line()=), mounts, the exchange, rebuild |
-| Routines | scheduled work, running one now, turning one back on       |
+| Routines | scheduled work, running one now, turning one back on; a conditional routine builder and its check history |
 | Tasks    | List (problems to look at, delegated work, the budget, cancelling, retrying), Board and Timeline ([[file:clients.org::*The agent board on the web client (since 0.78.0)][the agent board]]) |
 | Flow     | what the agents are saying to each other; each room's card carries the anchor a cross-talk summary's "View in Flow" links to |
 | Activity | every running turn, to stop or steer ([[file:clients.org::#activity-tab][the Activity tab]]) |
@@ -278,7 +278,7 @@ answers with the page it did it on.
 | =/settings=, =/settings/:page= | the seven settings pages               |
 | =/settings/<page>/...=        | their actions: add, save, remove, health, test, authorize, revoke |
 | =/new=, =/import=, =/design=  | making an agent                         |
-| =/alerts= (and =/alerts/read=, =/alerts/read-all=, =/alerts/dismiss=, =/alerts/clear=, =/alerts/chat-read=, =/alerts/mute=), =/a/:id/mute=, =/a/:id/unmute=, =/decisions=, =/routines/...=, =/tasks/new=, =/tasks/:task= (a task's page: thread, history, comment form), =/tasks/:task/assign=, =/tasks/:task/comment=, =/tasks/:task/link=, =/tasks/:task/unlink=, =/tasks/:task/review=, =/tasks/:task/changes= (the diff), =/tasks/:task/checkout_remove=, =/tasks/:task/venture_retry= (the VENTURE mirror's Retry), =/tasks/:task/cancel=, =/tasks/:task/retry=, =/incidents/:incident/retry=, =/incidents/configure= | the standing surfaces |
+| =/alerts= (and =/alerts/read=, =/alerts/read-all=, =/alerts/dismiss=, =/alerts/clear=, =/alerts/chat-read=, =/alerts/mute=), =/a/:id/mute=, =/a/:id/unmute=, =/decisions=, =/routines/...= (and =/routines/conditional/new=, =/routines/conditional/build=, =/routines/:routine/condition=, =/routines/:routine/history=: the conditional routine builder, see [[file:clients.org::*The web conditional routine builder][clients.org]]), =/tasks/new=, =/tasks/:task= (a task's page: thread, history, comment form), =/tasks/:task/assign=, =/tasks/:task/comment=, =/tasks/:task/link=, =/tasks/:task/unlink=, =/tasks/:task/review=, =/tasks/:task/changes= (the diff), =/tasks/:task/checkout_remove=, =/tasks/:task/venture_retry= (the VENTURE mirror's Retry), =/tasks/:task/cancel=, =/tasks/:task/retry=, =/incidents/:incident/retry=, =/incidents/configure= | the standing surfaces |
 | =/decisions/proposal=         | Approve, Reject or Edit a skill an agent proposed (~skill.proposal_resolve~); a refusal is shown as an error page, not swallowed by the redirect, since the proposal is still waiting |
 | =/activity/:agent/stop=, =/activity/:agent/steer=, =/f/activity= | the Activity page's actions and its polled panel |
 | =/a/:id/rescue= | the chat's first-reply rescue: Stop, or the same message again on another model (~turn.rescue~); before =/a/:id/:view= |

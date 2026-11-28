@@ -279,7 +279,30 @@ clawt_web_routines_body(ClawtWebApp *app, const gchar *agent_id)
             clawt_web_add(pad, g_steal_pointer(&notice));
         }
 
+        clawt_web_add(pad, clawt_web_routine_check_line(app, routine));
         add_routine_form(app, HTMX_ELEMENT(pad), routine);
+    }
+
+    /*
+     * A new routine is simple or conditional.  The simple form is the
+     * one below; the conditional one has a page of its own, because its
+     * tree needs more room than a card.
+     */
+    {
+        g_autoptr(HtmxDiv) choose = htmx_div_new();
+        g_autoptr(HtmxA) conditional = htmx_a_new_with_href(
+            "/routines/conditional/new");
+
+        htmx_element_add_class(HTMX_ELEMENT(choose), "btn-row");
+        clawt_web_add(choose, clawt_web_text(
+            "New routine: simple (the form below) or conditional, which "
+            "is checked by code and wakes the agent only when its "
+            "condition holds.", "small muted"));
+        htmx_node_set_text_content(HTMX_NODE(conditional),
+                                   "New conditional routine");
+        htmx_element_add_class(HTMX_ELEMENT(conditional), "btn");
+        htmx_node_add_child(HTMX_NODE(choose), HTMX_NODE(conditional));
+        clawt_web_add(pad, g_steal_pointer(&choose));
     }
 
     add_routine_form(app, HTMX_ELEMENT(pad), NULL);

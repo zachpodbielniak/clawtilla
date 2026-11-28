@@ -123,6 +123,21 @@ HtmxElement *clawt_web_computer_view_body(ClawtWebApp       *app,
 HtmxElement *clawt_web_routines_body(ClawtWebApp *app, const gchar *agent_id);
 
 /**
+ * clawt_web_routine_check_line:
+ * @app: a #ClawtWebApp
+ * @routine: one object of a `routine.list` reply
+ *
+ * The line a routine's card carries about how it is checked: its kind
+ * and, for a conditional one, the last check, its result, the last time
+ * it woke the agent (from `routine.history`), and links to its condition
+ * and its history.  A simple routine gets its kind and nothing more.
+ *
+ * Returns: (transfer full): the line
+ */
+HtmxElement *clawt_web_routine_check_line(ClawtWebApp *app,
+                                          JsonObject  *routine);
+
+/**
  * clawt_web_schedule_body:
  * @app: a #ClawtWebApp
  * @agent_id: (nullable): the agent being looked at
@@ -265,6 +280,20 @@ void clawt_web_add_browser(ClawtWebApp *app, HtmxElement *parent, const gchar *a
  */
 void clawt_web_register_browser(HtmxRouter *router, ClawtWebApp *app);
 void clawt_web_register_work(HtmxRouter *router, ClawtWebApp *app);
+
+/**
+ * clawt_web_register_routine_builder:
+ * @router: the router
+ * @app: the app
+ *
+ * The conditional routine builder: `/routines/conditional/new`, the
+ * edit page `/routines/:routine/condition`, the history page
+ * `/routines/:routine/history`, and the one POST the builder form
+ * sends, `/routines/conditional/build`.  The form works without
+ * JavaScript; the POST is covered by the same-origin middleware.
+ */
+void clawt_web_register_routine_builder(HtmxRouter *router,
+                                        ClawtWebApp *app);
 void clawt_web_register_activity(HtmxRouter *router, ClawtWebApp *app);
 void clawt_web_register_fleet_usage(HtmxRouter *router, ClawtWebApp *app);
 void clawt_web_register_grok(HtmxRouter *router, ClawtWebApp *app);

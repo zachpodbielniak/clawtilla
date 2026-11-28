@@ -885,6 +885,19 @@ $(OUTDIR)/tests/test-web-schedule: $(WEB_SRCDIR)/web-schedule.c \
                                    $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
                                    $(WEB_SRCDIR)/clawt-web.h
 
+# test-web-routines-conditional.c #includes the conditional routine
+# builder, what it is drawn with, and the CLI's routine.c, so the form and
+# `clawtilla routine add` can be asked for the same routine and compared.
+$(OUTDIR)/tests/test-web-routines-conditional: \
+                                   $(WEB_SRCDIR)/web-routine-builder.c \
+                                   $(CLI_SRCDIR)/routine.c \
+                                   $(CLI_SRCDIR)/routine.h \
+                                   $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
+                                   $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
+                                   $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
+                                   $(WEB_SRCDIR)/clawt-web.h
+$(OUTDIR)/tests/test-web-routines-conditional: CFLAGS += -I$(CLI_SRCDIR)
+
 # test-web-fleet.c #includes the Fleet sidebar and what it is drawn with.
 $(OUTDIR)/tests/test-web-fleet: $(WEB_SRCDIR)/web-fleet.c \
                                 $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \

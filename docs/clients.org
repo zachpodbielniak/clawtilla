@@ -2068,6 +2068,9 @@ is one of the five and nobody should have to write ~0 9 * * 1-5~ to get
 weekday mornings.  A routine that did not fire because the machine was
 asleep is shown as *missed*, not failed: showing it as broken would train
 you to ignore the one that is.  See [[file:routines.org][routines.org]].
+Every routine's card starts with its kind; a conditional one adds its last
+check, the result and the last time it woke the agent, and links to its
+condition and its history (see [[*The web conditional routine builder][the builder]]).
 
 The Tasks tab opens with *Problems to look at*: the two incident settings
 (*Report broken runs*, and *Who hears about them*, whose choices are
@@ -2129,6 +2132,27 @@ The Tasks page in GTK (~clients/gtk/gtk-board.c~) and lrg (~clients/lrg/lrg-boar
 - *Timeline.*  GTK draws it with cairo in a ~GtkDrawingArea~: one row per card, its state spans as coloured segments, worker chips on the rows beneath, and a dashed line marked "now". lrg has no cairo here. It prints one text bar per state span (~clawt_lrg_board_bar_cells()~), indents a chip under its card, colours the state with a badge, and prints "now" as a mark on a ruler. It does not draw a shared pixel axis or a line through the rows.
 - *Agent page.*  A status card with the header-strip fields and *Open board*, which opens Tasks on Board filtered to that agent.
 - *Live.*  No timer. ~task.changed~, ~task.noted~, ~agent.state~, ~agent.activity~, ~mailbox.queued~, ~mailbox.delivered~, ~decision.asked~, ~decision.settled~, ~decision.deleted~ and ~wait.changed~ (the list is ~clawt_board_event_refreshes()~ in libclawt, so no client names its own) schedule one ~task.board~ on the next main-loop idle, and a reply still in flight allows one more after it. ~turn.step~ rewrites the step line on the header or a lane and does not ask again. A card goes quiet with time alone; the next event is when the page notices.
+
+*** The web conditional routine builder
+
+A new routine is simple or conditional.  *Simple* is the form on the Routines tab, unchanged.  *New conditional routine*, a link under the routines, opens ~/routines/conditional/new~ (~?agent=~ picks the agent).  The code is ~clients/web/web-routine-builder.c~.
+
+It works with JavaScript off, and no script is written for it.  The page is one ordinary form that posts to ~/routines/conditional/build~.  Every control that changes its shape is a submit button named ~action~: *Add a check*, *Add an all group*, *Add an any group* and *Remove* on each row.  The server reads the whole posted form into a model, applies the one action, and draws the form again, so the rows a person typed into are still there.  The first submit button is *Update the form*, which only redraws, because Enter presses the first one; a kind chosen in a select takes effect at the next button.  Rows are named by path (~w~, ~w.0~, ~w.1.0~; a leaf's fields ~w.0.f.timeout~) and numbered again on every draw, so a removed row leaves no gap.
+
+What it has:
+
+- *Cadence*: ~every~ (30s, 5m, 1h, 2d), or the schedule, ~at~, weekday and cron when ~every~ is empty.  ~every~, ~cooldown~ and ~expires~ are checked here with the engine's own parsers.
+- *The tree*: a root that is a check or an *all* / *any* group, nested to any depth.  Each node has a *not* box; each check has its kind (a select of the 18 leaf kinds, which then shows that kind's own fields) and *For this many checks in a row*.  A field this build has no row for is carried in a hidden field and sent back as it came, so Save does not edit a different routine than the one opened.
+- *The firing policy*: wake once when it becomes true (~on_change~) or on every true check (~while_true~), the cooldown, the daily cap, *Once*, the last day and the error limit; and what the agent is asked.
+- *Edit as YAML* swaps the builder for a textarea holding the tree in the engine's own YAML (~clawt_condition_to_yaml()~), and *Back to the builder* reads it back with ~clawt_condition_parse_yaml()~.  The routine's other fields stay as form fields in both views; the YAML is the ~when~ tree only.  A box that does not parse shows the engine's message, keeps what was typed and saves nothing.
+- *Test now* posts the tree on the page to ~routine.test~ and draws a table, one row a check: path, kind, result, value and how many checks in a row it has held.  Nothing is saved and nobody is woken; the card says so.  A routine being edited sends its id too.
+- *Save* is ~routine.add~, or ~routine.update~ when editing (~/routines/<id>/condition~, from the *Edit the condition* link).  The object is the one ~clawtilla routine add --conditional~ builds from the same choices, with the tree as the engine writes it after parsing and validating it; ~tests/test-web-routines-conditional.c~ compares the two.  A refusal shows the daemon's sentence, which starts with the field's path, above the form.
+
+The routine page of a conditional routine, ~/routines/<id>/history~, is the ~routine.history~ table, newest check first: when, result, whether it woke the agent, why not (~expired~, ~locked~, ~once~, ~cap~, ~cooldown~, ~edge~) and each check's leaves.
+
+Commands, regexes, URLs, paths and a check's output are untrusted text.  Text goes into the page as text content and into attributes through the node setters, quoted, with ~"~ and ~&~ escaped; ~<~ and ~>~ inside a quoted value are inert.  Nothing of the kind is placed in a script, and there is no script.  The POST is behind the same-origin middleware in ~clients/web/main.c~ like every other write (~clawt_web_write_is_cross_site()~), which is the web client's CSRF protection; the forms carry no token.  ~tests/test-web-routines-conditional.c~ posts a hostile command, regex, code, description and output through the form, Test now and the history and asserts none of it becomes markup.
+
+~routine.test~ and ~routine.history~ are the same IPC verbs the CLI and the MCP tools use (see [[file:ipc-protocol.org][ipc-protocol.org]]); the web client adds no verb.
 
 *** The Schedule page: what the daemon gives a client (since 0.78.0)
 
