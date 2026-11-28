@@ -239,13 +239,15 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
      * across the agent's running turns instead.
      */
     /*
-     * The one tool that must not be answered here.
+     * A tool that waits must not be answered here.
      *
      * This handler runs on the daemon's main context and returns a
-     * JsonNode, so it has no way to wait -- and clawtilla_computer_exec
-     * waits on a command, for up to an hour.  Answering it from here
-     * held every other agent's link, every IPC client, the event stream,
-     * the turn sweep and SIGTERM for that whole time, which is exactly
+     * JsonNode, so it has no way to wait -- and a deferred tool does
+     * wait: clawtilla_computer_exec on a command, for up to an hour, and
+     * clawtilla_routine_test for a leaf's whole timeout.  Answering it
+     * from here held every other agent's link, every IPC client, the
+     * event stream, the turn sweep and SIGTERM for that whole time,
+     * which is exactly
      * the list clawt_ipc_server_defer() and clawt_mcp_tools_call_async()
      * were built to protect.  daemon-misc.c's tool.rpc handler asks
      * clawt_mcp_tools_call_defers() before dispatching; this one did
@@ -270,7 +272,7 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
                                     request))
         return clawt_mcp_tools_refusal(
             request,
-            "This tool waits on a command, and this connection has no way "
+            "This tool waits, and this connection has no way "
             "to wait without holding the whole daemon. Call it through the "
             "clawtilla MCP server named in your .mcp.json, which is where "
             "the tools are served from.");

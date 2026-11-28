@@ -1585,6 +1585,12 @@ test_the_tool_refuses_with_sentences(void)
 	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
 		"{\"label\":\"x\",\"kind\":\"weather\"}", &is_error);
 	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply,
+		"kind must be url, file, task, computer or command"));
+	g_assert_nonnull(strstr(reply, "crispy"));
+	g_assert_nonnull(strstr(reply, "venture"));
+	g_assert_nonnull(strstr(reply, "script_file"));
+	g_assert_nonnull(strstr(reply, "time_window"));
 	g_free(reply);
 
 	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
