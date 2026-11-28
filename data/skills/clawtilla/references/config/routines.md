@@ -275,3 +275,133 @@ move a check, split one, drop one it no longer needs. Lock the ones
 that are yours to decide: it can still read a locked routine, and it
 is told why a change was refused rather than left guessing. Only a
 client or the config can set or clear this; an agent cannot.
+
+### `routines.kind`
+
+- Type: enum
+- Values: simple, conditional
+- Default: `simple`
+- Since: 0.78.0
+
+Whether the schedule wakes the agent, or only checks a condition.
+
+simple is every routine that existed before this key: the schedule
+wakes the agent, and the model runs. conditional checks `when` on
+the same schedule (or on `every`) and wakes the agent only when the
+firing policy says the condition holds. A check costs no model turn.
+
+Absent means simple, so a file written by an older daemon is unchanged.
+
+### `routines.every`
+
+- Type: string
+- Default: unset
+- Since: 0.78.0
+
+How often a conditional routine is checked, as a duration (5m, 1h).
+
+When this is set, it replaces the cron wake for the check clock: the
+routine is checked when `every` has elapsed since the last check, and
+the schedule keys are not also a wake. When it is absent, the existing
+schedule is the check clock.
+
+An agent-made `every` is bounded by tools.schedule_min_minutes. The
+daemon's tick floor is one minute, so a shorter duration is checked
+on the next tick rather than sooner than that. The operator's own
+config is not capped.
+
+### `routines.when`
+
+- Type: mapping
+- Default: unset
+- Since: 0.78.0
+
+The condition tree a conditional routine checks.
+
+A tree is one of `all` (a list), `any` (a list), `not` (one tree), or
+a leaf. A leaf has `kind` and that kind's fields, and may carry `for`
+(it must hold this many checks in a row). Required when kind is
+conditional, and an error on a simple routine.
+
+The same tree is JSON on the MCP tools and YAML here. A validation
+error names the path inside the tree, for example
+when.any[1].stdout_matches.
+
+### `routines.fire`
+
+- Type: enum
+- Values: on_change, while_true
+- Default: `on_change`
+- Since: 0.78.0
+
+When a true check wakes the agent.
+
+on_change wakes on the false-to-true edge, and not again until the
+tree goes false (or ERROR) and then true. while_true wakes on every
+true check, subject to cooldown and max_runs_per_day.
+
+Absent means on_change.
+
+### `routines.cooldown`
+
+- Type: string
+- Default: unset
+- Since: 0.78.0
+
+The minimum time between wakes, as a duration (1h).
+
+Applies to both firing policies. A true check inside the cooldown is
+suppressed with reason cooldown and does not wake the agent.
+
+### `routines.max_runs_per_day`
+
+- Type: integer
+- Default: `0`
+- Since: 0.78.0
+
+How many times a conditional routine may wake the agent on one local
+day. 0 means no cap.
+
+A true check past the cap is suppressed with reason cap. The count is
+run state, kept in tasks.db, and it resets on the next local day.
+
+### `routines.once`
+
+- Type: boolean
+- Default: `false`
+- Since: 0.78.0
+
+Switch the routine off after it fires once.
+
+The first wake still happens. After that the routine is set
+enabled: false, unless it is locked: a locked routine stays locked
+and stays enabled, and later true checks are suppressed with reason
+locked. The operator turns it back on the same way as any other
+routine.
+
+### `routines.expires`
+
+- Type: string
+- Default: unset
+- Since: 0.78.0
+
+The last local day the routine may fire, as YYYY-MM-DD.
+
+It is valid through that day and expired at the next local midnight.
+A true check after that is suppressed with reason expired and does
+not wake the agent. The routine stays enabled, so clearing the date
+is what turns it back into a check.
+
+### `routines.error_limit`
+
+- Type: integer
+- Default: `3`
+- Since: 0.78.0
+
+Raise an incident after this many ERROR checks in a row. 0 never
+raises one.
+
+ERROR is not FALSE: a timeout, a crash, or a command that exits
+non-zero when no expect_* was given. The incident is the existing
+routine-failed desk entry, and the agent is not woken. A later check
+that is TRUE or FALSE clears the count.

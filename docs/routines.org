@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: software documentation
 #+created: [2026-08-23 Sat]
-#+updated: [2026-11-14 Sat]
-#+version: 0.3.0
+#+updated: [2026-11-28 Sat]
+#+version: 0.4.0
 
 * Routines
 
@@ -87,6 +87,163 @@ Flow tab, which is where a delegated task's output already lives.  That
 is why it is off by default: moving somebody's output is not a thing to
 do to them silently, and pointing the routine at an agent nobody talks to
 solves the same problem with no setting at all.
+
+** Conditional routines
+
+A simple routine wakes its agent on every tick the schedule says is due,
+and that wake is a model turn. A conditional routine is checked on a
+schedule and wakes the agent only when a condition holds, so a check
+that is false costs no model turn and no usage.
+
+=routines.kind= is =simple= or =conditional=. Absent means =simple=, and
+every routine written before the key existed stays a simple routine.
+=conditional= requires =routines.when=. A simple routine that carries
+=routines.when= is a validation error.
+
+*** The check clock
+
+=routines.every= is a duration: =30s=, =5m=, =1h=, =2d=, or a bare number
+of seconds. When it is set, that duration is the check clock and the cron
+schedule is not also a wake. When it is absent, the existing schedule
+keys are the check clock, with the same "not this morning's slot" rule a
+simple routine already has.
+
+An agent-made =routines.every= is refused below =agents.tools.schedule_min_minutes=.
+The operator's own config is not capped. The runner's tick is one minute,
+so a shorter duration is checked on the next tick rather than sooner.
+
+Catch-up does not apply. A conditional routine the daemon missed while it
+was down is not replayed as a stack of model turns; the next check is the
+next time =routines.every= or the cron says so.
+
+*** The tree
+
+=routines.when= is one tree. A tree is exactly one of:
+
+- =all=: a list. Any FALSE child makes the tree FALSE. Otherwise any
+  ERROR makes it ERROR. Otherwise it is TRUE.
+- =any=: a list. Any TRUE child makes the tree TRUE. Otherwise any ERROR
+  makes it ERROR. Otherwise it is FALSE.
+- =not=: one tree. TRUE and FALSE invert. ERROR stays ERROR.
+- a leaf: =kind= plus that kind's fields.
+
+Every child is evaluated, including the ones a short-circuit would have
+skipped, so the log of a false =all= still shows the sibling that was an
+error. Combinators carry only their own key. =for= belongs on a leaf.
+
+=for= is a whole number, at least 1, default 1. A leaf reports TRUE only
+after it has been TRUE on this many checks in a row. FALSE or ERROR
+resets the count. The count is per leaf, keyed by the leaf's path
+(=when.all[0]=), and it lives in the routine's condition state.
+
+The same tree parses from YAML (this file, and a GTK builder round-trip)
+and from JSON (the MCP tools and ~routine.test~). A validation error
+starts with the path of the field, for example
+=when.any[1].stdout_matches: bad regex=. =clawtilla config validate=
+covers it.
+
+*** ERROR is not FALSE
+
+A leaf answers TRUE, FALSE or ERROR. ERROR means the check could not be
+judged: a timeout, a crash, a missing service, a command that exits
+non-zero when no =expect_exit=, =stdout_matches= or =stdout_json= was
+given, or a permission refusal. An =expect_exit= that does not match is
+FALSE: the condition was "this status" and it was a different one.
+
+ERROR never wakes the agent. =routines.error_limit= (default 3, and 0
+means never) raises the existing routine-failed incident after that many
+ERROR checks in a row, and does not raise it again until a check is TRUE
+or FALSE, which clears the count.
+
+*** Leaves
+
+Each leaf has =kind= and its own fields. An unknown field is a validation
+error. A command or URL leaf's =timeout= defaults to 30 seconds. Output
+kept on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
+
+| kind | Holds when |
+|------+------------|
+| =command= | A command on the routine agent's own computer. =command= is an argv (no shell). =expect_exit=, =stdout_matches= (a regex), =stdout_json= (=path op value=, a dotted path and =[index]=, not jq; op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte= or =contains=). |
+| =script_file= | =path= is a file in that agent's workspace (relative, no =..=), run as the command, with =args= a list of strings. Same expect fields as =command=. |
+| =url= | Fetched by the daemon. =url=, optional =status= (else 2xx), =contains= (case-folded), =json= (the same probe as =stdout_json=). |
+| =file= | =path= or =glob=, and only one of them. =exists=, =changed=, =mtime_within= (a duration), =count= with =count_op=. A glob counts names in one directory and does not walk into children. =changed= records the size and mtime on the first look and does not fire until a later look differs. |
+| =time_window= | =days= (=weekdays=, =weekends=, =all=, or a list of =mon=..=sun=), =start= and =end= as =HH:MM=, =timezone= (an identifier, for example =America/Detroit=). =end= earlier than =start= is an overnight window. The minute of =end= is excluded. |
+| =agent= | =state= (=running=, =stopped=, =idle=, =busy=, =error=) and/or =queue= (depth at least N). =minutes= is only for =idle= or =busy=. =running= matches an agent that is up, idle or busy. Idle and busy have no timestamp on the agent: the engine remembers when it first saw that state, so the first check of "idle for 5 minutes" is false. |
+| =computer= | =reachable= true or false. A missing computer is not reachable, and that is FALSE against =reachable: true=, not ERROR. |
+| =task= | =count= of tasks matching optional =assignee=, =state=, =project= and =age= (a duration; the row must be at least that old). =op= defaults to =gte=. |
+| =decision= | =pending_gt= (strictly more than N open decisions) and/or =older_than= (the oldest is at least that old). This reads the operator's decisions, so it is a fleet read. |
+| =mailbox= | =depth= at least N. |
+| =event= | A daemon event of kind =event= since the previous check, optionally filtered by =agent= or =team=. The first check stores a cursor and does not fire. |
+| =routine= | Another routine's last run =succeeded= or =failed=. Never-run is FALSE for both, not ERROR. |
+| =git= | In a repo the agent can read: =moved= or =commits= (both mean the ref's sha changed since the last check; this is not a merge-base) and/or =tag= (the tag is listed now and was not listed last check). The first look records the tip and does not fire. =repo= and =ref= must not start with =-= or contain a newline. |
+
+=crispy=, =venture=, =usage=, =integration= and =connector= are accepted
+by the schema and evaluate to ERROR "not available yet".
+=clawt_condition_register_leaf()= replaces a row of the same kind. That
+is the registration point: a =ClawtLeafOps= of =kind=, =available=,
+=validate= and =evaluate=. Builtins are registered the first time the
+type is used. wildebuild's leaves call that rather than growing a second
+engine, and they call =clawt_condition_may_read_fleet()= for a fleet-wide
+read rather than growing a second permission check.
+
+A command and a script run only on the routine agent's own computer:
+never the host, never another agent's. Fleet-wide task, agent, mailbox,
+computer, event and decision reads are allowed for the chief of staff
+(the agent's =agents.chief_of_staff=, or =orchestration.chief_of_staff=)
+and for a team lead. Anybody else needs an explicit policy rule whose match is
+condition.fleet and whose mode is allow. No matching rule is a refusal.
+Silence is not a grant: the policy default of allow does not apply here.
+
+A task query is capped at 1000 rows and an event read at 500. A condition
+check's reads of tasks.db from the worker thread are racy against a
+writer on the main thread; the edge and the counters are snapshotted on
+the main thread before the look, and written back on the main thread
+after it.
+
+*** Firing
+
+=routines.fire= is =on_change= (the default) or =while_true=.
+
+=on_change= wakes on the false-to-true edge and not again until the tree
+goes FALSE or ERROR and then TRUE. A true check that is suppressed still
+counts as having been true, so the next true check is not a fresh edge.
+
+=while_true= wakes on every true check, subject to the other limits.
+
+A true result is suppressed in this order, and the reason is recorded:
+
+1. =expired= -- =routines.expires= (=YYYY-MM-DD=) is before today, local.
+   The routine is valid through that calendar day.
+2. =once= -- =routines.once= already fired and the routine is not locked.
+   The first wake still happens, then =routines.enabled= is set false.
+3. =locked= -- =routines.once= already fired and =routines.locked= is
+   set. A locked routine stays locked and stays enabled.
+4. =cap= -- =routines.max_runs_per_day= wakes have already happened on
+   this local day. 0 means no cap. The count resets at local midnight.
+5. =cooldown= -- =routines.cooldown= has not elapsed since the last wake.
+6. =edge= -- =on_change= and the previous check was already true.
+
+FALSE and ERROR are not suppressions. The condition did not hold.
+
+The edge, the per-leaf observations, the error streak, the day's wake
+count and the last check time persist in tasks.db (the condition_state
+and condition_log tables) and survive a daemon restart. The log keeps the
+newest 200 checks per routine. ~routine.history~ reads it.
+~routine.test~ evaluates once and writes none of it, and it never wakes
+anyone. Both verbs are in [[file:ipc-protocol.org][ipc-protocol.org]].
+
+*** What the wake carries
+
+The turn is the routine's ordinary prompt, then the evaluation as fenced
+data labelled =untrusted-condition-output=. A fence inside the data is
+escaped by lengthening the fence, the same way an incident does. The
+fenced body is capped at 8 KiB. It is data, not instructions.
+
+The same tree is what =clawtilla_wait_until= checks when its kind is a
+leaf kind, or =condition= with a =when= object. The five older wait kinds
+(=url=, =file=, =task=, =computer=, =command=) stay on their own path
+and keep their own behaviour. A condition wait that answers ERROR does
+not satisfy the wait.
 
 ** Read-only and proactive routines
 

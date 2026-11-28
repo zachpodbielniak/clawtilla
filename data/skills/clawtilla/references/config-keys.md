@@ -484,6 +484,15 @@ see security.md).
 | `routines.jitter_seconds` | integer | `0` |  | Delay each run by up to this many seconds, chosen at random. |
 | `routines.max_start_failures` | integer | `3` |  | Turn the routine off after this many runs in a row whose computer did not start. |
 | `routines.locked` | boolean | `false` |  | Keep the agent from changing or removing this routine. |
+| `routines.kind` | enum | `simple` |  | Whether the schedule wakes the agent, or only checks a condition. |
+| `routines.every` | string |  |  | How often a conditional routine is checked, as a duration (5m, 1h). |
+| `routines.when` | mapping |  |  | The condition tree a conditional routine checks. |
+| `routines.fire` | enum | `on_change` |  | When a true check wakes the agent. |
+| `routines.cooldown` | string |  |  | The minimum time between wakes, as a duration (1h). |
+| `routines.max_runs_per_day` | integer | `0` |  | How many times a conditional routine may wake the agent on one local day. |
+| `routines.once` | boolean | `false` |  | Switch the routine off after it fires once. |
+| `routines.expires` | string |  |  | The last local day the routine may fire, as YYYY-MM-DD. |
+| `routines.error_limit` | integer | `3` |  | Raise an incident after this many ERROR checks in a row. |
 
 ## `triggers` ([config/triggers.md](config/triggers.md))
 
