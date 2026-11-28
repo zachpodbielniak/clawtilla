@@ -1451,6 +1451,23 @@ or more (~CLAWT_CONDITION_TIMEOUT_MAX~ is 3599).  A URL leaf still
 treats an hour or more as its 30-second default.  A git leaf runs git
 for the leaf's own timeout inside that clamp, not a fixed 30 seconds.
 
+A URL leaf does not follow a redirect.  Its message is sent with
+~SOUP_MESSAGE_NO_REDIRECT~, and a 3xx is the status the leaf reports,
+not a hop and not an error.  The body it keeps is still the 64 KiB
+cap, on a 3xx and on a 401 the same as on a 200.  The socket can
+already hold more than that cap when the close is seen.  That
+remainder is the kernel send buffer, not the splice.  libsoup would
+otherwise read up to 8 MiB of that body inside ~soup_session_send~,
+before the leaf saw a stream: a redirect body before the next
+request, and a 401 or 407 body so it can be spliced back for a retry.
+The session's auth manager stays installed, and the message disables
+it.  Removing the manager does not stop the 401 read.  libsoup 3.8.1
+still splices that body when the manager is absent, because it treats
+the response as one the caller may requeue.  Disabling the feature on
+the message is the check that skips the splice.  No hop is taken, so
+the address in ~Location~ is not fetched and does not bypass the
+public-address guard.
+
 On a container or a distrobox computer that same leaf is wrapped in
 ~timeout --kill-after=2 N bash -c SUPERVISOR bash ARGV~.  ~timeout~
 signals its own group, and only when its deadline fires.  A same-group

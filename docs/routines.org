@@ -205,7 +205,11 @@ of seconds or a duration (=30s=, =2m=). A =command=, =script_file= or
 (=CLAWT_CONDITION_TIMEOUT_MAX=), "must be from 1 to 3599 seconds", and a
 =git= leaf runs each git command for that many seconds. A URL leaf's
 =timeout= of an hour or more stays the 30-second default. Output kept
-on a leaf is capped at 64 KiB, cut on a UTF-8 boundary.
+on a leaf is capped at 64 KiB, cut on a UTF-8 boundary. A URL leaf
+does not follow a redirect: a 3xx is the status, not a hop. The
+message disables the session auth manager, so a 401 body is not read
+in order to be sent again. The cap still applies to that body. Why
+the manager stays on the session is in =security.org=.
 
 On a =container= or =distrobox= computer a =command=, =script_file= or
 =git= leaf runs as =timeout --kill-after=2 N bash -c SUPERVISOR bash ARGV...=,
@@ -235,7 +239,7 @@ see. That limit is stated again in =security.org=.
 |------+------------|
 | =command= | A command on the routine agent's own computer. =command= is an argv (no shell). =expect_exit=, =stdout_matches= (a regex), =stdout_json= (=path op value=, a dotted path and =[index]=, not jq; op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte= or =contains=). |
 | =script_file= | =path= is a file in that agent's workspace (relative, no =..=), run as the command, with =args= a list of strings. Same expect fields as =command=. |
-| =url= | Fetched by the daemon. =url=, optional =status= (else 2xx), =contains= (case-folded), =json= (the same probe as =stdout_json=). |
+| =url= | Fetched by the daemon. A redirect is not followed: a 3xx is the status. =url=, optional =status= (else 2xx), =contains= (case-folded), =json= (the same probe as =stdout_json=). |
 | =file= | =path= or =glob=, and only one of them. =exists=, =changed=, =mtime_within= (a duration), =count= with =count_op=. A glob counts names in one directory and does not walk into children. =changed= records the size and mtime on the first look and does not fire until a later look differs. |
 | =time_window= | =days= (=weekdays=, =weekends=, =all=, or a list of =mon=..=sun=), =start= and =end= as =HH:MM=, =timezone= (an identifier, for example =America/Detroit=). =end= earlier than =start= is an overnight window. The minute of =end= is excluded. |
 | =agent= | =state= (=running=, =stopped=, =idle=, =busy=, =error=) and/or =queue= (depth at least N). =minutes= is only for =idle= or =busy=. =running= matches an agent that is up, idle or busy. Idle and busy have no timestamp on the agent: the engine remembers when it first saw that state, so the first check of "idle for 5 minutes" is false. |

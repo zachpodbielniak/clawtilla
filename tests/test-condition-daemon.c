@@ -21,6 +21,7 @@
 #include <libsoup/soup.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -1943,13 +1944,113 @@ test_crispy_reaps_a_setsid_child(void)
 
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
+/*
+ * 8 MiB is libsoup's requeue cap (SOUP_SESSION_MAX_REQUEUE_BODY_SIZE).
+ * A 3xx or a 401 under that size is read in full inside
+ * soup_session_send, before this leaf's own cap runs.  Past that size
+ * the splice allocator refuses to grow and the read can stop short, so
+ * the body here is exactly the cap.
+ */
+#define URL_HEAVY_BODY ((gsize)8 * 1024 * 1024)
+
+/*
+ * Bytes the server may write before it sees the close.  The leaf
+ * reads the cap plus one.  The socket has already accepted more than
+ * that: one run wrote 124 KiB (126976) for each status after the fix,
+ * and the whole 8 MiB body (8388608) before it.  1 MiB is above the
+ * send buffer and still the splice's failure.
+ */
+#define URL_HEAVY_SERVER_MAX ((guint64)1024 * 1024)
+
 typedef struct {
 	GMainContext *context;
 	GMainLoop    *loop;
 	SoupServer   *server;
 	GThread      *thread;
 	gchar        *base;
+	GMutex        lock;
+	guint64       written;
+	gint          finished;
 } BlobServer;
+
+static void
+blob_note_written(
+	SoupServerMessage *message,
+	guint              chunk_size,
+	gpointer           user_data
+){
+	BlobServer *blob = user_data;
+
+	(void)message;
+	g_mutex_lock(&blob->lock);
+	blob->written += chunk_size;
+	g_mutex_unlock(&blob->lock);
+}
+
+static void
+blob_note_finished(
+	SoupServerMessage *message,
+	gpointer           user_data
+){
+	BlobServer *blob = user_data;
+
+	(void)message;
+	g_mutex_lock(&blob->lock);
+	blob->finished = 1;
+	g_mutex_unlock(&blob->lock);
+}
+
+/*
+ * A 302 whose Location is a closed port, or a 401 with an auth
+ * challenge.  The body is the thing under test: libsoup reads it
+ * while deciding whether to follow or to splice a retry, and the
+ * signal counts bytes that left this process, not bytes the leaf
+ * copied afterwards.  A small send buffer keeps a correct client
+ * from accepting the whole body into the kernel before the close.
+ */
+static void
+blob_arm_heavy(
+	SoupServerMessage *message,
+	BlobServer        *blob,
+	guint              status
+){
+	GSocket *sock;
+	gchar *body;
+	gboolean set;
+
+	g_mutex_lock(&blob->lock);
+	blob->written = 0;
+	blob->finished = 0;
+	g_mutex_unlock(&blob->lock);
+
+	sock = soup_server_message_get_socket(message);
+
+	if (sock != NULL) {
+		set = g_socket_set_option(sock, SOL_SOCKET, SO_SNDBUF,
+		                          4096, NULL);
+		(void)set;
+	}
+
+	if (status == 302)
+		soup_message_headers_replace(
+			soup_server_message_get_response_headers(message),
+			"Location", "http://127.0.0.1:1/");
+	else
+		soup_message_headers_replace(
+			soup_server_message_get_response_headers(message),
+			"WWW-Authenticate", "Basic realm=\"clawt\"");
+
+	body = g_malloc(URL_HEAVY_BODY);
+	memset(body, 'B', URL_HEAVY_BODY);
+	soup_server_message_set_status(message, status, NULL);
+	soup_server_message_set_response(message, "text/plain",
+	                                 SOUP_MEMORY_TAKE, body,
+	                                 URL_HEAVY_BODY);
+	g_signal_connect(message, "wrote-body-data",
+	                 G_CALLBACK(blob_note_written), blob);
+	g_signal_connect(message, "finished",
+	                 G_CALLBACK(blob_note_finished), blob);
+}
 
 static void
 blob_handler(
@@ -1964,7 +2065,16 @@ blob_handler(
 
 	(void)server;
 	(void)query;
-	(void)user_data;
+
+	if (g_strcmp0(path, "/heavy-302") == 0) {
+		blob_arm_heavy(message, user_data, 302);
+		return;
+	}
+
+	if (g_strcmp0(path, "/heavy-401") == 0) {
+		blob_arm_heavy(message, user_data, 401);
+		return;
+	}
 
 	/* Both are far past the 64 KiB cap.  The client must not grow. */
 	if (g_strcmp0(path, "/blob-1m") == 0)
@@ -2000,6 +2110,7 @@ blob_start(
 	GSList *uris;
 
 	memset(blob, 0, sizeof(*blob));
+	g_mutex_init(&blob->lock);
 	blob->context = g_main_context_new();
 	blob->loop = g_main_loop_new(blob->context, FALSE);
 	g_main_context_push_thread_default(blob->context);
@@ -2028,6 +2139,7 @@ blob_stop(
 	g_main_loop_unref(blob->loop);
 	g_main_context_unref(blob->context);
 	g_free(blob->base);
+	g_mutex_clear(&blob->lock);
 }
 
 static guint64
@@ -2095,6 +2207,156 @@ test_url_body_stops_at_the_cap(void)
 	g_assert_cmpuint(large_bytes, ==, CLAWT_CONDITION_STDOUT_CAP + 1);
 	g_assert_cmpuint(small_bytes, ==, large_bytes);
 
+	clawt_daemon_condition_url_test_allow_private(FALSE);
+	blob_stop(&blob);
+	fixture_teardown(&fixture);
+}
+
+typedef struct {
+	guint64 server;
+	guint64 client;
+	gchar  *result;
+	gint    status;
+	gsize   body_len;
+	gchar   first;
+	gboolean truncated;
+} HeavyRead;
+
+/*
+ * One request.  The leaf is asked for this status, so a 302 or a 401
+ * that came back as itself is TRUE.  The server count is taken after
+ * the response finishes: the leaf's own counter misses bytes libsoup
+ * already consumed inside soup_session_send.
+ */
+static void
+measure_heavy(
+	Fixture     *fixture,
+	BlobServer  *blob,
+	const gchar *url,
+	gint         status,
+	HeavyRead   *out
+){
+	g_autofree gchar *json = NULL;
+	JsonNode *node;
+	JsonObject *value = NULL;
+	JsonObject *leaf;
+	const gchar *body;
+	gint64 until;
+	gint finished = 0;
+
+	memset(out, 0, sizeof(*out));
+	clawt_daemon_condition_url_test_reset_bytes();
+	json = g_strdup_printf(
+		"{\"kind\": \"url\", \"url\": \"%s\", \"status\": %d, "
+		"\"timeout\": 5}",
+		url, status);
+	node = test_tree(fixture, "chief", json);
+	out->client = clawt_daemon_condition_url_test_bytes_read();
+	out->result = g_strdup(result_of(node));
+	leaf = first_leaf(node);
+
+	if (json_object_has_member(leaf, "value"))
+		value = json_object_get_object_member(leaf, "value");
+
+	if (value != NULL && json_object_has_member(value, "status"))
+		out->status = (gint)json_object_get_int_member(value, "status");
+
+	if (value != NULL && json_object_has_member(value, "truncated"))
+		out->truncated = json_object_get_boolean_member(value,
+		                                                 "truncated");
+
+	if (value != NULL && json_object_has_member(value, "body") &&
+	    json_object_get_string_member(value, "body") != NULL) {
+		body = json_object_get_string_member(value, "body");
+		out->body_len = strlen(body);
+
+		if (out->body_len > 0)
+			out->first = body[0];
+	}
+
+	json_node_unref(node);
+
+	until = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+
+	while (g_get_monotonic_time() < until) {
+		g_mutex_lock(&blob->lock);
+		finished = blob->finished;
+		out->server = blob->written;
+		g_mutex_unlock(&blob->lock);
+
+		if (finished)
+			break;
+
+		g_usleep(20 * 1000);
+	}
+}
+
+/*
+ * A redirect body and a 401 body are not a second request's payload.
+ * The leaf reads the stdout cap plus the one byte that proves the
+ * body went on.  The server may write more than that into the
+ * socket before the close; URL_HEAVY_SERVER_MAX is that slack, and
+ * it is still far under the 8 MiB splice.  Both answers are measured
+ * before either failure is reported, so one run shows both counts.
+ */
+static void
+test_redirect_and_401_bodies_stay_capped(void)
+{
+	Fixture fixture;
+	BlobServer blob;
+	g_autofree gchar *redirect_url = NULL;
+	g_autofree gchar *unauth_url = NULL;
+	HeavyRead redirect;
+	HeavyRead unauth;
+	guint64 cap;
+
+	fixture_setup(&fixture);
+	blob_start(&blob);
+	clawt_daemon_condition_url_test_allow_private(TRUE);
+
+	if (g_str_has_suffix(blob.base, "/")) {
+		redirect_url = g_strdup_printf("%sheavy-302", blob.base);
+		unauth_url = g_strdup_printf("%sheavy-401", blob.base);
+	} else {
+		redirect_url = g_strdup_printf("%s/heavy-302", blob.base);
+		unauth_url = g_strdup_printf("%s/heavy-401", blob.base);
+	}
+
+	measure_heavy(&fixture, &blob, redirect_url, 302, &redirect);
+	measure_heavy(&fixture, &blob, unauth_url, 401, &unauth);
+	cap = (guint64)CLAWT_CONDITION_STDOUT_CAP + 1;
+
+	if (redirect.server > URL_HEAVY_SERVER_MAX ||
+	    unauth.server > URL_HEAVY_SERVER_MAX ||
+	    redirect.client > cap || unauth.client > cap)
+		g_error("302 server %" G_GUINT64_FORMAT
+		        " client %" G_GUINT64_FORMAT " result %s; "
+		        "401 server %" G_GUINT64_FORMAT
+		        " client %" G_GUINT64_FORMAT " result %s; "
+		        "cap+1 %" G_GUINT64_FORMAT
+		        " server-max %" G_GUINT64_FORMAT,
+		        redirect.server, redirect.client, redirect.result,
+		        unauth.server, unauth.client, unauth.result, cap,
+		        URL_HEAVY_SERVER_MAX);
+
+	g_assert_cmpstr(redirect.result, ==, "true");
+	g_assert_cmpint(redirect.status, ==, 302);
+	g_assert_true(redirect.truncated);
+	g_assert_cmpuint(redirect.body_len, ==, CLAWT_CONDITION_STDOUT_CAP);
+	g_assert_cmpint(redirect.first, ==, 'B');
+	g_assert_cmpuint(redirect.client, ==, cap);
+	g_assert_cmpuint(redirect.server, >=, redirect.client);
+
+	g_assert_cmpstr(unauth.result, ==, "true");
+	g_assert_cmpint(unauth.status, ==, 401);
+	g_assert_true(unauth.truncated);
+	g_assert_cmpuint(unauth.body_len, ==, CLAWT_CONDITION_STDOUT_CAP);
+	g_assert_cmpint(unauth.first, ==, 'B');
+	g_assert_cmpuint(unauth.client, ==, cap);
+	g_assert_cmpuint(unauth.server, >=, unauth.client);
+
+	g_free(redirect.result);
+	g_free(unauth.result);
 	clawt_daemon_condition_url_test_allow_private(FALSE);
 	blob_stop(&blob);
 	fixture_teardown(&fixture);
@@ -2367,6 +2629,8 @@ main(
 	                test_crispy_reaps_a_setsid_child);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
+	g_test_add_func("/condition-daemon/url-redirect-401-cap",
+	                test_redirect_and_401_bodies_stay_capped);
 	g_test_add_func("/condition-daemon/url-timeout",
 	                test_url_timeout_is_a_duration);
 	g_test_add_func("/condition-daemon/git-timeout",

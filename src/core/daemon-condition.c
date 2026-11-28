@@ -567,14 +567,13 @@ read_url_body(
 		return NULL;
 	}
 
-	if (!clawt_http_check_redirect(message, &local)) {
-		if (link != 0)
-			g_cancellable_disconnect(check_cancel, link);
-
-		g_input_stream_close(stream, NULL, NULL);
-		g_propagate_error(error, g_steal_pointer(&local));
-		return NULL;
-	}
+	/*
+	 * This message is sent with NO_REDIRECT.  clawt_http_check_redirect()
+	 * turns a 301, 302, 303, 307 or 308 into an error when that flag is
+	 * set, and a URL leaf reports the 3xx as its status instead.  The
+	 * read below is still the cap.
+	 */
+	(void)message;
 
 	buf = g_byte_array_sized_new(limit);
 
@@ -774,6 +773,24 @@ query_url(
 		                    "the URL cannot be requested");
 		return NULL;
 	}
+
+	/*
+	 * A 3xx is this leaf's status.  libsoup otherwise follows it and,
+	 * before the next request, reads the redirect body, up to 8 MiB.
+	 * NO_REDIRECT returns that 3xx.  The leaf does not hop, so the
+	 * address in Location is not fetched and does not skip the
+	 * public-address guard.
+	 *
+	 * A 401 or 407 is the same read.  soup_session_send splices the
+	 * body when it expects a requeue.  Removing the session's auth
+	 * manager does not stop that: with the feature gone,
+	 * expected_to_be_requeued still returns true (!feature), and the
+	 * body is read anyway.  It returns false only when the manager
+	 * is on the session and this message disables it.  The manager
+	 * stays.  Nothing on this session authenticates.
+	 */
+	soup_message_add_flags(message, SOUP_MESSAGE_NO_REDIRECT);
+	soup_message_disable_feature(message, SOUP_TYPE_AUTH_MANAGER);
 
 	/*
 	 * The connected-address check cancels a private target.  The seam
