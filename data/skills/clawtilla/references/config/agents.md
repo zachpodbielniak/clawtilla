@@ -2878,8 +2878,10 @@ changes, by routine.add and routine.update and by the agent's own
 clawtilla_routine_add and _update; a hand-edited config is not
 refused for it. A condition wait and a routine.test of an unsaved
 tree count too: their command, script_file, git and crispy leaves,
-added to this agent's other routines. A wait repeats, and a one-shot
-test must not be a way around a full budget.
+added to this agent's other routines and to the exec leaves of its
+pending condition waits. A legacy command wait is not part of the
+sum. A wait repeats, and a one-shot test must not be a way around a
+full budget.
 
 ### `agents.tools.schedule_min_minutes`
 

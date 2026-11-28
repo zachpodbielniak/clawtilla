@@ -1432,9 +1432,12 @@ the computer is not asked to run it.  The operator's own save path
 does not apply the tool list; the check at run time is what holds for
 a tree saved that way, or saved before the deny.
 Those leaves also count against ~agents.tools.condition_exec_limit~,
-summed with the agent's saved routines: a wait repeats, and a one-shot
-test of an unsaved tree must not be a way around a full budget.  A
-saved routine counts a git leaf in that same budget.  A leaf that
+summed with the agent's saved routines and with the exec leaves of its
+pending condition waits.  One helper counts both, for a routine and
+for a wait.  A legacy command wait is not part of that sum.  A wait
+repeats, and a one-shot test of an unsaved tree must not be a way
+around a full budget.  A saved routine counts a git leaf in that same
+budget.  A leaf that
 starts nothing (a mailbox, a file) is not part of either check.
 
 A ~when~ document larger than 64 KiB (~CLAWT_CONDITION_WHEN_MAX~) is

@@ -40,13 +40,77 @@ requested_routine_string(ClawtRoutine *routine, JsonObject *payload,
 }
 
 /*
+ * command, script_file, git and crispy leaves already committed for
+ * @agent_id.  Other routines on that agent, the operator's included,
+ * and the exec leaves of its pending condition waits.  A legacy
+ * command wait has no condition tree and is not part of the sum.
+ * @exclude_routine_id is a routine whose tree this check replaces.
+ */
+guint
+clawt_committed_exec_leaves(ClawtConfig *config, ClawtWaitManager *waits,
+                           const gchar *agent_id,
+                           const gchar *exclude_routine_id)
+{
+    GPtrArray *routines;
+    g_autoptr(GPtrArray) pending = NULL;
+    guint count = 0;
+    guint i;
+
+    if (agent_id == NULL)
+        return 0;
+
+    routines = (config != NULL) ? clawt_config_get_routines(config) : NULL;
+
+    for (i = 0; routines != NULL && i < routines->len; i++) {
+        ClawtRoutine *other = g_ptr_array_index(routines, i);
+        g_autoptr(ClawtCondition) theirs = NULL;
+
+        if (g_strcmp0(clawt_routine_get_id(other), exclude_routine_id) == 0 ||
+            g_strcmp0(clawt_routine_get_string(other, "agent"),
+                      agent_id) != 0)
+            continue;
+
+        theirs = clawt_condition_from_routine(other, NULL);
+        count += clawt_condition_count_exec_leaves(theirs);
+    }
+
+    if (waits == NULL)
+        return count;
+
+    pending = clawt_wait_manager_list(waits, agent_id);
+
+    for (i = 0; pending != NULL && i < pending->len; i++) {
+        ClawtWait *wait = g_ptr_array_index(pending, i);
+        g_autoptr(JsonParser) parser = NULL;
+        g_autoptr(ClawtCondition) tree = NULL;
+
+        if (wait->kind != CLAWT_WAIT_CONDITION ||
+            wait->state != CLAWT_WAIT_PENDING ||
+            wait->condition == NULL)
+            continue;
+
+        parser = json_parser_new();
+
+        if (!json_parser_load_from_data(parser, wait->condition, -1, NULL))
+            continue;
+
+        tree = clawt_condition_parse_json(json_parser_get_root(parser),
+                                         "when", NULL);
+        count += clawt_condition_count_exec_leaves(tree);
+    }
+
+    return count;
+}
+
+/*
  * tools.condition_exec_limit, for a routine about to be added or to
  * change its `when` or its `agent`.  The count is the new tree's
- * command, script_file, git and crispy leaves plus those of every other
- * routine on the same agent, the operator's included: the bound is on
- * what checking costs that computer, not on who wrote the check.  A
- * change to anything else is not refused, so an operator's file that
- * is already over the limit does not stop a cooldown edit.
+ * command, script_file, git and crispy leaves plus those already
+ * committed on the same agent: its other routines and its pending
+ * condition waits.  The bound is on what checking costs that computer,
+ * not on who wrote the check.  A change to anything else is not
+ * refused, so an operator's file that is already over the limit does
+ * not stop a cooldown edit.
  */
 static gboolean
 exec_leaves_allowed(ClawtDaemon *self, ClawtRoutine *routine,
@@ -56,12 +120,10 @@ exec_leaves_allowed(ClawtDaemon *self, ClawtRoutine *routine,
     g_autoptr(ClawtCondition) tree = NULL;
     const gchar *agent_id;
     ClawtAgentConfig *agent;
-    GPtrArray *routines;
     JsonNode *when;
     gint64 limit;
     guint mine;
     guint others = 0;
-    guint i;
 
     if (!adding && !json_object_has_member(payload, "when") &&
         !json_object_has_member(payload, "agent"))
@@ -95,27 +157,16 @@ exec_leaves_allowed(ClawtDaemon *self, ClawtRoutine *routine,
     if (mine == 0)
         return TRUE;
 
-    routines = clawt_config_get_routines(self->config);
-
-    for (i = 0; routines != NULL && i < routines->len; i++) {
-        ClawtRoutine *other = g_ptr_array_index(routines, i);
-        g_autoptr(ClawtCondition) theirs = NULL;
-
-        if (g_strcmp0(clawt_routine_get_id(other), id) == 0 ||
-            g_strcmp0(clawt_routine_get_string(other, "agent"),
-                      agent_id) != 0)
-            continue;
-
-        theirs = clawt_condition_from_routine(other, NULL);
-        others += clawt_condition_count_exec_leaves(theirs);
-    }
+    others = clawt_committed_exec_leaves(self->config, self->waits,
+                                        agent_id, id);
 
     if ((gint64)(mine + others) <= limit)
         return TRUE;
 
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                 "routine %s would give %s %u command, script_file, git and crispy "
-                "leaves (%u here, %u in its other routines), and "
+                "leaves (%u here, %u in its other routines and pending "
+                "condition waits), and "
                 "tools.condition_exec_limit allows %" G_GINT64_FORMAT
                 ". Each starts a process on the agent's computer at every "
                 "check: fold checks into fewer leaves, or raise the limit.",

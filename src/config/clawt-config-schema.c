@@ -5697,8 +5697,10 @@ static const ClawtSchemaEntry schema[] = {
   "clawtilla_routine_add and _update; a hand-edited config is not\n"
   "refused for it. A condition wait and a routine.test of an unsaved\n"
   "tree count too: their command, script_file, git and crispy leaves,\n"
-  "added to this agent's other routines. A wait repeats, and a one-shot\n"
-  "test must not be a way around a full budget.",
+  "added to this agent's other routines and to the exec leaves of its\n"
+  "pending condition waits. A legacy command wait is not part of the\n"
+  "sum. A wait repeats, and a one-shot test must not be a way around a\n"
+  "full budget.",
   "0.78.0" },
 
 { "agents.tools.schedule_min_minutes", CLAWT_SCHEMA_INT,

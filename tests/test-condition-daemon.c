@@ -561,7 +561,8 @@ test_exec_leaves_are_capped(void)
 	g_assert_nonnull(strstr(error->message, "tools.condition_exec_limit"));
 	g_assert_nonnull(strstr(error->message, "3 command, script_file, git and "
 	                                        "crispy leaves (1 here, 2 in its "
-	                                        "other routines)"));
+	                                        "other routines and pending "
+	                                        "condition waits)"));
 	g_clear_error(&error);
 	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "third"));
 

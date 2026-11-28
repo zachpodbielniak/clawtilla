@@ -14,6 +14,7 @@
 #include "plugin/clawt-param-info.h"
 #include "wait/clawt-wait-manager.h"
 #include "wait/clawt-condition-private.h"
+#include "core/clawt-daemon-private.h"
 #include "clawt-net.h"
 
 #include <string.h>
@@ -5698,49 +5699,15 @@ static gchar *wait_exec_refusal(ClawtMcpTools *self,
                                 ClawtAgent    *agent);
 
 /*
- * command, script_file, git and crispy leaves already saved on
- * @agent_id, skipping @exclude_id.  clawt_condition_count_exec_leaves()
- * counts a git leaf, so a saved routine and an unsaved wait share one
- * budget.
- */
-static guint
-saved_exec_leaves(ClawtConfig *config, const gchar *agent_id,
-                  const gchar *exclude_id)
-{
-    GPtrArray *routines;
-    guint others = 0;
-    guint i;
-
-    if (config == NULL || agent_id == NULL)
-        return 0;
-
-    routines = clawt_config_get_routines(config);
-
-    for (i = 0; routines != NULL && i < routines->len; i++) {
-        ClawtRoutine *other = g_ptr_array_index(routines, i);
-        g_autoptr(ClawtCondition) theirs = NULL;
-
-        if (g_strcmp0(clawt_routine_get_id(other), exclude_id) == 0 ||
-            g_strcmp0(clawt_routine_get_string(other, "agent"),
-                      agent_id) != 0)
-            continue;
-
-        theirs = clawt_condition_from_routine(other, NULL);
-        others += clawt_condition_count_exec_leaves(theirs);
-    }
-
-    return others;
-}
-
-/*
  * A condition wait, and a routine.test of a tree the caller just handed
  * over.  A leaf that starts a process is the same act as
  * clawtilla_computer_exec, refused with that wait's sentence, and it
  * counts against the same tools.condition_exec_limit as the agent's
- * saved routines.  The limit is summed with those routines because a
- * wait repeats and a one-shot test must not be a way around a full
- * budget.  -1 is no limit.  @exclude_id is a saved routine whose tree
- * this check replaces, so its old leaves are not counted twice.
+ * saved routines and its pending condition waits.  The limit is summed
+ * with those because a wait repeats and a one-shot test must not be a
+ * way around a full budget.  -1 is no limit.  @exclude_id is a saved
+ * routine whose tree this check replaces, so its old leaves are not
+ * counted twice.  A legacy command wait is not part of the sum.
  */
 static gchar *
 unsaved_process_refusal(ClawtMcpTools  *self,
@@ -5787,7 +5754,8 @@ unsaved_process_refusal(ClawtMcpTools  *self,
     if (limit < 0)
         return NULL;
 
-    others = saved_exec_leaves(config, limit_agent_id, exclude_id);
+    others = clawt_committed_exec_leaves(config, self->waits,
+                                        limit_agent_id, exclude_id);
 
     if ((gint64)(mine + others) <= limit)
         return NULL;
@@ -5795,9 +5763,10 @@ unsaved_process_refusal(ClawtMcpTools  *self,
     return g_strdup_printf(
         "tools.condition_exec_limit allows %" G_GINT64_FORMAT
         " command, script_file, git and crispy leaves, and this check "
-        "has %u plus %u in %s's other routines. A condition wait "
-        "repeats, and a routine.test of an unsaved tree uses the same "
-        "budget, so neither is a way around a full one.",
+        "has %u plus %u in %s's other routines and pending condition "
+        "waits. A condition wait repeats, and a routine.test of an "
+        "unsaved tree uses the same budget, so neither is a way around "
+        "a full one.",
         limit, mine, others,
         limit_agent_id != NULL ? limit_agent_id : "this agent");
 }

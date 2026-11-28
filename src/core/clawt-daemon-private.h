@@ -2325,6 +2325,17 @@ clawt_daemon_handle_integration(
 );
 
 /* daemon-routine.c: one path for clients' frames and agents' own tools. */
+/*
+ * command, script_file, git and crispy leaves already committed for
+ * @agent_id: every routine except @exclude_routine_id, plus every
+ * pending condition wait. A legacy command wait is not a condition
+ * tree and does not count. The caller adds the tree it is about to
+ * save.
+ */
+guint clawt_committed_exec_leaves(ClawtConfig       *config,
+                                 ClawtWaitManager  *waits,
+                                 const gchar       *agent_id,
+                                 const gchar       *exclude_routine_id);
 gboolean clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
                                    JsonObject *payload, gboolean adding,
                                    GError **error);

@@ -1801,6 +1801,118 @@ test_an_unsaved_exec_leaf_needs_computer_exec(void)
 	daemon_teardown(&fixture);
 }
 
+/* Ten command leaves inside one condition wait. */
+static gchar *
+command_leaves_wait(const gchar *label, guint leaves)
+{
+	GString *text = g_string_new(NULL);
+	guint i;
+
+	g_string_printf(text,
+	                "{\"label\":\"%s\",\"kind\":\"condition\","
+	                "\"when\":{\"all\":[",
+	                label);
+
+	for (i = 0; i < leaves; i++) {
+		if (i > 0)
+			g_string_append_c(text, ',');
+
+		g_string_append(text, "{\"kind\":\"command\",\"command\":\"true\"}");
+	}
+
+	g_string_append(text, "]}}");
+	return g_string_free(text, FALSE);
+}
+
+/*
+ * Pending condition waits spend the same tools.condition_exec_limit as
+ * saved routines. Ten leaves fill a limit of 10, so an eleventh leaf,
+ * in another wait or in a routine, is refused. The refusal names the
+ * key.
+ */
+static void
+test_pending_waits_spend_the_exec_limit(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *full = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean is_error = FALSE;
+	gchar *first;
+	gchar *second;
+	gchar *routine;
+	gboolean second_bad;
+	gboolean routine_bad;
+
+	fixture.dir = g_dir_make_tmp("clawt-wait-budget-XXXXXX", NULL);
+	fixture.config_path = g_build_filename(fixture.dir, "config.yaml",
+	                                       NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  tailscale: false\n"
+		"  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/daemon.sock\"\n"
+		"  automation_dir: \"%s/pods\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"agents:\n"
+		"  - id: budget\n"
+		"    max_waits: 8\n"
+		"    computer:\n"
+		"      type: host\n"
+		"      host:\n"
+		"        confirm_host_control: true\n"
+		"    tools:\n"
+		"      condition_exec_limit: 10\n",
+		fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+	g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1,
+	                                  &error));
+	g_assert_no_error(error);
+	daemon_start(&fixture);
+
+	{
+		g_autoptr(ClawtSandbox) sandbox = NULL;
+		g_autoptr(ClawtComputer) computer = NULL;
+		ClawtAgent *agent;
+
+		agent = clawt_agent_manager_get(fixture.daemon->agents, "budget");
+		g_assert_nonnull(agent);
+		sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE, fixture.dir);
+		computer = clawt_host_computer_new("budget", sandbox);
+		g_assert_true(clawt_computer_start(computer, NULL));
+		clawt_agent_set_computer(agent, computer);
+	}
+
+	full = command_leaves_wait("full", 10);
+	first = call_tool(&fixture, "budget", "clawtilla_wait_until",
+	                  full, &is_error);
+
+	if (is_error || strstr(first, "Waiting (") == NULL)
+		g_error("ten-leaf wait: is_error=%d text=%s", is_error, first);
+
+	g_free(first);
+
+	second = call_tool(&fixture, "budget", "clawtilla_wait_until",
+	                   "{\"label\":\"one\",\"kind\":\"condition\","
+	                   "\"when\":{\"kind\":\"command\",\"command\":\"true\"}}",
+	                   &is_error);
+	second_bad = !is_error || strstr(second, "condition_exec_limit") == NULL;
+
+	routine = call_tool(&fixture, "budget", "clawtilla_routine_add",
+	                    "{\"id\":\"one\",\"instructions\":\"look\","
+	                    "\"kind\":\"conditional\",\"every\":\"1h\","
+	                    "\"when\":{\"kind\":\"command\",\"command\":\"true\"}}",
+	                    &is_error);
+	routine_bad = !is_error ||
+	              strstr(routine, "condition_exec_limit") == NULL;
+
+	if (second_bad || routine_bad)
+		g_error("eleventh leaf: wait=[%s] routine=[%s]", second, routine);
+
+	g_free(second);
+	g_free(routine);
+	daemon_teardown(&fixture);
+}
+
 /* The tool refuses what it can, and the limit from the agent's config. */
 static void
 test_the_tool_refuses_with_sentences(void)
@@ -1953,6 +2065,8 @@ main(int argc, char *argv[])
 	                test_waits_survive_a_daemon_restart);
 	g_test_add_func("/waits/daemon/unsaved-exec-leaf",
 	                test_an_unsaved_exec_leaf_needs_computer_exec);
+	g_test_add_func("/waits/daemon/pending-waits-spend-exec-limit",
+	                test_pending_waits_spend_the_exec_limit);
 	g_test_add_func("/waits/daemon/refusals",
 	                test_the_tool_refuses_with_sentences);
 	g_test_add_func("/waits/schedule-label", test_the_schedule_label);

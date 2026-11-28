@@ -423,8 +423,10 @@ config that is already over the limit does not block a cooldown edit.
 A condition wait and a ~clawtilla_routine_test~ of an unsaved tree (one
 that passes =when=) count against the same limit: their =command=,
 =script_file=, =git= and =crispy= leaves, added to that agent's other
-routines, which count those same four kinds. A wait repeats on an
-interval, and a one-shot test must not be a way around a full budget.
+routines and to the exec leaves of its pending condition waits. One
+helper counts both. A legacy command wait is not part of the sum. A
+wait repeats on an interval, and a one-shot test must not be a way
+around a full budget.
 The same two calls refuse those four leaves when
 ~clawtilla_computer_exec~ is withheld, with the sentence a command wait
 already uses. ~clawtilla_routine_add~ and ~clawtilla_routine_update~
