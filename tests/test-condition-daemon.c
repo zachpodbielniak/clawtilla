@@ -1506,6 +1506,165 @@ test_the_wrapped_command_is_really_gone(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
+
+typedef struct {
+	GMainContext *context;
+	GMainLoop    *loop;
+	SoupServer   *server;
+	GThread      *thread;
+	gchar        *base;
+} BlobServer;
+
+static void
+blob_handler(
+	SoupServer        *server,
+	SoupServerMessage *message,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	gsize size;
+	gchar *body;
+
+	(void)server;
+	(void)query;
+	(void)user_data;
+
+	/* Both are far past the 64 KiB cap.  The client must not grow. */
+	if (g_strcmp0(path, "/blob-1m") == 0)
+		size = 1024 * 1024;
+	else
+		size = 256 * 1024;
+
+	body = g_malloc(size);
+	memset(body, 'A', size);
+	soup_server_message_set_status(message, 200, NULL);
+	soup_server_message_set_response(message, "text/plain",
+	                                 SOUP_MEMORY_TAKE, body, size);
+}
+
+static gpointer
+blob_thread(
+	gpointer data
+){
+	BlobServer *blob = data;
+
+	g_main_context_push_thread_default(blob->context);
+	g_main_loop_run(blob->loop);
+	g_main_context_pop_thread_default(blob->context);
+
+	return NULL;
+}
+
+static void
+blob_start(
+	BlobServer *blob
+){
+	g_autoptr(GError) error = NULL;
+	GSList *uris;
+
+	memset(blob, 0, sizeof(*blob));
+	blob->context = g_main_context_new();
+	blob->loop = g_main_loop_new(blob->context, FALSE);
+	g_main_context_push_thread_default(blob->context);
+	blob->server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(blob->server, NULL, blob_handler, blob, NULL);
+	g_assert_true(soup_server_listen_local(blob->server, 0,
+	                                       SOUP_SERVER_LISTEN_IPV4_ONLY,
+	                                       &error));
+	g_main_context_pop_thread_default(blob->context);
+	g_assert_no_error(error);
+
+	uris = soup_server_get_uris(blob->server);
+	blob->base = g_uri_to_string(uris->data);
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+	blob->thread = g_thread_new("blob", blob_thread, blob);
+}
+
+static void
+blob_stop(
+	BlobServer *blob
+){
+	g_main_loop_quit(blob->loop);
+	g_main_context_wakeup(blob->context);
+	g_thread_join(blob->thread);
+	g_clear_object(&blob->server);
+	g_main_loop_unref(blob->loop);
+	g_main_context_unref(blob->context);
+	g_free(blob->base);
+}
+
+static guint64
+fetch_blob(
+	Fixture     *fixture,
+	const gchar *url
+){
+	g_autofree gchar *json = NULL;
+	JsonNode *node;
+	JsonObject *value;
+	const gchar *body;
+	guint64 read_bytes;
+
+	clawt_daemon_condition_url_test_reset_bytes();
+	json = g_strdup_printf("{\"kind\": \"url\", \"url\": \"%s\"}", url);
+	node = test_tree(fixture, "chief", json);
+
+	if (g_strcmp0(result_of(node), "true") != 0)
+		g_error("url leaf result %s: %s", result_of(node),
+		        leaf_error(node));
+
+	value = json_object_get_object_member(first_leaf(node), "value");
+	g_assert_true(json_object_has_member(value, "truncated"));
+	g_assert_true(json_object_get_boolean_member(value, "truncated"));
+	body = json_object_get_string_member(value, "body");
+	g_assert_cmpuint(strlen(body), ==, CLAWT_CONDITION_STDOUT_CAP);
+	g_assert_cmpint(body[0], ==, 'A');
+	read_bytes = clawt_daemon_condition_url_test_bytes_read();
+	json_node_unref(node);
+
+	return read_bytes;
+}
+
+/*
+ * A body past the cap must not be allocated.  Two sizes, both much
+ * larger than CLAWT_CONDITION_STDOUT_CAP, have to pull the same number
+ * of bytes: the cap plus the one byte that proves the body went on.
+ */
+static void
+test_url_body_stops_at_the_cap(void)
+{
+	Fixture fixture;
+	BlobServer blob;
+	g_autofree gchar *small = NULL;
+	g_autofree gchar *large = NULL;
+	guint64 small_bytes;
+	guint64 large_bytes;
+
+	fixture_setup(&fixture);
+	blob_start(&blob);
+	clawt_daemon_condition_url_test_allow_private(TRUE);
+
+	if (g_str_has_suffix(blob.base, "/")) {
+		small = g_strdup_printf("%sblob-256k", blob.base);
+		large = g_strdup_printf("%sblob-1m", blob.base);
+	} else {
+		small = g_strdup_printf("%s/blob-256k", blob.base);
+		large = g_strdup_printf("%s/blob-1m", blob.base);
+	}
+
+	small_bytes = fetch_blob(&fixture, small);
+	large_bytes = fetch_blob(&fixture, large);
+
+	g_assert_cmpuint(small_bytes, ==, CLAWT_CONDITION_STDOUT_CAP + 1);
+	g_assert_cmpuint(large_bytes, ==, CLAWT_CONDITION_STDOUT_CAP + 1);
+	g_assert_cmpuint(small_bytes, ==, large_bytes);
+
+	clawt_daemon_condition_url_test_allow_private(FALSE);
+	blob_stop(&blob);
+	fixture_teardown(&fixture);
+}
+
 /* ── The URL leaf's timeout (G3b) ────────────────────────────────── */
 
 /*
@@ -1557,6 +1716,8 @@ main(
 	                test_pod_commands_are_killed_on_the_computer);
 	g_test_add_func("/condition-daemon/pod-command-killed",
 	                test_the_wrapped_command_is_really_gone);
+	g_test_add_func("/condition-daemon/url-body-cap",
+	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-timeout",
 	                test_url_timeout_is_a_duration);
 

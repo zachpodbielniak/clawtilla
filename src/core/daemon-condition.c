@@ -144,6 +144,32 @@ computer_of(
 #define CONDITION_EXEC_SLACK_SECONDS (10)
 
 /*
+ * Test seam, default off.  See clawt_daemon_condition_url_test_allow_private().
+ * The byte counter is what the cap test compares across two body sizes.
+ */
+static gboolean condition_url_allow_private = FALSE;
+static guint64 condition_url_bytes_read = 0;
+
+void
+clawt_daemon_condition_url_test_allow_private(
+	gboolean allow
+){
+	condition_url_allow_private = allow;
+}
+
+void
+clawt_daemon_condition_url_test_reset_bytes(void)
+{
+	condition_url_bytes_read = 0;
+}
+
+guint64
+clawt_daemon_condition_url_test_bytes_read(void)
+{
+	return condition_url_bytes_read;
+}
+
+/*
  * Whether a command on @computer goes on running after the daemon stops
  * waiting for it.  A container's and a distrobox's exec is a pod-bridge
  * call that runs to completion: the deadline passed to
@@ -422,6 +448,127 @@ host_is_public(
 	return TRUE;
 }
 
+/* The check's cancellable fired.  Cancel the read, not the check. */
+static void
+cancel_url_read(
+	GCancellable *check,
+	gpointer      read_cancel
+){
+	(void)check;
+	g_cancellable_cancel(read_cancel);
+}
+
+/*
+ * Pull at most CLAWT_CONDITION_STDOUT_CAP+1 bytes off the response.
+ * The extra byte is how a longer body is told from one that ended on
+ * the cap, and it is not kept.  The check's cancellable is linked onto
+ * a cancellable of this read: stopping at the cap cancels only the
+ * read, so the rest of the tree is not cancelled with it.
+ *
+ * @out_truncated is set when the body went past the cap.  NULL with
+ * @error set when the request failed.  The returned bytes are the
+ * prefix only, so the allocation does not grow with the body.
+ */
+static GBytes *
+read_url_body(
+	SoupSession   *session,
+	SoupMessage   *message,
+	GCancellable  *check_cancel,
+	gboolean      *out_truncated,
+	GError       **error
+){
+	g_autoptr(GCancellable) mine = g_cancellable_new();
+	g_autoptr(GInputStream) stream = NULL;
+	g_autoptr(GByteArray) buf = NULL;
+	g_autoptr(GError) local = NULL;
+	gulong link = 0;
+	guint8 chunk[4096];
+	gsize total = 0;
+	const gsize limit = (gsize)CLAWT_CONDITION_STDOUT_CAP + 1;
+	gboolean truncated = FALSE;
+
+	if (out_truncated != NULL)
+		*out_truncated = FALSE;
+
+	if (check_cancel != NULL)
+		link = g_cancellable_connect(check_cancel,
+		                             G_CALLBACK(cancel_url_read),
+		                             mine, NULL);
+
+	stream = soup_session_send(session, message, mine, &local);
+
+	if (stream == NULL) {
+		if (link != 0)
+			g_cancellable_disconnect(check_cancel, link);
+
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+
+	if (!clawt_http_check_redirect(message, &local)) {
+		if (link != 0)
+			g_cancellable_disconnect(check_cancel, link);
+
+		g_input_stream_close(stream, NULL, NULL);
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+
+	buf = g_byte_array_sized_new(limit);
+
+	while (total < limit) {
+		gsize want = limit - total;
+		gssize n;
+
+		if (want > sizeof(chunk))
+			want = sizeof(chunk);
+
+		n = g_input_stream_read(stream, chunk, want, mine, &local);
+
+		if (n < 0) {
+			if (link != 0)
+				g_cancellable_disconnect(check_cancel, link);
+
+			g_input_stream_close(stream, NULL, NULL);
+			g_propagate_error(error, g_steal_pointer(&local));
+			return NULL;
+		}
+
+		if (n == 0)
+			break;
+
+		g_byte_array_append(buf, chunk, (guint)n);
+		total += (gsize)n;
+	}
+
+	if (link != 0)
+		g_cancellable_disconnect(check_cancel, link);
+
+	condition_url_bytes_read += (guint64)total;
+	truncated = total > (gsize)CLAWT_CONDITION_STDOUT_CAP;
+
+	if (truncated) {
+		gsize keep = (gsize)CLAWT_CONDITION_STDOUT_CAP;
+
+		/* Closing drops the rest.  Do not read it to drain. */
+		g_cancellable_cancel(mine);
+		g_input_stream_close(stream, NULL, NULL);
+
+		while (keep > 0 && keep < buf->len &&
+		       (buf->data[keep] & 0xc0) == 0x80)
+			keep--;
+
+		g_byte_array_set_size(buf, (guint)keep);
+	} else {
+		g_input_stream_close(stream, NULL, NULL);
+	}
+
+	if (out_truncated != NULL)
+		*out_truncated = truncated;
+
+	return g_byte_array_free_to_bytes((GByteArray *)g_steal_pointer(&buf));
+}
+
 /*
  * The URL leaf's timeout in seconds.  The reader every other leaf uses:
  * a whole number of seconds or a duration ("30s", "5m"), which is what
@@ -468,6 +615,7 @@ query_url(
 	const guint8 *data;
 	guint timeout;
 	guint status;
+	gboolean truncated = FALSE;
 
 	url = field_string(fields, "url");
 
@@ -477,7 +625,12 @@ query_url(
 		return NULL;
 	}
 
-	refusal = clawt_net_url_refusal(url);
+	/*
+	 * The seam is the body-cap test's loopback server.  It skips the
+	 * private-address refusal only.  The egress gate still applies.
+	 */
+	if (!condition_url_allow_private)
+		refusal = clawt_net_url_refusal(url);
 
 	if (refusal != NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
@@ -532,7 +685,8 @@ query_url(
 	guard.cancel = (ctx != NULL && ctx->cancellable != NULL)
 		? ctx->cancellable : g_cancellable_new();
 
-	if (!host_is_public(guard.host, guard.cancel, &local)) {
+	if (!condition_url_allow_private &&
+	    !host_is_public(guard.host, guard.cancel, &local)) {
 		if (ctx == NULL || ctx->cancellable == NULL)
 			g_object_unref(guard.cancel);
 
@@ -559,10 +713,19 @@ query_url(
 		return NULL;
 	}
 
-	g_signal_connect(message, "network-event",
-	                 G_CALLBACK(on_condition_network), &guard);
-	body = clawt_http_send_and_read(session, message, guard.cancel, &local);
-	g_signal_handlers_disconnect_by_data(message, &guard);
+	/*
+	 * The connected-address check cancels a private target.  The seam
+	 * is the only reason a loopback fetch is in here, so it stays off
+	 * that check too.
+	 */
+	if (!condition_url_allow_private)
+		g_signal_connect(message, "network-event",
+		                 G_CALLBACK(on_condition_network), &guard);
+
+	body = read_url_body(session, message, guard.cancel, &truncated, &local);
+
+	if (!condition_url_allow_private)
+		g_signal_handlers_disconnect_by_data(message, &guard);
 	status = soup_message_get_status(message);
 
 	if (ctx == NULL || ctx->cancellable == NULL)
@@ -586,11 +749,15 @@ query_url(
 
 	data = g_bytes_get_data(body, &size);
 
-	if (size > CLAWT_CONDITION_STDOUT_CAP)
-		size = CLAWT_CONDITION_STDOUT_CAP;
-
+	/*
+	 * Past the cap the fact keeps the prefix and says it was cut.
+	 * contains and json still see that prefix; the leaf is not an
+	 * error just because the rest was dropped.  read_url_body()
+	 * already stopped at the cap, so size here is the prefix.
+	 */
 	fact = json_object_new();
 	json_object_set_int_member(fact, "status", (gint64)status);
+	json_object_set_boolean_member(fact, "truncated", truncated);
 	{
 		g_autofree gchar *raw = g_strndup((const gchar *)data, size);
 		g_autofree gchar *valid = g_utf8_make_valid(raw, -1);

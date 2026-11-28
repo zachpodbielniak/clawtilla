@@ -1073,6 +1073,16 @@ eval_url(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 		json_object_set_string_member(value, "body", capped_body);
 	}
 
+	/*
+	 * The daemon already stopped at the cap.  truncated stays on the
+	 * value so a caller can see the prefix is not the whole body.
+	 * It does not change the result: contains and json use the prefix.
+	 */
+	if (json_object_has_member(fact, "truncated"))
+		json_object_set_boolean_member(
+			value, "truncated",
+			json_object_get_boolean_member(fact, "truncated"));
+
 	opt_int(fields, "status", "when", &status_set, &wanted, NULL);
 
 	if (status_set) {

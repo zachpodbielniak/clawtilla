@@ -2344,6 +2344,16 @@ ClawtConditionContext *clawt_daemon_routine_context(ClawtRoutineRunner *runner,
 /* The URL leaf's timeout in seconds, read as every leaf reads one. */
 guint clawt_daemon_condition_url_timeout(JsonObject *fields);
 /*
+ * Test seam for the url leaf's body cap.  Default off: a url leaf
+ * still refuses a private or loopback address.  The cap test points
+ * one at 127.0.0.1 and sets this so the refusal is not what it
+ * measures.  reset_bytes / bytes_read count what the reader pulled
+ * off the socket, which must stay at the cap however large the body.
+ */
+void clawt_daemon_condition_url_test_allow_private(gboolean allow);
+void clawt_daemon_condition_url_test_reset_bytes(void);
+guint64 clawt_daemon_condition_url_test_bytes_read(void);
+/*
  * The argv a command or script_file leaf runs on @computer: wrapped in
  * `timeout --kill-after=2 N` on a container or a distrobox, whose exec
  * runs to completion, and as it stands elsewhere or when it already
