@@ -2863,8 +2863,8 @@ static const ClawtSchemaEntry schema[] = {
 { "office.world", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, "modern-office", NULL,
   "Which world pack to draw: a directory name under one of the world\n"
   "directories (office.world_dirs, <state_dir>/office/worlds, then the\n"
-  "shipped data/office/worlds). Two ship: modern-office and cozy-town.\n"
-  "`clawtilla office worlds` lists what is available. See\n"
+  "shipped data/office/worlds). Three ship: modern-office, cozy-town\n"
+  "and tropical-island. `clawtilla office worlds` lists what is available. See\n"
   "docs/office-world-packs.org.", "0.56.0" },
 
 { "office.renderer", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, "auto", NULL,

@@ -834,7 +834,7 @@ board_on_screen(const gfloat points[36], const gfloat eye[3], const gfloat targe
 static void
 test_frame_3d_shipped_worlds(void)
 {
-    static const gchar *const worlds[] = { "modern-office", "cozy-town" };
+    static const gchar *const worlds[] = { "modern-office", "cozy-town", "tropical-island" };
     gsize n;
 
     for (n = 0; n < G_N_ELEMENTS(worlds); n++) {

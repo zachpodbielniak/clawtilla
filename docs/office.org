@@ -100,10 +100,11 @@ Every participant carries =fleet= -- this fleet's id, made once and kept in =<st
 :CUSTOM_ID: worlds
 :END:
 
-A world pack is a directory with an ~office.yaml~.  Two ship with clawtilla, both CC0 and drawn by =tools/clawt-office-genworld.c= so nothing is downloaded:
+A world pack is a directory with an ~office.yaml~.  Three ship with clawtilla, all CC0 and drawn by =tools/clawt-office-genworld.c= so nothing is downloaded:
 
 - =modern-office= -- an open-plan floor with glass offices, a huddle room and a boardroom, a library, a lab, a planning wall, an ops desk, a server room, a lounge and kitchen, phone booths, a bug corner, a visitor desk, a usage board, a lobby and a town hall.
 - =cozy-town= -- workshops for the teams, a manor for the chief, a guild hall for the leads, a tea house and a council chamber, a café garden, a library, a smithy, an observatory, an inn for visitors, a repair shed, a market square and a town hall.
+- =tropical-island= -- an island in a turquoise sea: open-air beach desks on the decks, thatched cabanas for the leads and a villa for the chief, a tiki bar and a council longhouse, a shell library and a tide-pool lab, a lookout tower, a hammock grove, a smoothie shack, a fire circle for the town hall, a shipwreck for the bugs and a pier where arrivals come in.
 
 Packs are looked for, in order, in =office.world_dirs=, then =<state_dir>/office/worlds/= (where the custodial team writes), then the shipped =data/office/worlds/=.  A pack id found twice keeps the first, so your own copy of =modern-office= replaces the shipped one.
 

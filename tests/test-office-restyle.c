@@ -30,15 +30,20 @@
 #define TILE_PNG "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAKklEQVR4nO3OMQ0AAAACIPuX1hg+jAIkPRMQEBAQEBAQEBAQEBAQEHgHBlfR+GotGw+YAAAAAElFTkSuQmCC"
 
 static gchar *
-shipped(const gchar *file)
+shipped_from(const gchar *world, const gchar *file)
 {
 	g_autofree gchar *path = g_build_filename(CLAWT_TEST_FIXTURES, "..", "..", "data",
-	                                          "office", "worlds", "modern-office", file,
-	                                          NULL);
+	                                          "office", "worlds", world, file, NULL);
 	gchar *text = NULL;
 
 	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
 	return text;
+}
+
+static gchar *
+shipped(const gchar *file)
+{
+	return shipped_from("modern-office", file);
 }
 
 /* The kind called @name, or NULL. */
@@ -86,6 +91,31 @@ test_kinds(void)
 
 	/* a kind the map never uses is not drawn */
 	g_assert_null(kind_named(kinds, "empty"));
+}
+
+/*
+ * The island's huts are walled in thatch, one level node per wall cell
+ * like any wall: taken for furniture, Meshy would be asked for a model
+ * of a wall and the hut rebuilt from a hundred of them.  Its palms are
+ * one node each, so a restyle can make a palm a palm.
+ */
+static void
+test_kinds_island(void)
+{
+	g_autofree gchar *manifest = shipped_from("tropical-island", "office.yaml");
+	g_autofree gchar *tmj = shipped_from("tropical-island", "map.tmj");
+	g_autofree gchar *level = shipped_from("tropical-island", "office.rlevel");
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonArray) kinds = clawt_office_restyle_kinds(manifest, tmj, level, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(kinds);
+	g_assert_true(json_object_get_boolean_member(kind_named(kinds, "thatch wall"), "structure"));
+	g_assert_false(json_object_get_boolean_member(kind_named(kinds, "thatch wall"), "model"));
+	g_assert_true(json_object_get_boolean_member(kind_named(kinds, "palm tree"), "model"));
+	g_assert_true(json_object_get_boolean_member(kind_named(kinds, "hammock"), "model"));
+	g_assert_true(json_object_get_boolean_member(kind_named(kinds, "sand"), "floor"));
+	g_assert_true(json_object_get_boolean_member(kind_named(kinds, "shallow water"), "floor"));
 }
 
 static void
@@ -604,6 +634,7 @@ main(int argc, char *argv[])
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/office-restyle/kinds", test_kinds);
+	g_test_add_func("/office-restyle/kinds-island", test_kinds_island);
 	g_test_add_func("/office-restyle/kinds-need-names", test_kinds_need_names);
 	g_test_add_func("/office-restyle/level", test_level);
 	g_test_add_func("/office-restyle/prompt", test_prompt);

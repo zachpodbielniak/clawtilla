@@ -867,7 +867,12 @@ test_a_full_zone_stands_in_rows(void)
     JsonArray *placements;
     guint i;
 
-    for (i = 0; i < 10; i++)
+    /*
+     * Twenty: more than the visitor desk seats (twelve since the packs
+     * were sized for two hundred), or nobody would stand and this would
+     * test nothing.
+     */
+    for (i = 0; i < 20; i++)
         g_string_append_printf(text, "%s{\"fleet\":\"theirs\",\"kind\":\"external\","
                                "\"id\":\"srv:a%u\",\"activity\":\"idle\",\"since\":990}",
                                i > 0 ? "," : "", i);
@@ -876,7 +881,7 @@ test_a_full_zone_stands_in_rows(void)
     g_assert_true(json_parser_load_from_data(parser, text->str, -1, NULL));
     layout = clawt_office_direct(world, rules, json_node_get_object(json_parser_get_root(parser)));
     placements = json_object_get_array_member(json_node_get_object(layout), "placements");
-    g_assert_cmpuint(json_array_get_length(placements), ==, 10);
+    g_assert_cmpuint(json_array_get_length(placements), ==, 20);
     for (i = 0; i < json_array_get_length(placements); i++) {
         JsonObject *p = json_array_get_object_element(placements, i);
         g_autofree gchar *spot = g_strdup_printf("%.1f,%.1f",
@@ -886,6 +891,94 @@ test_a_full_zone_stands_in_rows(void)
         /* nobody on top of anybody */
         g_assert_false(g_hash_table_contains(spots, spot));
         g_hash_table_add(spots, g_steal_pointer(&spot));
+    }
+}
+
+/*
+ * Every shipped world seats a fleet of two hundred: two hundred agents
+ * at work each get a seat of their own, none standing in rows in front
+ * of a full room.  The first packs had twelve to eighteen desks, and a
+ * fleet of thirty already stood.  A seat is an anchor the pack names;
+ * standing room is not, so a placement off every anchor is somebody
+ * standing.
+ */
+static void
+test_shipped_worlds_seat_two_hundred(void)
+{
+    static const gchar *const worlds[] = { "modern-office", "cozy-town", "tropical-island" };
+    gsize w;
+
+    for (w = 0; w < G_N_ELEMENTS(worlds); w++) {
+        g_autofree gchar *dir = g_build_filename(CLAWT_TEST_FIXTURES, "..", "..", "data",
+                                                 "office", "worlds", worlds[w], NULL);
+        g_autoptr(ClawtOfficeWorld) world = clawt_office_world_load(dir, NULL);
+        g_autoptr(ClawtOfficeChoreography) rules = clawt_office_choreography_new_default();
+        g_autoptr(ClawtOfficePresence) presence = clawt_office_presence_new("f", 600);
+        g_autoptr(GHashTable) anchors = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                              g_free, NULL);
+        g_autoptr(GHashTable) spots = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                            g_free, NULL);
+        g_autoptr(JsonNode) snap = NULL;
+        g_autoptr(JsonNode) layout = NULL;
+        GPtrArray *zones;
+        JsonArray *placements;
+        guint desks = 0;
+        guint hall = 0;
+        guint in_breakroom = 0;
+        guint at_desk = 0;
+        guint i;
+
+        g_assert_nonnull(world);
+        zones = clawt_office_world_get_zones(world);
+        for (i = 0; i < zones->len; i++) {
+            const ClawtOfficeZone *zone = g_ptr_array_index(zones, i);
+            guint a;
+
+            if (g_strv_contains((const gchar *const *)zone->tags, "desk"))
+                desks += zone->capacity;
+            if (g_strv_contains((const gchar *const *)zone->tags, "town_hall"))
+                hall += zone->capacity;
+            for (a = 0; a + 1 < zone->anchors_2d->len; a += 2)
+                g_hash_table_add(anchors, g_strdup_printf("%.1f,%.1f",
+                    g_array_index(zone->anchors_2d, gdouble, a),
+                    g_array_index(zone->anchors_2d, gdouble, a + 1)));
+        }
+        g_test_message("%s: %u desks, a hall for %u", worlds[w], desks, hall);
+        g_assert_cmpuint(desks, >=, 200);
+        g_assert_cmpuint(hall, >=, 200);
+
+        for (i = 0; i < 200; i++) {
+            g_autofree gchar *id = g_strdup_printf("bot%03u", i);
+
+            clawt_office_presence_set_participant(presence, CLAWT_OFFICE_KIND_AGENT, id, NULL,
+                                                  NULL, NULL, TRUE, T0);
+        }
+        snap = clawt_office_presence_snapshot(presence, T0 + 1);
+        layout = clawt_office_direct(world, rules, json_node_get_object(snap));
+        placements = json_object_get_array_member(json_node_get_object(layout), "placements");
+        g_assert_cmpuint(json_array_get_length(placements), ==, 200);
+        for (i = 0; i < json_array_get_length(placements); i++) {
+            JsonObject *p = json_array_get_object_element(placements, i);
+            g_autofree gchar *spot = g_strdup_printf("%.1f,%.1f",
+                json_object_get_double_member(p, "x"), json_object_get_double_member(p, "y"));
+
+            if (!g_hash_table_contains(anchors, spot))
+                g_error("%s: %s stands at %s in %s", worlds[w],
+                        json_object_get_string_member(p, "id"), spot,
+                        json_object_get_string_member(p, "zone"));
+            g_assert_false(g_hash_table_contains(spots, spot));
+            g_hash_table_add(spots, g_steal_pointer(&spot));
+            /* idle: the lounge, then the breakroom, then their own desk */
+            if (g_str_has_prefix(json_object_get_string_member(p, "zone"), "kitchen") ||
+                g_strcmp0(json_object_get_string_member(p, "zone"), "bakery") == 0 ||
+                g_strcmp0(json_object_get_string_member(p, "zone"), "shack") == 0)
+                in_breakroom++;
+            if (g_strcmp0(json_object_get_string_member_with_default(p, "fallback", ""),
+                          "every seat there is taken; at the desk instead") == 0)
+                at_desk++;
+        }
+        g_assert_cmpuint(in_breakroom, >, 0);
+        g_assert_cmpuint(at_desk, >, 0);
     }
 }
 
@@ -912,6 +1005,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office/peer-answers-are-sanitized", test_peer_answers_are_sanitized);
     g_test_add_func("/office/two-fleets-visit", test_two_fleets_visit);
     g_test_add_func("/office/a-full-zone-stands-in-rows", test_a_full_zone_stands_in_rows);
+    g_test_add_func("/office/shipped-worlds-seat-two-hundred",
+                    test_shipped_worlds_seat_two_hundred);
     g_test_add_func("/office/daemon-file-stays-in-the-pack", test_daemon_file_stays_in_the_pack);
 
     return g_test_run();

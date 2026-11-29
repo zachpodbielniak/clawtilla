@@ -35,8 +35,8 @@ Takes effect on the next reload.
 
 Which world pack to draw: a directory name under one of the world
 directories (office.world_dirs, <state_dir>/office/worlds, then the
-shipped data/office/worlds). Two ship: modern-office and cozy-town.
-`clawtilla office worlds` lists what is available. See
+shipped data/office/worlds). Three ship: modern-office, cozy-town
+and tropical-island. `clawtilla office worlds` lists what is available. See
 docs/office-world-packs.org.
 
 ### `office.renderer`

@@ -188,7 +188,7 @@ static gboolean
 is_structure(
 	const gchar *name
 ){
-	static const gchar *const structure[] = { "wall", "glass", "door", NULL };
+	static const gchar *const structure[] = { "wall", "glass", "door", "thatch wall", NULL };
 	guint i;
 
 	for (i = 0; structure[i] != NULL; i++)

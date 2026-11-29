@@ -76,12 +76,13 @@ take(Director *d, const ClawtOfficeZone *zone, guint seat, const gchar *id)
 
 /*
  * A seat in a zone tagged @tag: the team's first, then the smallest that
- * fits @need, then any with room, then standing at the last anchor of the
- * first such zone.  NULL when no zone carries @tag.
+ * fits @need, then any with room, then (when @stand) standing in rows in
+ * front of the first such zone.  NULL when no zone carries @tag, or when
+ * every one is full and @stand is FALSE.
  */
 static const ClawtOfficeZone *
 seat_in(Director *d, const gchar *tag, const gchar *team, guint need,
-        const gchar *id, guint *out_seat)
+        const gchar *id, guint *out_seat, gboolean stand)
 {
     const ClawtOfficeZone *first = clawt_office_world_find_zone(d->world, tag, team, need);
     GPtrArray *zones = clawt_office_world_get_zones(d->world);
@@ -123,6 +124,8 @@ seat_in(Director *d, const gchar *tag, const gchar *team, guint need,
             return zone;
         }
     }
+    if (!stand)
+        return NULL;
     /*
      * Standing room, in rows in front of the seats: a seat number past
      * the zone's count is standing, at row seat / count and place seat %
@@ -253,10 +256,10 @@ clawt_office_direct(ClawtOfficeWorld        *world,
         const gchar *id = json_object_get_string_member(p, "id");
         guint seat = 0;
         const ClawtOfficeZone *zone = seat_in(&d, home_tag(p),
-            json_object_get_string_member_with_default(p, "team", NULL), 0, id, &seat);
+            json_object_get_string_member_with_default(p, "team", NULL), 0, id, &seat, TRUE);
 
         if (zone == NULL)
-            zone = seat_in(&d, "desk", NULL, 0, id, &seat);
+            zone = seat_in(&d, "desk", NULL, 0, id, &seat, TRUE);
         if (zone != NULL) {
             g_hash_table_insert(homes, (gpointer)id, GUINT_TO_POINTER(seat + 1));
             g_hash_table_insert(home_zone, (gpointer)id, (gpointer)zone);
@@ -327,7 +330,31 @@ clawt_office_direct(ClawtOfficeWorld        *world,
                 guint need = activity == CLAWT_OFFICE_IN_MEETING && room != NULL
                     ? GPOINTER_TO_UINT(g_hash_table_lookup(meeting_size, room)) : 0;
 
-                zone = seat_in(&d, tag, team, need, id, &seat);
+                /*
+                 * Away from the desk, a seat before standing: the zone the
+                 * cue names, then (for the lounge) the breakroom, then the
+                 * participant's own desk.  Standing in rows is for a
+                 * meeting that outgrew its room, or for somebody with no
+                 * desk at all.  Idle agents stood in rows outside a
+                 * twelve-seat lounge while their own desks were empty --
+                 * thirty agents read as a crowd -- and the breakroom the
+                 * vocabulary promised for a full lounge was never asked.
+                 */
+                zone = seat_in(&d, tag, team, need, id, &seat,
+                               activity == CLAWT_OFFICE_IN_MEETING);
+                if (zone == NULL && activity != CLAWT_OFFICE_IN_MEETING &&
+                    g_strcmp0(tag, "lounge") == 0)
+                    zone = seat_in(&d, "breakroom", team, 0, id, &seat, FALSE);
+                if (zone == NULL && activity != CLAWT_OFFICE_IN_MEETING &&
+                    clawt_office_world_find_zone(world, tag, NULL, 0) != NULL) {
+                    if (g_hash_table_contains(homes, id)) {
+                        zone = g_hash_table_lookup(home_zone, id);
+                        seat = GPOINTER_TO_UINT(g_hash_table_lookup(homes, id)) - 1;
+                        fallback = "every seat there is taken; at the desk instead";
+                    } else {
+                        zone = seat_in(&d, tag, team, need, id, &seat, TRUE);
+                    }
+                }
                 if (zone == NULL) {
                     fallback = "the world has no zone for this; at the lounge instead";
                     /* a call or work with nowhere special happens at the desk */
@@ -338,7 +365,7 @@ clawt_office_direct(ClawtOfficeWorld        *world,
                         seat = GPOINTER_TO_UINT(g_hash_table_lookup(homes, id)) - 1;
                         fallback = "the world has no zone for this; at the desk instead";
                     } else {
-                        zone = seat_in(&d, "lounge", NULL, 0, id, &seat);
+                        zone = seat_in(&d, "lounge", NULL, 0, id, &seat, TRUE);
                     }
                 }
             }
