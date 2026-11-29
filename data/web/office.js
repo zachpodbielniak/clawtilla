@@ -366,10 +366,19 @@
 	 * from a plain-http tailnet page, which is where this client lives.
 	 */
 	var characters = {};
+	/*
+	 * The default bodies (0.78.0): body id -> the same {def, img, key}.
+	 * An agent with no character of its own wears the one its face names
+	 * (`faces[id].body`, chosen in clawtilla-web by libclawt's
+	 * clawt_office_body_pick(), the native office's rule), with its face
+	 * drawn on the body's head.
+	 */
+	var bodies = {};
 
-	function take_characters(list) {
+	function take_characters(list, into) {
 		var seen = {};
 
+		into = into || characters;
 		if (!Array.isArray(list))
 			return;
 		list.forEach(function (c) {
@@ -380,7 +389,7 @@
 			seen[c.agent] = true;
 			/* a new backdrop is a new picture, the same as new bytes */
 			key = (c.sheet_sha256 || c.src) + '|' + (c.background || '');
-			have = characters[c.agent];
+			have = into[c.agent];
 			if (have && have.key === key) {
 				have.def = c;
 				return;
@@ -395,11 +404,11 @@
 				last_paint = 0;
 			};
 			img.src = c.src;
-			characters[c.agent] = have;
+			into[c.agent] = have;
 		});
-		Object.keys(characters).forEach(function (id) {
+		Object.keys(into).forEach(function (id) {
 			if (!seen[id])
-				delete characters[id];
+				delete into[id];
 		});
 	}
 
@@ -441,9 +450,21 @@
 		       (s.walking || (!!s.pose && s.pose !== 'stand' && s.pose !== 'sit'));
 	}
 
-	/* @s's character, when it has one whose sheet has loaded. */
+	/*
+	 * What @s is drawn as, loaded or not: its own character -- which
+	 * always wins -- else the default body its face names, else nothing.
+	 */
+	function sheet_of(s) {
+		var face = faces[s.id];
+
+		if (characters[s.id])
+			return characters[s.id];
+		return face && face.body ? bodies[face.body] || null : null;
+	}
+
+	/* @s's character or body, when its sheet has loaded. */
 	function character_of(s) {
-		var ch = characters[s.id];
+		var ch = sheet_of(s);
 
 		if (!ch || !ch.sheet)
 			return null;
@@ -587,6 +608,15 @@
 		c.imageSmoothingEnabled = false;
 		c.drawImage(ch.sheet, sx, sy, sw, sh,
 		            Math.round(s.x - width / 2), Math.round(s.y - height), width, height);
+		/*
+		 * A default body wears their face on its blank head -- except
+		 * walking away, when the back of the head is what shows.
+		 */
+		if (ch.body && Array.isArray(def.head) && def.head.length === 3 && !ch.trim &&
+		    !(s.walking && Math.abs(s.dy) >= Math.abs(s.dx) && s.dy < 0))
+			draw_head(c, s, Math.round(s.x - width / 2) + def.head[0] * width / fw,
+			          Math.round(s.y - height) + def.head[1] * height / fh,
+			          def.head[2] * height / fh);
 		if (s.hover) {
 			c.strokeStyle = ink.info;
 			c.lineWidth = 2;
@@ -659,6 +689,10 @@
 		if (body.board)
 			fill_panel();
 		take_characters(body.characters);
+		if (body.bodies) {
+			take_characters(body.bodies, bodies);
+			Object.keys(bodies).forEach(function (id) { bodies[id].body = true; });
+		}
 		people = {};
 		(layout.participants || []).forEach(function (p) { people[p.id] = p; });
 		real_placements = layout.placements || [];
@@ -1081,6 +1115,43 @@
 	}
 
 	/*
+	 * A head at (x, y), radius r: a disc in their colour with their
+	 * picture clipped into it, or their initial -- the face the sidebar
+	 * draws.  The plain figure and a default body's blank head both wear it.
+	 */
+	function draw_head(c, s, x, y, r) {
+		var color = (faces[s.id] && faces[s.id].color) || '#888';
+		var img = face_image(s.id);
+
+		c.save();
+		c.globalAlpha = s.alpha;
+		c.fillStyle = color;
+		c.beginPath();
+		c.arc(x, y, r, 0, Math.PI * 2);
+		c.fill();
+		if (img && img.complete && img.naturalWidth) {
+			c.save();
+			c.beginPath();
+			c.arc(x, y, r, 0, Math.PI * 2);
+			c.clip();
+			c.drawImage(img, x - r, y - r, r * 2, r * 2);
+			c.restore();
+		} else if (faces[s.id] && faces[s.id].initial) {
+			c.fillStyle = '#fff';
+			c.font = '700 ' + Math.max(7, Math.round(r * 1.05)) + 'px ' + ink.sans;
+			c.textAlign = 'center';
+			c.textBaseline = 'middle';
+			c.fillText(faces[s.id].initial, x, y + 0.5);
+		}
+		c.strokeStyle = s.hover ? ink.info : 'rgba(255,255,255,.95)';
+		c.lineWidth = s.hover ? 2.5 : 1.5;
+		c.beginPath();
+		c.arc(x, y, r, 0, Math.PI * 2);
+		c.stroke();
+		c.restore();
+	}
+
+	/*
 	 * One person, feet at (x, y) in stage pixels, u stage pixels to the
 	 * map pixel.  A body in their colour, their face for a head; legs move
 	 * only while they are walking -- nobody bobs while standing still.
@@ -1094,7 +1165,6 @@
 		var step = s.walking && !reduced ? Math.sin(now / 90) * 3 * u : 0;
 		var head_y = y - (38 * u) + lift;
 		var r = 10.5 * u;
-		var img = face_image(s.id);
 		var ch = character_of(s);
 
 		/* somebody with a character is their sprite sheet, and a nameplate */
@@ -1133,29 +1203,7 @@
 		c.stroke();
 
 		/* head: the face the sidebar draws */
-		c.fillStyle = color;
-		c.beginPath();
-		c.arc(x, head_y, r, 0, Math.PI * 2);
-		c.fill();
-		if (img && img.complete && img.naturalWidth) {
-			c.save();
-			c.beginPath();
-			c.arc(x, head_y, r, 0, Math.PI * 2);
-			c.clip();
-			c.drawImage(img, x - r, head_y - r, r * 2, r * 2);
-			c.restore();
-		} else if (faces[s.id] && faces[s.id].initial) {
-			c.fillStyle = '#fff';
-			c.font = '700 ' + Math.round(11 * u) + 'px ' + ink.sans;
-			c.textAlign = 'center';
-			c.textBaseline = 'middle';
-			c.fillText(faces[s.id].initial, x, head_y + 0.5);
-		}
-		c.strokeStyle = s.hover ? ink.info : 'rgba(255,255,255,.95)';
-		c.lineWidth = s.hover ? 2.5 : 1.5;
-		c.beginPath();
-		c.arc(x, head_y, r, 0, Math.PI * 2);
-		c.stroke();
+		draw_head(c, s, x, head_y, r);
 
 		/* what they hold, at the hand -- a phone at the ear */
 		if (s.prop && !(s.walking && s.prop !== 'folder'))
@@ -1676,7 +1724,7 @@
 
 	function busy(frame, now) {
 		return frame.sprites.some(function (s) {
-			var ch = characters[s.id];
+			var ch = sheet_of(s);
 
 			if (ch && character_animates(s, pick_animation(ch.def.animations, s)))
 				return true;

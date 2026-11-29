@@ -853,7 +853,23 @@ assemble(
 			g_autofree gchar *gid = g_strdup_printf("%" G_GINT64_FORMAT,
 			                                       json_object_get_int_member(kind, "gid"));
 
-			json_object_set_string_member(models, gid, relative);
+			g_autoptr(GBytes) glb = g_bytes_new(data, length);
+			JsonObject *spec = json_object_new();
+			gdouble w = 0.0;
+			gdouble h = 0.0;
+			gdouble d = 0.0;
+
+			/* with its size, so each node fits it to its cell (a 20 m palm did not) */
+			json_object_set_string_member(spec, "asset", relative);
+			if (clawt_office_restyle_model_size(glb, &w, &h, &d, NULL)) {
+				JsonArray *size = json_array_new();
+
+				json_array_add_double_element(size, w);
+				json_array_add_double_element(size, h);
+				json_array_add_double_element(size, d);
+				json_object_set_array_member(spec, "size", size);
+			}
+			json_object_set_object_member(models, gid, spec);
 		} else {
 			g_hash_table_insert(drawn,
 			                    GUINT_TO_POINTER((guint)json_object_get_int_member(kind,
@@ -896,13 +912,34 @@ assemble(
 			goto failed;
 	}
 
-	if (json_object_get_size(models) > 0 && run->base->rlevel != NULL) {
-		g_autofree gchar *level = clawt_office_restyle_level(run->base->rlevel,
-		                                                     run->base->tmj, models,
-		                                                     &error);
+	if ((json_object_get_size(models) > 0 || g_hash_table_size(drawn) > 0) &&
+	    run->base->rlevel != NULL) {
+		g_autoptr(GHashTable) colors = g_hash_table_new(g_direct_hash, g_direct_equal);
+		g_autofree gchar *modelled = clawt_office_restyle_level(run->base->rlevel,
+		                                                        run->base->tmj, models,
+		                                                        &error);
+		g_autofree gchar *level = NULL;
+		GHashTableIter drawn_iter;
+		gpointer drawn_gid;
+		gpointer drawn_png;
 		GList *members;
 		GList *l;
 
+		/*
+		 * The building keeps its primitives, so it takes the new tiles'
+		 * colours; without this a restyled 3D view was the base pack's
+		 * grey walls with new furniture standing in them.
+		 */
+		g_hash_table_iter_init(&drawn_iter, drawn);
+		while (g_hash_table_iter_next(&drawn_iter, &drawn_gid, &drawn_png)) {
+			guint32 rgb = 0;
+
+			if (clawt_office_restyle_tile_color(drawn_png, &rgb, NULL))
+				g_hash_table_insert(colors, drawn_gid, GUINT_TO_POINTER(rgb));
+		}
+		if (modelled != NULL)
+			level = clawt_office_restyle_level_colors(modelled, run->base->tmj, colors,
+			                                          &error);
 		if (level == NULL ||
 		    !write_file(tmp, run->base->level_path, level, strlen(level), &error))
 			goto failed;
@@ -910,7 +947,8 @@ assemble(
 		/* each model beside the level that names it */
 		members = json_object_get_members(models);
 		for (l = members; l != NULL; l = l->next) {
-			const gchar *relative = json_object_get_string_member(models, l->data);
+			const gchar *relative = json_object_get_string_member(
+				json_object_get_object_member(models, l->data), "asset");
 			guint gid = (guint)g_ascii_strtoull(l->data, NULL, 10);
 			guint s;
 
@@ -972,14 +1010,18 @@ assemble(
 			gboolean redrawn = g_strcmp0(asset->path, run->base->tiles_path) == 0
 				? g_hash_table_size(drawn) > 0
 				: g_strcmp0(asset->path, run->base->level_path) == 0 &&
-				  json_object_get_size(models) > 0;
+				  (json_object_get_size(models) > 0 ||
+				   g_hash_table_size(drawn) > 0);
 
 			add_asset(assets, tmp, asset->path,
 			          redrawn ? "clawtilla office world restyle" : "the base pack");
 		}
 		members = json_object_get_members(models);
 		for (l = members; l != NULL; l = l->next)
-			add_asset(assets, tmp, json_object_get_string_member(models, l->data),
+			add_asset(assets, tmp,
+			          json_object_get_string_member(json_object_get_object_member(models,
+			                                                                      l->data),
+			                                        "asset"),
 			          "Meshy");
 		g_list_free(members);
 		add_asset(assets, tmp, "provenance.yaml", "clawtilla office world restyle");

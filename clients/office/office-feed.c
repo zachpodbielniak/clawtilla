@@ -94,6 +94,7 @@ typedef struct {
     GQueue           files;      /* "sheet" / "mesh": which member names the next file */
     guint            generation;
     gboolean         failed;
+    gboolean         body;       /* a shipped default body, not an agent's own */
 } SheetRequest;
 
 static void fetch_next(ClawtOfficeFeed *self);
@@ -886,39 +887,37 @@ fetch_character_file(SheetRequest *req)
     const gchar *agent = json_object_get_string_member(req->character, "agent");
 
     if (member == NULL) {
-        if (!req->failed && req->generation == self->generation && self->funcs.character != NULL)
-            self->funcs.character(agent, req->dir, req->character, self->user_data);
+        if (!req->failed && req->generation == self->generation) {
+            if (req->body && self->funcs.body != NULL)
+                self->funcs.body(agent, req->dir, req->character, self->user_data);
+            else if (!req->body && self->funcs.character != NULL)
+                self->funcs.character(agent, req->dir, req->character, self->user_data);
+        }
         sheet_request_free(req);
         return;
     }
-    request(self, "office.character_file",
-            clawt_ipc_payload_new("agent", agent, "path",
-                                  json_object_get_string_member(req->character, member), NULL),
-            on_character_file, req);
+    {
+        JsonNode *payload = clawt_ipc_payload_new("agent", agent, "path",
+                                                  json_object_get_string_member(req->character,
+                                                                                member),
+                                                  NULL);
+
+        if (req->body)
+            json_object_set_boolean_member(json_node_get_object(payload), "body", TRUE);
+        request(self, "office.character_file", payload, on_character_file, req);
+    }
 }
 
+/*
+ * Fetch every file each of @list names into the cache, then announce it:
+ * agents' own characters under characters/<agent>, the shipped default
+ * bodies under bodies/<id> (asked for with `body: true`).
+ */
 static void
-on_characters(GObject *source, GAsyncResult *result, gpointer user_data)
+fetch_characters(ClawtOfficeFeed *self, JsonArray *list, gboolean body)
 {
-    FeedCall *call = user_data;
-    ClawtOfficeFeed *self;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(JsonNode) node = NULL;
-    JsonObject *reply;
-    JsonArray *list;
     guint i;
 
-    if (g_cancellable_is_cancelled(call->cancellable)) {
-        feed_call_free(call);
-        return;
-    }
-    self = call->feed;
-    feed_call_free(call);
-    if (self->funcs.character == NULL)
-        return;
-    reply = finish(source, result, &node, &error);
-    list = reply != NULL && json_object_has_member(reply, "characters")
-        ? json_object_get_array_member(reply, "characters") : NULL;
     for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
         JsonObject *c = json_array_get_object_element(list, i);
         const gchar *agent = json_object_get_string_member_with_default(c, "agent", NULL);
@@ -933,8 +932,9 @@ on_characters(GObject *source, GAsyncResult *result, gpointer user_data)
         req->cancellable = g_object_ref(self->cancellable);
         req->character = json_object_ref(c);
         req->generation = self->generation;
+        req->body = body;
         req->dir = g_build_filename(g_get_user_cache_dir(), "clawtilla", "office",
-                                    "characters", agent, NULL);
+                                    body ? "bodies" : "characters", agent, NULL);
         g_queue_init(&req->files);
         for (m = 0; members[m] != NULL; m++) {
             const gchar *path = json_object_get_string_member_with_default(c, members[m], NULL);
@@ -944,6 +944,33 @@ on_characters(GObject *source, GAsyncResult *result, gpointer user_data)
         }
         fetch_character_file(req);
     }
+}
+
+static void
+on_characters(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    FeedCall *call = user_data;
+    ClawtOfficeFeed *self;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) node = NULL;
+    JsonObject *reply;
+
+    if (g_cancellable_is_cancelled(call->cancellable)) {
+        feed_call_free(call);
+        return;
+    }
+    self = call->feed;
+    feed_call_free(call);
+    if (self->funcs.character == NULL && self->funcs.body == NULL)
+        return;
+    reply = finish(source, result, &node, &error);
+    if (reply == NULL)
+        return;
+    if (self->funcs.character != NULL && json_object_has_member(reply, "characters"))
+        fetch_characters(self, json_object_get_array_member(reply, "characters"), FALSE);
+    /* a daemon before 0.78.0 lists no bodies: everybody stays the plain figure */
+    if (self->funcs.body != NULL && json_object_has_member(reply, "bodies"))
+        fetch_characters(self, json_object_get_array_member(reply, "bodies"), TRUE);
 }
 
 static void

@@ -174,9 +174,19 @@ typedef struct {
  *   renderer makes transparent: `corners` (whatever colour all four
  *   corners of a frame share) or `#rrggbb`; %NULL when the sheet is
  *   already transparent
+ * @palette: (nullable): a shipped default body's outfit colour as
+ *   `#rrggbb`, which clawt_office_body_pick() matches against an agent's
+ *   colour; %NULL for an agent's own character
+ * @has_head: whether @head_x, @head_y and @head_radius say where the head is
+ * @head_x: the middle of the head, in a frame's pixels from its left
+ * @head_y: the middle of the head, in a frame's pixels from its top
+ * @head_radius: the head's radius in a frame's pixels: where a renderer
+ *   draws the agent's own face on a default body
  *
  * An agent's character as the custodial team made it
- * (`<state_dir>/office/characters/<agent>/character.yaml`).
+ * (`<state_dir>/office/characters/<agent>/character.yaml`), or one of the
+ * default bodies clawtilla ships (`data/office/characters/<body>/`), which
+ * an agent with no character of its own wears with its face on the head.
  */
 typedef struct {
     gchar     *agent;
@@ -188,6 +198,11 @@ typedef struct {
     gchar     *mesh;
     gchar     *mesh_sha256;
     gchar     *background;
+    gchar     *palette;
+    gboolean   has_head;
+    gdouble    head_x;
+    gdouble    head_y;
+    gdouble    head_radius;
 } ClawtOfficeCharacter;
 
 GType clawt_office_character_get_type(void) G_GNUC_CONST;
@@ -226,7 +241,8 @@ ClawtOfficeCharacter *clawt_office_character_load(const gchar *dir, GError **err
  * @character: a character
  *
  * Returns: (transfer full): `{agent, sheet, sheet_sha256, frame: [w, h],
- *   animations: {name: {row, frames, fps}}}`
+ *   animations: {name: {row, frames, fps}}}`, with `mesh`, `mesh_sha256`,
+ *   `background`, `palette` and `head` ([x, y, radius]) when it has them
  */
 JsonNode *clawt_office_character_to_json(const ClawtOfficeCharacter *character);
 

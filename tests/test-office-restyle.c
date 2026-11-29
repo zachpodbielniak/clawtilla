@@ -628,6 +628,161 @@ test_refusals(void)
 	g_clear_object(&the_mock);
 }
 
+
+/* A model's size from a hand-made GLB: POSITION bounds, nothing else read. */
+static GBytes *
+glb_with_bounds(const gchar *min, const gchar *max)
+{
+	g_autofree gchar *json = g_strdup_printf(
+		"{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":"
+		"{\"POSITION\":0}}]}],\"accessors\":[{\"count\":3,\"type\":\"VEC3\","
+		"\"componentType\":5126,\"min\":%s,\"max\":%s}]}", min, max);
+	GByteArray *glb = g_byte_array_new();
+	guint32 json_len = (guint32)((strlen(json) + 3) & ~3u);
+	guint32 total = 12 + 8 + json_len;
+	guint8 header[12] = { 'g', 'l', 'T', 'F', 2, 0, 0, 0 };
+	guint8 chunk[8] = { 0, 0, 0, 0, 'J', 'S', 'O', 'N' };
+	guint i;
+
+	for (i = 0; i < 4; i++) {
+		header[8 + i] = (guint8)(total >> (8 * i));
+		chunk[i] = (guint8)(json_len >> (8 * i));
+	}
+	g_byte_array_append(glb, header, sizeof(header));
+	g_byte_array_append(glb, chunk, sizeof(chunk));
+	g_byte_array_append(glb, (const guint8 *)json, (guint)strlen(json));
+	while (glb->len < total)
+		g_byte_array_append(glb, (const guint8 *)" ", 1);
+	return g_byte_array_free_to_bytes(glb);
+}
+
+static void
+test_model_size(void)
+{
+	g_autoptr(GBytes) glb = glb_with_bounds("[-5.25,0,-5.5]", "[5.25,20,5.5]");
+	g_autoptr(GBytes) junk = g_bytes_new_static("not a model", 11);
+	g_autoptr(GError) error = NULL;
+	gdouble w = 0.0;
+	gdouble h = 0.0;
+	gdouble d = 0.0;
+
+	g_assert_true(clawt_office_restyle_model_size(glb, &w, &h, &d, &error));
+	g_assert_no_error(error);
+	g_assert_cmpfloat_with_epsilon(w, 10.5, 1e-9);
+	g_assert_cmpfloat_with_epsilon(h, 20.0, 1e-9);
+	g_assert_cmpfloat_with_epsilon(d, 11.0, 1e-9);
+
+	g_assert_false(clawt_office_restyle_model_size(junk, &w, &h, &d, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+}
+
+/* Meshy's real guesses: a 20 m palm, a 0.36 m desk, a desk that fits. */
+static void
+test_fit_scale(void)
+{
+	/* too wide: held to a cell and a half */
+	g_assert_cmpfloat_with_epsilon(clawt_office_restyle_fit_scale(10.5, 11.0, 0.9),
+	                               CLAWT_OFFICE_RESTYLE_MAX_SPAN / 11.0, 1e-9);
+	/* under half the base primitive: grown to most of it */
+	g_assert_cmpfloat_with_epsilon(clawt_office_restyle_fit_scale(0.36, 0.35, 0.95),
+	                               0.95 * 0.8 / 0.36, 1e-9);
+	/* in the band: its own size */
+	g_assert_cmpfloat(clawt_office_restyle_fit_scale(1.56, 0.66, 0.95), ==, 1.0);
+	/* nothing to measure: left alone */
+	g_assert_cmpfloat(clawt_office_restyle_fit_scale(0.0, 0.0, 0.95), ==, 1.0);
+}
+
+/* A model given its size is scaled per node; a bare path stays at 1. */
+static void
+test_level_fits(void)
+{
+	g_autofree gchar *tmj = shipped("map.tmj");
+	g_autofree gchar *level = shipped("office.rlevel");
+	g_autoptr(JsonObject) models = json_object_new();
+	JsonObject *spec = json_object_new();
+	JsonArray *size = json_array_new();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *out = NULL;
+
+	json_array_add_double_element(size, 20.0);
+	json_array_add_double_element(size, 1.0);
+	json_array_add_double_element(size, 20.0);
+	json_object_set_string_member(spec, "asset", "models/desk.glb");
+	json_object_set_array_member(spec, "size", size);
+	json_object_set_object_member(models, "5", spec);
+	out = clawt_office_restyle_level(level, tmj, models, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(out);
+	g_assert_cmpuint(clawt_test_count_substrings(out, "models/desk.glb"), >, 0);
+	/* 1.6 / 20 = 0.08 on every axis of every desk */
+	g_assert_cmpuint(clawt_test_count_substrings(out, "- 0.08\n"), >=,
+	                 3 * clawt_test_count_substrings(out, "models/desk.glb"));
+}
+
+/* The building takes the new tiles' colours; models and other nodes do not. */
+static void
+test_level_colors(void)
+{
+	g_autofree gchar *tmj = shipped("map.tmj");
+	g_autofree gchar *level = shipped("office.rlevel");
+	g_autoptr(GHashTable) colors = g_hash_table_new(g_direct_hash, g_direct_equal);
+	g_autoptr(JsonObject) models = json_object_new();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *modelled = NULL;
+	g_autofree gchar *out = NULL;
+
+	/* the modern office: wall is gid 4, carpet gid 1 */
+	g_hash_table_insert(colors, GUINT_TO_POINTER(4), GUINT_TO_POINTER(0x336699u));
+	g_hash_table_insert(colors, GUINT_TO_POINTER(1), GUINT_TO_POINTER(0xff0000u));
+	json_object_set_string_member(models, "5", "models/desk.glb");
+	modelled = clawt_office_restyle_level(level, tmj, models, &error);
+	g_assert_no_error(error);
+	out = clawt_office_restyle_level_colors(modelled, tmj, colors, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(out);
+
+	/* the walls: 0x33/255 = 0.2, 0x66/255 = 0.4, 0x99/255 = 0.6 */
+	g_assert_cmpuint(clawt_test_count_substrings(out, "- 0.2\n      - 0.4\n      - 0.6\n"),
+	                 >, 10);
+	/* the ground, from the map's corner -- carpet -- is red */
+	g_assert_nonnull(strstr(out, "name: Ground"));
+	g_assert_cmpuint(clawt_test_count_substrings(out, "- 1\n      - 0\n      - 0\n"), >, 0);
+	/* the models are untouched */
+	g_assert_cmpuint(clawt_test_count_substrings(out, "models/desk.glb"), ==,
+	                 clawt_test_count_substrings(modelled, "models/desk.glb"));
+}
+
+#ifdef CLAWT_HAVE_POPPLER
+/* The colour used most, not the average: a navy tile with a cyan stripe is navy. */
+static void
+test_tile_color(void)
+{
+	cairo_surface_t *tile = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 32, 32);
+	cairo_t *cr = cairo_create(tile);
+	GByteArray *png = g_byte_array_new();
+	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GBytes) junk = g_bytes_new_static("nope", 4);
+	g_autoptr(GError) error = NULL;
+	guint32 rgb = 0;
+
+	cairo_set_source_rgb(cr, 0x0b / 255.0, 0x10 / 255.0, 0x26 / 255.0);
+	cairo_paint(cr);
+	cairo_set_source_rgb(cr, 0x4c / 255.0, 0xc9 / 255.0, 0xf0 / 255.0);
+	cairo_rectangle(cr, 0, 14, 32, 4);
+	cairo_fill(cr);
+	cairo_destroy(cr);
+	cairo_surface_write_to_png_stream(tile, append_png, png);
+	cairo_surface_destroy(tile);
+	bytes = g_byte_array_free_to_bytes(png);
+
+	g_assert_true(clawt_office_restyle_tile_color(bytes, &rgb, &error));
+	g_assert_no_error(error);
+	g_assert_cmphex(rgb, ==, 0x0b1026);
+	g_assert_false(clawt_office_restyle_tile_color(junk, &rgb, &error));
+	g_assert_nonnull(error);
+}
+#endif
+
 int
 main(int argc, char *argv[])
 {
@@ -637,6 +792,13 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-restyle/kinds-island", test_kinds_island);
 	g_test_add_func("/office-restyle/kinds-need-names", test_kinds_need_names);
 	g_test_add_func("/office-restyle/level", test_level);
+	g_test_add_func("/office-restyle/model-size", test_model_size);
+	g_test_add_func("/office-restyle/fit-scale", test_fit_scale);
+	g_test_add_func("/office-restyle/level-fits", test_level_fits);
+	g_test_add_func("/office-restyle/level-colors", test_level_colors);
+#ifdef CLAWT_HAVE_POPPLER
+	g_test_add_func("/office-restyle/tile-color", test_tile_color);
+#endif
 	g_test_add_func("/office-restyle/prompt", test_prompt);
 	g_test_add_func("/office-restyle/cut", test_cut);
 	g_test_add_func("/office-restyle/end-to-end", test_restyle);

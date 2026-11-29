@@ -109,6 +109,49 @@ clawt_daemon_office_world_dirs(ClawtDaemon *self)
     return (GStrv)g_ptr_array_free(dirs, FALSE);
 }
 
+/* g_ptr_array_sort() over strings: it hands over pointers to the elements. */
+static gint
+compare_names(gconstpointer a, gconstpointer b)
+{
+    return g_strcmp0(*(const gchar *const *)a, *(const gchar *const *)b);
+}
+
+GStrv
+clawt_daemon_office_body_dirs(void)
+{
+    GPtrArray *dirs = g_ptr_array_new();
+    g_autofree gchar *exe = executable_dir();
+
+    /*
+     * The bodies are part of clawtilla, not of a fleet: no state dir and
+     * no config key, the same two places a shipped world pack is found.
+     */
+    if (exe != NULL)
+        g_ptr_array_add(dirs, g_build_filename(exe, "..", "..", "data", "office",
+                                               "characters", NULL));
+    g_ptr_array_add(dirs, g_build_filename(CLAWT_DATA_DIR, "office", "characters", NULL));
+    g_ptr_array_add(dirs, NULL);
+    return (GStrv)g_ptr_array_free(dirs, FALSE);
+}
+
+gchar *
+clawt_daemon_office_body_dir(const gchar *body)
+{
+    g_auto(GStrv) dirs = clawt_daemon_office_body_dirs();
+    guint i;
+
+    if (body == NULL || !clawt_office_pack_path_is_safe(body) || strchr(body, '/') != NULL)
+        return NULL;
+    for (i = 0; dirs[i] != NULL; i++) {
+        g_autofree gchar *dir = g_build_filename(dirs[i], body, NULL);
+        g_autofree gchar *yaml = g_build_filename(dir, "character.yaml", NULL);
+
+        if (g_file_test(yaml, G_FILE_TEST_IS_REGULAR))
+            return g_steal_pointer(&dir);
+    }
+    return NULL;
+}
+
 /* ── The roster ─────────────────────────────────────────────────── */
 
 static void
@@ -897,6 +940,48 @@ clawt_daemon_handle_office(ClawtDaemon *self,
             json_builder_add_value(builder, clawt_office_character_to_json(c));
         }
         json_builder_end_array(builder);
+
+        /*
+         * The default bodies an agent without a character wears (0.78.0),
+         * each `agent` the body's id; which one is the client's to ask
+         * clawt_office_body_pick(), with the colour it already holds.
+         */
+        json_builder_set_member_name(builder, "bodies");
+        json_builder_begin_array(builder);
+        {
+            g_auto(GStrv) body_dirs = clawt_daemon_office_body_dirs();
+            g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                               g_free, NULL);
+            guint d;
+
+            for (d = 0; body_dirs[d] != NULL; d++) {
+                g_autoptr(GDir) bdir = g_dir_open(body_dirs[d], 0, NULL);
+                g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+                guint n;
+
+                while (bdir != NULL && (name = g_dir_read_name(bdir)) != NULL)
+                    g_ptr_array_add(names, g_strdup(name));
+                /* a stable order, so a tie goes the same way every time */
+                g_ptr_array_sort(names, compare_names);
+                for (n = 0; n < names->len; n++) {
+                    const gchar *body = g_ptr_array_index(names, n);
+                    g_autofree gchar *one = g_build_filename(body_dirs[d], body, NULL);
+                    g_autoptr(ClawtOfficeCharacter) c = NULL;
+
+                    if (g_hash_table_contains(seen, body))
+                        continue;
+                    c = clawt_office_character_load(one, NULL);
+                    if (c == NULL || !clawt_office_character_is_whole(c) ||
+                        c->palette == NULL)
+                        continue;
+                    g_hash_table_add(seen, g_strdup(body));
+                    g_free(c->agent);
+                    c->agent = g_strdup(body);
+                    json_builder_add_value(builder, clawt_office_character_to_json(c));
+                }
+            }
+        }
+        json_builder_end_array(builder);
         json_builder_end_object(builder);
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
@@ -920,7 +1005,15 @@ clawt_daemon_handle_office(ClawtDaemon *self,
             !clawt_office_pack_path_is_safe(relative))
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "an agent and a path inside its character are required");
-        dir = g_build_filename(root, agent, NULL);
+        /* `body: true` names one of the shipped default bodies instead */
+        if (clawt_ipc_payload_boolean(payload, "body", FALSE)) {
+            dir = clawt_daemon_office_body_dir(agent);
+            if (dir == NULL)
+                return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                           "there is no such default body");
+        } else {
+            dir = g_build_filename(root, agent, NULL);
+        }
         full = g_build_filename(dir, relative, NULL);
         real = realpath(full, NULL);
         real_dir = realpath(dir, NULL);

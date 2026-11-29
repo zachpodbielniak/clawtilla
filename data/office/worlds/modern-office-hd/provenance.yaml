@@ -1,0 +1,284 @@
+# modern-office-hd: where every piece of art came from.
+# Tiles were drawn by PixelLab and models made by Meshy for clawtilla,
+# by the operator holding those subscriptions, and are shipped under
+# CC-BY-4.0; each service's own terms govern its output as well.
+pack: "modern-office-hd"
+base: "modern-office"
+style: "sleek bright glass office with neon accents"
+license: CC-BY-4.0
+attribution: "clawtilla office art, generated with PixelLab and Meshy"
+services:
+  pixellab:
+    terms: "https://pixellab.ai/termsofservice"
+    note: "32x32 tiles; furniture from the base pack's own tile as init_image unless init_image says none; a per-world forced palette (color_image / palette)"
+  meshy:
+    terms: "Meshy AI terms of service, meshy.ai"
+    note: "text-to-3d meshy-6-lite preview (remeshed to ~3000 polygons, origin at the bottom, auto-sized to real-world metres) then refine (texture); the embedded texture was resized to 512px JPEG before shipping"
+tiles:
+  - gid: 1
+    name: "carpet"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_0"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office with neon accents: deep indigo-violet office carpet with a fine woven texture"
+  - gid: 2
+    name: "wood"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_1"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office: warm honey-coloured oak plank floor"
+  - gid: 3
+    name: "tile"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_2"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office: glossy white ceramic floor tile with thin cool-grey grout lines"
+  - gid: 4
+    name: "wall"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_3"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office: dark navy wall top with a glowing neon cyan stripe along the middle"
+  - gid: 5
+    name: "desk"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "7223aeac-f13b-4534-9a74-a4f8f6ebde64"
+    init_image: base-tile
+    prompt: "One single sleek modern white glass office desk with a glowing cyan monitor and a magenta neon edge light, seen from directly above, centred, alone: only this one object, no room, no floor, no walls. Bright saturated colours, crisp pixel art"
+  - gid: 6
+    name: "chair"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "9d959bbb-746d-44a1-b904-45c3e6633612"
+    init_image: none
+    prompt: "One single big modern ergonomic office chair with a hot magenta seat and backrest and a chrome base, filling most of the square, seen from above, centred, alone: only this one object, no room, no floor, no desk"
+  - gid: 7
+    name: "sofa"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "c5d19720-357e-4283-b23c-86f40faf9af4"
+    init_image: base-tile
+    prompt: "One single plush modern lounge sofa in electric violet with cyan cushions, seen from above, centred, alone: only this one object, no room, no floor, no walls, no rug"
+  - gid: 8
+    name: "plant"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "bda998fc-1e5b-4eaa-abb6-2539b1131ecf"
+    init_image: base-tile
+    prompt: "One single lush bright green monstera house plant with big leaves in a round glossy white pot, seen from above, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 9
+    name: "table"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "cb0d5bfc-2da6-4cf4-808b-b29cf5d5de58"
+    init_image: base-tile
+    prompt: "One single round white meeting table with a glowing cyan light ring around its edge, a laptop and two coffee cups on top, seen from directly above, centred, alone: only this one object, no chairs, no room, no floor"
+  - gid: 10
+    name: "whiteboard"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "af13aa36-7277-4c47-ad15-da4b63b0705f"
+    init_image: base-tile
+    prompt: "One single glass whiteboard on a stand covered in colourful sticky notes and marker diagrams, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 11
+    name: "shelf"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "8a1435c2-7f19-4aed-92d5-aaf3f76f8d2c"
+    init_image: base-tile
+    prompt: "One single tall modern bookshelf packed with bright multicoloured books, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 12
+    name: "server"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "b67db34d-7cb0-4543-beab-6f08da1ee26b"
+    init_image: base-tile
+    prompt: "One single black server rack with rows of glowing cyan and lime status lights, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 13
+    name: "booth"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "84d2b2df-7345-4d9e-891c-57111a3ad242"
+    init_image: base-tile
+    prompt: "One single large square glass phone booth pod filling the whole square, frosted cyan glass walls with a white frame and a violet padded seat inside, seen from directly above, alone: only this one object, no room, no floor"
+  - gid: 14
+    name: "door"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_4"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office: doorway, pale grey threshold floor with a neon cyan strip"
+  - gid: 15
+    name: "glass"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_5"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office: frosted cyan glass wall panel with a slim white frame"
+  - gid: 21
+    name: "bench"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "13010248-d75b-4bb9-8aa1-dfd33203c462"
+    init_image: base-tile
+    prompt: "One single long modern bench with a white metal frame and a bright teal padded cushion, seen from directly above, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 23
+    name: "red rug"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_6"
+    init_image: none
+    prompt: "seamless top-down tile for a sleek bright modern glass office: bold magenta and hot pink patterned rug"
+  - gid: 24
+    name: "screen"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "8a033155-053a-4225-943b-15ab0e98a94f"
+    init_image: base-tile
+    prompt: "One single big wall-mounted presentation screen showing a bright colourful dashboard with charts, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 25
+    name: "monitor"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "2654b811-4cfb-4742-8cf5-6b26147396a5"
+    init_image: base-tile
+    prompt: "One single wide computer monitor on a slim stand, screen glowing with bright blue and magenta code, black bezel, seen from the front, centred, alone: only this one object, no room, no floor, no walls, no desk"
+  - gid: 26
+    name: "coffee machine"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "e7a21d2c-57ef-4e6d-a0b4-7eae15146164"
+    init_image: base-tile
+    prompt: "One single shiny chrome espresso coffee machine with a red cup and yellow accent lights, seen from the front, centred, alone: only this one object, no counter, no room, no floor, no walls"
+  - gid: 27
+    name: "lab bench"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "600a056e-4264-40ed-b4f4-2f1fee7bfcd1"
+    init_image: base-tile
+    prompt: "One single long white laboratory workbench with a row of bright glowing flasks in cyan, magenta, lime and yellow, seen from directly above, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 30
+    name: "podium"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "48aded78-b897-4de6-a9d8-7d47dd4d5078"
+    init_image: base-tile
+    prompt: "One single sleek speaker's podium lectern in white with a glowing magenta front panel and a microphone, seen from above, centred, alone: only this one object, no room, no floor, no walls"
+models:
+  - path: "models/desk.glb"
+    kind: "desk"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256a-da53-724e-98d6-54333207bf72"
+    refine_task: "01a22570-19e0-739d-808e-73cb6fc2d3bd"
+    prompt: "A sleek modern white office desk with thin chrome legs and a glowing cyan LED strip along the front edge, a slim monitor on top. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor, no base."
+  - path: "models/chair.glb"
+    kind: "chair"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256a-e495-760a-9a19-cda3ba5901d0"
+    refine_task: "01a22570-1a87-7032-b044-663f536621dc"
+    prompt: "A modern ergonomic swivel office chair with a hot magenta seat and backrest and a chrome five-star base on wheels. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor, no base."
+  - path: "models/sofa.glb"
+    kind: "sofa"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256a-effe-707e-904f-f95a79b12678"
+    refine_task: "01a22570-1b23-74e2-ac32-38f481cdbcf6"
+    prompt: "A plush modern three-seat lounge sofa in hot pink velvet with cyan throw cushions and slim black legs. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor, no rug."
+  - path: "models/plant.glb"
+    kind: "plant"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256a-f7f1-73ef-a578-79001092b862"
+    refine_task: "01a22570-1bdc-739c-8f20-469fac60b19f"
+    prompt: "A lush monstera house plant with big glossy green leaves in a round glossy white planter pot. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor."
+  - path: "models/table.glb"
+    kind: "table"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-0062-743c-aa7a-3c2ac7b71d1c"
+    refine_task: "01a22570-1c78-7049-9ca3-5f5bc86cd83a"
+    prompt: "A round modern white meeting table with a single chrome pedestal and a glowing cyan light ring under the table top. Stylised game asset, clean shapes, bright saturated colours. Single object, no chairs, no floor."
+  - path: "models/whiteboard.glb"
+    kind: "whiteboard"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-0be3-744a-b801-15bbdc4d462d"
+    refine_task: "01a22570-1d23-7553-b0c2-e93d43017ce7"
+    prompt: "A freestanding glass whiteboard on a chrome stand with wheels, covered in bright yellow, pink and cyan sticky notes and marker diagrams. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor."
+  - path: "models/shelf.glb"
+    kind: "shelf"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-1468-73ff-a99b-d175a362e5ed"
+    refine_task: "01a22570-1dbc-70e5-acea-dfe52dc02365"
+    prompt: "A tall modern white bookshelf packed with brightly coloured books in magenta, cyan, yellow and violet, plus a small plant. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor, no wall."
+  - path: "models/server.glb"
+    kind: "server"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-7277-71d1-843a-01bf8c7b87c2"
+    refine_task: "01a22570-4169-711a-a9ed-e7b32360b38f"
+    prompt: "A tall black server rack cabinet with a glass door showing rows of servers with glowing cyan and lime status lights. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor."
+  - path: "models/bench.glb"
+    kind: "bench"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-7973-7725-9c71-2364e83faa40"
+    refine_task: "01a22570-41fd-720a-ac3a-0d4445486ef8"
+    prompt: "A modern backless bench with a white metal frame and a bright teal padded cushion. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor."
+  - path: "models/screen.glb"
+    kind: "screen"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-818d-71c3-92f9-5a694f16ed43"
+    refine_task: "01a22570-42db-758a-bcfb-1a9f8966942b"
+    prompt: "A large flat presentation screen on a standing floor stand, showing a bright colourful dashboard with charts in magenta, cyan and yellow. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor, no wall."
+  - path: "models/monitor.glb"
+    kind: "monitor"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-894a-70d3-a1c0-4ef3089c000f"
+    refine_task: "01a22570-4368-720e-ad00-31218ee74fe4"
+    prompt: "A wide computer monitor on a slim stand with a keyboard in front, the screen glowing with bright blue and magenta code. Stylised game asset, clean shapes, bright saturated colours. Single object, no desk, no floor."
+  - path: "models/coffee-machine.glb"
+    kind: "coffee machine"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-922b-7611-81b3-1dd1dbe1de28"
+    refine_task: "01a22570-441b-7756-b6e5-9e673986173b"
+    prompt: "A shiny chrome espresso coffee machine with a red cup under the spout and yellow accent buttons, on a small white counter cabinet. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor."
+  - path: "models/lab-bench.glb"
+    kind: "lab bench"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-99c3-7120-a8a2-537c73e51d6f"
+    refine_task: "01a22570-44ad-74e7-b6a5-5d228d9af966"
+    prompt: "A long white laboratory workbench with a row of glowing flasks and test tubes in cyan, magenta, lime and yellow and a microscope. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor."
+  - path: "models/podium.glb"
+    kind: "podium"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a2256b-a485-73ee-b5b2-7cc1a3cb503c"
+    refine_task: "01a22570-4564-7395-a9c1-5d1f9c10c2e7"
+    prompt: "A sleek white speaker's podium lectern with a glowing magenta front panel and a slim microphone on top. Stylised game asset, clean shapes, bright saturated colours. Single object, no floor, no stage."

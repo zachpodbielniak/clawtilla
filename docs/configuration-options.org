@@ -3958,14 +3958,16 @@ Takes effect on the next reload.
 *** =office.world=
 
 - Type :: string
-- Default :: =modern-office=
+- Default :: =modern-office-hd=
 - Since :: 0.56.0
 
 Which world pack to draw: a directory name under one of the world
 directories (office.world_dirs, <state_dir>/office/worlds, then the
-shipped data/office/worlds). Three ship: modern-office, cozy-town
-and tropical-island. `clawtilla office worlds` lists what is available. See
-docs/office-world-packs.org.
+shipped data/office/worlds). Six ship: modern-office-hd, cozy-town-hd
+and tropical-island-hd, drawn by PixelLab and Meshy (CC-BY-4.0), and
+modern-office, cozy-town and tropical-island, drawn from primitives
+(CC0). The default was modern-office until 0.78.0. `clawtilla office
+worlds` lists what is available. See docs/office-world-packs.org.
 
 *** =office.renderer=
 

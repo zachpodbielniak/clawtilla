@@ -1,0 +1,34 @@
+# default-3: where its art came from.  CC-BY-4.0; each service's own
+# terms govern its output as well.
+body: "default-3"
+outfit: "sunny yellow raincoat, navy trousers and yellow boots"
+palette: "#ffd60a"
+license: CC-BY-4.0
+attribution: "clawtilla office art, generated with PixelLab and Meshy"
+sprite:
+  service: pixellab
+  terms: "https://pixellab.ai/termsofservice"
+  tool: create_character
+  mode: v3
+  size: 64
+  view: "low top-down"
+  character: "9ea51af7-965e-4b70-ba1a-025c23670ca7"
+  prompt: "friendly office worker with a big smooth round blank head (no hair, no face, plain pale grey skin) wearing sunny yellow raincoat, navy trousers and yellow boots, standing"
+  walk:
+    tool: animate_character
+    template: walking-8-frames
+    animation_group: "5cb0f772-cb1d-4c31-8ef6-7662588a049e"
+    directions: [south, north, west, east]
+  composed_by: "clawt_office_sheet_compose(), rows idle, walk_down, walk_up, walk_left, walk_right"
+model:
+  service: meshy
+  terms: "Meshy AI terms of service, meshy.ai"
+  image_to_3d:
+    task: "01a2258d-58bb-748e-b46f-87232f6e3f65"
+    ai_model: meshy-6-lite
+    input: "the sprite's south view, scaled 8x nearest-neighbour"
+  rig:
+    task: "01a225a0-3635-732e-aaaa-eb7caeb7d3b3"
+    height_meters: 1.7
+    clip: "walking (Meshy's basic walk, Armature|walking_man|baselayer)"
+  note: "texture resized to 512px JPEG before shipping"

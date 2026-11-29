@@ -117,6 +117,7 @@
 #include "office/clawt-office-sheet.h"
 #include "office/clawt-office-face.h"
 #include "office/clawt-office-restyle.h"
+#include "office/clawt-office-body.h"
 #include "chat/clawt-draft-store.h"
 #include "chat/clawt-room.h"
 #include "chat/clawt-room-manager.h"

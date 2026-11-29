@@ -234,6 +234,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/office/clawt-office-sheet.h \
 	$(SRCDIR)/office/clawt-office-face.h \
 	$(SRCDIR)/office/clawt-office-restyle.h \
+	$(SRCDIR)/office/clawt-office-body.h \
 	$(SRCDIR)/chat/clawt-draft-store.h \
 	$(SRCDIR)/chat/clawt-room.h \
 	$(SRCDIR)/chat/clawt-room-manager.h \
@@ -523,6 +524,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/office/clawt-office-sheet.c \
 	$(SRCDIR)/office/clawt-office-face.c \
 	$(SRCDIR)/office/clawt-office-restyle.c \
+	$(SRCDIR)/office/clawt-office-body.c \
 	$(SRCDIR)/chat/clawt-draft-store.c \
 	$(SRCDIR)/chat/clawt-room.c \
 	$(SRCDIR)/chat/clawt-room-manager.c \
@@ -1130,6 +1132,18 @@ $(OFFICE_GENWORLD): $(TOOLSDIR)/clawt-office-genworld.c | $(OUTDIR)
 .PHONY: office-worlds  ## Redraw the shipped office world packs into data/office/worlds
 office-worlds: $(OFFICE_GENWORLD)
 	@$(OFFICE_GENWORLD) $(DATADIR_SRC)/office/worlds
+
+# The -hd packs: a base pack's layout with art PixelLab and Meshy drew.
+# The drawing is done through the services; this assembles the pack from
+# HD_WORK/tiles and HD_WORK/models with the daemon's own restyle code.
+OFFICE_HDPACK = $(OUTDIR)/clawt-office-hdpack
+
+$(OFFICE_HDPACK): $(TOOLSDIR)/clawt-office-hdpack.c $(LIB_STATIC) | $(OUTDIR)
+	@echo "Building $(notdir $@)..."
+	$(CC) $(CFLAGS) -I$(SRCDIR) $< -o $@ $(LIB_STATIC) $(LDFLAGS)
+
+.PHONY: office-hdpack  ## Build tools/clawt-office-hdpack (assembles the -hd world packs)
+office-hdpack: $(OFFICE_HDPACK)
 
 .PHONY: config-files  ## Regenerate data/{example,default}-config.yaml and the docs tables
 config-files: $(GENCONFIG_BIN)

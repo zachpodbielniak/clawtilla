@@ -1641,6 +1641,10 @@ JsonNode *clawt_daemon_handle_office(ClawtDaemon *self,
                                      gboolean    *handled);
 const gchar *clawt_daemon_fleet_id(ClawtDaemon *self);
 GStrv    clawt_daemon_office_world_dirs(ClawtDaemon *self);
+/* Where the shipped default bodies are: beside the binary, then installed. */
+GStrv    clawt_daemon_office_body_dirs(void);
+/* A default body's directory by id, the first of the body dirs that has it, or NULL. */
+gchar   *clawt_daemon_office_body_dir(const gchar *body);
 void     clawt_daemon_office_setup(ClawtDaemon *self);
 void     clawt_daemon_office_teardown(ClawtDaemon *self);
 void     clawt_daemon_office_reconfigure(ClawtDaemon *self);

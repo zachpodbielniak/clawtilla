@@ -1,0 +1,18 @@
+# A default body clawtilla ships: worn, with the agent's own face on
+# the head, by an agent with no character of its own.  Assembled by
+# tools/clawt-office-hdpack.c; provenance.yaml says what made it.
+license: CC-BY-4.0
+sheet: sheet.png
+frame: [64, 64]
+palette: "#e63946"
+head: [31.0, 14.0, 9.9]
+mesh: model.glb
+animations:
+  idle: { row: 0, frames: 1, fps: 0 }
+  walk_down: { row: 1, frames: 8, fps: 10 }
+  walk_up: { row: 2, frames: 8, fps: 10 }
+  walk_left: { row: 3, frames: 8, fps: 10 }
+  walk_right: { row: 4, frames: 8, fps: 10 }
+assets:
+  - { path: sheet.png, sha256: 1433153b2d42c9ef34d872410def61e9a95cafb934f5d1d285587a31ada0feca }
+  - { path: model.glb, sha256: 5e45cc2838ede0b0ab4c78e07332ffa1a20325331b3efe30332b8d73ad38e02e }

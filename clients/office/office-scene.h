@@ -176,6 +176,21 @@ void clawt_office_scene_set_character(ClawtOfficeScene *self, const gchar *id,
                                       const gchar *dir, JsonObject *character);
 
 /**
+ * clawt_office_scene_set_body:
+ * @self: a scene
+ * @id: the default body's id (`default-3`)
+ * @dir: a local directory holding its files at the paths @body names
+ * @body: its layout, as `office.characters` lists it under `bodies`,
+ *   with `palette` and `head`
+ *
+ * Offers a default body.  Everybody with no character of their own wears
+ * the one clawt_office_body_pick() chooses for their colour, with their
+ * face drawn on its head; with no bodies at all they stay the plain figure.
+ */
+void clawt_office_scene_set_body(ClawtOfficeScene *self, const gchar *id,
+                                 const gchar *dir, JsonObject *body);
+
+/**
  * clawt_office_scene_set_usage:
  * @self: a scene
  * @usage: (nullable): `usage.providers`' answer, or %NULL for none

@@ -75,6 +75,7 @@ static gboolean  opt_usage_open = FALSE;
 static gchar    *opt_usage_report = NULL;
 static gchar    *opt_pack = NULL;
 static gchar    *opt_layout_file = NULL;
+static gchar    *opt_bodies = NULL;
 static gchar    *opt_usage_file = NULL;
 static gboolean  opt_version = FALSE;
 static gboolean  opt_license = FALSE;
@@ -126,6 +127,9 @@ static GOptionEntry entries[] = {
     { "pack", 0, 0, G_OPTION_ARG_FILENAME, &opt_pack,
       "Draw the world pack in this directory, with no daemon (needs --layout-file)",
       "DIR" },
+    { "bodies", 0, 0, G_OPTION_ARG_FILENAME, &opt_bodies,
+      "With --pack: dress everybody without a character in the default bodies "
+      "in this directory (data/office/characters)", "DIR" },
     { "layout-file", 0, 0, G_OPTION_ARG_FILENAME, &opt_layout_file,
       "With --pack: who sits where, as office.layout answers it", "FILE" },
     { "usage-file", 0, 0, G_OPTION_ARG_FILENAME, &opt_usage_file,
@@ -303,9 +307,15 @@ on_portrait(const gchar *id, const guint8 *rgba, gint size, const gchar *etag,
     clawt_office_scene_set_portrait(((Office *)user_data)->scene, id, rgba, size, etag);
 }
 
+static void
+on_body(const gchar *id, const gchar *dir, JsonObject *body, gpointer user_data)
+{
+    clawt_office_scene_set_body(((Office *)user_data)->scene, id, dir, body);
+}
+
 static const ClawtOfficeFeedFuncs feed_funcs = {
     on_world, on_layout, on_color, on_status, on_character, on_usage,
-    on_look, on_portrait
+    on_look, on_portrait, on_body
 };
 
 /* The world, loaded once a GL context exists; the pack's own words on failure. */
@@ -551,6 +561,32 @@ load_offline(Office *office, GError **error)
         return FALSE;
     on_world(opt_pack, json_node_get_object(world_json), office);
     on_layout(layout, office);
+    /* the default bodies, read as the daemon lists them under `bodies` */
+    if (opt_bodies != NULL) {
+        g_autoptr(GDir) dir = g_dir_open(opt_bodies, 0, error);
+        g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+        const gchar *name;
+        guint i;
+
+        if (dir == NULL)
+            return FALSE;
+        while ((name = g_dir_read_name(dir)) != NULL)
+            g_ptr_array_add(names, g_strdup(name));
+        g_ptr_array_sort_values(names, (GCompareFunc)g_strcmp0);
+        for (i = 0; i < names->len; i++) {
+            const gchar *body = g_ptr_array_index(names, i);
+            g_autofree gchar *one = g_build_filename(opt_bodies, body, NULL);
+            g_autoptr(ClawtOfficeCharacter) c = clawt_office_character_load(one, NULL);
+            g_autoptr(JsonNode) json = NULL;
+
+            if (c == NULL || c->palette == NULL || !clawt_office_character_is_whole(c))
+                continue;
+            g_free(c->agent);
+            c->agent = g_strdup(body);
+            json = clawt_office_character_to_json(c);
+            on_body(body, one, json_node_get_object(json), office);
+        }
+    }
     if (opt_usage_file != NULL) {
         g_autoptr(JsonObject) usage = read_json_object(opt_usage_file, error);
 
@@ -582,6 +618,16 @@ note_window_keys(ClawtOfficeInput *input)
 static gint
 run_window(Office *office)
 {
+    /*
+     * CLAWT_OFFICE_FPS=1: every two seconds, frames drawn and the mean and
+     * worst frame time on stderr -- how the docs' figures for a fleet of
+     * two hundred among a thousand models were taken.
+     */
+    gboolean report_fps = g_getenv("CLAWT_OFFICE_FPS") != NULL;
+    gint64 report_since = g_get_monotonic_time();
+    guint report_frames = 0;
+    gfloat report_worst = 0.0f;
+
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
     SetTraceLogLevel(LOG_WARNING);
     InitWindow(opt_width, opt_height, "clawtilla office");
@@ -603,6 +649,23 @@ run_window(Office *office)
         gboolean left_pressed;
         gfloat slop;
 
+        if (report_fps) {
+            gint64 now = g_get_monotonic_time();
+
+            report_frames++;
+            report_worst = MAX(report_worst, dt);
+            if (now - report_since >= 2 * G_USEC_PER_SEC) {
+                gdouble seconds = (now - report_since) / (gdouble)G_USEC_PER_SEC;
+
+                g_printerr("office: %.1f fps, mean %.1f ms, worst %.1f ms, %u people\n",
+                           report_frames / seconds, 1000.0 * seconds / report_frames,
+                           1000.0f * report_worst,
+                           clawt_office_scene_n_participants(office->scene));
+                report_since = now;
+                report_frames = 0;
+                report_worst = 0.0f;
+            }
+        }
         memset(&input, 0, sizeof(input));
         pump(office->context, 1);
         load_pending(office);

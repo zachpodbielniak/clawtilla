@@ -1,0 +1,306 @@
+# cozy-town-hd: where every piece of art came from.
+# Tiles were drawn by PixelLab and models made by Meshy for clawtilla,
+# by the operator holding those subscriptions, and are shipped under
+# CC-BY-4.0; each service's own terms govern its output as well.
+pack: "cozy-town-hd"
+base: "cozy-town"
+style: "warm storybook village"
+license: CC-BY-4.0
+attribution: "clawtilla office art, generated with PixelLab and Meshy"
+services:
+  pixellab:
+    terms: "https://pixellab.ai/termsofservice"
+    note: "32x32 tiles; furniture from the base pack's own tile as init_image unless init_image says none; a per-world forced palette (color_image / palette)"
+  meshy:
+    terms: "Meshy AI terms of service, meshy.ai"
+    note: "text-to-3d meshy-6-lite preview (remeshed to ~3000 polygons, origin at the bottom, auto-sized to real-world metres) then refine (texture); the embedded texture was resized to 512px JPEG before shipping"
+tiles:
+  - gid: 2
+    name: "wood"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_0"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: warm golden wooden floorboards"
+  - gid: 4
+    name: "wall"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_1"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: cream plaster cottage wall top with timber beam"
+  - gid: 5
+    name: "desk"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "a6afedcd-897f-4c26-93b5-12d605d58f4b"
+    init_image: base-tile
+    prompt: "One single cosy wooden writing desk in warm honey oak with a brass lamp, an open book and a quill, seen from above, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 6
+    name: "chair"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "eeb06487-9f75-4959-939c-d0b376ae7ba4"
+    init_image: none
+    prompt: "One single sturdy wooden armchair with a red checked cushion, storybook style, filling most of the square, seen from above, centred, alone: only this one object, no room, no floor, no table"
+  - gid: 7
+    name: "sofa"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "213d50d2-8d47-4d03-b101-051635f65974"
+    init_image: base-tile
+    prompt: "One single cosy overstuffed sofa in rich red with a cream knitted blanket and orange cushions, storybook style, seen from above, centred, alone: only this one object, no room, no floor, no walls, no rug"
+  - gid: 8
+    name: "plant"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "87835091-a15d-4358-8439-c93a09e55032"
+    init_image: none
+    prompt: "One single big round terracotta flower pot overflowing with a leafy green fern and bright pink and yellow flowers, storybook style, filling most of the square, seen from above, centred, alone: only this one object, no room, no floor"
+  - gid: 9
+    name: "table"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "9b336266-8e1c-4773-8503-06df1e543936"
+    init_image: base-tile
+    prompt: "One single round wooden tea table with a red checked tablecloth, a teapot and a plate of cakes, storybook style, seen from directly above, centred, alone: only this one object, no chairs, no room, no floor"
+  - gid: 10
+    name: "whiteboard"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "bebf5f6d-ecfa-4c36-8612-0e1b353985f6"
+    init_image: base-tile
+    prompt: "One single village noticeboard: a wooden frame with a little roof, pinned with colourful paper notes and a map, storybook style, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 11
+    name: "shelf"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "3eca3574-256e-4bc6-970f-8201903db7cc"
+    init_image: base-tile
+    prompt: "One single tall wooden bookcase crammed with colourful old books, a candle and a potted plant, storybook style, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 13
+    name: "booth"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "40cadd96-7d44-43fd-a0a7-71b0799e8a8a"
+    init_image: base-tile
+    prompt: "One single little wooden reading nook booth with a red curtain, a cushioned seat and a small lantern, storybook style, seen from directly above, filling the square, alone: only this one object, no room, no floor"
+  - gid: 14
+    name: "door"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_2"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: wooden doorway threshold with a red welcome mat edge"
+  - gid: 16
+    name: "grass"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_3"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: lush bright green meadow grass"
+  - gid: 17
+    name: "path"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_4"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: sandy cobble footpath with small round pebbles"
+  - gid: 18
+    name: "water"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_5"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: bright blue pond water with soft ripples"
+  - gid: 19
+    name: "tree"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "620950d1-641c-4bd2-a0b3-8f8ae4ca0224"
+    init_image: base-tile
+    prompt: "One single round leafy oak tree with a bright green fluffy crown and a few red apples, storybook style, seen from above, centred, alone: only this one object, no ground, no grass, no room"
+  - gid: 20
+    name: "flowers"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_6"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: green grass full of red, yellow and pink wildflowers"
+  - gid: 21
+    name: "bench"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "9a0698ad-6a97-4baa-accc-e4ba24375e3d"
+    init_image: base-tile
+    prompt: "One single wooden park bench with green painted slats and curly iron arms, storybook style, seen from directly above, centred, alone: only this one object, no ground, no grass, no room"
+  - gid: 22
+    name: "lamp"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "08a7aad4-c21f-46fc-8037-b6afca3fe484"
+    init_image: base-tile
+    prompt: "One single old-fashioned iron street lamp post with a warm glowing yellow lantern, storybook style, seen from above, centred, alone: only this one object, no ground, no grass, no room"
+  - gid: 24
+    name: "screen"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "dff6ab00-7208-4420-8e4d-9a64d6bfdfcc"
+    init_image: base-tile
+    prompt: "One single wooden easel holding a big painted canvas map with colourful pins, storybook style, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 25
+    name: "monitor"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "4f8741c3-45c9-4648-99b8-df925724c0b8"
+    init_image: base-tile
+    prompt: "One single brass telescope-style viewing scope on a wooden tripod with a glowing glass lens, storybook style, seen from the front, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 26
+    name: "coffee machine"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "adea2417-7411-444c-b364-a3c6a5d4e304"
+    init_image: base-tile
+    prompt: "One single copper tea kettle on a little iron wood stove with a cheerful red fire glowing, storybook style, seen from the front, centred, alone: only this one object, no counter, no room, no floor"
+  - gid: 27
+    name: "lab bench"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "d450cf23-9e41-408b-b810-362e9a12c8d3"
+    init_image: base-tile
+    prompt: "One single blacksmith's workbench with an anvil, a hammer, tongs and glowing orange hot metal, storybook style, seen from above, centred, alone: only this one object, no room, no floor, no walls"
+  - gid: 28
+    name: "stone"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "c67157d8-a537-493d-9887-4fb43922268c#tile_7"
+    init_image: none
+    prompt: "seamless top-down tile for a warm cosy storybook village: warm grey cobblestone paving"
+  - gid: 30
+    name: "podium"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "88d31dde-8c5b-468e-a5fa-bd9790b76820"
+    init_image: base-tile
+    prompt: "One single carved wooden town-hall lectern with a red velvet front and a brass bell on top, storybook style, seen from above, centred, alone: only this one object, no room, no floor, no stage"
+models:
+  - path: "models/desk.glb"
+    kind: "desk"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-73a9-7417-b24f-845b0d11c28d"
+    refine_task: "01a22580-0445-7322-bc32-52da808317c6"
+    prompt: "A cosy storybook wooden writing desk in warm honey oak with a little brass lamp, an open book and a quill. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/chair.glb"
+    kind: "chair"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-7c17-7229-80cc-c1b6d041f8b0"
+    refine_task: "01a22580-04f8-771b-a575-64ea58dfa001"
+    prompt: "A sturdy storybook wooden armchair with a red checked seat cushion. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/sofa.glb"
+    kind: "sofa"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-8438-7604-991e-d5b9a2e842f9"
+    refine_task: "01a22580-059c-7655-8b41-aa258b5d1553"
+    prompt: "A cosy overstuffed storybook sofa in rich red fabric with a cream knitted blanket and orange cushions, carved wooden feet. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor, no rug."
+  - path: "models/plant.glb"
+    kind: "plant"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-8c69-73bc-8721-b44e0635e347"
+    refine_task: "01a22580-063a-7090-9736-7bcbde5c5e6f"
+    prompt: "A big round terracotta flower pot overflowing with a leafy green fern and bright pink and yellow flowers. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/table.glb"
+    kind: "table"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-9458-7638-bd62-169be2ec78ba"
+    refine_task: "01a22580-06dc-776b-a7e8-fdcd8ba80c6c"
+    prompt: "A round wooden tea table with a red checked tablecloth, a teapot, cups and a plate of cakes. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no chairs, no floor."
+  - path: "models/whiteboard.glb"
+    kind: "whiteboard"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-9c5f-70d5-a6a9-944a483608dc"
+    refine_task: "01a22580-077d-75aa-a91b-9a4ec8b0b0d8"
+    prompt: "A village noticeboard on two wooden posts with a little shingled roof, pinned with colourful paper notes and a map. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no ground."
+  - path: "models/shelf.glb"
+    kind: "shelf"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-a7ce-71f5-82ed-8831630d534c"
+    refine_task: "01a22580-0829-72fa-a692-6bfa747becf9"
+    prompt: "A tall storybook wooden bookcase crammed with colourful old books, a candle and a small potted plant. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor, no wall."
+  - path: "models/tree.glb"
+    kind: "tree"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22578-af62-75a2-8d73-39e0ac3637aa"
+    refine_task: "01a22580-08c7-75ff-9d3d-56392c9dc0bd"
+    prompt: "A round leafy storybook apple tree with a fluffy bright green crown, a few red apples and a thick brown trunk. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no ground, no grass."
+  - path: "models/bench.glb"
+    kind: "bench"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-0e26-7442-a6a4-9f35034cd32d"
+    refine_task: "01a22582-2cd7-73f9-824b-6c20e4c29322"
+    prompt: "A storybook wooden park bench with green painted slats and curly black iron arms. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no ground."
+  - path: "models/lamp.glb"
+    kind: "lamp"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-1cad-7478-89dc-96e50931fa8f"
+    refine_task: "01a22582-2d58-775e-8969-05d01e5b74ca"
+    prompt: "An old-fashioned black iron street lamp post with a warm glowing yellow lantern on top. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no ground."
+  - path: "models/screen.glb"
+    kind: "screen"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-2612-75a0-a2dd-1b5fe50e3358"
+    refine_task: "01a22582-2df1-7333-be96-a89df9cdfc48"
+    prompt: "A wooden easel holding a big painted canvas map with colourful pins. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/monitor.glb"
+    kind: "monitor"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-2ed5-7763-a08b-a3179efc10ea"
+    refine_task: "01a22582-2e6c-7072-a135-b13772eb4317"
+    prompt: "A brass telescope on a wooden tripod pointing up at the sky. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/coffee-machine.glb"
+    kind: "coffee machine"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-3706-77f0-8e69-fad38e20348b"
+    refine_task: "01a22582-2ee5-7075-b03c-5684dcdebea6"
+    prompt: "A little black iron wood stove with a cheerful red fire glowing inside and a shiny copper tea kettle on top. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/lab-bench.glb"
+    kind: "lab bench"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-3ea8-74fa-84b5-fa3981e808f7"
+    refine_task: "01a22582-2f5e-775b-874a-b012c2f75c8f"
+    prompt: "A blacksmith's anvil on a tree-stump base beside a small workbench with a hammer, tongs and glowing orange hot metal. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor."
+  - path: "models/podium.glb"
+    kind: "podium"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22579-46c3-71d6-baf1-e648b49ccd7f"
+    refine_task: "01a22582-2fe8-77d8-8e07-866266b04560"
+    prompt: "A carved wooden town-hall lectern with a red velvet front panel and a little brass bell on top. Stylised cartoon game asset, chunky rounded shapes, warm saturated colours. Single object, no floor, no stage."

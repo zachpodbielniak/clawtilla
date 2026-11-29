@@ -740,7 +740,24 @@ test_daemon_characters(void)
         g_assert_cmpuint(json_array_get_length(characters), ==, 1);
         g_assert_cmpstr(json_object_get_string_member(
             json_array_get_object_element(characters, 0), "agent"), ==, "kudu");
+        /* the default bodies are listed beside them (none found from a test binary) */
+        g_assert_true(json_object_has_member(clawt_ipc_frame_get_payload(list), "bodies"));
     }
+
+    /* `body: true` names a shipped body, never an agent's character */
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("office.character_file", "c5");
+        g_autoptr(JsonNode) payload = clawt_ipc_payload_new("agent", "kudu",
+                                                            "path", "sheet.png", NULL);
+        g_autoptr(JsonNode) reply = NULL;
+
+        json_object_set_boolean_member(json_node_get_object(payload), "body", TRUE);
+        clawt_ipc_frame_set_payload(frame, g_steal_pointer(&payload));
+        reply = clawt_daemon_handle_request(fixture.daemon, frame);
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+    }
+    g_assert_null(clawt_daemon_office_body_dir("../characters"));
+    g_assert_null(clawt_daemon_office_body_dir("default-1/../x"));
 
     /* a link in a character does not reach outside it */
     secret = g_build_filename(fixture.dir, "secret.txt", NULL);

@@ -69,6 +69,8 @@ Zone tags, anchors, manifest schema and choreography fields: office.md. A rule n
 
 ### Road 1: the custodial team, via a generator connector (`office.asset_generator`)
 
+Until then an agent wears the default body nearest its colour (office.md, "Default bodies"); a character made here always replaces it.
+
 `office.asset_generator` = the name of a connector the steward holds (e.g. `hf`, a Higgsfield connector; or a self-hosted ComfyUI behind an MCP server added with `--provider remote --url ...` or `--command ...`). With it set, **creating a non-ephemeral agent** files a task *Office character for <agent>* to the custodial lead, else to the chief if its `tools.office` is on; else nothing (logged). Nothing about the new agent waits on it. Re-ask any time: `clawtilla office character <agent>` (IPC `office.character`; refused with what is missing: no agent, no generator, nobody keeps the office).
 
 The daemon stages the reference picture in the maker's (and every custodian's) workspace under `office-characters/<agent>/`: `agents.avatar` or the client-set profile picture if any, else the agent's generated SVG face. The task asks for: a turnaround; clips for walk (4 directions), idle, sit+type, phone, present; a sprite sheet, 32x48 px frames, one named row per animation. Then:
