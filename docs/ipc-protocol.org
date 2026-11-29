@@ -2856,7 +2856,10 @@ outcome) when it was steered.
 
 ~message.steered~ is published when a message to a busy agent is held
 rather than routed, subject the agent, with ~room~ and ~held~ (how many
-are waiting).  There is no ~message~ event for it yet and nothing in the
+are waiting).  Busy means busy in the person's own conversation: an agent
+in ~room~ or ~sender-room~ routing mode that is working only in other
+rooms is not held for (its direct room is a session of its own), while
+one in ~agent~ mode is held for a turn in any room.  There is no ~message~ event for it yet and nothing in the
 transcript: appending it now would make the queued line the active leaf,
 so the rest of the turn in flight would hang off a line the model was
 never shown.  The ~message~ event arrives when the turn settles and the

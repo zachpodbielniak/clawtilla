@@ -1444,6 +1444,17 @@ clawt_daemon_turn_settle_steer(ClawtDaemon *self,
     return settled;
 }
 
+/* Whether @agent runs every room in one session (routing_mode: agent). */
+static gboolean
+agent_has_one_session(ClawtAgent *agent)
+{
+    ClawtAgentConfig *config = clawt_agent_get_config(agent);
+
+    return config != NULL &&
+           clawt_agent_config_get_enum(config, "session.routing_mode") ==
+               LC_ROUTING_MODE_AGENT;
+}
+
 gboolean
 clawt_daemon_turn_steer(ClawtDaemon *self,
                         const gchar *from,
@@ -1491,6 +1502,22 @@ clawt_daemon_turn_steer(ClawtDaemon *self,
     room = clawt_room_manager_get_direct(self->rooms, "user", target);
 
     if (room == NULL)
+        return FALSE;
+
+    /*
+     * Busy *for this person*.  Outside agent mode the person's direct
+     * room is a session of its own, so a turn in another room -- a
+     * peer's question, a task room -- does not stop it taking the message
+     * now; holding it until every room settled cost one agent 36.8 h in
+     * a month (#37).  Held while that room types, then, and while the
+     * agent is busy with no room typing yet: a message has just been
+     * delivered and its turn has not raised the indicator, so which
+     * room it is for is not known.  Agent mode is one session for every
+     * room, and busy anywhere is busy here.
+     */
+    if (!agent_has_one_session(agent) &&
+        !clawt_agent_is_typing_in(agent, clawt_room_get_id(room)) &&
+        clawt_agent_get_typing_rooms(agent) > 0)
         return FALSE;
 
     /*
