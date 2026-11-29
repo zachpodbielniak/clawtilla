@@ -731,9 +731,10 @@ test_level_colors(void)
 	g_autofree gchar *modelled = NULL;
 	g_autofree gchar *out = NULL;
 
-	/* the modern office: wall is gid 4, carpet gid 1 */
+	/* the modern office: wall is gid 4, carpet gid 1, booth gid 13 */
 	g_hash_table_insert(colors, GUINT_TO_POINTER(4), GUINT_TO_POINTER(0x336699u));
 	g_hash_table_insert(colors, GUINT_TO_POINTER(1), GUINT_TO_POINTER(0xff0000u));
+	g_hash_table_insert(colors, GUINT_TO_POINTER(13), GUINT_TO_POINTER(0x00ff00u));
 	json_object_set_string_member(models, "5", "models/desk.glb");
 	modelled = clawt_office_restyle_level(level, tmj, models, &error);
 	g_assert_no_error(error);
@@ -750,6 +751,16 @@ test_level_colors(void)
 	/* the models are untouched */
 	g_assert_cmpuint(clawt_test_count_substrings(out, "models/desk.glb"), ==,
 	                 clawt_test_count_substrings(modelled, "models/desk.glb"));
+	/*
+	 * Every part of every booth -- `T<x>-<y>-back`, `-left`, `-right` --
+	 * takes its cell's colour: matching exact cells only left them all
+	 * in the base pack's blue on every hd world.
+	 */
+	g_assert_cmpuint(clawt_test_count_substrings(out, "- 0\n      - 1\n      - 0\n"), ==,
+	                 clawt_test_count_substrings(out, "-back\n") +
+	                 clawt_test_count_substrings(out, "-left\n") +
+	                 clawt_test_count_substrings(out, "-right\n"));
+	g_assert_cmpuint(clawt_test_count_substrings(out, "-back\n"), >, 0);
 }
 
 #ifdef CLAWT_HAVE_POPPLER
@@ -781,6 +792,57 @@ test_tile_color(void)
 	g_assert_false(clawt_office_restyle_tile_color(junk, &rgb, &error));
 	g_assert_nonnull(error);
 }
+
+/* A tile of `size` pixels: clear, a dark ring `ring` wide, then a fill. */
+static GBytes *
+object_tile(gint ring, gboolean clear, guint32 fill)
+{
+	cairo_surface_t *tile = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 32, 32);
+	cairo_t *cr = cairo_create(tile);
+	GByteArray *png = g_byte_array_new();
+
+	if (!clear) {
+		cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
+		cairo_paint(cr);
+	}
+	cairo_set_source_rgb(cr, 0x14 / 255.0, 0x10 / 255.0, 0x18 / 255.0);
+	cairo_rectangle(cr, 4, 4, 24, 24);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, ((fill >> 16) & 0xff) / 255.0, ((fill >> 8) & 0xff) / 255.0,
+	                     (fill & 0xff) / 255.0);
+	cairo_rectangle(cr, 4 + ring, 4 + ring, 24 - 2 * ring, 24 - 2 * ring);
+	cairo_fill(cr);
+	cairo_destroy(cr);
+	cairo_surface_write_to_png_stream(tile, append_png, png);
+	cairo_surface_destroy(tile);
+	return g_byte_array_free_to_bytes(png);
+}
+
+/*
+ * An object on a clear tile is mostly outline: the hd booths came out
+ * the colour of their own ink.  Its colour is the most used one that is
+ * not outline-dark; an opaque fill keeps the plain answer, dark or not.
+ */
+static void
+test_tile_color_object(void)
+{
+	/* a 6-pixel ring is 384 dark pixels around a 144-pixel teal fill */
+	g_autoptr(GBytes) object = object_tile(6, TRUE, 0x2aa198u);
+	g_autoptr(GBytes) fill = object_tile(6, FALSE, 0x2aa198u);
+	g_autoptr(GBytes) ink = object_tile(6, TRUE, 0x101010u);
+	g_autoptr(GError) error = NULL;
+	guint32 rgb = 0;
+
+	g_assert_true(clawt_office_restyle_tile_color(object, &rgb, &error));
+	g_assert_no_error(error);
+	g_assert_cmphex(rgb, ==, 0x2aa198);
+	/* opaque: grey (448) beats the ring (384) and the fill, as before */
+	g_assert_true(clawt_office_restyle_tile_color(fill, &rgb, &error));
+	g_assert_cmphex(rgb, ==, 0x808080);
+	/* nothing lit at all: the ink is the answer rather than none */
+	g_assert_true(clawt_office_restyle_tile_color(ink, &rgb, &error));
+	g_assert_cmphex(rgb, ==, 0x141018);
+}
 #endif
 
 int
@@ -798,6 +860,7 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-restyle/level-colors", test_level_colors);
 #ifdef CLAWT_HAVE_POPPLER
 	g_test_add_func("/office-restyle/tile-color", test_tile_color);
+	g_test_add_func("/office-restyle/tile-color-object", test_tile_color_object);
 #endif
 	g_test_add_func("/office-restyle/prompt", test_prompt);
 	g_test_add_func("/office-restyle/cut", test_cut);

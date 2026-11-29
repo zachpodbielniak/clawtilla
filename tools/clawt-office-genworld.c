@@ -1205,21 +1205,24 @@ write_rlevel(const World *world, Grid *g, const gchar *path, GError **error)
                 break;
             case T_BOOTH:
                 /*
-                 * An open shell -- back, two sides and a roof, open to the
-                 * room -- not a solid block: the seat is inside it, and a
-                 * block hid whoever was on the phone from every camera.
+                 * An open shell -- back and two sides, open to the room
+                 * and to the sky -- not a solid block: the seat is inside
+                 * it, and a block hid whoever was on the phone from every
+                 * camera.  Below head height (the figures stand about
+                 * 2.5) and roofless for the same reason: a 2.8 shell with
+                 * a roof was a row of blue pillars from the default
+                 * camera, with the two callers invisible inside.  The
+                 * parts are named `T<x>-<y>-<part>` so a restyle paints
+                 * them in the cell's booth tile colour.
                  */
                 {
                     g_autofree gchar *back = g_strconcat(name, "-back", NULL);
                     g_autofree gchar *left = g_strconcat(name, "-left", NULL);
                     g_autofree gchar *right = g_strconcat(name, "-right", NULL);
-                    g_autofree gchar *roof = g_strconcat(name, "-roof", NULL);
 
-                    /* taller than a person (the figures stand about 2.5) */
-                    node(out, back, cx, 1.4, cz - 0.42, 0.9, 2.8, 0.06, "cube", 0x88c0d0);
-                    node(out, left, cx - 0.42, 1.4, cz, 0.06, 2.8, 0.9, "cube", 0x88c0d0);
-                    node(out, right, cx + 0.42, 1.4, cz, 0.06, 2.8, 0.9, "cube", 0x88c0d0);
-                    node(out, roof, cx, 2.83, cz, 0.9, 0.06, 0.9, "cube", 0x6f9fb0);
+                    node(out, back, cx, 0.8, cz - 0.42, 0.9, 1.6, 0.06, "cube", 0x88c0d0);
+                    node(out, left, cx - 0.42, 0.8, cz, 0.06, 1.6, 0.9, "cube", 0x88c0d0);
+                    node(out, right, cx + 0.42, 0.8, cz, 0.06, 1.6, 0.9, "cube", 0x88c0d0);
                 }
                 break;
             case T_MONITOR:

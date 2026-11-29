@@ -439,9 +439,9 @@ nodes:
     primitive: plane
     material:
       color:
-      - 0.709804
+      - 0.509804
       - 0.0901961
-      - 0.619608
+      - 0.258824
       - 1
       roughness: 0.8
 - name: Floor-library
@@ -24725,20 +24725,20 @@ nodes:
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 52.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-52-left
@@ -24746,20 +24746,20 @@ nodes:
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-52-right
@@ -24767,297 +24767,213 @@ nodes:
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-52-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000005da
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 52.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-52-back
-  guid: 0ff1ce00-0000-4000-8000-0000000005db
+  guid: 0ff1ce00-0000-4000-8000-0000000005da
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 52.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-52-left
-  guid: 0ff1ce00-0000-4000-8000-0000000005dc
+  guid: 0ff1ce00-0000-4000-8000-0000000005db
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-52-right
-  guid: 0ff1ce00-0000-4000-8000-0000000005dd
+  guid: 0ff1ce00-0000-4000-8000-0000000005dc
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-52-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000005de
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 52.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-52-back
-  guid: 0ff1ce00-0000-4000-8000-0000000005df
+  guid: 0ff1ce00-0000-4000-8000-0000000005dd
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 52.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-52-left
-  guid: 0ff1ce00-0000-4000-8000-0000000005e0
+  guid: 0ff1ce00-0000-4000-8000-0000000005de
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-52-right
-  guid: 0ff1ce00-0000-4000-8000-0000000005e1
+  guid: 0ff1ce00-0000-4000-8000-0000000005df
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-52-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000005e2
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 52.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-52-back
-  guid: 0ff1ce00-0000-4000-8000-0000000005e3
+  guid: 0ff1ce00-0000-4000-8000-0000000005e0
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 52.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-52-left
-  guid: 0ff1ce00-0000-4000-8000-0000000005e4
+  guid: 0ff1ce00-0000-4000-8000-0000000005e1
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-52-right
-  guid: 0ff1ce00-0000-4000-8000-0000000005e5
+  guid: 0ff1ce00-0000-4000-8000-0000000005e2
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 52.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-52-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000005e6
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 52.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005e7
+  guid: 0ff1ce00-0000-4000-8000-0000000005e3
   transform:
     location:
     - 12.5
@@ -25078,7 +24994,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005e8
+  guid: 0ff1ce00-0000-4000-8000-0000000005e4
   transform:
     location:
     - 41.5
@@ -25099,7 +25015,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T44-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005e9
+  guid: 0ff1ce00-0000-4000-8000-0000000005e5
   transform:
     location:
     - 44.5
@@ -25113,7 +25029,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T48-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005ea
+  guid: 0ff1ce00-0000-4000-8000-0000000005e6
   transform:
     location:
     - 48.5
@@ -25127,7 +25043,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T52-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005eb
+  guid: 0ff1ce00-0000-4000-8000-0000000005e7
   transform:
     location:
     - 52.5
@@ -25141,7 +25057,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T56-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005ec
+  guid: 0ff1ce00-0000-4000-8000-0000000005e8
   transform:
     location:
     - 56.5
@@ -25155,7 +25071,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T60-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005ed
+  guid: 0ff1ce00-0000-4000-8000-0000000005e9
   transform:
     location:
     - 60.5
@@ -25169,7 +25085,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T88-52
-  guid: 0ff1ce00-0000-4000-8000-0000000005ee
+  guid: 0ff1ce00-0000-4000-8000-0000000005ea
   transform:
     location:
     - 88.5
@@ -25190,7 +25106,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T12-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005ef
+  guid: 0ff1ce00-0000-4000-8000-0000000005eb
   transform:
     location:
     - 12.5
@@ -25211,7 +25127,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f0
+  guid: 0ff1ce00-0000-4000-8000-0000000005ec
   transform:
     location:
     - 14.5
@@ -25225,7 +25141,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T15-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f1
+  guid: 0ff1ce00-0000-4000-8000-0000000005ed
   transform:
     location:
     - 15.5
@@ -25239,7 +25155,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T16-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f2
+  guid: 0ff1ce00-0000-4000-8000-0000000005ee
   transform:
     location:
     - 16.5
@@ -25253,7 +25169,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T17-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f3
+  guid: 0ff1ce00-0000-4000-8000-0000000005ef
   transform:
     location:
     - 17.5
@@ -25267,7 +25183,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T18-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f4
+  guid: 0ff1ce00-0000-4000-8000-0000000005f0
   transform:
     location:
     - 18.5
@@ -25281,7 +25197,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T19-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f5
+  guid: 0ff1ce00-0000-4000-8000-0000000005f1
   transform:
     location:
     - 19.5
@@ -25295,7 +25211,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T20-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f6
+  guid: 0ff1ce00-0000-4000-8000-0000000005f2
   transform:
     location:
     - 20.5
@@ -25309,7 +25225,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T21-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f7
+  guid: 0ff1ce00-0000-4000-8000-0000000005f3
   transform:
     location:
     - 21.5
@@ -25323,7 +25239,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T22-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f8
+  guid: 0ff1ce00-0000-4000-8000-0000000005f4
   transform:
     location:
     - 22.5
@@ -25337,7 +25253,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T23-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005f9
+  guid: 0ff1ce00-0000-4000-8000-0000000005f5
   transform:
     location:
     - 23.5
@@ -25351,7 +25267,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T24-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005fa
+  guid: 0ff1ce00-0000-4000-8000-0000000005f6
   transform:
     location:
     - 24.5
@@ -25365,7 +25281,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T25-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005fb
+  guid: 0ff1ce00-0000-4000-8000-0000000005f7
   transform:
     location:
     - 25.5
@@ -25379,7 +25295,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T28-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005fc
+  guid: 0ff1ce00-0000-4000-8000-0000000005f8
   transform:
     location:
     - 28.5
@@ -25393,7 +25309,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T29-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005fd
+  guid: 0ff1ce00-0000-4000-8000-0000000005f9
   transform:
     location:
     - 29.5
@@ -25407,7 +25323,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T30-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005fe
+  guid: 0ff1ce00-0000-4000-8000-0000000005fa
   transform:
     location:
     - 30.5
@@ -25421,7 +25337,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T31-53
-  guid: 0ff1ce00-0000-4000-8000-0000000005ff
+  guid: 0ff1ce00-0000-4000-8000-0000000005fb
   transform:
     location:
     - 31.5
@@ -25435,7 +25351,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T32-53
-  guid: 0ff1ce00-0000-4000-8000-000000000600
+  guid: 0ff1ce00-0000-4000-8000-0000000005fc
   transform:
     location:
     - 32.5
@@ -25449,7 +25365,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T33-53
-  guid: 0ff1ce00-0000-4000-8000-000000000601
+  guid: 0ff1ce00-0000-4000-8000-0000000005fd
   transform:
     location:
     - 33.5
@@ -25463,7 +25379,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T34-53
-  guid: 0ff1ce00-0000-4000-8000-000000000602
+  guid: 0ff1ce00-0000-4000-8000-0000000005fe
   transform:
     location:
     - 34.5
@@ -25477,7 +25393,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T35-53
-  guid: 0ff1ce00-0000-4000-8000-000000000603
+  guid: 0ff1ce00-0000-4000-8000-0000000005ff
   transform:
     location:
     - 35.5
@@ -25491,7 +25407,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T36-53
-  guid: 0ff1ce00-0000-4000-8000-000000000604
+  guid: 0ff1ce00-0000-4000-8000-000000000600
   transform:
     location:
     - 36.5
@@ -25505,7 +25421,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T37-53
-  guid: 0ff1ce00-0000-4000-8000-000000000605
+  guid: 0ff1ce00-0000-4000-8000-000000000601
   transform:
     location:
     - 37.5
@@ -25519,7 +25435,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T38-53
-  guid: 0ff1ce00-0000-4000-8000-000000000606
+  guid: 0ff1ce00-0000-4000-8000-000000000602
   transform:
     location:
     - 38.5
@@ -25533,7 +25449,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T39-53
-  guid: 0ff1ce00-0000-4000-8000-000000000607
+  guid: 0ff1ce00-0000-4000-8000-000000000603
   transform:
     location:
     - 39.5
@@ -25547,7 +25463,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T41-53
-  guid: 0ff1ce00-0000-4000-8000-000000000608
+  guid: 0ff1ce00-0000-4000-8000-000000000604
   transform:
     location:
     - 41.5
@@ -25568,343 +25484,259 @@ nodes:
       - 1
       roughness: 0.8
 - name: T2-54-back
-  guid: 0ff1ce00-0000-4000-8000-000000000609
+  guid: 0ff1ce00-0000-4000-8000-000000000605
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 54.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-54-left
-  guid: 0ff1ce00-0000-4000-8000-00000000060a
+  guid: 0ff1ce00-0000-4000-8000-000000000606
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-54-right
-  guid: 0ff1ce00-0000-4000-8000-00000000060b
+  guid: 0ff1ce00-0000-4000-8000-000000000607
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-54-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000060c
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 54.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-54-back
-  guid: 0ff1ce00-0000-4000-8000-00000000060d
+  guid: 0ff1ce00-0000-4000-8000-000000000608
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 54.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-54-left
-  guid: 0ff1ce00-0000-4000-8000-00000000060e
+  guid: 0ff1ce00-0000-4000-8000-000000000609
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-54-right
-  guid: 0ff1ce00-0000-4000-8000-00000000060f
+  guid: 0ff1ce00-0000-4000-8000-00000000060a
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-54-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000610
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 54.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-54-back
-  guid: 0ff1ce00-0000-4000-8000-000000000611
+  guid: 0ff1ce00-0000-4000-8000-00000000060b
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 54.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-54-left
-  guid: 0ff1ce00-0000-4000-8000-000000000612
+  guid: 0ff1ce00-0000-4000-8000-00000000060c
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-54-right
-  guid: 0ff1ce00-0000-4000-8000-000000000613
+  guid: 0ff1ce00-0000-4000-8000-00000000060d
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-54-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000614
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 54.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-54-back
-  guid: 0ff1ce00-0000-4000-8000-000000000615
+  guid: 0ff1ce00-0000-4000-8000-00000000060e
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 54.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-54-left
-  guid: 0ff1ce00-0000-4000-8000-000000000616
+  guid: 0ff1ce00-0000-4000-8000-00000000060f
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-54-right
-  guid: 0ff1ce00-0000-4000-8000-000000000617
+  guid: 0ff1ce00-0000-4000-8000-000000000610
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 54.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-54-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000618
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 54.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-54
-  guid: 0ff1ce00-0000-4000-8000-000000000619
+  guid: 0ff1ce00-0000-4000-8000-000000000611
   transform:
     location:
     - 12.5
@@ -25925,7 +25757,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-54
-  guid: 0ff1ce00-0000-4000-8000-00000000061a
+  guid: 0ff1ce00-0000-4000-8000-000000000612
   transform:
     location:
     - 41.5
@@ -25946,7 +25778,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T44-54
-  guid: 0ff1ce00-0000-4000-8000-00000000061b
+  guid: 0ff1ce00-0000-4000-8000-000000000613
   transform:
     location:
     - 44.5
@@ -25960,7 +25792,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T45-54
-  guid: 0ff1ce00-0000-4000-8000-00000000061c
+  guid: 0ff1ce00-0000-4000-8000-000000000614
   transform:
     location:
     - 45.5
@@ -25974,7 +25806,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T48-54
-  guid: 0ff1ce00-0000-4000-8000-00000000061d
+  guid: 0ff1ce00-0000-4000-8000-000000000615
   transform:
     location:
     - 48.5
@@ -25988,7 +25820,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T49-54
-  guid: 0ff1ce00-0000-4000-8000-00000000061e
+  guid: 0ff1ce00-0000-4000-8000-000000000616
   transform:
     location:
     - 49.5
@@ -26002,7 +25834,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T52-54
-  guid: 0ff1ce00-0000-4000-8000-00000000061f
+  guid: 0ff1ce00-0000-4000-8000-000000000617
   transform:
     location:
     - 52.5
@@ -26016,7 +25848,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T53-54
-  guid: 0ff1ce00-0000-4000-8000-000000000620
+  guid: 0ff1ce00-0000-4000-8000-000000000618
   transform:
     location:
     - 53.5
@@ -26030,7 +25862,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T56-54
-  guid: 0ff1ce00-0000-4000-8000-000000000621
+  guid: 0ff1ce00-0000-4000-8000-000000000619
   transform:
     location:
     - 56.5
@@ -26044,7 +25876,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T57-54
-  guid: 0ff1ce00-0000-4000-8000-000000000622
+  guid: 0ff1ce00-0000-4000-8000-00000000061a
   transform:
     location:
     - 57.5
@@ -26058,7 +25890,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T60-54
-  guid: 0ff1ce00-0000-4000-8000-000000000623
+  guid: 0ff1ce00-0000-4000-8000-00000000061b
   transform:
     location:
     - 60.5
@@ -26072,7 +25904,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T61-54
-  guid: 0ff1ce00-0000-4000-8000-000000000624
+  guid: 0ff1ce00-0000-4000-8000-00000000061c
   transform:
     location:
     - 61.5
@@ -26086,7 +25918,7 @@ nodes:
     kind: mesh-asset
     asset: models/sofa.glb
 - name: T12-55
-  guid: 0ff1ce00-0000-4000-8000-000000000625
+  guid: 0ff1ce00-0000-4000-8000-00000000061d
   transform:
     location:
     - 12.5
@@ -26107,7 +25939,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-55
-  guid: 0ff1ce00-0000-4000-8000-000000000626
+  guid: 0ff1ce00-0000-4000-8000-00000000061e
   transform:
     location:
     - 14.5
@@ -26121,7 +25953,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T15-55
-  guid: 0ff1ce00-0000-4000-8000-000000000627
+  guid: 0ff1ce00-0000-4000-8000-00000000061f
   transform:
     location:
     - 15.5
@@ -26135,7 +25967,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T16-55
-  guid: 0ff1ce00-0000-4000-8000-000000000628
+  guid: 0ff1ce00-0000-4000-8000-000000000620
   transform:
     location:
     - 16.5
@@ -26149,7 +25981,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T17-55
-  guid: 0ff1ce00-0000-4000-8000-000000000629
+  guid: 0ff1ce00-0000-4000-8000-000000000621
   transform:
     location:
     - 17.5
@@ -26163,7 +25995,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T18-55
-  guid: 0ff1ce00-0000-4000-8000-00000000062a
+  guid: 0ff1ce00-0000-4000-8000-000000000622
   transform:
     location:
     - 18.5
@@ -26177,7 +26009,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T19-55
-  guid: 0ff1ce00-0000-4000-8000-00000000062b
+  guid: 0ff1ce00-0000-4000-8000-000000000623
   transform:
     location:
     - 19.5
@@ -26191,7 +26023,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T20-55
-  guid: 0ff1ce00-0000-4000-8000-00000000062c
+  guid: 0ff1ce00-0000-4000-8000-000000000624
   transform:
     location:
     - 20.5
@@ -26205,7 +26037,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T21-55
-  guid: 0ff1ce00-0000-4000-8000-00000000062d
+  guid: 0ff1ce00-0000-4000-8000-000000000625
   transform:
     location:
     - 21.5
@@ -26219,7 +26051,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T22-55
-  guid: 0ff1ce00-0000-4000-8000-00000000062e
+  guid: 0ff1ce00-0000-4000-8000-000000000626
   transform:
     location:
     - 22.5
@@ -26233,7 +26065,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T23-55
-  guid: 0ff1ce00-0000-4000-8000-00000000062f
+  guid: 0ff1ce00-0000-4000-8000-000000000627
   transform:
     location:
     - 23.5
@@ -26247,7 +26079,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T24-55
-  guid: 0ff1ce00-0000-4000-8000-000000000630
+  guid: 0ff1ce00-0000-4000-8000-000000000628
   transform:
     location:
     - 24.5
@@ -26261,7 +26093,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T25-55
-  guid: 0ff1ce00-0000-4000-8000-000000000631
+  guid: 0ff1ce00-0000-4000-8000-000000000629
   transform:
     location:
     - 25.5
@@ -26275,7 +26107,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T28-55
-  guid: 0ff1ce00-0000-4000-8000-000000000632
+  guid: 0ff1ce00-0000-4000-8000-00000000062a
   transform:
     location:
     - 28.5
@@ -26289,7 +26121,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T29-55
-  guid: 0ff1ce00-0000-4000-8000-000000000633
+  guid: 0ff1ce00-0000-4000-8000-00000000062b
   transform:
     location:
     - 29.5
@@ -26303,7 +26135,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T30-55
-  guid: 0ff1ce00-0000-4000-8000-000000000634
+  guid: 0ff1ce00-0000-4000-8000-00000000062c
   transform:
     location:
     - 30.5
@@ -26317,7 +26149,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T31-55
-  guid: 0ff1ce00-0000-4000-8000-000000000635
+  guid: 0ff1ce00-0000-4000-8000-00000000062d
   transform:
     location:
     - 31.5
@@ -26331,7 +26163,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T32-55
-  guid: 0ff1ce00-0000-4000-8000-000000000636
+  guid: 0ff1ce00-0000-4000-8000-00000000062e
   transform:
     location:
     - 32.5
@@ -26345,7 +26177,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T33-55
-  guid: 0ff1ce00-0000-4000-8000-000000000637
+  guid: 0ff1ce00-0000-4000-8000-00000000062f
   transform:
     location:
     - 33.5
@@ -26359,7 +26191,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T34-55
-  guid: 0ff1ce00-0000-4000-8000-000000000638
+  guid: 0ff1ce00-0000-4000-8000-000000000630
   transform:
     location:
     - 34.5
@@ -26373,7 +26205,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T35-55
-  guid: 0ff1ce00-0000-4000-8000-000000000639
+  guid: 0ff1ce00-0000-4000-8000-000000000631
   transform:
     location:
     - 35.5
@@ -26387,7 +26219,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T36-55
-  guid: 0ff1ce00-0000-4000-8000-00000000063a
+  guid: 0ff1ce00-0000-4000-8000-000000000632
   transform:
     location:
     - 36.5
@@ -26401,7 +26233,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T37-55
-  guid: 0ff1ce00-0000-4000-8000-00000000063b
+  guid: 0ff1ce00-0000-4000-8000-000000000633
   transform:
     location:
     - 37.5
@@ -26415,7 +26247,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T38-55
-  guid: 0ff1ce00-0000-4000-8000-00000000063c
+  guid: 0ff1ce00-0000-4000-8000-000000000634
   transform:
     location:
     - 38.5
@@ -26429,7 +26261,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T39-55
-  guid: 0ff1ce00-0000-4000-8000-00000000063d
+  guid: 0ff1ce00-0000-4000-8000-000000000635
   transform:
     location:
     - 39.5
@@ -26443,7 +26275,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T41-55
-  guid: 0ff1ce00-0000-4000-8000-00000000063e
+  guid: 0ff1ce00-0000-4000-8000-000000000636
   transform:
     location:
     - 41.5
@@ -26464,7 +26296,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T44-55
-  guid: 0ff1ce00-0000-4000-8000-00000000063f
+  guid: 0ff1ce00-0000-4000-8000-000000000637
   transform:
     location:
     - 44.5
@@ -26478,7 +26310,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T48-55
-  guid: 0ff1ce00-0000-4000-8000-000000000640
+  guid: 0ff1ce00-0000-4000-8000-000000000638
   transform:
     location:
     - 48.5
@@ -26492,7 +26324,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T52-55
-  guid: 0ff1ce00-0000-4000-8000-000000000641
+  guid: 0ff1ce00-0000-4000-8000-000000000639
   transform:
     location:
     - 52.5
@@ -26506,7 +26338,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T56-55
-  guid: 0ff1ce00-0000-4000-8000-000000000642
+  guid: 0ff1ce00-0000-4000-8000-00000000063a
   transform:
     location:
     - 56.5
@@ -26520,7 +26352,7 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T60-55
-  guid: 0ff1ce00-0000-4000-8000-000000000643
+  guid: 0ff1ce00-0000-4000-8000-00000000063b
   transform:
     location:
     - 60.5
@@ -26534,343 +26366,259 @@ nodes:
     kind: mesh-asset
     asset: models/table.glb
 - name: T2-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000644
+  guid: 0ff1ce00-0000-4000-8000-00000000063c
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000645
+  guid: 0ff1ce00-0000-4000-8000-00000000063d
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-56-right
-  guid: 0ff1ce00-0000-4000-8000-000000000646
+  guid: 0ff1ce00-0000-4000-8000-00000000063e
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-56-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000647
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000648
+  guid: 0ff1ce00-0000-4000-8000-00000000063f
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000649
+  guid: 0ff1ce00-0000-4000-8000-000000000640
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-56-right
-  guid: 0ff1ce00-0000-4000-8000-00000000064a
+  guid: 0ff1ce00-0000-4000-8000-000000000641
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-56-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000064b
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-56-back
-  guid: 0ff1ce00-0000-4000-8000-00000000064c
+  guid: 0ff1ce00-0000-4000-8000-000000000642
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-56-left
-  guid: 0ff1ce00-0000-4000-8000-00000000064d
+  guid: 0ff1ce00-0000-4000-8000-000000000643
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-56-right
-  guid: 0ff1ce00-0000-4000-8000-00000000064e
+  guid: 0ff1ce00-0000-4000-8000-000000000644
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-56-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000064f
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000650
+  guid: 0ff1ce00-0000-4000-8000-000000000645
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000651
+  guid: 0ff1ce00-0000-4000-8000-000000000646
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-56-right
-  guid: 0ff1ce00-0000-4000-8000-000000000652
+  guid: 0ff1ce00-0000-4000-8000-000000000647
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-56-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000653
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-56
-  guid: 0ff1ce00-0000-4000-8000-000000000654
+  guid: 0ff1ce00-0000-4000-8000-000000000648
   transform:
     location:
     - 12.5
@@ -26891,7 +26639,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-56
-  guid: 0ff1ce00-0000-4000-8000-000000000655
+  guid: 0ff1ce00-0000-4000-8000-000000000649
   transform:
     location:
     - 41.5
@@ -26912,7 +26660,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T12-57
-  guid: 0ff1ce00-0000-4000-8000-000000000656
+  guid: 0ff1ce00-0000-4000-8000-00000000064a
   transform:
     location:
     - 12.5
@@ -26933,7 +26681,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-57
-  guid: 0ff1ce00-0000-4000-8000-000000000657
+  guid: 0ff1ce00-0000-4000-8000-00000000064b
   transform:
     location:
     - 14.5
@@ -26947,7 +26695,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T15-57
-  guid: 0ff1ce00-0000-4000-8000-000000000658
+  guid: 0ff1ce00-0000-4000-8000-00000000064c
   transform:
     location:
     - 15.5
@@ -26961,7 +26709,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T16-57
-  guid: 0ff1ce00-0000-4000-8000-000000000659
+  guid: 0ff1ce00-0000-4000-8000-00000000064d
   transform:
     location:
     - 16.5
@@ -26975,7 +26723,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T17-57
-  guid: 0ff1ce00-0000-4000-8000-00000000065a
+  guid: 0ff1ce00-0000-4000-8000-00000000064e
   transform:
     location:
     - 17.5
@@ -26989,7 +26737,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T18-57
-  guid: 0ff1ce00-0000-4000-8000-00000000065b
+  guid: 0ff1ce00-0000-4000-8000-00000000064f
   transform:
     location:
     - 18.5
@@ -27003,7 +26751,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T19-57
-  guid: 0ff1ce00-0000-4000-8000-00000000065c
+  guid: 0ff1ce00-0000-4000-8000-000000000650
   transform:
     location:
     - 19.5
@@ -27017,7 +26765,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T20-57
-  guid: 0ff1ce00-0000-4000-8000-00000000065d
+  guid: 0ff1ce00-0000-4000-8000-000000000651
   transform:
     location:
     - 20.5
@@ -27031,7 +26779,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T21-57
-  guid: 0ff1ce00-0000-4000-8000-00000000065e
+  guid: 0ff1ce00-0000-4000-8000-000000000652
   transform:
     location:
     - 21.5
@@ -27045,7 +26793,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T22-57
-  guid: 0ff1ce00-0000-4000-8000-00000000065f
+  guid: 0ff1ce00-0000-4000-8000-000000000653
   transform:
     location:
     - 22.5
@@ -27059,7 +26807,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T23-57
-  guid: 0ff1ce00-0000-4000-8000-000000000660
+  guid: 0ff1ce00-0000-4000-8000-000000000654
   transform:
     location:
     - 23.5
@@ -27073,7 +26821,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T24-57
-  guid: 0ff1ce00-0000-4000-8000-000000000661
+  guid: 0ff1ce00-0000-4000-8000-000000000655
   transform:
     location:
     - 24.5
@@ -27087,7 +26835,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T25-57
-  guid: 0ff1ce00-0000-4000-8000-000000000662
+  guid: 0ff1ce00-0000-4000-8000-000000000656
   transform:
     location:
     - 25.5
@@ -27101,7 +26849,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T28-57
-  guid: 0ff1ce00-0000-4000-8000-000000000663
+  guid: 0ff1ce00-0000-4000-8000-000000000657
   transform:
     location:
     - 28.5
@@ -27115,7 +26863,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T29-57
-  guid: 0ff1ce00-0000-4000-8000-000000000664
+  guid: 0ff1ce00-0000-4000-8000-000000000658
   transform:
     location:
     - 29.5
@@ -27129,7 +26877,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T30-57
-  guid: 0ff1ce00-0000-4000-8000-000000000665
+  guid: 0ff1ce00-0000-4000-8000-000000000659
   transform:
     location:
     - 30.5
@@ -27143,7 +26891,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T31-57
-  guid: 0ff1ce00-0000-4000-8000-000000000666
+  guid: 0ff1ce00-0000-4000-8000-00000000065a
   transform:
     location:
     - 31.5
@@ -27157,7 +26905,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T32-57
-  guid: 0ff1ce00-0000-4000-8000-000000000667
+  guid: 0ff1ce00-0000-4000-8000-00000000065b
   transform:
     location:
     - 32.5
@@ -27171,7 +26919,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T33-57
-  guid: 0ff1ce00-0000-4000-8000-000000000668
+  guid: 0ff1ce00-0000-4000-8000-00000000065c
   transform:
     location:
     - 33.5
@@ -27185,7 +26933,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T34-57
-  guid: 0ff1ce00-0000-4000-8000-000000000669
+  guid: 0ff1ce00-0000-4000-8000-00000000065d
   transform:
     location:
     - 34.5
@@ -27199,7 +26947,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T35-57
-  guid: 0ff1ce00-0000-4000-8000-00000000066a
+  guid: 0ff1ce00-0000-4000-8000-00000000065e
   transform:
     location:
     - 35.5
@@ -27213,7 +26961,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T36-57
-  guid: 0ff1ce00-0000-4000-8000-00000000066b
+  guid: 0ff1ce00-0000-4000-8000-00000000065f
   transform:
     location:
     - 36.5
@@ -27227,7 +26975,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T37-57
-  guid: 0ff1ce00-0000-4000-8000-00000000066c
+  guid: 0ff1ce00-0000-4000-8000-000000000660
   transform:
     location:
     - 37.5
@@ -27241,7 +26989,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T38-57
-  guid: 0ff1ce00-0000-4000-8000-00000000066d
+  guid: 0ff1ce00-0000-4000-8000-000000000661
   transform:
     location:
     - 38.5
@@ -27255,7 +27003,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T39-57
-  guid: 0ff1ce00-0000-4000-8000-00000000066e
+  guid: 0ff1ce00-0000-4000-8000-000000000662
   transform:
     location:
     - 39.5
@@ -27269,7 +27017,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T41-57
-  guid: 0ff1ce00-0000-4000-8000-00000000066f
+  guid: 0ff1ce00-0000-4000-8000-000000000663
   transform:
     location:
     - 41.5
@@ -27290,343 +27038,259 @@ nodes:
       - 1
       roughness: 0.8
 - name: T2-58-back
-  guid: 0ff1ce00-0000-4000-8000-000000000670
+  guid: 0ff1ce00-0000-4000-8000-000000000664
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-58-left
-  guid: 0ff1ce00-0000-4000-8000-000000000671
+  guid: 0ff1ce00-0000-4000-8000-000000000665
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-58-right
-  guid: 0ff1ce00-0000-4000-8000-000000000672
+  guid: 0ff1ce00-0000-4000-8000-000000000666
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-58-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000673
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-58-back
-  guid: 0ff1ce00-0000-4000-8000-000000000674
+  guid: 0ff1ce00-0000-4000-8000-000000000667
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-58-left
-  guid: 0ff1ce00-0000-4000-8000-000000000675
+  guid: 0ff1ce00-0000-4000-8000-000000000668
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-58-right
-  guid: 0ff1ce00-0000-4000-8000-000000000676
+  guid: 0ff1ce00-0000-4000-8000-000000000669
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-58-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000677
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-58-back
-  guid: 0ff1ce00-0000-4000-8000-000000000678
+  guid: 0ff1ce00-0000-4000-8000-00000000066a
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-58-left
-  guid: 0ff1ce00-0000-4000-8000-000000000679
+  guid: 0ff1ce00-0000-4000-8000-00000000066b
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-58-right
-  guid: 0ff1ce00-0000-4000-8000-00000000067a
+  guid: 0ff1ce00-0000-4000-8000-00000000066c
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-58-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000067b
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-58-back
-  guid: 0ff1ce00-0000-4000-8000-00000000067c
+  guid: 0ff1ce00-0000-4000-8000-00000000066d
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-58-left
-  guid: 0ff1ce00-0000-4000-8000-00000000067d
+  guid: 0ff1ce00-0000-4000-8000-00000000066e
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-58-right
-  guid: 0ff1ce00-0000-4000-8000-00000000067e
+  guid: 0ff1ce00-0000-4000-8000-00000000066f
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-58-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000067f
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-58
-  guid: 0ff1ce00-0000-4000-8000-000000000680
+  guid: 0ff1ce00-0000-4000-8000-000000000670
   transform:
     location:
     - 12.5
@@ -27647,7 +27311,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-58
-  guid: 0ff1ce00-0000-4000-8000-000000000681
+  guid: 0ff1ce00-0000-4000-8000-000000000671
   transform:
     location:
     - 41.5
@@ -27668,7 +27332,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T12-59
-  guid: 0ff1ce00-0000-4000-8000-000000000682
+  guid: 0ff1ce00-0000-4000-8000-000000000672
   transform:
     location:
     - 12.5
@@ -27689,7 +27353,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-59
-  guid: 0ff1ce00-0000-4000-8000-000000000683
+  guid: 0ff1ce00-0000-4000-8000-000000000673
   transform:
     location:
     - 14.5
@@ -27703,7 +27367,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T15-59
-  guid: 0ff1ce00-0000-4000-8000-000000000684
+  guid: 0ff1ce00-0000-4000-8000-000000000674
   transform:
     location:
     - 15.5
@@ -27717,7 +27381,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T16-59
-  guid: 0ff1ce00-0000-4000-8000-000000000685
+  guid: 0ff1ce00-0000-4000-8000-000000000675
   transform:
     location:
     - 16.5
@@ -27731,7 +27395,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T17-59
-  guid: 0ff1ce00-0000-4000-8000-000000000686
+  guid: 0ff1ce00-0000-4000-8000-000000000676
   transform:
     location:
     - 17.5
@@ -27745,7 +27409,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T18-59
-  guid: 0ff1ce00-0000-4000-8000-000000000687
+  guid: 0ff1ce00-0000-4000-8000-000000000677
   transform:
     location:
     - 18.5
@@ -27759,7 +27423,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T19-59
-  guid: 0ff1ce00-0000-4000-8000-000000000688
+  guid: 0ff1ce00-0000-4000-8000-000000000678
   transform:
     location:
     - 19.5
@@ -27773,7 +27437,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T20-59
-  guid: 0ff1ce00-0000-4000-8000-000000000689
+  guid: 0ff1ce00-0000-4000-8000-000000000679
   transform:
     location:
     - 20.5
@@ -27787,7 +27451,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T21-59
-  guid: 0ff1ce00-0000-4000-8000-00000000068a
+  guid: 0ff1ce00-0000-4000-8000-00000000067a
   transform:
     location:
     - 21.5
@@ -27801,7 +27465,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T22-59
-  guid: 0ff1ce00-0000-4000-8000-00000000068b
+  guid: 0ff1ce00-0000-4000-8000-00000000067b
   transform:
     location:
     - 22.5
@@ -27815,7 +27479,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T23-59
-  guid: 0ff1ce00-0000-4000-8000-00000000068c
+  guid: 0ff1ce00-0000-4000-8000-00000000067c
   transform:
     location:
     - 23.5
@@ -27829,7 +27493,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T24-59
-  guid: 0ff1ce00-0000-4000-8000-00000000068d
+  guid: 0ff1ce00-0000-4000-8000-00000000067d
   transform:
     location:
     - 24.5
@@ -27843,7 +27507,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T25-59
-  guid: 0ff1ce00-0000-4000-8000-00000000068e
+  guid: 0ff1ce00-0000-4000-8000-00000000067e
   transform:
     location:
     - 25.5
@@ -27857,7 +27521,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T28-59
-  guid: 0ff1ce00-0000-4000-8000-00000000068f
+  guid: 0ff1ce00-0000-4000-8000-00000000067f
   transform:
     location:
     - 28.5
@@ -27871,7 +27535,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T29-59
-  guid: 0ff1ce00-0000-4000-8000-000000000690
+  guid: 0ff1ce00-0000-4000-8000-000000000680
   transform:
     location:
     - 29.5
@@ -27885,7 +27549,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T30-59
-  guid: 0ff1ce00-0000-4000-8000-000000000691
+  guid: 0ff1ce00-0000-4000-8000-000000000681
   transform:
     location:
     - 30.5
@@ -27899,7 +27563,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T31-59
-  guid: 0ff1ce00-0000-4000-8000-000000000692
+  guid: 0ff1ce00-0000-4000-8000-000000000682
   transform:
     location:
     - 31.5
@@ -27913,7 +27577,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T32-59
-  guid: 0ff1ce00-0000-4000-8000-000000000693
+  guid: 0ff1ce00-0000-4000-8000-000000000683
   transform:
     location:
     - 32.5
@@ -27927,7 +27591,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T33-59
-  guid: 0ff1ce00-0000-4000-8000-000000000694
+  guid: 0ff1ce00-0000-4000-8000-000000000684
   transform:
     location:
     - 33.5
@@ -27941,7 +27605,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T34-59
-  guid: 0ff1ce00-0000-4000-8000-000000000695
+  guid: 0ff1ce00-0000-4000-8000-000000000685
   transform:
     location:
     - 34.5
@@ -27955,7 +27619,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T35-59
-  guid: 0ff1ce00-0000-4000-8000-000000000696
+  guid: 0ff1ce00-0000-4000-8000-000000000686
   transform:
     location:
     - 35.5
@@ -27969,7 +27633,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T36-59
-  guid: 0ff1ce00-0000-4000-8000-000000000697
+  guid: 0ff1ce00-0000-4000-8000-000000000687
   transform:
     location:
     - 36.5
@@ -27983,7 +27647,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T37-59
-  guid: 0ff1ce00-0000-4000-8000-000000000698
+  guid: 0ff1ce00-0000-4000-8000-000000000688
   transform:
     location:
     - 37.5
@@ -27997,7 +27661,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T38-59
-  guid: 0ff1ce00-0000-4000-8000-000000000699
+  guid: 0ff1ce00-0000-4000-8000-000000000689
   transform:
     location:
     - 38.5
@@ -28011,7 +27675,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T39-59
-  guid: 0ff1ce00-0000-4000-8000-00000000069a
+  guid: 0ff1ce00-0000-4000-8000-00000000068a
   transform:
     location:
     - 39.5
@@ -28025,7 +27689,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T41-59
-  guid: 0ff1ce00-0000-4000-8000-00000000069b
+  guid: 0ff1ce00-0000-4000-8000-00000000068b
   transform:
     location:
     - 41.5
@@ -28046,7 +27710,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T67-59
-  guid: 0ff1ce00-0000-4000-8000-00000000069c
+  guid: 0ff1ce00-0000-4000-8000-00000000068c
   transform:
     location:
     - 67.5
@@ -28060,7 +27724,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T68-59
-  guid: 0ff1ce00-0000-4000-8000-00000000069d
+  guid: 0ff1ce00-0000-4000-8000-00000000068d
   transform:
     location:
     - 68.5
@@ -28074,7 +27738,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T69-59
-  guid: 0ff1ce00-0000-4000-8000-00000000069e
+  guid: 0ff1ce00-0000-4000-8000-00000000068e
   transform:
     location:
     - 69.5
@@ -28088,7 +27752,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T70-59
-  guid: 0ff1ce00-0000-4000-8000-00000000069f
+  guid: 0ff1ce00-0000-4000-8000-00000000068f
   transform:
     location:
     - 70.5
@@ -28102,7 +27766,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T71-59
-  guid: 0ff1ce00-0000-4000-8000-0000000006a0
+  guid: 0ff1ce00-0000-4000-8000-000000000690
   transform:
     location:
     - 71.5
@@ -28116,7 +27780,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T72-59
-  guid: 0ff1ce00-0000-4000-8000-0000000006a1
+  guid: 0ff1ce00-0000-4000-8000-000000000691
   transform:
     location:
     - 72.5
@@ -28130,7 +27794,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T73-59
-  guid: 0ff1ce00-0000-4000-8000-0000000006a2
+  guid: 0ff1ce00-0000-4000-8000-000000000692
   transform:
     location:
     - 73.5
@@ -28144,7 +27808,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T74-59
-  guid: 0ff1ce00-0000-4000-8000-0000000006a3
+  guid: 0ff1ce00-0000-4000-8000-000000000693
   transform:
     location:
     - 74.5
@@ -28158,7 +27822,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T75-59
-  guid: 0ff1ce00-0000-4000-8000-0000000006a4
+  guid: 0ff1ce00-0000-4000-8000-000000000694
   transform:
     location:
     - 75.5
@@ -28172,7 +27836,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T76-59
-  guid: 0ff1ce00-0000-4000-8000-0000000006a5
+  guid: 0ff1ce00-0000-4000-8000-000000000695
   transform:
     location:
     - 76.5
@@ -28186,343 +27850,259 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T2-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006a6
+  guid: 0ff1ce00-0000-4000-8000-000000000696
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006a7
+  guid: 0ff1ce00-0000-4000-8000-000000000697
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006a8
+  guid: 0ff1ce00-0000-4000-8000-000000000698
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006a9
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006aa
+  guid: 0ff1ce00-0000-4000-8000-000000000699
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006ab
+  guid: 0ff1ce00-0000-4000-8000-00000000069a
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006ac
+  guid: 0ff1ce00-0000-4000-8000-00000000069b
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006ad
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006ae
+  guid: 0ff1ce00-0000-4000-8000-00000000069c
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006af
+  guid: 0ff1ce00-0000-4000-8000-00000000069d
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006b0
+  guid: 0ff1ce00-0000-4000-8000-00000000069e
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006b1
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006b2
+  guid: 0ff1ce00-0000-4000-8000-00000000069f
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006b3
+  guid: 0ff1ce00-0000-4000-8000-0000000006a0
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006b4
+  guid: 0ff1ce00-0000-4000-8000-0000000006a1
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006b5
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-60
-  guid: 0ff1ce00-0000-4000-8000-0000000006b6
+  guid: 0ff1ce00-0000-4000-8000-0000000006a2
   transform:
     location:
     - 12.5
@@ -28543,7 +28123,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-60
-  guid: 0ff1ce00-0000-4000-8000-0000000006b7
+  guid: 0ff1ce00-0000-4000-8000-0000000006a3
   transform:
     location:
     - 41.5
@@ -28564,7 +28144,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T12-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006b8
+  guid: 0ff1ce00-0000-4000-8000-0000000006a4
   transform:
     location:
     - 12.5
@@ -28585,7 +28165,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006b9
+  guid: 0ff1ce00-0000-4000-8000-0000000006a5
   transform:
     location:
     - 14.5
@@ -28599,7 +28179,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T15-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006ba
+  guid: 0ff1ce00-0000-4000-8000-0000000006a6
   transform:
     location:
     - 15.5
@@ -28613,7 +28193,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T16-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006bb
+  guid: 0ff1ce00-0000-4000-8000-0000000006a7
   transform:
     location:
     - 16.5
@@ -28627,7 +28207,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T17-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006bc
+  guid: 0ff1ce00-0000-4000-8000-0000000006a8
   transform:
     location:
     - 17.5
@@ -28641,7 +28221,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T18-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006bd
+  guid: 0ff1ce00-0000-4000-8000-0000000006a9
   transform:
     location:
     - 18.5
@@ -28655,7 +28235,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T19-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006be
+  guid: 0ff1ce00-0000-4000-8000-0000000006aa
   transform:
     location:
     - 19.5
@@ -28669,7 +28249,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T20-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006bf
+  guid: 0ff1ce00-0000-4000-8000-0000000006ab
   transform:
     location:
     - 20.5
@@ -28683,7 +28263,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T21-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c0
+  guid: 0ff1ce00-0000-4000-8000-0000000006ac
   transform:
     location:
     - 21.5
@@ -28697,7 +28277,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T22-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c1
+  guid: 0ff1ce00-0000-4000-8000-0000000006ad
   transform:
     location:
     - 22.5
@@ -28711,7 +28291,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T23-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c2
+  guid: 0ff1ce00-0000-4000-8000-0000000006ae
   transform:
     location:
     - 23.5
@@ -28725,7 +28305,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T24-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c3
+  guid: 0ff1ce00-0000-4000-8000-0000000006af
   transform:
     location:
     - 24.5
@@ -28739,7 +28319,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T25-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c4
+  guid: 0ff1ce00-0000-4000-8000-0000000006b0
   transform:
     location:
     - 25.5
@@ -28753,7 +28333,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T28-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c5
+  guid: 0ff1ce00-0000-4000-8000-0000000006b1
   transform:
     location:
     - 28.5
@@ -28767,7 +28347,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T29-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c6
+  guid: 0ff1ce00-0000-4000-8000-0000000006b2
   transform:
     location:
     - 29.5
@@ -28781,7 +28361,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T30-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c7
+  guid: 0ff1ce00-0000-4000-8000-0000000006b3
   transform:
     location:
     - 30.5
@@ -28795,7 +28375,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T31-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c8
+  guid: 0ff1ce00-0000-4000-8000-0000000006b4
   transform:
     location:
     - 31.5
@@ -28809,7 +28389,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T32-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006c9
+  guid: 0ff1ce00-0000-4000-8000-0000000006b5
   transform:
     location:
     - 32.5
@@ -28823,7 +28403,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T33-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006ca
+  guid: 0ff1ce00-0000-4000-8000-0000000006b6
   transform:
     location:
     - 33.5
@@ -28837,7 +28417,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T34-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006cb
+  guid: 0ff1ce00-0000-4000-8000-0000000006b7
   transform:
     location:
     - 34.5
@@ -28851,7 +28431,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T35-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006cc
+  guid: 0ff1ce00-0000-4000-8000-0000000006b8
   transform:
     location:
     - 35.5
@@ -28865,7 +28445,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T36-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006cd
+  guid: 0ff1ce00-0000-4000-8000-0000000006b9
   transform:
     location:
     - 36.5
@@ -28879,7 +28459,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T37-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006ce
+  guid: 0ff1ce00-0000-4000-8000-0000000006ba
   transform:
     location:
     - 37.5
@@ -28893,7 +28473,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T38-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006cf
+  guid: 0ff1ce00-0000-4000-8000-0000000006bb
   transform:
     location:
     - 38.5
@@ -28907,7 +28487,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T39-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006d0
+  guid: 0ff1ce00-0000-4000-8000-0000000006bc
   transform:
     location:
     - 39.5
@@ -28921,7 +28501,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T41-61
-  guid: 0ff1ce00-0000-4000-8000-0000000006d1
+  guid: 0ff1ce00-0000-4000-8000-0000000006bd
   transform:
     location:
     - 41.5
@@ -28942,343 +28522,259 @@ nodes:
       - 1
       roughness: 0.8
 - name: T2-62-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006d2
+  guid: 0ff1ce00-0000-4000-8000-0000000006be
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-62-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006d3
+  guid: 0ff1ce00-0000-4000-8000-0000000006bf
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-62-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006d4
+  guid: 0ff1ce00-0000-4000-8000-0000000006c0
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-62-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006d5
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-62-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006d6
+  guid: 0ff1ce00-0000-4000-8000-0000000006c1
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-62-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006d7
+  guid: 0ff1ce00-0000-4000-8000-0000000006c2
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-62-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006d8
+  guid: 0ff1ce00-0000-4000-8000-0000000006c3
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-62-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006d9
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-62-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006da
+  guid: 0ff1ce00-0000-4000-8000-0000000006c4
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-62-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006db
+  guid: 0ff1ce00-0000-4000-8000-0000000006c5
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-62-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006dc
+  guid: 0ff1ce00-0000-4000-8000-0000000006c6
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-62-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006dd
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-62-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006de
+  guid: 0ff1ce00-0000-4000-8000-0000000006c7
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-62-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006df
+  guid: 0ff1ce00-0000-4000-8000-0000000006c8
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-62-right
-  guid: 0ff1ce00-0000-4000-8000-0000000006e0
+  guid: 0ff1ce00-0000-4000-8000-0000000006c9
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-62-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000006e1
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-62
-  guid: 0ff1ce00-0000-4000-8000-0000000006e2
+  guid: 0ff1ce00-0000-4000-8000-0000000006ca
   transform:
     location:
     - 12.5
@@ -29299,7 +28795,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-62
-  guid: 0ff1ce00-0000-4000-8000-0000000006e3
+  guid: 0ff1ce00-0000-4000-8000-0000000006cb
   transform:
     location:
     - 41.5
@@ -29320,7 +28816,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T12-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006e4
+  guid: 0ff1ce00-0000-4000-8000-0000000006cc
   transform:
     location:
     - 12.5
@@ -29341,7 +28837,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006e5
+  guid: 0ff1ce00-0000-4000-8000-0000000006cd
   transform:
     location:
     - 14.5
@@ -29355,7 +28851,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T15-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006e6
+  guid: 0ff1ce00-0000-4000-8000-0000000006ce
   transform:
     location:
     - 15.5
@@ -29369,7 +28865,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T16-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006e7
+  guid: 0ff1ce00-0000-4000-8000-0000000006cf
   transform:
     location:
     - 16.5
@@ -29383,7 +28879,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T17-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006e8
+  guid: 0ff1ce00-0000-4000-8000-0000000006d0
   transform:
     location:
     - 17.5
@@ -29397,7 +28893,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T18-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006e9
+  guid: 0ff1ce00-0000-4000-8000-0000000006d1
   transform:
     location:
     - 18.5
@@ -29411,7 +28907,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T19-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006ea
+  guid: 0ff1ce00-0000-4000-8000-0000000006d2
   transform:
     location:
     - 19.5
@@ -29425,7 +28921,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T20-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006eb
+  guid: 0ff1ce00-0000-4000-8000-0000000006d3
   transform:
     location:
     - 20.5
@@ -29439,7 +28935,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T21-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006ec
+  guid: 0ff1ce00-0000-4000-8000-0000000006d4
   transform:
     location:
     - 21.5
@@ -29453,7 +28949,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T22-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006ed
+  guid: 0ff1ce00-0000-4000-8000-0000000006d5
   transform:
     location:
     - 22.5
@@ -29467,7 +28963,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T23-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006ee
+  guid: 0ff1ce00-0000-4000-8000-0000000006d6
   transform:
     location:
     - 23.5
@@ -29481,7 +28977,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T24-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006ef
+  guid: 0ff1ce00-0000-4000-8000-0000000006d7
   transform:
     location:
     - 24.5
@@ -29495,7 +28991,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T25-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f0
+  guid: 0ff1ce00-0000-4000-8000-0000000006d8
   transform:
     location:
     - 25.5
@@ -29509,7 +29005,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T28-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f1
+  guid: 0ff1ce00-0000-4000-8000-0000000006d9
   transform:
     location:
     - 28.5
@@ -29523,7 +29019,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T29-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f2
+  guid: 0ff1ce00-0000-4000-8000-0000000006da
   transform:
     location:
     - 29.5
@@ -29537,7 +29033,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T30-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f3
+  guid: 0ff1ce00-0000-4000-8000-0000000006db
   transform:
     location:
     - 30.5
@@ -29551,7 +29047,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T31-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f4
+  guid: 0ff1ce00-0000-4000-8000-0000000006dc
   transform:
     location:
     - 31.5
@@ -29565,7 +29061,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T32-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f5
+  guid: 0ff1ce00-0000-4000-8000-0000000006dd
   transform:
     location:
     - 32.5
@@ -29579,7 +29075,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T33-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f6
+  guid: 0ff1ce00-0000-4000-8000-0000000006de
   transform:
     location:
     - 33.5
@@ -29593,7 +29089,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T34-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f7
+  guid: 0ff1ce00-0000-4000-8000-0000000006df
   transform:
     location:
     - 34.5
@@ -29607,7 +29103,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T35-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f8
+  guid: 0ff1ce00-0000-4000-8000-0000000006e0
   transform:
     location:
     - 35.5
@@ -29621,7 +29117,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T36-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006f9
+  guid: 0ff1ce00-0000-4000-8000-0000000006e1
   transform:
     location:
     - 36.5
@@ -29635,7 +29131,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T37-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006fa
+  guid: 0ff1ce00-0000-4000-8000-0000000006e2
   transform:
     location:
     - 37.5
@@ -29649,7 +29145,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T38-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006fb
+  guid: 0ff1ce00-0000-4000-8000-0000000006e3
   transform:
     location:
     - 38.5
@@ -29663,7 +29159,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T39-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006fc
+  guid: 0ff1ce00-0000-4000-8000-0000000006e4
   transform:
     location:
     - 39.5
@@ -29677,7 +29173,7 @@ nodes:
     kind: mesh-asset
     asset: models/bench.glb
 - name: T41-63
-  guid: 0ff1ce00-0000-4000-8000-0000000006fd
+  guid: 0ff1ce00-0000-4000-8000-0000000006e5
   transform:
     location:
     - 41.5
@@ -29698,343 +29194,259 @@ nodes:
       - 1
       roughness: 0.8
 - name: T2-64-back
-  guid: 0ff1ce00-0000-4000-8000-0000000006fe
+  guid: 0ff1ce00-0000-4000-8000-0000000006e6
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 64.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-64-left
-  guid: 0ff1ce00-0000-4000-8000-0000000006ff
+  guid: 0ff1ce00-0000-4000-8000-0000000006e7
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-64-right
-  guid: 0ff1ce00-0000-4000-8000-000000000700
+  guid: 0ff1ce00-0000-4000-8000-0000000006e8
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-64-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000701
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 64.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-64-back
-  guid: 0ff1ce00-0000-4000-8000-000000000702
+  guid: 0ff1ce00-0000-4000-8000-0000000006e9
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 64.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-64-left
-  guid: 0ff1ce00-0000-4000-8000-000000000703
+  guid: 0ff1ce00-0000-4000-8000-0000000006ea
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-64-right
-  guid: 0ff1ce00-0000-4000-8000-000000000704
+  guid: 0ff1ce00-0000-4000-8000-0000000006eb
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-64-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000705
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 64.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-64-back
-  guid: 0ff1ce00-0000-4000-8000-000000000706
+  guid: 0ff1ce00-0000-4000-8000-0000000006ec
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 64.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-64-left
-  guid: 0ff1ce00-0000-4000-8000-000000000707
+  guid: 0ff1ce00-0000-4000-8000-0000000006ed
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-64-right
-  guid: 0ff1ce00-0000-4000-8000-000000000708
+  guid: 0ff1ce00-0000-4000-8000-0000000006ee
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-64-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000709
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 64.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-64-back
-  guid: 0ff1ce00-0000-4000-8000-00000000070a
+  guid: 0ff1ce00-0000-4000-8000-0000000006ef
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 64.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-64-left
-  guid: 0ff1ce00-0000-4000-8000-00000000070b
+  guid: 0ff1ce00-0000-4000-8000-0000000006f0
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-64-right
-  guid: 0ff1ce00-0000-4000-8000-00000000070c
+  guid: 0ff1ce00-0000-4000-8000-0000000006f1
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 64.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-64-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000070d
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 64.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T12-64
-  guid: 0ff1ce00-0000-4000-8000-00000000070e
+  guid: 0ff1ce00-0000-4000-8000-0000000006f2
   transform:
     location:
     - 12.5
@@ -30055,7 +29467,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-64
-  guid: 0ff1ce00-0000-4000-8000-00000000070f
+  guid: 0ff1ce00-0000-4000-8000-0000000006f3
   transform:
     location:
     - 41.5
@@ -30076,7 +29488,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T12-65
-  guid: 0ff1ce00-0000-4000-8000-000000000710
+  guid: 0ff1ce00-0000-4000-8000-0000000006f4
   transform:
     location:
     - 12.5
@@ -30097,7 +29509,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T13-65
-  guid: 0ff1ce00-0000-4000-8000-000000000711
+  guid: 0ff1ce00-0000-4000-8000-0000000006f5
   transform:
     location:
     - 13.5
@@ -30118,7 +29530,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T14-65
-  guid: 0ff1ce00-0000-4000-8000-000000000712
+  guid: 0ff1ce00-0000-4000-8000-0000000006f6
   transform:
     location:
     - 14.5
@@ -30139,7 +29551,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T15-65
-  guid: 0ff1ce00-0000-4000-8000-000000000713
+  guid: 0ff1ce00-0000-4000-8000-0000000006f7
   transform:
     location:
     - 15.5
@@ -30160,7 +29572,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T16-65
-  guid: 0ff1ce00-0000-4000-8000-000000000714
+  guid: 0ff1ce00-0000-4000-8000-0000000006f8
   transform:
     location:
     - 16.5
@@ -30181,7 +29593,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T17-65
-  guid: 0ff1ce00-0000-4000-8000-000000000715
+  guid: 0ff1ce00-0000-4000-8000-0000000006f9
   transform:
     location:
     - 17.5
@@ -30202,7 +29614,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T18-65
-  guid: 0ff1ce00-0000-4000-8000-000000000716
+  guid: 0ff1ce00-0000-4000-8000-0000000006fa
   transform:
     location:
     - 18.5
@@ -30223,7 +29635,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T19-65
-  guid: 0ff1ce00-0000-4000-8000-000000000717
+  guid: 0ff1ce00-0000-4000-8000-0000000006fb
   transform:
     location:
     - 19.5
@@ -30244,7 +29656,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T20-65
-  guid: 0ff1ce00-0000-4000-8000-000000000718
+  guid: 0ff1ce00-0000-4000-8000-0000000006fc
   transform:
     location:
     - 20.5
@@ -30265,7 +29677,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T21-65
-  guid: 0ff1ce00-0000-4000-8000-000000000719
+  guid: 0ff1ce00-0000-4000-8000-0000000006fd
   transform:
     location:
     - 21.5
@@ -30286,7 +29698,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T22-65
-  guid: 0ff1ce00-0000-4000-8000-00000000071a
+  guid: 0ff1ce00-0000-4000-8000-0000000006fe
   transform:
     location:
     - 22.5
@@ -30307,7 +29719,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T23-65
-  guid: 0ff1ce00-0000-4000-8000-00000000071b
+  guid: 0ff1ce00-0000-4000-8000-0000000006ff
   transform:
     location:
     - 23.5
@@ -30328,7 +29740,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T24-65
-  guid: 0ff1ce00-0000-4000-8000-00000000071c
+  guid: 0ff1ce00-0000-4000-8000-000000000700
   transform:
     location:
     - 24.5
@@ -30349,7 +29761,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T25-65
-  guid: 0ff1ce00-0000-4000-8000-00000000071d
+  guid: 0ff1ce00-0000-4000-8000-000000000701
   transform:
     location:
     - 25.5
@@ -30370,7 +29782,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T28-65
-  guid: 0ff1ce00-0000-4000-8000-00000000071e
+  guid: 0ff1ce00-0000-4000-8000-000000000702
   transform:
     location:
     - 28.5
@@ -30391,7 +29803,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T29-65
-  guid: 0ff1ce00-0000-4000-8000-00000000071f
+  guid: 0ff1ce00-0000-4000-8000-000000000703
   transform:
     location:
     - 29.5
@@ -30412,7 +29824,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T30-65
-  guid: 0ff1ce00-0000-4000-8000-000000000720
+  guid: 0ff1ce00-0000-4000-8000-000000000704
   transform:
     location:
     - 30.5
@@ -30433,7 +29845,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T31-65
-  guid: 0ff1ce00-0000-4000-8000-000000000721
+  guid: 0ff1ce00-0000-4000-8000-000000000705
   transform:
     location:
     - 31.5
@@ -30454,7 +29866,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T32-65
-  guid: 0ff1ce00-0000-4000-8000-000000000722
+  guid: 0ff1ce00-0000-4000-8000-000000000706
   transform:
     location:
     - 32.5
@@ -30475,7 +29887,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T33-65
-  guid: 0ff1ce00-0000-4000-8000-000000000723
+  guid: 0ff1ce00-0000-4000-8000-000000000707
   transform:
     location:
     - 33.5
@@ -30496,7 +29908,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T34-65
-  guid: 0ff1ce00-0000-4000-8000-000000000724
+  guid: 0ff1ce00-0000-4000-8000-000000000708
   transform:
     location:
     - 34.5
@@ -30517,7 +29929,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T35-65
-  guid: 0ff1ce00-0000-4000-8000-000000000725
+  guid: 0ff1ce00-0000-4000-8000-000000000709
   transform:
     location:
     - 35.5
@@ -30538,7 +29950,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T36-65
-  guid: 0ff1ce00-0000-4000-8000-000000000726
+  guid: 0ff1ce00-0000-4000-8000-00000000070a
   transform:
     location:
     - 36.5
@@ -30559,7 +29971,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T37-65
-  guid: 0ff1ce00-0000-4000-8000-000000000727
+  guid: 0ff1ce00-0000-4000-8000-00000000070b
   transform:
     location:
     - 37.5
@@ -30580,7 +29992,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T38-65
-  guid: 0ff1ce00-0000-4000-8000-000000000728
+  guid: 0ff1ce00-0000-4000-8000-00000000070c
   transform:
     location:
     - 38.5
@@ -30601,7 +30013,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T39-65
-  guid: 0ff1ce00-0000-4000-8000-000000000729
+  guid: 0ff1ce00-0000-4000-8000-00000000070d
   transform:
     location:
     - 39.5
@@ -30622,7 +30034,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T40-65
-  guid: 0ff1ce00-0000-4000-8000-00000000072a
+  guid: 0ff1ce00-0000-4000-8000-00000000070e
   transform:
     location:
     - 40.5
@@ -30643,7 +30055,7 @@ nodes:
       - 1
       roughness: 0.8
 - name: T41-65
-  guid: 0ff1ce00-0000-4000-8000-00000000072b
+  guid: 0ff1ce00-0000-4000-8000-00000000070f
   transform:
     location:
     - 41.5
@@ -30664,674 +30076,506 @@ nodes:
       - 1
       roughness: 0.8
 - name: T2-66-back
-  guid: 0ff1ce00-0000-4000-8000-00000000072c
+  guid: 0ff1ce00-0000-4000-8000-000000000710
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 66.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-66-left
-  guid: 0ff1ce00-0000-4000-8000-00000000072d
+  guid: 0ff1ce00-0000-4000-8000-000000000711
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-66-right
-  guid: 0ff1ce00-0000-4000-8000-00000000072e
+  guid: 0ff1ce00-0000-4000-8000-000000000712
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-66-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000072f
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 66.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-66-back
-  guid: 0ff1ce00-0000-4000-8000-000000000730
+  guid: 0ff1ce00-0000-4000-8000-000000000713
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 66.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-66-left
-  guid: 0ff1ce00-0000-4000-8000-000000000731
+  guid: 0ff1ce00-0000-4000-8000-000000000714
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-66-right
-  guid: 0ff1ce00-0000-4000-8000-000000000732
+  guid: 0ff1ce00-0000-4000-8000-000000000715
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-66-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000733
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 66.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-66-back
-  guid: 0ff1ce00-0000-4000-8000-000000000734
+  guid: 0ff1ce00-0000-4000-8000-000000000716
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 66.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-66-left
-  guid: 0ff1ce00-0000-4000-8000-000000000735
+  guid: 0ff1ce00-0000-4000-8000-000000000717
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-66-right
-  guid: 0ff1ce00-0000-4000-8000-000000000736
+  guid: 0ff1ce00-0000-4000-8000-000000000718
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-66-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000737
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 66.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-66-back
-  guid: 0ff1ce00-0000-4000-8000-000000000738
+  guid: 0ff1ce00-0000-4000-8000-000000000719
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 66.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-66-left
-  guid: 0ff1ce00-0000-4000-8000-000000000739
+  guid: 0ff1ce00-0000-4000-8000-00000000071a
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-66-right
-  guid: 0ff1ce00-0000-4000-8000-00000000073a
+  guid: 0ff1ce00-0000-4000-8000-00000000071b
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 66.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-66-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000073b
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 66.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-68-back
-  guid: 0ff1ce00-0000-4000-8000-00000000073c
+  guid: 0ff1ce00-0000-4000-8000-00000000071c
   transform:
     location:
     - 2.5
-    - 1.4
+    - 0.8
     - 68.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-68-left
-  guid: 0ff1ce00-0000-4000-8000-00000000073d
+  guid: 0ff1ce00-0000-4000-8000-00000000071d
   transform:
     location:
     - 2.08
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T2-68-right
-  guid: 0ff1ce00-0000-4000-8000-00000000073e
+  guid: 0ff1ce00-0000-4000-8000-00000000071e
   transform:
     location:
     - 2.92
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T2-68-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000073f
-  transform:
-    location:
-    - 2.5
-    - 2.83
-    - 68.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-68-back
-  guid: 0ff1ce00-0000-4000-8000-000000000740
+  guid: 0ff1ce00-0000-4000-8000-00000000071f
   transform:
     location:
     - 4.5
-    - 1.4
+    - 0.8
     - 68.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-68-left
-  guid: 0ff1ce00-0000-4000-8000-000000000741
+  guid: 0ff1ce00-0000-4000-8000-000000000720
   transform:
     location:
     - 4.08
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T4-68-right
-  guid: 0ff1ce00-0000-4000-8000-000000000742
+  guid: 0ff1ce00-0000-4000-8000-000000000721
   transform:
     location:
     - 4.92
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T4-68-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000743
-  transform:
-    location:
-    - 4.5
-    - 2.83
-    - 68.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-68-back
-  guid: 0ff1ce00-0000-4000-8000-000000000744
+  guid: 0ff1ce00-0000-4000-8000-000000000722
   transform:
     location:
     - 6.5
-    - 1.4
+    - 0.8
     - 68.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-68-left
-  guid: 0ff1ce00-0000-4000-8000-000000000745
+  guid: 0ff1ce00-0000-4000-8000-000000000723
   transform:
     location:
     - 6.08
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T6-68-right
-  guid: 0ff1ce00-0000-4000-8000-000000000746
+  guid: 0ff1ce00-0000-4000-8000-000000000724
   transform:
     location:
     - 6.92
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T6-68-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000747
-  transform:
-    location:
-    - 6.5
-    - 2.83
-    - 68.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-68-back
-  guid: 0ff1ce00-0000-4000-8000-000000000748
+  guid: 0ff1ce00-0000-4000-8000-000000000725
   transform:
     location:
     - 8.5
-    - 1.4
+    - 0.8
     - 68.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-68-left
-  guid: 0ff1ce00-0000-4000-8000-000000000749
+  guid: 0ff1ce00-0000-4000-8000-000000000726
   transform:
     location:
     - 8.08
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8
 - name: T8-68-right
-  guid: 0ff1ce00-0000-4000-8000-00000000074a
+  guid: 0ff1ce00-0000-4000-8000-000000000727
   transform:
     location:
     - 8.92
-    - 1.4
+    - 0.8
     - 68.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
-      - 1
-      roughness: 0.8
-- name: T8-68-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000074b
-  transform:
-    location:
-    - 8.5
-    - 2.83
-    - 68.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.478431
+      - 0.52549
+      - 0.658824
       - 1
       roughness: 0.8

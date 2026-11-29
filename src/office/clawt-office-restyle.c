@@ -152,6 +152,37 @@ parse_cell(
 	return TRUE;
 }
 
+/*
+ * `T<x>-<y>` or `T<x>-<y>-<part>`: the cell a node, or a part of a
+ * node, stands in.  A booth is drawn as three parts (`-back`, `-left`,
+ * `-right`), and colouring only exact cells left every booth in the
+ * base pack's blue on every hd world.  Only colouring asks this: a
+ * kind made of parts is never one a single model stands in for.
+ */
+static gboolean
+parse_cell_or_part(
+	const gchar *name,
+	gint        *x,
+	gint        *y
+){
+	g_autofree gchar *cell = NULL;
+	const gchar *dash;
+
+	if (parse_cell(name, x, y))
+		return TRUE;
+	if (name == NULL || name[0] != 'T')
+		return FALSE;
+	dash = strchr(name, '-');
+	dash = dash != NULL ? strchr(dash + 1, '-') : NULL;
+	if (dash == NULL || !g_ascii_isalpha(dash[1]))
+		return FALSE;
+	cell = g_strndup(name, (gsize)(dash - name));
+	return parse_cell(cell, x, y);
+}
+
+/* darker than this in every channel is an object's outline, not its colour */
+#define OUTLINE_MAX (0x50u)
+
 /* The gid drawn at a cell: the furniture on it, else its floor. */
 static guint
 gid_for_cell(
@@ -788,6 +819,9 @@ clawt_office_restyle_tile_color(
 	gpointer value;
 	guint best = 0;
 	guint32 pick = 0;
+	guint best_lit = 0;
+	guint32 pick_lit = 0;
+	gboolean object = FALSE;
 	gint stride;
 	gint w;
 	gint h;
@@ -821,8 +855,10 @@ clawt_office_restyle_tile_color(
 			guint32 key32;
 
 			/* premultiplied ARGB: only opaque pixels say what the colour is */
-			if ((px >> 24) != 0xFF)
+			if ((px >> 24) != 0xFF) {
+				object = TRUE;
 				continue;
+			}
 			key32 = px & 0xFFFFFFu;
 			g_hash_table_insert(counts, GUINT_TO_POINTER(key32 + 1),
 			                    GUINT_TO_POINTER(GPOINTER_TO_UINT(
@@ -842,7 +878,21 @@ clawt_office_restyle_tile_color(
 			best = n;
 			pick = c;
 		}
+		if (MAX(MAX((c >> 16) & 0xFF, (c >> 8) & 0xFF), c & 0xFF) >= OUTLINE_MAX &&
+		    (n > best_lit || (n == best_lit && c < pick_lit))) {
+			best_lit = n;
+			pick_lit = c;
+		}
 	}
+	/*
+	 * An object drawn on a clear tile is mostly its outline: the hd
+	 * booths came out charcoal, near-black and cream-on-nothing as the
+	 * colour of their own ink.  A tile with clear pixels is an object,
+	 * so its colour is the one it uses most that is not outline-dark;
+	 * a fill (a floor, a wall) is opaque and keeps the plain answer.
+	 */
+	if (object && best_lit > 0)
+		pick = pick_lit;
 	if (best == 0) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		                    "the tile has no opaque pixel");
@@ -959,8 +1009,8 @@ clawt_office_restyle_level_colors(
 			if (node_cell(node, &x, &y) && x >= 0 && y >= 0 &&
 			    x < map.width && y < map.height)
 				gid = gid_at(map.floor, y * map.width + x);
-		} else if (parse_cell(name, &x, &y) && x < map.width && y < map.height) {
-			/* a wall, a window, a door: whatever the cell is drawn as */
+		} else if (parse_cell_or_part(name, &x, &y) && x < map.width && y < map.height) {
+			/* a wall, a window, a door, a booth's side: whatever the cell is drawn as */
 			gid = gid_for_cell(&map, x, y);
 		}
 		if (gid == 0 ||

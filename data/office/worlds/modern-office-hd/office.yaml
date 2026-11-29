@@ -4227,7 +4227,7 @@ tiles:
 - surfboard
 assets:
 - path: tiles.png
-  sha256: 0d99c13e0e255333d74df486bdc71790ba1462eee37602c93c88c7e6f0d46732
+  sha256: e9efe41b444104df03937744d36d68c0490bfef90123661362a9f50356dec75e
   source: PixelLab (create_image_pixflux), each tile from the base pack's; jobs and
     prompts in provenance.yaml
   license: CC-BY-4.0
@@ -4236,7 +4236,7 @@ assets:
   source: the base pack (tools/clawt-office-genworld.c)
   license: CC0-1.0
 - path: office.rlevel
-  sha256: 6103eaf133db5ec41ef53bcf3980689499584d68dbff9bf63cab1137ba0c8bf2
+  sha256: 69a7b69f71dba458bcf812f9b4431121d4c78950f2d4c7c8bf8aa766c9ac3e0d
   source: the base pack's level with Meshy models and its building in the new tiles'
     colours, by clawt_office_restyle_level() and _level_colors()
   license: CC-BY-4.0
@@ -4297,6 +4297,6 @@ assets:
   source: Meshy (text-to-3d, meshy-6-lite); job and prompt in provenance.yaml
   license: CC-BY-4.0
 - path: provenance.yaml
-  sha256: 711dca1a6da2435ee4527e487b2cb9196d8fa8a64c8b1fd15d46330c467a316e
+  sha256: b5c8a83536803e2f2256f22fa076599bd8a1164336ff3e77b36d42b6e7a55e5d
   source: tools/clawt-office-hdpack.c
   license: CC0-1.0

@@ -1776,4 +1776,4 @@ tiles:
 assets:
   - { path: tiles.png, sha256: fc45461d02710c3100c2ec91cde63fae6c598c289e7ac8333c83bb04efb86c9b, source: "tools/clawt-office-genworld.c" }
   - { path: map.tmj, sha256: ed616740c3cabac2efe3f185df429dd8050f2ca8248f274664dc51d04229513f, source: "tools/clawt-office-genworld.c" }
-  - { path: office.rlevel, sha256: 9be91ed5abe079c79a4c21457d997bf752665f403653678cc95c7efc44c0c41b, source: "tools/clawt-office-genworld.c" }
+  - { path: office.rlevel, sha256: 94e5350a33315e3ad3c72933b0d3bd50d8d7127246c3ca0c5333d2113421fd55, source: "tools/clawt-office-genworld.c" }

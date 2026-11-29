@@ -134,6 +134,7 @@ tiles:
     job: "f52409d5-7caa-4974-ae45-18ead65e118a#tile_6"
     init_image: none
     prompt: "seamless top-down tile for a sleek bright modern glass office: bold magenta and hot pink patterned rug"
+    edit: "hue rotated to crimson (ImageMagick -modulate 75,90,115): the bug room is the red one, and drawn flat in 3D the magenta read as a missing texture"
   - gid: 24
     name: "screen"
     service: pixellab

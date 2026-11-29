@@ -37941,20 +37941,20 @@ nodes:
   transform:
     location:
     - 15.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-56-left
@@ -37962,20 +37962,20 @@ nodes:
   transform:
     location:
     - 15.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-56-right
@@ -37983,549 +37983,402 @@ nodes:
   transform:
     location:
     - 15.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T15-56-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000877
-  transform:
-    location:
-    - 15.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000878
+  guid: 0ff1ce00-0000-4000-8000-000000000877
   transform:
     location:
     - 17.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000879
+  guid: 0ff1ce00-0000-4000-8000-000000000878
   transform:
     location:
     - 17.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-56-right
-  guid: 0ff1ce00-0000-4000-8000-00000000087a
+  guid: 0ff1ce00-0000-4000-8000-000000000879
   transform:
     location:
     - 17.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T17-56-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000087b
-  transform:
-    location:
-    - 17.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-56-back
-  guid: 0ff1ce00-0000-4000-8000-00000000087c
+  guid: 0ff1ce00-0000-4000-8000-00000000087a
   transform:
     location:
     - 19.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-56-left
-  guid: 0ff1ce00-0000-4000-8000-00000000087d
+  guid: 0ff1ce00-0000-4000-8000-00000000087b
   transform:
     location:
     - 19.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-56-right
-  guid: 0ff1ce00-0000-4000-8000-00000000087e
+  guid: 0ff1ce00-0000-4000-8000-00000000087c
   transform:
     location:
     - 19.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T19-56-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000087f
-  transform:
-    location:
-    - 19.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000880
+  guid: 0ff1ce00-0000-4000-8000-00000000087d
   transform:
     location:
     - 21.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000881
+  guid: 0ff1ce00-0000-4000-8000-00000000087e
   transform:
     location:
     - 21.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-56-right
-  guid: 0ff1ce00-0000-4000-8000-000000000882
+  guid: 0ff1ce00-0000-4000-8000-00000000087f
   transform:
     location:
     - 21.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T21-56-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000883
-  transform:
-    location:
-    - 21.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000884
+  guid: 0ff1ce00-0000-4000-8000-000000000880
   transform:
     location:
     - 23.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000885
+  guid: 0ff1ce00-0000-4000-8000-000000000881
   transform:
     location:
     - 23.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-56-right
-  guid: 0ff1ce00-0000-4000-8000-000000000886
+  guid: 0ff1ce00-0000-4000-8000-000000000882
   transform:
     location:
     - 23.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T23-56-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000887
-  transform:
-    location:
-    - 23.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-56-back
-  guid: 0ff1ce00-0000-4000-8000-000000000888
+  guid: 0ff1ce00-0000-4000-8000-000000000883
   transform:
     location:
     - 25.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-56-left
-  guid: 0ff1ce00-0000-4000-8000-000000000889
+  guid: 0ff1ce00-0000-4000-8000-000000000884
   transform:
     location:
     - 25.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-56-right
-  guid: 0ff1ce00-0000-4000-8000-00000000088a
+  guid: 0ff1ce00-0000-4000-8000-000000000885
   transform:
     location:
     - 25.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T25-56-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000088b
-  transform:
-    location:
-    - 25.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-56-back
-  guid: 0ff1ce00-0000-4000-8000-00000000088c
+  guid: 0ff1ce00-0000-4000-8000-000000000886
   transform:
     location:
     - 27.5
-    - 1.4
+    - 0.8
     - 56.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-56-left
-  guid: 0ff1ce00-0000-4000-8000-00000000088d
+  guid: 0ff1ce00-0000-4000-8000-000000000887
   transform:
     location:
     - 27.08
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-56-right
-  guid: 0ff1ce00-0000-4000-8000-00000000088e
+  guid: 0ff1ce00-0000-4000-8000-000000000888
   transform:
     location:
     - 27.92
-    - 1.4
+    - 0.8
     - 56.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T27-56-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000088f
-  transform:
-    location:
-    - 27.5
-    - 2.83
-    - 56.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T32-56
-  guid: 0ff1ce00-0000-4000-8000-000000000890
+  guid: 0ff1ce00-0000-4000-8000-000000000889
   transform:
     location:
     - 32.5
@@ -38539,7 +38392,7 @@ nodes:
     kind: mesh-asset
     asset: models/plant.glb
 - name: T41-56
-  guid: 0ff1ce00-0000-4000-8000-000000000891
+  guid: 0ff1ce00-0000-4000-8000-00000000088a
   transform:
     location:
     - 41.5
@@ -38553,7 +38406,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T42-56
-  guid: 0ff1ce00-0000-4000-8000-000000000892
+  guid: 0ff1ce00-0000-4000-8000-00000000088b
   transform:
     location:
     - 42.5
@@ -38567,7 +38420,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T43-56
-  guid: 0ff1ce00-0000-4000-8000-000000000893
+  guid: 0ff1ce00-0000-4000-8000-00000000088c
   transform:
     location:
     - 43.5
@@ -38581,7 +38434,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T44-56
-  guid: 0ff1ce00-0000-4000-8000-000000000894
+  guid: 0ff1ce00-0000-4000-8000-00000000088d
   transform:
     location:
     - 44.5
@@ -38595,7 +38448,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T45-56
-  guid: 0ff1ce00-0000-4000-8000-000000000895
+  guid: 0ff1ce00-0000-4000-8000-00000000088e
   transform:
     location:
     - 45.5
@@ -38609,7 +38462,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T46-56
-  guid: 0ff1ce00-0000-4000-8000-000000000896
+  guid: 0ff1ce00-0000-4000-8000-00000000088f
   transform:
     location:
     - 46.5
@@ -38623,7 +38476,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T47-56
-  guid: 0ff1ce00-0000-4000-8000-000000000897
+  guid: 0ff1ce00-0000-4000-8000-000000000890
   transform:
     location:
     - 47.5
@@ -38637,7 +38490,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T48-56
-  guid: 0ff1ce00-0000-4000-8000-000000000898
+  guid: 0ff1ce00-0000-4000-8000-000000000891
   transform:
     location:
     - 48.5
@@ -38651,7 +38504,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T49-56
-  guid: 0ff1ce00-0000-4000-8000-000000000899
+  guid: 0ff1ce00-0000-4000-8000-000000000892
   transform:
     location:
     - 49.5
@@ -38665,7 +38518,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T50-56
-  guid: 0ff1ce00-0000-4000-8000-00000000089a
+  guid: 0ff1ce00-0000-4000-8000-000000000893
   transform:
     location:
     - 50.5
@@ -38679,7 +38532,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T51-56
-  guid: 0ff1ce00-0000-4000-8000-00000000089b
+  guid: 0ff1ce00-0000-4000-8000-000000000894
   transform:
     location:
     - 51.5
@@ -38693,7 +38546,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T52-56
-  guid: 0ff1ce00-0000-4000-8000-00000000089c
+  guid: 0ff1ce00-0000-4000-8000-000000000895
   transform:
     location:
     - 52.5
@@ -38707,7 +38560,7 @@ nodes:
     kind: mesh-asset
     asset: models/screen.glb
 - name: T56-56
-  guid: 0ff1ce00-0000-4000-8000-00000000089d
+  guid: 0ff1ce00-0000-4000-8000-000000000896
   transform:
     location:
     - 56.5
@@ -38721,7 +38574,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T59-56
-  guid: 0ff1ce00-0000-4000-8000-00000000089e
+  guid: 0ff1ce00-0000-4000-8000-000000000897
   transform:
     location:
     - 59.5
@@ -38735,7 +38588,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T62-56
-  guid: 0ff1ce00-0000-4000-8000-00000000089f
+  guid: 0ff1ce00-0000-4000-8000-000000000898
   transform:
     location:
     - 62.5
@@ -38749,7 +38602,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T65-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a0
+  guid: 0ff1ce00-0000-4000-8000-000000000899
   transform:
     location:
     - 65.5
@@ -38763,7 +38616,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T68-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a1
+  guid: 0ff1ce00-0000-4000-8000-00000000089a
   transform:
     location:
     - 68.5
@@ -38777,7 +38630,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T73-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a2
+  guid: 0ff1ce00-0000-4000-8000-00000000089b
   transform:
     location:
     - 73.5
@@ -38791,7 +38644,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T74-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a3
+  guid: 0ff1ce00-0000-4000-8000-00000000089c
   transform:
     location:
     - 74.5
@@ -38805,7 +38658,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T75-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a4
+  guid: 0ff1ce00-0000-4000-8000-00000000089d
   transform:
     location:
     - 75.5
@@ -38819,7 +38672,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T77-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a5
+  guid: 0ff1ce00-0000-4000-8000-00000000089e
   transform:
     location:
     - 77.5
@@ -38833,7 +38686,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T78-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a6
+  guid: 0ff1ce00-0000-4000-8000-00000000089f
   transform:
     location:
     - 78.5
@@ -38847,7 +38700,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T79-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a7
+  guid: 0ff1ce00-0000-4000-8000-0000000008a0
   transform:
     location:
     - 79.5
@@ -38861,7 +38714,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T81-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a8
+  guid: 0ff1ce00-0000-4000-8000-0000000008a1
   transform:
     location:
     - 81.5
@@ -38875,7 +38728,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T82-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008a9
+  guid: 0ff1ce00-0000-4000-8000-0000000008a2
   transform:
     location:
     - 82.5
@@ -38889,7 +38742,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T83-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008aa
+  guid: 0ff1ce00-0000-4000-8000-0000000008a3
   transform:
     location:
     - 83.5
@@ -38903,7 +38756,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T85-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008ab
+  guid: 0ff1ce00-0000-4000-8000-0000000008a4
   transform:
     location:
     - 85.5
@@ -38917,7 +38770,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T86-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008ac
+  guid: 0ff1ce00-0000-4000-8000-0000000008a5
   transform:
     location:
     - 86.5
@@ -38931,7 +38784,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T87-56
-  guid: 0ff1ce00-0000-4000-8000-0000000008ad
+  guid: 0ff1ce00-0000-4000-8000-0000000008a6
   transform:
     location:
     - 87.5
@@ -38945,7 +38798,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T94-57
-  guid: 0ff1ce00-0000-4000-8000-0000000008ae
+  guid: 0ff1ce00-0000-4000-8000-0000000008a7
   transform:
     location:
     - 94.5
@@ -38959,595 +38812,448 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T15-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008af
+  guid: 0ff1ce00-0000-4000-8000-0000000008a8
   transform:
     location:
     - 15.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008b0
+  guid: 0ff1ce00-0000-4000-8000-0000000008a9
   transform:
     location:
     - 15.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008b1
+  guid: 0ff1ce00-0000-4000-8000-0000000008aa
   transform:
     location:
     - 15.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T15-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008b2
-  transform:
-    location:
-    - 15.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008b3
+  guid: 0ff1ce00-0000-4000-8000-0000000008ab
   transform:
     location:
     - 17.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008b4
+  guid: 0ff1ce00-0000-4000-8000-0000000008ac
   transform:
     location:
     - 17.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008b5
+  guid: 0ff1ce00-0000-4000-8000-0000000008ad
   transform:
     location:
     - 17.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T17-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008b6
-  transform:
-    location:
-    - 17.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008b7
+  guid: 0ff1ce00-0000-4000-8000-0000000008ae
   transform:
     location:
     - 19.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008b8
+  guid: 0ff1ce00-0000-4000-8000-0000000008af
   transform:
     location:
     - 19.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008b9
+  guid: 0ff1ce00-0000-4000-8000-0000000008b0
   transform:
     location:
     - 19.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T19-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008ba
-  transform:
-    location:
-    - 19.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008bb
+  guid: 0ff1ce00-0000-4000-8000-0000000008b1
   transform:
     location:
     - 21.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008bc
+  guid: 0ff1ce00-0000-4000-8000-0000000008b2
   transform:
     location:
     - 21.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008bd
+  guid: 0ff1ce00-0000-4000-8000-0000000008b3
   transform:
     location:
     - 21.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T21-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008be
-  transform:
-    location:
-    - 21.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008bf
+  guid: 0ff1ce00-0000-4000-8000-0000000008b4
   transform:
     location:
     - 23.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008c0
+  guid: 0ff1ce00-0000-4000-8000-0000000008b5
   transform:
     location:
     - 23.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008c1
+  guid: 0ff1ce00-0000-4000-8000-0000000008b6
   transform:
     location:
     - 23.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T23-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008c2
-  transform:
-    location:
-    - 23.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008c3
+  guid: 0ff1ce00-0000-4000-8000-0000000008b7
   transform:
     location:
     - 25.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008c4
+  guid: 0ff1ce00-0000-4000-8000-0000000008b8
   transform:
     location:
     - 25.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008c5
+  guid: 0ff1ce00-0000-4000-8000-0000000008b9
   transform:
     location:
     - 25.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T25-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008c6
-  transform:
-    location:
-    - 25.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-58-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008c7
+  guid: 0ff1ce00-0000-4000-8000-0000000008ba
   transform:
     location:
     - 27.5
-    - 1.4
+    - 0.8
     - 58.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-58-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008c8
+  guid: 0ff1ce00-0000-4000-8000-0000000008bb
   transform:
     location:
     - 27.08
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-58-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008c9
+  guid: 0ff1ce00-0000-4000-8000-0000000008bc
   transform:
     location:
     - 27.92
-    - 1.4
+    - 0.8
     - 58.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T27-58-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008ca
-  transform:
-    location:
-    - 27.5
-    - 2.83
-    - 58.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T56-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008cb
+  guid: 0ff1ce00-0000-4000-8000-0000000008bd
   transform:
     location:
     - 56.5
@@ -39561,7 +39267,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T59-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008cc
+  guid: 0ff1ce00-0000-4000-8000-0000000008be
   transform:
     location:
     - 59.5
@@ -39575,7 +39281,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T62-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008cd
+  guid: 0ff1ce00-0000-4000-8000-0000000008bf
   transform:
     location:
     - 62.5
@@ -39589,7 +39295,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T65-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008ce
+  guid: 0ff1ce00-0000-4000-8000-0000000008c0
   transform:
     location:
     - 65.5
@@ -39603,7 +39309,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T68-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008cf
+  guid: 0ff1ce00-0000-4000-8000-0000000008c1
   transform:
     location:
     - 68.5
@@ -39617,7 +39323,7 @@ nodes:
     kind: mesh-asset
     asset: models/desk.glb
 - name: T73-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d0
+  guid: 0ff1ce00-0000-4000-8000-0000000008c2
   transform:
     location:
     - 73.5
@@ -39631,7 +39337,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T74-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d1
+  guid: 0ff1ce00-0000-4000-8000-0000000008c3
   transform:
     location:
     - 74.5
@@ -39645,7 +39351,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T75-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d2
+  guid: 0ff1ce00-0000-4000-8000-0000000008c4
   transform:
     location:
     - 75.5
@@ -39659,7 +39365,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T77-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d3
+  guid: 0ff1ce00-0000-4000-8000-0000000008c5
   transform:
     location:
     - 77.5
@@ -39673,7 +39379,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T78-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d4
+  guid: 0ff1ce00-0000-4000-8000-0000000008c6
   transform:
     location:
     - 78.5
@@ -39687,7 +39393,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T79-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d5
+  guid: 0ff1ce00-0000-4000-8000-0000000008c7
   transform:
     location:
     - 79.5
@@ -39701,7 +39407,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T81-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d6
+  guid: 0ff1ce00-0000-4000-8000-0000000008c8
   transform:
     location:
     - 81.5
@@ -39715,7 +39421,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T82-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d7
+  guid: 0ff1ce00-0000-4000-8000-0000000008c9
   transform:
     location:
     - 82.5
@@ -39729,7 +39435,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T83-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d8
+  guid: 0ff1ce00-0000-4000-8000-0000000008ca
   transform:
     location:
     - 83.5
@@ -39743,7 +39449,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T85-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008d9
+  guid: 0ff1ce00-0000-4000-8000-0000000008cb
   transform:
     location:
     - 85.5
@@ -39757,7 +39463,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T86-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008da
+  guid: 0ff1ce00-0000-4000-8000-0000000008cc
   transform:
     location:
     - 86.5
@@ -39771,7 +39477,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T87-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008db
+  guid: 0ff1ce00-0000-4000-8000-0000000008cd
   transform:
     location:
     - 87.5
@@ -39785,7 +39491,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T106-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008dc
+  guid: 0ff1ce00-0000-4000-8000-0000000008ce
   transform:
     location:
     - 106.5
@@ -39799,7 +39505,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T109-59
-  guid: 0ff1ce00-0000-4000-8000-0000000008dd
+  guid: 0ff1ce00-0000-4000-8000-0000000008cf
   transform:
     location:
     - 109.5
@@ -39813,7 +39519,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T1-60
-  guid: 0ff1ce00-0000-4000-8000-0000000008de
+  guid: 0ff1ce00-0000-4000-8000-0000000008d0
   transform:
     location:
     - 1.5
@@ -39827,7 +39533,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T6-60
-  guid: 0ff1ce00-0000-4000-8000-0000000008df
+  guid: 0ff1ce00-0000-4000-8000-0000000008d1
   transform:
     location:
     - 6.5
@@ -39841,595 +39547,448 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T15-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008e0
+  guid: 0ff1ce00-0000-4000-8000-0000000008d2
   transform:
     location:
     - 15.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008e1
+  guid: 0ff1ce00-0000-4000-8000-0000000008d3
   transform:
     location:
     - 15.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008e2
+  guid: 0ff1ce00-0000-4000-8000-0000000008d4
   transform:
     location:
     - 15.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T15-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008e3
-  transform:
-    location:
-    - 15.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008e4
+  guid: 0ff1ce00-0000-4000-8000-0000000008d5
   transform:
     location:
     - 17.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008e5
+  guid: 0ff1ce00-0000-4000-8000-0000000008d6
   transform:
     location:
     - 17.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008e6
+  guid: 0ff1ce00-0000-4000-8000-0000000008d7
   transform:
     location:
     - 17.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T17-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008e7
-  transform:
-    location:
-    - 17.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008e8
+  guid: 0ff1ce00-0000-4000-8000-0000000008d8
   transform:
     location:
     - 19.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008e9
+  guid: 0ff1ce00-0000-4000-8000-0000000008d9
   transform:
     location:
     - 19.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008ea
+  guid: 0ff1ce00-0000-4000-8000-0000000008da
   transform:
     location:
     - 19.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T19-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008eb
-  transform:
-    location:
-    - 19.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008ec
+  guid: 0ff1ce00-0000-4000-8000-0000000008db
   transform:
     location:
     - 21.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008ed
+  guid: 0ff1ce00-0000-4000-8000-0000000008dc
   transform:
     location:
     - 21.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008ee
+  guid: 0ff1ce00-0000-4000-8000-0000000008dd
   transform:
     location:
     - 21.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T21-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008ef
-  transform:
-    location:
-    - 21.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008f0
+  guid: 0ff1ce00-0000-4000-8000-0000000008de
   transform:
     location:
     - 23.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008f1
+  guid: 0ff1ce00-0000-4000-8000-0000000008df
   transform:
     location:
     - 23.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008f2
+  guid: 0ff1ce00-0000-4000-8000-0000000008e0
   transform:
     location:
     - 23.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T23-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008f3
-  transform:
-    location:
-    - 23.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008f4
+  guid: 0ff1ce00-0000-4000-8000-0000000008e1
   transform:
     location:
     - 25.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008f5
+  guid: 0ff1ce00-0000-4000-8000-0000000008e2
   transform:
     location:
     - 25.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008f6
+  guid: 0ff1ce00-0000-4000-8000-0000000008e3
   transform:
     location:
     - 25.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T25-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008f7
-  transform:
-    location:
-    - 25.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-60-back
-  guid: 0ff1ce00-0000-4000-8000-0000000008f8
+  guid: 0ff1ce00-0000-4000-8000-0000000008e4
   transform:
     location:
     - 27.5
-    - 1.4
+    - 0.8
     - 60.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-60-left
-  guid: 0ff1ce00-0000-4000-8000-0000000008f9
+  guid: 0ff1ce00-0000-4000-8000-0000000008e5
   transform:
     location:
     - 27.08
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-60-right
-  guid: 0ff1ce00-0000-4000-8000-0000000008fa
+  guid: 0ff1ce00-0000-4000-8000-0000000008e6
   transform:
     location:
     - 27.92
-    - 1.4
+    - 0.8
     - 60.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T27-60-roof
-  guid: 0ff1ce00-0000-4000-8000-0000000008fb
-  transform:
-    location:
-    - 27.5
-    - 2.83
-    - 60.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T104-60
-  guid: 0ff1ce00-0000-4000-8000-0000000008fc
+  guid: 0ff1ce00-0000-4000-8000-0000000008e7
   transform:
     location:
     - 104.5
@@ -40443,7 +40002,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T105-60
-  guid: 0ff1ce00-0000-4000-8000-0000000008fd
+  guid: 0ff1ce00-0000-4000-8000-0000000008e8
   transform:
     location:
     - 105.5
@@ -40457,7 +40016,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T5-61
-  guid: 0ff1ce00-0000-4000-8000-0000000008fe
+  guid: 0ff1ce00-0000-4000-8000-0000000008e9
   transform:
     location:
     - 5.5
@@ -40471,7 +40030,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T105-61
-  guid: 0ff1ce00-0000-4000-8000-0000000008ff
+  guid: 0ff1ce00-0000-4000-8000-0000000008ea
   transform:
     location:
     - 105.5
@@ -40485,7 +40044,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T4-62
-  guid: 0ff1ce00-0000-4000-8000-000000000900
+  guid: 0ff1ce00-0000-4000-8000-0000000008eb
   transform:
     location:
     - 4.5
@@ -40499,595 +40058,448 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T15-62-back
-  guid: 0ff1ce00-0000-4000-8000-000000000901
+  guid: 0ff1ce00-0000-4000-8000-0000000008ec
   transform:
     location:
     - 15.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-62-left
-  guid: 0ff1ce00-0000-4000-8000-000000000902
+  guid: 0ff1ce00-0000-4000-8000-0000000008ed
   transform:
     location:
     - 15.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T15-62-right
-  guid: 0ff1ce00-0000-4000-8000-000000000903
+  guid: 0ff1ce00-0000-4000-8000-0000000008ee
   transform:
     location:
     - 15.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T15-62-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000904
-  transform:
-    location:
-    - 15.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-62-back
-  guid: 0ff1ce00-0000-4000-8000-000000000905
+  guid: 0ff1ce00-0000-4000-8000-0000000008ef
   transform:
     location:
     - 17.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-62-left
-  guid: 0ff1ce00-0000-4000-8000-000000000906
+  guid: 0ff1ce00-0000-4000-8000-0000000008f0
   transform:
     location:
     - 17.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T17-62-right
-  guid: 0ff1ce00-0000-4000-8000-000000000907
+  guid: 0ff1ce00-0000-4000-8000-0000000008f1
   transform:
     location:
     - 17.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T17-62-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000908
-  transform:
-    location:
-    - 17.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-62-back
-  guid: 0ff1ce00-0000-4000-8000-000000000909
+  guid: 0ff1ce00-0000-4000-8000-0000000008f2
   transform:
     location:
     - 19.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-62-left
-  guid: 0ff1ce00-0000-4000-8000-00000000090a
+  guid: 0ff1ce00-0000-4000-8000-0000000008f3
   transform:
     location:
     - 19.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T19-62-right
-  guid: 0ff1ce00-0000-4000-8000-00000000090b
+  guid: 0ff1ce00-0000-4000-8000-0000000008f4
   transform:
     location:
     - 19.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T19-62-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000090c
-  transform:
-    location:
-    - 19.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-62-back
-  guid: 0ff1ce00-0000-4000-8000-00000000090d
+  guid: 0ff1ce00-0000-4000-8000-0000000008f5
   transform:
     location:
     - 21.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-62-left
-  guid: 0ff1ce00-0000-4000-8000-00000000090e
+  guid: 0ff1ce00-0000-4000-8000-0000000008f6
   transform:
     location:
     - 21.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T21-62-right
-  guid: 0ff1ce00-0000-4000-8000-00000000090f
+  guid: 0ff1ce00-0000-4000-8000-0000000008f7
   transform:
     location:
     - 21.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T21-62-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000910
-  transform:
-    location:
-    - 21.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-62-back
-  guid: 0ff1ce00-0000-4000-8000-000000000911
+  guid: 0ff1ce00-0000-4000-8000-0000000008f8
   transform:
     location:
     - 23.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-62-left
-  guid: 0ff1ce00-0000-4000-8000-000000000912
+  guid: 0ff1ce00-0000-4000-8000-0000000008f9
   transform:
     location:
     - 23.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T23-62-right
-  guid: 0ff1ce00-0000-4000-8000-000000000913
+  guid: 0ff1ce00-0000-4000-8000-0000000008fa
   transform:
     location:
     - 23.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T23-62-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000914
-  transform:
-    location:
-    - 23.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-62-back
-  guid: 0ff1ce00-0000-4000-8000-000000000915
+  guid: 0ff1ce00-0000-4000-8000-0000000008fb
   transform:
     location:
     - 25.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-62-left
-  guid: 0ff1ce00-0000-4000-8000-000000000916
+  guid: 0ff1ce00-0000-4000-8000-0000000008fc
   transform:
     location:
     - 25.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T25-62-right
-  guid: 0ff1ce00-0000-4000-8000-000000000917
+  guid: 0ff1ce00-0000-4000-8000-0000000008fd
   transform:
     location:
     - 25.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T25-62-roof
-  guid: 0ff1ce00-0000-4000-8000-000000000918
-  transform:
-    location:
-    - 25.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-62-back
-  guid: 0ff1ce00-0000-4000-8000-000000000919
+  guid: 0ff1ce00-0000-4000-8000-0000000008fe
   transform:
     location:
     - 27.5
-    - 1.4
+    - 0.8
     - 62.08
     scale:
     - 0.9
-    - 2.8
+    - 1.6
     - 0.06
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-62-left
-  guid: 0ff1ce00-0000-4000-8000-00000000091a
+  guid: 0ff1ce00-0000-4000-8000-0000000008ff
   transform:
     location:
     - 27.08
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
+      - 1
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T27-62-right
-  guid: 0ff1ce00-0000-4000-8000-00000000091b
+  guid: 0ff1ce00-0000-4000-8000-000000000900
   transform:
     location:
     - 27.92
-    - 1.4
+    - 0.8
     - 62.5
     scale:
     - 0.06
-    - 2.8
+    - 1.6
     - 0.9
   visual:
     kind: primitive
     primitive: cube
     material:
       color:
-      - 0.533
-      - 0.753
-      - 0.816
       - 1
-      roughness: 0.8
-- name: T27-62-roof
-  guid: 0ff1ce00-0000-4000-8000-00000000091c
-  transform:
-    location:
-    - 27.5
-    - 2.83
-    - 62.5
-    scale:
-    - 0.9
-    - 0.06
-    - 0.9
-  visual:
-    kind: primitive
-    primitive: cube
-    material:
-      color:
-      - 0.435
-      - 0.624
-      - 0.69
+      - 0.945098
+      - 0.756863
       - 1
       roughness: 0.8
 - name: T73-62
-  guid: 0ff1ce00-0000-4000-8000-00000000091d
+  guid: 0ff1ce00-0000-4000-8000-000000000901
   transform:
     location:
     - 73.5
@@ -41101,7 +40513,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T74-62
-  guid: 0ff1ce00-0000-4000-8000-00000000091e
+  guid: 0ff1ce00-0000-4000-8000-000000000902
   transform:
     location:
     - 74.5
@@ -41115,7 +40527,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T75-62
-  guid: 0ff1ce00-0000-4000-8000-00000000091f
+  guid: 0ff1ce00-0000-4000-8000-000000000903
   transform:
     location:
     - 75.5
@@ -41129,7 +40541,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T77-62
-  guid: 0ff1ce00-0000-4000-8000-000000000920
+  guid: 0ff1ce00-0000-4000-8000-000000000904
   transform:
     location:
     - 77.5
@@ -41143,7 +40555,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T78-62
-  guid: 0ff1ce00-0000-4000-8000-000000000921
+  guid: 0ff1ce00-0000-4000-8000-000000000905
   transform:
     location:
     - 78.5
@@ -41157,7 +40569,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T79-62
-  guid: 0ff1ce00-0000-4000-8000-000000000922
+  guid: 0ff1ce00-0000-4000-8000-000000000906
   transform:
     location:
     - 79.5
@@ -41171,7 +40583,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T81-62
-  guid: 0ff1ce00-0000-4000-8000-000000000923
+  guid: 0ff1ce00-0000-4000-8000-000000000907
   transform:
     location:
     - 81.5
@@ -41185,7 +40597,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T82-62
-  guid: 0ff1ce00-0000-4000-8000-000000000924
+  guid: 0ff1ce00-0000-4000-8000-000000000908
   transform:
     location:
     - 82.5
@@ -41199,7 +40611,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T83-62
-  guid: 0ff1ce00-0000-4000-8000-000000000925
+  guid: 0ff1ce00-0000-4000-8000-000000000909
   transform:
     location:
     - 83.5
@@ -41213,7 +40625,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T85-62
-  guid: 0ff1ce00-0000-4000-8000-000000000926
+  guid: 0ff1ce00-0000-4000-8000-00000000090a
   transform:
     location:
     - 85.5
@@ -41227,7 +40639,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T86-62
-  guid: 0ff1ce00-0000-4000-8000-000000000927
+  guid: 0ff1ce00-0000-4000-8000-00000000090b
   transform:
     location:
     - 86.5
@@ -41241,7 +40653,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T87-62
-  guid: 0ff1ce00-0000-4000-8000-000000000928
+  guid: 0ff1ce00-0000-4000-8000-00000000090c
   transform:
     location:
     - 87.5
@@ -41255,7 +40667,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T92-62
-  guid: 0ff1ce00-0000-4000-8000-000000000929
+  guid: 0ff1ce00-0000-4000-8000-00000000090d
   transform:
     location:
     - 92.5
@@ -41269,7 +40681,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T0-63
-  guid: 0ff1ce00-0000-4000-8000-00000000092a
+  guid: 0ff1ce00-0000-4000-8000-00000000090e
   transform:
     location:
     - 0.5
@@ -41283,7 +40695,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T4-63
-  guid: 0ff1ce00-0000-4000-8000-00000000092b
+  guid: 0ff1ce00-0000-4000-8000-00000000090f
   transform:
     location:
     - 4.5
@@ -41297,7 +40709,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T32-63
-  guid: 0ff1ce00-0000-4000-8000-00000000092c
+  guid: 0ff1ce00-0000-4000-8000-000000000910
   transform:
     location:
     - 32.5
@@ -41311,7 +40723,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T37-63
-  guid: 0ff1ce00-0000-4000-8000-00000000092d
+  guid: 0ff1ce00-0000-4000-8000-000000000911
   transform:
     location:
     - 37.5
@@ -41325,7 +40737,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T108-63
-  guid: 0ff1ce00-0000-4000-8000-00000000092e
+  guid: 0ff1ce00-0000-4000-8000-000000000912
   transform:
     location:
     - 108.5
@@ -41339,7 +40751,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T27-64
-  guid: 0ff1ce00-0000-4000-8000-00000000092f
+  guid: 0ff1ce00-0000-4000-8000-000000000913
   transform:
     location:
     - 27.5
@@ -41353,7 +40765,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T44-64
-  guid: 0ff1ce00-0000-4000-8000-000000000930
+  guid: 0ff1ce00-0000-4000-8000-000000000914
   transform:
     location:
     - 44.5
@@ -41367,7 +40779,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T45-64
-  guid: 0ff1ce00-0000-4000-8000-000000000931
+  guid: 0ff1ce00-0000-4000-8000-000000000915
   transform:
     location:
     - 45.5
@@ -41381,7 +40793,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T50-64
-  guid: 0ff1ce00-0000-4000-8000-000000000932
+  guid: 0ff1ce00-0000-4000-8000-000000000916
   transform:
     location:
     - 50.5
@@ -41395,7 +40807,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T62-64
-  guid: 0ff1ce00-0000-4000-8000-000000000933
+  guid: 0ff1ce00-0000-4000-8000-000000000917
   transform:
     location:
     - 62.5
@@ -41409,7 +40821,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T66-64
-  guid: 0ff1ce00-0000-4000-8000-000000000934
+  guid: 0ff1ce00-0000-4000-8000-000000000918
   transform:
     location:
     - 66.5
@@ -41423,7 +40835,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T104-64
-  guid: 0ff1ce00-0000-4000-8000-000000000935
+  guid: 0ff1ce00-0000-4000-8000-000000000919
   transform:
     location:
     - 104.5
@@ -41437,7 +40849,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T1-65
-  guid: 0ff1ce00-0000-4000-8000-000000000936
+  guid: 0ff1ce00-0000-4000-8000-00000000091a
   transform:
     location:
     - 1.5
@@ -41451,7 +40863,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T3-65
-  guid: 0ff1ce00-0000-4000-8000-000000000937
+  guid: 0ff1ce00-0000-4000-8000-00000000091b
   transform:
     location:
     - 3.5
@@ -41465,7 +40877,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T22-65
-  guid: 0ff1ce00-0000-4000-8000-000000000938
+  guid: 0ff1ce00-0000-4000-8000-00000000091c
   transform:
     location:
     - 22.5
@@ -41479,7 +40891,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T73-65
-  guid: 0ff1ce00-0000-4000-8000-000000000939
+  guid: 0ff1ce00-0000-4000-8000-00000000091d
   transform:
     location:
     - 73.5
@@ -41493,7 +40905,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T74-65
-  guid: 0ff1ce00-0000-4000-8000-00000000093a
+  guid: 0ff1ce00-0000-4000-8000-00000000091e
   transform:
     location:
     - 74.5
@@ -41507,7 +40919,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T75-65
-  guid: 0ff1ce00-0000-4000-8000-00000000093b
+  guid: 0ff1ce00-0000-4000-8000-00000000091f
   transform:
     location:
     - 75.5
@@ -41521,7 +40933,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T77-65
-  guid: 0ff1ce00-0000-4000-8000-00000000093c
+  guid: 0ff1ce00-0000-4000-8000-000000000920
   transform:
     location:
     - 77.5
@@ -41535,7 +40947,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T78-65
-  guid: 0ff1ce00-0000-4000-8000-00000000093d
+  guid: 0ff1ce00-0000-4000-8000-000000000921
   transform:
     location:
     - 78.5
@@ -41549,7 +40961,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T79-65
-  guid: 0ff1ce00-0000-4000-8000-00000000093e
+  guid: 0ff1ce00-0000-4000-8000-000000000922
   transform:
     location:
     - 79.5
@@ -41563,7 +40975,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T81-65
-  guid: 0ff1ce00-0000-4000-8000-00000000093f
+  guid: 0ff1ce00-0000-4000-8000-000000000923
   transform:
     location:
     - 81.5
@@ -41577,7 +40989,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T82-65
-  guid: 0ff1ce00-0000-4000-8000-000000000940
+  guid: 0ff1ce00-0000-4000-8000-000000000924
   transform:
     location:
     - 82.5
@@ -41591,7 +41003,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T83-65
-  guid: 0ff1ce00-0000-4000-8000-000000000941
+  guid: 0ff1ce00-0000-4000-8000-000000000925
   transform:
     location:
     - 83.5
@@ -41605,7 +41017,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T85-65
-  guid: 0ff1ce00-0000-4000-8000-000000000942
+  guid: 0ff1ce00-0000-4000-8000-000000000926
   transform:
     location:
     - 85.5
@@ -41619,7 +41031,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T86-65
-  guid: 0ff1ce00-0000-4000-8000-000000000943
+  guid: 0ff1ce00-0000-4000-8000-000000000927
   transform:
     location:
     - 86.5
@@ -41633,7 +41045,7 @@ nodes:
     kind: mesh-asset
     asset: models/hammock.glb
 - name: T87-65
-  guid: 0ff1ce00-0000-4000-8000-000000000944
+  guid: 0ff1ce00-0000-4000-8000-000000000928
   transform:
     location:
     - 87.5
@@ -41647,7 +41059,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T90-65
-  guid: 0ff1ce00-0000-4000-8000-000000000945
+  guid: 0ff1ce00-0000-4000-8000-000000000929
   transform:
     location:
     - 90.5
@@ -41661,7 +41073,7 @@ nodes:
     kind: mesh-asset
     asset: models/surfboard.glb
 - name: T7-66
-  guid: 0ff1ce00-0000-4000-8000-000000000946
+  guid: 0ff1ce00-0000-4000-8000-00000000092a
   transform:
     location:
     - 7.5
@@ -41675,7 +41087,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T24-66
-  guid: 0ff1ce00-0000-4000-8000-000000000947
+  guid: 0ff1ce00-0000-4000-8000-00000000092b
   transform:
     location:
     - 24.5
@@ -41689,7 +41101,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T35-66
-  guid: 0ff1ce00-0000-4000-8000-000000000948
+  guid: 0ff1ce00-0000-4000-8000-00000000092c
   transform:
     location:
     - 35.5
@@ -41703,7 +41115,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T50-66
-  guid: 0ff1ce00-0000-4000-8000-000000000949
+  guid: 0ff1ce00-0000-4000-8000-00000000092d
   transform:
     location:
     - 50.5
@@ -41717,7 +41129,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T53-66
-  guid: 0ff1ce00-0000-4000-8000-00000000094a
+  guid: 0ff1ce00-0000-4000-8000-00000000092e
   transform:
     location:
     - 53.5
@@ -41731,7 +41143,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T54-66
-  guid: 0ff1ce00-0000-4000-8000-00000000094b
+  guid: 0ff1ce00-0000-4000-8000-00000000092f
   transform:
     location:
     - 54.5
@@ -41745,7 +41157,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T64-66
-  guid: 0ff1ce00-0000-4000-8000-00000000094c
+  guid: 0ff1ce00-0000-4000-8000-000000000930
   transform:
     location:
     - 64.5
@@ -41759,7 +41171,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T67-66
-  guid: 0ff1ce00-0000-4000-8000-00000000094d
+  guid: 0ff1ce00-0000-4000-8000-000000000931
   transform:
     location:
     - 67.5
@@ -41773,7 +41185,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T70-66
-  guid: 0ff1ce00-0000-4000-8000-00000000094e
+  guid: 0ff1ce00-0000-4000-8000-000000000932
   transform:
     location:
     - 70.5
@@ -41787,7 +41199,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T29-67
-  guid: 0ff1ce00-0000-4000-8000-00000000094f
+  guid: 0ff1ce00-0000-4000-8000-000000000933
   transform:
     location:
     - 29.5
@@ -41801,7 +41213,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T31-67
-  guid: 0ff1ce00-0000-4000-8000-000000000950
+  guid: 0ff1ce00-0000-4000-8000-000000000934
   transform:
     location:
     - 31.5
@@ -41815,7 +41227,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T40-67
-  guid: 0ff1ce00-0000-4000-8000-000000000951
+  guid: 0ff1ce00-0000-4000-8000-000000000935
   transform:
     location:
     - 40.5
@@ -41829,7 +41241,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T42-67
-  guid: 0ff1ce00-0000-4000-8000-000000000952
+  guid: 0ff1ce00-0000-4000-8000-000000000936
   transform:
     location:
     - 42.5
@@ -41843,7 +41255,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T48-67
-  guid: 0ff1ce00-0000-4000-8000-000000000953
+  guid: 0ff1ce00-0000-4000-8000-000000000937
   transform:
     location:
     - 48.5
@@ -41857,7 +41269,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T69-67
-  guid: 0ff1ce00-0000-4000-8000-000000000954
+  guid: 0ff1ce00-0000-4000-8000-000000000938
   transform:
     location:
     - 69.5
@@ -41871,7 +41283,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T77-67
-  guid: 0ff1ce00-0000-4000-8000-000000000955
+  guid: 0ff1ce00-0000-4000-8000-000000000939
   transform:
     location:
     - 77.5
@@ -41885,7 +41297,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T100-67
-  guid: 0ff1ce00-0000-4000-8000-000000000956
+  guid: 0ff1ce00-0000-4000-8000-00000000093a
   transform:
     location:
     - 100.5
@@ -41899,7 +41311,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T44-68
-  guid: 0ff1ce00-0000-4000-8000-000000000957
+  guid: 0ff1ce00-0000-4000-8000-00000000093b
   transform:
     location:
     - 44.5
@@ -41913,7 +41325,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T39-69
-  guid: 0ff1ce00-0000-4000-8000-000000000958
+  guid: 0ff1ce00-0000-4000-8000-00000000093c
   transform:
     location:
     - 39.5
@@ -41927,7 +41339,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T53-69
-  guid: 0ff1ce00-0000-4000-8000-000000000959
+  guid: 0ff1ce00-0000-4000-8000-00000000093d
   transform:
     location:
     - 53.5
@@ -41941,7 +41353,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T56-69
-  guid: 0ff1ce00-0000-4000-8000-00000000095a
+  guid: 0ff1ce00-0000-4000-8000-00000000093e
   transform:
     location:
     - 56.5
@@ -41955,7 +41367,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T58-69
-  guid: 0ff1ce00-0000-4000-8000-00000000095b
+  guid: 0ff1ce00-0000-4000-8000-00000000093f
   transform:
     location:
     - 58.5
@@ -41969,7 +41381,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T103-69
-  guid: 0ff1ce00-0000-4000-8000-00000000095c
+  guid: 0ff1ce00-0000-4000-8000-000000000940
   transform:
     location:
     - 103.5
@@ -41983,7 +41395,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T13-71
-  guid: 0ff1ce00-0000-4000-8000-00000000095d
+  guid: 0ff1ce00-0000-4000-8000-000000000941
   transform:
     location:
     - 13.5
@@ -41997,7 +41409,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T98-72
-  guid: 0ff1ce00-0000-4000-8000-00000000095e
+  guid: 0ff1ce00-0000-4000-8000-000000000942
   transform:
     location:
     - 98.5
@@ -42011,7 +41423,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T103-72
-  guid: 0ff1ce00-0000-4000-8000-00000000095f
+  guid: 0ff1ce00-0000-4000-8000-000000000943
   transform:
     location:
     - 103.5
@@ -42025,7 +41437,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T104-72
-  guid: 0ff1ce00-0000-4000-8000-000000000960
+  guid: 0ff1ce00-0000-4000-8000-000000000944
   transform:
     location:
     - 104.5
@@ -42039,7 +41451,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T9-73
-  guid: 0ff1ce00-0000-4000-8000-000000000961
+  guid: 0ff1ce00-0000-4000-8000-000000000945
   transform:
     location:
     - 9.5
@@ -42053,7 +41465,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T88-73
-  guid: 0ff1ce00-0000-4000-8000-000000000962
+  guid: 0ff1ce00-0000-4000-8000-000000000946
   transform:
     location:
     - 88.5
@@ -42067,7 +41479,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T10-74
-  guid: 0ff1ce00-0000-4000-8000-000000000963
+  guid: 0ff1ce00-0000-4000-8000-000000000947
   transform:
     location:
     - 10.5
@@ -42081,7 +41493,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T11-74
-  guid: 0ff1ce00-0000-4000-8000-000000000964
+  guid: 0ff1ce00-0000-4000-8000-000000000948
   transform:
     location:
     - 11.5
@@ -42095,7 +41507,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T87-74
-  guid: 0ff1ce00-0000-4000-8000-000000000965
+  guid: 0ff1ce00-0000-4000-8000-000000000949
   transform:
     location:
     - 87.5
@@ -42109,7 +41521,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T90-74
-  guid: 0ff1ce00-0000-4000-8000-000000000966
+  guid: 0ff1ce00-0000-4000-8000-00000000094a
   transform:
     location:
     - 90.5
@@ -42123,7 +41535,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T67-75
-  guid: 0ff1ce00-0000-4000-8000-000000000967
+  guid: 0ff1ce00-0000-4000-8000-00000000094b
   transform:
     location:
     - 67.5
@@ -42137,7 +41549,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T70-75
-  guid: 0ff1ce00-0000-4000-8000-000000000968
+  guid: 0ff1ce00-0000-4000-8000-00000000094c
   transform:
     location:
     - 70.5
@@ -42151,7 +41563,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T71-75
-  guid: 0ff1ce00-0000-4000-8000-000000000969
+  guid: 0ff1ce00-0000-4000-8000-00000000094d
   transform:
     location:
     - 71.5
@@ -42165,7 +41577,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T18-76
-  guid: 0ff1ce00-0000-4000-8000-00000000096a
+  guid: 0ff1ce00-0000-4000-8000-00000000094e
   transform:
     location:
     - 18.5
@@ -42179,7 +41591,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T19-76
-  guid: 0ff1ce00-0000-4000-8000-00000000096b
+  guid: 0ff1ce00-0000-4000-8000-00000000094f
   transform:
     location:
     - 19.5
@@ -42193,7 +41605,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T27-76
-  guid: 0ff1ce00-0000-4000-8000-00000000096c
+  guid: 0ff1ce00-0000-4000-8000-000000000950
   transform:
     location:
     - 27.5
@@ -42207,7 +41619,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T39-76
-  guid: 0ff1ce00-0000-4000-8000-00000000096d
+  guid: 0ff1ce00-0000-4000-8000-000000000951
   transform:
     location:
     - 39.5
@@ -42221,7 +41633,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T74-76
-  guid: 0ff1ce00-0000-4000-8000-00000000096e
+  guid: 0ff1ce00-0000-4000-8000-000000000952
   transform:
     location:
     - 74.5
@@ -42235,7 +41647,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T78-76
-  guid: 0ff1ce00-0000-4000-8000-00000000096f
+  guid: 0ff1ce00-0000-4000-8000-000000000953
   transform:
     location:
     - 78.5
@@ -42249,7 +41661,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T81-76
-  guid: 0ff1ce00-0000-4000-8000-000000000970
+  guid: 0ff1ce00-0000-4000-8000-000000000954
   transform:
     location:
     - 81.5
@@ -42263,7 +41675,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T87-76
-  guid: 0ff1ce00-0000-4000-8000-000000000971
+  guid: 0ff1ce00-0000-4000-8000-000000000955
   transform:
     location:
     - 87.5
@@ -42277,7 +41689,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T89-76
-  guid: 0ff1ce00-0000-4000-8000-000000000972
+  guid: 0ff1ce00-0000-4000-8000-000000000956
   transform:
     location:
     - 89.5
@@ -42291,7 +41703,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T42-77
-  guid: 0ff1ce00-0000-4000-8000-000000000973
+  guid: 0ff1ce00-0000-4000-8000-000000000957
   transform:
     location:
     - 42.5
@@ -42305,7 +41717,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T44-77
-  guid: 0ff1ce00-0000-4000-8000-000000000974
+  guid: 0ff1ce00-0000-4000-8000-000000000958
   transform:
     location:
     - 44.5
@@ -42319,7 +41731,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T62-77
-  guid: 0ff1ce00-0000-4000-8000-000000000975
+  guid: 0ff1ce00-0000-4000-8000-000000000959
   transform:
     location:
     - 62.5
@@ -42333,7 +41745,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T66-77
-  guid: 0ff1ce00-0000-4000-8000-000000000976
+  guid: 0ff1ce00-0000-4000-8000-00000000095a
   transform:
     location:
     - 66.5
@@ -42347,7 +41759,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T71-77
-  guid: 0ff1ce00-0000-4000-8000-000000000977
+  guid: 0ff1ce00-0000-4000-8000-00000000095b
   transform:
     location:
     - 71.5
@@ -42361,7 +41773,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T73-77
-  guid: 0ff1ce00-0000-4000-8000-000000000978
+  guid: 0ff1ce00-0000-4000-8000-00000000095c
   transform:
     location:
     - 73.5
@@ -42375,7 +41787,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T22-78
-  guid: 0ff1ce00-0000-4000-8000-000000000979
+  guid: 0ff1ce00-0000-4000-8000-00000000095d
   transform:
     location:
     - 22.5
@@ -42389,7 +41801,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T27-78
-  guid: 0ff1ce00-0000-4000-8000-00000000097a
+  guid: 0ff1ce00-0000-4000-8000-00000000095e
   transform:
     location:
     - 27.5
@@ -42403,7 +41815,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T28-78
-  guid: 0ff1ce00-0000-4000-8000-00000000097b
+  guid: 0ff1ce00-0000-4000-8000-00000000095f
   transform:
     location:
     - 28.5
@@ -42417,7 +41829,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T29-78
-  guid: 0ff1ce00-0000-4000-8000-00000000097c
+  guid: 0ff1ce00-0000-4000-8000-000000000960
   transform:
     location:
     - 29.5
@@ -42431,7 +41843,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T33-78
-  guid: 0ff1ce00-0000-4000-8000-00000000097d
+  guid: 0ff1ce00-0000-4000-8000-000000000961
   transform:
     location:
     - 33.5
@@ -42445,7 +41857,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T36-78
-  guid: 0ff1ce00-0000-4000-8000-00000000097e
+  guid: 0ff1ce00-0000-4000-8000-000000000962
   transform:
     location:
     - 36.5
@@ -42459,7 +41871,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T38-78
-  guid: 0ff1ce00-0000-4000-8000-00000000097f
+  guid: 0ff1ce00-0000-4000-8000-000000000963
   transform:
     location:
     - 38.5
@@ -42473,7 +41885,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T45-78
-  guid: 0ff1ce00-0000-4000-8000-000000000980
+  guid: 0ff1ce00-0000-4000-8000-000000000964
   transform:
     location:
     - 45.5
@@ -42487,7 +41899,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T55-78
-  guid: 0ff1ce00-0000-4000-8000-000000000981
+  guid: 0ff1ce00-0000-4000-8000-000000000965
   transform:
     location:
     - 55.5
@@ -42501,7 +41913,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T33-79
-  guid: 0ff1ce00-0000-4000-8000-000000000982
+  guid: 0ff1ce00-0000-4000-8000-000000000966
   transform:
     location:
     - 33.5
@@ -42515,7 +41927,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T40-79
-  guid: 0ff1ce00-0000-4000-8000-000000000983
+  guid: 0ff1ce00-0000-4000-8000-000000000967
   transform:
     location:
     - 40.5
@@ -42529,7 +41941,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T59-79
-  guid: 0ff1ce00-0000-4000-8000-000000000984
+  guid: 0ff1ce00-0000-4000-8000-000000000968
   transform:
     location:
     - 59.5
@@ -42543,7 +41955,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T35-80
-  guid: 0ff1ce00-0000-4000-8000-000000000985
+  guid: 0ff1ce00-0000-4000-8000-000000000969
   transform:
     location:
     - 35.5
@@ -42557,7 +41969,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T36-80
-  guid: 0ff1ce00-0000-4000-8000-000000000986
+  guid: 0ff1ce00-0000-4000-8000-00000000096a
   transform:
     location:
     - 36.5
@@ -42571,7 +41983,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T40-80
-  guid: 0ff1ce00-0000-4000-8000-000000000987
+  guid: 0ff1ce00-0000-4000-8000-00000000096b
   transform:
     location:
     - 40.5
@@ -42585,7 +41997,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T41-80
-  guid: 0ff1ce00-0000-4000-8000-000000000988
+  guid: 0ff1ce00-0000-4000-8000-00000000096c
   transform:
     location:
     - 41.5
@@ -42599,7 +42011,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T44-80
-  guid: 0ff1ce00-0000-4000-8000-000000000989
+  guid: 0ff1ce00-0000-4000-8000-00000000096d
   transform:
     location:
     - 44.5
@@ -42613,7 +42025,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T58-80
-  guid: 0ff1ce00-0000-4000-8000-00000000098a
+  guid: 0ff1ce00-0000-4000-8000-00000000096e
   transform:
     location:
     - 58.5
@@ -42627,7 +42039,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T47-81
-  guid: 0ff1ce00-0000-4000-8000-00000000098b
+  guid: 0ff1ce00-0000-4000-8000-00000000096f
   transform:
     location:
     - 47.5
@@ -42641,7 +42053,7 @@ nodes:
     kind: mesh-asset
     asset: models/palm-tree.glb
 - name: T52-82
-  guid: 0ff1ce00-0000-4000-8000-00000000098c
+  guid: 0ff1ce00-0000-4000-8000-000000000970
   transform:
     location:
     - 52.5

@@ -3813,7 +3813,7 @@ assets:
   source: the base pack (tools/clawt-office-genworld.c)
   license: CC0-1.0
 - path: office.rlevel
-  sha256: 630e348397d8534149ea83e65ac7a0c6472370bcf45157cd33c56e929b7dc92a
+  sha256: a9bf21726fcbb703efe0c85166bf892820ab1483807424d539d997df5e8a8da8
   source: the base pack's level with Meshy models and its building in the new tiles'
     colours, by clawt_office_restyle_level() and _level_colors()
   license: CC-BY-4.0

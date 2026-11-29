@@ -43,6 +43,7 @@ static void match_skeleton_units(Model *model);
 
 #define WALK_PIXELS_PER_SECOND (150.0f)
 #define ARRIVED_PIXELS         (0.6f)
+#define WALK_APART_PIXELS      (22.0f)
 #define BODY_RADIUS            (9.0f)
 #define PERSON_SCALE           (1.7f)
 /*
@@ -1749,6 +1750,77 @@ match_skeleton_units(Model *model)
     }
 }
 
+/*
+ * Two people walking one line are drawn one inside the other.  Everybody
+ * new comes in at the same door and a call's pair walk to booths side by
+ * side, so the first thing a call looked like, in 2D and in 3D, was one
+ * body with two name plates.  A walker closer than WALK_APART_PIXELS to
+ * anybody is eased off sideways -- the pair split by id, so the same two
+ * always pass the same way round -- and the push fades out over the last
+ * stretch, so nobody is kept from a seat that is next to somebody else's.
+ * Only walkers move: somebody seated is never shoved off their chair.
+ */
+static void
+keep_walkers_apart(ClawtOfficeScene *self, gfloat delta)
+{
+    g_autoptr(GList) actors = g_hash_table_get_values(self->actors);
+    GList *l;
+    GList *m;
+
+    for (l = actors; l != NULL; l = l->next) {
+        Actor *a = l->data;
+        gfloat to_x = a->tx - a->x;
+        gfloat to_y = a->ty - a->y;
+        gfloat to_seat = sqrtf(to_x * to_x + to_y * to_y);
+        gfloat push_x = 0.0f;
+        gfloat push_y = 0.0f;
+        gfloat ease;
+        gfloat push;
+
+        if (to_seat <= ARRIVED_PIXELS || a->leaving)
+            continue;
+        for (m = actors; m != NULL; m = m->next) {
+            Actor *b = m->data;
+            gfloat dx;
+            gfloat dy;
+            gfloat d;
+
+            if (b == a)
+                continue;
+            dx = a->x - b->x;
+            dy = a->y - b->y;
+            d = sqrtf(dx * dx + dy * dy);
+            if (d >= WALK_APART_PIXELS)
+                continue;
+            if (d < 0.01f) {
+                /* on the same spot: sideways from the way a is going */
+                gfloat side = g_strcmp0(a->id, b->id) < 0 ? 1.0f : -1.0f;
+
+                dx = -to_y / to_seat * side;
+                dy = to_x / to_seat * side;
+                d = 1.0f;
+            } else {
+                dx /= d;
+                dy /= d;
+            }
+            push_x += dx * (WALK_APART_PIXELS - MIN(d, WALK_APART_PIXELS));
+            push_y += dy * (WALK_APART_PIXELS - MIN(d, WALK_APART_PIXELS));
+        }
+        if (push_x == 0.0f && push_y == 0.0f)
+            continue;
+        /* no push at all over the last WALK_APART_PIXELS to the seat */
+        ease = MIN(1.0f, to_seat / WALK_APART_PIXELS);
+        push = sqrtf(push_x * push_x + push_y * push_y);
+        /* at most half the walking speed, so the walk still gets there */
+        if (push > WALK_PIXELS_PER_SECOND * 0.5f * delta) {
+            push_x *= WALK_PIXELS_PER_SECOND * 0.5f * delta / push;
+            push_y *= WALK_PIXELS_PER_SECOND * 0.5f * delta / push;
+        }
+        a->x += push_x * ease;
+        a->y += push_y * ease;
+    }
+}
+
 gboolean
 clawt_office_scene_update(ClawtOfficeScene *self, gfloat delta)
 {
@@ -1809,6 +1881,9 @@ clawt_office_scene_update(ClawtOfficeScene *self, gfloat delta)
         if (lrg_world_widget_is_shown(LRG_WORLD_WIDGET(a->mark)))
             moving = TRUE;
     }
+    /* an adapter's path-finding owns its people's positions */
+    if (self->adapter == NULL)
+        keep_walkers_apart(self, delta);
     for (i = 0; i < gone->len; i++) {
         gpointer handle = NULL;
         const gchar *id = g_ptr_array_index(gone, i);

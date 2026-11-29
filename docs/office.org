@@ -364,7 +364,7 @@ A pack can name a world adapter -- code that owns its world and walks people thr
 
 *** What it does not do yet
 
-- People walk in a straight line to their seat in the office's own drawing: the shipped maps carry no collision layer.  A pack with walls should use the [[file:office-adapters.org::#tiled][=tiled= adapter]], which paths round them.
+- People walk in a straight line to their seat in the office's own drawing: the shipped maps carry no collision layer.  A pack with walls should use the [[file:office-adapters.org::#tiled][=tiled= adapter]], which paths round them.  Two walkers closer than about two thirds of a tile ease apart sideways, always the same way round for the same pair, and the push fades out on the last stretch so nobody is kept from a seat beside somebody else's; a seated person is never moved.  Without it everybody arriving through one door, and a call's two people walking to neighbouring booths, were drawn one inside the other.  An adapter's path-finding owns its people's positions, so this applies only without one.
 
 ** Who keeps it
 :PROPERTIES:
