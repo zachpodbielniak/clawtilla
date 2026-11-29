@@ -452,6 +452,16 @@ test_stale_list_keeps_picture(void)
 static gpointer
 reclaim_feed(ClawtOfficeFeed *dangling)
 {
+#if defined(__SANITIZE_ADDRESS__)
+    /*
+     * ASan quarantines what is freed, so no allocation here can land on
+     * the feed's old block, and asserting one did failed every ASan run.
+     * It needs no poison: a callback that reads or writes the freed
+     * feed is a heap-use-after-free that ASan aborts on by itself.
+     */
+    (void)dangling;
+    return NULL;
+#else
     gpointer slots[32];
     guint n = 0;
     guint i;
@@ -470,6 +480,7 @@ reclaim_feed(ClawtOfficeFeed *dangling)
             g_free(slots[i]);
     }
     return found;
+#endif
 }
 
 static void
@@ -526,12 +537,15 @@ decode_inflight(FeedFixture *fixture)
 static void
 assert_poison_held(gpointer block, gint portraits_before, FeedFixture *fixture)
 {
-    guint *counter = (guint *)((guint8 *)block +
-                               offsetof(struct _ClawtOfficeFeed, portraits_inflight));
-
-    g_assert_cmpuint(*counter, ==, 0xA5A5A5A5u);
     g_assert_cmpint(fixture->portraits, ==, portraits_before);
-    g_free(block);
+    /* NULL under ASan, which watched the freed block itself */
+    if (block != NULL) {
+        guint *counter = (guint *)((guint8 *)block +
+                                   offsetof(struct _ClawtOfficeFeed, portraits_inflight));
+
+        g_assert_cmpuint(*counter, ==, 0xA5A5A5A5u);
+        g_free(block);
+    }
 }
 
 /* The agent.avatar reply is queued and the feed is already gone. */
