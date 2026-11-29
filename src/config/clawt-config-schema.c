@@ -2860,12 +2860,14 @@ static const ClawtSchemaEntry schema[] = {
   "computed, and every client's Office page says how to turn it on.\n"
   "Takes effect on the next reload.", "0.56.0" },
 
-{ "office.world", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, "modern-office", NULL,
+{ "office.world", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, "modern-office-hd", NULL,
   "Which world pack to draw: a directory name under one of the world\n"
   "directories (office.world_dirs, <state_dir>/office/worlds, then the\n"
-  "shipped data/office/worlds). Three ship: modern-office, cozy-town\n"
-  "and tropical-island. `clawtilla office worlds` lists what is available. See\n"
-  "docs/office-world-packs.org.", "0.56.0" },
+  "shipped data/office/worlds). Six ship: modern-office-hd, cozy-town-hd\n"
+  "and tropical-island-hd, drawn by PixelLab and Meshy (CC-BY-4.0), and\n"
+  "modern-office, cozy-town and tropical-island, drawn from primitives\n"
+  "(CC0). The default was modern-office until 0.78.0. `clawtilla office\n"
+  "worlds` lists what is available. See docs/office-world-packs.org.", "0.56.0" },
 
 { "office.renderer", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, "auto", NULL,
   "How a renderer should draw the world: `2d`, `3d`, or `auto` -- 3D\n"

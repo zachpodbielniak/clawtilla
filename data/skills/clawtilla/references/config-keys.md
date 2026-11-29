@@ -420,7 +420,7 @@ see security.md).
 |---|---|---|---|---|
 | `office` | section |  |  | The office: the fleet drawn as people in a building. |
 | `office.enabled` | boolean | `false` |  | Whether the daemon keeps the office: the presence fold, the office.presence events and the office.* requests. |
-| `office.world` | string | `modern-office` |  | Which world pack to draw: a directory name under one of the world directories (office.world_dirs, <state_dir>/office/worlds, then the shipped data/office/worlds). |
+| `office.world` | string | `modern-office-hd` |  | Which world pack to draw: a directory name under one of the world directories (office.world_dirs, <state_dir>/office/worlds, then the shipped data/office/worlds). |
 | `office.renderer` | string | `auto` |  | How a renderer should draw the world: `2d`, `3d`, or `auto` -- 3D when the pack has a level, otherwise 2D. |
 | `office.world_dirs` | list of strings |  |  | Extra directories holding world packs, searched before the daemon's own and the shipped ones, so your copy of a pack replaces theirs. |
 | `office.stale_seconds` | integer | `600` |  | How long a turn that was never seen to end is believed. |

@@ -40,9 +40,12 @@ typedef struct _ClawtOfficeFeed ClawtOfficeFeed;
  *   straight RGBA, @size on a side, valid only for this call (the host
  *   copies it); %NULL @rgba drops a picture the host is holding.  @etag
  *   is the bytes' tag, or %NULL when clearing.  May be %NULL
+ * @body: a default body's files are cached under @dir at the paths @body
+ *   names (`office.characters`' `bodies`, fetched with `body: true`);
+ *   @id is the body's id.  May be %NULL
  *
  * What the feed tells its host.  Called on the host's main context.
- * @look and @portrait were added at the end so a host that still
+ * @look, @portrait and @body were added at the end so a host that still
  * initialises the struct by position keeps them %NULL.
  */
 typedef struct {
@@ -57,6 +60,7 @@ typedef struct {
                  gboolean has_avatar, gpointer user_data);
     void (*portrait)(const gchar *id, const guint8 *rgba, gint size,
                      const gchar *etag, gpointer user_data);
+    void (*body)(const gchar *id, const gchar *dir, JsonObject *body, gpointer user_data);
 } ClawtOfficeFeedFuncs;
 
 /**

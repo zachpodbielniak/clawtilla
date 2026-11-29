@@ -151,7 +151,8 @@ clawtilla office use neon
 #+end_src
 
 - *Tiles (on by default; =--no-2d= turns them off)*: every tile kind the base map uses is redrawn by PixelLab at the map's tile size, *starting from the base pack's own tile* (=init_image=, cut from the base sheet by ~clawt_office_restyle_cut()~) -- floors and walls as flat seamless textures, furniture as one object on a transparent background, each prompt saying what the tile must not contain -- and painted into its *own slot* of a new ~tiles.png~, so ~map.tmj~ is copied unchanged.  Pixel art is scaled with nearest-neighbour, so it stays pixels.  Needs cairo (=POPPLER=1=); without it a restyle asks for =--3d= alone.  The first live restyle drew from the tile's name alone, with a style that itself said "office", and PixelLab drew a little office -- desk, window, plants -- into nearly every slot; the starting picture and the "only this one object" wording are what keep a carpet a carpet.
-- *Models (=--3d=)*: every furniture kind the 3D level draws as one node -- =T<x>-<y>=, the cell the map says it is in -- is made by Meshy (=text-to-3d=, =meshy-6-lite= with a texture, about 3000 polygons, origin at the bottom, real-world size) as =models/<kind>.glb=, and every node of that kind becomes ~kind: mesh-asset~ pointing at it, stood on the floor at unit scale.  Walls (thatch ones too), glass and doors are the building, not furniture: each wall cell is its own node, so a model would repeat cell by cell; they keep their primitives and are redrawn as tiles only.  A kind drawn from several nodes (a phone booth's back, sides and roof) keeps them too.
+- *Models (=--3d=)*: every furniture kind the 3D level draws as one node -- =T<x>-<y>=, the cell the map says it is in -- is made by Meshy (=text-to-3d=, =meshy-6-lite= with a texture, about 3000 polygons, origin at the bottom, real-world size) as =models/<kind>.glb=, and every node of that kind becomes ~kind: mesh-asset~ pointing at it, stood on the floor.  The model is *fitted to its cell* (=clawt_office_restyle_fit_scale()=, from its size as the GLB's own POSITION bounds give it, =clawt_office_restyle_model_size()=): one wider than =CLAWT_OFFICE_RESTYLE_MAX_SPAN= (1.6 tiles) is scaled down to it, one under half the primitive the base drew there is scaled up to most of it, and anything between is left at its own size.  A generator's /real-world size/ is a guess: the first hd packs had a 20 m palm roofing the island, a 14 cm pot and a 6 m lab bench.  Walls (thatch ones too), glass and doors are the building, not furniture: each wall cell is its own node, so a model would repeat cell by cell; they keep their primitives and are redrawn as tiles only.  A kind drawn from several nodes (a phone booth's back, sides and roof) keeps them too.
+- *The building takes the new colours*: the floors, walls, glass and doors a restyle keeps as primitives are painted the colour their new tile uses most (=clawt_office_restyle_tile_color()=, =clawt_office_restyle_level_colors()=) -- =Ground= the map's corner cell, each =Floor-<room>= the floor tile under its middle, each primitive =T<x>-<y>= its own cell -- so the 3D view is the same place as the 2D one rather than the base's grey building full of new furniture.  The most used colour, not the average: a tile drawn to a palette averages to a colour the palette never had.  Alpha is kept, so glass stays glass.
 - *Names*: what each tile is comes from the base manifest's =tiles:= list -- one name per gid, from 1 -- which ~make office-worlds~ writes from the same enum that draws them.  A pack without one is refused, naming why; add the list to a hand-made pack to make it restylable.
 - *One card first*: how many tiles (PixelLab prices each when it is done) and how many models with their total in Meshy credits.  Nothing is drawn or spent before approve.  The id is =office-generate-restyle-<name>:<short id>=.
 - *Kept as it is made*: each tile and model is written to =<state_dir>/office/restyle/<name>/parts/= the moment it arrives.  A step that fails is listed and the rest carry on; asking again for the same name -- after a restart, a refusal or a removed pack -- says how many parts are already made and buys only the rest.
@@ -163,7 +164,7 @@ clawtilla office use neon
 :CUSTOM_ID: characters
 :END:
 
-A participant is drawn as a body in its agent's colour with its generated face (or picture) as the head.  Per-agent characters made by the custodial team's asset steward live in =<state_dir>/office/characters/<agent>/= and are used when present; see [[file:office.org][office.org]].
+A participant is drawn in one of the eight *default bodies* clawtilla ships (=data/office/characters/default-1= to =default-8=), the one whose =palette= is nearest its agent's colour, with its face (or picture) on the body's =head=.  A body is a character like any other -- ~character.yaml~, a sheet and a rigged model -- with two more keys: =palette: "#rrggbb"=, the outfit's colour the pick compares, and =head: [x, y, r]=, the head's centre and radius in the sheet's frame, where the face is drawn.  Per-agent characters made by the custodial team's asset steward live in =<state_dir>/office/characters/<agent>/= and *always win* over a body; see [[file:office.org::#bodies][office.org]].
 
 ** Licensing and provenance
 :PROPERTIES:
@@ -180,3 +181,31 @@ A participant is drawn as a body in its agent's colour with its generated face (
 :END:
 
 =modern-office=, =cozy-town= and =tropical-island= are drawn entirely by =tools/clawt-office-genworld.c= -- the tiles with cairo, the 3D level from primitives -- so they are CC0 and nothing is downloaded.  ~make office-worlds~ redraws them (it needs =cairo-devel= and =json-glib-devel=; a normal build does not); the output is deterministic, so the sha256 sums in their manifests only change when the drawing does.  The program is also the worked example of describing a world as rooms: a floor, a wall style, the zone the room is and its furniture, with the seats coming from the furniture.  The island adds a /landscape/ drawn before the rooms -- sea, shallows, beach and a jungle of grass, from one superellipse with a wobble in its radius -- and the program refuses to write a room that reaches the sea, except the pier, which is the entrance and runs out over the water.  Its thatch walls are structure to a restyle, like walls, glass and doors: a model per wall cell would be a wall of separate objects.
+
+*** The hd packs
+:PROPERTIES:
+:CUSTOM_ID: hd
+:END:
+
+=modern-office-hd= (the default =office.world=), =cozy-town-hd= and =tropical-island-hd= are the three base packs restyled -- the same ~map.tmj~, zones, seats and anchors, so a fleet moved from one to the other sits in the same places -- with tiles drawn by PixelLab and furniture modelled by Meshy:
+
+| Pack | Style | Tiles | Models |
+|------+-------+-------+--------|
+| =modern-office-hd= | sleek glass and steel, neon accents | PixelLab, palette-forced, each from its base tile | 16 |
+| =cozy-town-hd= | a warm storybook village | the same | 15 |
+| =tropical-island-hd= | a vivid tropical resort | the same | 15 |
+
+Floors and walls were drawn as one seamless set per world (=create_tiles_pro=); furniture one tile at a time (=create_image_pixflux=, 32 px, transparent, the base tile as the starting picture -- or none, recorded as =init_image: none=, where the base tile kept dragging a blob back in).  Models are =meshy-6-lite= text-to-3d with a texture, about 3000 polygons, origin at the bottom, their textures re-encoded to 512 px JPEG so a pack stays under 4 MB.  Walls, glass, doors and many-node kinds stay primitives, painted the new tiles' colours.  The art is *CC-BY-4.0*; each pack's ~provenance.yaml~ names the job and prompt that made every tile and model, and the manifest's =assets:= carries each file's sha256, source and licence.
+
+They are assembled by =tools/clawt-office-hdpack.c= (~make office-hdpack~), the same library calls a daemon restyle uses -- =clawt_office_restyle_tiles()=, =_level()=, =_level_colors()=, =_manifest()= -- from parts made by hand through the PixelLab and Meshy MCP servers rather than through =office.asset_api=:
+
+#+begin_src bash
+make office-hdpack
+build/release/clawt-office-hdpack kinds data/office/worlds/modern-office        # what to draw
+build/release/clawt-office-hdpack cut data/office/worlds/modern-office work/cut 128   # starting pictures
+# work/tiles/<gid>.png, work/models/<kind>.glb, work/provenance.yaml, then:
+build/release/clawt-office-hdpack assemble data/office/worlds/modern-office work \
+    data/office/worlds/modern-office-hd "Modern office (hd)" "sleek glass, neon accents"
+#+end_src
+
+=assemble= refuses to write a pack that does not then load with every checksum holding.  =body FRAMES OUT PALETTE= makes a default body from a PixelLab character's frames and a rigged Meshy model: it composes the idle and four walk rows with =clawt_office_sheet_compose()=, finds the head in the south-facing frame (its blank grey skin, scanned from the top to the row where it stops widening -- grey only, so a hood is not taken for the head), and writes ~character.yaml~ with the palette, the head and every checksum.

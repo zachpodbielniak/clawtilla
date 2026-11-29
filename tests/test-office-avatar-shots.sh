@@ -147,14 +147,15 @@ WAYLAND_DISPLAY=no-wayland-here
 export WAYLAND_DISPLAY
 unset XDG_SESSION_TYPE
 
-# Fit, not 2x: a 2x view is the middle of the map and the simulated
-# seats (the booths) sit just outside it, so the pictures never land
-# in the frame.  Fit keeps both of them in view wherever they are
-# still walking from the door.  The window is large enough that a
-# fitted head is tens of pixels across, so the flat portrait colour
-# survives the smooth scale as a solid patch.
-if ! "${OFFICE}" --socket "${RUN}/d.sock" --simulate --2d --zoom fit --usage off \
-	--width 2200 --height 2000 --frames 450 \
+# 2x following green, not Fit: the 200-seat maps made a fitted head a
+# few pixels across, and green's name plate then covered half of its
+# portrait (56 pixels against red's 110).  Red and green sit side by
+# side wherever they are walking, so following one keeps both in a
+# frame where each head is a solid patch of its portrait colour.
+# 1200 frames, not 450: under ASan the walk from the door is slower
+# and at 450 the two were still in the same lane, green drawn over red.
+if ! "${OFFICE}" --socket "${RUN}/d.sock" --simulate --2d --zoom 2x --focus green --usage off \
+	--width 2200 --height 2000 --frames 1200 \
 	--screenshot "${RUN}/avatars.png" > "${RUN}/office.log" 2>&1
 then
 	echo "test-office-avatar-shots: FAIL clawtilla-office"

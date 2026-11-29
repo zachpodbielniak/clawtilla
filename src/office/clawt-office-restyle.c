@@ -532,6 +532,139 @@ clawt_office_restyle_cut(
 #endif
 }
 
+/* ── A model's size ─────────────────────────────────────────────── */
+
+gboolean
+clawt_office_restyle_model_size(
+	GBytes   *glb,
+	gdouble  *width,
+	gdouble  *height,
+	gdouble  *depth,
+	GError  **error
+){
+	const guint8 *data;
+	gsize length = 0;
+	guint32 json_length;
+	g_autoptr(JsonNode) root = NULL;
+	JsonObject *gltf;
+	JsonArray *meshes;
+	JsonArray *accessors;
+	gdouble lo[3] = { G_MAXDOUBLE, G_MAXDOUBLE, G_MAXDOUBLE };
+	gdouble hi[3] = { -G_MAXDOUBLE, -G_MAXDOUBLE, -G_MAXDOUBLE };
+	gboolean any = FALSE;
+	guint m;
+
+	g_return_val_if_fail(glb != NULL, FALSE);
+
+	/* a GLB: "glTF", version, length, then the JSON chunk first */
+	data = g_bytes_get_data(glb, &length);
+	if (length < 20 || memcmp(data, "glTF", 4) != 0 ||
+	    memcmp(data + 16, "JSON", 4) != 0) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the model is not a binary glTF (.glb)");
+		return FALSE;
+	}
+	json_length = (guint32)data[12] | ((guint32)data[13] << 8) |
+	              ((guint32)data[14] << 16) | ((guint32)data[15] << 24);
+	if ((gsize)json_length > length - 20) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the model's JSON chunk runs past its end");
+		return FALSE;
+	}
+	{
+		g_autofree gchar *text = g_strndup((const gchar *)data + 20, json_length);
+
+		root = json_from_string(text, error);
+	}
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
+		if (error != NULL && *error == NULL)
+			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			                    "the model's JSON chunk is not an object");
+		return FALSE;
+	}
+	gltf = json_node_get_object(root);
+	meshes = json_object_has_member(gltf, "meshes")
+		? json_object_get_array_member(gltf, "meshes") : NULL;
+	accessors = json_object_has_member(gltf, "accessors")
+		? json_object_get_array_member(gltf, "accessors") : NULL;
+
+	/*
+	 * Every primitive's POSITION bounds, which glTF requires an exporter
+	 * to write: the size without reading a single vertex.  Node
+	 * transforms are not applied -- a generator's furniture has none,
+	 * and a rigged character is measured by the renderer instead.
+	 */
+	for (m = 0; meshes != NULL && accessors != NULL && m < json_array_get_length(meshes); m++) {
+		JsonObject *mesh = json_array_get_object_element(meshes, m);
+		JsonArray *prims = mesh != NULL && json_object_has_member(mesh, "primitives")
+			? json_object_get_array_member(mesh, "primitives") : NULL;
+		guint p;
+
+		for (p = 0; prims != NULL && p < json_array_get_length(prims); p++) {
+			JsonObject *prim = json_array_get_object_element(prims, p);
+			JsonObject *attrs = prim != NULL && json_object_has_member(prim, "attributes")
+				? json_object_get_object_member(prim, "attributes") : NULL;
+			JsonObject *acc;
+			JsonArray *amin;
+			JsonArray *amax;
+			gint64 index;
+			guint k;
+
+			if (attrs == NULL || !json_object_has_member(attrs, "POSITION"))
+				continue;
+			index = json_object_get_int_member(attrs, "POSITION");
+			if (index < 0 || (guint)index >= json_array_get_length(accessors))
+				continue;
+			acc = json_array_get_object_element(accessors, (guint)index);
+			amin = acc != NULL && json_object_has_member(acc, "min")
+				? json_object_get_array_member(acc, "min") : NULL;
+			amax = acc != NULL && json_object_has_member(acc, "max")
+				? json_object_get_array_member(acc, "max") : NULL;
+			if (amin == NULL || amax == NULL || json_array_get_length(amin) != 3 ||
+			    json_array_get_length(amax) != 3)
+				continue;
+			for (k = 0; k < 3; k++) {
+				lo[k] = MIN(lo[k], json_array_get_double_element(amin, k));
+				hi[k] = MAX(hi[k], json_array_get_double_element(amax, k));
+			}
+			any = TRUE;
+		}
+	}
+	if (!any) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the model has no positions with bounds");
+		return FALSE;
+	}
+	*width = hi[0] - lo[0];
+	*height = hi[1] - lo[1];
+	*depth = hi[2] - lo[2];
+	return TRUE;
+}
+
+gdouble
+clawt_office_restyle_fit_scale(
+	gdouble width,
+	gdouble depth,
+	gdouble base_span
+){
+	gdouble span = MAX(width, depth);
+
+	if (!(span > 0.0))
+		return 1.0;
+	/*
+	 * A generator's "real-world size" is a guess, and it guesses wrong
+	 * both ways: a 20 m palm and a 6 m lab bench, planted one a cell,
+	 * roofed the island over; a 0.36 m desk and a 0.14 m flower pot all
+	 * but vanished.  Furniture stands in one cell, so its wider side is
+	 * held between half the base primitive's and a little over a cell.
+	 */
+	if (span > CLAWT_OFFICE_RESTYLE_MAX_SPAN)
+		return CLAWT_OFFICE_RESTYLE_MAX_SPAN / span;
+	if (base_span > 0.0 && span < base_span * 0.5)
+		return base_span * 0.8 / span;
+	return 1.0;
+}
+
 /* ── The level ───────────────────────────────────────────────────── */
 
 gchar *
@@ -558,6 +691,8 @@ clawt_office_restyle_level(
 		JsonObject *node = json_array_get_object_element(nodes, i);
 		g_autofree gchar *gid = NULL;
 		const gchar *asset;
+		JsonArray *size;
+		gdouble fit;
 		JsonObject *visual;
 		JsonObject *transform;
 		gint x = 0;
@@ -570,9 +705,37 @@ clawt_office_restyle_level(
 			continue;
 
 		gid = g_strdup_printf("%u", gid_for_cell(&map, x, y));
-		asset = json_object_get_string_member_with_default(models, gid, NULL);
+		if (!json_object_has_member(models, gid))
+			continue;
+		/* a path, or {asset, size: [w, h, d]} to fit it to this node */
+		size = NULL;
+		if (JSON_NODE_HOLDS_OBJECT(json_object_get_member(models, gid))) {
+			JsonObject *spec = json_object_get_object_member(models, gid);
+
+			asset = json_object_get_string_member_with_default(spec, "asset", NULL);
+			size = json_object_has_member(spec, "size")
+				? json_object_get_array_member(spec, "size") : NULL;
+		} else {
+			asset = json_object_get_string_member_with_default(models, gid, NULL);
+		}
 		if (asset == NULL)
 			continue;
+
+		/* what the base drew here, before the node is replaced */
+		fit = 1.0;
+		if (size != NULL && json_array_get_length(size) == 3 &&
+		    json_object_has_member(node, "transform")) {
+			JsonObject *t = json_object_get_object_member(node, "transform");
+			JsonArray *was = t != NULL && json_object_has_member(t, "scale")
+				? json_object_get_array_member(t, "scale") : NULL;
+			gdouble base_span = was != NULL && json_array_get_length(was) == 3
+				? MAX(json_array_get_double_element(was, 0),
+				      json_array_get_double_element(was, 2)) : 1.0;
+
+			fit = clawt_office_restyle_fit_scale(json_array_get_double_element(size, 0),
+			                                     json_array_get_double_element(size, 2),
+			                                     base_span);
+		}
 
 		visual = json_object_new();
 		json_object_set_string_member(visual, "kind", "mesh-asset");
@@ -598,11 +761,212 @@ clawt_office_restyle_level(
 					json_object_set_array_member(transform, "location", grounded);
 				}
 			}
-			json_array_add_double_element(scale, 1.0);
-			json_array_add_double_element(scale, 1.0);
-			json_array_add_double_element(scale, 1.0);
+			json_array_add_double_element(scale, fit);
+			json_array_add_double_element(scale, fit);
+			json_array_add_double_element(scale, fit);
 			json_object_set_array_member(transform, "scale", scale);
 		}
+	}
+
+	return json_to_yaml(level, error);
+}
+
+/* ── The level's colours ─────────────────────────────────────────── */
+
+gboolean
+clawt_office_restyle_tile_color(
+	GBytes   *png,
+	guint32  *rgb,
+	GError  **error
+){
+#ifdef CLAWT_HAVE_POPPLER
+	g_autoptr(GHashTable) counts = NULL;
+	cairo_surface_t *art;
+	const guchar *data;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint best = 0;
+	guint32 pick = 0;
+	gint stride;
+	gint w;
+	gint h;
+	gint x;
+	gint y;
+
+	g_return_val_if_fail(png != NULL && rgb != NULL, FALSE);
+
+	art = surface_from(png);
+	if (art == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the tile is not a PNG");
+		return FALSE;
+	}
+
+	/*
+	 * The colour used most, not the average: a tile drawn to a palette
+	 * averages to a mud no palette holds -- the neon office's navy wall
+	 * with its cyan stripe came out slate -- and the 3D view was flat
+	 * enough already.
+	 */
+	counts = g_hash_table_new(g_direct_hash, g_direct_equal);
+	cairo_surface_flush(art);
+	data = cairo_image_surface_get_data(art);
+	stride = cairo_image_surface_get_stride(art);
+	w = cairo_image_surface_get_width(art);
+	h = cairo_image_surface_get_height(art);
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			guint32 px = *(const guint32 *)(data + y * stride + x * 4);
+			guint32 key32;
+
+			/* premultiplied ARGB: only opaque pixels say what the colour is */
+			if ((px >> 24) != 0xFF)
+				continue;
+			key32 = px & 0xFFFFFFu;
+			g_hash_table_insert(counts, GUINT_TO_POINTER(key32 + 1),
+			                    GUINT_TO_POINTER(GPOINTER_TO_UINT(
+			                        g_hash_table_lookup(counts,
+			                                            GUINT_TO_POINTER(key32 + 1))) + 1));
+		}
+	}
+	cairo_surface_destroy(art);
+
+	g_hash_table_iter_init(&iter, counts);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		guint n = GPOINTER_TO_UINT(value);
+		guint32 c = GPOINTER_TO_UINT(key) - 1;
+
+		/* ties go to the lower value, so the answer does not hang on hashing */
+		if (n > best || (n == best && c < pick)) {
+			best = n;
+			pick = c;
+		}
+	}
+	if (best == 0) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the tile has no opaque pixel");
+		return FALSE;
+	}
+	*rgb = pick;
+	return TRUE;
+#else
+	(void)png;
+	(void)rgb;
+	g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+	                    "this build has no cairo (POPPLER=1), so it cannot read a tile");
+	return FALSE;
+#endif
+}
+
+/* A node's primitive material colour set to @rgb, its alpha kept. */
+static void
+paint_node(
+	JsonObject *node,
+	guint32     rgb
+){
+	JsonObject *visual;
+	JsonObject *material;
+	JsonArray *old;
+	JsonArray *color;
+	gdouble alpha = 1.0;
+
+	if (!json_object_has_member(node, "visual"))
+		return;
+	visual = json_object_get_object_member(node, "visual");
+	if (visual == NULL ||
+	    g_strcmp0(json_object_get_string_member_with_default(visual, "kind", ""),
+	              "primitive") != 0)
+		return;
+	if (!json_object_has_member(visual, "material"))
+		json_object_set_object_member(visual, "material", json_object_new());
+	material = json_object_get_object_member(visual, "material");
+	old = json_object_has_member(material, "color")
+		? json_object_get_array_member(material, "color") : NULL;
+	if (old != NULL && json_array_get_length(old) == 4)
+		alpha = json_array_get_double_element(old, 3);
+
+	color = json_array_new();
+	json_array_add_double_element(color, (gdouble)((rgb >> 16) & 0xFF) / 255.0);
+	json_array_add_double_element(color, (gdouble)((rgb >> 8) & 0xFF) / 255.0);
+	json_array_add_double_element(color, (gdouble)(rgb & 0xFF) / 255.0);
+	json_array_add_double_element(color, alpha);
+	json_object_set_array_member(material, "color", color);
+}
+
+/* The cell under a node's location, from its transform. */
+static gboolean
+node_cell(
+	JsonObject *node,
+	gint       *x,
+	gint       *y
+){
+	JsonObject *transform;
+	JsonArray *location;
+
+	if (!json_object_has_member(node, "transform"))
+		return FALSE;
+	transform = json_object_get_object_member(node, "transform");
+	if (transform == NULL || !json_object_has_member(transform, "location"))
+		return FALSE;
+	location = json_object_get_array_member(transform, "location");
+	if (location == NULL || json_array_get_length(location) != 3)
+		return FALSE;
+	/* one unit a tile, map x as x and map y as z */
+	*x = (gint)json_array_get_double_element(location, 0);
+	*y = (gint)json_array_get_double_element(location, 2);
+	return TRUE;
+}
+
+gchar *
+clawt_office_restyle_level_colors(
+	const gchar  *rlevel_yaml,
+	const gchar  *tmj_json,
+	GHashTable   *colors,
+	GError      **error
+){
+	g_autoptr(JsonNode) level = yaml_to_json(rlevel_yaml, error);
+	g_autoptr(JsonNode) tmj = NULL;
+	JsonArray *nodes;
+	Map map;
+	guint i;
+
+	g_return_val_if_fail(colors != NULL, NULL);
+
+	if (level == NULL)
+		return NULL;
+	tmj = json_from_string(tmj_json, error);
+	if (tmj == NULL || !read_map(tmj, &map, error))
+		return NULL;
+
+	nodes = level_nodes(level);
+	for (i = 0; nodes != NULL && i < json_array_get_length(nodes); i++) {
+		JsonObject *node = json_array_get_object_element(nodes, i);
+		const gchar *name = node != NULL
+			? json_object_get_string_member_with_default(node, "name", NULL) : NULL;
+		guint gid = 0;
+		gpointer rgb;
+		gint x = 0;
+		gint y = 0;
+
+		if (name == NULL)
+			continue;
+		if (g_strcmp0(name, "Ground") == 0) {
+			/* the ground is whatever the map's corner is: grass, sea, carpet */
+			gid = gid_at(map.floor, 0);
+		} else if (g_str_has_prefix(name, "Floor-")) {
+			/* a room's floor is the floor tile under its middle */
+			if (node_cell(node, &x, &y) && x >= 0 && y >= 0 &&
+			    x < map.width && y < map.height)
+				gid = gid_at(map.floor, y * map.width + x);
+		} else if (parse_cell(name, &x, &y) && x < map.width && y < map.height) {
+			/* a wall, a window, a door: whatever the cell is drawn as */
+			gid = gid_for_cell(&map, x, y);
+		}
+		if (gid == 0 ||
+		    !g_hash_table_lookup_extended(colors, GUINT_TO_POINTER(gid), NULL, &rgb))
+			continue;
+		paint_node(node, GPOINTER_TO_UINT(rgb));
 	}
 
 	return json_to_yaml(level, error);

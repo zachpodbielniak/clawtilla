@@ -1,0 +1,34 @@
+# default-8: where its art came from.  CC-BY-4.0; each service's own
+# terms govern its output as well.
+body: "default-8"
+outfit: "hot pink overall dungarees over a white t-shirt and pink sneakers"
+palette: "#ff4fa3"
+license: CC-BY-4.0
+attribution: "clawtilla office art, generated with PixelLab and Meshy"
+sprite:
+  service: pixellab
+  terms: "https://pixellab.ai/termsofservice"
+  tool: create_character
+  mode: v3
+  size: 64
+  view: "low top-down"
+  character: "fcf3a9bd-e6b0-4dde-9f5d-4e1a46489c6b"
+  prompt: "friendly office worker with a big smooth round blank head (no hair, no face, plain pale grey skin) wearing hot pink overall dungarees over a white t-shirt and pink sneakers, standing"
+  walk:
+    tool: animate_character
+    template: walking-8-frames
+    animation_group: "51bb5e9f-e109-4f8b-837a-82cf592be3c9"
+    directions: [south, north, west, east]
+  composed_by: "clawt_office_sheet_compose(), rows idle, walk_down, walk_up, walk_left, walk_right"
+model:
+  service: meshy
+  terms: "Meshy AI terms of service, meshy.ai"
+  image_to_3d:
+    task: "01a2258d-6f19-77d1-96f6-167f41347b4a"
+    ai_model: meshy-6-lite
+    input: "the sprite's south view, scaled 8x nearest-neighbour"
+  rig:
+    task: "01a225a0-868e-76c3-8e1a-e3f93dfe5743"
+    height_meters: 1.7
+    clip: "walking (Meshy's basic walk, Armature|walking_man|baselayer)"
+  note: "texture resized to 512px JPEG before shipping"

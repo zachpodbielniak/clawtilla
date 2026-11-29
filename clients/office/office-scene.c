@@ -45,6 +45,13 @@ static void match_skeleton_units(Model *model);
 #define ARRIVED_PIXELS         (0.6f)
 #define BODY_RADIUS            (9.0f)
 #define PERSON_SCALE           (1.7f)
+/*
+ * A character's height in the 3D view, in metres (a tile is one): a
+ * person beside furniture a world pack's models made to real size.  It
+ * was 2.4 when every desk was a primitive cube; next to Meshy's desks
+ * that drew people twice the height of the furniture they sat at.
+ */
+#define CHARACTER_HEIGHT_3D    (1.8f)
 
 /* ── People ─────────────────────────────────────────────────────── */
 
@@ -147,6 +154,10 @@ typedef struct {
     gint            walk_anim;  /* -1: none */
     gfloat          model_scale;
     gfloat          model_floor;
+    gfloat          model_cx;   /* the middle of its bounds, in its own units: */
+    gfloat          model_cz;   /* a rigged export is not centred on its origin */
+    gint            head_bone;  /* the skeleton's "Head", or -1 */
+    gint            posed;      /* the walk frame the model is skinned to, -1 none */
     gboolean        model_loaded;
     gboolean        model_failed;
     gboolean        trimmed;    /* keyed: draw from trim, not the whole frame */
@@ -251,6 +262,8 @@ struct _ClawtOfficeScene {
     GHashTable           *colors;     /* id -> "#rrggbb" */
     GHashTable           *beams;      /* "a|b" -> LrgBeam */
     GHashTable           *sheets;     /* id -> Sheet */
+    GHashTable           *bodies;     /* default body id -> Sheet */
+    JsonArray            *body_list;  /* the bodies' layouts, for clawt_office_body_pick() */
     GHashTable           *looks;      /* id -> Look */
     GHashTable           *portraits;  /* id -> FacePortrait */
     GQueue                portrait_unload; /* Texture2D *, unloaded in prepare() */
@@ -375,6 +388,9 @@ clawt_office_scene_new(void)
                                          (GDestroyNotify)actor_free);
     self->colors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     self->beams = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    self->bodies = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         (GDestroyNotify)sheet_free);
+    self->body_list = json_array_new();
     self->sheets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          (GDestroyNotify)sheet_free);
     self->looks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
@@ -403,6 +419,8 @@ clawt_office_scene_free(ClawtOfficeScene *self)
     g_hash_table_unref(self->colors);
     g_hash_table_unref(self->beams);
     g_hash_table_unref(self->sheets);
+    g_hash_table_unref(self->bodies);
+    json_array_unref(self->body_list);
     g_hash_table_unref(self->looks);
     g_hash_table_unref(self->portraits);
     /*
@@ -711,8 +729,18 @@ clawt_office_scene_load_world(ClawtOfficeScene  *self,
             g_warning("office: the 3D level did not load: %s", why->message);
             g_clear_object(&self->world3d);
         } else {
+            g_autofree gchar *level_dir = g_path_get_dirname(path);
+
             if (self->renderer == NULL)
                 self->renderer = lrg_world3d_renderer_new();
+            /*
+             * A mesh-asset node names its model relative to the pack
+             * (`models/desk.glb`), and the renderer resolves a relative
+             * path against the working directory unless told otherwise:
+             * every restyled pack drew its furniture as nothing, with one
+             * "Model not found" per kind, from wherever the client ran.
+             */
+            lrg_world3d_renderer_set_base_dir(self->renderer, level_dir);
             if (self->lcamera == NULL)
                 self->lcamera = lrg_camera3d_new();
             self->has_3d = TRUE;
@@ -1148,16 +1176,14 @@ clawt_office_scene_set_clock(ClawtOfficeScene *self, gint64 now)
     self->board_built = 0;
 }
 
-void
-clawt_office_scene_set_character(ClawtOfficeScene *self, const gchar *id,
-                                 const gchar *dir, JsonObject *character)
+/* A character's files, to be loaded in prepare() where GL is current. */
+static Sheet *
+sheet_new(const gchar *dir, JsonObject *character)
 {
     Sheet *sheet;
     const gchar *sheet_name;
     const gchar *mesh_name;
 
-    if (id == NULL || dir == NULL || character == NULL)
-        return;
     sheet_name = json_object_get_string_member_with_default(character, "sheet", NULL);
     mesh_name = json_object_get_string_member_with_default(character, "mesh", NULL);
     sheet = g_new0(Sheet, 1);
@@ -1168,7 +1194,79 @@ clawt_office_scene_set_character(ClawtOfficeScene *self, const gchar *id,
     sheet->failed = sheet->path == NULL;
     sheet->model_failed = sheet->mesh_path == NULL;
     sheet->layout = json_object_ref(character);
-    g_hash_table_replace(self->sheets, g_strdup(id), sheet);
+    sheet->head_bone = -1;
+    sheet->posed = -1;
+    return sheet;
+}
+
+void
+clawt_office_scene_set_character(ClawtOfficeScene *self, const gchar *id,
+                                 const gchar *dir, JsonObject *character)
+{
+    if (id == NULL || dir == NULL || character == NULL)
+        return;
+    g_hash_table_replace(self->sheets, g_strdup(id), sheet_new(dir, character));
+}
+
+void
+clawt_office_scene_set_body(ClawtOfficeScene *self, const gchar *id,
+                            const gchar *dir, JsonObject *body)
+{
+    JsonObject *listed;
+    guint i;
+
+    if (id == NULL || dir == NULL || body == NULL)
+        return;
+    g_hash_table_replace(self->bodies, g_strdup(id), sheet_new(dir, body));
+
+    /* the list the pick reads: one entry per body, the newest kept */
+    for (i = 0; i < json_array_get_length(self->body_list); i++) {
+        listed = json_array_get_object_element(self->body_list, i);
+        if (g_strcmp0(json_object_get_string_member_with_default(listed, "agent", NULL),
+                      id) == 0) {
+            json_array_remove_element(self->body_list, i);
+            break;
+        }
+    }
+    listed = json_object_new();
+    json_object_set_string_member(listed, "agent", id);
+    json_object_set_string_member(listed, "palette",
+                                  json_object_get_string_member_with_default(body, "palette",
+                                                                             ""));
+    json_array_add_object_element(self->body_list, listed);
+}
+
+/*
+ * What a participant is drawn as: its own character when it has one
+ * that has loaded, else the default body nearest its colour
+ * (clawt_office_body_pick(), the rule the web canvas uses too), else
+ * nothing and the plain figure.  @out_body says it is a body, which
+ * wears their face.
+ */
+static Sheet *
+actor_sheet(ClawtOfficeScene *self, Actor *a, gboolean *out_body)
+{
+    Sheet *own = g_hash_table_lookup(self->sheets, a->id);
+    const gchar *hex;
+    const gchar *pick;
+    gchar buf[8];
+
+    *out_body = FALSE;
+    /* an agent's own character always wins, even while it is loading */
+    if (own != NULL && !(own->failed && own->model_failed))
+        return own;
+    hex = g_hash_table_lookup(self->colors, a->id);
+    if (hex == NULL)
+        hex = a->own_color;
+    if (hex == NULL) {
+        g_snprintf(buf, sizeof(buf), "#%02x%02x%02x", a->color.r, a->color.g, a->color.b);
+        hex = buf;
+    }
+    pick = clawt_office_body_pick(hex, self->body_list);
+    if (pick == NULL)
+        return NULL;
+    *out_body = TRUE;
+    return g_hash_table_lookup(self->bodies, pick);
 }
 
 void
@@ -1474,17 +1572,24 @@ clawt_office_scene_prepare(ClawtOfficeScene *self)
         GHashTableIter iter;
         gpointer value;
 
-        g_hash_table_iter_init(&iter, self->sheets);
-        while (g_hash_table_iter_next(&iter, NULL, &value)) {
-            Sheet *sheet = value;
+        GHashTable *tables[2];
+        guint t;
 
-            if (sheet->loaded || sheet->failed)
-                continue;
-            sheet->texture = load_sheet_texture(sheet);
-            sheet->loaded = sheet->texture.id != 0;
-            sheet->failed = !sheet->loaded;
-            if (sheet->loaded)
-                SetTextureFilter(sheet->texture, TEXTURE_FILTER_POINT);
+        tables[0] = self->sheets;
+        tables[1] = self->bodies;
+        for (t = 0; t < G_N_ELEMENTS(tables); t++) {
+            g_hash_table_iter_init(&iter, tables[t]);
+            while (g_hash_table_iter_next(&iter, NULL, &value)) {
+                Sheet *sheet = value;
+
+                if (sheet->loaded || sheet->failed)
+                    continue;
+                sheet->texture = load_sheet_texture(sheet);
+                sheet->loaded = sheet->texture.id != 0;
+                sheet->failed = !sheet->loaded;
+                if (sheet->loaded)
+                    SetTextureFilter(sheet->texture, TEXTURE_FILTER_POINT);
+            }
         }
 
         /*
@@ -1530,36 +1635,46 @@ clawt_office_scene_prepare(ClawtOfficeScene *self)
          * comes in whatever units and origin it likes.  An animation
          * whose name says walk is the walk; the rest are left alone.
          */
-        g_hash_table_iter_init(&iter, self->sheets);
-        while (g_hash_table_iter_next(&iter, NULL, &value)) {
-            Sheet *sheet = value;
-            BoundingBox box;
-            gfloat height;
-            gint n;
+        for (t = 0; t < G_N_ELEMENTS(tables); t++) {
+            g_hash_table_iter_init(&iter, tables[t]);
+            while (g_hash_table_iter_next(&iter, NULL, &value)) {
+                Sheet *sheet = value;
+                BoundingBox box;
+                gfloat height;
+                gint n;
 
-            if (sheet->model_loaded || sheet->model_failed)
-                continue;
-            sheet->model = LoadModel(sheet->mesh_path);
-            sheet->model_loaded = sheet->model.meshCount > 0;
-            sheet->model_failed = !sheet->model_loaded;
-            if (!sheet->model_loaded)
-                continue;
-            match_skeleton_units(&sheet->model);
-            box = GetModelBoundingBox(sheet->model);
-            height = box.max.y - box.min.y;
-            sheet->model_scale = height > 0.0001f ? 2.4f / height : 1.0f;
-            sheet->model_floor = box.min.y;
-            if (g_str_has_suffix(sheet->mesh_path, ".glb") ||
-                g_str_has_suffix(sheet->mesh_path, ".iqm") ||
-                g_str_has_suffix(sheet->mesh_path, ".m3d")) {
-                sheet->animations = LoadModelAnimations(sheet->mesh_path,
-                                                        &sheet->n_animations);
-                for (n = 0; sheet->animations != NULL && n < sheet->n_animations; n++) {
-                    g_autofree gchar *lower = g_ascii_strdown(sheet->animations[n].name, -1);
-
-                    if (strstr(lower, "walk") != NULL || strstr(lower, "run") != NULL) {
-                        sheet->walk_anim = n;
+                if (sheet->model_loaded || sheet->model_failed)
+                    continue;
+                sheet->model = LoadModel(sheet->mesh_path);
+                sheet->model_loaded = sheet->model.meshCount > 0;
+                sheet->model_failed = !sheet->model_loaded;
+                if (!sheet->model_loaded)
+                    continue;
+                match_skeleton_units(&sheet->model);
+                box = GetModelBoundingBox(sheet->model);
+                height = box.max.y - box.min.y;
+                sheet->model_scale = height > 0.0001f ? CHARACTER_HEIGHT_3D / height : 1.0f;
+                sheet->model_floor = box.min.y;
+                sheet->model_cx = (box.min.x + box.max.x) / 2.0f;
+                sheet->model_cz = (box.min.z + box.max.z) / 2.0f;
+                /* where a body's face goes: on the head as it moves, not a guess */
+                for (n = 0; n < (gint)sheet->model.skeleton.boneCount; n++)
+                    if (g_ascii_strcasecmp(sheet->model.skeleton.bones[n].name, "Head") == 0) {
+                        sheet->head_bone = n;
                         break;
+                    }
+                if (g_str_has_suffix(sheet->mesh_path, ".glb") ||
+                    g_str_has_suffix(sheet->mesh_path, ".iqm") ||
+                    g_str_has_suffix(sheet->mesh_path, ".m3d")) {
+                    sheet->animations = LoadModelAnimations(sheet->mesh_path,
+                                                            &sheet->n_animations);
+                    for (n = 0; sheet->animations != NULL && n < sheet->n_animations; n++) {
+                        g_autofree gchar *lower = g_ascii_strdown(sheet->animations[n].name, -1);
+
+                        if (strstr(lower, "walk") != NULL || strstr(lower, "run") != NULL) {
+                            sheet->walk_anim = n;
+                            break;
+                        }
                     }
                 }
             }
@@ -1831,6 +1946,55 @@ draw_prop_2d(Actor *a, gfloat x, gfloat y)
 }
 
 /*
+ * A head from the front, the radius given: a disc in their colour with
+ * their picture on it, or their initial, or a pair of eyes -- the face the
+ * sidebar draws.  The plain figure and a default body both wear it.
+ */
+static void
+draw_head_2d(ClawtOfficeScene *self, Actor *a, gfloat hx, gfloat hy, gfloat radius,
+             gfloat alpha)
+{
+    gfloat k = radius / BODY_RADIUS;
+    FacePortrait *picture = actor_portrait(self, a);
+    Color head = with_alpha(a->color, alpha);
+    Color eye = with_alpha(parse_color(clawt_face_eye_color(clawt_avatar_color(a->id, a->name,
+                                                                               NULL)),
+                                       (Color){ 20, 20, 30, 255 }), alpha);
+
+    DrawCircleV((Vector2){ hx, hy }, radius, head);
+    /*
+     * The token is already a circle (transparent corners), sized to the
+     * head this view already draws, so Fit and a pixel-art map keep the
+     * same face.  Until the bytes arrive the colour stands in.
+     */
+    if (picture != NULL) {
+        gfloat side = radius * 2.0f;
+
+        DrawTexturePro(picture->texture,
+                       (Rectangle){ 0.0f, 0.0f, (gfloat)picture->size, (gfloat)picture->size },
+                       (Rectangle){ hx - radius, hy - radius, side, side },
+                       (Vector2){ 0.0f, 0.0f }, 0.0f, with_alpha(WHITE, alpha));
+    } else if (clawt_office_scene_face_kind(self, a->id) == CLAWT_OFFICE_FACE_BLOB) {
+        ClawtOfficeFace face;
+        Look *look = g_hash_table_lookup(self->looks, a->id);
+        gchar color_buf[16];
+        gchar initial[8];
+        gint size = MAX(6, (gint)(10.0f * k));
+        gint tw;
+
+        clawt_office_face_resolve(&face, a->id, a->name, NULL,
+                                  look != NULL ? look->face : NULL, FALSE, FALSE,
+                                  color_buf, sizeof(color_buf), initial, sizeof(initial));
+        tw = MeasureText(initial, size);
+        DrawText(initial, (gint)(hx - tw / 2.0f), (gint)(hy - size * 0.4f), size,
+                 with_alpha((Color){ 20, 20, 30, 255 }, alpha));
+    } else {
+        DrawCircleV((Vector2){ hx - 3.0f * k, hy - 1.0f * k }, 1.6f * k, eye);
+        DrawCircleV((Vector2){ hx + 3.0f * k, hy - 1.0f * k }, 1.6f * k, eye);
+    }
+}
+
+/*
  * A person from above: a shadow, a body in a darker shade of their
  * colour, a head in their colour with their face's eyes.  Seated people
  * are a little lower; walking legs swing, standing ones do not.
@@ -1845,14 +2009,8 @@ draw_person_2d(ClawtOfficeScene *self, Actor *a, gfloat x, gfloat y, gboolean ho
     gfloat swing = sinf(a->walk_phase) * 2.5f;
     gfloat hx;
     gfloat hy;
-    FacePortrait *picture;
     Color body = with_alpha(shade(a->color, 0.72f), alpha);
-    Color head = with_alpha(a->color, alpha);
-    Color eye = with_alpha(parse_color(clawt_face_eye_color(clawt_avatar_color(a->id, a->name,
-                                                                               NULL)),
-                                       (Color){ 20, 20, 30, 255 }), alpha);
 
-    picture = actor_portrait(self, a);
     hx = x;
     hy = y - 15.0f - lift;
     DrawEllipse((gint)x, (gint)(y + 7.0f), 11.0f, 4.0f, with_alpha((Color){ 0, 0, 0, 70 }, alpha));
@@ -1866,36 +2024,7 @@ draw_person_2d(ClawtOfficeScene *self, Actor *a, gfloat x, gfloat y, gboolean ho
     if (hovered)
         DrawCircleLines((gint)hx, (gint)hy, BODY_RADIUS + 2.0f,
                         with_alpha((Color){ 255, 255, 255, 220 }, alpha));
-    DrawCircleV((Vector2){ hx, hy }, BODY_RADIUS, head);
-    /*
-     * The token is already a circle (transparent corners), sized to the
-     * head this view already draws, so Fit and a pixel-art map keep the
-     * same face.  Until the bytes arrive the colour stands in.
-     */
-    if (picture != NULL) {
-        gfloat side = BODY_RADIUS * 2.0f;
-
-        DrawTexturePro(picture->texture,
-                       (Rectangle){ 0.0f, 0.0f, (gfloat)picture->size, (gfloat)picture->size },
-                       (Rectangle){ hx - BODY_RADIUS, hy - BODY_RADIUS, side, side },
-                       (Vector2){ 0.0f, 0.0f }, 0.0f, with_alpha(WHITE, alpha));
-    } else if (clawt_office_scene_face_kind(self, a->id) == CLAWT_OFFICE_FACE_BLOB) {
-        ClawtOfficeFace face;
-        Look *look = g_hash_table_lookup(self->looks, a->id);
-        gchar color_buf[16];
-        gchar initial[8];
-        gint tw;
-
-        clawt_office_face_resolve(&face, a->id, a->name, NULL,
-                                  look != NULL ? look->face : NULL, FALSE, FALSE,
-                                  color_buf, sizeof(color_buf), initial, sizeof(initial));
-        tw = MeasureText(initial, 10);
-        DrawText(initial, (gint)(hx - tw / 2.0f), (gint)(hy - 4.0f), 10,
-                 with_alpha((Color){ 20, 20, 30, 255 }, alpha));
-    } else {
-        DrawCircleV((Vector2){ hx - 3.0f, hy - 1.0f }, 1.6f, eye);
-        DrawCircleV((Vector2){ hx + 3.0f, hy - 1.0f }, 1.6f, eye);
-    }
+    draw_head_2d(self, a, hx, hy, BODY_RADIUS, alpha);
     draw_prop_2d(a, x, y - lift);
 
     /* a remote worker or a temporary helper says so */
@@ -2009,23 +2138,150 @@ character_frame(ClawtOfficeScene *self, Actor *a, Sheet *sheet, Rectangle *out_s
  * A person drawn from their own sheet, feet at (@x, @y), about as tall
  * as the default body.
  */
+/* Walking away from the viewer: the back of the head, which wears no face. */
 static gboolean
-draw_character_2d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, gfloat x, gfloat y)
+facing_away(Actor *a)
+{
+    gfloat dx = a->tx - a->x;
+    gfloat dy = a->ty - a->y;
+
+    return fabsf(dx) + fabsf(dy) > ARRIVED_PIXELS && fabsf(dy) >= fabsf(dx) && dy < 0.0f;
+}
+
+/*
+ * A default body's head, in a frame's pixels (`head`: [x, y, radius]),
+ * or FALSE for a sheet that says nothing about one.
+ */
+static gboolean
+sheet_head(Sheet *sheet, gfloat *hx, gfloat *hy, gfloat *hr)
+{
+    JsonArray *head = json_object_has_member(sheet->layout, "head")
+        ? json_object_get_array_member(sheet->layout, "head") : NULL;
+
+    if (head == NULL || json_array_get_length(head) != 3)
+        return FALSE;
+    *hx = (gfloat)json_array_get_double_element(head, 0);
+    *hy = (gfloat)json_array_get_double_element(head, 1);
+    *hr = (gfloat)json_array_get_double_element(head, 2);
+    return *hr > 0.0f;
+}
+
+static gboolean
+draw_character_2d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, gboolean body, gfloat x,
+                  gfloat y)
 {
     Rectangle source;
+    Rectangle dest;
     gfloat aspect = 1.0f;
     gfloat height = 34.0f;
     gfloat width;
+    gfloat hx;
+    gfloat hy;
+    gfloat hr;
 
     if (!character_frame(self, a, sheet, &source, &aspect))
         return FALSE;
     width = height * aspect;
+    dest = (Rectangle){ x - width / 2.0f, y + 8.0f - height, width, height };
     DrawEllipse((gint)x, (gint)(y + 7.0f), width * 0.45f, 4.0f,
                 with_alpha((Color){ 0, 0, 0, 70 }, a->fade));
-    DrawTexturePro(sheet->texture, source,
-                   (Rectangle){ x - width / 2.0f, y + 8.0f - height, width, height },
-                   (Vector2){ 0.0f, 0.0f }, 0.0f, with_alpha(WHITE, a->fade));
+    DrawTexturePro(sheet->texture, source, dest, (Vector2){ 0.0f, 0.0f }, 0.0f,
+                   with_alpha(WHITE, a->fade));
+
+    /*
+     * A default body wears the agent's own face on its blank head --
+     * picture, generated face or initial, as the plain figure would --
+     * except walking away, when the back of the head is what shows.
+     */
+    if (body && !facing_away(a) && sheet_head(sheet, &hx, &hy, &hr) && !sheet->trimmed)
+        draw_head_2d(self, a, dest.x + hx * dest.width / source.width,
+                     dest.y + hy * dest.height / source.height,
+                     hr * dest.height / source.height, a->fade);
+    if (body && g_strcmp0(self->hovered, a->id) == 0)
+        DrawCircleLines((gint)x, (gint)(y + 7.0f), width * 0.45f,
+                        with_alpha((Color){ 255, 255, 255, 220 }, a->fade));
     return TRUE;
+}
+
+/*
+ * Where a body's head is in the 3D view, for a figure CHARACTER_HEIGHT_3D
+ * tall standing at @feet: the sheet's head anchor, measured against the
+ * figure (from the top of the head to the bottom of the frame) rather
+ * than the frame, so the model and the billboard agree.
+ */
+static gboolean
+head_3d(Sheet *sheet, Vector3 feet, Vector3 *centre, gfloat *radius)
+{
+    JsonArray *frame = json_object_get_array_member(sheet->layout, "frame");
+    gfloat hx;
+    gfloat hy;
+    gfloat hr;
+    gfloat fh;
+    gfloat top;
+    gfloat figure;
+
+    if (frame == NULL || json_array_get_length(frame) < 2 || !sheet_head(sheet, &hx, &hy, &hr))
+        return FALSE;
+    fh = (gfloat)json_array_get_int_element(frame, 1);
+    /* the anchor's radius sits a tenth inside the outline */
+    top = hy - hr / 0.9f;
+    figure = fh - top;
+    if (figure <= 0.0f)
+        return FALSE;
+    *radius = CHARACTER_HEIGHT_3D * hr / figure;
+    *centre = (Vector3){ feet.x, feet.y + CHARACTER_HEIGHT_3D * (1.0f - (hy - top) / figure),
+                         feet.z };
+    return TRUE;
+}
+
+/*
+ * The agent's face on a body's head in 3D: their picture on a disc that
+ * turns to the camera, a little in front of the head so the model does
+ * not cut it; with no picture, a ball in their colour with a pair of eyes
+ * looking at the camera, as the plain figure's head.
+ */
+static void
+draw_face_3d(ClawtOfficeScene *self, Actor *a, Vector3 centre, gfloat radius)
+{
+    FacePortrait *picture = actor_portrait(self, a);
+    Vector3 to = { self->camera3d.position.x - centre.x, self->camera3d.position.y - centre.y,
+                   self->camera3d.position.z - centre.z };
+    Vector3 side;
+    Vector3 front;
+    gfloat len = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
+    gfloat flat;
+
+    if (len > 0.0001f) {
+        to.x /= len;
+        to.y /= len;
+        to.z /= len;
+    }
+    /*
+     * Towards the camera by the head's radius, along the line of sight:
+     * a billboard body is a plane through the head's middle, and a ball
+     * centred on it shows half -- or, from a high camera, sits below the
+     * blank head it was meant to cover.
+     */
+    front = (Vector3){ centre.x + to.x * radius, centre.y + to.y * radius,
+                       centre.z + to.z * radius };
+    if (picture != NULL) {
+        DrawBillboard(self->camera3d, picture->texture, front, radius * 2.0f,
+                      with_alpha(WHITE, a->fade));
+        return;
+    }
+    DrawSphere(front, radius, with_alpha(a->color, a->fade));
+    /* two eyes on the side of the ball that faces the camera */
+    flat = sqrtf(to.x * to.x + to.z * to.z);
+    side = flat > 0.0001f ? (Vector3){ -to.z / flat, 0.0f, to.x / flat }
+                          : (Vector3){ 1.0f, 0.0f, 0.0f };
+    DrawSphere((Vector3){ front.x + to.x * radius * 0.9f + side.x * radius * 0.35f,
+                          front.y + to.y * radius * 0.9f + radius * 0.1f,
+                          front.z + to.z * radius * 0.9f + side.z * radius * 0.35f },
+               radius * 0.14f, with_alpha((Color){ 20, 20, 30, 255 }, a->fade));
+    DrawSphere((Vector3){ front.x + to.x * radius * 0.9f - side.x * radius * 0.35f,
+                          front.y + to.y * radius * 0.9f + radius * 0.1f,
+                          front.z + to.z * radius * 0.9f - side.z * radius * 0.35f },
+               radius * 0.14f, with_alpha((Color){ 20, 20, 30, 255 }, a->fade));
 }
 
 /*
@@ -2042,7 +2298,7 @@ draw_character_2d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, gfloat x, gflo
  * loop, so a still office is still.
  */
 static gboolean
-draw_model_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, Vector3 feet)
+draw_model_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, gboolean body, Vector3 feet)
 {
     gfloat dx = a->tx - a->x;
     gfloat dy = a->ty - a->y;
@@ -2057,38 +2313,102 @@ draw_model_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, Vector3 feet)
         ModelAnimation *walk = &sheet->animations[sheet->walk_anim];
         gint frame = walking ? (gint)(self->clock * 30.0f) % MAX(walk->keyframeCount, 1) : 0;
 
-        UpdateModelAnimation(sheet->model, *walk, (gfloat)frame);
+        /*
+         * Skinned only when the pose changes.  The frame is the clock's,
+         * not the person's, so everyone wearing a body shares one pose
+         * standing and one walking; draw_3d() draws the still ones first.
+         * Re-skinning the shared model for each of two hundred people was
+         * 150 ms a frame on a Radeon 890M.
+         */
+        if (sheet->posed != frame) {
+            UpdateModelAnimation(sheet->model, *walk, (gfloat)frame);
+            sheet->posed = frame;
+        }
     }
-    DrawModelEx(sheet->model,
-                (Vector3){ feet.x, feet.y - sheet->model_floor * s, feet.z },
-                (Vector3){ 0.0f, 1.0f, 0.0f }, a->heading, (Vector3){ s, s, s },
-                with_alpha(WHITE, a->fade));
+    /*
+     * Its bounds' middle on the feet, turned with it: rotating about an
+     * origin the model is not centred on swings it off its spot.
+     */
+    {
+        gfloat rad = a->heading * DEG2RAD;
+        gfloat ox = sheet->model_cx * s;
+        gfloat oz = sheet->model_cz * s;
+        Vector3 at = { feet.x - (ox * cosf(rad) + oz * sinf(rad)),
+                       feet.y - sheet->model_floor * s,
+                       feet.z - (-ox * sinf(rad) + oz * cosf(rad)) };
+        Vector3 centre;
+        gfloat radius;
+
+        DrawModelEx(sheet->model, at, (Vector3){ 0.0f, 1.0f, 0.0f }, a->heading,
+                    (Vector3){ s, s, s }, with_alpha(WHITE, a->fade));
+
+        /*
+         * A body's face goes on its skeleton's Head, as the pose has it
+         * this frame (the root of the head, so up by most of a radius);
+         * its size is the sheet's.  A model with no Head keeps no face
+         * rather than one floating beside it.
+         */
+        if (body && !facing_away(a) && sheet->head_bone >= 0 &&
+            head_3d(sheet, feet, &centre, &radius)) {
+            Transform *pose = sheet->model.currentPose != NULL
+                ? sheet->model.currentPose : sheet->model.skeleton.bindPose;
+            Vector3 b = pose[sheet->head_bone].translation;
+            gfloat bx = b.x * s;
+            gfloat bz = b.z * s;
+
+            centre = (Vector3){ at.x + bx * cosf(rad) + bz * sinf(rad),
+                                at.y + b.y * s + radius * 0.8f,
+                                at.z - bx * sinf(rad) + bz * cosf(rad) };
+            draw_face_3d(self, a, centre, radius);
+        }
+    }
     return TRUE;
 }
 
 static gboolean draw_billboard_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet,
-                                  Vector3 feet);
+                                  gboolean body, Vector3 feet);
 
 static gboolean
-draw_character_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, Vector3 feet)
+draw_character_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, gboolean body, Vector3 feet)
 {
-    if (draw_model_3d(self, a, sheet, feet))
+    if (draw_model_3d(self, a, sheet, body, feet))
         return TRUE;
-    return draw_billboard_3d(self, a, sheet, feet);
+    return draw_billboard_3d(self, a, sheet, body, feet);
 }
 
 static gboolean
-draw_billboard_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, Vector3 feet)
+draw_billboard_3d(ClawtOfficeScene *self, Actor *a, Sheet *sheet, gboolean body, Vector3 feet)
 {
     Rectangle source;
     gfloat aspect = 1.0f;
     gfloat height = 2.6f;
+    Vector3 centre;
+    gfloat radius;
+    gboolean head;
 
     if (!character_frame(self, a, sheet, &source, &aspect))
         return FALSE;
+    /*
+     * A body's frame is sized so the figure in it, not the frame, is a
+     * person's height; head_3d() says where its head lands in that.
+     */
+    head = body && head_3d(sheet, feet, &centre, &radius);
+    if (head) {
+        JsonArray *frame = json_object_get_array_member(sheet->layout, "frame");
+        gfloat fh = (gfloat)json_array_get_int_element(frame, 1);
+        gfloat hx;
+        gfloat hy;
+        gfloat hr;
+
+        /* head_3d() succeeded, so the anchor is there and the figure has height */
+        sheet_head(sheet, &hx, &hy, &hr);
+        height = CHARACTER_HEIGHT_3D * fh / (fh - (hy - hr / 0.9f));
+    }
     DrawBillboardRec(self->camera3d, sheet->texture, source,
                      (Vector3){ feet.x, feet.y + height / 2.0f, feet.z },
                      (Vector2){ height * aspect, height }, with_alpha(WHITE, a->fade));
+    if (head && !facing_away(a))
+        draw_face_3d(self, a, centre, radius);
     return TRUE;
 }
 
@@ -2594,9 +2914,10 @@ draw_2d(ClawtOfficeScene *self, gint width, gint height)
         rlTranslatef(a->x, a->y, 0.0f);
         rlScalef(self->person_scale, self->person_scale, 1.0f);
         {
-            Sheet *sheet = g_hash_table_lookup(self->sheets, a->id);
+            gboolean wears_body = FALSE;
+            Sheet *sheet = actor_sheet(self, a, &wears_body);
 
-            if (sheet == NULL || !draw_character_2d(self, a, sheet, 0.0f, 0.0f))
+            if (sheet == NULL || !draw_character_2d(self, a, sheet, wears_body, 0.0f, 0.0f))
                 draw_person_2d(self, a, 0.0f, 0.0f, g_strcmp0(self->hovered, a->id) == 0);
         }
         rlPopMatrix();
@@ -2783,8 +3104,17 @@ draw_3d(ClawtOfficeScene *self, gint width, gint height)
 
     sync_beams(self, TRUE);
     BeginMode3D(self->camera3d);
-    for (i = 0; i < people->len; i++) {
-        Actor *a = g_ptr_array_index(people, i);
+    /*
+     * Twice: everybody standing or sitting, then everybody walking, so a
+     * shared body model is skinned once per pose per frame rather than
+     * once per person (draw_model_3d()).  Opaque models in a depth
+     * buffer do not care about the order.
+     */
+    for (i = 0; i < people->len * 2; i++) {
+        Actor *a = g_ptr_array_index(people, i % people->len);
+        gboolean pass_walking = i >= people->len;
+        gboolean is_walking = fabsf(a->tx - a->x) + fabsf(a->ty - a->y) > ARRIVED_PIXELS;
+
         gboolean sitting = g_strcmp0(a->pose, "sit") == 0 || g_strcmp0(a->pose, "type") == 0 ||
                            g_strcmp0(a->pose, "read") == 0;
         gfloat base = sitting ? 0.2f : 0.0f;
@@ -2792,11 +3122,15 @@ draw_3d(ClawtOfficeScene *self, gint width, gint height)
         Color body = with_alpha(shade(a->color, 0.72f), a->fade);
         Color head = with_alpha(a->color, a->fade);
 
-        /* their own character when they have one, facing the camera */
-        {
-            Sheet *sheet = g_hash_table_lookup(self->sheets, a->id);
+        if (pass_walking != is_walking)
+            continue;
 
-            if (sheet != NULL && draw_character_3d(self, a, sheet, feet))
+        /* their own character when they have one, else a default body */
+        {
+            gboolean wears_body = FALSE;
+            Sheet *sheet = actor_sheet(self, a, &wears_body);
+
+            if (sheet != NULL && draw_character_3d(self, a, sheet, wears_body, feet))
                 continue;
         }
         /* a figure about two tiles tall, so it reads from a god's-eye camera */
@@ -2842,7 +3176,12 @@ draw_3d(ClawtOfficeScene *self, gint width, gint height)
     for (i = 0; i < people->len; i++) {
         Actor *a = g_ptr_array_index(people, i);
 
-        at[i] = GetWorldToScreenEx((Vector3){ a->x * k, 2.6f, a->y * k },
+        gboolean wears_body = FALSE;
+        /* a character stands CHARACTER_HEIGHT_3D tall; the plain figure 2.5 */
+        gfloat over = actor_sheet(self, a, &wears_body) != NULL
+            ? CHARACTER_HEIGHT_3D + 0.35f : 2.6f;
+
+        at[i] = GetWorldToScreenEx((Vector3){ a->x * k, over, a->y * k },
                                    self->camera3d, width, height);
     }
     draw_overlays(self, people, at, (gfloat)self->ui_scale, height, 0.0f);

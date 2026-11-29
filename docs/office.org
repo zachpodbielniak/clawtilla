@@ -100,11 +100,13 @@ Every participant carries =fleet= -- this fleet's id, made once and kept in =<st
 :CUSTOM_ID: worlds
 :END:
 
-A world pack is a directory with an ~office.yaml~.  Three ship with clawtilla, all CC0 and drawn by =tools/clawt-office-genworld.c= so nothing is downloaded:
+A world pack is a directory with an ~office.yaml~.  Six ship with clawtilla.  Three are CC0 and drawn by =tools/clawt-office-genworld.c= so nothing is downloaded:
 
 - =modern-office= -- an open-plan floor with glass offices, a huddle room and a boardroom, a library, a lab, a planning wall, an ops desk, a server room, a lounge and kitchen, phone booths, a bug corner, a visitor desk, a usage board, a lobby and a town hall.
 - =cozy-town= -- workshops for the teams, a manor for the chief, a guild hall for the leads, a tea house and a council chamber, a café garden, a library, a smithy, an observatory, an inn for visitors, a repair shed, a market square and a town hall.
 - =tropical-island= -- an island in a turquoise sea: open-air beach desks on the decks, thatched cabanas for the leads and a villa for the chief, a tiki bar and a council longhouse, a shell library and a tide-pool lab, a lookout tower, a hammock grove, a smoothie shack, a fire circle for the town hall, a shipwreck for the bugs and a pier where arrivals come in.
+
+And three are those same places redrawn -- =modern-office-hd= (the default =office.world= since 0.78.0), =cozy-town-hd= and =tropical-island-hd= -- with tiles by PixelLab and furniture modelled by Meshy, CC-BY-4.0, on the same maps and seats ([[file:office-world-packs.org::#hd][the hd packs]]).  The CC0 packs stay, for a machine without a GPU worth the name (below) and as the bases a restyle starts from.
 
 Packs are looked for, in order, in =office.world_dirs=, then =<state_dir>/office/worlds/= (where the custodial team writes), then the shipped =data/office/worlds/=.  A pack id found twice keeps the first, so your own copy of =modern-office= replaces the shipped one.
 
@@ -165,6 +167,7 @@ clawtilla-office --pack data/office/worlds/cozy-town \
 | ~--usage world\|corner\|off~ | where provider usage is shown (below): on the =usage_board= wall (the default), as a panel docked in the top right corner, or not at all.  In a window, *U* cycles the three |
 | ~--usage-open~ | open the usage details panel beside the board, as a click on it does -- for a screenshot of it |
 | ~--usage-report FILE~ | with ~--screenshot~: also write, as JSON, where the board and panel were drawn -- the zone on screen, the level of detail, every item's rect and every text's column (=clawt_office_scene_describe_usage()=) |
+| ~--bodies DIR~ | with ~--pack~: dress everyone without a character in the default bodies under =DIR= (=data/office/characters=), as a daemon would |
 | ~--pack DIR~ | draw the world pack in =DIR= with no daemon: read as the daemon would serve it, the layout from ~--layout-file~ (an ~office.layout~ answer) and usage from ~--usage-file~ (a ~usage.providers~ answer, whose ~now~ is the board's clock, so a fixture draws the same frame every run) |
 
 *Which daemon, run bare.*  With no ~--socket~, ~--profile~ or ~--host~, the office opens on the daemon a running ~clawtilla-gtk~ or ~clawtilla-lrg~ is on right now, so it draws the fleet that is on screen beside it; with none running, on the one the clients were last switched to; then on the local socket.  It prints which and why on stderr.  The details -- the per-process ~current-connection-PID~ file, why it never holds a token, and where the token comes from instead -- are in [[file:clients.org::#office-follows-the-clients][clients.org]].
@@ -255,6 +258,31 @@ An agent the custodial team has made a character for ([[file:office-custodial-te
 
 #+caption: kudu drawn from its sheet, on a call with the chief
 [[file:images/office/office-character.png]]
+
+*** Default bodies
+:PROPERTIES:
+:CUSTOM_ID: bodies
+:END:
+
+An agent with no character of its own is not a plain capsule: it wears one of the eight *default bodies* in =data/office/characters/= -- a PixelLab character with four walking directions and a Meshy model rigged with a walk -- chosen by =clawt_office_body_pick()= in libclawt: the body whose =palette= is nearest the agent's colour, by redmean distance (=clawt_office_body_distance()=), ties to the first listed, any body at all for a colour that does not parse.  Every client calls the same function, so an agent is dressed the same in the native office, the lrg page and the web canvas.
+
+- *Its own character wins.*  A character the custodial team made is drawn as before; a body is only what somebody without one wears.
+- *The face goes on the head.*  The face the rule above resolves -- picture, generated face or letter disc -- is drawn at the body's =head= anchor, in 2D at the sheet's head and in 3D at the model's =Head= bone, toward the camera.  Walking away from the camera, the back of the head is the body's own.
+- *Where they come from.*  ~office.characters~ answers =bodies= beside =characters=: each shipped body with a palette, found beside the daemon (=../../data/office/characters= from its binary, for a build tree) or under the installed data directory.  A body's files come through ~office.character_file~ with =body: true=, resolved inside that body's directory and nowhere else.  The native office caches them under =~/.cache/clawtilla/office/bodies/=; the web client serves them at =/office/character/<body>?body=1=.
+- *Sizes.*  In 3D people are 1.8 tiles tall (a tile is a metre in the hd packs), the height the generated furniture was modelled against; a body's billboard is scaled so the figure under its head is that tall.
+
+*** Performance
+
+Measured with ~CLAWT_OFFICE_FPS=1~, which prints frames per second, the mean and worst frame time and how many people are drawn every two seconds, on a 200-agent layout (=modern-office= seats 200) at 1600x1200:
+
+| View | Radeon 890M (headless gowl) | llvmpipe (Xvfb) |
+|------+-----------------------------+-----------------|
+| 2D, any pack | about 310 fps | 51 fps |
+| 3D, =modern-office= (primitives) | 48 fps | 7.5 fps |
+| 3D, =modern-office-hd=, 1125 furniture models, no bodies | 44 fps | 0.4 fps |
+| 3D, =modern-office-hd=, 200 people in bodies | 37--39 fps | -- |
+
+Two things made the last row: a skinned model shares one pose, so it is re-skinned only when the frame of its animation changes, not once per person (that alone was 150 ms a frame, 5.8 fps); and still people are drawn in one pass before the walkers.  A software renderer cannot draw an hd pack -- choose a CC0 one there.  Furniture is drawn a model at a time; libregnum mesh instancing would cut the hd cost further, but at about 40 fps with every seat full it is not needed yet.
 
 *** The usage board
 :PROPERTIES:
@@ -381,8 +409,8 @@ Which zone, pose, prop and emote each activity gets.  Three layers, each replaci
 | ~office.layout~ (~world~ optional) | the director's ~placements~ (visitors from =office.peers= fleets included, as =<peer>:<id>= with ~visiting_from~) (each ~id~, ~activity~, ~zone~, ~zone_tag~, ~seat~, ~x~/~y~, ~x3~/~z3~, ~pose~, ~prop~, ~emote~, ~facing~, ~fallback~) plus ~participants~ and ~now~ |
 | ~office.file~ (~world~, ~path~) | one file of a pack as ~base64~, at most 32 MiB, only inside the pack -- for a renderer not on the daemon's machine |
 | ~office.set~ (~enabled~, ~world~, ~renderer~, each optional) | writes them to clawtilla.yaml and applies them at once; answers the new ~enabled~, ~world~, ~renderer~; a world that does not exist is refused |
-| ~office.characters~ | ~characters~: each agent the custodial team has made a whole character for -- ~agent~, ~sheet~, ~sheet_sha256~, ~frame~ ([w, h]) and ~animations~ (~{name: {row, frames, fps}}~) (since 0.60.0), ~mesh~ and ~mesh_sha256~ for one with a model (since 0.62.0), and ~background~ (=corners= or =#rrggbb=) for a sheet on a backdrop the renderer keys out (since 0.62.1) |
-| ~office.character_file~ (~agent~, ~path~) | one file of a character as ~base64~, resolved by the kernel inside =<state_dir>/office/characters/<agent>/= |
+| ~office.characters~ | ~characters~: each agent the custodial team has made a whole character for -- ~agent~, ~sheet~, ~sheet_sha256~, ~frame~ ([w, h]) and ~animations~ (~{name: {row, frames, fps}}~) (since 0.60.0), ~mesh~ and ~mesh_sha256~ for one with a model (since 0.62.0), and ~background~ (=corners= or =#rrggbb=) for a sheet on a backdrop the renderer keys out (since 0.62.1); and ~bodies~, the default bodies in the same shape with ~palette~ and ~head~ ([x, y, r]) (since 0.78.0) |
+| ~office.character_file~ (~agent~, ~path~, ~body~ optional) | one file of a character as ~base64~, resolved by the kernel inside =<state_dir>/office/characters/<agent>/=; with ~body: true~, of the shipped body named ~agent~ instead (since 0.78.0) |
 | ~office.custodians~ | ~team~ (the team tagged ~office-custodial~, or null) and ~generator~ (=office.asset_generator=) -- whether a client offers the install (since 0.58.0) |
 | ~office.custodians_install~ (~team~, ~start~ optional) | makes the custodial team and its three agents, started unless ~start: false~; answers ~team~ and ~agents~; refused when a team already carries the tag |
 | ~office.character~ (~agent~, ~direct~ optional) | files the task that makes ~agent~'s character and answers its ~task~ id; with ~direct: true~ the daemon makes it itself through =office.asset_api= and answers ~asked: true~ and ~service~ (=comfyui=, =higgsfield=) -- a paid service's estimate arrives as a decision, a self-hosted ComfyUI starts at once.  Refused with what is missing |

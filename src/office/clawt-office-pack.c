@@ -475,6 +475,11 @@ clawt_office_character_copy(const ClawtOfficeCharacter *character)
     c->mesh = g_strdup(character->mesh);
     c->mesh_sha256 = g_strdup(character->mesh_sha256);
     c->background = g_strdup(character->background);
+    c->palette = g_strdup(character->palette);
+    c->has_head = character->has_head;
+    c->head_x = character->head_x;
+    c->head_y = character->head_y;
+    c->head_radius = character->head_radius;
     c->frame_width = character->frame_width;
     c->frame_height = character->frame_height;
     for (i = 0; i < character->animations->len; i++) {
@@ -499,6 +504,7 @@ clawt_office_character_free(ClawtOfficeCharacter *character)
     g_free(character->mesh);
     g_free(character->mesh_sha256);
     g_free(character->background);
+    g_free(character->palette);
     g_ptr_array_unref(character->animations);
     g_free(character);
 }
@@ -558,6 +564,7 @@ clawt_office_character_load(const gchar *dir, GError **error)
     YamlMapping *top;
     YamlMapping *animations;
     YamlSequence *frame;
+    YamlSequence *head;
     YamlSequence *assets;
     guint i;
 
@@ -593,6 +600,23 @@ clawt_office_character_load(const gchar *dir, GError **error)
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
                     "%s: sheet is not a path inside the character", path);
         return NULL;
+    }
+    /* a default body's outfit colour and where its head is */
+    c->palette = g_strdup(yaml_mapping_has_member(top, "palette")
+                          ? yaml_mapping_get_string_member(top, "palette") : NULL);
+    if (c->palette != NULL && (c->palette[0] != '#' ||
+                              !clawt_office_character_background_is_valid(c->palette))) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "%s: palette is not #rrggbb", path);
+        return NULL;
+    }
+    head = yaml_mapping_has_member(top, "head")
+        ? yaml_mapping_get_sequence_member(top, "head") : NULL;
+    if (head != NULL && yaml_sequence_get_length(head) == 3) {
+        c->head_x = g_ascii_strtod(yaml_sequence_get_string_element(head, 0), NULL);
+        c->head_y = g_ascii_strtod(yaml_sequence_get_string_element(head, 1), NULL);
+        c->head_radius = g_ascii_strtod(yaml_sequence_get_string_element(head, 2), NULL);
+        c->has_head = c->head_radius > 0.0;
     }
     frame = yaml_mapping_has_member(top, "frame")
         ? yaml_mapping_get_sequence_member(top, "frame") : NULL;
@@ -670,6 +694,18 @@ clawt_office_character_to_json(const ClawtOfficeCharacter *character)
     if (character->background != NULL) {
         json_builder_set_member_name(b, "background");
         json_builder_add_string_value(b, character->background);
+    }
+    if (character->palette != NULL) {
+        json_builder_set_member_name(b, "palette");
+        json_builder_add_string_value(b, character->palette);
+    }
+    if (character->has_head) {
+        json_builder_set_member_name(b, "head");
+        json_builder_begin_array(b);
+        json_builder_add_double_value(b, character->head_x);
+        json_builder_add_double_value(b, character->head_y);
+        json_builder_add_double_value(b, character->head_radius);
+        json_builder_end_array(b);
     }
     json_builder_set_member_name(b, "frame");
     json_builder_begin_array(b);

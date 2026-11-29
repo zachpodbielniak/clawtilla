@@ -1,0 +1,336 @@
+# tropical-island-hd: where every piece of art came from.
+# Tiles were drawn by PixelLab and models made by Meshy for clawtilla,
+# by the operator holding those subscriptions, and are shipped under
+# CC-BY-4.0; each service's own terms govern its output as well.
+pack: "tropical-island-hd"
+base: "tropical-island"
+style: "vivid tropical resort"
+license: CC-BY-4.0
+attribution: "clawtilla office art, generated with PixelLab and Meshy"
+services:
+  pixellab:
+    terms: "https://pixellab.ai/termsofservice"
+    note: "32x32 tiles; furniture from the base pack's own tile as init_image unless init_image says none; a per-world forced palette (color_image / palette)"
+  meshy:
+    terms: "Meshy AI terms of service, meshy.ai"
+    note: "text-to-3d meshy-6-lite preview (remeshed to ~3000 polygons, origin at the bottom, auto-sized to real-world metres) then refine (texture); the embedded texture was resized to 512px JPEG before shipping"
+tiles:
+  - gid: 5
+    name: "desk"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "19443908-a461-4600-8afd-4809423d851d"
+    init_image: base-tile
+    prompt: "One single bamboo beach desk with a laptop, a coconut drink with a pink umbrella and a seashell, tropical resort style, seen from above, centred, alone: only this one object, no sand, no room, no floor"
+  - gid: 6
+    name: "chair"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "ccde375a-2519-4511-8967-a66d68035bdf"
+    init_image: none
+    prompt: "One single big woven rattan armchair with a bright turquoise seat cushion and hot pink pillow, tropical resort style, filling most of the square, seen from above, centred, alone: only this one object, no sand, no room"
+  - gid: 7
+    name: "sofa"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "269c24b3-06b9-4787-b970-69705f37a487"
+    init_image: none
+    prompt: "One single long bamboo lounge sofa with hot pink and orange tropical flower print cushions, tropical resort style, filling the width of the square, seen from above, centred, alone: only this one object, no sand, no room"
+  - gid: 8
+    name: "plant"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "807e7c3f-f799-4f8d-a252-7e2836a5f046"
+    init_image: base-tile
+    prompt: "One single potted bird of paradise plant with bright orange flowers and big green leaves in a woven basket pot, tropical resort style, seen from above, centred, alone: only this one object, no sand, no room"
+  - gid: 9
+    name: "table"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "357d9e31-2e43-41b1-b215-4fa7afe21352"
+    init_image: base-tile
+    prompt: "One single round driftwood table topped with a pineapple, coconuts and colourful fruit cocktails, tropical resort style, seen from directly above, centred, alone: only this one object, no chairs, no sand, no room"
+  - gid: 10
+    name: "whiteboard"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "f8525dc4-3659-42fd-9566-65f781c05251"
+    init_image: base-tile
+    prompt: "One single bamboo-framed chalkboard sign with a colourful hand-drawn menu and a hibiscus flower, tropical resort style, seen from the front, centred, alone: only this one object, no sand, no room"
+  - gid: 11
+    name: "shelf"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "c841393e-f349-4fac-aebd-e06647cab656"
+    init_image: base-tile
+    prompt: "One single bamboo shelf holding seashells, coral, a ship in a bottle and colourful books, tropical resort style, seen from the front, centred, alone: only this one object, no sand, no room"
+  - gid: 13
+    name: "booth"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "ca71a1d7-79f2-4f3d-a852-e0d7206521b8"
+    init_image: base-tile
+    prompt: "One single little thatched beach cabana booth with a striped turquoise and white canopy and a cushion inside, tropical resort style, seen from directly above, filling the square, alone: only this one object, no sand"
+  - gid: 14
+    name: "door"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_0"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: wooden doorway threshold of a beach hut"
+  - gid: 16
+    name: "grass"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_1"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: lush bright jungle grass"
+  - gid: 18
+    name: "water"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_2"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: deep turquoise-blue ocean water with white sparkles"
+  - gid: 20
+    name: "flowers"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_3"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: jungle grass with hot pink and orange hibiscus flowers"
+  - gid: 21
+    name: "bench"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "7dee741b-7db6-4a93-8aec-89318d9ac83f"
+    init_image: base-tile
+    prompt: "One single driftwood log bench with a few colourful seashells on it, tropical resort style, seen from directly above, centred, alone: only this one object, no sand, no room"
+  - gid: 24
+    name: "screen"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "f1386822-7860-42d4-af49-7c7eb4e6d5f1"
+    init_image: none
+    prompt: "One single white projector screen standing on two bamboo poles, the screen showing a bright orange and pink chart, tropical resort style, seen from the front, centred, alone on a transparent background: only this one object, no sea, no sky, no sand, no scenery"
+  - gid: 25
+    name: "monitor"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "21a69597-13a5-4e20-a015-312a1ab56a26"
+    init_image: base-tile
+    prompt: "One single open laptop with a bright turquoise screen next to a coconut drink with a straw, tropical resort style, seen from the front, centred, alone: only this one object, no desk, no sand, no room"
+  - gid: 26
+    name: "coffee machine"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "faac9b45-b4b4-4332-a82c-03e5b041c5d8"
+    init_image: base-tile
+    prompt: "One single tiki smoothie blender cart with a bright pink smoothie, a pineapple and coconut cups, tropical resort style, seen from the front, centred, alone: only this one object, no counter, no sand, no room"
+  - gid: 27
+    name: "lab bench"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "924d89d7-eaf9-4708-a694-8c0a779a03f7"
+    init_image: none
+    prompt: "One single wooden table holding two glass aquarium tanks with orange starfish, pink coral and tiny yellow fish, tropical resort style, filling most of the square, seen from above, centred, alone: only this one object, no sand, no room"
+  - gid: 30
+    name: "podium"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "6810bba9-faf1-4c88-992e-4ff2ef66b7be"
+    init_image: base-tile
+    prompt: "One single carved tiki totem lectern with a hibiscus garland and a conch shell on top, tropical resort style, seen from above, centred, alone: only this one object, no sand, no room, no stage"
+  - gid: 31
+    name: "sand"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_4"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: warm golden beach sand with tiny shells"
+  - gid: 32
+    name: "shallow water"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_5"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: clear aqua shallow lagoon water over pale sand"
+  - gid: 33
+    name: "boardwalk"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_6"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: sun-bleached boardwalk planks running left to right"
+  - gid: 34
+    name: "thatch wall"
+    service: pixellab
+    tool: create_tiles_pro
+    job: "3cea6550-f267-4a5f-ab61-f641545433bf#tile_7"
+    init_image: none
+    prompt: "seamless top-down tile for a vivid tropical island resort: golden straw thatch wall top"
+  - gid: 35
+    name: "palm tree"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "8113f6c9-8dba-41eb-b22d-26076d55dc39"
+    init_image: base-tile
+    prompt: "One single tall coconut palm tree with a curved trunk, a lush bright green crown of fronds and a cluster of coconuts, tropical resort style, seen from above, centred, alone: only this one object, no sand, no ground"
+  - gid: 36
+    name: "hammock"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "7a953964-8f44-464e-8620-3b53ff67b282"
+    init_image: base-tile
+    prompt: "One single woven hammock in rainbow stripes of pink, orange, yellow and turquoise, tropical resort style, seen from directly above, centred, alone: only this one object, no trees, no sand, no ground"
+  - gid: 37
+    name: "tiki torch"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "8f65f386-6ff8-44c8-95dc-9274fabe7c7d"
+    init_image: base-tile
+    prompt: "One single bamboo tiki torch with a bright flickering orange and yellow flame, tropical resort style, seen from above, centred, alone: only this one object, no sand, no ground"
+  - gid: 38
+    name: "surfboard"
+    service: pixellab
+    tool: create_image_pixflux
+    job: "682fbbb1-d34a-4128-9175-5b199e63875b"
+    init_image: base-tile
+    prompt: "One single surfboard standing upright, painted in bright hot pink, orange and turquoise stripes with a hibiscus decal, tropical resort style, seen from the front, centred, alone: only this one object, no sand, no ground"
+models:
+  - path: "models/desk.glb"
+    kind: "desk"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22584-cde9-7047-a9da-b30d2f824bf9"
+    refine_task: "01a2258d-b698-74f8-879c-e8c1fdb8b0ed"
+    prompt: "A bamboo beach desk with a laptop, a coconut drink with a pink paper umbrella and a seashell. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no floor."
+  - path: "models/chair.glb"
+    kind: "chair"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22584-d9e4-71a2-bade-22deaa086b13"
+    refine_task: "01a2258d-b70b-748b-8870-b916f90840d0"
+    prompt: "A woven rattan armchair with a bright turquoise seat cushion and a hot pink pillow. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no floor."
+  - path: "models/sofa.glb"
+    kind: "sofa"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22584-e381-726b-93f7-69180c2565d4"
+    refine_task: "01a2258d-b798-7727-95bf-890441ca87bc"
+    prompt: "A long bamboo lounge sofa with hot pink and orange tropical flower print cushions. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no floor."
+  - path: "models/plant.glb"
+    kind: "plant"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22584-ebd0-73f2-bfac-cec023b74e87"
+    refine_task: "01a2258d-b80a-71b0-8cd6-17ace3a3ae60"
+    prompt: "A potted bird of paradise plant with bright orange flowers and big green leaves in a woven basket pot. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no floor."
+  - path: "models/table.glb"
+    kind: "table"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22584-f45c-72bf-b090-45af20e5f60f"
+    refine_task: "01a2258d-b894-72cb-a2b7-1ffc32b0a047"
+    prompt: "A round driftwood table topped with a pineapple, coconuts and colourful fruit cocktails. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no chairs, no sand."
+  - path: "models/whiteboard.glb"
+    kind: "whiteboard"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22584-fc60-760e-bd0e-63485256628a"
+    refine_task: "01a2258d-b90e-7670-ae7c-a935f7f369c9"
+    prompt: "A bamboo-framed chalkboard sign on legs with a colourful hand-drawn menu and a red hibiscus flower. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/shelf.glb"
+    kind: "shelf"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-0477-7785-93bb-9f9f7214713d"
+    refine_task: "01a2258d-b985-76d7-a6c7-44ef4130fd5f"
+    prompt: "A bamboo shelf holding seashells, pink coral, a ship in a bottle and colourful books. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no wall."
+  - path: "models/bench.glb"
+    kind: "bench"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-0bd6-74f7-a4ba-91325562fc27"
+    refine_task: "01a2258d-ba07-77bd-9ff8-00ec9ce56eef"
+    prompt: "A driftwood log bench with a few colourful seashells on it. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/screen.glb"
+    kind: "screen"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-150a-71a9-874a-b5e43d801221"
+    refine_task: "01a2258d-ba91-7353-b93d-fec2026ce97e"
+    prompt: "A white outdoor projector screen standing on two bamboo poles showing a bright orange and pink chart. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/monitor.glb"
+    kind: "monitor"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-7e71-7778-8fe9-c98b22634605"
+    refine_task: "01a2258d-e1aa-742c-948b-20b0519f0d6e"
+    prompt: "An open laptop with a bright turquoise screen beside a coconut drink with a straw, on a small bamboo stand. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/coffee-machine.glb"
+    kind: "coffee machine"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-867e-7188-8445-04d1a8831655"
+    refine_task: "01a2258d-e253-7008-ba7a-8dfc7708b8c5"
+    prompt: "A tiki smoothie cart with a thatched roof, a blender of bright pink smoothie, a pineapple and coconut cups. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/lab-bench.glb"
+    kind: "lab bench"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-90c6-73d2-994e-949b3fd515ad"
+    refine_task: "01a2258d-e2eb-7344-8779-f83e1178acf3"
+    prompt: "A wooden research table holding two glass aquarium tanks with orange starfish, pink coral and tiny yellow fish. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/podium.glb"
+    kind: "podium"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-9900-75c5-9ea1-102d49a6a69d"
+    refine_task: "01a2258d-e393-752e-b134-8b76ec43444b"
+    prompt: "A carved tiki totem lectern with a red hibiscus garland and a conch shell on top. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no stage."
+  - path: "models/palm-tree.glb"
+    kind: "palm tree"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-a17a-750c-b323-212cfed494c8"
+    refine_task: "01a2258d-e468-7708-b9f1-731c3481e510"
+    prompt: "A tall coconut palm tree with a gently curved trunk, a lush bright green crown of fronds and a cluster of coconuts. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand, no island."
+  - path: "models/hammock.glb"
+    kind: "hammock"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-a9d6-7132-9d66-d72a785b89c0"
+    refine_task: "01a2258d-e4fd-75c2-b3ab-5a0c8503fe23"
+    prompt: "A woven hammock in rainbow stripes of pink, orange, yellow and turquoise hanging on a freestanding wooden frame. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/tiki-torch.glb"
+    kind: "tiki torch"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-b30e-7604-b299-842489e190cd"
+    refine_task: "01a2258d-e59c-75e7-bad5-bd847f903988"
+    prompt: "A bamboo tiki torch with a bright orange and yellow flame on top. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."
+  - path: "models/surfboard.glb"
+    kind: "surfboard"
+    service: meshy
+    tool: text-to-3d
+    ai_model: meshy-6-lite
+    preview_task: "01a22585-ba49-7740-a21c-814a80d0f5bd"
+    refine_task: "01a2258d-e633-743f-8957-2a6186ad4f36"
+    prompt: "A surfboard standing upright in a small stand, painted in hot pink, orange and turquoise stripes with a hibiscus decal. Stylised cartoon game asset, bold rounded shapes, vivid tropical colours. Single object, no sand."

@@ -351,14 +351,20 @@ office_faces(ClawtWebApp *app, JsonArray *participants)
     return faces;
 }
 
-/* One file of an agent's character, as office.character_file answers it. */
+/*
+ * One file of an agent's character, as office.character_file answers it;
+ * with @body, of one of the shipped default bodies (`body: true`).
+ */
 static JsonNode *
-office_character_file_reply(ClawtWebApp *app, const gchar *agent, const gchar *path)
+office_character_file_reply(ClawtWebApp *app, const gchar *agent, const gchar *path,
+                            gboolean body)
 {
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
 
     clawt_web_payload_set(payload, "agent", agent);
     clawt_web_payload_set(payload, "path", path);
+    if (body)
+        clawt_web_payload_set_bool(payload, "body", TRUE);
 
     return clawt_web_app_call(app, "office.character_file",
                               clawt_web_payload_take(g_steal_pointer(&payload)));
@@ -396,17 +402,10 @@ office_sheet_matches(GBytes *bytes, const gchar *want)
  * leaves the characters the page has.
  */
 static JsonArray *
-office_characters(ClawtWebApp *app, gboolean inline_sheets)
+office_sheets(ClawtWebApp *app, JsonArray *listed, gboolean body, gboolean inline_sheets)
 {
-    g_autoptr(JsonNode) reply = clawt_web_app_call(app, "office.characters", NULL);
-    JsonArray *listed;
-    JsonArray *out;
+    JsonArray *out = json_array_new();
     guint i;
-
-    if (clawt_web_root(reply) == NULL)
-        return NULL;
-    listed = clawt_web_member_array(clawt_web_root(reply), "characters");
-    out = json_array_new();
 
     for (i = 0; listed != NULL && i < json_array_get_length(listed); i++) {
         JsonNode *node = json_array_get_element(listed, i);
@@ -426,7 +425,7 @@ office_characters(ClawtWebApp *app, gboolean inline_sheets)
             continue;
 
         if (inline_sheets) {
-            g_autoptr(JsonNode) file = office_character_file_reply(app, agent, sheet);
+            g_autoptr(JsonNode) file = office_character_file_reply(app, agent, sheet, body);
             const gchar *encoded = clawt_web_member(clawt_web_root(file), "base64", NULL);
             guchar *raw;
             gsize length = 0;
@@ -448,16 +447,36 @@ office_characters(ClawtWebApp *app, gboolean inline_sheets)
             g_autofree gchar *escaped_sha = sha != NULL
                 ? g_uri_escape_string(sha, NULL, FALSE) : NULL;
 
-            src = g_strdup_printf("%s%s?path=%s%s%s", OFFICE_CHARACTER_PATH,
+            src = g_strdup_printf("%s%s?path=%s%s%s%s", OFFICE_CHARACTER_PATH,
                                   escaped_agent, escaped_path,
                                   escaped_sha != NULL ? "&sha256=" : "",
-                                  escaped_sha != NULL ? escaped_sha : "");
+                                  escaped_sha != NULL ? escaped_sha : "",
+                                  body ? "&body=1" : "");
         }
         node = json_node_copy(node);
         json_object_set_string_member(json_node_get_object(node), "src", src);
         json_array_add_element(out, node);
     }
     return out;
+}
+
+/*
+ * The characters (and, through @out_bodies, the shipped default bodies,
+ * since 0.78.0) office.characters lists, each with its `src`.  Returns
+ * NULL when the daemon did not answer, @out_bodies then NULL too.
+ */
+static JsonArray *
+office_characters(ClawtWebApp *app, gboolean inline_sheets, JsonArray **out_bodies)
+{
+    g_autoptr(JsonNode) reply = clawt_web_app_call(app, "office.characters", NULL);
+
+    *out_bodies = NULL;
+    if (clawt_web_root(reply) == NULL)
+        return NULL;
+    *out_bodies = office_sheets(app, clawt_web_member_array(clawt_web_root(reply), "bodies"),
+                                TRUE, inline_sheets);
+    return office_sheets(app, clawt_web_member_array(clawt_web_root(reply), "characters"),
+                         FALSE, inline_sheets);
 }
 
 /*
@@ -542,6 +561,8 @@ office_scene_layout(ClawtWebApp *app, const gchar *world_id, gboolean inline_she
     JsonObject *board;
     JsonArray *people;
     JsonArray *characters;
+    JsonArray *bodies = NULL;
+    JsonObject *faces;
     gint64 now;
     guint i;
 
@@ -574,13 +595,35 @@ office_scene_layout(ClawtWebApp *app, const gchar *world_id, gboolean inline_she
 
     scene = json_object_new();
     json_object_set_object_member(scene, "layout", json_object_ref(layout));
-    json_object_set_object_member(scene, "faces", office_faces(app, people));
+    faces = office_faces(app, people);
     json_object_set_object_member(scene, "lines", lines);
     json_object_set_boolean_member(scene, "enabled", TRUE);
     /* absent when the daemon would not say: the script keeps what it has */
-    characters = office_characters(app, inline_sheets);
+    characters = office_characters(app, inline_sheets, &bodies);
     if (characters != NULL)
         json_object_set_array_member(scene, "characters", characters);
+    /*
+     * Which default body each face wears when it has no character of its
+     * own: libclawt's pick (clawt_office_body_pick()), the native office's
+     * rule, from the colour the face already carries.  The script draws
+     * an agent's own character first, so a body named here never wins.
+     */
+    if (bodies != NULL) {
+        GList *ids = json_object_get_members(faces);
+        GList *l;
+
+        for (l = ids; l != NULL; l = l->next) {
+            JsonObject *face = json_object_get_object_member(faces, l->data);
+            const gchar *pick = clawt_office_body_pick(
+                json_object_get_string_member_with_default(face, "color", NULL), bodies);
+
+            if (pick != NULL)
+                json_object_set_string_member(face, "body", pick);
+        }
+        g_list_free(ids);
+        json_object_set_array_member(scene, "bodies", bodies);
+    }
+    json_object_set_object_member(scene, "faces", faces);
     board = office_board(app);
     if (board != NULL)
         json_object_set_object_member(scene, "board", board);
@@ -882,8 +925,9 @@ office_text_response(const gchar *text, guint status)
 }
 
 /*
- * GET /office/character/:agent?path=<relative>[&sha256=<hex>] -- one file
- * of an agent's character (its sprite sheet), as bytes.
+ * GET /office/character/:agent?path=<relative>[&sha256=<hex>][&body=1] --
+ * one file of an agent's character (its sprite sheet), as bytes; with
+ * `body=1`, of the shipped default body of that id.
  *
  * Refused here, before the daemon is asked, when the agent id is not one
  * path segment or the path is one the pack rule refuses; the daemon
@@ -900,6 +944,8 @@ on_character(HtmxRequest *request, GHashTable *params, gpointer user_data)
         ? g_uri_unescape_string(g_hash_table_lookup(params, "agent"), NULL) : NULL;
     const gchar *path = htmx_request_get_query_param(request, "path");
     const gchar *sha = htmx_request_get_query_param(request, "sha256");
+    /* `body=1`: one of the shipped default bodies, by its id */
+    gboolean body = g_strcmp0(htmx_request_get_query_param(request, "body"), "1") == 0;
     g_autoptr(JsonNode) reply = NULL;
     const gchar *encoded;
     guchar *raw;
@@ -911,7 +957,7 @@ on_character(HtmxRequest *request, GHashTable *params, gpointer user_data)
         return office_text_response("that path is outside the character\n",
                                     SOUP_STATUS_FORBIDDEN);
 
-    reply = office_character_file_reply(app, agent, path);
+    reply = office_character_file_reply(app, agent, path, body);
     encoded = clawt_web_member(clawt_web_root(reply), "base64", NULL);
     if (encoded == NULL)
         return htmx_response_not_found();

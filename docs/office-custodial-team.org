@@ -83,6 +83,8 @@ How writes stay safe (~src/office/clawt-office-pack.c~, so every caller gets the
 :CUSTOM_ID: characters
 :END:
 
+Until it has one, an agent wears the default body nearest its colour, with its face on the head ([[file:office.org::#bodies][default bodies]]); a character made here replaces that body for that agent, in every client.
+
 With the office on and =office.asset_generator= naming a generator, creating an agent files a task: *Office character for <agent>*, to the custodial lead -- or, with no custodial team, to the chief when its ~tools.office~ is on.  Nothing is generated without that task, nothing about the new agent waits on it, and an ephemeral helper gets none.
 
 The daemon puts the reference picture where the maker can read it, in its own workspace under ~office-characters/<agent>/~: the agent's own picture when it has one -- =agents.avatar=, or the profile picture a client stored in its workspace, the picture every sidebar draws -- otherwise its generated face as an SVG -- the face every client already draws.  The task asks for a turnaround, short clips per action (walk, idle, sit and type, phone, present) and a sprite sheet cut from them, each imported with ~clawtilla_office_asset_import~ under ~character~.  They land in ~<state_dir>/office/characters/<agent>/~ beside a ~character.yaml~ listing each file's checksum and provenance.  The steward then says how the sheet is laid out with ~clawtilla_office_character_layout~ -- the frame size and a row per animation:

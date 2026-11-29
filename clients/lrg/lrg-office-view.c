@@ -127,9 +127,17 @@ on_portrait(const gchar *id, const guint8 *rgba, gint size, const gchar *etag,
     clawt_lrg_app_wake(user_data);
 }
 
+static void
+on_body(const gchar *id, const gchar *dir, JsonObject *body, gpointer user_data)
+{
+    clawt_office_scene_set_body(view.scene, id, dir, body);
+    clawt_office_scene_prepare(view.scene);
+    clawt_lrg_app_wake(user_data);
+}
+
 static const ClawtOfficeFeedFuncs feed_funcs = {
     on_world, on_layout, on_color, on_status, on_character, on_usage,
-    on_look, on_portrait
+    on_look, on_portrait, on_body
 };
 
 /* Keys move the camera only while the viewport itself has them. */
