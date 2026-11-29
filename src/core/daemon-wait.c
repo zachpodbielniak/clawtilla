@@ -812,6 +812,88 @@ on_probe(
 /* ── Telling the agent ───────────────────────────────────────────── */
 
 /*
+ * Hands the notice to a wait set from a conversation on the agent's own
+ * Matrix channel, as a turn in that conversation (since 0.78.2).
+ *
+ * That conversation is not a room the daemon has: the turn that set the
+ * wait ran inside the agent's libreclaw, and the room id it reported is
+ * Matrix's.  The notice used to fall through to the operator's direct
+ * chat with the agent, which woke a session holding nothing of who was
+ * waiting -- and its closing text, the one place the agent would say
+ * "done", went nowhere.  The person who asked in Matrix heard nothing.
+ * Over the link, the way an answer to something asked from Matrix is
+ * handed back (hand_answer_to_matrix()), the turn has that conversation
+ * behind it and what the agent writes at the end is posted there.
+ *
+ * Only when all of it is known: the wait says which channel, or the
+ * agent's runtime has named the room since; the channel is Matrix and
+ * the agent's Matrix integration listens in the room; and the agent is
+ * linked with a runtime that takes such messages.  Otherwise %FALSE, and
+ * the caller delivers to the operator's chat -- with @why set whenever
+ * the wait was set from Matrix, so that notice names the room nobody
+ * told.
+ *
+ * Returns: %TRUE when the notice was handed over
+ */
+static gboolean
+tell_in_channel(
+	ClawtDaemon  *self,
+	ClawtAgent   *agent,
+	ClawtWait    *wait,
+	gchar       **why
+){
+	g_autofree gchar *known_channel = NULL;
+	g_autofree gchar *known_peer = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *channel = wait->channel;
+	const gchar *peer = wait->peer;
+	ClawtLink *link;
+
+	*why = NULL;
+
+	if (channel == NULL &&
+	    clawt_agent_get_channel_room(agent, wait->room_id, &known_channel,
+	                                 &known_peer)) {
+		channel = known_channel;
+		peer = known_peer;
+	}
+
+	if (g_strcmp0(channel, "matrix") != 0)
+		return FALSE;
+
+	/*
+	 * Set from Matrix, but the binding has since dropped the room (or
+	 * the agent its Matrix account): still a person there waiting, so
+	 * the fallback says which room, rather than ending as silently as
+	 * this did before it was handed over at all.
+	 */
+	if (!clawt_daemon_agent_takes_matrix_room(self, wait->agent_id,
+	                                          wait->room_id)) {
+		*why = g_strdup("the agent no longer listens in that Matrix room");
+		return FALSE;
+	}
+
+	link = clawt_agent_get_link(agent);
+
+	if (link == NULL) {
+		*why = g_strdup("the agent was not connected when it ended");
+		return FALSE;
+	}
+
+	body = clawt_wait_compose_channel_notice(wait, "Matrix",
+	                                         g_get_real_time());
+
+	if (!clawt_link_deliver_channel(link, channel, wait->room_id, peer, body,
+	                                &error)) {
+		*why = g_strdup(error != NULL ? error->message : "no reason given");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
  * Sends the notice into the room the wait was set from.
  *
  * As the daemon, with the exchange closed, addressed to the agent alone
@@ -830,6 +912,8 @@ on_wait_ended(
 	g_autoptr(ClawtMessage) message = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *body = NULL;
+	g_autofree gchar *why = NULL;
+	ClawtAgent *agent;
 	ClawtRoom *room = NULL;
 
 	(void)manager;
@@ -837,16 +921,24 @@ on_wait_ended(
 	if (self->router == NULL || self->rooms == NULL)
 		return;
 
-	if (clawt_agent_manager_get(self->agents, wait->agent_id) == NULL)
+	agent = clawt_agent_manager_get(self->agents, wait->agent_id);
+
+	if (agent == NULL)
 		return;
 
 	room = clawt_room_manager_get(self->rooms, wait->room_id);
+
+	/* Not a room of the daemon's: the agent's own Matrix channel, if so. */
+	if (room == NULL && tell_in_channel(self, agent, wait, &why))
+		return;
 
 	/*
 	 * A room deleted while the wait ran falls back to the operator's
 	 * conversation with the agent: the notice has to land somewhere the
 	 * agent will read it, and a wait ending unannounced is a wait the
-	 * agent believes is still running.
+	 * agent believes is still running.  So does a Matrix conversation
+	 * the notice could not be handed into, saying so -- the person
+	 * there is still waiting, and only the agent can tell them.
 	 */
 	if (room == NULL)
 		room = clawt_room_manager_get_direct(self->rooms, "user",
@@ -856,6 +948,22 @@ on_wait_ended(
 		return;
 
 	body = clawt_wait_compose_notice(wait, g_get_real_time());
+
+	if (why != NULL) {
+		gchar *noted;
+
+		g_info("waits: %s's wait %s was set from the Matrix room %s and "
+		       "could not be handed there (%s); telling it in %s",
+		       wait->agent_id, wait->id, wait->room_id, why,
+		       clawt_room_get_id(room));
+		noted = g_strdup_printf(
+			"%s\n\n[clawtilla] You set this wait from the Matrix room %s, "
+			"and the notice could not be handed into that conversation: "
+			"%s. Whoever you were answering there has not been told.",
+			body, wait->room_id, why);
+		g_free(body);
+		body = noted;
+	}
 	message = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
 	                            body);
 	clawt_message_set_depth(message, 0);

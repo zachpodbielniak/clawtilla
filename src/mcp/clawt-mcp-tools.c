@@ -10688,6 +10688,17 @@ tool_wait_until(
 	if (wait->room_id == NULL)
 		return g_strdup("There is no conversation to send the notice to.");
 
+	/*
+	 * A wait set from a conversation on the agent's own channel -- a
+	 * Matrix room, which is not a room the daemon has -- keeps which
+	 * channel and whose conversation, as the runtime said on this very
+	 * call.  Kept on the wait rather than looked up when it fires: the
+	 * agent's table of such rooms is memory, and a wait outlives a
+	 * daemon restart.
+	 */
+	(void)clawt_agent_get_channel_room(agent, wait->room_id, &wait->channel,
+	                                   &wait->peer);
+
 	hours = clawt_wait_clamp_hours(argument_int(arguments, "hours", 0),
 	                               &clamped);
 	limit = clawt_agent_config_get_int(clawt_agent_get_config(agent),
