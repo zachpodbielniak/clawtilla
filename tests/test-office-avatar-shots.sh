@@ -138,6 +138,15 @@ DISPLAY=":$(head -n 1 "${RUN}/display")"
 LIBGL_ALWAYS_SOFTWARE=1
 export DISPLAY LIBGL_ALWAYS_SOFTWARE
 
+# GLFW prefers Wayland whenever it finds a compositor, and with
+# WAYLAND_DISPLAY merely unset libwayland still tries wayland-0 in
+# XDG_RUNTIME_DIR: under `make test` on a desktop the shot opened on the
+# real screen and its GPU driver, not this Xvfb.  A socket that does not
+# exist sends it to X11, as test-office-board-shots.sh does
+WAYLAND_DISPLAY=no-wayland-here
+export WAYLAND_DISPLAY
+unset XDG_SESSION_TYPE
+
 # Fit, not 2x: a 2x view is the middle of the map and the simulated
 # seats (the booths) sit just outside it, so the pictures never land
 # in the frame.  Fit keeps both of them in view wherever they are

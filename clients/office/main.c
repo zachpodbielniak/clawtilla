@@ -579,6 +579,20 @@ note_window_keys(ClawtOfficeInput *input)
     }
 }
 
+/*
+ * Closes the window, freeing the scene first.  libregnum's 3D renderer
+ * releases its primitive meshes only while a window exists, and the scene
+ * used to be freed by main() after CloseWindow(), so every 3D run leaked
+ * them (the CPU copies too: UnloadMesh() frees both).  The feed never
+ * calls into the scene once the loop has stopped, so NULL is safe here.
+ */
+static void
+close_window(Office *office)
+{
+    g_clear_pointer(&office->scene, clawt_office_scene_free);
+    CloseWindow();
+}
+
 static gint
 run_window(Office *office)
 {
@@ -664,7 +678,7 @@ run_window(Office *office)
         clawt_office_scene_draw(office->scene, rw, rh);
         EndDrawing();
     }
-    CloseWindow();
+    close_window(office);
     return EXIT_SUCCESS;
 }
 
@@ -693,7 +707,7 @@ run_screenshot(Office *office)
             g_printerr("%s: the office did not load within 30 seconds; is the daemon "
                        "running and office.enabled on?\n", CLAWT_OFFICE_BIN_NAME);
             UnloadRenderTexture(target);
-            CloseWindow();
+            close_window(office);
             return EXIT_FAILURE;
         }
         pump(office->context, 5);
@@ -728,7 +742,7 @@ run_screenshot(Office *office)
     }
     UnloadImage(image);
     UnloadRenderTexture(target);
-    CloseWindow();
+    close_window(office);
     if (!ok) {
         g_printerr("%s: could not write %s\n", CLAWT_OFFICE_BIN_NAME, opt_screenshot);
         return EXIT_FAILURE;
@@ -921,7 +935,7 @@ run_embed(Office *office)
                 break;
         }
     }
-    CloseWindow();
+    close_window(office);
     return EXIT_SUCCESS;
 }
 

@@ -1006,6 +1006,16 @@ host_exec(ClawtComputer        *computer,
 
     g_clear_object(&wait.give_up);
 
+    /*
+     * A cancelled communicate reports as soon as the cancellable trips,
+     * while its two splices -- stdout and stderr -- are still finishing on
+     * this context.  Dropping the context with them in flight leaked both
+     * 256 KiB buffers on every timed-out or withdrawn command.  Cancelled,
+     * they complete on the next dispatch, so this does not wait.
+     */
+    while (g_main_context_iteration(context, FALSE))
+        ;
+
     g_main_context_pop_thread_default(context);
 
     /*

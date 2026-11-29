@@ -865,10 +865,8 @@ test_a_skill_tile_keeps_its_text_inside(void)
 static void
 test_face_follows_the_pointer(void)
 {
-    g_autoptr(LrgWidget) face = g_object_ref_sink(
-        clawt_lrg_face_new("scout", 1, "#22b573", 34.0f));
-    g_autoptr(LrgWidget) catcher = g_object_ref_sink(
-        LRG_WIDGET(lrg_custom_widget_new()));
+    g_autoptr(LrgWidget) face = clawt_lrg_face_new("scout", 1, "#22b573", 34.0f);
+    g_autoptr(LrgWidget) catcher = LRG_WIDGET(lrg_custom_widget_new());
     gdouble look_x;
     gdouble target_x;
     guint frames = 0;
@@ -934,18 +932,16 @@ test_avatar_draws_the_noted_face(void)
     LrgWidget *face;
 
     clawt_lrg_face_note("scout", "cloud");
-    with_face = g_object_ref_sink(clawt_lrg_avatar(NULL, "Scout", "scout",
-                                                   FALSE, NULL, 34.0f,
-                                                   FALSE));
+    with_face = clawt_lrg_avatar(NULL, "Scout", "scout", FALSE, NULL, 34.0f,
+                           FALSE);
     face = g_object_get_data(G_OBJECT(with_face), "clawt-face");
     g_assert_nonnull(face);
     g_assert_cmpint(clawt_lrg_face_get_shape(face), ==,
                     clawt_face_shape_lookup("cloud"));
 
     clawt_lrg_face_note("scout", "initials");
-    with_disc = g_object_ref_sink(clawt_lrg_avatar(NULL, "Scout", "scout",
-                                                   FALSE, NULL, 34.0f,
-                                                   FALSE));
+    with_disc = clawt_lrg_avatar(NULL, "Scout", "scout", FALSE, NULL, 34.0f,
+                           FALSE);
     g_assert_null(g_object_get_data(G_OBJECT(with_disc), "clawt-face"));
 
     clawt_lrg_face_note("scout", "hexagon");
@@ -974,9 +970,8 @@ static void
 test_face_picker_choice(void)
 {
     guint picked = 0;
-    g_autoptr(LrgWidget) picker = g_object_ref_sink(
-        clawt_lrg_face_picker_new("scout", "Star", "#e5484d", count_picked,
-                                  &picked));
+    g_autoptr(LrgWidget) picker = clawt_lrg_face_picker_new(
+        "scout", "Star", "#e5484d", count_picked, &picked);
 
     g_assert_cmpuint(picked, ==, 0);
     g_assert_cmpstr(clawt_lrg_face_picker_get_face(picker), ==, "star");

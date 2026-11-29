@@ -1416,7 +1416,7 @@ test_an_operator_cancel_moves_the_row(void)
 	guint i;
 
 	daemon_setup(&fixture);
-	(void)workspace_of(&fixture, "kudu");
+	g_free(workspace_of(&fixture, "kudu"));
 
 	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
 		"{\"label\":\"the deploy\",\"kind\":\"file\","

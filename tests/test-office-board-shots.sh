@@ -86,6 +86,14 @@ DISPLAY=":$(head -n 1 "${RUN}/display")"
 LIBGL_ALWAYS_SOFTWARE=1
 export DISPLAY LIBGL_ALWAYS_SOFTWARE
 
+# GLFW prefers Wayland whenever it finds a compositor, and with
+# WAYLAND_DISPLAY merely unset libwayland still tries wayland-0 in
+# XDG_RUNTIME_DIR: under `make test` on a desktop every shot opened on the
+# real screen, not this Xvfb.  A socket that does not exist sends it to X11
+WAYLAND_DISPLAY=no-wayland-here
+export WAYLAND_DISPLAY
+unset XDG_SESSION_TYPE
+
 fail=0
 
 # shot NAME WORLD [clawtilla-office args...]
@@ -168,10 +176,17 @@ do
 		fi
 	done
 
-	# snapped, not eased: five frames is enough for the move to be on screen
+	# snapped, not eased: five frames is enough for the move to be on screen.
+	# The pose is per world because each board sits in a different corner:
+	# one pose for both kept modern-office's board in view only while it
+	# stood near the middle of a 60-tile floor
+	case "${world}" in
+		modern-office) pose="60,48,2.0,0.76,90" ;;
+		*)             pose="20,16,2.0,0.76,90" ;;
+	esac
 	name="${world}-3d-moved"
 	shot "${name}" "${world}" --3d --frames 5 \
-		--camera "20,16,2.0,0.76,90" || continue
+		--camera "${pose}" || continue
 	check "${name}: the moved camera keeps the board in view" inview \
 		"${RUN}/${name}.json" 3d
 	check "${name}: the board moved from the default framing" moved \
@@ -189,9 +204,14 @@ do
 	done
 done
 
-# modern-office is 44 by 40 tiles of 32.  Fit must fill the limiting axis.
-MAP_W=1408
-MAP_H=1280
+# Fit must fill the limiting axis.  The size is read from the pack's own
+# map: a hand-written 44 by 40 outlived the floor it described when the
+# world grew to seat 200, and failed every span check with a stale aspect
+read -r MAP_W MAP_H < <(python3 -I -c '
+import json, sys
+m = json.load(open(sys.argv[1]))
+print(m["width"] * m["tilewidth"], m["height"] * m["tileheight"])
+' "${TOP}/data/office/worlds/modern-office/map.tmj")
 for size in 1600x1200 2294x2231
 do
 	w="${size%x*}"

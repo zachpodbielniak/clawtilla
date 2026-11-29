@@ -519,6 +519,7 @@ test_simple_is_the_default_and_does_not_check(void)
 	g_assert_null(clawt_routine_runner_check_now(fix.runner, "standup",
 	                                             &error));
 	g_assert_nonnull(strstr(error->message, "not conditional"));
+	g_clear_error(&error);
 	g_assert_cmpuint(fix.started->len, ==, 0);
 	g_assert_true(clawt_config_validate(fix.config, NULL));
 
@@ -1420,6 +1421,7 @@ test_on_change_wakes_once_per_edge(void)
 
 	fix_setup(&fix, GATE, FALSE);
 	fix.exit_code = 1;
+	g_free(fix.stdout_text);
 	fix.stdout_text = g_strdup("closed");
 
 	node = fix_check(&fix, "gate");
@@ -1494,6 +1496,7 @@ test_on_change_error_keeps_the_edge(void)
 
 	fix_setup(&fix, GATE, FALSE);
 	fix.exit_code = 0;
+	g_free(fix.stdout_text);
 	fix.stdout_text = g_strdup("OPEN");
 
 	node = fix_check(&fix, "gate");
@@ -1522,6 +1525,7 @@ test_on_change_error_keeps_the_edge(void)
 	/* The control: a real FALSE between the two is a second edge. */
 	fix_setup(&fix, GATE, FALSE);
 	fix.exit_code = 0;
+	g_free(fix.stdout_text);
 	fix.stdout_text = g_strdup("OPEN");
 
 	node = fix_check(&fix, "gate");

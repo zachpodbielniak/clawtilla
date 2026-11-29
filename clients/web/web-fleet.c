@@ -352,8 +352,10 @@ agent_row(JsonObject *agent, const gchar *selected, ClawtPage view,
         HtmxElement *waiting = clawt_web_agent_waiting_line(
             agent, g_get_real_time() / G_USEC_PER_SEC);
 
+        /* clawt_web_add() takes the reference; htmx_node_add_child()
+         * would leave ours, and every waiting row leaked its line. */
         if (waiting != NULL)
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(waiting));
+            clawt_web_add(row, waiting);
     }
 
     /*

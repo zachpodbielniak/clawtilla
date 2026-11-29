@@ -11779,6 +11779,15 @@ clawt_daemon_finalize(GObject *object)
     ClawtDaemon *self = CLAWT_DAEMON(object);
 
     g_clear_pointer(&self->drafts, g_hash_table_unref);
+    /*
+     * Stop freed these, but agents and links that end during dispose
+     * still signal the daemon, and both tables are made on first use, so
+     * each shutdown remade them and leaked them (and a held-wake source
+     * with them).  Finalize is the last word.
+     */
+    g_clear_pointer(&self->activity_seen, g_hash_table_unref);
+    g_clear_pointer(&self->held_wakes, g_hash_table_unref);
+    g_clear_pointer(&self->held_accounts, g_hash_table_unref);
     g_clear_object(&self->notifier);
     g_clear_object(&self->routines);
     g_clear_object(&self->updates);

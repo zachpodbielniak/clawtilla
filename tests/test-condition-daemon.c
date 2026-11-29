@@ -28,6 +28,16 @@
 #include "core/clawt-daemon-private.h"
 #include "wait/clawt-condition-private.h"
 
+/* Is NAME on PATH?  The bare g_find_program_in_path() == NULL test leaked
+ * the path it found, once per probe, which LeakSanitizer reports. */
+static gboolean
+have_program(const gchar *name)
+{
+	g_autofree gchar *path = g_find_program_in_path(name);
+
+	return path != NULL;
+}
+
 /* ── A fake VENTURE, on a thread of its own ──────────────────────── */
 
 typedef struct {
@@ -1788,8 +1798,8 @@ test_a_setsid_child_dies_when_the_wrap_returns(void)
 	g_autofree gchar *script = NULL;
 	const gchar *argv[4];
 
-	if (g_find_program_in_path("setsid") == NULL ||
-	    g_find_program_in_path("python3") == NULL) {
+	if (!have_program("setsid") ||
+	    !have_program("python3")) {
 		g_test_skip("setsid or python3 is not installed here");
 		return;
 	}
@@ -1813,7 +1823,7 @@ test_a_term_ignoring_child_dies_when_the_wrap_returns(void)
 	g_autofree gchar *code = NULL;
 	const gchar *argv[4];
 
-	if (g_find_program_in_path("python3") == NULL) {
+	if (!have_program("python3")) {
 		g_test_skip("python3 is not installed here");
 		return;
 	}
@@ -1898,8 +1908,8 @@ test_crispy_reaps_a_setsid_child(void)
 	g_assert_nonnull(strstr(reap, "prctl"));
 	g_assert_nonnull(strstr(reap, "KILL"));
 
-	if (g_find_program_in_path("setsid") == NULL ||
-	    g_find_program_in_path("python3") == NULL) {
+	if (!have_program("setsid") ||
+	    !have_program("python3")) {
 		g_test_skip("setsid or python3 is not installed here");
 		return;
 	}
@@ -2375,7 +2385,7 @@ test_git_leaf_uses_its_timeout(void)
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonParser) parser = json_parser_new();
 
-	if (g_find_program_in_path("git") == NULL) {
+	if (!have_program("git")) {
 		g_test_skip("git is not installed");
 		return;
 	}

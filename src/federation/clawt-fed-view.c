@@ -52,7 +52,7 @@ gchar *
 clawt_fed_peer_summary(
     JsonObject *peer
 ){
-    GString *out = g_string_new(NULL);
+    GString *out;
     ClawtFedTier tier;
     JsonNode *tags_node;
     const gchar *owner = str(peer, "owner");
@@ -64,6 +64,9 @@ clawt_fed_peer_summary(
     if (g_strcmp0(status, "revoked") == 0)
         return g_strdup("Revoked: this link is over");
 
+    /* Made after the early answers above, which leaked it when it was
+     * made at the declaration: one GString per pending or revoked row. */
+    out = g_string_new(NULL);
     if (clawt_fed_tier_from_nick(str(peer, "tier"), &tier))
         g_string_append(out, clawt_fed_tier_label(tier));
     if (owner != NULL && *owner != '\0')

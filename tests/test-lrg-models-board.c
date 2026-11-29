@@ -196,9 +196,21 @@ test_spans_and_bars(void)
     g_assert_cmpfloat(x0, ==, 0.0);
     g_assert_cmpfloat(x1, ==, 0.5);
 
-    g_assert_cmpstr(clawt_lrg_board_wait_label(45), ==, "45s");
-    g_assert_cmpstr(clawt_lrg_board_wait_label(12 * 60), ==, "12m");
-    g_assert_cmpstr(clawt_lrg_board_wait_label(-4), ==, "0s");
+    {
+        g_autofree gchar *label = clawt_lrg_board_wait_label(45);
+
+        g_assert_cmpstr(label, ==, "45s");
+    }
+    {
+        g_autofree gchar *label = clawt_lrg_board_wait_label(12 * 60);
+
+        g_assert_cmpstr(label, ==, "12m");
+    }
+    {
+        g_autofree gchar *label = clawt_lrg_board_wait_label(-4);
+
+        g_assert_cmpstr(label, ==, "0s");
+    }
 
     g_assert_cmpuint(board->bars->len, >=, 3);
     parent = g_ptr_array_index(board->bars, 0);

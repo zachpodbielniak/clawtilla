@@ -539,23 +539,27 @@ activity_label(JsonObject *who, gint64 now)
 {
     gint64 busy;
     gint64 idle;
+    g_autofree gchar *span = NULL;
 
     if (who == NULL)
         return NULL;
 
     busy = clawt_ipc_payload_int(who, "busy_since", 0);
 
-    if (busy > 0)
-        return g_strdup_printf("busy %s",
-                               clawt_board_duration_label(
-                                   MAX(now - busy, 0)));
+    /* clawt_board_duration_label() is transfer full: handed straight to
+     * printf it leaked one string per lane on every board refresh. */
+    if (busy > 0) {
+        span = clawt_board_duration_label(MAX(now - busy, 0));
+        return g_strdup_printf("busy %s", span);
+    }
 
     if (!json_object_has_member(who, "idle"))
         return NULL;
 
     idle = clawt_ipc_payload_int(who, "idle", 0);
+    span = clawt_board_duration_label(idle);
 
-    return g_strdup_printf("idle %s", clawt_board_duration_label(idle));
+    return g_strdup_printf("idle %s", span);
 }
 
 /*

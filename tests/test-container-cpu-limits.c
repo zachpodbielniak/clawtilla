@@ -1097,6 +1097,7 @@ test_client_sentences(void)
 	g_autofree gchar *memory = clawt_container_limits_suggest_memory(
 		(gint64)4 * ((gint64)7 * 1024 * 1024 * 1024 + 800 * 1024 * 1024));
 	g_autofree gchar *from_team = NULL;
+	g_autofree gchar *inherited = NULL;
 	g_autofree gchar *from_fleet = NULL;
 	g_autofree gchar *summary = NULL;
 	g_autofree gchar *usage = NULL;
@@ -1160,8 +1161,9 @@ test_client_sentences(void)
 	g_assert_nonnull(strstr(placeholder, "5"));
 	g_assert_null(clawt_container_limits_inherit_for(
 		json_object_get_object_member(agent, "container_limits"), "memory"));
-	g_assert_nonnull(clawt_container_limits_inherit_for(
-		json_object_get_object_member(agent, "container_limits"), "cpus"));
+	inherited = clawt_container_limits_inherit_for(
+		json_object_get_object_member(agent, "container_limits"), "cpus");
+	g_assert_nonnull(inherited);
 	g_assert_null(clawt_container_agent_detail(NULL));
 
 	g_assert_true(json_parser_load_from_data(incident_parser, incident_json,

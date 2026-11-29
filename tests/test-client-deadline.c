@@ -260,6 +260,14 @@ test_silent_daemon_times_out(void)
     g_assert_true(fake_saw_request(fake));
 
     clawt_client_disconnect(client);
+
+    /*
+     * The disconnect cancels the read, but the cancelled read finishes on
+     * this context, and until it has the task holds the client and the
+     * context holds the task: both leaked, which LeakSanitizer reports.
+     */
+    while (g_main_context_iteration(context, FALSE))
+        ;
     g_main_context_pop_thread_default(context);
     fake_daemon_stop(fake);
 }
@@ -306,6 +314,14 @@ test_late_reply_before_deadline(void)
     g_assert_false(g_main_context_pending(context));
 
     clawt_client_disconnect(client);
+
+    /*
+     * The disconnect cancels the read, but the cancelled read finishes on
+     * this context, and until it has the task holds the client and the
+     * context holds the task: both leaked, which LeakSanitizer reports.
+     */
+    while (g_main_context_iteration(context, FALSE))
+        ;
     g_main_context_pop_thread_default(context);
     fake_daemon_stop(fake);
 }
