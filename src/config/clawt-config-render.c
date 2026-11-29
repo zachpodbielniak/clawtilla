@@ -1317,11 +1317,13 @@ render_agent(ClawtConfig       *config,
     }
 
     /*
-     * The PreToolUse hook that puts the CLI's own tools through the
-     * agent's action rules -- named only when there are rules, the same
-     * condition that writes the file.
+     * The Claude settings: the PreToolUse hook that puts the CLI's own
+     * tools through the agent's action rules, and the environment that
+     * turns Claude Code's background tasks off (#36) -- named on the same
+     * condition that writes the file.  background_wait_ms above stays as
+     * the safety net for whatever still leaves work open.
      */
-    if (clawt_policy_agent_needs_hook(agent) && state_dir != NULL) {
+    if (clawt_workspace_agent_needs_claude_settings(agent) && state_dir != NULL) {
         g_autofree gchar *settings = clawt_workspace_claude_settings_path(state_dir);
 
         g_string_append(out, "  claude:\n");

@@ -1098,18 +1098,49 @@ build_values(ClawtAgentConfig *agent)
  */
 static gchar *sibling_binary_path(const gchar *name);
 
+/* Whether @agent's CLI is Claude Code, which reads these settings. */
+static gboolean
+agent_runs_claude_code(ClawtAgentConfig *agent)
+{
+    return clawt_policy_provider_gates_native_tools(
+        clawt_agent_config_get_string(agent, "model.provider"));
+}
+
+gboolean
+clawt_workspace_agent_needs_claude_settings(ClawtAgentConfig *agent)
+{
+    g_return_val_if_fail(agent != NULL, FALSE);
+
+    return clawt_policy_agent_needs_hook(agent) || agent_runs_claude_code(agent);
+}
+
 /*
- * The Claude settings that put an agent's own tool calls (Bash, Write,
- * ...) through its action rules: a PreToolUse hook running
- * `clawtilla policy-hook`, which asks the daemon and blocks the call on a
- * refusal -- and on no answer by its own deadline, and on any failure of
- * the hook itself (`onFailure: "block"`).
+ * The Claude settings an agent's CLI is started with.  Two parts, each
+ * written only for the agent that needs it:
  *
- * Written only for an agent that has rules, and removed when it has none,
- * so an agent nobody restricted pays nothing per call. Outside the
- * workspace on purpose: the workspace is the agent's to edit. An agent
- * running unconfined could still find and change this file -- the hook
- * stops mistakes, not an adversary, unless the agent runs under bwrap.
+ * - `env`, for every agent that runs Claude Code:
+ *   CLAUDE_CODE_DISABLE_BACKGROUND_TASKS turns the CLI's background tasks
+ *   off -- `run_in_background` on Bash and the sub-agent tools, and the
+ *   move of a slow command to the background at its timeout.  A
+ *   background job keeps the turn open after its `result` (ai-glib reads
+ *   on for up to background_wait_ms), and nothing else reaches that
+ *   session meanwhile: the largest single cause of late messages on a
+ *   real fleet (#36).  A long job runs under `systemd-run --user`
+ *   instead, and clawtilla_wait_until says when it ends.  In the
+ *   settings rather than the agent's environment so that it reaches the
+ *   CLI under the embedded runtime too, which never sees `env:`.
+ *
+ * - `hooks`, for an agent with action rules: a PreToolUse hook running
+ *   `clawtilla policy-hook`, which asks the daemon and blocks the call on
+ *   a refusal -- and on no answer by its own deadline, and on any
+ *   failure of the hook itself (`onFailure: "block"`).  Only for an
+ *   agent that has rules, so an agent nobody restricted pays nothing per
+ *   call.
+ *
+ * Removed when neither applies.  Outside the workspace on purpose: the
+ * workspace is the agent's to edit.  An agent running unconfined could
+ * still find and change this file -- the hook stops mistakes, not an
+ * adversary, unless the agent runs under bwrap.
  */
 static gboolean
 write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
@@ -1123,15 +1154,32 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
     g_autofree gchar *existing = NULL;
     g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(JsonNode) root = NULL;
+    gboolean hook = clawt_policy_agent_needs_hook(agent);
+    gboolean claude = agent_runs_claude_code(agent);
     gint ask_timeout;
     gint deadline;
     gint timeout;
 
-    if (!clawt_policy_agent_needs_hook(agent)) {
+    if (!hook && !claude) {
         if (g_file_test(path, G_FILE_TEST_EXISTS))
             g_unlink(path);
         return TRUE;
     }
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+
+    if (claude) {
+        json_builder_set_member_name(builder, "env");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder,
+                                     "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        json_builder_add_string_value(builder, "1");
+        json_builder_end_object(builder);
+    }
+
+    if (!hook)
+        goto done;
 
     /*
      * Two clocks from one number.  The hook refuses on its own at
@@ -1166,8 +1214,6 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
                                       ? " --offline-reads" : "");
     }
 
-    builder = json_builder_new();
-    json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "hooks");
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "PreToolUse");
@@ -1200,6 +1246,8 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
     json_builder_end_object(builder);
     json_builder_end_array(builder);
     json_builder_end_object(builder);
+
+done:
     json_builder_end_object(builder);
 
     root = json_builder_get_root(builder);

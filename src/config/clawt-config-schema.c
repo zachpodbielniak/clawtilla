@@ -4186,7 +4186,13 @@ static const ClawtSchemaEntry schema[] = {
   "reason. 0 waits as long as the CLI runs (then only\n"
   "runtime.process_timeout_ms bounds it). The default is 30 minutes.\n"
   "Rendered as libreclaw ai.background_wait_ms. Values must be between 0\n"
-  "and 2147483647.",
+  "and 2147483647.\n"
+  "\n"
+  "A safety net: an agent whose CLI is Claude Code runs with its\n"
+  "background tasks turned off (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS in\n"
+  "its Claude settings), because a turn waiting on one holds every\n"
+  "message behind it. Such an agent runs a long job with systemd-run\n"
+  "--user and hears that it ended through clawtilla_wait_until.",
   "0.77.3" },
 
 { "agents.runtime.idle_stop_hours", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
