@@ -38,6 +38,9 @@ typedef struct {
     /* The integration broker's row and buttons, refilled per broker.status. */
     LrgWidget *broker;
     guint      broker_generation;
+    /* The fleet's mail server and agents' inboxes, from memory. */
+    LrgWidget *mail;
+    guint      mail_generation;
 } Connectors;
 
 static Connectors connectors;
@@ -1302,10 +1305,167 @@ on_broker_status(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_app_wake(app);
 }
 
+/* ── Agent email ──────────────────────────────────────────────────── */
+
+/* Check now: a poll; what it finds arrives as inbox.* events. */
+static void
+on_inbox_check(LrgButton *button, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agent");
+    json_builder_add_string_value(builder,
+        g_object_get_data(G_OBJECT(button), "clawt-agent"));
+    json_builder_set_member_name(builder, "label");
+    json_builder_add_string_value(builder,
+        g_object_get_data(G_OBJECT(button), "clawt-label"));
+    json_builder_end_object(builder);
+
+    clawt_lrg_request(app, "inbox.check", json_builder_get_root(builder),
+                      CLAWT_LRG_REQUEST_NONE, on_broker_moved, NULL, NULL);
+}
+
+static void
+on_inboxes(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+           gpointer user_data)
+{
+    JsonObject *listing;
+    JsonArray *inboxes = NULL;
+    guint i;
+
+    if (GPOINTER_TO_UINT(user_data) != connectors.mail_generation ||
+        reply == NULL || connectors.mail == NULL)
+        return;
+
+    listing = clawt_ipc_reply_object(reply);
+    if (listing != NULL && json_object_has_member(listing, "inboxes"))
+        inboxes = json_object_get_array_member(listing, "inboxes");
+
+    if (inboxes == NULL || json_array_get_length(inboxes) == 0) {
+        clawt_lrg_take(connectors.mail, clawt_lrg_paragraph(
+            "No inboxes. Add an agentmail or stalwart integration, then "
+            "`clawtilla inbox provision <agent> <integration>`.", "muted"));
+        clawt_lrg_app_wake(app);
+        return;
+    }
+
+    for (i = 0; i < json_array_get_length(inboxes); i++) {
+        JsonObject *one = json_array_get_object_element(inboxes, i);
+        const gchar *wake = clawt_ipc_payload_string(one, "wake");
+        const gchar *address = clawt_ipc_payload_string(one, "address");
+        const gchar *problem = clawt_ipc_payload_string(one, "error");
+        g_autofree gchar *title = g_strdup_printf("%s · %s",
+            clawt_ipc_payload_string(one, "agent"),
+            clawt_ipc_payload_string(one, "label"));
+        g_autofree gchar *how = g_strcmp0(wake, "delayed") == 0
+            ? g_strdup_printf("wakes after %" G_GINT64_FORMAT " min unread",
+                              clawt_ipc_payload_int(one, "wake_delay_minutes", 10))
+            : g_strdup(g_strcmp0(wake, "immediate") == 0 ? "wakes at once"
+                                                         : "never wakes");
+        g_autofree gchar *subtitle = g_strdup_printf("%s (%s), %s%s",
+            address != NULL && *address != '\0' ? address : "not provisioned",
+            clawt_ipc_payload_string(one, "service"), how,
+            clawt_ipc_payload_boolean(one, "streaming", FALSE) ? ", live" : "");
+        LrgWidget *row = clawt_lrg_row(title, subtitle);
+
+        if (clawt_ipc_payload_boolean(one, "live", FALSE)) {
+            LrgWidget *check = clawt_lrg_button("Check now", "flat",
+                                                G_CALLBACK(on_inbox_check), app);
+
+            g_object_set_data_full(G_OBJECT(check), "clawt-agent",
+                g_strdup(clawt_ipc_payload_string(one, "agent")), g_free);
+            g_object_set_data_full(G_OBJECT(check), "clawt-label",
+                g_strdup(clawt_ipc_payload_string(one, "label")), g_free);
+            clawt_lrg_row_add_suffix(row, check);
+        }
+        clawt_lrg_take(connectors.mail, row);
+        if (problem != NULL)
+            clawt_lrg_take(connectors.mail, clawt_lrg_paragraph(problem, "muted"));
+    }
+
+    clawt_lrg_app_wake(app);
+}
+
+/*
+ * The fleet's Stalwart: the mode and the library's word for its state,
+ * what it is doing, where it answers, and the buttons for a managed one.
+ * Then the inboxes, in the same card.
+ */
+static void
+on_mailserver_status(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                     gpointer user_data)
+{
+    JsonObject *status;
+    g_autofree gchar *title = NULL;
+    g_autofree gchar *subtitle = NULL;
+    const gchar *mode;
+    const gchar *nick;
+    gint state = (gint)CLAWT_BROKER_STATE_DISABLED;
+    gboolean managed;
+    LrgWidget *row;
+
+    if (GPOINTER_TO_UINT(user_data) != connectors.mail_generation ||
+        reply == NULL || connectors.mail == NULL)
+        return;
+
+    status = clawt_ipc_reply_object(reply);
+    mode = clawt_ipc_payload_string(status, "mode");
+    nick = clawt_ipc_payload_string(status, "state");
+    managed = g_strcmp0(mode, "managed") == 0;
+    if (managed && nick != NULL)
+        clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);
+
+    title = g_strdup_printf("Stalwart (%s) — %s", mode != NULL ? mode : "off",
+        managed ? clawt_broker_state_label((ClawtBrokerState)state)
+                : (clawt_ipc_payload_string(status, "label") != NULL
+                   ? clawt_ipc_payload_string(status, "label") : "Off"));
+    subtitle = g_strcmp0(mode, "off") == 0 || mode == NULL
+        ? g_strdup("Off. Set mailserver.mode for stalwart inboxes")
+        : g_strdup_printf("JMAP %s, domain %s",
+                          clawt_ipc_payload_string(status, "url") != NULL
+                          ? clawt_ipc_payload_string(status, "url") : "?",
+                          clawt_ipc_payload_string(status, "domain") != NULL &&
+                          *clawt_ipc_payload_string(status, "domain") != '\0'
+                          ? clawt_ipc_payload_string(status, "domain") : "not set");
+
+    clawt_lrg_clear(connectors.mail);
+    row = clawt_lrg_row(title, subtitle);
+    if (managed && (state == CLAWT_BROKER_STATE_STOPPED ||
+                    state == CLAWT_BROKER_STATE_ERROR))
+        add_broker_button(app, row, "Start", "mailserver.start");
+    if (managed && (state == CLAWT_BROKER_STATE_STARTING ||
+                    state == CLAWT_BROKER_STATE_RUNNING ||
+                    state == CLAWT_BROKER_STATE_ERROR))
+        add_broker_button(app, row, "Stop", "mailserver.stop");
+    if (managed && (state == CLAWT_BROKER_STATE_RUNNING ||
+                    state == CLAWT_BROKER_STATE_ERROR))
+        add_broker_button(app, row, "Restart", "mailserver.restart");
+    clawt_lrg_take(connectors.mail, row);
+
+    if (clawt_ipc_payload_string(status, "detail") != NULL)
+        clawt_lrg_take(connectors.mail, clawt_lrg_paragraph(
+            clawt_ipc_payload_string(status, "detail"), "muted"));
+    if (clawt_ipc_payload_string(status, "note") != NULL)
+        clawt_lrg_take(connectors.mail, clawt_lrg_paragraph(
+            clawt_ipc_payload_string(status, "note"), "muted"));
+
+    /* the inboxes follow, under the same generation */
+    clawt_lrg_request(app, "inbox.list", NULL, CLAWT_LRG_QUIET, on_inboxes,
+                      GUINT_TO_POINTER(connectors.mail_generation), NULL);
+    clawt_lrg_app_wake(app);
+}
+
 void
 clawt_lrg_settings_connectors_event(ClawtLrgApp *app, ClawtEvent *event)
 {
-    if (g_strcmp0(clawt_event_get_kind(event), "broker.changed") == 0)
+    const gchar *kind = clawt_event_get_kind(event);
+
+    /* every end of an inbox's life is an event, so nothing only counts up */
+    if (g_strcmp0(kind, "broker.changed") == 0 ||
+        g_strcmp0(kind, "mailserver.changed") == 0 ||
+        g_str_has_prefix(kind != NULL ? kind : "", "inbox."))
         refresh(app);
 }
 
@@ -1325,6 +1485,13 @@ refresh(ClawtLrgApp *app)
                           on_broker_status,
                           GUINT_TO_POINTER(connectors.broker_generation),
                           NULL);
+    }
+
+    if (connectors.mail != NULL) {
+        connectors.mail_generation++;
+        clawt_lrg_request(app, "mailserver.status", NULL, CLAWT_LRG_QUIET,
+                          on_mailserver_status,
+                          GUINT_TO_POINTER(connectors.mail_generation), NULL);
     }
 }
 
@@ -1359,6 +1526,21 @@ build(ClawtLrgApp *app)
         clawt_lrg_add(broker, connectors.broker);
         g_object_unref(connectors.broker);
         clawt_lrg_take(clawt_lrg_page_body(page), clawt_lrg_card(broker));
+    }
+
+    /* Agent email: the fleet's Stalwart and every agent's inboxes. */
+    {
+        LrgWidget *mail = clawt_lrg_vbox(6.0f);
+
+        clawt_lrg_take(mail, clawt_lrg_section("Agent email"));
+        clawt_lrg_take(mail, clawt_lrg_paragraph(
+            "Agents' own inboxes. New mail wakes an agent at once, after it "
+            "has sat unread a while, or never, as each inbox's wake says; "
+            "priority senders always wake it.", "muted"));
+        connectors.mail = clawt_lrg_vbox(6.0f);
+        clawt_lrg_add(mail, connectors.mail);
+        g_object_unref(connectors.mail);
+        clawt_lrg_take(clawt_lrg_page_body(page), clawt_lrg_card(mail));
     }
 
     clawt_lrg_take(box, clawt_lrg_paragraph(

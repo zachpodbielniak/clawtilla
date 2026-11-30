@@ -71,6 +71,30 @@ static const gchar *const notify_event_labels[] = {
     NULL
 };
 
+/*
+ * ClawtInboxWake's nicks, in the order a person would weigh them.
+ * tests/test-integration-field.c walks the enum and fails when one is
+ * missing here, so a mode added later cannot be unreachable from a form.
+ */
+static const gchar *const inbox_wake_modes[] = {
+    "off", "delayed", "immediate", NULL
+};
+
+static const gchar *const inbox_wake_labels[] = {
+    "Never -- the agent checks its mail when it chooses to",
+    "When a message is still unread after a while",
+    "As soon as each message arrives",
+    NULL
+};
+
+static const gchar *const agentmail_regions[] = {
+    "us", "eu", NULL
+};
+
+static const gchar *const agentmail_region_labels[] = {
+    "United States (agentmail.to)", "Europe (agentmail.eu)", NULL
+};
+
 /* ── The fields ──────────────────────────────────────────────────── */
 
 /*
@@ -154,6 +178,145 @@ static const ClawtIntegrationField fields[] = {
       "Leave empty for PixelLab itself. Set only for a proxy or a test "
       "server.",
       "https://api.pixellab.ai/v2",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    /* ── agentmail ──────────────────────────────────────────────── */
+
+    { "agentmail", "address", "Address",
+      "The inbox's address, which is also its id on AgentMail. "
+      "clawtilla inbox provision makes the inbox and fills this in.",
+      "scout@agentmail.to",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, TRUE },
+
+    { "agentmail", "token", "Inbox key",
+      "A key scoped to this inbox (am_...), which provisioning makes. A "
+      "reference -- env:NAME, file:PATH or command:... -- never the key "
+      "itself.",
+      "file:~/.clawtilla/secrets/inbox/scout-signups/key",
+      CLAWT_FIELD_SECRET, NULL, NULL, NULL, NULL, TRUE },
+
+    { "agentmail", "account", "Label",
+      "What this inbox is called when an agent has more than one -- "
+      "work, signups. Empty is the integration's name.",
+      "signups",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    { "agentmail", "wake", "Start a turn for new mail",
+      "Off, the agent reads its inbox when it decides to -- polling for "
+      "a sign-up's activation mail, say -- and nothing else happens.",
+      NULL,
+      CLAWT_FIELD_CHOICE, inbox_wake_modes, inbox_wake_labels,
+      NULL, NULL, FALSE },
+
+    { "agentmail", "wake_delay_minutes", "After this many minutes unread",
+      "Mail the agent reads before then -- its own or anybody's reading "
+      "-- never starts a turn.",
+      "10",
+      CLAWT_FIELD_INT, NULL, NULL, "wake", "delayed", FALSE },
+
+    { "agentmail", "priority_senders", "Always wake at once for",
+      "Addresses, @domains or globs. These wake the agent even when new "
+      "mail otherwise does not. The From line can be forged, so this is "
+      "a fast lane, not a permission.",
+      "boss@example.com, @alerts.example.org",
+      CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
+
+    { "agentmail", "ignore_senders", "Never wake for",
+      "Newsletters, receipts, notifications: still in the inbox, never a "
+      "turn.",
+      "noreply@*, @news.example.com",
+      CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
+
+    { "agentmail", "max_wakes_per_hour", "At most this many turns an hour",
+      "Anybody with the address can write to it. Past this, mail waits "
+      "and arrives as one notice. 0 means no limit.",
+      "6",
+      CLAWT_FIELD_INT, NULL, NULL, NULL, NULL, FALSE },
+
+    { "agentmail", "region", "Region",
+      NULL, NULL,
+      CLAWT_FIELD_CHOICE, agentmail_regions, agentmail_region_labels,
+      NULL, NULL, FALSE },
+
+    { "agentmail", "admin_token", "Organisation key (for provisioning)",
+      "Only while you are making inboxes: provisioning uses it to make "
+      "each inbox and its own narrower key, and no agent ever sees it.",
+      "env:AGENTMAIL_API_KEY",
+      CLAWT_FIELD_SECRET, NULL, NULL, NULL, NULL, FALSE },
+
+    { "agentmail", "domain", "Domain for new inboxes",
+      "Empty is agentmail.to. Your own needs AgentMail's DNS records "
+      "first.",
+      "agents.example.org",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    { "agentmail", "url", "Server",
+      "Leave empty for AgentMail itself. Set only for a test server.",
+      "https://api.agentmail.to",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    /* ── stalwart ──────────────────────────────────────────────── */
+
+    { "stalwart", "address", "Address",
+      "The account's address on the mail server. clawtilla inbox "
+      "provision makes the account and fills this in.",
+      "scout@agents.example.org",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, TRUE },
+
+    { "stalwart", "token", "Credential",
+      "The account's API key, or its password when Login is set. A "
+      "reference -- env:NAME, file:PATH or command:... -- never the "
+      "secret itself.",
+      "file:~/.clawtilla/secrets/inbox/scout-work/key",
+      CLAWT_FIELD_SECRET, NULL, NULL, NULL, NULL, TRUE },
+
+    { "stalwart", "username", "Login",
+      "Only when the credential is a password. Empty for an API key.",
+      "scout@agents.example.org",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    { "stalwart", "account", "Label",
+      "What this inbox is called when an agent has more than one -- "
+      "work, signups. Empty is the integration's name.",
+      "signups",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    { "stalwart", "wake", "Start a turn for new mail",
+      "Off, the agent reads its inbox when it decides to -- polling for "
+      "a sign-up's activation mail, say -- and nothing else happens.",
+      NULL,
+      CLAWT_FIELD_CHOICE, inbox_wake_modes, inbox_wake_labels,
+      NULL, NULL, FALSE },
+
+    { "stalwart", "wake_delay_minutes", "After this many minutes unread",
+      "Mail the agent reads before then -- its own or anybody's reading "
+      "-- never starts a turn.",
+      "10",
+      CLAWT_FIELD_INT, NULL, NULL, "wake", "delayed", FALSE },
+
+    { "stalwart", "priority_senders", "Always wake at once for",
+      "Addresses, @domains or globs. These wake the agent even when new "
+      "mail otherwise does not. The From line can be forged, so this is "
+      "a fast lane, not a permission.",
+      "boss@example.com, @alerts.example.org",
+      CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
+
+    { "stalwart", "ignore_senders", "Never wake for",
+      "Newsletters, receipts, notifications: still in the inbox, never a "
+      "turn.",
+      "noreply@*, @news.example.com",
+      CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
+
+    { "stalwart", "max_wakes_per_hour", "At most this many turns an hour",
+      "Anybody with the address can write to it. Past this, mail waits "
+      "and arrives as one notice. 0 means no limit.",
+      "6",
+      CLAWT_FIELD_INT, NULL, NULL, NULL, NULL, FALSE },
+
+    { "stalwart", "url", "Server",
+      "Empty is the fleet's own mail server (mailserver.mode). Otherwise "
+      "the server's JMAP base URL.",
+      "https://mail.example.org",
       CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
 
     /* ── grokbot ─────────────────────────────────────────────────── */
@@ -442,6 +605,8 @@ static const struct {
     { "grokbot",   "Grok bot" },
     { "meshy",     "3D models (Meshy)" },
     { "pixellab",  "Pixel art (PixelLab)" },
+    { "agentmail", "Email inbox (AgentMail)" },
+    { "stalwart",  "Email inbox (Stalwart)" },
     { "notify",    "Notifications" }
 };
 

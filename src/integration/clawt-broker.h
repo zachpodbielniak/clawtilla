@@ -515,6 +515,55 @@ gchar *clawt_broker_annotate_reply(const gchar *line,
 G_DECLARE_FINAL_TYPE(ClawtBroker, clawt_broker, CLAWT, BROKER, GObject)
 
 /**
+ * ClawtBrokerFlavour:
+ * @enabled: whether the service is switched on in @config
+ * @label: what the service is called in a state's detail (`AnythingMCP`,
+ *   `Stalwart`)
+ * @prepare: refuses what cannot start, and makes the state it keeps
+ *   (directories, generated secrets), before any container is built
+ * @build_spec: the containers, in start order
+ * @health_url: where a running service answers a plain GET with 2xx
+ * @connection_key: the config key naming which podman runs it
+ * @restart_key: the config key holding its #ClawtRestartPolicy
+ *
+ * What one kind of managed service is made of.  The lifecycle -- pulls,
+ * the container chain, the health watch, restarts and stops -- is the
+ * broker's and is written once; a second service (the fleet's mail
+ * server) is a broker with another flavour, never a second copy of it.
+ *
+ * Since: 0.79.0
+ */
+typedef struct {
+    gboolean     (*enabled)(ClawtConfig *config);
+    const gchar *(*label)(ClawtConfig *config);
+    gboolean     (*prepare)(ClawtConfig  *config,
+                            const gchar  *state_dir,
+                            GError      **error);
+    GPtrArray   *(*build_spec)(ClawtConfig  *config,
+                               const gchar  *state_dir,
+                               GError      **error);
+    gchar       *(*health_url)(ClawtConfig *config);
+    const gchar  *connection_key;
+    const gchar  *restart_key;
+} ClawtBrokerFlavour;
+
+/**
+ * clawt_broker_new_flavoured: (skip)
+ * @bridge: the podomation bridge computers use
+ * @context: (nullable): the context to answer on; the thread-default
+ *   when %NULL
+ * @flavour: what it runs; must outlive the broker (a static)
+ *
+ * A managed service other than the integration broker, run by the same
+ * lifecycle.
+ *
+ * Returns: (transfer full): a stopped service
+ */
+ClawtBroker *clawt_broker_new_flavoured(ClawtPodBridge           *bridge,
+                                        GMainContext             *context,
+                                        const ClawtBrokerFlavour *flavour);
+
+/**
  * clawt_broker_new:
  * @bridge: the podomation bridge computers use
  * @context: (nullable): the context to answer on; the thread-default

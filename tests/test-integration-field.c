@@ -600,6 +600,40 @@ test_a_choice_has_a_default(void)
     }
 }
 
+/*
+ * An inbox's wake choices are ClawtInboxWake's nicks, every one of them,
+ * for both inbox types: a mode added to the enum and not to the form is a
+ * mode nobody can pick.
+ */
+static void
+test_inbox_wake_choices_are_the_real_ones(void)
+{
+    static const gchar *const types[] = { "agentmail", "stalwart", NULL };
+    GEnumClass *klass = g_type_class_ref(CLAWT_TYPE_INBOX_WAKE);
+    guint t;
+
+    for (t = 0; types[t] != NULL; t++) {
+        gsize n = 0;
+        const ClawtIntegrationField *fields = clawt_integration_fields(types[t], &n);
+        const ClawtIntegrationField *wake = NULL;
+        guint i;
+
+        for (i = 0; i < n; i++) {
+            if (g_strcmp0(fields[i].key, "wake") == 0)
+                wake = &fields[i];
+        }
+        g_assert_nonnull(wake);
+        g_assert_cmpint(wake->kind, ==, CLAWT_FIELD_CHOICE);
+
+        for (i = 0; i < klass->n_values; i++)
+            g_assert_true(g_strv_contains(wake->choices,
+                                          klass->values[i].value_nick));
+        g_assert_cmpuint(g_strv_length((gchar **)wake->choices), ==,
+                         klass->n_values);
+    }
+    g_type_class_unref(klass);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -627,6 +661,8 @@ main(int argc, char *argv[])
                     test_every_type_has_a_label);
     g_test_add_func("/integration-field/notify-events-are-the-real-ones",
                     test_the_notify_events_are_the_real_ones);
+    g_test_add_func("/integration-field/inbox-wake-choices-are-the-real-ones",
+                    test_inbox_wake_choices_are_the_real_ones);
     g_test_add_func("/integration-field/notify-backends-are-the-real-ones",
                     test_the_notify_backends_are_the_real_ones);
     g_test_add_func("/integration-field/a-choice-has-a-default",

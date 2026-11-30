@@ -2031,7 +2031,8 @@ static const ClawtSchemaEntry schema[] = {
 
 { "integrations.type", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
   "Which kind: matrix, email, webhook, local, cmacs, mcp, connector,\n"
-  "libresearch, grokbot, meshy, pixellab or notify.\n"
+  "libresearch, grokbot, meshy, pixellab, agentmail, stalwart or\n"
+  "notify.\n"
   "\n"
   "An unknown type disables that instance and nothing else, with the\n"
   "reason recorded -- the same treatment a shadow agent gets, and for the\n"
@@ -2143,7 +2144,12 @@ static const ClawtSchemaEntry schema[] = {
 
 { "integrations.username", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
-  "email: the mailbox to log in as. Must differ per agent.", "0.2.0" },
+  "email: the mailbox to log in as. Must differ per agent.\n"
+  "\n"
+  "stalwart: the account's login, when `token` is its password; empty\n"
+  "when `token` is an API key. agentmail: the address's local part\n"
+  "`clawtilla inbox provision` asks for, empty for one AgentMail picks.",
+  "0.2.0" },
 
 { "integrations.password", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: the password, as a secret reference.", "0.2.0" },
@@ -2175,7 +2181,9 @@ static const ClawtSchemaEntry schema[] = {
   "reference. libresearch: the server's token. grokbot: the routine's\n"
   "webhook key (`crsr_...`), which is the whole of what lets anybody\n"
   "start that bot. meshy and pixellab: the service's API key, which\n"
-  "spends that account's credits.\n"
+  "spends that account's credits. agentmail: the inbox-scoped key\n"
+  "(`am_...`) provisioning made. stalwart: the account's API key, or its\n"
+  "password when `username` is set.\n"
   "\n"
   "Resolved once when the configuration loads rather than on every\n"
   "notification: a `command` reference to a locked password manager\n"
@@ -2266,7 +2274,9 @@ static const ClawtSchemaEntry schema[] = {
   "libresearch: where its server answers. grokbot: the Grok routine's\n"
   "webhook address, as Grok shows it under \"POST to\". meshy and\n"
   "pixellab: empty for the service itself; set only for a proxy or a\n"
-  "test server.\n"
+  "test server. agentmail: the same -- empty is the region's own API.\n"
+  "stalwart: the server's JMAP base URL; empty is the fleet's\n"
+  "mailserver.\n"
   "\n"
   "connector: a remote MCP server, instead of the catalogue's. With\n"
   "`provider: remote` -- or no provider at all -- this is the only thing\n"
@@ -2305,7 +2315,12 @@ static const ClawtSchemaEntry schema[] = {
   "accounts on one service sees each account's tools prefixed with its\n"
   "label -- `work_create_issue`, `personal_create_issue` -- and a call to\n"
   "the bare name is refused rather than run as whichever account it\n"
-  "happened to reach.", "0.2.0" },
+  "happened to reach.\n"
+  "\n"
+  "agentmail and stalwart: the inbox's label, empty for the integration's\n"
+  "name. An agent with several inboxes names one by its label in every\n"
+  "clawtilla_inbox_* call; two that fold to the same label (`Work`,\n"
+  "`work!`) are refused rather than guessed between.", "0.2.0" },
 
 { "integrations.instance", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -2501,7 +2516,12 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "One timer covers every connector, so the shortest interval anybody\n"
   "asked for is the one that runs. The first poll is one interval after\n"
-  "the daemon starts, never during it.", "0.2.0" },
+  "the daemon starts, never during it.\n"
+  "\n"
+  "agentmail and stalwart: the fallback poll of each inbox, at least 30.\n"
+  "New mail normally arrives over the service's push stream within\n"
+  "seconds; the poll is what notices it when the stream is down.",
+  "0.2.0" },
 
 { "integrations.push_replies", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "true", NULL,
@@ -2513,6 +2533,101 @@ static const ClawtSchemaEntry schema[] = {
   "billed. Off, replies wait in clawtilla until the bot reads them with\n"
   "clawtilla_grok_replies. A reply Grok refuses waits the same way.",
   "0.11.0" },
+
+{ "integrations.address", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "agentmail and stalwart: the inbox's email address.\n"
+  "\n"
+  "Must differ per agent: two agents reading one inbox would each mark\n"
+  "the other's mail read, and only one of them would be woken for it.\n"
+  "`clawtilla inbox provision` makes the inbox and writes this for you;\n"
+  "set it by hand for an inbox that already exists. See docs/inbox.org.",
+  "0.79.0" },
+
+{ "integrations.wake", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "off", clawt_inbox_wake_get_type,
+  "agentmail and stalwart: whether new mail starts a turn on its own:\n"
+  "off, delayed or immediate.\n"
+  "\n"
+  "off (the default) records mail and wakes nobody; the agent reads its\n"
+  "inbox when it chooses to, with clawtilla_inbox_messages, or waits\n"
+  "for a particular message with clawtilla_wait_until. delayed wakes\n"
+  "the agent for a message still unread `wake_delay_minutes` after it\n"
+  "arrived, so mail the agent is already expecting -- and reads --\n"
+  "never starts a second turn. immediate wakes it for every message.\n"
+  "Mail from `priority_senders` wakes it at once whichever is set.",
+  "0.79.0" },
+
+{ "integrations.wake_delay_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "10", NULL,
+  "agentmail and stalwart: with `wake: delayed`, how long a message may\n"
+  "sit unread before it wakes the agent: 0 to 10080.\n"
+  "\n"
+  "Counted from the message's own arrival time, so mail the fallback\n"
+  "poll finds late still wakes on time. Read anywhere -- the agent's\n"
+  "own clawtilla_inbox_read, a person in webmail -- before then, and\n"
+  "no turn starts: the mail service is asked at the deadline.",
+  "0.79.0" },
+
+{ "integrations.priority_senders", CLAWT_SCHEMA_STRING_LIST,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "agentmail and stalwart: senders whose mail wakes the agent at once,\n"
+  "even with `wake: off`.\n"
+  "\n"
+  "Each is an exact address (`boss@example.com`), a domain\n"
+  "(`@example.com`, that domain and none of its subdomains) or a glob\n"
+  "(`*@*.example.com`, `alerts-*@example.org`), matched without regard\n"
+  "to case against the sender's address -- never the display name,\n"
+  "which anybody can set to anything. The From header itself can be\n"
+  "forged by whoever sends the mail, so a priority sender is a fast\n"
+  "lane, not a permission: the agent still reads it as a stranger's\n"
+  "words.", "0.79.0" },
+
+{ "integrations.ignore_senders", CLAWT_SCHEMA_STRING_LIST,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "agentmail and stalwart: senders whose mail never wakes the agent,\n"
+  "in the same forms as `priority_senders`.\n"
+  "\n"
+  "The mail is still in the inbox and still listed; it is only kept\n"
+  "from starting a turn -- newsletters, receipts, notifications the\n"
+  "agent looks through when it has a reason to. A sender on both\n"
+  "lists is ignored.", "0.79.0" },
+
+{ "integrations.max_wakes_per_hour", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "6", NULL,
+  "agentmail and stalwart: the most turns one inbox may start in an\n"
+  "hour: 0 for no limit, up to 120.\n"
+  "\n"
+  "Anyone with the address can send mail, so a flood is somebody\n"
+  "else's choice and every wake is a turn somebody pays for. Past the\n"
+  "limit, mail waits and arrives as one notice listing it all -- a\n"
+  "priority sender's included.", "0.79.0" },
+
+{ "integrations.admin_token", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "agentmail: an organisation- or pod-scoped AgentMail key, as a\n"
+  "secret reference, used only by `clawtilla inbox provision`.\n"
+  "\n"
+  "Provisioning makes the inbox and an inbox-scoped key that can read,\n"
+  "label and send in that inbox and nowhere else, and that narrower key\n"
+  "is the one the integration keeps as `token`. This one never reaches\n"
+  "an agent and is never needed again once the inboxes exist -- leave it\n"
+  "set only while you are adding inboxes.", "0.79.0" },
+
+{ "integrations.region", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "us", NULL,
+  "agentmail: which AgentMail region the account is in: us or eu.\n"
+  "\n"
+  "Each has its own API and push stream; a key from one is unknown to\n"
+  "the other. `url` replaces both, for a test server.", "0.79.0" },
+
+{ "integrations.domain", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "agentmail and stalwart: the domain `clawtilla inbox provision` makes\n"
+  "new inboxes on.\n"
+  "\n"
+  "agentmail: empty is agentmail.to; your own needs AgentMail's DNS\n"
+  "records first. stalwart: empty is mailserver.domain.", "0.79.0" },
 
 { "connectors", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Connected accounts: how clawtilla obtains credentials and keeps them.\n"
@@ -2767,6 +2882,132 @@ static const ClawtSchemaEntry schema[] = {
   "with an older one it cannot tell a failure and restarts nothing.\n"
   "Five restarts within ten minutes stop the retries, so a gateway\n"
   "that cannot start is reported rather than restarted for ever.", "0.24.0" },
+
+{ "mailserver", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The fleet's Stalwart mail server, for `stalwart` inboxes.\n"
+  "\n"
+  "Stalwart (AGPL-3.0) is a self-hosted mail and JMAP server. clawtilla\n"
+  "either runs one for you in rootless podman (`mode: managed`), the way\n"
+  "it runs the integration broker, or reaches one somebody else runs\n"
+  "(`mode: external`). Either way `clawtilla inbox provision` makes an\n"
+  "account per agent on it and keeps that account's credential, and the\n"
+  "agent's `stalwart` integration needs no `url` of its own.\n"
+  "\n"
+  "A server on this machine has no public MX: mail from the internet\n"
+  "reaches it only through a public server that relays to it, and mail\n"
+  "it sends leaves through `mailserver.relay_host`. docs/inbox.org says\n"
+  "how to set up both.", "0.79.0" },
+
+{ "mailserver.mode", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "off", clawt_mail_server_mode_get_type,
+  "Where the fleet's Stalwart comes from: off, managed or external.\n"
+  "\n"
+  "off: there is none, and every `stalwart` integration names its own\n"
+  "`url`. managed: clawtilla pulls mailserver.image, keeps its data and\n"
+  "admin password under <daemon.state_dir>/mailserver/, and starts it\n"
+  "with the daemon. external: a server at mailserver.url, administered\n"
+  "with mailserver.admin.", "0.79.0" },
+
+{ "mailserver.image", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+  NULL, NULL,
+  "managed: Stalwart's image, pinned to a tag.\n"
+  "\n"
+  "Empty means docker.io/stalwartlabs/stalwart:v1.2.1, the release this\n"
+  "one was checked against. An image with no tag, or tagged latest, is\n"
+  "refused, as for broker.image: an upgrade of the thing holding every\n"
+  "agent's mail should be an edit somebody made.", "0.79.0" },
+
+{ "mailserver.bind", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "127.0.0.1", NULL,
+  "managed: the address Stalwart's ports are published on.\n"
+  "\n"
+  "Loopback by default: the daemon is the only thing that needs its\n"
+  "web and JMAP port. A public relay that forwards your domain's mail\n"
+  "in needs its SMTP port, which usually means the tailnet address\n"
+  "here -- never 0.0.0.0 on a machine with a public interface.",
+  "0.79.0" },
+
+{ "mailserver.http_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "47480", NULL,
+  "managed: the host port of Stalwart's web admin and JMAP API.",
+  "0.79.0" },
+
+{ "mailserver.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "47425", NULL,
+  "managed: the host port of Stalwart's inbound SMTP (its port 25).\n"
+  "\n"
+  "Where a relay hands your domain's mail in. Not 25 on the host: a\n"
+  "rootless podman cannot publish a port below 1024 without a sysctl\n"
+  "change, and the relay can name any port.", "0.79.0" },
+
+{ "mailserver.connection", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+  NULL, NULL,
+  "managed: which podman runs Stalwart, as computer.container.connection\n"
+  "says. Empty is this user's rootless podman.", "0.79.0" },
+
+{ "mailserver.restart", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "always", clawt_restart_policy_get_type,
+  "managed: what to do when the Stalwart container stops without being\n"
+  "asked to: always, on-failure or never, as for broker.restart.",
+  "0.79.0" },
+
+{ "mailserver.url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "external: where the server answers JMAP, e.g. https://mail.example.org.\n"
+  "\n"
+  "Its /.well-known/jmap is the session. Plain http is accepted only on\n"
+  "loopback or a tailnet address: an inbox credential sent in the clear\n"
+  "over a LAN is somebody else's to read.", "0.79.0" },
+
+{ "mailserver.admin_user", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "admin", NULL,
+  "external: the administrator account provisioning signs in as.\n"
+  "\n"
+  "managed: always `admin`, whose password clawtilla generated.",
+  "0.79.0" },
+
+{ "mailserver.admin", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "external: that account's password, as a secret reference.\n"
+  "\n"
+  "Used to make an account per agent, and nothing else. Without it\n"
+  "`clawtilla inbox provision` is refused and each agent's `stalwart`\n"
+  "integration is given its own `username` and `token` by hand.",
+  "0.79.0" },
+
+{ "mailserver.domain", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "The domain agents' addresses are on, e.g. agents.example.org.\n"
+  "\n"
+  "managed: created on Stalwart at the first start, with DKIM keys it\n"
+  "makes and rotates; `clawtilla mailserver status --dns` prints the\n"
+  "records to publish. Required for provisioning in both modes.",
+  "0.79.0" },
+
+{ "mailserver.relay_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "managed: the smarthost outbound mail leaves through.\n"
+  "\n"
+  "Mail sent straight from a home connection is refused or junked by\n"
+  "most of the internet; a relay with a good reputation and your\n"
+  "domain's SPF and DKIM lined up is what gets it delivered. Empty\n"
+  "sends directly, which is right only for a server with a public\n"
+  "address and reverse DNS of its own.", "0.79.0" },
+
+{ "mailserver.relay_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "587", NULL,
+  "managed: the smarthost's submission port (587 with STARTTLS).",
+  "0.79.0" },
+
+{ "mailserver.relay_username", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "managed: the account the smarthost knows this server by.", "0.79.0" },
+
+{ "mailserver.relay_password", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "managed: that account's password, as a secret reference. It reaches\n"
+  "the container as an environment variable, which `podman inspect`\n"
+  "shows to this user and nobody else.", "0.79.0" },
 
 /* ── grok ────────────────────────────────────────────────────────── */
 { "grok", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,

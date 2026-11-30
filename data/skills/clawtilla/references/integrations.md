@@ -170,6 +170,10 @@ clawtilla integration add desk notify scope=all backend=command command=receipt-
 - `integration health` says nothing useful about a notifier (always "ok"); `integration test` is the check.
 - Apprise URL is never on argv: written to a fresh 0600 temp file per send.
 
+## agentmail and stalwart: an agent's own inbox
+
+Read and sent through `clawtilla_inbox_*`, never a channel. `wake` off/delayed/immediate, `priority_senders` always wake, `ignore_senders` never; several inboxes per agent by `account`; `clawtilla inbox provision` makes the inbox and its credential. The fleet's own Stalwart is `mailserver.*`. Everything is in [inbox.md](inbox.md).
+
 ## Health and validation
 
 `clawtilla integration health <agent> [name]`: matrix TCP to homeserver; email IMAP+SMTP; webhook binds the port; mcp PATH/url; connector from disk (provider, token loads, unexpired or renewable); notify nothing. Checks are connectivity, not login; they run async and one at a time.

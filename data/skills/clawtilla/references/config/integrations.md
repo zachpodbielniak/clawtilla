@@ -44,7 +44,8 @@ wrong account.
 - Since: 0.2.0
 
 Which kind: matrix, email, webhook, local, cmacs, mcp, connector,
-libresearch, grokbot, meshy, pixellab or notify.
+libresearch, grokbot, meshy, pixellab, agentmail, stalwart or
+notify.
 
 An unknown type disables that instance and nothing else, with the
 reason recorded -- the same treatment a shadow agent gets, and for the
@@ -227,6 +228,10 @@ email: SMTP port.
 
 email: the mailbox to log in as. Must differ per agent.
 
+stalwart: the account's login, when `token` is its password; empty
+when `token` is an API key. agentmail: the address's local part
+`clawtilla inbox provision` asks for, empty for one AgentMail picks.
+
 ### `integrations.password`
 
 - Type: secret reference
@@ -280,7 +285,9 @@ notify: the credential for ntfy, gotify or Matrix, as a secret
 reference. libresearch: the server's token. grokbot: the routine's
 webhook key (`crsr_...`), which is the whole of what lets anybody
 start that bot. meshy and pixellab: the service's API key, which
-spends that account's credits.
+spends that account's credits. agentmail: the inbox-scoped key
+(`am_...`) provisioning made. stalwart: the account's API key, or its
+password when `username` is set.
 
 Resolved once when the configuration loads rather than on every
 notification: a `command` reference to a locked password manager
@@ -408,7 +415,9 @@ two different servers and there is no way to tell which was meant.
 libresearch: where its server answers. grokbot: the Grok routine's
 webhook address, as Grok shows it under "POST to". meshy and
 pixellab: empty for the service itself; set only for a proxy or a
-test server.
+test server. agentmail: the same -- empty is the region's own API.
+stalwart: the server's JMAP base URL; empty is the fleet's
+mailserver.
 
 connector: a remote MCP server, instead of the catalogue's. With
 `provider: remote` -- or no provider at all -- this is the only thing
@@ -459,6 +468,11 @@ accounts on one service sees each account's tools prefixed with its
 label -- `work_create_issue`, `personal_create_issue` -- and a call to
 the bare name is refused rather than run as whichever account it
 happened to reach.
+
+agentmail and stalwart: the inbox's label, empty for the integration's
+name. An agent with several inboxes names one by its label in every
+clawtilla_inbox_* call; two that fold to the same label (`Work`,
+`work!`) are refused rather than guessed between.
 
 ### `integrations.instance`
 
@@ -716,6 +730,10 @@ One timer covers every connector, so the shortest interval anybody
 asked for is the one that runs. The first poll is one interval after
 the daemon starts, never during it.
 
+agentmail and stalwart: the fallback poll of each inbox, at least 30.
+New mail normally arrives over the service's push stream within
+seconds; the poll is what notices it when the stream is down.
+
 ### `integrations.push_replies`
 
 - Type: boolean
@@ -729,3 +747,132 @@ reply is POSTed to the bot's routine, so the bot answers on its own.
 Each reply is a Grok run -- 200 an hour per routine, and each one
 billed. Off, replies wait in clawtilla until the bot reads them with
 clawtilla_grok_replies. A reply Grok refuses waits the same way.
+
+### `integrations.address`
+
+- Type: string
+- Default: unset
+- Since: 0.79.0
+
+agentmail and stalwart: the inbox's email address.
+
+Must differ per agent: two agents reading one inbox would each mark
+the other's mail read, and only one of them would be woken for it.
+`clawtilla inbox provision` makes the inbox and writes this for you;
+set it by hand for an inbox that already exists. See docs/inbox.org.
+
+### `integrations.wake`
+
+- Type: enum
+- Values: off, delayed, immediate
+- Default: `off`
+- Since: 0.79.0
+
+agentmail and stalwart: whether new mail starts a turn on its own:
+off, delayed or immediate.
+
+off (the default) records mail and wakes nobody; the agent reads its
+inbox when it chooses to, with clawtilla_inbox_messages, or waits
+for a particular message with clawtilla_wait_until. delayed wakes
+the agent for a message still unread `wake_delay_minutes` after it
+arrived, so mail the agent is already expecting -- and reads --
+never starts a second turn. immediate wakes it for every message.
+Mail from `priority_senders` wakes it at once whichever is set.
+
+### `integrations.wake_delay_minutes`
+
+- Type: integer
+- Default: `10`
+- Since: 0.79.0
+
+agentmail and stalwart: with `wake: delayed`, how long a message may
+sit unread before it wakes the agent: 0 to 10080.
+
+Counted from the message's own arrival time, so mail the fallback
+poll finds late still wakes on time. Read anywhere -- the agent's
+own clawtilla_inbox_read, a person in webmail -- before then, and
+no turn starts: the mail service is asked at the deadline.
+
+### `integrations.priority_senders`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.79.0
+
+agentmail and stalwart: senders whose mail wakes the agent at once,
+even with `wake: off`.
+
+Each is an exact address (`boss@example.com`), a domain
+(`@example.com`, that domain and none of its subdomains) or a glob
+(`*@*.example.com`, `alerts-*@example.org`), matched without regard
+to case against the sender's address -- never the display name,
+which anybody can set to anything. The From header itself can be
+forged by whoever sends the mail, so a priority sender is a fast
+lane, not a permission: the agent still reads it as a stranger's
+words.
+
+### `integrations.ignore_senders`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.79.0
+
+agentmail and stalwart: senders whose mail never wakes the agent,
+in the same forms as `priority_senders`.
+
+The mail is still in the inbox and still listed; it is only kept
+from starting a turn -- newsletters, receipts, notifications the
+agent looks through when it has a reason to. A sender on both
+lists is ignored.
+
+### `integrations.max_wakes_per_hour`
+
+- Type: integer
+- Default: `6`
+- Since: 0.79.0
+
+agentmail and stalwart: the most turns one inbox may start in an
+hour: 0 for no limit, up to 120.
+
+Anyone with the address can send mail, so a flood is somebody
+else's choice and every wake is a turn somebody pays for. Past the
+limit, mail waits and arrives as one notice listing it all -- a
+priority sender's included.
+
+### `integrations.admin_token`
+
+- Type: secret reference
+- Default: unset
+- Since: 0.79.0
+
+agentmail: an organisation- or pod-scoped AgentMail key, as a
+secret reference, used only by `clawtilla inbox provision`.
+
+Provisioning makes the inbox and an inbox-scoped key that can read,
+label and send in that inbox and nowhere else, and that narrower key
+is the one the integration keeps as `token`. This one never reaches
+an agent and is never needed again once the inboxes exist -- leave it
+set only while you are adding inboxes.
+
+### `integrations.region`
+
+- Type: string
+- Default: `us`
+- Since: 0.79.0
+
+agentmail: which AgentMail region the account is in: us or eu.
+
+Each has its own API and push stream; a key from one is unknown to
+the other. `url` replaces both, for a test server.
+
+### `integrations.domain`
+
+- Type: string
+- Default: unset
+- Since: 0.79.0
+
+agentmail and stalwart: the domain `clawtilla inbox provision` makes
+new inboxes on.
+
+agentmail: empty is agentmail.to; your own needs AgentMail's DNS
+records first. stalwart: empty is mailserver.domain.

@@ -642,6 +642,39 @@ void clawt_mcp_tools_set_media_hooks(ClawtMcpTools            *self,
                                      GDestroyNotify            destroy);
 
 /**
+ * ClawtMcpInboxHooks:
+ * @available: whether the agent has at least one inbox (an `agentmail`
+ *   or `stalwart` integration): asked by the gate and by nothing else,
+ *   so a tool offered is a tool that works
+ * @call: runs one `clawtilla_inbox_*` call and answers through the reply
+ *   exactly once (the image is always %NULL)
+ *
+ * What the daemon supplies so agents can read and send their own email
+ * (since 0.79.0).  Unset, those tools are offered to nobody.
+ */
+typedef struct {
+    gboolean (*available)(const gchar *agent_id, gpointer user_data);
+    void     (*call)(const gchar        *agent_id,
+                     const gchar        *tool,
+                     JsonObject         *arguments,
+                     ClawtMcpMediaReply  reply,
+                     gpointer            reply_data,
+                     gpointer            user_data);
+} ClawtMcpInboxHooks;
+
+/**
+ * clawt_mcp_tools_set_inbox_hooks:
+ * @self: a #ClawtMcpTools
+ * @hooks: (nullable): the hooks, copied
+ * @user_data: passed to each hook
+ * @destroy: frees @user_data
+ */
+void clawt_mcp_tools_set_inbox_hooks(ClawtMcpTools            *self,
+                                     const ClawtMcpInboxHooks *hooks,
+                                     gpointer                  user_data,
+                                     GDestroyNotify            destroy);
+
+/**
  * ClawtMcpEphemeralHooks:
  * @spawn: makes a helper for the agent and answers what to tell it, with
  *   @is_error set on a refusal (transfer full)

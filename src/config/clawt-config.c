@@ -5162,6 +5162,33 @@ clawt_config_get_string(ClawtConfig *self, const gchar *key)
     return (value != NULL) ? value : schema_default_for(key);
 }
 
+ClawtSecretRef *
+clawt_config_get_secret(ClawtConfig *self, const gchar *key)
+{
+    YamlNode *node;
+    ClawtSecretBackend default_backend;
+    g_autoptr(GError) error = NULL;
+    ClawtSecretRef *ref;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    node = node_at_path(self->root, key, FALSE);
+    if (node == NULL)
+        return NULL;
+
+    default_backend = (ClawtSecretBackend)
+        clawt_config_get_enum(self, "secrets.default_backend");
+
+    ref = clawt_secret_ref_parse(node, default_backend, &error);
+    if (ref == NULL && error != NULL) {
+        g_warning("%s: %s", key, error->message);
+        return NULL;
+    }
+
+    return ref;
+}
+
 gchar *
 clawt_config_get_path_value(ClawtConfig *self, const gchar *key)
 {

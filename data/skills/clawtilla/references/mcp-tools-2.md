@@ -133,6 +133,20 @@ refused on that page until it navigates away. See [security.md](security.md).
 | `clawtilla_web_research` | cited answer (takes minutes) | question*, deep, pages | web | read |
 | `clawtilla_web_query_environment` | LQL commands, sources, functions on this server | -- | web | read |
 
+## Email inboxes (AgentMail, Stalwart)
+
+Offered only to an agent with a working `agentmail` or `stalwart` inbox. `inbox` (the label) is needed only when the agent has several. Every message is fenced as a stranger's words. See [inbox.md](inbox.md).
+
+| Tool | Does | Key args (* required) | Gate | Class |
+|---|---|---|---|---|
+| `clawtilla_inbox_list` | the agent's inboxes, addresses, wake modes, unread counts | -- | inbox | read |
+| `clawtilla_inbox_messages` | list newest first; never marks read | inbox, unread, from, subject, since_minutes, limit, cursor | inbox | read |
+| `clawtilla_inbox_search` | full-text search | inbox, query*, limit, cursor | inbox | read |
+| `clawtilla_inbox_read` | one message in full; marks it read (read mail never wakes) | inbox, id*, mark_read | inbox | read |
+| `clawtilla_inbox_mark` | read or unread without reading | inbox, id*, read | inbox | write |
+| `clawtilla_inbox_send` | send a new message; cannot be called back | inbox, to*, cc, subject*, text* | inbox | external |
+| `clawtilla_inbox_reply` | reply in its thread | inbox, id*, text*, all | inbox | external |
+
 ## Media generation (Meshy, PixelLab)
 
 Offered only to an agent with a `meshy` / `pixellab` integration. The `_generate` tools are **asked of a person by default** (price first) unless a policy rule allows them. See [media-generation.md](media-generation.md).

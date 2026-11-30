@@ -87,6 +87,27 @@ static const gchar *const grokbot_credentials[] = {
     "token", NULL
 };
 
+/*
+ * An agent inbox: the address and the credential are the whole of it.
+ * The address is the identity -- two agents reading one inbox mark each
+ * other's mail read, and the wake goes to whichever polled first.
+ */
+static const gchar *const inbox_required[] = {
+    "address", "token", NULL
+};
+
+static const gchar *const agentmail_credentials[] = {
+    "token", "admin_token", NULL
+};
+
+static const gchar *const stalwart_credentials[] = {
+    "token", NULL
+};
+
+static const gchar *const inbox_identity[] = {
+    "address", NULL
+};
+
 static const ClawtIntegrationInfo integrations[] = {
     { "matrix", CLAWT_INTEGRATION_KIND_CHANNEL,
       "Chat over Matrix, including bridged Discord and Signal rooms.",
@@ -208,6 +229,26 @@ static const ClawtIntegrationInfo integrations[] = {
       "cycles, tilesets and map objects -- through PixelLab.",
       media_required, media_credentials, NULL,
       NULL, TRUE, FALSE },
+
+    /*
+     * An email address of the agent's own, read and sent through
+     * clawtilla's tools (clawtilla_inbox_*) on the deferred path, never
+     * a libreclaw channel: a channel starts a turn for every message,
+     * and the point of these is that an agent waiting for one mail
+     * should not be woken by it.  Not one_per_agent -- an agent with a
+     * sign-ups inbox and a work inbox is the ordinary case, told apart
+     * by `account`.  AgentMail is a hosted, closed service; Stalwart is
+     * self-hosted (src/inbox/, docs/inbox.org).
+     */
+    { "agentmail", CLAWT_INTEGRATION_KIND_TOOLS,
+      "An email inbox of the agent's own, on AgentMail (hosted).",
+      inbox_required, agentmail_credentials, inbox_identity,
+      NULL, FALSE, FALSE },
+
+    { "stalwart", CLAWT_INTEGRATION_KIND_TOOLS,
+      "An email inbox of the agent's own, on a Stalwart server (self-hosted).",
+      inbox_required, stalwart_credentials, inbox_identity,
+      NULL, FALSE, FALSE },
 
     { "notify", CLAWT_INTEGRATION_KIND_NOTIFY,
       "Tell you when an agent is blocked on you or has broken.",
@@ -1551,7 +1592,27 @@ clawt_integration_health_check_async(ClawtIntegrationBinding *binding,
      * when asked, and a health check that spent a request on every
      * refresh would be one more thing hitting a rate limit.
      */
-    if (g_strcmp0(id, "meshy") == 0 || g_strcmp0(id, "pixellab") == 0) {
+    /*
+     * An inbox, on paper too: what the daemon's own poll last said is
+     * the live answer, and the daemon reports that beside this one.  An
+     * inbox with no address yet has not been provisioned.
+     */
+    if (g_strcmp0(id, "agentmail") == 0 || g_strcmp0(id, "stalwart") == 0) {
+        const gchar *address = clawt_integration_binding_get_string(binding,
+                                                                    "address");
+
+        if (address == NULL || strchr(address, '@') == NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_CONFIG_INVALID,
+                                    "no address yet -- run `clawtilla inbox "
+                                    "provision` or set `address`");
+            g_object_unref(task);
+            return;
+        }
+    }
+
+    if (g_strcmp0(id, "meshy") == 0 || g_strcmp0(id, "pixellab") == 0 ||
+        g_strcmp0(id, "agentmail") == 0) {
         const gchar *url = clawt_integration_binding_get_string(binding,
                                                                 "url");
         g_autoptr(GUri) uri = NULL;
@@ -1573,6 +1634,12 @@ clawt_integration_health_check_async(ClawtIntegrationBinding *binding,
             }
         }
 
+        g_task_return_boolean(task, TRUE);
+        g_object_unref(task);
+        return;
+    }
+
+    if (g_strcmp0(id, "stalwart") == 0) {
         g_task_return_boolean(task, TRUE);
         g_object_unref(task);
         return;

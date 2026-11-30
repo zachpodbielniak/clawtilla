@@ -1,7 +1,7 @@
 # clawtilla MCP tools (1/2): how tools reach an agent, messaging, tasks, decisions
 
 Every `clawtilla_*` orchestration tool registered in the `tools[]` table of
-src/mcp/clawt-mcp-tools.c (100 names). This file covers the mechanics, the
+src/mcp/clawt-mcp-tools.c (120 names). This file covers the mechanics, the
 permission gates, messaging, rooms, mailbox, delegation and tasks, and
 decisions. [mcp-tools-2.md](mcp-tools-2.md) covers fleet management,
 ephemeral helpers, routines and waits, memories, skills, computers, the
@@ -70,6 +70,7 @@ spells them `agents.<key>` (see [config-keys.md](config-keys.md)).
 | web | a `libresearch` integration resolves for the agent |
 | grok | a `grokbot` integration is shared with the agent |
 | connector | a `connector` integration is bound to the agent |
+| inbox | an `agentmail` or `stalwart` inbox is working for the agent |
 | never | never offered to an agent (the Grok bot's side) |
 
 **Hop tools** (marked *hop* below) are also withheld when the turn's hop depth

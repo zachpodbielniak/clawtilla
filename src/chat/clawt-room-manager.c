@@ -457,6 +457,18 @@ clawt_room_manager_get_trigger(ClawtRoomManager *self,
 }
 
 ClawtRoom *
+clawt_room_manager_get_inbox(ClawtRoomManager *self,
+                             const gchar      *owner,
+                             const gchar      *agent_id)
+{
+    g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), NULL);
+    g_return_val_if_fail(owner != NULL, NULL);
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    return get_owned_room(self, "inbox", owner, agent_id);
+}
+
+ClawtRoom *
 clawt_room_manager_get_skill_test(ClawtRoomManager *self,
                                   const gchar      *skill,
                                   const gchar      *agent_id)

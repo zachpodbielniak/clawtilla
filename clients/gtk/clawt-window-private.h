@@ -372,6 +372,16 @@ struct _ClawtWindow {
     GtkWidget         *settings_broker_stop;
     GtkWidget         *settings_broker_restart;
     /*
+     * The fleet's Stalwart and agents' inboxes, on the same page
+     * (0.79.0): the server's row and buttons from mailserver.status, the
+     * inbox list from inbox.list -- both from memory, never a mail call.
+     */
+    GtkWidget         *settings_mailserver_row;
+    GtkWidget         *settings_mailserver_start;
+    GtkWidget         *settings_mailserver_stop;
+    GtkWidget         *settings_mailserver_restart;
+    GtkWidget         *settings_inboxes;
+    /*
      * The two directory thresholds on the Connectors page, and whether
      * a refresh is the one writing them -- so filling the rows from the
      * daemon's answer is not taken for somebody changing them.

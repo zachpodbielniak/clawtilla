@@ -1083,6 +1083,10 @@ Two gateways, chosen with =broker.type=:
 
 This is not the provider-key broker of ~runtime.network: gated~ (see [[file:security.org][security.org]]), which swaps a model provider's key on the way out of a sandbox.  The names are alike and the jobs are not.
 
+*** The same lifecycle for the fleet's mail server
+
+The lifecycle -- pulls, the start chain, the health watch, the restart policy and its five-in-ten-minutes limit, stops -- is written once and run with a /flavour/ (=ClawtBrokerFlavour=): what the containers are, where the health check is, which config keys name the podman connection and the restart policy.  The integration broker is one flavour; =mailserver.mode: managed= is another, which runs Stalwart for agents' inboxes ([[file:inbox.org][inbox.org]]).  A third managed service is a third flavour, never a copy of the chain.
+
 *** Turning it on
 
 #+begin_src yaml

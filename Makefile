@@ -231,6 +231,13 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/chat/clawt-crosstalk.h \
 	$(SRCDIR)/chat/clawt-change.h \
 	$(SRCDIR)/integration/clawt-media.h \
+	$(SRCDIR)/inbox/clawt-inbox.h \
+	$(SRCDIR)/inbox/clawt-inbox-store.h \
+	$(SRCDIR)/inbox/clawt-inbox-backend.h \
+	$(SRCDIR)/inbox/clawt-inbox-agentmail.h \
+	$(SRCDIR)/inbox/clawt-inbox-jmap.h \
+	$(SRCDIR)/inbox/clawt-inbox-service.h \
+	$(SRCDIR)/inbox/clawt-mailserver.h \
 	$(SRCDIR)/office/clawt-office-sheet.h \
 	$(SRCDIR)/office/clawt-office-face.h \
 	$(SRCDIR)/office/clawt-office-restyle.h \
@@ -372,6 +379,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-crosstalk.c \
 	$(SRCDIR)/core/daemon-change-notes.c \
 	$(SRCDIR)/core/daemon-media.c \
+	$(SRCDIR)/core/daemon-inbox.c \
+	$(SRCDIR)/core/daemon-mailserver.c \
 	$(SRCDIR)/core/daemon-office-media.c \
 	$(SRCDIR)/core/daemon-office-restyle.c \
 	$(SRCDIR)/core/daemon-replay.c \
@@ -521,6 +530,13 @@ LIB_SOURCES = \
 	$(SRCDIR)/chat/clawt-crosstalk.c \
 	$(SRCDIR)/chat/clawt-change.c \
 	$(SRCDIR)/integration/clawt-media.c \
+	$(SRCDIR)/inbox/clawt-inbox.c \
+	$(SRCDIR)/inbox/clawt-inbox-store.c \
+	$(SRCDIR)/inbox/clawt-inbox-backend.c \
+	$(SRCDIR)/inbox/clawt-inbox-agentmail.c \
+	$(SRCDIR)/inbox/clawt-inbox-jmap.c \
+	$(SRCDIR)/inbox/clawt-inbox-service.c \
+	$(SRCDIR)/inbox/clawt-mailserver.c \
 	$(SRCDIR)/office/clawt-office-sheet.c \
 	$(SRCDIR)/office/clawt-office-face.c \
 	$(SRCDIR)/office/clawt-office-restyle.c \

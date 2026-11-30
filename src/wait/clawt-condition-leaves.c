@@ -1673,6 +1673,120 @@ clawt_condition_count_process_leaves(
 	return count;
 }
 
+/* ── inbox ────────────────────────────────────────────────────────── */
+
+static const gchar *const INBOX_FIELDS[] = {
+	"kind", "for", "inbox", "from", "subject", "within", NULL
+};
+
+/*
+ * A message in one of the agent's own inboxes: `from` and/or `subject`
+ * (text each contains), optionally one `inbox` by label, received in the
+ * last `within` (default 1h) -- so mail that beat the wait being set
+ * still counts, which for "sign up, then wait for the activation mail"
+ * is the ordinary race.
+ */
+static gboolean
+valid_inbox(
+	JsonObject   *fields,
+	const gchar  *path,
+	GError      **error
+){
+	static const gchar *const texts[] = { "inbox", "from", "subject", "within",
+	                                      NULL };
+	g_autoptr(GError) local = NULL;
+	const gchar *within;
+	guint i;
+
+	if (!clawt_condition_leaf_known(fields, path, INBOX_FIELDS, error))
+		return FALSE;
+
+	for (i = 0; texts[i] != NULL; i++) {
+		clawt_condition_leaf_opt_string(fields, texts[i], path, &local);
+		if (local != NULL) {
+			g_propagate_error(error, g_steal_pointer(&local));
+			return FALSE;
+		}
+	}
+
+	if (!json_object_has_member(fields, "from") &&
+	    !json_object_has_member(fields, "subject")) {
+		clawt_condition_leaf_fail(error, path, "from",
+		                          "give from, subject, or both -- a wait for "
+		                          "any mail at all is what `wake` is for");
+		return FALSE;
+	}
+
+	within = clawt_condition_leaf_opt_string(fields, "within", path, &local);
+	if (within != NULL) {
+		gint64 seconds = 0;
+
+		if (!clawt_condition_parse_duration(within, &seconds, NULL) ||
+		    seconds < 1) {
+			clawt_condition_leaf_fail(error, path, "within",
+			                          "must be a duration (30m, 2h)");
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+/*
+ * TRUE once a matching message is in the inbox; the match is claimed so
+ * the inbox's own delayed wake for it does not start a second turn.  The
+ * value names the message, so the notice says which id to read.
+ */
+static void
+eval_inbox(
+	ClawtConditionContext *ctx,
+	JsonObject            *fields,
+	const gchar           *path,
+	JsonObject            *prior,
+	JsonObject            *out_leaf,
+	JsonObject            *out_prior
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) fact = NULL;
+	JsonObject *value;
+
+	(void)path;
+	(void)prior;
+	(void)out_prior;
+
+	fact = clawt_condition_leaf_ask(ctx, "inbox", fields, &error);
+	if (fact == NULL) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         error != NULL ? error->message
+		                                       : "the inbox was not read",
+		                         NULL);
+		return;
+	}
+
+	if (!fact_flag(fact, "has_inbox")) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+		                         "you have no inbox by that label", NULL);
+		return;
+	}
+
+	if (!fact_flag(fact, "found")) {
+		clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_FALSE, NULL, NULL);
+		return;
+	}
+
+	value = json_object_new();
+	json_object_set_string_member(value, "inbox",
+	                              json_object_get_string_member(fact, "inbox"));
+	json_object_set_string_member(value, "id",
+	                              json_object_get_string_member(fact, "id"));
+	json_object_set_string_member(value, "from_address",
+	                              json_object_get_string_member(fact,
+	                                                            "from_address"));
+	json_object_set_string_member(value, "subject",
+	                              json_object_get_string_member(fact, "subject"));
+	clawt_condition_leaf_set(out_leaf, CLAWT_CONDITION_TRUE, NULL, value);
+}
+
 /* ── Registration ────────────────────────────────────────────────── */
 
 void
@@ -1683,7 +1797,8 @@ clawt_condition_register_service_leaves(void)
 		{ "venture", TRUE, valid_venture, eval_venture },
 		{ "usage", TRUE, valid_usage, eval_usage },
 		{ "integration", TRUE, valid_integration, eval_integration },
-		{ "connector", TRUE, valid_connector, eval_connector }
+		{ "connector", TRUE, valid_connector, eval_connector },
+		{ "inbox", TRUE, valid_inbox, eval_inbox }
 	};
 	guint i;
 

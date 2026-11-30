@@ -705,6 +705,71 @@ query_integration(
 	               ctx->cancellable, error);
 }
 
+/* ── inbox: a message the agent is waiting for ──────────────────── */
+
+/*
+ * On the main loop: the store, never the mail service -- a wait ticks
+ * every few seconds and the inbox service already keeps the store
+ * current from its push stream.  A match is claimed here, so the
+ * delayed wake the inbox scheduled for it does not start a second turn.
+ */
+static JsonObject *
+read_inbox(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	const gchar *label_text = field_text(fields, "inbox");
+	const gchar *within = field_text(fields, "within");
+	g_autofree gchar *label = NULL;
+	g_autoptr(GPtrArray) labels = NULL;
+	gint64 seconds = 3600;
+	JsonObject *match;
+	JsonObject *fact;
+
+	if (self->inbox_service == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+		            "inboxes are not running in this daemon");
+		return NULL;
+	}
+
+	if (label_text != NULL && *label_text != '\0')
+		label = clawt_inbox_label_slug(label_text);
+	if (within != NULL)
+		clawt_condition_parse_duration(within, &seconds, NULL);
+
+	fact = json_object_new();
+	labels = clawt_inbox_service_labels_for(self->inbox_service, agent_id);
+	json_object_set_boolean_member(fact, "has_inbox",
+		label != NULL
+		? clawt_inbox_service_get_backend(self->inbox_service, agent_id,
+		                                  label) != NULL
+		: labels->len > 0);
+
+	match = clawt_inbox_store_find(self->inbox_store, agent_id, label,
+	                               field_text(fields, "from"),
+	                               field_text(fields, "subject"),
+	                               now_us - seconds * G_USEC_PER_SEC);
+	json_object_set_boolean_member(fact, "found", match != NULL);
+	if (match != NULL) {
+		GList *members = json_object_get_members(match);
+		GList *l;
+
+		clawt_inbox_store_claim(self->inbox_store, agent_id,
+		                        json_object_get_string_member(match, "inbox"),
+		                        json_object_get_string_member(match, "id"), NULL);
+		for (l = members; l != NULL; l = l->next)
+			json_object_set_string_member(fact, l->data,
+				json_object_get_string_member(match, l->data));
+		g_list_free(members);
+		json_object_unref(match);
+	}
+
+	return fact;
+}
+
 /* ── The way in ──────────────────────────────────────────────────── */
 
 gboolean
@@ -726,6 +791,13 @@ clawt_daemon_condition_service_query(
 
 	if (g_strcmp0(fact, "usage") == 0) {
 		*out_fact = query_usage(self, ctx, fields, error);
+		return TRUE;
+	}
+
+	if (g_strcmp0(fact, "inbox") == 0) {
+		*out_fact = on_main(self, clawt_condition_context_get_agent(ctx),
+		                    fields, clawt_condition_context_get_now(ctx),
+		                    read_inbox, ctx->cancellable, error);
 		return TRUE;
 	}
 

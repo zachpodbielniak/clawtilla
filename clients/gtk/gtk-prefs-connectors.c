@@ -909,6 +909,185 @@ refresh_broker_row(ClawtWindow *self)
                               state == CLAWT_BROKER_STATE_ERROR));
 }
 
+/* ── The fleet's mail server and agents' inboxes ──────────────────── */
+
+/*
+ * The row: Stalwart, the mode, the library's word for the state; then
+ * what it is doing, where it answers and which domain it serves.  The
+ * buttons are for a managed server only -- an external one is somebody
+ * else's to start.
+ */
+static void
+refresh_mailserver_row(ClawtWindow *self)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *title = NULL;
+    g_autoptr(GString) subtitle = g_string_new(NULL);
+    JsonObject *status;
+    const gchar *mode;
+    const gchar *nick;
+    gint state = (gint)CLAWT_BROKER_STATE_DISABLED;
+    gboolean managed;
+
+    if (self->settings_mailserver_row == NULL)
+        return;
+
+    reply = clawt_window_request(self, "mailserver.status", NULL);
+    if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply))
+        return;
+
+    status = json_node_get_object(reply);
+    mode = json_object_get_string_member_with_default(status, "mode", "off");
+    nick = json_object_get_string_member_with_default(status, "state", NULL);
+    managed = g_strcmp0(mode, "managed") == 0;
+    if (managed && nick != NULL)
+        clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);
+
+    title = g_strdup_printf("Stalwart (%s) — %s", mode,
+        managed ? clawt_broker_state_label((ClawtBrokerState)state)
+                : json_object_get_string_member_with_default(status, "label",
+                                                             "Off"));
+
+    if (g_strcmp0(mode, "off") == 0)
+        g_string_append(subtitle, "Off. Set mailserver.mode to managed (clawtilla "
+                        "runs Stalwart in podman) or external, for stalwart "
+                        "inboxes.");
+    else {
+        const gchar *detail = json_object_get_string_member_with_default(
+            status, "detail", NULL);
+        const gchar *note = json_object_get_string_member_with_default(
+            status, "note", NULL);
+        const gchar *url = json_object_get_string_member_with_default(
+            status, "url", NULL);
+        const gchar *domain = json_object_get_string_member_with_default(
+            status, "domain", "");
+
+        if (detail != NULL)
+            g_string_append_printf(subtitle, "%s\n", detail);
+        if (note != NULL)
+            g_string_append_printf(subtitle, "%s\n", note);
+        g_string_append_printf(subtitle, "JMAP: %s — domain: %s",
+                               url != NULL ? url : "?",
+                               *domain != '\0' ? domain : "not set");
+    }
+
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(self->settings_mailserver_row),
+                                  title);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(self->settings_mailserver_row),
+                                subtitle->str);
+
+    gtk_widget_set_sensitive(self->settings_mailserver_start,
+                             managed && (state == CLAWT_BROKER_STATE_STOPPED ||
+                                         state == CLAWT_BROKER_STATE_ERROR));
+    gtk_widget_set_sensitive(self->settings_mailserver_stop,
+                             managed && (state == CLAWT_BROKER_STATE_STARTING ||
+                                         state == CLAWT_BROKER_STATE_RUNNING ||
+                                         state == CLAWT_BROKER_STATE_ERROR));
+    gtk_widget_set_sensitive(self->settings_mailserver_restart,
+                             managed && (state == CLAWT_BROKER_STATE_RUNNING ||
+                                         state == CLAWT_BROKER_STATE_ERROR));
+}
+
+/* Check now: a poll; the answer arrives as inbox.* events. */
+static void
+on_inbox_check(GtkButton *button, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonNode) reply = NULL;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agent");
+    json_builder_add_string_value(builder,
+        g_object_get_data(G_OBJECT(button), "inbox-agent"));
+    json_builder_set_member_name(builder, "label");
+    json_builder_add_string_value(builder,
+        g_object_get_data(G_OBJECT(button), "inbox-label"));
+    json_builder_end_object(builder);
+
+    reply = clawt_window_request(self, "inbox.check",
+                                 json_builder_get_root(builder));
+}
+
+/* Every agent's inboxes: address, how mail wakes it, whether it is live. */
+static void
+refresh_inboxes(ClawtWindow *self)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *rows;
+    guint i;
+
+    if (self->settings_inboxes == NULL)
+        return;
+
+    clawt_gtk_clear_list(GTK_LIST_BOX(self->settings_inboxes));
+    reply = clawt_window_request(self, "inbox.list", NULL);
+    rows = reply != NULL && JSON_NODE_HOLDS_OBJECT(reply)
+        ? json_object_get_array_member(json_node_get_object(reply), "inboxes")
+        : NULL;
+
+    if (rows == NULL || json_array_get_length(rows) == 0) {
+        GtkWidget *row = adw_action_row_new();
+
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "No inboxes");
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+            "Add an agentmail or stalwart integration, then `clawtilla inbox "
+            "provision <agent> <integration>`");
+        gtk_widget_set_sensitive(row, FALSE);
+        gtk_list_box_append(GTK_LIST_BOX(self->settings_inboxes), row);
+        return;
+    }
+
+    for (i = 0; i < json_array_get_length(rows); i++) {
+        JsonObject *one = json_array_get_object_element(rows, i);
+        GtkWidget *row = adw_action_row_new();
+        GtkWidget *check = gtk_button_new_from_icon_name("mail-send-receive-symbolic");
+        const gchar *wake = json_object_get_string_member_with_default(one, "wake",
+                                                                       "off");
+        const gchar *address = json_object_get_string_member_with_default(
+            one, "address", "");
+        JsonNode *problem = json_object_get_member(one, "error");
+        g_autofree gchar *title = g_strdup_printf("%s · %s",
+            json_object_get_string_member_with_default(one, "agent", "?"),
+            json_object_get_string_member_with_default(one, "label", "?"));
+        g_autofree gchar *how = g_strcmp0(wake, "delayed") == 0
+            ? g_strdup_printf("wakes after %" G_GINT64_FORMAT " min unread",
+                              json_object_get_int_member_with_default(
+                                  one, "wake_delay_minutes", 10))
+            : g_strdup(g_strcmp0(wake, "immediate") == 0 ? "wakes at once"
+                                                         : "never wakes");
+        g_autofree gchar *subtitle = g_strdup_printf("%s (%s) — %s%s%s%s",
+            *address != '\0' ? address : "not provisioned",
+            json_object_get_string_member_with_default(one, "service", "?"),
+            how,
+            json_object_get_boolean_member_with_default(one, "streaming", FALSE)
+            ? ", live" : "",
+            problem != NULL && !json_node_is_null(problem) ? "\n" : "",
+            problem != NULL && !json_node_is_null(problem)
+            ? json_node_get_string(problem) : "");
+
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+        adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 3);
+
+        gtk_widget_set_tooltip_text(check, "Check for new mail now");
+        gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(check, "flat");
+        gtk_widget_set_sensitive(check,
+            json_object_get_boolean_member_with_default(one, "live", FALSE));
+        g_object_set_data_full(G_OBJECT(check), "inbox-agent",
+            g_strdup(json_object_get_string_member_with_default(one, "agent", "")),
+            g_free);
+        g_object_set_data_full(G_OBJECT(check), "inbox-label",
+            g_strdup(json_object_get_string_member_with_default(one, "label", "")),
+            g_free);
+        g_signal_connect(check, "clicked", G_CALLBACK(on_inbox_check), self);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), check);
+
+        gtk_list_box_append(GTK_LIST_BOX(self->settings_inboxes), row);
+    }
+}
+
 void
 clawt_gtk_refresh_settings_connectors(ClawtWindow *self)
 {
@@ -927,6 +1106,8 @@ clawt_gtk_refresh_settings_connectors(ClawtWindow *self)
 
         clawt_gtk_clear_list(GTK_LIST_BOX(self->settings_connectors));
         refresh_broker_row(self);
+        refresh_mailserver_row(self);
+        refresh_inboxes(self);
 
         reply = clawt_window_request(self, "connector.list", NULL);
 
@@ -1466,6 +1647,59 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(broker), list);
         adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                                  ADW_PREFERENCES_GROUP(broker));
+    }
+
+    /*
+     * Email: the fleet's Stalwart, when there is one, and every agent's
+     * inboxes -- AgentMail or Stalwart -- with how new mail reaches it.
+     */
+    {
+        GtkWidget *mail = adw_preferences_group_new();
+        GtkWidget *list = gtk_list_box_new();
+        GtkWidget *inboxes = gtk_list_box_new();
+        GtkWidget *row = adw_action_row_new();
+
+        adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(mail),
+                                        "Agent email");
+        adw_preferences_group_set_description(
+            ADW_PREFERENCES_GROUP(mail),
+            "Agents' own inboxes. New mail wakes an agent at once, after it "
+            "has sat unread a while, or never, as each inbox's wake says; "
+            "priority senders always wake it. A stalwart inbox lives on the "
+            "fleet's mail server below, or on any Stalwart it names.");
+
+        gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+        gtk_widget_add_css_class(list, "boxed-list");
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Stalwart");
+        adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 4);
+
+        self->settings_mailserver_start =
+            broker_button(self, "media-playback-start-symbolic", "Start",
+                          "mailserver.start");
+        self->settings_mailserver_stop =
+            broker_button(self, "media-playback-stop-symbolic", "Stop",
+                          "mailserver.stop");
+        self->settings_mailserver_restart =
+            broker_button(self, "view-refresh-symbolic", "Restart",
+                          "mailserver.restart");
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row),
+                                  self->settings_mailserver_start);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row),
+                                  self->settings_mailserver_stop);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row),
+                                  self->settings_mailserver_restart);
+        self->settings_mailserver_row = row;
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(mail), list);
+
+        gtk_list_box_set_selection_mode(GTK_LIST_BOX(inboxes), GTK_SELECTION_NONE);
+        gtk_widget_add_css_class(inboxes, "boxed-list");
+        gtk_widget_set_margin_top(inboxes, 12);
+        self->settings_inboxes = inboxes;
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(mail), inboxes);
+
+        adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                                 ADW_PREFERENCES_GROUP(mail));
     }
 
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group),

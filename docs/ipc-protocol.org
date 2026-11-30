@@ -1893,6 +1893,37 @@ answers ~key_file~ -- the path, never the key.  ~integration.update~,
 connectors (~broker-agent-*~, ~broker-team-*~) are refused with
 ~CLAWT_ERROR_INVALID_ARGUMENT~, naming the settings that change it.
 
+Agents' inboxes (docs/inbox.org).  ~inbox.list~ (optional ~agent~)
+answers ~inboxes~, one object per inbox: ~agent~, ~label~, ~integration~,
+~service~ (~agentmail~ or ~stalwart~), ~address~, ~wake~ (a
+~ClawtInboxWake~ nick), ~wake_delay_minutes~, ~live~ (its account is
+built and watched), ~streaming~ (the push stream is open now) and
+~error~ (why the last poll failed, or why it is not live; null when
+nothing is wrong).  ~inbox.messages~ takes ~agent~, optional ~label~ and
+~limit~ (1 to 500, default 50) and answers ~messages~ from inbox.db --
+~label~, ~id~, ~from_address~, ~subject~, ~received~ (microseconds),
+~state~ (a ~ClawtInboxState~ nick) and ~wake_at~ -- never a body, and
+never by asking the mail service.  ~inbox.check~ takes ~agent~ and
+~label~ and polls that inbox now; what it finds arrives as events.
+~inbox.provision~ takes ~agent~, ~integration~ (an ~agentmail~ or
+~stalwart~ integration) and optional ~username~, is deferred, and answers
+~address~, ~label~ and ~key_file~ -- the path of the 0600 credential, never
+the credential; it is refused with ~CLAWT_ERROR_ALREADY_EXISTS~ when the
+agent already has an address there.  Events: ~inbox.arrived~,
+~inbox.woke~ and ~inbox.read~, each with the agent as its subject.
+
+The fleet's mail server: ~mailserver.status~ answers ~mode~ (a
+~ClawtMailServerMode~ nick), ~state~ (a ~ClawtBrokerState~ nick for a
+managed server, ~external~ or ~off~ otherwise), ~label~, ~detail~ and ~note~
+(the last configuration problem), ~configured~, ~url~ (the JMAP base
+inboxes reach it at), ~domain~, ~relay~ and ~restarts~.
+~mailserver.start~, ~mailserver.stop~ and ~mailserver.restart~ answer at
+once with the same members and are refused with
+~CLAWT_ERROR_NOT_SUPPORTED~ unless ~mailserver.mode~ is ~managed~;
+~mailserver.logs~ is deferred and answers ~logs~; ~mailserver.dns~ is
+deferred and answers ~zone~, the records Stalwart says ~mailserver.domain~
+needs.  ~mailserver.changed~ follows every move and each configuration.
+
 ~integration.add~ for a ~connector~ given a ~url~ and no ~provider~ is the
 built-in ~remote~ entry.  A second connector on a ~provider~ that already
 has one is refused (~CLAWT_ERROR_INVALID_ARGUMENT~) without an ~account~,

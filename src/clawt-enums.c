@@ -304,6 +304,88 @@ clawt_broker_state_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register ClawtInboxWake as a GLib enum type */
+GType
+clawt_inbox_wake_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_INBOX_WAKE_OFF, "CLAWT_INBOX_WAKE_OFF", "off" },
+            { CLAWT_INBOX_WAKE_DELAYED, "CLAWT_INBOX_WAKE_DELAYED", "delayed" },
+            { CLAWT_INBOX_WAKE_IMMEDIATE, "CLAWT_INBOX_WAKE_IMMEDIATE", "immediate" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtInboxWake", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register ClawtInboxVerdict as a GLib enum type */
+GType
+clawt_inbox_verdict_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_INBOX_VERDICT_IGNORE, "CLAWT_INBOX_VERDICT_IGNORE", "ignore" },
+            { CLAWT_INBOX_VERDICT_RECORD, "CLAWT_INBOX_VERDICT_RECORD", "record" },
+            { CLAWT_INBOX_VERDICT_WAKE_NOW, "CLAWT_INBOX_VERDICT_WAKE_NOW", "wake-now" },
+            { CLAWT_INBOX_VERDICT_SCHEDULE, "CLAWT_INBOX_VERDICT_SCHEDULE", "schedule" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtInboxVerdict", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register ClawtInboxState as a GLib enum type */
+GType
+clawt_inbox_state_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_INBOX_STATE_RECORDED, "CLAWT_INBOX_STATE_RECORDED", "recorded" },
+            { CLAWT_INBOX_STATE_SCHEDULED, "CLAWT_INBOX_STATE_SCHEDULED", "scheduled" },
+            { CLAWT_INBOX_STATE_DUE, "CLAWT_INBOX_STATE_DUE", "due" },
+            { CLAWT_INBOX_STATE_WOKEN, "CLAWT_INBOX_STATE_WOKEN", "woken" },
+            { CLAWT_INBOX_STATE_READ, "CLAWT_INBOX_STATE_READ", "read" },
+            { CLAWT_INBOX_STATE_SUPPRESSED, "CLAWT_INBOX_STATE_SUPPRESSED", "suppressed" },
+            { CLAWT_INBOX_STATE_CLAIMED, "CLAWT_INBOX_STATE_CLAIMED", "claimed" },
+            { CLAWT_INBOX_STATE_IGNORED, "CLAWT_INBOX_STATE_IGNORED", "ignored" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtInboxState", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+/* Register ClawtMailServerMode as a GLib enum type */
+GType
+clawt_mail_server_mode_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_MAIL_SERVER_OFF, "CLAWT_MAIL_SERVER_OFF", "off" },
+            { CLAWT_MAIL_SERVER_MANAGED, "CLAWT_MAIL_SERVER_MANAGED", "managed" },
+            { CLAWT_MAIL_SERVER_EXTERNAL, "CLAWT_MAIL_SERVER_EXTERNAL", "external" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtMailServerMode", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register ClawtRestartPolicy as a GLib enum type */
 GType
 clawt_restart_policy_get_type(void)

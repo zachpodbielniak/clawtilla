@@ -494,6 +494,24 @@ integrations:
 
 =token= (the service's API key, as a secret reference) is the only key needed; =url= is for a proxy or a test server.  =one_per_agent=: two keys would be two accounts paying for one request.  Health check: on paper only, never a request.  Every generation is asked of you with its price unless a policy rule allows it; results are saved into the agent's exchange directory; spend counts towards the daily caps.  All of it is in [[file:media-generation.org][media-generation.org]].
 
+** agentmail and stalwart -- an email address of the agent's own
+
+An inbox the agent reads and sends from with clawtilla's own tools (~clawtilla_inbox_list~, ~clawtilla_inbox_messages~, ~clawtilla_inbox_search~, ~clawtilla_inbox_read~, ~clawtilla_inbox_mark~, ~clawtilla_inbox_send~, ~clawtilla_inbox_reply~), never a libreclaw channel: new mail wakes the agent at once, after it has sat unread =wake_delay_minutes=, or never, as =wake= says, and =priority_senders= always wake it.  =agentmail= is the hosted AgentMail; =stalwart= is a self-hosted Stalwart -- the fleet's own (=mailserver.*=) or any you name with =url=.
+
+#+begin_src yaml
+integrations:
+  - name: signups
+    type: agentmail
+    scope: selected
+    agents: [scout]
+    admin_token: {env: AGENTMAIL_API_KEY}   # provisioning only
+    wake: delayed
+    wake_delay_minutes: 10
+    priority_senders: ["@example.com"]
+#+end_src
+
+=clawtilla inbox provision scout signups= makes the inbox and its own scoped key and writes =address= and =token= under =per_agent=.  Not =one_per_agent=: an agent with a sign-ups inbox and a work inbox is the ordinary case, told apart by =account=.  =address= is the identity key.  Health: on paper (an address, an https or loopback/tailnet URL); the live answer is the daemon's last poll, in =clawtilla inbox list=.  All of it is in [[file:inbox.org][inbox.org]].
+
 ** notify -- when an agent is blocked on you, or has broken
 
 ~clawtilla_message_user~ puts an agent's question where you will see it

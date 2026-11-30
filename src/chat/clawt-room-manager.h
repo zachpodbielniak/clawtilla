@@ -215,6 +215,23 @@ ClawtRoom *clawt_room_manager_get_trigger(ClawtRoomManager *self,
                                           const gchar      *agent_id);
 
 /**
+ * clawt_room_manager_get_inbox:
+ * @self: a #ClawtRoomManager
+ * @owner: `<agent>:<label>`, the inbox the room is for
+ * @agent_id: whose inbox
+ *
+ * The room an inbox's wakes are delivered in: `inbox:<agent>:<label>`, a
+ * session of its own, so mail neither lands in the operator's
+ * conversation nor inherits it (since 0.79.0).  The sender is `inbox`,
+ * a member, like a trigger's.
+ *
+ * Returns: (transfer none): the room
+ */
+ClawtRoom *clawt_room_manager_get_inbox(ClawtRoomManager *self,
+                                        const gchar      *owner,
+                                        const gchar      *agent_id);
+
+/**
  * clawt_room_manager_get_skill_test:
  * @self: a #ClawtRoomManager
  * @skill: which skill is under test

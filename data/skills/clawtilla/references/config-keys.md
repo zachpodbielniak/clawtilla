@@ -311,7 +311,7 @@ see security.md).
 |---|---|---|---|---|
 | `integrations` | list of mappings |  |  | Named integrations, each handed to one agent, some agents or all of them. |
 | `integrations.name` | string |  |  | What this instance is called. |
-| `integrations.type` | string |  |  | Which kind: matrix, email, webhook, local, cmacs, mcp, connector, libresearch, grokbot, meshy, pixellab or notify. |
+| `integrations.type` | string |  |  | Which kind: matrix, email, webhook, local, cmacs, mcp, connector, libresearch, grokbot, meshy, pixellab, agentmail, stalwart or notify. |
 | `integrations.enabled` | boolean | `true` |  | Whether this instance is live at all. |
 | `integrations.scope` | enum | `selected` |  | Who gets it: all, selected or none. |
 | `integrations.teams` | list of strings |  |  | Team ids, when `scope: selected`. |
@@ -362,6 +362,15 @@ see security.md).
 | `integrations.mirror_intake` | boolean | `true` |  | connector (venture), with mirror_tasks on: a ticket assigned to this agent's VENTURE user starts a task for it. |
 | `integrations.poll_seconds` | integer | `60` |  | How often a connector that has something to report is asked. |
 | `integrations.push_replies` | boolean | `true` |  | grokbot: hand each agent reply to the bot as a new run of its routine. |
+| `integrations.address` | string |  |  | agentmail and stalwart: the inbox's email address. |
+| `integrations.wake` | enum | `off` |  | agentmail and stalwart: whether new mail starts a turn on its own: off, delayed or immediate. |
+| `integrations.wake_delay_minutes` | integer | `10` |  | agentmail and stalwart: with `wake: delayed`, how long a message may sit unread before it wakes the agent: 0 to 10080. |
+| `integrations.priority_senders` | list of strings |  |  | agentmail and stalwart: senders whose mail wakes the agent at once, even with `wake: off`. |
+| `integrations.ignore_senders` | list of strings |  |  | agentmail and stalwart: senders whose mail never wakes the agent, in the same forms as `priority_senders`. |
+| `integrations.max_wakes_per_hour` | integer | `6` |  | agentmail and stalwart: the most turns one inbox may start in an hour: 0 for no limit, up to 120. |
+| `integrations.admin_token` | secret reference |  |  | agentmail: an organisation- or pod-scoped AgentMail key, as a secret reference, used only by `clawtilla inbox provision`. |
+| `integrations.region` | string | `us` |  | agentmail: which AgentMail region the account is in: us or eu. |
+| `integrations.domain` | string |  |  | agentmail and stalwart: the domain `clawtilla inbox provision` makes new inboxes on. |
 
 ## `connectors` ([config/connectors.md](config/connectors.md))
 
@@ -395,6 +404,27 @@ see security.md).
 | `broker.dashboard_port` | integer | `47300` |  | The host port of AnythingMCP's dashboard. |
 | `broker.connection` | string |  |  | Which podman runs the broker, as computer.container.connection says. |
 | `broker.restart` | enum | `always` |  | What to do when a broker container stops without being asked to. |
+
+## `mailserver` ([config/mailserver.md](config/mailserver.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `mailserver` | section |  |  | The fleet's Stalwart mail server, for `stalwart` inboxes. |
+| `mailserver.mode` | enum | `off` |  | Where the fleet's Stalwart comes from: off, managed or external. |
+| `mailserver.image` | string |  |  | managed: Stalwart's image, pinned to a tag. |
+| `mailserver.bind` | string | `127.0.0.1` |  | managed: the address Stalwart's ports are published on. |
+| `mailserver.http_port` | integer | `47480` |  | managed: the host port of Stalwart's web admin and JMAP API. |
+| `mailserver.smtp_port` | integer | `47425` |  | managed: the host port of Stalwart's inbound SMTP (its port 25). |
+| `mailserver.connection` | string |  |  | managed: which podman runs Stalwart, as computer.container.connection says. |
+| `mailserver.restart` | enum | `always` |  | managed: what to do when the Stalwart container stops without being asked to: always, on-failure or never, as for broker.restart. |
+| `mailserver.url` | string |  |  | external: where the server answers JMAP, e.g. |
+| `mailserver.admin_user` | string | `admin` |  | external: the administrator account provisioning signs in as. |
+| `mailserver.admin` | secret reference |  |  | external: that account's password, as a secret reference. |
+| `mailserver.domain` | string |  |  | The domain agents' addresses are on, e.g. |
+| `mailserver.relay_host` | string |  |  | managed: the smarthost outbound mail leaves through. |
+| `mailserver.relay_port` | integer | `587` |  | managed: the smarthost's submission port (587 with STARTTLS). |
+| `mailserver.relay_username` | string |  |  | managed: the account the smarthost knows this server by. |
+| `mailserver.relay_password` | secret reference |  |  | managed: that account's password, as a secret reference. |
 
 ## `grok` ([config/grok.md](config/grok.md))
 

@@ -2397,6 +2397,18 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     }
 
     /*
+     * The fleet's mail server moved, or mail arrived, woke an agent or
+     * was read: the Connectors page's mail rows redraw.  Every end is an
+     * event, so nothing here can only count up.
+     */
+    if (g_strcmp0(kind, "mailserver.changed") == 0 ||
+        g_str_has_prefix(kind, "inbox.")) {
+        if (self->settings != NULL)
+            clawt_gtk_refresh_settings_connectors(self);
+        return;
+    }
+
+    /*
      * A device paired, revoked or expired: the Devices list redraws, and
      * a code being shown learns it was used.
      */
@@ -6391,6 +6403,11 @@ on_settings_closed(AdwDialog *dialog, gpointer user_data)
     self->settings_broker_start = NULL;
     self->settings_broker_stop = NULL;
     self->settings_broker_restart = NULL;
+    self->settings_mailserver_row = NULL;
+    self->settings_mailserver_start = NULL;
+    self->settings_mailserver_stop = NULL;
+    self->settings_mailserver_restart = NULL;
+    self->settings_inboxes = NULL;
     self->settings_directory_min_tools = NULL;
     self->settings_directory_min_chars = NULL;
     self->settings_devices = NULL;

@@ -204,6 +204,20 @@ gboolean clawt_config_validate_file(const gchar *path,
 const gchar *clawt_config_get_string(ClawtConfig *self, const gchar *key);
 
 /**
+ * clawt_config_get_secret:
+ * @self: a #ClawtConfig
+ * @key: a dotted path to a %CLAWT_SCHEMA_SECRET key, such as
+ *   "mailserver.admin"
+ *
+ * Reads a fleet-level secret *reference* -- never its value -- in the
+ * default backend when it is a bare string.  A reference that does not
+ * parse is a warning and no secret, never "none required".
+ *
+ * Returns: (transfer full) (nullable): the reference, or %NULL if unset
+ */
+ClawtSecretRef *clawt_config_get_secret(ClawtConfig *self, const gchar *key);
+
+/**
  * clawt_config_get_path_value:
  * @self: a #ClawtConfig
  * @key: a dotted path

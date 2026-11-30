@@ -1439,6 +1439,119 @@ directory_form(const gchar *escaped, const gchar *current)
  * that can do something now.  First on the page, because its connectors
  * are in the list below it.
  */
+/*
+ * The fleet's Stalwart and every agent's inboxes, from mailserver.status
+ * and inbox.list -- memory and config, never a mail call -- so the page
+ * renders at once on a tailnet with no route out.
+ */
+static void
+add_mail_card(ClawtWebApp *app, HtmxDiv *box)
+{
+    g_autoptr(JsonNode) status_reply = clawt_web_app_call(app, "mailserver.status",
+                                                          NULL);
+    g_autoptr(JsonNode) inbox_reply = clawt_web_app_call(app, "inbox.list", NULL);
+    JsonObject *status = clawt_web_root(status_reply);
+    JsonObject *listing = clawt_web_root(inbox_reply);
+    JsonArray *inboxes = listing != NULL &&
+                         json_object_has_member(listing, "inboxes")
+                         ? json_object_get_array_member(listing, "inboxes") : NULL;
+    const gchar *mode = clawt_web_member(status, "mode", "off");
+    const gchar *nick = clawt_web_member(status, "state", NULL);
+    gboolean managed = g_strcmp0(mode, "managed") == 0;
+    gint state = (gint)CLAWT_BROKER_STATE_DISABLED;
+    g_autofree gchar *title = NULL;
+    g_autoptr(HtmxDiv) card = NULL;
+    g_autoptr(HtmxDiv) buttons = htmx_div_new();
+    HtmxElement *body;
+    guint i;
+
+    if (status == NULL)
+        return;
+
+    if (managed && nick != NULL)
+        clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);
+
+    title = g_strdup_printf("Stalwart (%s) — %s", mode,
+                            managed
+                            ? clawt_broker_state_label((ClawtBrokerState)state)
+                            : clawt_web_member(status, "label", "Off"));
+    card = clawt_web_card(title, "Agent email");
+    body = clawt_web_card_body(card);
+
+    if (g_strcmp0(mode, "off") == 0)
+        clawt_web_add(body, clawt_web_row(
+            "Mail server", "off; set mailserver.mode to managed (clawtilla runs "
+                           "Stalwart in podman) or external, for stalwart inboxes"));
+    else {
+        if (clawt_web_member(status, "detail", NULL) != NULL)
+            clawt_web_add(body, clawt_web_row("Now",
+                                              clawt_web_member(status, "detail", "")));
+        if (clawt_web_member(status, "note", NULL) != NULL)
+            clawt_web_add(body, clawt_web_row("Note",
+                                              clawt_web_member(status, "note", "")));
+        clawt_web_add(body, clawt_web_row("JMAP", clawt_web_member(status, "url", "?")));
+        clawt_web_add(body, clawt_web_row("Domain",
+            *clawt_web_member(status, "domain", "") != '\0'
+            ? clawt_web_member(status, "domain", "") : "not set"));
+    }
+
+    htmx_element_add_class(HTMX_ELEMENT(buttons), "btn-row");
+    if (managed && (state == CLAWT_BROKER_STATE_STOPPED ||
+                    state == CLAWT_BROKER_STATE_ERROR))
+        clawt_web_add(buttons, clawt_web_post_button(
+            "Start", "/settings/connectors/mailserver/start", "primary", NULL));
+    if (managed && (state == CLAWT_BROKER_STATE_STARTING ||
+                    state == CLAWT_BROKER_STATE_RUNNING ||
+                    state == CLAWT_BROKER_STATE_ERROR))
+        clawt_web_add(buttons, clawt_web_post_button(
+            "Stop", "/settings/connectors/mailserver/stop", "default",
+            "Stop the fleet's mail server? Its mail stays."));
+    if (managed && (state == CLAWT_BROKER_STATE_RUNNING ||
+                    state == CLAWT_BROKER_STATE_ERROR))
+        clawt_web_add(buttons, clawt_web_post_button(
+            "Restart", "/settings/connectors/mailserver/restart", "default", NULL));
+    htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(buttons));
+
+    /* each inbox: whose, where, and how new mail reaches the agent */
+    if (inboxes == NULL || json_array_get_length(inboxes) == 0)
+        clawt_web_add(body, clawt_web_row(
+            "Inboxes", "none; add an agentmail or stalwart integration, then "
+                       "`clawtilla inbox provision <agent> <integration>`"));
+    for (i = 0; inboxes != NULL && i < json_array_get_length(inboxes); i++) {
+        JsonObject *one = json_array_get_object_element(inboxes, i);
+        const gchar *wake = clawt_web_member(one, "wake", "off");
+        const gchar *address = clawt_web_member(one, "address", "");
+        const gchar *problem = clawt_web_member(one, "error", NULL);
+        g_autofree gchar *name = g_strdup_printf("%s · %s",
+            clawt_web_member(one, "agent", "?"), clawt_web_member(one, "label", "?"));
+        g_autofree gchar *how = g_strcmp0(wake, "delayed") == 0
+            ? g_strdup_printf("wakes after %" G_GINT64_FORMAT " min unread",
+                              clawt_web_member_int(one, "wake_delay_minutes", 10))
+            : g_strdup(g_strcmp0(wake, "immediate") == 0 ? "wakes at once"
+                                                         : "never wakes");
+        g_autofree gchar *line = g_strdup_printf("%s (%s) — %s%s%s%s",
+            *address != '\0' ? address : "not provisioned",
+            clawt_web_member(one, "service", "?"), how,
+            clawt_web_member_bool(one, "streaming", FALSE) ? ", live" : "",
+            problem != NULL ? " — " : "", problem != NULL ? problem : "");
+        g_autofree gchar *check = g_strdup_printf(
+            "/settings/connectors/inbox/%s/%s/check",
+            clawt_web_member(one, "agent", ""), clawt_web_member(one, "label", ""));
+
+        clawt_web_add(body, clawt_web_row(name, line));
+        if (clawt_web_member_bool(one, "live", FALSE)) {
+            g_autoptr(HtmxDiv) row = htmx_div_new();
+
+            htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+            clawt_web_add(row, clawt_web_post_button("Check now", check,
+                                                     "default", NULL));
+            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(row));
+        }
+    }
+
+    htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
+}
+
 static void
 add_broker_card(ClawtWebApp *app, HtmxDiv *box)
 {
@@ -1545,6 +1658,7 @@ connectors_content(ClawtWebApp *app)
     guint i;
 
     add_broker_card(app, box);
+    add_mail_card(app, box);
 
     {
         g_autoptr(HtmxDiv) registry_row = htmx_div_new();
@@ -4307,6 +4421,31 @@ on_settings_action(HtmxRequest *request, GHashTable *params,
                              action->done, FALSE);
 }
 
+/* Check now: the agent and label from the path, a poll, the page again. */
+static HtmxResponse *
+on_inbox_check(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *failure = NULL;
+    g_autofree gchar *agent = clawt_web_param(params, "agent");
+    g_autofree gchar *label = clawt_web_param(params, "label");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxElement) content = NULL;
+
+    clawt_web_payload_set(payload, "agent", agent);
+    clawt_web_payload_set(payload, "label", label);
+    reply = clawt_web_app_call(app, "inbox.check",
+                               clawt_web_payload_take(g_steal_pointer(&payload)));
+    if (reply == NULL)
+        failure = g_strdup(clawt_web_app_last_error(app));
+
+    content = connectors_content(app);
+    return settings_response(app, request, "connectors", content,
+                             failure != NULL ? failure : "Checking.",
+                             failure != NULL);
+}
+
 static SettingsAction *
 settings_action_new(ClawtWebApp *app, const gchar *kind, const gchar *param,
                     const gchar *member, const gchar *page,
@@ -5254,6 +5393,21 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
                      settings_action_new(app, "broker.restart", "broker",
                                          "name", "connectors",
                                          "Restarting."));
+    /* the same, for the fleet's mail server and an inbox's Check now */
+    htmx_router_post(router, "/settings/connectors/mailserver/start",
+                     on_settings_action,
+                     settings_action_new(app, "mailserver.start", "mailserver",
+                                         "name", "connectors", "Starting."));
+    htmx_router_post(router, "/settings/connectors/mailserver/stop",
+                     on_settings_action,
+                     settings_action_new(app, "mailserver.stop", "mailserver",
+                                         "name", "connectors", "Stopping."));
+    htmx_router_post(router, "/settings/connectors/mailserver/restart",
+                     on_settings_action,
+                     settings_action_new(app, "mailserver.restart", "mailserver",
+                                         "name", "connectors", "Restarting."));
+    htmx_router_post(router, "/settings/connectors/inbox/:agent/:label/check",
+                     on_inbox_check, app);
     htmx_router_post(router, "/settings/connectors/add", on_connector_add,
                      app);
     htmx_router_post(router, "/settings/connectors/registry-refresh",

@@ -314,6 +314,11 @@ struct _ClawtDaemon {
     /* tests: the Meshy/PixelLab client an agent's binding resolves to */
     struct _AiMediaGenerator *(*media_client_factory)(ClawtDaemon *self,
                                                       const gchar *service);
+    /*
+     * tests: the session inbox and mail-server requests go out on, so a
+     * fixture can point it at a server on a unix socket (0.79.0)
+     */
+    SoupSession             *(*inbox_session_factory)(ClawtDaemon *self);
 
     /* the office (0.56.0): NULL unless office.enabled */
     ClawtOfficePresence     *office;
@@ -700,6 +705,28 @@ struct _ClawtDaemon {
      * is first seen on, never otherwise.
      */
     ClawtBroker       *broker;
+
+    /*
+     * Agents' inboxes (daemon-inbox.c, 0.79.0): the store and the service
+     * are made at setup; the session on first need.  inbox_prints holds
+     * each account's fingerprint, so a reload rebuilds only what changed.
+     */
+    ClawtInboxStore   *inbox_store;
+    ClawtInboxService *inbox_service;
+    SoupSession       *inbox_session;
+    GHashTable        *inbox_prints;
+
+    /*
+     * The fleet's Stalwart (daemon-mailserver.c): a broker with the
+     * mail-server flavour, made when `mailserver.mode` is first seen
+     * managed.  configured says the server answered its setup since it
+     * last came up; note is what went wrong with that, for status.
+     */
+    ClawtBroker       *mailserver;
+    SoupSession       *mailserver_session;
+    gboolean           mailserver_configuring;
+    gboolean           mailserver_configured;
+    gchar             *mailserver_note;
     guint    sweep_source_id;
 
     /* The container sampler (daemon-usage.c). */
@@ -1970,6 +1997,55 @@ gchar *clawt_daemon_skill_test_verdict(const gchar         *result,
                                        const gchar * const *reject);
 void clawt_daemon_revisions_setup(ClawtDaemon *self);
 void clawt_daemon_change_notes_rebase(ClawtDaemon *self);
+/*
+ * Agents' inboxes (daemon-inbox.c).  setup() opens <state_dir>/inbox.db,
+ * hands the tools their hook and starts watching; sync() rebuilds the
+ * accounts from the config after a reload; jmap_url() is the fleet's
+ * mail server as an inbox reaches it.
+ */
+void clawt_daemon_inbox_setup(ClawtDaemon *self);
+void clawt_daemon_inbox_teardown(ClawtDaemon *self);
+void clawt_daemon_inbox_sync(ClawtDaemon *self);
+gchar *clawt_daemon_mailserver_jmap_url(ClawtDaemon  *self,
+                                        GError      **error);
+JsonNode *
+clawt_daemon_handle_inbox(
+    ClawtDaemon  *self,
+    const gchar  *kind,
+    JsonNode     *request,
+    JsonObject   *payload,
+    gboolean     *handled
+);
+
+/*
+ * The fleet's Stalwart (daemon-mailserver.c).  sync() starts or stops a
+ * managed one to match `mailserver.mode`; stop() and release() are the
+ * daemon's own stop and dispose; provision makes an account for an
+ * agent and answers its address, login and password.
+ */
+void clawt_daemon_mailserver_sync(ClawtDaemon *self);
+void clawt_daemon_mailserver_stop(ClawtDaemon *self);
+void clawt_daemon_mailserver_release(ClawtDaemon *self);
+void clawt_daemon_mailserver_provision_async(ClawtDaemon         *self,
+                                             const gchar         *name,
+                                             const gchar         *domain,
+                                             const gchar         *display_name,
+                                             GAsyncReadyCallback  callback,
+                                             gpointer             user_data);
+gboolean clawt_daemon_mailserver_provision_finish(GAsyncResult  *result,
+                                                  gchar        **address,
+                                                  gchar        **login,
+                                                  gchar        **secret,
+                                                  GError       **error);
+JsonNode *
+clawt_daemon_handle_mailserver(
+    ClawtDaemon  *self,
+    const gchar  *kind,
+    JsonNode     *request,
+    JsonObject   *payload,
+    gboolean     *handled
+);
+
 void clawt_daemon_media_setup(ClawtDaemon *self);
 void clawt_daemon_media_teardown(ClawtDaemon *self);
 struct _AiMediaGenerator *clawt_daemon_media_office_client(ClawtDaemon  *self,

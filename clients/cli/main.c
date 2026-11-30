@@ -10421,6 +10421,290 @@ cmd_broker(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+/* ── inbox ───────────────────────────────────────────────────────── */
+
+static void
+print_inbox_usage(gboolean asked_for)
+{
+    static const gchar *text =
+"Usage: clawtilla inbox <command>\n"
+"\n"
+"Agents' own email addresses: an `agentmail` (hosted) or `stalwart`\n"
+"(self-hosted) integration per inbox. New mail is recorded and, as each\n"
+"inbox's `wake` says, starts a turn at once, after it has sat unread for\n"
+"wake_delay_minutes, or never; priority_senders always wake. Agents read\n"
+"and send with the clawtilla_inbox_* tools.\n"
+"\n"
+"Commands:\n"
+"  list [agent]                              every inbox, or one agent's\n"
+"  messages <agent> [label]                  what arrived and what it did\n"
+"  check <agent> <label>                     poll that inbox now\n"
+"  provision <agent> <integration> [--username NAME]\n"
+"                                            make the agent an inbox there\n"
+"\n"
+"Examples:\n"
+"  # AgentMail: an integration with the organisation key, then one inbox\n"
+"  # per agent. The inbox-scoped key is written 0600 and never printed.\n"
+"  clawtilla integration add signups agentmail admin_token=env:AGENTMAIL_API_KEY\n"
+"  clawtilla integration set signups wake=delayed wake_delay_minutes=10\n"
+"  clawtilla inbox provision scout signups\n"
+"\n"
+"  # Stalwart, with the fleet's own server (mailserver.mode: managed):\n"
+"  clawtilla integration add mail stalwart\n"
+"  clawtilla inbox provision scout mail --username scout\n"
+"\n"
+"  clawtilla inbox list scout\n"
+"  clawtilla inbox messages scout signups\n";
+
+    print_usage_text(text, asked_for);
+}
+
+static gint
+cmd_inbox(int argc, char *argv[])
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    const gchar *verb = (argc > 2) ? argv[2] : "list";
+    JsonArray *rows;
+    guint i;
+
+    if (g_strcmp0(verb, "help") == 0 || g_strcmp0(verb, "--help") == 0 ||
+        g_strcmp0(verb, "-h") == 0) {
+        print_inbox_usage(TRUE);
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "list") != 0 && g_strcmp0(verb, "messages") != 0 &&
+        g_strcmp0(verb, "check") != 0 && g_strcmp0(verb, "provision") != 0) {
+        g_printerr("clawtilla: unknown inbox command '%s'\n", verb);
+        print_inbox_usage(FALSE);
+        return EXIT_FAILURE;
+    }
+
+    client = connect_to_daemon();
+    if (client == NULL)
+        return EXIT_FAILURE;
+
+    if (g_strcmp0(verb, "provision") == 0) {
+        const gchar *agent = argc > 3 ? argv[3] : NULL;
+        const gchar *integration = argc > 4 ? argv[4] : NULL;
+        const gchar *username = NULL;
+        gint a;
+
+        for (a = 5; a < argc; a++) {
+            if (g_strcmp0(argv[a], "--username") == 0 && a + 1 < argc)
+                username = argv[++a];
+            else {
+                g_printerr("clawtilla: unknown option '%s'\n", argv[a]);
+                return EXIT_FAILURE;
+            }
+        }
+        if (agent == NULL || integration == NULL) {
+            g_printerr("clawtilla: inbox provision needs an agent and an "
+                       "integration\n");
+            print_inbox_usage(FALSE);
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "inbox.provision",
+                     username != NULL
+                     ? build_payload("agent", agent, "integration", integration,
+                                     "username", username, NULL)
+                     : build_payload("agent", agent, "integration", integration,
+                                     NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        /* the credential's path, never the credential */
+        g_print("%s now has %s (inbox \"%s\"); its credential is in %s\n",
+                agent, member_or(json_node_get_object(reply), "address", "?"),
+                member_or(json_node_get_object(reply), "label", "?"),
+                member_or(json_node_get_object(reply), "key_file", "?"));
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "check") == 0) {
+        if (argc < 5) {
+            g_printerr("clawtilla: inbox check needs an agent and a label\n");
+            return EXIT_FAILURE;
+        }
+        reply = call(client, "inbox.check",
+                     build_payload("agent", argv[3], "label", argv[4], NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+        g_print("Polling %s's inbox \"%s\"; new mail shows in `clawtilla inbox "
+                "messages %s %s`.\n", argv[3], argv[4], argv[3], argv[4]);
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "messages") == 0) {
+        if (argc < 4) {
+            g_printerr("clawtilla: inbox messages needs an agent\n");
+            return EXIT_FAILURE;
+        }
+        reply = call(client, "inbox.messages",
+                     argc > 4 ? build_payload("agent", argv[3], "label", argv[4],
+                                              NULL)
+                              : build_payload("agent", argv[3], NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        rows = json_object_get_array_member(json_node_get_object(reply),
+                                            "messages");
+        if (rows == NULL || json_array_get_length(rows) == 0) {
+            g_print("Nothing has arrived yet.\n");
+            return EXIT_SUCCESS;
+        }
+        for (i = 0; i < json_array_get_length(rows); i++) {
+            JsonObject *row = json_array_get_object_element(rows, i);
+            g_autofree gchar *when = clawt_time_ago_label(
+                json_object_get_int_member_with_default(row, "received", 0),
+                g_get_real_time());
+
+            /* a stranger's subject, on one line of its own */
+            g_print("%-10s %-11s %-9s %s  %s\n",
+                    member_or(row, "label", "?"),
+                    member_or(row, "state", "?"), when,
+                    member_or(row, "from_address", "?"),
+                    member_or(row, "subject", ""));
+        }
+        return EXIT_SUCCESS;
+    }
+
+    reply = call(client, "inbox.list",
+                 argc > 3 ? build_payload("agent", argv[3], NULL) : NULL);
+    if (reply == NULL)
+        return EXIT_FAILURE;
+
+    rows = json_object_get_array_member(json_node_get_object(reply), "inboxes");
+    if (rows == NULL || json_array_get_length(rows) == 0) {
+        g_print("No agent has an inbox. Add an agentmail or stalwart "
+                "integration and run `clawtilla inbox provision`.\n");
+        return EXIT_SUCCESS;
+    }
+    for (i = 0; i < json_array_get_length(rows); i++) {
+        JsonObject *row = json_array_get_object_element(rows, i);
+        const gchar *wake = member_or(row, "wake", "off");
+        g_autofree gchar *wake_text = g_strcmp0(wake, "delayed") == 0
+            ? g_strdup_printf("wakes after %" G_GINT64_FORMAT " min unread",
+                              json_object_get_int_member_with_default(
+                                  row, "wake_delay_minutes", 10))
+            : g_strcmp0(wake, "immediate") == 0 ? g_strdup("wakes at once")
+            : g_strdup("never wakes");
+
+        g_print("%-12s %-10s %-9s %-32s %s%s\n",
+                member_or(row, "agent", "?"), member_or(row, "label", "?"),
+                member_or(row, "service", "?"),
+                *member_or(row, "address", "") != '\0'
+                ? member_or(row, "address", "") : "(not provisioned)",
+                wake_text,
+                json_object_get_boolean_member_with_default(row, "streaming",
+                                                            FALSE)
+                ? ", live" : "");
+        if (json_object_has_member(row, "error") &&
+            !json_node_is_null(json_object_get_member(row, "error")))
+            g_print("             problem: %s\n", member_or(row, "error", ""));
+    }
+
+    return EXIT_SUCCESS;
+}
+
+/* ── mailserver ──────────────────────────────────────────────────── */
+
+static void
+print_mailserver_usage(gboolean asked_for)
+{
+    static const gchar *text =
+"Usage: clawtilla mailserver <command>\n"
+"\n"
+"The fleet's Stalwart, for `stalwart` inboxes. mailserver.mode: managed\n"
+"runs it in rootless podman (finishing its first-run setup, making\n"
+"mailserver.domain and the relay route); external reaches a server at\n"
+"mailserver.url with mailserver.admin; off is neither.\n"
+"\n"
+"Commands:\n"
+"  status     the mode, whether it runs, and what it last said\n"
+"  start      start the managed server (answers at once)\n"
+"  stop       stop it; its volumes stay\n"
+"  restart    stop it, then start it\n"
+"  logs       the container's last lines\n"
+"  dns        the DNS records mailserver.domain needs, as a zone file\n"
+"\n"
+"Examples:\n"
+"  clawtilla config edit       # mailserver.mode: managed, mailserver.domain\n"
+"  clawtilla mailserver status\n"
+"  clawtilla mailserver dns > agents.example.org.zone\n";
+
+    print_usage_text(text, asked_for);
+}
+
+static gint
+cmd_mailserver(int argc, char *argv[])
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    const gchar *verb = (argc > 2) ? argv[2] : "status";
+    JsonObject *root;
+
+    if (g_strcmp0(verb, "help") == 0 || g_strcmp0(verb, "--help") == 0 ||
+        g_strcmp0(verb, "-h") == 0) {
+        print_mailserver_usage(TRUE);
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "status") != 0 && g_strcmp0(verb, "start") != 0 &&
+        g_strcmp0(verb, "stop") != 0 && g_strcmp0(verb, "restart") != 0 &&
+        g_strcmp0(verb, "logs") != 0 && g_strcmp0(verb, "dns") != 0) {
+        g_printerr("clawtilla: unknown mailserver command '%s'\n", verb);
+        print_mailserver_usage(FALSE);
+        return EXIT_FAILURE;
+    }
+
+    client = connect_to_daemon();
+    if (client == NULL)
+        return EXIT_FAILURE;
+
+    if (g_strcmp0(verb, "dns") == 0 || g_strcmp0(verb, "logs") == 0) {
+        g_autofree gchar *kind = g_strconcat("mailserver.", verb, NULL);
+
+        reply = call(client, kind, NULL);
+        if (reply == NULL)
+            return EXIT_FAILURE;
+        g_print("%s", member_or(json_node_get_object(reply),
+                                g_strcmp0(verb, "dns") == 0 ? "zone" : "logs",
+                                ""));
+        return EXIT_SUCCESS;
+    }
+
+    {
+        g_autofree gchar *kind = g_strconcat("mailserver.", verb, NULL);
+
+        reply = call(client, kind, NULL);
+    }
+    if (reply == NULL)
+        return EXIT_FAILURE;
+
+    root = json_node_get_object(reply);
+    g_print("Stalwart (%s): %s", member_or(root, "mode", "?"),
+            member_or(root, "label", "?"));
+    if (json_object_has_member(root, "detail") &&
+        !json_node_is_null(json_object_get_member(root, "detail")))
+        g_print(" -- %s", member_or(root, "detail", ""));
+    g_print("\n");
+    if (json_object_has_member(root, "url") &&
+        !json_node_is_null(json_object_get_member(root, "url")))
+        g_print("  jmap:   %s\n", member_or(root, "url", ""));
+    g_print("  domain: %s\n", *member_or(root, "domain", "") != '\0'
+            ? member_or(root, "domain", "") : "(mailserver.domain is not set)");
+    if (*member_or(root, "relay", "") != '\0')
+        g_print("  relay:  %s\n", member_or(root, "relay", ""));
+    if (json_object_has_member(root, "note") &&
+        !json_node_is_null(json_object_get_member(root, "note")))
+        g_print("  note:   %s\n", member_or(root, "note", ""));
+
+    return EXIT_SUCCESS;
+}
+
 static gint
 cmd_connector(int argc, char *argv[])
 {
@@ -15115,6 +15399,10 @@ static const ClawtVerb verbs[] = {
       cmd_connector },
     { "broker",  "<verb>",   "The integration broker clawtilla runs",
       cmd_broker },
+    { "inbox",   "<verb>",   "Agents' own email inboxes",
+      cmd_inbox },
+    { "mailserver", "<verb>", "The fleet's Stalwart mail server",
+      cmd_mailserver },
     { "routine", "<verb>",   "Standing work on a schedule",
       cmd_routine },
     { "trigger", "<verb>",   "Work started by a webhook",

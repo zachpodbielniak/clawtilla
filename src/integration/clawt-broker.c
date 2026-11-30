@@ -1664,6 +1664,9 @@ static guint signals[N_SIGNALS];
 struct _ClawtBroker {
 	GObject           parent_instance;
 
+	/* what it runs: the integration broker's flavour unless made otherwise */
+	const ClawtBrokerFlavour *flavour;
+
 	ClawtPodBridge   *bridge;
 	GMainContext     *context;
 	ClawtConfig      *config;
@@ -1782,7 +1785,6 @@ build_computers(
 	GError      **error
 ){
 	g_autoptr(GPtrArray) spec = NULL;
-	ClawtBrokerType type;
 	const gchar *connection;
 	guint i;
 
@@ -1792,22 +1794,18 @@ build_computers(
 		return FALSE;
 	}
 
-	type = clawt_broker_get_type_value(self->config);
-
-	if (!clawt_broker_check_confinement(self->config, error))
+	if (!self->flavour->prepare(self->config, self->state_dir, error))
 		return FALSE;
 
-	if (!clawt_broker_prepare_state(type, self->state_dir, error))
-		return FALSE;
-
-	spec = clawt_broker_build_spec(self->config, self->state_dir, error);
+	spec = self->flavour->build_spec(self->config, self->state_dir, error);
 
 	if (spec == NULL)
 		return FALSE;
 
 	g_clear_pointer(&self->computers, g_ptr_array_unref);
 	self->computers = g_ptr_array_new_with_free_func(g_object_unref);
-	connection = clawt_config_get_string(self->config, "broker.connection");
+	connection = clawt_config_get_string(self->config,
+	                                     self->flavour->connection_key);
 
 	for (i = 0; i < spec->len; i++) {
 		ClawtBrokerContainerSpec *one = g_ptr_array_index(spec, i);
@@ -1846,9 +1844,9 @@ build_computers(
 	self->connection = g_strdup(clawt_container_computer_get_connection(
 		CLAWT_CONTAINER_COMPUTER(g_ptr_array_index(self->computers, 0))));
 	g_free(self->health_url);
-	self->health_url = clawt_broker_health_url(self->config);
+	self->health_url = self->flavour->health_url(self->config);
 	self->restart = (ClawtRestartPolicy)clawt_config_get_enum(
-		self->config, "broker.restart");
+		self->config, self->flavour->restart_key);
 
 	return TRUE;
 }
@@ -1939,8 +1937,7 @@ on_step_done(
 	if (step->op == CLAWT_COMPUTER_LIFECYCLE_START) {
 		g_autofree gchar *detail = g_strdup_printf(
 			"waiting for %s to answer at %s",
-			clawt_broker_type_label(
-				clawt_broker_get_type_value(self->config)),
+			self->flavour->label(self->config),
 			self->health_url);
 
 		self->unhealthy = 0;
@@ -1952,7 +1949,7 @@ on_step_done(
 
 	self->up = FALSE;
 	set_state(self,
-	          clawt_config_get_boolean(self->config, "broker.enabled")
+	          self->flavour->enabled(self->config)
 	          ? CLAWT_BROKER_STATE_STOPPED : CLAWT_BROKER_STATE_DISABLED,
 	          ok ? NULL : (error != NULL ? error->message : NULL));
 	step_free(step);
@@ -2060,7 +2057,7 @@ clawt_broker_stop(
 	if (self->computers == NULL) {
 		set_state(self,
 		          (self->config != NULL &&
-		           clawt_config_get_boolean(self->config, "broker.enabled"))
+		           self->flavour->enabled(self->config))
 		          ? CLAWT_BROKER_STATE_STOPPED
 		          : CLAWT_BROKER_STATE_DISABLED, NULL);
 		return;
@@ -2640,8 +2637,7 @@ on_probed(
 			g_autofree gchar *detail = g_strdup_printf(
 				"its containers run, and %s has not answered at %s in ten "
 				"minutes; `clawtilla broker logs` says why",
-				clawt_broker_type_label(
-					clawt_broker_get_type_value(self->config)),
+				self->flavour->label(self->config),
 				self->health_url);
 
 			set_state(self, CLAWT_BROKER_STATE_ERROR, detail);
@@ -3041,21 +3037,70 @@ clawt_broker_build_status(
 
 /* ── Accessors and the object itself ── */
 
+/* The integration broker's own flavour: broker.* and its two gateways. */
+static gboolean
+gateway_enabled(
+	ClawtConfig *config
+){
+	return clawt_config_get_boolean(config, "broker.enabled");
+}
+
+static const gchar *
+gateway_label(
+	ClawtConfig *config
+){
+	return clawt_broker_type_label(clawt_broker_get_type_value(config));
+}
+
+static gboolean
+gateway_prepare(
+	ClawtConfig  *config,
+	const gchar  *state_dir,
+	GError      **error
+){
+	if (!clawt_broker_check_confinement(config, error))
+		return FALSE;
+
+	return clawt_broker_prepare_state(clawt_broker_get_type_value(config),
+	                                  state_dir, error);
+}
+
+static const ClawtBrokerFlavour gateway_flavour = {
+	gateway_enabled,
+	gateway_label,
+	gateway_prepare,
+	clawt_broker_build_spec,
+	clawt_broker_health_url,
+	"broker.connection",
+	"broker.restart"
+};
+
 ClawtBroker *
-clawt_broker_new(
-	ClawtPodBridge *bridge,
-	GMainContext   *context
+clawt_broker_new_flavoured(
+	ClawtPodBridge           *bridge,
+	GMainContext             *context,
+	const ClawtBrokerFlavour *flavour
 ){
 	ClawtBroker *self;
 
 	g_return_val_if_fail(CLAWT_IS_POD_BRIDGE(bridge), NULL);
+	g_return_val_if_fail(flavour != NULL, NULL);
 
 	self = g_object_new(CLAWT_TYPE_BROKER, NULL);
 	self->bridge = g_object_ref(bridge);
 	self->context = (context != NULL) ? g_main_context_ref(context)
 	                                  : g_main_context_ref_thread_default();
+	self->flavour = flavour;
 
 	return self;
+}
+
+ClawtBroker *
+clawt_broker_new(
+	ClawtPodBridge *bridge,
+	GMainContext   *context
+){
+	return clawt_broker_new_flavoured(bridge, context, &gateway_flavour);
 }
 
 void
@@ -3072,10 +3117,10 @@ clawt_broker_set_config(
 	self->state_dir = g_strdup(state_dir);
 
 	if (self->state == CLAWT_BROKER_STATE_STOPPED &&
-	    !clawt_config_get_boolean(config, "broker.enabled"))
+	    !self->flavour->enabled(config))
 		set_state(self, CLAWT_BROKER_STATE_DISABLED, NULL);
 	else if (self->state == CLAWT_BROKER_STATE_DISABLED &&
-	         clawt_config_get_boolean(config, "broker.enabled"))
+	         self->flavour->enabled(config))
 		set_state(self, CLAWT_BROKER_STATE_STOPPED, NULL);
 }
 

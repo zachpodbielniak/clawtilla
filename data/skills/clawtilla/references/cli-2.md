@@ -76,6 +76,9 @@ project fields through `team set` / `project set`. Every key:
 | `clawtilla connector refresh <name>` / `revoke <name>` / `rm <name>` | renew; forget here and withdraw there; delete |
 | `clawtilla broker status` / `start` / `stop` / `restart` / `logs` | the AnythingMCP/Jentic broker in podman (`broker.enabled`) |
 | `clawtilla broker key <agent\|team:<id>>` | store a gateway server's key (stdin) |
+| `clawtilla inbox list [agent]` / `messages <agent> [label]` / `check <agent> <label>` | agents' email inboxes: address, wake, live; what arrived and what it did; poll now (see [inbox.md](inbox.md)) |
+| `clawtilla inbox provision <agent> <integration> [--username NAME]` | make an AgentMail inbox or Stalwart account and its own credential (0600; the reply is the path) |
+| `clawtilla mailserver status` / `start` / `stop` / `restart` / `logs` / `dns` | the fleet's Stalwart (`mailserver.mode`); `dns` prints the records to publish |
 
 See [integrations.md](integrations.md), [connectors.md](connectors.md).
 

@@ -1858,7 +1858,8 @@ integrations:
   - name: null
 
     # Which kind: matrix, email, webhook, local, cmacs, mcp, connector,
-    # libresearch, grokbot, meshy, pixellab or notify.
+    # libresearch, grokbot, meshy, pixellab, agentmail, stalwart or
+    # notify.
     #
     # An unknown type disables that instance and nothing else, with the
     # reason recorded -- the same treatment a shadow agent gets, and for the
@@ -1961,6 +1962,10 @@ integrations:
     smtp_port: 587
 
     # email: the mailbox to log in as. Must differ per agent.
+    #
+    # stalwart: the account's login, when `token` is its password; empty
+    # when `token` is an API key. agentmail: the address's local part
+    # `clawtilla inbox provision` asks for, empty for one AgentMail picks.
     username: null
 
     # email: the password, as a secret reference.
@@ -1990,7 +1995,9 @@ integrations:
     # reference. libresearch: the server's token. grokbot: the routine's
     # webhook key (`crsr_...`), which is the whole of what lets anybody
     # start that bot. meshy and pixellab: the service's API key, which
-    # spends that account's credits.
+    # spends that account's credits. agentmail: the inbox-scoped key
+    # (`am_...`) provisioning made. stalwart: the account's API key, or its
+    # password when `username` is set.
     #
     # Resolved once when the configuration loads rather than on every
     # notification: a `command` reference to a locked password manager
@@ -2073,7 +2080,9 @@ integrations:
     # libresearch: where its server answers. grokbot: the Grok routine's
     # webhook address, as Grok shows it under "POST to". meshy and
     # pixellab: empty for the service itself; set only for a proxy or a
-    # test server.
+    # test server. agentmail: the same -- empty is the region's own API.
+    # stalwart: the server's JMAP base URL; empty is the fleet's
+    # mailserver.
     #
     # connector: a remote MCP server, instead of the catalogue's. With
     # `provider: remote` -- or no provider at all -- this is the only thing
@@ -2109,6 +2118,11 @@ integrations:
     # label -- `work_create_issue`, `personal_create_issue` -- and a call to
     # the bare name is refused rather than run as whichever account it
     # happened to reach.
+    #
+    # agentmail and stalwart: the inbox's label, empty for the integration's
+    # name. An agent with several inboxes names one by its label in every
+    # clawtilla_inbox_* call; two that fold to the same label (`Work`,
+    # `work!`) are refused rather than guessed between.
     account: null
 
     # connector: the host, for a service you run yourself.
@@ -2285,6 +2299,10 @@ integrations:
     # One timer covers every connector, so the shortest interval anybody
     # asked for is the one that runs. The first poll is one interval after
     # the daemon starts, never during it.
+    #
+    # agentmail and stalwart: the fallback poll of each inbox, at least 30.
+    # New mail normally arrives over the service's push stream within
+    # seconds; the poll is what notices it when the stream is down.
     poll_seconds: 60
 
     # grokbot: hand each agent reply to the bot as a new run of its routine.
@@ -2295,6 +2313,90 @@ integrations:
     # billed. Off, replies wait in clawtilla until the bot reads them with
     # clawtilla_grok_replies. A reply Grok refuses waits the same way.
     push_replies: true
+
+    # agentmail and stalwart: the inbox's email address.
+    #
+    # Must differ per agent: two agents reading one inbox would each mark
+    # the other's mail read, and only one of them would be woken for it.
+    # `clawtilla inbox provision` makes the inbox and writes this for you;
+    # set it by hand for an inbox that already exists. See docs/inbox.org.
+    address: null
+
+    # agentmail and stalwart: whether new mail starts a turn on its own:
+    # off, delayed or immediate.
+    #
+    # off (the default) records mail and wakes nobody; the agent reads its
+    # inbox when it chooses to, with clawtilla_inbox_messages, or waits
+    # for a particular message with clawtilla_wait_until. delayed wakes
+    # the agent for a message still unread `wake_delay_minutes` after it
+    # arrived, so mail the agent is already expecting -- and reads --
+    # never starts a second turn. immediate wakes it for every message.
+    # Mail from `priority_senders` wakes it at once whichever is set.
+    # Values: off, delayed, immediate
+    wake: "off"
+
+    # agentmail and stalwart: with `wake: delayed`, how long a message may
+    # sit unread before it wakes the agent: 0 to 10080.
+    #
+    # Counted from the message's own arrival time, so mail the fallback
+    # poll finds late still wakes on time. Read anywhere -- the agent's
+    # own clawtilla_inbox_read, a person in webmail -- before then, and
+    # no turn starts: the mail service is asked at the deadline.
+    wake_delay_minutes: 10
+
+    # agentmail and stalwart: senders whose mail wakes the agent at once,
+    # even with `wake: off`.
+    #
+    # Each is an exact address (`boss@example.com`), a domain
+    # (`@example.com`, that domain and none of its subdomains) or a glob
+    # (`*@*.example.com`, `alerts-*@example.org`), matched without regard
+    # to case against the sender's address -- never the display name,
+    # which anybody can set to anything. The From header itself can be
+    # forged by whoever sends the mail, so a priority sender is a fast
+    # lane, not a permission: the agent still reads it as a stranger's
+    # words.
+    priority_senders: []
+
+    # agentmail and stalwart: senders whose mail never wakes the agent,
+    # in the same forms as `priority_senders`.
+    #
+    # The mail is still in the inbox and still listed; it is only kept
+    # from starting a turn -- newsletters, receipts, notifications the
+    # agent looks through when it has a reason to. A sender on both
+    # lists is ignored.
+    ignore_senders: []
+
+    # agentmail and stalwart: the most turns one inbox may start in an
+    # hour: 0 for no limit, up to 120.
+    #
+    # Anyone with the address can send mail, so a flood is somebody
+    # else's choice and every wake is a turn somebody pays for. Past the
+    # limit, mail waits and arrives as one notice listing it all -- a
+    # priority sender's included.
+    max_wakes_per_hour: 6
+
+    # agentmail: an organisation- or pod-scoped AgentMail key, as a
+    # secret reference, used only by `clawtilla inbox provision`.
+    #
+    # Provisioning makes the inbox and an inbox-scoped key that can read,
+    # label and send in that inbox and nowhere else, and that narrower key
+    # is the one the integration keeps as `token`. This one never reaches
+    # an agent and is never needed again once the inboxes exist -- leave it
+    # set only while you are adding inboxes.
+    admin_token: null
+
+    # agentmail: which AgentMail region the account is in: us or eu.
+    #
+    # Each has its own API and push stream; a key from one is unknown to
+    # the other. `url` replaces both, for a test server.
+    region: "us"
+
+    # agentmail and stalwart: the domain `clawtilla inbox provision` makes
+    # new inboxes on.
+    #
+    # agentmail: empty is agentmail.to; your own needs AgentMail's DNS
+    # records first. stalwart: empty is mailserver.domain.
+    domain: null
 
 # Connected accounts: how clawtilla obtains credentials and keeps them.
 #
@@ -2526,6 +2628,112 @@ broker:
   # that cannot start is reported rather than restarted for ever.
   # Values: never, on-failure, always
   restart: "always"
+
+# The fleet's Stalwart mail server, for `stalwart` inboxes.
+#
+# Stalwart (AGPL-3.0) is a self-hosted mail and JMAP server. clawtilla
+# either runs one for you in rootless podman (`mode: managed`), the way
+# it runs the integration broker, or reaches one somebody else runs
+# (`mode: external`). Either way `clawtilla inbox provision` makes an
+# account per agent on it and keeps that account's credential, and the
+# agent's `stalwart` integration needs no `url` of its own.
+#
+# A server on this machine has no public MX: mail from the internet
+# reaches it only through a public server that relays to it, and mail
+# it sends leaves through `mailserver.relay_host`. docs/inbox.org says
+# how to set up both.
+mailserver:
+
+  # Where the fleet's Stalwart comes from: off, managed or external.
+  #
+  # off: there is none, and every `stalwart` integration names its own
+  # `url`. managed: clawtilla pulls mailserver.image, keeps its data and
+  # admin password under <daemon.state_dir>/mailserver/, and starts it
+  # with the daemon. external: a server at mailserver.url, administered
+  # with mailserver.admin.
+  # Values: off, managed, external
+  mode: "off"
+
+  # managed: Stalwart's image, pinned to a tag.
+  #
+  # Empty means docker.io/stalwartlabs/stalwart:v1.2.1, the release this
+  # one was checked against. An image with no tag, or tagged latest, is
+  # refused, as for broker.image: an upgrade of the thing holding every
+  # agent's mail should be an edit somebody made.
+  image: null
+
+  # managed: the address Stalwart's ports are published on.
+  #
+  # Loopback by default: the daemon is the only thing that needs its
+  # web and JMAP port. A public relay that forwards your domain's mail
+  # in needs its SMTP port, which usually means the tailnet address
+  # here -- never 0.0.0.0 on a machine with a public interface.
+  bind: "127.0.0.1"
+
+  # managed: the host port of Stalwart's web admin and JMAP API.
+  http_port: 47480
+
+  # managed: the host port of Stalwart's inbound SMTP (its port 25).
+  #
+  # Where a relay hands your domain's mail in. Not 25 on the host: a
+  # rootless podman cannot publish a port below 1024 without a sysctl
+  # change, and the relay can name any port.
+  smtp_port: 47425
+
+  # managed: which podman runs Stalwart, as computer.container.connection
+  # says. Empty is this user's rootless podman.
+  connection: null
+
+  # managed: what to do when the Stalwart container stops without being
+  # asked to: always, on-failure or never, as for broker.restart.
+  # Values: never, on-failure, always
+  restart: "always"
+
+  # external: where the server answers JMAP, e.g. https://mail.example.org.
+  #
+  # Its /.well-known/jmap is the session. Plain http is accepted only on
+  # loopback or a tailnet address: an inbox credential sent in the clear
+  # over a LAN is somebody else's to read.
+  url: null
+
+  # external: the administrator account provisioning signs in as.
+  #
+  # managed: always `admin`, whose password clawtilla generated.
+  admin_user: "admin"
+
+  # external: that account's password, as a secret reference.
+  #
+  # Used to make an account per agent, and nothing else. Without it
+  # `clawtilla inbox provision` is refused and each agent's `stalwart`
+  # integration is given its own `username` and `token` by hand.
+  admin: null
+
+  # The domain agents' addresses are on, e.g. agents.example.org.
+  #
+  # managed: created on Stalwart at the first start, with DKIM keys it
+  # makes and rotates; `clawtilla mailserver status --dns` prints the
+  # records to publish. Required for provisioning in both modes.
+  domain: null
+
+  # managed: the smarthost outbound mail leaves through.
+  #
+  # Mail sent straight from a home connection is refused or junked by
+  # most of the internet; a relay with a good reputation and your
+  # domain's SPF and DKIM lined up is what gets it delivered. Empty
+  # sends directly, which is right only for a server with a public
+  # address and reverse DNS of its own.
+  relay_host: null
+
+  # managed: the smarthost's submission port (587 with STARTTLS).
+  relay_port: 587
+
+  # managed: the account the smarthost knows this server by.
+  relay_username: null
+
+  # managed: that account's password, as a secret reference. It reaches
+  # the container as an environment variable, which `podman inspect`
+  # shows to this user and nobody else.
+  relay_password: null
 
 # Handing work to Grok bots, and hearing back.
 #

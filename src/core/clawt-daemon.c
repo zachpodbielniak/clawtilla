@@ -6103,6 +6103,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
     clawt_daemon_media_teardown(self);
+    clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);
     clawt_daemon_rebuild_teardown(self);
     clawt_daemon_idle_teardown(self);
@@ -6157,6 +6158,7 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->agents);
     clawt_daemon_egress_release(self);
     clawt_daemon_broker_release(self);
+    clawt_daemon_mailserver_release(self);
     g_clear_object(&self->vm_images);
     g_clear_object(&self->exchange);
     g_clear_object(&self->decisions);
@@ -8503,6 +8505,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_handoff_setup(self);
     clawt_daemon_search_setup(self);
     clawt_daemon_media_setup(self);
+    clawt_daemon_inbox_setup(self);
 
     /*
      * The read marks, after the rooms are loaded -- the first open of
@@ -8586,6 +8589,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * socket must not leave containers behind.
      */
     clawt_daemon_broker_sync(self);
+    clawt_daemon_mailserver_sync(self);
 
     /*
      * The one caller with nobody to answer.  Every other site that
@@ -8743,6 +8747,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
     clawt_daemon_media_teardown(self);
+    clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);
     clawt_daemon_idle_teardown(self);
     clawt_daemon_memory_review_teardown(self);
@@ -8770,6 +8775,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      * the next daemon.
      */
     clawt_daemon_broker_stop(self);
+    clawt_daemon_mailserver_stop(self);
 
     if (self->rooms != NULL)
         clawt_room_manager_flush(self->rooms);
@@ -8981,6 +8987,10 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
 
     /* broker.enabled turned on or off starts or stops it, in the background. */
     clawt_daemon_broker_sync(self);
+    clawt_daemon_mailserver_sync(self);
+
+    /* inboxes added, changed or removed in the file */
+    clawt_daemon_inbox_sync(self);
 
     clawt_event_bus_emit(self->bus, "daemon.reloaded", NULL);
     g_signal_emit(self, signals[SIGNAL_RELOADED], 0);
@@ -11565,6 +11575,8 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_mount,
     clawt_daemon_handle_egress,
     clawt_daemon_handle_broker,
+    clawt_daemon_handle_mailserver,
+    clawt_daemon_handle_inbox,
     clawt_daemon_handle_image,
     clawt_daemon_handle_team,
     clawt_daemon_handle_project,

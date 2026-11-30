@@ -729,6 +729,18 @@ With =broker.enabled= on, clawtilla runs AnythingMCP or Jentic One in rootless p
 
 For an unconfined host agent this is the boundary every connector has: it keeps the credentials out of the agent's files, environment, argv and transcript, and does not stop an agent that goes looking under =<state_dir>=.
 
+** Agent inboxes
+
+An agent's own email address (docs/inbox.org) is the widest door into its context there is: anybody with the address can write to it.  So:
+
+- every byte of a message reaches the model inside a fence nothing in the message can close, under a sentence saying it is data -- From and Subject included, and a wake notice carries no body at all;
+- =priority_senders= match the parsed address, never the display name, and are described everywhere as a fast lane, not a permission: the From header is the sender's to forge;
+- =max_wakes_per_hour= bounds the turns a stranger can start;
+- send and reply are =external=, marked outward, and an action rule can require a person;
+- every credential -- an AgentMail inbox key, a Stalwart password, the organisation key, the managed server's administrator -- is resolved in the daemon and never leaves it; provisioning writes 0600 and replies with the path;
+- plain http to a mail server is refused except on loopback and the tailnet;
+- a managed Stalwart's state is under a 0700 =<state_dir>/mailserver/=, its relay password reaches it as an environment variable (=podman inspect= shows it to this user and nobody else), and its ports are published on =mailserver.bind= only.
+
 ** Inbound triggers
 
 A trigger is the one thing in clawtilla that lets somebody who is not

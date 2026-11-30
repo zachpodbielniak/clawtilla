@@ -358,6 +358,94 @@ typedef enum {
 } ClawtBrokerState;
 
 /**
+ * ClawtInboxWake:
+ * @CLAWT_INBOX_WAKE_OFF: new mail is recorded and wakes nobody; the
+ *   agent reads its inbox when it chooses to (the default)
+ * @CLAWT_INBOX_WAKE_DELAYED: a message still unread `wake_delay_minutes`
+ *   after it arrived starts a turn
+ * @CLAWT_INBOX_WAKE_IMMEDIATE: every new message starts a turn at once
+ *
+ * Whether mail arriving in an agent's inbox starts a turn on its own.
+ * A `priority_senders` match wakes at once whichever of these is set:
+ * naming a sender is the explicit opt-in, so an empty list is how an
+ * inbox is made completely silent.
+ *
+ * Since: 0.79.0
+ */
+typedef enum {
+    CLAWT_INBOX_WAKE_OFF = 0,
+    CLAWT_INBOX_WAKE_DELAYED,
+    CLAWT_INBOX_WAKE_IMMEDIATE
+} ClawtInboxWake;
+
+/**
+ * ClawtInboxVerdict:
+ * @CLAWT_INBOX_VERDICT_IGNORE: not mail the agent received (it sent it)
+ * @CLAWT_INBOX_VERDICT_RECORD: kept, never wakes anybody
+ * @CLAWT_INBOX_VERDICT_WAKE_NOW: starts a turn at once
+ * @CLAWT_INBOX_VERDICT_SCHEDULE: starts a turn at its wake time if it is
+ *   still unread then
+ *
+ * What clawt_inbox_wake_decide() says about one arrival.
+ *
+ * Since: 0.79.0
+ */
+typedef enum {
+    CLAWT_INBOX_VERDICT_IGNORE = 0,
+    CLAWT_INBOX_VERDICT_RECORD,
+    CLAWT_INBOX_VERDICT_WAKE_NOW,
+    CLAWT_INBOX_VERDICT_SCHEDULE
+} ClawtInboxVerdict;
+
+/**
+ * ClawtInboxState:
+ * @CLAWT_INBOX_STATE_RECORDED: seen, and will wake nobody
+ * @CLAWT_INBOX_STATE_SCHEDULED: waiting for its wake time
+ * @CLAWT_INBOX_STATE_DUE: its wake time came and the server is being
+ *   asked whether it is still unread
+ * @CLAWT_INBOX_STATE_WOKEN: a turn was started about it
+ * @CLAWT_INBOX_STATE_READ: read before anything woke the agent, by a
+ *   tool or by anybody else with access to the mailbox
+ * @CLAWT_INBOX_STATE_SUPPRESSED: due, but read by then, so nothing ran
+ * @CLAWT_INBOX_STATE_CLAIMED: a wait the agent set matched it, so the
+ *   wait's own notice is the wake and the delayed one is skipped
+ * @CLAWT_INBOX_STATE_IGNORED: mail the agent sent
+ *
+ * Where one message is in the wake pipeline, as `inbox.db` keeps it.
+ *
+ * Since: 0.79.0
+ */
+typedef enum {
+    CLAWT_INBOX_STATE_RECORDED = 0,
+    CLAWT_INBOX_STATE_SCHEDULED,
+    CLAWT_INBOX_STATE_DUE,
+    CLAWT_INBOX_STATE_WOKEN,
+    CLAWT_INBOX_STATE_READ,
+    CLAWT_INBOX_STATE_SUPPRESSED,
+    CLAWT_INBOX_STATE_CLAIMED,
+    CLAWT_INBOX_STATE_IGNORED
+} ClawtInboxState;
+
+/**
+ * ClawtMailServerMode:
+ * @CLAWT_MAIL_SERVER_OFF: no Stalwart for the fleet; `stalwart`
+ *   integrations must each name a `url`
+ * @CLAWT_MAIL_SERVER_MANAGED: clawtilla runs Stalwart in rootless podman
+ *   and owns its lifecycle, the way it runs the integration broker
+ * @CLAWT_MAIL_SERVER_EXTERNAL: a Stalwart somebody else runs, reached at
+ *   `mailserver.url` with `mailserver.admin`
+ *
+ * Where the fleet's Stalwart comes from (`mailserver.mode`).
+ *
+ * Since: 0.79.0
+ */
+typedef enum {
+    CLAWT_MAIL_SERVER_OFF = 0,
+    CLAWT_MAIL_SERVER_MANAGED,
+    CLAWT_MAIL_SERVER_EXTERNAL
+} ClawtMailServerMode;
+
+/**
  * ClawtComputerType:
  * @CLAWT_COMPUTER_NONE: chat only, no command execution
  * @CLAWT_COMPUTER_HOST: the real machine the daemon runs on
@@ -1472,6 +1560,10 @@ GType clawt_team_role_get_type(void) G_GNUC_CONST;
 GType clawt_restart_policy_get_type(void) G_GNUC_CONST;
 GType clawt_broker_type_get_type(void) G_GNUC_CONST;
 GType clawt_broker_state_get_type(void) G_GNUC_CONST;
+GType clawt_inbox_wake_get_type(void) G_GNUC_CONST;
+GType clawt_inbox_verdict_get_type(void) G_GNUC_CONST;
+GType clawt_inbox_state_get_type(void) G_GNUC_CONST;
+GType clawt_mail_server_mode_get_type(void) G_GNUC_CONST;
 GType clawt_computer_type_get_type(void) G_GNUC_CONST;
 GType clawt_computer_state_get_type(void) G_GNUC_CONST;
 GType clawt_vm_backend_get_type(void) G_GNUC_CONST;
@@ -1530,6 +1622,10 @@ GType clawt_agent_activity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_RESTART_POLICY   (clawt_restart_policy_get_type())
 #define CLAWT_TYPE_BROKER_TYPE      (clawt_broker_type_get_type())
 #define CLAWT_TYPE_BROKER_STATE     (clawt_broker_state_get_type())
+#define CLAWT_TYPE_INBOX_WAKE       (clawt_inbox_wake_get_type())
+#define CLAWT_TYPE_INBOX_VERDICT    (clawt_inbox_verdict_get_type())
+#define CLAWT_TYPE_INBOX_STATE      (clawt_inbox_state_get_type())
+#define CLAWT_TYPE_MAIL_SERVER_MODE (clawt_mail_server_mode_get_type())
 #define CLAWT_TYPE_COMPUTER_TYPE    (clawt_computer_type_get_type())
 #define CLAWT_TYPE_COMPUTER_STATE   (clawt_computer_state_get_type())
 #define CLAWT_TYPE_VM_BACKEND       (clawt_vm_backend_get_type())

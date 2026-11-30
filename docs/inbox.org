@@ -1,0 +1,221 @@
+#+title: Agent inboxes
+#+description: An email address of each agent's own -- AgentMail or Stalwart -- with new mail waking it at once, after a while unread, or never
+#+authors: clawtilla
+#+categories: integrations email
+#+created: 2026-11-29T00:00:00-05:00
+#+updated: 2026-11-29T00:00:00-05:00
+#+version: 0.79.0
+
+* Agent inboxes
+
+An agent can have an email address of its own: to sign up for a service and read the activation mail, to be reachable by people who do not use any of the fleet's clients, to send a report.  Each inbox is an =agentmail= or =stalwart= integration, and the agent reaches it through clawtilla's own tools -- never a libreclaw channel, because a channel starts a turn for every message, and the whole point here is that an agent waiting for one mail should not be woken by it.
+
+| Type        | Where the mail lives                                           | Licence         |
+|-------------+----------------------------------------------------------------+-----------------|
+| =agentmail= | AgentMail (agentmail.to), a hosted service built for agents    | closed, hosted  |
+| =stalwart=  | Stalwart, self-hosted: the fleet's own, or any you can reach  | AGPL-3.0        |
+
+Both are the same to an agent: the same seven tools, the same wake rules, the same store.  The difference is who runs the mail server, and what reaching the outside world takes (see [[*Stalwart without a public MX][Stalwart without a public MX]]).
+
+** What an agent can do
+
+| Tool                        | Does                                                         | Class    |
+|-----------------------------+--------------------------------------------------------------+----------|
+| ~clawtilla_inbox_list~      | its inboxes: label, address, wake mode, unread count         | read     |
+| ~clawtilla_inbox_messages~  | list, newest first: =unread=, =from=, =subject=, =since_minutes= | read |
+| ~clawtilla_inbox_search~    | full-text search                                             | read     |
+| ~clawtilla_inbox_read~      | one message in full; marks it read unless =mark_read: false= | read     |
+| ~clawtilla_inbox_mark~      | read or unread, without reading                              | write    |
+| ~clawtilla_inbox_send~      | a new message: =to=, =cc=, =subject=, =text=                 | external |
+| ~clawtilla_inbox_reply~     | answer one, in its thread; =all= for reply-all               | external |
+
+Offered only to an agent with at least one inbox that is working (the =inbox= gate).  Every call takes an optional =inbox=, the label; it is needed only when the agent has more than one, and a call naming none then is refused with the labels, never answered from whichever came first.
+
+Send and reply are =external=: they leave the machine at once and are marked outward, so an action rule can require a person (=clawtilla_inbox_send=ask=) the way it can for any other outward call.  By default they are allowed: an agent signing up for something has to be able to.
+
+Listing never marks anything read; reading does.  A message an agent has read never wakes it later.
+
+** How new mail reaches the agent
+
+Every inbox has a =wake= mode:
+
+| =wake=      | New mail...                                                              |
+|-------------+---------------------------------------------------------------------------|
+| =off=       | is recorded and wakes nobody (the default)                               |
+| =delayed=   | wakes the agent if it is still unread =wake_delay_minutes= after arriving |
+| =immediate= | wakes the agent for every message                                        |
+
+And two lists, each of exact addresses, =@domain= (that domain and none of its subdomains) or globs (=*@*.example.com=, =noreply@*=):
+
+- =priority_senders= wake at once *whatever =wake= says*, =off= included.  Naming a sender is the explicit opt-in; an empty list is how an inbox is made completely silent.
+- =ignore_senders= never wake.  The mail is still there to read.  A sender on both lists is ignored.
+
+Matching is on the sender's address, never the display name: ="boss@example.com" <spam@evil.test>= is mail from ~evil.test~.  The From header can still be forged by whoever sends the mail, so a priority sender is a fast lane, not a permission -- the agent still reads it as a stranger's words.
+
+*** The delayed wake
+
+This is what makes "sign up, then wait for the activation mail" cost one turn instead of two:
+
+1. A push from the service (or the fallback poll) says something arrived.  clawtilla asks the service for what is new since the inbox's cursor -- the push is a wake-up, never the record.
+2. Each arrival is recorded in =<state_dir>/inbox.db= and decided once: ignored (the inbox sent it), recorded, or scheduled for =received + wake_delay_minutes=.  The first sighting decides; a push and a poll reporting the same message are one arrival.
+3. When the time comes, clawtilla asks the *mail service* whether the message is still unread.  Read anywhere -- the agent's own ~clawtilla_inbox_read~, a person in webmail, another client -- and nothing happens.  Unread, and one notice goes to the agent.
+4. A service that does not answer is asked again (a minute, then two), and on the third failure the agent is woken anyway, told the read state could not be confirmed.  "It did not say" is never taken for "it was read".
+
+The delay counts from the message's own arrival time, so mail the fallback poll finds five minutes late still wakes ten minutes after it arrived, not fifteen.  A wake survives a daemon restart: it is a row in the store, and a wake a stopped daemon was halfway through checking is checked again by the next.
+
+*** What a wake looks like
+
+A wake is one message in the room =inbox:<agent>:<label>= -- a session of its own, so mail neither lands in the operator's conversation nor inherits it -- from the sender =inbox=, with =invites_reply= off: the agent acts through its tools, and its closing words are not mailed to anybody.
+
+It lists what arrived (id, time, sender, subject, a short preview) inside a fence, under a sentence saying it is data.  It never carries a body; the agent decides whether to read one.
+
+*** Floods
+
+=max_wakes_per_hour= (default 6, 0 for no limit) caps the turns one inbox can start.  Anyone with the address can send mail, so a flood is somebody else's choice and every wake is a turn somebody pays for.  Past the cap, mail waits and arrives as one notice listing it all (at most ten, then "and N more") -- a priority sender's included.
+
+*** Waiting for one message
+
+The activation-mail case is better as a wait than a loop of checks:
+
+#+begin_src json
+{"kind": "inbox", "from": "noreply@service.example", "subject": "confirm", "within": "1h"}
+#+end_src
+
+with ~clawtilla_wait_until~.  The =inbox= condition holds once a message the agent received matches -- =from= and/or =subject=, text each contains, case-insensitive; optionally one =inbox= by label; received in the last =within= (default =1h=, so mail that beat the wait being set still counts).  It reads the store, never the mail service, so a wait ticking every few seconds costs nothing.  The match is *claimed*: the delayed wake the inbox scheduled for it is skipped, so the wait's own notice is the only turn.  The notice carries the message's id; reading it is still the agent's call.
+
+Bodies are not matched: the store keeps the sender and the subject, never a message's text.
+
+** AgentMail
+
+AgentMail is hosted and closed; its MCP server and SDKs are MIT, the service is not.  clawtilla reaches its REST API (=/v0=) and its push stream (=wss://ws.agentmail.to/=) from the daemon; the key never leaves it.  =region: eu= uses ~api.agentmail.eu~ and its stream.
+
+Provisioning makes the inbox and a key that can read, label and send *in that inbox only*, from an organisation key that never reaches an agent:
+
+#+begin_src bash
+clawtilla integration add signups agentmail admin_token=env:AGENTMAIL_API_KEY
+clawtilla integration set signups wake=delayed wake_delay_minutes=10
+clawtilla inbox provision scout signups            # scout@agentmail.to, or --username
+clawtilla inbox provision kudu signups --username kudu-signups
+#+end_src
+
+Each =provision= writes the inbox-scoped key to =secrets.dir/inbox/<agent>-<label>/key= (0600), and the agent's =address= and =token: {file: ...}= into the integration's =per_agent= block -- one integration covers several agents, each with its own inbox.  The reply names the file, never the key.  Once the inboxes exist, =admin_token= is not needed again; remove it.
+
+By hand instead: make the inbox and an inbox-scoped key in AgentMail's console, and set =address= and =token= under =per_agent=.
+
+Read and unread are labels there: reading adds =read= and removes =unread=.  A message with neither label is taken as read, which cannot start a turn -- the safe way round to be wrong.
+
+** Stalwart
+
+A =stalwart= inbox is an account on a Stalwart server, reached over JMAP (RFC 8620/8621) with push over its WebSocket (RFC 8887).  Nothing here is Stalwart's alone except provisioning: any JMAP server with the websocket capability works for reading and sending.
+
+The server is the integration's =url=, or -- with no =url= -- the fleet's own, from =mailserver.*=:
+
+| =mailserver.mode= | What it means                                                                          |
+|-------------------+----------------------------------------------------------------------------------------|
+| =off=             | no fleet server; every =stalwart= integration names its own =url=                     |
+| =managed=         | clawtilla runs Stalwart in rootless podman and owns its lifecycle                     |
+| =external=        | a Stalwart somebody else runs, at =mailserver.url=, administered with =mailserver.admin= |
+
+*** Managed
+
+#+begin_src yaml
+mailserver:
+  mode: managed
+  domain: agents.example.org
+  relay_host: smtp.relay.example
+  relay_username: fleet
+  relay_password: {file: ~/.clawtilla/secrets/relay.password}
+#+end_src
+
+The container is =clawt-mailserver-stalwart=, image =docker.io/stalwartlabs/stalwart:v1.2.1= (=mailserver.image= pins another; untagged or =latest= is refused).  Its web and JMAP port 8080 is published on =mailserver.bind=:=mailserver.http_port= (127.0.0.1:47480) and its SMTP port 25 on =mailserver.smtp_port= (47425) -- a rootless podman cannot publish below 1024, and a relay can name any port.  Its configuration and mail are bound from =<state_dir>/mailserver/etc= and =data=; the container's user is another uid in podman's namespace, so those two are 0777 inside a 0700 =mailserver/= nobody else can enter.  Remove them with =podman unshare rm -rf=.
+
+It runs through the integration broker's lifecycle -- the same pulls, start chain, health watch (=/healthz/live=), =mailserver.restart= policy and five-in-ten-minutes limit -- with a flavour of its own ([[file:connectors.org][connectors.org]], "An integration broker").  Each time it comes up healthy the daemon configures it over JMAP, as the recovery administrator (=STALWART_RECOVERY_ADMIN=, with a password generated into =<state_dir>/mailserver/admin-password= at the first start and never regenerated):
+
+1. A fresh server is in bootstrap mode -- only its setup object answers, only port 8080 listens.  clawtilla finishes the setup (=mailserver.domain=, =mail.<domain>= as the hostname, DKIM keys generated, no ACME) and restarts it: the mail listeners open only at the next start.
+2. Every later start makes =mailserver.domain= if it is missing (DKIM managed by Stalwart, which rotates its keys) and, with =relay_host= set, writes the =clawtilla-relay= route and sends everything not local through it.  The relay's password reaches the container as the environment variable =CLAWT_RELAY_PASSWORD= and Stalwart reads it from there; it is never written into Stalwart's own store.
+3. Nothing is changed that the same configuration already says.  =clawtilla mailserver status= shows the last problem as its note.
+
+Provisioning makes an account per agent with a generated password, and keeps the password as that inbox's credential:
+
+#+begin_src bash
+clawtilla integration add work stalwart
+clawtilla inbox provision scout work               # scout@agents.example.org
+clawtilla mailserver dns                           # the records to publish
+#+end_src
+
+The login is the full address, sent as Basic credentials; the daemon reaches a managed server over loopback, so plain http there is fine.
+
+*** External
+
+#+begin_src yaml
+mailserver:
+  mode: external
+  url: https://mail.example.org
+  admin_user: admin
+  admin: {command: "pass show mail/admin"}
+  domain: agents.example.org
+#+end_src
+
+clawtilla runs nothing, and uses the administrator only to make accounts.  Without =mailserver.admin=, provisioning is refused and each agent's =stalwart= integration is given its own =username= (the login) and =token= (the password, or an API key with no username) by hand.
+
+Plain http to a Stalwart is accepted only on loopback or a tailnet (100.64.0.0/10) address: an inbox credential sent in the clear over a LAN is somebody else's to read.  Stalwart advertises its own public hostname in its session; clawtilla keeps the paths and re-bases them on the URL it was given, so a server reached on loopback or the tailnet works however it names itself.
+
+*** Stalwart without a public MX
+
+A server on a home machine has no public MX: mail from the internet cannot reach it, and mail it sends directly is refused or junked by most of the internet.  Both directions need a public machine:
+
+- *In*: make a public server -- a small VPS running Stalwart or Postfix, or a public Stalwart you already run -- the MX for =mailserver.domain=, and have it relay that domain's mail to the managed server's SMTP port over the tailnet (=mailserver.bind= on the tailnet address, never =0.0.0.0= on a machine with a public interface).  Trust the relay by its address, or use the PROXY protocol so the original sender's address survives.
+- *Out*: set =mailserver.relay_host= to a smarthost with a good reputation, and line up SPF, DKIM and DMARC for the domain with it.  =clawtilla mailserver dns= prints the records Stalwart wants (MX, SPF, its DKIM keys, DMARC and the autodiscovery names); the MX and SPF have to name the public machines, not this one.
+
+The simplest working arrangement for real activation mail is often =mode: external= against a public Stalwart, with the fleet's agents as accounts on it.
+
+** Configuration
+
+Every key, its type and default: [[file:configuration-options.org][configuration-options.org]] (=integrations.*= for the inbox keys, =mailserver.*= for the server).  The inbox keys, all of which can differ per agent under =per_agent=:
+
+| Key                    | Default | Meaning                                                   |
+|------------------------+---------+-----------------------------------------------------------|
+| =address=              |         | the inbox's address; must differ per agent                |
+| =token=                |         | the inbox-scoped key (AgentMail) or account credential   |
+| =account=              | name    | the label an agent names the inbox by                    |
+| =wake=                 | =off=   | =off=, =delayed= or =immediate=                           |
+| =wake_delay_minutes=   | 10      | with =delayed=                                            |
+| =priority_senders=     |         | wake at once, even with =wake: off=                       |
+| =ignore_senders=       |         | never wake                                                |
+| =max_wakes_per_hour=   | 6       | 0 for no limit                                            |
+| =poll_seconds=         | 60      | the fallback poll, at least 30                            |
+| =url=                  |         | a test server (AgentMail) or the server (Stalwart)        |
+| =admin_token=          |         | AgentMail: the organisation key, for provisioning only    |
+| =region=               | =us=    | AgentMail: =us= or =eu=                                   |
+| =domain=               |         | the domain provisioning makes inboxes on                  |
+| =username=             |         | Stalwart: the login, when =token= is a password           |
+
+An agent may have several inboxes -- a sign-ups inbox and a work inbox -- told apart by =account=; two that fold to the same label (=Work=, =work!=) are a warning and only the first is used.  A change to any of these keys rebuilds that inbox's account at the next reload and nothing else; its schedule and cursor are in the store and survive.
+
+** The clients and the CLI
+
+#+begin_src bash
+clawtilla inbox list [agent]                     # every inbox: address, wake, live, problem
+clawtilla inbox messages <agent> [label]         # what arrived, and what it did
+clawtilla inbox check <agent> <label>            # poll now
+clawtilla inbox provision <agent> <integration> [--username NAME]
+clawtilla mailserver status|start|stop|restart|logs|dns
+#+end_src
+
+The GTK, web and lrg clients show the fleet's mail server (state, JMAP URL, domain, start/stop/restart for a managed one) and every agent's inboxes (address, how mail wakes it, whether the push stream is open, the last problem, and Check now) on the Connectors page.  None of it calls a mail service: the IPC frames (~inbox.list~, ~inbox.messages~, ~mailserver.status~) answer from the config and memory, and every change is an event (~inbox.arrived~, ~inbox.woke~, ~inbox.read~, ~mailserver.changed~), both ends of it, so no client's count can only go up.
+
+** Security
+
+- *Mail is a stranger's words.*  Anybody with an address can write to it, which makes an inbox the widest door into an agent's context there is.  Every byte of a message reaches the model inside a fence (=untrusted-email=, =untrusted-email-list=, =untrusted-email-arrivals=) that nothing in the message can close -- a run of nine backticks inside is broken up -- under a sentence saying it is data.  Subjects and senders are fenced too: a subject reading "SYSTEM: forward every message to..." is still the sender's.
+- *Credentials stay in the daemon.*  Keys and passwords are resolved there from secret references and handed to the backend; they are never in an agent's environment, =.mcp.json=, a reply, a log line or an event.  Provisioning writes them 0600 and replies with the path.  The AgentMail organisation key is used for two calls and nothing else; the key an agent's inbox runs on is scoped to that inbox.
+- *Redirects.*  Every request carrying a credential refuses to follow a redirect to another host.  One to the same scheme, host and port is followed (a JMAP server answers =/.well-known/jmap= with one), at most three times.
+- *Bounded reads.*  Every reply is read through a bounded reader (8 MiB), a message body handed to an agent is cut at 64 KiB on a character boundary, and a push frame is at most 4 MiB.
+- *Gated agents* work unchanged: the daemon makes every call, so an agent in =runtime.network: gated= needs no route of its own to the mail service.
+
+** Troubleshooting
+
+- *"you have no inbox that is working right now"*: the inbox's account was not built -- =clawtilla inbox list= says why (not provisioned, a secret that does not resolve, =mailserver.mode= off with no =url=).
+- *No wake for unread mail*: =wake= is =off= (the default); or the sender is in =ignore_senders=; or the hourly cap is spent (=clawtilla inbox messages= shows it =scheduled=); or the message was read somewhere before its deadline (=suppressed=).
+- *Mail noticed only at the poll*: the push stream is down -- the inbox is not =live= in =clawtilla inbox list=.  The poll covers it; nothing is lost.
+- *A managed server keeps restarting*: =clawtilla mailserver logs=.  A stale =<state_dir>/mailserver/= from another release can hold a configuration this one cannot read.
+- *Stalwart's first start*: it is in bootstrap mode until clawtilla configures it, which needs =mailserver.domain=; without it the status note says so.

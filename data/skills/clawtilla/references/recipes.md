@@ -192,6 +192,15 @@ Open the operator's chat with the agent (`clawtilla room history AGENT`): since 
 4. Every generation is asked of the operator with its price. To trust the agent, add `clawtilla_pixellab_*=allow` to its `policy.rules` with `clawtilla config edit` -- an agent's list **replaces** `defaults.policy.rules`, so copy the fleet's rules in too (see [security.md](security.md)).
 5. For Meshy spend in dollars and caps: set `orchestration.meshy_credit_micros`.
 
+## Give an agent an email address
+
+1. AgentMail: an organisation key in an env var or a 0600 file. Stalwart: `mailserver.mode: managed` and `mailserver.domain` (or `external` with `url`, `admin`), then `clawtilla config reload` and wait for `clawtilla mailserver status` to say running (the first start restarts itself once).
+2. `clawtilla integration add signups agentmail admin_token=env:AGENTMAIL_API_KEY` (or `clawtilla integration add work stalwart`).
+3. Decide how mail wakes it: `clawtilla integration set signups wake=delayed wake_delay_minutes=10 priority_senders=@example.com` (default `off`: nothing wakes it).
+4. `clawtilla inbox provision scout signups` -- the address and the credential's path come back.
+5. `clawtilla agent restart scout` (tools are read at session start); `clawtilla inbox list scout` should say live.
+6. For "sign up, then wait for the activation mail", tell the agent to use `clawtilla_wait_until` with an `inbox` condition rather than polling. See [inbox.md](inbox.md).
+
 ## Restyle the office
 
 1. Keys: `clawtilla office api-key pixellab` (and `meshy` for 3D furniture), or bind those integrations to any agent.
