@@ -10271,6 +10271,10 @@ print_broker_status(JsonObject *root)
 
     g_print("  image:     %s\n", member_or(root, "image", "?"));
     g_print("  dashboard: %s\n", member_or(root, "dashboard_url", "?"));
+
+    if (json_object_has_member(root, "tailnet_dashboard_url"))
+        g_print("  tailnet:   %s\n",
+                member_or(root, "tailnet_dashboard_url", "?"));
     g_print("  mcp:       %s\n", member_or(root, "mcp_url", "?"));
 
     if (json_object_get_int_member_with_default(root, "restarts", 0) > 0)

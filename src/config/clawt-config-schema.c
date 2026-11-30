@@ -2844,7 +2844,21 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Loopback by default: the relay that reaches it runs on this machine.\n"
   "Anything wider puts the gateway's dashboard and MCP endpoint on that\n"
-  "network, and the dashboard's own sign-in is all that guards it.", "0.24.0" },
+  "network, and the dashboard's own sign-in is all that guards it.\n"
+  "broker.tailscale adds the tailnet address beside a loopback bind.", "0.24.0" },
+
+{ "broker.tailscale", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "Also publish the gateway's ports on this machine's tailnet address,\n"
+  "when there is one, as daemon.tailscale does for the daemon.\n"
+  "\n"
+  "Only beside a loopback broker.bind and a local podman (no\n"
+  "broker.connection): a wider bind is published as written, and a\n"
+  "remote podman has no such address. Without Tailscale the gateway\n"
+  "stays on loopback alone. The address is read when the containers are\n"
+  "made, so a tailnet that comes up later is published at the next\n"
+  "`clawtilla broker restart`. The tailnet is a device somebody enrolled,\n"
+  "but the dashboard's sign-in is still what guards it there.", "0.79.1" },
 
 { "broker.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "47400", NULL,

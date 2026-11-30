@@ -93,6 +93,24 @@ The address the gateway's ports are published on.
 Loopback by default: the relay that reaches it runs on this machine.
 Anything wider puts the gateway's dashboard and MCP endpoint on that
 network, and the dashboard's own sign-in is all that guards it.
+broker.tailscale adds the tailnet address beside a loopback bind.
+
+### `broker.tailscale`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.79.1
+
+Also publish the gateway's ports on this machine's tailnet address,
+when there is one, as daemon.tailscale does for the daemon.
+
+Only beside a loopback broker.bind and a local podman (no
+broker.connection): a wider bind is published as written, and a
+remote podman has no such address. Without Tailscale the gateway
+stays on loopback alone. The address is read when the containers are
+made, so a tailnet that comes up later is published at the next
+`clawtilla broker restart`. The tailnet is a device somebody enrolled,
+but the dashboard's sign-in is still what guards it there.
 
 ### `broker.port`
 

@@ -400,6 +400,7 @@ see security.md).
 | `broker.image` | string |  |  | The gateway's image, pinned to a tag. |
 | `broker.database_image` | string |  |  | The database image beside an AnythingMCP gateway, pinned to a tag. |
 | `broker.bind` | string | `127.0.0.1` |  | The address the gateway's ports are published on. |
+| `broker.tailscale` | boolean | `true` |  | Also publish the gateway's ports on this machine's tailnet address, when there is one, as daemon.tailscale does for the daemon. |
 | `broker.port` | integer | `47400` |  | The host port of the gateway's MCP endpoint and API. |
 | `broker.dashboard_port` | integer | `47300` |  | The host port of AnythingMCP's dashboard. |
 | `broker.connection` | string |  |  | Which podman runs the broker, as computer.container.connection says. |

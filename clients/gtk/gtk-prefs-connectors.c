@@ -861,8 +861,11 @@ refresh_broker_row(ClawtWindow *self)
     nick = json_object_get_string_member_with_default(status, "state", NULL);
     detail = json_object_get_string_member_with_default(status, "detail",
                                                         NULL);
-    url = json_object_get_string_member_with_default(status, "dashboard_url",
-                                                     NULL);
+    /* the tailnet's own URL first: it opens from this machine and any other */
+    url = json_object_get_string_member_with_default(
+        status, "tailnet_dashboard_url",
+        json_object_get_string_member_with_default(status, "dashboard_url",
+                                                   NULL));
 
     if (nick != NULL)
         clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);

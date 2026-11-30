@@ -1250,7 +1250,11 @@ on_broker_status(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     enabled = clawt_ipc_payload_boolean(status, "enabled", FALSE);
     nick = clawt_ipc_payload_string(status, "state");
     detail = clawt_ipc_payload_string(status, "detail");
-    url = clawt_ipc_payload_string(status, "dashboard_url");
+    /* the tailnet's own URL first: it opens from this machine and any other */
+    url = clawt_ipc_payload_string(status, "tailnet_dashboard_url");
+
+    if (url == NULL)
+        url = clawt_ipc_payload_string(status, "dashboard_url");
 
     if (nick != NULL)
         clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);

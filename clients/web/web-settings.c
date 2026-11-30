@@ -1561,7 +1561,10 @@ add_broker_card(ClawtWebApp *app, HtmxDiv *box)
     gboolean enabled = clawt_web_member_bool(status, "enabled", FALSE);
     const gchar *nick = clawt_web_member(status, "state", NULL);
     const gchar *detail = clawt_web_member(status, "detail", NULL);
-    const gchar *url = clawt_web_member(status, "dashboard_url", NULL);
+    /* the tailnet's own URL first: it opens from this machine and any other */
+    const gchar *url = clawt_web_member(
+        status, "tailnet_dashboard_url",
+        clawt_web_member(status, "dashboard_url", NULL));
     const gchar *refusal = clawt_web_member(status, "refusal", NULL);
     gint state = (gint)CLAWT_BROKER_STATE_DISABLED;
     g_autofree gchar *title = NULL;

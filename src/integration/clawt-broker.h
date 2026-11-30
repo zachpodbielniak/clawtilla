@@ -188,6 +188,24 @@ gchar *clawt_broker_mcp_url(ClawtConfig *config,
 gchar *clawt_broker_dashboard_url(ClawtConfig *config);
 
 /**
+ * clawt_broker_tailnet_address:
+ * @config: a #ClawtConfig
+ *
+ * The tailnet address the gateway's ports are published on as well as
+ * `broker.bind`: this machine's, when `broker.tailscale` is on, the bind
+ * is a loopback address and Tailscale has given the machine one.  A bind
+ * that is anything else is the person's own choice and is published
+ * alone -- a wildcard already covers the tailnet, and a second mapping
+ * on the same port would collide with it.
+ *
+ * Read when the containers are made, so a tailnet that comes up later
+ * is published at the next broker start.
+ *
+ * Returns: (transfer full) (nullable): an address, or %NULL
+ */
+gchar *clawt_broker_tailnet_address(ClawtConfig *config);
+
+/**
  * clawt_broker_health_url:
  * @config: a #ClawtConfig
  *
@@ -403,6 +421,8 @@ gboolean clawt_broker_prepare_state(ClawtBrokerType   type,
  * @env: (element-type utf8 utf8): its environment
  * @ports: (nullable): its published ports, as a libpod JSON array
  * @mounts: (element-type ClawtMount): its bind mounts
+ * @tailnet_address: (nullable): the tailnet address @ports also
+ *   publishes on, beside the configured bind, or %NULL when they do not
  *
  * One of the broker's containers, as data.  @env holds secrets read from
  * `<state_dir>/broker/`: it goes to podman's API and nowhere else.
@@ -414,6 +434,7 @@ typedef struct {
     GHashTable *env;
     gchar      *ports;
     GPtrArray  *mounts;
+    gchar      *tailnet_address;
 } ClawtBrokerContainerSpec;
 
 /**

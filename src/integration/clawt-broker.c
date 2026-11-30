@@ -311,6 +311,85 @@ clawt_broker_health_url(
 	return g_strdup_printf("%s/health", base);
 }
 
+/* ── The tailnet, beside loopback ────────────────────────────────── */
+
+/* NULL: ask the machine.  Set only by a test. */
+static gchar *test_tailnet_address = NULL;
+
+void
+clawt_broker_test_set_tailnet_address(
+	const gchar *address
+){
+	g_free(test_tailnet_address);
+	test_tailnet_address = g_strdup(address);
+}
+
+/*
+ * Loopback in any spelling a person writes, and empty, which json_ports()
+ * publishes as 127.0.0.1.
+ */
+static gboolean
+bind_is_loopback(
+	const gchar *bind
+){
+	if (bind == NULL || *bind == '\0')
+		return TRUE;
+
+	return g_str_has_prefix(bind, "127.") ||
+	       g_strcmp0(bind, "localhost") == 0 ||
+	       g_strcmp0(bind, "::1") == 0 ||
+	       g_strcmp0(bind, "[::1]") == 0;
+}
+
+gchar *
+clawt_broker_tailnet_address(
+	ClawtConfig *config
+){
+	const gchar *connection;
+
+	g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+
+	if (!clawt_config_get_boolean(config, "broker.tailscale") ||
+	    !bind_is_loopback(clawt_config_get_string(config, "broker.bind")))
+		return NULL;
+
+	/*
+	 * A remote podman publishes on its own machine's interfaces, where
+	 * this one's tailnet address does not exist: rootlessport would
+	 * refuse it and the gateway would not start at all.
+	 */
+	connection = clawt_config_get_string(config, "broker.connection");
+
+	if (connection != NULL && *connection != '\0')
+		return NULL;
+
+	if (test_tailnet_address != NULL)
+		return (*test_tailnet_address != '\0')
+		       ? g_strdup(test_tailnet_address) : NULL;
+
+	return clawt_tailscale_find_address();
+}
+
+/*
+ * The dashboard as another machine on the tailnet opens it, from the
+ * address the containers were actually published on: asking the machine
+ * again would name a tailnet that came up after the start and is not
+ * mapped.
+ */
+static gchar *
+tailnet_dashboard_url(
+	ClawtConfig *config,
+	const gchar *address
+){
+	g_autofree gchar *host = clawt_broker_dial_host(address);
+	const gchar *port_key =
+		(clawt_broker_get_type_value(config) == CLAWT_BROKER_JENTIC)
+		? "broker.port" : "broker.dashboard_port";
+
+	return g_strdup_printf("http://%s:%" G_GINT64_FORMAT, host,
+	                       clawt_config_get_int(config, port_key));
+}
+
 /* ── Who reaches it ──────────────────────────────────────────────── */
 
 gboolean
@@ -993,6 +1072,7 @@ clawt_broker_container_spec_free(
 	g_clear_pointer(&self->env, g_hash_table_unref);
 	g_free(self->ports);
 	g_clear_pointer(&self->mounts, g_ptr_array_unref);
+	g_free(self->tailnet_address);
 	g_free(self);
 }
 
@@ -1092,11 +1172,15 @@ json_argv(
 /*
  * libpod's port mappings.  The host address is the configured bind, so a
  * loopback gateway is not reachable from the LAN by accident of podman's
- * default, which is every address.
+ * default, which is every address -- and, when @tailnet is set, that
+ * address too, mapping each port a second time.  The tailnet is a device
+ * somebody enrolled and WireGuard authenticated, which is why the daemon
+ * listens there by default as well; the LAN is not.
  */
 static gchar *
 json_ports(
 	const gchar *bind,
+	const gchar *tailnet,
 	gint64       host_port,
 	gint64       container_port,
 	gint64       second_host_port,
@@ -1105,29 +1189,38 @@ json_ports(
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 	g_autoptr(JsonGenerator) generator = json_generator_new();
 	g_autoptr(JsonNode) root = NULL;
-	const gchar *host_ip = (bind != NULL && *bind != '\0') ? bind
-	                                                     : "127.0.0.1";
+	const gchar *hosts[2];
+	guint n_hosts = 1;
+	guint h;
 	guint i;
+
+	hosts[0] = (bind != NULL && *bind != '\0') ? bind : "127.0.0.1";
+
+	if (tailnet != NULL && *tailnet != '\0')
+		hosts[n_hosts++] = tailnet;
 
 	json_builder_begin_array(builder);
 
-	for (i = 0; i < 2; i++) {
-		gint64 host = (i == 0) ? host_port : second_host_port;
-		gint64 inside = (i == 0) ? container_port : second_container_port;
+	for (h = 0; h < n_hosts; h++) {
+		for (i = 0; i < 2; i++) {
+			gint64 host = (i == 0) ? host_port : second_host_port;
+			gint64 inside = (i == 0) ? container_port
+			                         : second_container_port;
 
-		if (host <= 0)
-			continue;
+			if (host <= 0)
+				continue;
 
-		json_builder_begin_object(builder);
-		json_builder_set_member_name(builder, "host_ip");
-		json_builder_add_string_value(builder, host_ip);
-		json_builder_set_member_name(builder, "host_port");
-		json_builder_add_int_value(builder, host);
-		json_builder_set_member_name(builder, "container_port");
-		json_builder_add_int_value(builder, inside);
-		json_builder_set_member_name(builder, "protocol");
-		json_builder_add_string_value(builder, "tcp");
-		json_builder_end_object(builder);
+			json_builder_begin_object(builder);
+			json_builder_set_member_name(builder, "host_ip");
+			json_builder_add_string_value(builder, hosts[h]);
+			json_builder_set_member_name(builder, "host_port");
+			json_builder_add_int_value(builder, host);
+			json_builder_set_member_name(builder, "container_port");
+			json_builder_add_int_value(builder, inside);
+			json_builder_set_member_name(builder, "protocol");
+			json_builder_add_string_value(builder, "tcp");
+			json_builder_end_object(builder);
+		}
 	}
 
 	json_builder_end_array(builder);
@@ -1229,7 +1322,24 @@ anythingmcp_spec(
 	spec_env(app, "ENCRYPTION_KEY", key);
 	spec_env(app, "NEXT_PUBLIC_API_URL", api);
 	spec_env(app, "SERVER_URL", api);
-	spec_env(app, "CORS_ORIGIN", dashboard);
+	app->tailnet_address = clawt_broker_tailnet_address(config);
+
+	/*
+	 * A comma-separated list of exact origins.  The dashboard reaches its
+	 * API through its own same-origin proxy, so this matters only to a
+	 * browser calling the API port directly -- from the tailnet as well
+	 * as from here, when the ports are published there too.
+	 */
+	if (app->tailnet_address != NULL) {
+		g_autofree gchar *tailnet = tailnet_dashboard_url(
+			config, app->tailnet_address);
+		g_autofree gchar *origins = g_strconcat(dashboard, ",", tailnet,
+		                                        NULL);
+
+		spec_env(app, "CORS_ORIGIN", origins);
+	} else {
+		spec_env(app, "CORS_ORIGIN", dashboard);
+	}
 	spec_env(app, "FRONTEND_URL", dashboard);
 
 	/*
@@ -1241,7 +1351,8 @@ anythingmcp_spec(
 	spec_env(app, "MCP_AUTH_MODE", "both");
 	spec_env(app, "MCP_ALLOW_ANONYMOUS", "false");
 	spec_env(app, "ALLOW_OPEN_REGISTRATION", "false");
-	app->ports = json_ports(bind, clawt_config_get_int(config, "broker.port"),
+	app->ports = json_ports(bind, app->tailnet_address,
+	                        clawt_config_get_int(config, "broker.port"),
 	                        4000,
 	                        clawt_config_get_int(config,
 	                                             "broker.dashboard_port"),
@@ -1313,7 +1424,9 @@ jentic_spec(
 	spec_env(app, "JENTIC__RELEASE_CHECK__ENABLED", "false");
 	spec_env(app, "JENTIC__OBSERVABILITY__METRICS__EXPORTER", "none");
 	spec_env(app, "JENTIC__OBSERVABILITY__TRACING__EXPORTER", "none");
+	app->tailnet_address = clawt_broker_tailnet_address(config);
 	app->ports = json_ports(clawt_config_get_string(config, "broker.bind"),
+	                        app->tailnet_address,
 	                        clawt_config_get_int(config, "broker.port"), 8000,
 	                        0, 0);
 	spec_mount(app, data, "/data", CLAWT_RELABEL_PRIVATE);
@@ -1681,6 +1794,9 @@ struct _ClawtBroker {
 	gchar            *health_url;
 	ClawtRestartPolicy restart;
 
+	/* the tailnet address the last-built containers publish on, or NULL */
+	gchar            *tailnet_address;
+
 	/*
 	 * Bumped by every start and stop, and carried by everything that
 	 * answers later: a container step or a probe that finishes after the
@@ -1804,6 +1920,7 @@ build_computers(
 
 	g_clear_pointer(&self->computers, g_ptr_array_unref);
 	self->computers = g_ptr_array_new_with_free_func(g_object_unref);
+	g_clear_pointer(&self->tailnet_address, g_free);
 	connection = clawt_config_get_string(self->config,
 	                                     self->flavour->connection_key);
 
@@ -1829,6 +1946,9 @@ build_computers(
 		clawt_container_computer_set_reuse(container, FALSE);
 		clawt_container_computer_set_env(container, env);
 		clawt_container_computer_set_ports(container, one->ports);
+
+		if (self->tailnet_address == NULL && one->tailnet_address != NULL)
+			self->tailnet_address = g_strdup(one->tailnet_address);
 
 		if (one->command != NULL)
 			clawt_container_computer_set_command(container, one->command);
@@ -2951,6 +3071,22 @@ clawt_broker_build_status(
 	json_builder_add_string_value(builder, dashboard);
 	json_builder_set_member_name(builder, "mcp_url");
 	json_builder_add_string_value(builder, mcp);
+
+	/*
+	 * Where another machine on the tailnet opens the dashboard: the
+	 * loopback URL above is this machine's own, and a client on a laptop
+	 * that follows it reaches the laptop.
+	 */
+	if (self != NULL && self->tailnet_address != NULL &&
+	    (state == CLAWT_BROKER_STATE_RUNNING ||
+	     state == CLAWT_BROKER_STATE_STARTING)) {
+		g_autofree gchar *tailnet = tailnet_dashboard_url(
+			config, self->tailnet_address);
+
+		json_builder_set_member_name(builder, "tailnet_dashboard_url");
+		json_builder_add_string_value(builder, tailnet);
+	}
+
 	json_builder_set_member_name(builder, "restarts");
 	json_builder_add_int_value(builder, self != NULL ? self->restarts : 0);
 
@@ -3176,6 +3312,7 @@ clawt_broker_finalize(
 	g_free(self->detail);
 	g_free(self->connection);
 	g_free(self->health_url);
+	g_free(self->tailnet_address);
 	g_array_unref(self->restart_times);
 	clawt_broker_exit_free(self->last_exit);
 

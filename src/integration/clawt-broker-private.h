@@ -40,4 +40,15 @@ G_BEGIN_DECLS
 void clawt_broker_test_handle_exit(ClawtBroker           *self,
                                    const ClawtBrokerExit *ended);
 
+/**
+ * clawt_broker_test_set_tailnet_address: (skip)
+ * @address: (nullable): the address to report, `""` for none, or %NULL
+ *   to ask the machine again
+ *
+ * Test only.  Stands in for this machine's tailnet address in
+ * clawt_broker_tailnet_address(), so a test sees the same answer on a
+ * machine with Tailscale and one without.
+ */
+void clawt_broker_test_set_tailnet_address(const gchar *address);
+
 G_END_DECLS

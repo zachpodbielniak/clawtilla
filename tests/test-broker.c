@@ -1749,6 +1749,100 @@ test_container_states(
 	g_assert_false(clawt_broker_container_is_up(NULL));
 }
 
+/*
+ * Beside loopback, the tailnet: both ports again on the machine's
+ * tailnet address, as the daemon listens there too -- and nothing extra
+ * for a bind somebody widened, a remote podman, the key off, or a
+ * machine with no tailnet.
+ */
+static gchar *
+anythingmcp_ports(
+	const gchar *broker,
+	gchar      **tailnet
+){
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) spec = NULL;
+	ClawtBrokerContainerSpec *app;
+	gchar *ports;
+
+	fixture_load(&fixture, broker, "");
+	g_assert_true(clawt_broker_prepare_state(CLAWT_BROKER_ANYTHINGMCP,
+	                                         fixture.state, &error));
+	spec = clawt_broker_build_spec(fixture.config, fixture.state, &error);
+	g_assert_no_error(error);
+	app = spec_named(spec, "clawt-broker-anythingmcp");
+	g_assert_nonnull(app);
+	ports = g_strdup(app->ports);
+	*tailnet = g_strdup(app->tailnet_address);
+
+	/* a browser on the tailnet is an origin the API accepts, too */
+	if (app->tailnet_address != NULL)
+		g_assert_cmpstr(g_hash_table_lookup(app->env, "CORS_ORIGIN"), ==,
+		                "http://127.0.0.1:47310,http://100.101.102.103:47310");
+	else
+		g_assert_cmpstr(g_hash_table_lookup(app->env, "CORS_ORIGIN"), ==,
+		                "http://127.0.0.1:47310");
+	fixture_free(&fixture);
+
+	return ports;
+}
+
+static void
+test_tailnet_publish(
+	void
+){
+	const gchar *on = "  enabled: true\n  port: 47410\n  dashboard_port: 47310\n";
+	g_autofree gchar *both = NULL;
+	g_autofree gchar *both_tailnet = NULL;
+	g_autofree gchar *wide = NULL;
+	g_autofree gchar *wide_tailnet = NULL;
+	g_autofree gchar *off = NULL;
+	g_autofree gchar *off_tailnet = NULL;
+	g_autofree gchar *remote = NULL;
+	g_autofree gchar *remote_tailnet = NULL;
+	g_autofree gchar *none = NULL;
+	g_autofree gchar *none_tailnet = NULL;
+	g_autofree gchar *wide_yaml = g_strconcat(on, "  bind: 0.0.0.0\n", NULL);
+	g_autofree gchar *off_yaml = g_strconcat(on, "  tailscale: false\n", NULL);
+	g_autofree gchar *remote_yaml = g_strconcat(
+		on, "  connection: ssh://box/run/podman/podman.sock\n", NULL);
+	const gchar *p;
+	guint mappings = 0;
+
+	clawt_broker_test_set_tailnet_address("100.101.102.103");
+
+	both = anythingmcp_ports(on, &both_tailnet);
+	g_assert_cmpstr(both_tailnet, ==, "100.101.102.103");
+	g_assert_nonnull(strstr(both, "\"host_ip\":\"127.0.0.1\""));
+	g_assert_nonnull(strstr(both, "\"host_ip\":\"100.101.102.103\""));
+
+	/* both ports on both addresses: four mappings, never a wildcard */
+	for (p = both; (p = strstr(p, "\"host_port\"")) != NULL; p++)
+		mappings++;
+	g_assert_cmpuint(mappings, ==, 4);
+	g_assert_null(strstr(both, "0.0.0.0"));
+
+	wide = anythingmcp_ports(wide_yaml, &wide_tailnet);
+	g_assert_null(wide_tailnet);
+	g_assert_null(strstr(wide, "100.101.102.103"));
+
+	off = anythingmcp_ports(off_yaml, &off_tailnet);
+	g_assert_null(off_tailnet);
+	g_assert_null(strstr(off, "100.101.102.103"));
+
+	remote = anythingmcp_ports(remote_yaml, &remote_tailnet);
+	g_assert_null(remote_tailnet);
+	g_assert_null(strstr(remote, "100.101.102.103"));
+
+	/* no Tailscale on this machine: loopback alone, as before */
+	clawt_broker_test_set_tailnet_address("");
+	none = anythingmcp_ports(on, &none_tailnet);
+	g_assert_null(none_tailnet);
+	g_assert_nonnull(strstr(none, "\"host_ip\":\"127.0.0.1\""));
+	g_assert_null(strstr(none, "100."));
+}
+
 int
 main(
 	int   argc,
@@ -1756,9 +1850,13 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 
+	/* the same answer here as on a machine without Tailscale */
+	clawt_broker_test_set_tailnet_address("");
+
 	g_test_add_func("/broker/image-pinned", test_image_must_be_pinned);
 	g_test_add_func("/broker/spec/anythingmcp", test_anythingmcp_spec);
 	g_test_add_func("/broker/spec/jentic", test_jentic_spec);
+	g_test_add_func("/broker/spec/tailnet", test_tailnet_publish);
 	g_test_add_func("/broker/spec/bad-port", test_bad_port_refused);
 	g_test_add_func("/broker/state/keeps-secrets",
 	                test_prepare_keeps_secrets);
