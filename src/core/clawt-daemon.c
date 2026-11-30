@@ -8528,6 +8528,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * federation decides.  Its links are dialled from a timer, never from
      * here: daemon start does not wait on the network.
      */
+    /* Every LocalAPI call from here on dials the configured tailscaled. */
+    clawt_tailscale_set_socket_path(
+        clawt_config_get_string(self->config, "daemon.tailscale_socket"));
     clawt_daemon_federation_setup(self);
     /* the office, when office.enabled: after the agents and the bus exist */
     clawt_daemon_office_setup(self);
@@ -8986,6 +8989,8 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
     clawt_daemon_egress_refresh_allowlist(self);
 
     /* broker.enabled turned on or off starts or stops it, in the background. */
+    clawt_tailscale_set_socket_path(
+        clawt_config_get_string(self->config, "daemon.tailscale_socket"));
     clawt_daemon_broker_sync(self);
     clawt_daemon_mailserver_sync(self);
 

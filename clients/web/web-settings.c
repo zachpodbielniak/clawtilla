@@ -1561,10 +1561,7 @@ add_broker_card(ClawtWebApp *app, HtmxDiv *box)
     gboolean enabled = clawt_web_member_bool(status, "enabled", FALSE);
     const gchar *nick = clawt_web_member(status, "state", NULL);
     const gchar *detail = clawt_web_member(status, "detail", NULL);
-    /* the tailnet's own URL first: it opens from this machine and any other */
-    const gchar *url = clawt_web_member(
-        status, "tailnet_dashboard_url",
-        clawt_web_member(status, "dashboard_url", NULL));
+    const gchar *url = clawt_broker_status_open_url(status);
     const gchar *refusal = clawt_web_member(status, "refusal", NULL);
     gint state = (gint)CLAWT_BROKER_STATE_DISABLED;
     g_autofree gchar *title = NULL;
@@ -1637,6 +1634,29 @@ add_broker_card(ClawtWebApp *app, HtmxDiv *box)
         clawt_web_add(buttons, clawt_web_post_button(
             "Restart", "/settings/connectors/broker/restart", "default",
             NULL));
+
+    /*
+     * Tailscale Serve: the dashboard over https on the tailnet, so a
+     * browser on any of the person's devices opens it and SaaS sign-ins
+     * come back to it.  Set up by the daemon on its own machine, so the
+     * link above is right wherever this page is read.
+     */
+    if (enabled) {
+        g_autofree gchar *caption = clawt_broker_serve_caption(status);
+        JsonObject *serve = clawt_web_member_object(status, "serve");
+        gboolean serving = clawt_web_member_bool(serve, "enabled", FALSE);
+
+        clawt_web_add(body, clawt_web_row("Tailscale Serve", caption));
+        clawt_web_add(buttons, clawt_web_post_button(
+            serving ? "Stop serving on the tailnet"
+                    : "Serve over HTTPS on the tailnet",
+            serving ? "/settings/connectors/broker/serve/off"
+                    : "/settings/connectors/broker/serve/on",
+            "default",
+            serving ? "Take the dashboard off the tailnet's https? The "
+                      "gateway restarts with its loopback URLs."
+                    : NULL));
+    }
 
     htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(buttons));
     htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
@@ -4424,6 +4444,38 @@ on_settings_action(HtmxRequest *request, GHashTable *params,
                              action->done, FALSE);
 }
 
+/*
+ * Serve on or off: a JSON boolean, which the generic action cannot send.
+ * Answered once tailscaled agrees, so the page drawn after it says where
+ * the dashboard is served or why it is not.
+ */
+static HtmxResponse *
+on_broker_serve(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *failure = NULL;
+    g_autofree gchar *want = clawt_web_param(params, "want");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxElement) content = NULL;
+    gboolean on = g_strcmp0(want, "on") == 0;
+
+    clawt_web_payload_set_bool(payload, "enabled", on);
+    reply = clawt_web_app_call(app, "broker.serve",
+                               clawt_web_payload_take(g_steal_pointer(&payload)));
+
+    if (reply == NULL)
+        failure = g_strdup(clawt_web_app_last_error(app));
+
+    content = connectors_content(app);
+
+    return settings_response(app, request, "connectors", content,
+                             failure != NULL ? failure
+                             : on ? "Serving on the tailnet."
+                                  : "No longer served on the tailnet.",
+                             failure != NULL);
+}
+
 /* Check now: the agent and label from the path, a poll, the page again. */
 static HtmxResponse *
 on_inbox_check(HtmxRequest *request, GHashTable *params, gpointer user_data)
@@ -5391,6 +5443,8 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
                      settings_action_new(app, "broker.stop", "broker",
                                          "name", "connectors",
                                          "Stopping."));
+    htmx_router_post(router, "/settings/connectors/broker/serve/:want",
+                     on_broker_serve, app);
     htmx_router_post(router, "/settings/connectors/broker/restart",
                      on_settings_action,
                      settings_action_new(app, "broker.restart", "broker",

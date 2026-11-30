@@ -133,8 +133,25 @@ clawt_tailscale_find_address(void)
 
 /* ── This machine's tailnet name ──────────────────────────────────── */
 
-#define TAILSCALED_SOCKET "/var/run/tailscale/tailscaled.sock"
 #define LOCALAPI_TIMEOUT_SECONDS (5)
+
+/* NULL: CLAWT_TAILSCALED_SOCKET.  Set from daemon.tailscale_socket. */
+static gchar *socket_override = NULL;
+
+void
+clawt_tailscale_set_socket_path(const gchar *path)
+{
+    g_free(socket_override);
+    socket_override = (path != NULL && *path != '\0') ? g_strdup(path)
+                                                      : NULL;
+}
+
+const gchar *
+clawt_tailscale_get_socket_path(void)
+{
+    return socket_override != NULL ? socket_override
+                                   : CLAWT_TAILSCALED_SOCKET;
+}
 
 gchar *
 clawt_tailscale_dns_name_from_status(const gchar  *body,
@@ -357,10 +374,11 @@ status_async(GMainContext        *context,
     if (want_peers)
         g_object_set_data(G_OBJECT(task), "clawt-want-peers", GINT_TO_POINTER(1));
 
-    if (!g_file_test(TAILSCALED_SOCKET, G_FILE_TEST_EXISTS)) {
+    if (!g_file_test(clawt_tailscale_get_socket_path(),
+                     G_FILE_TEST_EXISTS)) {
         g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                                 "tailscaled is not running here (%s is "
-                                "missing)", TAILSCALED_SOCKET);
+                                "missing)", clawt_tailscale_get_socket_path());
         g_object_unref(task);
 
         if (context != NULL)
@@ -374,7 +392,7 @@ status_async(GMainContext        *context,
      * getifaddrs() rather than `tailscale ip`.  The host part of the URL
      * is what tailscaled expects to see and names nothing on the network.
      */
-    address = g_unix_socket_address_new(TAILSCALED_SOCKET);
+    address = g_unix_socket_address_new(clawt_tailscale_get_socket_path());
     session = soup_session_new_with_options("remote-connectable", address,
                                             "timeout",
                                             LOCALAPI_TIMEOUT_SECONDS, NULL);

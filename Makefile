@@ -125,6 +125,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/link/clawt-link-server.h \
 	$(SRCDIR)/ipc/clawt-ipc-proto.h \
 	$(SRCDIR)/ipc/clawt-tailscale.h \
+	$(SRCDIR)/ipc/clawt-tailscale-serve.h \
 	$(SRCDIR)/ipc/clawt-ipc-server.h \
 	$(SRCDIR)/ipc/clawt-client.h \
 	$(SRCDIR)/ipc/clawt-connection.h \
@@ -418,6 +419,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/link/clawt-link-server.c \
 	$(SRCDIR)/ipc/clawt-ipc-proto.c \
 	$(SRCDIR)/ipc/clawt-tailscale.c \
+	$(SRCDIR)/ipc/clawt-tailscale-serve.c \
 	$(SRCDIR)/ipc/clawt-ipc-server.c \
 	$(SRCDIR)/ipc/clawt-client.c \
 	$(SRCDIR)/ipc/clawt-connection.c \

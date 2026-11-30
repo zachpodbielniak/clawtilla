@@ -371,6 +371,9 @@ struct _ClawtWindow {
     GtkWidget         *settings_broker_start;
     GtkWidget         *settings_broker_stop;
     GtkWidget         *settings_broker_restart;
+    /* broker.serve's switch (0.80.0); updating guards redraws from a toggle */
+    GtkWidget         *settings_broker_serve;
+    gboolean           settings_broker_serve_updating;
     /*
      * The fleet's Stalwart and agents' inboxes, on the same page
      * (0.79.0): the server's row and buttons from mailserver.status, the

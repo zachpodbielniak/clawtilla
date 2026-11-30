@@ -1212,6 +1212,26 @@ on_broker_clicked(LrgButton *button, gpointer user_data)
                           on_broker_moved, NULL, NULL);
 }
 
+/*
+ * Tailscale Serve on or off, as a JSON boolean.  The daemon answers once
+ * tailscaled agrees; the row redraws from that answer and the
+ * broker.changed that follows.
+ */
+static void
+on_broker_serve_clicked(LrgButton *button, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    gboolean on = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button),
+                                                    "clawt-serve"));
+    JsonObject *object = json_object_new();
+    JsonNode *payload = json_node_new(JSON_NODE_OBJECT);
+
+    json_object_set_boolean_member(object, "enabled", on);
+    json_node_take_object(payload, object);
+    clawt_lrg_request(app, "broker.serve", payload, CLAWT_LRG_REQUEST_NONE,
+                      on_broker_moved, NULL, NULL);
+}
+
 static void
 add_broker_button(ClawtLrgApp *app, LrgWidget *row, const gchar *label,
                   const gchar *kind)
@@ -1250,11 +1270,7 @@ on_broker_status(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     enabled = clawt_ipc_payload_boolean(status, "enabled", FALSE);
     nick = clawt_ipc_payload_string(status, "state");
     detail = clawt_ipc_payload_string(status, "detail");
-    /* the tailnet's own URL first: it opens from this machine and any other */
-    url = clawt_ipc_payload_string(status, "tailnet_dashboard_url");
-
-    if (url == NULL)
-        url = clawt_ipc_payload_string(status, "dashboard_url");
+    url = clawt_broker_status_open_url(status);
 
     if (nick != NULL)
         clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);
@@ -1305,6 +1321,26 @@ on_broker_status(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     if (enabled && detail != NULL)
         clawt_lrg_take(connectors.broker, clawt_lrg_paragraph(detail,
                                                               "muted"));
+
+    /* Tailscale Serve: where it is served or why not, and the switch. */
+    if (enabled) {
+        g_autofree gchar *caption = clawt_broker_serve_caption(status);
+        JsonObject *serve = json_object_has_member(status, "serve")
+            ? json_object_get_object_member(status, "serve") : NULL;
+        gboolean serving = clawt_ipc_payload_boolean(serve, "enabled", FALSE);
+        LrgWidget *serve_row = clawt_lrg_row("Serve over HTTPS on the tailnet",
+                                             NULL);
+        LrgWidget *toggle = clawt_lrg_button(
+            serving ? "Stop serving" : "Serve", "flat",
+            G_CALLBACK(on_broker_serve_clicked), app);
+
+        g_object_set_data(G_OBJECT(toggle), "clawt-serve",
+                          GINT_TO_POINTER(!serving));
+        clawt_lrg_row_add_suffix(serve_row, toggle);
+        clawt_lrg_take(connectors.broker, serve_row);
+        clawt_lrg_take(connectors.broker, clawt_lrg_paragraph(caption,
+                                                              "muted"));
+    }
 
     clawt_lrg_app_wake(app);
 }

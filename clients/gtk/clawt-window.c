@@ -6400,6 +6400,7 @@ on_settings_closed(AdwDialog *dialog, gpointer user_data)
     self->settings_connectors = NULL;
     self->settings_broker_row = NULL;
     self->settings_broker_dashboard = NULL;
+    self->settings_broker_serve = NULL;
     self->settings_broker_start = NULL;
     self->settings_broker_stop = NULL;
     self->settings_broker_restart = NULL;

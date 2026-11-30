@@ -23,6 +23,7 @@ see security.md).
 | `daemon.log_level` | enum | `info` |  | How much the daemon says: error, warning, info, debug. |
 | `daemon.tcp_enabled` | boolean | `false` |  | Also listen on TCP, so clients on other machines can connect. |
 | `daemon.tailscale` | boolean | `true` |  | Also listen on this machine's tailnet address, when there is one. |
+| `daemon.tailscale_socket` | string |  |  | tailscaled's LocalAPI socket, for a tailscaled run with --socket. |
 | `daemon.tcp_address` | string | `127.0.0.1` |  | Address to bind when tcp_enabled is true. |
 | `daemon.tcp_port` | integer | `8792` |  | Port to bind for tcp_enabled and for tailscale. |
 | `daemon.tls_cert` | path |  |  | TLS certificate for the TCP listener. |
@@ -401,6 +402,9 @@ see security.md).
 | `broker.database_image` | string |  |  | The database image beside an AnythingMCP gateway, pinned to a tag. |
 | `broker.bind` | string | `127.0.0.1` |  | The address the gateway's ports are published on. |
 | `broker.tailscale` | boolean | `true` |  | Also publish the gateway's ports on this machine's tailnet address, when there is one, as daemon.tailscale does for the daemon. |
+| `broker.serve` | boolean | `false` |  | Serve the gateway's dashboard over HTTPS on the tailnet, through Tailscale Serve, at https://<this machine's MagicDNS name>:<serve_port>. |
+| `broker.serve_port` | integer | `47443` |  | The tailnet HTTPS port broker.serve uses. |
+| `broker.public_url` | string |  |  | Where browsers reach the dashboard, when you put it behind an https proxy yourself instead of broker.serve. |
 | `broker.port` | integer | `47400` |  | The host port of the gateway's MCP endpoint and API. |
 | `broker.dashboard_port` | integer | `47300` |  | The host port of AnythingMCP's dashboard. |
 | `broker.connection` | string |  |  | Which podman runs the broker, as computer.container.connection says. |

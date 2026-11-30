@@ -807,6 +807,32 @@ on_broker_dashboard(GtkButton *button, gpointer user_data)
     gtk_uri_launcher_launch(launcher, GTK_WINDOW(self), NULL, NULL, NULL);
 }
 
+/*
+ * Tailscale Serve on or off.  The daemon writes broker.serve, sets up
+ * tailscaled and answers once it has, so the redraw that follows says
+ * where it is served or why it is not -- the same whether this window
+ * runs on the daemon's machine or on a laptop across the tailnet.
+ */
+static void
+on_broker_serve_switched(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    g_autoptr(JsonNode) reply = NULL;
+    JsonObject *object;
+    JsonNode *payload;
+
+    if (self->settings_broker_serve_updating)
+        return;
+
+    object = json_object_new();
+    json_object_set_boolean_member(
+        object, "enabled", adw_switch_row_get_active(ADW_SWITCH_ROW(row)));
+    payload = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(payload, object);
+    reply = clawt_window_request(self, "broker.serve", payload);
+    clawt_gtk_refresh_settings_connectors(self);
+}
+
 static GtkWidget *
 broker_button(ClawtWindow *self, const gchar *icon, const gchar *tooltip,
               const gchar *kind)
@@ -861,11 +887,7 @@ refresh_broker_row(ClawtWindow *self)
     nick = json_object_get_string_member_with_default(status, "state", NULL);
     detail = json_object_get_string_member_with_default(status, "detail",
                                                         NULL);
-    /* the tailnet's own URL first: it opens from this machine and any other */
-    url = json_object_get_string_member_with_default(
-        status, "tailnet_dashboard_url",
-        json_object_get_string_member_with_default(status, "dashboard_url",
-                                                   NULL));
+    url = clawt_broker_status_open_url(status);
 
     if (nick != NULL)
         clawt_enum_from_nick(CLAWT_TYPE_BROKER_STATE, nick, &state);
@@ -910,6 +932,23 @@ refresh_broker_row(ClawtWindow *self)
                              enabled &&
                              (state == CLAWT_BROKER_STATE_RUNNING ||
                               state == CLAWT_BROKER_STATE_ERROR));
+
+    if (self->settings_broker_serve != NULL) {
+        g_autofree gchar *caption = clawt_broker_serve_caption(status);
+        JsonObject *serve = json_object_has_member(status, "serve")
+            ? json_object_get_object_member(status, "serve") : NULL;
+
+        self->settings_broker_serve_updating = TRUE;
+        adw_switch_row_set_active(
+            ADW_SWITCH_ROW(self->settings_broker_serve),
+            serve != NULL &&
+            json_object_get_boolean_member_with_default(serve, "enabled",
+                                                        FALSE));
+        self->settings_broker_serve_updating = FALSE;
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(self->settings_broker_serve),
+                                    caption);
+        gtk_widget_set_sensitive(self->settings_broker_serve, enabled);
+    }
 }
 
 /* ── The fleet's mail server and agents' inboxes ──────────────────── */
@@ -1647,6 +1686,17 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
 
         self->settings_broker_row = row;
         gtk_list_box_append(GTK_LIST_BOX(list), row);
+
+        /* AdwSwitchRow is an action row, so its subtitle is settable */
+        self->settings_broker_serve = adw_switch_row_new();
+        adw_preferences_row_set_title(
+            ADW_PREFERENCES_ROW(self->settings_broker_serve),
+            "Serve over HTTPS on the tailnet");
+        adw_action_row_set_subtitle_lines(
+            ADW_ACTION_ROW(self->settings_broker_serve), 4);
+        g_signal_connect(self->settings_broker_serve, "notify::active",
+                         G_CALLBACK(on_broker_serve_switched), self);
+        gtk_list_box_append(GTK_LIST_BOX(list), self->settings_broker_serve);
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(broker), list);
         adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                                  ADW_PREFERENCES_GROUP(broker));

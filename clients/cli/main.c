@@ -10227,6 +10227,9 @@ print_broker_usage(gboolean asked_for)
 "  restart                 stop it, then start it\n"
 "  logs                    the last hundred lines of each container\n"
 "  key <agent|team:<id>>   store the key for that gateway server (stdin)\n"
+"  serve [on|off]          the dashboard over https on the tailnet, through\n"
+"                          Tailscale Serve (never Funnel); no argument: check\n"
+"  open                    open the dashboard in this machine's browser\n"
 "\n"
 "Examples:\n"
 "  clawtilla config edit     # set broker.enabled: true; saving reloads\n"
@@ -10241,7 +10244,14 @@ print_broker_usage(gboolean asked_for)
 "  clawtilla broker key team:research\n"
 "\n"
 "  clawtilla broker logs\n"
-"  clawtilla broker restart\n";
+"  clawtilla broker restart\n"
+"\n"
+"  # The dashboard on https://<machine>.<tailnet>.ts.net:47443, reachable\n"
+"  # from the tailnet only, so SaaS sign-ins work from any of your devices.\n"
+"  # Once: enable HTTPS certificates in the Tailscale admin console, and\n"
+"  # `sudo tailscale set --operator=$USER` on the daemon's machine.\n"
+"  clawtilla broker serve on\n"
+"  clawtilla broker open\n";
 
     print_usage_text(text, asked_for);
 }
@@ -10276,6 +10286,15 @@ print_broker_status(JsonObject *root)
         g_print("  tailnet:   %s\n",
                 member_or(root, "tailnet_dashboard_url", "?"));
     g_print("  mcp:       %s\n", member_or(root, "mcp_url", "?"));
+
+    if (json_object_has_member(root, "public_url"))
+        g_print("  https:     %s\n", member_or(root, "public_url", "?"));
+
+    {
+        g_autofree gchar *serve = clawt_broker_serve_caption(root);
+
+        g_print("  serve:     %s\n", serve);
+    }
 
     if (json_object_get_int_member_with_default(root, "restarts", 0) > 0)
         g_print("  restarts:  %" G_GINT64_FORMAT "\n",
@@ -10355,7 +10374,8 @@ cmd_broker(int argc, char *argv[])
 
     if (g_strcmp0(verb, "status") != 0 && g_strcmp0(verb, "start") != 0 &&
         g_strcmp0(verb, "stop") != 0 && g_strcmp0(verb, "restart") != 0 &&
-        g_strcmp0(verb, "logs") != 0 && g_strcmp0(verb, "key") != 0) {
+        g_strcmp0(verb, "logs") != 0 && g_strcmp0(verb, "key") != 0 &&
+        g_strcmp0(verb, "serve") != 0 && g_strcmp0(verb, "open") != 0) {
         g_printerr("clawtilla: unknown broker command '%s'\n", verb);
         print_broker_usage(FALSE);
         return EXIT_FAILURE;
@@ -10405,6 +10425,71 @@ cmd_broker(int argc, char *argv[])
             return EXIT_FAILURE;
 
         g_print("%s", member_or(json_node_get_object(reply), "logs", ""));
+        return EXIT_SUCCESS;
+    }
+
+    /*
+     * Answered once tailscaled, the stored URL and the gateway agree, so
+     * the status printed is the outcome, not "pending".
+     */
+    if (g_strcmp0(verb, "serve") == 0) {
+        const gchar *want = (argc > 3) ? argv[3] : NULL;
+        JsonNode *payload = NULL;
+
+        if (want != NULL && g_strcmp0(want, "on") != 0 &&
+            g_strcmp0(want, "off") != 0) {
+            g_printerr("clawtilla: broker serve takes on or off, not '%s'\n",
+                       want);
+            return EXIT_FAILURE;
+        }
+
+        /* a JSON boolean: the daemon reads it with the boolean reader */
+        if (want != NULL) {
+            JsonObject *object = json_object_new();
+
+            json_object_set_boolean_member(object, "enabled",
+                                           g_strcmp0(want, "on") == 0);
+            payload = json_node_new(JSON_NODE_OBJECT);
+            json_node_take_object(payload, object);
+        }
+
+        /* tailscaled is bounded at ten seconds a request; a restart is not */
+        reply = call_for(client, "broker.serve", payload,
+                         CLI_SLOW_WAIT_SECONDS);
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        print_broker_status(json_node_get_object(reply));
+        return EXIT_SUCCESS;
+    }
+
+    /*
+     * Opened here, on the machine the CLI runs on -- which need not be
+     * the daemon's -- in whatever browser it has; printed when it has
+     * none, as over ssh.
+     */
+    if (g_strcmp0(verb, "open") == 0) {
+        g_autoptr(GError) error = NULL;
+        const gchar *url;
+
+        reply = call(client, "broker.status", NULL);
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        url = clawt_broker_status_open_url(json_node_get_object(reply));
+
+        if (url == NULL) {
+            g_printerr("clawtilla: the broker names no dashboard\n");
+            return EXIT_FAILURE;
+        }
+
+        if (!g_app_info_launch_default_for_uri(url, NULL, &error))
+            g_print("Open %s (no browser here: %s)\n", url, error->message);
+        else
+            g_print("Opened %s\n", url);
+
         return EXIT_SUCCESS;
     }
 

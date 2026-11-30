@@ -220,6 +220,7 @@
 #include "link/clawt-link-server.h"
 
 #include "ipc/clawt-tailscale.h"
+#include "ipc/clawt-tailscale-serve.h"
 #include "ipc/clawt-ipc-proto.h"
 #include "ipc/clawt-ipc-server.h"
 #include "ipc/clawt-client.h"

@@ -589,6 +589,8 @@ clawtilla broker key scout                         # reads stdin with the echo o
 clawtilla broker key team:research
 clawtilla broker logs
 clawtilla broker restart
+clawtilla broker serve on                          # https on the tailnet, never Funnel
+clawtilla broker open                              # in this machine's browser
 #+end_src
 
 ~start~, ~stop~ and ~restart~ answer at once, saying starting or

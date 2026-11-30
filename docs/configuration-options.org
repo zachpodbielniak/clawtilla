@@ -141,6 +141,19 @@ reachable. Print it with `clawtilla daemon token`.
 Nothing happens when Tailscale is absent, down, or in
 userspace-networking mode, since there is then no address to bind.
 
+*** =daemon.tailscale_socket=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.80.0
+
+tailscaled's LocalAPI socket, for a tailscaled run with --socket.
+
+Empty is /var/run/tailscale/tailscaled.sock. Everything the daemon
+asks of Tailscale -- the machine's name, its peers, broker.serve --
+goes through it; the tailnet address itself is read from the
+interfaces and does not need it.
+
 *** =daemon.tcp_address=
 
 - Type :: string
@@ -3943,6 +3956,57 @@ stays on loopback alone. The address is read when the containers are
 made, so a tailnet that comes up later is published at the next
 `clawtilla broker restart`. The tailnet is a device somebody enrolled,
 but the dashboard's sign-in is still what guards it there.
+
+*** =broker.serve=
+
+- Type :: boolean
+- Default :: =false=
+- Since :: 0.80.0
+
+Serve the gateway's dashboard over HTTPS on the tailnet, through
+Tailscale Serve, at https://<this machine's MagicDNS name>:<serve_port>.
+
+Reachable from your tailnet's devices and nowhere else, with a real
+certificate -- so a laptop opens the dashboard, and SaaS apps accept
+it as an OAuth redirect, which they refuse for plain http. AnythingMCP
+is told the URL (its SERVER_URL, FRONTEND_URL and CORS origins), so
+the sign-ins it starts come back to it. Funnel is never turned on: a
+port Funnel is on for is refused, and if somebody turns it on later
+the daemon takes the handler down within a minute and says why.
+
+Needs HTTPS certificates enabled for the tailnet (admin console, DNS
+page) and the daemon's user as tailscaled's operator (`sudo tailscale
+set --operator=$USER`); the broker status says which is missing.
+Turning it on or off restarts the broker. `clawtilla broker serve on`
+and every client's Broker row set it.
+
+*** =broker.serve_port=
+
+- Type :: integer
+- Default :: =47443=
+- Since :: 0.80.0
+
+The tailnet HTTPS port broker.serve uses.
+
+Not 443 by default, so it never shares a port another Serve or a
+Funnel already holds: Funnel is per port, and a dashboard on a
+funnelled port would be on the internet. A port already serving
+something else is refused rather than taken over.
+
+*** =broker.public_url=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.80.0
+
+Where browsers reach the dashboard, when you put it behind an https
+proxy yourself instead of broker.serve.
+
+An https URL, or http on loopback or a tailnet address. Used exactly
+as written: AnythingMCP builds its OAuth redirects and links from it
+and every client opens it. One on this machine's own Tailscale Serve
+is checked the same way broker.serve is, and refused while Funnel is
+on for it. Overrides broker.serve's URL when both are set.
 
 *** =broker.port=
 

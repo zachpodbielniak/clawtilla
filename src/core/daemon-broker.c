@@ -20,8 +20,13 @@
 
 #include <string.h>
 
+#include <glib/gstdio.h>
+
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+
+static void serve_reconcile(ClawtDaemon *self);
+static gchar *handler_path(ClawtDaemon *self);
 
 /*
  * Every move is announced, so a client drawing the Broker row redraws
@@ -67,6 +72,24 @@ clawt_daemon_broker_sync(
 	if (self->config == NULL)
 		return;
 
+	/*
+	 * Before the start, so a URL Serve no longer backs is taken back
+	 * first; asynchronous, so the start never waits on tailscaled.  A
+	 * fleet that never asked for either key, with nothing of ours left in
+	 * tailscaled, asks tailscaled nothing.
+	 */
+	{
+		const gchar *url = clawt_config_get_string(self->config,
+		                                           "broker.public_url");
+		g_autofree gchar *path = handler_path(self);
+
+		if (clawt_config_get_boolean(self->config, "broker.serve") ||
+		    (url != NULL && *url != '\0') ||
+		    g_file_test(path, G_FILE_TEST_EXISTS) ||
+		    self->broker_serve_state != NULL)
+			serve_reconcile(self);
+	}
+
 	if (!clawt_config_get_boolean(self->config, "broker.enabled")) {
 		/* Turned off while it ran: stop it, and keep what it holds. */
 		if (self->broker == NULL)
@@ -109,6 +132,20 @@ void
 clawt_daemon_broker_release(
 	ClawtDaemon *self
 ){
+	if (self->broker_serve_cancel != NULL)
+		g_cancellable_cancel(self->broker_serve_cancel);
+
+	g_clear_object(&self->broker_serve_cancel);
+
+	if (self->broker_serve_recheck != NULL) {
+		g_source_destroy(self->broker_serve_recheck);
+		g_clear_pointer(&self->broker_serve_recheck, g_source_unref);
+	}
+
+	g_clear_pointer(&self->broker_serve_waiting, g_ptr_array_unref);
+	g_clear_pointer(&self->broker_serve_state, g_free);
+	g_clear_pointer(&self->broker_serve_detail, g_free);
+
 	if (self->broker == NULL)
 		return;
 
@@ -147,6 +184,534 @@ clawt_daemon_broker_refuse_managed(
 		return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 		                           message);
 	}
+}
+
+/* ── broker.serve: the dashboard on the tailnet, over https ── */
+
+#define SERVE_RECHECK_SECONDS (60)
+#define SERVE_HANDLER_FILE "serve-handler"
+
+static JsonNode *status_reply(ClawtDaemon *self, JsonNode *request);
+
+/* What the handler proxies to: the dashboard, which proxies the API. */
+static gchar *
+serve_target(
+	ClawtConfig *config
+){
+	const gchar *key =
+		(clawt_broker_get_type_value(config) == CLAWT_BROKER_JENTIC)
+		? "broker.port" : "broker.dashboard_port";
+
+	return g_strdup_printf("http://127.0.0.1:%" G_GINT64_FORMAT,
+	                       clawt_config_get_int(config, key));
+}
+
+/*
+ * The handler this daemon last put in tailscaled, remembered on disk: a
+ * port or target changed while the daemon was down still finds the old
+ * one to take back.
+ */
+static gchar *
+handler_path(
+	ClawtDaemon *self
+){
+	g_autofree gchar *dir = clawt_broker_dir(self->state_dir);
+
+	return g_build_filename(dir, SERVE_HANDLER_FILE, NULL);
+}
+
+static gboolean
+handler_read(
+	ClawtDaemon  *self,
+	guint        *port,
+	gchar       **target
+){
+	g_autofree gchar *path = handler_path(self);
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) parts = NULL;
+	guint64 value = 0;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return FALSE;
+
+	parts = g_strsplit(g_strstrip(text), " ", 2);
+
+	if (g_strv_length(parts) != 2 ||
+	    !g_ascii_string_to_unsigned(parts[0], 10, 1, 65535, &value, NULL) ||
+	    !g_str_has_prefix(parts[1], "http://127.0.0.1:"))
+		return FALSE;
+
+	*port = (guint)value;
+	*target = g_strdup(parts[1]);
+
+	return TRUE;
+}
+
+static void
+handler_write(
+	ClawtDaemon *self,
+	guint        port,
+	const gchar *target
+){
+	g_autofree gchar *path = handler_path(self);
+	g_autofree gchar *dir = clawt_broker_dir(self->state_dir);
+	g_autoptr(GError) error = NULL;
+
+	if (target == NULL) {
+		g_unlink(path);
+		return;
+	}
+
+	{
+		g_autofree gchar *text = g_strdup_printf("%u %s\n", port, target);
+
+		if (!clawt_ensure_dir(dir, 0700, &error) ||
+		    !g_file_set_contents_full(path, text, -1,
+		                              G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+		                              &error))
+			g_warning("broker.serve: could not record the handler: %s",
+			          error->message);
+	}
+}
+
+static void
+serve_set_state(
+	ClawtDaemon *self,
+	const gchar *state,
+	const gchar *detail
+){
+	gboolean moved = g_strcmp0(self->broker_serve_state, state) != 0 ||
+	                 g_strcmp0(self->broker_serve_detail, detail) != 0;
+
+	g_free(self->broker_serve_state);
+	self->broker_serve_state = g_strdup(state);
+	g_free(self->broker_serve_detail);
+	self->broker_serve_detail = g_strdup(detail);
+
+	if (moved && detail != NULL && g_strcmp0(state, "on") != 0)
+		g_message("broker.serve: %s: %s", state, detail);
+
+	if (moved && self->bus != NULL)
+		clawt_event_bus_emit(self->bus, "broker.changed", "serve");
+}
+
+/*
+ * The URL the containers should be told, made true: stored, and the
+ * broker restarted when what it was told is now different -- its URLs
+ * are its environment, and podman sets an environment at create.
+ */
+static void
+serve_apply_url(
+	ClawtDaemon *self,
+	const gchar *url
+){
+	g_autofree gchar *dir = clawt_broker_dir(self->state_dir);
+	g_autofree gchar *before = clawt_broker_public_url(self->config, dir);
+	g_autofree gchar *after = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtBrokerState state;
+
+	if (!clawt_broker_store_public_url(self->state_dir, url, &error)) {
+		serve_set_state(self, "error", error->message);
+		return;
+	}
+
+	after = clawt_broker_public_url(self->config, dir);
+
+	if (g_strcmp0(before, after) == 0 || self->broker == NULL)
+		return;
+
+	state = clawt_broker_get_state(self->broker);
+
+	if (state == CLAWT_BROKER_STATE_RUNNING ||
+	    state == CLAWT_BROKER_STATE_STARTING) {
+		g_message("broker: restarting so it is told %s",
+		          after != NULL ? after : "its loopback URLs again");
+		clawt_broker_restart(self->broker);
+	}
+}
+
+/* Every request waiting on this reconcile is answered with its outcome. */
+static void
+serve_answer_waiting(
+	ClawtDaemon *self
+){
+	g_autoptr(GPtrArray) waiting = NULL;
+	guint i;
+
+	if (self->broker_serve_waiting == NULL ||
+	    self->broker_serve_waiting->len == 0)
+		return;
+
+	waiting = g_steal_pointer(&self->broker_serve_waiting);
+
+	for (i = 0; i < waiting->len; i++) {
+		ClawtIpcPending *pending = g_ptr_array_index(waiting, i);
+
+		clawt_ipc_pending_respond(pending, status_reply(
+			self, clawt_ipc_pending_get_request(pending)));
+	}
+}
+
+static gboolean
+on_serve_recheck(
+	gpointer user_data
+){
+	serve_reconcile(user_data);
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+serve_done(
+	ClawtDaemon *self
+){
+	gboolean wanted;
+
+	self->broker_serve_busy = FALSE;
+
+	if (self->broker_serve_again) {
+		self->broker_serve_again = FALSE;
+		serve_reconcile(self);
+		return;
+	}
+
+	/*
+	 * Rechecked once a minute while it is asked for: Funnel can be
+	 * turned on for the port at any time by anybody with the CLI, and a
+	 * dashboard on the internet must not wait for the next restart.
+	 */
+	wanted = self->config != NULL &&
+	         clawt_config_get_boolean(self->config, "broker.enabled") &&
+	         (clawt_config_get_boolean(self->config, "broker.serve") ||
+	          (clawt_config_get_string(self->config, "broker.public_url")
+	           != NULL &&
+	           *clawt_config_get_string(self->config, "broker.public_url")
+	           != '\0'));
+
+	if (wanted && self->broker_serve_recheck == NULL) {
+		self->broker_serve_recheck =
+			g_timeout_source_new_seconds(SERVE_RECHECK_SECONDS);
+		g_source_set_callback(self->broker_serve_recheck, on_serve_recheck,
+		                      self, NULL);
+		g_source_attach(self->broker_serve_recheck, self->main_context);
+	} else if (!wanted && self->broker_serve_recheck != NULL) {
+		g_source_destroy(self->broker_serve_recheck);
+		g_clear_pointer(&self->broker_serve_recheck, g_source_unref);
+	}
+
+	serve_answer_waiting(self);
+}
+
+/*
+ * A failure that is tailscaled not answering keeps the URL the broker
+ * was told: Serve's configuration lives in tailscaled and survives it,
+ * and restarting the gateway because tailscaled restarted would be
+ * churn.  Every other failure -- Funnel, no certificate, a port that is
+ * somebody else's, a refusal to write -- takes the URL away, so the
+ * gateway never builds sign-ins on an address that is unsafe or dead.
+ */
+static void
+serve_failed(
+	ClawtDaemon  *self,
+	const GError *error
+){
+	gboolean transient = g_error_matches(error, CLAWT_ERROR,
+	                                     CLAWT_ERROR_NOT_CONNECTED) ||
+	                     g_error_matches(error, CLAWT_ERROR,
+	                                     CLAWT_ERROR_NOT_FOUND);
+	gboolean funnel = g_error_matches(error, CLAWT_ERROR,
+	                                  CLAWT_ERROR_PERMISSION_DENIED) &&
+	                  strstr(error->message, "Funnel") != NULL;
+
+	if (!transient)
+		serve_apply_url(self, NULL);
+
+	serve_set_state(self, funnel ? "refused" : "error", error->message);
+}
+
+typedef struct {
+	ClawtDaemon *daemon;
+	gchar       *url;
+} CheckJob;
+
+static void
+on_funnel_checked(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	CheckJob *job = user_data;
+	ClawtDaemon *self = job->daemon;
+	g_autoptr(GError) error = NULL;
+	gboolean funnel = FALSE;
+
+	if (!clawt_tailscale_funnel_check_finish(result, &funnel, &error)) {
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+			/* not this machine's Serve to ask: the URL stands as set */
+			serve_apply_url(self, job->url);
+			serve_set_state(self, "on", NULL);
+			serve_done(self);
+		}
+	} else if (funnel) {
+		g_autoptr(GError) refusal = g_error_new(
+			CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+			"Funnel is on for %s, which puts the dashboard on the public "
+			"internet; turn it off (`tailscale funnel status`) -- the "
+			"gateway is told its loopback URLs until then", job->url);
+
+		serve_failed(self, refusal);
+		serve_done(self);
+	} else {
+		serve_apply_url(self, job->url);
+		serve_set_state(self, "on", NULL);
+		serve_done(self);
+	}
+
+	g_free(job->url);
+	g_free(job);
+}
+
+/* broker.public_url, set by hand: checked, then told to the gateway. */
+static void
+serve_check_public(
+	ClawtDaemon *self,
+	const gchar *url
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GUri) uri = NULL;
+	g_autofree gchar *host_port = NULL;
+	CheckJob *job;
+	gint port;
+
+	if (!clawt_broker_check_public_url(url, &error)) {
+		serve_failed(self, error);
+		serve_done(self);
+		return;
+	}
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+
+	/*
+	 * Only a MagicDNS name can be this machine's Serve; for anything else
+	 * the proxy is the person's own and there is nothing here to ask.
+	 */
+	if (!g_str_has_suffix(g_uri_get_host(uri), ".ts.net")) {
+		serve_apply_url(self, url);
+		serve_set_state(self, "on", NULL);
+		serve_done(self);
+		return;
+	}
+
+	port = g_uri_get_port(uri);
+	host_port = g_strdup_printf("%s:%d", g_uri_get_host(uri),
+	                            port > 0 ? port : 443);
+	job = g_new0(CheckJob, 1);
+	job->daemon = self;
+	job->url = g_strdup(url);
+	clawt_tailscale_funnel_check_async(self->main_context, host_port,
+	                                   self->broker_serve_cancel,
+	                                   on_funnel_checked, job);
+}
+
+typedef struct {
+	ClawtDaemon *daemon;
+	gboolean     enable;
+	guint        port;
+	gchar       *target;
+} ServeJob;
+
+static void
+serve_job_free(
+	ServeJob *job
+){
+	g_free(job->target);
+	g_free(job);
+}
+
+static void
+on_served(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	ServeJob *job = user_data;
+	ClawtDaemon *self = job->daemon;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *url = NULL;
+	gboolean changed = FALSE;
+	gboolean ok;
+	const gchar *wanted;
+
+	ok = clawt_tailscale_serve_finish(result, &url, &changed, &error);
+
+	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+		serve_job_free(job);
+		return;
+	}
+
+	if (!job->enable) {
+		/* taken back, or nothing of ours was there: forget it either way */
+		if (ok || !g_error_matches(error, CLAWT_ERROR,
+		                           CLAWT_ERROR_NOT_CONNECTED))
+			handler_write(self, 0, NULL);
+
+		if (!ok)
+			g_warning("broker.serve: could not take the handler back: %s",
+			          error->message);
+
+		/* and on to what is wanted now */
+		self->broker_serve_again = TRUE;
+		serve_job_free(job);
+		serve_done(self);
+		return;
+	}
+
+	if (!ok) {
+		/* a Funnel refusal took our handler down before it was reported */
+		if (changed)
+			handler_write(self, 0, NULL);
+
+		serve_failed(self, error);
+		serve_job_free(job);
+		serve_done(self);
+		return;
+	}
+
+	handler_write(self, job->port, job->target);
+
+	if (changed)
+		g_message("broker.serve: serving the dashboard at %s (tailnet only)",
+		          url);
+
+	wanted = clawt_config_get_string(self->config, "broker.public_url");
+	serve_job_free(job);
+
+	if (wanted != NULL && *wanted != '\0') {
+		serve_check_public(self, wanted);
+		return;
+	}
+
+	serve_apply_url(self, url);
+	serve_set_state(self, "on", NULL);
+	serve_done(self);
+}
+
+static void
+serve_start_job(
+	ClawtDaemon *self,
+	gboolean     enable,
+	guint        port,
+	const gchar *target
+){
+	ServeJob *job = g_new0(ServeJob, 1);
+
+	job->daemon = self;
+	job->enable = enable;
+	job->port = port;
+	job->target = g_strdup(target);
+	clawt_tailscale_serve_async(self->main_context, port, target, enable,
+	                            self->broker_serve_cancel, on_served, job);
+}
+
+/*
+ * Makes tailscaled, the stored URL and the gateway agree with the config.
+ * One at a time: a request arriving mid-way marks it to run again, so the
+ * last word always wins and two edits of tailscaled never race.
+ */
+static void
+serve_reconcile(
+	ClawtDaemon *self
+){
+	g_autofree gchar *target = NULL;
+	g_autofree gchar *old_target = NULL;
+	const gchar *wanted;
+	gboolean serve;
+	guint port;
+	guint old_port = 0;
+
+	if (self->config == NULL || self->state_dir == NULL)
+		return;
+
+	if (self->broker_serve_busy) {
+		self->broker_serve_again = TRUE;
+		return;
+	}
+
+	if (self->broker_serve_cancel == NULL)
+		self->broker_serve_cancel = g_cancellable_new();
+
+	self->broker_serve_busy = TRUE;
+	clawt_tailscale_set_socket_path(
+		clawt_config_get_string(self->config, "daemon.tailscale_socket"));
+	serve = clawt_config_get_boolean(self->config, "broker.enabled") &&
+	        clawt_config_get_boolean(self->config, "broker.serve");
+	port = (guint)CLAMP(clawt_config_get_int(self->config,
+	                                         "broker.serve_port"), 1, 65535);
+	target = serve_target(self->config);
+	wanted = clawt_config_get_string(self->config, "broker.public_url");
+
+	/* A handler of ours that is not the one wanted now goes first. */
+	if (handler_read(self, &old_port, &old_target) &&
+	    (!serve || old_port != port || g_strcmp0(old_target, target) != 0)) {
+		serve_start_job(self, FALSE, old_port, old_target);
+		return;
+	}
+
+	if (serve) {
+		if (g_strcmp0(self->broker_serve_state, "on") != 0)
+			serve_set_state(self, "pending", NULL);
+
+		serve_start_job(self, TRUE, port, target);
+		return;
+	}
+
+	if (wanted != NULL && *wanted != '\0' &&
+	    clawt_config_get_boolean(self->config, "broker.enabled")) {
+		serve_check_public(self, wanted);
+		return;
+	}
+
+	serve_apply_url(self, NULL);
+	serve_set_state(self, "off", NULL);
+	serve_done(self);
+}
+
+static void
+build_serve_status(
+	ClawtDaemon *self,
+	JsonBuilder *builder
+){
+	g_autofree gchar *dir = clawt_broker_dir(self->state_dir);
+	g_autofree gchar *url = clawt_broker_public_url(self->config, dir);
+	const gchar *state = self->broker_serve_state;
+
+	if (state == NULL)
+		state = clawt_config_get_boolean(self->config, "broker.serve")
+		        ? "pending" : "off";
+
+	json_builder_set_member_name(builder, "serve");
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "enabled");
+	json_builder_add_boolean_value(
+		builder, clawt_config_get_boolean(self->config, "broker.serve"));
+	json_builder_set_member_name(builder, "state");
+	json_builder_add_string_value(builder, state);
+	json_builder_set_member_name(builder, "port");
+	json_builder_add_int_value(
+		builder, clawt_config_get_int(self->config, "broker.serve_port"));
+
+	if (url != NULL) {
+		json_builder_set_member_name(builder, "url");
+		json_builder_add_string_value(builder, url);
+	}
+
+	if (self->broker_serve_detail != NULL) {
+		json_builder_set_member_name(builder, "detail");
+		json_builder_add_string_value(builder, self->broker_serve_detail);
+	}
+
+	json_builder_end_object(builder);
 }
 
 /* ── broker.logs, answered from a worker ── */
@@ -199,6 +764,7 @@ status_reply(
 
 	json_builder_begin_object(builder);
 	clawt_broker_build_status(self->broker, self->config, builder);
+	build_serve_status(self, builder);
 	json_builder_end_object(builder);
 
 	return clawt_ipc_response_new(request, json_builder_get_root(builder));
@@ -249,6 +815,56 @@ clawt_daemon_handle_broker(
 		clawt_broker_stop(ensure_broker(self));
 
 		return status_reply(self, request);
+	}
+
+	/*
+	 * Serve on or off, from any client: written to the config, then made
+	 * true -- tailscaled, the stored URL, the gateway restarted -- and
+	 * answered once it is, with the status that says where it is served
+	 * or why it is not.  Without `enabled` it is a check now.
+	 */
+	if (g_strcmp0(kind, "broker.serve") == 0) {
+		ClawtIpcPending *pending;
+
+		if (payload != NULL && json_object_has_member(payload, "enabled")) {
+			gboolean on = clawt_ipc_payload_boolean(payload, "enabled",
+			                                        FALSE);
+
+			if (on != clawt_config_get_boolean(self->config,
+			                                   "broker.serve")) {
+				if (!clawt_config_set_boolean(self->config, "broker.serve",
+				                              on) ||
+				    !clawt_config_save(self->config, &error))
+					return clawt_ipc_error_new(request, error->code,
+					                           error->message);
+			}
+		}
+
+		if (!clawt_config_get_boolean(self->config, "broker.enabled")) {
+			serve_reconcile(self);
+			return status_reply(self, request);
+		}
+
+		/* in-process, with no connection to answer later: answer now */
+		if (!clawt_ipc_server_can_defer(self->ipc_server)) {
+			serve_reconcile(self);
+			return status_reply(self, request);
+		}
+
+		pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+		if (pending == NULL) {
+			serve_reconcile(self);
+			return status_reply(self, request);
+		}
+
+		if (self->broker_serve_waiting == NULL)
+			self->broker_serve_waiting = g_ptr_array_new();
+
+		g_ptr_array_add(self->broker_serve_waiting, pending);
+		serve_reconcile(self);
+
+		return NULL;
 	}
 
 	if (g_strcmp0(kind, "broker.logs") == 0) {

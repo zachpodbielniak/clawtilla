@@ -842,7 +842,13 @@ declare -A AFFORDANCES=(
     # or offers the dashboard, which send nothing of their own.
     #
     ["broker state on connectors"]="clawt_broker_state_label|clawt_broker_state_label|clawt_broker_state_label"
-    ["broker dashboard"]="\"dashboard_url\"|\"dashboard_url\"|\"dashboard_url\""
+    ["broker dashboard"]="clawt_broker_status_open_url|clawt_broker_status_open_url|clawt_broker_status_open_url"
+    #
+    # Tailscale Serve for the dashboard (0.80.0): the switch is the
+    # broker.serve frame, which layer 1 sees; the sentence saying where it
+    # is served, or why not, sends nothing of its own.
+    #
+    ["broker serve caption"]="clawt_broker_serve_caption|clawt_broker_serve_caption|clawt_broker_serve_caption"
     #
     # Each team's "Problems to look at" room has a sidebar row.  It sends
     # no frame of its own -- it is room.list read with a different

@@ -79,6 +79,13 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [orchestration.md](orchest
 4. A plain MCP server with no credential: `clawtilla integration add github mcp scope=all command=npx args=-y,@modelcontextprotocol/server-github`.
 See [connectors.md](connectors.md), [integrations.md](integrations.md).
 
+## Sign in to SaaS apps from any device (broker dashboard over HTTPS)
+
+1. Once, by the human: enable HTTPS certificates in the Tailscale admin console (DNS page), and run `sudo tailscale set --operator=$USER` on the daemon's machine.
+2. `clawtilla broker serve on` -- or the switch in any client's Broker row, from any machine on the tailnet. It answers once Serve is set up, with the URL or the reason it is not.
+3. `clawtilla broker open` (or Open dashboard in a client) opens `https://<machine>.<tailnet>.ts.net:47443`; register that URL's callbacks with each SaaS app.
+Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`serve: refused`). See [integrations.md](integrations.md).
+
 ## Schedule a routine
 
 1. `clawtilla routine add standup chief description="Yesterday's commits" instructions="Summarise the last 24 hours of commits." schedule=weekdays at=09:00`

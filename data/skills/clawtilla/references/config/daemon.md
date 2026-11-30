@@ -138,6 +138,19 @@ reachable. Print it with `clawtilla daemon token`.
 Nothing happens when Tailscale is absent, down, or in
 userspace-networking mode, since there is then no address to bind.
 
+### `daemon.tailscale_socket`
+
+- Type: string
+- Default: unset
+- Since: 0.80.0
+
+tailscaled's LocalAPI socket, for a tailscaled run with --socket.
+
+Empty is /var/run/tailscale/tailscaled.sock. Everything the daemon
+asks of Tailscale -- the machine's name, its peers, broker.serve --
+goes through it; the tailnet address itself is read from the
+interfaces and does not need it.
+
 ### `daemon.tcp_address`
 
 - Type: string

@@ -390,6 +390,221 @@ tailnet_dashboard_url(
 	                       clawt_config_get_int(config, port_key));
 }
 
+/* ── Where browsers reach it ─────────────────────────────────────── */
+
+#define PUBLIC_URL_FILE "public-url"
+
+gboolean
+clawt_broker_check_public_url(
+	const gchar  *url,
+	GError      **error
+){
+	g_autoptr(GUri) uri = NULL;
+	const gchar *scheme;
+	const gchar *host;
+	const gchar *path;
+
+	g_return_val_if_fail(url != NULL, FALSE);
+
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+
+	if (uri == NULL || g_uri_get_host(uri) == NULL ||
+	    *g_uri_get_host(uri) == '\0') {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "broker.public_url '%s' is not a URL", url);
+		return FALSE;
+	}
+
+	scheme = g_uri_get_scheme(uri);
+	host = g_uri_get_host(uri);
+	path = g_uri_get_path(uri);
+
+	/*
+	 * The dashboard is a whole origin: it cannot live under a path, and
+	 * a query or a sign-in in the URL would be copied into every link
+	 * AnythingMCP makes.
+	 */
+	if ((path != NULL && *path != '\0' && g_strcmp0(path, "/") != 0) ||
+	    g_uri_get_query(uri) != NULL || g_uri_get_userinfo(uri) != NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "broker.public_url '%s' must be an origin alone -- "
+		            "scheme, host and port, no path", url);
+		return FALSE;
+	}
+
+	if (g_ascii_strcasecmp(scheme, "https") == 0)
+		return TRUE;
+
+	if (g_ascii_strcasecmp(scheme, "http") == 0 &&
+	    (bind_is_loopback(host) ||
+	     clawt_tailscale_is_tailnet_address(host)))
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+	            "broker.public_url '%s' must be https (plain http only on "
+	            "loopback or a tailnet address): the dashboard's sign-in "
+	            "and every SaaS token behind it would cross the network in "
+	            "the clear", url);
+
+	return FALSE;
+}
+
+gchar *
+clawt_broker_public_url(
+	ClawtConfig *config,
+	const gchar *broker_dir
+){
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *wanted;
+
+	g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+	g_return_val_if_fail(broker_dir != NULL, NULL);
+
+	/*
+	 * Neither asked for: a URL left on disk from before is not one.  And
+	 * a hand-set one counts only once the daemon has checked it, which is
+	 * when it is written here.
+	 */
+	wanted = clawt_config_get_string(config, "broker.public_url");
+
+	if ((wanted == NULL || *wanted == '\0') &&
+	    !clawt_config_get_boolean(config, "broker.serve"))
+		return NULL;
+
+	path = g_build_filename(broker_dir, PUBLIC_URL_FILE, NULL);
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return NULL;
+
+	g_strstrip(text);
+
+	while (g_str_has_suffix(text, "/"))
+		text[strlen(text) - 1] = '\0';
+
+	if (*text == '\0' || !clawt_broker_check_public_url(text, NULL))
+		return NULL;
+
+	if (wanted != NULL && *wanted != '\0') {
+		g_autofree gchar *trimmed = g_strdup(wanted);
+
+		while (g_str_has_suffix(trimmed, "/"))
+			trimmed[strlen(trimmed) - 1] = '\0';
+
+		if (g_strcmp0(trimmed, text) != 0)
+			return NULL;
+	}
+
+	return g_steal_pointer(&text);
+}
+
+gboolean
+clawt_broker_store_public_url(
+	const gchar  *state_dir,
+	const gchar  *url,
+	GError      **error
+){
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+
+	g_return_val_if_fail(state_dir != NULL, FALSE);
+
+	dir = clawt_broker_dir(state_dir);
+	path = g_build_filename(dir, PUBLIC_URL_FILE, NULL);
+
+	if (url == NULL || *url == '\0') {
+		if (g_unlink(path) != 0 && errno != ENOENT) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "could not remove %s: %s", path,
+			            g_strerror(errno));
+			return FALSE;
+		}
+
+		return TRUE;
+	}
+
+	if (!clawt_ensure_dir(dir, 0700, error))
+		return FALSE;
+
+	return g_file_set_contents_full(path, url, -1,
+	                                G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+	                                error);
+}
+
+/* ── What a client opens ──────────────────────────────────────────── */
+
+static const gchar *
+status_string(
+	JsonObject  *status,
+	const gchar *name
+){
+	JsonNode *node;
+
+	if (status == NULL ||
+	    (node = json_object_get_member(status, name)) == NULL ||
+	    !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING)
+		return NULL;
+
+	return json_node_get_string(node);
+}
+
+const gchar *
+clawt_broker_status_open_url(
+	JsonObject *status
+){
+	const gchar *url;
+
+	/*
+	 * The https origin first, then the tailnet address, then loopback:
+	 * each opens from more machines than the next, and a client cannot
+	 * tell which machine it is on relative to the daemon.
+	 */
+	if ((url = status_string(status, "public_url")) != NULL)
+		return url;
+
+	if ((url = status_string(status, "tailnet_dashboard_url")) != NULL)
+		return url;
+
+	return status_string(status, "dashboard_url");
+}
+
+gchar *
+clawt_broker_serve_caption(
+	JsonObject *status
+){
+	JsonNode *node;
+	JsonObject *serve;
+	const gchar *state;
+	const gchar *url;
+	const gchar *detail;
+
+	if (status == NULL ||
+	    (node = json_object_get_member(status, "serve")) == NULL ||
+	    !JSON_NODE_HOLDS_OBJECT(node) ||
+	    (serve = json_node_get_object(node)) == NULL)
+		return g_strdup("Tailscale Serve: unknown");
+
+	state = status_string(serve, "state");
+	url = status_string(serve, "url");
+	detail = status_string(serve, "detail");
+
+	if (g_strcmp0(state, "on") == 0 && url != NULL)
+		return g_strdup_printf("Served at %s -- tailnet only, never Funnel",
+		                       url);
+
+	if (g_strcmp0(state, "pending") == 0)
+		return g_strdup("Setting up Tailscale Serve...");
+
+	if (g_strcmp0(state, "refused") == 0 || g_strcmp0(state, "error") == 0)
+		return g_strdup_printf("Not served: %s",
+		                       detail != NULL ? detail : "it failed");
+
+	return g_strdup("Off: the dashboard opens from this machine and the "
+	                "tailnet address, and SaaS sign-ins work only from a "
+	                "browser on the daemon's machine");
+}
+
 /* ── Who reaches it ──────────────────────────────────────────────── */
 
 gboolean
@@ -1073,6 +1288,7 @@ clawt_broker_container_spec_free(
 	g_free(self->ports);
 	g_clear_pointer(&self->mounts, g_ptr_array_unref);
 	g_free(self->tailnet_address);
+	g_free(self->public_url);
 	g_free(self);
 }
 
@@ -1320,27 +1536,49 @@ anythingmcp_spec(
 	spec_env(app, "DATABASE_URL", database_url);
 	spec_env(app, "JWT_SECRET", jwt);
 	spec_env(app, "ENCRYPTION_KEY", key);
-	spec_env(app, "NEXT_PUBLIC_API_URL", api);
-	spec_env(app, "SERVER_URL", api);
 	app->tailnet_address = clawt_broker_tailnet_address(config);
+	app->public_url = clawt_broker_public_url(config, dir);
+
+	/*
+	 * Where a browser comes back to.  AnythingMCP builds its OAuth
+	 * redirects and links from SERVER_URL, and SaaS apps refuse a plain
+	 * http one unless it is localhost -- so with a public URL (Tailscale
+	 * Serve's https, or one somebody set) every sign-in starts and ends
+	 * there, through the dashboard's own proxy, which forwards /api,
+	 * /auth and /callback to the backend.  Without one it is loopback,
+	 * as it always was: sign-ins work from this machine only.
+	 */
+	if (app->public_url != NULL) {
+		spec_env(app, "NEXT_PUBLIC_API_URL", app->public_url);
+		spec_env(app, "SERVER_URL", app->public_url);
+		spec_env(app, "FRONTEND_URL", app->public_url);
+	} else {
+		spec_env(app, "NEXT_PUBLIC_API_URL", api);
+		spec_env(app, "SERVER_URL", api);
+		spec_env(app, "FRONTEND_URL", dashboard);
+	}
 
 	/*
 	 * A comma-separated list of exact origins.  The dashboard reaches its
 	 * API through its own same-origin proxy, so this matters only to a
-	 * browser calling the API port directly -- from the tailnet as well
-	 * as from here, when the ports are published there too.
+	 * browser calling the API port directly -- from every address the
+	 * dashboard is reachable on.
 	 */
-	if (app->tailnet_address != NULL) {
-		g_autofree gchar *tailnet = tailnet_dashboard_url(
-			config, app->tailnet_address);
-		g_autofree gchar *origins = g_strconcat(dashboard, ",", tailnet,
-		                                        NULL);
+	{
+		g_autoptr(GString) origins = g_string_new(dashboard);
 
-		spec_env(app, "CORS_ORIGIN", origins);
-	} else {
-		spec_env(app, "CORS_ORIGIN", dashboard);
+		if (app->tailnet_address != NULL) {
+			g_autofree gchar *tailnet = tailnet_dashboard_url(
+				config, app->tailnet_address);
+
+			g_string_append_printf(origins, ",%s", tailnet);
+		}
+
+		if (app->public_url != NULL)
+			g_string_append_printf(origins, ",%s", app->public_url);
+
+		spec_env(app, "CORS_ORIGIN", origins->str);
 	}
-	spec_env(app, "FRONTEND_URL", dashboard);
 
 	/*
 	 * Per-user keys, each made for one gateway server, and OAuth for a
@@ -1425,6 +1663,12 @@ jentic_spec(
 	spec_env(app, "JENTIC__OBSERVABILITY__METRICS__EXPORTER", "none");
 	spec_env(app, "JENTIC__OBSERVABILITY__TRACING__EXPORTER", "none");
 	app->tailnet_address = clawt_broker_tailnet_address(config);
+
+	/*
+	 * Reported, so the clients open it; Jentic One keeps no base URL of
+	 * its own to tell, and its one port is what Serve proxies.
+	 */
+	app->public_url = clawt_broker_public_url(config, dir);
 	app->ports = json_ports(clawt_config_get_string(config, "broker.bind"),
 	                        app->tailnet_address,
 	                        clawt_config_get_int(config, "broker.port"), 8000,
@@ -1797,6 +2041,9 @@ struct _ClawtBroker {
 	/* the tailnet address the last-built containers publish on, or NULL */
 	gchar            *tailnet_address;
 
+	/* the public URL the last-built containers were told, or NULL */
+	gchar            *public_url;
+
 	/*
 	 * Bumped by every start and stop, and carried by everything that
 	 * answers later: a container step or a probe that finishes after the
@@ -1921,6 +2168,7 @@ build_computers(
 	g_clear_pointer(&self->computers, g_ptr_array_unref);
 	self->computers = g_ptr_array_new_with_free_func(g_object_unref);
 	g_clear_pointer(&self->tailnet_address, g_free);
+	g_clear_pointer(&self->public_url, g_free);
 	connection = clawt_config_get_string(self->config,
 	                                     self->flavour->connection_key);
 
@@ -1949,6 +2197,9 @@ build_computers(
 
 		if (self->tailnet_address == NULL && one->tailnet_address != NULL)
 			self->tailnet_address = g_strdup(one->tailnet_address);
+
+		if (self->public_url == NULL && one->public_url != NULL)
+			self->public_url = g_strdup(one->public_url);
 
 		if (one->command != NULL)
 			clawt_container_computer_set_command(container, one->command);
@@ -3087,6 +3338,17 @@ clawt_broker_build_status(
 		json_builder_add_string_value(builder, tailnet);
 	}
 
+	/*
+	 * The https origin the running containers were told: what every
+	 * client opens first, on whichever machine it runs.
+	 */
+	if (self != NULL && self->public_url != NULL &&
+	    (state == CLAWT_BROKER_STATE_RUNNING ||
+	     state == CLAWT_BROKER_STATE_STARTING)) {
+		json_builder_set_member_name(builder, "public_url");
+		json_builder_add_string_value(builder, self->public_url);
+	}
+
 	json_builder_set_member_name(builder, "restarts");
 	json_builder_add_int_value(builder, self != NULL ? self->restarts : 0);
 
@@ -3313,6 +3575,7 @@ clawt_broker_finalize(
 	g_free(self->connection);
 	g_free(self->health_url);
 	g_free(self->tailnet_address);
+	g_free(self->public_url);
 	g_array_unref(self->restart_times);
 	clawt_broker_exit_free(self->last_exit);
 

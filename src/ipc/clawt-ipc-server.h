@@ -119,6 +119,20 @@ ClawtIpcPending *clawt_ipc_server_defer(ClawtIpcServer *self,
                                         JsonNode       *request);
 
 /**
+ * clawt_ipc_server_can_defer: (skip)
+ * @self: (nullable): a #ClawtIpcServer
+ *
+ * Whether a handler running now could defer its answer: only while a
+ * connection's request is being dispatched.  A handler that can answer
+ * either way -- a request made in-process, or by a test, has no
+ * connection to answer later -- asks first rather than having
+ * clawt_ipc_server_defer() warn.
+ *
+ * Returns: %TRUE inside a connection's request
+ */
+gboolean clawt_ipc_server_can_defer(ClawtIpcServer *self);
+
+/**
  * clawt_ipc_pending_respond: (skip)
  * @self: (transfer full): a #ClawtIpcPending
  * @response: (transfer full) (nullable): the frame to send

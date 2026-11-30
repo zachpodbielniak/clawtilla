@@ -206,6 +206,76 @@ gchar *clawt_broker_dashboard_url(ClawtConfig *config);
 gchar *clawt_broker_tailnet_address(ClawtConfig *config);
 
 /**
+ * clawt_broker_status_open_url:
+ * @status: (nullable): a `broker.status` reply
+ *
+ * What a client's Open dashboard opens: `public_url` (the https origin
+ * broker.serve or broker.public_url gives), else `tailnet_dashboard_url`,
+ * else `dashboard_url` -- the first that opens from the most machines,
+ * since a client cannot tell where it is relative to the daemon.
+ *
+ * Returns: (transfer none) (nullable): a URL owned by @status
+ */
+const gchar *clawt_broker_status_open_url(JsonObject *status);
+
+/**
+ * clawt_broker_serve_caption:
+ * @status: (nullable): a `broker.status` reply
+ *
+ * One sentence for the Tailscale Serve row of every client: where it is
+ * served, that it is being set up, why it is not, or that it is off and
+ * what that costs.
+ *
+ * Returns: (transfer full): the sentence
+ */
+gchar *clawt_broker_serve_caption(JsonObject *status);
+
+/**
+ * clawt_broker_check_public_url:
+ * @url: a URL for `broker.public_url`
+ * @error: return location for a #GError
+ *
+ * Whether @url can be where browsers reach the dashboard: an origin
+ * alone (no path, query or sign-in), https -- or plain http on loopback
+ * or a tailnet address, where nothing crosses an untrusted network.
+ *
+ * Returns: %TRUE if it can
+ */
+gboolean clawt_broker_check_public_url(const gchar  *url,
+                                       GError      **error);
+
+/**
+ * clawt_broker_public_url:
+ * @config: a #ClawtConfig
+ * @broker_dir: `<state_dir>/broker`, as clawt_broker_dir() names it
+ *
+ * Where browsers reach the dashboard, as the daemon last verified it:
+ * Tailscale Serve's URL for `broker.serve`, or `broker.public_url` once it
+ * was checked.  Read from `<state_dir>/broker/public-url`, which the
+ * daemon writes after asking tailscaled, so the containers can be made
+ * without waiting on it; and only while one of the two keys asks for
+ * it, so a URL left from before is never used.
+ *
+ * Returns: (transfer full) (nullable): the origin, without a final `/`
+ */
+gchar *clawt_broker_public_url(ClawtConfig *config,
+                               const gchar *broker_dir);
+
+/**
+ * clawt_broker_store_public_url:
+ * @state_dir: the daemon's state directory
+ * @url: (nullable): the verified URL, or %NULL to forget it
+ * @error: return location for a #GError
+ *
+ * Records what clawt_broker_public_url() reads, 0600.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_broker_store_public_url(const gchar  *state_dir,
+                                       const gchar  *url,
+                                       GError      **error);
+
+/**
  * clawt_broker_health_url:
  * @config: a #ClawtConfig
  *
@@ -423,6 +493,8 @@ gboolean clawt_broker_prepare_state(ClawtBrokerType   type,
  * @mounts: (element-type ClawtMount): its bind mounts
  * @tailnet_address: (nullable): the tailnet address @ports also
  *   publishes on, beside the configured bind, or %NULL when they do not
+ * @public_url: (nullable): the https origin browsers reach the dashboard
+ *   on (clawt_broker_public_url()), when the container was told one
  *
  * One of the broker's containers, as data.  @env holds secrets read from
  * `<state_dir>/broker/`: it goes to podman's API and nowhere else.
@@ -435,6 +507,7 @@ typedef struct {
     gchar      *ports;
     GPtrArray  *mounts;
     gchar      *tailnet_address;
+    gchar      *public_url;
 } ClawtBrokerContainerSpec;
 
 /**

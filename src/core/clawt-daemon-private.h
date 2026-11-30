@@ -707,6 +707,19 @@ struct _ClawtDaemon {
     ClawtBroker       *broker;
 
     /*
+     * broker.serve and broker.public_url (daemon-broker.c, 0.80.0): what
+     * the last reconcile found, a reconcile in flight, the requests
+     * waiting on it, and the minute timer that rechecks for Funnel.
+     */
+    gchar             *broker_serve_state;
+    gchar             *broker_serve_detail;
+    gboolean           broker_serve_busy;
+    gboolean           broker_serve_again;
+    GPtrArray         *broker_serve_waiting;
+    GSource           *broker_serve_recheck;
+    GCancellable      *broker_serve_cancel;
+
+    /*
      * Agents' inboxes (daemon-inbox.c, 0.79.0): the store and the service
      * are made at setup; the session on first need.  inbox_prints holds
      * each account's fingerprint, so a reload rebuilds only what changed.

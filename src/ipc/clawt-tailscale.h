@@ -38,6 +38,31 @@
 G_BEGIN_DECLS
 
 /**
+ * CLAWT_TAILSCALED_SOCKET:
+ *
+ * Where tailscaled's LocalAPI listens on Linux unless told otherwise.
+ */
+#define CLAWT_TAILSCALED_SOCKET "/var/run/tailscale/tailscaled.sock"
+
+/**
+ * clawt_tailscale_set_socket_path:
+ * @path: (nullable): tailscaled's LocalAPI socket, or %NULL or `""` for
+ *   %CLAWT_TAILSCALED_SOCKET
+ *
+ * Points every LocalAPI call in this process at @path: a tailscaled run
+ * with `--socket`, or a test's fake.  The daemon sets it from
+ * `daemon.tailscale_socket` at start and on every reload.
+ */
+void clawt_tailscale_set_socket_path(const gchar *path);
+
+/**
+ * clawt_tailscale_get_socket_path:
+ *
+ * Returns: (transfer none): the LocalAPI socket every call dials
+ */
+const gchar *clawt_tailscale_get_socket_path(void);
+
+/**
  * clawt_tailscale_is_tailnet_address:
  * @address: a numeric address, or %NULL
  *

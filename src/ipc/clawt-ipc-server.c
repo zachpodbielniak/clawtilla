@@ -678,6 +678,12 @@ struct _ClawtIpcPending {
     JsonNode *request;   /* owned */
 };
 
+gboolean
+clawt_ipc_server_can_defer(ClawtIpcServer *self)
+{
+    return self != NULL && CLAWT_IS_IPC_SERVER(self) && self->current != NULL;
+}
+
 ClawtIpcPending *
 clawt_ipc_server_defer(ClawtIpcServer *self, JsonNode *request)
 {

@@ -132,6 +132,15 @@ static const ClawtSchemaEntry schema[] = {
   "Nothing happens when Tailscale is absent, down, or in\n"
   "userspace-networking mode, since there is then no address to bind.", "0.1.0" },
 
+{ "daemon.tailscale_socket", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+  NULL, NULL,
+  "tailscaled's LocalAPI socket, for a tailscaled run with --socket.\n"
+  "\n"
+  "Empty is /var/run/tailscale/tailscaled.sock. Everything the daemon\n"
+  "asks of Tailscale -- the machine's name, its peers, broker.serve --\n"
+  "goes through it; the tailnet address itself is read from the\n"
+  "interfaces and does not need it.", "0.80.0" },
+
 { "daemon.tcp_address", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
   "127.0.0.1", NULL,
   "Address to bind when tcp_enabled is true.", "0.1.0" },
@@ -2859,6 +2868,45 @@ static const ClawtSchemaEntry schema[] = {
   "made, so a tailnet that comes up later is published at the next\n"
   "`clawtilla broker restart`. The tailnet is a device somebody enrolled,\n"
   "but the dashboard's sign-in is still what guards it there.", "0.79.1" },
+
+{ "broker.serve", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Serve the gateway's dashboard over HTTPS on the tailnet, through\n"
+  "Tailscale Serve, at https://<this machine's MagicDNS name>:<serve_port>.\n"
+  "\n"
+  "Reachable from your tailnet's devices and nowhere else, with a real\n"
+  "certificate -- so a laptop opens the dashboard, and SaaS apps accept\n"
+  "it as an OAuth redirect, which they refuse for plain http. AnythingMCP\n"
+  "is told the URL (its SERVER_URL, FRONTEND_URL and CORS origins), so\n"
+  "the sign-ins it starts come back to it. Funnel is never turned on: a\n"
+  "port Funnel is on for is refused, and if somebody turns it on later\n"
+  "the daemon takes the handler down within a minute and says why.\n"
+  "\n"
+  "Needs HTTPS certificates enabled for the tailnet (admin console, DNS\n"
+  "page) and the daemon's user as tailscaled's operator (`sudo tailscale\n"
+  "set --operator=$USER`); the broker status says which is missing.\n"
+  "Turning it on or off restarts the broker. `clawtilla broker serve on`\n"
+  "and every client's Broker row set it.", "0.80.0" },
+
+{ "broker.serve_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "47443", NULL,
+  "The tailnet HTTPS port broker.serve uses.\n"
+  "\n"
+  "Not 443 by default, so it never shares a port another Serve or a\n"
+  "Funnel already holds: Funnel is per port, and a dashboard on a\n"
+  "funnelled port would be on the internet. A port already serving\n"
+  "something else is refused rather than taken over.", "0.80.0" },
+
+{ "broker.public_url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+  NULL, NULL,
+  "Where browsers reach the dashboard, when you put it behind an https\n"
+  "proxy yourself instead of broker.serve.\n"
+  "\n"
+  "An https URL, or http on loopback or a tailnet address. Used exactly\n"
+  "as written: AnythingMCP builds its OAuth redirects and links from it\n"
+  "and every client opens it. One on this machine's own Tailscale Serve\n"
+  "is checked the same way broker.serve is, and refused while Funnel is\n"
+  "on for it. Overrides broker.serve's URL when both are set.", "0.80.0" },
 
 { "broker.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "47400", NULL,
