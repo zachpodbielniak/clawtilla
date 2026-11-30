@@ -1475,12 +1475,7 @@ install: all
 		$(DESTDIR)$(DATADIR)/$(PROJECT_NAME)/web/icons/
 	install -m 644 $(DATADIR_SRC)/connectors.d/*.yaml \
 		$(DESTDIR)$(DATADIR)/$(PROJECT_NAME)/connectors.d/
-	@# the shipped office world packs (clawt_daemon_office_world_dirs())
-	@for w in $(DATADIR_SRC)/office/worlds/*/; do \
-		n=$$(basename "$$w"); \
-		install -d $(DESTDIR)$(DATADIR)/$(PROJECT_NAME)/office/worlds/$$n; \
-		install -m 644 "$$w"* $(DESTDIR)$(DATADIR)/$(PROJECT_NAME)/office/worlds/$$n/; \
-	done
+	@$(MAKE) --no-print-directory install-office-worlds
 	@for p in $(PLUGIN_OUTDIR)/*.so; do \
 		[ -f "$$p" ] && install -m 755 "$$p" $(DESTDIR)$(PLUGIN_SYSTEM_DIR)/ || true; \
 	done
@@ -1498,6 +1493,28 @@ install: all
 		install -m 644 $(TYPELIB_FILE) $(DESTDIR)$(LIBDIR)/girepository-1.0/; \
 	fi
 	@echo "Install complete."
+
+# The shipped office world packs (clawt_daemon_office_world_dirs()),
+# each copied whole.  The -hd packs keep their models in a models/
+# subdirectory, and `install` handed a directory says "omitting
+# directory" and fails, which failed every `make install` from 0.78.0
+# on.  Its own target so tests/test-install-office-worlds.sh can run it
+# without building everything `install` depends on.
+OFFICE_WORLDS_SRC := $(DATADIR_SRC)/office/worlds
+OFFICE_WORLDS_DST  = $(DESTDIR)$(DATADIR)/$(PROJECT_NAME)/office/worlds
+
+.PHONY: install-office-worlds  ## Install the shipped office world packs, subdirectories included
+install-office-worlds:
+	@# find is not the last command of its pipe, so its failure would
+	@# not fail the recipe: a missing source has to be refused here.
+	@test -d $(OFFICE_WORLDS_SRC) || { echo "missing $(OFFICE_WORLDS_SRC)"; exit 1; }
+	@install -d "$(OFFICE_WORLDS_DST)"
+	@find $(OFFICE_WORLDS_SRC) -mindepth 1 -type d | while IFS= read -r d; do \
+		install -d "$(OFFICE_WORLDS_DST)/$${d#$(OFFICE_WORLDS_SRC)/}" || exit 1; \
+	done
+	@find $(OFFICE_WORLDS_SRC) -mindepth 1 -type f | while IFS= read -r f; do \
+		install -m 644 "$$f" "$(OFFICE_WORLDS_DST)/$${f#$(OFFICE_WORLDS_SRC)/}" || exit 1; \
+	done
 
 .PHONY: uninstall  ## Remove what install put down
 uninstall:
