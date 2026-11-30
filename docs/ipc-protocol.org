@@ -1897,7 +1897,8 @@ the gateway agree: deferred, it answers with the ~broker.status~ members
 once the Serve configuration is settled (the gateway's restart follows
 on its own, announced by ~broker.changed~).  Without ~enabled~ it is a
 check now.  In-process, with no connection to answer later, it answers
-at once with ~serve.state~ ~pending~.  ~broker.logs~ is deferred and answers ~logs~.  ~broker.key~ takes
+at once with ~serve.state~ ~pending~.  A daemon stopping meanwhile
+answers ~CLAWT_ERROR_NOT_CONNECTED~.  ~broker.logs~ is deferred and answers ~logs~.  ~broker.key~ takes
 ~target~ (an agent id, or ~team:<id>~) and ~key~, writes it 0600 and
 answers ~key_file~ -- the path, never the key.  ~integration.update~,
 ~integration.remove~, ~connector.begin~, ~connector.discover~,

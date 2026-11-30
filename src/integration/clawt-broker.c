@@ -523,6 +523,15 @@ clawt_broker_store_public_url(
 		return TRUE;
 	}
 
+	/* asked at every recheck: written, and synced, only when it moved */
+	{
+		g_autofree gchar *kept = NULL;
+
+		if (g_file_get_contents(path, &kept, NULL, NULL) &&
+		    g_strcmp0(kept, url) == 0)
+			return TRUE;
+	}
+
 	if (!clawt_ensure_dir(dir, 0700, error))
 		return FALSE;
 
@@ -3529,6 +3538,18 @@ clawt_broker_get_public_url(
 	g_return_val_if_fail(CLAWT_IS_BROKER(self), NULL);
 
 	return self->public_url;
+}
+
+void
+clawt_broker_test_set_running(
+	ClawtBroker *self,
+	const gchar *public_url
+){
+	g_return_if_fail(CLAWT_IS_BROKER(self));
+
+	g_free(self->public_url);
+	self->public_url = g_strdup(public_url);
+	set_state(self, CLAWT_BROKER_STATE_RUNNING, NULL);
 }
 
 ClawtBrokerState

@@ -1072,6 +1072,7 @@ refresh_inboxes(ClawtWindow *self)
         GtkWidget *row = adw_action_row_new();
 
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "No inboxes");
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
             "Add an agentmail or stalwart integration, then `clawtilla inbox "
             "provision <agent> <integration>`");
@@ -1108,6 +1109,8 @@ refresh_inboxes(ClawtWindow *self)
             problem != NULL && !json_node_is_null(problem)
             ? json_node_get_string(problem) : "");
 
+        /* an address or a server's words, never markup */
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
         adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 3);
@@ -1632,6 +1635,7 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
     GtkWidget *refresh_registry;
     GtkWidget *header_suffix = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 
+    adw_preferences_page_set_name(ADW_PREFERENCES_PAGE(page), "connectors");
     adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page), "Connectors");
     adw_preferences_page_set_icon_name(ADW_PREFERENCES_PAGE(page),
                                        "changes-prevent-symbolic");
@@ -1660,6 +1664,13 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
         gtk_widget_add_css_class(list, "boxed-list");
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                       "Integration broker");
+
+        /*
+         * Subtitles that are somebody else's words -- podman's, or
+         * tailscaled's -- are text: one `<` in them and a row that parses
+         * markup draws nothing at all.
+         */
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
         adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 4);
 
         self->settings_broker_dashboard =
@@ -1689,6 +1700,8 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
 
         /* AdwSwitchRow is an action row, so its subtitle is settable */
         self->settings_broker_serve = adw_switch_row_new();
+        adw_preferences_row_set_use_markup(
+            ADW_PREFERENCES_ROW(self->settings_broker_serve), FALSE);
         adw_preferences_row_set_title(
             ADW_PREFERENCES_ROW(self->settings_broker_serve),
             "Serve over HTTPS on the tailnet");
@@ -1724,6 +1737,7 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
         gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
         gtk_widget_add_css_class(list, "boxed-list");
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Stalwart");
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
         adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 4);
 
         self->settings_mailserver_start =

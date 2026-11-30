@@ -2882,7 +2882,7 @@ static const ClawtSchemaEntry schema[] = {
   "is told the URL (its SERVER_URL, FRONTEND_URL and CORS origins), so\n"
   "the sign-ins it starts come back to it. Funnel is never turned on: a\n"
   "port Funnel is on for is refused, and if somebody turns it on later\n"
-  "the daemon takes the handler down within a minute and says why.\n"
+  "the daemon takes the handler down within seconds and says why.\n"
   "\n"
   "Needs HTTPS certificates enabled for the tailnet (admin console, DNS\n"
   "page) and the daemon's user as tailscaled's operator (`sudo tailscale\n"
@@ -2897,7 +2897,9 @@ static const ClawtSchemaEntry schema[] = {
   "Not 443 by default, so it never shares a port another Serve or a\n"
   "Funnel already holds: Funnel is per port, and a dashboard on a\n"
   "funnelled port would be on the internet. A port already serving\n"
-  "something else is refused rather than taken over.", "0.80.0" },
+  "something else is refused rather than taken over. Tailscale's own\n"
+  "policy lets Funnel use only 443, 8443 and 10000 unless it was changed,\n"
+  "so any other port here cannot be put on the internet by it.", "0.80.0" },
 
 { "broker.public_url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL,
@@ -2906,9 +2908,10 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "An https URL, or http on loopback or a tailnet address. Used exactly\n"
   "as written: AnythingMCP builds its OAuth redirects and links from it\n"
-  "and every client opens it. One on this machine's own Tailscale Serve\n"
-  "is checked the same way broker.serve is, and refused while Funnel is\n"
-  "on for it. Overrides broker.serve's URL when both are set.", "0.80.0" },
+  "and every client opens it. A ts.net name has to be this machine's:\n"
+  "it is checked for Funnel the same way broker.serve is and refused\n"
+  "while Funnel is on, and another machine's cannot be checked from\n"
+  "here. Overrides broker.serve's URL when both are set.", "0.80.0" },
 
 { "broker.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "47400", NULL,

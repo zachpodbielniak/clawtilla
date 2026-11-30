@@ -21,6 +21,7 @@
 
 #include <clawtilla.h>
 #include "core/clawt-daemon-private.h"
+#include "integration/clawt-broker-private.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -236,6 +237,9 @@ static struct {
 	guint           collide;
 	guint           posts;
 	gboolean        stale_if_match;
+	gboolean        status_fails;
+	gboolean        stall;
+	GPtrArray      *stalled;
 } fake;
 
 static gchar *
@@ -255,6 +259,17 @@ handle_localapi(
 ){
 	const gchar *method = soup_server_message_get_method(message);
 	g_autofree gchar *tag = etag();
+
+	if (fake.stall) {
+		soup_server_message_pause(message);
+		g_ptr_array_add(fake.stalled, g_object_ref(message));
+		return;
+	}
+
+	if (fake.status_fails && g_strcmp0(path, "/localapi/v0/status") == 0) {
+		soup_server_message_set_status(message, 500, NULL);
+		return;
+	}
 
 	if (g_strcmp0(path, "/localapi/v0/status") == 0) {
 		g_autofree gchar *body = g_strdup_printf(
@@ -338,6 +353,9 @@ fake_start(
 	fake.collide = 0;
 	fake.posts = 0;
 	fake.stale_if_match = FALSE;
+	fake.status_fails = FALSE;
+	fake.stall = FALSE;
+	fake.stalled = g_ptr_array_new_with_free_func(g_object_unref);
 
 	if (context != NULL)
 		g_main_context_push_thread_default(context);
@@ -361,6 +379,7 @@ fake_stop(
 ){
 	clawt_tailscale_set_socket_path(NULL);
 	soup_server_disconnect(fake.server);
+	g_clear_pointer(&fake.stalled, g_ptr_array_unref);
 	g_clear_object(&fake.server);
 	g_clear_pointer(&fake.config, g_free);
 	clawt_test_remove_tree(fake.dir);
@@ -652,11 +671,15 @@ static void
 daemon_teardown(
 	DaemonFixture *fixture
 ){
+	/* pushed while a cancelled request unwinds, as everywhere else */
+	g_main_context_push_thread_default(fixture->context);
 	clawt_daemon_stop(fixture->daemon);
 	g_clear_object(&fixture->daemon);
 
 	while (g_main_context_iteration(fixture->context, FALSE))
 		;
+
+	g_main_context_pop_thread_default(fixture->context);
 
 	fake_stop();
 	g_clear_pointer(&fixture->context, g_main_context_unref);
@@ -1138,6 +1161,268 @@ static void test_take_back_forbidden(void) { check_take_back(0); }
 static void test_take_back_refused(void) { check_take_back(1); }
 static void test_take_back_missing(void) { check_take_back(2); }
 
+/* ── 0.80.3 ───────────────────────────────────────────────────────── */
+
+#define SERVED_AT(host) \
+	"\"TCP\":{\"47443\":{\"HTTPS\":true}},\"Web\":{\"" host \
+	":47443\":{\"Handlers\":{\"/\":{\"Proxy\":\"" TARGET "\"}}}}"
+
+/*
+ * Enabling cannot get as far as a certificate, and a handler of ours is
+ * already there with Funnel on: it comes down all the same.
+ */
+static void
+check_blocked_takedown(
+	gboolean     certs,
+	gboolean     status_fails,
+	const gchar *config
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	Outcome outcome = { 0 };
+
+	fake_start(context);
+	fake.certs = certs;
+	fake.status_fails = status_fails;
+	g_free(fake.config);
+	fake.config = g_strdup(config);
+	serve(context, TRUE, &outcome);
+	g_assert_false(outcome.ok);
+	g_assert_error(outcome.error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(outcome.error->message, "Funnel"));
+	g_assert_true(outcome.changed);
+	g_assert_null(strstr(fake.config, TARGET));
+	fake_stop();
+	outcome_clear(&outcome);
+}
+
+static void
+test_blocked_takedown(
+	void
+){
+	const gchar *on = "{" SERVED_AT(HOST) ",\"AllowFunnel\":{\"" HOST
+	                  ":47443\":true}}";
+
+	check_blocked_takedown(FALSE, FALSE, on);
+	check_blocked_takedown(TRUE, TRUE, on);
+}
+
+/* Nothing funnelled: the first reason is reported and nothing is touched. */
+static void
+test_blocked_keeps_reason(
+	void
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	Outcome outcome = { 0 };
+
+	fake_start(context);
+	g_free(fake.config);
+	fake.config = g_strdup("{" SERVED_AT(HOST) "}");
+	fake.certs = FALSE;
+	serve(context, TRUE, &outcome);
+	g_assert_error(outcome.error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED);
+	g_assert_cmpuint(fake.posts, ==, 0);
+
+	fake.status_fails = TRUE;
+	serve(context, TRUE, &outcome);
+	g_assert_error(outcome.error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+	g_assert_cmpuint(fake.posts, ==, 0);
+
+	fake_stop();
+	outcome_clear(&outcome);
+}
+
+/* Another machine's Funnel is not in this one's configuration. */
+static void
+test_public_other_machine(
+	void
+){
+	check_public_refused("https://other.example-tailnet.ts.net:47443", NULL,
+	                     FALSE, "error");
+}
+
+/* A config nobody can read says a handler of ours may still be up. */
+static void
+test_unchecked_handler_said(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *state = NULL;
+
+	daemon_setup(&fixture, NULL);
+	json_node_unref(ask(&fixture, "broker.serve", "{\"enabled\":true}"));
+	state = settled_state(&fixture, NULL);
+	g_assert_cmpstr(state, ==, "on");
+	g_free(fake.config);
+	fake.config = g_strdup("{ not json");
+	json_node_unref(ask(&fixture, "broker.serve", NULL));
+	g_free(state);
+	state = settled_state(&fixture, NULL);
+	g_assert_cmpstr(state, ==, "error");
+	g_assert_nonnull(strstr(fixture.daemon->broker_serve_detail, "unchecked"));
+	g_assert_true(handler_recorded(&fixture));
+	daemon_teardown(&fixture);
+}
+
+/* The bound on how long a Funnel somebody turns on goes unnoticed. */
+static void
+test_recheck_is_seconds(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *state = NULL;
+	gint64 ready;
+
+	daemon_setup(&fixture, NULL);
+	json_node_unref(ask(&fixture, "broker.serve", "{\"enabled\":true}"));
+	state = settled_state(&fixture, NULL);
+	g_assert_nonnull(fixture.daemon->broker_serve_recheck);
+	ready = g_source_get_ready_time(fixture.daemon->broker_serve_recheck);
+	g_assert_cmpint(ready, >, 0);
+	g_assert_cmpint(ready - g_get_monotonic_time(), <=,
+	                6 * G_USEC_PER_SEC);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The gateway restarts exactly when what it was told is no longer what it
+ * should be told -- judged by what it was told, never by the stored file,
+ * which under a reloaded config already reads as nothing.
+ */
+static void
+check_restart(
+	const gchar *told,
+	gboolean     reload,
+	gboolean     restarts
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *state = NULL;
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	daemon_setup_with(&fixture, "  public_url: \"https://" HOST ":47443\"\n",
+	                  NULL, FALSE);
+	state = settled_state(&fixture, NULL);
+	g_assert_cmpstr(state, ==, "on");
+
+	/* the fixture's broker fails for want of a podman; let it */
+	while (clawt_broker_get_state(fixture.daemon->broker) !=
+	       CLAWT_BROKER_STATE_ERROR) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+
+	clawt_broker_test_set_running(fixture.daemon->broker, told);
+	g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), ==,
+	                CLAWT_BROKER_STATE_RUNNING);
+
+	if (reload) {
+		/* edited to a name Funnel is on for, which is then refused */
+		g_free(fake.config);
+		fake.config = g_strdup("{\"AllowFunnel\":{\"" HOST ":8443\":true}}");
+		g_assert_true(clawt_config_set_string(
+			fixture.daemon->config, "broker.public_url",
+			"https://" HOST ":8443"));
+	}
+
+	json_node_unref(ask(&fixture, "broker.serve", NULL));
+	g_free(state);
+	state = settled_state(&fixture, NULL);
+	g_assert_cmpstr(state, ==, reload ? "refused" : "on");
+
+	if (restarts)
+		g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), !=,
+		                CLAWT_BROKER_STATE_RUNNING);
+	else
+		g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), ==,
+		                CLAWT_BROKER_STATE_RUNNING);
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_restart(
+	void
+){
+	/* told what it should be told: left alone */
+	check_restart("https://" HOST ":47443", FALSE, FALSE);
+
+	/* told its loopback URLs, and now there is one: restarted */
+	check_restart(NULL, FALSE, TRUE);
+
+	/* told a URL that is now refused: restarted without it */
+	check_restart("https://" HOST ":47443", TRUE, TRUE);
+}
+
+/* A client waiting on broker.serve is answered when the daemon stops. */
+static void
+test_waiting_answered(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *line = NULL;
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new("broker.serve", "w1");
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	gchar reply[8192] = { 0 };
+	gsize got = 0;
+
+	daemon_setup(&fixture, NULL);
+	fake.stall = TRUE;
+	path = g_build_filename(fixture.dir, "d.sock", NULL);
+	address = g_unix_socket_address_new(path);
+	connection = g_socket_client_connect(
+		client, G_SOCKET_CONNECTABLE(address), NULL, &error);
+	g_assert_no_error(error);
+	g_socket_set_timeout(g_socket_connection_get_socket(connection), 5);
+
+	{
+		g_autoptr(JsonParser) parser = json_parser_new();
+
+		g_assert_true(json_parser_load_from_data(
+			parser, "{\"enabled\":true}", -1, NULL));
+		clawt_ipc_frame_set_payload(
+			frame, json_node_copy(json_parser_get_root(parser)));
+		line = clawt_ipc_frame_to_line(frame);
+	}
+
+	g_assert_true(g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(connection)), line,
+		strlen(line), NULL, NULL, &error));
+	g_assert_no_error(error);
+	g_main_context_push_thread_default(fixture.context);
+
+	while (fixture.daemon->broker_serve_waiting == NULL ||
+	       fake.stalled->len == 0) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+
+	g_main_context_pop_thread_default(fixture.context);
+	g_assert_cmpuint(fixture.daemon->broker_serve_waiting->len, ==, 1);
+	clawt_daemon_stop(fixture.daemon);
+
+	for (;;) {
+		gssize n = g_input_stream_read(
+			g_io_stream_get_input_stream(G_IO_STREAM(connection)),
+			reply + got, sizeof(reply) - 1 - got, NULL, NULL);
+
+		if (n <= 0)
+			break;
+
+		got += n;
+	}
+
+	g_assert_nonnull(strstr(reply, "w1"));
+	g_assert_nonnull(strstr(reply, "stopping"));
+	g_assert_null(fixture.daemon->broker_serve_recheck);
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -1171,6 +1456,13 @@ main(
 	g_test_add_func("/tailscale-serve/take-back/forbidden", test_take_back_forbidden);
 	g_test_add_func("/tailscale-serve/take-back/refused", test_take_back_refused);
 	g_test_add_func("/tailscale-serve/take-back/missing", test_take_back_missing);
+	g_test_add_func("/tailscale-serve/blocked/takedown", test_blocked_takedown);
+	g_test_add_func("/tailscale-serve/blocked/keeps-reason", test_blocked_keeps_reason);
+	g_test_add_func("/tailscale-serve/public/other-machine", test_public_other_machine);
+	g_test_add_func("/tailscale-serve/daemon/unchecked-said", test_unchecked_handler_said);
+	g_test_add_func("/tailscale-serve/daemon/recheck-seconds", test_recheck_is_seconds);
+	g_test_add_func("/tailscale-serve/daemon/restart", test_restart);
+	g_test_add_func("/tailscale-serve/daemon/waiting-answered", test_waiting_answered);
 
 	return g_test_run();
 }

@@ -118,10 +118,48 @@ clawt_daemon_broker_sync(
 		clawt_broker_start(self->broker);
 }
 
+/*
+ * No more rechecks, and everybody waiting on one is told.  A pending
+ * freed without its reply leaves the client waiting out its timeout, and
+ * holds its connection for ever.
+ */
+static void
+clawt_daemon_broker_serve_teardown(
+	ClawtDaemon *self
+){
+	g_autoptr(GPtrArray) waiting =
+		g_steal_pointer(&self->broker_serve_waiting);
+	guint i;
+
+	/* a cancelled job's callback touches nothing but its own memory */
+	if (self->broker_serve_cancel != NULL)
+		g_cancellable_cancel(self->broker_serve_cancel);
+
+	g_clear_object(&self->broker_serve_cancel);
+	self->broker_serve_busy = FALSE;
+	self->broker_serve_again = FALSE;
+
+	if (self->broker_serve_recheck != NULL) {
+		g_source_destroy(self->broker_serve_recheck);
+		g_clear_pointer(&self->broker_serve_recheck, g_source_unref);
+	}
+
+	for (i = 0; waiting != NULL && i < waiting->len; i++) {
+		ClawtIpcPending *pending = g_ptr_array_index(waiting, i);
+
+		clawt_ipc_pending_respond(pending, clawt_ipc_error_new(
+			clawt_ipc_pending_get_request(pending),
+			CLAWT_ERROR_NOT_CONNECTED,
+			"the daemon is stopping; ask again once it is back"));
+	}
+}
+
 void
 clawt_daemon_broker_stop(
 	ClawtDaemon *self
 ){
+	clawt_daemon_broker_serve_teardown(self);
+
 	if (self->broker == NULL)
 		return;
 
@@ -132,17 +170,7 @@ void
 clawt_daemon_broker_release(
 	ClawtDaemon *self
 ){
-	if (self->broker_serve_cancel != NULL)
-		g_cancellable_cancel(self->broker_serve_cancel);
-
-	g_clear_object(&self->broker_serve_cancel);
-
-	if (self->broker_serve_recheck != NULL) {
-		g_source_destroy(self->broker_serve_recheck);
-		g_clear_pointer(&self->broker_serve_recheck, g_source_unref);
-	}
-
-	g_clear_pointer(&self->broker_serve_waiting, g_ptr_array_unref);
+	clawt_daemon_broker_serve_teardown(self);
 	g_clear_pointer(&self->broker_serve_state, g_free);
 	g_clear_pointer(&self->broker_serve_detail, g_free);
 
@@ -188,7 +216,11 @@ clawt_daemon_broker_refuse_managed(
 
 /* ── broker.serve: the dashboard on the tailnet, over https ── */
 
-#define SERVE_RECHECK_SECONDS (60)
+/*
+ * How long a Funnel turned on for the port can go unnoticed.  Three small
+ * requests over a unix socket, so it is often.
+ */
+#define SERVE_RECHECK_SECONDS (5)
 #define SERVE_HANDLER_FILE "serve-handler"
 
 static JsonNode *status_reply(ClawtDaemon *self, JsonNode *request);
@@ -255,12 +287,19 @@ handler_write(
 ){
 	g_autofree gchar *path = handler_path(self);
 	g_autofree gchar *dir = clawt_broker_dir(self->state_dir);
+	g_autofree gchar *kept = NULL;
 	g_autoptr(GError) error = NULL;
+	guint kept_port = 0;
 
 	if (target == NULL) {
 		g_unlink(path);
 		return;
 	}
+
+	/* every recheck comes here: written, and synced, only when it moved */
+	if (handler_read(self, &kept_port, &kept) && kept_port == port &&
+	    g_strcmp0(kept, target) == 0)
+		return;
 
 	{
 		g_autofree gchar *text = g_strdup_printf("%u %s\n", port, target);
@@ -383,7 +422,7 @@ serve_done(
 	}
 
 	/*
-	 * Rechecked once a minute while it is asked for: Funnel can be
+	 * Rechecked every few seconds while it is asked for: Funnel can be
 	 * turned on for the port at any time by anybody with the CLI, and a
 	 * dashboard on the internet must not wait for the next restart.
 	 */
@@ -576,14 +615,14 @@ on_served(
 	if (!job->enable) {
 		/*
 		 * Not taken back, whatever the reason: the handler may still be
-		 * there, so its record is kept and the minute timer tries again.
+		 * there, so its record is kept and the recheck timer tries again.
 		 * Not at once -- a tailscaled that is down refuses instantly, and
 		 * that was a loop with no delay in it.
 		 */
 		if (!ok) {
 			g_autofree gchar *detail = g_strdup_printf(
 				"the handler on port %u is still in tailscaled and could "
-				"not be taken back; trying again every minute: %s",
+				"not be taken back; trying again every few seconds: %s",
 				job->port, error->message);
 
 			if (!clawt_config_get_boolean(self->config, "broker.serve") ||
@@ -608,6 +647,23 @@ on_served(
 		/* a Funnel refusal took our handler down before it was reported */
 		if (changed)
 			handler_write(self, 0, NULL);
+
+		/*
+		 * Failed before Funnel could be judged, with a handler of ours
+		 * recorded: it may be up, and nobody has looked.  Said, since
+		 * nothing can be taken down that cannot be read.
+		 */
+		{
+			g_autofree gchar *kept = NULL;
+			guint kept_port = 0;
+
+			if (handler_read(self, &kept_port, &kept) &&
+			    !(g_error_matches(error, CLAWT_ERROR,
+			                      CLAWT_ERROR_PERMISSION_DENIED) &&
+			      strstr(error->message, "Funnel") != NULL))
+				g_prefix_error(&error, "the handler on port %u may still be "
+				               "served, unchecked for Funnel: ", kept_port);
+		}
 
 		serve_failed(self, error);
 		serve_job_free(job);
@@ -697,7 +753,7 @@ serve_reconcile(
 
 	if (serve) {
 		/*
-		 * Pending only on the way in: the minute recheck of a settled
+		 * Pending only on the way in: the recheck of a settled
 		 * state must not flip it through pending and announce it again.
 		 */
 		if (self->broker_serve_state == NULL ||

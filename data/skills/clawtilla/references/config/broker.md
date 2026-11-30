@@ -129,7 +129,7 @@ it as an OAuth redirect, which they refuse for plain http. AnythingMCP
 is told the URL (its SERVER_URL, FRONTEND_URL and CORS origins), so
 the sign-ins it starts come back to it. Funnel is never turned on: a
 port Funnel is on for is refused, and if somebody turns it on later
-the daemon takes the handler down within a minute and says why.
+the daemon takes the handler down within seconds and says why.
 
 Needs HTTPS certificates enabled for the tailnet (admin console, DNS
 page) and the daemon's user as tailscaled's operator (`sudo tailscale
@@ -148,7 +148,9 @@ The tailnet HTTPS port broker.serve uses.
 Not 443 by default, so it never shares a port another Serve or a
 Funnel already holds: Funnel is per port, and a dashboard on a
 funnelled port would be on the internet. A port already serving
-something else is refused rather than taken over.
+something else is refused rather than taken over. Tailscale's own
+policy lets Funnel use only 443, 8443 and 10000 unless it was changed,
+so any other port here cannot be put on the internet by it.
 
 ### `broker.public_url`
 
@@ -161,9 +163,10 @@ proxy yourself instead of broker.serve.
 
 An https URL, or http on loopback or a tailnet address. Used exactly
 as written: AnythingMCP builds its OAuth redirects and links from it
-and every client opens it. One on this machine's own Tailscale Serve
-is checked the same way broker.serve is, and refused while Funnel is
-on for it. Overrides broker.serve's URL when both are set.
+and every client opens it. A ts.net name has to be this machine's:
+it is checked for Funnel the same way broker.serve is and refused
+while Funnel is on, and another machine's cannot be checked from
+here. Overrides broker.serve's URL when both are set.
 
 ### `broker.port`
 

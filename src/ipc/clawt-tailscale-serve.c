@@ -19,6 +19,9 @@
 #include <string.h>
 
 #define LOCALAPI_TIMEOUT_SECONDS (10)
+
+/* without the peers: nothing here reads them, and it is asked often */
+#define STATUS_PATH "/localapi/v0/status?peers=false"
 #define LOCALAPI_HOST "http://local-tailscaled.sock"
 
 /* ── The configuration, as data ───────────────────────────────────── */
@@ -214,6 +217,44 @@ port_has_other_web(
 			return TRUE;
 
 	return FALSE;
+}
+
+static const gchar *handler_proxy(JsonObject *handlers, const gchar *path);
+
+/*
+ * The name a handler of ours is under on @port, for when tailscaled would
+ * not say which name this machine has.
+ */
+static gchar *
+find_host(
+	const gchar *config,
+	guint        port,
+	const gchar *target
+){
+	g_autofree gchar *suffix = g_strdup_printf(":%u", port);
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(JsonNode) root = parse_config(parser, config, NULL);
+	g_autoptr(GList) names = NULL;
+	JsonObject *web;
+	GList *l;
+
+	if (root == NULL)
+		return NULL;
+
+	web = member_object(json_node_get_object(root), "Web", FALSE);
+	names = (web != NULL) ? json_object_get_members(web) : NULL;
+
+	for (l = names; l != NULL; l = l->next) {
+		const gchar *name = l->data;
+		JsonObject *entry = member_object(web, name, FALSE);
+
+		if (entry != NULL && g_str_has_suffix(name, suffix) &&
+		    g_strcmp0(handler_proxy(member_object(entry, "Handlers", FALSE),
+		                            "/"), target) == 0)
+			return g_strndup(name, strlen(name) - strlen(suffix));
+	}
+
+	return NULL;
 }
 
 static const gchar *
@@ -436,6 +477,14 @@ typedef struct {
 
 	/* set when ENSURE found Funnel on a handler of ours and took it down */
 	GError       *refusal;
+
+	/*
+	 * set when ENSURE cannot be done whatever the configuration says: no
+	 * certificate, or a status that could not be read.  Kept while the
+	 * configuration is still read, for a handler of ours on a funnelled
+	 * port has to come down whether or not a new one could go up.
+	 */
+	GError       *blocked;
 } ServeJob;
 
 static void
@@ -451,6 +500,7 @@ serve_job_free(
 	g_free(job->config);
 	g_free(job->url);
 	g_clear_error(&job->refusal);
+	g_clear_error(&job->blocked);
 	g_free(job);
 }
 
@@ -563,9 +613,12 @@ body_text(
 ){
 	gsize length = 0;
 	const gchar *data = g_bytes_get_data(body, &length);
-	gchar *text = g_strstrip(g_strndup(data, MIN(length, 300)));
 
-	return text;
+	/* an empty body has no data at all, not an empty string */
+	if (data == NULL)
+		return g_strdup("no reason given");
+
+	return g_strstrip(g_strndup(data, MIN(length, 300)));
 }
 
 static void
@@ -686,7 +739,16 @@ on_config_read(
 	data = g_bytes_get_data(body, &length);
 	g_free(job->config);
 	job->config = g_strndup(data, length);
-	job->funnel = clawt_tailscale_serve_config_funnels(job->config,
+
+	if (job->blocked != NULL && job->host == NULL) {
+		job->host = find_host(job->config, job->port, job->target);
+
+		if (job->host != NULL)
+			job->host_port = g_strdup_printf("%s:%u", job->host, job->port);
+	}
+
+	job->funnel = job->host_port != NULL &&
+	              clawt_tailscale_serve_config_funnels(job->config,
 	                                                   job->host_port);
 
 	/* unreadable is an error, never an answer */
@@ -706,6 +768,13 @@ on_config_read(
 
 	if (job->op == OP_CHECK) {
 		finish_ok(task);
+		return;
+	}
+
+	/* Nothing can go up, and nothing of ours is on the internet. */
+	if (job->blocked != NULL && !job->funnel) {
+		g_task_return_error(task, g_steal_pointer(&job->blocked));
+		g_object_unref(task);
 		return;
 	}
 
@@ -763,6 +832,54 @@ read_config(
 	send(task, "GET", "/localapi/v0/serve-config", NULL, on_config_read);
 }
 
+/*
+ * Whether @host is a name this machine answers to: its MagicDNS name, or
+ * another it can get a certificate for.
+ */
+static gboolean
+status_names(
+	const gchar  *body,
+	gssize        length,
+	const gchar  *host,
+	GError      **error
+){
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *name = clawt_tailscale_dns_name_from_status(
+		body, length, error);
+	JsonNode *domains;
+	guint i;
+
+	if (name == NULL)
+		return FALSE;
+
+	if (g_ascii_strcasecmp(name, host) == 0)
+		return TRUE;
+
+	if (!json_parser_load_from_data(parser, body, length, error))
+		return FALSE;
+
+	domains = json_object_get_member(
+		json_node_get_object(json_parser_get_root(parser)), "CertDomains");
+
+	if (domains != NULL && JSON_NODE_HOLDS_ARRAY(domains)) {
+		JsonArray *array = json_node_get_array(domains);
+
+		for (i = 0; i < json_array_get_length(array); i++) {
+			const gchar *domain = json_array_get_string_element(array, i);
+
+			if (domain != NULL && g_ascii_strcasecmp(domain, host) == 0)
+				return TRUE;
+		}
+	}
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+	            "%s is not this machine (%s), and whether Funnel is on there "
+	            "cannot be checked from here; name this machine, or a "
+	            "domain of your own", host, name);
+
+	return FALSE;
+}
+
 static void
 on_status(
 	GObject      *source,
@@ -783,11 +900,48 @@ on_status(
 		return;
 
 	if (!SOUP_STATUS_IS_SUCCESSFUL(status)) {
-		fail_status(task, status, body, "read its status");
+		if (job->op != OP_ENSURE) {
+			fail_status(task, status, body, "read its status");
+			return;
+		}
+
+		{
+			g_autofree gchar *text = body_text(body);
+
+			job->blocked = g_error_new(
+				CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				"tailscaled answered %u to read its status: %s", status,
+				text);
+		}
+
+		read_config(task);
 		return;
 	}
 
 	data = g_bytes_get_data(body, &length);
+
+	if (data == NULL)
+		data = "";
+
+	/*
+	 * A check is of this machine's own configuration, so a name that is
+	 * another machine's has no answer here -- and "not funnelled" read
+	 * out of the wrong machine's configuration is not one.
+	 */
+	if (job->op == OP_CHECK) {
+		gchar *colon = strrchr(job->host_port, ':');
+		g_autofree gchar *host = g_strndup(
+			job->host_port, (gsize)(colon - job->host_port));
+
+		if (!status_names(data, (gssize)length, host, &error)) {
+			g_task_return_error(task, g_steal_pointer(&error));
+			g_object_unref(task);
+			return;
+		}
+
+		read_config(task);
+		return;
+	}
 
 	/*
 	 * Enabling needs a certificate for the name; taking ours back needs
@@ -796,19 +950,24 @@ on_status(
 	 */
 	if (job->op == OP_ENSURE)
 		job->host = clawt_tailscale_cert_name_from_status(
-			data, (gssize)length, &error);
-	else
-		job->host = clawt_tailscale_dns_name_from_status(
-			data, (gssize)length, &error);
+			data, (gssize)length, &job->blocked);
 
-	if (job->host == NULL) {
+	if (job->host == NULL)
+		job->host = clawt_tailscale_dns_name_from_status(
+			data, (gssize)length,
+			job->op == OP_ENSURE ? NULL : &error);
+
+	if (job->host == NULL && job->op != OP_ENSURE) {
 		g_task_return_error(task, g_steal_pointer(&error));
 		g_object_unref(task);
 		return;
 	}
 
-	job->host_port = g_strdup_printf("%s:%u", job->host, job->port);
-	job->url = clawt_tailscale_serve_url(job->host, job->port);
+	if (job->host != NULL) {
+		job->host_port = g_strdup_printf("%s:%u", job->host, job->port);
+		job->url = clawt_tailscale_serve_url(job->host, job->port);
+	}
+
 	read_config(task);
 }
 
@@ -894,7 +1053,7 @@ clawt_tailscale_serve_async(
 	if (job_missing(task))
 		return;
 
-	send(task, "GET", "/localapi/v0/status", NULL, on_status);
+	send(task, "GET", STATUS_PATH, NULL, on_status);
 }
 
 gboolean
@@ -945,7 +1104,7 @@ clawt_tailscale_funnel_check_async(
 	if (job_missing(task))
 		return;
 
-	read_config(task);
+	send(task, "GET", STATUS_PATH, NULL, on_status);
 }
 
 gboolean

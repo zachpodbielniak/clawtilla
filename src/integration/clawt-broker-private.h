@@ -51,4 +51,16 @@ void clawt_broker_test_handle_exit(ClawtBroker           *self,
  */
 void clawt_broker_test_set_tailnet_address(const gchar *address);
 
+/**
+ * clawt_broker_test_set_running: (skip)
+ * @self: a #ClawtBroker
+ * @public_url: (nullable): the URL its containers are to have been told
+ *
+ * Test only.  Makes @self claim to be running, told @public_url, with no
+ * podman involved, so the decision to restart it can be tested: a restart
+ * takes it out of that state at once, whatever becomes of the containers.
+ */
+void clawt_broker_test_set_running(ClawtBroker *self,
+                                   const gchar *public_url);
+
 G_END_DECLS
