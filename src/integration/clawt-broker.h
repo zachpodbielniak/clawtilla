@@ -730,6 +730,19 @@ void clawt_broker_stop_sync(ClawtBroker *self);
 ClawtBrokerState clawt_broker_get_state(ClawtBroker *self);
 
 /**
+ * clawt_broker_get_public_url:
+ * @self: a #ClawtBroker
+ *
+ * The https origin the containers were last made with -- what the
+ * running gateway was told, which is what a change to the stored URL has
+ * to be compared with: the stored file read under a config that has
+ * since changed no longer says.
+ *
+ * Returns: (transfer none) (nullable): the origin, or %NULL
+ */
+const gchar *clawt_broker_get_public_url(ClawtBroker *self);
+
+/**
  * clawt_broker_get_detail:
  * @self: a #ClawtBroker
  *

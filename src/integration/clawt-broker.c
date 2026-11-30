@@ -3522,6 +3522,15 @@ clawt_broker_set_config(
 		set_state(self, CLAWT_BROKER_STATE_STOPPED, NULL);
 }
 
+const gchar *
+clawt_broker_get_public_url(
+	ClawtBroker *self
+){
+	g_return_val_if_fail(CLAWT_IS_BROKER(self), NULL);
+
+	return self->public_url;
+}
+
 ClawtBrokerState
 clawt_broker_get_state(
 	ClawtBroker *self

@@ -306,7 +306,6 @@ serve_apply_url(
 	const gchar *url
 ){
 	g_autofree gchar *dir = clawt_broker_dir(self->state_dir);
-	g_autofree gchar *before = clawt_broker_public_url(self->config, dir);
 	g_autofree gchar *after = NULL;
 	g_autoptr(GError) error = NULL;
 	ClawtBrokerState state;
@@ -318,7 +317,14 @@ serve_apply_url(
 
 	after = clawt_broker_public_url(self->config, dir);
 
-	if (g_strcmp0(before, after) == 0 || self->broker == NULL)
+	/*
+	 * Compared with what the running containers were told, never with the
+	 * file read again: after a reload that changed broker.public_url the
+	 * old file already reads as nothing, so the gateway kept a URL that
+	 * had just been refused for Funnel.  Found by running it.
+	 */
+	if (self->broker == NULL ||
+	    g_strcmp0(clawt_broker_get_public_url(self->broker), after) == 0)
 		return;
 
 	state = clawt_broker_get_state(self->broker);
@@ -659,7 +665,12 @@ serve_reconcile(
 	}
 
 	if (serve) {
-		if (g_strcmp0(self->broker_serve_state, "on") != 0)
+		/*
+		 * Pending only on the way in: the minute recheck of a settled
+		 * state must not flip it through pending and announce it again.
+		 */
+		if (self->broker_serve_state == NULL ||
+		    g_strcmp0(self->broker_serve_state, "off") == 0)
 			serve_set_state(self, "pending", NULL);
 
 		serve_start_job(self, TRUE, port, target);
