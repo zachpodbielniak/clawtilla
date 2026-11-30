@@ -1133,6 +1133,8 @@ Some of this differs from the upstream compose files, on purpose and from runnin
 
 =broker.image= and =broker.database_image= are refused without a tag or tagged ~latest~: an upgrade of the thing holding every SaaS credential should be an edit somebody made.  A digest is accepted.
 
+*Register first.* Register AnythingMCP's admin account as soon as the broker first runs: the first person to open the dashboard and register becomes its administrator, and by default that is anybody on the tailnet. Set =broker.tailscale: false= (and leave =broker.serve= off) until you have, or restrict the ports with a tailnet policy grant.
+
 *** The dashboard over HTTPS on the tailnet
 
 The tailnet address above makes the dashboard /open/ from a laptop, but plain http on an IP is not something a SaaS app will redirect to: Google, Microsoft and most others refuse an OAuth redirect URI that is not https unless it is localhost.  So with only the loopback and tailnet URLs, AnythingMCP builds its sign-ins on =127.0.0.1= and they work only from a browser on the daemon's machine.
@@ -1143,7 +1145,7 @@ The tailnet address above makes the dashboard /open/ from a laptop, but plain ht
 - *Every client opens it.*  ~broker.status~ carries =public_url=, and the GTK, web and lrg clients and ~clawtilla broker open~ open it before the tailnet address and loopback (~clawt_broker_status_open_url()~).  The daemon does the work on its own machine, so a client on a laptop -- connected over the tailnet, or through the web client -- sets it up with the same switch and opens the right URL in its own browser.
 - *Turning it on or off restarts the broker*, since the URLs are the gateway's environment.  It is set up before the gateway is told the URL, so the gateway never names an address that does not answer.
 
-*Tailnet only, never Funnel.*  Serve answers only on tailscaled's WireGuard interface, from devices enrolled in the tailnet.  Funnel is the separate switch that publishes a port to the internet, and clawtilla never sets it.  It also refuses to serve on a port Funnel is on for (Funnel is per port, which is why the default is not 443), and it rechecks once a minute: if somebody turns Funnel on for the dashboard's port, the daemon takes its handler down, stops telling the gateway the URL, restarts it on loopback, and the status says =refused= and why.  A dashboard holding every SaaS token on the public internet is the failure this exists to prevent.  For more than the tailnet's own boundary, a grant in the tailnet policy file can restrict the machine's https port to your own user or devices.  One thing is public by design: the certificate is in the Certificate Transparency logs, so the machine's ~ts.net~ name is known, though nothing outside the tailnet can reach it.
+*Tailnet only, never Funnel.*  Serve answers only on tailscaled's WireGuard interface, from devices enrolled in the tailnet.  Funnel is the separate switch that publishes a port to the internet, and clawtilla never sets it.  It also refuses to serve on a port Funnel is on for (Funnel is per port, which is why the default is not 443), and it rechecks once a minute, in ~tailscale funnel~'s foreground sessions as well. An answer it cannot read, or none, is never taken as /off/: a =public_url= on a ~ts.net~ name is not used until tailscaled has said so, which means such a name has to be this machine's. If somebody turns Funnel on for the dashboard's port, the daemon takes its handler down, stops telling the gateway the URL, restarts it on loopback, and the status says =refused= and why.  A dashboard holding every SaaS token on the public internet is the failure this exists to prevent.  For more than the tailnet's own boundary, a grant in the tailnet policy file can restrict the machine's https port to your own user or devices.  One thing is public by design: the certificate is in the Certificate Transparency logs, so the machine's ~ts.net~ name is known, though nothing outside the tailnet can reach it.
 
 *Two one-time steps nothing here can take*, which the status names when they are missing:
 
@@ -1161,7 +1163,7 @@ Everything else is one switch -- ~clawtilla broker serve on~, or /Serve over HTT
 | ~off~      | not asked for; sign-ins work from the daemon's machine only |
 | ~pending~  | being set up |
 | ~on~       | served at =url=, and the gateway is told it |
-| ~error~    | not served: no certificate, not the operator, the port is taken, or tailscaled did not answer (the URL is kept while tailscaled is merely down) |
+| ~error~    | not served, or a handler that could not be taken back (its record is kept and it is retried every minute): no certificate, not the operator, the port is taken, or tailscaled did not answer (the URL is kept while tailscaled is merely down) |
 | ~refused~  | Funnel is on for the port; the handler was taken down |
 
 *** One gateway server per agent or team

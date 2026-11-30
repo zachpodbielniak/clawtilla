@@ -3955,7 +3955,9 @@ remote podman has no such address. Without Tailscale the gateway
 stays on loopback alone. The address is read when the containers are
 made, so a tailnet that comes up later is published at the next
 `clawtilla broker restart`. The tailnet is a device somebody enrolled,
-but the dashboard's sign-in is still what guards it there.
+but the dashboard's sign-in is still what guards it there -- and
+AnythingMCP's first person to register is its administrator, so
+register as soon as it runs, or leave this off until you have.
 
 *** =broker.serve=
 

@@ -2867,7 +2867,9 @@ static const ClawtSchemaEntry schema[] = {
   "stays on loopback alone. The address is read when the containers are\n"
   "made, so a tailnet that comes up later is published at the next\n"
   "`clawtilla broker restart`. The tailnet is a device somebody enrolled,\n"
-  "but the dashboard's sign-in is still what guards it there.", "0.79.1" },
+  "but the dashboard's sign-in is still what guards it there -- and\n"
+  "AnythingMCP's first person to register is its administrator, so\n"
+  "register as soon as it runs, or leave this off until you have.", "0.79.1" },
 
 { "broker.serve", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "false", NULL,

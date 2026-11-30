@@ -594,9 +594,11 @@ typedef struct {
 } DaemonFixture;
 
 static void
-daemon_setup(
+daemon_setup_with(
 	DaemonFixture *fixture,
-	const gchar   *broker
+	const gchar   *broker,
+	const gchar   *config,
+	gboolean       down
 ){
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *path = NULL;
@@ -606,6 +608,15 @@ daemon_setup(
 	fixture->state = g_build_filename(fixture->dir, "state", NULL);
 	fixture->context = g_main_context_new();
 	fake_start(fixture->context);
+
+	if (config != NULL) {
+		g_free(fake.config);
+		fake.config = g_strdup(config);
+	}
+
+	if (down)
+		soup_server_disconnect(fake.server);
+
 	path = g_build_filename(fixture->dir, "config.yaml", NULL);
 
 	/* a podman that is not there: the broker fails inside the fixture */
@@ -627,6 +638,14 @@ daemon_setup(
 	fixture->daemon = clawt_daemon_new(path, fixture->context);
 	clawt_daemon_start(fixture->daemon, &error);
 	g_assert_no_error(error);
+}
+
+static void
+daemon_setup(
+	DaemonFixture *fixture,
+	const gchar   *broker
+){
+	daemon_setup_with(fixture, broker, NULL, FALSE);
 }
 
 static void
@@ -913,6 +932,212 @@ test_client_rules(
 	                "http://127.0.0.1:47300");
 }
 
+/* ── 0.80.2: everything that is not a plain "no" is not a "no" ────── */
+
+#define FUNNEL_ON "{\"AllowFunnel\":{\"" HOST ":47443\":true}}"
+
+static void
+test_funnel_fails_closed(
+	void
+){
+	const gchar *hp = HOST ":47443";
+
+	g_assert_false(clawt_tailscale_serve_config_funnels("{}", hp));
+	g_assert_false(clawt_tailscale_serve_config_funnels(
+		"{\"AllowFunnel\":{\"" HOST ":47443\":false}}", hp));
+	g_assert_false(clawt_tailscale_serve_config_funnels(
+		"{\"AllowFunnel\":{\"" HOST ":443\":true}}", hp));
+	g_assert_true(clawt_tailscale_serve_config_funnels("{ not json", hp));
+	g_assert_true(clawt_tailscale_serve_config_funnels("[]", hp));
+	g_assert_true(clawt_tailscale_serve_config_funnels(
+		"{\"AllowFunnel\":\"what\"}", hp));
+	g_assert_true(clawt_tailscale_serve_config_funnels(
+		"{\"AllowFunnel\":{\"" HOST ":47443\":\"yes\"}}", hp));
+}
+
+/* `tailscale funnel PORT` without --bg keeps its flag in a session. */
+static void
+test_funnel_foreground(
+	void
+){
+	const gchar *config = "{\"Foreground\":{\"s1\":" FUNNEL_ON "}}";
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *out = NULL;
+	gboolean changed = FALSE;
+
+	g_assert_true(clawt_tailscale_serve_config_funnels(config,
+	                                                   HOST ":47443"));
+	out = clawt_tailscale_serve_config_edit(config, HOST, 47443, TARGET, TRUE,
+	                                        &changed, &error);
+	g_assert_null(out);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+}
+
+static void
+test_check_unreadable(
+	void
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	Outcome outcome = { 0 };
+
+	fake_start(context);
+	g_free(fake.config);
+	fake.config = g_strdup("{ not json");
+	clawt_tailscale_funnel_check_async(context, HOST ":47443", NULL,
+	                                   on_checked, &outcome);
+	wait_for(context, &outcome);
+	g_assert_false(outcome.ok);
+	g_assert_nonnull(outcome.error);
+	fake_stop();
+	outcome_clear(&outcome);
+}
+
+/* The takedown itself refused: the error says it is still up. */
+static void
+test_takedown_refused(
+	void
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	Outcome outcome = { 0 };
+
+	fake_start(context);
+	g_free(fake.config);
+	fake.config = g_strdup(
+		"{\"TCP\":{\"47443\":{\"HTTPS\":true}},\"Web\":{\"" HOST
+		":47443\":{\"Handlers\":{\"/\":{\"Proxy\":\"" TARGET "\"}}}},"
+		"\"AllowFunnel\":{\"" HOST ":47443\":true}}");
+	fake.forbid_writes = TRUE;
+	serve(context, TRUE, &outcome);
+	g_assert_false(outcome.ok);
+	g_assert_false(outcome.changed);
+	g_assert_nonnull(strstr(outcome.error->message, "Funnel"));
+	g_assert_nonnull(strstr(outcome.error->message, "still"));
+	fake_stop();
+	outcome_clear(&outcome);
+}
+
+static void
+check_public_refused(
+	const gchar *public_url,
+	const gchar *config,
+	gboolean     down,
+	const gchar *expected
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *line = g_strdup_printf("  public_url: \"%s\"\n",
+	                                         public_url);
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *stored = NULL;
+
+	daemon_setup_with(&fixture, line, config, down);
+	state = settled_state(&fixture, NULL);
+	stored = stored_url(&fixture);
+	g_assert_cmpstr(state, ==, expected);
+	g_assert_null(stored);
+	daemon_teardown(&fixture);
+}
+
+static void
+test_public_tailscaled_down(
+	void
+){
+	check_public_refused("https://" HOST ":47443", NULL, TRUE, "error");
+}
+
+static void
+test_public_host_spellings(
+	void
+){
+	check_public_refused("https://FLEET.Example-Tailnet.TS.NET:47443",
+	                     FUNNEL_ON, FALSE, "refused");
+	check_public_refused("https://" HOST ".:47443", FUNNEL_ON, FALSE,
+	                     "refused");
+}
+
+static gboolean
+handler_recorded(
+	DaemonFixture *fixture
+){
+	g_autofree gchar *path = g_build_filename(fixture->state, "broker",
+	                                          "serve-handler", NULL);
+
+	return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+/*
+ * A take-back that fails, three ways: the record is kept, it says so, it
+ * waits for the minute timer rather than spinning, and it succeeds once
+ * tailscaled answers again.
+ */
+static void
+check_take_back(
+	gint how
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *after = NULL;
+	gint64 until;
+	guint started = 0;
+	gboolean was_busy = FALSE;
+
+	daemon_setup(&fixture, NULL);
+	json_node_unref(ask(&fixture, "broker.serve", "{\"enabled\":true}"));
+	state = settled_state(&fixture, NULL);
+	g_assert_cmpstr(state, ==, "on");
+	g_assert_true(handler_recorded(&fixture));
+
+	if (how == 0)
+		fake.forbid_writes = TRUE;
+	else if (how == 1)
+		soup_server_disconnect(fake.server);
+	else
+		g_assert_cmpint(g_unlink(fake.path), ==, 0);
+
+	json_node_unref(ask(&fixture, "broker.serve", "{\"enabled\":false}"));
+	until = g_get_monotonic_time() + 400 * 1000;
+	g_main_context_push_thread_default(fixture.context);
+
+	while (g_get_monotonic_time() < until) {
+		g_main_context_iteration(fixture.context, FALSE);
+
+		if (fixture.daemon->broker_serve_busy && !was_busy)
+			started++;
+
+		was_busy = fixture.daemon->broker_serve_busy;
+		g_usleep(500);
+	}
+
+	g_main_context_pop_thread_default(fixture.context);
+	g_assert_false(fixture.daemon->broker_serve_busy);
+	g_assert_cmpuint(started, <=, 1);
+	g_assert_true(handler_recorded(&fixture));
+	g_assert_nonnull(fixture.daemon->broker_serve_recheck);
+	g_assert_cmpstr(fixture.daemon->broker_serve_state, ==, "error");
+	g_assert_nonnull(strstr(fixture.daemon->broker_serve_detail, "still"));
+
+	{
+		g_autofree gchar *stored = stored_url(&fixture);
+
+		g_assert_null(stored);
+	}
+
+	if (how == 0) {
+		fake.forbid_writes = FALSE;
+		json_node_unref(ask(&fixture, "broker.serve", NULL));
+		after = settled_state(&fixture, NULL);
+		g_assert_cmpstr(after, ==, "off");
+		g_assert_false(handler_recorded(&fixture));
+		g_assert_null(strstr(fake.config, TARGET));
+		g_assert_null(fixture.daemon->broker_serve_recheck);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+static void test_take_back_forbidden(void) { check_take_back(0); }
+static void test_take_back_refused(void) { check_take_back(1); }
+static void test_take_back_missing(void) { check_take_back(2); }
+
 int
 main(
 	int   argc,
@@ -936,6 +1161,16 @@ main(
 	g_test_add_func("/tailscale-serve/daemon/serve", test_daemon_serve);
 	g_test_add_func("/tailscale-serve/daemon/takes-back-after-restart",
 	                test_daemon_takes_back_after_restart);
+
+	g_test_add_func("/tailscale-serve/funnel/fails-closed", test_funnel_fails_closed);
+	g_test_add_func("/tailscale-serve/funnel/foreground", test_funnel_foreground);
+	g_test_add_func("/tailscale-serve/funnel/unreadable", test_check_unreadable);
+	g_test_add_func("/tailscale-serve/funnel/takedown-refused", test_takedown_refused);
+	g_test_add_func("/tailscale-serve/public/tailscaled-down", test_public_tailscaled_down);
+	g_test_add_func("/tailscale-serve/public/host-spellings", test_public_host_spellings);
+	g_test_add_func("/tailscale-serve/take-back/forbidden", test_take_back_forbidden);
+	g_test_add_func("/tailscale-serve/take-back/refused", test_take_back_refused);
+	g_test_add_func("/tailscale-serve/take-back/missing", test_take_back_missing);
 
 	return g_test_run();
 }

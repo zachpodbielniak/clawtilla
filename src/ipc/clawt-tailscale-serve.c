@@ -107,6 +107,72 @@ parse_config(
 	return json_node_copy(root);
 }
 
+/*
+ * Whether one configuration funnels @host_port.  Only a missing entry or
+ * a plain false is "off": a shape this does not know is not a no.
+ */
+static gboolean
+flag_funnels(
+	JsonObject  *object,
+	const gchar *host_port
+){
+	JsonNode *node = json_object_get_member(object, "AllowFunnel");
+	JsonNode *flag;
+
+	if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+		return FALSE;
+
+	if (!JSON_NODE_HOLDS_OBJECT(node))
+		return TRUE;
+
+	flag = json_object_get_member(json_node_get_object(node), host_port);
+
+	if (flag == NULL || JSON_NODE_HOLDS_NULL(flag))
+		return FALSE;
+
+	if (!JSON_NODE_HOLDS_VALUE(flag) ||
+	    json_node_get_value_type(flag) != G_TYPE_BOOLEAN)
+		return TRUE;
+
+	return json_node_get_boolean(flag);
+}
+
+/*
+ * The whole configuration: `tailscale funnel PORT` without --bg runs in
+ * the foreground and keeps its flag in a session of its own.
+ */
+static gboolean
+object_funnels(
+	JsonObject  *object,
+	const gchar *host_port
+){
+	JsonNode *node = json_object_get_member(object, "Foreground");
+	g_autoptr(GList) sessions = NULL;
+	GList *l;
+
+	if (flag_funnels(object, host_port))
+		return TRUE;
+
+	if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+		return FALSE;
+
+	if (!JSON_NODE_HOLDS_OBJECT(node))
+		return TRUE;
+
+	sessions = json_object_get_values(json_node_get_object(node));
+
+	for (l = sessions; l != NULL; l = l->next) {
+		if (JSON_NODE_HOLDS_NULL((JsonNode *)l->data))
+			continue;
+
+		if (!JSON_NODE_HOLDS_OBJECT((JsonNode *)l->data) ||
+		    flag_funnels(json_node_get_object(l->data), host_port))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
 gboolean
 clawt_tailscale_serve_config_funnels(
 	const gchar *config,
@@ -115,16 +181,15 @@ clawt_tailscale_serve_config_funnels(
 	g_autoptr(JsonParser) parser = json_parser_new();
 	g_autoptr(JsonNode) root = NULL;
 
-	g_return_val_if_fail(host_port != NULL, FALSE);
+	g_return_val_if_fail(host_port != NULL, TRUE);
 
 	root = parse_config(parser, config, NULL);
 
+	/* unreadable is "it did not say", and only "it said no" is safe */
 	if (root == NULL)
-		return FALSE;
+		return TRUE;
 
-	return member_true(member_object(json_node_get_object(root),
-	                                 "AllowFunnel", FALSE),
-	                   host_port);
+	return object_funnels(json_node_get_object(root), host_port);
 }
 
 /* Whether any Web entry other than @except is on @port. */
@@ -215,7 +280,7 @@ clawt_tailscale_serve_config_edit(
 	if (add) {
 		g_autoptr(GList) paths = NULL;
 
-		if (member_true(funnel, host_port)) {
+		if (object_funnels(object, host_port)) {
 			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
 			            "Funnel is on for %s, which would put the "
 			            "dashboard on the public internet; turn it off "
@@ -434,6 +499,31 @@ send(
 		g_main_context_pop_thread_default(job->context);
 }
 
+/*
+ * A handler of ours on a funnelled port that could not be taken down is
+ * worse than the refusal alone, and has to say so: it is still public.
+ * TRUE when that is what happened, with the task finished.
+ */
+static gboolean
+takedown_failed(
+	GTask       *task,
+	const gchar *why
+){
+	ServeJob *job = g_task_get_task_data(task);
+
+	if (job->refusal == NULL)
+		return FALSE;
+
+	g_task_return_new_error(
+		task, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		"%s -- and the dashboard is STILL served there, because tailscaled "
+		"would not take it down (%s): it is still public until you turn "
+		"Funnel off", job->refusal->message, why);
+	g_object_unref(task);
+
+	return TRUE;
+}
+
 /* The reply's body, or the task finished with why there is none. */
 static GBytes *
 receive(
@@ -448,6 +538,9 @@ receive(
 	GBytes *body;
 
 	body = clawt_http_send_and_read_finish(job->session, result, &error);
+
+	if (body == NULL && takedown_failed(task, error->message))
+		return NULL;
 
 	if (body == NULL) {
 		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
@@ -483,6 +576,9 @@ fail_status(
 	const gchar *what
 ){
 	g_autofree gchar *text = body_text(body);
+
+	if (takedown_failed(task, text))
+		return;
 
 	if (status == SOUP_STATUS_FORBIDDEN) {
 		g_task_return_new_error(
@@ -593,6 +689,21 @@ on_config_read(
 	job->funnel = clawt_tailscale_serve_config_funnels(job->config,
 	                                                   job->host_port);
 
+	/* unreadable is an error, never an answer */
+	{
+		g_autoptr(JsonParser) parser = json_parser_new();
+		g_autoptr(JsonNode) root = parse_config(parser, job->config, &error);
+
+		if (root == NULL) {
+			g_task_return_new_error(
+				task, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+				"tailscaled's serve configuration could not be read, so "
+				"whether Funnel is on is unknown: %s", error->message);
+			g_object_unref(task);
+			return;
+		}
+	}
+
 	if (job->op == OP_CHECK) {
 		finish_ok(task);
 		return;
@@ -646,6 +757,9 @@ read_config(
 	ServeJob *job = g_task_get_task_data(task);
 
 	job->attempts++;
+
+	/* a second read judges afresh */
+	g_clear_error(&job->refusal);
 	send(task, "GET", "/localapi/v0/serve-config", NULL, on_config_read);
 }
 

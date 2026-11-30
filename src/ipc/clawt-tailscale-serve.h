@@ -82,8 +82,13 @@ gchar *clawt_tailscale_serve_config_edit(const gchar  *config,
  * @config: (nullable): tailscaled's serve configuration as JSON
  * @host_port: `HOST:PORT`
  *
- * Returns: whether Funnel is on for @host_port, which publishes every
- *   handler there to the internet
+ * Read from the configuration and from its foreground sessions, where
+ * `tailscale funnel` without `--bg` keeps its flag.  Fails closed: a
+ * configuration that cannot be read, or a flag that is not a boolean, is
+ * taken as on.
+ *
+ * Returns: %FALSE only when Funnel is certainly off for @host_port; on,
+ *   it publishes every handler there to the internet
  */
 gboolean clawt_tailscale_serve_config_funnels(const gchar *config,
                                               const gchar *host_port);

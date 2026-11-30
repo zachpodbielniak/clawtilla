@@ -395,6 +395,13 @@ serve_done(
 	           *clawt_config_get_string(self->config, "broker.public_url")
 	           != '\0'));
 
+	/* and while a handler of ours is still to be taken back */
+	if (!wanted && self->state_dir != NULL) {
+		g_autofree gchar *path = handler_path(self);
+
+		wanted = g_file_test(path, G_FILE_TEST_EXISTS);
+	}
+
 	if (wanted && self->broker_serve_recheck == NULL) {
 		self->broker_serve_recheck =
 			g_timeout_source_new_seconds(SERVE_RECHECK_SECONDS);
@@ -454,9 +461,12 @@ on_funnel_checked(
 
 	if (!clawt_tailscale_funnel_check_finish(result, &funnel, &error)) {
 		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-			/* not this machine's Serve to ask: the URL stands as set */
-			serve_apply_url(self, job->url);
-			serve_set_state(self, "on", NULL);
+			/*
+			 * It did not say, which is not "no": never told to the
+			 * gateway unchecked.  One already checked and in use is
+			 * kept while tailscaled is merely down, by serve_failed().
+			 */
+			serve_failed(self, error);
 			serve_done(self);
 		}
 	} else if (funnel) {
@@ -487,6 +497,7 @@ serve_check_public(
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GUri) uri = NULL;
 	g_autofree gchar *host_port = NULL;
+	g_autofree gchar *host = NULL;
 	CheckJob *job;
 	gint port;
 
@@ -502,7 +513,13 @@ serve_check_public(
 	 * Only a MagicDNS name can be this machine's Serve; for anything else
 	 * the proxy is the person's own and there is nothing here to ask.
 	 */
-	if (!g_str_has_suffix(g_uri_get_host(uri), ".ts.net")) {
+	/* as tailscaled keys it: a name is the same in any case, or dotted */
+	host = g_ascii_strdown(g_uri_get_host(uri), -1);
+
+	while (g_str_has_suffix(host, "."))
+		host[strlen(host) - 1] = '\0';
+
+	if (!g_str_has_suffix(host, ".ts.net")) {
 		serve_apply_url(self, url);
 		serve_set_state(self, "on", NULL);
 		serve_done(self);
@@ -510,7 +527,7 @@ serve_check_public(
 	}
 
 	port = g_uri_get_port(uri);
-	host_port = g_strdup_printf("%s:%d", g_uri_get_host(uri),
+	host_port = g_strdup_printf("%s:%d", host,
 	                            port > 0 ? port : 443);
 	job = g_new0(CheckJob, 1);
 	job->daemon = self;
@@ -557,16 +574,30 @@ on_served(
 	}
 
 	if (!job->enable) {
-		/* taken back, or nothing of ours was there: forget it either way */
-		if (ok || !g_error_matches(error, CLAWT_ERROR,
-		                           CLAWT_ERROR_NOT_CONNECTED))
-			handler_write(self, 0, NULL);
+		/*
+		 * Not taken back, whatever the reason: the handler may still be
+		 * there, so its record is kept and the minute timer tries again.
+		 * Not at once -- a tailscaled that is down refuses instantly, and
+		 * that was a loop with no delay in it.
+		 */
+		if (!ok) {
+			g_autofree gchar *detail = g_strdup_printf(
+				"the handler on port %u is still in tailscaled and could "
+				"not be taken back; trying again every minute: %s",
+				job->port, error->message);
 
-		if (!ok)
-			g_warning("broker.serve: could not take the handler back: %s",
-			          error->message);
+			if (!clawt_config_get_boolean(self->config, "broker.serve") ||
+			    !clawt_config_get_boolean(self->config, "broker.enabled"))
+				serve_apply_url(self, NULL);
 
-		/* and on to what is wanted now */
+			serve_set_state(self, "error", detail);
+			serve_job_free(job);
+			serve_done(self);
+			return;
+		}
+
+		/* taken back, or nothing of ours was there; on to what is wanted */
+		handler_write(self, 0, NULL);
 		self->broker_serve_again = TRUE;
 		serve_job_free(job);
 		serve_done(self);
