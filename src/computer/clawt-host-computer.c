@@ -674,7 +674,20 @@ typedef struct {
     gchar        *stdout_text;
     gchar        *stderr_text;
     GError       *error;
+    /*
+     * The communicate's own task, held weakly: it is finalized only once
+     * both of its splices have finished, so it going NULL is the one
+     * signal that nothing is still in flight on this wait's context.
+     */
+    GObject      *task;
 } ExecWait;
+
+/*
+ * How long the drain after a cancelled communicate may take before it is
+ * abandoned.  Its splices finish within a dispatch or two once cancelled;
+ * this only bounds a pipe that never closes, so the caller is never held.
+ */
+#define EXEC_DRAIN_SECONDS (5)
 
 static gboolean
 on_exec_timeout(gpointer user_data)
@@ -716,6 +729,15 @@ on_caller_cancelled(GCancellable *caller, gpointer user_data)
     g_cancellable_cancel(G_CANCELLABLE(user_data));
 }
 
+static gboolean
+on_drain_deadline(gpointer user_data)
+{
+    gboolean *expired = user_data;
+
+    *expired = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
 static void
 on_exec_done(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -725,6 +747,11 @@ on_exec_done(GObject *source, GAsyncResult *result, gpointer user_data)
                                          &wait->stdout_text,
                                          &wait->stderr_text,
                                          &wait->error);
+
+    /* watched until it goes: see the drain in host_exec() */
+    wait->task = G_OBJECT(result);
+    g_object_add_weak_pointer(wait->task, (gpointer *)&wait->task);
+
     g_main_loop_quit(wait->loop);
 }
 
@@ -1009,10 +1036,46 @@ host_exec(ClawtComputer        *computer,
     /*
      * A cancelled communicate reports as soon as the cancellable trips,
      * while its two splices -- stdout and stderr -- are still finishing on
-     * this context.  Dropping the context with them in flight leaked both
-     * 256 KiB buffers on every timed-out or withdrawn command.  Cancelled,
-     * they complete on the next dispatch, so this does not wait.
+     * this context.  Dropping the context with them in flight leaks both
+     * 256 KiB buffers.
+     *
+     * This used to drain with g_main_context_iteration(context, FALSE),
+     * on the claim that a cancelled splice completes on the next
+     * dispatch.  It does not, always: each splice still closes its
+     * streams, and a non-blocking iteration that finds nothing ready *at
+     * that instant* ends the drain with the close pending -- the leak in
+     * roughly two runs out of three of test-condition-daemon under ASan.
+     * So the drain blocks until the communicate's task is gone, which
+     * happens only after the last splice has released it, with a
+     * deadline so a pipe that never closes cannot hold the caller.
      */
+    if (wait.task != NULL) {
+        GSource *deadline = g_timeout_source_new_seconds(EXEC_DRAIN_SECONDS);
+        gboolean expired = FALSE;
+
+        g_source_set_callback(deadline, on_drain_deadline, &expired, NULL);
+        g_source_attach(deadline, context);
+
+        while (wait.task != NULL && !expired)
+            g_main_context_iteration(context, TRUE);
+
+        g_source_destroy(deadline);
+        g_source_unref(deadline);
+
+        /*
+         * Gave up: the weak pointer is to this stack frame, so it must
+         * not outlive it.  What is still in flight leaks rather than hangs.
+         */
+        if (wait.task != NULL) {
+            g_warning("host computer: '%s' left output unread after %d "
+                      "seconds of draining; abandoning it", argv[0],
+                      EXEC_DRAIN_SECONDS);
+            g_object_remove_weak_pointer(wait.task, (gpointer *)&wait.task);
+            wait.task = NULL;
+        }
+    }
+
+    /* anything else queued on the context, so nothing is left attached */
     while (g_main_context_iteration(context, FALSE))
         ;
 

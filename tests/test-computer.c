@@ -259,6 +259,70 @@ test_host_times_out_when_a_grandchild_holds_the_pipes(void)
     host_teardown(&fixture);
 }
 
+/*
+ * A withdrawn command leaves nothing in flight behind it.
+ *
+ * Cancelling the communicate reports at once while its two splices --
+ * stdout and stderr, 256 KiB of buffer each -- are still closing their
+ * streams on the call's private context.  The drain after the wait used
+ * a non-blocking iteration that could end with a close still pending, so
+ * the context was dropped with the buffers attached: a leak in roughly
+ * two runs of test-condition-daemon in three under ASan.  This repeats
+ * the shape that leaked -- a command writing as fast as it can, withdrawn
+ * mid-read -- often enough that ASan sees any pending splice, and checks
+ * each call still comes back at once, so the drain cannot be a hang
+ * either.  Without ASan it is a check that cancelling stays prompt.
+ */
+/* Withdraws the command from another thread once it is mid-read. */
+static gpointer
+withdraw_later(gpointer data)
+{
+    g_usleep(30 * 1000);
+    g_cancellable_cancel(G_CANCELLABLE(data));
+    return NULL;
+}
+
+static void
+test_host_withdrawn_command_leaves_nothing_in_flight(void)
+{
+    HostFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    const gchar *argv[] = { "sh", "-c", "while :; do echo output; done", NULL };
+    guint i;
+
+    host_setup(&fixture);
+    clawt_computer_start(fixture.computer, &error);
+    g_assert_no_error(error);
+
+    /* a hundred: each one leaked only sometimes, so one run must try often */
+    for (i = 0; i < 100; i++) {
+        g_autoptr(GCancellable) withdrawn = g_cancellable_new();
+        g_autoptr(ClawtExecResult) result = NULL;
+        g_autoptr(GError) failure = NULL;
+        gint64 started = g_get_monotonic_time();
+        GThread *canceller;
+
+        /*
+         * Mid-read, not before: a cancellable tripped before the call
+         * stops the splices before they hold anything, and then there is
+         * nothing to leak -- which is how a first version of this test
+         * passed against the broken drain.
+         */
+        canceller = g_thread_new("withdraw", withdraw_later, withdrawn);
+
+        result = clawt_computer_exec(fixture.computer, argv, NULL, 30,
+                                     withdrawn, &failure);
+        g_thread_join(canceller);
+
+        g_assert_null(result);
+        g_assert_error(failure, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_assert_cmpint(g_get_monotonic_time() - started, <,
+                        3 * G_USEC_PER_SEC);
+    }
+
+    host_teardown(&fixture);
+}
+
 /* put_file and get_file go through the same boundary as exec, or an agent
  * could write anywhere by calling put_file instead of running cp. */
 static void
@@ -6400,6 +6464,8 @@ main(int argc, char *argv[])
                     test_a_vm_with_no_image_refuses_without_an_error_out);
     g_test_add_func("/computer/host/timeout-when-a-grandchild-holds-the-pipes",
                     test_host_times_out_when_a_grandchild_holds_the_pipes);
+    g_test_add_func("/computer/host/withdrawn-command-leaves-nothing-in-flight",
+                    test_host_withdrawn_command_leaves_nothing_in_flight);
     g_test_add_func("/computer/vm/teardown-refuses-when-libvirt-is-unreachable",
                     test_vm_teardown_refuses_when_libvirt_cannot_be_asked);
     g_test_add_func("/computer/vm/stop-refuses-when-libvirt-is-unreachable",
