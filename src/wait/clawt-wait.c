@@ -568,6 +568,142 @@ clawt_wait_stat_in_workspace(
 	return TRUE;
 }
 
+/*
+ * CRLF and a bare CR become LF, in place of a second copy when the
+ * file has no CR.  The source length does not include a trailing NUL
+ * the caller already planted.
+ */
+static gchar *
+normalize_newlines(
+	gchar *text,
+	gsize  length
+){
+	gchar *out;
+	gsize i;
+	gsize j = 0;
+	gboolean cr = FALSE;
+
+	for (i = 0; i < length; i++) {
+		if (text[i] == '\r')
+			cr = TRUE;
+	}
+
+	if (!cr)
+		return text;
+
+	out = g_malloc(length + 1);
+
+	for (i = 0; i < length; i++) {
+		if (text[i] == '\r') {
+			out[j++] = '\n';
+
+			if (i + 1 < length && text[i + 1] == '\n')
+				i++;
+		} else {
+			out[j++] = text[i];
+		}
+	}
+
+	out[j] = '\0';
+	g_free(text);
+
+	return out;
+}
+
+gboolean
+clawt_wait_read_in_workspace(
+	const gchar  *workspace,
+	const gchar  *path,
+	gchar       **out_text,
+	GError      **error
+){
+	gboolean missing = FALSE;
+	int fd;
+	GStatBuf info;
+	gchar *buf;
+	gsize size;
+	gsize got = 0;
+
+	g_return_val_if_fail(out_text != NULL, FALSE);
+
+	*out_text = NULL;
+
+	fd = clawt_wait_open_in_workspace(workspace, path, FALSE, &missing,
+	                                  error);
+
+	if (fd < 0)
+		return missing;
+
+	if (fstat(fd, &info) != 0) {
+		gint saved = errno;
+
+		close(fd);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s cannot be examined: %s", path, g_strerror(saved));
+		return FALSE;
+	}
+
+	if (!S_ISREG(info.st_mode)) {
+		close(fd);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s is not a regular file", path);
+		return FALSE;
+	}
+
+	if (info.st_size < 0 ||
+	    (guint64)info.st_size > (guint64)CLAWT_FILE_CONTENT_MAX) {
+		close(fd);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s is larger than 1 MiB", path);
+		return FALSE;
+	}
+
+	size = (gsize)info.st_size;
+	buf = g_malloc(size + 1);
+
+	while (got < size) {
+		gssize nread = read(fd, buf + got, size - got);
+
+		if (nread < 0) {
+			gint saved = errno;
+
+			if (saved == EINTR)
+				continue;
+
+			close(fd);
+			g_free(buf);
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "%s cannot be read: %s", path, g_strerror(saved));
+			return FALSE;
+		}
+
+		if (nread == 0)
+			break;
+
+		got += (gsize)nread;
+	}
+
+	close(fd);
+	buf[got] = '\0';
+
+	/*
+	 * A NUL is not text even when the bytes around it are valid
+	 * UTF-8: the fact is a C string, and a cut at the NUL would
+	 * judge a prefix.
+	 */
+	if (memchr(buf, '\0', got) != NULL ||
+	    !g_utf8_validate(buf, (gssize)got, NULL)) {
+		g_free(buf);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s is not UTF-8", path);
+		return FALSE;
+	}
+
+	*out_text = normalize_newlines(buf, got);
+
+	return TRUE;
+}
+
 /* ── Words ───────────────────────────────────────────────────────── */
 
 const gchar *

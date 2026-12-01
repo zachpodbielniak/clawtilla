@@ -1999,6 +1999,50 @@ test_the_tool_refuses_with_sentences(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * A file that is already there is "already exists" only when the wait
+ * asked whether it exists.  Content fields are the file leaf, stored
+ * as a condition wait, and a row that is already in the file does not
+ * short-circuit the tool.
+ */
+static void
+test_a_file_content_wait_uses_the_condition_engine(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *id = NULL;
+	gboolean is_error = TRUE;
+	ClawtWait *wait;
+
+	daemon_setup(&fixture);
+	workspace = workspace_of(&fixture, "kudu");
+	path = g_build_filename(workspace, "watchlist.org", NULL);
+	g_assert_true(g_file_set_contents(
+		path,
+		"| Item | Target |\n|---+---|\n| beef | 12 |\n",
+		-1, NULL));
+
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"a row appeared\",\"kind\":\"file\","
+		"\"path\":\"watchlist.org\",\"table\":\"org\","
+		"\"count\":1,\"count_op\":\">=\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(strstr(reply, "already exists"));
+	g_assert_nonnull(strstr(reply, "Waiting ("));
+	id = id_from_reply(reply);
+	wait = clawt_wait_manager_get(fixture.daemon->waits, id);
+	g_assert_nonnull(wait);
+	g_assert_cmpint(wait->kind, ==, CLAWT_WAIT_CONDITION);
+	g_assert_nonnull(wait->condition);
+	g_assert_nonnull(strstr(wait->condition, "watchlist.org"));
+	g_assert_nonnull(strstr(wait->condition, "\"table\""));
+	g_assert_nonnull(strstr(wait->condition, ">="));
+
+	daemon_teardown(&fixture);
+}
+
 /* ── The labels both clients draw ────────────────────────────────── */
 
 static void
@@ -2069,6 +2113,8 @@ main(int argc, char *argv[])
 	                test_pending_waits_spend_the_exec_limit);
 	g_test_add_func("/waits/daemon/refusals",
 	                test_the_tool_refuses_with_sentences);
+	g_test_add_func("/waits/daemon/file-content",
+	                test_a_file_content_wait_uses_the_condition_engine);
 	g_test_add_func("/waits/schedule-label", test_the_schedule_label);
 	g_test_add_func("/waits/summary", test_the_summary);
 	g_test_add_func("/waits/daemon/agent-row-follows-waits",

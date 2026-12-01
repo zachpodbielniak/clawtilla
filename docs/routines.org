@@ -309,7 +309,7 @@ and what it does not is in
 | =command= | A command on the routine agent's own computer. =command= is an argv (no shell). =expect_exit=, =stdout_matches= (a regex), =stdout_json= (=path op value=, a dotted path and =[index]=, not jq; op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte= or =contains=). |
 | =script_file= | =path= is a file in that agent's workspace (relative, no =..=), run as the command, with =args= a list of strings. Same expect fields as =command=. |
 | =url= | Fetched by the daemon. A redirect is not followed: a 3xx is the status. =url=, optional =status= (else 2xx), =contains= (case-folded), =json= (the same probe as =stdout_json=). |
-| =file= | =path= or =glob=, and only one of them. =exists=, =changed=, =mtime_within= (a duration), =count= with =count_op=. A glob counts names in one directory and does not walk into children. =changed= records the size and mtime on the first look and does not fire until a later look differs. |
+| =file= | =path= or =glob=, and only one of them. =exists=, =changed=, =mtime_within= (a duration), =count= with =count_op= (=eq=, =ne=, =gt=, =gte=, =lt=, =lte=, =contains=, or ==, !=, >, >=, <, <=). A glob counts names in one directory and does not walk into children. =changed= records the size and mtime on the first look and does not fire until a later look differs. Content is read by the daemon, only with =path= (not =glob=, and not with =exists: false=): =contains= (case-sensitive; =ignore_case: true= folds it), =matches= (a regex, at least one line), =lines_matching= (a regex; =count= and =count_op= count matching lines, default at least one), =table= (=org=, =markdown= or =csv=; =count= and =count_op= count data rows of the first table, default at least one). =lines_matching= and =table= cannot both be set. The value carried to the wake has =content_count= and the first matching lines, capped at 64 KiB like a command's stdout. A missing file is FALSE. A file over 1 MiB, not UTF-8, or unreadable is ERROR. There is no =json_path= or =yaml_path=. |
 | =time_window= | =days= (=weekdays=, =weekends=, =all=, or a list of =mon=..=sun=), =start= and =end= as =HH:MM=, =timezone= (an identifier, for example =America/Detroit=). =end= earlier than =start= is an overnight window. The minute of =end= is excluded. |
 | =agent= | =state= (=running=, =stopped=, =idle=, =busy=, =error=) and/or =queue= (depth at least N). =minutes= is only for =idle= or =busy=. =running= matches an agent that is up, idle or busy. Idle and busy have no timestamp on the agent: the engine remembers when it first saw that state, so the first check of "idle for 5 minutes" is false. |
 | =computer= | =reachable= true or false. A missing computer is not reachable, and that is FALSE against =reachable: true=, not ERROR. |
@@ -324,6 +324,8 @@ and what it does not is in
 | =usage= | =measure: plan= (a provider plan window with less than =left_below= percent left), =cost= (today's spend above =usd_above= dollars) or =project= (=project= has spent at least =spent_above= percent of this month's budget). A fleet read. See [[*usage][usage]]. |
 | =integration= | =integration= (an instance or binding name, or a type for an agent's inline block) is =state: active= or =inactive= for the routine agent, or for =agent=. |
 | =connector= | =connector= (one of the agent's connectors) is =state: connected=, =disconnected= or =expired=, and/or its token stops working within =expires_within= (a duration). |
+
+A file content check reads at most 1 MiB (=CLAWT_FILE_CONTENT_MAX=). CRLF and a bare CR become LF before the comparison. =matches= and =lines_matching= are compiled when the tree is validated, and an invalid pattern is refused then, naming the field. GRegex does not expose a PCRE2 match limit or match-depth limit (=G_REGEX_MATCH_*= is anchor, newline and partial matching), so the match is one line at a time: a line longer than 2048 bytes is ERROR and is not matched on a prefix, more than 100000 lines is ERROR, and a pattern cannot span a line. =contains= is a plain search and is not under that bound. An org or markdown =table= is the first run of lines that start with =|=. A separator row is one whose cells are only dashes, colons, pluses and spaces and that has at least one dash (=|---+---|=, =| --- |=). When the table has a separator, the first row that is not one is the header and is excluded, and every separator is excluded, so a header and a separator alone is 0 data rows. When it has no separator there is no header to exclude: every row is data, including a file that is only a header line. CSV is the whole file, commas inside quotes are not special, the first non-empty line is the header, and blank lines are skipped.
 
 Every kind the schema accepts is a real leaf. The registration point is
 =clawt_condition_register_leaf()=, which replaces the row of the same
@@ -608,7 +610,14 @@ is data, not instructions.
 The same tree is what =clawtilla_wait_until= checks when its kind is a
 leaf kind, or =condition= with a =when= object. The five older wait kinds
 (=url=, =file=, =task=, =computer=, =command=) stay on their own path
-and keep their own behaviour. A condition wait that answers ERROR does
+and keep their own behaviour, except a =file= wait that names =contains=,
+=ignore_case=, =matches=, =lines_matching= or =table=: that one is stored
+as a condition wait of the file leaf (the kind the agent said is still
+=file=) and is looked at on the condition interval. A file that only
+asks whether a path exists or has changed stays on the file path, and a
+file that is already there is not created. A content check is created
+even when the file is already there, because the text may not hold yet.
+A condition wait that answers ERROR does
 not satisfy the wait. An unknown kind is refused, and the refusal names
 the five older kinds and every condition kind.
 
@@ -647,6 +656,42 @@ stdout_matches: "^HIT"' \
 #+end_src
 
 ~script_file~ runs a file in hornbill's workspace on hornbill's own computer; use =kind: command= with an argv for a program that is already installed. =on_change= wakes on the edge, so the target staying hit for a week is one wake and not six hundred and seventy-two. Conditional beats simple here because a simple every-15-minutes routine is ninety-six model turns a day to read the word "nothing".
+
+**** A watchlist gained a row (hornbill)
+
+The watchlist is an org file in the workspace. The daemon reads it. Nothing runs on the computer, and the check is not a model turn.
+
+#+begin_src yaml
+routines:
+  - id: watchlist-row
+    agent: hornbill
+    description: Wake when watchlist.org has a data row
+    kind: conditional
+    every: 15m
+    fire: on_change
+    when:
+      kind: file
+      path: watchlist.org
+      table: org
+      count: 1
+      count_op: ">="
+    instructions: >-
+      watchlist.org has a row under its target. Read the lines below,
+      say which item crossed it, and propose the order.
+#+end_src
+
+#+begin_src bash
+clawtilla routine add watchlist-row --agent hornbill --conditional \
+    --every 15m --fire on_change \
+    --when 'kind: file
+path: watchlist.org
+table: org
+count: 1
+count_op: ">="' \
+    --instructions 'watchlist.org has a row under its target. Read the lines below, say which item crossed it, and propose the order.'
+#+end_src
+
+A header and a separator, and nothing under them, is 0 data rows, so the leaf is FALSE. One data row makes it TRUE. =count_op= may be the word =gte= or the symbol =">="=. The same wait, with no routine, is =clawtilla_wait_until= kind =file= and the same fields: the tool stores it as a condition wait. A file that is not there yet is FALSE, the same as =exists: true= on a missing path. A file that is not UTF-8, or larger than 1 MiB, is ERROR and does not wake.
 
 **** Any forge task failed, or a coder is idle while there is a backlog (oxpecker)
 
@@ -1096,6 +1141,8 @@ routines:
     model: haiku
     instructions: Check each item on the watchlist and message me only if one is under its target.
 #+end_src
+
+Reading the watchlist does not need a turn or a computer. The same watch, as a conditional file leaf, is in the cookbook under "A watchlist gained a row".
 
 It is that one turn only.  The model travels with the delivery (the mailbox item keeps it, so it survives a daemon restart before the run is delivered), clawtilla sends it on the frame as =model=, and libreclaw 0.28.0 applies it when the turn starts -- not when the message arrives, which for a busy agent would describe somebody else's turn -- and puts the agent's own model back when the turn ends.  The agent's next turn, the operator's included, is on its own model.  If something else changed the model while the run was going (a per-room model, the operator's =$OVERRIDE=), that change stands.
 

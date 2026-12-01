@@ -943,7 +943,31 @@ static const ClawtParamInfo wait_until_params[] = {
 	  "For url: the HTTP status to wait for. Leave it out to accept any "
 	  "2xx.", FALSE },
 	{ "contains", "string",
-	  "For url: text the page must contain, ignoring case.", FALSE },
+	  "For url: text the page must contain, ignoring case. For file: "
+	  "text the file must contain. Case-sensitive unless ignore_case "
+	  "is true. A file content check is judged by the daemon, with no "
+	  "computer, as a condition wait.", FALSE },
+	{ "ignore_case", "boolean",
+	  "For file, with contains: match the text ignoring case. Refused "
+	  "without contains.", FALSE },
+	{ "matches", "string",
+	  "For file: a regex at least one line must match. Compiled when "
+	  "the wait is saved; an invalid pattern is refused. A line longer "
+	  "than 2048 bytes, or more than 100000 lines, is an error.", FALSE },
+	{ "lines_matching", "string",
+	  "For file: a regex. count with count_op (default at least 1) is "
+	  "how many lines match. Not together with table.", FALSE },
+	{ "table", "string",
+	  "For file: org, markdown or csv. count with count_op (default at "
+	  "least 1) is the data rows of the first table, header and "
+	  "separator excluded. Not together with lines_matching.", FALSE },
+	{ "count", "integer",
+	  "For file, with lines_matching or table: how many matching lines "
+	  "or data rows. With a glob on a condition leaf, how many names.",
+	  FALSE },
+	{ "count_op", "string",
+	  "For file, with count: eq, ne, gt, gte, lt, lte, contains, or "
+	  "==, !=, >, >=, <, <=. Defaults to gte.", FALSE },
 	{ "path", "string",
 	  "For file: the file, relative to your workspace.", FALSE },
 	{ "changed", "boolean",
@@ -2041,7 +2065,8 @@ static const ToolDefinition tools[] = {
     TOOL("clawtilla_wait_until",
          "Have clawtilla tell you when something happens, instead of "
          "checking yourself. Code checks it -- a URL's status or text, a "
-         "file in your workspace existing or changing, a task settling, "
+         "file in your workspace existing, changing, or matching text or "
+         "a table row, a task settling, "
          "your computer answering, a command's exit status, or a "
          "condition tree (kind condition, or a when object: the same "
          "tree a conditional routine uses, which costs no turn until it "
@@ -10783,6 +10808,51 @@ wait_condition(
 	return g_strdup("That kind of wait is not known.");
 }
 
+/*
+ * A file wait that names content is the file leaf, not the older
+ * exists/changed wait.  The kind the agent said stays `file`.  The
+ * fields ride on a when object so label, hours and note are not
+ * leaves the validator would refuse.
+ */
+static gboolean
+wait_file_has_content(
+	JsonObject *arguments
+){
+	return arguments != NULL &&
+	       (json_object_has_member(arguments, "contains") ||
+	        json_object_has_member(arguments, "ignore_case") ||
+	        json_object_has_member(arguments, "matches") ||
+	        json_object_has_member(arguments, "lines_matching") ||
+	        json_object_has_member(arguments, "table"));
+}
+
+static void
+wait_file_install_when(
+	JsonObject *arguments
+){
+	static const gchar *const keys[] = {
+		"kind", "path", "glob", "exists", "changed", "mtime_within",
+		"count", "count_op", "contains", "ignore_case", "matches",
+		"lines_matching", "table", "for", NULL
+	};
+	JsonObject *when = json_object_new();
+	guint i;
+
+	for (i = 0; keys[i] != NULL; i++) {
+		if (!json_object_has_member(arguments, keys[i]))
+			continue;
+
+		json_object_set_member(
+			when, keys[i],
+			json_node_copy(json_object_get_member(arguments, keys[i])));
+	}
+
+	if (!json_object_has_member(when, "kind"))
+		json_object_set_string_member(when, "kind", "file");
+
+	json_object_set_object_member(arguments, "when", when);
+}
+
 static gchar *
 tool_wait_until(
 	ClawtMcpTools *self,
@@ -10830,7 +10900,13 @@ tool_wait_until(
 		 * nicks: "command" alone does not say that crispy or
 		 * venture is a kind.
 		 */
-		if (!clawt_wait_kind_from_nick(kind_text, &kind)) {
+		if (g_strcmp0(kind_text, "file") == 0 &&
+		    wait_file_has_content(arguments)) {
+			if (!json_object_has_member(arguments, "when"))
+				wait_file_install_when(arguments);
+
+			kind = CLAWT_WAIT_CONDITION;
+		} else if (!clawt_wait_kind_from_nick(kind_text, &kind)) {
 			if ((kind_text != NULL &&
 			     clawt_condition_leaf_lookup(kind_text) != NULL) ||
 			    (when_node != NULL && JSON_NODE_HOLDS_OBJECT(when_node)))

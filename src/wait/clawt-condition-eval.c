@@ -1193,12 +1193,492 @@ eval_url(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 
 /* ── file ────────────────────────────────────────────────────────── */
 
+/*
+ * GRegex does not expose PCRE2's match or depth limit.  G_REGEX_MATCH_*
+ * is anchor, newline and partial matching, not a time bound, and there
+ * is no compile flag for pcre2_set_match_limit().  Each line is matched
+ * on its own, a line over FILE_MATCH_LINE_MAX bytes is an error (the
+ * match is not attempted on a prefix), and a file of more than
+ * FILE_MATCH_LINES_MAX lines is an error.  The pattern cannot span a
+ * line.  contains is a plain search and is not under this bound.
+ */
+#define FILE_MATCH_LINE_MAX  (2048)
+#define FILE_MATCH_LINES_MAX (100000)
+
 static void fail_at_file(GError **error, const gchar *path);
 
 static const gchar *const FILE_FIELDS[] = {
 	"kind", "for", "path", "glob", "exists", "changed", "mtime_within",
-	"count", "count_op", NULL
+	"count", "count_op", "contains", "ignore_case", "matches",
+	"lines_matching", "table", NULL
 };
+
+/*
+ * Word ops are the ones every leaf already uses.  The symbols are the
+ * same comparisons, accepted here because a file count is written that
+ * way in the config as often as it is written `gte`.
+ */
+static const gchar *
+file_count_op_canon(const gchar *op)
+{
+	if (g_strcmp0(op, "eq") == 0 || g_strcmp0(op, "==") == 0)
+		return "eq";
+
+	if (g_strcmp0(op, "ne") == 0 || g_strcmp0(op, "!=") == 0)
+		return "ne";
+
+	if (g_strcmp0(op, "gt") == 0 || g_strcmp0(op, ">") == 0)
+		return "gt";
+
+	if (g_strcmp0(op, "gte") == 0 || g_strcmp0(op, ">=") == 0)
+		return "gte";
+
+	if (g_strcmp0(op, "lt") == 0 || g_strcmp0(op, "<") == 0)
+		return "lt";
+
+	if (g_strcmp0(op, "lte") == 0 || g_strcmp0(op, "<=") == 0)
+		return "lte";
+
+	if (g_strcmp0(op, "contains") == 0)
+		return "contains";
+
+	return NULL;
+}
+
+static gboolean
+file_has_content_field(JsonObject *fields)
+{
+	return json_object_has_member(fields, "contains") ||
+	       json_object_has_member(fields, "matches") ||
+	       json_object_has_member(fields, "lines_matching") ||
+	       json_object_has_member(fields, "table");
+}
+
+/* count means lines or rows, not how many files the glob named. */
+static gboolean
+file_counts_content(JsonObject *fields)
+{
+	return json_object_has_member(fields, "lines_matching") ||
+	       json_object_has_member(fields, "table");
+}
+
+static gboolean
+file_count_holds(JsonObject *fields, gint64 actual)
+{
+	const gchar *op = "gte";
+	const gchar *canon = "gte";
+	gboolean set = FALSE;
+	gint64 want = 1;
+	g_autoptr(JsonNode) left = json_node_new(JSON_NODE_VALUE);
+	g_autoptr(JsonNode) right = json_node_new(JSON_NODE_VALUE);
+
+	opt_int(fields, "count", "when", &set, &want, NULL);
+
+	if (!set)
+		want = 1;
+
+	if (json_object_has_member(fields, "count_op"))
+		op = json_object_get_string_member(fields, "count_op");
+
+	canon = file_count_op_canon(op);
+
+	if (canon == NULL)
+		return FALSE;
+
+	json_node_set_int(left, actual);
+	json_node_set_int(right, want);
+
+	return compare_nodes(left, canon, right);
+}
+
+/* A cell of an org or markdown separator: dashes, with optional : and +. */
+static gboolean
+cell_is_rule(const gchar *cell)
+{
+	const gchar *cursor;
+	gboolean dash = FALSE;
+
+	if (cell == NULL || *cell == '\0')
+		return TRUE;
+
+	for (cursor = cell; *cursor != '\0'; cursor++) {
+		if (*cursor == '-')
+			dash = TRUE;
+		else if (*cursor != ':' && *cursor != '+' && *cursor != ' ')
+			return FALSE;
+	}
+
+	return dash;
+}
+
+static gboolean
+line_is_separator(const gchar *line)
+{
+	g_auto(GStrv) cells = NULL;
+	guint i;
+	gboolean dash = FALSE;
+
+	cells = g_strsplit(line != NULL ? line : "", "|", -1);
+
+	for (i = 0; cells[i] != NULL; i++) {
+		g_strstrip(cells[i]);
+
+		if (cells[i][0] == '\0')
+			continue;
+
+		if (!cell_is_rule(cells[i]))
+			return FALSE;
+
+		dash = TRUE;
+	}
+
+	return dash;
+}
+
+/*
+ * Data rows of the first table.
+ *
+ * org and markdown: the first run of lines that start with `|`.  A
+ * separator is a row whose cells are only dashes, colons, pluses and
+ * spaces, and that has at least one dash (`|---+---|`, `| --- |`).
+ * When the table has a separator, the first row that is not one is the
+ * header and is excluded, and every separator is excluded.  A header
+ * and a separator, and nothing else, is 0 rows.  When the table has
+ * no separator there is no header to exclude: every row is data,
+ * including a file that is only a header line.
+ *
+ * csv: the whole file.  The first non-empty line is the header.
+ * Commas inside quotes are not special.  An empty file, or a header
+ * and nothing under it, is 0 rows.
+ *
+ * The returned lines are the row text, owned by the array.
+ */
+static GPtrArray *
+file_table_data_rows(const gchar *text, const gchar *kind)
+{
+	GPtrArray *rows = g_ptr_array_new_with_free_func(g_free);
+	g_auto(GStrv) lines = NULL;
+	guint i;
+	guint start = 0;
+	guint end = 0;
+	gboolean found = FALSE;
+	gboolean any_rule = FALSE;
+	gboolean header_skipped = FALSE;
+	gboolean csv_header = TRUE;
+
+	lines = g_strsplit(text != NULL ? text : "", "\n", -1);
+
+	if (g_strcmp0(kind, "csv") == 0) {
+		for (i = 0; lines[i] != NULL; i++) {
+			g_strstrip(lines[i]);
+
+			if (lines[i][0] == '\0')
+				continue;
+
+			if (csv_header) {
+				csv_header = FALSE;
+				continue;
+			}
+
+			g_ptr_array_add(rows, g_strdup(lines[i]));
+		}
+
+		return rows;
+	}
+
+	for (i = 0; lines[i] != NULL; i++) {
+		g_strstrip(lines[i]);
+
+		if (!found) {
+			if (lines[i][0] == '|') {
+				found = TRUE;
+				start = i;
+			}
+
+			continue;
+		}
+
+		if (lines[i][0] != '|')
+			break;
+	}
+
+	end = i;
+
+	if (!found)
+		return rows;
+
+	for (i = start; i < end; i++) {
+		if (line_is_separator(lines[i]))
+			any_rule = TRUE;
+	}
+
+	for (i = start; i < end; i++) {
+		if (line_is_separator(lines[i]))
+			continue;
+
+		if (any_rule && !header_skipped) {
+			header_skipped = TRUE;
+			continue;
+		}
+
+		g_ptr_array_add(rows, g_strdup(lines[i]));
+	}
+
+	return rows;
+}
+
+static gchar *
+join_capped(GPtrArray *rows)
+{
+	GString *joined = g_string_new("");
+	gchar *capped;
+	guint i;
+
+	for (i = 0; i < rows->len; i++) {
+		if (joined->len >= CLAWT_CONDITION_STDOUT_CAP)
+			break;
+
+		if (joined->len > 0)
+			g_string_append_c(joined, '\n');
+
+		g_string_append(joined, g_ptr_array_index(rows, i));
+	}
+
+	capped = cap_text(joined->str, CLAWT_CONDITION_STDOUT_CAP);
+	g_string_free(joined, TRUE);
+
+	return capped;
+}
+
+static gboolean
+line_has_text(const gchar *line, const gchar *needle, gboolean fold)
+{
+	g_autofree gchar *hay = NULL;
+	g_autofree gchar *pin = NULL;
+
+	if (!fold)
+		return needle != NULL && strstr(line, needle) != NULL;
+
+	hay = g_utf8_casefold(line, -1);
+	pin = g_utf8_casefold(needle, -1);
+
+	return hay != NULL && pin != NULL && strstr(hay, pin) != NULL;
+}
+
+/*
+ * One pattern, one line at a time.  FALSE with *out_why set is an
+ * error (the match could not be bounded), not a miss.
+ */
+static gboolean
+match_lines(const gchar *text, const gchar *pattern, gint64 *out_count,
+            gchar **out_lines, gchar **out_why)
+{
+	g_autoptr(GRegex) regex = NULL;
+	g_autoptr(GError) local = NULL;
+	g_auto(GStrv) lines = NULL;
+	GString *kept;
+	guint i;
+	guint seen = 0;
+	gint64 hits = 0;
+
+	*out_count = 0;
+	*out_lines = NULL;
+	*out_why = NULL;
+
+	regex = g_regex_new(pattern, 0, 0, &local);
+
+	if (regex == NULL) {
+		*out_why = g_strdup_printf("bad regex: %s",
+		                           local != NULL ? local->message
+		                                         : "it did not compile");
+		return FALSE;
+	}
+
+	lines = g_strsplit(text != NULL ? text : "", "\n", -1);
+	kept = g_string_new("");
+
+	for (i = 0; lines[i] != NULL; i++) {
+		if (lines[i + 1] == NULL && lines[i][0] == '\0')
+			break;
+
+		seen++;
+
+		if (seen > FILE_MATCH_LINES_MAX) {
+			*out_why = g_strdup("the file has more than 100000 lines; "
+			                    "the match is not attempted");
+			g_string_free(kept, TRUE);
+			return FALSE;
+		}
+
+		if (strlen(lines[i]) > FILE_MATCH_LINE_MAX) {
+			*out_why = g_strdup("a line is longer than 2048 bytes; "
+			                    "the match is not attempted");
+			g_string_free(kept, TRUE);
+			return FALSE;
+		}
+
+		if (!g_regex_match(regex, lines[i], 0, NULL))
+			continue;
+
+		hits++;
+
+		if (kept->len >= CLAWT_CONDITION_STDOUT_CAP)
+			continue;
+
+		if (kept->len > 0)
+			g_string_append_c(kept, '\n');
+
+		g_string_append(kept, lines[i]);
+	}
+
+	*out_count = hits;
+	*out_lines = cap_text(kept->str, CLAWT_CONDITION_STDOUT_CAP);
+	g_string_free(kept, TRUE);
+
+	return TRUE;
+}
+
+static void
+remember_lines(JsonObject *value, gint64 count, const gchar *lines)
+{
+	json_object_set_int_member(value, "content_count", count);
+	json_object_set_string_member(value, "lines",
+	                              lines != NULL ? lines : "");
+}
+
+/*
+ * Content checks are an AND.  count applies to lines_matching, or to
+ * table, and those two cannot both be set.  A miss is FALSE.  A match
+ * that cannot be bounded, or text that is not UTF-8, is ERROR.
+ * Returns FALSE when *out_result is not TRUE.
+ */
+static gboolean
+judge_file_content(JsonObject *fields, const gchar *content,
+                   JsonObject *value, ClawtConditionResult *out_result,
+                   gchar **out_why)
+{
+	const gchar *contains = NULL;
+	const gchar *pattern = NULL;
+	const gchar *table = NULL;
+	gboolean fold = FALSE;
+	gboolean fold_set = FALSE;
+
+	*out_result = CLAWT_CONDITION_TRUE;
+	*out_why = NULL;
+
+	if (content == NULL)
+		content = "";
+
+	if (strlen(content) > CLAWT_FILE_CONTENT_MAX ||
+	    !g_utf8_validate(content, -1, NULL)) {
+		*out_result = CLAWT_CONDITION_ERROR;
+		*out_why = g_strdup(strlen(content) > CLAWT_FILE_CONTENT_MAX
+		                    ? "the file is larger than 1 MiB"
+		                    : "the file is not UTF-8");
+		return FALSE;
+	}
+
+	if (json_object_has_member(fields, "contains")) {
+		g_auto(GStrv) lines = NULL;
+		GString *kept = g_string_new("");
+		gint64 hits = 0;
+		guint i;
+
+		contains = json_object_get_string_member(fields, "contains");
+		opt_bool(fields, "ignore_case", "when", &fold_set, &fold, NULL);
+
+		lines = g_strsplit(content, "\n", -1);
+
+		for (i = 0; lines[i] != NULL; i++) {
+			if (lines[i + 1] == NULL && lines[i][0] == '\0')
+				break;
+
+			if (!line_has_text(lines[i], contains, fold))
+				continue;
+
+			hits++;
+
+			if (kept->len >= CLAWT_CONDITION_STDOUT_CAP)
+				continue;
+
+			if (kept->len > 0)
+				g_string_append_c(kept, '\n');
+
+			g_string_append(kept, lines[i]);
+		}
+
+		{
+			g_autofree gchar *capped = cap_text(kept->str,
+			                                     CLAWT_CONDITION_STDOUT_CAP);
+
+			g_string_free(kept, TRUE);
+
+			if (!file_counts_content(fields))
+				remember_lines(value, hits, capped);
+		}
+
+		if (hits == 0) {
+			*out_result = CLAWT_CONDITION_FALSE;
+			return FALSE;
+		}
+	}
+
+	if (json_object_has_member(fields, "matches")) {
+		gint64 hits = 0;
+		g_autofree gchar *lines = NULL;
+
+		pattern = json_object_get_string_member(fields, "matches");
+
+		if (!match_lines(content, pattern, &hits, &lines, out_why)) {
+			*out_result = CLAWT_CONDITION_ERROR;
+			return FALSE;
+		}
+
+		if (!file_counts_content(fields))
+			remember_lines(value, hits, lines);
+
+		if (hits < 1) {
+			*out_result = CLAWT_CONDITION_FALSE;
+			return FALSE;
+		}
+	}
+
+	if (json_object_has_member(fields, "lines_matching")) {
+		gint64 hits = 0;
+		g_autofree gchar *lines = NULL;
+
+		pattern = json_object_get_string_member(fields, "lines_matching");
+
+		if (!match_lines(content, pattern, &hits, &lines, out_why)) {
+			*out_result = CLAWT_CONDITION_ERROR;
+			return FALSE;
+		}
+
+		remember_lines(value, hits, lines);
+
+		if (!file_count_holds(fields, hits)) {
+			*out_result = CLAWT_CONDITION_FALSE;
+			return FALSE;
+		}
+	}
+
+	if (json_object_has_member(fields, "table")) {
+		g_autoptr(GPtrArray) rows = NULL;
+		g_autofree gchar *lines = NULL;
+
+		table = json_object_get_string_member(fields, "table");
+		rows = file_table_data_rows(content, table);
+		lines = join_capped(rows);
+		remember_lines(value, (gint64)rows->len, lines);
+
+		if (!file_count_holds(fields, (gint64)rows->len)) {
+			*out_result = CLAWT_CONDITION_FALSE;
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
 
 static gboolean
 valid_file(JsonObject *fields, const gchar *path, GError **error)
@@ -1277,13 +1757,83 @@ valid_file(JsonObject *fields, const gchar *path, GError **error)
 	if (error != NULL && *error != NULL)
 		return FALSE;
 
-	if (op != NULL && !op_is_known(op)) {
+	if (op != NULL && file_count_op_canon(op) == NULL) {
 		fail_field(error, path, "count_op",
-		           "must be eq, ne, gt, gte, lt, lte or contains");
+		           "must be eq, ne, gt, gte, lt, lte, contains, "
+		           "or ==, !=, >, >=, <, <=");
 		return FALSE;
 	}
 
-	(void)exists;
+	if (json_object_has_member(fields, "contains")) {
+		const gchar *text = opt_string(fields, "contains", path, error);
+
+		if (text == NULL || *text == '\0') {
+			if (error != NULL && *error != NULL)
+				return FALSE;
+
+			fail_field(error, path, "contains", "must not be empty");
+			return FALSE;
+		}
+	}
+
+	{
+		gboolean ignore_set = FALSE;
+		gboolean ignore = FALSE;
+
+		if (!opt_bool(fields, "ignore_case", path, &ignore_set, &ignore,
+		              error))
+			return FALSE;
+
+		(void)ignore;
+	}
+
+	if (json_object_has_member(fields, "ignore_case") &&
+	    !json_object_has_member(fields, "contains")) {
+		fail_field(error, path, "ignore_case",
+		           "is only valid with contains");
+		return FALSE;
+	}
+
+	if (!check_regex_field(fields, "matches", path, error) ||
+	    !check_regex_field(fields, "lines_matching", path, error))
+		return FALSE;
+
+	if (json_object_has_member(fields, "table")) {
+		const gchar *text = opt_string(fields, "table", path, error);
+
+		if (text == NULL)
+			return FALSE;
+
+		if (g_strcmp0(text, "org") != 0 &&
+		    g_strcmp0(text, "markdown") != 0 &&
+		    g_strcmp0(text, "csv") != 0) {
+			fail_field(error, path, "table",
+			           "must be org, markdown or csv");
+			return FALSE;
+		}
+	}
+
+	if (json_object_has_member(fields, "table") &&
+	    json_object_has_member(fields, "lines_matching")) {
+		fail_field(error, path, "table",
+		           "cannot be combined with lines_matching");
+		return FALSE;
+	}
+
+	if (file_has_content_field(fields) &&
+	    glob != NULL && *glob != '\0') {
+		fail_field(error, path, "glob",
+		           "cannot be combined with contains, matches, "
+		           "lines_matching or table");
+		return FALSE;
+	}
+
+	if (file_has_content_field(fields) && exists_set && !exists) {
+		fail_field(error, path, "exists",
+		           "false cannot be combined with a content check");
+		return FALSE;
+	}
+
 	(void)changed;
 	(void)count;
 
@@ -1315,7 +1865,6 @@ eval_file(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 	gboolean count_set = FALSE;
 	gint64 want_count = 0;
 	const gchar *within;
-	const gchar *op;
 	const gchar *glob;
 	gboolean have_glob;
 
@@ -1359,6 +1908,7 @@ eval_file(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 	opt_bool(fields, "exists", "when", &exists_set, &want_exists, NULL);
 	opt_bool(fields, "changed", "when", &changed_set, &want_changed, NULL);
 	opt_int(fields, "count", "when", &count_set, &want_count, NULL);
+	(void)want_count;
 
 	if (!exists_set && !changed_set &&
 	    !json_object_has_member(fields, "mtime_within") && !count_set) {
@@ -1414,19 +1964,44 @@ eval_file(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 		}
 	}
 
-	if (count_set) {
-		g_autoptr(JsonNode) actual = json_node_new(JSON_NODE_VALUE);
-		g_autoptr(JsonNode) expect = json_node_new(JSON_NODE_VALUE);
+	if (file_has_content_field(fields)) {
+		const gchar *content = NULL;
+		ClawtConditionResult judged = CLAWT_CONDITION_ERROR;
+		g_autofree gchar *why = NULL;
 
-		op = "gte";
+		/*
+		 * A missing file is FALSE, the same as exists: true on a
+		 * path that is not there.  It is not an error: the check
+		 * was read, and the file is simply not there yet.
+		 */
+		if (!exists) {
+			leaf_set(out_leaf, CLAWT_CONDITION_FALSE, NULL,
+			         g_steal_pointer(&value));
+			return;
+		}
 
-		if (json_object_has_member(fields, "count_op"))
-			op = json_object_get_string_member(fields, "count_op");
+		if (!json_object_has_member(fact, "content") ||
+		    !is_string_node(json_object_get_member(fact, "content"))) {
+			leaf_set(out_leaf, CLAWT_CONDITION_ERROR,
+			         "the file content was not read",
+			         g_steal_pointer(&value));
+			return;
+		}
 
-		json_node_set_int(actual, count);
-		json_node_set_int(expect, want_count);
+		content = json_object_get_string_member(fact, "content");
 
-		if (!compare_nodes(actual, op, expect)) {
+		if (!judge_file_content(fields, content, value, &judged, &why)) {
+			leaf_set(out_leaf, judged, why, g_steal_pointer(&value));
+			return;
+		}
+	}
+
+	/*
+	 * count on a path or a glob is how many files.  lines_matching
+	 * and table already compared count against lines or rows.
+	 */
+	if (count_set && !file_counts_content(fields)) {
+		if (!file_count_holds(fields, count)) {
 			leaf_set(out_leaf, CLAWT_CONDITION_FALSE, NULL,
 			         g_steal_pointer(&value));
 			return;

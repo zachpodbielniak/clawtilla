@@ -1024,6 +1024,17 @@ query_url(
 
 /* ── Files, on the host workspace the file wait already uses ────── */
 
+/* Content is read here, in the daemon, never by running a command. */
+static gboolean
+file_content_wanted(
+	JsonObject *fields
+){
+	return json_object_has_member(fields, "contains") ||
+	       json_object_has_member(fields, "matches") ||
+	       json_object_has_member(fields, "lines_matching") ||
+	       json_object_has_member(fields, "table");
+}
+
 static JsonObject *
 query_file(
 	ClawtDaemon  *self,
@@ -1119,6 +1130,26 @@ query_file(
 	json_object_set_int_member(fact, "size", size);
 	json_object_set_int_member(fact, "mtime", mtime);
 	json_object_set_int_member(fact, "count", exists ? 1 : 0);
+
+	/*
+	 * The leaf compares.  This only attaches the text, through the
+	 * same open a stat uses.  A file that vanished between the stat
+	 * and the read is not there, which the leaf treats as false.
+	 */
+	if (file_content_wanted(fields) && exists) {
+		g_autofree gchar *text = NULL;
+
+		if (!clawt_wait_read_in_workspace(workspace, path, &text, error)) {
+			json_object_unref(fact);
+			return NULL;
+		}
+
+		if (text == NULL)
+			json_object_set_boolean_member(fact, "exists", FALSE);
+		else
+			json_object_set_string_member(fact, "content", text);
+	}
+
 	return fact;
 }
 

@@ -509,6 +509,41 @@ clawt_wait_stat_in_workspace(
 );
 
 /**
+ * CLAWT_FILE_CONTENT_MAX:
+ *
+ * The most a file condition reads, in bytes.  A larger file is an
+ * error: the condition is not judged on a prefix, and it is not false.
+ */
+#define CLAWT_FILE_CONTENT_MAX ((gsize)1024 * 1024)
+
+/**
+ * clawt_wait_read_in_workspace: (skip)
+ * @workspace: the agent's workspace directory
+ * @path: a path relative to it that clawt_wait_path_refusal() accepts
+ * @out_text: (out): the file's text, or %NULL when it is not there
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Reads one regular file in a workspace, refusing to read anywhere
+ * else.  The file is opened with clawt_wait_open_in_workspace(), so a
+ * symbolic link is the same refusal as a stat, not a second check.
+ * CRLF and a bare CR become LF.  The text is UTF-8 with no embedded
+ * NUL.  A file larger than %CLAWT_FILE_CONTENT_MAX, a file that is not
+ * UTF-8, and a file that cannot be read are errors.  A file that is
+ * not there is not an error: @out_text is %NULL.
+ *
+ * Returns: %TRUE when the question was answered; %FALSE with @error
+ *   set when @path leads out of the workspace or the file cannot be
+ *   read as text
+ */
+gboolean
+clawt_wait_read_in_workspace(
+	const gchar  *workspace,
+	const gchar  *path,
+	gchar       **out_text,
+	GError      **error
+);
+
+/**
  * clawt_wait_display_label:
  * @self: a #ClawtWait
  *
