@@ -64,6 +64,11 @@ write_config(Fixture *fixture)
      * As test-agent-socket.c, plus one connector every agent holds and
      * whose apps are shown in chat -- so connector.result_trimmed and
      * connector.app reach the code that posts into the room.
+     *
+     * beta's fake runtime stays up: read-only-needs-no-room marks turns
+     * running on beta, and a runtime that exits clears them whenever the
+     * daemon gets round to noticing -- which was sometimes in the middle
+     * of that test.
      */
     yaml = g_strdup_printf(
         "daemon:\n"
@@ -95,6 +100,8 @@ write_config(Fixture *fixture)
         "      rules: [\"write=ask\"]\n"
         "  - id: beta\n"
         "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"600\"\n"
         "    computer:\n"
         "      type: none\n",
         fixture->dir, fixture->dir, fixture->dir, fixture->dir,
