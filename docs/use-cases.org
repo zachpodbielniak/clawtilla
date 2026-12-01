@@ -1606,7 +1606,7 @@ The Computer tab's Screen view shows the virtual display, with "Virtual display:
 
 *X needs xdotool for hands.*  Without it an Xvfb or Xvnc display can be watched but not driven.
 
-*Xvnc's port has no password.*  It listens on 127.0.0.1 only; on a machine other people log into, prefer ~xvfb~ or ~gowl~.
+*Xvnc's port has a password.*  It listens on 127.0.0.1 only and asks for a password made at each start (VENTURE #76), which the Computer tab's *Open in viewer* brings with it; a VNC viewer started by hand will ask for it.
 
 More in [[file:computers.org::#display][computers.org]].
 

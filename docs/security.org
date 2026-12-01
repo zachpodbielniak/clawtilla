@@ -1251,11 +1251,24 @@ What it opens, and to whom:
   - The logs are opened with ~O_NOFOLLOW~ and must be regular files.
   
   Tests: =/display/computer/binds-the-socket-alone=, =/display/server/logs-refuse-symlinks=, =/agent-confine/display-box-has-no-screen-directories=, =/agent-confine/prepare-binds-the-screen-socket-alone=.
-- *Xvnc's VNC port* listens on 127.0.0.1 with no password: anyone who
-  can open a TCP connection on this machine can watch and drive that
-  screen.  That is the trust the daemon's own unix socket gives, and the
-  reason it is never bound beyond loopback.  On a shared machine, use
-  ~xvfb~ or ~gowl~ instead.
+- *Xvnc's VNC port* listens on 127.0.0.1 *with a password* (VENTURE #76).
+  Before, it asked for none (~-SecurityTypes None~) on the reasoning that
+  loopback was "the trust the daemon's own socket gives" -- which stopped
+  being true when #72 took the daemon socket away from confined agents,
+  and was never true of the network: every agent box with
+  ~runtime.network: open~ (bwrap without ~--unshare-net~,
+  =clawt-sandbox.c=) shares the machine's network namespace, and no
+  Landlock rule limits TCP, so any agent could connect to any other
+  agent's ~127.0.0.1:<port>~ and watch and drive its screen.  Gated and
+  no-network boxes have a namespace of their own and could not; a
+  container with podman's default network could not either, one with
+  ~computer.container.network: host~ could.
+  - The fix: ~-SecurityTypes VncAuth -PasswordFile <state_dir>/displays/<id>/vncpasswd~.  A new password (eight letters and digits, getrandom) every start; the file is 0600, created exclusively and not through a symlink, in a directory no box is given, and removed at stop.  Never on Xvnc's command line.
+  - Only the operator gets it: the ~computer.viewer~ verb, which no agent socket serves (=daemon-agent-socket.c= refuses every verb not in its table).  ~computer.screen~ says ~viewer_auth: password~ and no more; ~agent.list~, ~agent.show~, ~computer.status~, ~config.show~ and ~config.render~ carry nothing of it.  Clients hand it to remote-viewer in a 0600 ~.vv~ file that remote-viewer deletes once read, never on its command line.
+  - Not a unix socket, though that would be the stronger wall: remote-viewer 11 cannot open a VNC unix socket, so the operator's viewer button would break.  See computers.org, "Xvnc".
+  - What remains: VNC authentication is DES challenge-response with an 8-character password -- fine against a guesser on loopback (TigerVNC blacklists after five failures), not a secret to send across a network, which it never is.  A guesser can trip that blacklist and keep the operator's viewer out for a while.  And a process running unconfined as you can read the file, as it can read anything of yours.
+  - Tests: =/display/real/xvnc-refuses-a-stranger= (a real Xvnc offers no None, refuses None and a guessed answer), =/display/real/xvnc= (the password lets the viewer in; the file is 0600; a restart changes it), =/display/ipc/viewer-password-only-on-computer-viewer=, =/display/argv/servers=, and =tests/test-vnc-auth.c=.
+- *A VM's VNC server* (libvirt ~<graphics type='vnc' listen='127.0.0.1'/>~) still has no password, so the same reach applies to a VM agent's console.  Not covered by #76.
 - *gowl* runs with only its IPC and MCP modules, its MCP over a unix
   socket only, and none of your gowl configuration; its runtime
   directory is its own, so it cannot replace your session's ~gowl.sock~.

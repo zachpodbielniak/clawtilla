@@ -2267,10 +2267,14 @@ The generated ~gowl.yaml~ turns on exactly two modules -- ~ipc~ (for starting ap
 
 **** Xvnc
 
-~Xvnc -displayfd 1 -geometry 1280x800 -depth 24 -rfbport <port> -localhost -SecurityTypes None -AlwaysShared -nolisten tcp~.
+~Xvnc -displayfd 1 -geometry 1280x800 -depth 24 -rfbport <port> -localhost -SecurityTypes VncAuth -PasswordFile <dir>/vncpasswd -AlwaysShared -nolisten tcp~.
 
-- The VNC server listens on 127.0.0.1 only, with no password -- reachable from this machine alone, which is the trust the daemon's own socket gives.  ~computer.display.vnc_port~ pins the port; 0 picks a free one at each start.
-- The Computer tab's *Open in viewer* button opens ~vnc://127.0.0.1:<port>~ (GTK starts ~remote-viewer~; the web client hands you a ~.vv~ file), which is the live, full-rate way to drive it -- the Screen tab is pictures a few times a second.
+- The VNC server listens on 127.0.0.1 only *and asks for a password* (VENTURE #76).  Until then it asked for none, on the reasoning that loopback was "this machine alone" -- but every agent box with ~runtime.network: open~ shares this machine's network namespace, so any agent could open any other agent's screen, watch it and type into it.  ~computer.display.vnc_port~ pins the port; 0 picks a free one at each start.
+- *The password* is eight random letters and digits from the kernel's random source, made at every start of the server, so one seen once stops working at the next start.  It is written in VNC's file format (=vncpasswd -f=: the password DES-encrypted under VNC's published fixed key) to ~<state_dir>/displays/<id>/vncpasswd~, mode 0600, created exclusively and never through a symlink, and removed when the display stops.  No box is given that directory.  It is never on Xvnc's command line, where any process of yours could read it from ~/proc~.
+- *Who is given it:* the operator, through the ~computer.viewer~ verb (docs/ipc-protocol.org), which is not on any agent's socket.  ~computer.screen~ carries only ~viewer_auth: password~; ~agent.list~, ~agent.show~, ~computer.status~ and every config dump carry nothing of it.
+- The Computer tab's *Open in viewer* button asks ~computer.viewer~ at the click and opens the screen in ~remote-viewer~.  The GTK and libregnum clients write the address and password into a ~.vv~ file, mode 0600, in a 0700 ~$XDG_RUNTIME_DIR/clawtilla-viewer/~, with ~delete-this-file=1~ so remote-viewer removes it once read (the client removes it when the viewer exits, too).  The web client offers only the ~.vv~ download for a password-protected screen -- it carries the password and ~delete-this-file=1~, served ~no-store~ -- since a bare ~vnc://~ link would open a prompt nobody was told the answer to.  The live, full-rate way to drive it; the Screen tab is pictures a few times a second.
+- *Why not a unix socket.*  Xvnc can listen on one only (~-rfbunixpath~ with ~-rfbport -1~), which would be the stronger wall -- but remote-viewer 11 cannot connect to a VNC unix socket (neither ~vnc+unix://~ nor a ~.vv~ ~unix-path~ gets past its port check), so the viewer button would stop working.  Note also that ~-rfbunixpath~ on its own still opens TCP ~5900+N~ *on every interface*: ~-rfbport -1~ is what turns TCP off.
+- *What a password does not stop:* a process running unconfined as you (~runtime.confine: none~, or anything outside clawtilla) can read the password file, as it can read anything else of yours; and TigerVNC blacklists an address after five failed answers, so a box hammering the port with guesses can keep the operator's own viewer out for a while (seconds, doubling).  That is a nuisance, not a way in: 62^8 passwords, five guesses at a time.
 - Pictures come from ImageMagick's ~import~: Xvnc has no framebuffer file.  Without ImageMagick the frame says so.
 
 **** Xvfb
@@ -2353,14 +2357,14 @@ The status line names the server drawing the screen (~display_backend~), whether
 
 *** Where its files are
 
-~<state_dir>/displays/<id>/~ (since 0.51.4; under ~agents/<id>/display/~ before, where the agent's own box could write it): ~server.log~ (the server's stderr), ~apps.log~ (apps started there, for X), ~gowl.yaml~, ~run/~ (gowl's sockets) and ~fb/~ (Xvfb's framebuffer). No box is granted this directory. The logs are opened with ~O_NOFOLLOW~, and a log that is a symlink or not a regular file is refused with the reason. A leftover ~agents/<id>/display/~ from 0.51.0 to 0.51.3 is no longer used and can be removed.  ~run/~ and ~fb/~ are removed when the display stops.  The run directory's path has to fit a unix socket address (108 bytes); a state directory deep enough to break that is refused at start with the path named.
+~<state_dir>/displays/<id>/~ (since 0.51.4; under ~agents/<id>/display/~ before, where the agent's own box could write it): ~server.log~ (the server's stderr), ~apps.log~ (apps started there, for X), ~gowl.yaml~, ~vncpasswd~ (Xvnc's password, 0600, removed at stop), ~run/~ (gowl's sockets) and ~fb/~ (Xvfb's framebuffer). No box is granted this directory. The logs are opened with ~O_NOFOLLOW~, and a log that is a symlink or not a regular file is refused with the reason. A leftover ~agents/<id>/display/~ from 0.51.0 to 0.51.3 is no longer used and can be removed.  ~run/~ and ~fb/~ are removed when the display stops.  The run directory's path has to fit a unix socket address (108 bytes); a state directory deep enough to break that is refused at start with the path named.
 
 *** Requirements
 
 | Backend | Fedora packages |
 |---------+-----------------|
 | gowl | ~gowl~ built with ~MCP=1~ (its ~mcp.so~ module, and ~gowl-mcp~ for its own tools) |
-| xvnc | ~tigervnc-server-minimal~, ~xdotool~, ~ImageMagick~ |
+| xvnc | ~tigervnc-x11-server~ (Fedora 44; it provides ~tigervnc-server-minimal~), ~xdotool~, ~ImageMagick~; ~virt-viewer~ on the operator's side for *Open in viewer* |
 | xvfb | ~xorg-x11-server-Xvfb~, ~xdotool~ |
 
 ~xdotool~ is needed for keys, clicks and the window list on X; without it the screen can still be watched.
@@ -2374,6 +2378,8 @@ The status line names the server drawing the screen (~display_backend~), whether
 | "gowl did not open its sockets in time" | the gowl found has no MCP module | build gowl with ~MCP=1~, or use ~backend: xvfb~ |
 | "typing and clicking on an X display needs xdotool" | ~xdotool~ missing | install ~xdotool~ |
 | "a picture of an Xvnc display needs import" | ImageMagick missing | install ~ImageMagick~, or use ~xvfb~ |
+| a VNC viewer asks for a password | an Xvnc display has one since VENTURE #76 | open it from a client's *Open in viewer* (it brings the password), or ask ~computer.viewer~ |
+| the viewer is refused for a while after several tries | TigerVNC blacklisted 127.0.0.1 after five wrong passwords -- something is guessing | wait (seconds, doubling); find what is connecting to the port |
 | a black or empty picture | nothing is open yet | ~clawtilla_display_launch~ something, or set ~startup~ |
 | an app never appears | it went to another display: started with an ~env:~ that sets ~DISPLAY~, or a toolkit ignored ~GDK_BACKEND~ | the display's own variables win over ~env:~; check ~apps.log~ |
 | under bwrap an app cannot open the display | the screen was not bound into the box | restart the agent after changing ~confine~; the bind is made at start |

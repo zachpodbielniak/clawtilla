@@ -1706,7 +1706,19 @@ the agent is off, which reads as the feature not existing.
 labelled rather than shown as current", so both clients agree about it.
 ~viewer~ is *absent* rather than empty when there is nothing to open: an
 address for a VM that is off sends whoever clicks it to debug their
-viewer.
+viewer.  ~viewer_auth~ (VENTURE #76) is ~password~ when the viewer asks
+for one -- a virtual display's Xvnc -- and absent otherwise.  The
+password itself is never in this reply: it is polled, cached and shown.
+
+~computer.viewer~ (~agent~) → ~uri~ and, when the server asks for one,
+~password~: what a client needs to open the screen in a VNC viewer, asked
+for at the moment somebody does.  It is the one reply that carries a
+virtual display's Xvnc password, made at each start of the server, and it
+is served on the operator's socket only -- no agent socket has it in its
+table.  Clients should put the password in a private ~.vv~ file
+(=clawt_vnc_viewer_launch()=, =clawt_vnc_viewer_file()=), never on a
+command line.  ~NOT_FOUND~ for an unknown agent, or when the screen has
+no viewer (gowl, Xvfb, a stopped display, a VM that is off).
 
 ~computer.observe~ (~agent~, ~watcher~, ~fps~) starts watching and
 ~computer.observe_stop~ (~agent~, ~watcher~) lets go.  Nothing is

@@ -2212,7 +2212,9 @@ which the daemon answers per agent from
 A ~display~ computer (since 0.51.0) is the one whose Screen is its whole
 point: the virtual display's apps, the same Take control and Release,
 input while held, and -- for Xvnc -- the viewer button, from the
-~viewer~ the status carries.  The status line names the server drawing
+~viewer~ the status carries; the button asks ~computer.viewer~ for the
+address and the password at the click (VENTURE #76) and hands them to
+remote-viewer in a private ~.vv~ file (=clawt_vnc_viewer_launch()=).  The status line names the server drawing
 it (~display_backend~) and shows ~display_notes~ (what ~auto~ skipped)
 and ~display_failure~ (a dead server's last lines) when there are any.
 Start, Stop and Restart start and stop the display server, since
@@ -2277,9 +2279,12 @@ picture hashes the same as the one taken before the steps were
 recorded; otherwise it sends nothing and says which half differed.
 Title only is for a screen with a clock on it.  See [[file:computers.org::#saved-steps][computers.org]].
 
-*Open in a viewer* appears for a VM whose domain is running.  The GTK
-client spawns ~remote-viewer~ and names the package when it is missing;
-the browser offers the same ~vnc://~ address and a ~.vv~ file.  No noVNC
+*Open in a viewer* appears for a VM whose domain is running, and for an
+Xvnc display.  The GTK and libregnum clients spawn ~remote-viewer~ and
+name the package when it is missing; the browser offers the same
+~vnc://~ address and a ~.vv~ file -- only the ~.vv~ file when
+~viewer_auth~ is ~password~, since the file carries the password and the
+bare address would only open a prompt.  No noVNC
 is vendored -- the page has to work on a tailnet with no route out.
 
 *** The transcript
