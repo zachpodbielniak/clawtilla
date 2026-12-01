@@ -35,6 +35,56 @@
 #define ROOM_STEP_HISTORY 500
 
 /*
+ * How many rooms the daemon does not have may keep steps for one agent
+ * (VENTURE #75).  Rooms it has are bounded by the rooms themselves, and
+ * an agent can only post into ones it is a member of (the agent socket's
+ * room rule); an id it does not know -- a turn on one of an agent's own
+ * channels, or one a relay invented -- would otherwise be a new entry
+ * each time, kept for the life of the daemon.
+ *
+ * Per agent, not fleet-wide: a shared allowance would let one agent
+ * spend every slot and leave every other agent's channel turns with no
+ * stored steps.  Generous for the channel rooms one agent really runs
+ * turns in, and at ROOM_STEP_HISTORY steps each still bounded memory.
+ */
+#define ROOM_STEP_UNKNOWN_ROOMS 64
+
+/* Whether @room_id is a room this daemon has. */
+static gboolean
+step_room_is_known(ClawtDaemon *self, const gchar *room_id)
+{
+    return self->rooms != NULL &&
+           clawt_room_manager_get(self->rooms, room_id) != NULL;
+}
+
+/*
+ * How many rooms this daemon does not have keep steps that @agent_id
+ * opened -- the agent whose step made the room's entry.  A room that has
+ * since become one the daemon has no longer counts.
+ */
+static guint
+count_unknown_step_rooms(ClawtDaemon *self, const gchar *agent_id)
+{
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    guint unknown = 0;
+
+    if (self->room_steps_opener == NULL)
+        return 0;
+
+    g_hash_table_iter_init(&iter, self->room_steps_opener);
+
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (g_strcmp0(value, agent_id) == 0 &&
+            !step_room_is_known(self, key))
+            unknown++;
+    }
+
+    return unknown;
+}
+
+/*
  * The tools a turn *stops* with, for the progress hold: a note, a
  * result, a wait or a schedule set or removed, work handed on, a message
  * sent or a question asked -- clawtilla_ask_agent is message_agent's
@@ -217,16 +267,43 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
 
         history = g_hash_table_lookup(self->room_steps, room_id);
 
-        if (history == NULL) {
-            history = g_ptr_array_new_with_free_func(
-                (GDestroyNotify)clawt_turn_step_free);
-            g_hash_table_insert(self->room_steps, g_strdup(room_id), history);
+        /*
+         * A room this daemon does not have -- a channel's, or an id a
+         * relay made up -- is kept only while fewer than
+         * ROOM_STEP_UNKNOWN_ROOMS such rooms are kept for this agent
+         * (VENTURE #75).  Every
+         * new id was an entry for the life of the daemon, so a process
+         * that could send connector.result_trimmed with a fresh room each
+         * time grew this without bound.  Past the cap the step is still
+         * announced below; only its copy for the room is not kept.
+         */
+        if (history == NULL && !step_room_is_known(self, room_id)) {
+            if (count_unknown_step_rooms(self, agent_id) >=
+                ROOM_STEP_UNKNOWN_ROOMS) {
+                g_info("daemon: not keeping %s's step for room '%s': %u "
+                       "rooms this daemon does not have already keep its "
+                       "steps", agent_id, room_id,
+                       (guint)ROOM_STEP_UNKNOWN_ROOMS);
+                g_clear_pointer(&kept, clawt_turn_step_free);
+            } else if (self->room_steps_opener != NULL) {
+                g_hash_table_replace(self->room_steps_opener,
+                                     g_strdup(room_id), g_strdup(agent_id));
+            }
         }
 
-        while (history->len >= ROOM_STEP_HISTORY)
-            g_ptr_array_remove_index(history, 0);
+        if (kept != NULL) {
+            if (history == NULL) {
+                history = g_ptr_array_new_with_free_func(
+                    (GDestroyNotify)clawt_turn_step_free);
+                g_hash_table_insert(self->room_steps, g_strdup(room_id),
+                                    history);
+            }
 
-        g_ptr_array_add(history, g_steal_pointer(&kept));
+            while (history->len >= ROOM_STEP_HISTORY)
+                g_ptr_array_remove_index(history, 0);
+
+            g_ptr_array_add(history, g_steal_pointer(&kept));
+        }
     }
 
     /*

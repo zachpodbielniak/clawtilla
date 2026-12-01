@@ -89,6 +89,10 @@ typedef struct {
  *   the other rows names an agent whose private data it would reveal:
  *   an `agent` in task.list or wait.list is a filter over fleet state,
  *   not an identity.
+ * - A `room` in any row's payload must be one the agent is a member of
+ *   (agent_may_name_room(), VENTURE #75): tool.rpc, policy.check,
+ *   connector.result_trimmed, connector.app and decision.list all take
+ *   one, and none of them may reach into somebody else's conversation.
  *
  * Refused although they read, because a reply can carry a secret or
  * another agent's private data (docs/security.org, "The agent socket"):
@@ -227,6 +231,86 @@ agent_holds_connector(ClawtDaemon *self, const gchar *agent_id,
 }
 
 /*
+ * Whether a request on @agent_id's socket may name the room in @payload
+ * (VENTURE #75).  The one room rule, for every verb in agent_verbs[]:
+ *
+ * - a room the daemon has: only if @agent_id is one of its members.
+ *   tool.rpc and policy.check take the room as the turn the call belongs
+ *   to (read-only, consultation, federation cap, where a delegation's
+ *   notices go), and the connector verbs post into it, so naming
+ *   another agent's room was acting in a conversation the agent is not
+ *   in -- and choosing whose read-only status applied.
+ * - a room the daemon does not have: served for an act, refused for a
+ *   read.  An act may come from a turn on one of the agent's own
+ *   channels, whose rooms live in libreclaw rather than here, and there
+ *   is nothing of anybody else's under an id the daemon does not know
+ *   (a step kept for one is capped, daemon-step.c).  A read such as
+ *   decision.list room= reports a conversation, and one the daemon
+ *   cannot say the agent is in is not reported.
+ *
+ * A room that is not a string is refused; an empty one is removed, as
+ * the handlers and clawtilla-mcp-server already read "" as no room.  No
+ * room at all is the handlers' business: a call that names none is held
+ * to the strictest turn the agent has running
+ * (clawt_mcp_tools_turn_is_read_only()).
+ */
+static gboolean
+agent_may_name_room(ClawtDaemon      *self,
+                    const gchar      *agent_id,
+                    const AgentVerb  *verb,
+                    JsonObject       *payload,
+                    GError          **error)
+{
+    JsonNode *named;
+    const gchar *room_id;
+    ClawtRoom *room;
+
+    if (payload == NULL || !json_object_has_member(payload, "room"))
+        return TRUE;
+
+    named = json_object_get_member(payload, "room");
+
+    if (!JSON_NODE_HOLDS_VALUE(named) ||
+        json_node_get_value_type(named) != G_TYPE_STRING) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                    "'%s' on agent '%s''s socket: room must be a room id",
+                    verb->kind, agent_id);
+        return FALSE;
+    }
+
+    room_id = json_node_get_string(named);
+
+    if (room_id == NULL || *room_id == '\0') {
+        json_object_remove_member(payload, "room");
+        return TRUE;
+    }
+
+    room = (self->rooms != NULL)
+        ? clawt_room_manager_get(self->rooms, room_id) : NULL;
+
+    if (room != NULL) {
+        if (clawt_room_has_member(room, agent_id))
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                    "'%s' on agent '%s''s socket names room '%s', and '%s' "
+                    "is not a member of it: a request on this socket acts "
+                    "in the agent's own conversations only",
+                    verb->kind, agent_id, room_id, agent_id);
+        return FALSE;
+    }
+
+    if (verb->effect == AGENT_VERB_ACT)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                "'%s' on agent '%s''s socket names room '%s', which is not "
+                "a room of this daemon's that '%s' is in",
+                verb->kind, agent_id, room_id, agent_id);
+    return FALSE;
+}
+
+/*
  * The agent filter (ClawtIpcAgentFilter): one request on @agent_id's own
  * socket, served or refused.
  *
@@ -287,6 +371,14 @@ agent_socket_filter(ClawtIpcServer  *server,
             return FALSE;
         }
     }
+
+    /*
+     * A `room` is checked for every verb, a bare read's included:
+     * decision.list room= names a conversation just as tool.rpc's does.
+     */
+    if (!agent_may_name_room(self, agent_id, verb,
+                             clawt_ipc_frame_get_payload(request), error))
+        return FALSE;
 
     if (verb->scope == AGENT_VERB_BARE)
         return TRUE;

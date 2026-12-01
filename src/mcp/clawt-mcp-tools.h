@@ -973,6 +973,25 @@ gboolean clawt_mcp_tools_room_is_read_only(ClawtMcpTools *self,
                                            const gchar   *room_id);
 
 /**
+ * clawt_mcp_tools_turn_is_read_only:
+ * @self: a #ClawtMcpTools
+ * @agent_id: (nullable): the agent making the call
+ * @room_id: (nullable): the room the call says it belongs to
+ *
+ * Whether a call from @agent_id that names @room_id is held to a
+ * read-only run.  %TRUE for a read-only room.  Otherwise, when @room_id
+ * is %NULL or has no turn of @agent_id's running in it, %TRUE if any
+ * turn @agent_id has running is in a read-only room: a call that cannot
+ * be pinned to one turn is judged by the strictest (VENTURE #75).  A
+ * room with a writable turn running in it is that turn's, and %FALSE.
+ *
+ * Returns: %TRUE when only reads may be made
+ */
+gboolean clawt_mcp_tools_turn_is_read_only(ClawtMcpTools *self,
+                                           const gchar   *agent_id,
+                                           const gchar   *room_id);
+
+/**
  * clawt_mcp_tools_list_in_room:
  * @self: a #ClawtMcpTools
  * @agent_id: the agent

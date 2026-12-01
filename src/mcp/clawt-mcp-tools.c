@@ -2284,6 +2284,59 @@ clawt_mcp_tools_room_is_read_only(ClawtMcpTools *self, const gchar *room_id)
            g_hash_table_contains(self->read_only_rooms, room_id);
 }
 
+gboolean
+clawt_mcp_tools_turn_is_read_only(ClawtMcpTools *self, const gchar *agent_id,
+                                  const gchar *room_id)
+{
+    ClawtAgent *agent;
+    g_autoptr(GPtrArray) running = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), FALSE);
+
+    /* A read-only room is read-only whoever asks and whatever runs. */
+    if (clawt_mcp_tools_room_is_read_only(self, room_id))
+        return TRUE;
+
+    if (self->read_only_rooms == NULL ||
+        g_hash_table_size(self->read_only_rooms) == 0 ||
+        agent_id == NULL || self->agents == NULL)
+        return FALSE;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+    if (agent == NULL)
+        return FALSE;
+
+    /*
+     * A room with a turn of this agent's running in it is that turn's
+     * answer, and that turn is not read-only (checked above).
+     */
+    if (room_id != NULL && *room_id != '\0' &&
+        clawt_agent_is_typing_in(agent, room_id))
+        return FALSE;
+
+    /*
+     * No room, or one with nothing of this agent's running in it: the
+     * call cannot be pinned to a turn, so it is judged by the strictest
+     * turn the agent has running (VENTURE #75).  Before this the lookup
+     * was exact on the room, so a call that named no room -- or a room
+     * that was not the read-only one -- from a second turn or a process
+     * left over from an earlier one escaped a read-only run entirely.
+     * The direction that refuses, as the consult and hop-depth folds:
+     * a writable turn running beside a read-only one loses its acting
+     * tools only for calls that do not say which turn they are.
+     */
+    running = clawt_agent_dup_running_rooms(agent);
+
+    for (i = 0; i < running->len; i++) {
+        if (clawt_mcp_tools_room_is_read_only(self,
+                                              g_ptr_array_index(running, i)))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 void
 clawt_mcp_tools_set_policy_func(ClawtMcpTools      *self,
                                 ClawtMcpPolicyFunc  func,
@@ -3357,7 +3410,8 @@ policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
         *out_action = action;
 
     /* A read-only run outranks every rule: it is what the routine is. */
-    if (action != CLAWT_ACTION_READ && clawt_mcp_tools_room_is_read_only(self, room_id)) {
+    if (action != CLAWT_ACTION_READ &&
+        clawt_mcp_tools_turn_is_read_only(self, agent_id, room_id)) {
         if (out_rule != NULL)
             *out_rule = g_strdup(READ_ONLY_RULE);
         return CLAWT_POLICY_DENY;
@@ -4571,7 +4625,7 @@ clawt_mcp_tools_list_in_room(ClawtMcpTools *self, const gchar *agent_id,
 
     g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), NULL);
 
-    read_only = clawt_mcp_tools_room_is_read_only(self, room_id);
+    read_only = clawt_mcp_tools_turn_is_read_only(self, agent_id, room_id);
     consult = clawt_mcp_tools_turn_is_consult(self, agent_id, room_id);
 
     json_builder_begin_object(builder);

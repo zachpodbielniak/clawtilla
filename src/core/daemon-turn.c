@@ -792,6 +792,8 @@ clawt_daemon_turn_setup(ClawtDaemon *self)
 
     self->room_steps = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
+    self->room_steps_opener = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, g_free);
 
     if (self->turn_grace_seconds == 0)
         self->turn_grace_seconds = TURN_GRACE_SECONDS;
@@ -882,6 +884,7 @@ clawt_daemon_turn_teardown(ClawtDaemon *self)
     g_clear_pointer(&self->turn_grace, g_hash_table_unref);
     g_clear_pointer(&self->room_holder, g_hash_table_unref);
     g_clear_pointer(&self->room_steps, g_hash_table_unref);
+    g_clear_pointer(&self->room_steps_opener, g_hash_table_unref);
 
     if (self->guard != NULL) {
         g_signal_handlers_disconnect_by_func(self->guard,

@@ -536,6 +536,15 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
 
     if (clawt_task_get_room(task) != NULL)
         room = clawt_room_manager_get(self->rooms, clawt_task_get_room(task));
+    /*
+     * Only a room the assignee is in, as notice_about_task() has it.  A
+     * task's room is the turn it was delegated from, which the delegator
+     * named; a room the assignee is not in would carry the notice into
+     * somebody else's transcript (VENTURE #75).  The direct room with
+     * whoever handed it over is then the conversation instead.
+     */
+    if (room != NULL && !clawt_room_has_member(room, assignee))
+        room = NULL;
     if (room == NULL && clawt_task_get_origin(task) != NULL)
         room = clawt_room_manager_get_direct(self->rooms,
                                              clawt_task_get_origin(task),

@@ -400,6 +400,12 @@ struct _ClawtDaemon {
      * place a room's turn ends.
      */
     GHashTable       *room_steps;
+    /*
+     * room id -> the agent whose step first kept one there, for rooms the
+     * daemon does not have: what ROOM_STEP_UNKNOWN_ROOMS is counted per
+     * agent against (daemon-step.c, VENTURE #75).
+     */
+    GHashTable       *room_steps_opener;
     GHashTable       *turn_grace;   /* agent id -> GSource*, see arm_grace() */
     GSource          *turn_sweep;
 

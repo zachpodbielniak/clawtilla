@@ -1292,7 +1292,7 @@ clawt_daemon_handle_misc(
 
             /* A read-only routine's room outranks every rule. */
             if (action != CLAWT_ACTION_READ &&
-                clawt_mcp_tools_room_is_read_only(self->mcp_tools,
+                clawt_mcp_tools_turn_is_read_only(self->mcp_tools, agent_id,
                                                   clawt_ipc_payload_string(payload, "room"))) {
                 g_free(rule);
                 rule = g_strdup("this is a read-only routine run; report what you find "
