@@ -221,6 +221,21 @@ gboolean clawt_client_is_connected(ClawtClient *self);
 void clawt_client_set_auto_reconnect(ClawtClient *self, gboolean enabled);
 
 /**
+ * clawt_client_set_write_timeout:
+ * @self: a #ClawtClient
+ * @timeout_ms: how long a frame may make no progress going out, in
+ *   milliseconds; 0 restores the default of 30 seconds
+ *
+ * Frames are written without blocking the caller's context.  A peer that
+ * stops reading -- one that suspended mid-connection -- would otherwise
+ * hold every later request until the kernel gave up on it, so a write
+ * that moves nothing for this long drops the connection: ::disconnected is
+ * emitted and every request waiting is failed with
+ * %CLAWT_ERROR_NOT_CONNECTED.
+ */
+void clawt_client_set_write_timeout(ClawtClient *self, guint timeout_ms);
+
+/**
  * clawt_client_is_reconnecting:
  * @self: a #ClawtClient
  *
