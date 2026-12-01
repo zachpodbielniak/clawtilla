@@ -552,6 +552,102 @@ test_a_long_line_is_an_error(void)
 	g_assert_nonnull(strstr(error_of(node), "2048"));
 }
 
+/*
+ * On a2502861 this was FALSE.  g_regex_match() drops the GError, and
+ * PCRE2 reports its match limit (catastrophic backtracking) as FALSE
+ * plus that error.  A line of a's that does match `(a+)+$` does not
+ * hit the limit; the trailing byte that makes it fail does.
+ *
+ * The deadline is not injectable from a test.  It is the monotonic
+ * clock at the start of the match plus the leaf timeout, and a timeout
+ * under one second is read back as the 30-second default.  ctx->now_us
+ * is the condition's "now" and does not move while the match runs.
+ * The cancellable is the stop the runner sets, so that is the case
+ * beside this one.
+ */
+static void
+test_a_match_limit_is_an_error(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *text = g_strnfill(2048, 'a');
+
+	text[2047] = 'b';
+
+	node = eval_text(
+		"kind: file\n"
+		"path: watchlist.org\n"
+		"matches: \"(a+)+$\"\n",
+		text, TRUE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(error_of(node), "regex match aborted"));
+	g_assert_nonnull(strstr(error_of(node), "match limit"));
+	g_clear_pointer(&node, json_node_unref);
+
+	node = eval_text(
+		"kind: file\n"
+		"path: watchlist.org\n"
+		"lines_matching: \"(a+)+$\"\n"
+		"count: 1\n"
+		"count_op: \">=\"\n",
+		text, TRUE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(error_of(node), "regex match aborted"));
+}
+
+/*
+ * A cancellable already tripped.  The match also rechecks it every
+ * 256 lines; that is the same predicate, and a test cannot cancel
+ * between two lines without a seam.  The pre-check is what fires here.
+ */
+static void
+test_a_cancelled_match_is_an_error(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(ClawtConditionContext) ctx = NULL;
+	g_autoptr(GCancellable) cancel = NULL;
+	g_autoptr(JsonObject) fact = json_object_new();
+	g_autoptr(JsonObject) table = json_object_new();
+	g_autofree gchar *text = NULL;
+	GString *body = g_string_new("");
+	guint i;
+
+	for (i = 0; i < 256; i++)
+		g_string_append(body, "a\n");
+
+	text = g_string_free(body, FALSE);
+	json_object_set_boolean_member(fact, "exists", TRUE);
+	json_object_set_int_member(fact, "size", (gint64)strlen(text));
+	json_object_set_int_member(fact, "mtime", 1);
+	json_object_set_int_member(fact, "count", 1);
+	json_object_set_string_member(fact, "content", text);
+	json_object_set_object_member(table, "file", g_steal_pointer(&fact));
+
+	tree = clawt_condition_parse_yaml(
+		"kind: file\n"
+		"path: watchlist.org\n"
+		"matches: \"^a$\"\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_condition_validate(tree, "when", &error));
+	g_assert_no_error(error);
+
+	ctx = clawt_condition_context_new("hornbill");
+	clawt_condition_context_set_query(ctx, query_fact, table);
+	cancel = g_cancellable_new();
+	g_cancellable_cancel(cancel);
+	clawt_condition_context_set_cancellable(ctx, cancel);
+
+	node = clawt_condition_evaluate(tree, ctx, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(error_of(node), "cancelled"));
+}
+
 static gchar *
 make_workspace(void)
 {
@@ -693,6 +789,8 @@ main(int argc, char **argv)
 	g_test_add_func("/file-content/table-markdown-csv", test_markdown_and_csv);
 	g_test_add_func("/file-content/bad-regex", test_bad_regex_and_combinations);
 	g_test_add_func("/file-content/long-line", test_a_long_line_is_an_error);
+	g_test_add_func("/file-content/match-limit", test_a_match_limit_is_an_error);
+	g_test_add_func("/file-content/cancelled", test_a_cancelled_match_is_an_error);
 	g_test_add_func("/file-content/disk", test_disk_reads);
 
 	return g_test_run();

@@ -1199,11 +1199,17 @@ eval_url(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
  * is no compile flag for pcre2_set_match_limit().  Each line is matched
  * on its own, a line over FILE_MATCH_LINE_MAX bytes is an error (the
  * match is not attempted on a prefix), and a file of more than
- * FILE_MATCH_LINES_MAX lines is an error.  The pattern cannot span a
+ * FILE_MATCH_LINES_MAX lines is an error.  PCRE2's own match limit
+ * still fires: g_regex_match() drops that GError and looks like a
+ * miss, so the match is g_regex_match_full() and a limit is ERROR.
+ * Every FILE_MATCH_CHECK_EVERY lines the leaf's cancellable and its
+ * deadline (the leaf timeout, default 30s, on the monotonic clock)
+ * are checked, and past either is ERROR.  The pattern cannot span a
  * line.  contains is a plain search and is not under this bound.
  */
-#define FILE_MATCH_LINE_MAX  (2048)
-#define FILE_MATCH_LINES_MAX (100000)
+#define FILE_MATCH_LINE_MAX    (2048)
+#define FILE_MATCH_LINES_MAX   (100000)
+#define FILE_MATCH_CHECK_EVERY (256)
 
 static void fail_at_file(GError **error, const gchar *path);
 
@@ -1466,11 +1472,37 @@ line_has_text(const gchar *line, const gchar *needle, gboolean fold)
 }
 
 /*
- * One pattern, one line at a time.  FALSE with *out_why set is an
- * error (the match could not be bounded), not a miss.
+ * The runner cancels ctx->cancellable when the check should stop, the
+ * same cancellable a command leaf's exec looks at.  The deadline is
+ * the leaf timeout on the monotonic clock.  There is no clock seam:
+ * ctx->now_us is the condition's "now" and does not move during the
+ * match, and a timeout under a second is read back as the default.
  */
 static gboolean
-match_lines(const gchar *text, const gchar *pattern, gint64 *out_count,
+match_stopped(ClawtConditionContext *ctx, gint64 deadline_us, gchar **out_why)
+{
+	if (ctx != NULL && ctx->cancellable != NULL &&
+	    g_cancellable_is_cancelled(ctx->cancellable)) {
+		*out_why = g_strdup("the check was cancelled");
+		return TRUE;
+	}
+
+	if (deadline_us != 0 && g_get_monotonic_time() >= deadline_us) {
+		*out_why = g_strdup("the match ran past the leaf's deadline");
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * One pattern, one line at a time.  FALSE with *out_why set is an
+ * error (the match could not be bounded), not a miss.  matches and
+ * lines_matching both come through here.
+ */
+static gboolean
+match_lines(ClawtConditionContext *ctx, JsonObject *fields,
+            const gchar *text, const gchar *pattern, gint64 *out_count,
             gchar **out_lines, gchar **out_why)
 {
 	g_autoptr(GRegex) regex = NULL;
@@ -1480,6 +1512,7 @@ match_lines(const gchar *text, const gchar *pattern, gint64 *out_count,
 	guint i;
 	guint seen = 0;
 	gint64 hits = 0;
+	gint64 deadline_us;
 
 	*out_count = 0;
 	*out_lines = NULL;
@@ -1494,8 +1527,15 @@ match_lines(const gchar *text, const gchar *pattern, gint64 *out_count,
 		return FALSE;
 	}
 
+	deadline_us = g_get_monotonic_time() +
+	              (gint64)timeout_of(fields) * G_TIME_SPAN_SECOND;
 	lines = g_strsplit(text != NULL ? text : "", "\n", -1);
 	kept = g_string_new("");
+
+	if (match_stopped(ctx, deadline_us, out_why)) {
+		g_string_free(kept, TRUE);
+		return FALSE;
+	}
 
 	for (i = 0; lines[i] != NULL; i++) {
 		if (lines[i + 1] == NULL && lines[i][0] == '\0')
@@ -1517,8 +1557,38 @@ match_lines(const gchar *text, const gchar *pattern, gint64 *out_count,
 			return FALSE;
 		}
 
-		if (!g_regex_match(regex, lines[i], 0, NULL))
-			continue;
+		/*
+		 * Before the match, so a check that is already past does not
+		 * start another near-limit pattern.  100000 lines of those
+		 * would not otherwise notice the deadline until the end.
+		 */
+		if ((seen % FILE_MATCH_CHECK_EVERY) == 0 &&
+		    match_stopped(ctx, deadline_us, out_why)) {
+			g_string_free(kept, TRUE);
+			return FALSE;
+		}
+
+		{
+			g_autoptr(GError) match_error = NULL;
+
+			/*
+			 * g_regex_match() throws the GError away.  PCRE2's
+			 * match limit (catastrophic backtracking) is FALSE
+			 * plus an error here, and that is not a miss.
+			 */
+			if (!g_regex_match_full(regex, lines[i], -1, 0, 0, NULL,
+			                        &match_error)) {
+				if (match_error != NULL) {
+					*out_why = g_strdup_printf(
+						"regex match aborted: %s",
+						match_error->message);
+					g_string_free(kept, TRUE);
+					return FALSE;
+				}
+
+				continue;
+			}
+		}
 
 		hits++;
 
@@ -1553,9 +1623,9 @@ remember_lines(JsonObject *value, gint64 count, const gchar *lines)
  * Returns FALSE when *out_result is not TRUE.
  */
 static gboolean
-judge_file_content(JsonObject *fields, const gchar *content,
-                   JsonObject *value, ClawtConditionResult *out_result,
-                   gchar **out_why)
+judge_file_content(ClawtConditionContext *ctx, JsonObject *fields,
+                   const gchar *content, JsonObject *value,
+                   ClawtConditionResult *out_result, gchar **out_why)
 {
 	const gchar *contains = NULL;
 	const gchar *pattern = NULL;
@@ -1629,7 +1699,8 @@ judge_file_content(JsonObject *fields, const gchar *content,
 
 		pattern = json_object_get_string_member(fields, "matches");
 
-		if (!match_lines(content, pattern, &hits, &lines, out_why)) {
+		if (!match_lines(ctx, fields, content, pattern, &hits, &lines,
+		                 out_why)) {
 			*out_result = CLAWT_CONDITION_ERROR;
 			return FALSE;
 		}
@@ -1649,7 +1720,8 @@ judge_file_content(JsonObject *fields, const gchar *content,
 
 		pattern = json_object_get_string_member(fields, "lines_matching");
 
-		if (!match_lines(content, pattern, &hits, &lines, out_why)) {
+		if (!match_lines(ctx, fields, content, pattern, &hits, &lines,
+		                 out_why)) {
 			*out_result = CLAWT_CONDITION_ERROR;
 			return FALSE;
 		}
@@ -1990,7 +2062,7 @@ eval_file(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 
 		content = json_object_get_string_member(fact, "content");
 
-		if (!judge_file_content(fields, content, value, &judged, &why)) {
+		if (!judge_file_content(ctx, fields, content, value, &judged, &why)) {
 			leaf_set(out_leaf, judged, why, g_steal_pointer(&value));
 			return;
 		}
