@@ -1261,8 +1261,10 @@ What it opens, and to whom:
   Landlock rule limits TCP, so any agent could connect to any other
   agent's ~127.0.0.1:<port>~ and watch and drive its screen.  Gated and
   no-network boxes have a namespace of their own and could not; a
-  container with podman's default network could not either, one with
-  ~computer.container.network: host~ could.
+  container could not either: it runs on podman's default network, and
+  ~computer.container.network~ is accepted but not applied in this
+  build (=clawt-config-schema.c=, inert), so no container shares the
+  host's loopback.
   - The fix: ~-SecurityTypes VncAuth -PasswordFile <state_dir>/displays/<id>/vncpasswd~.  A new password (eight letters and digits, getrandom) every start; the file is 0600, created exclusively and not through a symlink, in a directory no box is given, and removed at stop.  Never on Xvnc's command line.
   - Only the operator gets it: the ~computer.viewer~ verb, which no agent socket serves (=daemon-agent-socket.c= refuses every verb not in its table).  ~computer.screen~ says ~viewer_auth: password~ and no more; ~agent.list~, ~agent.show~, ~computer.status~, ~config.show~ and ~config.render~ carry nothing of it.  Clients hand it to remote-viewer in a 0600 ~.vv~ file that remote-viewer deletes once read, never on its command line.
   - Not a unix socket, though that would be the stronger wall: remote-viewer 11 cannot open a VNC unix socket, so the operator's viewer button would break.  See computers.org, "Xvnc".
