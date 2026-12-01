@@ -191,6 +191,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/computer/clawt-host-computer.h \
 	$(SRCDIR)/computer/clawt-display-server.h \
 	$(SRCDIR)/computer/clawt-display-computer.h \
+	$(SRCDIR)/computer/clawt-vnc-auth.h \
 	$(SRCDIR)/computer/clawt-pod-bridge.h \
 	$(SRCDIR)/computer/clawt-container-computer.h \
 	$(SRCDIR)/computer/clawt-distrobox-computer.h \
@@ -490,6 +491,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/computer/clawt-host-computer.c \
 	$(SRCDIR)/computer/clawt-display-server.c \
 	$(SRCDIR)/computer/clawt-display-computer.c \
+	$(SRCDIR)/computer/clawt-vnc-auth.c \
 	$(SRCDIR)/computer/clawt-pod-bridge.c \
 	$(SRCDIR)/computer/clawt-container-computer.c \
 	$(SRCDIR)/computer/clawt-distrobox-computer.c \

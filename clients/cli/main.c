@@ -8511,8 +8511,18 @@ cmd_computer(int argc, char *argv[])
         if (json_object_has_member(screen, "request"))
             g_print("asked:    %s\n", member_or(screen, "request", ""));
 
+        /*
+         * The address only.  An Xvnc display's viewer asks for a password
+         * (VENTURE #76), which is computer.viewer's to give and is not
+         * printed here, where a scrollback or a pasted log would keep it.
+         */
         if (json_object_has_member(screen, "viewer"))
-            g_print("viewer:   %s\n", member_or(screen, "viewer", ""));
+            g_print("viewer:   %s%s\n", member_or(screen, "viewer", ""),
+                    g_strcmp0(member_or(screen, "viewer_auth", ""),
+                              "password") == 0
+                        ? " (asks for a password: use a client's Open in "
+                          "viewer)"
+                        : "");
 
         if (json_object_has_member(screen, "error"))
             g_print("error:    %s\n", member_or(screen, "error", ""));

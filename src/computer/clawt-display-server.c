@@ -15,7 +15,8 @@
  * - Xvnc is the same X server with a VNC server inside, on loopback.  It
  *   has no `-fbdir`, so a picture is ImageMagick's `import`; keys and
  *   clicks are xdotool again; and the VNC port is the live view a person
- *   can open to drive it directly.
+ *   can open to drive it directly -- with a password made at each start,
+ *   because loopback is shared with every agent's box (VENTURE #76).
  * - gowl runs headless in a runtime directory of its own, with its MCP
  *   module on: pictures and input are its MCP tools, the same calls the
  *   desktop add-on makes against the operator's real gowl, and apps are
@@ -642,7 +643,7 @@ GStrv
 clawt_display_server_argv(ClawtDisplayBackend backend, const gchar *binary,
                           guint width, guint height, guint depth,
                           const gchar *fbdir, guint vnc_port,
-                          const gchar *config)
+                          const gchar *password_file, const gchar *config)
 {
     g_autoptr(GStrvBuilder) argv = g_strv_builder_new();
     g_autofree gchar *size = NULL;
@@ -668,16 +669,29 @@ clawt_display_server_argv(ClawtDisplayBackend backend, const gchar *binary,
     case CLAWT_DISPLAY_BACKEND_XVNC: {
         g_autofree gchar *port = g_strdup_printf("%u", vnc_port);
 
+        g_return_val_if_fail(password_file != NULL, NULL);
+
         size = g_strdup_printf("%ux%u", width, height);
         /*
-         * Loopback only and no password: the VNC server is reachable
-         * from this machine alone, which is the same trust the daemon's
-         * own socket gives -- and a password a person must be told is a
-         * password written somewhere.
+         * Loopback only, and a password (VENTURE #76).  Loopback alone
+         * used to be the whole of it, on the reasoning that only this
+         * machine could reach the port -- but every agent box with
+         * `runtime.network: open` shares this machine's network
+         * namespace, so "this machine" included every other agent, which
+         * could watch and drive the screen.  The password is made at
+         * each start and read from a file in the display's directory,
+         * which no box is given; it is never on this command line, where
+         * any process of the user's could read it from /proc.
+         *
+         * Not a unix socket (`-rfbunixpath`, `-rfbport -1`), the stronger
+         * wall: remote-viewer 11, which every client opens, cannot
+         * connect to one -- neither `vnc+unix://` nor a `.vv` file's
+         * `unix-path` gets past its port check.
          */
         g_strv_builder_add_many(argv, "-displayfd", "1", "-geometry", size,
                                 "-depth", depth_text, "-rfbport", port,
-                                "-localhost", "-SecurityTypes", "None",
+                                "-localhost", "-SecurityTypes", "VncAuth",
+                                "-PasswordFile", password_file,
                                 "-AlwaysShared", "-nolisten", "tcp", NULL);
         break;
     }
@@ -979,6 +993,8 @@ struct _ClawtDisplayServer {
     gchar               *ipc_socket;
     gchar               *fb_file;     /* Xvfb's framebuffer */
     guint                vnc_port;
+    gchar               *vnc_password;      /* this start's, Xvnc only */
+    gchar               *vnc_password_file; /* where Xvnc reads it */
     gchar               *notes;
     gchar               *log;
 };
@@ -1212,11 +1228,28 @@ start_x(ClawtDisplayServer *self, const gchar *binary, GError **error)
                                                   : free_loopback_port(error);
         if (self->vnc_port == 0)
             return FALSE;
+
+        /*
+         * A password of this start's own, in a 0600 file beside the
+         * log: the display's directory is outside every box
+         * (clawt_config_display_dir()), so no agent can read it, and a
+         * restart makes a new one, so a password once seen stops
+         * working with the screen it opened.
+         */
+        self->vnc_password = clawt_vnc_password_new(error);
+        if (self->vnc_password == NULL)
+            return FALSE;
+        self->vnc_password_file = g_build_filename(self->dir, "vncpasswd",
+                                                   NULL);
+        if (!clawt_vnc_password_write(self->vnc_password_file,
+                                      self->vnc_password, error))
+            return FALSE;
     }
 
     argv = clawt_display_server_argv(self->backend, binary, self->width,
                                      self->height, self->depth, fbdir,
-                                     self->vnc_port, NULL);
+                                     self->vnc_port, self->vnc_password_file,
+                                     NULL);
 
     log_fd = open_log(self->log, error);
     if (log_fd < 0)
@@ -1281,7 +1314,7 @@ start_gowl(ClawtDisplayServer *self, const gchar *binary, GError **error)
     environment = clawt_build_child_environment(extra);
     argv = clawt_display_server_argv(CLAWT_DISPLAY_BACKEND_GOWL, binary,
                                      self->width, self->height, self->depth,
-                                     NULL, 0, config);
+                                     NULL, 0, NULL, config);
 
     log_fd = open_log(self->log, error);
     if (log_fd < 0)
@@ -1400,6 +1433,16 @@ stop_locked(ClawtDisplayServer *self)
     g_clear_pointer(&self->ipc_socket, g_free);
     g_clear_pointer(&self->fb_file, g_free);
     self->vnc_port = 0;
+
+    /* The password ends with the server that asked for it. */
+    if (self->vnc_password_file != NULL) {
+        g_unlink(self->vnc_password_file);
+        g_clear_pointer(&self->vnc_password_file, g_free);
+    }
+    if (self->vnc_password != NULL) {
+        memset(self->vnc_password, 0, strlen(self->vnc_password));
+        g_clear_pointer(&self->vnc_password, g_free);
+    }
 }
 
 void
@@ -1556,6 +1599,21 @@ clawt_display_server_dup_viewer_uri(ClawtDisplayServer *self)
         uri = g_strdup_printf("vnc://127.0.0.1:%u", self->vnc_port);
     g_mutex_unlock(&self->lock);
     return uri;
+}
+
+gchar *
+clawt_display_server_dup_viewer_password(ClawtDisplayServer *self)
+{
+    gchar *password = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), NULL);
+
+    g_mutex_lock(&self->lock);
+    if (self->backend == CLAWT_DISPLAY_BACKEND_XVNC &&
+        self->vnc_password != NULL && clawt_display_child_alive(self->server))
+        password = g_strdup(self->vnc_password);
+    g_mutex_unlock(&self->lock);
+    return password;
 }
 
 /* Refuses with a sentence when nothing is running. */

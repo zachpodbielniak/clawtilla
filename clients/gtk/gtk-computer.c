@@ -375,42 +375,51 @@ on_screen_release(GtkButton *button, gpointer user_data)
 }
 
 /*
- * Opens the VM's own VNC server in a real viewer.
+ * Opens the screen's own VNC server in a real viewer.
  *
  * Beside the preview rather than instead of it: a frame a second is
- * right for watching and hopeless for using. `remote-viewer` is spawned
- * by name and its absence is said plainly -- a button that silently does
- * nothing is worse than one that explains what is missing.
+ * right for watching and hopeless for using. The address and, for a
+ * virtual display's Xvnc, the password come from computer.viewer at the
+ * click rather than from the polled status (VENTURE #76), and the
+ * password reaches remote-viewer through a private file, never its
+ * command line (clawt_vnc_viewer_launch()). A missing remote-viewer is
+ * said plainly -- a button that silently does nothing is worse than one
+ * that explains what is missing.
  */
 static void
 on_screen_viewer(GtkButton *button, gpointer user_data)
 {
     ClawtWindow *self = user_data;
-    g_autofree gchar *binary = NULL;
+    g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
-    const gchar *argv[3];
+    JsonObject *root;
+    const gchar *uri;
+    g_autofree gchar *password = NULL;
 
     (void)button;
 
-    if (self->screen_viewer == NULL)
+    if (self->screen_viewer == NULL || self->screen_agent == NULL)
         return;
 
-    binary = g_find_program_in_path("remote-viewer");
+    reply = clawt_window_request(
+        self, "computer.viewer",
+        clawt_build_payload("agent", self->screen_agent, NULL));
 
-    if (binary == NULL) {
-        clawt_window_toast(self,
-                           "remote-viewer is not installed (Fedora: "
-                           "virt-viewer). The address is on the Screen tab.");
+    if (reply == NULL)
         return;
-    }
 
-    argv[0] = binary;
-    argv[1] = self->screen_viewer;
-    argv[2] = NULL;
+    root = clawt_payload_of(reply);
+    uri = clawt_json_string(root, "uri", NULL);
+    password = g_strdup(clawt_json_string(root, "password", NULL));
 
-    if (!g_spawn_async(NULL, (gchar **)argv, NULL,
-                       G_SPAWN_DEFAULT, NULL, NULL, NULL, &error))
+    if (uri == NULL)
+        return;
+
+    if (!clawt_vnc_viewer_launch(uri, password, &error))
         clawt_window_toast(self, error->message);
+
+    if (password != NULL)
+        memset(password, 0, strlen(password));
 }
 
 /*

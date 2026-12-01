@@ -154,12 +154,15 @@ GStrv clawt_display_import_argv(const gchar *import,
  * @depth: bits per pixel (X servers)
  * @fbdir: (nullable): where Xvfb keeps its framebuffer file
  * @vnc_port: Xvnc's loopback port
+ * @password_file: (nullable): Xvnc's `-PasswordFile`; required for Xvnc
  * @config: (nullable): gowl's generated config
  *
  * The command that starts the server.  X servers write the display they
  * chose to standard output (`-displayfd 1`) and listen on no TCP port;
- * Xvnc's VNC server listens on loopback only, with no password -- it is
- * reachable from this machine alone, as the daemon's socket is.
+ * Xvnc's VNC server listens on loopback only and asks for the password
+ * in @password_file (`-SecurityTypes VncAuth`).  Loopback alone is not
+ * enough: an agent box with the machine's network can reach it
+ * (VENTURE #76).
  *
  * Returns: (transfer full): the argv
  */
@@ -170,6 +173,7 @@ GStrv clawt_display_server_argv(ClawtDisplayBackend backend,
                                 guint               depth,
                                 const gchar        *fbdir,
                                 guint               vnc_port,
+                                const gchar        *password_file,
                                 const gchar        *config);
 
 /**
@@ -388,6 +392,20 @@ const gchar *clawt_display_server_get_mcp_socket(ClawtDisplayServer *self);
  *   else %NULL
  */
 gchar *clawt_display_server_dup_viewer_uri(ClawtDisplayServer *self);
+
+/**
+ * clawt_display_server_dup_viewer_password:
+ * @self: a #ClawtDisplayServer
+ *
+ * The password Xvnc asks a viewer for, made at this start and gone at
+ * the next.  It is the key to the screen: hand it to the operator's
+ * viewer (the `computer.viewer` verb) and nowhere else -- not into a
+ * status, a list, an event or a log.
+ *
+ * Returns: (transfer full) (nullable): the password while Xvnc runs,
+ *   else %NULL
+ */
+gchar *clawt_display_server_dup_viewer_password(ClawtDisplayServer *self);
 
 /**
  * clawt_display_server_capture:

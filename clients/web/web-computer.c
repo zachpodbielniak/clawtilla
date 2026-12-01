@@ -531,17 +531,28 @@ build_screen_panel(ClawtWebApp *app, const gchar *agent_id)
          * pretending to be the other. No noVNC is shipped: this page has
          * to work on a tailnet with no route out.
          */
+        /*
+         * A screen whose viewer asks for a password (a virtual
+         * display's Xvnc, VENTURE #76) is offered as the .vv file only:
+         * the file carries the password, and a bare vnc:// link would
+         * open a prompt nobody on this page was told the answer to.
+         */
         if (clawt_web_member(root, "viewer", NULL) != NULL) {
-            g_autoptr(HtmxA) viewer = htmx_a_new_with_href(
-                clawt_web_member(root, "viewer", ""));
+            gboolean secured = g_strcmp0(
+                clawt_web_member(root, "viewer_auth", NULL), "password") == 0;
             g_autofree gchar *vv = g_strdup_printf("/a/%s/screen/viewer.vv",
                                                    escaped);
             g_autoptr(HtmxA) download = htmx_a_new_with_href(vv);
 
-            htmx_element_add_class(HTMX_ELEMENT(viewer), "btn");
-            htmx_node_set_text_content(HTMX_NODE(viewer),
-                                       "Open in a viewer");
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(viewer));
+            if (!secured) {
+                g_autoptr(HtmxA) viewer = htmx_a_new_with_href(
+                    clawt_web_member(root, "viewer", ""));
+
+                htmx_element_add_class(HTMX_ELEMENT(viewer), "btn");
+                htmx_node_set_text_content(HTMX_NODE(viewer),
+                                           "Open in a viewer");
+                htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(viewer));
+            }
 
             htmx_element_add_class(HTMX_ELEMENT(download), "btn");
             htmx_node_set_text_content(HTMX_NODE(download),
@@ -1346,6 +1357,11 @@ on_screen_input(HtmxRequest *request, GHashTable *params, gpointer user_data)
  * the two fail differently: the link needs a handler registered for the
  * scheme, and the file needs remote-viewer installed. Somebody with
  * neither is told which one they are missing by whichever they tried.
+ *
+ * Built from computer.viewer, the one verb that carries a virtual
+ * display's VNC password (VENTURE #76). The file holds it, with
+ * delete-this-file so remote-viewer removes it once read, and it is
+ * served no-store so no cache keeps a copy.
  */
 static HtmxResponse *
 on_screen_viewer(HtmxRequest *request, GHashTable *params, gpointer user_data)
@@ -1355,44 +1371,38 @@ on_screen_viewer(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *body = NULL;
+    g_autofree gchar *host = NULL;
     g_autoptr(GBytes) bytes = NULL;
     HtmxResponse *response;
     const gchar *uri;
-    const gchar *host;
-    const gchar *port;
-    g_auto(GStrv) parts = NULL;
+    guint port = 0;
 
     (void)request;
 
     clawt_web_payload_set(payload, "agent", agent_id);
 
-    reply = clawt_web_app_call(app, "computer.screen",
+    reply = clawt_web_app_call(app, "computer.viewer",
                                clawt_web_payload_take(
                                    g_steal_pointer(&payload)));
 
     if (reply == NULL)
         return htmx_response_not_found();
 
-    uri = clawt_web_member(clawt_web_root(reply), "viewer", NULL);
+    uri = clawt_web_member(clawt_web_root(reply), "uri", NULL);
 
-    if (uri == NULL || !g_str_has_prefix(uri, "vnc://"))
+    if (!clawt_vnc_parse_uri(uri, &host, &port))
         return htmx_response_not_found();
 
-    parts = g_strsplit(uri + strlen("vnc://"), ":", 2);
-    host = parts[0];
-    port = (parts[0] != NULL) ? parts[1] : NULL;
-
-    if (host == NULL || port == NULL)
-        return htmx_response_not_found();
-
-    body = g_strdup_printf("[virt-viewer]\ntype=vnc\nhost=%s\nport=%s\n",
-                           host, port);
+    body = clawt_vnc_viewer_file(
+        host, port, clawt_web_member(clawt_web_root(reply), "password", NULL));
     bytes = g_bytes_new(body, strlen(body));
+    memset(body, 0, strlen(body));
 
     response = htmx_response_new();
     htmx_response_set_bytes(response, bytes);
     htmx_response_set_content_type(response,
                                    "application/x-virt-viewer");
+    htmx_response_add_header(response, "Cache-Control", "no-store");
 
     return response;
 }

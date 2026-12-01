@@ -775,39 +775,55 @@ on_screen_release(LrgButton *button, gpointer user_data)
                       CLAWT_LRG_REQUEST_NONE, on_released, NULL, NULL);
 }
 
+/* computer.viewer's answer: the address and, for Xvnc, its password. */
+static void
+on_viewer(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+          gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    g_autoptr(GError) failed = NULL;
+    g_autofree gchar *password = NULL;
+    const gchar *uri;
+
+    (void)error;
+    (void)user_data;
+
+    if (root == NULL)
+        return;
+
+    uri = clawt_ipc_payload_string(root, "uri");
+    password = g_strdup(clawt_ipc_payload_string(root, "password"));
+
+    if (uri != NULL && !clawt_vnc_viewer_launch(uri, password, &failed))
+        clawt_lrg_toast(app, failed->message);
+
+    if (password != NULL)
+        memset(password, 0, strlen(password));
+}
+
 /*
- * Opens the VM's own VNC server in a real viewer.  Beside the preview,
- * not instead of it: a frame a second is right for watching and hopeless
- * for using.  remote-viewer is spawned by name and its absence said
- * plainly -- a button that silently does nothing is worse than one that
- * explains what is missing.
+ * Opens the screen's own VNC server in a real viewer.  Beside the
+ * preview, not instead of it: a frame a second is right for watching
+ * and hopeless for using.  The address and, for a virtual display's
+ * Xvnc, the password are asked for at the click (computer.viewer,
+ * VENTURE #76), not read from the polled status, and the password
+ * reaches remote-viewer through a private file rather than its command
+ * line (clawt_vnc_viewer_launch(), which also says plainly when
+ * remote-viewer is missing).
  */
 static void
 on_screen_viewer(LrgButton *button, gpointer user_data)
 {
     ClawtLrgApp *app = user_data;
-    g_autofree gchar *binary = NULL;
-    g_autoptr(GError) error = NULL;
-    const gchar *argv[3];
 
-    if (cp.viewer_address == NULL)
+    (void)button;
+
+    if (cp.viewer_address == NULL || cp.screen_agent == NULL)
         return;
 
-    binary = g_find_program_in_path("remote-viewer");
-
-    if (binary == NULL) {
-        clawt_lrg_toast(app, "remote-viewer is not installed (Fedora: "
-                             "virt-viewer). The address is on the Screen tab.");
-        return;
-    }
-
-    argv[0] = binary;
-    argv[1] = cp.viewer_address;
-    argv[2] = NULL;
-
-    if (!g_spawn_async(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT, NULL,
-                       NULL, NULL, &error))
-        clawt_lrg_toast(app, error->message);
+    clawt_lrg_request(app, "computer.viewer",
+                      clawt_ipc_payload_new("agent", cp.screen_agent, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_viewer, NULL, NULL);
 }
 
 static void

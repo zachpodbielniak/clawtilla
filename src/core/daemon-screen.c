@@ -211,6 +211,26 @@ add_screen_status(ClawtDaemon *self, JsonBuilder *builder,
 
         if (viewer != NULL)
             clawt_daemon_add_string_member(builder, "viewer", viewer);
+
+        /*
+         * Whether the viewer asks for a password (VENTURE #76) -- never
+         * the password itself.  This status is polled, cached and shown;
+         * the password is computer.viewer's alone, asked for at the
+         * moment somebody opens a viewer.
+         */
+        if (viewer != NULL && computer != NULL &&
+            CLAWT_IS_DISPLAY_COMPUTER(computer)) {
+            g_autofree gchar *password =
+                clawt_display_server_dup_viewer_password(
+                    clawt_display_computer_get_server(
+                        CLAWT_DISPLAY_COMPUTER(computer)));
+
+            if (password != NULL) {
+                memset(password, 0, strlen(password));
+                clawt_daemon_add_string_member(builder, "viewer_auth",
+                                               "password");
+            }
+        }
     }
 
     if (last_error != NULL)
@@ -612,6 +632,50 @@ clawt_daemon_handle_screen(
 
         json_builder_begin_object(builder);
         add_screen_status(self, builder, agent_id);
+        json_builder_end_object(builder);
+
+        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+    }
+
+    /*
+     * The viewer and the key to it (VENTURE #76): the address, and for a
+     * virtual display's Xvnc the password this start made.  An operator
+     * verb only -- it is not in the agent socket's table, so no agent can
+     * ask it, and it is the one reply that carries the password: not
+     * computer.screen, not agent.list or agent.show, not an event.
+     */
+    if (g_strcmp0(kind, "computer.viewer") == 0) {
+        ClawtComputer *computer = screen_computer(self, agent_id);
+        g_autofree gchar *uri = NULL;
+        g_autofree gchar *password = NULL;
+
+        if (clawt_config_get_agent(self->config, agent_id) == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "no such agent");
+
+        if (computer != NULL && CLAWT_IS_DISPLAY_COMPUTER(computer)) {
+            ClawtDisplayServer *server = clawt_display_computer_get_server(
+                CLAWT_DISPLAY_COMPUTER(computer));
+
+            uri = clawt_display_server_dup_viewer_uri(server);
+            password = clawt_display_server_dup_viewer_password(server);
+        } else {
+            uri = g_strdup(clawt_observer_get_viewer(self->observer,
+                                                     agent_id));
+        }
+
+        if (uri == NULL)
+            return clawt_ipc_error_new(
+                request, CLAWT_ERROR_NOT_FOUND,
+                "that agent's screen has no viewer to open: only an Xvnc "
+                "display or a running VM's VNC server has one");
+
+        json_builder_begin_object(builder);
+        clawt_daemon_add_string_member(builder, "uri", uri);
+        if (password != NULL) {
+            clawt_daemon_add_string_member(builder, "password", password);
+            memset(password, 0, strlen(password));
+        }
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));

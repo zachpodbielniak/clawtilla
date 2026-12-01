@@ -1308,9 +1308,10 @@ One that does not start is logged; the others still are.
 
 Xvnc's VNC port on 127.0.0.1. 0 picks a free one at each start.
 
-The VNC server listens on loopback only and asks for no password: it
-is reachable from this machine alone, which is the trust the daemon's
-own socket gives.
+The VNC server listens on loopback only and asks for a password made
+at each start: loopback is shared with every agent box that has the
+machine's network, so it is not a wall between agents. The operator's
+viewer gets the password from the computer.viewer verb.
 
 ### `agents.computer.display.allow_input`
 

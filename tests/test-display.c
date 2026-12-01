@@ -23,6 +23,7 @@
 #include <clawtilla.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -382,7 +383,8 @@ test_xdotool_argv(void)
 
 /*
  * The servers' command lines.  The properties that matter are the safe
- * ones: no X server listens on TCP, Xvnc's VNC is loopback only, Xvfb
+ * ones: no X server listens on TCP, Xvnc's VNC is loopback only and asks
+ * for the password in a file (never on the command line), Xvfb
  * keeps its framebuffer where the reader looks, and gowl loads none of
  * the operator's own C config.
  */
@@ -391,13 +393,13 @@ test_server_argv(void)
 {
     g_auto(GStrv) xvfb = clawt_display_server_argv(
         CLAWT_DISPLAY_BACKEND_XVFB, "/x/Xvfb", 1280, 800, 24, "/d/fb", 0,
-        NULL);
+        NULL, NULL);
     g_auto(GStrv) xvnc = clawt_display_server_argv(
         CLAWT_DISPLAY_BACKEND_XVNC, "/x/Xvnc", 1024, 768, 16, NULL, 5911,
-        NULL);
+        "/d/vncpasswd", NULL);
     g_auto(GStrv) gowl = clawt_display_server_argv(
         CLAWT_DISPLAY_BACKEND_GOWL, "/x/gowl", 1280, 800, 24, NULL, 0,
-        "/d/gowl.yaml");
+        NULL, "/d/gowl.yaml");
     g_auto(GStrv) import = clawt_display_import_argv("/x/import", ":4");
     g_autofree gchar *a = joined(xvfb);
     g_autofree gchar *b = joined(xvnc);
@@ -407,8 +409,14 @@ test_server_argv(void)
     g_assert_cmpstr(a, ==, "/x/Xvfb -displayfd 1 -screen 0 1280x800x24 "
                            "-nolisten tcp -fbdir /d/fb");
     g_assert_cmpstr(b, ==, "/x/Xvnc -displayfd 1 -geometry 1024x768 -depth 16 "
-                           "-rfbport 5911 -localhost -SecurityTypes None "
+                           "-rfbport 5911 -localhost -SecurityTypes VncAuth "
+                           "-PasswordFile /d/vncpasswd "
                            "-AlwaysShared -nolisten tcp");
+    /*
+     * VENTURE #76: loopback is shared with every agent box that has the
+     * machine's network, so "no password" was "any agent may drive it".
+     */
+    g_assert_null(strstr(b, "None"));
     g_assert_cmpstr(c, ==, "/x/gowl --config /d/gowl.yaml --no-c-config");
     g_assert_cmpstr(d, ==, "/x/import -display :4 -window root png:-");
 }
@@ -1637,6 +1645,124 @@ test_screen_status_names_the_backend(void)
     daemon_teardown(&fixture);
 }
 
+/*
+ * A display computer on a stand-in Xvnc -- the Xvfb stand-in under the
+ * other name, since all either has to do is report a display and stay
+ * up.  The server still makes a real password and writes its file.
+ */
+static ClawtComputer *
+fake_xvnc_display_computer(FakeX *fake, ClawtDisplayServer **server_out)
+{
+    g_autofree gchar *dir = g_build_filename(fake->root, "display-vnc",
+                                             NULL);
+    g_autofree gchar *work = g_build_filename(fake->root, "work-vnc", NULL);
+    g_autofree gchar *body = fake_xvfb_script(fake->frame, FALSE);
+    g_autofree gchar *script = write_script(fake->bin, "Xvnc", body);
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(ClawtComputer) host = NULL;
+    g_autoptr(ClawtDisplayServer) server = NULL;
+
+    g_assert_cmpint(g_mkdir_with_parents(work, 0700), ==, 0);
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, work);
+    host = clawt_host_computer_new("looker", sandbox);
+    server = clawt_display_server_new(CLAWT_DISPLAY_BACKEND_XVNC, dir, 640,
+                                      480);
+    if (server_out != NULL)
+        *server_out = g_object_ref(server);
+    return clawt_display_computer_new("looker",
+                                      CLAWT_HOST_COMPUTER(host), server);
+}
+
+/* A reply, whole, as text: what a client -- or a log -- would see. */
+static gchar *
+reply_text(JsonNode *reply)
+{
+    g_assert_nonnull(reply);
+    return json_to_string(reply, FALSE);
+}
+
+/*
+ * VENTURE #76: the Xvnc password is the key to the screen, so exactly
+ * one operator verb carries it -- computer.viewer -- and nothing that is
+ * polled, listed, shown or dumped does.  computer.screen says only that
+ * a password is asked for, so a client knows to fetch it at the click.
+ * A screen with no VNC server has no viewer to give.
+ */
+static void
+test_viewer_password_only_on_computer_viewer(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(ClawtComputer) computer = NULL;
+    g_autoptr(ClawtDisplayServer) server = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) viewer = NULL;
+    g_autofree gchar *password = NULL;
+    JsonObject *answer;
+    static const gchar *const leaks[][2] = {
+        { "computer.screen", "{\"agent\":\"looker\"}" },
+        { "computer.status", "{\"agent\":\"looker\"}" },
+        { "agent.list", "{}" },
+        { "agent.show", "{\"agent\":\"looker\"}" },
+        { "config.show", "{}" },
+        { "config.render", "{\"agent\":\"looker\"}" }
+    };
+    guint i;
+
+    daemon_setup(&fixture);
+
+    computer = fake_xvnc_display_computer(&fixture.fake, &server);
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+    clawt_agent_set_computer(clawt_agent_manager_get(fixture.daemon->agents,
+                                                     "looker"), computer);
+    password = clawt_display_server_dup_viewer_password(server);
+    g_assert_nonnull(password);
+
+    /* computer.viewer: the address and the password, for the operator. */
+    viewer = ipc(&fixture, "computer.viewer", "{\"agent\":\"looker\"}");
+    g_assert_false(clawt_ipc_frame_is_error(viewer));
+    answer = clawt_ipc_frame_get_payload(viewer);
+    g_assert_true(g_str_has_prefix(
+        json_object_get_string_member(answer, "uri"), "vnc://127.0.0.1:"));
+    g_assert_cmpstr(json_object_get_string_member(answer, "password"), ==,
+                    password);
+
+    /* computer.screen: that there is one, never what it is. */
+    {
+        g_autoptr(JsonNode) screen = ipc(&fixture, "computer.screen",
+                                         "{\"agent\":\"looker\"}");
+        JsonObject *status = clawt_ipc_frame_get_payload(screen);
+
+        g_assert_cmpstr(json_object_get_string_member(status, "viewer"), ==,
+                        json_object_get_string_member(answer, "uri"));
+        g_assert_cmpstr(json_object_get_string_member(status, "viewer_auth"),
+                        ==, "password");
+    }
+
+    /* Nowhere else: not a status, a list, a show or a config dump. */
+    for (i = 0; i < G_N_ELEMENTS(leaks); i++) {
+        g_autoptr(JsonNode) reply = ipc(&fixture, leaks[i][0], leaks[i][1]);
+        g_autofree gchar *text = reply_text(reply);
+
+        if (strstr(text, password) != NULL)
+            g_error("%s carries the VNC password: %s", leaks[i][0], text);
+    }
+
+    /* An Xvfb screen has no viewer; nor has an agent that is not there. */
+    {
+        g_autoptr(JsonNode) xvfb = ipc(&fixture, "computer.viewer",
+                                       "{\"agent\":\"painter\"}");
+        g_autoptr(JsonNode) nobody = ipc(&fixture, "computer.viewer",
+                                         "{\"agent\":\"nobody\"}");
+
+        g_assert_cmpint(error_code(xvfb), ==, CLAWT_ERROR_NOT_FOUND);
+        g_assert_cmpint(error_code(nobody), ==, CLAWT_ERROR_NOT_FOUND);
+    }
+
+    clawt_computer_stop(computer, NULL);
+    daemon_teardown(&fixture);
+}
+
 /* ── The real servers (each skipped when it is not installed) ────── */
 
 static gchar *
@@ -1752,7 +1878,188 @@ test_real_xvfb(void)
     clawt_test_remove_tree(root);
 }
 
-/* A real Xvnc: a loopback VNC address that answers, and a picture. */
+/*
+ * The client's side of an RFB handshake, as far as the security types:
+ * the version exchanged (3.8), then the list the server offers.  NULL
+ * when the server sent none -- it refused before asking anything.
+ */
+static GByteArray *
+rfb_security_types(GSocketConnection *connection)
+{
+    GInputStream *in = g_io_stream_get_input_stream(G_IO_STREAM(connection));
+    GOutputStream *out =
+        g_io_stream_get_output_stream(G_IO_STREAM(connection));
+    g_autoptr(GByteArray) types = g_byte_array_new();
+    gchar version[13] = { 0 };
+    guint8 count = 0;
+    gsize got = 0;
+
+    g_socket_set_timeout(g_socket_connection_get_socket(connection), 10);
+
+    g_assert_true(g_input_stream_read_all(in, version, 12, &got, NULL,
+                                          NULL));
+    g_assert_cmpuint(got, ==, 12);
+    g_assert_true(g_str_has_prefix(version, "RFB 003."));
+    g_assert_true(g_output_stream_write_all(out, "RFB 003.008\n", 12, NULL,
+                                            NULL, NULL));
+
+    g_assert_true(g_input_stream_read_all(in, &count, 1, &got, NULL, NULL));
+    g_assert_cmpuint(got, ==, 1);
+    if (count == 0)
+        return NULL;
+    g_byte_array_set_size(types, count);
+    g_assert_true(g_input_stream_read_all(in, types->data, count, &got, NULL,
+                                          NULL));
+    g_assert_cmpuint(got, ==, count);
+    return g_steal_pointer(&types);
+}
+
+/* Whether @types offers RFB security type @type. */
+static gboolean
+rfb_offers(GByteArray *types, guint8 type)
+{
+    guint i;
+
+    for (i = 0; types != NULL && i < types->len; i++)
+        if (types->data[i] == type)
+            return TRUE;
+    return FALSE;
+}
+
+/*
+ * Chooses @type and, for VncAuth (2), answers the challenge with
+ * @response (16 bytes).  Returns the server's SecurityResult -- 0 is
+ * "in" -- or G_MAXUINT32 when it closed the connection instead.
+ */
+static guint32
+rfb_choose(GSocketConnection *connection, guint8 type,
+           const guint8 *response, guint8 *challenge_out)
+{
+    GInputStream *in = g_io_stream_get_input_stream(G_IO_STREAM(connection));
+    GOutputStream *out =
+        g_io_stream_get_output_stream(G_IO_STREAM(connection));
+    guint8 challenge[16];
+    guint8 result[4];
+    gsize got = 0;
+
+    if (!g_output_stream_write_all(out, &type, 1, NULL, NULL, NULL))
+        return G_MAXUINT32;
+
+    if (type == 2) {
+        if (!g_input_stream_read_all(in, challenge, 16, &got, NULL, NULL) ||
+            got != 16)
+            return G_MAXUINT32;
+        if (challenge_out != NULL)
+            memcpy(challenge_out, challenge, 16);
+        if (!g_output_stream_write_all(out, response, 16, NULL, NULL, NULL))
+            return G_MAXUINT32;
+    }
+
+    if (!g_input_stream_read_all(in, result, 4, &got, NULL, NULL) ||
+        got != 4)
+        return G_MAXUINT32;
+    return ((guint32)result[0] << 24) | ((guint32)result[1] << 16) |
+           ((guint32)result[2] << 8) | result[3];
+}
+
+/* A fresh connection to 127.0.0.1:@port. */
+static GSocketConnection *
+rfb_connect(guint port)
+{
+    g_autoptr(GSocketClient) client = g_socket_client_new();
+    g_autoptr(GError) error = NULL;
+    GSocketConnection *connection;
+
+    connection = g_socket_client_connect_to_host(client, "127.0.0.1", port,
+                                                 NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(connection);
+    return connection;
+}
+
+/* The port out of a `vnc://127.0.0.1:<port>` viewer address. */
+static guint
+viewer_port(const gchar *uri)
+{
+    g_assert_nonnull(uri);
+    g_assert_true(g_str_has_prefix(uri, "vnc://127.0.0.1:"));
+    return (guint)g_ascii_strtoull(uri + strlen("vnc://127.0.0.1:"), NULL,
+                                   10);
+}
+
+/*
+ * VENTURE #76, the attack itself, against a real Xvnc: somebody who can
+ * reach 127.0.0.1 -- any agent box with the machine's network -- and
+ * knows the port but not the password gets nothing.  No "None" security
+ * type is offered, asking for it anyway is refused, and a guessed answer
+ * to the challenge is refused.  Uses only what an outsider has: the
+ * address.
+ */
+static void
+test_real_xvnc_refuses_a_stranger(void)
+{
+    g_autofree gchar *xvnc = find_real("Xvnc");
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *uri = NULL;
+    g_autoptr(ClawtDisplayServer) server = NULL;
+    g_autoptr(GError) error = NULL;
+    guint port;
+
+    if (xvnc == NULL) {
+        g_test_skip("needs Xvnc (Fedora: tigervnc-x11-server)");
+        return;
+    }
+
+    root = g_dir_make_tmp("clawt-display-XXXXXX", NULL);
+    dir = g_build_filename(root, "display", NULL);
+    server = clawt_display_server_new(CLAWT_DISPLAY_BACKEND_XVNC, dir, 320,
+                                      200);
+    g_assert_true(clawt_display_server_start(server, &error));
+    g_assert_no_error(error);
+
+    uri = clawt_display_server_dup_viewer_uri(server);
+    port = viewer_port(uri);
+    g_assert_cmpuint(port, >, 0);
+
+    /* No unauthenticated way in is even offered... */
+    {
+        g_autoptr(GSocketConnection) stranger = rfb_connect(port);
+        g_autoptr(GByteArray) types = rfb_security_types(stranger);
+
+        g_assert_nonnull(types);
+        g_assert_false(rfb_offers(types, 1));
+        g_assert_true(rfb_offers(types, 2));
+    }
+
+    /* ...asking for None regardless is refused... */
+    {
+        g_autoptr(GSocketConnection) stranger = rfb_connect(port);
+        g_autoptr(GByteArray) types = rfb_security_types(stranger);
+
+        g_assert_cmpuint(rfb_choose(stranger, 1, NULL, NULL), !=, 0);
+    }
+
+    /* ...and so is an answer that is not the password's. */
+    {
+        g_autoptr(GSocketConnection) stranger = rfb_connect(port);
+        g_autoptr(GByteArray) types = rfb_security_types(stranger);
+        const guint8 guess[16] = { 0 };
+
+        g_assert_true(rfb_offers(types, 2));
+        g_assert_cmpuint(rfb_choose(stranger, 2, guess, NULL), !=, 0);
+    }
+
+    clawt_display_server_stop(server);
+    clawt_test_remove_tree(root);
+}
+
+/*
+ * A real Xvnc: a loopback VNC address that answers the operator's viewer
+ * -- the password computer.viewer hands out lets it in, all the way to
+ * the screen's size -- a password file only the daemon can read, gone
+ * with the server, and a picture.
+ */
 static void
 test_real_xvnc(void)
 {
@@ -1761,46 +2068,102 @@ test_real_xvnc(void)
     g_autofree gchar *root = NULL;
     g_autofree gchar *dir = NULL;
     g_autofree gchar *uri = NULL;
+    g_autofree gchar *password = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *first = NULL;
     g_autoptr(ClawtDisplayServer) server = NULL;
     g_autoptr(GError) error = NULL;
-    g_autoptr(GBytes) png = NULL;
-    g_autoptr(GSocketClient) client = g_socket_client_new();
-    g_autoptr(GSocketConnection) connection = NULL;
-    guint w = 0;
-    guint h = 0;
+    struct stat st;
     guint port = 0;
 
-    if (xvnc == NULL || import == NULL) {
-        g_test_skip("needs Xvnc and ImageMagick's import");
+    if (xvnc == NULL) {
+        g_test_skip("needs Xvnc (Fedora: tigervnc-x11-server)");
         return;
     }
 
     root = g_dir_make_tmp("clawt-display-XXXXXX", NULL);
     dir = g_build_filename(root, "display", NULL);
+    file = g_build_filename(dir, "vncpasswd", NULL);
     server = clawt_display_server_new(CLAWT_DISPLAY_BACKEND_XVNC, dir, 640,
                                       480);
     g_assert_true(clawt_display_server_start(server, &error));
     g_assert_no_error(error);
 
     uri = clawt_display_server_dup_viewer_uri(server);
-    g_assert_nonnull(uri);
-    g_assert_true(g_str_has_prefix(uri, "vnc://127.0.0.1:"));
-    port = (guint)g_ascii_strtoull(uri + strlen("vnc://127.0.0.1:"), NULL,
-                                   10);
+    port = viewer_port(uri);
     g_assert_cmpuint(port, >, 0);
-    connection = g_socket_client_connect_to_host(client, "127.0.0.1", port,
-                                                 NULL, &error);
-    g_assert_no_error(error);
-    g_assert_nonnull(connection);
 
-    png = clawt_display_server_capture(server, &error);
-    g_assert_no_error(error);
-    g_assert_true(clawt_screen_png_size(png, &w, &h));
-    g_assert_cmpuint(w, ==, 640);
-    g_assert_cmpuint(h, ==, 480);
+    /* The password: eight characters, in a 0600 file of the daemon's. */
+    password = clawt_display_server_dup_viewer_password(server);
+    g_assert_nonnull(password);
+    g_assert_cmpuint(strlen(password), ==, CLAWT_VNC_PASSWORD_LENGTH);
+    g_assert_cmpint(g_lstat(file, &st), ==, 0);
+    g_assert_true(S_ISREG(st.st_mode));
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+    g_assert_cmpint((gint64)st.st_size, ==, 8);
 
+    /* The operator's viewer, with it: in, and shown the screen. */
+    {
+        g_autoptr(GSocketConnection) viewer = rfb_connect(port);
+        g_autoptr(GByteArray) types = rfb_security_types(viewer);
+        GInputStream *in = g_io_stream_get_input_stream(G_IO_STREAM(viewer));
+        GOutputStream *out =
+            g_io_stream_get_output_stream(G_IO_STREAM(viewer));
+        guint8 challenge[16];
+        guint8 response[16];
+        guint8 init[4];
+        guint8 shared = 1;
+        gsize got = 0;
+
+        g_assert_true(rfb_offers(types, 2));
+        g_assert_true(g_output_stream_write_all(out, (const guint8 *)"\2", 1,
+                                                NULL, NULL, NULL));
+        g_assert_true(g_input_stream_read_all(in, challenge, 16, &got, NULL,
+                                              NULL));
+        g_assert_cmpuint(got, ==, 16);
+        clawt_vnc_auth_response(password, challenge, response);
+        g_assert_true(g_output_stream_write_all(out, response, 16, NULL,
+                                                NULL, NULL));
+        g_assert_true(g_input_stream_read_all(in, init, 4, &got, NULL,
+                                              NULL));
+        g_assert_cmpuint(got, ==, 4);
+        g_assert_cmpuint(init[0] | init[1] | init[2] | init[3], ==, 0);
+
+        /* ClientInit, shared; ServerInit opens with width and height. */
+        g_assert_true(g_output_stream_write_all(out, &shared, 1, NULL, NULL,
+                                                NULL));
+        g_assert_true(g_input_stream_read_all(in, init, 4, &got, NULL,
+                                              NULL));
+        g_assert_cmpuint(((guint)init[0] << 8) | init[1], ==, 640);
+        g_assert_cmpuint(((guint)init[2] << 8) | init[3], ==, 480);
+    }
+
+    if (import != NULL) {
+        g_autoptr(GBytes) png = clawt_display_server_capture(server, &error);
+        guint w = 0;
+        guint h = 0;
+
+        g_assert_no_error(error);
+        g_assert_true(clawt_screen_png_size(png, &w, &h));
+        g_assert_cmpuint(w, ==, 640);
+        g_assert_cmpuint(h, ==, 480);
+    }
+
+    /* A restart is a new password: one seen once stops working. */
+    first = g_strdup(password);
     clawt_display_server_stop(server);
     g_assert_null(clawt_display_server_dup_viewer_uri(server));
+    g_assert_null(clawt_display_server_dup_viewer_password(server));
+    g_assert_false(g_file_test(file, G_FILE_TEST_EXISTS));
+
+    g_assert_true(clawt_display_server_start(server, &error));
+    g_assert_no_error(error);
+    g_free(password);
+    password = clawt_display_server_dup_viewer_password(server);
+    g_assert_nonnull(password);
+    g_assert_cmpstr(password, !=, first);
+
+    clawt_display_server_stop(server);
     clawt_test_remove_tree(root);
 }
 
@@ -1953,8 +2316,12 @@ main(int argc, char *argv[])
     g_test_add_func("/display/ipc/act-refusals", test_act_refusals);
     g_test_add_func("/display/ipc/screen-status-names-the-backend",
                     test_screen_status_names_the_backend);
+    g_test_add_func("/display/ipc/viewer-password-only-on-computer-viewer",
+                    test_viewer_password_only_on_computer_viewer);
     g_test_add_func("/display/real/xvfb", test_real_xvfb);
     g_test_add_func("/display/real/xvnc", test_real_xvnc);
+    g_test_add_func("/display/real/xvnc-refuses-a-stranger",
+                    test_real_xvnc_refuses_a_stranger);
     g_test_add_func("/display/real/gowl", test_real_gowl);
 
     return g_test_run();

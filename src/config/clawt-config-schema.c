@@ -4865,9 +4865,10 @@ static const ClawtSchemaEntry schema[] = {
   "0", NULL,
   "Xvnc's VNC port on 127.0.0.1. 0 picks a free one at each start.\n"
   "\n"
-  "The VNC server listens on loopback only and asks for no password: it\n"
-  "is reachable from this machine alone, which is the trust the daemon's\n"
-  "own socket gives.", "0.51.0" },
+  "The VNC server listens on loopback only and asks for a password made\n"
+  "at each start: loopback is shared with every agent box that has the\n"
+  "machine's network, so it is not a wall between agents. The operator's\n"
+  "viewer gets the password from the computer.viewer verb.", "0.51.0" },
 
 { "agents.computer.display.allow_input", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "true", NULL,

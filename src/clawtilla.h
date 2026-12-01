@@ -64,6 +64,7 @@
 #include "computer/clawt-observable.h"
 #include "computer/clawt-screen.h"
 #include "computer/clawt-display-server.h"
+#include "computer/clawt-vnc-auth.h"
 #include "computer/clawt-saved-steps.h"
 #include "computer/clawt-takeover.h"
 #include "computer/clawt-computer.h"

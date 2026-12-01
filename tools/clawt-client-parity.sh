@@ -751,7 +751,7 @@ declare -A AFFORDANCES=(
     ["screen takeover"]="on_screen_take|on_screen_take|on_screen_take"
     ["screen input"]="on_screen_input|on_screen_input|on_screen_input"
     ["stale frame label"]="\"stale\"|\"stale\"|\"stale\""
-    ["vnc viewer"]="remote-viewer|viewer.vv|remote-viewer"
+    ["vnc viewer"]="clawt_vnc_viewer_launch|viewer.vv|clawt_vnc_viewer_launch"
     ["teach recordings"]="teach_group|add_teach_section|teach_group"
     #
     # The caveat, which is the one part of this feature that must not be
