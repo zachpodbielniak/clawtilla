@@ -521,6 +521,34 @@ cancel_url_read(
 }
 
 /*
+ * Seen while soup_session_send() is still inside
+ * soup_message_io_run_until_read(), which returns before
+ * soup_session_send() splices a body it expects to requeue.
+ * The cancellable passed to soup_session_send() is the queue
+ * item's cancellable: libsoup 3.6 and 3.8 ref it, they do not
+ * wrap it.  Cancelling it here makes that splice return without
+ * reading.  got-headers has already stored the status.
+ */
+typedef struct {
+	GCancellable *cancel;
+	gboolean      misdirected;
+} UrlSendStop;
+
+static void
+on_url_got_headers(
+	SoupMessage *message,
+	gpointer     user_data
+){
+	UrlSendStop *stop = user_data;
+
+	if (soup_message_get_status(message) != SOUP_STATUS_MISDIRECTED_REQUEST)
+		return;
+
+	stop->misdirected = TRUE;
+	g_cancellable_cancel(stop->cancel);
+}
+
+/*
  * Pull at most CLAWT_CONDITION_STDOUT_CAP+1 bytes off the response.
  * The extra byte is how a longer body is told from one that ended on
  * the cap, and it is not kept.  The check's cancellable is linked onto
@@ -548,6 +576,8 @@ read_url_body(
 	gsize total = 0;
 	const gsize limit = (gsize)CLAWT_CONDITION_STDOUT_CAP + 1;
 	gboolean truncated = FALSE;
+	UrlSendStop stop;
+	gulong stop_id = 0;
 
 	if (out_truncated != NULL)
 		*out_truncated = FALSE;
@@ -557,11 +587,36 @@ read_url_body(
 		                             G_CALLBACK(cancel_url_read),
 		                             mine, NULL);
 
+	/*
+	 * A 421 is requeued even with SOUP_MESSAGE_NO_REDIRECT.
+	 * expected_to_be_requeued() returns true for it before that
+	 * flag is consulted, and soup_session_send() then splices the
+	 * body -- up to 8 MiB, then once more after the single retry --
+	 * before this function is given a stream.  got-headers runs
+	 * first.  Cancelling this read there skips the splice.  The
+	 * leaf reports the 421 as an error: the body was not fetched.
+	 */
+	stop.cancel = mine;
+	stop.misdirected = FALSE;
+	stop_id = g_signal_connect(message, "got-headers",
+	                           G_CALLBACK(on_url_got_headers), &stop);
+
 	stream = soup_session_send(session, message, mine, &local);
+
+	if (stop_id != 0)
+		g_signal_handler_disconnect(message, stop_id);
 
 	if (stream == NULL) {
 		if (link != 0)
 			g_cancellable_disconnect(check_cancel, link);
+
+		if (stop.misdirected) {
+			g_clear_error(&local);
+			g_set_error_literal(
+				&local, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				"the URL answered 421 Misdirected Request; "
+				"clawtilla does not read that body");
+		}
 
 		g_propagate_error(error, g_steal_pointer(&local));
 		return NULL;

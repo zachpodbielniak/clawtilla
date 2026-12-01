@@ -1981,6 +1981,7 @@ typedef struct {
 	GMutex        lock;
 	guint64       written;
 	gint          finished;
+	gint          hits;
 } BlobServer;
 
 static void
@@ -2029,7 +2030,7 @@ blob_arm_heavy(
 	gboolean set;
 
 	g_mutex_lock(&blob->lock);
-	blob->written = 0;
+	blob->hits += 1;
 	blob->finished = 0;
 	g_mutex_unlock(&blob->lock);
 
@@ -2045,7 +2046,7 @@ blob_arm_heavy(
 		soup_message_headers_replace(
 			soup_server_message_get_response_headers(message),
 			"Location", "http://127.0.0.1:1/");
-	else
+	else if (status == 401)
 		soup_message_headers_replace(
 			soup_server_message_get_response_headers(message),
 			"WWW-Authenticate", "Basic realm=\"clawt\"");
@@ -2083,6 +2084,11 @@ blob_handler(
 
 	if (g_strcmp0(path, "/heavy-401") == 0) {
 		blob_arm_heavy(message, user_data, 401);
+		return;
+	}
+
+	if (g_strcmp0(path, "/heavy-421") == 0) {
+		blob_arm_heavy(message, user_data, 421);
 		return;
 	}
 
@@ -2226,10 +2232,12 @@ typedef struct {
 	guint64 server;
 	guint64 client;
 	gchar  *result;
+	gchar  *error;
 	gint    status;
 	gsize   body_len;
 	gchar   first;
 	gboolean truncated;
+	gint    hits;
 } HeavyRead;
 
 /*
@@ -2255,6 +2263,11 @@ measure_heavy(
 	gint finished = 0;
 
 	memset(out, 0, sizeof(*out));
+	g_mutex_lock(&blob->lock);
+	blob->written = 0;
+	blob->finished = 0;
+	blob->hits = 0;
+	g_mutex_unlock(&blob->lock);
 	clawt_daemon_condition_url_test_reset_bytes();
 	json = g_strdup_printf(
 		"{\"kind\": \"url\", \"url\": \"%s\", \"status\": %d, "
@@ -2263,6 +2276,7 @@ measure_heavy(
 	node = test_tree(fixture, "chief", json);
 	out->client = clawt_daemon_condition_url_test_bytes_read();
 	out->result = g_strdup(result_of(node));
+	out->error = g_strdup(leaf_error(node));
 	leaf = first_leaf(node);
 
 	if (json_object_has_member(leaf, "value"))
@@ -2292,6 +2306,7 @@ measure_heavy(
 		g_mutex_lock(&blob->lock);
 		finished = blob->finished;
 		out->server = blob->written;
+		out->hits = blob->hits;
 		g_mutex_unlock(&blob->lock);
 
 		if (finished)
@@ -2306,8 +2321,10 @@ measure_heavy(
  * The leaf reads the stdout cap plus the one byte that proves the
  * body went on.  The server may write more than that into the
  * socket before the close; URL_HEAVY_SERVER_MAX is that slack, and
- * it is still far under the 8 MiB splice.  Both answers are measured
- * before either failure is reported, so one run shows both counts.
+ * it is still far under the 8 MiB splice.  A 421 is the same bound:
+ * libsoup splices that body inside soup_session_send, twice, unless
+ * the leaf cancels at the headers.  All three are measured before
+ * any failure is reported, so one run shows every count.
  */
 static void
 test_redirect_and_401_bodies_stay_capped(void)
@@ -2316,8 +2333,10 @@ test_redirect_and_401_bodies_stay_capped(void)
 	BlobServer blob;
 	g_autofree gchar *redirect_url = NULL;
 	g_autofree gchar *unauth_url = NULL;
+	g_autofree gchar *misdirect_url = NULL;
 	HeavyRead redirect;
 	HeavyRead unauth;
+	HeavyRead misdirect;
 	guint64 cap;
 
 	fixture_setup(&fixture);
@@ -2327,26 +2346,35 @@ test_redirect_and_401_bodies_stay_capped(void)
 	if (g_str_has_suffix(blob.base, "/")) {
 		redirect_url = g_strdup_printf("%sheavy-302", blob.base);
 		unauth_url = g_strdup_printf("%sheavy-401", blob.base);
+		misdirect_url = g_strdup_printf("%sheavy-421", blob.base);
 	} else {
 		redirect_url = g_strdup_printf("%s/heavy-302", blob.base);
 		unauth_url = g_strdup_printf("%s/heavy-401", blob.base);
+		misdirect_url = g_strdup_printf("%s/heavy-421", blob.base);
 	}
 
 	measure_heavy(&fixture, &blob, redirect_url, 302, &redirect);
 	measure_heavy(&fixture, &blob, unauth_url, 401, &unauth);
+	measure_heavy(&fixture, &blob, misdirect_url, 421, &misdirect);
 	cap = (guint64)CLAWT_CONDITION_STDOUT_CAP + 1;
 
 	if (redirect.server > URL_HEAVY_SERVER_MAX ||
 	    unauth.server > URL_HEAVY_SERVER_MAX ||
+	    misdirect.server > URL_HEAVY_SERVER_MAX ||
 	    redirect.client > cap || unauth.client > cap)
 		g_error("302 server %" G_GUINT64_FORMAT
 		        " client %" G_GUINT64_FORMAT " result %s; "
 		        "401 server %" G_GUINT64_FORMAT
 		        " client %" G_GUINT64_FORMAT " result %s; "
+		        "421 server %" G_GUINT64_FORMAT
+		        " client %" G_GUINT64_FORMAT
+		        " hits %d result %s error %s; "
 		        "cap+1 %" G_GUINT64_FORMAT
 		        " server-max %" G_GUINT64_FORMAT,
 		        redirect.server, redirect.client, redirect.result,
-		        unauth.server, unauth.client, unauth.result, cap,
+		        unauth.server, unauth.client, unauth.result,
+		        misdirect.server, misdirect.client, misdirect.hits,
+		        misdirect.result, misdirect.error, cap,
 		        URL_HEAVY_SERVER_MAX);
 
 	g_assert_cmpstr(redirect.result, ==, "true");
@@ -2365,8 +2393,25 @@ test_redirect_and_401_bodies_stay_capped(void)
 	g_assert_cmpuint(unauth.client, ==, cap);
 	g_assert_cmpuint(unauth.server, >=, unauth.client);
 
+	/*
+	 * 421 is not a status the leaf keeps.  libsoup would read the
+	 * body before this cap, so the request is cancelled at the
+	 * headers and the leaf is an error.  The server still must not
+	 * have written the splice.
+	 */
+	g_assert_cmpstr(misdirect.result, ==, "error");
+	g_assert_nonnull(misdirect.error);
+	g_assert_nonnull(strstr(misdirect.error, "421"));
+	g_assert_cmpuint(misdirect.client, ==, 0);
+	g_assert_cmpint(misdirect.hits, ==, 1);
+	g_assert_cmpuint(misdirect.server, <=, URL_HEAVY_SERVER_MAX);
+
 	g_free(redirect.result);
+	g_free(redirect.error);
 	g_free(unauth.result);
+	g_free(unauth.error);
+	g_free(misdirect.result);
+	g_free(misdirect.error);
 	clawt_daemon_condition_url_test_allow_private(FALSE);
 	blob_stop(&blob);
 	fixture_teardown(&fixture);

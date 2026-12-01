@@ -1503,6 +1503,7 @@ the response as one the caller may requeue.  Disabling the feature on
 the message is the check that skips the splice.  No hop is taken, so
 the address in ~Location~ is not fetched and does not bypass the
 public-address guard.
+A 421 is cancelled at got-headers, before that splice: libsoup requeues a Misdirected Request even with ~SOUP_MESSAGE_NO_REDIRECT~, and would otherwise read the body twice inside ~soup_session_send~.
 
 On a container or a distrobox computer that same leaf is wrapped in
 ~timeout --kill-after=2 N bash -c SUPERVISOR bash ARGV~.  ~timeout~
