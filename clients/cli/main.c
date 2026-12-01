@@ -13030,7 +13030,14 @@ cmd_routine(int argc, char *argv[])
         if (client == NULL)
             return EXIT_FAILURE;
 
-        reply = call(client, method, payload);
+        /*
+         * call() is clawt_client_request(), and that takes the node
+         * (transfer full, clawt-client.h). The autoptr above must not
+         * unref it again: the second json_node_unref is the
+         * Json-CRITICAL on `routine set --when`, after the daemon has
+         * already stored the tree.
+         */
+        reply = call(client, method, g_steal_pointer(&payload));
         return reply != NULL ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
@@ -13098,7 +13105,8 @@ cmd_routine(int argc, char *argv[])
         if (client == NULL)
             return EXIT_FAILURE;
 
-        reply = call(client, "routine.history", payload);
+        /* Same transfer as routine add/set: the request takes the node. */
+        reply = call(client, "routine.history", g_steal_pointer(&payload));
 
         if (reply == NULL)
             return EXIT_FAILURE;
