@@ -212,7 +212,14 @@ valid_crispy(
  * does not make this process uid 0.
  *
  * Otherwise a child cgroup and cgroup.kill, if the mount is writable.
- * A default podman container mounts cgroup2 read-only (EROFS).  A
+ * The directory is created under the supervisor cgroup read from
+ * /proc/self/cgroup (the v2 line 0::/path), not under the cgroup root.
+ * A directory at the root escapes the container limits when the cgroup
+ * namespace is the host one.  After cgroup.kill, rmdir waits until
+ * cgroup.events says populated 0, for about a second, and drains
+ * zombies during that wait.  A directory that is still populated is
+ * left in place: an immediate rmdir races EBUSY and leaks it.  A
+ * default podman container mounts cgroup2 read-only (EROFS).  A
  * default distrobox user gets EPERM creating a child cgroup.  Neither
  * default takes this path.  The supervisor stays outside the cgroup, so
  * the kill does not take the supervisor down with the command.
@@ -459,9 +466,37 @@ clawt_condition_reap_script(void)
 		"    return True\n"
 		"\n"
 		"\n"
+		"def own_cgroup_dir():\n"
+		"    # v2 line is 0::/path. The cgroup root is the host root when\n"
+		"    # the cgroup namespace is the host one, so a child there\n"
+		"    # escapes this container limits.\n"
+		"    try:\n"
+		"        handle = open(\"/proc/self/cgroup\")\n"
+		"    except OSError:\n"
+		"        return None\n"
+		"    chosen = None\n"
+		"    try:\n"
+		"        for line in handle:\n"
+		"            if line.startswith(\"0::\"):\n"
+		"                chosen = line[3:].strip()\n"
+		"                break\n"
+		"    finally:\n"
+		"        handle.close()\n"
+		"    if chosen is None:\n"
+		"        return None\n"
+		"    if chosen == \"\" or chosen == \"/\":\n"
+		"        return \"/sys/fs/cgroup\"\n"
+		"    if not chosen.startswith(\"/\"):\n"
+		"        chosen = \"/\" + chosen\n"
+		"    return \"/sys/fs/cgroup\" + chosen\n"
+		"\n"
+		"\n"
 		"def try_cgroup():\n"
 		"    global cgroup_path\n"
-		"    path = \"/sys/fs/cgroup/clawt-reap-%d\" % os.getpid()\n"
+		"    base = own_cgroup_dir()\n"
+		"    if base is None:\n"
+		"        return False\n"
+		"    path = base + \"/clawt-reap-%d\" % os.getpid()\n"
 		"    try:\n"
 		"        os.mkdir(path)\n"
 		"    except OSError:\n"
@@ -637,6 +672,23 @@ clawt_condition_reap_script(void)
 		"            return\n"
 		"\n"
 		"\n"
+		"def cgroup_is_empty():\n"
+		"    try:\n"
+		"        handle = open(cgroup_path + \"/cgroup.events\")\n"
+		"    except OSError:\n"
+		"        return False\n"
+		"    try:\n"
+		"        for line in handle:\n"
+		"            if line.startswith(\"populated \"):\n"
+		"                parts = line.split()\n"
+		"                if len(parts) < 2:\n"
+		"                    return False\n"
+		"                return parts[1] == \"0\"\n"
+		"    finally:\n"
+		"        handle.close()\n"
+		"    return False\n"
+		"\n"
+		"\n"
 		"def cgroup_kill():\n"
 		"    if cgroup_path is None:\n"
 		"        return\n"
@@ -644,6 +696,17 @@ clawt_condition_reap_script(void)
 		"        write_text(cgroup_path + \"/cgroup.kill\", \"1\")\n"
 		"    except OSError:\n"
 		"        pass\n"
+		"    # populated stays 1 while a zombie is still a member. Drain,\n"
+		"    # then wait about a second for populated 0. Still populated\n"
+		"    # means leave the directory: rmdir would fail EBUSY and leak.\n"
+		"    deadline = time.monotonic() + 1.0\n"
+		"    while True:\n"
+		"        drain_zombies()\n"
+		"        if cgroup_is_empty():\n"
+		"            break\n"
+		"        if time.monotonic() >= deadline:\n"
+		"            return\n"
+		"        time.sleep(0.05)\n"
 		"    try:\n"
 		"        os.rmdir(cgroup_path)\n"
 		"    except OSError:\n"

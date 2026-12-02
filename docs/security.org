@@ -1589,11 +1589,18 @@ does not work.  On the user-namespace path, setuid helpers such as
 setuid bit, and the map does not make this process uid 0.
 
 Otherwise a child cgroup and ~cgroup.kill~, if the mount is writable.
-A default podman container mounts cgroup2 read-only (creating a child
-cgroup is EROFS).  A default distrobox user gets EPERM creating a
-child cgroup.  Neither default takes this path.  The supervisor stays
-outside the cgroup, so the kill does not take the supervisor down with
-the command.
+The directory is created under the supervisor cgroup read from
+~/proc/self/cgroup~ (the v2 line ~0::/path~), not under the cgroup
+root.  A directory at that root escapes the container limits when the
+cgroup namespace is the host one.  After ~cgroup.kill~, ~rmdir~ waits
+until ~cgroup.events~ says ~populated 0~, for about a second, and
+drains zombies during that wait.  A directory that is still populated
+is left in place.  An immediate ~rmdir~ races EBUSY and leaks the
+directory.  A default podman container mounts cgroup2 read-only
+(creating a child cgroup is EROFS).  A default distrobox user gets
+EPERM creating a child cgroup.  Neither default takes this path.  The
+supervisor stays outside the cgroup, so the kill does not take the
+supervisor down with the command.
 
 Otherwise it calls ~prctl~ 36 (~PR_SET_CHILD_SUBREAPER~) and walks
 ~/proc~ by parent (PPid in ~/proc/PID/status~, not ~/proc/PID/stat~).

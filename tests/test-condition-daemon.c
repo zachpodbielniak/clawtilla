@@ -2735,6 +2735,27 @@ test_pidns_setup_failure_is_refused(void)
 	g_free(stderr_text);
 }
 
+/*
+ * The child cgroup used to be /sys/fs/cgroup/clawt-reap-PID, which is
+ * the host cgroup root when the cgroup namespace is the host one, and
+ * rmdir ran immediately after cgroup.kill.  EBUSY then leaked the
+ * directory.  This cgroup2 mount is read-only, so the lock is the
+ * script: the directory comes from /proc/self/cgroup, and rmdir waits
+ * for populated 0.
+ */
+static void
+test_reap_cgroup_sits_under_the_supervisor(void)
+{
+	const gchar *script;
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script, "/proc/self/cgroup"));
+	g_assert_nonnull(strstr(script, "cgroup.events"));
+	g_assert_nonnull(strstr(script, "populated "));
+	g_assert_nonnull(strstr(script, "def own_cgroup_dir"));
+	g_assert_null(strstr(script, "/sys/fs/cgroup/clawt-reap-%d"));
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -3485,6 +3506,8 @@ main(
 	                test_direct_unshare_failure_tries_user_namespace);
 	g_test_add_func("/condition-daemon/pidns-setup-refused",
 	                test_pidns_setup_failure_is_refused);
+	g_test_add_func("/condition-daemon/reap-cgroup-under-supervisor",
+	                test_reap_cgroup_sits_under_the_supervisor);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",

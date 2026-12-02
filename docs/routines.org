@@ -247,10 +247,14 @@ does not work. On the user-namespace path, setuid helpers such as
 setuid bit, and the map does not make this process uid 0.
 
 A child
-cgroup and ~cgroup.kill~ is the next choice, and neither default can
-use it: the container's cgroup2 mount is read-only, and a distrobox
-user cannot create a child cgroup. If neither namespace nor cgroup is
-available, SUPERVISOR is a child subreaper and scans =/proc= by PPid,
+cgroup and ~cgroup.kill~ is the next choice. The directory is created
+under the supervisor cgroup from =/proc/self/cgroup=, not at the
+cgroup root, and =rmdir= waits until =cgroup.events= says populated 0
+(about a second, draining zombies) or leaves the directory in place.
+Neither default can use it: the container cgroup2 mount is read-only,
+and a distrobox user cannot create a child cgroup. If neither
+namespace nor cgroup is available, SUPERVISOR is a child subreaper and
+scans =/proc= by PPid,
 TERM then SIGKILL, until two scans in a row see an empty subtree, for
 at most 1.2 seconds and 30 passes. A fork after that second empty scan
 escapes. If the bound expires with someone still alive, the exit is
