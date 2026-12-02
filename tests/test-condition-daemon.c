@@ -2570,6 +2570,71 @@ test_fallback_listdir_failure_is_refused(void)
 	g_free(stderr_text);
 }
 
+/*
+ * A pid namespace without a private proc makes $$ read as 2 and
+ * /proc/$$ the outer pid 2.  Same-process reads of /proc/<pid>/comm
+ * and /proc/self/comm must both be this interpreter, and the pid must
+ * be 2, which is the command under the namespace pid 1.  Skip when
+ * this host cannot mount that proc: the supervisor then keeps the
+ * inherited /proc, and the identity check would fail closed on a
+ * kernel that will not allow the mount.
+ */
+static void
+test_pidns_proc_names_the_leaf(void)
+{
+	const gchar *command[] = {
+		"python3", "-c",
+		"import os\n"
+		"pid = os.getpid()\n"
+		"own = open('/proc/%d/comm' % pid).read().strip()\n"
+		"self_comm = open('/proc/self/comm').read().strip()\n"
+		"ok = own == self_comm and own.startswith('python')\n"
+		"print('%d %s %s' % (pid, own, self_comm))\n"
+		"raise SystemExit(0 if ok else 3)\n",
+		NULL
+	};
+	const gchar *probe[] = {
+		"unshare", "-Urpf", "--mount-proc", "true", NULL
+	};
+	const gchar *script;
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+	gboolean ok;
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script, "CLONE_NEWNS"));
+	g_assert_nonnull(strstr(script, "b\"/proc\""));
+	g_assert_nonnull(strstr(script, "def mount_fresh_proc"));
+
+	if (!have_program("python3") || !have_program("unshare")) {
+		g_test_skip("python3 or unshare is not installed here");
+		return;
+	}
+
+	ok = g_spawn_sync(NULL, (gchar **)probe, NULL, G_SPAWN_SEARCH_PATH,
+	                  NULL, NULL, NULL, NULL, &status, &error);
+
+	if (!ok || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		g_test_skip("a private proc mount is not available here");
+		g_clear_error(&error);
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, NULL, NULL,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+	g_assert_nonnull(stdout_text);
+	g_assert_true(g_str_has_prefix(stdout_text, "2 "));
+	g_assert_nonnull(strstr(stdout_text, "python"));
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -3314,6 +3379,8 @@ main(
 	                test_fallback_fake_proc_is_refused);
 	g_test_add_func("/condition-daemon/fallback-listdir-refused",
 	                test_fallback_listdir_failure_is_refused);
+	g_test_add_func("/condition-daemon/pidns-proc-names-the-leaf",
+	                test_pidns_proc_names_the_leaf);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",

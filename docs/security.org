@@ -1579,7 +1579,14 @@ outside the namespace.  A capability that has to hold in the parent
 user namespace (a raw socket, a bind below 1024) does not hold inside.
 Direct ~CLONE_NEWPID~, when it works, keeps the uid and the groups
 without a user namespace, so groups are not shown as the overflow gid.
-The namespace does not mount a private ~/proc~.
+When the pid namespace is created, SUPERVISOR also unshares a mount
+namespace and mounts a fresh proc on ~/proc~, the way
+~unshare -Urpf --mount-proc~ does.  If that mount fails it continues
+without one.  With the mount, the leaf sees only its own namespace.
+An outside pid is not in ~/proc~, and ~kill -0~ on a pid from a pidfile
+does not work.  On the user-namespace path, setuid helpers such as
+~sudo~ do not work.  The helper must be owned by uid 0 and have the
+setuid bit, and the map does not make this process uid 0.
 
 Otherwise a child cgroup and ~cgroup.kill~, if the mount is writable.
 A default podman container mounts cgroup2 read-only (creating a child

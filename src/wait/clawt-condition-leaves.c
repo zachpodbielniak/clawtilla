@@ -193,6 +193,21 @@ valid_crispy(
  * NEWPID, when it works, keeps the uid and the groups without a user
  * namespace.
  *
+ * When the pid namespace is created, this process also unshares a
+ * mount namespace and pid 1 mounts a fresh proc on /proc, as
+ * unshare -Urpf --mount-proc does.  The probe forks before
+ * unshare(NEWPID): a fork after that unshare would be pid 1, and
+ * exiting would tear the namespace down.  The probe runs in the same
+ * privilege context as the unshare that follows it, so a user
+ * namespace is entered first when that is the path.  If the probe
+ * fails, this process does not enter a mount namespace.  If the proc
+ * mount itself fails, the command still runs and /proc stays the one
+ * it inherited.  With the mount, outside pids are not in /proc, and
+ * kill -0 on a pid from a pidfile does not work.  On the
+ * user-namespace path, setuid helpers such as sudo do not work: the
+ * helper must be owned by uid 0 and have the setuid bit, and the map
+ * does not make this process uid 0.
+ *
  * Otherwise a child cgroup and cgroup.kill, if the mount is writable.
  * A default podman container mounts cgroup2 read-only (EROFS).  A
  * default distrobox user gets EPERM creating a child cgroup.  Neither
@@ -239,8 +254,18 @@ clawt_condition_reap_script(void)
 		"libc.prctl.restype = ctypes.c_int\n"
 		"libc.statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]\n"
 		"libc.statfs.restype = ctypes.c_int\n"
+		"libc.unshare.argtypes = [ctypes.c_int]\n"
+		"libc.unshare.restype = ctypes.c_int\n"
+		"libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]\n"
+		"libc.mount.restype = ctypes.c_int\n"
 		"CLONE_NEWUSER = 0x10000000\n"
 		"CLONE_NEWPID = 0x20000000\n"
+		"CLONE_NEWNS = 0x20000\n"
+		"MS_NOSUID = 2\n"
+		"MS_NODEV = 4\n"
+		"MS_NOEXEC = 8\n"
+		"MS_REC = 16384\n"
+		"MS_PRIVATE = 262144\n"
 		"PR_SET_CHILD_SUBREAPER = 36\n"
 		"PROC_SUPER_MAGIC = 0x9fa0\n"
 		"BOUND_SECONDS = 1.2\n"
@@ -250,6 +275,7 @@ clawt_condition_reap_script(void)
 		"outside_uid = os.geteuid()\n"
 		"outside_gid = os.getegid()\n"
 		"pidns = False\n"
+		"mount_ns = False\n"
 		"cgroup_path = None\n"
 		"child = 0\n"
 		"reaped = False\n"
@@ -345,11 +371,48 @@ clawt_condition_reap_script(void)
 		"    return wait_code(probe) == 0\n"
 		"\n"
 		"\n"
+		"def probe_private_mount():\n"
+		"    # Forked before unshare(CLONE_NEWPID). A fork after that\n"
+		"    # unshare is pid 1, and its exit tears the namespace down.\n"
+		"    # A failed probe means this process never enters a mount\n"
+		"    # namespace: a mount on a shared-propagation tree would leak.\n"
+		"    probe = os.fork()\n"
+		"    if probe == 0:\n"
+		"        if libc.unshare(CLONE_NEWNS) != 0:\n"
+		"            os._exit(1)\n"
+		"        flags = MS_REC | MS_PRIVATE\n"
+		"        if libc.mount(None, b\"/\", None, flags, None) != 0:\n"
+		"            os._exit(1)\n"
+		"        os._exit(0)\n"
+		"    return wait_code(probe) == 0\n"
+		"\n"
+		"\n"
+		"def enter_private_mount_ns():\n"
+		"    # No fork. The next fork is pid 1 of the new pid namespace.\n"
+		"    global mount_ns\n"
+		"    if libc.unshare(CLONE_NEWNS) != 0:\n"
+		"        return\n"
+		"    flags = MS_REC | MS_PRIVATE\n"
+		"    if libc.mount(None, b\"/\", None, flags, None) != 0:\n"
+		"        refuse(SUPERVISE_SENTENCE)\n"
+		"    mount_ns = True\n"
+		"\n"
+		"\n"
+		"def mount_fresh_proc():\n"
+		"    flags = MS_NOSUID | MS_NODEV | MS_NOEXEC\n"
+		"    if libc.mount(b\"proc\", b\"/proc\", b\"proc\", flags, None) != 0:\n"
+		"        return False\n"
+		"    return True\n"
+		"\n"
+		"\n"
 		"def enable_pidns():\n"
 		"    global pidns\n"
 		"    if try_direct_pid():\n"
+		"        mount_ok = probe_private_mount()\n"
 		"        if libc.unshare(CLONE_NEWPID) == 0:\n"
 		"            pidns = True\n"
+		"            if mount_ok:\n"
+		"                enter_private_mount_ns()\n"
 		"            return True\n"
 		"        return False\n"
 		"    if not try_user_pid():\n"
@@ -364,9 +427,12 @@ clawt_condition_reap_script(void)
 		"        os._exit(126)\n"
 		"    if os.geteuid() != outside_uid or os.getegid() != outside_gid:\n"
 		"        os._exit(126)\n"
+		"    mount_ok = probe_private_mount()\n"
 		"    if libc.unshare(CLONE_NEWPID) != 0:\n"
 		"        os._exit(126)\n"
 		"    pidns = True\n"
+		"    if mount_ok:\n"
+		"        enter_private_mount_ns()\n"
 		"    return True\n"
 		"\n"
 		"\n"
@@ -576,6 +642,8 @@ clawt_condition_reap_script(void)
 		"\n"
 		"def run_as_pid1():\n"
 		"    signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+		"    if mount_ns:\n"
+		"        mount_fresh_proc()\n"
 		"    try:\n"
 		"        command = os.fork()\n"
 		"    except OSError:\n"
