@@ -1607,7 +1607,11 @@ has to succeed, and ~/proc~ has to be procfs before a scan is trusted.
 A listdir error is not an empty tree.  When the fallback cannot
 supervise it exits 126 and prints "condition exec cannot supervise
 this command", and the daemon reports that sentence as ERROR.  The
-status is not 0 and it is not 124.
+status is not 0 and it is not 124.  If the user namespace is entered
+and the maps, the uid check or the pid namespace then fail, the exit
+is 126 and stdout is "condition exec cannot enter a pid namespace".
+The daemon reports that sentence as ERROR too.  A bare 126, with no
+sentence, is the command's own status.
 
 The deadline path exits 124.  A normal return exits with the command's
 status only when the subtree is clear.  The daemon waits ~N + 12~

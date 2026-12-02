@@ -337,9 +337,10 @@ run_on_computer(
 	status = clawt_exec_result_get_exit_status(result);
 
 	/*
-	 * The supervisor refuses before it can watch the command, or the
-	 * fallback scan cannot be trusted.  The sentence is the script's,
-	 * so a command that merely exits 126 or 127 is not this case.
+	 * The supervisor refuses before it can watch the command, the
+	 * fallback scan cannot be trusted, or the user-namespace setup
+	 * failed after it was entered.  The sentence is the script's, so
+	 * a command that merely exits 126 or 127 is not this case.
 	 * Crispy's own "not installed" 127 has different text and is left
 	 * for the crispy leaf.
 	 */
@@ -361,6 +362,15 @@ run_on_computer(
 		    != NULL) {
 			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 			                    "condition exec cannot supervise this command");
+			return FALSE;
+		}
+
+		if (status == 126 && text != NULL &&
+		    g_strstr_len(text, -1,
+		                 "condition exec cannot enter a pid namespace")
+		    != NULL) {
+			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                    "condition exec cannot enter a pid namespace");
 			return FALSE;
 		}
 	}

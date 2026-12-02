@@ -258,7 +258,11 @@ escapes. If the bound expires with someone still alive, the exit is
 is 126 and stdout is "condition exec cannot supervise this command",
 which is ERROR, not a success and not a timeout. That is a prctl that
 did not stick, a /proc that is not procfs, or a scan that could not
-list /proc. An empty scan is not trusted in those cases.
+list /proc. An empty scan is not trusted in those cases. If the
+user namespace is entered and the maps, the uid check or the pid
+namespace then fail, the exit is 126 and stdout is "condition exec
+cannot enter a pid namespace", the same kind of ERROR. A check that
+never ran is not reported as the command status.
 
 The command's own status still comes back on a normal return, and only
 when the subtree is clear. The daemon waits =N + 12= seconds as a

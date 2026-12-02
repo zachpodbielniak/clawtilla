@@ -2678,6 +2678,63 @@ test_direct_unshare_failure_tries_user_namespace(void)
 	g_free(stderr_text);
 }
 
+/*
+ * os._exit(126) after the user namespace was entered used to come
+ * back as the command status, with an empty stdout, so a check that
+ * never ran looked like status 126.  The sentence is ERROR.  A bare
+ * 126 inside refuse() is the only remaining one.
+ */
+static void
+test_pidns_setup_failure_is_refused(void)
+{
+	const gchar *command[] = {
+		"bash", "-c", "echo RAN", NULL
+	};
+	const gchar *env[] = {
+		"CLAWT_REAP_TEST=1",
+		"CLAWT_REAP_PIDNS_SETUP_FAIL=1",
+		NULL
+	};
+	const gchar *script;
+	const gchar *p;
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	gint exits = 0;
+	GError *error = NULL;
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script,
+	                        "condition exec cannot enter a pid namespace"));
+	g_assert_nonnull(strstr(script, "CLAWT_REAP_PIDNS_SETUP_FAIL"));
+	p = script;
+
+	while ((p = strstr(p, "os._exit(126)")) != NULL) {
+		exits++;
+		p += strlen("os._exit(126)");
+	}
+
+	g_assert_cmpint(exits, ==, 1);
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, env, NULL,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 126);
+	g_assert_nonnull(stdout_text);
+	g_assert_nonnull(strstr(stdout_text,
+	                        "condition exec cannot enter a pid namespace"));
+	g_assert_null(strstr(stdout_text, "RAN"));
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -3426,6 +3483,8 @@ main(
 	                test_pidns_proc_names_the_leaf);
 	g_test_add_func("/condition-daemon/direct-unshare-falls-through",
 	                test_direct_unshare_failure_tries_user_namespace);
+	g_test_add_func("/condition-daemon/pidns-setup-refused",
+	                test_pidns_setup_failure_is_refused);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",

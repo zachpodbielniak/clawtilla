@@ -240,6 +240,13 @@ valid_crispy(
  * tree.  When the fallback cannot supervise it exits 126 and prints
  * "condition exec cannot supervise this command".  The daemon maps
  * that sentence to ERROR.  The status is not 0 and it is not 124.
+ *
+ * The user-namespace setup used to os._exit(126) with an empty
+ * stdout when the maps, the uid check or NEWPID failed after the
+ * user namespace was entered.  A check that never ran then looked
+ * like the command's own status.  That path prints "condition exec
+ * cannot enter a pid namespace" and exits 126, and the daemon maps
+ * that sentence to ERROR as well.
  */
 const gchar *
 clawt_condition_reap_script(void)
@@ -274,6 +281,7 @@ clawt_condition_reap_script(void)
 		"BOUND_SECONDS = 1.2\n"
 		"BOUND_PASSES = 30\n"
 		"SUPERVISE_SENTENCE = \"condition exec cannot supervise this command\"\n"
+		"PIDNS_SENTENCE = \"condition exec cannot enter a pid namespace\"\n"
 		"\n"
 		"outside_uid = os.geteuid()\n"
 		"outside_gid = os.getegid()\n"
@@ -415,6 +423,12 @@ clawt_condition_reap_script(void)
 		"\n"
 		"def enable_pidns():\n"
 		"    global pidns\n"
+		"    # Maps, uid check or NEWPID failed after the user namespace\n"
+		"    # was entered. A bare 126 used to look like the command.\n"
+		"    if env_on(\"CLAWT_REAP_PIDNS_SETUP_FAIL\"):\n"
+		"        if libc.unshare(CLONE_NEWUSER) != 0:\n"
+		"            refuse(PIDNS_SENTENCE)\n"
+		"        refuse(PIDNS_SENTENCE)\n"
 		"    if try_direct_pid():\n"
 		"        mount_ok = probe_private_mount()\n"
 		"        skipped = env_on(\"CLAWT_REAP_SKIP_DIRECT_UNSHARE\")\n"
@@ -433,12 +447,12 @@ clawt_condition_reap_script(void)
 		"        write_text(\"/proc/self/uid_map\", \"%d %d 1\\n\" % (outside_uid, outside_uid))\n"
 		"        write_text(\"/proc/self/gid_map\", \"%d %d 1\\n\" % (outside_gid, outside_gid))\n"
 		"    except OSError:\n"
-		"        os._exit(126)\n"
+		"        refuse(PIDNS_SENTENCE)\n"
 		"    if os.geteuid() != outside_uid or os.getegid() != outside_gid:\n"
-		"        os._exit(126)\n"
+		"        refuse(PIDNS_SENTENCE)\n"
 		"    mount_ok = probe_private_mount()\n"
 		"    if libc.unshare(CLONE_NEWPID) != 0:\n"
-		"        os._exit(126)\n"
+		"        refuse(PIDNS_SENTENCE)\n"
 		"    pidns = True\n"
 		"    if mount_ok:\n"
 		"        enter_private_mount_ns()\n"
