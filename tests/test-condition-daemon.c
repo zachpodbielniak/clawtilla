@@ -2577,9 +2577,8 @@ test_fallback_listdir_failure_is_refused(void)
  * /proc/$$ the outer pid 2.  Same-process reads of /proc/<pid>/comm
  * and /proc/self/comm must both be this interpreter, and the pid must
  * be 2, which is the command under the namespace pid 1.  Skip when
- * this host cannot mount that proc: the supervisor then keeps the
- * inherited /proc, and the identity check would fail closed on a
- * kernel that will not allow the mount.
+ * this host cannot mount that proc: the supervisor then stays on the
+ * subreaper path, and this check is about the mounted proc.
  */
 static void
 test_pidns_proc_names_the_leaf(void)
@@ -2640,15 +2639,28 @@ test_pidns_proc_names_the_leaf(void)
 /*
  * The direct probe can succeed while this process's own unshare
  * fails.  That used to return without trying the user namespace, so
- * the leaf ran on the fallback.  The seam reports the probe as worked
- * and skips the parent unshare.  The command must still be pid 2,
- * which is the user-namespace pid namespace, not a host pid.
+ * the leaf ran on the fallback.  The seam skips the parent unshare.
+ * When a fresh proc can be mounted the command is pid 2 of the
+ * user-namespace pid namespace.  When it cannot, the leaf stays on
+ * the supervised path and the pid /proc names is its own.
  */
 static void
 test_direct_unshare_failure_tries_user_namespace(void)
 {
 	const gchar *command[] = {
-		"bash", "-c", "echo $$", NULL
+		"python3", "-c",
+		"import os\n"
+		"pid = os.getpid()\n"
+		"stat_pid = int(open('/proc/self/stat').read(64).split(' ', 1)[0])\n"
+		"comm = open('/proc/%d/comm' % pid).read().strip()\n"
+		"self_comm = open('/proc/self/comm').read().strip()\n"
+		"ok = stat_pid == pid and comm == self_comm and comm.startswith('python')\n"
+		"print('%d %d %s' % (pid, stat_pid, comm))\n"
+		"raise SystemExit(0 if ok else 3)\n",
+		NULL
+	};
+	const gchar *probe[] = {
+		"unshare", "-Urpf", "--mount-proc", "true", NULL
 	};
 	const gchar *env[] = {
 		"CLAWT_REAP_TEST=1",
@@ -2659,10 +2671,82 @@ test_direct_unshare_failure_tries_user_namespace(void)
 	gchar *stdout_text = NULL;
 	gchar *stderr_text = NULL;
 	gint status = 0;
+	gint probe_status = 0;
 	GError *error = NULL;
+	gboolean mounted;
 
 	script = clawt_condition_reap_script();
 	g_assert_nonnull(strstr(script, "CLAWT_REAP_SKIP_DIRECT_UNSHARE"));
+	g_assert_nonnull(strstr(script, "def probe_fresh_proc_user"));
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	mounted = have_program("unshare") &&
+	          g_spawn_sync(NULL, (gchar **)probe, NULL, G_SPAWN_SEARCH_PATH,
+	                       NULL, NULL, NULL, NULL, &probe_status, NULL) &&
+	          WIFEXITED(probe_status) && WEXITSTATUS(probe_status) == 0;
+
+	g_assert_true(run_supervisor(command, env, NULL,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+	g_assert_nonnull(stdout_text);
+
+	/*
+	 * A fresh proc is the user-namespace pid namespace, and the
+	 * command is pid 2.  Without that mount the leaf stays on the
+	 * supervised path, and its pid is the one /proc names.
+	 */
+	if (mounted)
+		g_assert_true(g_str_has_prefix(stdout_text, "2 "));
+	else
+		g_assert_false(g_str_has_prefix(stdout_text, "2 "));
+
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
+/*
+ * A fresh proc that cannot be mounted must not put the leaf in a pid
+ * namespace.  $$ would be 2 and /proc/2 would be some other process.
+ * The hook forces the probe to fail.  The leaf runs on the supervised
+ * path, and the pid it prints is the one /proc names.
+ */
+static void
+test_proc_mount_failure_stays_supervised(void)
+{
+	const gchar *command[] = {
+		"python3", "-c",
+		"import os\n"
+		"pid = os.getpid()\n"
+		"stat_pid = int(open('/proc/self/stat').read(64).split(' ', 1)[0])\n"
+		"comm = open('/proc/%d/comm' % pid).read().strip()\n"
+		"self_comm = open('/proc/self/comm').read().strip()\n"
+		"ok = (stat_pid == pid and comm == self_comm and\n"
+		"      comm.startswith('python') and pid != 2)\n"
+		"print('%d %d %s' % (pid, stat_pid, comm))\n"
+		"raise SystemExit(0 if ok else 3)\n",
+		NULL
+	};
+	const gchar *env[] = {
+		"CLAWT_REAP_TEST=1",
+		"CLAWT_REAP_PROC_MOUNT_FAIL=1",
+		NULL
+	};
+	const gchar *script;
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script, "CLAWT_REAP_PROC_MOUNT_FAIL"));
+	g_assert_nonnull(strstr(script, "def probe_fresh_proc"));
 
 	if (!have_program("python3")) {
 		g_test_skip("python3 is not installed here");
@@ -2675,7 +2759,8 @@ test_direct_unshare_failure_tries_user_namespace(void)
 	g_assert_no_error(error);
 	g_assert_true(WIFEXITED(status));
 	g_assert_cmpint(WEXITSTATUS(status), ==, 0);
-	g_assert_cmpstr(stdout_text, ==, "2\n");
+	g_assert_nonnull(stdout_text);
+	g_assert_false(g_str_has_prefix(stdout_text, "2 "));
 	g_free(stdout_text);
 	g_free(stderr_text);
 }
@@ -3506,6 +3591,8 @@ main(
 	                test_pidns_proc_names_the_leaf);
 	g_test_add_func("/condition-daemon/direct-unshare-falls-through",
 	                test_direct_unshare_failure_tries_user_namespace);
+	g_test_add_func("/condition-daemon/proc-mount-failure-supervised",
+	                test_proc_mount_failure_stays_supervised);
 	g_test_add_func("/condition-daemon/pidns-setup-refused",
 	                test_pidns_setup_failure_is_refused);
 	g_test_add_func("/condition-daemon/reap-cgroup-under-supervisor",

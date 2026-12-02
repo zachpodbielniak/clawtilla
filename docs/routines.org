@@ -241,10 +241,14 @@ the overflow gid, and that group still grants and denies access. The
 uid and the gid stay what they were outside. A capability that has to
 hold in the parent user namespace does not hold inside.
 
-When the pid namespace is created, SUPERVISOR also unshares a mount
-namespace and mounts a fresh proc on =/proc=, the way
-=unshare -Urpf --mount-proc= does. If that mount fails it continues
-without one. With the mount, the leaf sees only its own namespace. An
+When a pid namespace would be created, SUPERVISOR first probes, in a
+fork that runs before =unshare(CLONE_NEWPID)=, that it can unshare a
+mount namespace and mount a fresh proc on =/proc=, the way
+=unshare -Urpf --mount-proc= does. The probe runs in the same privilege
+context as the unshare that would follow it. If that mount cannot be
+done, SUPERVISOR does not enter a pid namespace and takes the subreaper
+and cgroup path instead, so the leaf sees a =/proc= that names its own
+pid. With the mount, the leaf sees only its own namespace. An
 outside pid is not in =/proc=, and =kill -0= on a pid from a pidfile
 does not work. On the user-namespace path, setuid helpers such as
 =sudo= do not work. The helper must be owned by uid 0 and have the

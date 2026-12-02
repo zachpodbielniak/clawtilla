@@ -200,20 +200,22 @@ valid_crispy(
  * Returning there used to leave the command on the fallback.
  *
  *
- * When the pid namespace is created, this process also unshares a
- * mount namespace and pid 1 mounts a fresh proc on /proc, as
- * unshare -Urpf --mount-proc does.  The probe forks before
- * unshare(NEWPID): a fork after that unshare would be pid 1, and
- * exiting would tear the namespace down.  The probe runs in the same
- * privilege context as the unshare that follows it, so a user
- * namespace is entered first when that is the path.  If the probe
- * fails, this process does not enter a mount namespace.  If the proc
- * mount itself fails, the command still runs and /proc stays the one
- * it inherited.  With the mount, outside pids are not in /proc, and
- * kill -0 on a pid from a pidfile does not work.  On the
- * user-namespace path, setuid helpers such as sudo do not work: the
- * helper must be owned by uid 0 and have the setuid bit, and the map
- * does not make this process uid 0.
+ * When a pid namespace would be created, a probe forks before
+ * unshare(NEWPID) and tries to mount a fresh proc on /proc, as
+ * unshare -Urpf --mount-proc does.  A fork after that unshare would
+ * be pid 1, and exiting would tear the namespace down, so the probe
+ * cannot run there.  The probe runs in the same privilege context as
+ * the unshare that would follow it: on the user-namespace path the
+ * probe enters that user namespace and the parent does not, until the
+ * probe says the mount works.  If the mount cannot be done, this
+ * process does not enter a pid namespace and takes the subreaper and
+ * cgroup path instead.  The leaf then sees a /proc that names its own
+ * pid.  A proc mount that fails after the pid namespace was entered
+ * refuses, rather than running the leaf against the inherited /proc.
+ * With the mount, outside pids are not in /proc, and kill -0 on a pid
+ * from a pidfile does not work.  On the user-namespace path, setuid
+ * helpers such as sudo do not work: the helper must be owned by uid 0
+ * and have the setuid bit, and the map does not make this process uid 0.
  *
  * Otherwise a child cgroup and cgroup.kill, if the mount is writable.
  * The directory is created under the supervisor cgroup read from
@@ -398,17 +400,51 @@ clawt_condition_reap_script(void)
 		"    return wait_code(probe) == 0\n"
 		"\n"
 		"\n"
-		"def probe_private_mount():\n"
+		"def probe_fresh_proc():\n"
 		"    # Forked before unshare(CLONE_NEWPID). A fork after that\n"
-		"    # unshare is pid 1, and its exit tears the namespace down.\n"
-		"    # A failed probe means this process never enters a mount\n"
-		"    # namespace: a mount on a shared-propagation tree would leak.\n"
+		"    # unshare is pid 1, and its exit tears the namespace down,\n"
+		"    # so the proc mount has to be tried here. Failure means do\n"
+		"    # not enter a pid namespace: the leaf would be pid 2 and\n"
+		"    # /proc/2 would be the outer pid 2. A test can force it.\n"
+		"    if env_on(\"CLAWT_REAP_PROC_MOUNT_FAIL\"):\n"
+		"        return False\n"
 		"    probe = os.fork()\n"
 		"    if probe == 0:\n"
 		"        if libc.unshare(CLONE_NEWNS) != 0:\n"
 		"            os._exit(1)\n"
 		"        flags = MS_REC | MS_PRIVATE\n"
 		"        if libc.mount(None, b\"/\", None, flags, None) != 0:\n"
+		"            os._exit(1)\n"
+		"        flags = MS_NOSUID | MS_NODEV | MS_NOEXEC\n"
+		"        if libc.mount(b\"proc\", b\"/proc\", b\"proc\", flags, None) != 0:\n"
+		"            os._exit(1)\n"
+		"        os._exit(0)\n"
+		"    return wait_code(probe) == 0\n"
+		"\n"
+		"\n"
+		"def probe_fresh_proc_user():\n"
+		"    # The user-namespace path privilege context. The parent\n"
+		"    # stays out of that namespace when the mount is refused, so\n"
+		"    # the subreaper path keeps the credentials it started with.\n"
+		"    if env_on(\"CLAWT_REAP_PROC_MOUNT_FAIL\"):\n"
+		"        return False\n"
+		"    probe = os.fork()\n"
+		"    if probe == 0:\n"
+		"        if libc.unshare(CLONE_NEWUSER) != 0:\n"
+		"            os._exit(1)\n"
+		"        try:\n"
+		"            write_text(\"/proc/self/setgroups\", \"deny\")\n"
+		"            write_text(\"/proc/self/uid_map\", \"%d %d 1\\n\" % (outside_uid, outside_uid))\n"
+		"            write_text(\"/proc/self/gid_map\", \"%d %d 1\\n\" % (outside_gid, outside_gid))\n"
+		"        except OSError:\n"
+		"            os._exit(1)\n"
+		"        if libc.unshare(CLONE_NEWNS) != 0:\n"
+		"            os._exit(1)\n"
+		"        flags = MS_REC | MS_PRIVATE\n"
+		"        if libc.mount(None, b\"/\", None, flags, None) != 0:\n"
+		"            os._exit(1)\n"
+		"        flags = MS_NOSUID | MS_NODEV | MS_NOEXEC\n"
+		"        if libc.mount(b\"proc\", b\"/proc\", b\"proc\", flags, None) != 0:\n"
 		"            os._exit(1)\n"
 		"        os._exit(0)\n"
 		"    return wait_code(probe) == 0\n"
@@ -441,15 +477,20 @@ clawt_condition_reap_script(void)
 		"            refuse(PIDNS_SENTENCE)\n"
 		"        refuse(PIDNS_SENTENCE)\n"
 		"    if try_direct_pid():\n"
-		"        mount_ok = probe_private_mount()\n"
 		"        skipped = env_on(\"CLAWT_REAP_SKIP_DIRECT_UNSHARE\")\n"
-		"        if not skipped and libc.unshare(CLONE_NEWPID) == 0:\n"
-		"            pidns = True\n"
-		"            if mount_ok:\n"
+		"        if not skipped:\n"
+		"            # No fresh proc: do not enter the pid namespace.\n"
+		"            if not probe_fresh_proc():\n"
+		"                return False\n"
+		"            if libc.unshare(CLONE_NEWPID) == 0:\n"
+		"                pidns = True\n"
 		"                enter_private_mount_ns()\n"
-		"            return True\n"
-		"        # Parent unshare failed, or the test skipped it.\n"
+		"                return True\n"
+		"            # Parent unshare failed. Try the user namespace.\n"
 		"    if not try_user_pid():\n"
+		"        return False\n"
+		"    # Probe in a user namespace before this process enters one.\n"
+		"    if not probe_fresh_proc_user():\n"
 		"        return False\n"
 		"    if libc.unshare(CLONE_NEWUSER) != 0:\n"
 		"        return False\n"
@@ -461,12 +502,10 @@ clawt_condition_reap_script(void)
 		"        refuse(PIDNS_SENTENCE)\n"
 		"    if os.geteuid() != outside_uid or os.getegid() != outside_gid:\n"
 		"        refuse(PIDNS_SENTENCE)\n"
-		"    mount_ok = probe_private_mount()\n"
 		"    if libc.unshare(CLONE_NEWPID) != 0:\n"
 		"        refuse(PIDNS_SENTENCE)\n"
 		"    pidns = True\n"
-		"    if mount_ok:\n"
-		"        enter_private_mount_ns()\n"
+		"    enter_private_mount_ns()\n"
 		"    return True\n"
 		"\n"
 		"\n"
@@ -732,8 +771,12 @@ clawt_condition_reap_script(void)
 		"\n"
 		"def run_as_pid1():\n"
 		"    signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
-		"    if mount_ns:\n"
-		"        mount_fresh_proc()\n"
+		"    # The probe said this mount works. If it does not, pid 1\n"
+		"    # must not exec: the leaf would be pid 2 against the outer\n"
+		"    # /proc. No mount namespace means the mount would land on\n"
+		"    # the shared tree, so that is a refusal too.\n"
+		"    if not mount_ns or not mount_fresh_proc():\n"
+		"        refuse(PIDNS_SENTENCE)\n"
 		"    try:\n"
 		"        command = os.fork()\n"
 		"    except OSError:\n"
