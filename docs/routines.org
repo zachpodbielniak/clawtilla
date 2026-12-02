@@ -229,11 +229,15 @@ killed", so a command that exits 124 of its own accord reads the same
 on those computers. Crispy builds the same supervisor into its own
 =timeout --kill-after= and says it is already wrapped, so that timeout
 is not doubled. Other computers run the argv as it stands and stop it
-at the deadline themselves. A process that daemonises out of the
-descendant tree is not reached: a double-fork reparented to init
-because the subreaper was not set (=python3= missing, or =prctl=
-failed), or a process that moved into a pid namespace the walk cannot
-see. That limit is stated again in [[file:security.org][security.org]].
+at the deadline themselves. On a host, and on a display because its
+exec is the host's, that stop is the process group; what it reaches and
+what it does not is in
+[[file:computers.org::#host-exec-timeout][computers.org]]. A process
+that daemonises out of the descendant tree is not reached: a double-fork
+reparented to init because the subreaper was not set (=python3=
+missing, or =prctl= failed), or a process that moved into a pid
+namespace the walk cannot see. That limit is stated again in
+[[file:security.org][security.org]].
 
 | kind | Holds when |
 |------+------------|

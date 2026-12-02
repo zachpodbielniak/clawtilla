@@ -61,20 +61,24 @@ model's context.
 
 *** ~timeout~ means the same thing on four backends of five
 
-~host~, ~container~, ~distrobox~ and ~ssh~ all enforce it, and all mean
-the same thing by it: the command is given that many seconds and then
-abandoned, with ~CLAWT_ERROR_TIMEOUT~ and a message saying it may still
-be running.  A ~timeout~ of 0 means no deadline.
+~host~, ~container~, ~distrobox~ and ~ssh~ all enforce it.  A
+~timeout~ of 0 means no deadline.  ~container~ and ~distrobox~ abandon
+the wait with ~CLAWT_ERROR_TIMEOUT~ and a message saying the command
+may still be running, because that exec cannot be signalled once podman
+has it.  ~host~, and ~display~ whose commands are that same exec, kills
+the process group instead -- see [[#host-exec-timeout][What a host exec timeout kills]].
+The code is the same and the message says the command was stopped.
 
-"Abandoned" has to include abandoning the *read*.  A child's stdout and
-stderr are inherited by anything it starts, so on ~host~ a command like
-~some-server &~ leaves the pipes open after the child itself is gone --
-and killing the child releases nothing.  The deadline used to kill the
-child and then go on waiting for whatever still held the pipes, so how
-long ~clawtilla_computer_exec~ took was decided by the command rather
-than by the caller, which is the one thing a timeout exists to prevent.
-It now cancels the read as well, so the call returns on its own
-deadline.
+"Abandoned" still has to include abandoning the *read*.  A child's
+stdout and stderr are inherited by anything it starts, so a command
+like ~some-server &~ leaves the pipes open after the child itself is
+gone.  Killing only that child releases nothing.  The deadline used to
+do exactly that and then go on waiting for whatever still held the
+pipes, so how long ~clawtilla_computer_exec~ took was decided by the
+command rather than by the caller, which is the one thing a timeout
+exists to prevent.  On ~host~ the deadline now kills the group and
+closes the read, so a grandchild that stayed in the group cannot hold
+the call open.
 
 ~ssh~ is the one that tries hardest to make "abandoned" mean something:
 ~SIGTERM~ to its own client, then ~SIGKILL~ five seconds later.  It still
@@ -261,9 +265,48 @@ computer:
 #+end_src
 
 ~computer.host.shell~ is in the schema and is read by nothing.  A host
-command is run as an argv through ~GSubprocess~ with no shell involved at
-all, which is the point -- see the cross-backend rule above -- so there
-is no shell for the key to name.
+command is run as an argv, not through a shell, which is the point --
+see the cross-backend rule above -- so there is no shell for the key
+to name.
+
+*** What a host exec timeout kills
+:PROPERTIES:
+:CUSTOM_ID: host-exec-timeout
+:END:
+
+The child is started in its own process group: ~setpgid(0, 0)~ between
+fork and exec, and again from the parent.  At the deadline the group
+gets ~SIGTERM~, then ~SIGKILL~ about 200 ms later, sooner when the
+leader itself dies from the ~SIGTERM~.  The direct child is signalled
+as well if it has left the group.  The read is closed at the same time,
+so a grandchild holding the pipes cannot keep the call waiting.  The
+leader is left a zombie until those signals have been sent (~waitid~
+with ~WNOWAIT~), for the same reason a secret command is: once it is
+reaped its pid and process-group id can be given to someone else, and
+a ~kill(-pid)~ would hit them.  A group this call did not create is
+never signalled.  A ~timeout~ of 0 is still no deadline.
+
+A normal exit does not kill the group.  ~bash -c 'sleep 60 >/dev/null
+2>&1 &'~ returns success and the sleep is still running.  A background
+job that still holds the pipes does not get that normal exit: the call
+waits until the deadline and then kills the group, which is what stops
+~bash -c 'sleep 60 &'~.
+
+A display computer runs commands through this exec, so the same kill
+applies there.  A condition ~command~, ~script_file~ or ~git~ leaf on a
+host or a display uses it too.  The ~timeout --kill-after~ supervisor
+is only for ~container~ and ~distrobox~, whose exec cannot be signalled
+from outside.
+
+What it does not kill is a descendant that called ~setsid~, a
+double-fork that left the group, and the inner process of ~bwrap
+--new-session~ when the box shares the host pid namespace.  There is
+no cgroup and no transient systemd scope around the command.  Under
+~confine: bwrap~ the direct child is bwrap and it is the group leader;
+the default ~--die-with-parent~ and ~--unshare-pid~ take the inner pid
+1 down with the namespace when bwrap dies.  A box that shares the host
+pid namespace does not get that, and a ~setsid~ inside it survives
+bwrap's death the same way.
 
 *** What each confinement mode actually prevents
 
@@ -272,7 +315,8 @@ This section is deliberately blunt, because the difference between
 
 **** ~confine: none~
 
-Nothing.  A bare ~GSubprocess~.  The agent can do anything you can.
+Nothing.  A bare child of the daemon, in its own process group.  The
+agent can do anything you can.
 
 Two independent switches, both required: ~confirm_host_control: true~ on
 the agent, and ~daemon.allow_unconfined_host: true~ on the fleet.  An
@@ -2211,7 +2255,7 @@ else's data.
 :CUSTOM_ID: display
 :END:
 
-Since 0.51.0.  GUI apps on a virtual screen of their own: a private display that nobody is sitting at, which the agent sees and drives, and which a person can watch and take from the Computer tab.  The agent's commands run on the host, exactly as a ~host~ computer's do; the difference is the screen, started with the computer, that every command and app is pointed at.
+Since 0.51.0.  GUI apps on a virtual screen of their own: a private display that nobody is sitting at, which the agent sees and drives, and which a person can watch and take from the Computer tab.  The agent's commands run on the host, exactly as a ~host~ computer's do; the difference is the screen, started with the computer, that every command and app is pointed at.  A timeout kills that host process group, with the same limit -- see [[#host-exec-timeout][What a host exec timeout kills]].
 
 #+begin_src yaml
 agents:

@@ -192,7 +192,8 @@ clawt_daemon_condition_exec_test_last_timeout(void)
  * call that runs to completion: the deadline passed to
  * clawt_computer_exec() only ends the wait, so the process, and the
  * bridge thread that asked for it, are left behind.  A host computer
- * kills its child at the deadline itself.
+ * kills its process group at the deadline itself.  A display computer
+ * uses that exec.
  */
 static gboolean
 exec_outlives_its_deadline(

@@ -14,8 +14,15 @@
 #include "mcp/clawt-mcp-socket.h"
 
 #include <glib/gstdio.h>
+#include <glib-unix.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/pidfd.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 /*
  * How much output one command may return.
@@ -666,93 +673,771 @@ host_stop(ClawtComputer *computer, GError **error)
     return TRUE;
 }
 
+/*
+ * How long SIGTERM is given before SIGKILL, when the leader does not
+ * die on its own.  The same pause process_runtime uses between the two
+ * signals.  Short on purpose: a one-second timeout is asserted to
+ * return in under three, and a cancel is asserted to return at once.
+ */
+#define HOST_EXEC_KILL_GRACE_USEC ((gint64)200 * 1000)
+#define HOST_EXEC_POLL_MS (50)
+
+typedef struct ExecWait ExecWait;
+
 typedef struct {
-    GSubprocess  *process;
-    GMainLoop    *loop;
-    GCancellable *give_up;
+    ExecWait    *wait;
+    gint         fd;
+    gboolean     eof;
+    gint         read_errno;
+    GString     *text;
+    GSource     *source;
+    const gchar *which;
+} ExecPipe;
+
+struct ExecWait {
+    GPid          pid;
+    gint          pidfd;
+    gboolean      grouped;
+    gboolean      reaped;
+    gboolean      exited;
+    gint          wait_status;
     gboolean      timed_out;
-    gchar        *stdout_text;
-    gchar        *stderr_text;
-    GError       *error;
-    /*
-     * The communicate's own task, held weakly: it is finalized only once
-     * both of its splices have finished, so it going NULL is the one
-     * signal that nothing is still in flight on this wait's context.
-     */
-    GObject      *task;
-} ExecWait;
+    gboolean      cancelled;
+    gboolean      kill_sent;
+    gboolean      abandoned;
+    gboolean      stop;
+    gboolean      pushed;
+    gint          cancel_flag;
+    gint          wake_read;
+    gint          wake_write;
+    GMainLoop    *loop;
+    GMainContext *context;
+    GSource      *grace;
+    GSource      *exit_source;
+    GSource      *wake_source;
+    GSource      *timeout_source;
+    ExecPipe      out;
+    ExecPipe      err;
+};
+
+static gboolean host_exec_on_grace(gpointer user_data);
 
 /*
- * How long the drain after a cancelled communicate may take before it is
- * abandoned.  Its splices finish within a dispatch or two once cancelled;
- * this only bounds a pipe that never closes, so the caller is never held.
+ * Same encoding waitpid(2) would have stored.  A killed child is the
+ * signal number in the low bits, which is what WIFSIGNALED reads back.
  */
-#define EXEC_DRAIN_SECONDS (5)
+static gint
+host_exec_status_from_siginfo(const siginfo_t *info)
+{
+    switch (info->si_code) {
+    case CLD_EXITED:
+        return W_EXITCODE(info->si_status, 0);
+    case CLD_KILLED:
+        return info->si_status;
+    case CLD_DUMPED:
+        return info->si_status | WCOREFLAG;
+    default:
+        return W_EXITCODE(1, 0);
+    }
+}
+
+/* Documented on clawt_exec_result_new(): -1 when the child was signalled. */
+static gint
+host_exec_exit_code(gint wait_status)
+{
+    if (WIFEXITED(wait_status))
+        return WEXITSTATUS(wait_status);
+
+    return -1;
+}
+
+static void
+host_exec_clear_text(ExecWait *wait)
+{
+    if (wait->out.text != NULL) {
+        g_string_free(wait->out.text, TRUE);
+        wait->out.text = NULL;
+    }
+
+    if (wait->err.text != NULL) {
+        g_string_free(wait->err.text, TRUE);
+        wait->err.text = NULL;
+    }
+}
+
+/*
+ * Detach the read source and close the fd.  Safe to call twice, and
+ * safe from inside the source's own callback: the context holds a ref
+ * until the callback returns.
+ */
+static void
+host_exec_close_pipe(ExecPipe *pipe)
+{
+    if (pipe->source != NULL) {
+        g_source_destroy(pipe->source);
+        g_source_unref(pipe->source);
+        pipe->source = NULL;
+    }
+
+    if (pipe->fd >= 0) {
+        (void)close(pipe->fd);
+        pipe->fd = -1;
+    }
+
+    pipe->eof = TRUE;
+}
+
+/*
+ * The group id is ours only while two things are still true: we put
+ * this leader in its own group, and we have not reaped it.  An unreaped
+ * zombie holds the pid, and with it the pgid, so kill(-pid) cannot land
+ * on a recycled number.  After the reap that number is free, and it is
+ * never signalled again.  The leader itself is signalled separately
+ * when it has left the group (setsid) and is not yet a zombie.
+ */
+static void
+host_exec_signal_group(ExecWait *wait, gint sig)
+{
+    if (wait->pid <= 1 || wait->stop)
+        return;
+
+    if (wait->grouped && !wait->reaped)
+        (void)kill(-(pid_t)wait->pid, sig);
+
+    if (!wait->exited)
+        (void)kill((pid_t)wait->pid, sig);
+}
+
+static void
+host_exec_consider_done(ExecWait *wait)
+{
+    if (wait->stop || wait->loop == NULL)
+        return;
+
+    if (wait->timed_out || wait->cancelled) {
+        /*
+         * The kill has to have been sent.  Closing the pipes is not
+         * enough: a child that ignores SIGTERM is still alive until
+         * SIGKILL, and the caller is told the command was stopped.
+         */
+        if (wait->kill_sent && (wait->exited || wait->abandoned))
+            g_main_loop_quit(wait->loop);
+
+        return;
+    }
+
+    if (wait->exited && wait->out.eof && wait->err.eof)
+        g_main_loop_quit(wait->loop);
+}
+
+static void
+host_exec_arm_grace(ExecWait *wait)
+{
+    if (wait->grace != NULL || wait->context == NULL)
+        return;
+
+    wait->grace = g_timeout_source_new(0);
+    g_source_set_ready_time(wait->grace,
+                            g_get_monotonic_time() +
+                            HOST_EXEC_KILL_GRACE_USEC);
+    g_source_set_callback(wait->grace, host_exec_on_grace, wait, NULL);
+    g_source_attach(wait->grace, wait->context);
+}
+
+/*
+ * Record the leader's exit without reaping it.
+ *
+ * A normal exit leaves the group alone.  `sleep 60 >/dev/null &` is
+ * then still running when the call returns, which is what a normal
+ * exit means.  A background job that holds the pipes never gets here
+ * as a success: the pipes stay open, the deadline fires, and that path
+ * kills the group.
+ *
+ * Once a kill is in progress, the leader dying is the moment to
+ * SIGKILL whatever it left behind and return, instead of sitting out
+ * the rest of the grace.  The leader stays a zombie so the pgid is
+ * still ours for that SIGKILL.
+ */
+static void
+host_exec_note_exit(ExecWait *wait, gint status)
+{
+    if (wait->exited)
+        return;
+
+    wait->wait_status = status;
+    wait->exited = TRUE;
+
+    if (!wait->timed_out && !wait->cancelled) {
+        host_exec_consider_done(wait);
+        return;
+    }
+
+    if (!wait->kill_sent) {
+        host_exec_signal_group(wait, SIGKILL);
+        wait->kill_sent = TRUE;
+        host_exec_close_pipe(&wait->out);
+        host_exec_close_pipe(&wait->err);
+    }
+
+    host_exec_consider_done(wait);
+}
 
 static gboolean
-on_exec_timeout(gpointer user_data)
+host_exec_on_grace(gpointer user_data)
 {
     ExecWait *wait = user_data;
 
-    wait->timed_out = TRUE;
-    g_subprocess_force_exit(wait->process);
+    if (wait->stop)
+        return G_SOURCE_REMOVE;
+
+    if (!wait->kill_sent) {
+        host_exec_signal_group(wait, SIGKILL);
+        wait->kill_sent = TRUE;
+    }
+
+    host_exec_close_pipe(&wait->out);
+    host_exec_close_pipe(&wait->err);
 
     /*
-     * And stop waiting to be read, not just waiting to be exited.
-     *
-     * g_subprocess_communicate_utf8_async() finishes when the child has
-     * gone *and* stdout and stderr have reached EOF, and a grandchild
-     * inherits those pipes -- so killing the child releases nothing when
-     * the command was `x &`, or a build, or anything with `nohup`.  The
-     * flag above was set on time and the loop then ran until whatever
-     * held the pipes finished, which handed the give-up time back to
-     * the command: exactly what the timeout exists to take away from
-     * it.
+     * Still not exited: uninterruptible sleep, or the signal has not
+     * been delivered yet.  Stop waiting.  The reap hands the pid to the
+     * default context rather than block the caller.
      */
-    g_cancellable_cancel(wait->give_up);
+    if (!wait->exited)
+        wait->abandoned = TRUE;
+
+    host_exec_consider_done(wait);
 
     return G_SOURCE_REMOVE;
 }
 
 /*
- * Passes a caller's cancellation on to the one the wait is using.
- *
- * The communicate call can no longer be given the caller's cancellable
- * directly -- it needs one this function can trip at the deadline -- so
- * the caller's is chained onto it rather than dropped.
+ * Idempotent.  SIGTERM first.  If the leader is still alive it usually
+ * dies on that, and note_exit finishes with SIGKILL without the grace.
+ * The grace is the backstop for a leader that has already exited
+ * (`sleep &`) or that ignores SIGTERM.
  */
 static void
-on_caller_cancelled(GCancellable *caller, gpointer user_data)
+host_exec_begin_kill(ExecWait *wait, gboolean is_timeout)
 {
+    if (wait->timed_out || wait->cancelled || wait->stop)
+        return;
+
+    if (is_timeout)
+        wait->timed_out = TRUE;
+    else
+        wait->cancelled = TRUE;
+
+    host_exec_signal_group(wait, SIGTERM);
+    host_exec_arm_grace(wait);
+}
+
+static gboolean
+host_exec_on_pidfd(gint fd, GIOCondition condition, gpointer user_data)
+{
+    ExecWait *wait = user_data;
+    siginfo_t info;
+
+    (void)condition;
+
+    if (wait->stop)
+        return G_SOURCE_REMOVE;
+
+    if (g_atomic_int_get(&wait->cancel_flag))
+        host_exec_begin_kill(wait, FALSE);
+
+    /*
+     * WNOWAIT: take the status, leave the zombie.  Reaping here would
+     * free the pgid while a background child might still need killing
+     * at the deadline.  host_exec_reap() collects it last.
+     */
+    memset(&info, 0, sizeof(info));
+
+    if (waitid(P_PIDFD, (id_t)fd, &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        if (errno == EINTR)
+            return G_SOURCE_CONTINUE;
+
+        /*
+         * ECHILD: something else reaped it.  The pid is no longer ours,
+         * so never signal it again.
+         */
+        wait->wait_status = W_EXITCODE(1, 0);
+        wait->exited = TRUE;
+        wait->reaped = TRUE;
+        host_exec_consider_done(wait);
+        return G_SOURCE_REMOVE;
+    }
+
+    if (info.si_pid == 0)
+        return G_SOURCE_CONTINUE;
+
+    host_exec_note_exit(wait, host_exec_status_from_siginfo(&info));
+
+    return G_SOURCE_REMOVE;
+}
+
+/* Same watch, polled, when pidfd_open(2) is not there.  Does not reap. */
+static gboolean
+host_exec_on_poll(gpointer user_data)
+{
+    ExecWait *wait = user_data;
+    siginfo_t info;
+    int rc;
+
+    if (wait->stop)
+        return G_SOURCE_REMOVE;
+
+    if (g_atomic_int_get(&wait->cancel_flag))
+        host_exec_begin_kill(wait, FALSE);
+
+    do {
+        memset(&info, 0, sizeof(info));
+        rc = waitid(P_PID, (id_t)wait->pid, &info,
+                    WEXITED | WNOHANG | WNOWAIT);
+    } while (rc != 0 && errno == EINTR);
+
+    if (rc != 0) {
+        wait->wait_status = W_EXITCODE(1, 0);
+        wait->exited = TRUE;
+        wait->reaped = TRUE;
+        host_exec_consider_done(wait);
+        return G_SOURCE_REMOVE;
+    }
+
+    if (info.si_pid == 0)
+        return G_SOURCE_CONTINUE;
+
+    host_exec_note_exit(wait, host_exec_status_from_siginfo(&info));
+
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+host_exec_on_timeout(gpointer user_data)
+{
+    ExecWait *wait = user_data;
+
+    if (!wait->stop)
+        host_exec_begin_kill(wait, TRUE);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Runs on the thread that cancelled, which is not this wait's thread.
+ * It must not touch a GSource and must not invoke the context: that
+ * deadlocks against g_cancellable_disconnect.  A byte on the pipe is
+ * the whole handoff.
+ */
+static void
+host_exec_on_cancel(GCancellable *caller, gpointer user_data)
+{
+    ExecWait *wait = user_data;
+    gssize wrote;
+
     (void)caller;
 
-    g_cancellable_cancel(G_CANCELLABLE(user_data));
+    g_atomic_int_set(&wait->cancel_flag, 1);
+
+    if (wait->wake_write < 0)
+        return;
+
+    do {
+        wrote = write(wait->wake_write, "x", 1);
+    } while (wrote < 0 && errno == EINTR);
 }
 
 static gboolean
-on_drain_deadline(gpointer user_data)
+host_exec_on_wake(gint fd, GIOCondition condition, gpointer user_data)
 {
-    gboolean *expired = user_data;
+    ExecWait *wait = user_data;
+    gchar buffer[64];
 
-    *expired = TRUE;
+    (void)fd;
+    (void)condition;
+
+    if (wait->stop)
+        return G_SOURCE_REMOVE;
+
+    while (read(wait->wake_read, buffer, sizeof(buffer)) > 0)
+        ;
+
+    if (g_atomic_int_get(&wait->cancel_flag))
+        host_exec_begin_kill(wait, FALSE);
+
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+host_exec_on_pipe(gint fd, GIOCondition condition, gpointer user_data)
+{
+    ExecPipe *pipe = user_data;
+    gchar buffer[4096];
+    gssize n;
+
+    (void)condition;
+
+    if (pipe->wait->stop)
+        return G_SOURCE_REMOVE;
+
+    if (g_atomic_int_get(&pipe->wait->cancel_flag))
+        host_exec_begin_kill(pipe->wait, FALSE);
+
+    for (;;) {
+        n = read(fd, buffer, sizeof(buffer));
+
+        if (n > 0) {
+            g_string_append_len(pipe->text, buffer, n);
+            continue;
+        }
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return G_SOURCE_CONTINUE;
+
+        break;
+    }
+
+    if (n < 0)
+        pipe->read_errno = errno;
+
+    host_exec_close_pipe(pipe);
+    host_exec_consider_done(pipe->wait);
+
     return G_SOURCE_REMOVE;
 }
 
+/*
+ * Parent side of the group.  EACCES and ESRCH are expected: the child
+ * already exec'd into another session, or it is already gone.  getpgid
+ * is what decides.  A leader that called setsid is still its own pgid,
+ * and it is still our unreaped child, so kill(-pid) reaches that new
+ * group and nobody else's.
+ */
 static void
-on_exec_done(GObject *source, GAsyncResult *result, gpointer user_data)
+host_exec_claim_group(ExecWait *wait)
 {
-    ExecWait *wait = user_data;
+    pid_t pgid;
 
-    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                         &wait->stdout_text,
-                                         &wait->stderr_text,
-                                         &wait->error);
+    if (wait->pid <= 1)
+        return;
 
-    /* watched until it goes: see the drain in host_exec() */
-    wait->task = G_OBJECT(result);
-    g_object_add_weak_pointer(wait->task, (gpointer *)&wait->task);
+    /* EACCES, ESRCH and EPERM are all "not our group anymore". */
+    (void)setpgid((pid_t)wait->pid, (pid_t)wait->pid);
 
-    g_main_loop_quit(wait->loop);
+    pgid = getpgid((pid_t)wait->pid);
+
+    if (pgid == (pid_t)wait->pid)
+        wait->grouped = TRUE;
+}
+
+static gboolean
+host_exec_arm_pipe(ExecWait *wait, ExecPipe *pipe)
+{
+    if (pipe->fd < 0) {
+        pipe->read_errno = EIO;
+        pipe->eof = TRUE;
+        return FALSE;
+    }
+
+    if (!g_unix_set_fd_nonblocking(pipe->fd, TRUE, NULL)) {
+        pipe->read_errno = errno != 0 ? errno : EIO;
+        host_exec_close_pipe(pipe);
+        return FALSE;
+    }
+
+    pipe->source = g_unix_fd_source_new(pipe->fd,
+                                        G_IO_IN | G_IO_HUP | G_IO_ERR);
+    g_source_set_callback(pipe->source, G_SOURCE_FUNC(host_exec_on_pipe),
+                          pipe, NULL);
+    g_source_attach(pipe->source, wait->context);
+
+    return TRUE;
+}
+
+/* Reap, on the default context, a leader the grace stopped waiting for. */
+static void
+host_exec_abandoned(GPid pid, gint wait_status, gpointer user_data)
+{
+    (void)wait_status;
+    (void)user_data;
+
+    g_spawn_close_pid(pid);
+}
+
+/*
+ * Every kill is behind us.  The zombie has held the pid and the pgid
+ * for those signals; collect it now.  A leader that has not exited
+ * (uninterruptible sleep) is handed to the default context, which is
+ * not this wait's private one -- the caller popped that first -- and
+ * is never signalled again.
+ */
+static void
+host_exec_reap(ExecWait *wait)
+{
+    siginfo_t info;
+    int rc;
+
+    if (wait->pid <= 0 || wait->reaped) {
+        if (wait->pidfd >= 0) {
+            (void)close(wait->pidfd);
+            wait->pidfd = -1;
+        }
+
+        return;
+    }
+
+    do {
+        memset(&info, 0, sizeof(info));
+
+        if (wait->pidfd >= 0)
+            rc = waitid(P_PIDFD, (id_t)wait->pidfd, &info,
+                        WEXITED | WNOHANG);
+        else
+            rc = waitid(P_PID, (id_t)wait->pid, &info, WEXITED | WNOHANG);
+    } while (rc != 0 && errno == EINTR);
+
+    if (rc == 0 && info.si_pid != 0) {
+        if (!wait->exited)
+            wait->wait_status = host_exec_status_from_siginfo(&info);
+
+        wait->exited = TRUE;
+        wait->reaped = TRUE;
+        g_spawn_close_pid(wait->pid);
+    } else if (rc != 0 && errno == ECHILD) {
+        wait->exited = TRUE;
+        wait->reaped = TRUE;
+    } else if (wait->exited) {
+        do {
+            memset(&info, 0, sizeof(info));
+
+            if (wait->pidfd >= 0)
+                rc = waitid(P_PIDFD, (id_t)wait->pidfd, &info, WEXITED);
+            else
+                rc = waitid(P_PID, (id_t)wait->pid, &info, WEXITED);
+        } while (rc != 0 && errno == EINTR);
+
+        wait->reaped = TRUE;
+
+        if (rc == 0)
+            g_spawn_close_pid(wait->pid);
+    } else {
+        g_child_watch_add(wait->pid, host_exec_abandoned, NULL);
+        g_debug("host computer: pid %" G_PID_FORMAT " was not reaped "
+                "after SIGKILL; the main loop will reap it when it exits",
+                wait->pid);
+        wait->abandoned = TRUE;
+        wait->reaped = TRUE;
+    }
+
+    if (wait->pidfd >= 0) {
+        (void)close(wait->pidfd);
+        wait->pidfd = -1;
+    }
+}
+
+static void
+host_exec_finish_wait(ExecWait *wait, GCancellable *cancellable,
+                      gulong cancelled_id)
+{
+    wait->stop = TRUE;
+
+    if (cancelled_id != 0 && cancellable != NULL)
+        g_cancellable_disconnect(cancellable, cancelled_id);
+
+    if (wait->timeout_source != NULL) {
+        g_source_destroy(wait->timeout_source);
+        g_source_unref(wait->timeout_source);
+        wait->timeout_source = NULL;
+    }
+
+    if (wait->grace != NULL) {
+        g_source_destroy(wait->grace);
+        g_source_unref(wait->grace);
+        wait->grace = NULL;
+    }
+
+    if (wait->exit_source != NULL) {
+        g_source_destroy(wait->exit_source);
+        g_source_unref(wait->exit_source);
+        wait->exit_source = NULL;
+    }
+
+    if (wait->wake_source != NULL) {
+        g_source_destroy(wait->wake_source);
+        g_source_unref(wait->wake_source);
+        wait->wake_source = NULL;
+    }
+
+    host_exec_close_pipe(&wait->out);
+    host_exec_close_pipe(&wait->err);
+
+    if (wait->wake_read >= 0) {
+        (void)close(wait->wake_read);
+        wait->wake_read = -1;
+    }
+
+    if (wait->wake_write >= 0) {
+        (void)close(wait->wake_write);
+        wait->wake_write = -1;
+    }
+
+    /*
+     * Pop before the reap.  g_child_watch_add attaches to the thread
+     * default context, and the private one is about to be dropped.
+     */
+    if (wait->pushed && wait->context != NULL) {
+        g_main_context_pop_thread_default(wait->context);
+        wait->pushed = FALSE;
+    }
+
+    host_exec_reap(wait);
+
+    if (wait->context != NULL) {
+        while (g_main_context_iteration(wait->context, FALSE))
+            ;
+    }
+
+    g_clear_pointer(&wait->loop, g_main_loop_unref);
+}
+
+static gchar *
+host_exec_steal_utf8(const gchar *which, GString **text, GError **error)
+{
+    const gchar *bad = NULL;
+    gchar *str;
+    gsize len;
+
+    if (text == NULL || *text == NULL)
+        return g_strdup("");
+
+    len = (*text)->len;
+    str = g_string_free(*text, FALSE);
+    *text = NULL;
+
+    /*
+     * The length, not -1.  An interior NUL is not valid UTF-8 of this
+     * many bytes, and g_utf8_validate(-1) would stop at the first one
+     * and call the prefix valid.
+     */
+    if (!g_utf8_validate_len(str, len, &bad)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Invalid UTF-8 in child %s at offset %" G_GSIZE_FORMAT,
+                    which,
+                    (gsize)(bad != NULL ? (bad - str) : 0));
+        g_free(str);
+        return NULL;
+    }
+
+    return str;
+}
+
+/*
+ * Parent side of the group, then wait on a private context.
+ *
+ * The leader is watched with waitid(WNOWAIT) through a pidfd, not a
+ * GLib child watch and not GSubprocess.  Both of those reap on a
+ * worker as soon as the leader exits, and the deadline may still have
+ * to signal the group after that -- the sleep in `bash -c 'sleep 60 &'`
+ * is the case.  Reaping first would free the pgid for the kernel to
+ * reuse.
+ */
+static void
+host_exec_watch(ExecWait *wait, guint timeout_seconds,
+                GCancellable *cancellable)
+{
+    gulong cancelled_id = 0;
+    gint wake_fds[2];
+    gboolean pipes_ok;
+
+    host_exec_claim_group(wait);
+
+    wait->context = g_main_context_new();
+    g_main_context_push_thread_default(wait->context);
+    wait->pushed = TRUE;
+    wait->loop = g_main_loop_new(wait->context, FALSE);
+
+    if (wait->pidfd < 0)
+        wait->pidfd = -1;
+
+    if (wait->pid > 0) {
+        wait->pidfd = pidfd_open((pid_t)wait->pid, 0);
+
+        if (wait->pidfd >= 0) {
+            wait->exit_source = g_unix_fd_source_new(wait->pidfd, G_IO_IN);
+            g_source_set_callback(wait->exit_source,
+                                  G_SOURCE_FUNC(host_exec_on_pidfd),
+                                  wait, NULL);
+        } else {
+            wait->pidfd = -1;
+            wait->exit_source = g_timeout_source_new(HOST_EXEC_POLL_MS);
+            g_source_set_callback(wait->exit_source, host_exec_on_poll,
+                                  wait, NULL);
+        }
+
+        g_source_attach(wait->exit_source, wait->context);
+    }
+
+    pipes_ok = host_exec_arm_pipe(wait, &wait->out) &&
+               host_exec_arm_pipe(wait, &wait->err);
+
+    wake_fds[0] = -1;
+    wake_fds[1] = -1;
+
+    if (g_unix_open_pipe(wake_fds, O_CLOEXEC | O_NONBLOCK, NULL)) {
+        wait->wake_read = wake_fds[0];
+        wait->wake_write = wake_fds[1];
+        wait->wake_source = g_unix_fd_source_new(wait->wake_read, G_IO_IN);
+        g_source_set_callback(wait->wake_source,
+                              G_SOURCE_FUNC(host_exec_on_wake),
+                              wait, NULL);
+        g_source_attach(wait->wake_source, wait->context);
+    }
+
+    /*
+     * Exact monotonic deadline.  g_timeout_source_new_seconds() can
+     * coalesce, and a one-second timeout that fires a second late
+     * blows the "came back in under three" assertion once the grace
+     * is added.  Attached to the context we pushed, not the default:
+     * g_timeout_add_seconds() would never run here.
+     */
+    if (timeout_seconds > 0) {
+        wait->timeout_source = g_timeout_source_new(0);
+        g_source_set_ready_time(wait->timeout_source,
+                                g_get_monotonic_time() +
+                                (gint64)timeout_seconds * G_USEC_PER_SEC);
+        g_source_set_callback(wait->timeout_source, host_exec_on_timeout,
+                              wait, NULL);
+        g_source_attach(wait->timeout_source, wait->context);
+    }
+
+    if (cancellable != NULL)
+        cancelled_id = g_cancellable_connect(
+            cancellable, G_CALLBACK(host_exec_on_cancel), wait, NULL);
+
+    if (!pipes_ok) {
+        /*
+         * Cannot read without blocking, so do not enter the loop at
+         * all.  SIGKILL and let the reap hand off anything still alive.
+         * A timeout of 0 would otherwise wait forever.
+         */
+        host_exec_signal_group(wait, SIGKILL);
+        wait->kill_sent = TRUE;
+        host_exec_close_pipe(&wait->out);
+        host_exec_close_pipe(&wait->err);
+        g_main_loop_quit(wait->loop);
+    } else if (g_atomic_int_get(&wait->cancel_flag) ||
+               (cancellable != NULL &&
+                g_cancellable_is_cancelled(cancellable))) {
+        host_exec_begin_kill(wait, FALSE);
+    }
+
+    if (!wait->stop)
+        g_main_loop_run(wait->loop);
+
+    host_exec_finish_wait(wait, cancellable, cancelled_id);
 }
 
 /*
@@ -860,12 +1545,21 @@ translate_argv(ClawtComputer *computer, const gchar * const *argv)
 /*
  * Runs in the child between fork and exec.
  *
- * Only async-signal-safe calls belong here; setpriority is one.
+ * Only async-signal-safe calls belong here.  setpgid and setpriority
+ * both are.
  */
 static void
 host_child_setup(gpointer user_data)
 {
     ClawtHostComputer *self = (ClawtHostComputer *)user_data;
+
+    /*
+     * Own process group before exec, so a timeout can signal this child
+     * and the children it backgrounded together.  Failure is not fatal:
+     * the parent tries again, and a group is signalled only when getpgid
+     * says this leader still owns it.
+     */
+    (void)setpgid(0, 0);
 
     /*
      * The Landlock scope bwrap cannot apply: without it a box with
@@ -889,19 +1583,22 @@ host_exec(ClawtComputer        *computer,
           GError              **error)
 {
     ClawtHostComputer *self = CLAWT_HOST_COMPUTER(computer);
-    g_autoptr(GSubprocessLauncher) launcher = NULL;
     g_auto(GStrv) wrapped = NULL;
     g_auto(GStrv) translated = NULL;
-    g_autoptr(GMainContext) context = NULL;
-    g_autoptr(GMainLoop) loop = NULL;
+    g_auto(GStrv) environment = NULL;
+    g_auto(GStrv) boxed = NULL;
+    g_autofree gchar *cwd = NULL;
+    g_autofree gchar *stdout_text = NULL;
+    g_autofree gchar *stderr_text = NULL;
     g_autofree gchar *bounded_stdout = NULL;
     g_autofree gchar *bounded_stderr = NULL;
-    ClawtExecResult *result;
     ExecWait wait;
-    GSource *timeout_source = NULL;
-    gulong cancelled_id = 0;
+    GSpawnFlags flags;
+    gint stdout_fd = -1;
+    gint stderr_fd = -1;
     gboolean truncated = FALSE;
     gboolean stderr_truncated = FALSE;
+    ClawtExecResult *result;
 
     /*
      * Mount targets are rewritten to where they really are before
@@ -937,193 +1634,149 @@ host_exec(ClawtComputer        *computer,
      * agent process does.  It used to inherit the daemon's, which meant
      * every secret resolved for any agent -- and the operator's
      * SSH_AUTH_SOCK -- was readable by any host command an agent chose to
-     * run.  CLAUDE.md forbids exactly this; the rule was applied to the
-     * agent process and not to the path agents actually use.
+     * run.
+     *
+     * Under bwrap the sandbox owns TMPDIR, HOME and XDG_*: an agent's
+     * env: replaces allowlisted names, and TMPDIR naming a directory the
+     * box binds writable put the host's files back where the box's
+     * private /tmp should have been.
+     *
+     * The block lives until spawn returns.  g_spawn reads it during the
+     * call; it does not keep the pointer.
      */
-    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                         G_SUBPROCESS_FLAGS_STDERR_PIPE);
-
-    {
-        g_auto(GStrv) environment =
-            clawt_build_child_environment(self->environment);
-        /*
-         * Under bwrap the sandbox owns TMPDIR, HOME and XDG_*: an
-         * agent's env: replaces allowlisted names, and TMPDIR naming a
-         * directory the box binds writable put the host's files back
-         * where the box's private /tmp should have been.
-         */
-        g_auto(GStrv) boxed = clawt_sandbox_wrap_environment(
-            self->sandbox, (const gchar * const *)environment);
-
-        g_subprocess_launcher_set_environ(launcher, boxed);
-    }
-
-    /*
-     * The requested niceness is applied in the child.  It was stored and
-     * never used, so an operator asking for nice: 5 got nothing.  Set
-     * always, because the same child setup carries the sandbox's
-     * Landlock scope; the nice level is still applied only when one was
-     * asked for.
-     */
-    g_subprocess_launcher_set_child_setup(launcher, host_child_setup, self,
-                                          NULL);
+    environment = clawt_build_child_environment(self->environment);
+    boxed = clawt_sandbox_wrap_environment(
+        self->sandbox, (const gchar * const *)environment);
 
     if (working_dir != NULL) {
-        g_autofree gchar *expanded = clawt_expand_path(working_dir);
+        cwd = clawt_expand_path(working_dir);
 
-        if (!clawt_sandbox_path_is_allowed(self->sandbox, expanded)) {
+        if (!clawt_sandbox_path_is_allowed(self->sandbox, cwd)) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
                         "'%s' is outside what this agent may reach",
-                        expanded);
+                        cwd);
             return NULL;
         }
-
-        g_subprocess_launcher_set_cwd(launcher, expanded);
     }
 
     memset(&wait, 0, sizeof(wait));
+    wait.pidfd = -1;
+    wait.wake_read = -1;
+    wait.wake_write = -1;
+    wait.out.fd = -1;
+    wait.err.fd = -1;
+    wait.out.wait = &wait;
+    wait.err.wait = &wait;
+    wait.out.which = "stdout";
+    wait.err.which = "stderr";
+    wait.out.text = g_string_new(NULL);
+    wait.err.text = g_string_new(NULL);
 
-    wait.process = g_subprocess_launcher_spawnv(
-        launcher, (const gchar * const *)wrapped, error);
+    /*
+     * stdin from /dev/null, the same as GSubprocess with neither
+     * STDIN_PIPE nor STDIN_INHERIT: a command that reads gets EOF
+     * instead of the daemon's stdin.  PATH is the parent's, which is
+     * what GSubprocess searched.  The pipes are close-on-exec in the
+     * parent; the child inherits them as stdout and stderr, so a
+     * grandchild can hold them -- which is why the group is killed
+     * rather than the leader alone.
+     *
+     * Not GSubprocess.  It reaps on GLib's worker thread the moment the
+     * leader exits, and the pgid would be free before a timeout could
+     * signal the children the leader backgrounded.
+     */
+    flags = G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CLOEXEC_PIPES;
 
-    if (wait.process == NULL) {
+    if (wrapped[0] != NULL && strchr(wrapped[0], '/') == NULL)
+        flags |= G_SPAWN_SEARCH_PATH;
+
+    if (!g_spawn_async_with_pipes_and_fds(
+            cwd, (const gchar * const *)wrapped,
+            (const gchar * const *)boxed, flags, host_child_setup, self,
+            -1, -1, -1, NULL, NULL, 0,
+            &wait.pid, NULL, &stdout_fd, &stderr_fd,
+            error)) {
         g_prefix_error(error, "running %s: ", argv[0]);
+        host_exec_clear_text(&wait);
         return NULL;
     }
 
-    context = g_main_context_new();
-    g_main_context_push_thread_default(context);
-    loop = g_main_loop_new(context, FALSE);
-    wait.loop = loop;
+    wait.out.fd = stdout_fd;
+    wait.err.fd = stderr_fd;
+
+    host_exec_watch(&wait, timeout_seconds, cancellable);
 
     /*
-     * A timeout is not optional in practice.  An agent that runs an
-     * interactive command by mistake waits for input that never arrives,
-     * and without this the turn simply never ends.
-     *
-     * The source is attached to the context we pushed, not added with
-     * g_timeout_add_seconds().  That helper attaches to the DEFAULT main
-     * context, which this loop is not running -- so the timeout would never
-     * fire and every hanging command would hang for ever.
-     */
-    if (timeout_seconds > 0) {
-        timeout_source = g_timeout_source_new_seconds(timeout_seconds);
-        g_source_set_callback(timeout_source, on_exec_timeout, &wait, NULL);
-        g_source_attach(timeout_source, context);
-    }
-
-    wait.give_up = g_cancellable_new();
-
-    if (cancellable != NULL)
-        cancelled_id = g_cancellable_connect(cancellable,
-                                             G_CALLBACK(on_caller_cancelled),
-                                             wait.give_up, NULL);
-
-    g_subprocess_communicate_utf8_async(wait.process, NULL, wait.give_up,
-                                        on_exec_done, &wait);
-    g_main_loop_run(loop);
-
-    if (timeout_source != NULL) {
-        g_source_destroy(timeout_source);
-        g_source_unref(timeout_source);
-    }
-
-    if (cancelled_id != 0)
-        g_cancellable_disconnect(cancellable, cancelled_id);
-
-    g_clear_object(&wait.give_up);
-
-    /*
-     * A cancelled communicate reports as soon as the cancellable trips,
-     * while its two splices -- stdout and stderr -- are still finishing on
-     * this context.  Dropping the context with them in flight leaks both
-     * 256 KiB buffers.
-     *
-     * This used to drain with g_main_context_iteration(context, FALSE),
-     * on the claim that a cancelled splice completes on the next
-     * dispatch.  It does not, always: each splice still closes its
-     * streams, and a non-blocking iteration that finds nothing ready *at
-     * that instant* ends the drain with the close pending -- the leak in
-     * roughly two runs out of three of test-condition-daemon under ASan.
-     * So the drain blocks until the communicate's task is gone, which
-     * happens only after the last splice has released it, with a
-     * deadline so a pipe that never closes cannot hold the caller.
-     */
-    if (wait.task != NULL) {
-        GSource *deadline = g_timeout_source_new_seconds(EXEC_DRAIN_SECONDS);
-        gboolean expired = FALSE;
-
-        g_source_set_callback(deadline, on_drain_deadline, &expired, NULL);
-        g_source_attach(deadline, context);
-
-        while (wait.task != NULL && !expired)
-            g_main_context_iteration(context, TRUE);
-
-        g_source_destroy(deadline);
-        g_source_unref(deadline);
-
-        /*
-         * Gave up: the weak pointer is to this stack frame, so it must
-         * not outlive it.  What is still in flight leaks rather than hangs.
-         */
-        if (wait.task != NULL) {
-            g_warning("host computer: '%s' left output unread after %d "
-                      "seconds of draining; abandoning it", argv[0],
-                      EXEC_DRAIN_SECONDS);
-            g_object_remove_weak_pointer(wait.task, (gpointer *)&wait.task);
-            wait.task = NULL;
-        }
-    }
-
-    /* anything else queued on the context, so nothing is left attached */
-    while (g_main_context_iteration(context, FALSE))
-        ;
-
-    g_main_context_pop_thread_default(context);
-
-    /*
-     * The deadline is reported before the error, because tripping the
-     * cancellable to enforce it *is* how the wait ended: reading the
-     * resulting G_IO_ERROR_CANCELLED first would tell the agent its
-     * command was cancelled by somebody, rather than that it ran out of
-     * time.
+     * The deadline is reported before a cancel, because tripping the
+     * cancellable to enforce it is how that wait ended: reading
+     * G_IO_ERROR_CANCELLED first would tell the agent somebody
+     * cancelled the command, rather than that it ran out of time.
      */
     if (wait.timed_out) {
-        g_clear_error(&wait.error);
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
                     "'%s' did not finish within %u seconds and was stopped",
                     argv[0], timeout_seconds);
-        g_clear_object(&wait.process);
-        g_free(wait.stdout_text);
-        g_free(wait.stderr_text);
+        host_exec_clear_text(&wait);
+        g_main_context_unref(wait.context);
         return NULL;
     }
 
-    if (wait.error != NULL) {
-        g_propagate_error(error, wait.error);
-        g_clear_object(&wait.process);
-        g_free(wait.stdout_text);
-        g_free(wait.stderr_text);
+    if (wait.cancelled) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "Operation was cancelled");
+        host_exec_clear_text(&wait);
+        g_main_context_unref(wait.context);
         return NULL;
     }
 
-    bounded_stdout = clawt_computer_truncate_output(wait.stdout_text,
-                                                    CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
-                                                    &truncated);
-    bounded_stderr = clawt_computer_truncate_output(wait.stderr_text,
-                                                    CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
-                                                    &stderr_truncated);
+    if (wait.out.read_errno != 0 || wait.err.read_errno != 0) {
+        gint errn;
+        const gchar *which;
 
-    result = clawt_exec_result_new(g_subprocess_get_exit_status(wait.process),
+        if (wait.out.read_errno != 0) {
+            errn = wait.out.read_errno;
+            which = "stdout";
+        } else {
+            errn = wait.err.read_errno;
+            which = "stderr";
+        }
+
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "reading child %s: %s", which, g_strerror(errn));
+        host_exec_clear_text(&wait);
+        g_main_context_unref(wait.context);
+        return NULL;
+    }
+
+    stdout_text = host_exec_steal_utf8("stdout", &wait.out.text, error);
+
+    if (stdout_text == NULL) {
+        host_exec_clear_text(&wait);
+        g_main_context_unref(wait.context);
+        return NULL;
+    }
+
+    stderr_text = host_exec_steal_utf8("stderr", &wait.err.text, error);
+
+    if (stderr_text == NULL) {
+        g_main_context_unref(wait.context);
+        return NULL;
+    }
+
+    bounded_stdout = clawt_computer_truncate_output(
+        stdout_text, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &truncated);
+    bounded_stderr = clawt_computer_truncate_output(
+        stderr_text, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &stderr_truncated);
+
+    result = clawt_exec_result_new(host_exec_exit_code(wait.wait_status),
                                    bounded_stdout, bounded_stderr);
     clawt_exec_result_set_truncated(result, truncated || stderr_truncated);
 
-    g_clear_object(&wait.process);
-    g_free(wait.stdout_text);
-    g_free(wait.stderr_text);
+    g_main_context_unref(wait.context);
 
     return result;
 }
+
 
 /*
  * Copying on the host is a copy, not a transfer -- but it still goes

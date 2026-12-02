@@ -207,15 +207,13 @@ test_host_times_out_a_hanging_command(void)
  * ...and the deadline is a deadline even when something else is holding
  * the pipes.
  *
- * g_subprocess_communicate_utf8_async() finishes when the child has
- * exited *and* its stdout and stderr have reached EOF.  A grandchild
- * inherits those pipes, so `x &` in a shell line keeps them open after
- * the child is gone -- and the timeout only called
- * g_subprocess_force_exit() on a process that had already exited.
- * `wait.timed_out` was set and the loop went on running until the
- * grandchild finished, so the give-up time was decided by the command
- * rather than by the caller: the very thing the timeout above exists to
- * stop, arriving by a different route.
+ * The wait finishes when the child has exited *and* stdout and stderr
+ * have reached EOF.  A grandchild inherits those pipes, so `x &` in a
+ * shell line keeps them open after the child is gone.  Killing only the
+ * direct child -- which has already exited -- used to leave the loop
+ * running until the grandchild finished, so the give-up time was
+ * decided by the command rather than by the caller.  The deadline now
+ * kills the process group and closes the read.
  *
  * `sleep 5 & exit 0` is the smallest shape of it and not a contrived
  * one -- starting a server, a build or anything with `nohup` does the

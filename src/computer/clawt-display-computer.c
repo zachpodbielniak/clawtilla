@@ -221,7 +221,9 @@ display_teardown(ClawtComputer *computer, GError **error)
     return display_stop(computer, error);
 }
 
-/* Commands are the host's, with the screen's variables already set. */
+/* Commands are the host's, with the screen's variables already set.
+ * A timeout kills the host exec's process group; this wrapper has no
+ * deadline of its own. */
 static ClawtExecResult *
 display_exec(ClawtComputer *computer, const gchar * const *argv,
              const gchar *working_dir, guint timeout_seconds,
