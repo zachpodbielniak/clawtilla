@@ -2367,6 +2367,209 @@ test_fallback_keeps_a_background_helper_status(void)
 		g_error("SURVIVED fallback marker %s", marker);
 }
 
+/*
+ * unshare refused, and prctl(PR_SET_CHILD_SUBREAPER) refused.  The
+ * option is the first argument, at seccomp_data.args[0].
+ */
+static void
+supervisor_block_unshare_and_subreaper(
+	gpointer user_data
+){
+	struct sock_filter filter[9];
+	struct sock_fprog prog;
+
+	(void)user_data;
+
+	filter[0].code = BPF_LD | BPF_W | BPF_ABS;
+	filter[0].jt = 0;
+	filter[0].jf = 0;
+	filter[0].k = 0;
+	filter[1].code = BPF_JMP | BPF_JEQ | BPF_K;
+	filter[1].jt = 0;
+	filter[1].jf = 1;
+	filter[1].k = SYS_unshare;
+	filter[2].code = BPF_RET | BPF_K;
+	filter[2].jt = 0;
+	filter[2].jf = 0;
+	filter[2].k = SECCOMP_RET_ERRNO | EPERM;
+	filter[3].code = BPF_LD | BPF_W | BPF_ABS;
+	filter[3].jt = 0;
+	filter[3].jf = 0;
+	filter[3].k = 0;
+	filter[4].code = BPF_JMP | BPF_JEQ | BPF_K;
+	filter[4].jt = 0;
+	filter[4].jf = 3;
+	filter[4].k = SYS_prctl;
+	/* args[0] is the prctl option. */
+	filter[5].code = BPF_LD | BPF_W | BPF_ABS;
+	filter[5].jt = 0;
+	filter[5].jf = 0;
+	filter[5].k = 16;
+	filter[6].code = BPF_JMP | BPF_JEQ | BPF_K;
+	filter[6].jt = 0;
+	filter[6].jf = 1;
+	filter[6].k = 36;
+	filter[7].code = BPF_RET | BPF_K;
+	filter[7].jt = 0;
+	filter[7].jf = 0;
+	filter[7].k = SECCOMP_RET_ERRNO | EPERM;
+	filter[8].code = BPF_RET | BPF_K;
+	filter[8].jt = 0;
+	filter[8].jf = 0;
+	filter[8].k = SECCOMP_RET_ALLOW;
+	prog.len = 9;
+	prog.filter = filter;
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+		_exit(96);
+
+	if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+		_exit(96);
+}
+
+static void
+assert_supervise_refusal(
+	gint          status,
+	const gchar  *stdout_text,
+	gboolean      command_ran
+){
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 126);
+	g_assert_nonnull(stdout_text);
+	g_assert_nonnull(strstr(stdout_text,
+	                        "condition exec cannot supervise this command"));
+
+	if (command_ran)
+		g_assert_nonnull(strstr(stdout_text, "RAN"));
+	else
+		g_assert_null(strstr(stdout_text, "RAN"));
+}
+
+/*
+ * prctl did not stick.  A setsid orphan would reparent to init and the
+ * scan would look clear.  The command must not start, and the status
+ * is the supervise refusal, not 0 and not 124.
+ */
+static void
+test_fallback_prctl_failure_is_refused(void)
+{
+	const gchar *command[] = {
+		"bash", "-c", "echo RAN", NULL
+	};
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	/*
+	 * unshare is refused so this is the fallback, and prctl option 36
+	 * is refused so the subreaper does not stick.  CLAWT_REAP_PRCTL_FAIL
+	 * is the same injection when seccomp is not available.
+	 */
+	g_assert_true(run_supervisor(command, NULL,
+	                             supervisor_block_unshare_and_subreaper,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+
+	if (WEXITSTATUS(status) == 96) {
+		g_test_skip("seccomp filter could not be installed");
+		g_free(stdout_text);
+		g_free(stderr_text);
+		return;
+	}
+
+	assert_supervise_refusal(status, stdout_text, FALSE);
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
+/* A /proc that is not procfs is not an empty scan. */
+static void
+test_fallback_fake_proc_is_refused(void)
+{
+	const gchar *command[] = {
+		"bash", "-c", "echo RAN", NULL
+	};
+	const gchar *env[] = {
+		"CLAWT_REAP_TEST=1",
+		"CLAWT_REAP_FAKE_PROC=1",
+		NULL
+	};
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, env, supervisor_block_unshare,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+
+	if (WEXITSTATUS(status) == 96) {
+		g_test_skip("seccomp filter could not be installed");
+		g_free(stdout_text);
+		g_free(stderr_text);
+		return;
+	}
+
+	assert_supervise_refusal(status, stdout_text, FALSE);
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
+/* listdir failing is not a clear subtree, even after the command ran. */
+static void
+test_fallback_listdir_failure_is_refused(void)
+{
+	const gchar *command[] = {
+		"bash", "-c", "echo RAN", NULL
+	};
+	const gchar *env[] = {
+		"CLAWT_REAP_TEST=1",
+		"CLAWT_REAP_LISTDIR_FAIL=1",
+		NULL
+	};
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, env, supervisor_block_unshare,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+
+	if (WEXITSTATUS(status) == 96) {
+		g_test_skip("seccomp filter could not be installed");
+		g_free(stdout_text);
+		g_free(stderr_text);
+		return;
+	}
+
+	assert_supervise_refusal(status, stdout_text, TRUE);
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -3105,6 +3308,12 @@ main(
 	                test_the_leaf_keeps_the_daemon_uid_and_gid);
 	g_test_add_func("/condition-daemon/fallback-background-status",
 	                test_fallback_keeps_a_background_helper_status);
+	g_test_add_func("/condition-daemon/fallback-prctl-refused",
+	                test_fallback_prctl_failure_is_refused);
+	g_test_add_func("/condition-daemon/fallback-fake-proc-refused",
+	                test_fallback_fake_proc_is_refused);
+	g_test_add_func("/condition-daemon/fallback-listdir-refused",
+	                test_fallback_listdir_failure_is_refused);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",
