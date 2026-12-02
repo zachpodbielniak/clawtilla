@@ -253,7 +253,7 @@ setuid bit, and the map does not make this process uid 0.
 A child
 cgroup and ~cgroup.kill~ is the next choice. The directory is created
 under the supervisor cgroup from =/proc/self/cgroup=, not at the
-cgroup root, and =rmdir= waits until =cgroup.events= says populated 0
+cgroup root, and =rmdir= waits until ~cgroup.events~ says populated 0
 (about a second, draining zombies) or leaves the directory in place.
 Neither default can use it: the container cgroup2 mount is read-only,
 and a distrobox user cannot create a child cgroup. If neither
