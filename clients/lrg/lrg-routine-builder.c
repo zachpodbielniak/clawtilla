@@ -10,8 +10,10 @@
  * out the agent and connector pickers: those fields are entries.  It
  * has no GtkSourceView; a command, a snippet and the YAML view are
  * clawt_lrg_editor() with a language when one fits.  Test now calls
- * routine.test.  Checks calls routine.history.  Nothing here wakes
- * an agent.
+ * routine.test and, for a file content check, prints the count and
+ * the first matching lines.  A regex the engine refuses is drawn on
+ * that row.  Checks calls routine.history.  Nothing here wakes an
+ * agent.
  */
 
 #include "lrg-routine-builder.h"
@@ -412,6 +414,11 @@ add_node(CondEditor *editor, LrgWidget *parent, ClawtLrgCondNode *node,
 	}
 
 	clawt_lrg_take(card, head);
+
+	/* The engine names the path. The same sentence GTK draws on the row. */
+	if (node->error != NULL && node->error[0] != '\0')
+		clawt_lrg_take(card, clawt_lrg_paragraph(node->error, "error"));
+
 	add_fields(editor, card, node);
 
 	if (clawt_lrg_condition_is_group(node)) {
@@ -651,9 +658,10 @@ on_form_to_yaml(LrgButton *button, gpointer user_data)
 	(void)button;
 	read_form(editor, &form, &instructions);
 	payload = clawt_lrg_condition_payload(&form, &error);
-	show_error(editor);
 
 	if (payload == NULL) {
+		/* Rebuild draws node->error on the row that owns the regex. */
+		rebuild(editor);
 		clawt_lrg_toast(editor->app,
 				error != NULL ? error->message
 					      : "That routine is not ready.");
@@ -674,7 +682,8 @@ on_form_to_yaml(LrgButton *button, gpointer user_data)
 	g_free(editor->yaml_snapshot);
 	editor->yaml_snapshot = g_strdup(yaml);
 	editor->form_dirty = FALSE;
-	clawt_lrg_app_wake(editor->app);
+	/* A regex that used to fail is gone. Drop it off the row. */
+	rebuild(editor);
 }
 
 static JsonNode *
@@ -895,9 +904,9 @@ on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response, gpointer user_data)
 		return FALSE;
 
 	payload = current_payload(editor, &error);
-	show_error(editor);
 
 	if (payload == NULL) {
+		rebuild(editor);
 		clawt_lrg_toast(app, error != NULL ? error->message
 						   : "That routine is not ready.");
 		return FALSE;

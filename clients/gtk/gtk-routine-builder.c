@@ -10,8 +10,9 @@
  * the check cadence, the condition rows, the firing policy and the
  * instructions, plus a YAML view of the same routine.  Both views go
  * through the engine's parse and serialize.  Test now calls
- * routine.test.  Checks calls routine.history.  Neither wakes
- * anyone.
+ * routine.test and, for a file content check, prints the count and
+ * the first matching lines.  A regex the engine refuses is drawn on
+ * that row.  Checks calls routine.history.  Neither wakes anyone.
  *
  * The rows themselves are clients/lrg/lrg-condition-model.c, which lrg
  * and the tests use too.  GtkSourceView is not a dependency of this
@@ -458,6 +459,11 @@ form_into_yaml(CondBuilder *builder)
 	payload = payload_of(builder, &error);
 
 	if (payload == NULL) {
+		gboolean held = builder->busy;
+
+		/* The row is drawn from node->error, which payload just set. */
+		rebuild_tree(builder);
+		builder->busy = held;
 		clawt_window_toast(builder->window,
 				   error != NULL ? error->message
 						 : "That routine is not ready.");
@@ -997,6 +1003,10 @@ on_save(GtkButton *button, gpointer user_data)
 	payload = payload_of(builder, &error);
 
 	if (payload == NULL) {
+		gboolean held = builder->busy;
+
+		rebuild_tree(builder);
+		builder->busy = held;
 		clawt_window_toast(builder->window,
 				   error != NULL ? error->message
 						 : "That routine is not ready.");

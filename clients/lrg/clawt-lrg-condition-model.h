@@ -430,8 +430,10 @@ gchar *clawt_lrg_condition_history_lines(JsonNode *history);
  * clawt_lrg_condition_test_lines:
  * @reply: a `routine.test` reply
  *
- * One line per leaf: kind, result, value. Nothing here wakes an agent;
- * the verb does not, and this only reads its reply.
+ * One leaf per block: kind, result and value. A file leaf that carried
+ * content prints the content count, then the first matching lines.
+ * Nothing here wakes an agent; the verb does not, and this only reads
+ * its reply.
  *
  * Returns: (transfer full): the text, or a line saying there were none
  */

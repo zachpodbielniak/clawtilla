@@ -326,6 +326,228 @@ test_list_never_and_test_lines(void)
 }
 
 static void
+set_named(ClawtLrgCondNode *node, const gchar *name, const gchar *text)
+{
+	const ClawtLrgCondField *fields;
+	guint n = 0;
+	guint i;
+	g_autoptr(GError) error = NULL;
+	gboolean found = FALSE;
+
+	fields = clawt_lrg_condition_fields(node, &n);
+
+	for (i = 0; i < n; i++) {
+		if (g_strcmp0(fields[i].name, name) != 0)
+			continue;
+
+		found = TRUE;
+		g_assert_true(clawt_lrg_condition_field_set(node, &fields[i],
+							    text, &error));
+		g_assert_no_error(error);
+	}
+
+	g_assert_true(found);
+}
+
+static gchar *
+field_of(ClawtLrgCondNode *node, const gchar *name)
+{
+	const ClawtLrgCondField *fields;
+	guint n = 0;
+	guint i;
+
+	fields = clawt_lrg_condition_fields(node, &n);
+
+	for (i = 0; i < n; i++) {
+		if (g_strcmp0(fields[i].name, name) == 0)
+			return clawt_lrg_condition_field_text(node, &fields[i]);
+	}
+
+	return NULL;
+}
+
+static ClawtLrgCondNode *
+file_leaf(ClawtLrgCondNode *parent, const gchar *path)
+{
+	ClawtLrgCondNode *leaf = clawt_lrg_condition_add_leaf(parent);
+
+	clawt_lrg_condition_set_shape(leaf, "file");
+	set_named(leaf, "path", path);
+
+	return leaf;
+}
+
+/* Each new file field survives the model and the YAML view. */
+static void
+test_file_content_round_trip(void)
+{
+	g_autoptr(ClawtLrgCondNode) when = clawt_lrg_condition_new("all");
+	ClawtLrgCondNode *text;
+	ClawtLrgCondNode *lines;
+	ClawtLrgCondNode *table;
+	ClawtLrgCondForm form;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) payload = NULL;
+	g_autoptr(JsonNode) again = NULL;
+	g_autoptr(JsonNode) model = NULL;
+	g_autoptr(ClawtLrgCondNode) back = NULL;
+	g_autoptr(ClawtLrgCondNode) from_yaml = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *left = NULL;
+	g_autofree gchar *right = NULL;
+	g_autofree gchar *contains = NULL;
+	g_autofree gchar *ignore = NULL;
+	g_autofree gchar *matches = NULL;
+	g_autofree gchar *pattern = NULL;
+	g_autofree gchar *count = NULL;
+	g_autofree gchar *op = NULL;
+	g_autofree gchar *kind = NULL;
+	g_autofree gchar *y_contains = NULL;
+	g_autofree gchar *y_ignore = NULL;
+	g_autofree gchar *y_matches = NULL;
+	g_autofree gchar *y_pattern = NULL;
+	g_autofree gchar *y_count = NULL;
+	g_autofree gchar *y_op = NULL;
+	g_autofree gchar *y_kind = NULL;
+	JsonNode *tree;
+
+	text = file_leaf(when, "notes.org");
+	set_named(text, "contains", "Ship");
+	set_named(text, "ignore_case", "true");
+	set_named(text, "matches", "^ok");
+	lines = file_leaf(when, "rows.org");
+	set_named(lines, "lines_matching", "^row");
+	set_named(lines, "count", "2");
+	set_named(lines, "count_op", "eq");
+	table = file_leaf(when, "table.org");
+	set_named(table, "table", "markdown");
+	set_named(table, "count", "1");
+	set_named(table, "count_op", "gte");
+
+	model = clawt_lrg_condition_to_json(when);
+	back = clawt_lrg_condition_from_json(model);
+	contains = field_of(g_ptr_array_index(back->children, 0), "contains");
+	ignore = field_of(g_ptr_array_index(back->children, 0), "ignore_case");
+	matches = field_of(g_ptr_array_index(back->children, 0), "matches");
+	pattern = field_of(g_ptr_array_index(back->children, 1),
+			   "lines_matching");
+	count = field_of(g_ptr_array_index(back->children, 1), "count");
+	op = field_of(g_ptr_array_index(back->children, 1), "count_op");
+	kind = field_of(g_ptr_array_index(back->children, 2), "table");
+	g_assert_cmpstr(contains, ==, "Ship");
+	g_assert_cmpstr(ignore, ==, "true");
+	g_assert_cmpstr(matches, ==, "^ok");
+	g_assert_cmpstr(pattern, ==, "^row");
+	g_assert_cmpstr(count, ==, "2");
+	g_assert_cmpstr(op, ==, "eq");
+	g_assert_cmpstr(kind, ==, "markdown");
+
+	form = sample_form(when);
+	payload = clawt_lrg_condition_payload(&form, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(payload);
+	yaml = clawt_lrg_condition_document_to_yaml(
+		json_node_get_object(payload), &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(yaml, "contains:"));
+	g_assert_nonnull(strstr(yaml, "ignore_case:"));
+	g_assert_nonnull(strstr(yaml, "matches:"));
+	g_assert_nonnull(strstr(yaml, "lines_matching:"));
+	g_assert_nonnull(strstr(yaml, "table:"));
+	again = clawt_lrg_condition_document_from_yaml(yaml, &error);
+	g_assert_no_error(error);
+	tree = json_object_get_member(json_node_get_object(again), "when");
+	left = yaml_of(json_object_get_member(json_node_get_object(payload),
+					      "when"));
+	right = yaml_of(tree);
+	g_assert_cmpstr(left, ==, right);
+	from_yaml = clawt_lrg_condition_from_json(tree);
+	y_contains = field_of(g_ptr_array_index(from_yaml->children, 0),
+			      "contains");
+	y_ignore = field_of(g_ptr_array_index(from_yaml->children, 0),
+			    "ignore_case");
+	y_matches = field_of(g_ptr_array_index(from_yaml->children, 0),
+			     "matches");
+	y_pattern = field_of(g_ptr_array_index(from_yaml->children, 1),
+			     "lines_matching");
+	y_count = field_of(g_ptr_array_index(from_yaml->children, 1), "count");
+	y_op = field_of(g_ptr_array_index(from_yaml->children, 1), "count_op");
+	y_kind = field_of(g_ptr_array_index(from_yaml->children, 2), "table");
+	g_assert_cmpstr(y_contains, ==, "Ship");
+	g_assert_cmpstr(y_ignore, ==, "true");
+	g_assert_cmpstr(y_matches, ==, "^ok");
+	g_assert_cmpstr(y_pattern, ==, "^row");
+	g_assert_cmpstr(y_count, ==, "2");
+	g_assert_cmpstr(y_op, ==, "eq");
+	g_assert_cmpstr(y_kind, ==, "markdown");
+}
+
+static void
+assert_bad_regex(const gchar *field)
+{
+	g_autoptr(ClawtLrgCondNode) root = clawt_lrg_condition_new("all");
+	ClawtLrgCondNode *good;
+	ClawtLrgCondNode *bad;
+	ClawtLrgCondForm form;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) payload = NULL;
+	g_autofree gchar *named = NULL;
+
+	good = file_leaf(root, "notes.org");
+	bad = file_leaf(root, "other.org");
+	set_named(good, field, "ok");
+	set_named(bad, field, "[");
+	form = sample_form(root);
+	payload = clawt_lrg_condition_payload(&form, &error);
+	g_assert_null(payload);
+	g_assert_nonnull(error);
+	g_assert_null(good->error);
+	g_assert_nonnull(bad->error);
+	named = g_strdup_printf("when.all[1].%s", field);
+	g_assert_nonnull(strstr(bad->error, named));
+	g_assert_nonnull(strstr(bad->error, "bad regex"));
+	g_assert_cmpstr(bad->path, ==, "when.all[1]");
+	g_assert_cmpstr(good->path, ==, "when.all[0]");
+}
+
+static void
+test_file_bad_regex_lands_on_its_row(void)
+{
+	assert_bad_regex("matches");
+	assert_bad_regex("lines_matching");
+}
+
+static void
+test_file_content_test_lines(void)
+{
+	g_autoptr(JsonObject) reply = json_object_new();
+	JsonArray *leaves = json_array_new();
+	JsonObject *leaf = json_object_new();
+	JsonObject *value = json_object_new();
+	JsonNode *node;
+	g_autofree gchar *lines = NULL;
+
+	json_object_set_string_member(leaf, "kind", "file");
+	json_object_set_string_member(leaf, "result", "true");
+	json_object_set_int_member(value, "content_count", 2);
+	json_object_set_string_member(value, "lines", "alpha\nbeta");
+	json_object_set_boolean_member(value, "exists", TRUE);
+	json_object_set_int_member(value, "count", 1);
+	json_object_set_member(leaf, "value",
+			       json_node_init_object(json_node_alloc(), value));
+	json_object_unref(value);
+	json_array_add_element(leaves,
+			       json_node_init_object(json_node_alloc(), leaf));
+	json_object_unref(leaf);
+	json_object_set_array_member(reply, "leaves", leaves);
+	node = json_node_alloc();
+	json_node_init_object(node, reply);
+	lines = clawt_lrg_condition_test_lines(node);
+	g_assert_cmpstr(lines, ==, "file true 2\nalpha\nbeta");
+	json_node_unref(node);
+}
+
+static void
 test_days_and_tristate(void)
 {
 	g_autoptr(ClawtLrgCondNode) node = clawt_lrg_condition_new("file");
@@ -382,6 +604,10 @@ main(int argc, char **argv)
 	g_test_add_func("/condition/marks", test_marks_detroit);
 	g_test_add_func("/condition/lines", test_list_never_and_test_lines);
 	g_test_add_func("/condition/fields", test_days_and_tristate);
+	g_test_add_func("/condition/file-content", test_file_content_round_trip);
+	g_test_add_func("/condition/file-regex",
+			test_file_bad_regex_lands_on_its_row);
+	g_test_add_func("/condition/file-lines", test_file_content_test_lines);
 
 	return g_test_run();
 }

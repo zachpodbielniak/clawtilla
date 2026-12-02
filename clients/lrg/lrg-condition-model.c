@@ -86,8 +86,20 @@ static const ClawtLrgCondField file_fields[] = {
 	  "The first look records the size and mtime and does not fire."),
 	F("mtime_within", "Modified within", CLAWT_LRG_CF_STRING, NULL,
 	  "A duration, such as 1h."),
-	F("count", "Count", CLAWT_LRG_CF_INT, NULL, NULL),
-	F("count_op", "Count op", CLAWT_LRG_CF_CHOICE, OPS, NULL),
+	F("count", "Count", CLAWT_LRG_CF_INT, NULL,
+	  "Files, or matching lines, or table rows."),
+	F("count_op", "Count op", CLAWT_LRG_CF_CHOICE, OPS,
+	  "Empty is gte."),
+	F("contains", "Contains", CLAWT_LRG_CF_STRING, NULL,
+	  "A line contains this text. Case-sensitive."),
+	F("ignore_case", "Ignore case", CLAWT_LRG_CF_TRISTATE, NULL,
+	  "Folds contains. Only with contains."),
+	F("matches", "Matches", CLAWT_LRG_CF_STRING, NULL,
+	  "A regex. At least one line."),
+	F("lines_matching", "Lines matching", CLAWT_LRG_CF_STRING, NULL,
+	  "A regex. Count and count op count the lines."),
+	F("table", "Table", CLAWT_LRG_CF_CHOICE, "org,markdown,csv",
+	  "Count and count op count data rows of the first table."),
 	{ NULL, NULL, 0, NULL, NULL }
 };
 
@@ -1665,14 +1677,72 @@ format_us(JsonObject *object, const gchar *key)
 	return g_date_time_format(utc, "%Y-%m-%d %H:%MZ");
 }
 
+/*
+ * A file content check's value is an object. Test now shows the count
+ * of matching lines or table rows, then those lines. exists, size,
+ * mtime and the file count stay off this text: they are not the check.
+ */
+static gchar *
+content_brief(JsonObject *object)
+{
+	JsonNode *count_node;
+	JsonNode *lines_node;
+	const gchar *lines = NULL;
+	gboolean have_count = FALSE;
+	gint64 count = 0;
+	GString *text;
+
+	if (!json_object_has_member(object, "content_count") &&
+	    !json_object_has_member(object, "lines"))
+		return NULL;
+
+	count_node = json_object_has_member(object, "content_count")
+		? json_object_get_member(object, "content_count") : NULL;
+
+	if (count_node != NULL && JSON_NODE_HOLDS_VALUE(count_node) &&
+	    json_node_get_value_type(count_node) == G_TYPE_INT64) {
+		have_count = TRUE;
+		count = json_node_get_int(count_node);
+	}
+
+	lines_node = json_object_has_member(object, "lines")
+		? json_object_get_member(object, "lines") : NULL;
+
+	if (lines_node != NULL && JSON_NODE_HOLDS_VALUE(lines_node) &&
+	    json_node_get_value_type(lines_node) == G_TYPE_STRING)
+		lines = json_node_get_string(lines_node);
+
+	text = g_string_new(NULL);
+
+	if (have_count)
+		g_string_append_printf(text, "%" G_GINT64_FORMAT, count);
+
+	if (lines != NULL && lines[0] != '\0') {
+		if (text->len > 0)
+			g_string_append_c(text, '\n');
+
+		g_string_append(text, lines);
+	}
+
+	return g_string_free(text, FALSE);
+}
+
 static gchar *
 value_brief(JsonNode *node)
 {
 	g_autofree gchar *text = NULL;
 	gchar *cursor;
+	gchar *content;
 
 	if (node == NULL)
 		return g_strdup("");
+
+	if (JSON_NODE_HOLDS_OBJECT(node)) {
+		content = content_brief(json_node_get_object(node));
+
+		if (content != NULL)
+			return content;
+	}
 
 	if (JSON_NODE_HOLDS_VALUE(node)) {
 		if (json_node_get_value_type(node) == G_TYPE_STRING)
