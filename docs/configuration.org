@@ -270,6 +270,18 @@ scoped to a team that has no members is reported as reaching none of
 them.  ~scope: none~ never warns: an entry parked on purpose is a
 decision, not a mistake.
 
+A source that is the daemon socket directory, the agent-sockets
+directory, the link socket's directory, or any ancestor of those is
+refused, at validation and again when the box or the computer is
+started.  Binding ~$XDG_RUNTIME_DIR~ or ~/~ would show ~daemon.sock~
+and every agent's socket inside the computer.  A sibling of the socket
+directory is still accepted.  The display directory
+(~<daemon.state_dir>/displays~, the parent of
+=clawt_config_display_dir()=) is refused the same way, and so is any
+ancestor of it or any path inside it: each desktop's VNC password lives
+there.  The error names ~defaults.mounts[N]~ or the agent's own mount.
+There is no mounts list on a team.
+
 An agent's own ~computer.mounts~ is merged with these rather than
 replacing them, and an agent's mount at the same target wins outright:
 both at one path is refused by validation, so the agent would stop

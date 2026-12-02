@@ -132,6 +132,32 @@ clawt_agent_confine_default_login_paths(const gchar *provider)
  * would make the agent's own files unwritable for no reason anybody could
  * see from the configuration.
  */
+/*
+ * An operator path that would show daemon.sock, the agent sockets or
+ * the link socket inside the box.  TRUE means the caller must not start
+ * the box.  The mount is not dropped: a box that quietly lacks a mount
+ * the config named is the same class of lie as one that quietly lacks
+ * its confinement.
+ */
+static gboolean
+refuse_socket_exposure(ClawtAgentConfig *config,
+                       const gchar      *path,
+                       GError          **error)
+{
+    ClawtConfig *fleet = clawt_agent_config_get_config(config);
+    g_autoptr(GError) why = NULL;
+
+    if (path == NULL || path[0] == '\0')
+        return FALSE;
+
+    if (!clawt_mount_exposes_sockets(path, fleet, &why))
+        return FALSE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                "refusing to start the box: %s", why->message);
+    return TRUE;
+}
+
 static void
 grant(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
 {
@@ -584,6 +610,17 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
 
     for (i = 0; mounts != NULL && i < mounts->len; i++) {
         ClawtMount *mount = g_ptr_array_index(mounts, i);
+        ClawtMountType type = clawt_mount_get_mount_type(mount);
+
+        /*
+         * A volume name and a tmpfs have no host path.  Anything else
+         * is bound as given, which is how a mount of the runtime
+         * directory undoes the per-agent socket isolation.
+         */
+        if (type != CLAWT_MOUNT_VOLUME && type != CLAWT_MOUNT_TMPFS &&
+            refuse_socket_exposure(config, clawt_mount_get_source(mount),
+                                   error))
+            return NULL;
 
         grant(sandbox, clawt_mount_get_source(mount),
               clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW);
@@ -699,6 +736,14 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
 
     for (i = 0; extra != NULL && extra[i] != NULL; i++) {
         g_autofree gchar *expanded = clawt_expand_path(extra[i]);
+
+        /*
+         * The same hole as a mount: these are bound read-only into the
+         * box.  Refused even when the path does not exist yet, because
+         * grant() would skip it today and bind it the day it appears.
+         */
+        if (refuse_socket_exposure(config, extra[i], error))
+            return NULL;
 
         if (!g_file_test(expanded, G_FILE_TEST_EXISTS)) {
             g_warning("agent %s: runtime.confine_paths names %s, which "

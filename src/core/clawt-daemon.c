@@ -7836,14 +7836,16 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                       self->state_dir, ignore);
     }
 
-    self->link_socket = g_build_filename(self->state_dir, "agents.sock",
-                                         NULL);
+    self->link_socket = clawt_config_link_socket_path(self->config);
 
     /*
      * Now that the state directory is known, nothing may mount it.  It
      * holds every agent's token and resolved credentials; an agent that
      * could read it could read every other agent's mail and connect as
-     * any of them.
+     * any of them.  The socket directories are published beside that, so
+     * a mount added later and a container provision -- neither of which
+     * is holding the ClawtConfig in the check -- refuse the same paths
+     * the config validator does.
      */
     {
         g_autofree gchar *secrets_dir =
@@ -7851,6 +7853,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
         const gchar *forbidden[] = { self->state_dir, secrets_dir, NULL };
 
         clawt_mount_set_forbidden_sources(forbidden);
+        clawt_mount_use_config_sockets(self->config);
     }
 
     event_dir = g_build_filename(self->state_dir, "events", NULL);
@@ -8332,11 +8335,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
 
     {
         g_autofree gchar *socket_path =
-            clawt_config_get_path_value(self->config, "daemon.socket");
+            clawt_config_daemon_socket_path(self->config);
 
-        self->ipc_server = clawt_ipc_server_new(
-            socket_path != NULL ? socket_path
-                                : clawt_client_default_socket_path());
+        self->ipc_server = clawt_ipc_server_new(socket_path);
     }
 
     clawt_ipc_server_set_handler(self->ipc_server, on_ipc_request, self,

@@ -34,6 +34,30 @@ gchar *clawt_config_agent_state_dir(ClawtConfig *config,
                                     const gchar *agent_id);
 
 /**
+ * clawt_config_daemon_socket_path:
+ * @config: the fleet configuration
+ *
+ * Where the operator's IPC socket is bound: `daemon.socket`, or
+ * `$XDG_RUNTIME_DIR/clawtilla/daemon.sock` when that key is unset.
+ * One spelling, so the daemon and the mount guard cannot disagree.
+ *
+ * Returns: (transfer full): the expanded socket path
+ */
+gchar *clawt_config_daemon_socket_path(ClawtConfig *config);
+
+/**
+ * clawt_config_link_socket_path:
+ * @config: the fleet configuration
+ *
+ * Where agents dial the daemon: `agents.sock` in `daemon.state_dir`
+ * (its default included). The directory of this path is the link
+ * socket's directory.
+ *
+ * Returns: (transfer full): the expanded socket path
+ */
+gchar *clawt_config_link_socket_path(ClawtConfig *config);
+
+/**
  * clawt_config_agent_socket_dir:
  * @config: the fleet configuration
  *

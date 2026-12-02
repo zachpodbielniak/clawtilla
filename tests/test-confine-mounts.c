@@ -1,0 +1,632 @@
+/*
+ * test-confine-mounts.c - Operator mounts must not expose daemon sockets
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * VENTURE #77. An operator mount of the runtime directory, of the
+ * directory that holds the daemon socket, of the display directory, or
+ * of any ancestor of those puts daemon.sock, every agent socket, or
+ * every desktop's VNC password inside a confined box. The display
+ * directory is the parent of clawt_config_display_dir(). The paths here
+ * are a temp tree created by the test. Nothing touches the real runtime
+ * directory or the real state directory.
+ *
+ * The behavioral cases call only clawt_config_validate() and
+ * clawt_agent_confine_build(), so they compile against the tree that
+ * still grants every mount. Helper cases below those call
+ * clawt_mount_exposes_sockets() and are the same refusal once it exists.
+ */
+
+#include <clawtilla.h>
+
+#include <glib/gstdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "clawt-test-util.h"
+
+/*
+ * Set in main() before g_test_init() and before anything asks GLib for
+ * the user runtime directory. GLib caches that answer on first use, and
+ * a setenv() afterwards does not move it.
+ */
+static gchar *xdg_stand_in = NULL;
+
+typedef struct {
+	gchar *base;
+	gchar *runtime;
+	gchar *socket_dir;
+	gchar *agent_sockets;
+	gchar *sibling;
+	gchar *clients;
+	gchar *state;
+	gchar *workspace;
+	gchar *link_to_runtime;
+	gchar *dotdot;
+	gchar *daemon_socket;
+} Tree;
+
+static void
+tree_setup(Tree *tree)
+{
+	g_autofree gchar *made = g_dir_make_tmp("clawt-confine-mounts-XXXXXX",
+	                                        NULL);
+
+	tree->base = clawt_canonicalize_missing(made);
+	tree->runtime = g_build_filename(tree->base, "run", NULL);
+	tree->socket_dir = g_build_filename(tree->runtime, "clawtilla", NULL);
+	tree->agent_sockets = g_build_filename(tree->socket_dir,
+	                                       "agent-sockets", NULL);
+	tree->sibling = g_build_filename(tree->runtime, "other", NULL);
+	tree->clients = g_build_filename(tree->socket_dir, "clients", NULL);
+	tree->state = g_build_filename(tree->base, "state", NULL);
+	tree->workspace = g_build_filename(tree->base, "workspace", NULL);
+	tree->link_to_runtime = g_build_filename(tree->base, "link-to-runtime",
+	                                         NULL);
+	tree->dotdot = g_build_filename(tree->socket_dir, "..", NULL);
+	tree->daemon_socket = g_build_filename(tree->socket_dir, "daemon.sock",
+	                                       NULL);
+
+	g_assert_cmpint(g_mkdir_with_parents(tree->agent_sockets, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(tree->sibling, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(tree->clients, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(tree->state, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(tree->workspace, 0700), ==, 0);
+	g_assert_cmpint(symlink(tree->runtime, tree->link_to_runtime), ==, 0);
+}
+
+static void
+tree_teardown(Tree *tree)
+{
+	clawt_test_remove_tree(tree->base);
+
+	g_clear_pointer(&tree->base, g_free);
+	g_clear_pointer(&tree->runtime, g_free);
+	g_clear_pointer(&tree->socket_dir, g_free);
+	g_clear_pointer(&tree->agent_sockets, g_free);
+	g_clear_pointer(&tree->sibling, g_free);
+	g_clear_pointer(&tree->clients, g_free);
+	g_clear_pointer(&tree->state, g_free);
+	g_clear_pointer(&tree->workspace, g_free);
+	g_clear_pointer(&tree->link_to_runtime, g_free);
+	g_clear_pointer(&tree->dotdot, g_free);
+	g_clear_pointer(&tree->daemon_socket, g_free);
+}
+
+/*
+ * One agent whose own mount source is @source. daemon.socket and
+ * daemon.state_dir are absolute paths in this tree, so a cached GLib
+ * runtime directory cannot aim the check at the real one.
+ */
+static ClawtConfig *
+load_own_mount(Tree *tree, const gchar *source)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n"
+		"    computer:\n"
+		"      mounts:\n"
+		"        - source: \"%s\"\n"
+		"          target: \"/mnt/shared\"\n",
+		tree->state, tree->daemon_socket, tree->workspace, source);
+	ClawtConfig *config = clawt_config_load_from_string(yaml, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(config);
+
+	return config;
+}
+
+static gboolean
+warnings_mention(ClawtConfig *config, const gchar *needle)
+{
+	GPtrArray *warnings = clawt_config_get_warnings(config);
+	guint i;
+
+	for (i = 0; warnings != NULL && i < warnings->len; i++) {
+		if (strstr(g_ptr_array_index(warnings, i), needle) != NULL)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* The index of "flag path" in @argv, or -1. */
+static gint
+find_pair(GStrv argv, const gchar *flag, const gchar *path)
+{
+	guint i;
+
+	for (i = 0; argv != NULL && argv[i] != NULL; i++) {
+		if (g_strcmp0(argv[i], flag) == 0 && argv[i + 1] != NULL &&
+		    g_strcmp0(argv[i + 1], path) == 0)
+			return (gint)i;
+	}
+
+	return -1;
+}
+
+typedef enum {
+	SOURCE_SOCKET_DIR,
+	SOURCE_RUNTIME,
+	SOURCE_ROOT,
+	SOURCE_LINK,
+	SOURCE_DOTDOT
+} SourceKind;
+
+static const gchar *
+source_of(Tree *tree, SourceKind kind)
+{
+	switch (kind) {
+	case SOURCE_SOCKET_DIR:
+		return tree->socket_dir;
+	case SOURCE_RUNTIME:
+		return tree->runtime;
+	case SOURCE_ROOT:
+		return "/";
+	case SOURCE_LINK:
+		return tree->link_to_runtime;
+	case SOURCE_DOTDOT:
+		return tree->dotdot;
+	}
+
+	return NULL;
+}
+
+static void
+assert_own_mount_refused(SourceKind kind)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *key = "agents.boxed.computer.mounts[0]";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	config = load_own_mount(&tree, source_of(&tree, kind));
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, key));
+	g_assert_true(warnings_mention(config, key));
+
+	agent = clawt_config_get_agent(config, "boxed");
+	g_assert_nonnull(agent);
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+
+	tree_teardown(&tree);
+}
+
+static void
+test_validate_refuses_runtime_dir(void)
+{
+	assert_own_mount_refused(SOURCE_SOCKET_DIR);
+}
+
+static void
+test_validate_refuses_runtime_parent(void)
+{
+	assert_own_mount_refused(SOURCE_RUNTIME);
+}
+
+static void
+test_validate_refuses_root(void)
+{
+	assert_own_mount_refused(SOURCE_ROOT);
+}
+
+static void
+test_validate_refuses_symlink_to_parent(void)
+{
+	assert_own_mount_refused(SOURCE_LINK);
+}
+
+static void
+test_validate_refuses_dotdot(void)
+{
+	assert_own_mount_refused(SOURCE_DOTDOT);
+}
+
+static void
+test_validate_accepts_sibling(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) mounts = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	const gchar *argv[] = { "true", NULL };
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	config = load_own_mount(&tree, tree.sibling);
+
+	g_assert_true(clawt_config_validate(config, &error));
+	g_assert_no_error(error);
+	g_assert_false(warnings_mention(config, "cannot be mounted"));
+
+	agent = clawt_config_get_agent(config, "boxed");
+	g_assert_false(clawt_agent_config_is_shadow(agent));
+
+	mounts = clawt_agent_config_get_mounts(agent);
+	sandbox = clawt_agent_confine_build(agent, tree.state, mounts, NULL,
+	                                    NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(sandbox);
+
+	wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.sibling), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.socket_dir), <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--bind", tree.socket_dir), <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.runtime), <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--bind", tree.daemon_socket), <, 0);
+
+	tree_teardown(&tree);
+}
+
+/*
+ * A descendant of the socket directory is not an ancestor of it. Binding
+ * clients/ does not show daemon.sock or agent-sockets/.
+ */
+static void
+test_validate_accepts_descendant(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+
+	tree_setup(&tree);
+	config = load_own_mount(&tree, tree.clients);
+
+	g_assert_true(clawt_config_validate(config, &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_agent_config_is_shadow(
+		clawt_config_get_agent(config, "boxed")));
+
+	tree_teardown(&tree);
+}
+
+/*
+ * The box is refused, not started with the mount quietly left out.
+ * On the unfixed tree the argv still carries --ro-bind of the parent.
+ */
+static void
+test_box_refuses_parent_of_runtime(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) mounts = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	const gchar *argv[] = { "true", NULL };
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	config = load_own_mount(&tree, tree.runtime);
+	agent = clawt_config_get_agent(config, "boxed");
+	mounts = clawt_agent_config_get_mounts(agent);
+
+	sandbox = clawt_agent_confine_build(agent, tree.state, mounts, NULL,
+	                                    NULL, &error);
+
+	if (sandbox != NULL) {
+		wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+		g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.runtime),
+		                <, 0);
+	}
+
+	g_assert_null(sandbox);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_assert_nonnull(strstr(error->message, tree.runtime));
+
+	tree_teardown(&tree);
+}
+
+static void
+test_validate_refuses_confine_path(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+	const gchar *key = "agents.boxed.runtime.confine_paths[0]";
+
+	tree_setup(&tree);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n"
+		"    runtime:\n"
+		"      confine_paths:\n"
+		"        - \"%s\"\n",
+		tree.state, tree.daemon_socket, tree.workspace, tree.runtime);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, key));
+	g_assert_true(warnings_mention(config, key));
+	g_assert_true(clawt_agent_config_is_shadow(
+		clawt_config_get_agent(config, "boxed")));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(
+		clawt_config_get_agent(config, "boxed")), key));
+
+	tree_teardown(&tree);
+}
+
+static void
+test_validate_refuses_default_mount_for_container(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+	const gchar *key = "defaults.mounts[0]";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"defaults:\n"
+		"  mounts:\n"
+		"    - source: \"%s\"\n"
+		"      target: \"/mnt/shared\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n"
+		"    computer:\n"
+		"      type: container\n",
+		tree.state, tree.daemon_socket, tree.runtime, tree.workspace);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, key));
+	g_assert_true(warnings_mention(config, key));
+
+	agent = clawt_config_get_agent(config, "boxed");
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+
+	tree_teardown(&tree);
+}
+
+/*
+ * A host agent does not inherit defaults.mounts. The config is still
+ * refused -- the entry would reach a container -- and this agent is not
+ * shadowed for a mount it will not receive.
+ */
+static void
+test_host_is_not_shadowed_for_a_default(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+
+	tree_setup(&tree);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"defaults:\n"
+		"  mounts:\n"
+		"    - source: \"%s\"\n"
+		"      target: \"/mnt/shared\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n",
+		tree.state, tree.daemon_socket, tree.runtime, tree.workspace);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_false(clawt_agent_config_is_shadow(
+		clawt_config_get_agent(config, "boxed")));
+
+	tree_teardown(&tree);
+}
+
+/*
+ * <state_dir>/displays is not an ancestor of the link socket (that
+ * socket is the parent directory's agents.sock), so the socket guards
+ * alone would allow it. The password file under it would too.
+ */
+static void
+test_validate_refuses_display_root(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) mounts = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autofree gchar *displays = NULL;
+	g_autofree gchar *from_helper = NULL;
+	g_autofree gchar *helper_root = NULL;
+	g_autofree gchar *password = NULL;
+	const gchar *key = "agents.boxed.computer.mounts[0]";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	displays = g_build_filename(tree.state, "displays", NULL);
+	config = load_own_mount(&tree, displays);
+
+	from_helper = clawt_config_display_dir(config, "boxed");
+	helper_root = g_path_get_dirname(from_helper);
+	g_assert_cmpstr(helper_root, ==, displays);
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, key));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_assert_true(warnings_mention(config, key));
+	g_clear_error(&error);
+
+	agent = clawt_config_get_agent(config, "boxed");
+	g_assert_nonnull(agent);
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+
+	password = g_build_filename(displays, "boxed", "vncpasswd", NULL);
+	g_assert_true(clawt_mount_exposes_sockets(password, config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	mounts = clawt_agent_config_get_mounts(agent);
+	sandbox = clawt_agent_confine_build(agent, tree.state, mounts, NULL,
+	                                    NULL, &error);
+	g_assert_null(sandbox);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_assert_nonnull(strstr(error->message, displays));
+
+	tree_teardown(&tree);
+}
+
+static void
+test_helper_paths(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *slashed = NULL;
+	g_autofree gchar *missing_dotdot = NULL;
+	g_autofree gchar *one_socket = NULL;
+
+	tree_setup(&tree);
+	config = load_own_mount(&tree, tree.sibling);
+
+	g_assert_false(clawt_mount_exposes_sockets(NULL, config, &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_mount_exposes_sockets("", config, &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_mount_exposes_sockets(tree.sibling, config,
+	                                           &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_mount_exposes_sockets(tree.clients, config,
+	                                           &error));
+	g_assert_no_error(error);
+
+	g_assert_true(clawt_mount_exposes_sockets(tree.socket_dir, config,
+	                                          &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_clear_error(&error);
+
+	slashed = g_strdup_printf("%s/", tree.socket_dir);
+	g_assert_true(clawt_mount_exposes_sockets(slashed, config, &error));
+	g_clear_error(&error);
+
+	missing_dotdot = g_build_filename(tree.socket_dir, "no-such", "..",
+	                                  NULL);
+	g_assert_true(clawt_mount_exposes_sockets(missing_dotdot, config,
+	                                          &error));
+	g_clear_error(&error);
+
+	one_socket = g_build_filename(tree.agent_sockets, "boxed.sock", NULL);
+	g_assert_true(clawt_mount_exposes_sockets(one_socket, config, &error));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(tree.daemon_socket, config,
+	                                          &error));
+	g_clear_error(&error);
+
+	clawt_mount_use_config_sockets(config);
+	g_assert_true(clawt_mount_exposes_sockets(tree.runtime, NULL, &error));
+	g_clear_error(&error);
+	clawt_mount_use_config_sockets(NULL);
+	g_assert_false(clawt_mount_exposes_sockets(tree.runtime, NULL, &error));
+	g_assert_no_error(error);
+
+	tree_teardown(&tree);
+}
+
+static void
+test_helper_skips_volume_and_refuses_bind(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) mounts =
+		g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+	ClawtMount *volume;
+	ClawtMount *bad;
+
+	tree_setup(&tree);
+	config = load_own_mount(&tree, tree.sibling);
+
+	volume = clawt_mount_new("myvol", "/mnt/vol");
+	clawt_mount_set_mount_type(volume, CLAWT_MOUNT_VOLUME);
+	g_ptr_array_add(mounts, volume);
+	g_assert_true(clawt_mount_list_check_sockets(mounts, config, &error));
+	g_assert_no_error(error);
+
+	bad = clawt_mount_new(tree.runtime, "/mnt/run");
+	g_ptr_array_add(mounts, bad);
+	g_assert_false(clawt_mount_list_check_sockets(mounts, config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+
+	tree_teardown(&tree);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_autofree gchar *made = g_dir_make_tmp("clawt-xdg-XXXXXX", NULL);
+
+	xdg_stand_in = g_build_filename(made, "run", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(xdg_stand_in, 0700), ==, 0);
+	g_setenv("XDG_RUNTIME_DIR", xdg_stand_in, TRUE);
+
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/confine-mounts/validate-runtime-dir",
+	                test_validate_refuses_runtime_dir);
+	g_test_add_func("/confine-mounts/validate-runtime-parent",
+	                test_validate_refuses_runtime_parent);
+	g_test_add_func("/confine-mounts/validate-root",
+	                test_validate_refuses_root);
+	g_test_add_func("/confine-mounts/validate-symlink-to-parent",
+	                test_validate_refuses_symlink_to_parent);
+	g_test_add_func("/confine-mounts/validate-dotdot",
+	                test_validate_refuses_dotdot);
+	g_test_add_func("/confine-mounts/validate-sibling",
+	                test_validate_accepts_sibling);
+	g_test_add_func("/confine-mounts/validate-descendant",
+	                test_validate_accepts_descendant);
+	g_test_add_func("/confine-mounts/box-refuses-parent",
+	                test_box_refuses_parent_of_runtime);
+	g_test_add_func("/confine-mounts/validate-confine-path",
+	                test_validate_refuses_confine_path);
+	g_test_add_func("/confine-mounts/validate-default-mount",
+	                test_validate_refuses_default_mount_for_container);
+	g_test_add_func("/confine-mounts/host-not-shadowed-for-default",
+	                test_host_is_not_shadowed_for_a_default);
+	g_test_add_func("/confine-mounts/validate-display-root",
+	                test_validate_refuses_display_root);
+	g_test_add_func("/confine-mounts/helper-paths", test_helper_paths);
+	g_test_add_func("/confine-mounts/helper-list",
+	                test_helper_skips_volume_and_refuses_bind);
+
+	return g_test_run();
+}

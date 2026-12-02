@@ -151,6 +151,21 @@ clawt_daemon_handle_team(
             json_builder_add_string_value(builder, warnings[i]);
 
         /*
+         * A mount or confine_paths entry that would show daemon.sock,
+         * every agent socket, or a desktop VNC password inside a box.
+         * The same sentences config validate returns.  There is no
+         * team-level mounts key; the sentences name defaults.mounts
+         * and the agent keys.
+         */
+        {
+            g_auto(GStrv) sockets =
+                clawt_mount_socket_exposure_warnings(self->config);
+
+            for (i = 0; sockets != NULL && sockets[i] != NULL; i++)
+                json_builder_add_string_value(builder, sockets[i]);
+        }
+
+        /*
          * And the SELinux trap, which is a fleet-shaped problem too: two
          * containers on one shared folder at different levels.  Here
          * because this is the list the Fleet page shows, and with the

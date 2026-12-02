@@ -332,6 +332,19 @@ clawt_mount_list_check_relabel(GPtrArray *mounts, GError **error)
  */
 static gchar **forbidden_sources;
 
+/*
+ * Canonical socket directories, and the display-directory root, from
+ * the running daemon.  Set means clawt_mount_validate() can refuse a
+ * mount without a ClawtConfig in hand.  Unset means the socket check
+ * does not guess a custom daemon.socket: a config that moved it must
+ * not be judged against the default location.  The display root is the
+ * parent of clawt_config_display_dir(); with no config remembered, that
+ * is ~/.clawtilla/displays.
+ */
+static gchar **socket_dirs_from_daemon = NULL;
+static gchar *display_root_from_daemon = NULL;
+static gboolean socket_dirs_set = FALSE;
+
 void
 clawt_mount_set_forbidden_sources(const gchar * const *paths)
 {
@@ -459,6 +472,15 @@ clawt_mount_validate(ClawtMount *self, GError **error)
                     "mount of '%s' has no source", self->target);
         return FALSE;
     }
+
+    /*
+     * After the daemon has published its socket directories.  Before
+     * that, config load checks with the ClawtConfig in hand, which is
+     * the one that knows a custom daemon.socket.
+     */
+    if (socket_dirs_set &&
+        clawt_mount_exposes_sockets(self->source, NULL, error))
+        return FALSE;
 
     expanded_source = clawt_expand_path(self->source);
 
@@ -847,4 +869,406 @@ clawt_mount_validate_fleet(ClawtConfig *config, GStrv *warnings)
     }
 
     return FALSE;
+}
+
+/* ── Sockets an operator mount must not uncover ──────────────────── */
+
+/*
+ * realpath() of the longest existing prefix, then `.`, `..` and a
+ * trailing slash collapsed in whatever was left.  realpath() already
+ * collapses those in the part that exists; the lexical pass is what
+ * makes a missing tail with `..` in it agree.
+ */
+static gchar *
+canonical_mount_path(const gchar *path)
+{
+    g_autofree gchar *canon = NULL;
+
+    if (path == NULL || path[0] == '\0')
+        return NULL;
+
+    canon = clawt_canonicalize_missing(path);
+
+    if (canon == NULL)
+        return NULL;
+
+    return clawt_normalize_path_lexically(canon);
+}
+
+static gchar *
+runtime_dir_fallback(void)
+{
+    const gchar *runtime = g_getenv("XDG_RUNTIME_DIR");
+
+    if (runtime != NULL && runtime[0] != '\0')
+        return g_strdup(runtime);
+
+    return g_strdup(g_get_user_runtime_dir());
+}
+
+/*
+ * Parent of clawt_config_display_dir(): <state_dir>/displays.  Every
+ * desktop's vncpasswd lives under there.  The agent id is only how the
+ * helper spells one desktop; the directory above it does not depend on
+ * which agent was named.
+ */
+static gchar *
+display_root_from_helper(ClawtConfig *config)
+{
+    g_autofree gchar *one = NULL;
+
+    one = clawt_config_display_dir(config, "agent");
+    if (one == NULL)
+        return NULL;
+
+    return g_path_get_dirname(one);
+}
+
+/*
+ * clawt_config_display_dir() with daemon.state_dir unset.  Not the
+ * fleet-NULL fallback in clawt_computer_factory_create(), which is a
+ * different directory and is not what the helper returns.
+ */
+static gchar *
+display_root_default_raw(void)
+{
+    g_autofree gchar *state = NULL;
+
+    state = clawt_expand_path("~/.clawtilla");
+
+    return g_build_filename(state, "displays", NULL);
+}
+
+static gchar *
+display_root_for(ClawtConfig *config)
+{
+    if (config != NULL)
+        return display_root_from_helper(config);
+
+    if (socket_dirs_set)
+        return g_strdup(display_root_from_daemon);
+
+    return display_root_default_raw();
+}
+
+/*
+ * The socket directories, the two socket files, and the display
+ * directory.  The caller frees the array.  Entries that do not
+ * canonicalise are left out.
+ */
+static GStrv
+socket_guards_from(const gchar *daemon_socket,
+                   const gchar *link_socket,
+                   const gchar *display_root)
+{
+    g_autoptr(GPtrArray) guards = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *socket_dir = NULL;
+    g_autofree gchar *agent_dir = NULL;
+    g_autofree gchar *link_dir = NULL;
+    gchar *canon;
+
+    if (daemon_socket != NULL) {
+        socket_dir = g_path_get_dirname(daemon_socket);
+        agent_dir = g_build_filename(socket_dir, "agent-sockets", NULL);
+    }
+
+    if (link_socket != NULL)
+        link_dir = g_path_get_dirname(link_socket);
+
+    canon = canonical_mount_path(socket_dir);
+    if (canon != NULL)
+        g_ptr_array_add(guards, canon);
+
+    canon = canonical_mount_path(agent_dir);
+    if (canon != NULL)
+        g_ptr_array_add(guards, canon);
+
+    canon = canonical_mount_path(link_dir);
+    if (canon != NULL)
+        g_ptr_array_add(guards, canon);
+
+    canon = canonical_mount_path(daemon_socket);
+    if (canon != NULL)
+        g_ptr_array_add(guards, canon);
+
+    canon = canonical_mount_path(link_socket);
+    if (canon != NULL)
+        g_ptr_array_add(guards, canon);
+
+    canon = canonical_mount_path(display_root);
+    if (canon != NULL)
+        g_ptr_array_add(guards, canon);
+
+    g_ptr_array_add(guards, NULL);
+
+    return (GStrv)g_ptr_array_free(g_steal_pointer(&guards), FALSE);
+}
+
+static GStrv
+socket_guards_for_config(ClawtConfig *config)
+{
+    g_autofree gchar *daemon_socket = NULL;
+    g_autofree gchar *link_socket = NULL;
+    g_autofree gchar *display_root = NULL;
+
+    daemon_socket = clawt_config_daemon_socket_path(config);
+    link_socket = clawt_config_link_socket_path(config);
+    display_root = display_root_from_helper(config);
+
+    return socket_guards_from(daemon_socket, link_socket, display_root);
+}
+
+static GStrv
+socket_guards_default(void)
+{
+    g_autofree gchar *runtime = runtime_dir_fallback();
+    g_autofree gchar *daemon_socket = NULL;
+    g_autofree gchar *link_socket = NULL;
+    g_autofree gchar *display_root = NULL;
+
+    daemon_socket = g_build_filename(runtime, "clawtilla", "daemon.sock",
+                                     NULL);
+    link_socket = g_build_filename(g_get_home_dir(), ".clawtilla",
+                                   "agents.sock", NULL);
+    display_root = display_root_default_raw();
+
+    return socket_guards_from(daemon_socket, link_socket, display_root);
+}
+
+static GStrv
+socket_guards(ClawtConfig *config)
+{
+    if (config != NULL)
+        return socket_guards_for_config(config);
+
+    if (socket_dirs_set && socket_dirs_from_daemon != NULL)
+        return g_strdupv(socket_dirs_from_daemon);
+
+    return socket_guards_default();
+}
+
+void
+clawt_mount_use_config_sockets(ClawtConfig *config)
+{
+    g_clear_pointer(&socket_dirs_from_daemon, g_strfreev);
+    g_clear_pointer(&display_root_from_daemon, g_free);
+    socket_dirs_set = FALSE;
+
+    if (config == NULL)
+        return;
+
+    display_root_from_daemon = display_root_from_helper(config);
+    socket_dirs_from_daemon = socket_guards_for_config(config);
+    socket_dirs_set = TRUE;
+}
+
+static void
+refuse_exposure(GError     **error,
+                const gchar *path,
+                const gchar *shown,
+                gboolean     passwords)
+{
+    if (passwords)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT,
+                    "'%s' cannot be mounted: it would expose %s, which "
+                    "holds every desktop's VNC password",
+                    path, shown);
+    else
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT,
+                    "'%s' cannot be mounted: it would expose %s, which "
+                    "holds the operator socket, the agent sockets or the "
+                    "link socket",
+                    path, shown);
+}
+
+gboolean
+clawt_mount_exposes_sockets(const gchar *path,
+                            ClawtConfig *config,
+                            GError     **error)
+{
+    g_autofree gchar *canon = NULL;
+    g_autofree gchar *display_raw = NULL;
+    g_autofree gchar *display_canon = NULL;
+    g_auto(GStrv) guards = NULL;
+    guint i;
+
+    if (path == NULL || path[0] == '\0')
+        return FALSE;
+
+    canon = canonical_mount_path(path);
+
+    if (canon == NULL)
+        return FALSE;
+
+    display_raw = display_root_for(config);
+    display_canon = canonical_mount_path(display_raw);
+    guards = socket_guards(config);
+
+    for (i = 0; guards != NULL && guards[i] != NULL; i++) {
+        if (!clawt_path_is_within(guards[i], canon))
+            continue;
+
+        refuse_exposure(error, path, guards[i],
+                        display_canon != NULL &&
+                        g_strcmp0(guards[i], display_canon) == 0);
+        return TRUE;
+    }
+
+    /*
+     * One file under agent-sockets/ is one agent's socket.  The
+     * directory itself was already matched above.  A sibling of that
+     * directory, such as clients/, is not under it and is left alone.
+     * The guard is found by its suffix so a missing earlier entry
+     * cannot make some other directory play the part.
+     */
+    for (i = 0; guards != NULL && guards[i] != NULL; i++) {
+        if (!g_str_has_suffix(guards[i], "/agent-sockets"))
+            continue;
+
+        if (g_strcmp0(canon, guards[i]) == 0)
+            break;
+
+        if (!clawt_path_is_within(canon, guards[i]))
+            break;
+
+        refuse_exposure(error, path, guards[i], FALSE);
+        return TRUE;
+    }
+
+    /*
+     * vncpasswd is a file under the display directory, one per desktop.
+     * The directory itself was matched above.  Anything inside it is a
+     * password or the desktop state beside that password.
+     */
+    if (display_canon != NULL &&
+        g_strcmp0(canon, display_canon) != 0 &&
+        clawt_path_is_within(canon, display_canon)) {
+        refuse_exposure(error, path, display_canon, TRUE);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static gboolean
+mount_source_is_host_path(ClawtMount *mount)
+{
+    ClawtMountType type = clawt_mount_get_mount_type(mount);
+
+    return type != CLAWT_MOUNT_VOLUME && type != CLAWT_MOUNT_TMPFS;
+}
+
+gboolean
+clawt_mount_list_check_sockets(GPtrArray   *mounts,
+                               ClawtConfig *config,
+                               GError     **error)
+{
+    guint i;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++) {
+        ClawtMount *mount = g_ptr_array_index(mounts, i);
+
+        if (!mount_source_is_host_path(mount))
+            continue;
+
+        if (clawt_mount_exposes_sockets(clawt_mount_get_source(mount),
+                                        config, error))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+static void
+add_socket_warning(GPtrArray   *out,
+                   const gchar *key,
+                   const gchar *path,
+                   ClawtConfig *config)
+{
+    g_autoptr(GError) why = NULL;
+
+    if (path == NULL || path[0] == '\0')
+        return;
+
+    if (!clawt_mount_exposes_sockets(path, config, &why))
+        return;
+
+    g_ptr_array_add(out, g_strdup_printf("%s: %s", key, why->message));
+}
+
+/*
+ * Defined in clawt-config.c. Not a header symbol: a socket check reads
+ * the mount list again, and that second parse must not repeat the
+ * scope warning the first read already owes the caller.
+ */
+void clawt_config_mount_warnings_push(void);
+void clawt_config_mount_warnings_pop(void);
+
+gchar **
+clawt_mount_socket_exposure_warnings(ClawtConfig *config)
+{
+    g_autoptr(GPtrArray) out = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) defaults = NULL;
+    GPtrArray *agents;
+    guint i;
+    gchar **result = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+
+    clawt_config_mount_warnings_push();
+
+    defaults = clawt_config_get_default_mounts(config);
+
+    for (i = 0; defaults != NULL && i < defaults->len; i++) {
+        ClawtMount *mount = g_ptr_array_index(defaults, i);
+        g_autofree gchar *key = g_strdup_printf("defaults.mounts[%u]", i);
+
+        if (!mount_source_is_host_path(mount))
+            continue;
+
+        add_socket_warning(out, key, clawt_mount_get_source(mount), config);
+    }
+
+    agents = clawt_config_get_agents(config);
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        const gchar *id = clawt_agent_config_get_id(agent);
+        g_autoptr(GPtrArray) mounts = clawt_agent_config_get_mounts(agent);
+        g_auto(GStrv) extra = NULL;
+        guint j;
+
+        for (j = 0; mounts != NULL && j < mounts->len; j++) {
+            ClawtMount *mount = g_ptr_array_index(mounts, j);
+            g_autofree gchar *key = g_strdup_printf(
+                "agents.%s.computer.mounts[%u]",
+                id != NULL ? id : "", j);
+
+            if (!mount_source_is_host_path(mount))
+                continue;
+
+            add_socket_warning(out, key, clawt_mount_get_source(mount),
+                               config);
+        }
+
+        extra = clawt_agent_config_get_string_list(agent,
+                                                   "runtime.confine_paths");
+
+        for (j = 0; extra != NULL && extra[j] != NULL; j++) {
+            g_autofree gchar *key = g_strdup_printf(
+                "agents.%s.runtime.confine_paths[%u]",
+                id != NULL ? id : "", j);
+
+            add_socket_warning(out, key, extra[j], config);
+        }
+    }
+
+    if (out->len > 0) {
+        g_ptr_array_add(out, NULL);
+        result = (gchar **)g_ptr_array_free(g_steal_pointer(&out), FALSE);
+    }
+
+    clawt_config_mount_warnings_pop();
+
+    return result;
 }

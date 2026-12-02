@@ -284,6 +284,10 @@ agent_mark_shadow(ClawtAgentConfig *self, const gchar *format, ...)
 
 static YamlNode *computer_entry(ClawtConfig *config, const gchar *id);
 
+/* A socket check re-reads mounts. That parse must not repeat the scope warning. */
+void clawt_config_mount_warnings_push(void);
+void clawt_config_mount_warnings_pop(void);
+
 /*
  * Validates one agent, turning anything unusable into a shadow rather than
  * an error.
@@ -694,7 +698,90 @@ agent_validate(ClawtAgentConfig *self)
     {
         g_autofree gchar *mount_error = NULL;
         g_autoptr(GPtrArray) mounts = clawt_agent_config_get_mounts(self);
+        ClawtConfig *fleet = clawt_agent_config_get_config(self);
+        const gchar *id = clawt_agent_config_get_id(self);
         guint i;
+
+        /*
+         * Before the shape check, so the shadow names the key.  An own
+         * mount reaches the bwrap box on every computer type.  A default
+         * reaches container, distrobox and VM computers only, and only
+         * while computer.default_mounts is on.
+         */
+        for (i = 0; mounts != NULL && i < mounts->len; i++) {
+            ClawtMount *mount = g_ptr_array_index(mounts, i);
+            g_autoptr(GError) why = NULL;
+            g_autofree gchar *key = NULL;
+
+            if (clawt_mount_get_mount_type(mount) == CLAWT_MOUNT_VOLUME ||
+                clawt_mount_get_mount_type(mount) == CLAWT_MOUNT_TMPFS)
+                continue;
+
+            if (!clawt_mount_exposes_sockets(clawt_mount_get_source(mount),
+                                             fleet, &why))
+                continue;
+
+            key = g_strdup_printf("agents.%s.computer.mounts[%u]",
+                                  id != NULL ? id : "", i);
+            agent_mark_shadow(self, "%s: %s", key, why->message);
+            return;
+        }
+
+        if (fleet != NULL &&
+            clawt_computer_type_takes_mounts(
+                (ClawtComputerType)clawt_agent_config_get_enum(
+                    self, "computer.type")) &&
+            clawt_agent_config_get_boolean(self, "computer.default_mounts")) {
+            g_autoptr(GPtrArray) defaults = NULL;
+            const gchar *team = clawt_agent_config_get_string(self, "team");
+
+            /*
+             * The scope warning belongs to the caller's own read of
+             * this list. This one only asks about sockets.
+             */
+            clawt_config_mount_warnings_push();
+            defaults = clawt_config_get_default_mounts(fleet);
+            clawt_config_mount_warnings_pop();
+
+            for (i = 0; defaults != NULL && i < defaults->len; i++) {
+                ClawtMount *mount = g_ptr_array_index(defaults, i);
+                g_autoptr(GError) why = NULL;
+                g_autofree gchar *key = NULL;
+
+                if (clawt_mount_get_mount_type(mount) == CLAWT_MOUNT_VOLUME ||
+                    clawt_mount_get_mount_type(mount) == CLAWT_MOUNT_TMPFS)
+                    continue;
+
+                if (!clawt_mount_covers(mount, id, team))
+                    continue;
+
+                if (!clawt_mount_exposes_sockets(
+                        clawt_mount_get_source(mount), fleet, &why))
+                    continue;
+
+                key = g_strdup_printf("defaults.mounts[%u]", i);
+                agent_mark_shadow(self, "%s: %s", key, why->message);
+                return;
+            }
+        }
+
+        {
+            g_auto(GStrv) extra = clawt_agent_config_get_string_list(
+                self, "runtime.confine_paths");
+
+            for (i = 0; extra != NULL && extra[i] != NULL; i++) {
+                g_autoptr(GError) why = NULL;
+                g_autofree gchar *key = NULL;
+
+                if (!clawt_mount_exposes_sockets(extra[i], fleet, &why))
+                    continue;
+
+                key = g_strdup_printf("agents.%s.runtime.confine_paths[%u]",
+                                      id != NULL ? id : "", i);
+                agent_mark_shadow(self, "%s: %s", key, why->message);
+                return;
+            }
+        }
 
         for (i = 0; mounts != NULL && i < mounts->len; i++) {
             g_autoptr(GError) error = NULL;
@@ -2096,6 +2183,27 @@ clawt_agent_config_get_workspace(ClawtAgentConfig *self)
 }
 
 /*
+ * A socket check re-reads the same list the caller is about to read.
+ * The scope warning below is once per real read. A second parse that
+ * only asks whether a source covers a socket must not say it again,
+ * or a test that expects the one warning aborts on the repeat.
+ */
+static gint mount_warning_depth = 0;
+
+void
+clawt_config_mount_warnings_push(void)
+{
+    mount_warning_depth++;
+}
+
+void
+clawt_config_mount_warnings_pop(void)
+{
+    if (mount_warning_depth > 0)
+        mount_warning_depth--;
+}
+
+/*
  * Reads a `mounts:` sequence, wherever it lives.
  *
  * One reader for the per-agent list and the fleet defaults, because two
@@ -2187,8 +2295,9 @@ mounts_from_node(YamlNode *root, const gchar *path)
             if (clawt_enum_from_nick(CLAWT_TYPE_SCOPE, nick, &value)) {
                 clawt_mount_set_scope(mount, (ClawtScope)value);
             } else {
-                g_warning("shared folder %s: '%s' is not a scope; "
-                          "reaching nobody", target, nick);
+                if (mount_warning_depth == 0)
+                    g_warning("shared folder %s: '%s' is not a scope; "
+                              "reaching nobody", target, nick);
                 clawt_mount_set_scope(mount, CLAWT_SCOPE_NONE);
             }
         }
@@ -4434,6 +4543,22 @@ warn_about_selinux_levels(ClawtConfig *self)
         g_ptr_array_add(self->warnings, g_strdup(warnings[i]));
 }
 
+/*
+ * A mount or a confine_paths entry that would show daemon.sock, every
+ * agent socket, or a desktop VNC password inside a box.  Said at load,
+ * the same sentences clawt_config_validate() returns and team.list
+ * shows.
+ */
+static void
+warn_about_socket_mounts(ClawtConfig *self)
+{
+    g_auto(GStrv) warnings = clawt_mount_socket_exposure_warnings(self);
+    guint i;
+
+    for (i = 0; warnings != NULL && warnings[i] != NULL; i++)
+        g_ptr_array_add(self->warnings, g_strdup(warnings[i]));
+}
+
 static ClawtConfig *
 config_from_parser(YamlParser *parser, const gchar *path, GError **error)
 {
@@ -4469,6 +4594,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     warn_about_rooms(self);
     warn_about_egress(self);
     reload_agents(self);
+    warn_about_socket_mounts(self);
     warn_about_selinux_levels(self);
     reload_integrations(self);
     reload_routines(self);
@@ -4998,6 +5124,24 @@ clawt_config_validate(ClawtConfig *self, GError **error)
 	guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+	/*
+	 * A mount of the runtime directory, of the display directory, or of
+	 * any ancestor of either, puts daemon.sock, every agent socket, or
+	 * every desktop's VNC password in the box.  The same sentences are
+	 * warnings at load and on team.list; asked whether the file is
+	 * right, it is not.
+	 */
+	{
+		g_auto(GStrv) socket_warnings =
+			clawt_mount_socket_exposure_warnings(self);
+
+		if (socket_warnings != NULL && socket_warnings[0] != NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+			            "%s", socket_warnings[0]);
+			return FALSE;
+		}
+	}
 	if (!validate_daily_limit(clawt_config_get_string(self,
 		"orchestration.daily_fleet_budget_micros"),
 		"orchestration.daily_fleet_budget_micros", error) ||

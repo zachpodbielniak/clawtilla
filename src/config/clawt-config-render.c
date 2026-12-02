@@ -53,6 +53,36 @@ clawt_config_agent_state_dir(ClawtConfig *config, const gchar *agent_id)
     return g_build_filename(state_dir, "agents", agent_id, NULL);
 }
 
+gchar *
+clawt_config_daemon_socket_path(ClawtConfig *config)
+{
+    gchar *path;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+
+    path = clawt_config_get_path_value(config, "daemon.socket");
+
+    if (path == NULL)
+        path = clawt_client_default_socket_path();
+
+    return path;
+}
+
+gchar *
+clawt_config_link_socket_path(ClawtConfig *config)
+{
+    g_autofree gchar *state_dir = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+
+    state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
+
+    if (state_dir == NULL)
+        state_dir = clawt_expand_path("~/.clawtilla");
+
+    return g_build_filename(state_dir, "agents.sock", NULL);
+}
+
 /*
  * Beside the operator socket rather than in the agent's state
  * directory: that directory is bound writable into the agent's box, and
@@ -68,11 +98,7 @@ clawt_config_agent_socket_dir(ClawtConfig *config)
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
 
-    daemon_socket = clawt_config_get_path_value(config, "daemon.socket");
-
-    if (daemon_socket == NULL)
-        daemon_socket = clawt_client_default_socket_path();
-
+    daemon_socket = clawt_config_daemon_socket_path(config);
     dir = g_path_get_dirname(daemon_socket);
 
     return g_build_filename(dir, "agent-sockets", NULL);

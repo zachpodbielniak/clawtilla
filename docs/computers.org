@@ -2712,19 +2712,34 @@ nest.
   since the exchange itself nests
 - a missing source, with and without ~create:~
 - a ~tmpfs~ given a source, or a ~volume~ given none
+- a source that is, or contains, the daemon socket directory
+  (~$XDG_RUNTIME_DIR/clawtilla~ by default), the ~agent-sockets~
+  directory beside it, or the link socket's directory
+  (~daemon.state_dir~, where ~agents.sock~ lives).  An ancestor is
+  refused too: ~$XDG_RUNTIME_DIR~, ~/run/user~, ~/~.  A sibling under
+  the runtime directory is not, and neither is a directory under the
+  socket directory that does not hold the sockets.  The display
+  directory (~<daemon.state_dir>/displays~, parent of
+  =clawt_config_display_dir()=) is refused as well, with any ancestor
+  of it and any path inside it, because each desktop's VNC password is
+  a file there.  The same refusal applies to
+  =agents.runtime.confine_paths=, which are bound into the bwrap box
+  read-only.  =teams.computer= has no mounts list.
 
-*What it does not catch, despite the code being there:* the refusal to
-mount ~daemon.state_dir~ or the secrets directory.  The forbidden-source
-list is populated at daemon start and the check that reads it sits inside
-the ~tmpfs~ branch of the validator, so a *bind* mount -- which is every
-mount anybody writes -- never reaches it.  An agent that could read the
-state directory could read every other agent's mailbox and token, so
-until that is fixed, check by hand that no mount source is inside
-~daemon.state_dir~ or ~secrets.dir~.
+The state directory and the secrets directory are refused as well, in
+both directions: a mount of ~daemon.state_dir~ itself, of a directory
+inside it, or of a directory that contains it.  That check runs for
+every mount that has a source, before the type is looked at.  It used
+to sit inside the ~tmpfs~ branch, where a bind mount never reached it;
+that is no longer where it sits.  The list is filled in when the daemon
+starts, so a check that runs before then -- config load, a unit test --
+does not see it.  The socket refusal above does not wait for that: it
+reads the configuration.
 
-There is also no ~..~ check on the mount *source* and no symlink-escape
-refusal: ~clawt_mount_resolved_source()~ resolves symlinks rather than
-refusing them.
+A mount source is canonicalised before the socket check: ~realpath~
+where the path exists, the missing tail put back, then ~..~, ~.~ and a
+trailing slash collapsed.  A symlink is followed, so a link to
+~$XDG_RUNTIME_DIR~ is the same mount as the directory itself.
 
 ** Shared with every agent
 

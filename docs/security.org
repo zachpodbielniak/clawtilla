@@ -375,6 +375,42 @@ connector and desktop relays.  A confined agent's box binds that one
 socket file, beside its link, and never ~daemon.sock~ (the table under
 *Confining the agent's own CLI*, below).
 
+An operator mount of the directory those sockets live in, or of any
+ancestor of it, undoes that.  ~clawt_agent_confine_build()~ binds each
+computer mount's source into the box as given, and a container,
+distrobox or VM computer bind-mounts or virtiofs-shares the same list.
+Nothing in that path used to ask whether the source *contained*
+~daemon.sock~.  ~$XDG_RUNTIME_DIR/clawtilla~, ~$XDG_RUNTIME_DIR~,
+~/run/user~ and ~/~ all do.  So does the link socket's directory, which
+is ~daemon.state_dir~.
+
+That mount is refused.  ~clawt_config_validate()~ returns
+~CLAWT_ERROR_CONFIG_INVALID~ and names the key (~defaults.mounts[N]~,
+~agents.<id>.computer.mounts[N]~, or
+~agents.<id>.runtime.confine_paths[N]~; a team has no mounts list).
+The same sentence is a warning on ~team.list~ and in the daemon log.
+The box is not started: the mount is not dropped and the sockets are
+not covered with a tmpfs afterwards.  A tmpfs over the socket directory
+after the operator binds would also hide the one socket file the box is
+supposed to have, and the link socket, unless those files were bound
+again on top of it.  Refusal keeps that second stage out of every box.
+A sibling of the socket directory is still mounted, and so is a
+directory under it that does not hold the sockets (~clients/~ beside
+~agent-sockets/~, for example).
+
+The same refusal covers the display directory: the parent of
+=clawt_config_display_dir()=, which is ~<daemon.state_dir>/displays=
+(~/.clawtilla/displays= when ~daemon.state_dir~ is unset).  Each
+desktop's VNC password is ~vncpasswd~ under that agent's directory
+there, so a mount of the display directory, of any ancestor of it, or
+of a path inside it puts those passwords in the box.  The guard reads
+the helper, so a custom ~daemon.state_dir~ moves it.  It is not the
+factory's fleet-NULL fallback under ~$XDG_STATE_HOME~.
+
+=agents.computer.host.allow_paths= is not this check.  It is the host
+confinement allowlist for ~clawtilla_computer_exec~, not a kernel mount
+of the runtime directory into the agent's own box.
+
 *The connection is the identity.*  The daemon makes each socket for
 exactly one agent, so every request on it is that agent's -- decided by
 which socket accepted the connection, before any frame is read, not by
@@ -1026,7 +1062,7 @@ What is in the box:
 | a granted connector's ~token_file~ named outside that directory | read-only, the file | a key somebody wrote by hand, a broker's key |
 | ~connectors.dir~, when the agent holds a connector | read-only | the catalogue the relay looks its provider up in |
 | the link socket and the agent's own socket | each socket file | not the directories: one holds every agent's link, the other every agent's socket; never ~daemon.sock~ (*The agent socket*) |
-| ~runtime.confine_paths~ | read-only | anything the builder cannot find for itself |
+| ~runtime.confine_paths~ | read-only | anything the builder cannot find for itself. A path that is or contains the socket directories below is refused, not skipped |
 | ~/etc/resolv.conf~'s target | read-only | on systemd-resolved it is a symlink into ~/run~ |
 
 The login directory is the ~accounts:~ entry's ~config_dir~ when the agent has one, otherwise the CLI's default (=~/.claude= and =~/.claude.json=, =~/.codex=, =~/.grok=, opencode's XDG directories). A path that does not exist is left out rather than bound: bwrap refuses to start on a missing source. On a ~host~ computer, ~computer.host.deny_paths~ are denied in this box as well, so the sentence the agent is given about them is true of its own tools too.

@@ -190,6 +190,17 @@ An agent's own computer.mounts wins on a matching target, so one
 agent can point the same path somewhere else without turning the
 default off. agents.computer.default_mounts: false declines them all.
 
+A source that is the daemon socket directory, the agent-sockets
+directory, the link socket directory, the display directory, or any
+ancestor of those, is refused. Binding a socket directory would show
+daemon.sock and every agent's socket inside the computer. The display
+directory is <daemon.state_dir>/displays, and each desktop's VNC
+password is a file under it, so binding that directory or a parent
+would show every password. A path inside the display directory is
+refused too. A sibling of the socket directory is fine, and so is a
+directory under it that does not hold the sockets. Teams have no
+mounts list; teams.computer is container limits only.
+
 ### `defaults.mounts.source`
 
 - Type: path

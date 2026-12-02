@@ -1191,7 +1191,14 @@ container_provision(ClawtComputer *computer, GError **error)
      * Before the bridge is even loaded: a relabel podman cannot apply
      * fails at *start*, as an HTTP 500 naming a syscall and a container
      * id, so the one chance to name the mount and the remedy is here.
+     * A mount of the runtime directory, or of the display directory, is
+     * the same kind of refusal: the container would bind daemon.sock,
+     * every agent socket, or every desktop's VNC password.
      */
+    if (!clawt_mount_list_check_sockets(clawt_computer_get_mounts(computer),
+                                        NULL, error))
+        return FALSE;
+
     if (!clawt_mount_list_check_relabel(clawt_computer_get_mounts(computer),
                                         error))
         return FALSE;

@@ -348,6 +348,17 @@ distrobox_provision(ClawtComputer *computer, GError **error)
      * relabel podman cannot perform wedges an existing box exactly as
      * hard as a new one.
      */
+    /*
+     * A mount of the runtime directory is a bind of daemon.sock and
+     * every agent socket; a mount of the display directory binds every
+     * desktop's VNC password.  Refused before the exists shortcut, for
+     * the same reason as the relabel check: an existing box still
+     * applies its volumes at every start.
+     */
+    if (!clawt_mount_list_check_sockets(clawt_computer_get_mounts(computer),
+                                        NULL, error))
+        return FALSE;
+
     if (!clawt_mount_list_check_relabel(clawt_computer_get_mounts(computer),
                                         error))
         return FALSE;

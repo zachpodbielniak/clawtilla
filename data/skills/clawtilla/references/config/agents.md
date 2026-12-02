@@ -704,6 +704,14 @@ under ~/.nvm, a tool a skill shells out to -- is named here. Read-only
 on purpose: something the agent should write is a mount, which says
 so in its mode. Ignored unless runtime.confine is bwrap.
 
+A path that is the daemon socket directory, the agent-sockets
+directory, the link socket directory, the display directory, or any
+ancestor of those, is refused. It is bound into the box the same way
+a mount is. A socket directory would show daemon.sock and every
+agent's socket. The display directory (<daemon.state_dir>/displays)
+holds every desktop's VNC password, and a path inside it is refused
+too.
+
 ### `agents.runtime.network`
 
 - Type: enum
@@ -1029,6 +1037,15 @@ Host paths shared into the computer.
 
 For a container these become bind mounts; for a VM, virtiofs shares;
 for a host computer they are the confinement allowlist itself.
+
+A source that is the daemon socket directory, the agent-sockets
+directory, the link socket directory, the display directory, or any
+ancestor of those, is refused. Binding a socket directory would show
+daemon.sock and every agent's socket inside the computer. The display
+directory is <daemon.state_dir>/displays; each desktop's VNC password
+lives under it, and a path inside it is refused too. A sibling of the
+socket directory is fine, and so is a directory under it that does not
+hold the sockets.
 
 ### `agents.computer.mounts.source`
 

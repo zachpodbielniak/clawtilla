@@ -438,7 +438,18 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "An agent's own computer.mounts wins on a matching target, so one\n"
   "agent can point the same path somewhere else without turning the\n"
-  "default off. agents.computer.default_mounts: false declines them all.",
+  "default off. agents.computer.default_mounts: false declines them all.\n"
+  "\n"
+  "A source that is the daemon socket directory, the agent-sockets\n"
+  "directory, the link socket directory, the display directory, or any\n"
+  "ancestor of those, is refused. Binding a socket directory would show\n"
+  "daemon.sock and every agent's socket inside the computer. The display\n"
+  "directory is <daemon.state_dir>/displays, and each desktop's VNC\n"
+  "password is a file under it, so binding that directory or a parent\n"
+  "would show every password. A path inside the display directory is\n"
+  "refused too. A sibling of the socket directory is fine, and so is a\n"
+  "directory under it that does not hold the sockets. Teams have no\n"
+  "mounts list; teams.computer is container limits only.",
   "0.1.0" },
 
 { "defaults.mounts.source", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_NONE,
@@ -4428,7 +4439,15 @@ static const ClawtSchemaEntry schema[] = {
   "for itself. A CLI installed somewhere it cannot follow -- a node\n"
   "under ~/.nvm, a tool a skill shells out to -- is named here. Read-only\n"
   "on purpose: something the agent should write is a mount, which says\n"
-  "so in its mode. Ignored unless runtime.confine is bwrap.", "0.14.0" },
+  "so in its mode. Ignored unless runtime.confine is bwrap.\n"
+  "\n"
+  "A path that is the daemon socket directory, the agent-sockets\n"
+  "directory, the link socket directory, the display directory, or any\n"
+  "ancestor of those, is refused. It is bound into the box the same way\n"
+  "a mount is. A socket directory would show daemon.sock and every\n"
+  "agent's socket. The display directory (<daemon.state_dir>/displays)\n"
+  "holds every desktop's VNC password, and a path inside it is refused\n"
+  "too.", "0.14.0" },
 
 { "agents.runtime.network", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "open", clawt_runtime_network_get_type,
@@ -4679,7 +4698,16 @@ static const ClawtSchemaEntry schema[] = {
   "      relabel: shared\n"
   "\n"
   "For a container these become bind mounts; for a VM, virtiofs shares;\n"
-  "for a host computer they are the confinement allowlist itself.", "0.1.0" },
+  "for a host computer they are the confinement allowlist itself.\n"
+  "\n"
+  "A source that is the daemon socket directory, the agent-sockets\n"
+  "directory, the link socket directory, the display directory, or any\n"
+  "ancestor of those, is refused. Binding a socket directory would show\n"
+  "daemon.sock and every agent's socket inside the computer. The display\n"
+  "directory is <daemon.state_dir>/displays; each desktop's VNC password\n"
+  "lives under it, and a path inside it is refused too. A sibling of the\n"
+  "socket directory is fine, and so is a directory under it that does not\n"
+  "hold the sockets.", "0.1.0" },
 
 { "agents.computer.mounts.source", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,

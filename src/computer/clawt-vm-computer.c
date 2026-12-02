@@ -1828,6 +1828,21 @@ vm_provision(ClawtComputer *computer, GError **error)
                              NULL);
 
     /*
+     * The domain XML shares every computer mount as virtiofs.  A mount
+     * of the runtime directory would put daemon.sock and every agent
+     * socket in the guest, and a mount of the display directory would
+     * put every desktop's VNC password there.  Refused before the
+     * domain is defined.
+     */
+    if (!clawt_mount_list_check_sockets(clawt_computer_get_mounts(computer),
+                                        NULL, error)) {
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                 (error != NULL && *error != NULL)
+                                 ? (*error)->message : NULL);
+        return FALSE;
+    }
+
+    /*
      * Refused here rather than defined and left to fail.
      *
      * Without an image the domain XML carries no disk at all, so the VM

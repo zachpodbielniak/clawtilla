@@ -351,6 +351,84 @@ void clawt_mount_sort_scope(ClawtConfig          *config,
  */
 GPtrArray *clawt_mount_merge_defaults(GPtrArray *defaults, GPtrArray *own);
 
+/**
+ * clawt_mount_use_config_sockets:
+ * @config: (nullable): the running fleet configuration, or %NULL to clear
+ *
+ * Remembers where this daemon's sockets live, and the display
+ * directory, for checks that have a mount list and no #ClawtConfig.
+ * The daemon sets it once state_dir is known. %NULL clears it; a check
+ * with no config and nothing remembered uses the default socket
+ * locations and the default display directory.
+ */
+void clawt_mount_use_config_sockets(ClawtConfig *config);
+
+/**
+ * clawt_mount_exposes_sockets:
+ * @path: a host path an operator asked to mount or bind
+ * @config: (nullable): the fleet configuration, or %NULL
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether @path is, or contains, the operator socket's directory, the
+ * agent-sockets directory, the link socket's directory, one of those
+ * socket files, or the display directory.
+ *
+ * The display directory is the parent of clawt_config_display_dir()
+ * (`<daemon.state_dir>/displays`). Each desktop's VNC password is a
+ * file under it. A mount of that directory, of any ancestor of it, or
+ * of a path inside it is refused. The path is taken from that helper,
+ * not from a fixed string.
+ *
+ * The path is canonicalised first: realpath() where something exists,
+ * the missing tail reattached, then `.` and `..` and trailing slashes
+ * collapsed. A symlink is followed. A sibling of the socket directory,
+ * and a directory under it that does not hold the sockets, is not a
+ * match. A path inside `agent-sockets/` is: every name there is an
+ * agent socket.
+ *
+ * @config %NULL uses the directories remembered by
+ * clawt_mount_use_config_sockets(), or the default locations when none
+ * have been remembered. The default runtime directory is taken from
+ * the `XDG_RUNTIME_DIR` environment variable when that is set. The
+ * default display directory is `~/.clawtilla/displays`, which is what
+ * clawt_config_display_dir() returns when `daemon.state_dir` is unset.
+ *
+ * Returns: %TRUE when the path must be refused. The error is set.
+ */
+gboolean clawt_mount_exposes_sockets(const gchar *path,
+                                     ClawtConfig *config,
+                                     GError     **error);
+
+/**
+ * clawt_mount_list_check_sockets:
+ * @mounts: (element-type ClawtMount) (nullable): mounts about to be applied
+ * @config: (nullable): the fleet configuration, or %NULL
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_mount_exposes_sockets() over a mount list. A volume or a tmpfs
+ * has no host path and is skipped. Stops at the first refusal.
+ *
+ * Returns: %TRUE when none of the mounts would expose a socket
+ */
+gboolean clawt_mount_list_check_sockets(GPtrArray   *mounts,
+                                        ClawtConfig *config,
+                                        GError     **error);
+
+/**
+ * clawt_mount_socket_exposure_warnings:
+ * @config: the fleet configuration
+ *
+ * One sentence per mount or runtime.confine_paths entry that would
+ * expose the daemon's sockets. Each sentence starts with the key:
+ * `defaults.mounts[N]`, `agents.<id>.computer.mounts[N]` or
+ * `agents.<id>.runtime.confine_paths[N]`. There is no team-level
+ * mounts key.
+ *
+ * Returns: (transfer full) (array zero-terminated=1) (nullable): the
+ *   sentences, or %NULL when there is nothing to say
+ */
+gchar **clawt_mount_socket_exposure_warnings(ClawtConfig *config);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtMount, clawt_mount_free)
 
 G_END_DECLS
