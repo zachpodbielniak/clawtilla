@@ -2433,18 +2433,23 @@ static void
 assert_supervise_refusal(
 	gint          status,
 	const gchar  *stdout_text,
+	const gchar  *stderr_text,
 	gboolean      command_ran
 ){
 	g_assert_true(WIFEXITED(status));
 	g_assert_cmpint(WEXITSTATUS(status), ==, 126);
-	g_assert_nonnull(stdout_text);
-	g_assert_nonnull(strstr(stdout_text,
-	                        "condition exec cannot supervise this command"));
+	g_assert_true(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, stdout_text, stderr_text));
+	g_assert_nonnull(stderr_text);
+	g_assert_true(g_str_has_suffix(
+		stderr_text,
+		"condition exec cannot supervise this command\n"));
 
 	if (command_ran)
 		g_assert_nonnull(strstr(stdout_text, "RAN"));
 	else
-		g_assert_null(strstr(stdout_text, "RAN"));
+		g_assert_null(strstr(stdout_text != NULL ? stdout_text : "",
+		                     "RAN"));
 }
 
 /*
@@ -2487,7 +2492,7 @@ test_fallback_prctl_failure_is_refused(void)
 		return;
 	}
 
-	assert_supervise_refusal(status, stdout_text, FALSE);
+	assert_supervise_refusal(status, stdout_text, stderr_text, FALSE);
 	g_free(stdout_text);
 	g_free(stderr_text);
 }
@@ -2537,7 +2542,7 @@ test_fallback_subreaper_lie_is_refused(void)
 		return;
 	}
 
-	assert_supervise_refusal(status, stdout_text, FALSE);
+	assert_supervise_refusal(status, stdout_text, stderr_text, FALSE);
 	g_free(stdout_text);
 	g_free(stderr_text);
 }
@@ -2577,7 +2582,7 @@ test_fallback_fake_proc_is_refused(void)
 		return;
 	}
 
-	assert_supervise_refusal(status, stdout_text, FALSE);
+	assert_supervise_refusal(status, stdout_text, stderr_text, FALSE);
 	g_free(stdout_text);
 	g_free(stderr_text);
 }
@@ -2617,7 +2622,7 @@ test_fallback_listdir_failure_is_refused(void)
 		return;
 	}
 
-	assert_supervise_refusal(status, stdout_text, TRUE);
+	assert_supervise_refusal(status, stdout_text, stderr_text, TRUE);
 	g_free(stdout_text);
 	g_free(stderr_text);
 }
@@ -2864,10 +2869,100 @@ test_pidns_setup_failure_is_refused(void)
 	g_assert_no_error(error);
 	g_assert_true(WIFEXITED(status));
 	g_assert_cmpint(WEXITSTATUS(status), ==, 126);
+	g_assert_true(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, stdout_text, stderr_text));
+	g_assert_nonnull(stderr_text);
+	g_assert_true(g_str_has_suffix(
+		stderr_text,
+		"condition exec cannot enter a pid namespace\n"));
+	g_assert_null(strstr(stdout_text != NULL ? stdout_text : "", "RAN"));
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
+/*
+ * 126 is the supervisor only when the sentence is the last line of
+ * stderr.  stdout is ignored, including a sentence that is the whole
+ * of it or sitting in the middle of it.
+ */
+static void
+test_supervise_sentence_is_stderr_last_line(void)
+{
+	const gchar *supervise =
+		"condition exec cannot supervise this command";
+	const gchar *pidns =
+		"condition exec cannot enter a pid namespace";
+	gchar *middle;
+	gchar *last;
+	gchar *more;
+	gchar *prefixed;
+
+	middle = g_strdup_printf("before\n%s\nafter\n", supervise);
+	last = g_strdup_printf("before\n%s\n", supervise);
+	more = g_strdup_printf("%s\nmore\n", supervise);
+	prefixed = g_strdup_printf("note %s\n", supervise);
+
+	g_assert_true(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, middle, last));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, supervise, ""));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, last, ""));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, "", more));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, "", prefixed));
+	g_assert_true(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, middle, pidns));
+	g_assert_true(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, "", supervise));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		0, "", supervise));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, supervise, NULL));
+
+	g_free(middle);
+	g_free(last);
+	g_free(more);
+	g_free(prefixed);
+}
+
+/*
+ * A command that prints the sentence and then exits 126 is a plain
+ * 126.  The sentence is in the middle of stdout, and stderr does not
+ * end with it, because the supervisor did not refuse.
+ */
+static void
+test_command_126_quoting_the_sentence_stays_126(void)
+{
+	const gchar *command[] = {
+		"bash", "-c",
+		"echo 'condition exec cannot supervise this command'; "
+		"echo tail; exit 126",
+		NULL
+	};
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	if (!have_program("python3") || !have_program("bash")) {
+		g_test_skip("python3 or bash is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, NULL, NULL,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 126);
 	g_assert_nonnull(stdout_text);
 	g_assert_nonnull(strstr(stdout_text,
-	                        "condition exec cannot enter a pid namespace"));
-	g_assert_null(strstr(stdout_text, "RAN"));
+	                        "condition exec cannot supervise this command"));
+	g_assert_true(g_str_has_suffix(stdout_text, "tail\n"));
+	g_assert_false(clawt_daemon_condition_exec_is_supervise_refusal(
+		126, stdout_text, stderr_text));
 	g_free(stdout_text);
 	g_free(stderr_text);
 }
@@ -3639,6 +3734,10 @@ main(
 	                test_fallback_fake_proc_is_refused);
 	g_test_add_func("/condition-daemon/fallback-listdir-refused",
 	                test_fallback_listdir_failure_is_refused);
+	g_test_add_func("/condition-daemon/supervise-sentence-last-line",
+	                test_supervise_sentence_is_stderr_last_line);
+	g_test_add_func("/condition-daemon/command-126-quotes-sentence",
+	                test_command_126_quoting_the_sentence_stays_126);
 	g_test_add_func("/condition-daemon/pidns-proc-names-the-leaf",
 	                test_pidns_proc_names_the_leaf);
 	g_test_add_func("/condition-daemon/direct-unshare-falls-through",

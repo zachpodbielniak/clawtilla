@@ -266,19 +266,27 @@ scans =/proc= by PPid, TERM then SIGKILL, until two scans in a row see
 an empty subtree, for at most 1.2 seconds and 30 passes. A fork after
 that second empty scan escapes. If the bound expires with someone still
 alive, the exit is 124, not the command's 0. If the fallback cannot
-supervise, the exit is 126 and stdout is "condition exec cannot
-supervise this command", which is ERROR, not a success and not a
-timeout. That is a prctl that did not stick, including a set that
-returns 0 while PR_GET_CHILD_SUBREAPER does not read 1, a /proc that
-is not procfs, or a scan that could not list /proc. An empty scan is not
+supervise, the exit is 126 and the last line of stderr is "condition
+exec cannot supervise this command", which is ERROR, not a success
+and not a timeout. The sentence is stderr, not stdout. The computer
+keeps the first 256 KiB of a stream and drops the tail, so a sentence
+written after the command on stdout is the part that is cut, and a
+bare 126 then matches an expected exit of 126. The command stderr is
+discarded, so the sentence stays the last line. A 126 whose stdout
+quotes the sentence, or whose stderr has it anywhere but the last
+line, stays the command status. That is a prctl that did not stick,
+including a set that returns 0 while PR_GET_CHILD_SUBREAPER does not
+read 1, a /proc that is not procfs, or a scan that could not list
+/proc. An empty scan is not
 trusted in those cases. On the fallback path the leaf parent is the
 supervisor. =kill -9 $PPID= kills that supervisor, and a =setsid= child
 that had not been reaped yet keeps running past the deadline. There is
 no privilege gain: the leaf can already signal its parent. The
 pid-namespace path does not have this hole, because killing pid 1 kills
 the namespace. If the user namespace is entered and the maps, the uid
-check or the pid namespace then fail, the exit is 126 and stdout is
-"condition exec cannot enter a pid namespace", the same kind of ERROR.
+check or the pid namespace then fail, the exit is 126 and the last
+line of stderr is "condition exec cannot enter a pid namespace", the
+same kind of ERROR.
 A check that never ran is not reported as the command status.
 
 The command's own status still comes back on a normal return, and only

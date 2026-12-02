@@ -1621,13 +1621,20 @@ exit is 124, not the command's 0.  The fallback fails closed.  ~prctl~ 36 has to
 leaves the attribute unset is the same refusal.  ~/proc~ has to be
 procfs before a scan is trusted.
 A listdir error is not an empty tree.  When the fallback cannot
-supervise it exits 126 and prints "condition exec cannot supervise
-this command", and the daemon reports that sentence as ERROR.  The
-status is not 0 and it is not 124.  If the user namespace is entered
-and the maps, the uid check or the pid namespace then fail, the exit
-is 126 and stdout is "condition exec cannot enter a pid namespace".
+supervise it exits 126 and the last line of stderr is "condition exec
+cannot supervise this command", and the daemon reports that sentence
+as ERROR.  The sentence is stderr, not stdout.  The computer keeps
+the first 256 KiB of a stream and drops the tail, so a sentence
+written after the command on stdout is the part that is cut, and a
+bare 126 then matches an expected exit of 126.  The command stderr
+is discarded, so the sentence stays the last line.  A 126 whose
+stdout quotes the sentence, or whose stderr has it anywhere but the
+last line, stays the command status.  The status is not 0 and it is
+not 124.  If the user namespace is entered and the maps, the uid
+check or the pid namespace then fail, the exit is 126 and the last
+line of stderr is "condition exec cannot enter a pid namespace".
 The daemon reports that sentence as ERROR too.  A bare 126, with no
-sentence, is the command's own status.
+sentence, is the command status.
 
 The deadline path exits 124.  A normal return exits with the command's
 status only when the subtree is clear.  The daemon waits ~N + 12~

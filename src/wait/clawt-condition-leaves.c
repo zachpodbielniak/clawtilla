@@ -252,16 +252,22 @@ valid_crispy(
  * leaves the attribute unset is the same refusal.  /proc has to be
  * procfs (statfs magic PROC_SUPER_MAGIC, and /proc/self/stat names
  * this pid) before a scan is trusted.  A listdir error is not an empty
- * tree.  When the fallback cannot supervise it exits 126 and prints
- * "condition exec cannot supervise this command".  The daemon maps
- * that sentence to ERROR.  The status is not 0 and it is not 124.
+ * tree.  When the fallback cannot supervise it exits 126 and the last
+ * line of stderr is "condition exec cannot supervise this command".
+ * The daemon maps that sentence to ERROR only when it is the last
+ * line.  The status is not 0 and it is not 124.  The sentence is
+ * stderr, not stdout: the computer keeps the first 256 KiB of a
+ * stream and drops the tail, so a sentence written after the command
+ * on stdout is the part that is cut, and a bare 126 then looks like
+ * the command.  The command stderr is discarded, so the sentence
+ * stays the last line of the stream the daemon reads.
  *
  * The user-namespace setup used to os._exit(126) with an empty
  * stdout when the maps, the uid check or NEWPID failed after the
  * user namespace was entered.  A check that never ran then looked
- * like the command's own status.  That path prints "condition exec
- * cannot enter a pid namespace" and exits 126, and the daemon maps
- * that sentence to ERROR as well.
+ * like the command status.  That path writes "condition exec
+ * cannot enter a pid namespace" as the last line of stderr and exits
+ * 126, and the daemon maps that sentence to ERROR as well.
  */
 const gchar *
 clawt_condition_reap_script(void)
@@ -308,6 +314,7 @@ clawt_condition_reap_script(void)
 		"reaped = False\n"
 		"signaled = False\n"
 		"child_status = None\n"
+		"marker_fd = 2\n"
 		"\n"
 		"\n"
 		"def env_on(name):\n"
@@ -317,12 +324,35 @@ clawt_condition_reap_script(void)
 		"\n"
 		"\n"
 		"def refuse(sentence):\n"
+		"    # stderr, and last. The computer keeps the first 256 KiB of\n"
+		"    # a stream and drops the tail, so a sentence after the\n"
+		"    # command on stdout is the part that is cut. The command\n"
+		"    # stderr is discarded, so this line stays at the end.\n"
 		"    try:\n"
-		"        sys.stdout.write(sentence + \"\\n\")\n"
-		"        sys.stdout.flush()\n"
+		"        os.write(marker_fd, (sentence + \"\\n\").encode())\n"
 		"    except OSError:\n"
 		"        pass\n"
 		"    os._exit(126)\n"
+		"\n"
+		"\n"
+		"def silence_command_stderr():\n"
+		"    # The command must not write the marker stream. A large\n"
+		"    # stderr would push the sentence past the prefix the\n"
+		"    # computer keeps.\n"
+		"    try:\n"
+		"        if marker_fd != 2:\n"
+		"            os.close(marker_fd)\n"
+		"    except OSError:\n"
+		"        pass\n"
+		"    try:\n"
+		"        null = os.open(\"/dev/null\", os.O_WRONLY)\n"
+		"    except OSError:\n"
+		"        return\n"
+		"    try:\n"
+		"        os.dup2(null, 2)\n"
+		"    finally:\n"
+		"        if null != 2:\n"
+		"            os.close(null)\n"
 		"\n"
 		"\n"
 		"def proc_is_real():\n"
@@ -786,6 +816,7 @@ clawt_condition_reap_script(void)
 		"        os._exit(1)\n"
 		"    if command == 0:\n"
 		"        signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+		"        silence_command_stderr()\n"
 		"        try:\n"
 		"            os.execvp(sys.argv[1], sys.argv[1:])\n"
 		"        except OSError:\n"
@@ -806,7 +837,13 @@ clawt_condition_reap_script(void)
 		"\n"
 		"\n"
 		"def main():\n"
-		"    global child, reaped, signaled, child_status\n"
+		"    global marker_fd, child, reaped, signaled, child_status\n"
+		"    # Dup before any refuse. The command child closes this and\n"
+		"    # points its own fd 2 at /dev/null.\n"
+		"    try:\n"
+		"        marker_fd = os.dup(2)\n"
+		"    except OSError:\n"
+		"        marker_fd = 2\n"
 		"    enable_pidns()\n"
 		"    if not pidns:\n"
 		"        # Fail closed before the command. A refused prctl lets a\n"
@@ -845,6 +882,7 @@ clawt_condition_reap_script(void)
 		"                write_text(cgroup_path + \"/cgroup.procs\", \"0\")\n"
 		"            except OSError:\n"
 		"                pass\n"
+		"        silence_command_stderr()\n"
 		"        try:\n"
 		"            os.execvp(sys.argv[1], sys.argv[1:])\n"
 		"        except OSError:\n"

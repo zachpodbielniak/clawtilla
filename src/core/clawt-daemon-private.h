@@ -2478,6 +2478,21 @@ gchar *clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id);
 void clawt_daemon_condition_exec_test_reset_timeout(void);
 guint clawt_daemon_condition_exec_test_last_timeout(void);
 /*
+ * TRUE when a condition exec of @status is the supervisor refusing to
+ * watch the command.  The sentence has to be the last line of
+ * @stderr_text.  @stdout_text is ignored: a command that quotes the
+ * sentence and exits 126 is the command's own status.  The supervisor
+ * writes the sentence on stderr, and discards the command's stderr,
+ * because the computer keeps the first 256 KiB of a stream and drops
+ * the tail.  A sentence written after the command on stdout is the
+ * part that cut removes, and a bare 126 then matches an expected exit
+ * of 126.
+ */
+gboolean clawt_daemon_condition_exec_is_supervise_refusal(
+	gint         status,
+	const gchar *stdout_text,
+	const gchar *stderr_text);
+/*
  * The argv a command, script_file or git leaf runs on @computer:
  * wrapped in `timeout --kill-after=2 N bash -c SUPERVISOR bash` on a
  * container or a distrobox, whose exec runs to completion, and as it

@@ -26,6 +26,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "core/clawt-daemon.h"
@@ -279,6 +280,75 @@ clawt_daemon_condition_exec_argv(
 }
 
 /*
+ * The last line of @text, ignoring trailing newlines, is exactly
+ * @sentence.  A sentence earlier in the stream, or a prefix on the
+ * same line, does not match.  The computer keeps the first 256 KiB of
+ * a stream and drops the tail, so this is only meaningful for a stream
+ * the command itself did not fill.
+ */
+static gboolean
+last_line_is(
+	const gchar *text,
+	const gchar *sentence
+){
+	gsize sentence_len;
+	const gchar *end;
+	const gchar *line;
+
+	if (text == NULL || sentence == NULL || sentence[0] == '\0')
+		return FALSE;
+
+	end = text + strlen(text);
+
+	while (end > text && end[-1] == '\n')
+		end--;
+
+	sentence_len = strlen(sentence);
+
+	if ((gsize)(end - text) < sentence_len)
+		return FALSE;
+
+	line = end - sentence_len;
+
+	if (strncmp(line, sentence, sentence_len) != 0)
+		return FALSE;
+
+	if (line != text && line[-1] != '\n')
+		return FALSE;
+
+	return TRUE;
+}
+
+gboolean
+clawt_daemon_condition_exec_is_supervise_refusal(
+	gint         status,
+	const gchar *stdout_text,
+	const gchar *stderr_text
+){
+	/*
+	 * stdout is ignored.  A command that quotes the sentence and
+	 * exits 126 is the command's own status.  The supervisor writes
+	 * the sentence as the last line of stderr, after discarding the
+	 * command's stderr, because a sentence after the command on
+	 * stdout is the part the 256 KiB prefix-keep cuts off.
+	 */
+	(void)stdout_text;
+
+	if (status != 126 || stderr_text == NULL)
+		return FALSE;
+
+	if (last_line_is(stderr_text,
+	                 "condition exec cannot supervise this command"))
+		return TRUE;
+
+	if (last_line_is(stderr_text,
+	                 "condition exec cannot enter a pid namespace"))
+		return TRUE;
+
+	return FALSE;
+}
+
+/*
  * Runs argv on that agent's computer and nowhere else.  A missing
  * computer or an exec that never started is FALSE, which a command
  * leaf turns into ERROR.  A command that ran is TRUE at any exit, except
@@ -342,15 +412,16 @@ run_on_computer(
 	/*
 	 * The supervisor refuses before it can watch the command, the
 	 * fallback scan cannot be trusted, or the user-namespace setup
-	 * failed after it was entered.  The sentence is the script's, so
-	 * a command that merely exits 126 or 127 is not this case.
-	 * Crispy's own "not installed" 127 has different text and is left
-	 * for the crispy leaf.
+	 * failed after it was entered.  126 is that refusal only when
+	 * the sentence is the last line of stderr.  A command that
+	 * quotes the sentence and exits 126 is not this case.  127 is
+	 * the missing-python3 sentence on stdout; crispy's own "not
+	 * installed" 127 has different text and is left for that leaf.
 	 */
-	if (status == 126 || status == 127) {
+	if (status == 127) {
 		const gchar *text = clawt_exec_result_get_stdout(result);
 
-		if (status == 127 && text != NULL &&
+		if (text != NULL &&
 		    g_strstr_len(text, -1,
 		                 "python3 is not installed on this computer")
 		    != NULL) {
@@ -358,24 +429,24 @@ run_on_computer(
 			                    "python3 is not installed on this computer");
 			return FALSE;
 		}
+	}
 
-		if (status == 126 && text != NULL &&
-		    g_strstr_len(text, -1,
-		                 "condition exec cannot supervise this command")
-		    != NULL) {
-			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			                    "condition exec cannot supervise this command");
-			return FALSE;
-		}
+	if (clawt_daemon_condition_exec_is_supervise_refusal(
+		status,
+		clawt_exec_result_get_stdout(result),
+		clawt_exec_result_get_stderr(result))) {
+		const gchar *err = clawt_exec_result_get_stderr(result);
 
-		if (status == 126 && text != NULL &&
-		    g_strstr_len(text, -1,
-		                 "condition exec cannot enter a pid namespace")
-		    != NULL) {
+		if (last_line_is(err,
+		                 "condition exec cannot enter a pid namespace")) {
 			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 			                    "condition exec cannot enter a pid namespace");
 			return FALSE;
 		}
+
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "condition exec cannot supervise this command");
+		return FALSE;
 	}
 
 	/*
