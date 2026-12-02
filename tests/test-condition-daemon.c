@@ -2881,6 +2881,30 @@ test_pidns_setup_failure_is_refused(void)
 }
 
 /*
+ * enter_private_mount_ns() runs only after NEWPID has succeeded.  A
+ * private mount that cannot be made is the pid-namespace refusal.
+ */
+static void
+test_private_mount_failure_uses_pidns_sentence(void)
+{
+	const gchar *script;
+	const gchar *fn;
+	const gchar *end;
+	const gchar *refuse_at;
+
+	script = clawt_condition_reap_script();
+	fn = strstr(script, "def enter_private_mount_ns():");
+	g_assert_nonnull(fn);
+	end = strstr(fn, "\ndef ");
+	g_assert_nonnull(end);
+	refuse_at = g_strstr_len(fn, (gssize)(end - fn), "refuse(");
+	g_assert_nonnull(refuse_at);
+	g_assert_true(g_str_has_prefix(refuse_at, "refuse(PIDNS_SENTENCE)"));
+	g_assert_null(g_strstr_len(fn, (gssize)(end - fn),
+	                           "SUPERVISE_SENTENCE"));
+}
+
+/*
  * 126 is the supervisor only when the sentence is the last line of
  * stderr.  stdout is ignored, including a sentence that is the whole
  * of it or sitting in the middle of it.
@@ -3746,6 +3770,8 @@ main(
 	                test_proc_mount_failure_stays_supervised);
 	g_test_add_func("/condition-daemon/pidns-setup-refused",
 	                test_pidns_setup_failure_is_refused);
+	g_test_add_func("/condition-daemon/private-mount-pidns-sentence",
+	                test_private_mount_failure_uses_pidns_sentence);
 	g_test_add_func("/condition-daemon/reap-cgroup-under-supervisor",
 	                test_reap_cgroup_sits_under_the_supervisor);
 	g_test_add_func("/condition-daemon/url-body-cap",
