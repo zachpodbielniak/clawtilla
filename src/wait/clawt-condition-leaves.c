@@ -200,11 +200,16 @@ valid_crispy(
  * the kill does not take the supervisor down with the command.
  *
  * Otherwise a child subreaper (prctl 36) and a scan of /proc by PPid
- * in /proc/PID/status, not /proc/PID/stat.  TERM, then SIGKILL, repeated
- * until two scans in a row see an empty subtree, bounded by 1.2 seconds
- * and 30 passes.  A fork after that second empty scan escapes: the
- * supervisor exits and does not look again.  Pids are signalled, never
- * the group: this process and timeout share the group.
+ * in /proc/PID/status, not /proc/PID/stat.  An orphan the leaf leaves
+ * is reparented here and, once it has exited, is a zombie until this
+ * process waits for it.  Every scan drains waitpid(-1, WNOHANG) first,
+ * and the direct child status is kept if that wait reaps it, so a
+ * background helper that has already exited is not a false timeout.
+ * TERM, then SIGKILL, repeated until two scans in a row see an empty
+ * subtree, bounded by 1.2 seconds and 30 passes.  A fork after that
+ * second empty scan escapes: the supervisor exits and does not look
+ * again.  Pids are signalled, never the group: this process and
+ * timeout share the group.
  *
  * The deadline path exits 124.  A normal return exits with the
  * command's status only when the subtree is clear.  If the scan bound
@@ -236,6 +241,7 @@ clawt_condition_reap_script(void)
 		"child = 0\n"
 		"reaped = False\n"
 		"signaled = False\n"
+		"child_status = None\n"
 		"\n"
 		"\n"
 		"def write_text(path, text):\n"
@@ -334,6 +340,28 @@ clawt_condition_reap_script(void)
 		"    return True\n"
 		"\n"
 		"\n"
+		"def drain_zombies():\n"
+		"    # Orphans a leaf leaves behind are reparented here, because\n"
+		"    # this process is the subreaper, and only the direct child is\n"
+		"    # waited for above. A zombie still has a /proc entry, so a\n"
+		"    # scan would count it and the two empty passes would never\n"
+		"    # come. Drain every exited child first. The direct child\n"
+		"    # status is kept when this wait reaps it.\n"
+		"    global reaped, child_status\n"
+		"    while True:\n"
+		"        try:\n"
+		"            wpid, st = os.waitpid(-1, os.WNOHANG)\n"
+		"        except InterruptedError:\n"
+		"            continue\n"
+		"        except OSError:\n"
+		"            return\n"
+		"        if wpid == 0:\n"
+		"            return\n"
+		"        if child > 0 and wpid == child:\n"
+		"            reaped = True\n"
+		"            child_status = st\n"
+		"\n"
+		"\n"
 		"def read_ppid(pid):\n"
 		"    try:\n"
 		"        handle = open(\"/proc/%d/status\" % pid)\n"
@@ -364,6 +392,7 @@ clawt_condition_reap_script(void)
 		"\n"
 		"\n"
 		"def descendants(root):\n"
+		"    drain_zombies()\n"
 		"    try:\n"
 		"        names = os.listdir(\"/proc\")\n"
 		"    except OSError:\n"
@@ -494,7 +523,7 @@ clawt_condition_reap_script(void)
 		"\n"
 		"\n"
 		"def main():\n"
-		"    global child, reaped, signaled\n"
+		"    global child, reaped, signaled, child_status\n"
 		"    enable_pidns()\n"
 		"    if not pidns:\n"
 		"        libc.prctl(PR_SET_CHILD_SUBREAPER, 1)\n"
@@ -525,7 +554,13 @@ clawt_condition_reap_script(void)
 		"            break\n"
 		"        except InterruptedError:\n"
 		"            continue\n"
+		"        except OSError:\n"
+		"            if child_status is None:\n"
+		"                os._exit(1)\n"
+		"            st = child_status\n"
+		"            break\n"
 		"    reaped = True\n"
+		"    child_status = st\n"
 		"    if signaled:\n"
 		"        os._exit(124)\n"
 		"    cleared = True\n"

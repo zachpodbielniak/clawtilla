@@ -19,10 +19,17 @@
 
 #include <glib/gstdio.h>
 #include <libsoup/soup.h>
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <string.h>
-#include <sys/wait.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -2175,6 +2182,191 @@ test_the_leaf_keeps_the_daemon_uid_and_gid(void)
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * The supervisor, the way the daemon starts it: bash -c SCRIPT bash
+ * COMMAND...  @setup runs in the child before exec.  @extra_env is
+ * NAME=VALUE entries added to this process environment.  Status is the
+ * raw wait status.  The caller frees the two output strings.
+ */
+static gboolean
+run_supervisor(
+	const gchar *const    *command,
+	const gchar *const    *extra_env,
+	GSpawnChildSetupFunc   setup,
+	gint                  *out_status,
+	gchar                **out_stdout,
+	gchar                **out_stderr,
+	GError               **error
+){
+	const gchar *script;
+	g_autoptr(GPtrArray) argv = NULL;
+	gchar **env = NULL;
+	gint status = 0;
+	guint i;
+	gboolean ok;
+
+	if (out_status != NULL)
+		*out_status = -1;
+
+	if (out_stdout != NULL)
+		*out_stdout = NULL;
+
+	if (out_stderr != NULL)
+		*out_stderr = NULL;
+
+	script = clawt_condition_reap_script();
+	argv = g_ptr_array_new();
+	g_ptr_array_add(argv, (gpointer)"/usr/bin/bash");
+	g_ptr_array_add(argv, (gpointer)"-c");
+	g_ptr_array_add(argv, (gpointer)script);
+	g_ptr_array_add(argv, (gpointer)"bash");
+
+	for (i = 0; command != NULL && command[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)command[i]);
+
+	g_ptr_array_add(argv, NULL);
+
+	env = g_get_environ();
+
+	for (i = 0; extra_env != NULL && extra_env[i] != NULL; i++) {
+		gchar *equals = strchr(extra_env[i], '=');
+		g_autofree gchar *name = NULL;
+
+		if (equals == NULL)
+			continue;
+
+		name = g_strndup(extra_env[i], (gsize)(equals - extra_env[i]));
+		env = g_environ_setenv(env, name, equals + 1, TRUE);
+	}
+
+	ok = g_spawn_sync(NULL, (gchar **)argv->pdata, env, 0, setup, NULL,
+	                  out_stdout, out_stderr, &status, error);
+	g_strfreev(env);
+
+	if (!ok)
+		return FALSE;
+
+	if (out_status != NULL)
+		*out_status = status;
+
+	return TRUE;
+}
+
+/* Refuse unshare(2).  The pid namespace path stays closed. */
+static void
+supervisor_block_unshare(
+	gpointer user_data
+){
+	struct sock_filter filter[4];
+	struct sock_fprog prog;
+
+	(void)user_data;
+
+	filter[0].code = BPF_LD | BPF_W | BPF_ABS;
+	filter[0].jt = 0;
+	filter[0].jf = 0;
+	filter[0].k = 0;
+	filter[1].code = BPF_JMP | BPF_JEQ | BPF_K;
+	filter[1].jt = 0;
+	filter[1].jf = 1;
+	filter[1].k = SYS_unshare;
+	filter[2].code = BPF_RET | BPF_K;
+	filter[2].jt = 0;
+	filter[2].jf = 0;
+	filter[2].k = SECCOMP_RET_ERRNO | EPERM;
+	filter[3].code = BPF_RET | BPF_K;
+	filter[3].jt = 0;
+	filter[3].jf = 0;
+	filter[3].k = SECCOMP_RET_ALLOW;
+	prog.len = 4;
+	prog.filter = filter;
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+		_exit(96);
+
+	if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+		_exit(96);
+}
+
+/*
+ * The fallback, not the pid namespace.  unshare is refused, so a
+ * backgrounded helper is reparented to the subreaper.  One that has
+ * already exited is a zombie with this process as its parent.  The
+ * leaf status has to come back unchanged, and a helper that is still
+ * running has to be gone.
+ */
+static void
+test_fallback_keeps_a_background_helper_status(void)
+{
+	const gchar *exited[] = {
+		"bash", "-c", "(true &); exit 3", NULL
+	};
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *live = NULL;
+	const gchar *live_argv[4];
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+	gboolean alive;
+	gint64 until;
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(exited, NULL, supervisor_block_unshare,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+
+	if (WEXITSTATUS(status) == 96) {
+		g_test_skip("seccomp filter could not be installed");
+		g_free(stdout_text);
+		g_free(stderr_text);
+		return;
+	}
+
+	g_assert_cmpint(WEXITSTATUS(status), ==, 3);
+	g_free(stdout_text);
+	g_free(stderr_text);
+	stdout_text = NULL;
+	stderr_text = NULL;
+
+	marker = g_strdup_printf("clawt83z%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	live = g_strdup_printf("sleep %s >/dev/null 2>&1 & exit 0", marker);
+	live_argv[0] = "bash";
+	live_argv[1] = "-c";
+	live_argv[2] = live;
+	live_argv[3] = NULL;
+	status = 0;
+	g_assert_true(run_supervisor(live_argv, NULL, supervisor_block_unshare,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+
+	until = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
+
+	while (process_with(marker) && g_get_monotonic_time() < until)
+		g_usleep(20 * 1000);
+
+	alive = process_with(marker);
+
+	if (alive)
+		kill_marked(marker);
+
+	g_free(stdout_text);
+	g_free(stderr_text);
+
+	if (alive)
+		g_error("SURVIVED fallback marker %s", marker);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -2911,6 +3103,8 @@ main(
 	                test_missing_python3_is_refused);
 	g_test_add_func("/condition-daemon/leaf-keeps-daemon-uid",
 	                test_the_leaf_keeps_the_daemon_uid_and_gid);
+	g_test_add_func("/condition-daemon/fallback-background-status",
+	                test_fallback_keeps_a_background_helper_status);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",
