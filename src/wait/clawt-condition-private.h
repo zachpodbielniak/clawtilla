@@ -80,10 +80,13 @@ guint clawt_condition_count_exec_leaves(ClawtCondition *self);
 guint clawt_condition_count_process_leaves(ClawtCondition *self);
 
 /*
- * The shell under timeout --kill-after for a command, script_file, git
- * or crispy leaf.  It becomes a child subreaper and, on the deadline's
- * TERM or after the argv returns, SIGKILLs every descendant.  One
- * script: the pod wrap and crispy both run it, so the two cannot drift.
+ * The supervisor under timeout --kill-after for a command, script_file,
+ * git or crispy leaf.  It enters a new pid namespace when this process
+ * can make one, and the kernel kills that namespace when its pid 1
+ * exits.  Otherwise it is a child subreaper and SIGKILLs every
+ * descendant, bounded.  Without python3 the script exits 127 and names
+ * it.  One script: the pod wrap and crispy both run it, so the two
+ * cannot drift.
  */
 const gchar *clawt_condition_reap_script(void);
 

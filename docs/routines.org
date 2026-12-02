@@ -219,25 +219,38 @@ command and the bridge thread that asked for it would go on past the
 check. =timeout= signals its own process group only when that deadline
 fires. A same-group TERM misses a =setsid= child, a child that ignores
 TERM, and an argv that is itself =timeout= (that inner timeout puts its
-command in a new group). SUPERVISOR is a child subreaper. It runs the
-argv in the background and waits, so the deadline's TERM runs its trap
-instead of being deferred, and it SIGKILLs every descendant then and
-again when the argv returns. The command's own status still comes back
-on a normal return. The daemon waits =N + 12= seconds as a backstop.
-An exit of 124 or 137 there is ERROR, "ran past its timeout and was
-killed", so a command that exits 124 of its own accord reads the same
-on those computers. Crispy builds the same supervisor into its own
-=timeout --kill-after= and says it is already wrapped, so that timeout
-is not doubled. Other computers run the argv as it stands and stop it
-at the deadline themselves. On a host, and on a display because its
-exec is the host's, that stop is the process group; what it reaches and
-what it does not is in
-[[file:computers.org::#host-exec-timeout][computers.org]]. A process
-that daemonises out of the descendant tree is not reached: a double-fork
-reparented to init because the subreaper was not set (=python3=
-missing, or =prctl= failed), or a process that moved into a pid
-namespace the walk cannot see. That limit is stated again in
-[[file:security.org][security.org]].
+command in a new group). SUPERVISOR requires =python3=. Without it the
+leaf is ERROR, "python3 is not installed on this computer", and the
+command is not started. The shell fallback is gone.
+
+SUPERVISOR enters a new pid namespace when the kernel allows it. A
+default rootless podman agent container and a default distrobox both
+refuse plain =unshare --pid= (EPERM, no CAP_SYS_ADMIN). Both allow a
+user namespace that maps this uid, then a pid namespace. The command's
+reaper is pid 1 of that namespace. When pid 1 exits the kernel SIGKILLs
+every process in it, so a fork during teardown does not survive. The
+user-namespace path drops supplementary groups, and a capability that
+has to hold in the parent user namespace does not hold inside. A child
+cgroup and ~cgroup.kill~ is the next choice, and neither default can
+use it: the container's cgroup2 mount is read-only, and a distrobox
+user cannot create a child cgroup. If neither namespace nor cgroup is
+available, SUPERVISOR is a child subreaper and scans =/proc= by PPid,
+TERM then SIGKILL, until two scans in a row see an empty subtree, for
+at most 1.2 seconds and 30 passes. A fork after that second empty scan
+escapes. If the bound expires with someone still alive, the exit is
+124, not the command's 0.
+
+The command's own status still comes back on a normal return, and only
+when the subtree is clear. The daemon waits =N + 12= seconds as a
+backstop. An exit of 124 or 137 there is ERROR, "ran past its timeout
+and was killed", so a command that exits 124 of its own accord reads
+the same on those computers. Crispy builds the same supervisor into its
+own =timeout --kill-after= and says it is already wrapped, so that
+timeout is not doubled. Other computers run the argv as it stands and
+stop it at the deadline themselves. On a host, and on a display because
+its exec is the host's, that stop is the process group; what it reaches
+and what it does not is in
+[[file:computers.org::#host-exec-timeout][computers.org]].
 
 | kind | Holds when |
 |------+------------|
@@ -302,9 +315,12 @@ container's or a distrobox's exec is a call that runs to completion, and
 the daemon's deadline only stops waiting for it; without =timeout= a
 snippet that loops would go on running in the container, and go on
 holding the thread that asked, for ever. =timeout= sends TERM to its
-process group at =N= seconds. SUPERVISOR is the same child-subreaper
-script a command leaf uses: it SIGKILLs every descendant on that TERM
-and again when the snippet returns, which a group signal does not.
+process group at =N= seconds. SUPERVISOR is the same script a command
+leaf uses. It enters a pid namespace when it can, so the kernel kills
+every descendant when that pid 1 exits, and otherwise SIGKILLs every
+descendant on that TERM and again when the snippet returns. A group
+signal does not reach a =setsid= child. Without =python3= the script
+exits 127 and names it, which is ERROR, not a missing =crispy=.
 The daemon's own deadline is =N + 12= seconds, a backstop. =--inline=CODE=
 is one argument and =--= ends crispy's options, so no snippet, argument
 or path that starts with =-= is read as a crispy flag. =--no-config=
@@ -313,8 +329,10 @@ keeps the check independent of the computer's crispy config.
 Inline, crispy passes the arguments alone: =argv[0]= is the first of
 =args=, and =argc= counts them. A file gets its path as =argv[0]=.
 
-ERROR, never FALSE: a computer from the ERROR rows above; =crispy= or
-=timeout= not installed (exit 127); a snippet that does not compile or
+ERROR, never FALSE: a computer from the ERROR rows above; =python3=
+not installed (the supervisor's exit 127, "python3 is not installed on
+this computer"); =crispy= or =timeout= not installed (any other exit
+127); a snippet that does not compile or
 returns non-zero (crispy exits with =main()='s value and with 1 for its
 own failures, so the two cannot be told apart); the timeout (124, or 137
 after the KILL); and a last line that is neither =true= nor =false=.

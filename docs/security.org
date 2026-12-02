@@ -1550,23 +1550,52 @@ signals its own group, and only when its deadline fires.  A same-group
 TERM is not enough: a ~setsid~ child has left the group, a child can
 ignore TERM, and an argv that is itself ~timeout~ puts its command in
 a new group the outer kill never sees.  SUPERVISOR is one script,
-shared with the crispy leaf.  The shell execs ~python3~, and that
-process calls ~prctl~ 36 (~PR_SET_CHILD_SUBREAPER~) on itself and stays
-the supervisor.  A helper that calls ~prctl~ and exits does not make
-the shell a subreaper.  It then forks the argv and waits, so a
-deadline's TERM is not deferred until that argv exits.  On that TERM, and again after the argv returns, it
-walks ~/proc~ by parent (PPid in ~/proc/PID/status~, not ~/proc/PID/stat~)
-and signals every descendant: TERM, a fifth of a second, then SIGKILL.
-It signals pids, not the group: this shell and ~timeout~ share the
-group, and a group kill would kill both.  The daemon waits ~N + 12~
+shared with the crispy leaf.  It requires ~python3~.  Without it the
+script prints "python3 is not installed on this computer" and exits
+127, and the daemon reports that sentence as ERROR.  The old shell
+fallback is gone: a shell cannot call ~prctl~ on itself, and any
+~setsid~ child then survives.
+
+The shell execs ~python3~, and that process stays the supervisor.  It
+tries the strongest teardown this process can actually use.
+
+A new pid namespace, when the kernel allows one.  ~unshare(CLONE_NEWPID)~
+alone needs ~CAP_SYS_ADMIN~ and fails with EPERM in a default rootless
+podman agent container and in a default distrobox (rootless
+~--privileged~ still has no ~CAP_SYS_ADMIN~ for ~CLONE_NEWPID~, and
+distrobox also passes ~--pid host~).  A user namespace first, mapping
+only this uid and gid, then ~CLONE_NEWPID~, works in both.  The
+command's reaper is pid 1 of that namespace, a waiter this supervisor
+forks.  When pid 1 exits, the kernel disables new pids there and
+SIGKILLs every process in it, including one that forked after the
+parent decided to return.  That covers ~setsid~, ~SIG_IGN~, a
+double-fork, and a child that is itself a subreaper.  Supplementary
+groups are dropped on the user-namespace path, and a capability that
+has to hold in the parent user namespace (a raw socket, a bind below
+1024) does not.  Direct ~CLONE_NEWPID~, when it works, keeps the uid
+and the groups.  The namespace does not mount a private ~/proc~.
+
+Otherwise a child cgroup and ~cgroup.kill~, if the mount is writable.
+A default podman container mounts cgroup2 read-only (creating a child
+cgroup is EROFS).  A default distrobox user gets EPERM creating a
+child cgroup.  Neither default takes this path.  The supervisor stays
+outside the cgroup, so the kill does not take the supervisor down with
+the command.
+
+Otherwise it calls ~prctl~ 36 (~PR_SET_CHILD_SUBREAPER~) and walks
+~/proc~ by parent (PPid in ~/proc/PID/status~, not ~/proc/PID/stat~).
+TERM, then SIGKILL, repeated until two scans in a row see an empty
+subtree, bounded by 1.2 seconds and 30 passes.  A fork after that
+second empty scan escapes: the supervisor exits and does not look
+again.  It signals pids, not the group: this process and ~timeout~
+share the group.  If that bound expires with someone still alive, the
+exit is 124, not the command's 0.
+
+The deadline path exits 124.  A normal return exits with the command's
+status only when the subtree is clear.  The daemon waits ~N + 12~
 seconds as a backstop.  An exit of 124 or 137 is still the timeout.
 Crispy builds this same supervisor into its own ~timeout --kill-after~
 and says it is already wrapped, so the daemon does not wrap it again.
-
-A process that is no longer a descendant when that walk runs is not
-reached.  That is a double-fork reparented to init because the
-subreaper was not set (~python3~ missing, or ~prctl~ failed), or a
-process that moved into a pid namespace the walk cannot see.
 
 A leaf's ~for~ above 2147483647 (~CLAWT_CONDITION_FOR_MAX~) is refused
 at parse.  The streak is a gint, and a wrapped negative count would

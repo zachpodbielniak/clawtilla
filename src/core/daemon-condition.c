@@ -236,14 +236,19 @@ clawt_daemon_condition_exec_argv(
 	 * not enough: a setsid child has left the group, a child can
 	 * ignore TERM, and an argv that is itself timeout puts its
 	 * command in a new group the outer kill never sees.  SUPERVISOR
-	 * (clawt_condition_reap_script) is a child subreaper.  It runs
-	 * ARGV in the background and waits, so the deadline's TERM runs
-	 * its trap instead of being deferred, and it SIGKILLs every
-	 * descendant then and again after ARGV returns.  Nothing of ARGV
-	 * is re-read: it is appended as it stands, as the shell's
+	 * (clawt_condition_reap_script) enters a pid namespace when it
+	 * can, so the kernel kills every descendant when that pid 1
+	 * exits, including a fork during teardown.  Otherwise it is a
+	 * child subreaper and SIGKILLs descendants, and a fork after the
+	 * last empty scan escapes.  It exits 124 rather than the
+	 * command's status when the deadline fires, or when that scan
+	 * gives up with someone still alive.  Nothing of ARGV is
+	 * re-read: it is appended as it stands, as the shell's
 	 * positional parameters.  The daemon waits N + 12 seconds as a
 	 * backstop.  Crispy builds this same supervisor into its own
 	 * argv and passes already_wrapped, so it is not wrapped twice.
+	 * Without python3 the script exits 127 and names it, and that
+	 * sentence is ERROR.
 	 */
 	if (wrap) {
 		g_ptr_array_add(out, g_strdup("timeout"));
@@ -274,7 +279,8 @@ clawt_daemon_condition_exec_argv(
  * Runs argv on that agent's computer and nowhere else.  A missing
  * computer or an exec that never started is FALSE, which a command
  * leaf turns into ERROR.  A command that ran is TRUE at any exit, except
- * the exit of the timeout this function put round it.
+ * the exit of the timeout this function put round it, and except 127
+ * when the supervisor says python3 is not installed.
  */
 static gboolean
 run_on_computer(
@@ -329,6 +335,25 @@ run_on_computer(
 		return FALSE;
 
 	status = clawt_exec_result_get_exit_status(result);
+
+	/*
+	 * The supervisor refuses before it starts the command.  The
+	 * sentence is the script's, so a command that merely exits 127
+	 * is not this case.  Crispy's own "not installed" 127 has
+	 * different text and is left for the crispy leaf.
+	 */
+	if (status == 127) {
+		const gchar *text = clawt_exec_result_get_stdout(result);
+
+		if (text != NULL &&
+		    g_strstr_len(text, -1,
+		                 "python3 is not installed on this computer")
+		    != NULL) {
+			g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                    "python3 is not installed on this computer");
+			return FALSE;
+		}
+	}
 
 	/*
 	 * 124 is timeout's TERM, 137 its KILL.  A command that exits 124 of

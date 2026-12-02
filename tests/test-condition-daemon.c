@@ -21,6 +21,7 @@
 #include <libsoup/soup.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1952,6 +1953,131 @@ test_crispy_reaps_a_setsid_child(void)
 		g_error("SURVIVED crispy marker %s", marker);
 }
 
+
+/*
+ * A loop that ignores TERM and forks a setsid sleep every 10 ms.  The
+ * sleeper's argv0 is the marker and its argument is 60, so a survivor
+ * is still alive two seconds after the deadline.  The supervisor has
+ * to exit 124: the command never returns, and a successful status
+ * after killing survivors is the bug.  One quiet run does not show
+ * the old one-shot race; that race needs a slow /proc walk, measured
+ * outside this suite.
+ */
+static void
+test_a_forking_setsid_loop_is_gone_after_the_deadline(void)
+{
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *code = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GPtrArray) wrapped = NULL;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[4];
+	guint deadline = 0;
+	gboolean added = FALSE;
+	gboolean alive;
+	gint64 started;
+	gint64 until;
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	marker = g_strdup_printf("clawt83f%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	code = g_strdup_printf(
+		"import os, signal, time\n"
+		"signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+		"while True:\n"
+		"    pid = os.fork()\n"
+		"    if pid == 0:\n"
+		"        os.setsid()\n"
+		"        os.execvp(\"sleep\", [\"%s\", \"60\"])\n"
+		"    time.sleep(0.01)\n",
+		marker);
+	argv[0] = "python3";
+	argv[1] = "-c";
+	argv[2] = code;
+	argv[3] = NULL;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	wrapped = clawt_daemon_condition_exec_argv(pod, argv, FALSE, 1,
+	                                           &deadline, &added);
+	g_assert_true(added);
+
+	dir = g_dir_make_tmp("clawt-cond-fork-XXXXXX", NULL);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, dir);
+	host = clawt_host_computer_new("scribe", sandbox);
+	g_assert_true(clawt_computer_start(host, NULL));
+
+	started = g_get_monotonic_time();
+	result = clawt_computer_exec(host,
+	                             (const gchar *const *)wrapped->pdata,
+	                             dir, deadline, NULL, &error);
+
+	until = started + (1 + 2) * G_TIME_SPAN_SECOND;
+
+	while (g_get_monotonic_time() < until)
+		g_usleep(50 * 1000);
+
+	alive = process_with(marker);
+
+	if (alive)
+		kill_marked(marker);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 124);
+	clawt_test_remove_tree(dir);
+
+	if (alive)
+		g_error("SURVIVED fork marker %s", marker);
+}
+
+/*
+ * No python3 on PATH: the supervisor refuses before it runs the
+ * command.  run_on_computer() maps this exact sentence to ERROR.  A
+ * shell fallback used to exec the command and leave every setsid child.
+ */
+static void
+test_missing_python3_is_refused(void)
+{
+	const gchar *script = clawt_condition_reap_script();
+	const gchar *argv[] = {
+		"/usr/bin/bash", "-c", script,
+		"bash", "true", NULL
+	};
+	const gchar *env[] = {
+		"PATH=/no-such-python3",
+		"HOME=/tmp",
+		NULL
+	};
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	g_assert_nonnull(strstr(script, "CLONE_NEWPID"));
+	g_assert_null(strstr(script, "set +e"));
+	g_assert_true(g_file_test("/usr/bin/bash", G_FILE_TEST_IS_EXECUTABLE));
+	g_assert_true(g_spawn_sync(NULL, (gchar **)argv, (gchar **)env,
+	                           0, NULL, NULL,
+	                           &stdout_text, &stderr_text, &status,
+	                           &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 127);
+	g_assert_nonnull(stdout_text);
+	g_assert_nonnull(strstr(stdout_text,
+	                        "python3 is not installed on this computer"));
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -2682,6 +2808,10 @@ main(
 	                test_an_inner_timeout_dies_at_the_outer_deadline);
 	g_test_add_func("/condition-daemon/crispy-reaps-setsid",
 	                test_crispy_reaps_a_setsid_child);
+	g_test_add_func("/condition-daemon/forking-setsid-loop-reaped",
+	                test_a_forking_setsid_loop_is_gone_after_the_deadline);
+	g_test_add_func("/condition-daemon/missing-python3-refused",
+	                test_missing_python3_is_refused);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",

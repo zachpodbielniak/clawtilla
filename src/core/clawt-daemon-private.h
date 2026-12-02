@@ -2481,11 +2481,15 @@ guint clawt_daemon_condition_exec_test_last_timeout(void);
  * The argv a command, script_file or git leaf runs on @computer:
  * wrapped in `timeout --kill-after=2 N bash -c SUPERVISOR bash` on a
  * container or a distrobox, whose exec runs to completion, and as it
- * stands elsewhere.  SUPERVISOR is clawt_condition_reap_script(): a
- * child subreaper that SIGKILLs every descendant when the deadline's
- * TERM arrives and again when the argv returns.  A same-group TERM
- * misses a setsid child, a child that ignores TERM, and a command
- * that started its own timeout.  @already_wrapped is the caller's own
+ * stands elsewhere.  SUPERVISOR is clawt_condition_reap_script(): it
+ * enters a pid namespace when it can, and the kernel kills that
+ * namespace when its pid 1 exits.  Otherwise it is a child subreaper
+ * and SIGKILLs every descendant when the deadline's TERM arrives and
+ * again when the argv returns.  A fork after the last empty scan of
+ * that fallback escapes.  A same-group TERM misses a setsid child, a
+ * child that ignores TERM, and a command that started its own
+ * timeout.  Without python3 the script exits 127 and names it.
+ * @already_wrapped is the caller's own
  * statement that @argv already carries timeout --kill-after and that
  * supervisor (the crispy leaf).  The argv is not sniffed.
  * @out_deadline is how long the daemon waits, @out_wrapped whether
