@@ -1564,16 +1564,22 @@ alone needs ~CAP_SYS_ADMIN~ and fails with EPERM in a default rootless
 podman agent container and in a default distrobox (rootless
 ~--privileged~ still has no ~CAP_SYS_ADMIN~ for ~CLONE_NEWPID~, and
 distrobox also passes ~--pid host~).  A user namespace first, mapping
-only this uid and gid, then ~CLONE_NEWPID~, works in both.  The
-command's reaper is pid 1 of that namespace, a waiter this supervisor
-forks.  When pid 1 exits, the kernel disables new pids there and
-SIGKILLs every process in it, including one that forked after the
-parent decided to return.  That covers ~setsid~, ~SIG_IGN~, a
-double-fork, and a child that is itself a subreaper.  Supplementary
-groups are dropped on the user-namespace path, and a capability that
-has to hold in the parent user namespace (a raw socket, a bind below
-1024) does not.  Direct ~CLONE_NEWPID~, when it works, keeps the uid
-and the groups.  The namespace does not mount a private ~/proc~.
+this uid onto itself and this gid onto itself, then ~CLONE_NEWPID~,
+works in both.  The creator holds the full capability set in the new
+user namespace until it execs, so ~CLONE_NEWPID~ still succeeds when
+the euid is not 0.  The command's reaper is pid 1 of that namespace, a
+waiter this supervisor forks.  When pid 1 exits, the kernel disables
+new pids there and SIGKILLs every process in it, including one that
+forked after the parent decided to return.  That covers ~setsid~,
+~SIG_IGN~, a double-fork, and a child that is itself a subreaper.
+~setgroups~ is denied, so supplementary groups cannot be changed.  ~id~
+shows an unmapped group as the overflow gid, and that group still
+grants and denies access.  The uid and the gid stay what they were
+outside the namespace.  A capability that has to hold in the parent
+user namespace (a raw socket, a bind below 1024) does not hold inside.
+Direct ~CLONE_NEWPID~, when it works, keeps the uid and the groups
+without a user namespace, so groups are not shown as the overflow gid.
+The namespace does not mount a private ~/proc~.
 
 Otherwise a child cgroup and ~cgroup.kill~, if the mount is writable.
 A default podman container mounts cgroup2 read-only (creating a child

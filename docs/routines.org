@@ -226,11 +226,16 @@ command is not started. The shell fallback is gone.
 SUPERVISOR enters a new pid namespace when the kernel allows it. A
 default rootless podman agent container and a default distrobox both
 refuse plain =unshare --pid= (EPERM, no CAP_SYS_ADMIN). Both allow a
-user namespace that maps this uid, then a pid namespace. The command's
-reaper is pid 1 of that namespace. When pid 1 exits the kernel SIGKILLs
-every process in it, so a fork during teardown does not survive. The
-user-namespace path drops supplementary groups, and a capability that
-has to hold in the parent user namespace does not hold inside. A child
+user namespace that maps this uid onto itself and this gid onto itself,
+then a pid namespace. The creator holds the full capability set in the
+new user namespace until it execs, so =CLONE_NEWPID= still succeeds
+when the euid is not 0. The command's reaper is pid 1 of that
+namespace. When pid 1 exits the kernel SIGKILLs every process in it, so
+a fork during teardown does not survive. =setgroups= is denied, so
+supplementary groups cannot be changed. =id= shows an unmapped group as
+the overflow gid, and that group still grants and denies access. The
+uid and the gid stay what they were outside. A capability that has to
+hold in the parent user namespace does not hold inside. A child
 cgroup and ~cgroup.kill~ is the next choice, and neither default can
 use it: the container's cgroup2 mount is read-only, and a distrobox
 user cannot create a child cgroup. If neither namespace nor cgroup is

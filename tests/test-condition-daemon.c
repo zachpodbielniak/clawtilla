@@ -2078,6 +2078,103 @@ test_missing_python3_is_refused(void)
 	g_free(stderr_text);
 }
 
+/*
+ * The user namespace maps this uid and this gid onto themselves.  A
+ * root map ("0 <outside uid> 1") would make a distrobox leaf euid 0
+ * while this container, already uid 0, would still print 0.  The map
+ * text is what fails that regression here.  id -u and id -g must still
+ * equal the values this process has, which is what the daemon passes
+ * through on a non-zero uid.
+ */
+static void
+test_the_leaf_keeps_the_daemon_uid_and_gid(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *want_uid = NULL;
+	g_autofree gchar *want_gid = NULL;
+	g_autofree gchar *got_uid = NULL;
+	g_autofree gchar *got_gid = NULL;
+	g_autoptr(ClawtComputer) pod = NULL;
+	g_autoptr(ClawtComputer) host = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GPtrArray) uid_wrapped = NULL;
+	g_autoptr(GPtrArray) gid_wrapped = NULL;
+	g_autoptr(ClawtExecResult) uid_result = NULL;
+	g_autoptr(ClawtExecResult) gid_result = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *script;
+	const gchar *argv_uid[3];
+	const gchar *argv_gid[3];
+	guint deadline = 0;
+	gboolean added = FALSE;
+
+	if (!have_program("python3") || !have_program("id")) {
+		g_test_skip("python3 or id is not installed here");
+		return;
+	}
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script,
+	                        "\"%d %d 1\\n\" % (outside_uid, outside_uid)"));
+	g_assert_nonnull(strstr(script,
+	                        "\"%d %d 1\\n\" % (outside_gid, outside_gid)"));
+	g_assert_null(strstr(script, "\"0 %d 1\\n\" % outside_uid"));
+	g_assert_null(strstr(script, "os.geteuid() != 0"));
+	g_assert_nonnull(strstr(script, "os.geteuid() != outside_uid"));
+
+	want_uid = g_strdup_printf("%u", (guint)getuid());
+	want_gid = g_strdup_printf("%u", (guint)getgid());
+	argv_uid[0] = "id";
+	argv_uid[1] = "-u";
+	argv_uid[2] = NULL;
+	argv_gid[0] = "id";
+	argv_gid[1] = "-g";
+	argv_gid[2] = NULL;
+
+	pod = clawt_distrobox_computer_new("scribe", NULL, NULL);
+	uid_wrapped = clawt_daemon_condition_exec_argv(pod, argv_uid, FALSE, 30,
+	                                               &deadline, &added);
+	g_assert_true(added);
+	added = FALSE;
+	gid_wrapped = clawt_daemon_condition_exec_argv(pod, argv_gid, FALSE, 30,
+	                                               &deadline, &added);
+	g_assert_true(added);
+
+	/*
+	 * No confinement.  The supervisor reads /proc, and a workspace
+	 * sandbox refuses that path in an argument.  The argv is still the
+	 * one a distrobox is given; this host only runs it.
+	 */
+	dir = g_dir_make_tmp("clawt-cond-id-XXXXXX", NULL);
+	sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, dir);
+	host = clawt_host_computer_new("scribe", sandbox);
+	g_assert_true(clawt_computer_start(host, NULL));
+
+	uid_result = clawt_computer_exec(host,
+	                                 (const gchar *const *)uid_wrapped->pdata,
+	                                 dir, deadline, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(uid_result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(uid_result), ==, 0);
+	g_assert_nonnull(clawt_exec_result_get_stdout(uid_result));
+	got_uid = g_strdup(clawt_exec_result_get_stdout(uid_result));
+	g_strchomp(got_uid);
+	g_assert_cmpstr(got_uid, ==, want_uid);
+
+	gid_result = clawt_computer_exec(host,
+	                                 (const gchar *const *)gid_wrapped->pdata,
+	                                 dir, deadline, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(gid_result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(gid_result), ==, 0);
+	g_assert_nonnull(clawt_exec_result_get_stdout(gid_result));
+	got_gid = g_strdup(clawt_exec_result_get_stdout(gid_result));
+	g_strchomp(got_gid);
+	g_assert_cmpstr(got_gid, ==, want_gid);
+
+	clawt_test_remove_tree(dir);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -2812,6 +2909,8 @@ main(
 	                test_a_forking_setsid_loop_is_gone_after_the_deadline);
 	g_test_add_func("/condition-daemon/missing-python3-refused",
 	                test_missing_python3_is_refused);
+	g_test_add_func("/condition-daemon/leaf-keeps-daemon-uid",
+	                test_the_leaf_keeps_the_daemon_uid_and_gid);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",

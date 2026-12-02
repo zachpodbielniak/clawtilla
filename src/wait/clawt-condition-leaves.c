@@ -178,14 +178,20 @@ valid_crispy(
  * alone needs CAP_SYS_ADMIN and fails with EPERM in a default podman
  * agent container and in a default distrobox (rootless --privileged
  * still has no CAP_SYS_ADMIN for CLONE_NEWPID; distrobox also passes
- * --pid host).  A user namespace first, mapping only this uid and gid,
- * then NEWPID, works in both.  The command's reaper is pid 1 of that
- * namespace.  When pid 1 exits, the kernel disables new pids there and
- * SIGKILLs every process in it, including one that forked after the
- * parent decided to return.  Supplementary groups are dropped on the
- * user-namespace path, and a capability that has to hold in the parent
- * user namespace (a raw socket, a bind below 1024) does not.  Direct
- * NEWPID, when it works, keeps the uid and the groups.
+ * --pid host).  A user namespace first, mapping this uid onto itself
+ * and this gid onto itself, then NEWPID, works in both.  The creator
+ * holds the full capability set in the new user namespace until it
+ * execs, so NEWPID still succeeds when the euid is not 0.  The
+ * command's reaper is pid 1 of that namespace.  When pid 1 exits, the
+ * kernel disables new pids there and SIGKILLs every process in it,
+ * including one that forked after the parent decided to return.
+ * setgroups is denied, so supplementary groups cannot be changed.  id
+ * shows an unmapped group as the overflow gid, and that group still
+ * grants and denies access.  The uid and the gid stay what they were
+ * outside.  A capability that has to hold in the parent user namespace
+ * (a raw socket, a bind below 1024) does not hold inside.  Direct
+ * NEWPID, when it works, keeps the uid and the groups without a user
+ * namespace.
  *
  * Otherwise a child cgroup and cgroup.kill, if the mount is writable.
  * A default podman container mounts cgroup2 read-only (EROFS).  A
@@ -266,8 +272,8 @@ clawt_condition_reap_script(void)
 		"            os._exit(1)\n"
 		"        try:\n"
 		"            write_text(\"/proc/self/setgroups\", \"deny\")\n"
-		"            write_text(\"/proc/self/uid_map\", \"0 %d 1\\n\" % outside_uid)\n"
-		"            write_text(\"/proc/self/gid_map\", \"0 %d 1\\n\" % outside_gid)\n"
+		"            write_text(\"/proc/self/uid_map\", \"%d %d 1\\n\" % (outside_uid, outside_uid))\n"
+		"            write_text(\"/proc/self/gid_map\", \"%d %d 1\\n\" % (outside_gid, outside_gid))\n"
 		"        except OSError:\n"
 		"            os._exit(1)\n"
 		"        if libc.unshare(CLONE_NEWPID) != 0:\n"
@@ -289,11 +295,11 @@ clawt_condition_reap_script(void)
 		"        return False\n"
 		"    try:\n"
 		"        write_text(\"/proc/self/setgroups\", \"deny\")\n"
-		"        write_text(\"/proc/self/uid_map\", \"0 %d 1\\n\" % outside_uid)\n"
-		"        write_text(\"/proc/self/gid_map\", \"0 %d 1\\n\" % outside_gid)\n"
+		"        write_text(\"/proc/self/uid_map\", \"%d %d 1\\n\" % (outside_uid, outside_uid))\n"
+		"        write_text(\"/proc/self/gid_map\", \"%d %d 1\\n\" % (outside_gid, outside_gid))\n"
 		"    except OSError:\n"
 		"        os._exit(126)\n"
-		"    if os.geteuid() != 0:\n"
+		"    if os.geteuid() != outside_uid or os.getegid() != outside_gid:\n"
 		"        os._exit(126)\n"
 		"    if libc.unshare(CLONE_NEWPID) != 0:\n"
 		"        os._exit(126)\n"
