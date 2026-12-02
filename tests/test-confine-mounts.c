@@ -592,8 +592,15 @@ test_helper_skips_volume_and_refuses_bind(void)
 int
 main(int argc, char *argv[])
 {
-	g_autofree gchar *made = g_dir_make_tmp("clawt-xdg-XXXXXX", NULL);
+	gchar *made = g_dir_make_tmp("clawt-xdg-XXXXXX", NULL);
+	gint rc;
 
+	/*
+	 * The stand-in has to exist before g_test_init(), which is the
+	 * first thing that can ask GLib for the runtime directory. It is
+	 * removed after the run: make test fails the suite that leaves a
+	 * directory under its TMPDIR.
+	 */
 	xdg_stand_in = g_build_filename(made, "run", NULL);
 	g_assert_cmpint(g_mkdir_with_parents(xdg_stand_in, 0700), ==, 0);
 	g_setenv("XDG_RUNTIME_DIR", xdg_stand_in, TRUE);
@@ -628,5 +635,11 @@ main(int argc, char *argv[])
 	g_test_add_func("/confine-mounts/helper-list",
 	                test_helper_skips_volume_and_refuses_bind);
 
-	return g_test_run();
+	rc = g_test_run();
+	g_free(xdg_stand_in);
+	xdg_stand_in = NULL;
+	clawt_test_remove_tree(made);
+	g_free(made);
+
+	return rc;
 }

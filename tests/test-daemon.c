@@ -2000,7 +2000,17 @@ test_the_state_directory_cannot_be_mounted(void)
 
     g_file_set_contents(fixture.config_path, yaml, -1, NULL);
 
-    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING, "*");
+    /*
+     * Two warnings, one fact.  The agent is a shadow, which load already
+     * reports as "disabled", and the same mount is a config warning under
+     * its key: the state directory is the link socket's directory, so it
+     * is also the socket refusal.  One expectation would make the second
+     * fatal.
+     */
+    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                          "*agent 'sneaky' disabled:*cannot be mounted*");
+    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                          "*computer.mounts[0]:*cannot be mounted*");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     g_test_assert_expected_messages();
 
