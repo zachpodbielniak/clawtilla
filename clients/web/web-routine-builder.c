@@ -17,6 +17,10 @@
  * make that quicker, and none is written, so there is nothing for it to
  * get out of step with.
  *
+ * A validation error names a path (`when.all[0].matches: ...`); it is
+ * drawn at the top of the page and again on the row that owns the path.
+ * Test now shows a file content check's count and first matching lines.
+ *
  * Field names are a path.  The root is `w`; its children are `w.0`,
  * `w.1`; a leaf's own fields are `w.0.f.timeout`.  Rows are re-numbered
  * on every draw, so a removed row leaves no gap to remember.
@@ -40,6 +44,7 @@
 
 typedef enum {
 	RB_STR,
+	RB_TEXT,	/* a string kept as typed: spaces are part of it */
 	RB_INT,
 	RB_NUM,
 	RB_BOOL,
@@ -104,8 +109,19 @@ static const RbField RB_F_FILE[] = {
 	{ "exists", "Exists", RB_BOOL, NULL, NULL },
 	{ "changed", "Changed since the last look", RB_BOOL, NULL, NULL },
 	{ "mtime_within", "Changed within", RB_STR, NULL, "5m, 1h, 2d" },
-	{ "count", "Count", RB_INT, NULL, NULL },
-	{ "count_op", "Count test", RB_ENUM, "eq ne gt gte lt lte", NULL },
+	{ "count", "Count", RB_INT, NULL,
+	  "Files, or matching lines, or table rows" },
+	{ "count_op", "Count test", RB_ENUM, "eq ne gt gte lt lte",
+	  "Empty is gte" },
+	{ "contains", "Contains", RB_TEXT, NULL,
+	  "A line contains this text. Case-sensitive. Content needs Path" },
+	{ "ignore_case", "Ignore case", RB_BOOL, NULL, "Only with Contains" },
+	{ "matches", "Matches", RB_TEXT, NULL,
+	  "A regex. At least one line" },
+	{ "lines_matching", "Lines matching", RB_TEXT, NULL,
+	  "A regex. Count and Count test count the lines" },
+	{ "table", "Table", RB_ENUM, "org markdown csv",
+	  "Count and Count test count data rows of the first table" },
 	RB_END
 };
 
@@ -280,6 +296,7 @@ struct _RbNode {
 	gchar      *kind;		/* a leaf's kind */
 	gchar      *for_text;	/* a leaf's `for`, as typed */
 	gchar      *extra;		/* members this form has no field for, as JSON */
+	gchar      *error;		/* a validation error that names this row */
 	GHashTable *fields;		/* a leaf's fields: name -> text */
 	GPtrArray  *children;	/* a group's nodes */
 };
@@ -293,6 +310,7 @@ rb_node_free(RbNode *node)
 	g_free(node->kind);
 	g_free(node->for_text);
 	g_free(node->extra);
+	g_free(node->error);
 	g_clear_pointer(&node->fields, g_hash_table_unref);
 	g_clear_pointer(&node->children, g_ptr_array_unref);
 	g_free(node);
@@ -690,6 +708,15 @@ rb_field_to_json(const RbField *field, const gchar *text, const gchar *path,
 
 	*out_node = NULL;
 
+	if (field->type == RB_TEXT) {
+		if (text != NULL && *text != '\0') {
+			*out_node = json_node_new(JSON_NODE_VALUE);
+			json_node_set_string(*out_node, text);
+		}
+
+		return TRUE;
+	}
+
 	if (rb_blank(text) && field->type != RB_CODE)
 		return TRUE;
 
@@ -822,10 +849,24 @@ rb_field_to_json(const RbField *field, const gchar *text, const gchar *path,
 	}
 }
 
+/* The path the engine gives what is inside @node's `not` wrappers. */
+static gchar *
+rb_inner_path(const RbNode *node, const gchar *path)
+{
+	GString *inner = g_string_new(path);
+	guint i;
+
+	for (i = 0; i < node->nots; i++)
+		g_string_append(inner, ".not");
+
+	return g_string_free(inner, FALSE);
+}
+
 static JsonNode *
 rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 {
 	JsonObject *object = json_object_new();
+	g_autofree gchar *inner = rb_inner_path(node, path);
 	JsonNode *result;
 	guint i;
 
@@ -838,7 +879,7 @@ rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 			JsonNode *count = NULL;
 			RbField field = { "for", "for", RB_INT, NULL, NULL };
 
-			if (!rb_field_to_json(&field, node->for_text, path, &count,
+			if (!rb_field_to_json(&field, node->for_text, inner, &count,
 			                      error)) {
 				json_object_unref(object);
 				return NULL;
@@ -856,7 +897,7 @@ rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 			if (text == NULL)
 				continue;
 
-			if (!rb_field_to_json(&spec->fields[i], text, path, &value,
+			if (!rb_field_to_json(&spec->fields[i], text, inner, &value,
 			                      error)) {
 				json_object_unref(object);
 				return NULL;
@@ -879,7 +920,7 @@ rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 			                                &local) ||
 			    (rest = json_parser_get_root(parser)) == NULL ||
 			    !JSON_NODE_HOLDS_OBJECT(rest)) {
-				rb_fail(error, path, "x", "kept fields are not a mapping");
+				rb_fail(error, inner, "x", "kept fields are not a mapping");
 				json_object_unref(object);
 				return NULL;
 			}
@@ -898,7 +939,7 @@ rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 
 		for (i = 0; i < node->children->len; i++) {
 			g_autofree gchar *child_path = g_strdup_printf(
-				"%s.%s[%u]", path, rb_type_nick(node->type), i);
+				"%s.%s[%u]", inner, rb_type_nick(node->type), i);
 			JsonNode *child = rb_node_to_json(
 				g_ptr_array_index(node->children, i), child_path, error);
 
@@ -1115,11 +1156,53 @@ rb_meta(const RbState *state, const gchar *name)
 	return value != NULL ? value : "";
 }
 
+/*
+ * Clears every row's error, and finds the deepest row whose path begins
+ * @message: the path must end there or go on with `.` or `:`.
+ */
+static void
+rb_find_error_row(RbNode *node, const gchar *path, const gchar *message,
+                  RbNode **best, gsize *best_len)
+{
+	g_autofree gchar *inner = NULL;
+	gsize length;
+	guint i;
+
+	if (node == NULL)
+		return;
+
+	g_clear_pointer(&node->error, g_free);
+	inner = rb_inner_path(node, path);
+	length = strlen(inner);
+
+	if (message != NULL && strncmp(message, inner, length) == 0 &&
+	    (message[length] == '.' || message[length] == ':') &&
+	    length > *best_len) {
+		*best = node;
+		*best_len = length;
+	}
+
+	for (i = 0; node->children != NULL && i < node->children->len; i++) {
+		g_autofree gchar *child = g_strdup_printf(
+			"%s.%s[%u]", inner, rb_type_nick(node->type), i);
+
+		rb_find_error_row(g_ptr_array_index(node->children, i), child,
+		                  message, best, best_len);
+	}
+}
+
 static void
 rb_set_error(RbState *state, const gchar *message)
 {
+	RbNode *row = NULL;
+	gsize length = 0;
+
 	g_free(state->error);
 	state->error = g_strdup(message);
+	rb_find_error_row(state->root, "when", message, &row, &length);
+
+	if (row != NULL)
+		row->error = g_strdup(message);
 }
 
 /* The whole routine as one unit, from the YAML box or the builder. */
@@ -1542,6 +1625,9 @@ rb_render_node(const RbNode *node, const gchar *prefix, gboolean is_root)
 			node->for_text != NULL ? node->for_text : "", "1"));
 		clawt_web_add(box, g_steal_pointer(&head));
 
+		if (node->error != NULL)
+			clawt_web_add(box, clawt_web_notice(node->error, "bad"));
+
 		for (i = 0; spec != NULL && spec->fields[i].name != NULL; i++) {
 			g_autofree gchar *name = g_strdup_printf(
 				"%s.f.%s", prefix, spec->fields[i].name);
@@ -1575,6 +1661,9 @@ rb_render_node(const RbNode *node, const gchar *prefix, gboolean is_root)
 			"Group", name_t, (const gchar *const *)values->pdata,
 			(const gchar *const *)labels->pdata, rb_type_nick(node->type)));
 		clawt_web_add(box, g_steal_pointer(&head));
+
+		if (node->error != NULL)
+			clawt_web_add(box, clawt_web_notice(node->error, "bad"));
 	}
 
 	clawt_web_add(box, clawt_web_switch_field(
@@ -1621,6 +1710,52 @@ rb_render_node(const RbNode *node, const gchar *prefix, gboolean is_root)
 	return HTMX_ELEMENT(g_steal_pointer(&box));
 }
 
+/* A check can print a great deal. The page shows the start of it. */
+static gchar *
+rb_clip(const gchar *text)
+{
+	if (g_utf8_strlen(text, -1) > 400) {
+		const gchar *end = g_utf8_offset_to_pointer(text, 400);
+
+		return g_strdup_printf("%.*s ...", (gint)(end - text), text);
+	}
+
+	return g_strdup(text);
+}
+
+/*
+ * A file content check's value carries `content_count` and `lines`.
+ * Draws those into @cell and returns %TRUE; %FALSE for any other value.
+ */
+static gboolean
+rb_add_content_value(HtmxTd *cell, JsonNode *value)
+{
+	JsonObject *object;
+	const gchar *lines;
+	g_autofree gchar *count = NULL;
+
+	if (value == NULL || !JSON_NODE_HOLDS_OBJECT(value))
+		return FALSE;
+
+	object = json_node_get_object(value);
+
+	if (!json_object_has_member(object, "content_count"))
+		return FALSE;
+
+	count = g_strdup_printf("Count: %" G_GINT64_FORMAT,
+	                        clawt_web_member_int(object, "content_count", 0));
+	clawt_web_add(cell, clawt_web_text(count, NULL));
+	lines = clawt_web_member(object, "lines", "");
+
+	if (*lines != '\0') {
+		g_autofree gchar *shown = rb_clip(lines);
+
+		clawt_web_add(cell, htmx_pre_new_with_text(shown));
+	}
+
+	return TRUE;
+}
+
 /* A routine.test reply as a table, one row a leaf. */
 static gchar *
 rb_value_text(JsonNode *value)
@@ -1640,14 +1775,7 @@ rb_value_text(JsonNode *value)
 		text = json_generator_to_data(generator, NULL);
 	}
 
-	/* A check can print a great deal. The page shows the start of it. */
-	if (g_utf8_strlen(text, -1) > 400) {
-		gchar *end = g_utf8_offset_to_pointer(text, 400);
-
-		return g_strdup_printf("%.*s ...", (gint)(end - text), text);
-	}
-
-	return g_steal_pointer(&text);
+	return rb_clip(text);
 }
 
 static const gchar *
@@ -1700,8 +1828,8 @@ rb_render_test(JsonNode *reply)
 			JsonObject *leaf = json_array_get_object_element(leaves, i);
 			g_autoptr(HtmxTr) tr = htmx_tr_new();
 			g_autoptr(HtmxTd) cell = htmx_td_new();
-			g_autofree gchar *value = rb_value_text(
-				json_object_get_member(leaf, "value"));
+			g_autoptr(HtmxTd) value_cell = htmx_td_new();
+			JsonNode *member = json_object_get_member(leaf, "value");
 			g_autofree gchar *count = g_strdup_printf(
 				"%" G_GINT64_FORMAT,
 				clawt_web_member_int(leaf, "consecutive", 0));
@@ -1715,7 +1843,14 @@ rb_render_test(JsonNode *reply)
 			clawt_web_add(cell, clawt_web_badge(
 				leaf_result, rb_result_tone(leaf_result)));
 			htmx_node_add_child(HTMX_NODE(tr), HTMX_NODE(cell));
-			clawt_web_add(tr, htmx_td_new_with_text(value));
+
+			if (!rb_add_content_value(value_cell, member)) {
+				g_autofree gchar *value = rb_value_text(member);
+
+				htmx_node_set_text_content(HTMX_NODE(value_cell), value);
+			}
+
+			htmx_node_add_child(HTMX_NODE(tr), HTMX_NODE(value_cell));
 			clawt_web_add(tr, htmx_td_new_with_text(count));
 			htmx_node_add_child(HTMX_NODE(rows), HTMX_NODE(tr));
 		}

@@ -481,6 +481,7 @@ clawt_web_stylesheet(void)
     ".rb-table{border-collapse:collapse;width:100%}"
     ".rb-table th,.rb-table td{text-align:left;padding:4px 8px;vertical-align:top;"
       "overflow-wrap:anywhere}"
+    ".rb-table pre{white-space:pre-wrap;margin:4px 0 0}"
     "@media (max-width:700px){.sched-grid-week,.sched-grid-month{grid-template-columns:minmax(0,1fr)}}"
     ".browser-line{margin:8px 0;overflow-wrap:anywhere}"
     ".browser-frame{overflow:auto;max-height:80vh;border:1px solid var(--line);border-radius:6px}"

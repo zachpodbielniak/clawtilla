@@ -480,6 +480,216 @@ test_hostile_text_is_escaped_everywhere_it_is_drawn(void)
 	g_free(bare);
 }
 
+/* -- File content ----------------------------------------------------- */
+
+/* Posts one file leaf, and returns the state read from it. */
+static RbState *
+file_state(const gchar *const *pairs)
+{
+	g_autoptr(GHashTable) form = form_new();
+	guint i;
+
+	put_routine(form);
+	put_leaf(form, "w", "file", "path", "notes.org");
+
+	for (i = 0; pairs[i] != NULL; i += 2) {
+		g_autofree gchar *name = g_strdup_printf("w.f.%s", pairs[i]);
+
+		put(form, name, pairs[i + 1]);
+	}
+
+	return rb_state_from_lookup(table_lookup, form);
+}
+
+static void
+test_each_file_content_field_round_trips(void)
+{
+	static const gchar *const CASES[][7] = {
+		{ "contains", "  - [ ] TODO ", "ignore_case", "true", NULL },
+		{ "contains", "123", "ignore_case", "false", NULL },
+		{ "matches", "^\\* (TODO|<a&\"b>) ", NULL },
+		{ "lines_matching", "x{2,} ", "count", "3", "count_op", ">=" },
+		{ "table", "org", "count", "1", "count_op", "gt" },
+		{ "table", "markdown", NULL },
+		{ "table", "csv", NULL }
+	};
+	guint c;
+
+	for (c = 0; c < G_N_ELEMENTS(CASES); c++) {
+		const gchar *pairs[8] = { NULL };
+		g_autoptr(RbState) state = NULL;
+		g_autoptr(RbState) yaml_state = NULL;
+		g_autoptr(RbState) reopened = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) first = NULL;
+		g_autoptr(JsonNode) second = NULL;
+		g_autoptr(ClawtCondition) tree = NULL;
+		g_autofree gchar *yaml = NULL;
+		g_autofree gchar *html = NULL;
+		JsonObject *when;
+		guint i;
+
+		for (i = 0; i < 7 && CASES[c][i] != NULL; i++)
+			pairs[i] = CASES[c][i];
+
+		state = file_state(pairs);
+		first = rb_tree_normal(state->root, &error);
+		g_assert_no_error(error);
+		when = json_node_get_object(first);
+
+		/* Every posted field reaches the daemon's object, as typed. */
+		for (i = 0; pairs[i] != NULL; i += 2) {
+			g_autofree gchar *got = NULL;
+
+			g_assert_true(json_object_has_member(when, pairs[i]));
+			got = rb_text_of_node(json_object_get_member(when, pairs[i]),
+			                      RB_STR);
+			g_assert_cmpstr(got, ==, pairs[i + 1]);
+			g_assert_cmpstr(g_hash_table_lookup(state->root->fields,
+			                                    pairs[i]),
+			                ==, pairs[i + 1]);
+		}
+
+		/* The page has a control for each, and no field is "kept". */
+		html = render(rb_render_view(state, "researcher"));
+
+		for (i = 0; pairs[i] != NULL; i += 2) {
+			g_autofree gchar *name = g_strdup_printf(
+				"name=\"w.f.%s\"", pairs[i]);
+
+			g_assert_true(has(html, name));
+		}
+
+		g_assert_false(has(html, "the form has no row for"));
+
+		/* The JSON back into the builder. */
+		reopened = rb_state_new();
+		reopened->root = rb_node_from_json(first, 0);
+		g_assert_null(reopened->root->extra);
+		second = rb_tree_normal(reopened->root, &error);
+		g_assert_no_error(error);
+		g_assert_true(json_node_equal(first, second));
+
+		/* And through the YAML box. */
+		tree = clawt_condition_parse_json(first, "when", &error);
+		g_assert_no_error(error);
+		yaml = clawt_condition_to_yaml(tree, &error);
+		g_assert_no_error(error);
+		yaml_state = rb_state_new();
+		rb_state_set_tree_from_yaml(yaml_state, yaml);
+		g_assert_null(yaml_state->error);
+		g_clear_pointer(&second, json_node_unref);
+		second = rb_tree_normal(yaml_state->root, &error);
+		g_assert_no_error(error);
+		g_assert_true(json_node_equal(first, second));
+	}
+}
+
+static void
+test_an_invalid_regex_is_shown_on_its_row(void)
+{
+	static const gchar *const FIELDS[] = { "matches", "lines_matching" };
+	guint f;
+
+	for (f = 0; f < G_N_ELEMENTS(FIELDS); f++) {
+		g_autoptr(GHashTable) form = form_new();
+		g_autoptr(RbState) state = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *html = NULL;
+		g_autofree gchar *want = g_strdup_printf(
+			"when.all[1].not.%s: bad regex", FIELDS[f]);
+		const gchar *row;
+		const gchar *notice;
+		RbNode *good;
+		RbNode *bad;
+
+		put_routine(form);
+		put_group(form, "w", "all");
+		put_leaf(form, "w.0", "file", "path", "a.org");
+		put_leaf(form, "w.1", "file", "path", "b.org");
+		put(form, "w.1.nots", "1");
+		{
+			g_autofree gchar *name = g_strdup_printf("w.1.f.%s",
+			                                          FIELDS[f]);
+
+			put(form, name, "(<unclosed&\"");
+		}
+
+		state = rb_state_from_lookup(table_lookup, form);
+		g_assert_null(rb_payload(state, &error));
+		g_assert_nonnull(error);
+		g_assert_true(has(error->message, want));
+
+		rb_set_error(state, error->message);
+		good = g_ptr_array_index(state->root->children, 0);
+		bad = g_ptr_array_index(state->root->children, 1);
+		g_assert_null(state->root->error);
+		g_assert_null(good->error);
+		g_assert_cmpstr(bad->error, ==, error->message);
+
+		/* Once at the top of the page, and once inside the second row. */
+		html = render(rb_render_view(state, "researcher"));
+		row = strstr(html, "name=\"w.1.k\"");
+		g_assert_nonnull(row);
+		notice = strstr(row, want);
+		g_assert_nonnull(notice);
+		g_assert_true(notice < strstr(row, "name=\"w.1.f.path\""));
+		g_assert_true(has(html, "value=\"(<unclosed&amp;&quot;\""));
+	}
+
+	/* A field error on a negated row names the same path. */
+	{
+		g_autoptr(GHashTable) form = form_new();
+		g_autoptr(RbState) state = NULL;
+		g_autoptr(GError) error = NULL;
+
+		put_routine(form);
+		put_leaf(form, "w", "file", "count", "many");
+		put(form, "w.nots", "1");
+		state = rb_state_from_lookup(table_lookup, form);
+		g_assert_null(rb_payload(state, &error));
+		rb_set_error(state, error->message);
+		g_assert_nonnull(state->root->error);
+	}
+}
+
+static void
+test_a_regex_with_markup_characters_is_escaped(void)
+{
+	static const gchar *const REGEX = "<script>&\"quoted\">";
+	const gchar *pairs[] = {
+		"matches", REGEX, "lines_matching", REGEX, "contains", REGEX, NULL
+	};
+	g_autoptr(RbState) state = file_state(pairs);
+	g_autofree gchar *html = render(rb_render_view(state, "researcher"));
+	g_autofree gchar *bare = markup_only(html);
+
+	g_assert_false(has(bare, "<script"));
+	g_assert_true(has(html,
+	                  "value=\"<script>&amp;&quot;quoted&quot;>\""));
+	g_assert_false(has(html, "value=\"<script>&\""));
+}
+
+static void
+test_test_now_shows_the_content_count_and_lines(void)
+{
+	g_autoptr(JsonNode) reply = parse(
+		"{\"result\":\"true\",\"leaves\":[{\"path\":\"when\","
+		"\"kind\":\"file\",\"result\":\"true\",\"value\":{"
+		"\"exists\":true,\"size\":40,\"content_count\":2,"
+		"\"lines\":\"<script>a&b</script>\\n\\\"second\\\"\"},"
+		"\"consecutive\":1}]}");
+	g_autofree gchar *html = render(rb_render_test(reply));
+	g_autofree gchar *bare = markup_only(html);
+
+	g_assert_true(has(html, "Count: 2"));
+	g_assert_true(has(html, "<pre"));
+	g_assert_true(has(html, "&lt;script"));
+	g_assert_true(has(html, "second"));
+	g_assert_false(has(bare, "<script"));
+	g_assert_false(has(html, "content_count"));
+}
+
 /* -- Test now --------------------------------------------------------- */
 
 static void
@@ -677,6 +887,14 @@ main(int argc, char *argv[])
 	                test_the_yaml_view_round_trips_through_the_engine);
 	g_test_add_func("/web-routines-conditional/escaping",
 	                test_hostile_text_is_escaped_everywhere_it_is_drawn);
+	g_test_add_func("/web-routines-conditional/file-content-round-trip",
+	                test_each_file_content_field_round_trips);
+	g_test_add_func("/web-routines-conditional/file-content-bad-regex",
+	                test_an_invalid_regex_is_shown_on_its_row);
+	g_test_add_func("/web-routines-conditional/file-content-escaping",
+	                test_a_regex_with_markup_characters_is_escaped);
+	g_test_add_func("/web-routines-conditional/file-content-test-now",
+	                test_test_now_shows_the_content_count_and_lines);
 	g_test_add_func("/web-routines-conditional/test-now",
 	                test_test_now_posts_the_tree_and_draws_a_row_a_leaf);
 	g_test_add_func("/web-routines-conditional/history-and-list",
