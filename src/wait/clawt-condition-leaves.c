@@ -239,8 +239,11 @@ valid_crispy(
  * TERM, then SIGKILL, repeated until two scans in a row see an empty
  * subtree, bounded by 1.2 seconds and 30 passes.  A fork after that
  * second empty scan escapes: the supervisor exits and does not look
- * again.  Pids are signalled, never the group: this process and
- * timeout share the group.
+ * again.  A scan that returns no pid list does not invent a kill
+ * either.  On the cgroup path cgroup.kill has already run.  On the
+ * pure fallback path anyone still alive is left, because there is no
+ * list to signal.  Pids are signalled, never the group: this process
+ * and timeout share the group.
  *
  * The deadline path exits 124.  A normal return exits with the
  * command's status only when the subtree is clear.  If the scan bound
@@ -687,7 +690,10 @@ clawt_condition_reap_script(void)
 		"    # TERM, then KILL, until two scans in a row see an empty subtree.\n"
 		"    # A fork after that second empty scan escapes: this process exits\n"
 		"    # and does not look again. The bound is inside timeout kill-after.\n"
-		"    # None from a scan is not an empty tree: the caller refuses.\n"
+		"    # None from a scan is not an empty tree. There is no pid list,\n"
+		"    # so this function does not invent a kill. cgroup.kill, when a\n"
+		"    # cgroup exists, has already run. On the pure fallback path\n"
+		"    # anyone still alive is left.\n"
 		"    if not proc_is_real():\n"
 		"        return None\n"
 		"    deadline = time.monotonic() + BOUND_SECONDS\n"
@@ -799,6 +805,8 @@ clawt_condition_reap_script(void)
 		"        finish_child(True)\n"
 		"    else:\n"
 		"        finish_child(True)\n"
+		"        # cgroup.kill first. A scan that returns None has no pid\n"
+		"        # list, and this path does not invent one.\n"
 		"        cgroup_kill()\n"
 		"        reap_fallback(os.getpid())\n"
 		"    os._exit(124)\n"
@@ -906,6 +914,8 @@ clawt_condition_reap_script(void)
 		"        os._exit(124)\n"
 		"    cleared = True\n"
 		"    if not pidns:\n"
+		"        # cgroup.kill has already run before a None scan refuses.\n"
+		"        # None means there is no pid list to signal.\n"
 		"        cgroup_kill()\n"
 		"        cleared = reap_fallback(os.getpid())\n"
 		"    if cleared is None:\n"
