@@ -216,12 +216,16 @@ On a =container= or =distrobox= computer a =command=, =script_file= or
 with =N= its timeout. Those computers' exec runs to completion, and the
 daemon's deadline only stops waiting for it, so without =timeout= the
 command and the bridge thread that asked for it would go on past the
-check. =timeout= signals its own process group only when that deadline
-fires. A same-group TERM misses a =setsid= child, a child that ignores
-TERM, and an argv that is itself =timeout= (that inner timeout puts its
-command in a new group). SUPERVISOR requires =python3=. Without it the
-leaf is ERROR, "python3 is not installed on this computer", and the
-command is not started. The shell fallback is gone.
+check. GNU =timeout= 9.x calls =setpgid= on itself before it forks, and
+the command stays in that group. It does not put the command in a group
+of its own. It signals that group only when the deadline fires. A
+same-group TERM misses a =setsid= child, a child that ignores TERM, and
+an argv that is itself =timeout=. That inner timeout leaves the outer
+group before it starts the command, so the command is not in the outer
+group either. It does not move the command. SUPERVISOR requires
+=python3=. Without it the leaf is ERROR, "python3 is not installed on
+this computer", and the command is not started. The shell fallback is
+gone.
 
 SUPERVISOR enters a new pid namespace when the kernel allows it. A
 default rootless podman agent container and a default distrobox both

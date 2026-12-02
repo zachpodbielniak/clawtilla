@@ -2486,9 +2486,13 @@ guint clawt_daemon_condition_exec_test_last_timeout(void);
  * namespace when its pid 1 exits.  Otherwise it is a child subreaper
  * and SIGKILLs every descendant when the deadline's TERM arrives and
  * again when the argv returns.  A fork after the last empty scan of
- * that fallback escapes.  A same-group TERM misses a setsid child, a
- * child that ignores TERM, and a command that started its own
- * timeout.  Without python3 the script exits 127 and names it.
+ * that fallback escapes.  GNU timeout 9.x calls setpgid on itself
+ * before it forks, and the command stays in that group.  A same-group
+ * TERM misses a setsid child, a child that ignores TERM, and a
+ * command that is itself timeout: that timeout leaves the outer group
+ * before it forks, so its command is not in the outer group.  It does
+ * not move the command.  Without python3 the script exits 127 and
+ * names it.
  * @already_wrapped is the caller's own
  * statement that @argv already carries timeout --kill-after and that
  * supervisor (the crispy leaf).  The argv is not sniffed.

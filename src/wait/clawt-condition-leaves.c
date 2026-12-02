@@ -159,12 +159,16 @@ valid_crispy(
  * (clawt_daemon_condition_exec_argv) and the crispy argv both run this
  * text, so a command leaf and a crispy leaf reap the same way.
  *
- * Why a same-group TERM is not enough.  timeout signals its own group,
- * and only when its deadline fires.  A setsid child has left the group.
- * A child can ignore TERM.  An argv that is itself timeout puts its
- * command in a new group.  The shell execs python3, and that process
- * stays the supervisor: it forks the argv and waits, so the deadline's
- * TERM is handled now instead of being deferred until the argv exits.
+ * Why a same-group TERM is not enough.  GNU timeout 9.x calls setpgid
+ * on itself before it forks, and the command stays in that group.  It
+ * does not put the command in a group of its own.  It signals the
+ * group only when the deadline fires.  A setsid child has left the
+ * group.  A child can ignore TERM.  An argv that is itself timeout
+ * has already left the outer group before it starts the command, so
+ * the command is not in the outer group either.  The shell execs
+ * python3, and that process stays the supervisor: it forks the argv
+ * and waits, so the deadline's TERM is handled now instead of being
+ * deferred until the argv exits.
  *
  * python3 is required.  Without it the script prints
  * "python3 is not installed on this computer" and exits 127, which the
@@ -835,9 +839,13 @@ clawt_condition_reap_script(void)
  * A container's or a distrobox's exec is a pod-bridge call that runs to
  * completion; the daemon's deadline only stops *waiting* for it, so a
  * snippet that loops would keep running in the container, and keep a
- * bridge thread, for ever.  timeout signals its group at N seconds.
- * That misses a setsid child, a child that ignores TERM, and a snippet
- * that starts its own timeout.  SUPERVISOR is clawt_condition_reap_script():
+ * bridge thread, for ever.  GNU timeout 9.x calls setpgid on itself
+ * before it forks, and the command stays in that group.  It signals
+ * the group at N seconds, and only then.  That misses a setsid child,
+ * a child that ignores TERM, and a snippet that starts its own
+ * timeout: that inner timeout leaves the outer group before it forks,
+ * so the command is not in the outer group.  It does not move the
+ * command.  SUPERVISOR is clawt_condition_reap_script():
  * it enters a pid namespace when it can, and otherwise SIGKILLs every
  * descendant on that TERM and again when the snippet returns.  Without
  * python3 it exits 127 and names the missing interpreter.

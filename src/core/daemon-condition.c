@@ -231,11 +231,14 @@ clawt_daemon_condition_exec_argv(
 
 	/*
 	 * timeout --kill-after=2 N bash -c SUPERVISOR bash ARGV...
-	 * coreutils' timeout sends TERM to its own group at N seconds and
+	 * GNU timeout 9.x calls setpgid on itself before it forks, and the
+	 * command stays in that group.  It does not put the command in a
+	 * group of its own.  It sends TERM to that group at N seconds and
 	 * KILL two seconds later, and only then.  A same-group TERM is
 	 * not enough: a setsid child has left the group, a child can
-	 * ignore TERM, and an argv that is itself timeout puts its
-	 * command in a new group the outer kill never sees.  SUPERVISOR
+	 * ignore TERM, and an argv that is itself timeout has already
+	 * left the outer group before it starts the command, so the
+	 * command is not in the outer group either.  SUPERVISOR
 	 * (clawt_condition_reap_script) enters a pid namespace when it
 	 * can, so the kernel kills every descendant when that pid 1
 	 * exits, including a fork during teardown.  Otherwise it is a

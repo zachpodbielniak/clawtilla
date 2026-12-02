@@ -1856,9 +1856,11 @@ test_a_term_ignoring_child_dies_when_the_wrap_returns(void)
 }
 
 /*
- * The leaf's own argv is timeout, which puts its sleep in a new group.
- * The outer deadline's group kill misses that group, so the supervisor
- * has to kill descendants itself when the deadline's TERM arrives.
+ * The leaf argv is itself timeout.  GNU timeout 9.x calls setpgid on
+ * itself before the fork, and the sleep stays in that group.  The
+ * inner timeout does not move the sleep.  The sleep is not in the
+ * outer group, so the outer deadline's group kill misses it and the
+ * supervisor has to kill descendants when that TERM arrives.
  */
 static void
 test_an_inner_timeout_dies_at_the_outer_deadline(void)
