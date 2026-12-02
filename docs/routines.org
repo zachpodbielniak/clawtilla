@@ -258,19 +258,23 @@ cgroup root, and =rmdir= waits until =cgroup.events= says populated 0
 Neither default can use it: the container cgroup2 mount is read-only,
 and a distrobox user cannot create a child cgroup. If neither
 namespace nor cgroup is available, SUPERVISOR is a child subreaper and
-scans =/proc= by PPid,
-TERM then SIGKILL, until two scans in a row see an empty subtree, for
-at most 1.2 seconds and 30 passes. A fork after that second empty scan
-escapes. If the bound expires with someone still alive, the exit is
-124, not the command's 0. If the fallback cannot supervise, the exit
-is 126 and stdout is "condition exec cannot supervise this command",
-which is ERROR, not a success and not a timeout. That is a prctl that
-did not stick, a /proc that is not procfs, or a scan that could not
-list /proc. An empty scan is not trusted in those cases. If the
-user namespace is entered and the maps, the uid check or the pid
-namespace then fail, the exit is 126 and stdout is "condition exec
-cannot enter a pid namespace", the same kind of ERROR. A check that
-never ran is not reported as the command status.
+scans =/proc= by PPid, TERM then SIGKILL, until two scans in a row see
+an empty subtree, for at most 1.2 seconds and 30 passes. A fork after
+that second empty scan escapes. If the bound expires with someone still
+alive, the exit is 124, not the command's 0. If the fallback cannot
+supervise, the exit is 126 and stdout is "condition exec cannot
+supervise this command", which is ERROR, not a success and not a
+timeout. That is a prctl that did not stick, a /proc that is not
+procfs, or a scan that could not list /proc. An empty scan is not
+trusted in those cases. On the fallback path the leaf parent is the
+supervisor. =kill -9 $PPID= kills that supervisor, and a =setsid= child
+that had not been reaped yet keeps running past the deadline. There is
+no privilege gain: the leaf can already signal its parent. The
+pid-namespace path does not have this hole, because killing pid 1 kills
+the namespace. If the user namespace is entered and the maps, the uid
+check or the pid namespace then fail, the exit is 126 and stdout is
+"condition exec cannot enter a pid namespace", the same kind of ERROR.
+A check that never ran is not reported as the command status.
 
 The command's own status still comes back on a normal return, and only
 when the subtree is clear. The daemon waits =N + 12= seconds as a

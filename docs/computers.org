@@ -299,14 +299,20 @@ is only for ~container~ and ~distrobox~, whose exec cannot be signalled
 from outside.
 
 What it does not kill is a descendant that called ~setsid~, a
-double-fork that left the group, and the inner process of ~bwrap
---new-session~ when the box shares the host pid namespace.  There is
-no cgroup and no transient systemd scope around the command.  Under
-~confine: bwrap~ the direct child is bwrap and it is the group leader;
-the default ~--die-with-parent~ and ~--unshare-pid~ take the inner pid
-1 down with the namespace when bwrap dies.  A box that shares the host
-pid namespace does not get that, and a ~setsid~ inside it survives
-bwrap's death the same way.
+descendant that called ~setpgid~ into a new group, a double-fork that
+left the group, and the inner process of ~bwrap --new-session~ when
+the box shares the host pid namespace.  There is no cgroup and no
+transient systemd scope around the command.  This is the kill for the
+default confinement, ~confine: workspace~, not only for ~confine:
+bwrap~ or ~confine: none~.  A workspace command is still this host
+exec.  Under ~confine: bwrap~ the direct child is bwrap and it is the
+group leader; the default ~--die-with-parent~ and ~--unshare-pid~ take
+the inner pid 1 down with the namespace when bwrap dies.  A box that
+shares the host pid namespace does not get that, and a ~setsid~ inside
+it survives bwrap's death the same way.  A ~setsid~, a ~setpgid~ into
+a new group, or a double-fork inside a workspace command survives the
+deadline the same way, because workspace does not add a pid namespace
+or a cgroup.
 
 *** What each confinement mode actually prevents
 
@@ -339,7 +345,11 @@ together, rather than with two tests that can disagree.
 *What it does not stop:* a program that constructs a path clawtilla
 cannot see in the argument list.  ~python3 -c "open(chr(47)+'etc/passwd')"~
 reads a file the check never had a chance to notice.  Argument inspection
-is a guard rail, not a wall.
+is a guard rail, not a wall.  A timeout here is the host exec kill in
+[[#host-exec-timeout][What a host exec timeout kills]].  A descendant
+that called ~setsid~, ~setpgid~ into a new group, or a double-fork is
+not killed.  Workspace does not add a pid namespace or a cgroup around
+the command.
 
 **** ~confine: allowlist~
 
