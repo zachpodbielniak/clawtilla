@@ -91,13 +91,16 @@ gchar *clawt_config_agent_socket_path(ClawtConfig *config,
 
 /**
  * clawt_config_display_dir:
- * @config: the fleet configuration
+ * @config: (nullable): the fleet configuration, or %NULL for the default
  * @agent_id: the agent
  *
  * Where a display computer's server keeps its logs, its framebuffer and
  * gowl's runtime directory: `<state_dir>/displays/<agent>` (since
- * 0.51.4).  Deliberately not under clawt_config_agent_state_dir(), which
- * an agent's bwrap box has writable: from there an agent could reach
+ * 0.51.4).  %NULL, or a config with `daemon.state_dir` unset, uses
+ * `~/.clawtilla`.  The factory's no-fleet fallback calls this, so that
+ * directory and the one a mount guard refuses cannot diverge.
+ * Deliberately not under clawt_config_agent_state_dir(), which an
+ * agent's bwrap box has writable: from there an agent could reach
  * gowl's control sockets, whose `spawn` runs outside the box, and plant
  * a symlink where the unconfined daemon opens a log.  No box is granted
  * this directory; only a screen's socket is bound in, by itself.

@@ -504,6 +504,71 @@ test_validate_refuses_display_root(void)
 	tree_teardown(&tree);
 }
 
+/*
+ * An unset daemon.state_dir and a NULL fleet are one directory: the
+ * helper's default, which is what the factory builds. The old factory
+ * fallback under the user state directory is a different path.
+ */
+static void
+test_display_default_agrees_with_no_fleet(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) bare = NULL;
+	g_autoptr(ClawtConfig) moved = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *from_helper = NULL;
+	g_autofree gchar *from_null = NULL;
+	g_autofree gchar *moved_dir = NULL;
+	g_autofree gchar *old_factory = NULL;
+	g_autofree gchar *password = NULL;
+	g_autofree gchar *root = NULL;
+
+	tree_setup(&tree);
+	clawt_mount_use_config_sockets(NULL);
+
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  socket: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n",
+		tree.daemon_socket, tree.workspace);
+	bare = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+
+	from_helper = clawt_config_display_dir(bare, "boxed");
+	from_null = clawt_config_display_dir(NULL, "boxed");
+	g_assert_nonnull(from_helper);
+	g_assert_cmpstr(from_helper, ==, from_null);
+
+	moved = load_own_mount(&tree, tree.sibling);
+	moved_dir = clawt_config_display_dir(moved, "boxed");
+	g_assert_cmpstr(moved_dir, !=, from_null);
+
+	old_factory = g_build_filename(g_get_user_state_dir(), "clawtilla",
+	                               "displays", "boxed", NULL);
+	g_assert_cmpstr(from_null, !=, old_factory);
+
+	root = g_path_get_dirname(from_null);
+	g_assert_true(clawt_mount_exposes_sockets(root, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	password = g_build_filename(from_null, "vncpasswd", NULL);
+	g_assert_true(clawt_mount_exposes_sockets(password, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_false(clawt_mount_exposes_sockets(old_factory, NULL,
+	                                           &error));
+	g_assert_no_error(error);
+
+	clawt_mount_use_config_sockets(NULL);
+	tree_teardown(&tree);
+}
+
 static void
 test_helper_paths(void)
 {
@@ -631,6 +696,8 @@ main(int argc, char *argv[])
 	                test_host_is_not_shadowed_for_a_default);
 	g_test_add_func("/confine-mounts/validate-display-root",
 	                test_validate_refuses_display_root);
+	g_test_add_func("/confine-mounts/display-default-agrees",
+	                test_display_default_agrees_with_no_fleet);
 	g_test_add_func("/confine-mounts/helper-paths", test_helper_paths);
 	g_test_add_func("/confine-mounts/helper-list",
 	                test_helper_skips_volume_and_refuses_bind);

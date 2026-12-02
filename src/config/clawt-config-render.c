@@ -68,6 +68,18 @@ clawt_config_daemon_socket_path(ClawtConfig *config)
     return path;
 }
 
+/*
+ * daemon.state_dir when the key is unset. The link socket and the
+ * display directory both start here, and a display computer built
+ * with no fleet config does too, so the path a desktop uses and the
+ * path a mount guard refuses are one path.
+ */
+static gchar *
+default_state_dir(void)
+{
+    return clawt_expand_path("~/.clawtilla");
+}
+
 gchar *
 clawt_config_link_socket_path(ClawtConfig *config)
 {
@@ -78,7 +90,7 @@ clawt_config_link_socket_path(ClawtConfig *config)
     state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
 
     if (state_dir == NULL)
-        state_dir = clawt_expand_path("~/.clawtilla");
+        state_dir = default_state_dir();
 
     return g_build_filename(state_dir, "agents.sock", NULL);
 }
@@ -124,12 +136,13 @@ clawt_config_display_dir(ClawtConfig *config, const gchar *agent_id)
 {
     g_autofree gchar *state_dir = NULL;
 
-    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+    g_return_val_if_fail(config == NULL || CLAWT_IS_CONFIG(config), NULL);
     g_return_val_if_fail(agent_id != NULL, NULL);
 
-    state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
+    if (config != NULL)
+        state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
     if (state_dir == NULL)
-        state_dir = clawt_expand_path("~/.clawtilla");
+        state_dir = default_state_dir();
 
     return g_build_filename(state_dir, "displays", agent_id, NULL);
 }

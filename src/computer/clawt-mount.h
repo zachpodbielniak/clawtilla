@@ -391,7 +391,9 @@ void clawt_mount_use_config_sockets(ClawtConfig *config);
  * have been remembered. The default runtime directory is taken from
  * the `XDG_RUNTIME_DIR` environment variable when that is set. The
  * default display directory is `~/.clawtilla/displays`, which is what
- * clawt_config_display_dir() returns when `daemon.state_dir` is unset.
+ * clawt_config_display_dir() returns when `daemon.state_dir` is unset
+ * or @config is %NULL. The factory's no-fleet display computer uses
+ * that same call.
  *
  * Returns: %TRUE when the path must be refused. The error is set.
  */

@@ -925,18 +925,19 @@ display_root_from_helper(ClawtConfig *config)
 }
 
 /*
- * clawt_config_display_dir() with daemon.state_dir unset.  Not the
- * fleet-NULL fallback in clawt_computer_factory_create(), which is a
- * different directory and is not what the helper returns.
+ * Parent of clawt_config_display_dir(NULL). That is also the directory
+ * the factory uses when the agent has no fleet config.
  */
 static gchar *
 display_root_default_raw(void)
 {
-    g_autofree gchar *state = NULL;
+    g_autofree gchar *one = NULL;
 
-    state = clawt_expand_path("~/.clawtilla");
+    one = clawt_config_display_dir(NULL, "agent");
+    if (one == NULL)
+        return NULL;
 
-    return g_build_filename(state, "displays", NULL);
+    return g_path_get_dirname(one);
 }
 
 static gchar *

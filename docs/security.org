@@ -404,8 +404,11 @@ The same refusal covers the display directory: the parent of
 desktop's VNC password is ~vncpasswd~ under that agent's directory
 there, so a mount of the display directory, of any ancestor of it, or
 of a path inside it puts those passwords in the box.  The guard reads
-the helper, so a custom ~daemon.state_dir~ moves it.  It is not the
-factory's fleet-NULL fallback under ~$XDG_STATE_HOME~.
+the helper, so a custom ~daemon.state_dir~ moves it.  A display
+computer built with no fleet config calls the same helper
+(=clawt_config_display_dir()= with no config), so its directory is
+=~/.clawtilla/displays/<agent>= and not
+~$XDG_STATE_HOME/clawtilla/displays~.
 
 =agents.computer.host.allow_paths= is not this check.  It is the host
 confinement allowlist for ~clawtilla_computer_exec~, not a kernel mount

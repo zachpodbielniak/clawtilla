@@ -543,11 +543,12 @@ create_for(ClawtAgentConfig  *agent_config,
                       "WIDTHxHEIGHT between 64 and 8192; using 1280x800",
                       agent_id, resolution);
 
-        /* Outside the agent's own state, which its box can write. */
-        dir = (fleet != NULL)
-            ? clawt_config_display_dir(fleet, agent_id)
-            : g_build_filename(g_get_user_state_dir(), "clawtilla",
-                               "displays", agent_id, NULL);
+        /*
+         * Outside the agent's own state, which its box can write.
+         * fleet NULL is the same default the helper uses when
+         * daemon.state_dir is unset, not $XDG_STATE_HOME.
+         */
+        dir = clawt_config_display_dir(fleet, agent_id);
 
         server = clawt_display_server_new(
             (ClawtDisplayBackend)clawt_agent_config_get_enum(
