@@ -2492,6 +2492,56 @@ test_fallback_prctl_failure_is_refused(void)
 	g_free(stderr_text);
 }
 
+/*
+ * prctl(PR_SET_CHILD_SUBREAPER) can return 0 and leave the attribute
+ * unset, which is what a seccomp filter that returns ERRNO(0) does.
+ * The get has to read 1.  The hook forces that readback to 0.  unshare
+ * is refused so this is the fallback, and the command must not start.
+ */
+static void
+test_fallback_subreaper_lie_is_refused(void)
+{
+	const gchar *command[] = {
+		"bash", "-c", "echo RAN", NULL
+	};
+	const gchar *env[] = {
+		"CLAWT_REAP_TEST=1",
+		"CLAWT_REAP_SUBREAPER_LIE=1",
+		NULL
+	};
+	const gchar *script;
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script, "PR_GET_CHILD_SUBREAPER"));
+	g_assert_nonnull(strstr(script, "CLAWT_REAP_SUBREAPER_LIE"));
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, env, supervisor_block_unshare,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+
+	if (WEXITSTATUS(status) == 96) {
+		g_test_skip("seccomp filter could not be installed");
+		g_free(stdout_text);
+		g_free(stderr_text);
+		return;
+	}
+
+	assert_supervise_refusal(status, stdout_text, FALSE);
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
 /* A /proc that is not procfs is not an empty scan. */
 static void
 test_fallback_fake_proc_is_refused(void)
@@ -3583,6 +3633,8 @@ main(
 	                test_fallback_keeps_a_background_helper_status);
 	g_test_add_func("/condition-daemon/fallback-prctl-refused",
 	                test_fallback_prctl_failure_is_refused);
+	g_test_add_func("/condition-daemon/fallback-subreaper-lie-refused",
+	                test_fallback_subreaper_lie_is_refused);
 	g_test_add_func("/condition-daemon/fallback-fake-proc-refused",
 	                test_fallback_fake_proc_is_refused);
 	g_test_add_func("/condition-daemon/fallback-listdir-refused",

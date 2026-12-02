@@ -1616,8 +1616,10 @@ subtree, bounded by 1.2 seconds and 30 passes.  A fork after that
 second empty scan escapes: the supervisor exits and does not look
 again.  It signals pids, not the group: this process and ~timeout~
 share the group.  If that bound expires with someone still alive, the
-exit is 124, not the command's 0.  The fallback fails closed.  ~prctl~
-has to succeed, and ~/proc~ has to be procfs before a scan is trusted.
+exit is 124, not the command's 0.  The fallback fails closed.  ~prctl~ 36 has to succeed, and ~prctl~ 37
+(~PR_GET_CHILD_SUBREAPER~) has to read 1.  A set that returns 0 and
+leaves the attribute unset is the same refusal.  ~/proc~ has to be
+procfs before a scan is trusted.
 A listdir error is not an empty tree.  When the fallback cannot
 supervise it exits 126 and prints "condition exec cannot supervise
 this command", and the daemon reports that sentence as ERROR.  The

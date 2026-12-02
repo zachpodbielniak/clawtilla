@@ -247,8 +247,10 @@ valid_crispy(
  * expires with someone still alive, the exit is 124, not the command's
  * 0: the daemon's timeout ERROR, not a successful leaf.
  *
- * The fallback fails closed.  prctl has to succeed, and /proc has to
- * be procfs (statfs magic PROC_SUPER_MAGIC, and /proc/self/stat names
+ * The fallback fails closed.  prctl 36 has to succeed, and prctl 37
+ * (PR_GET_CHILD_SUBREAPER) has to read 1.  A set that returns 0 and
+ * leaves the attribute unset is the same refusal.  /proc has to be
+ * procfs (statfs magic PROC_SUPER_MAGIC, and /proc/self/stat names
  * this pid) before a scan is trusted.  A listdir error is not an empty
  * tree.  When the fallback cannot supervise it exits 126 and prints
  * "condition exec cannot supervise this command".  The daemon maps
@@ -290,6 +292,7 @@ clawt_condition_reap_script(void)
 		"MS_REC = 16384\n"
 		"MS_PRIVATE = 262144\n"
 		"PR_SET_CHILD_SUBREAPER = 36\n"
+		"PR_GET_CHILD_SUBREAPER = 37\n"
 		"PROC_SUPER_MAGIC = 0x9fa0\n"
 		"BOUND_SECONDS = 1.2\n"
 		"BOUND_PASSES = 30\n"
@@ -814,6 +817,16 @@ clawt_condition_reap_script(void)
 		"        if not env_on(\"CLAWT_REAP_PRCTL_FAIL\"):\n"
 		"            prctl_rc = libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)\n"
 		"        if prctl_rc != 0:\n"
+		"            refuse(SUPERVISE_SENTENCE)\n"
+		"        # A seccomp filter can return 0 for the set and leave\n"
+		"        # the attribute unset. The get has to read 1. A test\n"
+		"        # can force the readback to look unset.\n"
+		"        got = ctypes.c_int(0)\n"
+		"        get_rc = libc.prctl(\n"
+		"            PR_GET_CHILD_SUBREAPER, ctypes.addressof(got), 0, 0, 0)\n"
+		"        if env_on(\"CLAWT_REAP_SUBREAPER_LIE\"):\n"
+		"            got.value = 0\n"
+		"        if get_rc != 0 or got.value != 1:\n"
 		"            refuse(SUPERVISE_SENTENCE)\n"
 		"        try_cgroup()\n"
 		"    signal.signal(signal.SIGTERM, on_term)\n"

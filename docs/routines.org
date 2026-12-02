@@ -268,8 +268,9 @@ that second empty scan escapes. If the bound expires with someone still
 alive, the exit is 124, not the command's 0. If the fallback cannot
 supervise, the exit is 126 and stdout is "condition exec cannot
 supervise this command", which is ERROR, not a success and not a
-timeout. That is a prctl that did not stick, a /proc that is not
-procfs, or a scan that could not list /proc. An empty scan is not
+timeout. That is a prctl that did not stick, including a set that
+returns 0 while PR_GET_CHILD_SUBREAPER does not read 1, a /proc that
+is not procfs, or a scan that could not list /proc. An empty scan is not
 trusted in those cases. On the fallback path the leaf parent is the
 supervisor. =kill -9 $PPID= kills that supervisor, and a =setsid= child
 that had not been reaped yet keeps running past the deadline. There is
