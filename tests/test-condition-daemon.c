@@ -2635,6 +2635,49 @@ test_pidns_proc_names_the_leaf(void)
 	g_free(stderr_text);
 }
 
+/*
+ * The direct probe can succeed while this process's own unshare
+ * fails.  That used to return without trying the user namespace, so
+ * the leaf ran on the fallback.  The seam reports the probe as worked
+ * and skips the parent unshare.  The command must still be pid 2,
+ * which is the user-namespace pid namespace, not a host pid.
+ */
+static void
+test_direct_unshare_failure_tries_user_namespace(void)
+{
+	const gchar *command[] = {
+		"bash", "-c", "echo $$", NULL
+	};
+	const gchar *env[] = {
+		"CLAWT_REAP_TEST=1",
+		"CLAWT_REAP_SKIP_DIRECT_UNSHARE=1",
+		NULL
+	};
+	const gchar *script;
+	gchar *stdout_text = NULL;
+	gchar *stderr_text = NULL;
+	gint status = 0;
+	GError *error = NULL;
+
+	script = clawt_condition_reap_script();
+	g_assert_nonnull(strstr(script, "CLAWT_REAP_SKIP_DIRECT_UNSHARE"));
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return;
+	}
+
+	g_assert_true(run_supervisor(command, env, NULL,
+	                             &status, &stdout_text, &stderr_text,
+	                             &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+	g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+	g_assert_cmpstr(stdout_text, ==, "2\n");
+	g_free(stdout_text);
+	g_free(stderr_text);
+}
+
 /* ── The URL leaf stops reading at the stdout cap (B1) ──────────── */
 
 /*
@@ -3381,6 +3424,8 @@ main(
 	                test_fallback_listdir_failure_is_refused);
 	g_test_add_func("/condition-daemon/pidns-proc-names-the-leaf",
 	                test_pidns_proc_names_the_leaf);
+	g_test_add_func("/condition-daemon/direct-unshare-falls-through",
+	                test_direct_unshare_failure_tries_user_namespace);
 	g_test_add_func("/condition-daemon/url-body-cap",
 	                test_url_body_stops_at_the_cap);
 	g_test_add_func("/condition-daemon/url-redirect-401-cap",

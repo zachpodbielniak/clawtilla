@@ -191,7 +191,10 @@ valid_crispy(
  * outside.  A capability that has to hold in the parent user namespace
  * (a raw socket, a bind below 1024) does not hold inside.  Direct
  * NEWPID, when it works, keeps the uid and the groups without a user
- * namespace.
+ * namespace.  If that probe worked but this process's own
+ * unshare(NEWPID) fails, the user-namespace path is tried next.
+ * Returning there used to leave the command on the fallback.
+ *
  *
  * When the pid namespace is created, this process also unshares a
  * mount namespace and pid 1 mounts a fresh proc on /proc, as
@@ -347,6 +350,11 @@ clawt_condition_reap_script(void)
 		"\n"
 		"\n"
 		"def try_direct_pid():\n"
+		"    # Pretend the probe worked. The parent unshare is then skipped\n"
+		"    # so a failure of that unshare still has to try the user\n"
+		"    # namespace. Honoured only with CLAWT_REAP_TEST=1.\n"
+		"    if env_on(\"CLAWT_REAP_SKIP_DIRECT_UNSHARE\"):\n"
+		"        return True\n"
 		"    probe = os.fork()\n"
 		"    if probe == 0:\n"
 		"        rc = libc.unshare(CLONE_NEWPID)\n"
@@ -409,12 +417,13 @@ clawt_condition_reap_script(void)
 		"    global pidns\n"
 		"    if try_direct_pid():\n"
 		"        mount_ok = probe_private_mount()\n"
-		"        if libc.unshare(CLONE_NEWPID) == 0:\n"
+		"        skipped = env_on(\"CLAWT_REAP_SKIP_DIRECT_UNSHARE\")\n"
+		"        if not skipped and libc.unshare(CLONE_NEWPID) == 0:\n"
 		"            pidns = True\n"
 		"            if mount_ok:\n"
 		"                enter_private_mount_ns()\n"
 		"            return True\n"
-		"        return False\n"
+		"        # Parent unshare failed, or the test skipped it.\n"
 		"    if not try_user_pid():\n"
 		"        return False\n"
 		"    if libc.unshare(CLONE_NEWUSER) != 0:\n"
