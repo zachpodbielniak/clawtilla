@@ -438,11 +438,11 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
     if (subject != NULL)
         g_variant_builder_add(builder, "{sv}", "subject",
-                              g_variant_new_string(subject));
+                              clawt_variant_new_string_lossy(subject));
 
     if (event_agent(event) != NULL)
         g_variant_builder_add(builder, "{sv}", "agent",
-                              g_variant_new_string(event_agent(event)));
+                              clawt_variant_new_string_lossy(event_agent(event)));
 
     g_variant_builder_add(builder, "{sv}", "timestamp",
                           g_variant_new_int64(
@@ -498,7 +498,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
             if (value != NULL)
                 g_variant_builder_add(builder, "{sv}", carried[k],
-                                      g_variant_new_string(value));
+                                      clawt_variant_new_string_lossy(value));
         }
     }
 
@@ -707,8 +707,7 @@ hash_to_variant(GHashTable *values)
 
         while (g_hash_table_iter_next(&iter, &key, &value))
             g_variant_builder_add(builder, "{sv}", (const gchar *)key,
-                                  g_variant_new_string(
-                                      value != NULL ? value : ""));
+                                  clawt_variant_new_string_lossy(value));
     }
 
     return g_variant_builder_end(builder);

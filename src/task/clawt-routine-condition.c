@@ -240,27 +240,6 @@ date_passed(const gchar *text, gint64 now_us)
 }
 
 static gchar *
-cap_utf8(const gchar *text, gsize cap)
-{
-	gsize len;
-	gchar *out;
-
-	if (text == NULL)
-		return g_strdup("");
-
-	len = strlen(text);
-
-	if (len <= cap)
-		return g_strdup(text);
-
-	while (cap > 0 && ((guchar)text[cap] & 0xc0) == 0x80)
-		cap--;
-
-	out = g_strndup(text, cap);
-	return out;
-}
-
-static gchar *
 fence_values(JsonNode *node)
 {
 	g_autofree gchar *text = NULL;
@@ -268,7 +247,7 @@ fence_values(JsonNode *node)
 	g_autofree gchar *fenced = NULL;
 
 	text = (node != NULL) ? json_to_string(node, FALSE) : g_strdup("");
-	capped = cap_utf8(text, CLAWT_CONDITION_PROMPT_CAP);
+	capped = clawt_utf8_cap(text, CLAWT_CONDITION_PROMPT_CAP);
 	fenced = clawt_incident_fence("untrusted-condition-output", capped);
 
 	return g_strdup_printf("\n\n%s\n", fenced != NULL ? fenced : "");

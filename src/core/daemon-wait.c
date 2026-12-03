@@ -341,7 +341,7 @@ url_decide(
 	ClawtWaitVerdict verdict;
 
 	if (probe->body != NULL)
-		body = g_strndup((const gchar *)probe->body->data, probe->body->len);
+		body = clawt_utf8_from_bytes(probe->body->data, probe->body->len);
 
 	verdict = clawt_wait_decide_url(probe->wait, status, body);
 

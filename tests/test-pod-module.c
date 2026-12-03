@@ -16,6 +16,8 @@
 
 #include <clawtilla.h>
 
+#include "computer/clawt-pod-bridge-private.h"
+
 #include <string.h>
 
 typedef struct {
@@ -818,6 +820,135 @@ test_a_module_with_no_daemon_says_so(void)
     g_assert_nonnull(error);
 }
 
+/*
+ * An event carries what an agent, a model or a web page wrote, and none
+ * of that is promised to be UTF-8.  g_variant_new_string() refuses such
+ * bytes with a critical and the key silently never reaches the pod.
+ * g_test_init() makes that critical fatal here.
+ */
+static void
+test_invalid_utf8_still_reaches_the_pod(void)
+{
+    g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(16);
+    g_autoptr(ClawtPodModule) template = clawt_pod_module_new(bus, NULL, NULL);
+    g_autoptr(ClawtPodModule) instance = instance_for(template, NULL);
+    g_autoptr(ClawtEvent) message = clawt_event_new("message",
+                                                    "dm:\xff\xfe");
+    Fired fired = { 0 };
+    static const gchar *const keys[] = { "subject", "agent", "detail",
+                                         "body", NULL };
+    guint i;
+
+    g_signal_connect(instance, "event-fired", G_CALLBACK(on_fired), &fired);
+    pod_event_source_start(POD_EVENT_SOURCE(instance), NULL, NULL);
+
+    clawt_event_set_detail(message, "from", "who \xff\xfe");
+    clawt_event_set_detail(message, "detail", "saw \xff\xfe");
+    clawt_event_set_detail(message, "body", "said \xff\xfe");
+    clawt_event_bus_publish(bus, message);
+
+    g_assert_cmpuint(fired.count, ==, 1);
+
+    for (i = 0; keys[i] != NULL; i++) {
+        g_autoptr(GVariant) value =
+            g_variant_lookup_value(fired.data, keys[i],
+                                   G_VARIANT_TYPE_STRING);
+
+        if (value == NULL)
+            g_error("on_message lost '%s'", keys[i]);
+
+        g_assert_nonnull(strstr(g_variant_get_string(value, NULL),
+                                "\xef\xbf\xbd\xef\xbf\xbd"));
+    }
+
+    g_free(fired.name);
+    g_clear_pointer(&fired.data, g_variant_unref);
+}
+
+static gboolean
+answer_invalid_utf8(const gchar *action, GHashTable *params,
+                    GHashTable **out_result, gpointer user_data,
+                    GError **error)
+{
+    (void)action;
+    (void)params;
+    (void)user_data;
+    (void)error;
+
+    *out_result = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        g_free);
+    g_hash_table_insert(*out_result, g_strdup("detail"),
+                        g_strdup("got \xff\xfe"));
+
+    return TRUE;
+}
+
+/* The same bytes on the way back out of an action. */
+static void
+test_invalid_utf8_result_is_kept(void)
+{
+    g_autoptr(ClawtPodModule) template =
+        clawt_pod_module_new(NULL, answer_invalid_utf8, NULL);
+    g_autoptr(ClawtPodModule) instance = instance_for(template, NULL);
+    g_autoptr(GVariant) params = NULL;
+    g_autoptr(GVariant) value = NULL;
+    GVariant *result = NULL;
+
+    params = g_variant_ref_sink(g_variant_new("(sss)", "researcher",
+                                              "uname -a", ""));
+
+    g_assert_true(pod_event_handler_handle_event(
+        POD_EVENT_HANDLER(instance), "computer_exec", NULL, params,
+        &result));
+    g_assert_nonnull(result);
+    g_variant_ref_sink(result);
+
+    value = g_variant_lookup_value(result, "detail", G_VARIANT_TYPE_STRING);
+    g_assert_nonnull(value);
+    g_assert_cmpstr(g_variant_get_string(value, NULL), ==,
+                    "got \xef\xbf\xbd\xef\xbf\xbd");
+
+    g_variant_unref(result);
+}
+
+/* What a computer backend hands a module can carry the same bytes. */
+static void
+test_invalid_utf8_bridge_params(void)
+{
+    g_autoptr(GHashTable) params = g_hash_table_new(g_str_hash, g_str_equal);
+    g_autoptr(GVariant) variant = NULL;
+    g_autoptr(GVariant) value = NULL;
+
+    g_hash_table_insert(params, (gpointer)"command", (gpointer)"echo \xff\xfe");
+    variant = g_variant_ref_sink(clawt_pod_bridge_params_to_variant(params));
+
+    value = g_variant_lookup_value(variant, "command", G_VARIANT_TYPE_STRING);
+    g_assert_nonnull(value);
+    g_assert_cmpstr(g_variant_get_string(value, NULL), ==,
+                    "echo \xef\xbf\xbd\xef\xbf\xbd");
+}
+
+/* Condition stdout, prompt values and wait url bodies go through these. */
+static void
+test_invalid_utf8_helpers(void)
+{
+    g_autofree gchar *whole = clawt_utf8_cap("a\xff", 64);
+    g_autofree gchar *cut = clawt_utf8_cap("a\xff", 3);
+    g_autofree gchar *boundary = clawt_utf8_cap("a\xc3\xa9", 2);
+    g_autofree gchar *none = clawt_utf8_cap(NULL, 8);
+    g_autofree gchar *body = clawt_utf8_from_bytes("ok \xff\0gone", 9);
+    g_autoptr(GVariant) empty =
+        g_variant_ref_sink(clawt_variant_new_string_lossy(NULL));
+
+    g_assert_cmpstr(whole, ==, "a\xef\xbf\xbd");
+    /* The replacement is three bytes, so it does not fit and goes whole. */
+    g_assert_cmpstr(cut, ==, "a");
+    g_assert_cmpstr(boundary, ==, "a");
+    g_assert_cmpstr(none, ==, "");
+    g_assert_cmpstr(body, ==, "ok \xef\xbf\xbd");
+    g_assert_cmpstr(g_variant_get_string(empty, NULL), ==, "");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -854,6 +985,14 @@ main(int argc, char *argv[])
                     test_every_published_detail_reaches_the_pod);
     g_test_add_func("/pod-module/failure-events",
                     test_failure_events_reach_the_pod);
+    g_test_add_func("/pod-module/invalid-utf8-event",
+                    test_invalid_utf8_still_reaches_the_pod);
+    g_test_add_func("/pod-module/invalid-utf8-result",
+                    test_invalid_utf8_result_is_kept);
+    g_test_add_func("/pod-module/invalid-utf8-bridge-params",
+                    test_invalid_utf8_bridge_params);
+    g_test_add_func("/pod-module/invalid-utf8-helpers",
+                    test_invalid_utf8_helpers);
     g_test_add_func("/pod-module/computer-exec",
                     test_computer_exec_says_why_it_will_not);
     g_test_add_func("/pod-module/no-daemon",

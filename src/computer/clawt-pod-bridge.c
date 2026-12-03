@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "computer/clawt-pod-bridge-private.h"
 #include "computer/clawt-pod-bridge.h"
 
 #include <podomation.h>
@@ -454,8 +455,8 @@ clawt_pod_bridge_has_module_for(ClawtPodBridge *self,
  * keeps every caller in ordinary C types rather than spreading GVariant
  * building across the computer backends.
  */
-static GVariant *
-params_to_variant(GHashTable *params)
+GVariant *
+clawt_pod_bridge_params_to_variant(GHashTable *params)
 {
     GVariantBuilder builder;
     GHashTableIter iter;
@@ -471,7 +472,7 @@ params_to_variant(GHashTable *params)
                 continue;
 
             g_variant_builder_add(&builder, "{sv}", (const gchar *)key,
-                                  g_variant_new_string((const gchar *)value));
+                                  clawt_variant_new_string_lossy(value));
         }
     }
 
@@ -779,7 +780,8 @@ clawt_pod_bridge_call_for(ClawtPodBridge  *self,
         return NULL;
     }
 
-    variant_params = g_variant_ref_sink(params_to_variant(params));
+    variant_params = g_variant_ref_sink(
+        clawt_pod_bridge_params_to_variant(params));
 
     ok = pod_event_handler_handle_event(POD_EVENT_HANDLER(module), action,
                                         NULL, variant_params,

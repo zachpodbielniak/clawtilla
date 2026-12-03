@@ -869,4 +869,9 @@ gchar *clawt_clip_line(const gchar *value, glong limit);
 /* Search behavior is documented with its implementation in clawt-util.c. */
 gboolean clawt_navigation_matches(const gchar *query, const gchar *text);
 
+/* The three below are documented with their code in clawt-util.c. */
+GVariant *clawt_variant_new_string_lossy(const gchar *value);
+gchar *clawt_utf8_cap(const gchar *text, gsize cap);
+gchar *clawt_utf8_from_bytes(const void *data, gsize length);
+
 G_END_DECLS

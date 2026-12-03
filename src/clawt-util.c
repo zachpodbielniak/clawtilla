@@ -1826,3 +1826,70 @@ clawt_navigation_matches(const gchar *query, const gchar *text)
 	return *trimmed == '\0' ||
 		(text != NULL && g_str_match_string(trimmed, text, TRUE));
 }
+
+/**
+ * clawt_variant_new_string_lossy:
+ * @value: (nullable): text from anywhere; %NULL reads as ""
+ *
+ * g_variant_new_string() for text nobody has promised is UTF-8.  It
+ * refuses invalid bytes with a critical and returns %NULL, so a key built
+ * into an a{sv} silently vanishes.  Invalid sequences become U+FFFD here.
+ *
+ * Returns: (transfer floating): a string #GVariant
+ */
+GVariant *
+clawt_variant_new_string_lossy(const gchar *value)
+{
+	if (value == NULL)
+		return g_variant_new_string("");
+
+	if (g_utf8_validate(value, -1, NULL))
+		return g_variant_new_string(value);
+
+	return g_variant_new_take_string(g_utf8_make_valid(value, -1));
+}
+
+/**
+ * clawt_utf8_cap:
+ * @text: (nullable): text from anywhere; %NULL reads as ""
+ * @cap: how many bytes to keep at most
+ *
+ * Makes @text valid UTF-8, then keeps at most @cap bytes of it, cut on a
+ * character boundary.  Made valid first because U+FFFD is three bytes and
+ * repairing after the cut could run past @cap.
+ *
+ * Returns: (transfer full): valid UTF-8 of at most @cap bytes
+ */
+gchar *
+clawt_utf8_cap(const gchar *text, gsize cap)
+{
+	g_autofree gchar *valid = NULL;
+
+	valid = g_utf8_make_valid(text != NULL ? text : "", -1);
+
+	if (strlen(valid) <= cap)
+		return g_steal_pointer(&valid);
+
+	while (cap > 0 && ((guchar)valid[cap] & 0xc0) == 0x80)
+		cap--;
+
+	return g_strndup(valid, cap);
+}
+
+/**
+ * clawt_utf8_from_bytes:
+ * @data: (array length=length) (element-type guint8): bytes as received
+ * @length: how many bytes
+ *
+ * Received bytes as a string: it ends at the first NUL, as g_strndup()
+ * does, and invalid sequences become U+FFFD.
+ *
+ * Returns: (transfer full): valid UTF-8
+ */
+gchar *
+clawt_utf8_from_bytes(const void *data, gsize length)
+{
+	g_autofree gchar *raw = g_strndup(data, length);
+
+	return g_utf8_make_valid(raw, -1);
+}

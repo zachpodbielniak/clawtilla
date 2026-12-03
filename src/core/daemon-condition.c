@@ -64,28 +64,6 @@ field_string(
 }
 
 static gchar *
-cap_stdout(
-	const gchar *text
-){
-	gsize length;
-	gsize keep;
-
-	if (text == NULL)
-		return g_strdup("");
-
-	length = strlen(text);
-	keep = length;
-
-	if (keep > CLAWT_CONDITION_STDOUT_CAP)
-		keep = CLAWT_CONDITION_STDOUT_CAP;
-
-	while (keep > 0 && (text[keep] & 0xc0) == 0x80)
-		keep--;
-
-	return g_strndup(text, keep);
-}
-
-static gchar *
 workspace_of(
 	ClawtDaemon *self,
 	const gchar *agent_id
@@ -465,7 +443,8 @@ run_on_computer(
 		*out_exit = status;
 
 	if (out_stdout != NULL)
-		*out_stdout = cap_stdout(clawt_exec_result_get_stdout(result));
+		*out_stdout = clawt_utf8_cap(
+			clawt_exec_result_get_stdout(result), CLAWT_CONDITION_STDOUT_CAP);
 
 	return TRUE;
 }

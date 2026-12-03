@@ -134,6 +134,8 @@ absent for the rest.  It is also what the scope is matched against, which is why
 scoped to ~researcher~ sees that agent's outgoing messages rather than
 every room it happens to be in.
 
+Text that is not valid UTF-8 still arrives: each invalid sequence is replaced with U+FFFD. This applies to event values and to action results.
+
 Read a field with podomation's ordinary interpolation, and guard on one
 the same way:
 

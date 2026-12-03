@@ -729,6 +729,8 @@ send_desktop(GTask *task, ClawtIntegrationBinding *binding,
         clawt_integration_binding_get_string(binding, "priority");
     GVariantBuilder hints;
     GVariantBuilder actions;
+    g_autofree gchar *title = NULL;
+    g_autofree gchar *body = NULL;
 
     bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
 
@@ -746,6 +748,12 @@ send_desktop(GTask *task, ClawtIntegrationBinding *binding,
     g_variant_builder_add(&hints, "{sv}", "category",
                           g_variant_new_string("im.received"));
 
+    /* Agent-written text; "s" in g_variant_new() refuses invalid UTF-8. */
+    title = g_utf8_make_valid(notification->title != NULL
+                              ? notification->title : "", -1);
+    body = g_utf8_make_valid(notification->body != NULL
+                             ? notification->body : "", -1);
+
     g_dbus_connection_call(bus,
                            "org.freedesktop.Notifications",
                            "/org/freedesktop/Notifications",
@@ -755,10 +763,8 @@ send_desktop(GTask *task, ClawtIntegrationBinding *binding,
                                          "clawtilla",
                                          0u,
                                          "dialog-information",
-                                         notification->title != NULL
-                                             ? notification->title : "",
-                                         notification->body != NULL
-                                             ? notification->body : "",
+                                         title,
+                                         body,
                                          &actions,
                                          &hints,
                                          -1),
