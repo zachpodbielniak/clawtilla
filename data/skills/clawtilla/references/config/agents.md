@@ -710,7 +710,11 @@ ancestor of those, is refused. It is bound into the box the same way
 a mount is. A socket directory would show daemon.sock and every
 agent's socket. The display directory (<daemon.state_dir>/displays)
 holds every desktop's VNC password, and a path inside it is refused
-too.
+too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms, where each
+guest's vnc-password file is kept) and libvirt's session qemu
+directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that carries
+the VNC password) are refused the same way: the directory, anything
+inside it, and any ancestor.
 
 ### `agents.runtime.network`
 
@@ -1043,7 +1047,12 @@ directory, the link socket directory, the display directory, or any
 ancestor of those, is refused. Binding a socket directory would show
 daemon.sock and every agent's socket inside the computer. The display
 directory is <daemon.state_dir>/displays; each desktop's VNC password
-lives under it, and a path inside it is refused too. A sibling of the
+lives under it, and a path inside it is refused too. The VM state
+directory ($XDG_DATA_HOME/clawtilla/vms, where each guest's
+vnc-password file is kept) and libvirt's session qemu directory
+($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that carries the VNC
+password) are refused the same way: the directory, anything inside
+it, and any ancestor. A sibling of the
 socket directory is fine, and so is a directory under it that does not
 hold the sockets.
 

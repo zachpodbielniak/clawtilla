@@ -447,7 +447,12 @@ static const ClawtSchemaEntry schema[] = {
   "directory is <daemon.state_dir>/displays, and each desktop's VNC\n"
   "password is a file under it, so binding that directory or a parent\n"
   "would show every password. A path inside the display directory is\n"
-  "refused too. A sibling of the socket directory is fine, and so is a\n"
+  "refused too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms,\n"
+  "where each guest's vnc-password file is kept) and libvirt's session\n"
+  "qemu directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that\n"
+  "carries the VNC password) are refused the same way: the directory,\n"
+  "anything inside it, and any ancestor. A sibling of the socket\n"
+  "directory is fine, and so is a\n"
   "directory under it that does not hold the sockets. Teams have no\n"
   "mounts list; teams.computer is container limits only.",
   "0.1.0" },
@@ -4449,7 +4454,11 @@ static const ClawtSchemaEntry schema[] = {
   "a mount is. A socket directory would show daemon.sock and every\n"
   "agent's socket. The display directory (<daemon.state_dir>/displays)\n"
   "holds every desktop's VNC password, and a path inside it is refused\n"
-  "too.", "0.14.0" },
+  "too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms, where each\n"
+  "guest's vnc-password file is kept) and libvirt's session qemu\n"
+  "directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that carries\n"
+  "the VNC password) are refused the same way: the directory, anything\n"
+  "inside it, and any ancestor.", "0.14.0" },
 
 { "agents.runtime.network", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "open", clawt_runtime_network_get_type,
@@ -4707,7 +4716,12 @@ static const ClawtSchemaEntry schema[] = {
   "ancestor of those, is refused. Binding a socket directory would show\n"
   "daemon.sock and every agent's socket inside the computer. The display\n"
   "directory is <daemon.state_dir>/displays; each desktop's VNC password\n"
-  "lives under it, and a path inside it is refused too. A sibling of the\n"
+  "lives under it, and a path inside it is refused too. The VM state\n"
+  "directory ($XDG_DATA_HOME/clawtilla/vms, where each guest's\n"
+  "vnc-password file is kept) and libvirt's session qemu directory\n"
+  "($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that carries the VNC\n"
+  "password) are refused the same way: the directory, anything inside\n"
+  "it, and any ancestor. A sibling of the\n"
   "socket directory is fine, and so is a directory under it that does not\n"
   "hold the sockets.", "0.1.0" },
 

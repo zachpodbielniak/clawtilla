@@ -14,6 +14,11 @@
  * are a temp tree created by the test. Nothing touches the real runtime
  * directory or the real state directory.
  *
+ * VENTURE #124. The same refusal covers the VM state directory
+ * ($XDG_DATA_HOME/clawtilla/vms) and libvirt's session qemu directory
+ * ($XDG_CONFIG_HOME/libvirt/qemu). HOME and those two XDG dirs are a
+ * temp tree set in main() before GLib caches them.
+ *
  * The behavioral cases call only clawt_config_validate() and
  * clawt_agent_confine_build(), so they compile against the tree that
  * still grants every mount. Helper cases below those call
@@ -36,6 +41,7 @@
  * a setenv() afterwards does not move it.
  */
 static gchar *xdg_stand_in = NULL;
+static gchar *xdg_home = NULL;
 
 typedef struct {
 	gchar *base;
@@ -1486,10 +1492,127 @@ test_revalidate_keeps_normal_token_file(void)
 	tree_teardown(&tree);
 }
 
+/*
+ * VENTURE #124. A VM's console password is a file under
+ * $XDG_DATA_HOME/clawtilla/vms/<id>/, and libvirt's session domain XML,
+ * which carries passwd=, is under $XDG_CONFIG_HOME/libvirt/qemu.
+ * Mounting either directory, a parent, or a path inside it puts another
+ * guest's password in the box. A sibling of vms/ does not. The check
+ * does not need a fleet config: the files live in the user directories
+ * whether or not one was handed in.
+ *
+ * Fails on 50c450b6. That tree refuses the display directory and the
+ * sockets, and neither of these.
+ */
+static void
+test_vm_vnc_password_dirs(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtMount) mount = NULL;
+	g_autofree gchar *share = NULL;
+	g_autofree gchar *vms = NULL;
+	g_autofree gchar *id_dir = NULL;
+	g_autofree gchar *password = NULL;
+	g_autofree gchar *sibling = NULL;
+	g_autofree gchar *qemu = NULL;
+	g_autofree gchar *link = NULL;
+	const gchar *data;
+	const gchar *config_dir;
+
+	g_assert_nonnull(xdg_home);
+	g_assert_true(g_str_has_prefix(g_get_home_dir(), xdg_home));
+
+	data = g_get_user_data_dir();
+	config_dir = g_get_user_config_dir();
+	g_assert_true(g_str_has_prefix(data, xdg_home));
+	g_assert_true(g_str_has_prefix(config_dir, xdg_home));
+
+	share = g_build_filename(data, "clawtilla", NULL);
+	vms = g_build_filename(share, "vms", NULL);
+	id_dir = g_build_filename(vms, "boxed", NULL);
+	password = g_build_filename(id_dir, "vnc-password", NULL);
+	sibling = g_build_filename(share, "not-vms", NULL);
+	qemu = g_build_filename(config_dir, "libvirt", "qemu", NULL);
+	link = g_build_filename(xdg_home, "link-to-vms", NULL);
+
+	g_assert_cmpint(g_mkdir_with_parents(id_dir, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(qemu, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(sibling, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(password, "secret", -1, NULL));
+	g_assert_cmpint(symlink(vms, link), ==, 0);
+
+	g_assert_true(clawt_mount_exposes_sockets(id_dir, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(vms, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(password, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	/* ~/.local/share/clawtilla, the parent of vms/. */
+	g_assert_true(clawt_mount_exposes_sockets(share, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(qemu, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	/* ~/.config, the ancestor of libvirt/qemu. */
+	g_assert_true(clawt_mount_exposes_sockets(config_dir, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(link, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_false(clawt_mount_exposes_sockets(sibling, NULL, &error));
+	g_assert_no_error(error);
+
+	/*
+	 * clawt_mount_validate() asks with no ClawtConfig. It does that
+	 * once the daemon has published its socket directories. The VM
+	 * directories are not those remembered paths.
+	 */
+	tree_setup(&tree);
+	config = load_own_mount(&tree, sibling);
+	clawt_mount_use_config_sockets(config);
+
+	g_assert_true(clawt_mount_exposes_sockets(id_dir, config, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_false(clawt_mount_exposes_sockets(sibling, config, &error));
+	g_assert_no_error(error);
+
+	mount = clawt_mount_new(vms, "/mnt/vms");
+	g_assert_false(clawt_mount_validate(mount, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	clawt_mount_use_config_sockets(NULL);
+	g_assert_true(clawt_mount_exposes_sockets(qemu, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	tree_teardown(&tree);
+}
+
 int
 main(int argc, char *argv[])
 {
 	gchar *made = g_dir_make_tmp("clawt-xdg-XXXXXX", NULL);
+	g_autofree gchar *data_home = NULL;
+	g_autofree gchar *config_home = NULL;
 	gint rc;
 
 	/*
@@ -1497,9 +1620,22 @@ main(int argc, char *argv[])
 	 * first thing that can ask GLib for the runtime directory. It is
 	 * removed after the run: make test fails the suite that leaves a
 	 * directory under its TMPDIR.
+	 *
+	 * HOME and the XDG base dirs too. GLib caches g_get_user_data_dir()
+	 * and g_get_user_config_dir() on first use, and the VM password
+	 * guards read those. A setenv() afterwards would not move them,
+	 * and the real home must not be the tree under test.
 	 */
 	xdg_stand_in = g_build_filename(made, "run", NULL);
+	xdg_home = g_build_filename(made, "home", NULL);
+	data_home = g_build_filename(xdg_home, ".local", "share", NULL);
+	config_home = g_build_filename(xdg_home, ".config", NULL);
 	g_assert_cmpint(g_mkdir_with_parents(xdg_stand_in, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(data_home, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(config_home, 0700), ==, 0);
+	g_setenv("HOME", xdg_home, TRUE);
+	g_setenv("XDG_DATA_HOME", data_home, TRUE);
+	g_setenv("XDG_CONFIG_HOME", config_home, TRUE);
 	g_setenv("XDG_RUNTIME_DIR", xdg_stand_in, TRUE);
 
 	g_test_init(&argc, &argv, NULL);
@@ -1530,6 +1666,8 @@ main(int argc, char *argv[])
 	                test_validate_refuses_display_root);
 	g_test_add_func("/confine-mounts/display-default-agrees",
 	                test_display_default_agrees_with_no_fleet);
+	g_test_add_func("/confine-mounts/vm-vnc-passwords",
+	                test_vm_vnc_password_dirs);
 	g_test_add_func("/confine-mounts/helper-paths", test_helper_paths);
 	g_test_add_func("/confine-mounts/helper-list",
 	                test_helper_skips_volume_and_refuses_bind);
@@ -1581,6 +1719,8 @@ main(int argc, char *argv[])
 	rc = g_test_run();
 	g_free(xdg_stand_in);
 	xdg_stand_in = NULL;
+	g_free(xdg_home);
+	xdg_home = NULL;
 	clawt_test_remove_tree(made);
 	g_free(made);
 

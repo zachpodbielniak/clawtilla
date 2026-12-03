@@ -2776,7 +2776,11 @@ nest.
   directory (~<daemon.state_dir>/displays~, parent of
   =clawt_config_display_dir()=) is refused as well, with any ancestor
   of it and any path inside it, because each desktop's VNC password is
-  a file there.  With ~daemon.state_dir~ unset that parent is
+  a file there.  The VM state directory (~$XDG_DATA_HOME/clawtilla/vms~,
+  each guest's ~vnc-password~) and libvirt's session qemu directory
+  (~$XDG_CONFIG_HOME/libvirt/qemu~, the domain XML, ~passwd=~ included)
+  are refused the same way: the directory, a path inside it, and any
+  ancestor.  With ~daemon.state_dir~ unset that parent is
   =~/.clawtilla/displays=, which is also where a display computer with
   no fleet config is built.  The same refusal applies to
   =agents.runtime.confine_paths=, which are bound into the bwrap box

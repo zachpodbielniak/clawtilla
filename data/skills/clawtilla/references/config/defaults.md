@@ -197,7 +197,12 @@ daemon.sock and every agent's socket inside the computer. The display
 directory is <daemon.state_dir>/displays, and each desktop's VNC
 password is a file under it, so binding that directory or a parent
 would show every password. A path inside the display directory is
-refused too. A sibling of the socket directory is fine, and so is a
+refused too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms,
+where each guest's vnc-password file is kept) and libvirt's session
+qemu directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that
+carries the VNC password) are refused the same way: the directory,
+anything inside it, and any ancestor. A sibling of the socket
+directory is fine, and so is a
 directory under it that does not hold the sockets. Teams have no
 mounts list; teams.computer is container limits only.
 

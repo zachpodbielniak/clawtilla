@@ -371,13 +371,26 @@ void clawt_mount_use_config_sockets(ClawtConfig *config);
  *
  * Whether @path is, or contains, the operator socket's directory, the
  * agent-sockets directory, the link socket's directory, one of those
- * socket files, or the display directory.
+ * socket files, the display directory, the VM state directory, or
+ * libvirt's session qemu directory.
  *
  * The display directory is the parent of clawt_config_display_dir()
  * (`<daemon.state_dir>/displays`). Each desktop's VNC password is a
  * file under it. A mount of that directory, of any ancestor of it, or
  * of a path inside it is refused. The path is taken from that helper,
  * not from a fixed string.
+ *
+ * The VM state directory is `g_get_user_data_dir()/clawtilla/vms`, the
+ * directory vnc_password_path() builds each guest's `vnc-password`
+ * file under. libvirt's session qemu directory is where
+ * `qemu:///session` writes the domain XML, `passwd=` included:
+ * `$XDG_CONFIG_HOME/libvirt/qemu` when that variable is an absolute
+ * path, and `g_get_user_config_dir()/libvirt/qemu` otherwise. A mount
+ * of either directory, of any ancestor of it, or of a path inside it
+ * is refused, and the error names VNC passwords. Both are
+ * canonicalised on every call, not remembered at daemon start. A
+ * sibling of either directory is not a match. Neither path is read
+ * from @config.
  *
  * The path is canonicalised first: realpath() where something exists,
  * the missing tail reattached, then `.` and `..` and trailing slashes

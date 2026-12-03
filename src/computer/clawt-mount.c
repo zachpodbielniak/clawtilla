@@ -1113,6 +1113,46 @@ clawt_mount_use_config_sockets(ClawtConfig *config)
     socket_dirs_set = TRUE;
 }
 
+/*
+ * Parent of every per-guest vnc-password file.
+ *
+ * vnc_password_path() builds
+ * g_get_user_data_dir()/clawtilla/vms/<agent>/vnc-password. The
+ * directory every guest shares is the guard: refusing one agent's
+ * name and not the next would leave the other console password
+ * mountable. The same call the writer uses, so the guard and the
+ * file cannot name two different directories.
+ */
+static gchar *
+vm_vnc_root_raw(void)
+{
+    return g_build_filename(g_get_user_data_dir(), "clawtilla", "vms", NULL);
+}
+
+/*
+ * Where qemu:///session keeps the domain XML, passwd= included.
+ *
+ * clawt-vm-computer.c connects as qemu:///session and lets libvirt
+ * store the definition. libvirt reads $XDG_CONFIG_HOME when that
+ * value is an absolute path, and $HOME/.config otherwise, then
+ * libvirt/qemu under it. g_get_user_config_dir() is that directory
+ * once this process has asked, and it is the fallback when the
+ * environment does not name an absolute config home. Read on every
+ * call: a directory remembered at daemon start is the VENTURE #116
+ * trap, a symlink replaced afterwards and never looked at again.
+ */
+static gchar *
+libvirt_qemu_config_dir_raw(void)
+{
+    const gchar *xdg = g_getenv("XDG_CONFIG_HOME");
+
+    if (xdg != NULL && g_path_is_absolute(xdg))
+        return g_build_filename(xdg, "libvirt", "qemu", NULL);
+
+    return g_build_filename(g_get_user_config_dir(), "libvirt", "qemu",
+                            NULL);
+}
+
 static void
 refuse_exposure(GError     **error,
                 const gchar *path,
@@ -1197,6 +1237,39 @@ clawt_mount_exposes_sockets(const gchar *path,
         clawt_path_is_within(canon, display_canon)) {
         refuse_exposure(error, path, display_canon, TRUE);
         return TRUE;
+    }
+
+    /*
+     * VM console passwords. The display directory above is one set of
+     * them; these two are the other. Worked out and canonicalised on
+     * every call, not from the guards remembered at daemon start, so a
+     * symlink that replaces the directory afterwards is followed
+     * (VENTURE #116). The directory itself, a path inside it, and any
+     * ancestor are the same refusal, and the message names VNC
+     * passwords. A sibling of the directory is none of those.
+     */
+    {
+        g_autofree gchar *vm_raw = vm_vnc_root_raw();
+        g_autofree gchar *vm_canon = canonical_mount_path(vm_raw);
+        g_autofree gchar *qemu_raw = libvirt_qemu_config_dir_raw();
+        g_autofree gchar *qemu_canon = canonical_mount_path(qemu_raw);
+        const gchar *roots[2];
+        guint r;
+
+        roots[0] = vm_canon;
+        roots[1] = qemu_canon;
+
+        for (r = 0; r < G_N_ELEMENTS(roots); r++) {
+            if (roots[r] == NULL)
+                continue;
+
+            if (!clawt_path_is_within(canon, roots[r]) &&
+                !clawt_path_is_within(roots[r], canon))
+                continue;
+
+            refuse_exposure(error, path, roots[r], TRUE);
+            return TRUE;
+        }
     }
 
     return FALSE;
