@@ -27,6 +27,7 @@ struct _ClawtConfig {
     YamlNode    *root;        /* always a mapping */
     GPtrArray   *agents;      /* ClawtAgentConfig* */
     GPtrArray   *integrations; /* ClawtIntegrationConfig* */
+    gboolean     integrations_ready; /* reload_integrations() has built the list */
     GPtrArray   *routines;    /* ClawtRoutine* */
     GPtrArray   *triggers;    /* ClawtTrigger* */
     GPtrArray   *warnings;    /* gchar* */
@@ -44,6 +45,8 @@ G_DEFINE_FINAL_TYPE(ClawtConfig, clawt_config, G_TYPE_OBJECT)
 static void reload_integrations(ClawtConfig *self);
 static void reload_routines(ClawtConfig *self);
 static void reload_triggers(ClawtConfig *self);
+static void shadow_agent_exposed_connector_tokens(ClawtConfig *self,
+                                                  ClawtAgentConfig *agent);
 
 struct _ClawtAgentConfig {
     gint         ref_count;
@@ -678,6 +681,23 @@ agent_validate(ClawtAgentConfig *self)
                 }
             }
         }
+    }
+
+    /*
+     * A connector token_file is bound read-only into this agent's box.
+     * The same refusal as config_dir above (VENTURE #92). The instance
+     * list does not exist until reload_integrations(), and that pass
+     * still shadows so the first load works. revalidate() only reaches
+     * here, so once the list exists this is what keeps the shadow.
+     * Not clawt_integration_resolve_for_agent(): that reads every
+     * instance's scope, and a misspelt scope warns at the read. The
+     * warning belongs to the caller who asked.
+     */
+    if (self->config != NULL && self->config->integrations_ready) {
+        shadow_agent_exposed_connector_tokens(self->config, self);
+
+        if (clawt_agent_config_is_shadow(self))
+            return;
     }
 
     /*
@@ -7188,6 +7208,12 @@ shadow_one_exposed_token(ClawtConfig      *self,
  * exists, the same way a mount shadows the agent that would receive
  * it (VENTURE #92).
  *
+ * One agent: the inline integrations.connector block, and every
+ * connector instance that covers it. agent_validate() calls this once
+ * the list exists, which is what revalidate() runs. The reload below
+ * calls it for the first load, before that flag is set, so the two
+ * passes do not each write a reason.
+ *
  * Only connector instances are asked whether they cover the agent.
  * clawt_integration_resolve_for_agent() reads every instance's scope,
  * and a misspelt scope warns at that read. That warning belongs to
@@ -7196,80 +7222,86 @@ shadow_one_exposed_token(ClawtConfig      *self,
  * clawt_config_load_from_string(), which g_test treats as fatal.
  */
 static void
+shadow_agent_exposed_connector_tokens(ClawtConfig      *self,
+                                      ClawtAgentConfig *agent)
+{
+    GPtrArray *instances;
+    const gchar *agent_id;
+    guint j;
+
+    if (clawt_agent_config_is_shadow(agent))
+        return;
+
+    agent_id = clawt_agent_config_get_id(agent);
+    instances = clawt_config_get_integrations(self);
+
+    /*
+     * An inline block is integrations.connector on the agent.
+     * connector is not one_per_agent, so a shared instance is
+     * checked as well, matching resolve_for_agent().
+     */
+    if (clawt_integration_is_enabled(agent, "connector")) {
+        g_autofree gchar *key = NULL;
+        const gchar *token;
+
+        key = g_strdup_printf(
+            "agents.%s.integrations.connector.token_file",
+            agent_id != NULL ? agent_id : "");
+        token = clawt_agent_config_get_string(
+            agent, "integrations.connector.token_file");
+        shadow_one_exposed_token(self, agent, token, key);
+    }
+
+    for (j = 0; instances != NULL && j < instances->len; j++) {
+        ClawtIntegrationConfig *instance =
+            g_ptr_array_index(instances, j);
+        const gchar *type;
+        const gchar *token;
+        const gchar *base;
+        const gchar *name;
+        g_autofree gchar *key = NULL;
+
+        if (clawt_agent_config_is_shadow(agent))
+            break;
+
+        type = clawt_integration_config_get_type_id(instance);
+
+        if (g_strcmp0(type, "connector") != 0)
+            continue;
+
+        if (!clawt_integration_config_covers_agent(instance, agent))
+            continue;
+
+        token = clawt_integration_config_get_string(instance, agent_id,
+                                                    "token_file");
+        name = clawt_integration_config_get_name(instance);
+        base = clawt_integration_config_get_string(instance, NULL,
+                                                   "token_file");
+
+        if (g_strcmp0(base, token) == 0)
+            key = g_strdup_printf("integrations.%s.token_file",
+                                  name != NULL ? name : "");
+        else
+            key = g_strdup_printf(
+                "integrations.%s.per_agent.%s.token_file",
+                name != NULL ? name : "",
+                agent_id != NULL ? agent_id : "");
+
+        shadow_one_exposed_token(self, agent, token, key);
+    }
+}
+
+static void
 shadow_exposed_connector_tokens(ClawtConfig *self)
 {
     GPtrArray *agents;
-    GPtrArray *instances;
     guint i;
 
     agents = self->agents;
-    instances = clawt_config_get_integrations(self);
 
-    for (i = 0; agents != NULL && i < agents->len; i++) {
-        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
-        const gchar *agent_id;
-        guint j;
-
-        if (clawt_agent_config_is_shadow(agent))
-            continue;
-
-        agent_id = clawt_agent_config_get_id(agent);
-
-        /*
-         * An inline block is integrations.connector on the agent.
-         * connector is not one_per_agent, so a shared instance is
-         * checked as well, matching resolve_for_agent().
-         */
-        if (clawt_integration_is_enabled(agent, "connector")) {
-            g_autofree gchar *key = NULL;
-            const gchar *token;
-
-            key = g_strdup_printf(
-                "agents.%s.integrations.connector.token_file",
-                agent_id != NULL ? agent_id : "");
-            token = clawt_agent_config_get_string(
-                agent, "integrations.connector.token_file");
-            shadow_one_exposed_token(self, agent, token, key);
-        }
-
-        for (j = 0; instances != NULL && j < instances->len; j++) {
-            ClawtIntegrationConfig *instance =
-                g_ptr_array_index(instances, j);
-            const gchar *type;
-            const gchar *token;
-            const gchar *base;
-            const gchar *name;
-            g_autofree gchar *key = NULL;
-
-            if (clawt_agent_config_is_shadow(agent))
-                break;
-
-            type = clawt_integration_config_get_type_id(instance);
-
-            if (g_strcmp0(type, "connector") != 0)
-                continue;
-
-            if (!clawt_integration_config_covers_agent(instance, agent))
-                continue;
-
-            token = clawt_integration_config_get_string(instance, agent_id,
-                                                        "token_file");
-            name = clawt_integration_config_get_name(instance);
-            base = clawt_integration_config_get_string(instance, NULL,
-                                                       "token_file");
-
-            if (g_strcmp0(base, token) == 0)
-                key = g_strdup_printf("integrations.%s.token_file",
-                                      name != NULL ? name : "");
-            else
-                key = g_strdup_printf(
-                    "integrations.%s.per_agent.%s.token_file",
-                    name != NULL ? name : "",
-                    agent_id != NULL ? agent_id : "");
-
-            shadow_one_exposed_token(self, agent, token, key);
-        }
-    }
+    for (i = 0; agents != NULL && i < agents->len; i++)
+        shadow_agent_exposed_connector_tokens(
+            self, g_ptr_array_index(agents, i));
 }
 
 static void
@@ -7289,6 +7321,7 @@ reload_integrations(ClawtConfig *self)
     if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE) {
         add_broker_connectors(self, seen);
         shadow_exposed_connector_tokens(self);
+        self->integrations_ready = TRUE;
         return;
     }
 
@@ -7337,6 +7370,7 @@ reload_integrations(ClawtConfig *self)
 
     add_broker_connectors(self, seen);
     shadow_exposed_connector_tokens(self);
+    self->integrations_ready = TRUE;
 }
 
 GPtrArray *

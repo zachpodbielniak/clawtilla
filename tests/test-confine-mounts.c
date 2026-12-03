@@ -1391,6 +1391,101 @@ test_connector_token_file_normal(void)
 	tree_teardown(&tree);
 }
 
+/*
+ * The shared instance's token_file shadowed the agent at load.
+ * clawt_agent_config_revalidate() is what `agent set` runs, and it
+ * has to keep that shadow and the same key (VENTURE #92).
+ */
+static void
+test_revalidate_keeps_shared_token_shadow(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	const gchar *key = "integrations.work.token_file";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	bind_unix_socket(tree.daemon_socket);
+	config = load_token(&tree, tree.daemon_socket);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+	g_assert_false(clawt_agent_config_revalidate(agent));
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+
+	tree_teardown(&tree);
+}
+
+/*
+ * `agent set <id> integrations.connector.token_file <socket>` writes
+ * the inline block and revalidates. The agent has to come back a
+ * shadow naming that key.
+ */
+static void
+test_revalidate_shadows_inline_token_file(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+	const gchar *key = "agents.boxed.integrations.connector.token_file";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	bind_unix_socket(tree.daemon_socket);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n"
+		"    integrations:\n"
+		"      connector:\n"
+		"        enabled: true\n",
+		tree.state, tree.daemon_socket, tree.workspace);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(config);
+	agent = clawt_config_get_agent(config, "boxed");
+	g_assert_false(clawt_agent_config_is_shadow(agent));
+	g_assert_true(clawt_agent_config_set_string(
+		agent, "integrations.connector.token_file", tree.daemon_socket));
+	g_assert_false(clawt_agent_config_revalidate(agent));
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+
+	tree_teardown(&tree);
+}
+
+/* A regular token file stays a running agent across revalidate. */
+static void
+test_revalidate_keeps_normal_token_file(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autofree gchar *token = NULL;
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	token = g_build_filename(tree.base, "cred.json", NULL);
+	g_assert_true(g_file_set_contents(token, "t", -1, NULL));
+	g_assert_cmpint(g_chmod(token, 0600), ==, 0);
+	config = load_token(&tree, token);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	g_assert_false(clawt_agent_config_is_shadow(agent));
+	g_assert_true(clawt_agent_config_revalidate(agent));
+	g_assert_false(clawt_agent_config_is_shadow(agent));
+
+	tree_teardown(&tree);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1476,6 +1571,12 @@ main(int argc, char *argv[])
 	                test_account_config_dir_normal);
 	g_test_add_func("/confine-mounts/connector-token-file-normal",
 	                test_connector_token_file_normal);
+	g_test_add_func("/confine-mounts/revalidate-keeps-token-shadow",
+	                test_revalidate_keeps_shared_token_shadow);
+	g_test_add_func("/confine-mounts/revalidate-inline-token-file",
+	                test_revalidate_shadows_inline_token_file);
+	g_test_add_func("/confine-mounts/revalidate-normal-token-file",
+	                test_revalidate_keeps_normal_token_file);
 
 	rc = g_test_run();
 	g_free(xdg_stand_in);

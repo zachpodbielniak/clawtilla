@@ -1613,6 +1613,12 @@ gchar *clawt_agent_config_get_raw_yaml(ClawtAgentConfig *self,
  * somebody restarted the daemon.  On a remote daemon that was not a
  * remedy anyone could reach.
  *
+ * A connector token_file is part of that decision. The instance list is
+ * built after the first pass over the agents, and the check used to live
+ * only on that later pass, so this cleared a socket token_file shadow
+ * and answered shadow false for an inline token_file just written
+ * (VENTURE #92).
+ *
  * Returns: %TRUE if the agent is usable, %FALSE if it is still a shadow
  */
 gboolean clawt_agent_config_revalidate(ClawtAgentConfig *self);
