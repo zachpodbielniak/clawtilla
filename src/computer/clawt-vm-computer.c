@@ -11,6 +11,7 @@
 #include "computer/clawt-vm-computer.h"
 #include "computer/clawt-observable.h"
 #include "computer/clawt-screen.h"
+#include "computer/clawt-vm-computer-private.h"
 
 #include <string.h>
 #include <glib/gstdio.h>
@@ -109,6 +110,26 @@ struct _ClawtVmComputer {
 
     GSubprocess *qemu;
     gchar       *qmp_socket;
+
+    /*
+     * The VNC console's password and address (VENTURE #86).
+     *
+     * libvirt's VNC server listens on 127.0.0.1, and loopback is not a
+     * wall between agents: a box with `runtime.network: open` shares the
+     * host's network namespace.  So each start of the guest makes a
+     * fresh password, libvirt asks for it, and only the operator's
+     * computer.viewer is handed it.
+     *
+     * Behind a lock because the two sides run on different threads: the
+     * agent's computer is started off the main context, the observer
+     * asks for the address on its own thread, and the daemon reads both
+     * on the main context when somebody opens a viewer.  vnc_uri is the
+     * address the observer last read out of the running domain, NULL
+     * when the domain was not running.
+     */
+    GMutex       vnc_lock;
+    gchar       *vnc_password;
+    gchar       *vnc_uri;
 };
 
 static void vm_observable_init(ClawtObservableInterface *iface);
@@ -120,6 +141,8 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
 static gboolean libvirt_has_domain(ClawtVmComputer *self,
                                    gboolean        *out_known);
 static gchar   *libvirt_domain_xml(ClawtVmComputer *self);
+static gchar   *libvirt_domain_xml_full(ClawtVmComputer *self,
+                                        gboolean         inactive);
 static void     refresh_forwarded_port(ClawtVmComputer *self);
 static GStrv    build_ssh_argv_as(ClawtVmComputer *self,
                                   const gchar     *login,
@@ -496,6 +519,371 @@ stable_uuid(const gchar *name)
                            hex, hex + 8, hex + 12, hex + 16, hex + 20);
 }
 
+/* ── The VNC console (VENTURE #86) ──────────────────────────────── */
+
+/*
+ * Overwrites a secret before it is freed, so a password does not
+ * outlive its use in freed heap any longer than it has to.
+ */
+static void
+wipe_secret(gchar **secret)
+{
+    if (*secret != NULL)
+        memset(*secret, 0, strlen(*secret));
+    g_clear_pointer(secret, g_free);
+}
+
+/*
+ * The value of attribute @name in the tag running from @tag to @end, or
+ * NULL.  Matched only at an attribute boundary, so `port` is not found
+ * inside `autoport`, and with either quote, because libvirt writes
+ * single quotes and a hand-written definition may not.
+ */
+static gchar *
+tag_attr(const gchar *tag, const gchar *end, const gchar *name)
+{
+    gsize len = strlen(name);
+    const gchar *p;
+
+    for (p = tag; p + len + 2 < end; p++) {
+        const gchar *value;
+        const gchar *close;
+        gchar quote;
+
+        if (!g_ascii_isspace(p[0]) || strncmp(p + 1, name, len) != 0 ||
+            p[1 + len] != '=')
+            continue;
+
+        quote = p[2 + len];
+
+        if (quote != '\'' && quote != '"')
+            continue;
+
+        value = p + 3 + len;
+        close = memchr(value, quote, (gsize)(end - value));
+
+        if (close == NULL)
+            return NULL;
+
+        return g_strndup(value, (gsize)(close - value));
+    }
+
+    return NULL;
+}
+
+/*
+ * The first <graphics> element of type vnc in @xml: its start, and the
+ * '>' that closes its opening tag in *@end.  Attribute values in XML
+ * libvirt wrote cannot hold a bare '>', so the first one ends the tag.
+ */
+static const gchar *
+vnc_graphics_tag(const gchar *xml, const gchar **end)
+{
+    const gchar *tag = xml;
+
+    while ((tag = strstr(tag, "<graphics")) != NULL) {
+        const gchar *close = strchr(tag, '>');
+        g_autofree gchar *type = NULL;
+
+        if (close == NULL)
+            return NULL;
+
+        type = tag_attr(tag, close, "type");
+
+        if (g_strcmp0(type, "vnc") == 0) {
+            *end = close;
+            return tag;
+        }
+
+        tag = close;
+    }
+
+    return NULL;
+}
+
+gchar *
+clawt_vm_domain_xml_vnc_uri(const gchar *xml)
+{
+    const gchar *tag;
+    const gchar *end = NULL;
+    g_autofree gchar *port_text = NULL;
+    g_autofree gchar *listen = NULL;
+    gint64 port;
+
+    g_return_val_if_fail(xml != NULL, NULL);
+
+    tag = vnc_graphics_tag(xml, &end);
+
+    if (tag == NULL)
+        return NULL;
+
+    port_text = tag_attr(tag, end, "port");
+
+    if (port_text == NULL)
+        return NULL;
+
+    port = g_ascii_strtoll(port_text, NULL, 10);
+
+    /*
+     * -1 is libvirt saying "not allocated", which is what a defined but
+     * stopped domain reports.  Not a failure, and not something to
+     * report as one: the VM is simply off.
+     */
+    if (port <= 0 || port > 65535)
+        return NULL;
+
+    listen = tag_attr(tag, end, "listen");
+
+    return g_strdup_printf("vnc://%s:%" G_GINT64_FORMAT,
+                           (listen != NULL && *listen != '\0')
+                           ? listen : "127.0.0.1", port);
+}
+
+gchar *
+clawt_vm_domain_xml_set_vnc_password(const gchar *xml,
+                                     const gchar *password)
+{
+    const gchar *tag;
+    const gchar *end = NULL;
+    const gchar *p;
+    g_autoptr(GString) out = NULL;
+
+    g_return_val_if_fail(xml != NULL, NULL);
+    g_return_val_if_fail(password != NULL, NULL);
+
+    tag = vnc_graphics_tag(xml, &end);
+
+    if (tag == NULL)
+        return NULL;
+
+    out = g_string_new_len(xml, (gssize)(tag - xml));
+    g_string_append(out, "<graphics");
+
+    /*
+     * Copied attribute by attribute, dropping any passwd already there.
+     * libvirt hides the password from a dump unless asked for secure
+     * information, so the usual input has none -- but a definition that
+     * does carry one must not end up with two.
+     */
+    p = tag + strlen("<graphics");
+
+    while (p < end) {
+        const gchar *attr = p;
+        const gchar *eq;
+        gchar quote;
+        const gchar *close;
+
+        while (attr < end && g_ascii_isspace(*attr))
+            attr++;
+
+        eq = memchr(attr, '=', (gsize)(end - attr));
+
+        if (attr >= end || *attr == '/' || eq == NULL || eq + 1 >= end) {
+            g_string_append_len(out, p, (gssize)(end - p));
+            break;
+        }
+
+        quote = eq[1];
+        close = (quote == '\'' || quote == '"')
+                ? memchr(eq + 2, quote, (gsize)(end - (eq + 2))) : NULL;
+
+        if (close == NULL) {
+            g_string_append_len(out, p, (gssize)(end - p));
+            break;
+        }
+
+        if (!((gsize)(eq - attr) == strlen("passwd") &&
+              strncmp(attr, "passwd", strlen("passwd")) == 0))
+            g_string_append_len(out, p, (gssize)(close + 1 - p));
+
+        p = close + 1;
+    }
+
+    /*
+     * Before a self-closing slash, so `<graphics .../>` stays one.
+     */
+    if (out->len > 0 && out->str[out->len - 1] == '/') {
+        g_string_truncate(out, out->len - 1);
+        g_string_append_printf(out, " passwd='%s'/", password);
+    } else {
+        g_string_append_printf(out, " passwd='%s'", password);
+    }
+
+    g_string_append(out, end);
+
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/*
+ * The password the next domain XML carries, made now if there is none
+ * yet.  Every rendered definition has one: a VNC server defined without
+ * a password is the hole this closes, and a definition that is only
+ * ever replaced at start is still a definition somebody can start by
+ * hand in virt-manager.
+ */
+static gchar *
+vnc_password_ensure(ClawtVmComputer *self)
+{
+    g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->vnc_lock);
+    g_autoptr(GError) error = NULL;
+
+    if (self->vnc_password == NULL)
+        self->vnc_password = clawt_vnc_password_new(&error);
+
+    if (self->vnc_password == NULL)
+        g_warning("vm %s: no VNC password could be made (%s); the domain "
+                  "is defined without a VNC console", self->domain,
+                  error != NULL ? error->message : "no randomness");
+
+    return g_strdup(self->vnc_password);
+}
+
+/*
+ * Where the password of the running guest is kept, beside the overlay
+ * and the generated SSH key: a daemon started again finds the guest
+ * running, and the VNC server still wants the password it was started
+ * with.  The directory is 0700 and no agent's box is given it.
+ */
+static gchar *
+vnc_password_path(ClawtVmComputer *self)
+{
+    const gchar *agent_id = clawt_computer_get_agent_id(CLAWT_COMPUTER(self));
+
+    return g_build_filename(g_get_user_data_dir(), "clawtilla", "vms",
+                            agent_id != NULL ? agent_id : "agent",
+                            "vnc-password", NULL);
+}
+
+gchar *
+clawt_vm_computer_prepare_vnc(ClawtVmComputer  *self,
+                              const gchar      *xml,
+                              GError          **error)
+{
+    g_autofree gchar *password = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *dir = NULL;
+    gchar *passworded;
+
+    g_return_val_if_fail(CLAWT_IS_VM_COMPUTER(self), NULL);
+    g_return_val_if_fail(xml != NULL, NULL);
+
+    password = clawt_vnc_password_new(error);
+
+    if (password == NULL)
+        return NULL;
+
+    passworded = clawt_vm_domain_xml_set_vnc_password(xml, password);
+
+    /*
+     * A domain somebody edited to have no VNC console has nothing to
+     * protect and nothing to hand a viewer: defined as it is.
+     */
+    if (passworded == NULL) {
+        g_autoptr(GMutexLocker) locker =
+            g_mutex_locker_new(&self->vnc_lock);
+
+        wipe_secret(&self->vnc_password);
+        wipe_secret(&password);
+        return g_strdup(xml);
+    }
+
+    path = vnc_password_path(self);
+    dir = g_path_get_dirname(path);
+
+    if (!clawt_ensure_dir(dir, 0700, error) ||
+        !clawt_vnc_password_save(path, password, error)) {
+        wipe_secret(&passworded);
+        wipe_secret(&password);
+        return NULL;
+    }
+
+    {
+        g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->vnc_lock);
+
+        wipe_secret(&self->vnc_password);
+        self->vnc_password = g_steal_pointer(&password);
+    }
+
+    return passworded;
+}
+
+/*
+ * A guest found already running -- the daemon was restarted beside it --
+ * keeps the password it was started with, which is the one kept on disk.
+ * A guest started before VENTURE #86 has none, and its console stays as
+ * open as it was until the agent is stopped and started again.
+ */
+static void
+vnc_adopt(ClawtVmComputer *self)
+{
+    g_autofree gchar *path = vnc_password_path(self);
+    gchar *password = clawt_vnc_password_load(path);
+    g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->vnc_lock);
+
+    wipe_secret(&self->vnc_password);
+    self->vnc_password = password;
+
+    if (password == NULL)
+        g_message("vm %s: running with no VNC password clawtilla knows; "
+                  "stop and start the agent to give its console one",
+                  self->domain);
+}
+
+/*
+ * Drops the remembered viewer address.  libvirt picks the port at each
+ * start, so an address kept across a stop or a start names last boot's
+ * port -- and computer.viewer would hand it out, with this boot's
+ * password, for a guest that is off or listening somewhere else.
+ */
+static void
+vnc_forget_uri(ClawtVmComputer *self)
+{
+    g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->vnc_lock);
+
+    g_clear_pointer(&self->vnc_uri, g_free);
+}
+
+gchar *
+clawt_vm_computer_dup_vnc_password(ClawtVmComputer *self)
+{
+    g_autoptr(GMutexLocker) locker = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_VM_COMPUTER(self), NULL);
+
+    locker = g_mutex_locker_new(&self->vnc_lock);
+
+    return g_strdup(self->vnc_password);
+}
+
+gchar *
+clawt_vm_computer_dup_viewer_uri(ClawtVmComputer *self)
+{
+    g_autoptr(GMutexLocker) locker = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_VM_COMPUTER(self), NULL);
+
+    locker = g_mutex_locker_new(&self->vnc_lock);
+
+    return g_strdup(self->vnc_uri);
+}
+
+void
+clawt_vm_computer_test_set_viewer(ClawtVmComputer *self,
+                                  const gchar     *uri,
+                                  const gchar     *password)
+{
+    g_autoptr(GMutexLocker) locker = NULL;
+
+    g_return_if_fail(CLAWT_IS_VM_COMPUTER(self));
+
+    locker = g_mutex_locker_new(&self->vnc_lock);
+
+    g_free(self->vnc_uri);
+    self->vnc_uri = g_strdup(uri);
+    wipe_secret(&self->vnc_password);
+    self->vnc_password = g_strdup(password);
+}
+
 gchar *
 clawt_vm_computer_build_domain_xml(ClawtVmComputer *self)
 {
@@ -754,10 +1142,24 @@ clawt_vm_computer_build_domain_xml(ClawtVmComputer *self)
      * Bound to loopback. A VM's screen is a live view of whatever the
      * agent is doing, and that does not belong on the network because a
      * default was convenient.
+     *
+     * And passworded (VENTURE #86), because loopback alone is not
+     * enough: an agent's box with `runtime.network: open` shares the
+     * host's network namespace and reaches 127.0.0.1 like anything
+     * else.  The password here is replaced with a fresh one at every
+     * start (clawt_vm_computer_prepare_vnc()); this one only means no
+     * definition clawtilla writes is ever an open console.
      */
-    g_string_append(out,
-        "    <graphics type='vnc' port='-1' autoport='yes' "
-        "listen='127.0.0.1'/>\n");
+    {
+        g_autofree gchar *password = vnc_password_ensure(self);
+
+        if (password != NULL) {
+            g_string_append_printf(out,
+                "    <graphics type='vnc' port='-1' autoport='yes' "
+                "listen='127.0.0.1' passwd='%s'/>\n", password);
+            wipe_secret(&password);
+        }
+    }
 
     /*
      * User-mode networking either way, so no bridge appears on the host
@@ -1222,6 +1624,17 @@ libvirt_has_domain(ClawtVmComputer *self, gboolean *out_known)
 static gchar *
 libvirt_domain_xml(ClawtVmComputer *self)
 {
+    return libvirt_domain_xml_full(self, FALSE);
+}
+
+/*
+ * As libvirt_domain_xml(), or with @inactive the persistent definition
+ * rather than the running guest's -- what a redefine has to start from,
+ * because the live XML carries what libvirt filled in for this boot.
+ */
+static gchar *
+libvirt_domain_xml_full(ClawtVmComputer *self, gboolean inactive)
+{
     g_autoptr(GHashTable) params = NULL;
     g_autoptr(GHashTable) result = NULL;
     const gchar *xml;
@@ -1241,6 +1654,9 @@ libvirt_domain_xml(ClawtVmComputer *self)
 
     params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(params, g_strdup("domain"), g_strdup(self->domain));
+
+    if (inactive)
+        g_hash_table_insert(params, g_strdup("inactive"), g_strdup("true"));
 
     result = clawt_pod_bridge_call_for(self->bridge, "vm_virtmanager",
                                        self->uri, "get_xml", params, NULL);
@@ -2038,9 +2454,55 @@ vm_start(ClawtComputer *computer, GError **error)
          * way cpus and memory always have.
          */
         if (g_strcmp0(state, "running") == 0) {
+            vnc_adopt(self);
             clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING,
                                      NULL);
             return TRUE;
+        }
+
+        /*
+         * A fresh VNC password for this boot (VENTURE #86), put into the
+         * definition libvirt already holds rather than into one rebuilt
+         * from this object: a daemon that did not provision the guest in
+         * this run does not know its overlay, and a rebuilt definition
+         * would point the guest at the base image.  Only the graphics
+         * element's passwd changes.
+         */
+        vnc_forget_uri(self);
+
+        {
+            g_autofree gchar *inactive = libvirt_domain_xml_full(self, TRUE);
+            gchar *passworded = NULL;
+
+            if (inactive == NULL) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                            "could not read the definition of %s from "
+                            "libvirt to give its VNC console a password",
+                            self->domain);
+            } else {
+                passworded = clawt_vm_computer_prepare_vnc(self, inactive,
+                                                           error);
+            }
+
+            if (passworded != NULL && strcmp(passworded, inactive) != 0) {
+                g_autoptr(GHashTable) extra = g_hash_table_new_full(
+                    g_str_hash, g_str_equal, g_free, g_free);
+
+                g_hash_table_insert(extra, g_strdup("xml"),
+                                    g_strdup(passworded));
+
+                if (!libvirt_call(self, "define_xml", extra, error))
+                    wipe_secret(&passworded);
+            }
+
+            if (passworded == NULL) {
+                clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                         (error != NULL && *error != NULL)
+                                         ? (*error)->message : NULL);
+                return FALSE;
+            }
+
+            wipe_secret(&passworded);
         }
 
         if (!libvirt_call(self, "start", NULL, error)) {
@@ -2131,6 +2593,7 @@ vm_stop(ClawtComputer *computer, GError **error)
     guint waited;
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPING, NULL);
+    vnc_forget_uri(self);
 
     if (self->backend == CLAWT_VM_BACKEND_LIBVIRT) {
         g_autofree gchar *state = NULL;
@@ -2710,56 +3173,29 @@ vm_observe_viewer_uri(ClawtObservable *observable)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(observable);
     g_autofree gchar *xml = NULL;
-    const gchar *graphics;
-    const gchar *port_attr;
-    const gchar *listen_attr;
-    g_autofree gchar *listen = NULL;
-    gint64 port;
+    gchar *uri = NULL;
 
     if (self->backend != CLAWT_VM_BACKEND_LIBVIRT)
         return NULL;
 
     xml = libvirt_domain_xml(self);
 
-    if (xml == NULL)
-        return NULL;
-
-    graphics = strstr(xml, "<graphics type='vnc'");
-
-    if (graphics == NULL)
-        graphics = strstr(xml, "<graphics type=\"vnc\"");
-
-    if (graphics == NULL)
-        return NULL;
-
-    port_attr = strstr(graphics, "port='");
-
-    if (port_attr == NULL)
-        return NULL;
-
-    port = g_ascii_strtoll(port_attr + strlen("port='"), NULL, 10);
+    if (xml != NULL)
+        uri = clawt_vm_domain_xml_vnc_uri(xml);
 
     /*
-     * -1 is libvirt saying "not allocated", which is what a defined but
-     * stopped domain reports.  Not a failure, and not something to
-     * report as one: the VM is simply off.
+     * Remembered for computer.viewer, so the daemon can answer it from
+     * what was last seen rather than with a libvirt round trip on its
+     * main context.
      */
-    if (port <= 0)
-        return NULL;
+    {
+        g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->vnc_lock);
 
-    listen_attr = strstr(graphics, "listen='");
-
-    if (listen_attr != NULL) {
-        const gchar *start = listen_attr + strlen("listen='");
-        const gchar *end = strchr(start, '\'');
-
-        if (end != NULL)
-            listen = g_strndup(start, (gsize)(end - start));
+        g_free(self->vnc_uri);
+        self->vnc_uri = g_strdup(uri);
     }
 
-    return g_strdup_printf("vnc://%s:%" G_GINT64_FORMAT,
-                           (listen != NULL && *listen != '\0')
-                           ? listen : "127.0.0.1", port);
+    return uri;
 }
 
 /*
@@ -3259,6 +3695,9 @@ clawt_vm_computer_finalize(GObject *object)
     g_clear_pointer(&self->emulator, g_free);
     g_clear_pointer(&self->packages, g_strfreev);
     g_clear_pointer(&self->qmp_socket, g_free);
+    wipe_secret(&self->vnc_password);
+    g_clear_pointer(&self->vnc_uri, g_free);
+    g_mutex_clear(&self->vnc_lock);
 
     G_OBJECT_CLASS(clawt_vm_computer_parent_class)->finalize(object);
 }
@@ -3292,4 +3731,5 @@ clawt_vm_computer_init(ClawtVmComputer *self)
     self->ssh_port = 22;
     self->cloud_init = TRUE;
     self->uri = g_strdup("qemu:///session");
+    g_mutex_init(&self->vnc_lock);
 }

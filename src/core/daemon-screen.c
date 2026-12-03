@@ -209,6 +209,18 @@ add_screen_status(ClawtDaemon *self, JsonBuilder *builder,
             viewer = local;
         }
 
+        /*
+         * A VM's, as its computer last read it (VENTURE #86): the same
+         * address the observer caches, kept on the computer as well so a
+         * reader that never subscribed still has it.
+         */
+        if (viewer == NULL && computer != NULL &&
+            CLAWT_IS_VM_COMPUTER(computer)) {
+            local = clawt_vm_computer_dup_viewer_uri(
+                CLAWT_VM_COMPUTER(computer));
+            viewer = local;
+        }
+
         if (viewer != NULL)
             clawt_daemon_add_string_member(builder, "viewer", viewer);
 
@@ -219,11 +231,14 @@ add_screen_status(ClawtDaemon *self, JsonBuilder *builder,
          * moment somebody opens a viewer.
          */
         if (viewer != NULL && computer != NULL &&
-            CLAWT_IS_DISPLAY_COMPUTER(computer)) {
-            g_autofree gchar *password =
-                clawt_display_server_dup_viewer_password(
-                    clawt_display_computer_get_server(
-                        CLAWT_DISPLAY_COMPUTER(computer)));
+            (CLAWT_IS_DISPLAY_COMPUTER(computer) ||
+             CLAWT_IS_VM_COMPUTER(computer))) {
+            g_autofree gchar *password = CLAWT_IS_DISPLAY_COMPUTER(computer)
+                ? clawt_display_server_dup_viewer_password(
+                      clawt_display_computer_get_server(
+                          CLAWT_DISPLAY_COMPUTER(computer)))
+                : clawt_vm_computer_dup_vnc_password(
+                      CLAWT_VM_COMPUTER(computer));
 
             if (password != NULL) {
                 memset(password, 0, strlen(password));
@@ -639,7 +654,8 @@ clawt_daemon_handle_screen(
 
     /*
      * The viewer and the key to it (VENTURE #76): the address, and for a
-     * virtual display's Xvnc the password this start made.  An operator
+     * virtual display's Xvnc -- or a VM's VNC console (VENTURE #86) --
+     * the password this start made.  An operator
      * verb only -- it is not in the agent socket's table, so no agent can
      * ask it, and it is the one reply that carries the password: not
      * computer.screen, not agent.list or agent.show, not an event.
@@ -659,6 +675,20 @@ clawt_daemon_handle_screen(
 
             uri = clawt_display_server_dup_viewer_uri(server);
             password = clawt_display_server_dup_viewer_password(server);
+        } else if (computer != NULL && CLAWT_IS_VM_COMPUTER(computer)) {
+            ClawtVmComputer *vm = CLAWT_VM_COMPUTER(computer);
+
+            /*
+             * The address the observer cached, or the computer's own
+             * record of it -- never a libvirt round trip here, on the
+             * main context, for a URI that may name another machine.
+             */
+            uri = g_strdup(clawt_observer_get_viewer(self->observer,
+                                                     agent_id));
+            if (uri == NULL)
+                uri = clawt_vm_computer_dup_viewer_uri(vm);
+            if (uri != NULL)
+                password = clawt_vm_computer_dup_vnc_password(vm);
         } else {
             uri = g_strdup(clawt_observer_get_viewer(self->observer,
                                                      agent_id));

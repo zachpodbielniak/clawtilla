@@ -102,6 +102,37 @@ gboolean clawt_vnc_password_write(const gchar  *path,
                                   GError      **error);
 
 /**
+ * clawt_vnc_password_save:
+ * @path: where to keep the password
+ * @password: the password
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Keeps @password itself, not obfuscated, in a private file (mode 0600,
+ * created exclusively, never through a symlink) -- for a VM, whose VNC
+ * server is libvirt's and outlives the daemon: a daemon started again
+ * beside a running guest reads it back to hand the operator's viewer
+ * (VENTURE #86).  Only somewhere no agent's box is given, as for the
+ * Xvnc password file.
+ *
+ * Returns: %TRUE when the file was written
+ */
+gboolean clawt_vnc_password_save(const gchar  *path,
+                                 const gchar  *password,
+                                 GError      **error);
+
+/**
+ * clawt_vnc_password_load:
+ * @path: a file clawt_vnc_password_save() wrote
+ *
+ * Reads a kept password back.  %NULL when there is no file, when @path
+ * is a symlink, or when what is there is not a password
+ * clawt_vnc_password_new() could have made.
+ *
+ * Returns: (transfer full) (nullable): the password
+ */
+gchar *clawt_vnc_password_load(const gchar *path);
+
+/**
  * clawt_vnc_auth_response:
  * @password: the password
  * @challenge: (array fixed-size=16): the 16 bytes the server sent

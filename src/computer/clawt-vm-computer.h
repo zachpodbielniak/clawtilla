@@ -346,6 +346,61 @@ GStrv clawt_vm_computer_build_ssh_argv(ClawtVmComputer     *self,
 gchar *clawt_vm_computer_build_domain_xml(ClawtVmComputer *self);
 
 /**
+ * clawt_vm_domain_xml_vnc_uri:
+ * @xml: a domain's XML, as libvirt dumps it
+ *
+ * The `vnc://host:port` address of the domain's VNC console, read from
+ * its first `<graphics type='vnc'>` element.  Attributes are matched at
+ * a boundary and with either quote, so a `passwd` (VENTURE #86) or an
+ * `autoport` beside `port` changes nothing.
+ *
+ * Returns: (transfer full) (nullable): the address, or %NULL when there
+ *   is no VNC console or its port is not allocated (a stopped domain)
+ */
+gchar *clawt_vm_domain_xml_vnc_uri(const gchar *xml);
+
+/**
+ * clawt_vm_domain_xml_set_vnc_password:
+ * @xml: a domain's XML
+ * @password: the VNC password, letters and digits
+ *
+ * @xml with its VNC console's `passwd` set to @password, any passwd it
+ * had dropped and nothing else changed.  libvirt hides the password from
+ * a dump, so this is how a definition read back from libvirt is given a
+ * fresh one without rebuilding it (VENTURE #86).
+ *
+ * Returns: (transfer full) (nullable): the new XML, or %NULL when @xml
+ *   has no `<graphics type='vnc'>` element
+ */
+gchar *clawt_vm_domain_xml_set_vnc_password(const gchar *xml,
+                                            const gchar *password);
+
+/**
+ * clawt_vm_computer_dup_vnc_password:
+ * @self: a #ClawtVmComputer
+ *
+ * The password this boot's VNC console asks for (VENTURE #86).  Only
+ * the operator verb computer.viewer may hand it on: no status, list,
+ * event or log carries it.
+ *
+ * Returns: (transfer full) (nullable): the password, or %NULL when
+ *   there is none clawtilla knows
+ */
+gchar *clawt_vm_computer_dup_vnc_password(ClawtVmComputer *self);
+
+/**
+ * clawt_vm_computer_dup_viewer_uri:
+ * @self: a #ClawtVmComputer
+ *
+ * The VNC address last read out of the running domain by
+ * clawt_observable_viewer_uri(), without asking libvirt again.
+ *
+ * Returns: (transfer full) (nullable): the address, or %NULL when it
+ *   has not been read or the domain was not running
+ */
+gchar *clawt_vm_computer_dup_viewer_uri(ClawtVmComputer *self);
+
+/**
  * clawt_vm_computer_build_qemu_argv:
  * @self: a #ClawtVmComputer
  * @qmp_socket: where QEMU should expose its monitor

@@ -3692,6 +3692,10 @@ So every VM gets two devices, desktop or not:
   the guest. It is bound to loopback because a VM's screen is a live view
   of what the agent is doing, and that does not belong on the network
   because a default was convenient.
+  It carries a password (~passwd~, VENTURE #86), new at every start,
+  because loopback is not a wall between agents: a box with
+  ~runtime.network: open~ shares the host's network namespace.  See
+  "Opening it in a real viewer".
 
 Given to headless VMs as well, deliberately.  A guest with no display
 device offers only the serial console, which is the boot log for ever --
@@ -3962,7 +3966,7 @@ fail open.
 *** Opening it in a real viewer
 
 Every VM domain clawtilla defines carries
-~<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>~.
+~<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1' passwd='...'/>~.
 libvirt picks the port when the domain *starts*, so the address is read
 back out of the running domain rather than remembered -- a remembered
 port would be last boot's, and pointing a viewer at it reaches either
@@ -3981,6 +3985,43 @@ JavaScript with its own checksum is a burden this does not need.
 Bound to loopback, so reaching it from another machine means an SSH
 tunnel you set up on purpose.  A live view of whatever an agent is doing
 does not belong on the network because a default was convenient.
+
+**** The console's password (VENTURE #86)
+
+Loopback alone did not keep other agents out: an agent's box with
+~runtime.network: open~ shares the host's network namespace, so until
+#86 any such agent could open any VM agent's console and drive it.  Now:
+
+- *A new password at every start.*  Before it starts a libvirt guest,
+  clawtilla makes eight random letters and digits, reads the domain's
+  persistent definition back from libvirt, sets ~passwd~ on its VNC
+  console -- nothing else in the definition changes -- redefines it, and
+  starts it.  A password seen once stops working at the next start.  The
+  definition written when the guest is first provisioned already has one,
+  so a guest started by hand in virt-manager is not an open console
+  either.
+- *Where it is kept.*  libvirt keeps it in the domain's configuration
+  (0600) and gives it to QEMU over the monitor, not on its command line;
+  ~virsh dumpxml~ shows it only with ~--security-info~.  clawtilla keeps
+  it in ~~/.local/share/clawtilla/vms/<agent>/vnc-password~ (0600, beside
+  the guest's overlay and SSH key, a directory no box is given), so a
+  daemon restarted while the guest runs can still hand it to a viewer.
+- *Who is given it.*  The operator, through ~computer.viewer~ -- the same
+  verb, the same answer (~uri~ and ~password~) as a virtual display's
+  Xvnc.  ~computer.screen~ says only ~viewer_auth: password~.  The
+  clients' *Open in viewer* writes both into a 0600 ~.vv~ file that
+  remote-viewer deletes once read; the web client offers that ~.vv~
+  download instead of a bare ~vnc://~ link.  A viewer opened by hand on
+  the address asks for the password.
+- *A guest already running from before #86* has no password clawtilla
+  knows, and keeps an open console until the agent is stopped and started
+  again; the daemon says so in its log when it finds one.
+- *The limits.*  VNC authentication is DES with an 8-character password:
+  enough against a guesser on loopback, nothing to send over a network.
+  QEMU's VNC server does not slow a guesser down the way TigerVNC does.
+  A process running unconfined as you can read the password, as it can
+  read anything of yours.  The qemu backend has no VNC server at all
+  (~-nographic~), so none of this applies to it.
 
 ** Saved steps: a desktop task again, with no model
 :PROPERTIES:

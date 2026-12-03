@@ -357,24 +357,25 @@ clawt_vnc_password_obfuscate(const gchar *password, guint8 *out)
 	memset(block, 0, sizeof(block));
 }
 
-gboolean
-clawt_vnc_password_write(const gchar  *path,
-                         const gchar  *password,
-                         GError      **error)
+/*
+ * Writes @len bytes to @path as a private file of the daemon's.
+ *
+ * Removed first and created exclusively: O_EXCL also refuses a symlink
+ * at @path, dangling or not, so nothing an earlier occupant left there
+ * decides where a password goes.  Shared by the Xvnc password file and
+ * the VM's remembered password (VENTURE #86), which differ only in what
+ * the bytes are.
+ */
+static gboolean
+write_private(const gchar   *path,
+              const guint8  *bytes,
+              gsize          len,
+              GError       **error)
 {
-	guint8 bytes[8];
 	gint fd;
 	gsize written;
 	gint saved;
 
-	g_return_val_if_fail(path != NULL, FALSE);
-	g_return_val_if_fail(password != NULL, FALSE);
-
-	/*
-	 * Removed first and created exclusively: O_EXCL also refuses a
-	 * symlink at @path, dangling or not, so nothing an earlier occupant
-	 * left there decides where the password goes.
-	 */
 	if (g_unlink(path) != 0 && errno != ENOENT) {
 		saved = errno;
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
@@ -404,10 +405,9 @@ clawt_vnc_password_write(const gchar  *path,
 		return FALSE;
 	}
 
-	clawt_vnc_password_obfuscate(password, bytes);
 	written = 0;
-	while (written < sizeof(bytes)) {
-		ssize_t n = write(fd, bytes + written, sizeof(bytes) - written);
+	while (written < len) {
+		ssize_t n = write(fd, bytes + written, len - written);
 
 		if (n < 0 && errno == EINTR)
 			continue;
@@ -415,11 +415,10 @@ clawt_vnc_password_write(const gchar  *path,
 			break;
 		written += (gsize)n;
 	}
-	memset(bytes, 0, sizeof(bytes));
 
-	if (written < sizeof(bytes) || close(fd) != 0) {
+	if (written < len || close(fd) != 0) {
 		saved = errno;
-		if (written < sizeof(bytes))
+		if (written < len)
 			close(fd);
 		g_unlink(path);
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
@@ -428,6 +427,89 @@ clawt_vnc_password_write(const gchar  *path,
 		return FALSE;
 	}
 	return TRUE;
+}
+
+gboolean
+clawt_vnc_password_write(const gchar  *path,
+                         const gchar  *password,
+                         GError      **error)
+{
+	guint8 bytes[8];
+	gboolean ok;
+
+	g_return_val_if_fail(path != NULL, FALSE);
+	g_return_val_if_fail(password != NULL, FALSE);
+
+	clawt_vnc_password_obfuscate(password, bytes);
+	ok = write_private(path, bytes, sizeof(bytes), error);
+	memset(bytes, 0, sizeof(bytes));
+	return ok;
+}
+
+/*
+ * Whether @text is a password clawt_vnc_password_new() could have made:
+ * exactly CLAWT_VNC_PASSWORD_LENGTH letters and digits.
+ */
+static gboolean
+password_is_wellformed(const gchar *text, gsize len)
+{
+	gsize i;
+
+	if (len != CLAWT_VNC_PASSWORD_LENGTH)
+		return FALSE;
+	for (i = 0; i < len; i++) {
+		if (!g_ascii_isalnum(text[i]))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+gboolean
+clawt_vnc_password_save(const gchar  *path,
+                        const gchar  *password,
+                        GError      **error)
+{
+	g_return_val_if_fail(path != NULL, FALSE);
+	g_return_val_if_fail(password != NULL, FALSE);
+
+	return write_private(path, (const guint8 *)password, strlen(password),
+	                     error);
+}
+
+gchar *
+clawt_vnc_password_load(const gchar *path)
+{
+	gchar buf[CLAWT_VNC_PASSWORD_LENGTH + 2];
+	gssize n;
+	gint fd;
+
+	g_return_val_if_fail(path != NULL, NULL);
+
+	/*
+	 * Not through a symlink, and nothing longer than a password: the file
+	 * is the daemon's own, and anything else found there is not trusted
+	 * to be one.
+	 */
+	fd = g_open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0);
+	if (fd < 0)
+		return NULL;
+
+	do {
+		n = read(fd, buf, sizeof(buf));
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+
+	if (n < 0 || !password_is_wellformed(buf, (gsize)n)) {
+		memset(buf, 0, sizeof(buf));
+		return NULL;
+	}
+
+	{
+		gchar *password = g_strndup(buf, (gsize)n);
+
+		memset(buf, 0, sizeof(buf));
+		return password;
+	}
 }
 
 void

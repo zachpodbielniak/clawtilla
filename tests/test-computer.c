@@ -16,8 +16,12 @@
  */
 
 #include <clawtilla.h>
+#include "computer/clawt-vm-computer-private.h"
 
 #include <glib/gstdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -2843,6 +2847,17 @@ image_backing_file(const gchar *overlay)
  * the name it already holds -- so an agent could be provisioned once and
  * never started again.
  */
+/* @xml (consumed) with its VNC password replaced by a fixed one. */
+static gchar *
+same_vnc_password(gchar *xml)
+{
+    gchar *fixed = clawt_vm_domain_xml_set_vnc_password(xml, "SAMESAME");
+
+    g_assert_nonnull(fixed);
+    g_free(xml);
+    return fixed;
+}
+
 static void
 test_vm_domain_xml_uuid_is_stable(void)
 {
@@ -2856,8 +2871,15 @@ test_vm_domain_xml_uuid_is_stable(void)
     clawt_vm_computer_set_image(CLAWT_VM_COMPUTER(first), "/tmp/a.qcow2");
     clawt_vm_computer_set_image(CLAWT_VM_COMPUTER(second), "/tmp/a.qcow2");
 
-    one = clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(first));
-    two = clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(second));
+    /*
+     * Compared with the VNC password set to one value: each definition
+     * carries a random one of its own (VENTURE #86), and that is the one
+     * thing in it that must not be stable.
+     */
+    one = same_vnc_password(
+        clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(first)));
+    two = same_vnc_password(
+        clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(second)));
 
     g_assert_nonnull(strstr(one, "<uuid>"));
     g_assert_cmpstr(one, ==, two);
@@ -2870,7 +2892,8 @@ test_vm_domain_xml_uuid_is_stable(void)
         g_autofree gchar *third = NULL;
 
         clawt_vm_computer_set_image(CLAWT_VM_COMPUTER(other), "/tmp/a.qcow2");
-        third = clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(other));
+        third = same_vnc_password(
+            clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(other)));
 
         g_assert_cmpstr(one, !=, third);
     }
@@ -4927,6 +4950,255 @@ test_a_resolution_is_read_or_refused(void)
     g_assert_cmpuint(height, ==, 1080);
 }
 
+/* ── The VM's VNC console has a password (VENTURE #86) ─────────── */
+
+/*
+ * The passwd attribute of the domain XML's VNC console, or NULL.
+ * Read with nothing but strstr so the test that uses it also builds
+ * against code from before VENTURE #86.
+ */
+static gchar *
+graphics_passwd(const gchar *xml)
+{
+    const gchar *graphics = strstr(xml, "<graphics type='vnc'");
+    const gchar *end;
+    const gchar *passwd;
+    const gchar *close;
+
+    if (graphics == NULL)
+        return NULL;
+
+    end = strchr(graphics, '>');
+    passwd = strstr(graphics, " passwd='");
+
+    if (end == NULL || passwd == NULL || passwd > end)
+        return NULL;
+
+    passwd += strlen(" passwd='");
+    close = strchr(passwd, '\'');
+
+    return (close != NULL) ? g_strndup(passwd, (gsize)(close - passwd))
+                           : NULL;
+}
+
+/*
+ * The domain clawtilla defines has a VNC console on loopback, and
+ * loopback is not a wall between agents: a box with runtime.network
+ * open shares the host's network namespace.  So no definition it writes
+ * is an open console -- every one carries a password, eight letters and
+ * digits, and two guests never share one.
+ */
+static void
+test_vm_vnc_console_has_a_password(void)
+{
+    g_autoptr(ClawtComputer) first =
+        clawt_vm_computer_new("scribe", CLAWT_VM_BACKEND_LIBVIRT, NULL);
+    g_autoptr(ClawtComputer) second =
+        clawt_vm_computer_new("scribe", CLAWT_VM_BACKEND_LIBVIRT, NULL);
+    g_autofree gchar *one = NULL;
+    g_autofree gchar *two = NULL;
+    g_autofree gchar *pw_one = NULL;
+    g_autofree gchar *pw_two = NULL;
+    guint i;
+
+    one = clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(first));
+    two = clawt_vm_computer_build_domain_xml(CLAWT_VM_COMPUTER(second));
+
+    g_assert_nonnull(strstr(one, "listen='127.0.0.1'"));
+
+    pw_one = graphics_passwd(one);
+    pw_two = graphics_passwd(two);
+
+    if (pw_one == NULL)
+        g_error("the VM's VNC console has no password: %s",
+                strstr(one, "<graphics"));
+
+    g_assert_nonnull(pw_two);
+    g_assert_cmpuint(strlen(pw_one), ==, 8);
+
+    for (i = 0; pw_one[i] != '\0'; i++)
+        g_assert_true(g_ascii_isalnum(pw_one[i]));
+
+    g_assert_cmpstr(pw_one, !=, pw_two);
+}
+
+/* What libvirt dumps of a definition: passwd hidden, a <listen> child. */
+#define LIBVIRT_DUMP \
+    "<domain type='kvm'>\n" \
+    "  <name>clawt-scribe</name>\n" \
+    "  <devices>\n" \
+    "    <graphics type='spice' port='5930' autoport='yes'/>\n" \
+    "    <graphics type='vnc' port='-1' autoport='yes' " \
+    "listen='127.0.0.1'>\n" \
+    "      <listen type='address' address='127.0.0.1'/>\n" \
+    "    </graphics>\n" \
+    "  </devices>\n" \
+    "</domain>\n"
+
+/*
+ * Every start gives the console a fresh password, written into the
+ * definition libvirt holds -- not into one rebuilt from scratch, which
+ * would lose the guest's overlay -- and kept 0600 for a daemon restarted
+ * beside the running guest.  The computer answers with this start's
+ * password and no other.
+ */
+static void
+test_vm_vnc_password_is_fresh_per_start(void)
+{
+    g_autoptr(ClawtComputer) computer =
+        clawt_vm_computer_new("vncstart", CLAWT_VM_BACKEND_LIBVIRT, NULL);
+    ClawtVmComputer *vm = CLAWT_VM_COMPUTER(computer);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *pw_first = NULL;
+    g_autofree gchar *pw_second = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *bare = NULL;
+    GStatBuf st;
+
+    first = clawt_vm_computer_prepare_vnc(vm, LIBVIRT_DUMP, &error);
+    g_assert_no_error(error);
+    pw_first = graphics_passwd(first);
+    g_assert_nonnull(pw_first);
+
+    second = clawt_vm_computer_prepare_vnc(vm, LIBVIRT_DUMP, &error);
+    g_assert_no_error(error);
+    pw_second = graphics_passwd(second);
+    g_assert_nonnull(pw_second);
+
+    /* Two starts, two passwords; the computer holds the latest. */
+    g_assert_cmpstr(pw_first, !=, pw_second);
+    held = clawt_vm_computer_dup_vnc_password(vm);
+    g_assert_cmpstr(held, ==, pw_second);
+
+    /* Only the VNC console changed: the SPICE one and the rest stand. */
+    g_assert_nonnull(strstr(second,
+        "<graphics type='spice' port='5930' autoport='yes'/>"));
+    g_assert_nonnull(strstr(second,
+        "      <listen type='address' address='127.0.0.1'/>\n"
+        "    </graphics>\n"));
+    g_assert_cmpuint(strlen(second), ==,
+                     strlen(LIBVIRT_DUMP) + strlen(" passwd='12345678'"));
+
+    /* Kept for a restarted daemon, private to it. */
+    path = g_build_filename(g_get_user_data_dir(), "clawtilla", "vms",
+                            "vncstart", "vnc-password", NULL);
+    g_assert_cmpint(g_stat(path, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+    kept = clawt_vnc_password_load(path);
+    g_assert_cmpstr(kept, ==, pw_second);
+
+    /* A definition with no VNC console has nothing to protect. */
+    bare = clawt_vm_computer_prepare_vnc(
+        vm, "<domain><devices/></domain>", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(bare, ==, "<domain><devices/></domain>");
+    g_clear_pointer(&held, g_free);
+    held = clawt_vm_computer_dup_vnc_password(vm);
+    g_assert_null(held);
+}
+
+/*
+ * Setting the password replaces one already there, keeps a self-closed
+ * element self-closed, and takes either quote.
+ */
+static void
+test_vm_vnc_password_replaces_and_keeps_shape(void)
+{
+    g_autofree gchar *closed = clawt_vm_domain_xml_set_vnc_password(
+        "<devices><graphics type='vnc' port='-1'/></devices>", "AbCd1234");
+    g_autofree gchar *again = clawt_vm_domain_xml_set_vnc_password(
+        "<graphics passwd='old00000' type=\"vnc\" port=\"5901\">"
+        "</graphics>", "NewPw123");
+    g_autofree gchar *none = clawt_vm_domain_xml_set_vnc_password(
+        "<graphics type='spice' port='5930'/>", "AbCd1234");
+
+    g_assert_cmpstr(closed, ==,
+        "<devices><graphics type='vnc' port='-1' passwd='AbCd1234'/>"
+        "</devices>");
+    g_assert_cmpstr(again, ==,
+        "<graphics type=\"vnc\" port=\"5901\" passwd='NewPw123'>"
+        "</graphics>");
+    g_assert_null(strstr(again, "old00000"));
+    g_assert_null(none);
+}
+
+/*
+ * The viewer address is still read from a running domain's XML when a
+ * passwd sits beside port -- before it or after -- and whether libvirt
+ * hid it (a plain dump) or showed it (--security-info).  `autoport` is
+ * not mistaken for `port`, and a stopped domain has no address.
+ */
+static void
+test_vm_vnc_uri_parses_beside_a_passwd(void)
+{
+    static const gchar *const running[] = {
+        "<graphics type='vnc' port='5901' autoport='yes' "
+        "listen='127.0.0.1'>\n<listen type='address'/></graphics>",
+        "<graphics type='vnc' port='5901' autoport='yes' "
+        "listen='127.0.0.1' passwd='AbCd1234'/>",
+        "<graphics type='vnc' passwd='AbCd1234' autoport='yes' "
+        "port='5901' listen='127.0.0.1'/>",
+        "<graphics type=\"vnc\" autoport=\"yes\" port=\"5901\" "
+        "listen=\"127.0.0.1\"/>"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(running); i++) {
+        g_autofree gchar *uri = clawt_vm_domain_xml_vnc_uri(running[i]);
+
+        g_assert_cmpstr(uri, ==, "vnc://127.0.0.1:5901");
+    }
+
+    {
+        g_autofree gchar *stopped = clawt_vm_domain_xml_vnc_uri(
+            "<graphics type='vnc' port='-1' autoport='yes' "
+            "listen='127.0.0.1' passwd='AbCd1234'/>");
+        g_autofree gchar *spice = clawt_vm_domain_xml_vnc_uri(
+            "<graphics type='spice' port='5930'/>");
+
+        g_assert_null(stopped);
+        g_assert_null(spice);
+    }
+}
+
+/*
+ * The kept password is read back only from a regular file holding
+ * nothing but a password: not through a symlink, and not when the file
+ * holds anything else.
+ */
+static void
+test_vm_vnc_password_load_is_strict(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-vnc-load-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "pw", NULL);
+    g_autofree gchar *link = g_build_filename(dir, "link", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *good = NULL;
+    g_autofree gchar *linked = NULL;
+    g_autofree gchar *bad = NULL;
+
+    g_assert_true(clawt_vnc_password_save(path, "Abcd1234", &error));
+    g_assert_no_error(error);
+    good = clawt_vnc_password_load(path);
+    g_assert_cmpstr(good, ==, "Abcd1234");
+
+    g_assert_cmpint(symlink(path, link), ==, 0);
+    linked = clawt_vnc_password_load(link);
+    g_assert_null(linked);
+
+    g_assert_true(g_file_set_contents(path, "Abcd1234\n", -1, NULL));
+    bad = clawt_vnc_password_load(path);
+    g_assert_null(bad);
+
+    g_unlink(link);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 /*
  * And it reaches both backends, because a feature that works on one of
  * them is how the missing GPU stayed hidden for as long as it did.
@@ -6416,6 +6688,16 @@ main(int argc, char *argv[])
                     test_provisioning_resolves_the_ssh_key);
     g_test_add_func("/computer/vm/desktop-gets-a-screen",
                     test_a_guest_desktop_gets_a_screen);
+    g_test_add_func("/computer/vm/vnc-console-has-a-password",
+                    test_vm_vnc_console_has_a_password);
+    g_test_add_func("/computer/vm/vnc-password-is-fresh-per-start",
+                    test_vm_vnc_password_is_fresh_per_start);
+    g_test_add_func("/computer/vm/vnc-password-replaces-and-keeps-shape",
+                    test_vm_vnc_password_replaces_and_keeps_shape);
+    g_test_add_func("/computer/vm/vnc-uri-parses-beside-a-passwd",
+                    test_vm_vnc_uri_parses_beside_a_passwd);
+    g_test_add_func("/computer/vm/vnc-password-load-is-strict",
+                    test_vm_vnc_password_load_is_strict);
     g_test_add_func("/computer/vm/qemu-names-its-gpu",
                     test_the_qemu_backend_names_its_gpu);
     g_test_add_func("/scope/covers-agents-and-teams",

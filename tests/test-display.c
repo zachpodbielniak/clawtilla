@@ -28,6 +28,7 @@
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "computer/clawt-vm-computer-private.h"
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -1763,6 +1764,89 @@ test_viewer_password_only_on_computer_viewer(void)
     daemon_teardown(&fixture);
 }
 
+/*
+ * VENTURE #86: a VM's VNC console is passworded the same way, and its
+ * password goes the same one way -- computer.viewer -- and nowhere
+ * that is polled, listed, shown or dumped.  The guest is a stand-in:
+ * what a start and the observer would have left on the computer.
+ */
+static void
+test_vm_viewer_password_only_on_computer_viewer(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(ClawtComputer) computer = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) viewer = NULL;
+    g_autofree gchar *password = NULL;
+    JsonObject *answer;
+    static const gchar *const leaks[][2] = {
+        { "computer.screen", "{\"agent\":\"plain\"}" },
+        { "computer.status", "{\"agent\":\"plain\"}" },
+        { "agent.list", "{}" },
+        { "agent.show", "{\"agent\":\"plain\"}" },
+        { "config.show", "{}" },
+        { "config.render", "{\"agent\":\"plain\"}" }
+    };
+    guint i;
+
+    daemon_setup(&fixture);
+
+    computer = clawt_vm_computer_new("plain", CLAWT_VM_BACKEND_LIBVIRT,
+                                     NULL);
+    password = clawt_vnc_password_new(&error);
+    g_assert_no_error(error);
+    clawt_vm_computer_test_set_viewer(CLAWT_VM_COMPUTER(computer),
+                                      "vnc://127.0.0.1:5907", password);
+    clawt_agent_set_computer(clawt_agent_manager_get(fixture.daemon->agents,
+                                                     "plain"), computer);
+
+    /* computer.viewer: the address and the password, for the operator. */
+    viewer = ipc(&fixture, "computer.viewer", "{\"agent\":\"plain\"}");
+    g_assert_false(clawt_ipc_frame_is_error(viewer));
+    answer = clawt_ipc_frame_get_payload(viewer);
+    g_assert_cmpstr(json_object_get_string_member(answer, "uri"), ==,
+                    "vnc://127.0.0.1:5907");
+    g_assert_cmpstr(json_object_get_string_member(answer, "password"), ==,
+                    password);
+
+    /* computer.screen: that there is one, never what it is. */
+    {
+        g_autoptr(JsonNode) screen = ipc(&fixture, "computer.screen",
+                                         "{\"agent\":\"plain\"}");
+        JsonObject *status = clawt_ipc_frame_get_payload(screen);
+
+        g_assert_cmpstr(json_object_get_string_member(status, "viewer"), ==,
+                        "vnc://127.0.0.1:5907");
+        g_assert_cmpstr(json_object_get_string_member(status, "viewer_auth"),
+                        ==, "password");
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(leaks); i++) {
+        g_autoptr(JsonNode) reply = ipc(&fixture, leaks[i][0], leaks[i][1]);
+        g_autofree gchar *text = reply_text(reply);
+
+        if (strstr(text, password) != NULL)
+            g_error("%s carries the VM's VNC password: %s", leaks[i][0],
+                    text);
+    }
+
+    /* A VM that is off has no address, so nothing to open -- or reveal. */
+    clawt_vm_computer_test_set_viewer(CLAWT_VM_COMPUTER(computer), NULL,
+                                      password);
+    {
+        g_autoptr(JsonNode) off = ipc(&fixture, "computer.viewer",
+                                      "{\"agent\":\"plain\"}");
+        g_autofree gchar *text = reply_text(off);
+
+        g_assert_cmpint(error_code(off), ==, CLAWT_ERROR_NOT_FOUND);
+        g_assert_null(strstr(text, password));
+    }
+
+    clawt_agent_set_computer(clawt_agent_manager_get(fixture.daemon->agents,
+                                                     "plain"), NULL);
+    daemon_teardown(&fixture);
+}
+
 /* ── The real servers (each skipped when it is not installed) ────── */
 
 static gchar *
@@ -2318,6 +2402,8 @@ main(int argc, char *argv[])
                     test_screen_status_names_the_backend);
     g_test_add_func("/display/ipc/viewer-password-only-on-computer-viewer",
                     test_viewer_password_only_on_computer_viewer);
+    g_test_add_func("/display/ipc/vm-viewer-password-only-on-computer-viewer",
+                    test_vm_viewer_password_only_on_computer_viewer);
     g_test_add_func("/display/real/xvfb", test_real_xvfb);
     g_test_add_func("/display/real/xvnc", test_real_xvnc);
     g_test_add_func("/display/real/xvnc-refuses-a-stranger",
