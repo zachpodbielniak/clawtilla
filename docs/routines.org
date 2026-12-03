@@ -189,7 +189,10 @@ A leaf answers TRUE, FALSE or ERROR. ERROR means the check could not be
 judged: a timeout, a crash, a missing service, a command that exits
 non-zero when no =expect_exit=, =stdout_matches= or =stdout_json= was
 given, or a permission refusal. An =expect_exit= that does not match is
-FALSE: the condition was "this status" and it was a different one.
+FALSE: the condition was "this status" and it was a different one. A
+=stdout_matches=, and a file =matches= or =lines_matching=, that does
+not compile or whose match PCRE2 aborts (its match limit) is ERROR.
+=not:= does not invert that into TRUE.
 
 ERROR never wakes the agent. =routines.error_limit= (default 3, and 0
 means never) raises the existing routine-failed incident after that many
@@ -306,7 +309,7 @@ and what it does not is in
 
 | kind | Holds when |
 |------+------------|
-| =command= | A command on the routine agent's own computer. =command= is an argv (no shell). =expect_exit=, =stdout_matches= (a regex), =stdout_json= (=path op value=, a dotted path and =[index]=, not jq; op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte= or =contains=). |
+| =command= | A command on the routine agent's own computer. =command= is an argv (no shell). =expect_exit=, =stdout_matches= (a regex; a pattern that does not compile, or a match PCRE2 aborts, is ERROR and =not:= leaves it ERROR), =stdout_json= (=path op value=, a dotted path and =[index]=, not jq; op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte= or =contains=). |
 | =script_file= | =path= is a file in that agent's workspace (relative, no =..=), run as the command, with =args= a list of strings. Same expect fields as =command=. |
 | =url= | Fetched by the daemon. A redirect is not followed: a 3xx is the status. =url=, optional =status= (else 2xx), =contains= (case-folded), =json= (the same probe as =stdout_json=). |
 | =file= | =path= or =glob=, and only one of them. =exists=, =changed=, =mtime_within= (a duration), =count= with =count_op= (=eq=, =ne=, =gt=, =gte=, =lt=, =lte=, =contains=, or ==, !=, >, >=, <, <=). A glob counts names in one directory and does not walk into children. =changed= records the size and mtime on the first look and does not fire until a later look differs. Content is read by the daemon, only with =path= (not =glob=, and not with =exists: false=): =contains= (case-sensitive; =ignore_case: true= folds it), =matches= (a regex, at least one line), =lines_matching= (a regex; =count= and =count_op= count matching lines, default at least one), =table= (=org=, =markdown= or =csv=; =count= and =count_op= count data rows of the first table, default at least one). =lines_matching= and =table= cannot both be set. The value carried to the wake has =content_count= and the first matching lines, capped at 64 KiB like a command's stdout. A missing file is FALSE. A file over 1 MiB, not UTF-8, or unreadable is ERROR. =json_path= and =yaml_path= are the =stdout_json= probe (=path op value=, a dotted path and =[index]=, not jq). For example =json_path: "items.length >= 1"=, which is =path: items.length= with =op: ">="=. The op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte=, =contains=, or ==, !=, >, >=, <, <=. A mapping with =path=, =op= and =value= is the same probe. =json_path= and =yaml_path= cannot both be set. A path that is not in the file is FALSE. A file that does not parse, or a path that steps through the wrong type, is ERROR. An invalid path is refused when the tree is saved, naming the field. |

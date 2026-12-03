@@ -655,6 +655,125 @@ test_command_exit_and_json(void)
 	g_free(cmd.agent);
 }
 
+/*
+ * The file leaf's match-limit subject: 2048 'a's with the last byte
+ * replaced by 'b'.  A run of 'a's matches `(a+)+$`.  The trailing
+ * byte is what makes PCRE2 hit its match limit instead of returning
+ * a miss.  g_regex_match() drops that GError, so the command leaf
+ * used to report FALSE, and not:{} inverted it to TRUE.
+ */
+static gchar *
+match_limit_stdout(void)
+{
+	gchar *text;
+
+	text = g_strnfill(2048, 'a');
+	text[2047] = 'b';
+
+	return text;
+}
+
+static void
+assert_match_limit_error(JsonNode *node)
+{
+	const gchar *why;
+
+	g_assert_cmpstr(result_text(node), ==, "error");
+	why = json_object_get_string_member(json_node_get_object(node),
+	                                    "error");
+	g_assert_nonnull(why);
+	g_assert_nonnull(strstr(why, "regex match aborted"));
+	g_assert_nonnull(strstr(why, "match limit"));
+	g_assert_nonnull(strstr(why, "(a+)+$"));
+}
+
+static void
+test_command_stdout_match_limit_is_error(void)
+{
+	Cmd cmd = { 0 };
+	GError *error = NULL;
+	JsonNode *node;
+	gchar *text;
+
+	cmd.run = TRUE;
+	cmd.exit_code = 0;
+	text = match_limit_stdout();
+	cmd.stdout_text = text;
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"stdout_matches: \"(a+)+$\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	assert_match_limit_error(node);
+	json_node_unref(node);
+	g_free(text);
+	g_free(cmd.argv0);
+	g_free(cmd.agent);
+}
+
+static void
+test_command_stdout_match_limit_under_not_is_error(void)
+{
+	Cmd cmd = { 0 };
+	GError *error = NULL;
+	JsonNode *node;
+	gchar *text;
+
+	cmd.run = TRUE;
+	cmd.exit_code = 0;
+	text = match_limit_stdout();
+	cmd.stdout_text = text;
+	node = eval_tree(
+		"not:\n"
+		"  kind: command\n"
+		"  command: \"echo\"\n"
+		"  stdout_matches: \"(a+)+$\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	assert_match_limit_error(node);
+	json_node_unref(node);
+	g_free(text);
+	g_free(cmd.argv0);
+	g_free(cmd.agent);
+}
+
+static void
+test_command_stdout_regex_hit_and_miss(void)
+{
+	Cmd cmd = { 0 };
+	GError *error = NULL;
+	JsonNode *node;
+
+	cmd.run = TRUE;
+	cmd.exit_code = 0;
+	cmd.stdout_text = "bbbb";
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"stdout_matches: \"^a+$\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	/*
+	 * The same nested pattern, on a subject that does match.  A hit
+	 * must stay TRUE; only the limit is ERROR.
+	 */
+	cmd.stdout_text = "aaaa";
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"stdout_matches: \"^(a+)+$\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+	g_free(cmd.argv0);
+	g_free(cmd.agent);
+}
+
 static void
 test_script_file_uses_the_path(void)
 {
@@ -1951,6 +2070,12 @@ main(
 	                test_simple_is_the_default_and_does_not_check);
 	g_test_add_func("/condition/stubs", test_stubs_are_accepted_and_answer_error);
 	g_test_add_func("/condition/command", test_command_exit_and_json);
+	g_test_add_func("/condition/command-regex-limit",
+	                test_command_stdout_match_limit_is_error);
+	g_test_add_func("/condition/command-regex-limit-not",
+	                test_command_stdout_match_limit_under_not_is_error);
+	g_test_add_func("/condition/command-regex-hit-miss",
+	                test_command_stdout_regex_hit_and_miss);
 	g_test_add_func("/condition/script", test_script_file_uses_the_path);
 	g_test_add_func("/condition/combinators", test_combinators_and_for_n);
 	g_test_add_func("/condition/time-window", test_time_window);

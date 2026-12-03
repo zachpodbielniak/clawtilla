@@ -967,6 +967,71 @@ valid_script(JsonObject *fields, const gchar *path, GError **error)
 	       check_probe(fields, "stdout_json", path, error);
 }
 
+/*
+ * One pattern against one string.  Command stdout_matches and a file
+ * leaf's matches / lines_matching both come through here.
+ *
+ * TRUE is a hit.  FALSE is a clean miss.  ERROR means the check could
+ * not be evaluated, and *out_why names why.  A pattern that does not
+ * compile is ERROR and names the pattern: validation already refuses
+ * that at save, and this is the backstop when a tree skipped it.
+ * g_regex_match() drops the GError, so PCRE2's match limit looks like
+ * a miss.  g_regex_match_full() keeps it, and that is ERROR too.
+ * not:{} does not invert ERROR.
+ *
+ * text == NULL compiles and does not match.  A file with no lines
+ * still has to compile.  *inout_regex, when not NULL, keeps the
+ * compiled pattern for the next line; the caller owns it.  Pass NULL
+ * when the pattern is used once.
+ */
+static ClawtConditionResult
+regex_eval(const gchar *pattern, const gchar *text, GRegex **inout_regex,
+           gchar **out_why)
+{
+	g_autoptr(GRegex) owned = NULL;
+	g_autoptr(GError) local = NULL;
+	GRegex *regex;
+
+	*out_why = NULL;
+
+	if (inout_regex != NULL && *inout_regex != NULL)
+		regex = *inout_regex;
+	else {
+		owned = g_regex_new(pattern, 0, 0, &local);
+
+		if (owned == NULL) {
+			*out_why = g_strdup_printf(
+				"bad regex: %s: %s",
+				pattern != NULL ? pattern : "",
+				local != NULL ? local->message
+				              : "it did not compile");
+			return CLAWT_CONDITION_ERROR;
+		}
+
+		regex = owned;
+	}
+
+	if (inout_regex != NULL && *inout_regex == NULL)
+		*inout_regex = g_steal_pointer(&owned);
+
+	if (text == NULL)
+		return CLAWT_CONDITION_TRUE;
+
+	if (!g_regex_match_full(regex, text, -1, 0, 0, NULL, &local)) {
+		if (local != NULL) {
+			*out_why = g_strdup_printf(
+				"regex match aborted: %s (pattern: %s)",
+				local->message,
+				pattern != NULL ? pattern : "");
+			return CLAWT_CONDITION_ERROR;
+		}
+
+		return CLAWT_CONDITION_FALSE;
+	}
+
+	return CLAWT_CONDITION_TRUE;
+}
+
 static void
 judge_output(JsonObject *fields, gint exit_status, const gchar *stdout_text,
              JsonObject *out_leaf)
@@ -1009,10 +1074,22 @@ judge_output(JsonObject *fields, gint exit_status, const gchar *stdout_text,
 		pattern = json_object_get_string_member(fields, "stdout_matches");
 
 	if (pattern != NULL && *pattern != '\0') {
-		g_autoptr(GRegex) regex = g_regex_new(pattern, 0, 0, NULL);
+		ClawtConditionResult matched;
 
-		if (regex == NULL ||
-		    !g_regex_match(regex, capped, 0, NULL)) {
+		/*
+		 * A miss is FALSE.  A pattern that does not compile, or a
+		 * match PCRE2 aborts, is ERROR.  FALSE here used to wake a
+		 * not:{} for the wrong reason.
+		 */
+		matched = regex_eval(pattern, capped, NULL, &why);
+
+		if (matched == CLAWT_CONDITION_ERROR) {
+			leaf_set(out_leaf, CLAWT_CONDITION_ERROR, why,
+			         g_steal_pointer(&value));
+			return;
+		}
+
+		if (matched == CLAWT_CONDITION_FALSE) {
 			leaf_set(out_leaf, CLAWT_CONDITION_FALSE, NULL,
 			         g_steal_pointer(&value));
 			return;
@@ -1311,8 +1388,8 @@ eval_url(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
  * on its own, a line over FILE_MATCH_LINE_MAX bytes is an error (the
  * match is not attempted on a prefix), and a file of more than
  * FILE_MATCH_LINES_MAX lines is an error.  PCRE2's own match limit
- * still fires: g_regex_match() drops that GError and looks like a
- * miss, so the match is g_regex_match_full() and a limit is ERROR.
+ * still fires.  regex_eval() is g_regex_match_full(), shared with a
+ * command leaf's stdout_matches, and a limit is ERROR.
  * Every FILE_MATCH_CHECK_EVERY lines the leaf's cancellable and its
  * deadline (the leaf timeout, default 30s, on the monotonic clock)
  * are checked, and past either is ERROR.  The pattern cannot span a
@@ -1619,7 +1696,6 @@ match_lines(ClawtConditionContext *ctx, JsonObject *fields,
             gchar **out_lines, gchar **out_why)
 {
 	g_autoptr(GRegex) regex = NULL;
-	g_autoptr(GError) local = NULL;
 	g_auto(GStrv) lines = NULL;
 	GString *kept;
 	guint i;
@@ -1631,14 +1707,14 @@ match_lines(ClawtConditionContext *ctx, JsonObject *fields,
 	*out_lines = NULL;
 	*out_why = NULL;
 
-	regex = g_regex_new(pattern, 0, 0, &local);
-
-	if (regex == NULL) {
-		*out_why = g_strdup_printf("bad regex: %s",
-		                           local != NULL ? local->message
-		                                         : "it did not compile");
+	/*
+	 * Compile before the line loop.  An empty file never matches a
+	 * line, and a bad pattern is still ERROR.  NULL text compiles
+	 * and does not count as a hit.
+	 */
+	if (regex_eval(pattern, NULL, &regex, out_why) ==
+	    CLAWT_CONDITION_ERROR)
 		return FALSE;
-	}
 
 	deadline_us = g_get_monotonic_time() +
 	              (gint64)timeout_of(fields) * G_TIME_SPAN_SECOND;
@@ -1682,25 +1758,18 @@ match_lines(ClawtConditionContext *ctx, JsonObject *fields,
 		}
 
 		{
-			g_autoptr(GError) match_error = NULL;
+			ClawtConditionResult matched;
 
-			/*
-			 * g_regex_match() throws the GError away.  PCRE2's
-			 * match limit (catastrophic backtracking) is FALSE
-			 * plus an error here, and that is not a miss.
-			 */
-			if (!g_regex_match_full(regex, lines[i], -1, 0, 0, NULL,
-			                        &match_error)) {
-				if (match_error != NULL) {
-					*out_why = g_strdup_printf(
-						"regex match aborted: %s",
-						match_error->message);
-					g_string_free(kept, TRUE);
-					return FALSE;
-				}
+			/* Same helper as stdout_matches.  A limit is not a miss. */
+			matched = regex_eval(pattern, lines[i], &regex, out_why);
 
-				continue;
+			if (matched == CLAWT_CONDITION_ERROR) {
+				g_string_free(kept, TRUE);
+				return FALSE;
 			}
+
+			if (matched == CLAWT_CONDITION_FALSE)
+				continue;
 		}
 
 		hits++;
