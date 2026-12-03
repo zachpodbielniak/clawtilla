@@ -8,9 +8,10 @@
  *
  * Deliberately absent from <clawtilla.h> and from PUBLIC_HEADERS: nothing
  * here is API.  A VM's start goes to libvirt, which the test suite does
- * not have, so the one step of it that matters to VENTURE #86 -- giving
- * the definition a fresh VNC password and keeping it -- is reachable on
- * its own, and the daemon's viewer verbs can be shown a VM whose console
+ * not have, so the step of it that matters to VENTURE #86 -- giving the
+ * definition a fresh VNC password -- is reachable on its own, the whole
+ * start and stop can be driven against a stand-in for libvirt (VENTURE
+ * #129), and the daemon's viewer verbs can be shown a VM whose console
  * has an address and a password without a guest behind it.
  *
  * There is no configuration key, environment variable or IPC frame that
@@ -33,21 +34,62 @@ G_BEGIN_DECLS
  * clawt_vm_computer_prepare_vnc:
  * @self: a #ClawtVmComputer
  * @xml: the domain's persistent definition, as libvirt dumps it
+ * @password: (out) (transfer full) (nullable): the fresh password, or
+ *   %NULL when @xml has no VNC console
  * @error: (out) (optional): return location for a #GError
  *
- * What every start of a libvirt guest does before it starts it: makes a
- * fresh password, keeps it (0600, beside the overlay) for a daemon
- * restarted beside the running guest, makes it the one
- * clawt_vm_computer_dup_vnc_password() answers, and returns @xml with
- * the password in its VNC console.  @xml with no VNC console comes back
- * unchanged, and the computer then has no password to hand out.
+ * The first step of creating a stopped libvirt guest: makes a fresh
+ * password and returns @xml with it in the VNC console.  Nothing is kept:
+ * not on disk and not in what clawt_vm_computer_dup_vnc_password()
+ * answers.  The password becomes the computer's only once the guest has
+ * really been created with it (VENTURE #129) -- a start that fails, or a
+ * guest that was already up, must not leave a secret behind that the
+ * live VNC server does not know.
+ *
+ * @xml with no VNC console comes back unchanged and @password %NULL.
  *
  * Returns: (transfer full) (nullable): the XML to define, or %NULL with
  *   @error set
  */
 gchar *clawt_vm_computer_prepare_vnc(ClawtVmComputer  *self,
                                      const gchar      *xml,
+                                     gchar           **password,
                                      GError          **error);
+
+/**
+ * ClawtVmLibvirtFunc:
+ * @self: the computer asking
+ * @action: the vm_virtmanager handler, e.g. "get_info" or "start"
+ * @params: (element-type utf8 utf8): the handler's named arguments
+ * @user_data: what clawt_vm_computer_test_set_libvirt() was given
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Stands in for podomation's vm_virtmanager module in a test.
+ *
+ * Returns: (transfer full) (nullable) (element-type utf8 utf8): the
+ *   handler's result, or %NULL with @error set for a call libvirt refused
+ */
+typedef GHashTable *(*ClawtVmLibvirtFunc)(ClawtVmComputer  *self,
+                                          const gchar      *action,
+                                          GHashTable       *params,
+                                          gpointer          user_data,
+                                          GError          **error);
+
+/**
+ * clawt_vm_computer_test_set_libvirt:
+ * @self: a #ClawtVmComputer
+ * @func: (nullable) (scope forever): what answers every libvirt call, or
+ *   %NULL for the pod bridge again
+ * @user_data: (closure func): passed to @func
+ *
+ * Test only.  Every call the libvirt backend makes -- list_domains,
+ * get_info, get_xml, define_xml, start, resume, shutdown, destroy -- goes
+ * to @func instead of to the pod bridge, so a start or a stop can be
+ * shown against a guest in any state libvirt reports without a libvirtd.
+ */
+void clawt_vm_computer_test_set_libvirt(ClawtVmComputer    *self,
+                                        ClawtVmLibvirtFunc  func,
+                                        gpointer            user_data);
 
 /**
  * clawt_vm_computer_test_set_viewer:

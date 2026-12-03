@@ -13,6 +13,7 @@
 #include "computer/clawt-screen.h"
 #include "computer/clawt-vm-computer-private.h"
 
+#include <errno.h>
 #include <string.h>
 #include <glib/gstdio.h>
 
@@ -130,6 +131,13 @@ struct _ClawtVmComputer {
     GMutex       vnc_lock;
     gchar       *vnc_password;
     gchar       *vnc_uri;
+
+    /*
+     * A test's stand-in for the vm_virtmanager module, or NULL for the
+     * pod bridge.  Set only through clawt_vm_computer_test_set_libvirt().
+     */
+    ClawtVmLibvirtFunc libvirt_func;
+    gpointer           libvirt_data;
 };
 
 static void vm_observable_init(ClawtObservableInterface *iface);
@@ -757,54 +765,111 @@ vnc_password_path(ClawtVmComputer *self)
 gchar *
 clawt_vm_computer_prepare_vnc(ClawtVmComputer  *self,
                               const gchar      *xml,
+                              gchar           **password,
                               GError          **error)
 {
-    g_autofree gchar *password = NULL;
-    g_autofree gchar *path = NULL;
-    g_autofree gchar *dir = NULL;
+    g_autofree gchar *fresh = NULL;
     gchar *passworded;
 
     g_return_val_if_fail(CLAWT_IS_VM_COMPUTER(self), NULL);
     g_return_val_if_fail(xml != NULL, NULL);
+    g_return_val_if_fail(password != NULL, NULL);
 
-    password = clawt_vnc_password_new(error);
+    *password = NULL;
 
-    if (password == NULL)
+    fresh = clawt_vnc_password_new(error);
+
+    if (fresh == NULL)
         return NULL;
 
-    passworded = clawt_vm_domain_xml_set_vnc_password(xml, password);
+    passworded = clawt_vm_domain_xml_set_vnc_password(xml, fresh);
 
     /*
      * A domain somebody edited to have no VNC console has nothing to
      * protect and nothing to hand a viewer: defined as it is.
      */
     if (passworded == NULL) {
-        g_autoptr(GMutexLocker) locker =
-            g_mutex_locker_new(&self->vnc_lock);
-
-        wipe_secret(&self->vnc_password);
-        wipe_secret(&password);
+        wipe_secret(&fresh);
         return g_strdup(xml);
     }
 
-    path = vnc_password_path(self);
-    dir = g_path_get_dirname(path);
-
-    if (!clawt_ensure_dir(dir, 0700, error) ||
-        !clawt_vnc_password_save(path, password, error)) {
-        wipe_secret(&passworded);
-        wipe_secret(&password);
-        return NULL;
-    }
-
-    {
-        g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->vnc_lock);
-
-        wipe_secret(&self->vnc_password);
-        self->vnc_password = g_steal_pointer(&password);
-    }
+    *password = g_steal_pointer(&fresh);
 
     return passworded;
+}
+
+/*
+ * Where a password waits between being written into the definition and
+ * the guest really being created with it.  Beside the kept one, so the
+ * rename that commits it stays on one filesystem.
+ */
+static gchar *
+vnc_password_staged_path(ClawtVmComputer *self)
+{
+    g_autofree gchar *path = vnc_password_path(self);
+
+    return g_strconcat(path, ".new", NULL);
+}
+
+/*
+ * Writes @password where it waits for the start to succeed.  Done before
+ * anything is asked of libvirt, so a disk that cannot take the file
+ * refuses the start while the guest and the kept password are untouched.
+ */
+static gboolean
+vnc_stage(ClawtVmComputer  *self,
+          const gchar      *password,
+          GError          **error)
+{
+    g_autofree gchar *staged = vnc_password_staged_path(self);
+    g_autofree gchar *dir = g_path_get_dirname(staged);
+
+    return clawt_ensure_dir(dir, 0700, error) &&
+           clawt_vnc_password_save(staged, password, error);
+}
+
+/* A start that failed: the staged password never reached a guest. */
+static void
+vnc_unstage(ClawtVmComputer *self)
+{
+    g_autofree gchar *staged = vnc_password_staged_path(self);
+
+    if (g_unlink(staged) != 0 && errno != ENOENT)
+        g_warning("vm %s: could not remove %s: %s", self->domain, staged,
+                  g_strerror(errno));
+}
+
+/*
+ * The guest was created with @password, so it is the one kept and the
+ * one handed out.  @password %NULL is a guest with no VNC console: there
+ * is nothing to hand out, and nothing kept for it either.
+ *
+ * Memory is set even when the rename fails -- it is what the live VNC
+ * server wants, and the viewer is asked for it now; only a daemon
+ * restarted beside this guest would then read the older file, and the
+ * warning says so.
+ */
+static void
+vnc_commit(ClawtVmComputer  *self,
+           gchar           **password)
+{
+    g_autofree gchar *path = vnc_password_path(self);
+    g_autofree gchar *staged = vnc_password_staged_path(self);
+    g_autoptr(GMutexLocker) locker = NULL;
+
+    if (*password != NULL) {
+        if (g_rename(staged, path) != 0)
+            g_warning("vm %s: the console's password could not be kept in "
+                      "%s (%s); a daemon restarted beside this guest will "
+                      "not know it", self->domain, path, g_strerror(errno));
+    } else if (g_unlink(path) != 0 && errno != ENOENT) {
+        g_warning("vm %s: could not remove %s: %s", self->domain, path,
+                  g_strerror(errno));
+    }
+
+    locker = g_mutex_locker_new(&self->vnc_lock);
+    wipe_secret(&self->vnc_password);
+    self->vnc_password = g_steal_pointer(password);
 }
 
 /*
@@ -882,6 +947,17 @@ clawt_vm_computer_test_set_viewer(ClawtVmComputer *self,
     self->vnc_uri = g_strdup(uri);
     wipe_secret(&self->vnc_password);
     self->vnc_password = g_strdup(password);
+}
+
+void
+clawt_vm_computer_test_set_libvirt(ClawtVmComputer    *self,
+                                   ClawtVmLibvirtFunc  func,
+                                   gpointer            user_data)
+{
+    g_return_if_fail(CLAWT_IS_VM_COMPUTER(self));
+
+    self->libvirt_func = func;
+    self->libvirt_data = user_data;
 }
 
 gchar *
@@ -1335,6 +1411,57 @@ clawt_vm_computer_build_qemu_argv(ClawtVmComputer *self,
 
 /* ── Lifecycle ───────────────────────────────────────────────────── */
 
+/*
+ * The one door to the vm_virtmanager module.  Every libvirt question and
+ * every libvirt action goes through here, so a test's stand-in answers
+ * all of them or none -- a start that read the state from the stand-in
+ * and then started the real libvirt would prove nothing.
+ *
+ * The connection is made when the module instance is *constructed*, so
+ * the URI has to be given when it is loaded rather than with the action.
+ * Passed as an ordinary parameter it is silently ignored, the module
+ * falls back to qemu:///system -- which an unprivileged user cannot
+ * reach -- and every single action fails with "not connected to
+ * libvirt", including the define that would have created the domain.
+ */
+static GHashTable *
+libvirt_invoke(ClawtVmComputer  *self,
+               const gchar      *action,
+               GHashTable       *params,
+               GError          **error)
+{
+    if (self->libvirt_func != NULL)
+        return self->libvirt_func(self, action, params, self->libvirt_data,
+                                  error);
+
+    if (self->bridge == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_COMPUTER_PROVISION,
+                            "the libvirt backend needs podomation's "
+                            "vm_virtmanager module");
+        return NULL;
+    }
+
+    if (!clawt_pod_bridge_load_module_for(self->bridge, "vm_virtmanager",
+                                          self->uri, error))
+        return NULL;
+
+    return clawt_pod_bridge_call_for(self->bridge, "vm_virtmanager",
+                                     self->uri, action, params, error);
+}
+
+/* Whether the computer can ask libvirt anything at all. */
+static gboolean
+libvirt_reachable(ClawtVmComputer *self)
+{
+    if (self->libvirt_func != NULL)
+        return TRUE;
+
+    return self->bridge != NULL &&
+           clawt_pod_bridge_load_module_for(self->bridge, "vm_virtmanager",
+                                            self->uri, NULL);
+}
+
 static gboolean
 libvirt_call(ClawtVmComputer  *self,
              const gchar      *action,
@@ -1343,18 +1470,6 @@ libvirt_call(ClawtVmComputer  *self,
 {
     g_autoptr(GHashTable) params = NULL;
     g_autoptr(GHashTable) result = NULL;
-
-    /*
-     * The connection is made when the module instance is *constructed*, so
-     * the URI has to be given here rather than with the action.  Passed as
-     * an ordinary parameter it is silently ignored, the module falls back
-     * to qemu:///system -- which an unprivileged user cannot reach -- and
-     * every single action fails with "not connected to libvirt", including
-     * the define that would have created the domain.
-     */
-    if (!clawt_pod_bridge_load_module_for(self->bridge, "vm_virtmanager",
-                                          self->uri, error))
-        return FALSE;
 
     params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(params, g_strdup("domain"), g_strdup(self->domain));
@@ -1369,8 +1484,7 @@ libvirt_call(ClawtVmComputer  *self,
             g_hash_table_insert(params, g_strdup(key), g_strdup(value));
     }
 
-    result = clawt_pod_bridge_call_for(self->bridge, "vm_virtmanager",
-                                       self->uri, action, params, error);
+    result = libvirt_invoke(self, action, params, error);
 
     return result != NULL;
 }
@@ -1488,9 +1602,7 @@ libvirt_domain_state(ClawtVmComputer *self)
     g_autoptr(GHashTable) result = NULL;
     const gchar *state;
 
-    if (self->bridge == NULL ||
-        !clawt_pod_bridge_load_module_for(self->bridge, "vm_virtmanager",
-                                          self->uri, NULL))
+    if (!libvirt_reachable(self))
         return NULL;
 
     /* Same reason: asking after a domain that is gone is loud. */
@@ -1500,8 +1612,7 @@ libvirt_domain_state(ClawtVmComputer *self)
     params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(params, g_strdup("domain"), g_strdup(self->domain));
 
-    result = clawt_pod_bridge_call_for(self->bridge, "vm_virtmanager",
-                                       self->uri, "get_info", params, NULL);
+    result = libvirt_invoke(self, "get_info", params, NULL);
 
     if (result == NULL)
         return NULL;
@@ -1509,6 +1620,48 @@ libvirt_domain_state(ClawtVmComputer *self)
     state = g_hash_table_lookup(result, "state");
 
     return state != NULL ? g_strdup(state) : NULL;
+}
+
+/*
+ * Whether libvirt's state for a domain names a guest that is up -- one
+ * with a QEMU process, and so a VNC server holding the password it was
+ * created with.
+ *
+ * Only "shutoff" is down.  NULL is a domain libvirt does not hold, or one
+ * it could not be asked about, and is answered as down here because
+ * there is nothing to adopt; the callers that must tell the two apart
+ * ask libvirt_has_domain() first.  Every other state -- running, blocked,
+ * paused, pmsuspended, a guest in the middle of shutting down, a crashed
+ * guest libvirt preserved, and any state this build has never heard of
+ * -- is a guest that is there, which is the safe reading: treating a
+ * paused guest as stopped is what replaced its password and left it
+ * paused (VENTURE #129).
+ */
+static gboolean
+libvirt_state_is_active(const gchar *state)
+{
+    return state != NULL && g_strcmp0(state, "shutoff") != 0;
+}
+
+/* Up and running guest code: nothing to resume, and a shutdown is heard. */
+static gboolean
+libvirt_state_is_running(const gchar *state)
+{
+    return g_strcmp0(state, "running") == 0 ||
+           g_strcmp0(state, "blocked") == 0;
+}
+
+/*
+ * Up, but with its CPUs stopped: virsh suspend, a libvirt that paused it
+ * for an I/O error or a full disk, or a guest that suspended itself to
+ * RAM.  It answers neither a start, which libvirt refuses on an active
+ * domain, nor an ACPI shutdown, which nothing inside is running to hear.
+ */
+static gboolean
+libvirt_state_is_held(const gchar *state)
+{
+    return g_strcmp0(state, "paused") == 0 ||
+           g_strcmp0(state, "pmsuspended") == 0;
 }
 
 /*
@@ -1566,17 +1719,13 @@ libvirt_has_domain(ClawtVmComputer *self, gboolean *out_known)
     if (out_known != NULL)
         *out_known = FALSE;
 
-    if (self->bridge == NULL ||
-        !clawt_pod_bridge_load_module_for(self->bridge, "vm_virtmanager",
-                                          self->uri, NULL))
+    if (!libvirt_reachable(self))
         return FALSE;
 
     params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(params, g_strdup("state"), g_strdup("all"));
 
-    result = clawt_pod_bridge_call_for(self->bridge, "vm_virtmanager",
-                                       self->uri, "list_domains", params,
-                                       NULL);
+    result = libvirt_invoke(self, "list_domains", params, NULL);
 
     if (result == NULL)
         return FALSE;
@@ -1639,9 +1788,7 @@ libvirt_domain_xml_full(ClawtVmComputer *self, gboolean inactive)
     g_autoptr(GHashTable) result = NULL;
     const gchar *xml;
 
-    if (self->bridge == NULL ||
-        !clawt_pod_bridge_load_module_for(self->bridge, "vm_virtmanager",
-                                          self->uri, NULL))
+    if (!libvirt_reachable(self))
         return NULL;
 
     /*
@@ -1658,8 +1805,7 @@ libvirt_domain_xml_full(ClawtVmComputer *self, gboolean inactive)
     if (inactive)
         g_hash_table_insert(params, g_strdup("inactive"), g_strdup("true"));
 
-    result = clawt_pod_bridge_call_for(self->bridge, "vm_virtmanager",
-                                       self->uri, "get_xml", params, NULL);
+    result = libvirt_invoke(self, "get_xml", params, NULL);
 
     if (result == NULL)
         return NULL;
@@ -2294,7 +2440,11 @@ vm_provision(ClawtComputer *computer, GError **error)
     if (self->backend == CLAWT_VM_BACKEND_LIBVIRT) {
         g_autofree gchar *running = libvirt_domain_state(self);
 
-        if (g_strcmp0(running, "running") == 0) {
+        /*
+         * Up in any state, not only "running": a paused guest holds its
+         * overlay open just the same (VENTURE #129).
+         */
+        if (libvirt_state_is_active(running)) {
             if (self->ssh_host == NULL && !ensure_ssh_route(self, error)) {
                 clawt_computer_set_state(computer,
                                          CLAWT_COMPUTER_STATE_ERROR,
@@ -2351,7 +2501,7 @@ vm_provision(ClawtComputer *computer, GError **error)
         g_autoptr(GHashTable) extra = NULL;
         g_autofree gchar *xml = NULL;
 
-        if (self->bridge == NULL) {
+        if (self->bridge == NULL && self->libvirt_func == NULL) {
             g_set_error_literal(error, CLAWT_ERROR,
                                 CLAWT_ERROR_COMPUTER_PROVISION,
                                 "the libvirt backend needs podomation's "
@@ -2412,6 +2562,203 @@ vm_guest_exists(ClawtVmComputer *self)
            g_file_test(self->overlay, G_FILE_TEST_EXISTS);
 }
 
+/*
+ * Defines @xml as the domain's persistent definition.  Shared by the
+ * password step and its rollback, which define the same way.
+ */
+static gboolean
+libvirt_define(ClawtVmComputer  *self,
+               const gchar      *xml,
+               GError          **error)
+{
+    g_autoptr(GHashTable) extra = g_hash_table_new_full(g_str_hash,
+                                                        g_str_equal,
+                                                        g_free, g_free);
+
+    g_hash_table_insert(extra, g_strdup("xml"), g_strdup(xml));
+
+    return libvirt_call(self, "define_xml", extra, error);
+}
+
+/*
+ * A create that failed after the definition was given a fresh password:
+ * puts back the password the definition had, so the next start -- or one
+ * by hand in virt-manager -- is not given a secret nobody kept.
+ *
+ * The definition libvirt dumps hides passwd, so "what it had" is what
+ * clawtilla last gave it.  With nothing kept there is nothing to put back,
+ * and the fresh password is left in the definition: a console nobody
+ * knows the password to is closed, and the next start replaces it.
+ */
+static void
+vnc_restore_definition(ClawtVmComputer *self,
+                       const gchar     *inactive)
+{
+    g_autofree gchar *kept = clawt_vm_computer_dup_vnc_password(self);
+    g_autofree gchar *restored = NULL;
+    g_autoptr(GError) error = NULL;
+
+    /*
+     * What this daemon last defined or adopted first -- provisioning
+     * defines with the computer's password and does not keep it on disk
+     * -- and what was kept for a daemon restarted since, after.
+     */
+    if (kept == NULL) {
+        g_autofree gchar *path = vnc_password_path(self);
+
+        kept = clawt_vnc_password_load(path);
+    }
+
+    if (kept == NULL)
+        return;
+
+    restored = clawt_vm_domain_xml_set_vnc_password(inactive, kept);
+
+    if (restored != NULL && !libvirt_define(self, restored, &error))
+        g_warning("vm %s: the definition keeps a VNC password nobody "
+                  "holds after a failed start (%s); the next start "
+                  "replaces it", self->domain, error->message);
+
+    wipe_secret(&restored);
+    wipe_secret(&kept);
+}
+
+/*
+ * Starts the libvirt guest, whatever state it is in -- and only a guest
+ * that is really off is created, with a fresh VNC password.
+ *
+ * Asked of libvirt and not assumed from this object's state, because a
+ * domain outlives the daemon and can be paused or resumed with virsh
+ * behind its back:
+ *
+ *   - running, blocked: up already.  Asking libvirt to start it again
+ *     fails with "Domain is already active", which once failed the whole
+ *     agent.  It keeps the password it was created with.
+ *   - paused, pmsuspended: up with its CPUs stopped.  Resumed, not
+ *     created, and it too keeps its password.  This branch used to fall
+ *     through to the create below, which wrote a new password to disk
+ *     and into the definition, then had the start refused -- the guest
+ *     stayed paused and computer.viewer handed out a password its VNC
+ *     server had never heard of (VENTURE #129).
+ *   - shutoff: created, with a password made for this boot.
+ *   - anything else up (shutting down, crashed and preserved, a state
+ *     this build does not know): refused.  It cannot be created and
+ *     must not be given a password it will not be using.
+ *
+ * The fresh password is committed -- kept on disk, handed to the viewer
+ * -- only once libvirt has created the guest with it.  Before that it
+ * waits in a staged file, and a define or a create that fails takes it
+ * back out and restores the definition's previous one.
+ *
+ * @created comes back %TRUE only for a guest this call booted.
+ */
+static gboolean
+vm_libvirt_start(ClawtVmComputer  *self,
+                 gboolean         *created,
+                 GError          **error)
+{
+    g_autofree gchar *state = libvirt_domain_state(self);
+    g_autofree gchar *inactive = NULL;
+    g_autofree gchar *password = NULL;
+    gchar *passworded;
+
+    *created = FALSE;
+
+    if (libvirt_state_is_running(state)) {
+        vnc_adopt(self);
+        return TRUE;
+    }
+
+    if (libvirt_state_is_held(state)) {
+        /*
+         * Adopted before the resume, and whether or not it works: the
+         * VNC server is up either way and still wants the password it
+         * was created with.
+         */
+        vnc_adopt(self);
+
+        g_message("vm %s: found %s; resuming it", self->domain, state);
+
+        if (!libvirt_call(self, "resume", NULL, error)) {
+            g_prefix_error(error, "%s is %s and could not be resumed: ",
+                           self->domain, state);
+            return FALSE;
+        }
+
+        return TRUE;
+    }
+
+    if (libvirt_state_is_active(state)) {
+        vnc_adopt(self);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "%s is %s, which can be neither resumed nor started; "
+                    "start it again once libvirt reports it shut off",
+                    self->domain, state);
+        return FALSE;
+    }
+
+    /*
+     * From here the guest is off -- or libvirt could not say, which the
+     * definition read below finds out.  A fresh password for this boot
+     * (VENTURE #86) goes into the definition libvirt already holds
+     * rather than one rebuilt from this object: a daemon that did not
+     * provision the guest in this run does not know its overlay, and a
+     * rebuilt definition would point the guest at the base image.  Only
+     * the graphics element's passwd changes.
+     */
+    vnc_forget_uri(self);
+
+    inactive = libvirt_domain_xml_full(self, TRUE);
+
+    if (inactive == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "could not read the definition of %s from libvirt to "
+                    "give its VNC console a password", self->domain);
+        return FALSE;
+    }
+
+    passworded = clawt_vm_computer_prepare_vnc(self, inactive, &password,
+                                               error);
+
+    if (passworded == NULL)
+        return FALSE;
+
+    if (password != NULL) {
+        gboolean defined;
+
+        if (!vnc_stage(self, password, error)) {
+            wipe_secret(&passworded);
+            wipe_secret(&password);
+            return FALSE;
+        }
+
+        defined = libvirt_define(self, passworded, error);
+        wipe_secret(&passworded);
+
+        if (!defined) {
+            vnc_unstage(self);
+            wipe_secret(&password);
+            return FALSE;
+        }
+    } else {
+        wipe_secret(&passworded);
+    }
+
+    if (!libvirt_call(self, "start", NULL, error)) {
+        if (password != NULL) {
+            vnc_unstage(self);
+            vnc_restore_definition(self, inactive);
+            wipe_secret(&password);
+        }
+        return FALSE;
+    }
+
+    vnc_commit(self, &password);
+    *created = TRUE;
+
+    return TRUE;
+}
+
 static gboolean
 vm_start(ClawtComputer *computer, GError **error)
 {
@@ -2440,79 +2787,21 @@ vm_start(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STARTING, NULL);
 
     if (self->backend == CLAWT_VM_BACKEND_LIBVIRT) {
-        g_autofree gchar *state = libvirt_domain_state(self);
+        gboolean created = FALSE;
 
-        /*
-         * A libvirt domain outlives the daemon, so restarting clawtilla
-         * finds one already running and asking it to start again is an
-         * error -- "Domain is already active" -- which failed the whole
-         * agent. The VM being up is the thing we wanted; say so and carry
-         * on.
-         *
-         * A config change made while it runs reaches the domain
-         * definition, which libvirt applies at its next boot, the same
-         * way cpus and memory always have.
-         */
-        if (g_strcmp0(state, "running") == 0) {
-            vnc_adopt(self);
-            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING,
-                                     NULL);
-            return TRUE;
-        }
-
-        /*
-         * A fresh VNC password for this boot (VENTURE #86), put into the
-         * definition libvirt already holds rather than into one rebuilt
-         * from this object: a daemon that did not provision the guest in
-         * this run does not know its overlay, and a rebuilt definition
-         * would point the guest at the base image.  Only the graphics
-         * element's passwd changes.
-         */
-        vnc_forget_uri(self);
-
-        {
-            g_autofree gchar *inactive = libvirt_domain_xml_full(self, TRUE);
-            gchar *passworded = NULL;
-
-            if (inactive == NULL) {
-                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
-                            "could not read the definition of %s from "
-                            "libvirt to give its VNC console a password",
-                            self->domain);
-            } else {
-                passworded = clawt_vm_computer_prepare_vnc(self, inactive,
-                                                           error);
-            }
-
-            if (passworded != NULL && strcmp(passworded, inactive) != 0) {
-                g_autoptr(GHashTable) extra = g_hash_table_new_full(
-                    g_str_hash, g_str_equal, g_free, g_free);
-
-                g_hash_table_insert(extra, g_strdup("xml"),
-                                    g_strdup(passworded));
-
-                if (!libvirt_call(self, "define_xml", extra, error))
-                    wipe_secret(&passworded);
-            }
-
-            if (passworded == NULL) {
-                clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
-                                         (error != NULL && *error != NULL)
-                                         ? (*error)->message : NULL);
-                return FALSE;
-            }
-
-            wipe_secret(&passworded);
-        }
-
-        if (!libvirt_call(self, "start", NULL, error)) {
+        if (!vm_libvirt_start(self, &created, error)) {
             clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                      (error != NULL && *error != NULL)
                                      ? (*error)->message : NULL);
             return FALSE;
         }
 
-        if (self->snapshot_on_start) {
+        /*
+         * A guest that was already up -- found running by a restarted
+         * daemon, or resumed from paused -- is not a new session and gets
+         * no start snapshot, as it never has.
+         */
+        if (created && self->snapshot_on_start) {
             g_autoptr(GHashTable) extra = NULL;
             g_autoptr(GError) snapshot_error = NULL;
 
@@ -2586,11 +2875,113 @@ vm_start(ClawtComputer *computer, GError **error)
     return TRUE;
 }
 
+/*
+ * Takes a libvirt guest found in @state down.
+ *
+ * Every state but "shutoff" is a guest that is up, and stop used to test
+ * for exactly "running" -- so a paused guest was reported stopped and
+ * left with its QEMU and its VNC server running (VENTURE #129).
+ *
+ *   - running, blocked: asked to shut down, then given a grace period.
+ *   - paused: resumed first, because an ACPI shutdown is a button press
+ *     and a guest with its CPUs stopped has nothing running to hear it.
+ *     Resuming gives it the chance to flush its filesystems.
+ *   - pmsuspended, or paused and the resume refused: powered off.
+ *   - shutting down already: given the grace period.
+ *   - anything else up (crashed and preserved, a state this build does
+ *     not know): powered off.
+ *
+ * Whatever the grace period ends with still up is powered off.
+ */
+static gboolean
+vm_libvirt_stop(ClawtVmComputer  *self,
+                const gchar      *state,
+                GError          **error)
+{
+    gboolean gentle = libvirt_state_is_running(state);
+    gboolean grace = gentle || g_strcmp0(state, "shutdown") == 0;
+    g_autofree gchar *final_state = NULL;
+    guint waited;
+
+    /* Already down, or never defined: nothing to ask of libvirt. */
+    if (!libvirt_state_is_active(state))
+        return TRUE;
+
+    if (g_strcmp0(state, "paused") == 0) {
+        g_autoptr(GError) resume_error = NULL;
+
+        if (libvirt_call(self, "resume", NULL, &resume_error)) {
+            gentle = TRUE;
+            grace = TRUE;
+        } else {
+            g_message("vm %s: paused, and it could not be resumed to shut "
+                      "down cleanly (%s); powering it off", self->domain,
+                      resume_error->message);
+        }
+    }
+
+    /*
+     * shutdown rather than destroy: the guest gets to flush its
+     * filesystems.  A VM pulled out from under a running write is how a
+     * disk image becomes unbootable.
+     */
+    if (gentle && !libvirt_call(self, "shutdown", NULL, error))
+        return FALSE;
+
+    /*
+     * Shutdown is a request, and only a guest that is listening answers
+     * it.  One that has hung, or never booted -- a VM with no disk is
+     * exactly that -- ignores it for ever, and the agent could then not
+     * be stopped through clawtilla at all: the only way out was virsh
+     * destroy by hand.
+     *
+     * So: wait, and pull the plug if it does not go. Pulling the plug is
+     * what destroy is for, and a guest that never wrote anything has
+     * nothing to lose by it.
+     */
+    for (waited = 0; grace && waited < SHUTDOWN_GRACE_SECONDS; waited++) {
+        g_autofree gchar *state_now = NULL;
+
+        g_usleep(G_USEC_PER_SEC);
+        state_now = libvirt_domain_state(self);
+
+        if (!libvirt_state_is_active(state_now))
+            break;
+    }
+
+    final_state = libvirt_domain_state(self);
+
+    if (libvirt_state_is_active(final_state)) {
+        g_autoptr(GError) destroy_error = NULL;
+
+        if (grace)
+            g_warning("vm %s: it ignored a shutdown for %d seconds, so it "
+                      "is being powered off. A guest that never booted -- "
+                      "one with no disk image, say -- can never answer one.",
+                      self->domain, SHUTDOWN_GRACE_SECONDS);
+        else
+            g_message("vm %s: %s, so it is being powered off",
+                      self->domain, final_state);
+
+        if (!libvirt_call(self, "destroy", NULL, &destroy_error)) {
+            g_autofree gchar *after = libvirt_domain_state(self);
+
+            /* It went down by itself in the meantime: that is a stop. */
+            if (!libvirt_state_is_active(after))
+                return TRUE;
+
+            g_propagate_error(error, g_steal_pointer(&destroy_error));
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 static gboolean
 vm_stop(ClawtComputer *computer, GError **error)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
-    guint waited;
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPING, NULL);
     vnc_forget_uri(self);
@@ -2624,66 +3015,10 @@ vm_stop(ClawtComputer *computer, GError **error)
 
         state = libvirt_domain_state(self);
 
-        /* Already down, or never defined: nothing to ask of libvirt. */
-        if (state == NULL || g_strcmp0(state, "running") != 0) {
-            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED,
-                                     NULL);
-            return TRUE;
-        }
-
-        /*
-         * shutdown rather than destroy: the guest gets to flush its
-         * filesystems.  A VM pulled out from under a running write is how a
-         * disk image becomes unbootable.
-         */
-        if (!libvirt_call(self, "shutdown", NULL, error)) {
+        if (!vm_libvirt_stop(self, state, error)) {
             clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                      NULL);
             return FALSE;
-        }
-
-        /*
-         * Shutdown is a request, and only a guest that is listening
-         * answers it.  One that has hung, or never booted -- a VM with
-         * no disk is exactly that -- ignores it for ever, and the agent
-         * could then not be stopped through clawtilla at all: the only
-         * way out was virsh destroy by hand.
-         *
-         * So: wait, and pull the plug if it does not go. Pulling the
-         * plug is what destroy is for, and a guest that never wrote
-         * anything has nothing to lose by it.
-         */
-        for (waited = 0; waited < SHUTDOWN_GRACE_SECONDS; waited++) {
-            g_autofree gchar *state_now = NULL;
-
-            g_usleep(G_USEC_PER_SEC);
-            state_now = libvirt_domain_state(self);
-
-            if (g_strcmp0(state_now, "running") != 0)
-                break;
-        }
-
-        {
-            g_autofree gchar *final_state = libvirt_domain_state(self);
-
-            if (g_strcmp0(final_state, "running") == 0) {
-                g_autoptr(GError) destroy_error = NULL;
-
-                g_warning("vm %s: it ignored a shutdown for %d seconds, so "
-                          "it is being powered off. A guest that never "
-                          "booted -- one with no disk image, say -- can "
-                          "never answer one.",
-                          self->domain, SHUTDOWN_GRACE_SECONDS);
-
-                if (!libvirt_call(self, "destroy", NULL, &destroy_error)) {
-                    g_propagate_error(error,
-                                      g_steal_pointer(&destroy_error));
-                    clawt_computer_set_state(computer,
-                                             CLAWT_COMPUTER_STATE_ERROR,
-                                             NULL);
-                    return FALSE;
-                }
-            }
         }
     } else if (self->qemu != NULL) {
         g_subprocess_send_signal(self->qemu, SIGTERM);

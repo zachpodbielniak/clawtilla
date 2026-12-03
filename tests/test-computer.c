@@ -5036,37 +5036,228 @@ test_vm_vnc_console_has_a_password(void)
     "</domain>\n"
 
 /*
- * Every start gives the console a fresh password, written into the
- * definition libvirt holds -- not into one rebuilt from scratch, which
- * would lose the guest's overlay -- and kept 0600 for a daemon restarted
- * beside the running guest.  The computer answers with this start's
- * password and no other.
+ * A stand-in for podomation's vm_virtmanager module, answering the calls
+ * the libvirt backend makes the way libvirt does: a start of an active
+ * domain is refused, a resume works only on a paused one, a shutdown is
+ * heard only by a guest whose CPUs run, and the dumped definition hides
+ * passwd.  Every action is recorded, so a test can say which were asked.
+ */
+typedef struct {
+    gchar     *domain;
+    gchar     *state;
+    gchar     *xml;
+    gchar     *defined;
+    GPtrArray *actions;
+    gboolean   fail_start;
+} FakeLibvirt;
+
+static FakeLibvirt *
+fake_libvirt_new(const gchar *domain,
+                 const gchar *state)
+{
+    FakeLibvirt *fake = g_new0(FakeLibvirt, 1);
+
+    fake->domain = g_strdup(domain);
+    fake->state = g_strdup(state);
+    fake->xml = g_strdup(LIBVIRT_DUMP);
+    fake->actions = g_ptr_array_new_with_free_func(g_free);
+
+    return fake;
+}
+
+static void
+fake_libvirt_free(FakeLibvirt *fake)
+{
+    g_free(fake->domain);
+    g_free(fake->state);
+    g_free(fake->xml);
+    g_free(fake->defined);
+    g_ptr_array_unref(fake->actions);
+    g_free(fake);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(FakeLibvirt, fake_libvirt_free)
+
+static void
+fake_libvirt_set_state(FakeLibvirt *fake,
+                       const gchar *state)
+{
+    g_free(fake->state);
+    fake->state = g_strdup(state);
+}
+
+/* Whether @action was asked of libvirt, queries aside. */
+static gboolean
+fake_libvirt_asked(FakeLibvirt *fake,
+                   const gchar *action)
+{
+    guint i;
+
+    for (i = 0; i < fake->actions->len; i++)
+        if (g_strcmp0(g_ptr_array_index(fake->actions, i), action) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+static GHashTable *
+fake_libvirt_call(ClawtVmComputer  *self,
+                  const gchar      *action,
+                  GHashTable       *params,
+                  gpointer          user_data,
+                  GError          **error)
+{
+    FakeLibvirt *fake = user_data;
+    GHashTable *result = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
+    gboolean active = g_strcmp0(fake->state, "shutoff") != 0;
+    const gchar *refusal = NULL;
+
+    (void)self;
+
+    if (g_strcmp0(action, "list_domains") == 0) {
+        g_hash_table_insert(result, g_strdup("domains"),
+            g_strdup_printf("[{\"name\":\"%s\",\"state\":\"%s\"}]",
+                            fake->domain, fake->state));
+        return result;
+    }
+
+    if (g_strcmp0(action, "get_info") == 0) {
+        g_hash_table_insert(result, g_strdup("state"),
+                            g_strdup(fake->state));
+        return result;
+    }
+
+    if (g_strcmp0(action, "get_xml") == 0) {
+        g_hash_table_insert(result, g_strdup("xml"), g_strdup(fake->xml));
+        return result;
+    }
+
+    g_ptr_array_add(fake->actions, g_strdup(action));
+
+    if (g_strcmp0(action, "define_xml") == 0) {
+        g_free(fake->defined);
+        fake->defined = g_strdup(g_hash_table_lookup(params, "xml"));
+    } else if (g_strcmp0(action, "start") == 0) {
+        if (active)
+            refusal = "Requested operation is not valid: domain is already "
+                      "running";
+        else if (fake->fail_start)
+            refusal = "internal error: process exited while connecting to "
+                      "monitor";
+        else
+            fake_libvirt_set_state(fake, "running");
+    } else if (g_strcmp0(action, "resume") == 0) {
+        if (g_strcmp0(fake->state, "paused") == 0)
+            fake_libvirt_set_state(fake, "running");
+        else
+            refusal = "Requested operation is not valid: domain is not "
+                      "paused";
+    } else if (g_strcmp0(action, "shutdown") == 0) {
+        if (!active)
+            refusal = "Requested operation is not valid: domain is not "
+                      "running";
+        else if (g_strcmp0(fake->state, "running") == 0)
+            fake_libvirt_set_state(fake, "shutoff");
+    } else if (g_strcmp0(action, "destroy") == 0) {
+        if (active)
+            fake_libvirt_set_state(fake, "shutoff");
+        else
+            refusal = "Requested operation is not valid: domain is not "
+                      "running";
+    }
+
+    if (refusal != NULL) {
+        g_hash_table_unref(result);
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_COMPUTER_PROVISION, refusal);
+        return NULL;
+    }
+
+    return result;
+}
+
+/*
+ * A libvirt VM computer for @agent_id, answered by @fake, with @password
+ * kept on disk and held -- what a previous boot left behind.
+ */
+static ClawtComputer *
+vm_with_fake_libvirt(const gchar *agent_id,
+                     FakeLibvirt *fake,
+                     const gchar *password)
+{
+    ClawtComputer *computer =
+        clawt_vm_computer_new(agent_id, CLAWT_VM_BACKEND_LIBVIRT, NULL);
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autoptr(GError) error = NULL;
+
+    clawt_vm_computer_test_set_libvirt(CLAWT_VM_COMPUTER(computer),
+                                       fake_libvirt_call, fake);
+    clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED, NULL);
+
+    if (password != NULL) {
+        dir = g_build_filename(g_get_user_data_dir(), "clawtilla", "vms",
+                               agent_id, NULL);
+        path = g_build_filename(dir, "vnc-password", NULL);
+        g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+        g_assert_true(clawt_vnc_password_save(path, password, &error));
+        g_assert_no_error(error);
+        clawt_vm_computer_test_set_viewer(CLAWT_VM_COMPUTER(computer), NULL,
+                                          password);
+    }
+
+    return computer;
+}
+
+/* What the computer keeps on disk for @agent_id's console. */
+static gchar *
+vm_kept_password(const gchar *agent_id)
+{
+    g_autofree gchar *path = g_build_filename(g_get_user_data_dir(),
+                                              "clawtilla", "vms", agent_id,
+                                              "vnc-password", NULL);
+
+    return clawt_vnc_password_load(path);
+}
+
+/*
+ * Every start of a stopped guest gives the console a fresh password,
+ * written into the definition libvirt holds -- not into one rebuilt from
+ * scratch, which would lose the guest's overlay -- and kept 0600 for a
+ * daemon restarted beside the running guest.  The computer answers with
+ * this start's password and no other.
  */
 static void
 test_vm_vnc_password_is_fresh_per_start(void)
 {
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-vncstart", "shutoff");
     g_autoptr(ClawtComputer) computer =
-        clawt_vm_computer_new("vncstart", CLAWT_VM_BACKEND_LIBVIRT, NULL);
+        vm_with_fake_libvirt("vncstart", fake, NULL);
     ClawtVmComputer *vm = CLAWT_VM_COMPUTER(computer);
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *first = NULL;
-    g_autofree gchar *second = NULL;
     g_autofree gchar *pw_first = NULL;
     g_autofree gchar *pw_second = NULL;
     g_autofree gchar *held = NULL;
     g_autofree gchar *kept = NULL;
     g_autofree gchar *path = NULL;
-    g_autofree gchar *bare = NULL;
+    g_autofree gchar *staged = NULL;
     GStatBuf st;
 
-    first = clawt_vm_computer_prepare_vnc(vm, LIBVIRT_DUMP, &error);
+    g_assert_true(clawt_computer_start(computer, &error));
     g_assert_no_error(error);
-    pw_first = graphics_passwd(first);
+    g_assert_cmpstr(fake->state, ==, "running");
+    pw_first = graphics_passwd(fake->defined);
     g_assert_nonnull(pw_first);
 
-    second = clawt_vm_computer_prepare_vnc(vm, LIBVIRT_DUMP, &error);
+    g_assert_true(clawt_computer_stop(computer, &error));
     g_assert_no_error(error);
-    pw_second = graphics_passwd(second);
+    g_assert_cmpstr(fake->state, ==, "shutoff");
+
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+    pw_second = graphics_passwd(fake->defined);
     g_assert_nonnull(pw_second);
 
     /* Two starts, two passwords; the computer holds the latest. */
@@ -5075,30 +5266,202 @@ test_vm_vnc_password_is_fresh_per_start(void)
     g_assert_cmpstr(held, ==, pw_second);
 
     /* Only the VNC console changed: the SPICE one and the rest stand. */
-    g_assert_nonnull(strstr(second,
+    g_assert_nonnull(strstr(fake->defined,
         "<graphics type='spice' port='5930' autoport='yes'/>"));
-    g_assert_nonnull(strstr(second,
+    g_assert_nonnull(strstr(fake->defined,
         "      <listen type='address' address='127.0.0.1'/>\n"
         "    </graphics>\n"));
-    g_assert_cmpuint(strlen(second), ==,
+    g_assert_cmpuint(strlen(fake->defined), ==,
                      strlen(LIBVIRT_DUMP) + strlen(" passwd='12345678'"));
 
-    /* Kept for a restarted daemon, private to it. */
+    /* Kept for a restarted daemon, private to it, nothing left staged. */
     path = g_build_filename(g_get_user_data_dir(), "clawtilla", "vms",
                             "vncstart", "vnc-password", NULL);
+    staged = g_strconcat(path, ".new", NULL);
     g_assert_cmpint(g_stat(path, &st), ==, 0);
     g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+    g_assert_false(g_file_test(staged, G_FILE_TEST_EXISTS));
     kept = clawt_vnc_password_load(path);
     g_assert_cmpstr(kept, ==, pw_second);
+}
 
-    /* A definition with no VNC console has nothing to protect. */
-    bare = clawt_vm_computer_prepare_vnc(
-        vm, "<domain><devices/></domain>", &error);
+/*
+ * A definition with no VNC console has nothing to protect: it is not
+ * redefined, and the computer has no password to hand out.
+ */
+static void
+test_vm_vnc_password_none_without_a_console(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-vncbare", "shutoff");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("vncbare", fake, "Old12345");
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *kept = NULL;
+
+    g_free(fake->xml);
+    fake->xml = g_strdup("<domain><devices/></domain>");
+
+    g_assert_true(clawt_computer_start(computer, &error));
     g_assert_no_error(error);
-    g_assert_cmpstr(bare, ==, "<domain><devices/></domain>");
-    g_clear_pointer(&held, g_free);
-    held = clawt_vm_computer_dup_vnc_password(vm);
+    g_assert_false(fake_libvirt_asked(fake, "define_xml"));
+    g_assert_true(fake_libvirt_asked(fake, "start"));
+
+    held = clawt_vm_computer_dup_vnc_password(CLAWT_VM_COMPUTER(computer));
     g_assert_null(held);
+    kept = vm_kept_password("vncbare");
+    g_assert_null(kept);
+}
+
+/*
+ * VENTURE #129.  A paused guest is up: its QEMU holds the VNC password it
+ * was created with.  Starting the agent resumes it -- libvirt refuses to
+ * create an active domain -- and the computer adopts the kept password.
+ * It used to fall through to the create: a new password went to disk and
+ * into the definition, the start was refused, the guest stayed paused,
+ * and computer.viewer handed out a password the console did not know.
+ */
+static void
+test_vm_paused_guest_keeps_its_vnc_password(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-vncpaused", "paused");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("vncpaused", fake, "Old12345");
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *kept = NULL;
+
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(fake_libvirt_asked(fake, "resume"));
+    g_assert_false(fake_libvirt_asked(fake, "start"));
+    g_assert_false(fake_libvirt_asked(fake, "define_xml"));
+    g_assert_cmpstr(fake->state, ==, "running");
+    g_assert_cmpint(clawt_computer_get_state(computer), ==,
+                    CLAWT_COMPUTER_STATE_RUNNING);
+
+    kept = vm_kept_password("vncpaused");
+    g_assert_cmpstr(kept, ==, "Old12345");
+    held = clawt_vm_computer_dup_vnc_password(CLAWT_VM_COMPUTER(computer));
+    g_assert_cmpstr(held, ==, "Old12345");
+}
+
+/*
+ * A guest suspended to RAM is up too.  libvirt will not resume it (that
+ * is a wakeup, which vm_virtmanager has no handler for), so the start
+ * fails -- but it fails without creating, and without replacing the
+ * password the live console wants.
+ */
+static void
+test_vm_pmsuspended_guest_keeps_its_vnc_password(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-vncpmsusp", "pmsuspended");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("vncpmsusp", fake, "Old12345");
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *kept = NULL;
+
+    g_assert_false(clawt_computer_start(computer, &error));
+    g_assert_nonnull(error);
+
+    g_assert_true(fake_libvirt_asked(fake, "resume"));
+    g_assert_false(fake_libvirt_asked(fake, "start"));
+    g_assert_false(fake_libvirt_asked(fake, "define_xml"));
+
+    kept = vm_kept_password("vncpmsusp");
+    g_assert_cmpstr(kept, ==, "Old12345");
+    held = clawt_vm_computer_dup_vnc_password(CLAWT_VM_COMPUTER(computer));
+    g_assert_cmpstr(held, ==, "Old12345");
+}
+
+/*
+ * VENTURE #129.  A create that fails leaves no secret behind that the
+ * guest never got: the kept password and the held one are the previous
+ * boot's, nothing is left staged, and the definition is given its
+ * previous password back.
+ */
+static void
+test_vm_failed_create_keeps_the_vnc_password(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-vncfail", "shutoff");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("vncfail", fake, "Old12345");
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *defined = NULL;
+    g_autofree gchar *staged = NULL;
+
+    fake->fail_start = TRUE;
+
+    g_assert_false(clawt_computer_start(computer, &error));
+    g_assert_nonnull(error);
+    g_assert_true(fake_libvirt_asked(fake, "start"));
+
+    kept = vm_kept_password("vncfail");
+    g_assert_cmpstr(kept, ==, "Old12345");
+    held = clawt_vm_computer_dup_vnc_password(CLAWT_VM_COMPUTER(computer));
+    g_assert_cmpstr(held, ==, "Old12345");
+
+    defined = graphics_passwd(fake->defined);
+    g_assert_cmpstr(defined, ==, "Old12345");
+
+    staged = g_build_filename(g_get_user_data_dir(), "clawtilla", "vms",
+                              "vncfail", "vnc-password.new", NULL);
+    g_assert_false(g_file_test(staged, G_FILE_TEST_EXISTS));
+}
+
+/*
+ * VENTURE #129.  Stopping a paused guest takes it down.  It was reported
+ * stopped and left up, with its QEMU and its VNC server running; now it
+ * is resumed so it can hear the shutdown and flush its disks.
+ */
+static void
+test_vm_stop_takes_a_paused_guest_down(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-stoppaused", "paused");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("stoppaused", fake, NULL);
+    g_autoptr(GError) error = NULL;
+
+    clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING, NULL);
+
+    g_assert_true(clawt_computer_stop(computer, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(fake_libvirt_asked(fake, "resume"));
+    g_assert_true(fake_libvirt_asked(fake, "shutdown"));
+    g_assert_cmpstr(fake->state, ==, "shutoff");
+    g_assert_cmpint(clawt_computer_get_state(computer), ==,
+                    CLAWT_COMPUTER_STATE_STOPPED);
+}
+
+/* A guest suspended to RAM cannot be resumed to hear one: powered off. */
+static void
+test_vm_stop_powers_off_a_pmsuspended_guest(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-stoppmsusp", "pmsuspended");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("stoppmsusp", fake, NULL);
+    g_autoptr(GError) error = NULL;
+
+    clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING, NULL);
+
+    g_assert_true(clawt_computer_stop(computer, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(fake_libvirt_asked(fake, "destroy"));
+    g_assert_cmpstr(fake->state, ==, "shutoff");
+    g_assert_cmpint(clawt_computer_get_state(computer), ==,
+                    CLAWT_COMPUTER_STATE_STOPPED);
 }
 
 /*
@@ -6692,6 +7055,18 @@ main(int argc, char *argv[])
                     test_vm_vnc_console_has_a_password);
     g_test_add_func("/computer/vm/vnc-password-is-fresh-per-start",
                     test_vm_vnc_password_is_fresh_per_start);
+    g_test_add_func("/computer/vm/vnc-password-none-without-a-console",
+                    test_vm_vnc_password_none_without_a_console);
+    g_test_add_func("/computer/vm/paused-guest-keeps-its-vnc-password",
+                    test_vm_paused_guest_keeps_its_vnc_password);
+    g_test_add_func("/computer/vm/pmsuspended-guest-keeps-its-vnc-password",
+                    test_vm_pmsuspended_guest_keeps_its_vnc_password);
+    g_test_add_func("/computer/vm/failed-create-keeps-the-vnc-password",
+                    test_vm_failed_create_keeps_the_vnc_password);
+    g_test_add_func("/computer/vm/stop-takes-a-paused-guest-down",
+                    test_vm_stop_takes_a_paused_guest_down);
+    g_test_add_func("/computer/vm/stop-powers-off-a-pmsuspended-guest",
+                    test_vm_stop_powers_off_a_pmsuspended_guest);
     g_test_add_func("/computer/vm/vnc-password-replaces-and-keeps-shape",
                     test_vm_vnc_password_replaces_and_keeps_shape);
     g_test_add_func("/computer/vm/vnc-uri-parses-beside-a-passwd",

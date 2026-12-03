@@ -3996,7 +3996,7 @@ Loopback alone did not keep other agents out: an agent's box with
 ~runtime.network: open~ shares the host's network namespace, so until
 #86 any such agent could open any VM agent's console and drive it.  Now:
 
-- *A new password at every start.*  Before it starts a libvirt guest,
+- *A new password at every boot.*  Before it creates a libvirt guest,
   clawtilla makes eight random letters and digits, reads the domain's
   persistent definition back from libvirt, sets ~passwd~ on its VNC
   console -- nothing else in the definition changes -- redefines it, and
@@ -4004,6 +4004,37 @@ Loopback alone did not keep other agents out: an agent's box with
   definition written when the guest is first provisioned already has one,
   so a guest started by hand in virt-manager is not an open console
   either.
+- *Only a guest that is really off gets a new one* (VENTURE #129).  A
+  start asks libvirt what state the guest is in first.  ~running~ and
+  ~blocked~ are up already; ~paused~ and ~pmsuspended~ are up with their
+  CPUs stopped and are /resumed/, not created.  Either way the guest's
+  QEMU still holds the password it was created with, so clawtilla adopts
+  the kept one and changes nothing.  Only ~shutoff~ is created, with a
+  fresh password.  Any other state that is up (shutting down, crashed
+  and preserved, one this build does not know) refuses the start rather
+  than inventing a password the console will not use.  Before #129 a
+  paused guest fell through to the create: the new password went to disk
+  and into the definition, libvirt refused to start an active domain, the
+  guest stayed paused, and ~computer.viewer~ handed out a password its
+  console had never heard of.
+- *Kept only once the guest has it.*  The fresh password waits in
+  ~vnc-password.new~ while the definition is redefined and the guest is
+  created, and is renamed over ~vnc-password~ -- and handed to the viewer
+  -- only once libvirt has created the guest.  A define or create that
+  fails removes the staged file, leaves the kept and held password as
+  they were, and puts the previous password back into the definition (or,
+  when clawtilla holds none for it, leaves the fresh one there: a console
+  nobody knows the password to is closed, and the next start replaces it).
+- *Stop takes any guest that is up down.*  A ~paused~ guest is resumed so
+  that it hears the ACPI shutdown and flushes its disks; a
+  ~pmsuspended~ one, a paused one that cannot be resumed, and a crashed
+  one are powered off (~destroy~).  Stop used to test for exactly
+  ~running~, so a paused guest was reported stopped and left up.
+- *A pmsuspended guest is not woken.*  Waking a guest suspended to RAM is
+  ~virDomainPMWakeup~, and podomation's ~vm_virtmanager~ has no handler
+  for it; libvirt refuses a plain resume, so such a start fails with
+  libvirt's message.  The password is still adopted, not replaced.  Wake
+  it with ~virsh dompmwakeup~, or stop and start the agent.
 - *Where it is kept.*  libvirt keeps it in the domain's configuration
   (0600) and gives it to QEMU over the monitor, not on its command line;
   ~virsh dumpxml~ shows it only with ~--security-info~.  clawtilla keeps
