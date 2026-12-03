@@ -361,7 +361,8 @@ derived_room_is_agents(
  *   for a read.  An act may come from a turn on one of the agent's own
  *   channels, whose rooms live in libreclaw rather than here, and there
  *   is nothing of anybody else's under an id the daemon does not know
- *   (a step kept for one is capped, daemon-step.c).  A read such as
+ *   (steps kept for one are capped and added to only by the agent that
+ *   opened them, daemon-step.c).  A read such as
  *   decision.list room= reports a conversation, and one the daemon
  *   cannot say the agent is in is not reported.
  *

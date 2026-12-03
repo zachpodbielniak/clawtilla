@@ -178,6 +178,7 @@ test_list_is_per_turn(void)
     ClawtAgent *oryx;
     ClawtRoom *direct;
     const gchar *direct_id;
+    const gchar *peer_id;
     g_autoptr(JsonNode) reply = NULL;
     JsonArray *turns;
     JsonObject *turn;
@@ -188,22 +189,29 @@ test_list_is_per_turn(void)
     oryx = clawt_agent_manager_get(fixture.daemon->agents, "oryx");
     direct = clawt_room_manager_get_direct(fixture.daemon->rooms, "user", "kudu");
     direct_id = clawt_room_get_id(direct);
+    /*
+     * A room the daemon has: both agents' steps are stored there.  Under
+     * an id it does not have, only the first agent's would be
+     * (VENTURE #88).
+     */
+    peer_id = clawt_room_get_id(
+        clawt_room_manager_get_direct(fixture.daemon->rooms, "kudu", "oryx"));
 
     /* Before the turn: history, not this turn. */
     note_step(&fixture, "kudu", direct_id, "echo before");
     g_usleep(2000);
 
     clawt_agent_note_typing(kudu, direct_id, TRUE);
-    clawt_agent_note_typing(kudu, "peer-room", TRUE);
-    clawt_agent_note_typing(oryx, "peer-room", TRUE);
+    clawt_agent_note_typing(kudu, peer_id, TRUE);
+    clawt_agent_note_typing(oryx, peer_id, TRUE);
 
     for (i = 0; i < CLAWT_ACTIVITY_STEPS + 2; i++) {
         g_autofree gchar *command = g_strdup_printf("echo %u", i);
 
         note_step(&fixture, "kudu", direct_id, command);
     }
-    note_step(&fixture, "oryx", "peer-room", "ls oryx");
-    note_step(&fixture, "kudu", "peer-room", "ls kudu");
+    note_step(&fixture, "oryx", peer_id, "ls oryx");
+    note_step(&fixture, "kudu", peer_id, "ls kudu");
 
     reply = request(&fixture, "activity.list");
     turns = json_object_get_array_member(clawt_ipc_frame_get_payload(reply), "turns");
@@ -226,12 +234,12 @@ test_list_is_per_turn(void)
     }
 
     /* Two agents in one room are two turns, each with its own steps. */
-    turn = find_turn(turns, "kudu", "peer-room");
+    turn = find_turn(turns, "kudu", peer_id);
     g_assert_nonnull(turn);
     g_assert_false(json_object_get_boolean_member(turn, "steerable"));
     g_assert_cmpint(json_object_get_int_member(turn, "step_count"), ==, 1);
 
-    turn = find_turn(turns, "oryx", "peer-room");
+    turn = find_turn(turns, "oryx", peer_id);
     g_assert_nonnull(turn);
     g_assert_cmpint(json_object_get_int_member(turn, "running_turns"), ==, 1);
     {
@@ -242,12 +250,12 @@ test_list_is_per_turn(void)
     }
 
     /* A turn that ends is gone from the next listing. */
-    clawt_agent_note_typing(oryx, "peer-room", FALSE);
+    clawt_agent_note_typing(oryx, peer_id, FALSE);
     g_clear_pointer(&reply, json_node_unref);
     reply = request(&fixture, "activity.list");
     turns = json_object_get_array_member(clawt_ipc_frame_get_payload(reply), "turns");
     g_assert_cmpuint(json_array_get_length(turns), ==, 2);
-    g_assert_null(find_turn(turns, "oryx", "peer-room"));
+    g_assert_null(find_turn(turns, "oryx", peer_id));
 
     daemon_teardown(&fixture);
 }

@@ -793,6 +793,9 @@ clawt_daemon_handle_room(
         clawt_config_remove_room(self->config, room_id);
         clawt_room_manager_remove(self->rooms, room_id);
 
+        /* Its steps go with it: a later room of this id is not it. */
+        clawt_daemon_forget_room_steps(self, room_id);
+
         if (!clawt_config_save(self->config, &error))
             g_warning("room %s was removed but the config was not saved: "
                       "%s", room_id, error->message);

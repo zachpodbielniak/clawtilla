@@ -22,6 +22,10 @@
  *   5. read every decision of another conversation with decision.list
  *      room=, the operator's answers included.
  *
+ * VENTURE #88 adds: a derived room the daemon has not made is refused to
+ * the connector verbs; the steps of an unknown room belong to the agent
+ * that opened them; and room.remove drops a room's steps.
+ *
  * These run a scratch daemon with `alpha` (confined behind a stub bwrap,
  * write=ask, holding the `draw` connector) and `beta` (unconfined, no
  * rules), both on the fake libreclaw, as test-agent-socket.c does.  The
@@ -749,6 +753,233 @@ test_resume_notice_in_assignees_room(void)
     fixture_teardown(&fixture);
 }
 
+/* ── VENTURE #88: derived rooms, openers and removal ────────────── */
+
+/* A channel of libreclaw's own: unknown to the daemon, not derived. */
+#define CHANNEL_ROOM "matrix:!abc:example.org"
+
+static const gchar *const connector_verbs[] = {
+    "connector.result_trimmed", "connector.app"
+};
+
+/* @client sends @kind naming @room; it must be served. */
+static void
+send_connector(ClawtClient *client, const gchar *kind, const gchar *room)
+{
+    g_autofree gchar *payload = room_request(kind, room, "", FALSE);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = ask(client, kind, payload, &error);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(reply);
+}
+
+/*
+ * An unknown id of a derived kind is refused to both connector verbs and
+ * keeps nothing.  On 40b4b001 each was served and kept a step there.
+ */
+static void
+test_connector_derived_room_refused(void)
+{
+    static const gchar *const rooms[] = {
+        "dm:beta:delta", "routine:nightly", "trigger:push", "task:task-x",
+        "inbox:beta:mail", "skill-test:tidy", "incidents:+fleet",
+        "fed:peer:beta:remote", "fedroom:peer:ops"
+    };
+    Fixture fixture = { 0 };
+    g_autofree gchar *own = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+    guint served = 0;
+    guint i;
+    guint v;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    own = agent_socket(&fixture, "alpha");
+    alpha = connect_to(own);
+
+    for (i = 0; i < G_N_ELEMENTS(rooms); i++) {
+        g_assert_null(clawt_room_manager_get(
+            clawt_daemon_get_rooms(fixture.daemon), rooms[i]));
+
+        for (v = 0; v < G_N_ELEMENTS(connector_verbs); v++) {
+            g_autofree gchar *payload = room_request(connector_verbs[v],
+                                                     rooms[i], "", FALSE);
+            g_autoptr(GError) error = NULL;
+            g_autoptr(JsonNode) reply = ask(alpha, connector_verbs[v],
+                                            payload, &error);
+
+            if (reply != NULL || !g_error_matches(error, CLAWT_ERROR,
+                                                  CLAWT_ERROR_AUTH)) {
+                g_test_message("%s naming %s: %s", connector_verbs[v],
+                               rooms[i],
+                               error != NULL ? error->message : "served");
+                served++;
+            }
+        }
+
+        g_assert_cmpuint(kept_steps(&fixture, rooms[i]), ==, 0);
+    }
+
+    g_assert_cmpuint(served, ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A channel's id is still served and stored.  This one holds on
+ * 40b4b001 too: it says the refusal above did not take channels with it.
+ */
+static void
+test_connector_channel_room_stored(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *own = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    own = agent_socket(&fixture, "alpha");
+    alpha = connect_to(own);
+
+    send_connector(alpha, "connector.result_trimmed", CHANNEL_ROOM);
+    send_connector(alpha, "connector.app", CHANNEL_ROOM);
+
+    g_assert_cmpuint(kept_steps(&fixture, CHANNEL_ROOM), ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
+/* How many steps kept for @room_id are @agent_id's. */
+static guint
+kept_steps_of(Fixture *fixture, const gchar *room_id, const gchar *agent_id)
+{
+    GPtrArray *history = g_hash_table_lookup(fixture->daemon->room_steps,
+                                             room_id);
+    guint count = 0;
+    guint i;
+
+    for (i = 0; history != NULL && i < history->len; i++) {
+        if (g_strcmp0(clawt_turn_step_get_agent_id(
+                          g_ptr_array_index(history, i)), agent_id) == 0)
+            count++;
+    }
+
+    return count;
+}
+
+/*
+ * alpha opens a channel room and fills it to the ring's size.  beta,
+ * knowing the id, can neither add a step nor push alpha's oldest out;
+ * alpha still can.  On 40b4b001 each of beta's was stored and dropped
+ * one of alpha's.
+ */
+static void
+test_unknown_room_kept_to_its_opener(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *alpha_sock = NULL;
+    g_autofree gchar *beta_sock = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+    g_autoptr(ClawtClient) beta = NULL;
+    g_autofree gchar *oldest = NULL;
+    GPtrArray *history;
+    guint i;
+    guint v;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    alpha_sock = agent_socket(&fixture, "alpha");
+    beta_sock = agent_socket(&fixture, "beta");
+    alpha = connect_to(alpha_sock);
+    beta = connect_to(beta_sock);
+
+    send_connector(alpha, "connector.result_trimmed", CHANNEL_ROOM);
+
+    /* ROOM_STEP_HISTORY is 500: fill the rest of it. */
+    for (i = 1; i < 500; i++) {
+        g_autofree gchar *text = g_strdup_printf("step %u", i);
+        g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(
+            CLAWT_STEP_STATUS, "alpha", CHANNEL_ROOM, text, NULL, NULL,
+            FALSE);
+
+        clawt_daemon_note_step(fixture.daemon, step);
+    }
+
+    history = g_hash_table_lookup(fixture.daemon->room_steps, CHANNEL_ROOM);
+    g_assert_nonnull(history);
+    g_assert_cmpuint(history->len, ==, 500);
+    oldest = g_strdup(clawt_turn_step_get_text(
+        g_ptr_array_index(history, 0)));
+
+    for (v = 0; v < G_N_ELEMENTS(connector_verbs); v++)
+        send_connector(beta, connector_verbs[v], CHANNEL_ROOM);
+
+    g_assert_cmpuint(kept_steps_of(&fixture, CHANNEL_ROOM, "beta"), ==, 0);
+    g_assert_cmpuint(kept_steps_of(&fixture, CHANNEL_ROOM, "alpha"), ==, 500);
+    g_assert_cmpstr(clawt_turn_step_get_text(
+        g_ptr_array_index(history, 0)), ==, oldest);
+
+    /* The opener still adds, and its own oldest makes way. */
+    send_connector(alpha, "connector.result_trimmed", CHANNEL_ROOM);
+    g_assert_cmpuint(history->len, ==, 500);
+    g_assert_cmpstr(clawt_turn_step_get_text(
+        g_ptr_array_index(history, 0)), !=, oldest);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A channel id alpha has steps under is then made as a room and removed:
+ * the steps and the opener go with it.  On 40b4b001 both stayed.
+ */
+static void
+test_room_remove_drops_steps(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *daemon_sock = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+    g_autoptr(ClawtClient) operator_client = NULL;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    own = agent_socket(&fixture, "alpha");
+    daemon_sock = operator_socket(&fixture);
+    alpha = connect_to(own);
+    operator_client = connect_to(daemon_sock);
+
+    send_connector(alpha, "connector.result_trimmed", "ops");
+    g_assert_cmpuint(kept_steps(&fixture, "ops"), ==, 1);
+    g_assert_true(g_hash_table_contains(fixture.daemon->room_steps_opener,
+                                        "ops"));
+
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(
+            operator_client, "room.create",
+            "{\"room\":\"ops\",\"members\":\"alpha,beta\"}", &error);
+
+        g_assert_no_error(error);
+        g_assert_nonnull(reply);
+    }
+
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(operator_client, "room.remove",
+                                        "{\"room\":\"ops\"}", &error);
+
+        g_assert_no_error(error);
+        g_assert_nonnull(reply);
+    }
+
+    g_assert_false(g_hash_table_contains(fixture.daemon->room_steps, "ops"));
+    g_assert_false(g_hash_table_contains(fixture.daemon->room_steps_opener,
+                                         "ops"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -766,6 +997,14 @@ main(int argc, char **argv)
                     test_unknown_room_steps_capped_per_agent);
     g_test_add_func("/room-membership/resume-notice-in-assignees-room",
                     test_resume_notice_in_assignees_room);
+    g_test_add_func("/room-membership/connector-derived-room-refused",
+                    test_connector_derived_room_refused);
+    g_test_add_func("/room-membership/connector-channel-room-stored",
+                    test_connector_channel_room_stored);
+    g_test_add_func("/room-membership/unknown-room-kept-to-its-opener",
+                    test_unknown_room_kept_to_its_opener);
+    g_test_add_func("/room-membership/room-remove-drops-steps",
+                    test_room_remove_drops_steps);
 
     return g_test_run();
 }

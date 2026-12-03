@@ -403,7 +403,8 @@ struct _ClawtDaemon {
     /*
      * room id -> the agent whose step first kept one there, for rooms the
      * daemon does not have: what ROOM_STEP_UNKNOWN_ROOMS is counted per
-     * agent against (daemon-step.c, VENTURE #75).
+     * agent against (daemon-step.c, VENTURE #75), and the only agent
+     * that may add to such a room's steps (VENTURE #88).
      */
     GHashTable       *room_steps_opener;
     GHashTable       *turn_grace;   /* agent id -> GSource*, see arm_grace() */
@@ -2901,6 +2902,16 @@ void clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step);
 GPtrArray *clawt_daemon_room_steps(ClawtDaemon *self, const gchar *room_id);
 
 void clawt_daemon_add_step_object(JsonBuilder *builder, ClawtTurnStep *step);
+
+/**
+ * clawt_daemon_forget_room_steps:
+ * @self: the daemon
+ * @room_id: a room that is being removed
+ *
+ * Drops the steps kept for @room_id and the record of which agent opened
+ * them.  See daemon-step.c.
+ */
+void clawt_daemon_forget_room_steps(ClawtDaemon *self, const gchar *room_id);
 
 /*
  * The acknowledgement check (daemon-ack.c).

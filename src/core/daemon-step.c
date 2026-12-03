@@ -85,6 +85,46 @@ count_unknown_step_rooms(ClawtDaemon *self, const gchar *agent_id)
 }
 
 /*
+ * Whether @agent_id is the agent whose step opened the history kept for
+ * @room_id.  A history with no opener recorded -- one made while the
+ * daemon had the room -- is nobody's.
+ */
+static gboolean
+step_room_is_openers(
+    ClawtDaemon *self,
+    const gchar *room_id,
+    const gchar *agent_id
+){
+    return self->room_steps_opener != NULL &&
+           g_strcmp0(g_hash_table_lookup(self->room_steps_opener, room_id),
+                     agent_id) == 0;
+}
+
+/**
+ * clawt_daemon_forget_room_steps:
+ * @self: the daemon
+ * @room_id: a room that is being removed
+ *
+ * Drops the steps kept for @room_id and the record of which agent opened
+ * them (VENTURE #88).  Left behind, they were served by room.steps to a
+ * room made later under the same id.
+ */
+void
+clawt_daemon_forget_room_steps(
+    ClawtDaemon *self,
+    const gchar *room_id
+){
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(room_id != NULL);
+
+    if (self->room_steps != NULL)
+        g_hash_table_remove(self->room_steps, room_id);
+
+    if (self->room_steps_opener != NULL)
+        g_hash_table_remove(self->room_steps_opener, room_id);
+}
+
+/*
  * The tools a turn *stops* with, for the progress hold: a note, a
  * result, a wait or a schedule set or removed, work handed on, a message
  * sent or a question asked -- clawtilla_ask_agent is message_agent's
@@ -276,8 +316,19 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
          * that could send connector.result_trimmed with a fresh room each
          * time grew this without bound.  Past the cap the step is still
          * announced below; only its copy for the room is not kept.
+         *
+         * Once such a room has a history, only the agent that opened it
+         * adds to it (VENTURE #88).  Anybody who knew the id could
+         * otherwise append, and at ROOM_STEP_HISTORY steps each append
+         * dropped one of the opener's.
          */
-        if (history == NULL && !step_room_is_known(self, room_id)) {
+        if (history != NULL && !step_room_is_known(self, room_id) &&
+            !step_room_is_openers(self, room_id, agent_id)) {
+            g_info("daemon: not keeping %s's step for room '%s': this "
+                   "daemon does not have the room, and another agent "
+                   "opened its steps", agent_id, room_id);
+            g_clear_pointer(&kept, clawt_turn_step_free);
+        } else if (history == NULL && !step_room_is_known(self, room_id)) {
             if (count_unknown_step_rooms(self, agent_id) >=
                 ROOM_STEP_UNKNOWN_ROOMS) {
                 g_info("daemon: not keeping %s's step for room '%s': %u "
