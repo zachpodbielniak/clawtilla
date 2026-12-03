@@ -657,6 +657,26 @@ agent_validate(ClawtAgentConfig *self)
                 agent_mark_shadow(self, "model.account: %s", account_error->message);
                 return;
             }
+
+            /*
+             * The login directory is bound writable into the box.
+             * The same refusal as a mount: name the key and do not
+             * start the agent (VENTURE #92). grant() refuses the box
+             * as well; this is what stops it being started.
+             */
+            if (account->config_dir != NULL) {
+                g_autoptr(GError) why = NULL;
+                g_autofree gchar *key = NULL;
+
+                if (clawt_mount_exposes_sockets(account->config_dir,
+                                                self->config, &why)) {
+                    key = g_strdup_printf("accounts.%s.config_dir",
+                                          account->id != NULL ? account->id
+                                                              : "");
+                    agent_mark_shadow(self, "%s: %s", key, why->message);
+                    return;
+                }
+            }
         }
     }
 
@@ -2839,19 +2859,34 @@ clawt_config_get_accounts(ClawtConfig *self)
         /*
          * Skipped rather than half-used: an account without a directory
          * would be the default login under another name.
+         *
+         * All three null is the generated example's placeholder
+         * (`id: null`), not an account somebody wrote. Warning there
+         * aborts `make test`: g_test treats g_warning as fatal, and
+         * /schema/example-config-loads reads that file. A partial
+         * account still warns.
          */
-        if (member_string(mapping, "id") == NULL ||
-            member_string(mapping, "provider") == NULL ||
-            member_string(mapping, "config_dir") == NULL) {
-            g_warning("accounts[%u]: id, provider and config_dir are all "
-                      "required, so this account is ignored", i);
-            continue;
-        }
+        {
+            const gchar *account_id = member_string(mapping, "id");
+            const gchar *provider = member_string(mapping, "provider");
+            const gchar *config_dir = member_string(mapping, "config_dir");
 
-        spec = g_new0(ClawtAccountSpec, 1);
-        spec->id = g_strdup(member_string(mapping, "id"));
-        spec->provider = g_strdup(member_string(mapping, "provider"));
-        spec->config_dir = expand_home(member_string(mapping, "config_dir"));
+            if (account_id == NULL && provider == NULL &&
+                config_dir == NULL)
+                continue;
+
+            if (account_id == NULL || provider == NULL ||
+                config_dir == NULL) {
+                g_warning("accounts[%u]: id, provider and config_dir are "
+                          "all required, so this account is ignored", i);
+                continue;
+            }
+
+            spec = g_new0(ClawtAccountSpec, 1);
+            spec->id = g_strdup(account_id);
+            spec->provider = g_strdup(provider);
+            spec->config_dir = expand_home(config_dir);
+        }
         spec->description = g_strdup(member_string(mapping, "description"));
         {
             YamlNode *flag = yaml_mapping_get_member(mapping, "pay_per_use");
@@ -4594,9 +4629,14 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     warn_about_rooms(self);
     warn_about_egress(self);
     reload_agents(self);
-    warn_about_socket_mounts(self);
     warn_about_selinux_levels(self);
     reload_integrations(self);
+    /*
+     * After the integrations exist. accounts.config_dir is readable
+     * from the YAML either way; a connector token_file is not, until
+     * reload_integrations() has built the instance list.
+     */
+    warn_about_socket_mounts(self);
     reload_routines(self);
     reload_triggers(self);
     warn_about_triggers(self);
@@ -7118,6 +7158,120 @@ clawt_config_refresh_broker_connectors(ClawtConfig *self)
     add_broker_connectors(self, seen);
 }
 
+/*
+ * Refuse one token path. agent_mark_shadow() keeps the first reason,
+ * so a later path on an agent already shadowed is left alone.
+ */
+static void
+shadow_one_exposed_token(ClawtConfig      *self,
+                         ClawtAgentConfig *agent,
+                         const gchar      *token,
+                         const gchar      *key)
+{
+    g_autoptr(GError) why = NULL;
+
+    if (clawt_agent_config_is_shadow(agent))
+        return;
+
+    if (token == NULL || token[0] == '\0')
+        return;
+
+    if (!clawt_mount_exposes_sockets(token, self, &why))
+        return;
+
+    agent_mark_shadow(agent, "%s: %s", key, why->message);
+}
+
+/*
+ * A connector token_file is bound read-only into the box of every
+ * agent the binding covers. Named here, after the instance list
+ * exists, the same way a mount shadows the agent that would receive
+ * it (VENTURE #92).
+ *
+ * Only connector instances are asked whether they cover the agent.
+ * clawt_integration_resolve_for_agent() reads every instance's scope,
+ * and a misspelt scope warns at that read. That warning belongs to
+ * the caller who asked (test-integration.c arms g_test_expect_message
+ * after load). Doing it from here fired the warning during
+ * clawt_config_load_from_string(), which g_test treats as fatal.
+ */
+static void
+shadow_exposed_connector_tokens(ClawtConfig *self)
+{
+    GPtrArray *agents;
+    GPtrArray *instances;
+    guint i;
+
+    agents = self->agents;
+    instances = clawt_config_get_integrations(self);
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        const gchar *agent_id;
+        guint j;
+
+        if (clawt_agent_config_is_shadow(agent))
+            continue;
+
+        agent_id = clawt_agent_config_get_id(agent);
+
+        /*
+         * An inline block is integrations.connector on the agent.
+         * connector is not one_per_agent, so a shared instance is
+         * checked as well, matching resolve_for_agent().
+         */
+        if (clawt_integration_is_enabled(agent, "connector")) {
+            g_autofree gchar *key = NULL;
+            const gchar *token;
+
+            key = g_strdup_printf(
+                "agents.%s.integrations.connector.token_file",
+                agent_id != NULL ? agent_id : "");
+            token = clawt_agent_config_get_string(
+                agent, "integrations.connector.token_file");
+            shadow_one_exposed_token(self, agent, token, key);
+        }
+
+        for (j = 0; instances != NULL && j < instances->len; j++) {
+            ClawtIntegrationConfig *instance =
+                g_ptr_array_index(instances, j);
+            const gchar *type;
+            const gchar *token;
+            const gchar *base;
+            const gchar *name;
+            g_autofree gchar *key = NULL;
+
+            if (clawt_agent_config_is_shadow(agent))
+                break;
+
+            type = clawt_integration_config_get_type_id(instance);
+
+            if (g_strcmp0(type, "connector") != 0)
+                continue;
+
+            if (!clawt_integration_config_covers_agent(instance, agent))
+                continue;
+
+            token = clawt_integration_config_get_string(instance, agent_id,
+                                                        "token_file");
+            name = clawt_integration_config_get_name(instance);
+            base = clawt_integration_config_get_string(instance, NULL,
+                                                       "token_file");
+
+            if (g_strcmp0(base, token) == 0)
+                key = g_strdup_printf("integrations.%s.token_file",
+                                      name != NULL ? name : "");
+            else
+                key = g_strdup_printf(
+                    "integrations.%s.per_agent.%s.token_file",
+                    name != NULL ? name : "",
+                    agent_id != NULL ? agent_id : "");
+
+            shadow_one_exposed_token(self, agent, token, key);
+        }
+    }
+}
+
 static void
 reload_integrations(ClawtConfig *self)
 {
@@ -7134,6 +7288,7 @@ reload_integrations(ClawtConfig *self)
 
     if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE) {
         add_broker_connectors(self, seen);
+        shadow_exposed_connector_tokens(self);
         return;
     }
 
@@ -7181,6 +7336,7 @@ reload_integrations(ClawtConfig *self)
     }
 
     add_broker_connectors(self, seen);
+    shadow_exposed_connector_tokens(self);
 }
 
 GPtrArray *

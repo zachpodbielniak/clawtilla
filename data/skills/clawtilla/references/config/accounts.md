@@ -49,7 +49,8 @@ provider is the same CLI.
 - Required: yes
 - Since: 0.2.0
 
-The directory the CLI keeps this login in. ~ is expanded.
+The directory the CLI keeps this login in. ~ is expanded. A directory
+that would expose the daemon's sockets is refused.
 
 ### `accounts.description`
 

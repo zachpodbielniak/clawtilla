@@ -25,6 +25,8 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include "clawt-test-util.h"
 
@@ -1146,6 +1148,249 @@ test_mcp_own_socket_is_not_refused(void)
 	tree_teardown(&tree);
 }
 
+/* ── VENTURE #92: account config_dir and connector token_file ──── */
+
+/*
+ * grant() already asks clawt_mount_exposes_sockets() of both paths
+ * (VENTURE #90). These cases are the config side: validation has to
+ * name the key, and the box has to come back CLAWT_ERROR_CONFINEMENT
+ * rather than a bind of the socket. The tree is the temp one above.
+ * Nothing here uses the live runtime directory.
+ */
+
+/* A pathname socket. The fd is closed; the inode stays. */
+static void
+bind_unix_socket(const gchar *path)
+{
+	struct sockaddr_un address;
+	gint fd;
+	gsize length;
+
+	length = strlen(path);
+	g_assert_cmpuint(length, <, sizeof(address.sun_path));
+
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	g_assert_cmpint(fd, >=, 0);
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	memcpy(address.sun_path, path, length);
+	g_assert_cmpint(bind(fd, (struct sockaddr *)&address,
+	                     (socklen_t)(G_STRUCT_OFFSET(struct sockaddr_un,
+	                                                 sun_path) + length)),
+	                ==, 0);
+	g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+	g_assert_cmpint(close(fd), ==, 0);
+}
+
+static ClawtConfig *
+load_account(Tree *tree, const gchar *config_dir)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"accounts:\n"
+		"  - id: work\n"
+		"    provider: claude-code\n"
+		"    config_dir: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n"
+		"    model:\n"
+		"      provider: claude-code\n"
+		"      account: work\n",
+		tree->state, tree->daemon_socket, config_dir, tree->workspace);
+	ClawtConfig *config = clawt_config_load_from_string(yaml, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(config);
+
+	return config;
+}
+
+static ClawtConfig *
+load_token(Tree *tree, const gchar *token_file)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *secrets = g_build_filename(tree->base, "secrets",
+	                                             NULL);
+	g_autofree gchar *yaml = NULL;
+	ClawtConfig *config;
+
+	g_assert_cmpint(g_mkdir_with_parents(secrets, 0700), ==, 0);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"secrets:\n"
+		"  dir: \"%s\"\n"
+		"integrations:\n"
+		"  - name: work\n"
+		"    type: connector\n"
+		"    provider: bearer\n"
+		"    url: \"http://127.0.0.1:9/mcp\"\n"
+		"    token_file: \"%s\"\n"
+		"    scope: selected\n"
+		"    agents: [boxed]\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n",
+		tree->state, tree->daemon_socket, secrets, token_file,
+		tree->workspace);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(config);
+
+	return config;
+}
+
+/*
+ * accounts.work.config_dir is the socket directory. Validation names
+ * the key, and the box is not built.
+ */
+static void
+test_account_config_dir_is_socket_dir(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	const gchar *key = "accounts.work.config_dir";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	config = load_account(&tree, tree.socket_dir);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, key));
+	g_assert_true(warnings_mention(config, key));
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+	g_clear_error(&error);
+
+	sandbox = clawt_agent_confine_build(agent, tree.state, NULL, NULL,
+	                                    NULL, &error);
+	g_assert_null(sandbox);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+
+	tree_teardown(&tree);
+}
+
+/*
+ * integrations.work.token_file is a real AF_UNIX socket at the daemon
+ * socket's path. Same two refusals.
+ */
+static void
+test_connector_token_file_is_socket(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	const gchar *key = "integrations.work.token_file";
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	bind_unix_socket(tree.daemon_socket);
+	config = load_token(&tree, tree.daemon_socket);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, key));
+	g_assert_true(warnings_mention(config, key));
+	g_assert_true(clawt_agent_config_is_shadow(agent));
+	g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
+	                        key));
+	g_clear_error(&error);
+
+	sandbox = clawt_agent_confine_build(agent, tree.state, NULL, NULL,
+	                                    NULL, &error);
+	g_assert_null(sandbox);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+
+	tree_teardown(&tree);
+}
+
+/* A login directory that is not the runtime tree is granted writable. */
+static void
+test_account_config_dir_normal(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	g_autofree gchar *login = NULL;
+	const gchar *argv[] = { "true", NULL };
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	login = g_build_filename(tree.base, "login", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(login, 0700), ==, 0);
+	config = load_account(&tree, login);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	g_assert_true(clawt_config_validate(config, &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_agent_config_is_shadow(agent));
+	g_assert_false(warnings_mention(config, "accounts.work.config_dir"));
+
+	sandbox = clawt_agent_confine_build(agent, tree.state, NULL, NULL,
+	                                    NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(sandbox);
+	wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+	g_assert_cmpint(find_pair(wrapped, "--bind", login), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--bind", tree.socket_dir), <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.socket_dir), <, 0);
+
+	tree_teardown(&tree);
+}
+
+/* A regular token file outside the socket tree is granted read-only. */
+static void
+test_connector_token_file_normal(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	g_autofree gchar *token = NULL;
+	const gchar *argv[] = { "true", NULL };
+	ClawtAgentConfig *agent;
+
+	tree_setup(&tree);
+	token = g_build_filename(tree.base, "cred.json", NULL);
+	g_assert_true(g_file_set_contents(token, "t", -1, NULL));
+	g_assert_cmpint(g_chmod(token, 0600), ==, 0);
+	config = load_token(&tree, token);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	g_assert_true(clawt_config_validate(config, &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_agent_config_is_shadow(agent));
+	g_assert_false(warnings_mention(config,
+	                                "integrations.work.token_file"));
+
+	sandbox = clawt_agent_confine_build(agent, tree.state, NULL, NULL,
+	                                    NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(sandbox);
+	wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", token), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.daemon_socket),
+	                <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--bind", tree.socket_dir), <, 0);
+
+	tree_teardown(&tree);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1222,6 +1467,15 @@ main(int argc, char *argv[])
 	                test_mcp_benign_server_confines);
 	g_test_add_func("/confine-mounts/mcp-own-socket-is-not-refused",
 	                test_mcp_own_socket_is_not_refused);
+
+	g_test_add_func("/confine-mounts/account-config-dir-socket-dir",
+	                test_account_config_dir_is_socket_dir);
+	g_test_add_func("/confine-mounts/connector-token-file-socket",
+	                test_connector_token_file_is_socket);
+	g_test_add_func("/confine-mounts/account-config-dir-normal",
+	                test_account_config_dir_normal);
+	g_test_add_func("/confine-mounts/connector-token-file-normal",
+	                test_connector_token_file_normal);
 
 	rc = g_test_run();
 	g_free(xdg_stand_in);

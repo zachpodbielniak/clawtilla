@@ -2010,7 +2010,8 @@ static const ClawtSchemaEntry schema[] = {
 
 { "accounts.config_dir", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_REQUIRED,
   NULL, NULL,
-  "The directory the CLI keeps this login in. ~ is expanded.", "0.2.0" },
+  "The directory the CLI keeps this login in. ~ is expanded. A directory\n"
+  "that would expose the daemon's sockets is refused.", "0.2.0" },
 
 { "accounts.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -2383,7 +2384,8 @@ static const ClawtSchemaEntry schema[] = {
   "Written by the daemon when the flow completes, and named here rather\n"
   "than in the config so that nothing has to put the value itself in a\n"
   "file people keep in git. Set automatically; there is rarely a reason\n"
-  "to write it by hand.", "0.2.0" },
+  "to write it by hand. A path that would expose the daemon's sockets\n"
+  "is refused.", "0.2.0" },
 
 { "integrations.credential_name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,

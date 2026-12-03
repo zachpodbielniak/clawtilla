@@ -422,11 +422,15 @@ gboolean clawt_mount_list_check_sockets(GPtrArray   *mounts,
  * clawt_mount_socket_exposure_warnings:
  * @config: the fleet configuration
  *
- * One sentence per mount or runtime.confine_paths entry that would
- * expose the daemon's sockets. Each sentence starts with the key:
- * `defaults.mounts[N]`, `agents.<id>.computer.mounts[N]` or
- * `agents.<id>.runtime.confine_paths[N]`. There is no team-level
- * mounts key.
+ * One sentence per mount, runtime.confine_paths entry,
+ * accounts.<id>.config_dir or connector token_file that would expose
+ * the daemon's sockets. Each sentence starts with the key:
+ * `defaults.mounts[N]`, `agents.<id>.computer.mounts[N]`,
+ * `agents.<id>.runtime.confine_paths[N]`, `accounts.<id>.config_dir`,
+ * `integrations.<name>.token_file`,
+ * `integrations.<name>.per_agent.<agent>.token_file` or
+ * `agents.<id>.integrations.connector.token_file`. There is no
+ * team-level mounts key.
  *
  * Returns: (transfer full) (array zero-terminated=1) (nullable): the
  *   sentences, or %NULL when there is nothing to say

@@ -386,8 +386,9 @@ is ~daemon.state_dir~.
 
 That mount is refused.  ~clawt_config_validate()~ returns
 ~CLAWT_ERROR_CONFIG_INVALID~ and names the key (~defaults.mounts[N]~,
-~agents.<id>.computer.mounts[N]~, or
-~agents.<id>.runtime.confine_paths[N]~; a team has no mounts list).
+~agents.<id>.computer.mounts[N]~,
+~agents.<id>.runtime.confine_paths[N]~, ~accounts.<id>.config_dir~,
+or ~integrations.<name>.token_file~; a team has no mounts list).
 The same sentence is a warning on ~team.list~ and in the daemon log.
 The box is not started: the mount is not dropped and the sockets are
 not covered with a tmpfs afterwards.  A tmpfs over the socket directory
@@ -1108,7 +1109,7 @@ What is in the box:
 | ~runtime.confine_paths~ | read-only | anything the builder cannot find for itself. A path that is or contains the socket directories below is refused, not skipped |
 | ~/etc/resolv.conf~'s target | read-only | on systemd-resolved it is a symlink into ~/run~ |
 
-The login directory is the ~accounts:~ entry's ~config_dir~ when the agent has one, otherwise the CLI's default (=~/.claude= and =~/.claude.json=, =~/.codex=, =~/.grok=, opencode's XDG directories). A path that does not exist is left out rather than bound: bwrap refuses to start on a missing source. On a ~host~ computer, ~computer.host.deny_paths~ are denied in this box as well, so the sentence the agent is given about them is true of its own tools too.
+The login directory is the ~accounts:~ entry's ~config_dir~ when the agent has one, otherwise the CLI's default (=~/.claude= and =~/.claude.json=, =~/.codex=, =~/.grok=, opencode's XDG directories). A path that does not exist is left out rather than bound: bwrap refuses to start on a missing source. A ~config_dir~ or a connector ~token_file~ that would show the daemon's sockets is refused at validation and the box is not built, the same check a mount gets (VENTURE #92). On a ~host~ computer, ~computer.host.deny_paths~ are denied in this box as well, so the sentence the agent is given about them is true of its own tools too.
 
 What it does not do by itself: the network is left as ~runtime.network~ says -- shared with the machine when it is ~open~, the default, so loopback services and the LAN are reachable from the box (except for abstract unix sockets, below), and a namespace of its own when it is ~gated~ or ~none~ (see *Egress* below). The PID namespace is new but ~/proc~ is the box's own. bwrap does not forward signals, so a stop sends SIGTERM to libreclaw inside the box rather than to bwrap -- killing bwrap would end libreclaw with SIGKILL through ~--die-with-parent~ and skip its clean shutdown -- and an interrupt walks the tree below libreclaw, not below bwrap.
 

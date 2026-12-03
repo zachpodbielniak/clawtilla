@@ -1249,6 +1249,112 @@ add_socket_warning(GPtrArray   *out,
 }
 
 /*
+ * accounts.<id>.config_dir and a connector's token_file reach the box
+ * through grant(), which already refuses a socket path (VENTURE #90).
+ * Validation has to name the key before anybody builds that box
+ * (VENTURE #92). The instance-level token_file is one sentence; a
+ * per-agent override that names a different path is its own key, and
+ * an inline connector is the agent's.
+ */
+static void
+add_account_and_connector_socket_warnings(GPtrArray   *out,
+                                          ClawtConfig *config)
+{
+    g_autoptr(GPtrArray) accounts = NULL;
+    GPtrArray *integrations;
+    GPtrArray *agents;
+    guint i;
+
+    accounts = clawt_config_get_accounts(config);
+
+    for (i = 0; accounts != NULL && i < accounts->len; i++) {
+        ClawtAccountSpec *spec = g_ptr_array_index(accounts, i);
+        g_autofree gchar *key = NULL;
+
+        if (spec->id == NULL)
+            continue;
+
+        key = g_strdup_printf("accounts.%s.config_dir", spec->id);
+        add_socket_warning(out, key, spec->config_dir, config);
+    }
+
+    integrations = clawt_config_get_integrations(config);
+
+    for (i = 0; integrations != NULL && i < integrations->len; i++) {
+        ClawtIntegrationConfig *instance =
+            g_ptr_array_index(integrations, i);
+        const gchar *name = clawt_integration_config_get_name(instance);
+        const gchar *token;
+        g_autofree gchar *key = NULL;
+
+        if (g_strcmp0(clawt_integration_config_get_type_id(instance),
+                      "connector") != 0)
+            continue;
+
+        token = clawt_integration_config_get_string(instance, NULL,
+                                                    "token_file");
+        key = g_strdup_printf("integrations.%s.token_file",
+                              name != NULL ? name : "");
+        add_socket_warning(out, key, token, config);
+    }
+
+    agents = clawt_config_get_agents(config);
+
+    /*
+     * Not clawt_integration_resolve_for_agent(). That reads every
+     * instance's scope, and a misspelt scope warns at the read. The
+     * warning is meant for the caller who asked about coverage
+     * (g_test_expect_message is armed after load). Asking from here
+     * fires it inside clawt_config_load_from_string().
+     */
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        const gchar *agent_id = clawt_agent_config_get_id(agent);
+        g_autofree gchar *inline_key = NULL;
+        guint j;
+
+        if (clawt_integration_is_enabled(agent, "connector")) {
+            inline_key = g_strdup_printf(
+                "agents.%s.integrations.connector.token_file",
+                agent_id != NULL ? agent_id : "");
+            add_socket_warning(out, inline_key,
+                clawt_agent_config_get_string(
+                    agent, "integrations.connector.token_file"),
+                config);
+        }
+
+        for (j = 0; integrations != NULL && j < integrations->len; j++) {
+            ClawtIntegrationConfig *instance =
+                g_ptr_array_index(integrations, j);
+            const gchar *token;
+            const gchar *base;
+            const gchar *name;
+            g_autofree gchar *key = NULL;
+
+            if (g_strcmp0(clawt_integration_config_get_type_id(instance),
+                          "connector") != 0)
+                continue;
+
+            token = clawt_integration_config_get_string(instance, agent_id,
+                                                        "token_file");
+            base = clawt_integration_config_get_string(instance, NULL,
+                                                       "token_file");
+
+            /* The instance path was already said above. */
+            if (g_strcmp0(base, token) == 0)
+                continue;
+
+            name = clawt_integration_config_get_name(instance);
+            key = g_strdup_printf(
+                "integrations.%s.per_agent.%s.token_file",
+                name != NULL ? name : "",
+                agent_id != NULL ? agent_id : "");
+            add_socket_warning(out, key, token, config);
+        }
+    }
+}
+
+/*
  * Defined in clawt-config.c. Not a header symbol: a socket check reads
  * the mount list again, and that second parse must not repeat the
  * scope warning the first read already owes the caller.
@@ -1314,6 +1420,8 @@ clawt_mount_socket_exposure_warnings(ClawtConfig *config)
             add_socket_warning(out, key, extra[j], config);
         }
     }
+
+    add_account_and_connector_socket_warnings(out, config);
 
     if (out->len > 0) {
         g_ptr_array_add(out, NULL);

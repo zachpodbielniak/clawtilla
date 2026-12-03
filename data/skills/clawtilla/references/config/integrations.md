@@ -534,7 +534,8 @@ connector: where the credential is kept, mode 0600.
 Written by the daemon when the flow completes, and named here rather
 than in the config so that nothing has to put the value itself in a
 file people keep in git. Set automatically; there is rarely a reason
-to write it by hand.
+to write it by hand. A path that would expose the daemon's sockets
+is refused.
 
 ### `integrations.credential_name`
 
