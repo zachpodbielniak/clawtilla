@@ -1776,6 +1776,80 @@ test_delegation_waits(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * The held task names a room its delegator is not in (VENTURE #87): the
+ * word that its blocker ended goes to the delegator-assignee room.
+ */
+static void
+test_blocker_notice_membership(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *shared = NULL;
+	ClawtMailboxFilter filter = { -1, 0, TRUE };
+	ClawtRoom *strangers;
+	ClawtTask *waiter = NULL;
+	GPtrArray *all;
+	gboolean is_error = TRUE;
+	guint i;
+
+	fixture.dir = g_dir_make_tmp("clawt-blockers-XXXXXX", NULL);
+	fixture.config = g_build_filename(fixture.dir, "config.yaml", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n"
+		"  - id: watcher\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n",
+		fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+	g_assert_true(g_file_set_contents(fixture.config, yaml, -1, &error));
+	daemon_start(&fixture);
+
+	blocker = g_strdup(clawt_task_get_id(clawt_task_manager_create(
+		fixture.daemon->tasks, "user", "watcher", "build", NULL, NULL)));
+	args = g_strdup_printf("{\"agent_id\":\"watcher\",\"task\":\"ship it\","
+	                       "\"after\":\"%s\"}", blocker);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate", args, &is_error);
+	g_assert_false(is_error);
+
+	all = clawt_task_manager_list(fixture.daemon->tasks, "watcher", TRUE);
+	for (i = 0; i < all->len; i++) {
+		ClawtTask *task = g_ptr_array_index(all, i);
+
+		if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED)
+			waiter = task;
+	}
+	g_ptr_array_unref(all);
+	g_assert_nonnull(waiter);
+
+	strangers = clawt_room_manager_get_direct(fixture.daemon->rooms,
+	                                          "user", "watcher");
+	clawt_task_set_room(waiter, clawt_room_get_id(strangers));
+
+	clawt_task_manager_cancel(fixture.daemon->tasks, blocker, "no", "user");
+
+	g_assert_cmpuint(clawt_room_get_message_count(strangers), ==, 0);
+
+	shared = clawt_room_manager_direct_id("chief", "watcher");
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.daemon->agents, "chief")), &filter);
+	g_assert_cmpuint(items->len, ==, 1);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(g_ptr_array_index(items, 0)),
+	                ==, shared);
+
+	daemon_teardown(&fixture);
+}
+
 /* ── Review (B2) ─────────────────────────────────────────────────── */
 
 /* Who a review spelling names, and what it refuses. */
@@ -3320,6 +3394,8 @@ main(
 	g_test_add("/task-store/blockers/links", StoreFixture, NULL, store_setup,
 	           test_links_and_what_holds, store_teardown);
 	g_test_add_func("/task-store/blockers/operator", test_operator_blockers);
+	g_test_add_func("/task-store/blockers/notice-membership",
+	                test_blocker_notice_membership);
 	g_test_add_func("/task-store/blockers/delegation",
 	                test_delegation_waits);
 	g_test_add_func("/task-store/review/resolution",

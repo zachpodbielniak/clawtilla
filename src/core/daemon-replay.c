@@ -109,6 +109,12 @@ post_interrupted(
 	 */
 	if (record->room != NULL)
 		room = clawt_room_manager_get(self->rooms, record->room);
+	/*
+	 * Only a room the agent is in: the room of a turn is what its
+	 * link reported (VENTURE #87).
+	 */
+	if (room != NULL && !clawt_room_has_member(room, agent_id))
+		room = NULL;
 	if (room == NULL)
 		room = clawt_room_manager_get_direct(self->rooms, "user", agent_id);
 	if (room == NULL)

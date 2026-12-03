@@ -1132,6 +1132,58 @@ test_a_satisfied_wait_is_a_mailbox_delivery(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * A wait naming a room its agent is not in (VENTURE #87): the notice
+ * goes to the operator's conversation with the agent.
+ */
+static void
+test_a_wait_notice_stays_out_of_a_strangers_room(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *own = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	ClawtRoom *strangers;
+	ClawtWait *wait;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+	workspace = workspace_of(&fixture, "kudu");
+
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the report\",\"kind\":\"file\","
+		"\"path\":\"report.txt\"}", &is_error);
+	g_assert_false(is_error);
+	id = id_from_reply(reply);
+	wait = clawt_wait_manager_get(fixture.daemon->waits, id);
+	g_assert_nonnull(wait);
+
+	strangers = clawt_room_manager_get_direct(fixture.daemon->rooms,
+	                                          "ibis", "user");
+	g_free(wait->room_id);
+	wait->room_id = g_strdup(clawt_room_get_id(strangers));
+
+	file = g_build_filename(workspace, "report.txt", NULL);
+	g_assert_true(g_file_set_contents(file, "done", -1, NULL));
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        wait->next_check_at + SECOND);
+	g_assert_null(clawt_wait_manager_get(fixture.daemon->waits, id));
+
+	g_assert_cmpuint(clawt_room_get_message_count(strangers), ==, 0);
+
+	own = clawt_room_manager_direct_id("user", "kudu");
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.daemon->agents, "kudu")), NULL);
+	g_assert_cmpuint(items->len, ==, 1);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(g_ptr_array_index(items, 0)),
+	                ==, own);
+
+	daemon_teardown(&fixture);
+}
+
 /* @agent_id's object in an agent.list reply. */
 static JsonObject *
 listed_agent(JsonNode *reply, const gchar *agent_id)
@@ -2103,6 +2155,8 @@ main(int argc, char *argv[])
 	                test_a_look_in_flight_is_not_repeated);
 	g_test_add_func("/waits/manager/escaped-notice",
 	                test_a_met_wait_composes_an_escaped_notice);
+	g_test_add_func("/waits/daemon/notice-membership",
+	                test_a_wait_notice_stays_out_of_a_strangers_room);
 	g_test_add_func("/waits/daemon/mailbox-delivery",
 	                test_a_satisfied_wait_is_a_mailbox_delivery);
 	g_test_add_func("/waits/daemon/restart",

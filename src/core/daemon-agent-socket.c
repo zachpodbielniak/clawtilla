@@ -93,6 +93,8 @@ typedef struct {
  *   (agent_may_name_room(), VENTURE #75): tool.rpc, policy.check,
  *   connector.result_trimmed, connector.app and decision.list all take
  *   one, and none of them may reach into somebody else's conversation.
+ *   Nor may one name a derived room the daemon has not made yet
+ *   (room_id_is_derived(), VENTURE #87).
  *
  * Refused although they read, because a reply can carry a secret or
  * another agent's private data (docs/security.org, "The agent socket"):
@@ -231,6 +233,34 @@ agent_holds_connector(ClawtDaemon *self, const gchar *agent_id,
 }
 
 /*
+ * The room kinds whose ids the daemon derives itself (see
+ * clawt-room-manager.c).  Such a room does not exist until the first
+ * thing that needs it asks, so an id of one of these kinds that the
+ * daemon does not have is not somebody else's channel: it is a room the
+ * daemon will make later, for other agents.
+ */
+static const gchar *const derived_room_prefixes[] = {
+    "dm:", "routine:", "trigger:", "task:", "inbox:", "skill-test:",
+    "incidents:"
+};
+
+/*
+ * Whether @room_id is of a kind in derived_room_prefixes[].
+ */
+static gboolean
+room_id_is_derived(const gchar *room_id)
+{
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(derived_room_prefixes); i++) {
+        if (g_str_has_prefix(room_id, derived_room_prefixes[i]))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
  * Whether a request on @agent_id's socket may name the room in @payload
  * (VENTURE #75).  The one room rule, for every verb in agent_verbs[]:
  *
@@ -240,8 +270,12 @@ agent_holds_connector(ClawtDaemon *self, const gchar *agent_id,
  *   notices go), and the connector verbs post into it, so naming
  *   another agent's room was acting in a conversation the agent is not
  *   in -- and choosing whose read-only status applied.
- * - a room the daemon does not have: served for an act, refused for a
- *   read.  An act may come from a turn on one of the agent's own
+ * - a room the daemon does not have, with a derived id
+ *   (room_id_is_derived()): refused for every verb.  Naming it would
+ *   plant it on a task or a wait, and the daemon's notices would follow
+ *   it into the room once somebody else's work made it (VENTURE #87).
+ * - any other room the daemon does not have: served for an act, refused
+ *   for a read.  An act may come from a turn on one of the agent's own
  *   channels, whose rooms live in libreclaw rather than here, and there
  *   is nothing of anybody else's under an id the daemon does not know
  *   (a step kept for one is capped, daemon-step.c).  A read such as
@@ -300,7 +334,7 @@ agent_may_name_room(ClawtDaemon      *self,
         return FALSE;
     }
 
-    if (verb->effect == AGENT_VERB_ACT)
+    if (verb->effect == AGENT_VERB_ACT && !room_id_is_derived(room_id))
         return TRUE;
 
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,

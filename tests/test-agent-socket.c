@@ -996,6 +996,90 @@ test_routine_list_hides_another_agents_when(void)
     fixture_teardown(&fixture);
 }
 
+/* alpha's tool.rpc and policy.check, as turns in @room. */
+static void
+ask_in_room(ClawtClient *client, const gchar *token, const gchar *room,
+            gboolean served)
+{
+    g_autofree gchar *rpc = g_strdup_printf(
+        "{\"token\":\"%s\",\"room\":\"%s\",\"request\":"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}",
+        token, room);
+    g_autofree gchar *check = g_strdup_printf(
+        "{\"tool\":\"Grep\",\"class\":\"read\",\"room\":\"%s\"}",
+        room);
+    const gchar *verbs[] = { "tool.rpc", "policy.check" };
+    const gchar *payloads[] = { rpc, check };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(client, verbs[i], payloads[i],
+                                        &error);
+
+        if (served) {
+            g_assert_no_error(error);
+            g_assert_nonnull(reply);
+        } else {
+            g_assert_null(reply);
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
+        }
+    }
+}
+
+/*
+ * An id of a kind the daemon derives, for a room it has not made yet,
+ * is refused even for an act (VENTURE #87): naming it would plant it.
+ */
+static void
+test_unknown_derived_room_is_refused(void)
+{
+    static const gchar *rooms[] = {
+        "dm:beta:user", "routine:nightly", "trigger:push", "task:task-x",
+        "inbox:mail", "skill-test:tidy", "incidents:+fleet"
+    };
+    Fixture fixture = { 0 };
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *token = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    own = agent_socket(&fixture, "alpha");
+    token = agent_token(&fixture, "alpha");
+    client = connect_to(own);
+
+    for (i = 0; i < G_N_ELEMENTS(rooms); i++) {
+        g_assert_null(clawt_room_manager_get(
+            clawt_daemon_get_rooms(fixture.daemon), rooms[i]));
+        ask_in_room(client, token, rooms[i], FALSE);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/* A channel of libreclaw's own is still served for an act. */
+static void
+test_unknown_channel_room_is_served(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *token = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    own = agent_socket(&fixture, "alpha");
+    token = agent_token(&fixture, "alpha");
+    client = connect_to(own);
+
+    ask_in_room(client, token, "!abc123:matrix.example", TRUE);
+    ask_in_room(client, token, "console", TRUE);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1014,6 +1098,10 @@ main(int argc, char *argv[])
     g_test_add_func("/agent-socket/acting-agent-is-the-connection",
                     test_acting_agent_is_the_connection);
     g_test_add_func("/agent-socket/lifecycle", test_socket_lifecycle);
+    g_test_add_func("/agent-socket/unknown-derived-room-is-refused",
+                    test_unknown_derived_room_is_refused);
+    g_test_add_func("/agent-socket/unknown-channel-room-is-served",
+                    test_unknown_channel_room_is_served);
     g_test_add_func("/agent-socket/routine-list-when",
                     test_routine_list_hides_another_agents_when);
 

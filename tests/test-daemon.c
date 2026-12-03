@@ -6790,6 +6790,50 @@ test_a_settled_task_notifies_its_delegator(void)
 }
 
 /*
+ * A task naming a room its delegator is not in (VENTURE #87): the
+ * notice goes to the delegator-assignee room, and the named room's
+ * transcript is left alone.
+ */
+static void
+test_a_settle_notice_stays_out_of_a_strangers_room(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTaskManager *tasks;
+    ClawtRoomManager *rooms;
+    ClawtRoom *strangers;
+    ClawtTask *task;
+    ClawtAgent *alpha;
+    g_autoptr(GPtrArray) items = NULL;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    rooms = clawt_daemon_get_rooms(fixture.daemon);
+    alpha = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "alpha");
+    strangers = clawt_room_manager_get_direct(rooms, "gamma", "user");
+
+    task = clawt_task_manager_create(tasks, "alpha", "beta",
+                                     "verify the guests", NULL, NULL);
+    g_assert_nonnull(task);
+    clawt_task_set_room(task, clawt_room_get_id(strangers));
+
+    g_assert_true(clawt_task_manager_complete(tasks, clawt_task_get_id(task),
+                                              "All five guests answer."));
+
+    g_assert_cmpuint(clawt_room_get_message_count(strangers), ==, 0);
+
+    items = clawt_mailbox_list(clawt_agent_get_mailbox(alpha), NULL);
+    g_assert_cmpuint(items->len, ==, 1);
+    g_assert_cmpstr(clawt_mailbox_item_get_room(g_ptr_array_index(items, 0)),
+                    ==, "dm:alpha:beta");
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * The settle notice returns to the conversation that delegated.
  *
  * clawtilla_delegate records the calling turn's room on the task, and
@@ -15059,6 +15103,8 @@ main(int argc, char *argv[])
                     test_peer_request_context);
     g_test_add_func("/daemon/task/an-unknown-thread-still-routes",
                     test_a_thread_naming_no_task_still_routes);
+    g_test_add_func("/daemon/task/a-settle-notice-stays-out-of-a-strangers-room",
+                    test_a_settle_notice_stays_out_of_a_strangers_room);
     g_test_add_func("/daemon/task/a-settled-task-notifies-its-delegator",
                     test_a_settled_task_notifies_its_delegator);
     g_test_add_func(

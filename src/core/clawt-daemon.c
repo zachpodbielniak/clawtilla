@@ -1862,6 +1862,16 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
         room = clawt_room_manager_get(self->rooms,
                                       clawt_task_get_room(task));
 
+    /*
+     * Only a room the delegator is in.  The recorded room is an id an
+     * agent supplied, and the system sender may post anywhere, so this
+     * is the one check between the notice and a stranger's transcript
+     * (VENTURE #87).
+     */
+    if (room != NULL &&
+        !clawt_room_has_member(room, clawt_task_get_origin(task)))
+        room = NULL;
+
     if (room == NULL)
         room = clawt_room_manager_get_direct(self->rooms,
                                              clawt_task_get_origin(task),
@@ -3877,6 +3887,10 @@ route_decision_to_delegator(ClawtDaemon *self, ClawtDecision *decision)
 
     if (task != NULL && clawt_task_get_room(task) != NULL)
         room = clawt_room_manager_get(self->rooms, clawt_task_get_room(task));
+
+    /* Only a room the delegator is in (VENTURE #87). */
+    if (room != NULL && !clawt_room_has_member(room, delegator))
+        room = NULL;
 
     if (room == NULL)
         room = clawt_room_manager_get_direct(self->rooms, delegator, asker);
@@ -9350,6 +9364,9 @@ clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
         if (task != NULL && clawt_task_get_thread_room(task) != NULL)
             room = clawt_room_manager_get(self->rooms,
                                           clawt_task_get_thread_room(task));
+        /* Only a room the asker is in (VENTURE #87). */
+        if (room != NULL && !clawt_room_has_member(room, agent))
+            room = NULL;
         if (room == NULL)
             room = clawt_room_manager_get_direct(self->rooms, by, agent);
 

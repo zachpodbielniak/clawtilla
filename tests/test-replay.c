@@ -732,6 +732,46 @@ test_operator_stop_is_not_rerun(void)
 }
 
 /*
+ * A turn in a room the agent is no longer in ends without a line there:
+ * the interrupted notice goes to the operator's conversation (VENTURE
+ * #87).
+ */
+static void
+test_interrupted_notice_membership(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtRoom *ops;
+	g_autofree gchar *user_room = clawt_room_manager_direct_id("user", "beta");
+	g_autoptr(GError) error = NULL;
+
+	daemon_setup(&fixture);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	give_link(&fixture, "beta");
+
+	ops = clawt_room_manager_create(fixture.daemon->rooms, "ops", "Ops",
+		&error);
+	g_assert_no_error(error);
+	clawt_room_add_member(ops, "user");
+	clawt_room_add_member(ops, "beta");
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "ops", "refactor everything", NULL, 0, &error), >=, 0);
+	clawt_agent_note_typing(beta, "ops", TRUE);
+	g_assert_true(clawt_room_remove_member(ops, "beta"));
+
+	clawt_daemon_turns_abandon(fixture.daemon, "beta",
+		"its operator stopped it");
+	kill_process(&fixture, "beta");
+	(void)clawt_daemon_turns_recover(fixture.daemon, "beta");
+
+	g_assert_cmpuint(count_interrupted(&fixture, "ops"), ==, 0);
+	g_assert_cmpuint(count_interrupted(&fixture, user_room), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * The notice's mark survives the transcript, and room.history carries
  * it for a client opening the conversation later.
  */
@@ -768,6 +808,8 @@ main(int argc, char *argv[])
 		test_ended_turns_leave_nothing);
 	g_test_add_func("/replay/operator-stop-is-not-rerun",
 		test_operator_stop_is_not_rerun);
+	g_test_add_func("/replay/interrupted-notice-membership",
+		test_interrupted_notice_membership);
 	g_test_add_func("/replay/notice-is-marked",
 		test_notice_is_marked_on_the_wire);
 

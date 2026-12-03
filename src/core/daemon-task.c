@@ -2134,6 +2134,9 @@ tell_blocker_ended(
 		if (clawt_task_get_room(dependent) != NULL)
 			room = clawt_room_manager_get(self->rooms,
 			                              clawt_task_get_room(dependent));
+		/* Only a room the delegator is in (VENTURE #87). */
+		if (room != NULL && !clawt_room_has_member(room, origin))
+			room = NULL;
 		if (room == NULL && clawt_task_get_assignee(dependent) != NULL)
 			room = clawt_room_manager_get_direct(
 				self->rooms, origin, clawt_task_get_assignee(dependent));

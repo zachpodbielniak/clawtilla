@@ -583,6 +583,9 @@ note_app_call(AppCallJob *job, const gchar *failure)
 
     if (job->room != NULL)
         room = clawt_room_manager_get(self->rooms, job->room);
+    /* Only a room the calling agent is in (VENTURE #87). */
+    if (room != NULL && !clawt_room_has_member(room, job->agent_id))
+        room = NULL;
     if (room == NULL)
         room = clawt_room_manager_get_direct(self->rooms, "user",
                                              job->agent_id);

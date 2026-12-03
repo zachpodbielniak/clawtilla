@@ -1597,6 +1597,118 @@ test_daemon_decision_routes_to_the_delegator(void)
 }
 
 /*
+ * The task names a room its delegator is not in (VENTURE #87): the
+ * decision is put to the delegator in the room the two share.
+ */
+static void
+test_daemon_decision_notice_membership(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	ClawtRoom *strangers;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtDecision) decision = NULL;
+	g_autoptr(GPtrArray) waiting = NULL;
+	g_autofree gchar *shared = clawt_room_manager_direct_id("chief", "beta");
+	gboolean is_error = TRUE;
+	gboolean told = FALSE;
+	guint i;
+
+	daemon_setup(&fixture);
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"pick a base image\"}");
+	taken = beta_takes_its_work(&fixture);
+
+	strangers = clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture.daemon), "gamma", "user");
+	clawt_task_set_room(task, clawt_room_get_id(strangers));
+
+	{
+		g_autoptr(JsonNode) response = call_tool_in(
+			clawt_daemon_get_mcp_tools(fixture.daemon), "beta", NULL,
+			"clawtilla_ask_decision",
+			"{\"question\":\"Fedora or Debian?\",\"default\":\"Fedora\"}");
+
+		response_text(response, &is_error);
+		g_assert_false(is_error);
+	}
+
+	g_assert_cmpuint(clawt_room_get_message_count(strangers), ==, 0);
+
+	decision = only_open_decision(&fixture);
+	waiting = waiting_for(&fixture, "chief");
+	for (i = 0; i < waiting->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(waiting, i);
+
+		if (strstr(clawt_mailbox_item_get_body(item),
+		           clawt_decision_get_id(decision)) != NULL) {
+			g_assert_cmpstr(clawt_mailbox_item_get_room(item), ==, shared);
+			told = TRUE;
+		}
+	}
+	g_assert_true(told);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The delegator's answer goes to the task's own room only while the
+ * asker is still in it (VENTURE #87).
+ */
+static void
+test_daemon_decision_answer_membership(void)
+{
+	Daemon fixture = { 0 };
+	ClawtMcpTools *tools;
+	ClawtTask *task;
+	ClawtRoom *thread;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtDecision) decision = NULL;
+	g_autofree gchar *arguments = NULL;
+	gboolean is_error = TRUE;
+	guint before;
+
+	daemon_setup(&fixture);
+	tools = clawt_daemon_get_mcp_tools(fixture.daemon);
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"pick one\","
+		"\"thread\":\"new\"}");
+	taken = beta_takes_its_work(&fixture);
+
+	{
+		g_autoptr(JsonNode) response = call_tool_in(tools, "beta", NULL,
+			"clawtilla_ask_decision",
+			"{\"question\":\"A or B?\",\"default\":\"A\"}");
+
+		response_text(response, &is_error);
+		g_assert_false(is_error);
+	}
+	decision = only_open_decision(&fixture);
+
+	thread = clawt_room_manager_get(clawt_daemon_get_rooms(fixture.daemon),
+		clawt_task_get_thread_room(task));
+	g_assert_nonnull(thread);
+	g_assert_true(clawt_room_remove_member(thread, "beta"));
+	before = clawt_room_get_message_count(thread);
+
+	arguments = g_strdup_printf(
+		"{\"decision_id\":\"%s\",\"answer\":\"B\"}",
+		clawt_decision_get_id(decision));
+	{
+		g_autoptr(JsonNode) response = call_tool_in(tools, "chief", NULL,
+			"clawtilla_decision_answer", arguments);
+
+		response_text(response, &is_error);
+		g_assert_false(is_error);
+	}
+
+	g_assert_cmpuint(clawt_room_get_message_count(thread), ==, before);
+	g_assert_true(mail_mentions(&fixture, "beta", "answered by 'chief'"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * The operator answering first wins, and the delegator is refused with
  * the reason; a decision raised outside delegated work goes to the
  * operator alone.
@@ -1707,6 +1819,10 @@ main(int argc, char **argv)
 		test_daemon_consult_answer_is_marked);
 	g_test_add_func("/delegation-modes/daemon-decision-routed",
 		test_daemon_decision_routes_to_the_delegator);
+	g_test_add_func("/delegation-modes/daemon-decision-notice-membership",
+		test_daemon_decision_notice_membership);
+	g_test_add_func("/delegation-modes/daemon-decision-answer-membership",
+		test_daemon_decision_answer_membership);
 	g_test_add_func("/delegation-modes/daemon-decision-operator-first",
 		test_daemon_decision_operator_first_and_unrouted);
 

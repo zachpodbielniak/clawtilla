@@ -541,6 +541,57 @@ test_the_frame_runs_and_records(
 	fixture_teardown(&fixture);
 }
 
+/*
+ * An app kept with a room its agent is not in has its calls recorded
+ * in the operator's conversation with the agent, not there (VENTURE
+ * #87).
+ */
+static void
+test_the_record_stays_out_of_a_strangers_room(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *socket_path = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autoptr(JsonObject) record = NULL;
+	ClawtRoom *strangers;
+
+	fixture_setup(&fixture, TRUE, NULL);
+	dir = clawt_mcp_app_store_dir(
+		clawt_daemon_get_config(fixture.daemon), "alpha");
+	record = parse("{\"connector\":\"draw\",\"tool\":\"create_view\","
+		"\"title\":\"Flowchart\",\"html\":\"<p>hi</p>\","
+		"\"room\":\"dm:somebody:user\"}");
+	g_assert_true(clawt_mcp_app_save(dir, "a0123456789abcdef", record,
+		&error));
+	g_assert_no_error(error);
+	strangers = clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture.daemon), "user", "somebody");
+
+	socket_path = g_build_filename(fixture.dir, "d.sock", NULL);
+	client = clawt_client_new(socket_path);
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+
+	reply = clawt_client_request_full(client, "connector.app_call",
+		payload("{\"agent\":\"alpha\",\"app\":\"a0123456789abcdef\","
+			"\"tool\":\"save_view\",\"arguments\":{}}"),
+		30, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(reply);
+
+	/* The record is made before the client is answered. */
+	g_assert_cmpuint(clawt_room_get_message_count(strangers), ==, 0);
+	wait_for_note(&fixture, "save_view");
+
+	g_clear_object(&client);
+	drain();
+	fixture_teardown(&fixture);
+}
+
 /* Every refusal the frame makes before starting anything. */
 static void
 test_the_frame_refuses(
@@ -649,6 +700,8 @@ main(
 	g_test_add_func("/mcp-app-call/client", test_the_client);
 	g_test_add_func("/mcp-app-call/note", test_the_note);
 	g_test_add_func("/mcp-app-call/frame", test_the_frame_runs_and_records);
+	g_test_add_func("/mcp-app-call/record-membership",
+		test_the_record_stays_out_of_a_strangers_room);
 	g_test_add_func("/mcp-app-call/frame-refuses", test_the_frame_refuses);
 	g_test_add_func("/mcp-app-call/gate", test_the_gate_is_the_agents);
 

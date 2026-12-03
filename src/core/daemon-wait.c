@@ -842,6 +842,10 @@ on_wait_ended(
 
 	room = clawt_room_manager_get(self->rooms, wait->room_id);
 
+	/* Only a room the waiter is in (VENTURE #87). */
+	if (room != NULL && !clawt_room_has_member(room, wait->agent_id))
+		room = NULL;
+
 	/*
 	 * A room deleted while the wait ran falls back to the operator's
 	 * conversation with the agent: the notice has to land somewhere the
