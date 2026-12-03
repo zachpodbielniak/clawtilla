@@ -122,6 +122,10 @@ static const RbField RB_F_FILE[] = {
 	  "A regex. Count and Count test count the lines" },
 	{ "table", "Table", RB_ENUM, "org markdown csv",
 	  "Count and Count test count data rows of the first table" },
+	{ "json_path", "JSON path", RB_TEXT, NULL,
+	  "path op value, as a command's output JSON test. items.length >= 1" },
+	{ "yaml_path", "YAML path", RB_TEXT, NULL,
+	  "The same probe, read as YAML. Not with JSON path" },
 	RB_END
 };
 

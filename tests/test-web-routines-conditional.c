@@ -511,7 +511,9 @@ test_each_file_content_field_round_trips(void)
 		{ "lines_matching", "x{2,} ", "count", "3", "count_op", ">=" },
 		{ "table", "org", "count", "1", "count_op", "gt" },
 		{ "table", "markdown", NULL },
-		{ "table", "csv", NULL }
+		{ "table", "csv", NULL },
+		{ "json_path", "items.length >= 1", NULL },
+		{ "yaml_path", "items.length gte 1", NULL }
 	};
 	guint c;
 

@@ -961,6 +961,17 @@ static const ClawtParamInfo wait_until_params[] = {
 	  "For file: org, markdown or csv. count with count_op (default at "
 	  "least 1) is the data rows of the first table, header and "
 	  "separator excluded. Not together with lines_matching.", FALSE },
+	{ "json_path", "string",
+	  "For file: a JSON probe, the same as a command's stdout_json: "
+	  "\"path op value\" (a dotted path and [index], not jq; op is eq, "
+	  "ne, gt, gte, lt, lte, contains, or ==, !=, >, >=, <, <=). Not "
+	  "together with yaml_path. A missing path is false. A file that "
+	  "is not JSON, a path through the wrong type, or a file over 1 "
+	  "MiB is an error. An invalid path is refused when the wait is "
+	  "saved.", FALSE },
+	{ "yaml_path", "string",
+	  "For file: the same probe as json_path, read as YAML. Not "
+	  "together with json_path.", FALSE },
 	{ "count", "integer",
 	  "For file, with lines_matching or table: how many matching lines "
 	  "or data rows. With a glob on a condition leaf, how many names.",
@@ -10823,7 +10834,9 @@ wait_file_has_content(
 	        json_object_has_member(arguments, "ignore_case") ||
 	        json_object_has_member(arguments, "matches") ||
 	        json_object_has_member(arguments, "lines_matching") ||
-	        json_object_has_member(arguments, "table"));
+	        json_object_has_member(arguments, "table") ||
+	        json_object_has_member(arguments, "json_path") ||
+	        json_object_has_member(arguments, "yaml_path"));
 }
 
 static void
@@ -10833,7 +10846,7 @@ wait_file_install_when(
 	static const gchar *const keys[] = {
 		"kind", "path", "glob", "exists", "changed", "mtime_within",
 		"count", "count_op", "contains", "ignore_case", "matches",
-		"lines_matching", "table", "for", NULL
+		"lines_matching", "table", "json_path", "yaml_path", "for", NULL
 	};
 	JsonObject *when = json_object_new();
 	guint i;

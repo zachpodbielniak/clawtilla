@@ -17,8 +17,11 @@
 #include "wait/clawt-condition-private.h"
 #include "wait/clawt-wait.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "yaml-parser.h"
 
 /* ── Small readers ───────────────────────────────────────────────── */
 
@@ -304,13 +307,57 @@ check_regex_field(JsonObject *fields, const gchar *key, const gchar *path,
 	return TRUE;
 }
 
+static const gchar *file_count_op_canon(const gchar *op);
+
 static gboolean
 op_is_known(const gchar *op)
 {
-	return g_strcmp0(op, "eq") == 0 || g_strcmp0(op, "ne") == 0 ||
-	       g_strcmp0(op, "gt") == 0 || g_strcmp0(op, "gte") == 0 ||
-	       g_strcmp0(op, "lt") == 0 || g_strcmp0(op, "lte") == 0 ||
-	       g_strcmp0(op, "contains") == 0;
+	return file_count_op_canon(op) != NULL;
+}
+
+/*
+ * The same path the walker reads: names, dots and [index].  An index
+ * is a non-negative integer.  This is not jq, so there is no length,
+ * no slice and no filter.  A path the walker would reject as syntax
+ * is refused here, when the tree is saved.
+ */
+static gboolean
+probe_path_syntax_ok(const gchar *text)
+{
+	const gchar *cursor;
+
+	if (text == NULL || *text == '\0')
+		return FALSE;
+
+	cursor = text;
+
+	while (*cursor != '\0') {
+		if (*cursor == '.') {
+			cursor++;
+			continue;
+		}
+
+		if (*cursor == '[') {
+			gchar *end = NULL;
+			gint64 index;
+
+			cursor++;
+			errno = 0;
+			index = g_ascii_strtoll(cursor, &end, 10);
+
+			if (end == cursor || *end != ']' || index < 0 ||
+			    errno == ERANGE)
+				return FALSE;
+
+			cursor = end + 1;
+			continue;
+		}
+
+		while (*cursor != '\0' && *cursor != '.' && *cursor != '[')
+			cursor++;
+	}
+
+	return TRUE;
 }
 
 /*
@@ -340,7 +387,13 @@ check_probe(JsonObject *fields, const gchar *key, const gchar *path,
 		    !op_is_known(tokens[1]) || tokens[2] == NULL) {
 			fail_field(error, path, key,
 			           "must be \"path op value\" (op is eq, ne, gt, gte, "
-			           "lt, lte or contains)");
+			           "lt, lte, contains, or ==, !=, >, >=, <, <=)");
+			return FALSE;
+		}
+
+		if (!probe_path_syntax_ok(tokens[0])) {
+			fail_field(error, path, key,
+			           "path must be a dotted path and [index], not jq");
 			return FALSE;
 		}
 
@@ -354,19 +407,33 @@ check_probe(JsonObject *fields, const gchar *key, const gchar *path,
 
 	probe = json_node_get_object(node);
 
-	if (opt_string(probe, "path", path, error) == NULL ||
-	    opt_string(probe, "op", path, error) == NULL) {
-		if (error != NULL && *error != NULL)
+	{
+		const gchar *probe_path;
+		const gchar *probe_op;
+
+		probe_path = opt_string(probe, "path", path, error);
+		probe_op = opt_string(probe, "op", path, error);
+
+		if (probe_path == NULL || probe_op == NULL) {
+			if (error != NULL && *error != NULL)
+				return FALSE;
+
+			fail_field(error, path, key, "needs path and op");
 			return FALSE;
+		}
 
-		fail_field(error, path, key, "needs path and op");
-		return FALSE;
-	}
+		if (!probe_path_syntax_ok(probe_path)) {
+			fail_field(error, path, key,
+			           "path must be a dotted path and [index], not jq");
+			return FALSE;
+		}
 
-	if (!op_is_known(json_object_get_string_member(probe, "op"))) {
-		fail_field(error, path, key, "op must be eq, ne, gt, gte, lt, lte "
-		           "or contains");
-		return FALSE;
+		if (!op_is_known(probe_op)) {
+			fail_field(error, path, key,
+			           "op must be eq, ne, gt, gte, lt, lte, contains, "
+			           "or ==, !=, >, >=, <, <=");
+			return FALSE;
+		}
 	}
 
 	if (!json_object_has_member(probe, "value")) {
@@ -511,17 +578,30 @@ compare_nodes(JsonNode *actual, const gchar *op, JsonNode *expect)
 	return FALSE;
 }
 
+typedef enum {
+	WALK_OK = 0,
+	WALK_MISS,
+	WALK_TYPE,
+	WALK_SYNTAX
+} WalkStatus;
+
+/*
+ * One step of a dotted path and [index].  A name that is not there, or
+ * an index past the end, is a miss.  A step that needs an object or an
+ * array and finds the other shape is the wrong type.  A bracket that
+ * is not an index is bad syntax; validation refuses that before a check.
+ */
 static JsonNode *
-walk_json_path(JsonNode *current, const gchar *path, gboolean *ok)
+walk_json_path(JsonNode *current, const gchar *path, WalkStatus *status)
 {
 	const gchar *cursor = path;
 
-	*ok = TRUE;
+	*status = WALK_OK;
 
 	if (path == NULL || *path == '\0')
 		return current;
 
-	while (*cursor != '\0' && *ok) {
+	while (*cursor != '\0' && *status == WALK_OK) {
 		if (*cursor == '.') {
 			cursor++;
 			continue;
@@ -536,14 +616,14 @@ walk_json_path(JsonNode *current, const gchar *path, gboolean *ok)
 			index = g_ascii_strtoll(cursor, &end, 10);
 
 			if (end == cursor || *end != ']') {
-				*ok = FALSE;
+				*status = WALK_SYNTAX;
 				return NULL;
 			}
 
 			cursor = end + 1;
 
 			if (current == NULL || !JSON_NODE_HOLDS_ARRAY(current)) {
-				*ok = FALSE;
+				*status = WALK_TYPE;
 				return NULL;
 			}
 
@@ -551,7 +631,7 @@ walk_json_path(JsonNode *current, const gchar *path, gboolean *ok)
 
 			if (index < 0 ||
 			    (guint)index >= json_array_get_length(array)) {
-				*ok = FALSE;
+				*status = WALK_MISS;
 				return NULL;
 			}
 
@@ -570,14 +650,14 @@ walk_json_path(JsonNode *current, const gchar *path, gboolean *ok)
 			key = g_strndup(start, (gsize)(cursor - start));
 
 			if (current == NULL || !JSON_NODE_HOLDS_OBJECT(current)) {
-				*ok = FALSE;
+				*status = WALK_TYPE;
 				return NULL;
 			}
 
 			object = json_node_get_object(current);
 
 			if (!json_object_has_member(object, key)) {
-				*ok = FALSE;
+				*status = WALK_MISS;
 				return NULL;
 			}
 
@@ -589,9 +669,12 @@ walk_json_path(JsonNode *current, const gchar *path, gboolean *ok)
 }
 
 /*
- * Holds, or not.  A value that is not JSON when a probe was asked for
- * is an error (the check could not be read), reported through @out_error.
- * A path that misses or a comparison that fails is FALSE.
+ * The one path/op comparison, against an already-parsed document.
+ * stdout_json, a URL's json, and a file's json_path and yaml_path all
+ * come through here.  A path that is not there, or a comparison that
+ * fails, is FALSE.  A document that is not an object or an array, a
+ * step through the wrong type, or a bracket that is not an index, is
+ * an error: the check could not be read.  The caller parsed the text.
  */
 static gboolean
 probe_holds(JsonNode *root, JsonObject *fields, const gchar *key,
@@ -601,8 +684,9 @@ probe_holds(JsonNode *root, JsonObject *fields, const gchar *key,
 	g_autoptr(JsonNode) expect = NULL;
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *op = NULL;
+	const gchar *canon;
 	JsonNode *actual;
-	gboolean found = FALSE;
+	WalkStatus walked = WALK_OK;
 
 	*out_error = FALSE;
 
@@ -631,21 +715,48 @@ probe_holds(JsonNode *root, JsonObject *fields, const gchar *key,
 	/*
 	 * A scalar document is not a path.  The parentheses are the check:
 	 * && binds tighter than ||, and a bare `!object && !array` would
-	 * accept a NULL root that is not an array.
+	 * accept a NULL root that is not an array.  A value that is JSON
+	 * but not a container is the wrong type for a path, the same as a
+	 * later step through a string or a number.
 	 */
 	if (root == NULL ||
 	    (!JSON_NODE_HOLDS_OBJECT(root) && !JSON_NODE_HOLDS_ARRAY(root))) {
 		*out_error = TRUE;
-		*out_why = g_strdup("stdout is not JSON");
+
+		if (root != NULL && path != NULL && *path != '\0')
+			*out_why = g_strdup("the path steps through the wrong type");
+		else
+			*out_why = g_strdup("stdout is not JSON");
+
 		return FALSE;
 	}
 
-	actual = walk_json_path(root, path, &found);
+	actual = walk_json_path(root, path, &walked);
 
-	if (!found || actual == NULL)
+	if (walked == WALK_MISS)
 		return FALSE;
 
-	return compare_nodes(actual, op, expect);
+	if (walked == WALK_TYPE) {
+		*out_error = TRUE;
+		*out_why = g_strdup("the path steps through the wrong type");
+		return FALSE;
+	}
+
+	if (walked != WALK_OK || actual == NULL) {
+		*out_error = TRUE;
+		*out_why = g_strdup("the path is not a dotted path and [index]");
+		return FALSE;
+	}
+
+	canon = file_count_op_canon(op);
+
+	if (canon == NULL) {
+		*out_error = TRUE;
+		*out_why = g_strdup("the probe op is not known");
+		return FALSE;
+	}
+
+	return compare_nodes(actual, canon, expect);
 }
 
 static gchar *
@@ -1216,7 +1327,7 @@ static void fail_at_file(GError **error, const gchar *path);
 static const gchar *const FILE_FIELDS[] = {
 	"kind", "for", "path", "glob", "exists", "changed", "mtime_within",
 	"count", "count_op", "contains", "ignore_case", "matches",
-	"lines_matching", "table", NULL
+	"lines_matching", "table", "json_path", "yaml_path", NULL
 };
 
 /*
@@ -1257,7 +1368,9 @@ file_has_content_field(JsonObject *fields)
 	return json_object_has_member(fields, "contains") ||
 	       json_object_has_member(fields, "matches") ||
 	       json_object_has_member(fields, "lines_matching") ||
-	       json_object_has_member(fields, "table");
+	       json_object_has_member(fields, "table") ||
+	       json_object_has_member(fields, "json_path") ||
+	       json_object_has_member(fields, "yaml_path");
 }
 
 /* count means lines or rows, not how many files the glob named. */
@@ -1608,6 +1721,65 @@ match_lines(ClawtConditionContext *ctx, JsonObject *fields,
 	return TRUE;
 }
 
+/*
+ * json-glib for json_path, yaml-glib for yaml_path, then one JsonNode
+ * for probe_holds().  A parse failure is the caller's ERROR.  The
+ * node is a copy: the parser that produced it does not outlive this.
+ */
+static JsonNode *
+structured_document(const gchar *content, gboolean as_yaml, gchar **out_why)
+{
+	g_autoptr(GError) local = NULL;
+
+	*out_why = NULL;
+
+	if (!as_yaml) {
+		g_autoptr(JsonParser) parser = json_parser_new();
+		JsonNode *root;
+
+		if (!json_parser_load_from_data(parser, content, -1, &local)) {
+			*out_why = g_strdup(local != NULL ? local->message
+			                                  : "the file is not JSON");
+			return NULL;
+		}
+
+		root = json_parser_get_root(parser);
+
+		if (root == NULL) {
+			*out_why = g_strdup("the file is not JSON");
+			return NULL;
+		}
+
+		return json_node_copy(root);
+	}
+
+	{
+		g_autoptr(YamlParser) parser = yaml_parser_new();
+		YamlNode *root;
+		JsonNode *json;
+
+		if (!yaml_parser_load_from_data(parser, content, -1, &local)) {
+			*out_why = g_strdup(local != NULL ? local->message
+			                                  : "the file is not YAML");
+			return NULL;
+		}
+
+		root = yaml_parser_get_root(parser);
+
+		if (root == NULL) {
+			*out_why = g_strdup("the file is not YAML");
+			return NULL;
+		}
+
+		json = yaml_node_to_json_node(root);
+
+		if (json == NULL)
+			*out_why = g_strdup("the file is not YAML");
+
+		return json;
+	}
+}
+
 static void
 remember_lines(JsonObject *value, gint64 count, const gchar *lines)
 {
@@ -1744,6 +1916,42 @@ judge_file_content(ClawtConditionContext *ctx, JsonObject *fields,
 		remember_lines(value, (gint64)rows->len, lines);
 
 		if (!file_count_holds(fields, (gint64)rows->len)) {
+			*out_result = CLAWT_CONDITION_FALSE;
+			return FALSE;
+		}
+	}
+
+	/*
+	 * json_path and yaml_path are the stdout_json probe.  The document
+	 * is already in hand; probe_holds() is the comparison.  A miss is
+	 * FALSE.  A file that does not parse, or a path that steps through
+	 * the wrong type, is ERROR.
+	 */
+	if (json_object_has_member(fields, "json_path") ||
+	    json_object_has_member(fields, "yaml_path")) {
+		const gchar *key = json_object_has_member(fields, "json_path")
+		                   ? "json_path" : "yaml_path";
+		g_autoptr(JsonNode) root = NULL;
+		gboolean probe_error = FALSE;
+		gboolean holds;
+
+		root = structured_document(content,
+		                           g_strcmp0(key, "yaml_path") == 0,
+		                           out_why);
+
+		if (root == NULL) {
+			*out_result = CLAWT_CONDITION_ERROR;
+			return FALSE;
+		}
+
+		holds = probe_holds(root, fields, key, &probe_error, out_why);
+
+		if (probe_error) {
+			*out_result = CLAWT_CONDITION_ERROR;
+			return FALSE;
+		}
+
+		if (!holds) {
 			*out_result = CLAWT_CONDITION_FALSE;
 			return FALSE;
 		}
@@ -1892,11 +2100,22 @@ valid_file(JsonObject *fields, const gchar *path, GError **error)
 		return FALSE;
 	}
 
+	if (!check_probe(fields, "json_path", path, error) ||
+	    !check_probe(fields, "yaml_path", path, error))
+		return FALSE;
+
+	if (json_object_has_member(fields, "json_path") &&
+	    json_object_has_member(fields, "yaml_path")) {
+		fail_field(error, path, "yaml_path",
+		           "cannot be combined with json_path");
+		return FALSE;
+	}
+
 	if (file_has_content_field(fields) &&
 	    glob != NULL && *glob != '\0') {
 		fail_field(error, path, "glob",
 		           "cannot be combined with contains, matches, "
-		           "lines_matching or table");
+		           "lines_matching, table, json_path or yaml_path");
 		return FALSE;
 	}
 

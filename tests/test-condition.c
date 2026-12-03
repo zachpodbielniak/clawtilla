@@ -610,6 +610,47 @@ test_command_exit_and_json(void)
 		&cmd, NULL, NULL, 0, FALSE, &error);
 	g_assert_cmpstr(result_text(node), ==, "false");
 	json_node_unref(node);
+
+	/*
+	 * The same helper the file leaf's json_path uses.  A hit and a
+	 * miss stay what they were; a step through a string is an error.
+	 */
+	cmd.stdout_text = "{\"items\":[{\"n\":2}],\"name\":\"x\"}";
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n"
+		"stdout_json:\n"
+		"  path: items[0].n\n"
+		"  op: \">=\"\n"
+		"  value: 1\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n"
+		"stdout_json: \"items[4].n eq 1\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	node = eval_tree(
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n"
+		"stdout_json: \"name.extra eq 1\"\n",
+		&cmd, NULL, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "error");
+	g_assert_nonnull(strstr(
+		json_object_get_string_member(json_node_get_object(node), "error"),
+		"wrong type"));
+	json_node_unref(node);
 	g_free(cmd.argv0);
 	g_free(cmd.agent);
 }

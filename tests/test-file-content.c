@@ -51,7 +51,9 @@ wants_content(
 	return json_object_has_member(fields, "contains") ||
 	       json_object_has_member(fields, "matches") ||
 	       json_object_has_member(fields, "lines_matching") ||
-	       json_object_has_member(fields, "table");
+	       json_object_has_member(fields, "table") ||
+	       json_object_has_member(fields, "json_path") ||
+	       json_object_has_member(fields, "yaml_path");
 }
 
 /* The daemon's file query, narrowed to the read this suite cares about. */
@@ -777,6 +779,165 @@ test_disk_reads(void)
 	g_rmdir(workspace);
 }
 
+/*
+ * json_path and yaml_path are the stdout_json probe.  The file is a
+ * temp file.  A hit is true, a missing name is false, a step through
+ * a string is an error, and a file that does not parse is an error.
+ * The size bound is the same 1 MiB read the other content checks use.
+ */
+static void
+test_structured_probe(const gchar *field, const gchar *suffix)
+{
+	g_autofree gchar *workspace = make_workspace();
+	g_autofree gchar *name = g_strdup_printf("items.%s", suffix);
+	g_autofree gchar *path = g_build_filename(workspace, name, NULL);
+	g_autofree gchar *bad_name = g_strdup_printf("bad.%s", suffix);
+	g_autofree gchar *bad_path = g_build_filename(workspace, bad_name, NULL);
+	g_autofree gchar *big_name = g_strdup_printf("big.%s", suffix);
+	g_autofree gchar *big_path = g_build_filename(workspace, big_name, NULL);
+	g_autofree gchar *buf = NULL;
+	g_autofree gchar *yaml = NULL;
+	const gchar *good;
+	const gchar *malformed;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+
+	if (g_strcmp0(suffix, "json") == 0) {
+		good = "{\"items\":{\"length\":3},\"name\":\"x\"}\n";
+		malformed = "{\n";
+	} else {
+		good = "items:\n  length: 3\nname: x\n";
+		malformed = "items:\n\tlength: 1\n";
+	}
+
+	g_assert_true(g_file_set_contents(path, good, -1, &error));
+	g_assert_no_error(error);
+
+	yaml = g_strdup_printf(
+		"kind: file\n"
+		"path: %s\n"
+		"%s: \"items.length >= 1\"\n",
+		name, field);
+	node = eval_disk(yaml, workspace, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "true");
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_pointer(&yaml, g_free);
+
+	yaml = g_strdup_printf(
+		"kind: file\n"
+		"path: %s\n"
+		"%s: \"items.missing eq 1\"\n",
+		name, field);
+	node = eval_disk(yaml, workspace, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "false");
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_pointer(&yaml, g_free);
+
+	yaml = g_strdup_printf(
+		"kind: file\n"
+		"path: %s\n"
+		"%s: \"name.extra eq 1\"\n",
+		name, field);
+	node = eval_disk(yaml, workspace, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(error_of(node), "wrong type"));
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_pointer(&yaml, g_free);
+
+	g_assert_true(g_file_set_contents(bad_path, malformed, -1, &error));
+	g_assert_no_error(error);
+	yaml = g_strdup_printf(
+		"kind: file\n"
+		"path: %s\n"
+		"%s: \"items.length >= 1\"\n",
+		bad_name, field);
+	node = eval_disk(yaml, workspace, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_cmpstr(error_of(node), !=, "");
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_pointer(&yaml, g_free);
+
+	buf = g_malloc(CLAWT_FILE_CONTENT_MAX + 1);
+	memset(buf, 'a', CLAWT_FILE_CONTENT_MAX + 1);
+	g_assert_true(g_file_set_contents(
+		big_path, buf, (gssize)(CLAWT_FILE_CONTENT_MAX + 1), &error));
+	g_assert_no_error(error);
+	yaml = g_strdup_printf(
+		"kind: file\n"
+		"path: %s\n"
+		"%s: \"items.length >= 1\"\n",
+		big_name, field);
+	node = eval_disk(yaml, workspace, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(node), ==, "error");
+	g_assert_nonnull(strstr(error_of(node), "1 MiB"));
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_pointer(&yaml, g_free);
+
+	yaml = g_strdup_printf(
+		"kind: file\n"
+		"path: %s\n"
+		"%s: \"items[ eq 1\"\n",
+		name, field);
+	tree = clawt_condition_parse_yaml(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_condition_validate(tree, "when", &error));
+	g_assert_nonnull(strstr(error->message, field));
+	g_assert_nonnull(strstr(error->message, "dotted path"));
+	g_clear_error(&error);
+	g_clear_pointer(&tree, clawt_condition_unref);
+	g_clear_pointer(&yaml, g_free);
+
+	if (g_strcmp0(field, "json_path") == 0) {
+		yaml = g_strdup(
+			"kind: file\n"
+			"path: items.json\n"
+			"json_path:\n"
+			"  path: items.length\n"
+			"  op: \">=\"\n"
+			"  value: 1\n");
+		node = eval_disk(yaml, workspace, &error);
+		g_assert_no_error(error);
+		g_assert_cmpstr(result_of(node), ==, "true");
+		g_clear_pointer(&node, json_node_unref);
+		g_clear_pointer(&yaml, g_free);
+
+		yaml = g_strdup(
+			"kind: file\n"
+			"path: items.json\n"
+			"json_path: \"items.length >= 1\"\n"
+			"yaml_path: \"items.length >= 1\"\n");
+		tree = clawt_condition_parse_yaml(yaml, &error);
+		g_assert_no_error(error);
+		g_assert_false(clawt_condition_validate(tree, "when", &error));
+		g_assert_nonnull(strstr(error->message, "yaml_path"));
+		g_clear_error(&error);
+		g_clear_pointer(&tree, clawt_condition_unref);
+	}
+
+	g_unlink(path);
+	g_unlink(bad_path);
+	g_unlink(big_path);
+	g_rmdir(workspace);
+}
+
+static void
+test_json_path(void)
+{
+	test_structured_probe("json_path", "json");
+}
+
+static void
+test_yaml_path(void)
+{
+	test_structured_probe("yaml_path", "yaml");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -792,6 +953,8 @@ main(int argc, char **argv)
 	g_test_add_func("/file-content/match-limit", test_a_match_limit_is_an_error);
 	g_test_add_func("/file-content/cancelled", test_a_cancelled_match_is_an_error);
 	g_test_add_func("/file-content/disk", test_disk_reads);
+	g_test_add_func("/file-content/json-path", test_json_path);
+	g_test_add_func("/file-content/yaml-path", test_yaml_path);
 
 	return g_test_run();
 }

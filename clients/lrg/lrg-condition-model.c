@@ -100,6 +100,10 @@ static const ClawtLrgCondField file_fields[] = {
 	  "A regex. Count and count op count the lines."),
 	F("table", "Table", CLAWT_LRG_CF_CHOICE, "org,markdown,csv",
 	  "Count and count op count data rows of the first table."),
+	F("json_path", "JSON path", CLAWT_LRG_CF_STRING, NULL,
+	  "path op value, as stdout_json. For example items.length >= 1."),
+	F("yaml_path", "YAML path", CLAWT_LRG_CF_STRING, NULL,
+	  "The same probe, read as YAML. Not with JSON path."),
 	{ NULL, NULL, 0, NULL, NULL }
 };
 

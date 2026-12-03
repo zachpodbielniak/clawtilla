@@ -1032,7 +1032,9 @@ file_content_wanted(
 	return json_object_has_member(fields, "contains") ||
 	       json_object_has_member(fields, "matches") ||
 	       json_object_has_member(fields, "lines_matching") ||
-	       json_object_has_member(fields, "table");
+	       json_object_has_member(fields, "table") ||
+	       json_object_has_member(fields, "json_path") ||
+	       json_object_has_member(fields, "yaml_path");
 }
 
 static JsonObject *

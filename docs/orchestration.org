@@ -2121,7 +2121,7 @@ Every client draws a note as one compact row with the kind's icon (=clawt_change
 | ~kind~ | Condition | Looked at every |
 |--------+-----------+-----------------|
 | ~url~ | ~url~ answers ~status~ (any 2xx when left out) and, with ~contains~, the body contains that text, ignoring case | 60 s, backing off to 15 min while it does not answer |
-| ~file~ | ~path~ (relative to the agent's workspace) exists, or with ~changed: true~ its size or modification time differs from when the wait was set. With ~contains~, ~ignore_case~, ~matches~, ~lines_matching~ or ~table~ it is the file condition leaf (same fields, same 1 MiB UTF-8 read), stored as a condition wait; the kind the agent said stays ~file~ | 15 s; 60 s once it is a content check |
+| ~file~ | ~path~ (relative to the agent's workspace) exists, or with ~changed: true~ its size or modification time differs from when the wait was set. With ~contains~, ~ignore_case~, ~matches~, ~lines_matching~, ~table~, ~json_path~ or ~yaml_path~ it is the file condition leaf (same fields, same 1 MiB UTF-8 read), stored as a condition wait; the kind the agent said stays ~file~ | 15 s; 60 s once it is a content check |
 | ~task~ | ~task_id~ -- one the agent delegated or was given -- settles, however it settles | 15 s |
 | ~computer~ | the agent's computer runs ~true~ and it exits 0 | 60 s |
 | ~command~ | ~command~, run on the agent's computer through ~clawt_computer_exec_async()~ without a shell, exits with ~exit_status~ (default 0) | 60 s |

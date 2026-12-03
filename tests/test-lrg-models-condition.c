@@ -385,6 +385,8 @@ test_file_content_round_trip(void)
 	ClawtLrgCondNode *text;
 	ClawtLrgCondNode *lines;
 	ClawtLrgCondNode *table;
+	ClawtLrgCondNode *json_path;
+	ClawtLrgCondNode *yaml_path;
 	ClawtLrgCondForm form;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) payload = NULL;
@@ -402,6 +404,8 @@ test_file_content_round_trip(void)
 	g_autofree gchar *count = NULL;
 	g_autofree gchar *op = NULL;
 	g_autofree gchar *kind = NULL;
+	g_autofree gchar *json_probe = NULL;
+	g_autofree gchar *yaml_probe = NULL;
 	g_autofree gchar *y_contains = NULL;
 	g_autofree gchar *y_ignore = NULL;
 	g_autofree gchar *y_matches = NULL;
@@ -409,6 +413,8 @@ test_file_content_round_trip(void)
 	g_autofree gchar *y_count = NULL;
 	g_autofree gchar *y_op = NULL;
 	g_autofree gchar *y_kind = NULL;
+	g_autofree gchar *y_json = NULL;
+	g_autofree gchar *y_yaml = NULL;
 	JsonNode *tree;
 
 	text = file_leaf(when, "notes.org");
@@ -423,6 +429,10 @@ test_file_content_round_trip(void)
 	set_named(table, "table", "markdown");
 	set_named(table, "count", "1");
 	set_named(table, "count_op", "gte");
+	json_path = file_leaf(when, "items.json");
+	set_named(json_path, "json_path", "items.length >= 1");
+	yaml_path = file_leaf(when, "items.yaml");
+	set_named(yaml_path, "yaml_path", "items.length gte 1");
 
 	model = clawt_lrg_condition_to_json(when);
 	back = clawt_lrg_condition_from_json(model);
@@ -434,6 +444,8 @@ test_file_content_round_trip(void)
 	count = field_of(g_ptr_array_index(back->children, 1), "count");
 	op = field_of(g_ptr_array_index(back->children, 1), "count_op");
 	kind = field_of(g_ptr_array_index(back->children, 2), "table");
+	json_probe = field_of(g_ptr_array_index(back->children, 3), "json_path");
+	yaml_probe = field_of(g_ptr_array_index(back->children, 4), "yaml_path");
 	g_assert_cmpstr(contains, ==, "Ship");
 	g_assert_cmpstr(ignore, ==, "true");
 	g_assert_cmpstr(matches, ==, "^ok");
@@ -441,6 +453,8 @@ test_file_content_round_trip(void)
 	g_assert_cmpstr(count, ==, "2");
 	g_assert_cmpstr(op, ==, "eq");
 	g_assert_cmpstr(kind, ==, "markdown");
+	g_assert_cmpstr(json_probe, ==, "items.length >= 1");
+	g_assert_cmpstr(yaml_probe, ==, "items.length gte 1");
 
 	form = sample_form(when);
 	payload = clawt_lrg_condition_payload(&form, &error);
@@ -454,6 +468,8 @@ test_file_content_round_trip(void)
 	g_assert_nonnull(strstr(yaml, "matches:"));
 	g_assert_nonnull(strstr(yaml, "lines_matching:"));
 	g_assert_nonnull(strstr(yaml, "table:"));
+	g_assert_nonnull(strstr(yaml, "json_path:"));
+	g_assert_nonnull(strstr(yaml, "yaml_path:"));
 	again = clawt_lrg_condition_document_from_yaml(yaml, &error);
 	g_assert_no_error(error);
 	tree = json_object_get_member(json_node_get_object(again), "when");
@@ -473,6 +489,8 @@ test_file_content_round_trip(void)
 	y_count = field_of(g_ptr_array_index(from_yaml->children, 1), "count");
 	y_op = field_of(g_ptr_array_index(from_yaml->children, 1), "count_op");
 	y_kind = field_of(g_ptr_array_index(from_yaml->children, 2), "table");
+	y_json = field_of(g_ptr_array_index(from_yaml->children, 3), "json_path");
+	y_yaml = field_of(g_ptr_array_index(from_yaml->children, 4), "yaml_path");
 	g_assert_cmpstr(y_contains, ==, "Ship");
 	g_assert_cmpstr(y_ignore, ==, "true");
 	g_assert_cmpstr(y_matches, ==, "^ok");
@@ -480,6 +498,8 @@ test_file_content_round_trip(void)
 	g_assert_cmpstr(y_count, ==, "2");
 	g_assert_cmpstr(y_op, ==, "eq");
 	g_assert_cmpstr(y_kind, ==, "markdown");
+	g_assert_cmpstr(y_json, ==, "items.length >= 1");
+	g_assert_cmpstr(y_yaml, ==, "items.length gte 1");
 }
 
 static void
