@@ -1080,6 +1080,144 @@ test_unknown_channel_room_is_served(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Owners for rooms nothing has made: a fresh daemon with the
+ * configuration loaded is what a turn redelivered straight after a
+ * restart finds.
+ */
+static const gchar OWNED_ROOMS[] =
+    "routines:\n"
+    "  - id: alpha-brief\n"
+    "    agent: alpha\n"
+    "    instructions: \"Brief.\"\n"
+    "    isolate: true\n"
+    "    every: 1h\n"
+    "triggers:\n"
+    "  - id: alpha-hook\n"
+    "    agent: alpha\n"
+    "    isolate: true\n"
+    "    instructions: 'Go'\n"
+    "  - id: shared-hook\n"
+    "    agent: beta\n"
+    "    agents: [alpha]\n"
+    "    isolate: true\n"
+    "    instructions: 'Go'\n";
+
+static const gchar *const alphas_rooms[] = {
+    "routine:alpha-brief", "trigger:alpha-hook",
+    "trigger:shared-hook:alpha", "inbox:alpha:work"
+};
+
+#define SCRATCH_ID "skill-test-0000beef"
+
+/* The skill under test, in the library before the daemon reads it. */
+static void
+write_tidy_skill(Fixture *fixture)
+{
+    g_autofree gchar *dir = g_build_filename(fixture->dir, "skills", "tidy",
+                                             NULL);
+    g_autofree gchar *file = g_build_filename(dir, "SKILL.md", NULL);
+
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(
+        file, "---\nname: tidy\ndescription: Tidy up\n---\n\nTidy.\n",
+        -1, NULL));
+}
+
+/* A scratch agent testing the skill `tidy`, made as a test run makes one. */
+static void
+start_scratch(Fixture *fixture)
+{
+    g_autofree gchar *workspace = g_build_filename(fixture->dir, "scratch",
+                                                   NULL);
+    g_autoptr(GError) error = NULL;
+
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    g_assert_nonnull(clawt_config_add_scratch_agent(
+        clawt_daemon_get_config(fixture->daemon), SCRATCH_ID, "beta",
+        "tidy", workspace, &error));
+    g_assert_no_error(error);
+    clawt_agent_manager_load(clawt_daemon_get_agents(fixture->daemon), NULL);
+    g_assert_true(clawt_daemon_start_agent(fixture->daemon, SCRATCH_ID,
+                                           &error));
+    g_assert_no_error(error);
+}
+
+/* @agent_id's socket names @room, which the daemon has not made. */
+static void
+ask_as(Fixture *fixture, const gchar *agent_id, const gchar *room,
+       gboolean served)
+{
+    g_autofree gchar *path = agent_socket(fixture, agent_id);
+    g_autofree gchar *token = agent_token(fixture, agent_id);
+    g_autoptr(ClawtClient) client = connect_to(path);
+
+    g_assert_null(clawt_room_manager_get(
+        clawt_daemon_get_rooms(fixture->daemon), room));
+    ask_in_room(client, token, room, served);
+}
+
+/* An agent's own not-yet-made rooms are served to it. */
+static void
+test_own_unmade_rooms_are_served(void)
+{
+    Fixture fixture = { 0 };
+    guint i;
+
+    fixture.extra = OWNED_ROOMS;
+    fixture_setup(&fixture);
+    write_tidy_skill(&fixture);
+    start_fleet(&fixture);
+    start_scratch(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(alphas_rooms); i++)
+        ask_as(&fixture, "alpha", alphas_rooms[i], TRUE);
+
+    ask_as(&fixture, "beta", "trigger:shared-hook", TRUE);
+    ask_as(&fixture, SCRATCH_ID, "skill-test:tidy", TRUE);
+
+    fixture_teardown(&fixture);
+}
+
+/* The same ids are refused to everybody else. */
+static void
+test_anothers_unmade_rooms_are_refused(void)
+{
+    Fixture fixture = { 0 };
+    guint i;
+
+    fixture.extra = OWNED_ROOMS;
+    fixture_setup(&fixture);
+    write_tidy_skill(&fixture);
+    start_fleet(&fixture);
+    start_scratch(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(alphas_rooms); i++)
+        ask_as(&fixture, "beta", alphas_rooms[i], FALSE);
+
+    ask_as(&fixture, "alpha", "trigger:shared-hook", FALSE);
+    ask_as(&fixture, "alpha", "skill-test:tidy", FALSE);
+    ask_as(&fixture, "beta", "skill-test:tidy", FALSE);
+    ask_as(&fixture, SCRATCH_ID, "skill-test:other", FALSE);
+
+    fixture_teardown(&fixture);
+}
+
+/* A linked fleet's rooms are the daemon's to make as well. */
+static void
+test_unknown_federation_room_is_refused(void)
+{
+    Fixture fixture = { 0 };
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+
+    ask_as(&fixture, "alpha", "fed:peer:beta:remote", FALSE);
+    ask_as(&fixture, "alpha", "fedroom:peer:ops", FALSE);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1100,6 +1238,12 @@ main(int argc, char *argv[])
     g_test_add_func("/agent-socket/lifecycle", test_socket_lifecycle);
     g_test_add_func("/agent-socket/unknown-derived-room-is-refused",
                     test_unknown_derived_room_is_refused);
+    g_test_add_func("/agent-socket/own-unmade-rooms-are-served",
+                    test_own_unmade_rooms_are_served);
+    g_test_add_func("/agent-socket/anothers-unmade-rooms-are-refused",
+                    test_anothers_unmade_rooms_are_refused);
+    g_test_add_func("/agent-socket/unknown-federation-room-is-refused",
+                    test_unknown_federation_room_is_refused);
     g_test_add_func("/agent-socket/unknown-channel-room-is-served",
                     test_unknown_channel_room_is_served);
     g_test_add_func("/agent-socket/routine-list-when",

@@ -93,8 +93,8 @@ typedef struct {
  *   (agent_may_name_room(), VENTURE #75): tool.rpc, policy.check,
  *   connector.result_trimmed, connector.app and decision.list all take
  *   one, and none of them may reach into somebody else's conversation.
- *   Nor may one name a derived room the daemon has not made yet
- *   (room_id_is_derived(), VENTURE #87).
+ *   Nor may one name a derived room the daemon has not made yet, unless
+ *   it would be the agent's own (derived_room_is_agents(), VENTURE #87).
  *
  * Refused although they read, because a reply can carry a secret or
  * another agent's private data (docs/security.org, "The agent socket"):
@@ -241,7 +241,7 @@ agent_holds_connector(ClawtDaemon *self, const gchar *agent_id,
  */
 static const gchar *const derived_room_prefixes[] = {
     "dm:", "routine:", "trigger:", "task:", "inbox:", "skill-test:",
-    "incidents:"
+    "incidents:", "fed:", "fedroom:"
 };
 
 /*
@@ -261,6 +261,87 @@ room_id_is_derived(const gchar *room_id)
 }
 
 /*
+ * Whether the derived id @room_id, for a room the daemon does not have,
+ * is one it would make for @agent_id itself.
+ *
+ * Routine, trigger and inbox rooms are made on first use and not again
+ * at start, so a turn redelivered after a restart names a room that is
+ * not there yet.  Its owner is in the configuration or the id, so that
+ * is asked rather than the room being made early: a room made at start
+ * keeps its members, and a routine moved to another agent before its
+ * first run would still be delivering to the old one.
+ *
+ * - routine:<id>          the routine's `agent`
+ * - trigger:<id>          the trigger's first recipient
+ * - trigger:<id>:<agent>  that agent, one of the other recipients
+ * - inbox:<agent>:<label> that agent
+ * - skill-test:<skill>    a scratch agent testing that skill, the only
+ *                         kind of agent such a room is made for
+ */
+static gboolean
+derived_room_is_agents(
+    ClawtDaemon *self,
+    const gchar *agent_id,
+    const gchar *room_id
+){
+    g_auto(GStrv) parts = g_strsplit(room_id, ":", 3);
+    guint n_parts = g_strv_length(parts);
+
+    if (n_parts < 2)
+        return FALSE;
+
+    if (g_strcmp0(parts[0], "routine") == 0) {
+        ClawtRoutine *routine = clawt_config_get_routine(self->config,
+                                                         parts[1]);
+
+        return n_parts == 2 && routine != NULL &&
+               g_strcmp0(clawt_routine_get_string(routine, "agent"),
+                         agent_id) == 0;
+    }
+
+    if (g_strcmp0(parts[0], "trigger") == 0) {
+        ClawtTrigger *trigger = clawt_config_get_trigger(self->config,
+                                                         parts[1]);
+        g_auto(GStrv) recipients = NULL;
+
+        if (trigger == NULL)
+            return FALSE;
+
+        recipients = clawt_trigger_get_recipients(trigger);
+
+        if (recipients[0] == NULL)
+            return FALSE;
+
+        if (n_parts == 2)
+            return g_strcmp0(recipients[0], agent_id) == 0;
+
+        return g_strcmp0(parts[2], agent_id) == 0 &&
+               g_strcmp0(recipients[0], agent_id) != 0 &&
+               g_strv_contains((const gchar *const *)recipients, agent_id);
+    }
+
+    if (g_strcmp0(parts[0], "inbox") == 0)
+        return n_parts == 3 && g_strcmp0(parts[1], agent_id) == 0 &&
+               *parts[2] != '\0';
+
+    if (g_strcmp0(parts[0], "skill-test") == 0) {
+        ClawtAgentConfig *agent = clawt_config_get_agent(self->config,
+                                                         agent_id);
+        g_auto(GStrv) skills = NULL;
+
+        if (n_parts != 2 || agent == NULL ||
+            !clawt_agent_config_is_scratch(agent))
+            return FALSE;
+
+        skills = clawt_agent_config_get_string_list(agent, "skills");
+
+        return skills != NULL && g_strcmp0(skills[0], parts[1]) == 0;
+    }
+
+    return FALSE;
+}
+
+/*
  * Whether a request on @agent_id's socket may name the room in @payload
  * (VENTURE #75).  The one room rule, for every verb in agent_verbs[]:
  *
@@ -271,9 +352,11 @@ room_id_is_derived(const gchar *room_id)
  *   another agent's room was acting in a conversation the agent is not
  *   in -- and choosing whose read-only status applied.
  * - a room the daemon does not have, with a derived id
- *   (room_id_is_derived()): refused for every verb.  Naming it would
- *   plant it on a task or a wait, and the daemon's notices would follow
- *   it into the room once somebody else's work made it (VENTURE #87).
+ *   (room_id_is_derived()): refused, unless it is an act and the room
+ *   would be the agent's own (derived_room_is_agents()).  Naming
+ *   another's would plant it on a task or a wait, and what follows the
+ *   id would reach the room once somebody else's work made it
+ *   (VENTURE #87).
  * - any other room the daemon does not have: served for an act, refused
  *   for a read.  An act may come from a turn on one of the agent's own
  *   channels, whose rooms live in libreclaw rather than here, and there
@@ -334,7 +417,9 @@ agent_may_name_room(ClawtDaemon      *self,
         return FALSE;
     }
 
-    if (verb->effect == AGENT_VERB_ACT && !room_id_is_derived(room_id))
+    if (verb->effect == AGENT_VERB_ACT &&
+        (!room_id_is_derived(room_id) ||
+         derived_room_is_agents(self, agent_id, room_id)))
         return TRUE;
 
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
