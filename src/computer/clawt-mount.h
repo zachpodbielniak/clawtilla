@@ -371,8 +371,8 @@ void clawt_mount_use_config_sockets(ClawtConfig *config);
  *
  * Whether @path is, or contains, the operator socket's directory, the
  * agent-sockets directory, the link socket's directory, one of those
- * socket files, the display directory, the VM state directory, or
- * libvirt's session qemu directory.
+ * socket files, the display directory, the VM state directory,
+ * libvirt's session qemu directory, or its runtime qemu directory.
  *
  * The display directory is the parent of clawt_config_display_dir()
  * (`<daemon.state_dir>/displays`). Each desktop's VNC password is a
@@ -385,12 +385,16 @@ void clawt_mount_use_config_sockets(ClawtConfig *config);
  * file under. libvirt's session qemu directory is where
  * `qemu:///session` writes the domain XML, `passwd=` included:
  * `$XDG_CONFIG_HOME/libvirt/qemu` when that variable is an absolute
- * path, and `g_get_user_config_dir()/libvirt/qemu` otherwise. A mount
- * of either directory, of any ancestor of it, or of a path inside it
- * is refused, and the error names VNC passwords. Both are
+ * path, and `g_get_user_config_dir()/libvirt/qemu` otherwise. Its
+ * runtime qemu directory holds each running domain's status XML,
+ * `passwd=` included: `$XDG_RUNTIME_DIR/libvirt/qemu` when that
+ * variable is an absolute path, and
+ * `g_get_user_runtime_dir()/libvirt/qemu` otherwise. A mount of any of
+ * these three directories, of any ancestor of one, or of a path inside
+ * one is refused, and the error names VNC passwords. All are
  * canonicalised on every call, not remembered at daemon start. A
- * sibling of either directory is not a match. Neither path is read
- * from @config.
+ * sibling of one is not a match. None of the paths is read from
+ * @config.
  *
  * The path is canonicalised first: realpath() where something exists,
  * the missing tail reattached, then `.` and `..` and trailing slashes

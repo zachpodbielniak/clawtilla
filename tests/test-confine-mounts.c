@@ -17,7 +17,8 @@
  * VENTURE #124. The same refusal covers the VM state directory
  * ($XDG_DATA_HOME/clawtilla/vms) and libvirt's session qemu directory
  * ($XDG_CONFIG_HOME/libvirt/qemu). HOME and those two XDG dirs are a
- * temp tree set in main() before GLib caches them.
+ * temp tree set in main() before GLib caches them. libvirt's runtime
+ * directory ($XDG_RUNTIME_DIR/libvirt/qemu) is refused with them.
  *
  * The behavioral cases call only clawt_config_validate() and
  * clawt_agent_confine_build(), so they compile against the tree that
@@ -1607,6 +1608,80 @@ test_vm_vnc_password_dirs(void)
 	tree_teardown(&tree);
 }
 
+/*
+ * VENTURE #124 follow-up. libvirt's session daemon writes each running
+ * domain's status XML, passwd= included, under
+ * $XDG_RUNTIME_DIR/libvirt/qemu/run. The qemu directory, a path inside
+ * it, its parent libvirt/ and a symlink to that parent are refused. A
+ * sibling of libvirt/ is not. The path is read on every call, so a
+ * runtime directory named after the first check is refused too.
+ *
+ * Fails on 9c835487, which accepts all of these.
+ */
+static void
+test_libvirt_runtime_dir(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *libvirt = NULL;
+	g_autofree gchar *qemu = NULL;
+	g_autofree gchar *run = NULL;
+	g_autofree gchar *status = NULL;
+	g_autofree gchar *sibling = NULL;
+	g_autofree gchar *link = NULL;
+	g_autofree gchar *later = NULL;
+	g_autofree gchar *later_qemu = NULL;
+
+	g_assert_nonnull(xdg_stand_in);
+	g_assert_cmpstr(g_get_user_runtime_dir(), ==, xdg_stand_in);
+
+	libvirt = g_build_filename(xdg_stand_in, "libvirt", NULL);
+	qemu = g_build_filename(libvirt, "qemu", NULL);
+	run = g_build_filename(qemu, "run", NULL);
+	status = g_build_filename(run, "boxed.xml", NULL);
+	sibling = g_build_filename(xdg_stand_in, "not-libvirt", NULL);
+	link = g_build_filename(xdg_home, "link-to-libvirt", NULL);
+
+	g_assert_cmpint(g_mkdir_with_parents(run, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(sibling, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(status, "secret", -1, NULL));
+	g_assert_cmpint(symlink(libvirt, link), ==, 0);
+
+	g_assert_true(clawt_mount_exposes_sockets(run, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(status, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(qemu, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(libvirt, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(link, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_false(clawt_mount_exposes_sockets(sibling, NULL, &error));
+	g_assert_no_error(error);
+
+	later = g_build_filename(xdg_home, "later-run", NULL);
+	later_qemu = g_build_filename(later, "libvirt", "qemu", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(later_qemu, 0700), ==, 0);
+	g_setenv("XDG_RUNTIME_DIR", later, TRUE);
+
+	g_assert_true(clawt_mount_exposes_sockets(later_qemu, NULL, &error));
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_setenv("XDG_RUNTIME_DIR", xdg_stand_in, TRUE);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1668,6 +1743,8 @@ main(int argc, char *argv[])
 	                test_display_default_agrees_with_no_fleet);
 	g_test_add_func("/confine-mounts/vm-vnc-passwords",
 	                test_vm_vnc_password_dirs);
+	g_test_add_func("/confine-mounts/libvirt-runtime-dir",
+	                test_libvirt_runtime_dir);
 	g_test_add_func("/confine-mounts/helper-paths", test_helper_paths);
 	g_test_add_func("/confine-mounts/helper-list",
 	                test_helper_skips_volume_and_refuses_bind);

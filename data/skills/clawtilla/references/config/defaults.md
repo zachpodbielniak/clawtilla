@@ -200,9 +200,10 @@ would show every password. A path inside the display directory is
 refused too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms,
 where each guest's vnc-password file is kept) and libvirt's session
 qemu directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that
-carries the VNC password) are refused the same way: the directory,
-anything inside it, and any ancestor. A sibling of the socket
-directory is fine, and so is a
+carries the VNC password) are refused the same way, and so is its
+runtime directory ($XDG_RUNTIME_DIR/libvirt/qemu, the status XML of
+running guests): the directory, anything inside it, and any
+ancestor. A sibling of the socket directory is fine, and so is a
 directory under it that does not hold the sockets. Teams have no
 mounts list; teams.computer is container limits only.
 

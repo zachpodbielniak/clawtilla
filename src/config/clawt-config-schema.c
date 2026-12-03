@@ -450,9 +450,10 @@ static const ClawtSchemaEntry schema[] = {
   "refused too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms,\n"
   "where each guest's vnc-password file is kept) and libvirt's session\n"
   "qemu directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that\n"
-  "carries the VNC password) are refused the same way: the directory,\n"
-  "anything inside it, and any ancestor. A sibling of the socket\n"
-  "directory is fine, and so is a\n"
+  "carries the VNC password) are refused the same way, and so is its\n"
+  "runtime directory ($XDG_RUNTIME_DIR/libvirt/qemu, the status XML of\n"
+  "running guests): the directory, anything inside it, and any\n"
+  "ancestor. A sibling of the socket directory is fine, and so is a\n"
   "directory under it that does not hold the sockets. Teams have no\n"
   "mounts list; teams.computer is container limits only.",
   "0.1.0" },
@@ -4457,8 +4458,9 @@ static const ClawtSchemaEntry schema[] = {
   "too. The VM state directory ($XDG_DATA_HOME/clawtilla/vms, where each\n"
   "guest's vnc-password file is kept) and libvirt's session qemu\n"
   "directory ($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that carries\n"
-  "the VNC password) are refused the same way: the directory, anything\n"
-  "inside it, and any ancestor.", "0.14.0" },
+  "the VNC password) are refused the same way, and so is its runtime\n"
+  "directory ($XDG_RUNTIME_DIR/libvirt/qemu, the status XML of running\n"
+  "guests): the directory, anything inside it, and any ancestor.", "0.14.0" },
 
 { "agents.runtime.network", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "open", clawt_runtime_network_get_type,
@@ -4720,8 +4722,9 @@ static const ClawtSchemaEntry schema[] = {
   "directory ($XDG_DATA_HOME/clawtilla/vms, where each guest's\n"
   "vnc-password file is kept) and libvirt's session qemu directory\n"
   "($XDG_CONFIG_HOME/libvirt/qemu, the domain XML that carries the VNC\n"
-  "password) are refused the same way: the directory, anything inside\n"
-  "it, and any ancestor. A sibling of the\n"
+  "password) are refused the same way, and so is its runtime directory\n"
+  "($XDG_RUNTIME_DIR/libvirt/qemu, the status XML of running guests):\n"
+  "the directory, anything inside it, and any ancestor. A sibling of the\n"
   "socket directory is fine, and so is a directory under it that does not\n"
   "hold the sockets.", "0.1.0" },
 

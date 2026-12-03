@@ -282,7 +282,9 @@ ancestor of it or any path inside it: each desktop's VNC password lives
 there.  The VM state directory (~$XDG_DATA_HOME/clawtilla/vms~, where
 each guest's ~vnc-password~ file is kept) and libvirt's session qemu
 directory (~$XDG_CONFIG_HOME/libvirt/qemu~, the domain XML that carries
-the VNC password) are refused the same way: the directory, anything
+the VNC password) are refused the same way, and so is its runtime
+directory (~$XDG_RUNTIME_DIR/libvirt/qemu~, where the status XML of
+each running guest carries the same password): the directory, anything
 inside it, and any ancestor.  The error names ~defaults.mounts[N]~ or
 the agent's own mount.
 There is no mounts list on a team.

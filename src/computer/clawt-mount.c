@@ -1153,6 +1153,27 @@ libvirt_qemu_config_dir_raw(void)
                             NULL);
 }
 
+/*
+ * Where qemu:///session keeps each running domain's status XML,
+ * passwd= included, in run/<domain>.xml.
+ *
+ * libvirt's session daemon puts it under libvirt/qemu in the user
+ * runtime directory: $XDG_RUNTIME_DIR when that is an absolute path,
+ * and g_get_user_runtime_dir() otherwise. Read on every call, for the
+ * same VENTURE #116 reason as the config directory above.
+ */
+static gchar *
+libvirt_qemu_runtime_dir_raw(void)
+{
+    const gchar *xdg = g_getenv("XDG_RUNTIME_DIR");
+
+    if (xdg != NULL && g_path_is_absolute(xdg))
+        return g_build_filename(xdg, "libvirt", "qemu", NULL);
+
+    return g_build_filename(g_get_user_runtime_dir(), "libvirt", "qemu",
+                            NULL);
+}
+
 static void
 refuse_exposure(GError     **error,
                 const gchar *path,
@@ -1241,7 +1262,7 @@ clawt_mount_exposes_sockets(const gchar *path,
 
     /*
      * VM console passwords. The display directory above is one set of
-     * them; these two are the other. Worked out and canonicalised on
+     * them; these three are the other. Worked out and canonicalised on
      * every call, not from the guards remembered at daemon start, so a
      * symlink that replaces the directory afterwards is followed
      * (VENTURE #116). The directory itself, a path inside it, and any
@@ -1253,11 +1274,14 @@ clawt_mount_exposes_sockets(const gchar *path,
         g_autofree gchar *vm_canon = canonical_mount_path(vm_raw);
         g_autofree gchar *qemu_raw = libvirt_qemu_config_dir_raw();
         g_autofree gchar *qemu_canon = canonical_mount_path(qemu_raw);
-        const gchar *roots[2];
+        g_autofree gchar *run_raw = libvirt_qemu_runtime_dir_raw();
+        g_autofree gchar *run_canon = canonical_mount_path(run_raw);
+        const gchar *roots[3];
         guint r;
 
         roots[0] = vm_canon;
         roots[1] = qemu_canon;
+        roots[2] = run_canon;
 
         for (r = 0; r < G_N_ELEMENTS(roots); r++) {
             if (roots[r] == NULL)

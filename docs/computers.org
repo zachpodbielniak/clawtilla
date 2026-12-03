@@ -2779,7 +2779,8 @@ nest.
   a file there.  The VM state directory (~$XDG_DATA_HOME/clawtilla/vms~,
   each guest's ~vnc-password~) and libvirt's session qemu directory
   (~$XDG_CONFIG_HOME/libvirt/qemu~, the domain XML, ~passwd=~ included)
-  are refused the same way: the directory, a path inside it, and any
+  and its runtime directory (~$XDG_RUNTIME_DIR/libvirt/qemu~, the status
+  XML of running guests) are refused the same way: the directory, a path inside it, and any
   ancestor.  With ~daemon.state_dir~ unset that parent is
   =~/.clawtilla/displays=, which is also where a display computer with
   no fleet config is built.  The same refusal applies to
