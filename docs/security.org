@@ -398,7 +398,9 @@ A sibling of the socket directory is still mounted, and so is a
 directory under it that does not hold the sockets (~clients/~ beside
 ~agent-sockets/~, for example).  A path inside ~agent-sockets/~ is
 refused even when that directory is a symlink to a directory with
-another name.
+another name, and so are that target directory and every parent of it,
+wherever the link points and even when it was made after the daemon
+started.
 
 The same refusal covers the display directory: the parent of
 =clawt_config_display_dir()=, which is ~<daemon.state_dir>/displays=

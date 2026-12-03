@@ -1170,16 +1170,19 @@ clawt_mount_exposes_sockets(const gchar *path,
     }
 
     /*
-     * One file under agent-sockets/ is one agent's socket.  The
-     * directory itself was already matched above.  A sibling of that
-     * directory, such as clients/, is not under it and is left alone.
-     * The guard is the canonical path of <socket-dir>/agent-sockets,
-     * not the basename of wherever that path's symlink lands: a link
-     * to alien-socks still refuses every file under the target.
+     * One file under agent-sockets/ is one agent's socket.  A sibling
+     * of that directory, such as clients/, is not under it and is left
+     * alone.  The guard is the canonical path of
+     * <socket-dir>/agent-sockets, worked out on every call, not the
+     * basename of wherever that path's symlink lands: a link to
+     * alien-socks still refuses every file under the target.  The
+     * directory itself and its parents are refused here too, because
+     * the guards above may have been canonicalised at daemon start,
+     * before agent-sockets was replaced by a link (VENTURE #91).
      */
     if (agent_canon != NULL &&
-        g_strcmp0(canon, agent_canon) != 0 &&
-        clawt_path_is_within(canon, agent_canon)) {
+        (clawt_path_is_within(canon, agent_canon) ||
+         clawt_path_is_within(agent_canon, canon))) {
         refuse_exposure(error, path, agent_canon, FALSE);
         return TRUE;
     }

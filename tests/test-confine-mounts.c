@@ -715,6 +715,62 @@ test_symlinked_agent_sockets(void)
 	tree_teardown(&tree);
 }
 
+/*
+ * The daemon remembers its socket guards once, at start
+ * (clawt_mount_use_config_sockets()), and clawt_mount_validate() then
+ * asks with no config.  agent-sockets replaced afterwards by a link to a
+ * directory outside the socket directory: the target, a file under it
+ * and the target's parent are all refused, though the remembered guards
+ * were canonicalised before the link existed. A sibling of the socket
+ * directory that does not hold the target stays allowed.
+ *
+ * VENTURE #91, mongoose's check of the fix: the directory and its
+ * parents were only caught through the remembered guards.
+ */
+static void
+test_symlinked_agent_sockets_after_start(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *holder = NULL;
+	g_autofree gchar *alien = NULL;
+	g_autofree gchar *sock_alien = NULL;
+
+	tree_setup(&tree);
+
+	config = load_own_mount(&tree, tree.clients);
+	clawt_mount_use_config_sockets(config);
+
+	holder = g_build_filename(tree.base, "holder", NULL);
+	alien = g_build_filename(holder, "alien-socks", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(alien, 0700), ==, 0);
+	g_assert_cmpint(g_rmdir(tree.agent_sockets), ==, 0);
+	g_assert_cmpint(symlink(alien, tree.agent_sockets), ==, 0);
+
+	sock_alien = g_build_filename(alien, "x.sock", NULL);
+	g_assert_true(g_file_set_contents(sock_alien, "sock", 4, NULL));
+
+	g_assert_true(clawt_mount_exposes_sockets(alien, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(sock_alien, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(holder, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_clear_error(&error);
+
+	g_assert_false(clawt_mount_exposes_sockets(tree.sibling, NULL,
+	                                           &error));
+	g_assert_no_error(error);
+
+	clawt_mount_use_config_sockets(NULL);
+	tree_teardown(&tree);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -764,6 +820,8 @@ main(int argc, char *argv[])
 	                test_helper_skips_volume_and_refuses_bind);
 	g_test_add_func("/confine-mounts/symlinked-agent-sockets",
 	                test_symlinked_agent_sockets);
+	g_test_add_func("/confine-mounts/symlinked-agent-sockets-after-start",
+	                test_symlinked_agent_sockets_after_start);
 
 	rc = g_test_run();
 	g_free(xdg_stand_in);
