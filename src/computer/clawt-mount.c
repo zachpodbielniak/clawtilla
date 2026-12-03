@@ -343,6 +343,7 @@ static gchar **forbidden_sources;
  */
 static gchar **socket_dirs_from_daemon = NULL;
 static gchar *display_root_from_daemon = NULL;
+static gchar *agent_sockets_from_daemon = NULL;
 static gboolean socket_dirs_set = FALSE;
 
 void
@@ -953,6 +954,50 @@ display_root_for(ClawtConfig *config)
 }
 
 /*
+ * <socket-dir>/agent-sockets, before canonicalisation.  The name is
+ * fixed here.  Where a symlink lands is not: the child check compares
+ * canonical paths, so a link to a directory called something else is
+ * still the guard.
+ */
+static gchar *
+agent_sockets_beside(const gchar *daemon_socket)
+{
+    g_autofree gchar *socket_dir = NULL;
+
+    if (daemon_socket == NULL || daemon_socket[0] == '\0')
+        return NULL;
+
+    socket_dir = g_path_get_dirname(daemon_socket);
+    return g_build_filename(socket_dir, "agent-sockets", NULL);
+}
+
+/*
+ * The raw agent-sockets path for this check.  A remembered daemon
+ * keeps the path it was given; otherwise it is beside the default
+ * daemon socket.  Canonicalisation happens at the check, the same way
+ * the display root is handled, so a symlink is followed then.
+ */
+static gchar *
+agent_sockets_for(ClawtConfig *config)
+{
+    g_autofree gchar *daemon_socket = NULL;
+    g_autofree gchar *runtime = NULL;
+
+    if (config != NULL) {
+        daemon_socket = clawt_config_daemon_socket_path(config);
+        return agent_sockets_beside(daemon_socket);
+    }
+
+    if (socket_dirs_set)
+        return g_strdup(agent_sockets_from_daemon);
+
+    runtime = runtime_dir_fallback();
+    daemon_socket = g_build_filename(runtime, "clawtilla", "daemon.sock",
+                                     NULL);
+    return agent_sockets_beside(daemon_socket);
+}
+
+/*
  * The socket directories, the two socket files, and the display
  * directory.  The caller frees the array.  Entries that do not
  * canonicalise are left out.
@@ -1051,13 +1096,18 @@ socket_guards(ClawtConfig *config)
 void
 clawt_mount_use_config_sockets(ClawtConfig *config)
 {
+    g_autofree gchar *daemon_socket = NULL;
+
     g_clear_pointer(&socket_dirs_from_daemon, g_strfreev);
     g_clear_pointer(&display_root_from_daemon, g_free);
+    g_clear_pointer(&agent_sockets_from_daemon, g_free);
     socket_dirs_set = FALSE;
 
     if (config == NULL)
         return;
 
+    daemon_socket = clawt_config_daemon_socket_path(config);
+    agent_sockets_from_daemon = agent_sockets_beside(daemon_socket);
     display_root_from_daemon = display_root_from_helper(config);
     socket_dirs_from_daemon = socket_guards_for_config(config);
     socket_dirs_set = TRUE;
@@ -1090,6 +1140,8 @@ clawt_mount_exposes_sockets(const gchar *path,
     g_autofree gchar *canon = NULL;
     g_autofree gchar *display_raw = NULL;
     g_autofree gchar *display_canon = NULL;
+    g_autofree gchar *agent_raw = NULL;
+    g_autofree gchar *agent_canon = NULL;
     g_auto(GStrv) guards = NULL;
     guint i;
 
@@ -1103,6 +1155,8 @@ clawt_mount_exposes_sockets(const gchar *path,
 
     display_raw = display_root_for(config);
     display_canon = canonical_mount_path(display_raw);
+    agent_raw = agent_sockets_for(config);
+    agent_canon = canonical_mount_path(agent_raw);
     guards = socket_guards(config);
 
     for (i = 0; guards != NULL && guards[i] != NULL; i++) {
@@ -1119,20 +1173,14 @@ clawt_mount_exposes_sockets(const gchar *path,
      * One file under agent-sockets/ is one agent's socket.  The
      * directory itself was already matched above.  A sibling of that
      * directory, such as clients/, is not under it and is left alone.
-     * The guard is found by its suffix so a missing earlier entry
-     * cannot make some other directory play the part.
+     * The guard is the canonical path of <socket-dir>/agent-sockets,
+     * not the basename of wherever that path's symlink lands: a link
+     * to alien-socks still refuses every file under the target.
      */
-    for (i = 0; guards != NULL && guards[i] != NULL; i++) {
-        if (!g_str_has_suffix(guards[i], "/agent-sockets"))
-            continue;
-
-        if (g_strcmp0(canon, guards[i]) == 0)
-            break;
-
-        if (!clawt_path_is_within(canon, guards[i]))
-            break;
-
-        refuse_exposure(error, path, guards[i], FALSE);
+    if (agent_canon != NULL &&
+        g_strcmp0(canon, agent_canon) != 0 &&
+        clawt_path_is_within(canon, agent_canon)) {
+        refuse_exposure(error, path, agent_canon, FALSE);
         return TRUE;
     }
 

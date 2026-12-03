@@ -396,7 +396,9 @@ supposed to have, and the link socket, unless those files were bound
 again on top of it.  Refusal keeps that second stage out of every box.
 A sibling of the socket directory is still mounted, and so is a
 directory under it that does not hold the sockets (~clients/~ beside
-~agent-sockets/~, for example).
+~agent-sockets/~, for example).  A path inside ~agent-sockets/~ is
+refused even when that directory is a symlink to a directory with
+another name.
 
 The same refusal covers the display directory: the parent of
 =clawt_config_display_dir()=, which is ~<daemon.state_dir>/displays=

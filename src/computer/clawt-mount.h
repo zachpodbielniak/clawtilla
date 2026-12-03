@@ -384,7 +384,9 @@ void clawt_mount_use_config_sockets(ClawtConfig *config);
  * collapsed. A symlink is followed. A sibling of the socket directory,
  * and a directory under it that does not hold the sockets, is not a
  * match. A path inside `agent-sockets/` is: every name there is an
- * agent socket.
+ * agent socket. That directory is the canonical path of
+ * `<socket-dir>/agent-sockets`, so a symlink to a directory with a
+ * different basename still refuses every file under the target.
  *
  * @config %NULL uses the directories remembered by
  * clawt_mount_use_config_sockets(), or the default locations when none

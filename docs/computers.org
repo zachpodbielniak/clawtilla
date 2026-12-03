@@ -2795,7 +2795,10 @@ reads the configuration.
 A mount source is canonicalised before the socket check: ~realpath~
 where the path exists, the missing tail put back, then ~..~, ~.~ and a
 trailing slash collapsed.  A symlink is followed, so a link to
-~$XDG_RUNTIME_DIR~ is the same mount as the directory itself.
+~$XDG_RUNTIME_DIR~ is the same mount as the directory itself.  An
+~agent-sockets~ directory that is itself a symlink is handled the same
+way: a file under it is refused by canonical containment, even when the
+target's basename is not ~agent-sockets~.
 
 ** Shared with every agent
 
