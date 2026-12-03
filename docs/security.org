@@ -1063,8 +1063,8 @@ What is in the box:
 | ~<state_dir>/agents/<id>~ | writable | rendered config, sessions, usage database, link token |
 | the computer's mounts (sources) | in their declared mode | what the agent is told it can read |
 | the CLI's login directory | writable | OAuth tokens are refreshed in place |
-| the AI CLI, libreclaw, the ~.mcp.json~ programs | read-only | including a script's interpreter and an npm package's directory |
-| absolute paths in ~.mcp.json~ ~args~ | read-only | a token file, a config file |
+| the AI CLI, libreclaw, the ~.mcp.json~ programs | read-only | including a script's interpreter and an npm package's directory; one that shows a socket refuses the box (*The agent's own .mcp.json*) |
+| absolute paths in ~.mcp.json~ ~args~ | read-only | a token file, a config file; one that shows a socket refuses the box |
 | each granted connector's directory, =secrets.dir/connectors/<name>= | read-only | its relay runs in the box and reads the credential there; see *Connectors in a confined box* |
 | a granted connector's ~token_file~ named outside that directory | read-only, the file | a key somebody wrote by hand, a broker's key |
 | ~connectors.dir~, when the agent holds a connector | read-only | the catalogue the relay looks its provider up in |
@@ -1079,6 +1079,18 @@ What it does not do by itself: the network is left as ~runtime.network~ says -- 
 *The box owns ~TMPDIR~, ~HOME~ and every ~XDG_*~.*  An agent's ~env:~ replaces allowlisted names, so it could set ~TMPDIR~ to a host directory the box binds writable -- the exchange, a mount -- and every temporary file would land there, outlive the box and reach other agents. Inside a box (this one, and the ~confine: bwrap~ box ~clawtilla_computer_exec~ uses) those variables are dropped from whatever the agent set and replaced: ~TMPDIR=/tmp~, ~HOME~ the daemon's home, the XDG base directories the daemon's own, ~XDG_RUNTIME_DIR~ an empty 0700 directory at the daemon's spelling. An unconfined agent keeps what it set.
 
 *Never silently downgraded.*  ~runtime.confine: bwrap~ with ~runtime.type: embedded~ disables the agent at load, naming =defaults.confine= when that is where the request came from: an embedded agent is the daemon and has no process of its own to wrap. ~agent.set~ refuses the combination where it arrives, in either order. A missing ~bwrap~ is a ~SHADOW~ agent with the reason -- at load, and again at start in case bubblewrap was removed under a running daemon -- never an agent run unconfined. The clients show the same reason beside the setting.
+
+*** The agent's own .mcp.json
+
+The workspace is the box's root and the agent's to write, and the workspace writer rebuilds only the ~clawtilla~ and ~clawtilla-*~ servers: every other entry in ~mcpServers~ is kept as the agent left it, so the CLI can run servers the agent installed itself. The box builder binds each of those servers' ~command~ and every absolute ~args~ entry, because the CLI starts them inside the box. So what ~.mcp.json~ says is the agent's word, and the agent could write a server whose command, or an argument, was the socket directory, ~daemon.sock~, another agent's socket, or a symlink in its workspace to any of them. On the next start that path was bound read-only after the empty ~$XDG_RUNTIME_DIR~, and ~connect()~ works through a read-only bind of a socket: the operator socket, inside the box, from a file the agent wrote (VENTURE #90, after #72 and #77).
+
+Every bind the box builder makes now goes through one function, ~grant()~ in =clawt-agent-confine.c=, and it asks =clawt_mount_exposes_sockets()= first -- the same check a mount and =runtime.confine_paths= get, against the same list: the daemon socket's directory, ~agent-sockets/~ and anything in it, the link socket's directory and the display directory, any ancestor of those, and the sockets themselves. It asks of the path canonicalised, so a symlink is judged by where it points, and it asks before it looks whether the path exists, because a missing agent socket would be bound the start after it appears. For a server's command that is the name as written, what ~PATH~ finds, the file that resolves to, its npm package directory, and its ~#!~ interpreter and everything that resolves to in turn.
+
+One argument is let through: a path that is, canonically, exactly one of the sockets the daemon gives this agent. The servers the daemon itself writes -- ~clawtilla~, each ~clawtilla-*~ connector relay, the desktop tools -- carry ~--socket~ and the agent's own socket, and that file is bound into the box anyway, writable, as the table above says. Another agent's socket, ~daemon.sock~ and every directory are still refused.
+
+A hit refuses the box: the agent is not started, its error names the server, the argument and the directory it would have shown, and the error is ~CLAWT_ERROR_CONFINEMENT~. The server is not dropped and the agent is not run unconfined instead -- either would be a box that is not what its configuration and its ~.mcp.json~ say. The way out is to fix ~.mcp.json~ in the workspace, or the server's install.
+
+The only binds that skip the question are the ones the daemon computes itself and hands the builder (~grant_daemon_path()~): the two socket files it gives the agent on purpose, its link socket and its own agent socket, which are what the check guards; and the agent's state directory, ~<daemon.state_dir>/agents/<id>~, which sits inside the link socket's directory and never contains it. Neither comes from the workspace. The process runtime's own binds (the libreclaw binary it settled on, the relay, the display's X socket, the egress files) are made outside the builder from paths the daemon chose, not from anything the agent writes.
 
 *** Hard links through a bind
 

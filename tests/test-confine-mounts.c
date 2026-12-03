@@ -771,6 +771,381 @@ test_symlinked_agent_sockets_after_start(void)
 	tree_teardown(&tree);
 }
 
+/* ── VENTURE #90: servers the agent keeps in its own .mcp.json ─── */
+
+/*
+ * The workspace is the agent's own and writable, and the workspace
+ * writer keeps every server not named clawtilla* as it finds it. So
+ * whatever .mcp.json says is the agent's word, and the box builder binds
+ * each server's command and every absolute argument. One that names the
+ * socket directory, a socket, or a link to either must refuse the box.
+ *
+ * Every refused case below makes its target exist first. The unfixed
+ * tree binds an existing path and skips a missing one, so a missing
+ * target would pass there for the wrong reason.
+ */
+
+/* One agent with no mounts in @tree. */
+static ClawtConfig *
+load_plain(Tree *tree)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n",
+		tree->state, tree->daemon_socket, tree->workspace);
+	ClawtConfig *config = clawt_config_load_from_string(yaml, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(config);
+
+	return config;
+}
+
+/*
+ * The workspace's .mcp.json with the clawtilla server the writer makes
+ * and one server of the agent's own, "mine", run as @command with @arg
+ * as its only argument (none when %NULL).
+ */
+static void
+write_mcp(Tree *tree, const gchar *command, const gchar *arg)
+{
+	g_autofree gchar *path = g_build_filename(tree->workspace, ".mcp.json",
+	                                          NULL);
+	g_autofree gchar *args = arg != NULL
+		? g_strdup_printf("[\"%s\"]", arg) : g_strdup("[]");
+	g_autofree gchar *text = g_strdup_printf(
+		"{\"mcpServers\": {"
+		"\"clawtilla\": {\"command\": \"/usr/bin/true\", \"args\": []},"
+		"\"mine\": {\"command\": \"%s\", \"args\": %s}}}",
+		command, args);
+
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+/* A regular file standing in for a socket: the check is by path. */
+static gchar *
+stand_in(const gchar *dir, const gchar *name)
+{
+	gchar *path = g_build_filename(dir, name, NULL);
+
+	g_assert_true(g_file_set_contents(path, "", 0, NULL));
+	return path;
+}
+
+/*
+ * Builds the box for "boxed" with the .mcp.json already written. It
+ * must fail with CLAWT_ERROR_CONFINEMENT and name the server. On the
+ * unfixed tree it is built, and the test log says where in the argv
+ * @exposed (the canonical path a bind would name) is bound.
+ */
+static void
+assert_mcp_box_refused(Tree *tree, const gchar *exposed)
+{
+	g_autoptr(ClawtConfig) config = load_plain(tree);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	const gchar *argv[] = { "true", NULL };
+
+	sandbox = clawt_agent_confine_build(clawt_config_get_agent(config,
+	                                                           "boxed"),
+	                                    tree->state, NULL, NULL, NULL,
+	                                    &error);
+
+	if (sandbox != NULL) {
+		wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+		g_test_message("built; --ro-bind %s at %d", exposed,
+		               find_pair(wrapped, "--ro-bind", exposed));
+	}
+
+	g_assert_null(sandbox);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_assert_nonnull(strstr(error->message, "'mine'"));
+}
+
+/* (a) An argument that is the socket directory. */
+static void
+test_mcp_arg_socket_dir(void)
+{
+	Tree tree = { 0 };
+
+	tree_setup(&tree);
+	write_mcp(&tree, "/usr/bin/true", tree.socket_dir);
+	assert_mcp_box_refused(&tree, tree.socket_dir);
+	tree_teardown(&tree);
+}
+
+/*
+ * An argument that is an ancestor of the socket directory, the runtime
+ * directory itself, the way #77 was a mount of it.
+ */
+static void
+test_mcp_arg_runtime_dir(void)
+{
+	Tree tree = { 0 };
+
+	tree_setup(&tree);
+	write_mcp(&tree, "/usr/bin/true", tree.runtime);
+	assert_mcp_box_refused(&tree, tree.runtime);
+	tree_teardown(&tree);
+}
+
+/* (b) An argument that is a socket file: daemon.sock, an agent socket. */
+static void
+test_mcp_arg_socket_file(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *daemon_sock = NULL;
+
+	tree_setup(&tree);
+	daemon_sock = stand_in(tree.socket_dir, "daemon.sock");
+	write_mcp(&tree, "/usr/bin/true", daemon_sock);
+	assert_mcp_box_refused(&tree, daemon_sock);
+	tree_teardown(&tree);
+}
+
+static void
+test_mcp_arg_agent_socket(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *other = NULL;
+
+	tree_setup(&tree);
+	other = stand_in(tree.agent_sockets, "someone-else.sock");
+	write_mcp(&tree, "/usr/bin/true", other);
+	assert_mcp_box_refused(&tree, other);
+	tree_teardown(&tree);
+}
+
+/* (c) The command itself is the socket directory, or a socket file. */
+static void
+test_mcp_command_socket_dir(void)
+{
+	Tree tree = { 0 };
+
+	tree_setup(&tree);
+	write_mcp(&tree, tree.socket_dir, NULL);
+	assert_mcp_box_refused(&tree, tree.socket_dir);
+	tree_teardown(&tree);
+}
+
+static void
+test_mcp_command_socket_file(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *daemon_sock = NULL;
+
+	tree_setup(&tree);
+	daemon_sock = stand_in(tree.socket_dir, "daemon.sock");
+	write_mcp(&tree, daemon_sock, NULL);
+	assert_mcp_box_refused(&tree, daemon_sock);
+	tree_teardown(&tree);
+}
+
+/*
+ * (d) A symlink the agent made in its own workspace, pointing at the
+ * socket directory, given as the argument. The sandbox's predicate
+ * resolves the link outside the workspace, so the unfixed tree binds
+ * what it resolves to: the socket directory itself.
+ */
+static void
+test_mcp_arg_symlink_in_workspace(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *link = NULL;
+
+	tree_setup(&tree);
+	link = g_build_filename(tree.workspace, "harmless", NULL);
+	g_assert_cmpint(symlink(tree.socket_dir, link), ==, 0);
+	write_mcp(&tree, "/usr/bin/true", link);
+	assert_mcp_box_refused(&tree, tree.socket_dir);
+	tree_teardown(&tree);
+}
+
+/*
+ * The same, for the command: a link in the workspace named as the
+ * program, pointing at an agent socket.
+ */
+static void
+test_mcp_command_symlink_in_workspace(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *link = NULL;
+
+	tree_setup(&tree);
+	other = stand_in(tree.agent_sockets, "someone-else.sock");
+	link = g_build_filename(tree.workspace, "server", NULL);
+	g_assert_cmpint(symlink(other, link), ==, 0);
+	write_mcp(&tree, link, NULL);
+	assert_mcp_box_refused(&tree, other);
+	tree_teardown(&tree);
+}
+
+/*
+ * What grant_program() reaches on its own: a script outside the
+ * workspace whose #! names a file in agent-sockets/. The interpreter is
+ * bound as a program, so it is asked too.
+ */
+static void
+test_mcp_interpreter_is_a_socket(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *text = NULL;
+
+	tree_setup(&tree);
+	other = stand_in(tree.agent_sockets, "someone-else.sock");
+	g_assert_cmpint(g_chmod(other, 0700), ==, 0);
+	script = g_build_filename(tree.base, "server.sh", NULL);
+	text = g_strdup_printf("#!%s\n", other);
+	g_assert_true(g_file_set_contents(script, text, -1, NULL));
+	g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+	write_mcp(&tree, script, NULL);
+	assert_mcp_box_refused(&tree, other);
+	tree_teardown(&tree);
+}
+
+/*
+ * An agent socket that does not exist yet is refused all the same: it
+ * would be bound the start after it appears. The unfixed tree passes
+ * this case by skipping the missing path, so it guards the order of the
+ * checks in grant() rather than proving the hole.
+ */
+static void
+test_mcp_arg_missing_agent_socket(void)
+{
+	Tree tree = { 0 };
+	g_autofree gchar *later = NULL;
+
+	tree_setup(&tree);
+	later = g_build_filename(tree.agent_sockets, "later.sock", NULL);
+	write_mcp(&tree, "/usr/bin/true", later);
+	assert_mcp_box_refused(&tree, later);
+	tree_teardown(&tree);
+}
+
+/*
+ * (e) A server of the agent's own that names nothing of the daemon's
+ * still confines: its program and its file argument are bound, and the
+ * runtime directory's sibling is no reason to refuse.
+ */
+static void
+test_mcp_benign_server_confines(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	g_autofree gchar *program = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *argv[] = { "true", NULL };
+
+	tree_setup(&tree);
+	program = stand_in(tree.base, "my-server");
+	g_assert_cmpint(g_chmod(program, 0700), ==, 0);
+
+	path = g_build_filename(tree.workspace, ".mcp.json", NULL);
+	text = g_strdup_printf(
+		"{\"mcpServers\": {\"mine\": {\"command\": \"%s\", "
+		"\"args\": [\"--dir\", \"%s\"]}}}",
+		program, tree.sibling);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+
+	config = load_plain(&tree);
+	sandbox = clawt_agent_confine_build(clawt_config_get_agent(config,
+	                                                           "boxed"),
+	                                    tree.state, NULL, NULL, NULL,
+	                                    &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(sandbox);
+
+	wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", program), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.sibling), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.socket_dir), <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.runtime), <, 0);
+
+	tree_teardown(&tree);
+}
+
+/*
+ * The daemon's own servers name the agent's own socket after --socket.
+ * That exact path is in the sockets the daemon grants, so it is not a
+ * refusal: the box is built and binds it writable. Another agent's
+ * socket in the same .mcp.json is still refused. On the unfixed tree
+ * the first half passes and the second does not.
+ */
+static void
+test_mcp_own_socket_is_not_refused(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(ClawtSandbox) refused = NULL;
+	g_auto(GStrv) wrapped = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *sockets[2];
+	const gchar *argv[] = { "true", NULL };
+
+	tree_setup(&tree);
+	own = stand_in(tree.agent_sockets, "boxed.sock");
+	sockets[0] = own;
+	sockets[1] = NULL;
+
+	path = g_build_filename(tree.workspace, ".mcp.json", NULL);
+	text = g_strdup_printf(
+		"{\"mcpServers\": {\"clawtilla\": {\"command\": "
+		"\"/usr/bin/true\", \"args\": [\"--agent\", \"boxed\", "
+		"\"--socket\", \"%s\"]}}}",
+		own);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+
+	config = load_plain(&tree);
+	sandbox = clawt_agent_confine_build(clawt_config_get_agent(config,
+	                                                           "boxed"),
+	                                    tree.state, NULL, sockets, NULL,
+	                                    &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(sandbox);
+
+	wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+	g_assert_cmpint(find_pair(wrapped, "--bind", own), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.agent_sockets),
+	                <, 0);
+
+	/* Another agent's socket beside it is not the agent's own. */
+	other = stand_in(tree.agent_sockets, "someone-else.sock");
+	g_free(text);
+	text = g_strdup_printf(
+		"{\"mcpServers\": {\"mine\": {\"command\": "
+		"\"/usr/bin/true\", \"args\": [\"%s\", \"%s\"]}}}",
+		own, other);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+
+	refused = clawt_agent_confine_build(clawt_config_get_agent(config,
+	                                                           "boxed"),
+	                                    tree.state, NULL, sockets, NULL,
+	                                    &error);
+	g_assert_null(refused);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_assert_nonnull(strstr(error->message, "argument 1"));
+
+	tree_teardown(&tree);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -822,6 +1197,31 @@ main(int argc, char *argv[])
 	                test_symlinked_agent_sockets);
 	g_test_add_func("/confine-mounts/symlinked-agent-sockets-after-start",
 	                test_symlinked_agent_sockets_after_start);
+
+	g_test_add_func("/confine-mounts/mcp-arg-socket-dir",
+	                test_mcp_arg_socket_dir);
+	g_test_add_func("/confine-mounts/mcp-arg-runtime-dir",
+	                test_mcp_arg_runtime_dir);
+	g_test_add_func("/confine-mounts/mcp-arg-socket-file",
+	                test_mcp_arg_socket_file);
+	g_test_add_func("/confine-mounts/mcp-arg-agent-socket",
+	                test_mcp_arg_agent_socket);
+	g_test_add_func("/confine-mounts/mcp-command-socket-dir",
+	                test_mcp_command_socket_dir);
+	g_test_add_func("/confine-mounts/mcp-command-socket-file",
+	                test_mcp_command_socket_file);
+	g_test_add_func("/confine-mounts/mcp-arg-symlink-in-workspace",
+	                test_mcp_arg_symlink_in_workspace);
+	g_test_add_func("/confine-mounts/mcp-command-symlink-in-workspace",
+	                test_mcp_command_symlink_in_workspace);
+	g_test_add_func("/confine-mounts/mcp-interpreter-is-a-socket",
+	                test_mcp_interpreter_is_a_socket);
+	g_test_add_func("/confine-mounts/mcp-arg-missing-agent-socket",
+	                test_mcp_arg_missing_agent_socket);
+	g_test_add_func("/confine-mounts/mcp-benign-server-confines",
+	                test_mcp_benign_server_confines);
+	g_test_add_func("/confine-mounts/mcp-own-socket-is-not-refused",
+	                test_mcp_own_socket_is_not_refused);
 
 	rc = g_test_run();
 	g_free(xdg_stand_in);

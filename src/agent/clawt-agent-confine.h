@@ -162,6 +162,18 @@ gboolean clawt_agent_confine_prepare_connector_secrets(ClawtAgentConfig  *config
  * to start on a missing source, and a login directory nobody has created
  * yet is not a reason the agent cannot run.
  *
+ * Every path above except @state_dir and @sockets, which are the
+ * daemon's own choice, is first asked
+ * clawt_mount_exposes_sockets(), whether it exists or not: one that is,
+ * contains, or (through a symlink) resolves to the daemon socket
+ * directory, the agent-sockets directory, a socket in either, the link
+ * socket's directory or the display directory refuses the whole box with
+ * %CLAWT_ERROR_CONFINEMENT.  That covers what the agent itself can name:
+ * a server it keeps in its own .mcp.json, its command, every absolute
+ * argument, and the interpreter and package the command resolves to.
+ * Nothing is dropped quietly and nothing falls back to running
+ * unconfined (VENTURE #90).
+ *
  * Returns: (transfer full): the sandbox, or %NULL with @error set
  */
 ClawtSandbox *clawt_agent_confine_build(ClawtAgentConfig     *config,
