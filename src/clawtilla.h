@@ -125,6 +125,7 @@
 #include "chat/clawt-read-store.h"
 
 #include "mailbox/clawt-mailbox-router.h"
+#include "mailbox/clawt-session-brief.h"
 
 #include "task/clawt-cron.h"
 #include "task/clawt-task.h"
@@ -257,6 +258,7 @@
 #include "agent/clawt-embedded-runtime.h"
 #include "agent/clawt-agent.h"
 #include "agent/clawt-agent-manager.h"
+#include "agent/clawt-session-clear.h"
 #include "agent/clawt-workspace.h"
 #include "agent/clawt-avatar.h"
 #include "agent/clawt-face.h"

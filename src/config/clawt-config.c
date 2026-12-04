@@ -1015,6 +1015,64 @@ clawt_config_agent_is_in_a_group_room(ClawtConfig *config,
     return FALSE;
 }
 
+/*
+ * Whether @self coordinates other agents: the chief of staff, by either
+ * spelling, or a team's lead.  Its one session takes every wake of the
+ * work it hands out, so several defaults are different for it.
+ */
+static gboolean
+agent_coordinates(ClawtAgentConfig *self)
+{
+    const gchar *named;
+
+    if (clawt_agent_config_get_boolean(self, "chief_of_staff") ||
+        (ClawtTeamRole)clawt_agent_config_get_enum(self, "team_role") ==
+            CLAWT_TEAM_LEAD)
+        return TRUE;
+
+    /* The fleet-level spelling of the same role. */
+    if (self->config == NULL)
+        return FALSE;
+
+    named = clawt_config_get_string(self->config,
+                                    "orchestration.chief_of_staff");
+
+    return named != NULL &&
+           g_strcmp0(named, lookup_string(self->node, "id")) == 0;
+}
+
+/*
+ * The defaults that bound a coordinating agent's context, when nobody
+ * set them: notices in a ten-minute digest, and -- when it runs one
+ * conversation (routing_mode agent) -- a fresh session for each new
+ * task.  Everybody else gets the schema's, which is off for both.
+ */
+static const gchar *
+context_role_default(ClawtAgentConfig *self, const gchar *key)
+{
+    if (g_strcmp0(key, "mailbox.digest_seconds") != 0 &&
+        g_strcmp0(key, "session.fresh_on_task") != 0)
+        return NULL;
+
+    if (!agent_coordinates(self))
+        return NULL;
+
+    if (g_strcmp0(key, "mailbox.digest_seconds") == 0)
+        return "600";
+
+    /*
+     * A fresh session clears every session the agent has.  With
+     * routing_mode agent that is its one conversation; in room or
+     * sender-room mode it would be every room's, so the role does not
+     * ask for it there -- only an explicit value does.
+     */
+    if (g_strcmp0(clawt_agent_config_get_string(self, "session.routing_mode"),
+                  "agent") != 0)
+        return NULL;
+
+    return "true";
+}
+
 static const gchar *
 routing_mode_role_default(ClawtAgentConfig *self)
 {
@@ -1022,19 +1080,7 @@ routing_mode_role_default(ClawtAgentConfig *self)
     const gchar *nick;
     gboolean orchestrator;
 
-    orchestrator =
-        clawt_agent_config_get_boolean(self, "chief_of_staff") ||
-        (ClawtTeamRole)clawt_agent_config_get_enum(self, "team_role") ==
-            CLAWT_TEAM_LEAD;
-
-    /* The fleet-level spelling of the same role. */
-    if (!orchestrator && self->config != NULL) {
-        const gchar *named = clawt_config_get_string(
-            self->config, "orchestration.chief_of_staff");
-
-        orchestrator = named != NULL &&
-            g_strcmp0(named, lookup_string(self->node, "id")) == 0;
-    }
+    orchestrator = agent_coordinates(self);
 
     /*
      * A group room takes the middle answer.
@@ -1252,6 +1298,19 @@ clawt_agent_config_get_string(ClawtAgentConfig *self, const gchar *key)
      * why the daemon could not report those options to a client at all.
      */
     fleet_key = clawt_config_schema_fleet_key_for(key);
+
+    /*
+     * A role's default comes before the fleet's -- but only before the
+     * fleet's *default*: a fleet value somebody wrote applies to every
+     * agent, coordinating or not.
+     */
+    if (fleet_key == NULL || self->config == NULL ||
+        !clawt_config_has_key(self->config, fleet_key)) {
+        value = context_role_default(self, key);
+
+        if (value != NULL)
+            return value;
+    }
 
     if (fleet_key != NULL) {
         value = clawt_config_get_string(self->config, fleet_key);

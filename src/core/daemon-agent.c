@@ -938,28 +938,14 @@ clawt_daemon_handle_agent(
          * sessions directory aside takes the database with it, which is
          * luck rather than the two-places-to-clear this was written for.
          */
-        if (g_file_test(db_path, G_FILE_TEST_EXISTS)) {
-            g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+        {
             g_autoptr(GError) db_error = NULL;
 
-            if (lc_database_open(db, db_path, &db_error)) {
-                GPtrArray *rows = lc_database_load_sessions(db, NULL);
-                guint i;
+            cleared = clawt_session_clear_rows(db_path, &db_error);
 
-                for (i = 0; rows != NULL && i < rows->len; i++) {
-                    LcDbSession *row = g_ptr_array_index(rows, i);
-
-                    if (lc_database_remove_session(db, row->session_key,
-                                                   NULL))
-                        cleared++;
-                }
-
-                g_clear_pointer(&rows, g_ptr_array_unref);
-                lc_database_close(db);
-            } else {
+            if (db_error != NULL)
                 g_warning("agent %s: could not clear its session rows: %s",
                           agent_id, db_error->message);
-            }
         }
 
         /*

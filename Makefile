@@ -149,12 +149,14 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/browser/clawt-totp.h \
 	$(SRCDIR)/mailbox/clawt-mailbox.h \
 	$(SRCDIR)/mailbox/clawt-mailbox-router.h \
+	$(SRCDIR)/mailbox/clawt-session-brief.h \
 	$(SRCDIR)/mailbox/clawt-ack-check.h \
 	$(SRCDIR)/agent/clawt-agent-runtime.h \
 	$(SRCDIR)/agent/clawt-process-runtime.h \
 	$(SRCDIR)/agent/clawt-embedded-runtime.h \
 	$(SRCDIR)/agent/clawt-agent.h \
 	$(SRCDIR)/agent/clawt-agent-manager.h \
+	$(SRCDIR)/agent/clawt-session-clear.h \
 	$(SRCDIR)/agent/clawt-workspace.h \
 	$(SRCDIR)/agent/clawt-avatar.h \
 	$(SRCDIR)/agent/clawt-face.h \
@@ -444,12 +446,14 @@ LIB_SOURCES = \
 	$(SRCDIR)/mailbox/clawt-mailbox-item.c \
 	$(SRCDIR)/mailbox/clawt-mailbox.c \
 	$(SRCDIR)/mailbox/clawt-mailbox-router.c \
+	$(SRCDIR)/mailbox/clawt-session-brief.c \
 	$(SRCDIR)/mailbox/clawt-ack-check.c \
 	$(SRCDIR)/agent/clawt-agent-runtime.c \
 	$(SRCDIR)/agent/clawt-process-runtime.c \
 	$(SRCDIR)/agent/clawt-embedded-runtime.c \
 	$(SRCDIR)/agent/clawt-agent.c \
 	$(SRCDIR)/agent/clawt-agent-manager.c \
+	$(SRCDIR)/agent/clawt-session-clear.c \
 	$(SRCDIR)/agent/clawt-workspace.c \
 	$(SRCDIR)/agent/clawt-avatar.c \
 	$(SRCDIR)/agent/clawt-face.c \

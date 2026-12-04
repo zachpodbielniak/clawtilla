@@ -2714,7 +2714,7 @@ Every kind published, by subject:
 | the daemon | ~daemon.started~, ~daemon.stopped~, ~daemon.reloaded~, ~config.changed~, ~hold.changed~ |
 | an agent | ~agent.created~, ~agent.removed~, ~agent.changed~, ~agent.started~, ~agent.stopped~, ~agent.interrupted~, ~agent.state~, ~agent.connected~, ~agent.disconnected~, ~agent.typing~, ~agent.identity~, ~agent.contested~ (~evictions~), ~agent.failover~ (~state~, ~provider~, ~model~, ~primary_provider~, ~primary_model~, ~reason~, ~reset_at~, ~retry_at~, ~context_lost~, ~message~) |
 | a room | ~message~, ~message.refused~, ~exchange.stalled~, ~room.created~, ~room.changed~, ~room.read~ (~room~, ~upto~, ~unread~) |
-| an agent's mailbox | ~mailbox.queued~, ~mailbox.delivered~ |
+| an agent's mailbox | ~mailbox.queued~, ~mailbox.delivered~, ~mailbox.fresh_session~ (~agents.session.fresh_on_task~: its session is being dropped for a new task, and its mailbox is held until the next one starts; since 0.82.0) |
 | a team | ~team.changed~ |
 | an agent | ~decision.asked~ (~decision~, ~room~), ~decision.settled~ (~decision~, ~how~: ~answered~, ~dismissed~, ~defaulted~ or ~deleted~, ~room~, ~answer~, ~via~), ~decision.deleted~ (~decision~, ~room~) |
 | a routine | ~routine.ran~, ~routine.changed~, ~routine.turned_off~ (~agent~, ~failures~, ~error~) |

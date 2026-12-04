@@ -238,11 +238,17 @@ fixture_setup(Fixture *fixture)
 
 	fixture->dir = g_dir_make_tmp("clawt-modes-XXXXXX", NULL);
 
-	/* All three pinned, or a fixture scaffolds into the real fleet. */
+	/*
+	 * All three pinned, or a fixture scaffolds into the real fleet.
+	 * The digest is off: these tests are about results waiting for a
+	 * busy room, and a chief of staff would otherwise hold every
+	 * notice for mailbox.digest_seconds (tests/test-context-bound.c).
+	 */
 	yaml = g_strdup_printf("daemon:\n"
 		"  state_dir: \"%s\"\n"
 		"  socket: \"%s/daemon.sock\"\n"
 		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  mailbox:\n    digest_seconds: 0\n"
 		"agents:\n"
 		"  - id: chief\n    chief_of_staff: true\n"
 		"  - id: beta\n"

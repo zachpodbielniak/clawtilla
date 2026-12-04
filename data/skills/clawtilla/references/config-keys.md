@@ -155,6 +155,7 @@ see security.md).
 | `orchestration.mailbox.lease_seconds` | integer | `300` | `mailbox.lease_seconds` | How long an agent has to acknowledge an item before it returns to the queue. |
 | `orchestration.mailbox.default_ttl_seconds` | integer | `604800` | `mailbox.default_ttl_seconds` | How long an undelivered item lives before it is swept. |
 | `orchestration.mailbox.backoff_seconds` | integer | `30` | `mailbox.backoff_seconds` | Base for the exponential retry backoff, doubling per attempt, with jitter applied so a dependency that failed for every queued message does not bring them all back at the same instant. |
+| `orchestration.mailbox.digest_seconds` | integer | `0` | `mailbox.digest_seconds` | How long an agent's notices are held, so that what arrives in one window is handed over as one turn rather than one turn each. |
 | `orchestration.chief_of_staff` | string |  |  | Id of the agent that receives work addressed to the fleet. |
 | `orchestration.repeat_thresholds` | list of strings | `5,10,20` |  | Repeat counts worth reporting when an agent keeps making the same call. |
 | `orchestration.repeat_max_keys` | integer | `256` |  | How many distinct calls one turn remembers while watching for repeats. |
@@ -605,6 +606,8 @@ see security.md).
 | `agents.session.max_sessions` | integer | `10` |  | How many sessions this agent keeps live at once. |
 | `agents.session.max_wait_queue_depth` | integer | `32` |  | How many channel messages may wait for a session slot when every session is busy. |
 | `agents.session.max_queue_wait_seconds` | integer | `300` |  | How many seconds a channel message may wait for a session slot. |
+| `agents.session.fresh_on_task` | boolean | `false` |  | Whether a new task starts this agent on a fresh session. |
+| `agents.session.fresh_min_seconds` | integer | `600` |  | The least time between two fresh sessions (`session.fresh_on_task`). |
 | `agents.session.max_parked` | integer | `0` |  | How many parked conversations libreclaw keeps for this agent. |
 | `agents.runtime` | section |  |  | How this agent's libreclaw instance is hosted. |
 | `agents.runtime.type` | enum | `process` |  | process or embedded. |

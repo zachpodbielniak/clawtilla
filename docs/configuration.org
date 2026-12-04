@@ -116,6 +116,7 @@ the agent's own block, then the fleet setting, then the schema default.
 | ~mailbox.lease_seconds~    | ~orchestration.mailbox.lease_seconds~       |
 | ~mailbox.default_ttl_seconds~ | ~orchestration.mailbox.default_ttl_seconds~ |
 | ~mailbox.backoff_seconds~  | ~orchestration.mailbox.backoff_seconds~     |
+| ~mailbox.digest_seconds~   | ~orchestration.mailbox.digest_seconds~      |
 | ~memories.enabled~         | ~memories.enabled~                          |
 | ~memories.max_results~     | ~memories.max_results~                      |
 | ~memories.readers~         | ~memories.readers~                          |
@@ -574,6 +575,58 @@ negative one, or one larger than ~2147483647~, naming the agent and the key.
 If one reaches the daemon anyway it is reported with a warning and replaced
 with its default in the rendered config.  Like the other session keys, set
 them as agent keys, not through the passthrough.
+
+*** Bounding what a coordinator re-reads
+
+Every turn re-reads the agent's whole conversation.  For an agent that
+coordinates others, most turns are small machine notices -- a task
+closed, a wait fired, a progress note -- and each one paid for the full
+history again.  Two keys bound that (since 0.82.0).  Both are agent keys
+and neither is rendered into libreclaw: the daemon acts on them.
+
+- ~mailbox.digest_seconds~ (fleet key
+  ~orchestration.mailbox.digest_seconds~) holds a non-urgent machine
+  notice for up to this many seconds and hands everything held to the
+  agent as *one* turn.  A notice is a message from the daemon that asks
+  for no answer, or a one-way message from another agent, at ~low~ or
+  ~normal~ priority.  A person's message, a message that asks for an
+  answer, an answer the agent is waiting on and anything ~high~ or
+  ~urgent~ is never held.  A fired wait (~clawtilla_wait_until~) is
+  sent ~high~, so it wakes the agent at once.  The window counts from
+  the oldest held notice.  ~0~ holds nothing.
+- ~session.fresh_on_task~ drops the agent's session when a new task is
+  handed to it, and starts it again with a short session brief: its open
+  tasks with their latest progress notes, and the last message from each
+  of its rooms.  The task is not failed and the agent's machine is not
+  stopped.  ~session.fresh_min_seconds~ (default ~600~) is the shortest
+  time between two fresh sessions; a task that arrives sooner is
+  delivered into the current session.  A task a routine or a trigger
+  made, or one such a run delegated, never starts a fresh session.
+
+A fresh session clears *every* session the agent has.  With
+~session.routing_mode: agent~ that is its one conversation.  In ~room~ or
+~sender-room~ mode it is every room's conversation: the brief keeps the
+last message from each room, and the rest of each room's history goes.
+
+The defaults follow the role.  An agent that coordinates -- the chief of
+staff, a team lead, or the agent ~orchestration.chief_of_staff~ names --
+gets ~digest_seconds: 600~.  It also gets ~fresh_on_task: true~ when its
+effective ~session.routing_mode~ is ~agent~, which is the role's own
+default; a coordinator set to ~room~ or ~sender-room~ keeps its rooms'
+sessions unless it sets ~fresh_on_task~ itself.  Every other agent gets
+~0~ and ~false~.  A value you set, on the agent or for the fleet,
+replaces the role default.
+
+Tune the two together.  A fresh session writes its prompt cache again,
+which costs 1.25x to 2x of a cached read of the same prompt.  It pays
+back only when the history it drops is large and the agent would
+otherwise re-read it many times; ~fresh_min_seconds~ at the length of
+the digest window keeps resets to at most one per window.  A shorter
+window makes notices arrive sooner and costs more turns; a longer one
+costs fewer turns and delays what the agent learns.
+
+There is no reset on context size yet.  libreclaw does not report how
+large a session's context is, so the daemon has nothing to measure.
 
 *** The libreclaw passthrough
 

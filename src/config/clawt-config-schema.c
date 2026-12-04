@@ -1109,6 +1109,32 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "0 retries immediately.", "0.1.0" },
 
+{ "orchestration.mailbox.digest_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+  "0", NULL,
+  "How long an agent's notices are held, so that what arrives in one window\n"
+  "is handed over as one turn rather than one turn each. 0 holds nothing.\n"
+  "\n"
+  "A notice is something that asks for no answer and that nobody is waiting\n"
+  "on: clawtilla's own notices (a task settled, moved or was sent back) and\n"
+  "a peer's `reply: none` message. A person's message, a question, an\n"
+  "answer to one, and anything sent at high or urgent priority are never\n"
+  "held -- urgent is how a sender says \"now\", and goes ahead of the queue\n"
+  "as it always did. A wait coming true is sent high: the agent asked to be\n"
+  "woken by it. The window runs from the oldest notice held,\n"
+  "so a steady trickle cannot hold them for ever. For an agent with\n"
+  "`session.routing_mode: agent` one digest takes every room's notices;\n"
+  "otherwise each room has its own.\n"
+  "\n"
+  "Each turn re-reads the agent's whole context, so ten notices are ten\n"
+  "reads of it, and an agent that coordinates others gets many notices.\n"
+  "When unset here and in the agent's `mailbox.digest_seconds`, an agent\n"
+  "that coordinates -- the chief of staff, or a team's `lead` -- holds them\n"
+  "for 600 seconds and every other agent holds nothing: a developer\n"
+  "waiting on its own gate should hear at once. Set this to apply one\n"
+  "value to every agent. Tune it with `session.fresh_min_seconds`: both\n"
+  "trade how soon an agent hears of something for how much context it\n"
+  "re-reads.", "0.82.0" },
+
 /* Last of `orchestration`, and it has to be: clawt-genconfig walks this
  * table in order and opens a YAML section when it meets one, so a key
  * sitting after the `memories` rows is emitted *inside* them.  This one
@@ -4384,6 +4410,53 @@ static const ClawtSchemaEntry schema[] = {
   "This is libreclaw's own value (its session.max_queue_wait_seconds);\n"
   "the daemon renders this straight through.", "0.78.0" },
 
+{ "agents.session.fresh_on_task", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Whether a new task starts this agent on a fresh session.\n"
+  "\n"
+  "When a task the agent is assigned reaches it for the first time, the\n"
+  "daemon stops the agent, clears its saved conversations (the session\n"
+  "rows in its libreclaw database and sessions.yaml; the database and its\n"
+  "usage are kept) and starts it again. The first delivery of the new\n"
+  "session opens with a brief instead of the old history: every open task\n"
+  "the agent was assigned or delegated, with its latest progress note, and\n"
+  "the last thing said to it in each of its rooms. Not while a turn is\n"
+  "running -- the task waits for the turn to end -- and not more often\n"
+  "than `session.fresh_min_seconds`. A task a routine or a trigger made\n"
+  "-- or one such a run delegated -- does not count: a routine on a\n"
+  "five-minute schedule would otherwise drop the session every five\n"
+  "minutes. It is delivered to the session there is.\n"
+  "\n"
+  "Every session is cleared, not just one room's. With\n"
+  "`session.routing_mode: agent` the agent has one conversation, so that\n"
+  "is the one. In room or sender-room mode it is every room's\n"
+  "conversation: the brief keeps the last word from each room, but the\n"
+  "rest of each room's history goes.\n"
+  "\n"
+  "When unset, on for an agent that coordinates -- the chief of staff, or a\n"
+  "team's `lead` -- and runs in `routing_mode: agent` (the role's own\n"
+  "default), whose one session otherwise takes every wake of the fleet's\n"
+  "work and grows without bound. Off for a coordinator in room or\n"
+  "sender-room mode, and for every other agent; an explicit value wins.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
+
+{ "agents.session.fresh_min_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "600", NULL,
+  "The least time between two fresh sessions (`session.fresh_on_task`). A\n"
+  "new task inside it goes to the session the last one started. 0 starts a\n"
+  "fresh session for every new task.\n"
+  "\n"
+  "A fresh session is not free: its first turn writes the whole prompt\n"
+  "to the provider's cache again, which costs 1.25 to 2 times reading it.\n"
+  "So a session is worth dropping only when what it would otherwise\n"
+  "re-read is bigger than that. Set it with `mailbox.digest_seconds`:\n"
+  "with the default 600 for both, a coordinating agent wakes for notices\n"
+  "at most once in ten minutes and pays for a new cache at most once in\n"
+  "ten minutes.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
+
 { "agents.session.max_parked", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "0", NULL,
   "How many parked conversations libreclaw keeps for this agent.\n"
@@ -6132,6 +6205,7 @@ static const ClawtSchemaAgentKey agent_keys[] = {
     { "mailbox.default_ttl_seconds",
       "orchestration.mailbox.default_ttl_seconds" },
     { "mailbox.backoff_seconds",    "orchestration.mailbox.backoff_seconds" },
+    { "mailbox.digest_seconds",     "orchestration.mailbox.digest_seconds" },
 
     /*
      * The memory store keeps its whole name inside an agent, because

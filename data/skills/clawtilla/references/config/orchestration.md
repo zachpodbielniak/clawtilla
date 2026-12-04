@@ -460,6 +460,37 @@ not bring them all back at the same instant.
 
 0 retries immediately.
 
+### `orchestration.mailbox.digest_seconds`
+
+- Type: integer
+- Default: `0`
+- Inside an agent: `mailbox.digest_seconds`
+- Since: 0.82.0
+
+How long an agent's notices are held, so that what arrives in one window
+is handed over as one turn rather than one turn each. 0 holds nothing.
+
+A notice is something that asks for no answer and that nobody is waiting
+on: clawtilla's own notices (a task settled, moved or was sent back) and
+a peer's `reply: none` message. A person's message, a question, an
+answer to one, and anything sent at high or urgent priority are never
+held -- urgent is how a sender says "now", and goes ahead of the queue
+as it always did. A wait coming true is sent high: the agent asked to be
+woken by it. The window runs from the oldest notice held,
+so a steady trickle cannot hold them for ever. For an agent with
+`session.routing_mode: agent` one digest takes every room's notices;
+otherwise each room has its own.
+
+Each turn re-reads the agent's whole context, so ten notices are ten
+reads of it, and an agent that coordinates others gets many notices.
+When unset here and in the agent's `mailbox.digest_seconds`, an agent
+that coordinates -- the chief of staff, or a team's `lead` -- holds them
+for 600 seconds and every other agent holds nothing: a developer
+waiting on its own gate should hear at once. Set this to apply one
+value to every agent. Tune it with `session.fresh_min_seconds`: both
+trade how soon an agent hears of something for how much context it
+re-reads.
+
 ### `orchestration.chief_of_staff`
 
 - Type: string
