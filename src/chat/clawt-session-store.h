@@ -74,7 +74,9 @@ G_DECLARE_FINAL_TYPE(ClawtSessionStore, clawt_session_store, CLAWT,
  *
  * Since: 0.82.0
  */
-typedef struct {
+typedef struct _ClawtSessionRow ClawtSessionRow;
+
+struct _ClawtSessionRow {
 	gchar   *sid;
 	gchar   *agent;
 	gchar   *name;
@@ -85,11 +87,24 @@ typedef struct {
 	gint64   archived_at;
 	gchar   *forked_from;
 	gint64   dropped_at;
-} ClawtSessionRow;
+};
+
+GType clawt_session_row_get_type(void) G_GNUC_CONST;
+#define CLAWT_TYPE_SESSION_ROW (clawt_session_row_get_type())
+
+/**
+ * clawt_session_row_copy:
+ * @row: a row
+ *
+ * Returns: (transfer full): a copy of @row
+ *
+ * Since: 0.82.0
+ */
+ClawtSessionRow *clawt_session_row_copy(const ClawtSessionRow *row);
 
 /**
  * clawt_session_row_free:
- * @row: (nullable): a row
+ * @row: (transfer full) (nullable): a row
  *
  * Since: 0.82.0
  */

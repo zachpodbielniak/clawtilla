@@ -44,7 +44,7 @@ clawtilla is a C/GLib daemon (`clawtillad`) that owns a fleet of AI agents -- ea
 | Every CLI command and verb | [cli.md](references/cli.md) |
 | Agent config, providers and models, accounts, persona files, lifecycle, memories | [agents.md](references/agents.md) |
 | Computers, mounts, confinement, VMs, guest desktops, browsers | [computers.md](references/computers.md) |
-| Mailboxes, rooms, sending, notices, attachments | [mailboxes-and-rooms.md](references/mailboxes-and-rooms.md) |
+| Mailboxes, rooms, named sessions, sending, notices, attachments | [mailboxes-and-rooms.md](references/mailboxes-and-rooms.md) |
 | Chief of staff, delegation, hop and message budgets, rounds, decisions, handoffs, incidents | [orchestration.md](references/orchestration.md) |
 | Tasks, review, checkouts, projects, history, fleet packs | [tasks-and-projects.md](references/tasks-and-projects.md) |
 | Teams, team tags, ephemeral agents | [teams-and-ephemeral.md](references/teams-and-ephemeral.md) |

@@ -16,6 +16,8 @@
 
 #include <glib/gstdio.h>
 
+#include "clawt-test-util.h"
+
 #define CLAWT_INSIDE
 #include "chat/clawt-session-store.h"
 #undef CLAWT_INSIDE
@@ -79,6 +81,7 @@ test_cap_and_archive_due_and_forked_from(void)
 	g_autoptr(ClawtSessionStore) store = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(ClawtSessionRow) first = NULL;
+	g_autoptr(ClawtSessionRow) copied = NULL;
 	g_autoptr(ClawtSessionRow) second = NULL;
 	g_autoptr(ClawtSessionRow) again = NULL;
 	g_autoptr(GPtrArray) open = NULL;
@@ -100,6 +103,17 @@ test_cap_and_archive_due_and_forked_from(void)
 	g_assert_cmpstr(first->name, ==, "New session");
 	g_assert_null(first->forked_from);
 	g_assert_false(first->archived);
+
+	/* The row is a boxed type. A copy owns its own strings. */
+	copied = clawt_session_row_copy(first);
+	g_assert_nonnull(copied);
+	g_assert_cmpstr(copied->sid, ==, first->sid);
+	g_assert_true(copied->sid != first->sid);
+	g_assert_cmpstr(copied->agent, ==, first->agent);
+	g_assert_cmpstr(copied->name, ==, first->name);
+	g_assert_cmpstr(copied->room, ==, first->room);
+	g_assert_cmpint(copied->created, ==, first->created);
+	g_assert_null(copied->forked_from);
 
 	second = clawt_session_store_add(store, "chief", "bbbb", "plan", 200,
 					 2, TRUE, &error);
@@ -172,8 +186,12 @@ test_cap_and_archive_due_and_forked_from(void)
 	g_assert_cmpstr(json_object_get_string_member(object, "room"), ==,
 			"session:chief:aaaa");
 
-	g_unlink(path);
-	g_rmdir(dir);
+	/*
+	 * The store is still open here. Closing it first lets SQLite drop
+	 * its wal files; g_rmdir() would leave the directory behind.
+	 */
+	g_clear_object(&store);
+	clawt_test_remove_tree(dir);
 }
 
 int

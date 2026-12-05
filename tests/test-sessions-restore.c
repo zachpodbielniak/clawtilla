@@ -17,6 +17,8 @@
 
 #include <glib/gstdio.h>
 
+#include "clawt-test-util.h"
+
 static void
 test_session_transcript_is_restored(void)
 {
@@ -53,8 +55,8 @@ test_session_transcript_is_restored(void)
 				g_ptr_array_index(history, 0)),
 			==, "keep me");
 
-	g_unlink(path);
-	g_rmdir(dir);
+	g_clear_object(&manager);
+	clawt_test_remove_tree(dir);
 }
 
 int

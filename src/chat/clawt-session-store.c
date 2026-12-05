@@ -60,6 +60,28 @@ now_seconds(void)
 	return g_get_real_time() / G_USEC_PER_SEC;
 }
 
+ClawtSessionRow *
+clawt_session_row_copy(const ClawtSessionRow *row)
+{
+	ClawtSessionRow *copy;
+
+	g_return_val_if_fail(row != NULL, NULL);
+
+	copy = g_new0(ClawtSessionRow, 1);
+	copy->sid = g_strdup(row->sid);
+	copy->agent = g_strdup(row->agent);
+	copy->name = g_strdup(row->name);
+	copy->room = g_strdup(row->room);
+	copy->created = row->created;
+	copy->last_ts = row->last_ts;
+	copy->archived = row->archived;
+	copy->archived_at = row->archived_at;
+	copy->forked_from = g_strdup(row->forked_from);
+	copy->dropped_at = row->dropped_at;
+
+	return copy;
+}
+
 void
 clawt_session_row_free(ClawtSessionRow *row)
 {
@@ -73,6 +95,9 @@ clawt_session_row_free(ClawtSessionRow *row)
 	g_free(row->forked_from);
 	g_free(row);
 }
+
+G_DEFINE_BOXED_TYPE(ClawtSessionRow, clawt_session_row,
+		    clawt_session_row_copy, clawt_session_row_free)
 
 gchar *
 clawt_session_room_id(const gchar *agent, const gchar *sid)

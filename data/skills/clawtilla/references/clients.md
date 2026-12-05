@@ -1,6 +1,6 @@
 # clawtilla clients and the IPC protocol
 
-The front ends, their flags and pages, saved connections, and enough of the wire protocol to script against the daemon socket directly. Source docs: `docs/clients.org`, `docs/web-client.org`, `docs/lrg-client.org`, `docs/office.org`, `docs/ipc-protocol.org` (the full kind list).
+The front ends, their flags and pages, saved connections, and enough of the wire protocol to script against the daemon socket directly. Source docs: `docs/clients.org`, `docs/web-client.org`, `docs/lrg-client.org`, `docs/office.org`, `docs/sessions.org`, `docs/ipc-protocol.org` (the full kind list).
 
 All clients are thin: none holds state, a transport or a credential of its own; each sends typed requests and folds the daemon's event stream. Two clients open at once therefore agree. None of them needs a local daemon: each opens, shows a "not connected" banner, keeps retrying, and can switch to a saved connection.
 
@@ -56,6 +56,8 @@ The page list is the library's `ClawtPage` / `ClawtSection` table (`clawt_sectio
 | Library | Skills (`skills`), Memory (`memory`) |
 
 A section's tab shows the sum of its pages' badges (Decisions waiting surface on Work). Settings (connections, appearance, integrations, connectors, teams, history, fleet hold, devices...) sit behind the app menu / `/settings`. Slash commands in the composer are the same set in every client.
+
+GTK, web and lrg put named sessions in the chat header: the open list, new, rename, archive, delete and reset. The room is `session:<agent>:<sid>`. `/session` and `/reset` in that room act on it; `/reset` in the main `dm:` room does not. `clawtilla-lrg --open` of a peer conversation clears a named session that was open on that agent. The contract is `docs/sessions.org`; the room and the libreclaw key are in [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 
 Appearance is per client machine, not in the fleet config: `$XDG_CONFIG_HOME/clawtilla/appearance.yaml`, shared by gtk and lrg (lrg also reads its own `lrg_*` keys: motion, material, background, accent, scale).
 

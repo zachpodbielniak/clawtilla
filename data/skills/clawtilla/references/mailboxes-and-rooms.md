@@ -1,6 +1,6 @@
 # Mailboxes, rooms and messages
 
-Sources: `docs/mailboxes.org`, `docs/orchestration.org` ("Rooms", "Group rooms", "Waits", "The decision inbox", "Sending a file"), `docs/clients.org` ("Notifications"), `clients/cli/main.c`. Loop limits, peer-messaging rules and consultations: [orchestration.md](orchestration.md). Tasks: [tasks-and-projects.md](tasks-and-projects.md). Keys: [config-keys.md](config-keys.md).
+Sources: `docs/mailboxes.org`, `docs/sessions.org`, `docs/orchestration.org` ("Rooms", "Group rooms", "Waits", "The decision inbox", "Sending a file"), `docs/clients.org` ("Notifications"), `clients/cli/main.c`. Loop limits, peer-messaging rules and consultations: [orchestration.md](orchestration.md). Tasks: [tasks-and-projects.md](tasks-and-projects.md). Keys: [config-keys.md](config-keys.md).
 
 ## Message flow in one line
 
@@ -52,6 +52,7 @@ Agents are managed as chats; every conversation is a room. Transcripts persist p
 | Kind | Id | Notes |
 |---|---|---|
 | direct | `dm:<a>:<b>`, pair sorted (`dm:chief:user` is the operator's chat with `chief`) | made on demand, recreated at start from transcript files. Agent-to-agent chats do not appear in your chat with either; read them in Flow or `clawtilla room history dm:a:b`. Naming a room is not permission: tools refuse non-members. |
+| session | `session:<agent>:<sid>` | one named conversation with one agent; not written into `rooms:`; see below |
 | group | configured `rooms:` or `room create` | >2 members; mention rules and rounds below |
 
 ```yaml
@@ -84,6 +85,16 @@ Group rules (`docs/orchestration.org`, "Group rooms"):
 - Group members default to `session.routing_mode: room` (an explicit `sender-room` is replaced); orchestrators keep `agent`.
 - `turn_timeout_seconds` stops a member's turn and notes it; only a two-member room is *stalled* (needs a person to speak to clear it).
 - Each delivery's preamble names the room, members and round, and asks the agent to pass `turn_room` on clawtilla tool calls.
+
+## Named sessions
+
+Several conversations with one agent. The main `dm:` room stays the main session and its routing does not change. Each extra conversation is a daemon-owned room `session:<agent>:<sid>` (the sid has no colon) plus a row in `<state_dir>/sessions.db`. Persona, managed regions, memories, skills and tasks are shared. The transcript (`transcripts/session:<agent>:<sid>.ndjson`) and the libreclaw conversation are per session. `forked_from` is a column and is always JSON null. Full text: `docs/sessions.org`.
+
+Deliveries into a session room carry `session_key` `clawtilla:session:<agent>:<sid>:user`, and only when that agent's `control.hello` lists `session_key`. The main `dm:` room never gets one. libreclaw reads the channel up to the first colon, the sender after the last, and the room as everything between, so the sender stays `user` and the sid is not parsed as the sender. An agent whose hello does not list `session_key` or `session_drop` is never sent either.
+
+`agents.sessions.max_open` (default 8) is enforced on `session.new` only. Restoring a room that already exists does not refuse. Archive hides the session, keeps the transcript, and drops the libreclaw conversation after `sessions.archive_drop_days` (default 7; 0 drops immediately). The sweep runs at daemon start and on archive, not on every list. Delete removes the room and the transcript and asks libreclaw to drop the session; it does not wait for the drop. `session.reset` and `/reset` in that room drop that key only. `agent.reset` still wipes every stored session. `/reset` in the main room keeps today's behaviour.
+
+A drop that is `busy` tells the operator the session is mid-turn and nothing was cleared. `absent` is success. `invalid`, `unsupported` and `failed` are errors. IPC: `session.list`, `session.new`, `session.rename`, `session.archive`, `session.delete`, `session.reset`, and events `session.created`, `session.changed`, `session.deleted`. A list object has `agent`, `sid`, `name`, `room`, `last_ts`, `unread`, `archived` and `forked_from` (JSON null). CLI verbs are in [cli.md](cli.md). GTK, web and lrg show the same list in the header.
 
 ## Sending
 
