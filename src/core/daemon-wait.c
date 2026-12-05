@@ -813,7 +813,7 @@ on_probe(
 
 /*
  * Hands the notice to a wait set from a conversation on the agent's own
- * Matrix channel, as a turn in that conversation (since 0.78.2).
+ * Matrix channel, as a turn in that conversation (since 0.82.0).
  *
  * That conversation is not a room the daemon has: the turn that set the
  * wait ran inside the agent's libreclaw, and the room id it reported is

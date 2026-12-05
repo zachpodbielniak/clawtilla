@@ -152,9 +152,9 @@ typedef struct _ClawtWait ClawtWait;
  * @channel: (nullable): when @room_id is a conversation on one of the
  *   agent's own channels rather than a clawtilla room -- `matrix` -- that
  *   channel, as the agent's runtime named it when the wait was set
- *   (since 0.78.2)
+ *   (since 0.82.0)
  * @peer: (nullable): for @channel, whose conversation it is, as the
- *   runtime keyed its session (since 0.78.2)
+ *   runtime keyed its session (since 0.82.0)
  * @label: the agent's own words for what it is waiting for
  * @note: (nullable): what the agent asked to be reminded of when it ends
  * @job: (nullable): the background job it is waiting on, as the agent
@@ -653,7 +653,7 @@ clawt_wait_compose_notice(
  *
  * Returns: (transfer full): the notice
  *
- * Since: 0.78.2
+ * Since: 0.82.0
  */
 gchar *
 clawt_wait_compose_channel_notice(

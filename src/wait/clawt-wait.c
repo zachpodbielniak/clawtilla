@@ -1150,7 +1150,7 @@ clawt_wait_from_json(
 	wait->id = dup_member(object, "id");
 	wait->agent_id = dup_member(object, "agent");
 	wait->room_id = dup_member(object, "room");
-	/* absent in every record written before 0.78.2: a clawtilla room */
+	/* absent in every record written before 0.82.0: a clawtilla room */
 	wait->channel = dup_member(object, "channel");
 	wait->peer = dup_member(object, "peer");
 	wait->label = dup_member(object, "label");
