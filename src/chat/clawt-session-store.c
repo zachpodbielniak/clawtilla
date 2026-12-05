@@ -1003,10 +1003,13 @@ preamble_line(ClawtMessage *message, gsize body_limit)
 {
 	g_autofree gchar *escaped = NULL;
 	const gchar *sender = clawt_message_get_sender_id(message);
-	g_autofree gchar *who = clawt_preamble_escape_all(
+	g_autofree gchar *who0 = clawt_preamble_escape_all(
 		sender != NULL ? sender : "?");
+	g_autofree gchar *who = clawt_preamble_defuse_override(who0);
+	g_autofree gchar *body0 = clawt_preamble_escape_all(
+		clawt_message_get_body(message));
 
-	escaped = clawt_preamble_escape_all(clawt_message_get_body(message));
+	escaped = clawt_preamble_defuse_override(body0);
 
 	if (escaped == NULL)
 		escaped = g_strdup("");
@@ -1038,9 +1041,11 @@ preamble_build(const gchar *source_name,
 {
 	g_autoptr(GString) out = g_string_new(NULL);
 	g_autoptr(GString) inner = g_string_new(NULL);
-	g_autofree gchar *name = clawt_preamble_escape_all(
+	g_autofree gchar *name0 = clawt_preamble_escape_all(
 		source_name != NULL ? source_name : source_room);
-	g_autofree gchar *room = clawt_preamble_escape_all(source_room);
+	g_autofree gchar *room0 = clawt_preamble_escape_all(source_room);
+	g_autofree gchar *name = clawt_preamble_defuse_override(name0);
+	g_autofree gchar *room = clawt_preamble_defuse_override(room0);
 	g_autofree gchar *fenced = NULL;
 	guint i;
 

@@ -187,14 +187,22 @@ block the daemon writes: a heading naming the source, then every line
 as ~sender: body~, inside a code fence the history cannot close.  Every
 body -- and the daemon's own old notices, which are history here -- is
 escaped with ~clawt_preamble_escape_all()~, so a forged ~[clawtilla]~
-line in the history arrives defused, not as the daemon speaking.  The
-block is at most ~sessions.fork_replay_max_bytes~ (default 32768,
-never below 1024): when the history is longer it keeps the first
-message and the most recent ones that fit, and says how many it left
-out and where.  The block is built from the fork's own copy, so the
-source can move on or be deleted meanwhile.  It is handed over once:
-the row's ~replay_pending~ is cleared when the link takes the delivery,
-and a delivery the link refused carries it again when it is retried.
+line in the history arrives defused, not as the daemon speaking.  A
+~$OVERRIDE(~ in a body or in the source's name is rewritten to
+~$ OVERRIDE(~ (~clawt_preamble_defuse_override()~), and the delivery
+that carries the block goes with ~overrides: false~ on the frame even
+though the operator sent it: libreclaw obeys the first ~$OVERRIDE(~
+anywhere in a body, so an agent's earlier answer echoing one would
+otherwise pick the fork's model or provider and hand it the whole
+history.  The operator can put a directive on the fork's second
+message.  The block is at most ~sessions.fork_replay_max_bytes~
+(default 32768, never below 1024): when the history is longer it keeps
+the first message and the most recent ones that fit, and says how many
+it left out and where.  The block is built from the
+fork's own copy, so the source can move on or be deleted meanwhile.
+It is handed over once: the row's ~replay_pending~ is cleared when the
+link takes the delivery, and a delivery the link refused carries it
+again when it is retried.
 
 *** Which forks are native
 

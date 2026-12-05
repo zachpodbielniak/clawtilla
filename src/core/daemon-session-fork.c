@@ -272,8 +272,9 @@ post_fork_note(ClawtDaemon *self,
 	g_autoptr(GDateTime) when = NULL;
 	g_autofree gchar *stamp = NULL;
 	g_autofree gchar *body = NULL;
-	g_autofree gchar *name = clawt_preamble_escape_all(
+	g_autofree gchar *escaped = clawt_preamble_escape_all(
 		source_name != NULL ? source_name : source_room);
+	g_autofree gchar *name = clawt_preamble_defuse_override(escaped);
 
 	when = g_date_time_new_from_unix_local(message_ts);
 	stamp = when != NULL ? g_date_time_format(when, "%Y-%m-%d %H:%M")

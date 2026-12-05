@@ -659,8 +659,18 @@ room_catchup(ClawtRoom    *room,
 		 * daemon speaking in the middle of the catch-up.  The
 		 * daemon's own notes are left as written: they are its words.
 		 */
-		if (!clawt_message_is_from_system(message))
-			quoted = clawt_preamble_escape(clawt_message_get_body(message));
+		if (!clawt_message_is_from_system(message)) {
+			g_autofree gchar *escaped = clawt_preamble_escape(
+				clawt_message_get_body(message));
+
+			/*
+			 * And a member's $OVERRIDE( defused: the catch-up sits
+			 * in front of the operator's own words, which go with
+			 * overrides allowed, and libreclaw obeys the first one
+			 * anywhere in the body.
+			 */
+			quoted = clawt_preamble_defuse_override(escaped);
+		}
 
         g_string_append_printf(out, "\n  %s: %s",
                                clawt_message_get_sender_id(message),
@@ -2462,13 +2472,20 @@ record_merge_note(ClawtMailboxRouter *self, ClawtRoom *room,
  * it, because a delivery the link refuses is handed again and must
  * carry it again.
  *
+ * @prefaced is set when a preface was put in front.  Such a delivery
+ * goes with overrides off, whoever sent it: the preface quotes other
+ * people's words -- a fork's replayed history -- and libreclaw takes
+ * the first $OVERRIDE( anywhere in the body.
+ *
  * Returns: (transfer full): the body to deliver; @body is consumed
  */
 static gchar *
 with_preface(ClawtMailboxRouter *self, const gchar *agent_id,
-             const gchar *room_id, gchar *body)
+             const gchar *room_id, gchar *body, gboolean *prefaced)
 {
 	g_autofree gchar *preface = NULL;
+
+	*prefaced = FALSE;
 
 	if (self->preface_func == NULL || room_id == NULL || body == NULL)
 		return body;
@@ -2478,6 +2495,8 @@ with_preface(ClawtMailboxRouter *self, const gchar *agent_id,
 
 	if (preface == NULL)
 		return body;
+
+	*prefaced = TRUE;
 
 	{
 		gchar *joined = g_strconcat(preface, "\n\n", body, NULL);
@@ -2592,18 +2611,20 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	ClawtRoom *item_room = NULL;
 	gboolean peer = FALSE;
 	gboolean replies = TRUE;
+	gboolean prefaced = FALSE;
 	gboolean steer;
 
 	body = compose_single(self, agent_id, item, &item_room, &peer, &replies);
 	body = with_ack_notes(self, agent_id, body);
 	body = with_preface(self, agent_id, clawt_mailbox_item_get_room(item),
-		body);
+		body, &prefaced);
 
 	/*
 	 * A peer's text may not carry a $OVERRIDE: libreclaw honoured one
 	 * from any sender, so an agent's sentence could pick another agent's
 	 * model.  The model a routine or a delegation chose is sent on its
-	 * own, for that turn only.
+	 * own, for that turn only.  Nor may a body carrying a fork's
+	 * replayed history (with_preface()), whoever sent it.
 	 */
 	steer = steer_wanted(self, agent, link, item);
 
@@ -2619,7 +2640,7 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	                              clawt_mailbox_item_get_task_id(item),
 	                              session_peer_for(item_room, agent_id),
 	                              clawt_mailbox_item_get_model(item),
-	                              !peer,
+	                              !peer && !prefaced,
 	                              clawt_mailbox_item_get_id(item),
 	                              steer,
 	                              &error)) {
@@ -2753,6 +2774,7 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	const gchar *task_id = clawt_mailbox_item_get_task_id(first);
 	gboolean any_peer = FALSE;
 	gboolean any_replies = FALSE;
+	gboolean prefaced = FALSE;
 	gboolean spans = FALSE;
 	gint depth = 0;
 	guint i;
@@ -2860,11 +2882,11 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		"also in.", room_id, room_id);
 
 	text = with_ack_notes(self, agent_id, g_string_free(g_steal_pointer(&body), FALSE));
-	text = with_preface(self, agent_id, room_id, text);
+	text = with_preface(self, agent_id, room_id, text, &prefaced);
 
 	if (!clawt_link_deliver_full(link, room_id, from, NULL, text, task_id,
 	                             session_peer_for(room, agent_id), NULL,
-	                             !any_peer, &error)) {
+	                             !any_peer && !prefaced, &error)) {
 		/* Every part goes back, in order, and the drain stops. */
 		for (i = 0; i < parts->len; i++)
 			clawt_mailbox_nack(mailbox,

@@ -93,6 +93,44 @@ gchar *clawt_preamble_escape(const gchar *text);
  */
 gchar *clawt_preamble_escape_all(const gchar *text);
 
+/**
+ * CLAWT_PREAMBLE_OVERRIDE:
+ *
+ * The directive libreclaw obeys in a message body: "$OVERRIDE(" found
+ * anywhere in the text, case-sensitively, picks the turn's model,
+ * effort, voice and more.
+ */
+#define CLAWT_PREAMBLE_OVERRIDE "$OVERRIDE("
+
+/**
+ * CLAWT_PREAMBLE_OVERRIDE_DEFUSED:
+ *
+ * What a quoted %CLAWT_PREAMBLE_OVERRIDE is rewritten to: still legible
+ * as what it was, no longer the token libreclaw looks for, and not
+ * containing it, so defusing twice changes nothing.
+ */
+#define CLAWT_PREAMBLE_OVERRIDE_DEFUSED "$ OVERRIDE("
+
+/**
+ * clawt_preamble_defuse_override:
+ * @text: (nullable): text the daemon quotes inside a body that may be
+ *   delivered with overrides allowed -- replayed history, a room's
+ *   catch-up, a name
+ *
+ * Rewrites every %CLAWT_PREAMBLE_OVERRIDE in @text to
+ * %CLAWT_PREAMBLE_OVERRIDE_DEFUSED.
+ *
+ * An operator's message goes to libreclaw with overrides allowed, and
+ * libreclaw takes the first "$OVERRIDE(" anywhere in the body.  Quoted
+ * text placed in front of the operator's words -- an agent's earlier
+ * answer echoing a prompt injection -- would otherwise choose the
+ * model, provider or effort of the turn it is quoted into.
+ *
+ * Returns: (transfer full) (nullable): the defused text, or %NULL when
+ *   @text is %NULL
+ */
+gchar *clawt_preamble_defuse_override(const gchar *text);
+
 G_END_DECLS
 
 #endif /* CLAWT_PREAMBLE_H */

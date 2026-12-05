@@ -265,3 +265,32 @@ clawt_preamble_escape_all(
 ){
 	return escape_text(text, TRUE);
 }
+
+gchar *
+clawt_preamble_defuse_override(
+	const gchar *text
+){
+	g_autoptr(GString) out = NULL;
+	const gchar *p;
+	const gchar *hit;
+
+	if (text == NULL)
+		return NULL;
+
+	/*
+	 * Exactly the token libreclaw's strstr() looks for, and nothing
+	 * else: every other spelling is already inert there.
+	 */
+	out = g_string_sized_new(strlen(text) + 8);
+	p = text;
+
+	while ((hit = strstr(p, CLAWT_PREAMBLE_OVERRIDE)) != NULL) {
+		g_string_append_len(out, p, (gssize)(hit - p));
+		g_string_append(out, CLAWT_PREAMBLE_OVERRIDE_DEFUSED);
+		p = hit + strlen(CLAWT_PREAMBLE_OVERRIDE);
+	}
+
+	g_string_append(out, p);
+
+	return g_string_free(g_steal_pointer(&out), FALSE);
+}
