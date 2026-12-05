@@ -2234,7 +2234,13 @@ struct _ClawtMcpTools {
     gpointer                policy_data;
     GDestroyNotify          policy_destroy;
 
-    GHashTable             *read_only_rooms;   /* room id set */
+    /*
+     * room id -> GINT_TO_POINTER(read-only), the decision made for it.
+     * Writable rooms are kept too, not just removed: a routine room
+     * with no decision at all is read-only (VENTURE #115), so "decided
+     * writable" and "never decided" have to be told apart.
+     */
+    GHashTable             *read_only_rooms;
 
     /*
      * Read-only here.  The daemon writes receipts; the tools only need
@@ -2295,6 +2301,19 @@ clawt_mcp_tools_set_create_agent_func(ClawtMcpTools           *self,
     self->create_agent_destroy = destroy;
 }
 
+/*
+ * Where a room's decision is kept, made on first use.
+ */
+static GHashTable *
+read_only_table(ClawtMcpTools *self)
+{
+    if (self->read_only_rooms == NULL)
+        self->read_only_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                      g_free, NULL);
+
+    return self->read_only_rooms;
+}
+
 void
 clawt_mcp_tools_set_room_read_only(ClawtMcpTools *self, const gchar *room_id,
                                    gboolean read_only)
@@ -2302,22 +2321,61 @@ clawt_mcp_tools_set_room_read_only(ClawtMcpTools *self, const gchar *room_id,
     g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
     g_return_if_fail(room_id != NULL);
 
-    if (self->read_only_rooms == NULL)
-        self->read_only_rooms = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_hash_table_replace(read_only_table(self), g_strdup(room_id),
+                         GINT_TO_POINTER(read_only ? 1 : 0));
+}
 
-    if (read_only)
-        g_hash_table_add(self->read_only_rooms, g_strdup(room_id));
-    else
-        g_hash_table_remove(self->read_only_rooms, room_id);
+void
+clawt_mcp_tools_note_routine_room(ClawtMcpTools *self, const gchar *room_id,
+                                  gboolean read_only)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+    g_return_if_fail(room_id != NULL);
+
+    /*
+     * Only ever stricter.  A routine that is read-only now makes its
+     * room read-only at once, even under a turn already running there.
+     * A writable one is recorded only where nothing was decided yet: a
+     * room the daemon already marked read-only keeps that for the turn
+     * it is running, and loses it when the routine next fires
+     * (run_routine() decides afresh, either way).
+     */
+    if (read_only) {
+        clawt_mcp_tools_set_room_read_only(self, room_id, TRUE);
+        return;
+    }
+
+    if (!g_hash_table_contains(read_only_table(self), room_id))
+        clawt_mcp_tools_set_room_read_only(self, room_id, FALSE);
 }
 
 gboolean
 clawt_mcp_tools_room_is_read_only(ClawtMcpTools *self, const gchar *room_id)
 {
+    gpointer value = NULL;
+
     g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), FALSE);
 
-    return room_id != NULL && self->read_only_rooms != NULL &&
-           g_hash_table_contains(self->read_only_rooms, room_id);
+    if (room_id == NULL)
+        return FALSE;
+
+    if (self->read_only_rooms != NULL &&
+        g_hash_table_lookup_extended(self->read_only_rooms, room_id, NULL,
+                                     &value))
+        return GPOINTER_TO_INT(value) != 0;
+
+    /*
+     * A routine's room nobody has decided about: fail closed (VENTURE
+     * #115).  The decision used to live only here, in memory, made
+     * when the routine fired, while the leased mailbox item it fired
+     * survives a restart and is delivered again.  The redelivered turn
+     * then found no entry and ran with every tool.  The daemon now
+     * notes every configured routine's room at start and on reload
+     * (clawt_mcp_tools_note_routine_room()), so what is left without a
+     * decision is a routine that is no longer configured, and a turn
+     * whose read-only status cannot be known is held to reads.
+     */
+    return g_str_has_prefix(room_id, "routine:");
 }
 
 gboolean
@@ -2334,9 +2392,7 @@ clawt_mcp_tools_turn_is_read_only(ClawtMcpTools *self, const gchar *agent_id,
     if (clawt_mcp_tools_room_is_read_only(self, room_id))
         return TRUE;
 
-    if (self->read_only_rooms == NULL ||
-        g_hash_table_size(self->read_only_rooms) == 0 ||
-        agent_id == NULL || self->agents == NULL)
+    if (agent_id == NULL || self->agents == NULL)
         return FALSE;
 
     agent = clawt_agent_manager_get(self->agents, agent_id);

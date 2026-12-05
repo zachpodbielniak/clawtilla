@@ -920,6 +920,25 @@ void clawt_mcp_tools_set_room_read_only(ClawtMcpTools *self,
                                         gboolean       read_only);
 
 /**
+ * clawt_mcp_tools_note_routine_room:
+ * @self: a #ClawtMcpTools
+ * @room_id: a routine's room, `routine:<id>`
+ * @read_only: whether the routine is read-only now
+ *
+ * Records what the configuration says of a routine's room, so a turn
+ * delivered there before the routine next fires -- one redelivered
+ * after a daemon restart -- is held to it (VENTURE #115).  Only ever
+ * stricter: %TRUE always marks the room read-only, %FALSE is recorded
+ * only for a room with no decision yet, so a turn already running
+ * read-only stays so.  The daemon calls this for every configured
+ * routine at start and on reload; clawt_mcp_tools_set_room_read_only()
+ * is what a routine firing calls.
+ */
+void clawt_mcp_tools_note_routine_room(ClawtMcpTools *self,
+                                       const gchar   *room_id,
+                                       gboolean       read_only);
+
+/**
  * CLAWT_CONSULT_RULE:
  *
  * The rule a consultation's refusals name, from one place: the tools'
@@ -967,7 +986,13 @@ gboolean clawt_mcp_tools_consult_withholds(const gchar      *tool,
  * @self: a #ClawtMcpTools
  * @room_id: (nullable): a room
  *
- * Returns: %TRUE for a room marked read-only
+ * A room marked read-only is; one marked writable is not.  A routine's
+ * room (`routine:<id>`) with no decision at all is read-only: the
+ * daemon decides every configured routine's room at start, so such a
+ * room is a routine that is no longer configured, and a turn whose
+ * read-only status cannot be known is held to reads (VENTURE #115).
+ *
+ * Returns: %TRUE for a room that is read-only
  */
 gboolean clawt_mcp_tools_room_is_read_only(ClawtMcpTools *self,
                                            const gchar   *room_id);

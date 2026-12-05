@@ -30,6 +30,42 @@ typedef struct {
     ClawtDaemon  *daemon;
 } DaemonFixture;
 
+/*
+ * Stop the daemon and start a new one on the same configuration file
+ * and state directory, as a rebuild or an on-failure restart does.
+ * Mailboxes are on disk and come back; nothing held in memory does.
+ */
+static void
+daemon_restart(DaemonFixture *fixture)
+{
+    g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+                                              NULL);
+
+    clawt_daemon_stop(fixture->daemon);
+    g_clear_object(&fixture->daemon);
+    while (g_main_context_iteration(fixture->context, FALSE))
+        ;
+
+    fixture->daemon = clawt_daemon_new(path, fixture->context);
+    g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+}
+
+/* Rewrite the configuration file, for the next start to read. */
+static void
+daemon_rewrite_config(DaemonFixture *fixture, const gchar *extra)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+                                              NULL);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n%s",
+        fixture->dir, fixture->dir, fixture->dir, fixture->dir, extra);
+
+    g_assert_true(g_file_set_contents(path, yaml, -1, &error));
+}
+
 static void
 daemon_setup(DaemonFixture *fixture, const gchar *extra)
 {
@@ -189,6 +225,205 @@ test_hook_follows_read_only_routine(void)
     g_assert_false(clawt_policy_agent_needs_hook(clawt_config_get_agent(config, "plain")));
 }
 
+/*
+ * Fire @routine_id, lease the item it delivered as a running turn would,
+ * and restart the daemon with the lease still held.  Returns the room
+ * the item names, which the redelivery after the restart runs in.
+ */
+static gchar *
+fire_and_restart_mid_turn(DaemonFixture *fixture, const gchar *routine_id,
+                          const gchar *agent_id, const gchar *next_config)
+{
+    g_autofree gchar *payload = g_strdup_printf("{\"id\":\"%s\"}", routine_id);
+    g_autoptr(JsonNode) reply = request(fixture, "routine.run", payload);
+    g_autoptr(ClawtMailboxItem) item = NULL;
+    g_autoptr(ClawtMailboxItem) again = NULL;
+    g_autofree gchar *item_id = NULL;
+    ClawtAgent *agent;
+    gchar *room_id;
+
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    agent = clawt_agent_manager_get(fixture->daemon->agents, agent_id);
+    item = clawt_mailbox_lease(clawt_agent_get_mailbox(agent), 3600);
+    g_assert_nonnull(item);
+    room_id = g_strdup(clawt_mailbox_item_get_room(item));
+    item_id = g_strdup(clawt_mailbox_item_get_id(item));
+    g_assert_true(g_str_has_prefix(room_id, "routine:"));
+
+    if (next_config != NULL)
+        daemon_rewrite_config(fixture, next_config);
+
+    daemon_restart(fixture);
+
+    /* The item survived, which is what makes it a redelivery. */
+    agent = clawt_agent_manager_get(fixture->daemon->agents, agent_id);
+    g_assert_nonnull(agent);
+    again = clawt_mailbox_get(clawt_agent_get_mailbox(agent), item_id);
+    g_assert_nonnull(again);
+    g_assert_cmpstr(clawt_mailbox_item_get_room(again), ==, room_id);
+
+    return room_id;
+}
+
+/* Ask the CLI hook's check whether @agent_id may use Write in @room_id. */
+static gboolean
+write_allowed(DaemonFixture *fixture, const gchar *agent_id,
+              const gchar *room_id, gchar **reason)
+{
+    g_autofree gchar *payload = g_strdup_printf(
+        "{\"agent\":\"%s\",\"tool\":\"Write\",\"room\":\"%s\"}",
+        agent_id, room_id);
+    g_autoptr(JsonNode) check = request(fixture, "policy.check", payload);
+    JsonObject *answer = clawt_ipc_frame_get_payload(check);
+
+    if (reason != NULL)
+        *reason = g_strdup(json_object_get_string_member_with_default(
+            answer, "reason", ""));
+
+    return json_object_get_boolean_member(answer, "allowed");
+}
+
+/*
+ * A read-only routine's turn redelivered after a restart is still
+ * read-only (VENTURE #115).
+ *
+ * The mark lived only in memory, set when the routine fired; the leased
+ * item outlived it, and the turn it was delivered again into ran with
+ * every tool.  Asserted through policy.check, the CLI hook's check, and
+ * the tool list, the two doors a read-only run is held at.
+ */
+static void
+test_redelivered_turn_stays_read_only(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autofree gchar *room_id = NULL;
+    g_autofree gchar *reason = NULL;
+    g_autoptr(JsonNode) listing = NULL;
+    g_autofree gchar *text = NULL;
+
+    daemon_setup(&fixture, AGENTS);
+    room_id = fire_and_restart_mid_turn(&fixture, "scan", "watcher", NULL);
+
+    g_assert_true(clawt_mcp_tools_room_is_read_only(fixture.daemon->mcp_tools,
+                                                    room_id));
+    g_assert_true(clawt_mcp_tools_turn_is_read_only(fixture.daemon->mcp_tools,
+                                                    "watcher", room_id));
+
+    g_assert_false(write_allowed(&fixture, "watcher", room_id, &reason));
+    g_assert_nonnull(strstr(reason, "read-only routine"));
+
+    listing = clawt_mcp_tools_list_in_room(fixture.daemon->mcp_tools,
+                                           "watcher", room_id);
+    text = json_to_string(listing, FALSE);
+    g_assert_nonnull(strstr(text, "\"clawtilla_ask_decision\""));
+    g_assert_null(strstr(text, "\"clawtilla_delegate\""));
+    g_assert_null(strstr(text, "\"clawtilla_memory_add\""));
+
+    daemon_teardown(&fixture);
+}
+
+/*
+ * A routine removed from the configuration across the restart leaves a
+ * turn nobody can say the status of: held to reads, the fail-closed
+ * direction the ticket asks for.
+ */
+static void
+test_redelivered_turn_of_a_gone_routine_is_read_only(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autofree gchar *room_id = NULL;
+    static const gchar WITHOUT_ROUTINES[] =
+        "agents:\n"
+        "  - id: watcher\n"
+        "    model:\n      provider: claude-code\n"
+        "    runtime:\n      autostart: false\n";
+
+    daemon_setup(&fixture, AGENTS);
+    room_id = fire_and_restart_mid_turn(&fixture, "scan", "watcher",
+                                        WITHOUT_ROUTINES);
+
+    g_assert_true(clawt_mcp_tools_room_is_read_only(fixture.daemon->mcp_tools,
+                                                    room_id));
+    g_assert_false(write_allowed(&fixture, "watcher", room_id, NULL));
+
+    daemon_teardown(&fixture);
+}
+
+/*
+ * And an isolated routine that is not read-only keeps every tool after
+ * the same restart: the fail-closed default must not catch a routine
+ * the configuration says is writable.
+ */
+static void
+test_redelivered_writable_turn_is_unaffected(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autofree gchar *room_id = NULL;
+    g_autoptr(JsonNode) listing = NULL;
+    g_autofree gchar *text = NULL;
+    static const gchar ISOLATED[] =
+        "agents:\n"
+        "  - id: watcher\n"
+        "    model:\n      provider: claude-code\n"
+        "    runtime:\n      autostart: false\n"
+        "routines:\n"
+        "  - id: digest\n    agent: watcher\n    isolate: true\n"
+        "    instructions: sum up\n    schedule: daily\n    at: \"03:00\"\n";
+
+    daemon_setup(&fixture, ISOLATED);
+    room_id = fire_and_restart_mid_turn(&fixture, "digest", "watcher", NULL);
+
+    g_assert_false(clawt_mcp_tools_room_is_read_only(fixture.daemon->mcp_tools,
+                                                     room_id));
+    g_assert_true(write_allowed(&fixture, "watcher", room_id, NULL));
+
+    listing = clawt_mcp_tools_list_in_room(fixture.daemon->mcp_tools,
+                                           "watcher", room_id);
+    text = json_to_string(listing, FALSE);
+    g_assert_nonnull(strstr(text, "\"clawtilla_memory_add\""));
+
+    daemon_teardown(&fixture);
+}
+
+/* A reload that makes a routine read-only reaches its room at once. */
+static void
+test_reload_marks_a_routine_room_read_only(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    static const gchar BEFORE[] =
+        "agents:\n"
+        "  - id: watcher\n"
+        "    model:\n      provider: claude-code\n"
+        "    runtime:\n      autostart: false\n"
+        "routines:\n"
+        "  - id: digest\n    agent: watcher\n    isolate: true\n"
+        "    instructions: sum up\n    schedule: daily\n    at: \"03:00\"\n";
+    static const gchar AFTER[] =
+        "agents:\n"
+        "  - id: watcher\n"
+        "    model:\n      provider: claude-code\n"
+        "    runtime:\n      autostart: false\n"
+        "routines:\n"
+        "  - id: digest\n    agent: watcher\n    isolate: true\n"
+        "    read_only: true\n"
+        "    instructions: sum up\n    schedule: daily\n    at: \"03:00\"\n";
+
+    daemon_setup(&fixture, BEFORE);
+    g_assert_false(clawt_mcp_tools_room_is_read_only(
+        fixture.daemon->mcp_tools, "routine:digest"));
+
+    daemon_rewrite_config(&fixture, AFTER);
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(clawt_mcp_tools_room_is_read_only(
+        fixture.daemon->mcp_tools, "routine:digest"));
+
+    daemon_teardown(&fixture);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -205,6 +440,14 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/routine-read-only/refused-where-it-cannot-hold",
                     test_refused_where_it_cannot_hold);
     g_test_add_func("/routine-read-only/hook-follows-routine", test_hook_follows_read_only_routine);
+    g_test_add_func("/routine-read-only/redelivered-turn-stays-read-only",
+                    test_redelivered_turn_stays_read_only);
+    g_test_add_func("/routine-read-only/redelivered-gone-routine-is-read-only",
+                    test_redelivered_turn_of_a_gone_routine_is_read_only);
+    g_test_add_func("/routine-read-only/redelivered-writable-is-unaffected",
+                    test_redelivered_writable_turn_is_unaffected);
+    g_test_add_func("/routine-read-only/reload-marks-room-read-only",
+                    test_reload_marks_a_routine_room_read_only);
 
     return g_test_run();
 }

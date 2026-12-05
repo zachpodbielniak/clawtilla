@@ -1143,6 +1143,50 @@ routine_by_id(ClawtDaemon *self, const gchar *routine_id)
     return NULL;
 }
 
+/*
+ * What the configuration says of every routine's room, told to the tools
+ * (VENTURE #115).
+ *
+ * run_routine() marks a room read-only when the routine fires, but that
+ * mark lives in memory and the leased mailbox item it delivered does
+ * not: after a restart the item is delivered again into a room nobody
+ * had marked, and the turn ran with every tool.  So at start, and again
+ * whenever the configuration is reloaded, each routine's room is noted
+ * from its routine -- only ever stricter, so a reload never lifts
+ * read-only from a turn already running (clawt_mcp_tools_note_routine_room()).
+ * A routine room left with no decision at all is one whose routine is no
+ * longer configured, and the tools treat that as read-only.
+ *
+ * The room id is the one clawt_room_manager_get_routine() makes,
+ * `routine:<id>`, worked out here rather than by making the room, so a
+ * routine that has never run gets no room early.
+ */
+static void
+note_routine_rooms(ClawtDaemon *self)
+{
+    GPtrArray *routines;
+    guint i;
+
+    if (self->mcp_tools == NULL || self->config == NULL)
+        return;
+
+    routines = clawt_config_get_routines(self->config);
+
+    for (i = 0; routines != NULL && i < routines->len; i++) {
+        ClawtRoutine *routine = g_ptr_array_index(routines, i);
+        const gchar *id = clawt_routine_get_id(routine);
+        g_autofree gchar *room_id = NULL;
+
+        if (id == NULL || *id == '\0')
+            continue;
+
+        room_id = g_strconcat("routine:", id, NULL);
+        clawt_mcp_tools_note_routine_room(
+            self->mcp_tools, room_id,
+            clawt_policy_routine_is_read_only(routine));
+    }
+}
+
 static gboolean
 routine_is_isolated(ClawtDaemon *self, const gchar *routine_id)
 {
@@ -8346,6 +8390,13 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                           self->guard);
 
     /*
+     * Every routine room decided from the configuration as soon as the
+     * tools exist.  Until then a routine room reads as read-only, which
+     * is the safe direction for a turn redelivered from before a restart.
+     */
+    note_routine_rooms(self);
+
+    /*
      * The daemon is the only thing that knows which context its answers
      * must arrive on, so it says so rather than leaving the tools to take
      * whatever is thread-default when a call comes in.  NULL here would
@@ -9150,6 +9201,9 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
 
     if (self->routines != NULL)
         clawt_routine_runner_set_config(self->routines, self->config);
+
+    /* A routine added or made read-only by this edit (VENTURE #115). */
+    note_routine_rooms(self);
 
     if (self->incidents != NULL)
         clawt_incident_desk_set_config(self->incidents, self->config);
