@@ -169,6 +169,16 @@ declare -A AFFORDANCES=(
     #
     ["why on a diff line"]="on_diff_clicked|diff-why|on_diff_why"
     ["why hop links"]="on_why_link|why_hop_links|on_why_link_clicked"
+    #
+    # Rehearsals (VENTURE #148): the page's kinds are compared by layer
+    # 1; these are the four Rehearse actions, each a rehearsal.start with
+    # a different source, and the held calls drawn apart from the rest.
+    #
+    ["rehearse a routine"]="on_routine_rehearse|/routines/%s/rehearse|clawt_lrg_rehearse(editor->app, \"routine_id\""
+    ["rehearse a trigger"]="on_trigger_rehearse|/triggers/%s/rehearse|clawt_lrg_rehearse(editor->app, \"trigger_id\""
+    ["rehearse a task"]="on_task_rehearse|/tasks/%s/rehearse|clawt_lrg_rehearse(tasks.app, \"task_id\""
+    ["rehearse an agent"]="clawt_gtk_open_rehearse_form|clawt_web_rehearse_card|clawt_lrg_rehearse_form"
+    ["rehearsal held calls"]="highlight_held|rehearsal-held|clawt_lrg_rehearsal_line_is_held"
     ["unread count"]="clawt-unread-badge|unread-badge|unread-badge"
     ["unread tab total"]="adw_view_stack_page_set_badge_number|unread_total|clawt_lrg_unread_badge"
     ["message runs"]="clawt_chat_run_is_start|clawt_chat_run_is_start|clawt_chat_run_is_start"

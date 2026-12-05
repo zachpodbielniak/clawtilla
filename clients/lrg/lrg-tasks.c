@@ -821,6 +821,24 @@ on_changes_clicked(LrgButton *button, gpointer user_data)
                       g_strdup(task_id), g_free);
 }
 
+/*
+ * Rehearse (VENTURE #148): the task's prompt and the words that asked
+ * for it, given again to a throwaway copy of its assignee, with
+ * everything that would leave the fleet stubbed.  The id is copied off
+ * the button: the toast's redraw can free it.
+ */
+static void
+on_rehearse_clicked(LrgButton *button, gpointer user_data)
+{
+    g_autofree gchar *task_id = g_strdup(
+        g_object_get_data(G_OBJECT(button), "task-id"));
+
+    (void)user_data;
+
+    if (task_id != NULL)
+        clawt_lrg_rehearse(tasks.app, "task_id", task_id);
+}
+
 static void
 on_remove_checkout_clicked(LrgButton *button, gpointer user_data)
 {
@@ -1151,6 +1169,23 @@ on_task_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             clawt_lrg_take(line, changes);
             clawt_lrg_take(content, line);
         }
+    }
+
+    /*
+     * What it would do again, run against copies: a past task replayed
+     * from tasks.db, never from a mailbox item that may be pruned.
+     */
+    {
+        LrgWidget *line = clawt_lrg_hbox(8.0f);
+
+        clawt_lrg_take(content, clawt_lrg_label("Rehearse", "heading"));
+        clawt_lrg_take(content, clawt_lrg_paragraph(
+            "Runs it again on a throwaway copy of its assignee. Reads are "
+            "real; anything that would leave the fleet is recorded and "
+            "never sent. The report is in Rehearsals.", "muted"));
+        clawt_lrg_take(line, task_button("Rehearse", form->task_id,
+                                         G_CALLBACK(on_rehearse_clicked)));
+        clawt_lrg_take(content, line);
     }
 
     clawt_lrg_take(content, clawt_lrg_label("History", "heading"));

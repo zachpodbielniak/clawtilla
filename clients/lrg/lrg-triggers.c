@@ -635,6 +635,22 @@ on_preview_clicked(LrgButton *button, gpointer user_data)
                       GINT_TO_POINTER(FALSE), NULL);
 }
 
+/*
+ * Rehearse (VENTURE #148): past Preview prompt, the prompt is actually
+ * worked -- by a throwaway copy of the trigger's first recipient, with
+ * everything that would leave the fleet stubbed.  The sample body is
+ * empty ("{}"), fenced as untrusted exactly as a real delivery's is.
+ */
+static void
+on_rehearse_clicked(LrgButton *button, gpointer user_data)
+{
+    TriggerEditor *editor = user_data;
+
+    (void)button;
+
+    clawt_lrg_rehearse(editor->app, "trigger_id", editor->id);
+}
+
 static void
 on_replay_clicked(LrgButton *button, gpointer user_data)
 {
@@ -975,6 +991,7 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
      */
     if (!editor->creating) {
         LrgWidget *inspect = clawt_lrg_hbox(8.0f);
+        LrgWidget *rehearse = clawt_lrg_hbox(8.0f);
         LrgWidget *maintain = clawt_lrg_hbox(8.0f);
 
         add_group(content, "Check it", NULL);
@@ -988,6 +1005,17 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
                                     "First delivery", NULL,
                                     G_CALLBACK(on_capture_clicked), editor));
         clawt_lrg_take(content, inspect);
+
+        /*
+         * Rehearse on a line of its own, under Preview prompt's row
+         * rather than in it: a fourth label there would push the dialog
+         * wider than a small window, which the split above exists to
+         * prevent.
+         */
+        clawt_lrg_take(rehearse, clawt_lrg_button(
+                                     "Rehearse", NULL,
+                                     G_CALLBACK(on_rehearse_clicked), editor));
+        clawt_lrg_take(content, rehearse);
 
         clawt_lrg_take(maintain, clawt_lrg_button(
                                      "Rotate secret", NULL,

@@ -340,6 +340,26 @@ on_routine_run(GtkButton *button, gpointer user_data)
     clawt_gtk_refresh_routines(dialog->window);
 }
 
+/*
+ * Runs the routine against throwaway copies (VENTURE #148): the same
+ * prompt a real run would send, with everything that would leave the
+ * fleet recorded and stubbed.  The editor closes on a start, since the
+ * Rehearsals page it opens is under it.
+ */
+static void
+on_routine_rehearse(GtkButton *button, gpointer user_data)
+{
+    RoutineDialog *dialog = user_data;
+    AdwDialog *window = dialog->dialog;
+
+    (void)button;
+
+    if (clawt_gtk_rehearsal_start(dialog->window,
+                                  clawt_build_payload("routine_id",
+                                                      dialog->id, NULL)))
+        adw_dialog_close(window);
+}
+
 static void
 open_routine_editor(ClawtWindow *self, JsonObject *existing)
 {
@@ -689,11 +709,20 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
 
     if (!dialog->creating) {
         GtkWidget *run = gtk_button_new_with_label("Run now");
+        GtkWidget *rehearse = gtk_button_new_with_label("Rehearse");
         GtkWidget *remove = gtk_button_new_with_label("Remove");
 
         gtk_widget_set_hexpand(run, TRUE);
         g_signal_connect(run, "clicked", G_CALLBACK(on_routine_run), dialog);
         gtk_box_append(GTK_BOX(buttons), run);
+
+        gtk_widget_set_hexpand(rehearse, TRUE);
+        gtk_widget_set_tooltip_text(rehearse, "Run it against throwaway "
+                                              "copies and report what would "
+                                              "have left the fleet");
+        g_signal_connect(rehearse, "clicked", G_CALLBACK(on_routine_rehearse),
+                         dialog);
+        gtk_box_append(GTK_BOX(buttons), rehearse);
 
         gtk_widget_add_css_class(remove, "destructive-action");
         gtk_widget_set_hexpand(remove, TRUE);

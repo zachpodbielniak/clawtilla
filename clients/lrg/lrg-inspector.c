@@ -159,6 +159,22 @@ on_verb(LrgButton *button, gpointer user_data)
     clawt_lrg_agent_action(app, app->agent_id, kind);
 }
 
+/*
+ * Rehearse (VENTURE #148): the Rehearse form, this agent chosen.  The id
+ * is copied, since the form outlives a redraw of this page.
+ */
+static void
+on_rehearse(LrgButton *button, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    g_autofree gchar *agent_id = g_strdup(app->agent_id);
+
+    (void)button;
+
+    if (agent_id != NULL)
+        clawt_lrg_rehearse_form(app, agent_id);
+}
+
 static void
 draw_glance(ClawtLrgApp *app, JsonNode *reply)
 {
@@ -288,6 +304,13 @@ draw_glance(ClawtLrgApp *app, JsonNode *reply)
         lrg_widget_set_enabled(button, verbs[i].enabled);
         clawt_lrg_take(actions, button);
     }
+
+    /*
+     * Not a lifecycle verb, so not in the model's list: a rehearsal runs
+     * a copy, whatever state the agent itself is in.
+     */
+    clawt_lrg_take(actions, clawt_lrg_button("Rehearse\342\200\246", NULL,
+                                             G_CALLBACK(on_rehearse), app));
 
     /* A disabled control says why: there are no tooltips to hide it in. */
     for (i = 0; i < CLAWT_LRG_AGENT_VERBS; i++) {

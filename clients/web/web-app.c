@@ -952,6 +952,19 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                        subject != NULL ? subject : "", NULL);
 
         /*
+         * Every rehearsal.* event again under one undotted name, for the
+         * Rehearsals page's list and running report (VENTURE #148).
+         * Undotted for the reason `step` is; not left to the `fleet`
+         * umbrella because rehearsal.step arrives once per call a copy
+         * makes, and a report open on the page should not be redrawn --
+         * its diffs folded shut -- by everything else the fleet does.
+         */
+        if (kind != NULL && g_str_has_prefix(kind, "rehearsal."))
+            htmx_sse_connection_send_event(connection, "rehearsal",
+                                           subject != NULL ? subject : "",
+                                           NULL);
+
+        /*
          * A second event under one name, so a page can listen for
          * "anything at all" without naming every kind the daemon might
          * grow later.  A client that had to enumerate them would quietly

@@ -1440,6 +1440,21 @@ clawt_web_stylesheet(void)
       "padding:3px 0}"
     ".why-label{min-width:5.5rem;color:var(--muted,inherit);font-size:13px}"
     ".why-text{white-space:pre-wrap;flex:1}"
+    /*
+     * Rehearsals (VENTURE #148): a held call -- stubbed or contained, the
+     * ones that would have left the fleet -- stands out from the reads
+     * around it, and the report open under the list is marked in it.
+     */
+    ".rehearsal-held td{background:var(--warn-bg);color:var(--warn-fg)}"
+    ".rehearsal-held td:first-child{box-shadow:inset 3px 0 0 var(--warn-fg);"
+      "font-weight:600}"
+    ".rehearsal-calls td{vertical-align:top}"
+    ".rehearsal-calls pre{margin:0;max-height:16rem;overflow:auto}"
+    ".rehearsal-selected td{background:var(--surface-2,var(--line))}"
+    ".rehearsal-action{display:inline;margin:0}"
+    "#rehearsal-detail details{margin:4px 0}"
+    "#rehearsal-detail summary{cursor:pointer;font-family:var(--mono);"
+      "font-size:var(--mono-size)}"
     ".toast{position:fixed;right:20px;bottom:20px;z-index:50;"
       "background:var(--ink);color:var(--canvas);padding:11px 16px;"
       "border-radius:var(--radius-sm);font-size:13px;max-width:24rem;"

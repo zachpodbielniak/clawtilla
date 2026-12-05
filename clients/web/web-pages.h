@@ -155,6 +155,48 @@ HtmxElement *clawt_web_schedule_body(ClawtWebApp *app, const gchar *agent_id,
                                      HtmxRequest *request);
 
 /**
+ * clawt_web_rehearsals_body:
+ * @app: a #ClawtWebApp
+ * @agent_id: (nullable): the agent being looked at, which the Rehearse
+ *   form preselects; rehearsals themselves are fleet-wide
+ * @request: (nullable): the request, for ?id= (the report to open); %NULL
+ *   draws the list alone
+ *
+ * The Rehearsals page (VENTURE #148): every rehearsal kept, from
+ * `rehearsal.list`; one report under it, from `rehearsal.get`, with its
+ * held calls highlighted; and the Rehearse form.  The list and a running
+ * report refresh themselves on the `rehearsal` stream event.
+ *
+ * Returns: (transfer full): the view
+ */
+HtmxElement *clawt_web_rehearsals_body(ClawtWebApp *app,
+                                       const gchar *agent_id,
+                                       HtmxRequest *request);
+
+/**
+ * clawt_web_rehearse_card:
+ * @app: a #ClawtWebApp
+ * @agent_id: (nullable): the agent to preselect
+ *
+ * The Rehearse form: an agent, a brief and an optional budget, posting
+ * to `/rehearsals/start` (`rehearsal.start`).  Drawn on the Rehearsals
+ * page and on an agent's page.
+ *
+ * Returns: (transfer full): the card
+ */
+HtmxElement *clawt_web_rehearse_card(ClawtWebApp *app, const gchar *agent_id);
+
+/**
+ * clawt_web_register_rehearsals:
+ * @router: the router
+ * @app: a #ClawtWebApp
+ *
+ * `/rehearsals`, its two live fragments, and the writes: start, cancel,
+ * delete, and the Rehearse actions on a routine, a trigger and a task.
+ */
+void clawt_web_register_rehearsals(HtmxRouter *router, ClawtWebApp *app);
+
+/**
  * clawt_web_triggers_body:
  * @app: a #ClawtWebApp
  * @agent_id: (nullable): the selected agent, which triggers ignore

@@ -207,8 +207,17 @@ add_routine_form(ClawtWebApp *app, HtmxElement *parent, JsonObject *existing)
                                                     escaped);
             g_autofree gchar *remove = g_strdup_printf("/routines/%s/remove",
                                                        escaped);
+            g_autofree gchar *rehearse = g_strdup_printf(
+                "/routines/%s/rehearse", escaped);
 
             clawt_web_add(row, clawt_web_post_button("Run now", run,
+                                                     "default", NULL));
+            /*
+             * Run now against a throwaway copy instead (VENTURE #148):
+             * web-rehearsals.c sends rehearsal.start and lands on the
+             * report.
+             */
+            clawt_web_add(row, clawt_web_post_button("Rehearse", rehearse,
                                                      "default", NULL));
             clawt_web_add(row, clawt_web_post_button(
                 "Remove", remove, "danger", "Remove this routine?"));
@@ -1427,6 +1436,24 @@ task_page_body(ClawtWebApp *app, const gchar *id, const gchar *notice)
                            clawt_web_member(task, "result", ""));
             htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(result));
         }
+    }
+
+    /*
+     * Rehearse it (VENTURE #148): the same prompt, and the words that
+     * asked for it, given to a throwaway copy of its assignee.  Offered in
+     * every state -- a rehearsal replays the task from tasks.db, it does
+     * not touch it.  web-rehearsals.c answers the post.
+     */
+    {
+        g_autofree gchar *escaped = g_uri_escape_string(id, NULL, FALSE);
+        g_autofree gchar *action = g_strdup_printf("/tasks/%s/rehearse",
+                                                   escaped);
+        g_autoptr(HtmxDiv) actions = htmx_div_new();
+
+        htmx_element_add_class(HTMX_ELEMENT(actions), "btn-row");
+        clawt_web_add(actions, clawt_web_post_button(
+            "Rehearse", action, "default", NULL));
+        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(actions));
     }
 
     /*

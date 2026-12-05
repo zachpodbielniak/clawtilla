@@ -1618,3 +1618,175 @@ clawt_lrg_nav_move(guint cursor, gint delta, guint n)
 
     return (guint)moved;
 }
+
+/* ── Rehearsals (VENTURE #148) ────────────────────────────────────── */
+
+void
+clawt_lrg_rehearsal_row_free(ClawtLrgRehearsalRow *row)
+{
+    if (row == NULL)
+        return;
+
+    g_free(row->id);
+    g_free(row->state);
+    g_free(row->line);
+    g_free(row);
+}
+
+GPtrArray *
+clawt_lrg_rehearsal_rows(JsonNode *reply)
+{
+    GPtrArray *rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_lrg_rehearsal_row_free);
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    JsonArray *items = NULL;
+    guint i;
+
+    /*
+     * `rehearsals` is checked to be an array before it is read: a
+     * json-glib getter on a member of the wrong type warns and returns
+     * NULL, and a warning is fatal under the test harness.
+     */
+    if (root != NULL && json_object_has_member(root, "rehearsals") &&
+        JSON_NODE_HOLDS_ARRAY(json_object_get_member(root, "rehearsals")))
+        items = json_object_get_array_member(root, "rehearsals");
+
+    for (i = 0; items != NULL && i < json_array_get_length(items); i++) {
+        JsonNode *node = json_array_get_element(items, i);
+        JsonObject *summary;
+        ClawtLrgRehearsalRow *row;
+        const gchar *id;
+
+        if (!JSON_NODE_HOLDS_OBJECT(node))
+            continue;
+
+        summary = json_node_get_object(node);
+        id = clawt_ipc_payload_string(summary, "id");
+
+        if (id == NULL || *id == '\0')
+            continue;
+
+        row = g_new0(ClawtLrgRehearsalRow, 1);
+        row->id = g_strdup(id);
+        row->state = g_strdup(clawt_ipc_payload_string(summary, "state"));
+        /* the library's line, so the CLI and the three pages agree */
+        row->line = clawt_rehearsal_summary_line(summary);
+        row->running = clawt_rehearsal_state_is_running(row->state);
+        g_ptr_array_add(rows, row);
+    }
+
+    return rows;
+}
+
+gboolean
+clawt_lrg_rehearsal_line_is_held(const gchar *line)
+{
+    const gchar *start;
+    const gchar *end;
+    g_autofree gchar *word = NULL;
+
+    if (line == NULL)
+        return FALSE;
+
+    /*
+     * The report indents its call lines ("  stub      clawtilla_..."),
+     * so the first word is found past the indentation, and ends at the
+     * next space.  The disposition test itself is the library's.
+     */
+    start = line;
+
+    while (*start == ' ' || *start == '\t')
+        start++;
+
+    end = start;
+
+    while (*end != '\0' && *end != ' ' && *end != '\t')
+        end++;
+
+    if (end == start)
+        return FALSE;
+
+    word = g_strndup(start, (gsize)(end - start));
+    return clawt_rehearsal_disposition_is_held(word);
+}
+
+JsonNode *
+clawt_lrg_rehearsal_start_payload(const gchar  *agent_id,
+                                  const gchar  *brief,
+                                  const gchar  *budget,
+                                  gchar       **refusal)
+{
+    g_autofree gchar *brief_text = g_strstrip(g_strdup(brief != NULL
+                                                       ? brief : ""));
+    g_autofree gchar *budget_text = g_strstrip(g_strdup(budget != NULL
+                                                        ? budget : ""));
+    JsonObject *object;
+    JsonNode *node;
+    gdouble dollars = 0.0;
+
+    if (refusal != NULL)
+        *refusal = NULL;
+
+    if (agent_id == NULL || *agent_id == '\0') {
+        if (refusal != NULL)
+            *refusal = g_strdup("Choose the agent whose copy does the work");
+
+        return NULL;
+    }
+
+    if (*brief_text == '\0') {
+        if (refusal != NULL)
+            *refusal = g_strdup("Say what the work is first");
+
+        return NULL;
+    }
+
+    /*
+     * The budget is optional; when given it must be a positive
+     * number of dollars, read in the C locale so "1.50" means the same
+     * thing whatever the desktop's decimal mark is.  Trailing text
+     * ("2 dollars") is refused rather than silently cut to the number.
+     */
+    if (*budget_text != '\0') {
+        gchar *rest = NULL;
+
+        dollars = g_ascii_strtod(budget_text, &rest);
+
+        if (rest == budget_text || (rest != NULL && *rest != '\0') ||
+            !(dollars > 0.0)) {
+            if (refusal != NULL)
+                *refusal = g_strdup("The budget is a number of dollars, "
+                                    "such as 1.50, or empty for the "
+                                    "fleet's default");
+
+            return NULL;
+        }
+    }
+
+    object = json_object_new();
+    json_object_set_string_member(object, "agent_id", agent_id);
+    json_object_set_string_member(object, "brief", brief_text);
+
+    if (*budget_text != '\0')
+        json_object_set_double_member(object, "budget_usd", dollars);
+
+    node = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(node, object);
+    return node;
+}
+
+JsonNode *
+clawt_lrg_rehearsal_source_payload(const gchar *key, const gchar *id)
+{
+    JsonObject *object = json_object_new();
+    JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+
+    json_object_set_string_member(object, key, id != NULL ? id : "");
+
+    /* a trigger is rehearsed against a sample body: an empty one here */
+    if (g_strcmp0(key, "trigger_id") == 0)
+        json_object_set_string_member(object, "payload", "{}");
+
+    json_node_take_object(node, object);
+    return node;
+}

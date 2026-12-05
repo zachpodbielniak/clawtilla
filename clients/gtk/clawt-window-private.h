@@ -120,6 +120,7 @@ typedef enum {
     CLAWT_REFRESH_FEDERATION,
     CLAWT_REFRESH_OFFICE,
     CLAWT_REFRESH_SCHEDULE,
+    CLAWT_REFRESH_REHEARSALS,
     CLAWT_N_REFRESH
 } ClawtRefreshKind;
 
@@ -1570,6 +1571,27 @@ clawt_gtk_refresh_schedule(ClawtWindow *self);
 
 gboolean
 clawt_gtk_schedule_shows_task(ClawtWindow *self, const gchar *task_id);
+
+/* ── Defined in gtk-rehearsals.c: runs against throwaway copies (#148) ─ */
+
+GtkWidget *
+clawt_gtk_build_rehearsals_page(ClawtWindow *self);
+
+void
+clawt_gtk_refresh_rehearsals(ClawtWindow *self);
+
+/*
+ * Sends rehearsal.start with @payload (transfer full), toasts the new
+ * rehearsal's id and opens the Rehearsals page on it.  Every Rehearse
+ * action -- a routine's, a trigger's, a task's, the form's -- goes
+ * through here.  Returns %TRUE when the daemon started it.
+ */
+gboolean
+clawt_gtk_rehearsal_start(ClawtWindow *self, JsonNode *payload);
+
+/* The Rehearse form; @agent_id (nullable) is chosen at first. */
+void
+clawt_gtk_open_rehearse_form(ClawtWindow *self, const gchar *agent_id);
 
 /*
  * The Fleet page's plan allowances.  @ask has the daemon read the logins

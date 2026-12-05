@@ -849,6 +849,26 @@ on_task_details(GtkButton *button, gpointer user_data)
     clawt_gtk_show_task(user_data, task_id);
 }
 
+/*
+ * Runs the task's prompt again against throwaway copies of its
+ * assignee (VENTURE #148) and reports what would have left the fleet;
+ * the task itself is not touched.  The dialog closes on a start, since
+ * the Rehearsals page it opens is under it.
+ */
+static void
+on_task_rehearse(GtkButton *button, gpointer user_data)
+{
+    TaskDialog *dialog = user_data;
+    AdwDialog *window = dialog->dialog;
+
+    (void)button;
+
+    if (clawt_gtk_rehearsal_start(dialog->window,
+                                  clawt_build_payload("task_id",
+                                                      dialog->task_id, NULL)))
+        adw_dialog_close(window);
+}
+
 void
 clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
 {
@@ -902,6 +922,21 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
     gtk_label_set_xalign(GTK_LABEL(prompt), 0.0f);
     gtk_widget_add_css_class(prompt, "card");
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(about), prompt);
+
+    /* Its actions: what this prompt would do, run against copies. */
+    {
+        GtkWidget *rehearse = gtk_button_new_with_label("Rehearse");
+
+        gtk_widget_set_tooltip_text(rehearse, "Run this prompt against "
+                                              "throwaway copies and report "
+                                              "what would have left the "
+                                              "fleet");
+        gtk_widget_set_halign(rehearse, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(rehearse, 6);
+        g_signal_connect(rehearse, "clicked", G_CALLBACK(on_task_rehearse),
+                         dialog);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(about), rehearse);
+    }
 
     if (clawt_json_string(task, "result", NULL) != NULL)
         adw_preferences_group_add(
