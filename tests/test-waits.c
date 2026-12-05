@@ -24,15 +24,18 @@
  * directory; a limit actually hit; a fake probe that answers "met" and a
  * mailbox that then holds the notice, with a forged daemon line in the
  * agent's own note quoted rather than believed.  Hermetic throughout: no
- * socket is opened, and the URL probe -- the one kind that would need
- * one -- is tested at its decision and its address check, not its fetch.
+ * network socket is opened (an agent's link, where one is needed, is a
+ * socketpair), and the URL probe -- the one kind that would need one --
+ * is tested at its decision and its address check, not its fetch.
  */
 
 #include <clawtilla.h>
 
 #include <dirent.h>
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -1047,7 +1050,7 @@ daemon_stop(DaemonFixture *fixture)
 }
 
 static void
-daemon_setup(DaemonFixture *fixture)
+daemon_setup_with(DaemonFixture *fixture, const gchar *extra_yaml)
 {
 	g_autofree gchar *yaml = NULL;
 	g_autoptr(GError) error = NULL;
@@ -1063,13 +1066,21 @@ daemon_setup(DaemonFixture *fixture)
 		"  socket: \"%s/daemon.sock\"\n"
 		"  automation_dir: \"%s/pods\"\n"
 		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"%s"
 		ONE_AGENT,
-		fixture->dir, fixture->dir, fixture->dir, fixture->dir);
+		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+		extra_yaml != NULL ? extra_yaml : "");
 
 	g_file_set_contents(fixture->config_path, yaml, -1, &error);
 	g_assert_no_error(error);
 
 	daemon_start(fixture);
+}
+
+static void
+daemon_setup(DaemonFixture *fixture)
+{
+	daemon_setup_with(fixture, NULL);
 }
 
 static void
@@ -1084,10 +1095,11 @@ daemon_teardown(DaemonFixture *fixture)
 	g_clear_pointer(&fixture->config_path, g_free);
 }
 
+/* Calls a tool as @agent_id from its turn in @room_id (%NULL for none). */
 static gchar *
-call_tool(DaemonFixture *fixture, const gchar *agent_id,
-          const gchar *tool_name, const gchar *arguments_json,
-          gboolean *out_is_error)
+call_tool_in(DaemonFixture *fixture, const gchar *agent_id,
+             const gchar *room_id, const gchar *tool_name,
+             const gchar *arguments_json, gboolean *out_is_error)
 {
 	g_autoptr(JsonParser) parser = json_parser_new();
 	g_autofree gchar *request = NULL;
@@ -1103,7 +1115,7 @@ call_tool(DaemonFixture *fixture, const gchar *agent_id,
 	g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
 
 	response = clawt_mcp_tools_call(
-		clawt_daemon_get_mcp_tools(fixture->daemon), agent_id, NULL,
+		clawt_daemon_get_mcp_tools(fixture->daemon), agent_id, room_id,
 		json_parser_get_root(parser));
 	g_assert_nonnull(response);
 
@@ -1116,6 +1128,15 @@ call_tool(DaemonFixture *fixture, const gchar *agent_id,
 
 	return g_strdup(json_object_get_string_member(
 		json_array_get_object_element(content, 0), "text"));
+}
+
+static gchar *
+call_tool(DaemonFixture *fixture, const gchar *agent_id,
+          const gchar *tool_name, const gchar *arguments_json,
+          gboolean *out_is_error)
+{
+	return call_tool_in(fixture, agent_id, NULL, tool_name, arguments_json,
+	                    out_is_error);
 }
 
 static gchar *
@@ -2228,6 +2249,312 @@ test_the_schedule_label(void)
 	g_assert_cmpstr(past, ==, "now");
 }
 
+/* ── A wait set from Matrix ──────────────────────────────────────── */
+
+#define MATRIX_KUDU \
+	"integrations:\n" \
+	"  - name: home\n    type: matrix\n    scope: selected\n" \
+	"    agents: [kudu]\n" \
+	"    homeserver: https://matrix.example.invalid\n" \
+	"    user_id: \"@kudu:example.invalid\"\n" \
+	"    access_token: {env: CLAWT_TEST_MATRIX_TOKEN}\n"
+
+#define MATRIX_ROOM "!cake:example.invalid"
+#define MATRIX_PEER "@alice:example.invalid"
+
+/*
+ * Links @agent_id over a socketpair, as a runtime that can (or cannot)
+ * start a turn in another channel's conversation.  Returns the far end,
+ * which is what the agent would read.
+ */
+static GSocket *
+link_agent(DaemonFixture *fixture, const gchar *agent_id,
+           gboolean can_inject)
+{
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), agent_id);
+	g_autoptr(GSocket) near_end = NULL;
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(ClawtLink) link = NULL;
+	GSocket *far_end;
+	gint sockets[2];
+
+	g_assert_nonnull(agent);
+	g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+	near_end = g_socket_new_from_fd(sockets[0], NULL);
+	far_end = g_socket_new_from_fd(sockets[1], NULL);
+	connection = g_socket_connection_factory_create_connection(near_end);
+	link = clawt_link_new(connection);
+	clawt_link_set_can_inject(link, can_inject);
+	clawt_agent_set_link(agent, link);
+
+	return far_end;
+}
+
+/* Everything written to the link since the last read. */
+static gchar *
+read_link(GSocket *far_end)
+{
+	g_autoptr(GString) all = g_string_new(NULL);
+	gchar buffer[8192];
+	gssize got;
+
+	g_socket_set_blocking(far_end, FALSE);
+
+	while ((got = g_socket_receive(far_end, buffer, sizeof buffer, NULL,
+	                               NULL)) > 0)
+		g_string_append_len(all, buffer, got);
+
+	return g_string_free(g_steal_pointer(&all), FALSE);
+}
+
+/* Sets kudu's "the cake renders" file wait from its Matrix turn. */
+static gchar *
+wait_from_matrix(DaemonFixture *fixture)
+{
+	g_autofree gchar *reply = NULL;
+	gboolean is_error = TRUE;
+
+	/* What the daemon's tool.rpc handler notes from libreclaw's call. */
+	clawt_agent_note_channel_room(
+		clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+		                        "kudu"),
+		MATRIX_ROOM, "matrix", MATRIX_PEER);
+
+	reply = call_tool_in(fixture, "kudu", MATRIX_ROOM,
+		"clawtilla_wait_until",
+		"{\"label\":\"the cake renders\",\"kind\":\"file\","
+		"\"path\":\"work/cake/done\",\"note\":\"send the video\"}",
+		&is_error);
+	g_assert_false(is_error);
+
+	return id_from_reply(reply);
+}
+
+/* work/cake/done appears, and the daemon looks. */
+static void
+the_cake_is_done(DaemonFixture *fixture, const gchar *id)
+{
+	g_autofree gchar *workspace = workspace_of(fixture, "kudu");
+	g_autofree gchar *dir = g_build_filename(workspace, "work", "cake",
+	                                         NULL);
+	g_autofree gchar *file = g_build_filename(dir, "done", NULL);
+	ClawtWait *wait = clawt_wait_manager_get(fixture->daemon->waits, id);
+
+	g_assert_nonnull(wait);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(file, "0", -1, NULL));
+
+	clawt_wait_manager_tick(fixture->daemon->waits,
+	                        wait->next_check_at + SECOND);
+	g_assert_null(clawt_wait_manager_get(fixture->daemon->waits, id));
+}
+
+static guint
+mailbox_count(DaemonFixture *fixture, const gchar *agent_id)
+{
+	ClawtMailboxFilter all_items = { -1, 0, TRUE };
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), agent_id);
+	g_autoptr(GPtrArray) items =
+		clawt_mailbox_list(clawt_agent_get_mailbox(agent), &all_items);
+
+	return items->len;
+}
+
+/* The one frame on the link is the notice, for kudu's Matrix room. */
+static void
+assert_handed_to_matrix(GSocket *far_end, const gchar *id)
+{
+	g_autofree gchar *frames = read_link(far_end);
+	g_autofree gchar *named = g_strdup_printf("This was wait %s.", id);
+
+	g_assert_nonnull(strstr(frames, "\"channel\":\"matrix\""));
+	g_assert_nonnull(strstr(frames, "\"room_id\":\"" MATRIX_ROOM "\""));
+	g_assert_nonnull(strstr(frames,
+	                        "\"session_peer\":\"" MATRIX_PEER "\""));
+	g_assert_nonnull(strstr(frames, "The wait you set is over: "
+	                                "the cake renders"));
+	g_assert_nonnull(strstr(frames, "send the video"));
+	g_assert_nonnull(strstr(frames, named));
+	g_assert_nonnull(strstr(frames, "posted in this room"));
+	g_assert_null(strstr(frames, "is sent anywhere"));
+	g_assert_nonnull(strstr(frames, "\"overrides\":false"));
+}
+
+/*
+ * A file wait set from a Matrix conversation ends as a turn in that
+ * conversation.  Seen live: two file waits set from a Matrix DM fired
+ * into the operator's chat, and the person in the DM was never told.
+ * The room id is Matrix's, not a room the daemon has; the notice goes
+ * over the link for that conversation, with the session's peer, saying
+ * its closing text is posted there -- and nothing lands in the agent's
+ * mailbox.
+ */
+static void
+test_a_wait_set_from_matrix_wakes_that_conversation(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GSocket) far_end = NULL;
+	g_autofree gchar *id = NULL;
+
+	g_setenv("CLAWT_TEST_MATRIX_TOKEN", "syt_test", TRUE);
+	daemon_setup_with(&fixture, MATRIX_KUDU);
+	far_end = link_agent(&fixture, "kudu", TRUE);
+
+	id = wait_from_matrix(&fixture);
+	g_free(read_link(far_end));
+	the_cake_is_done(&fixture, id);
+
+	assert_handed_to_matrix(far_end, id);
+	g_assert_cmpuint(mailbox_count(&fixture, "kudu"), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The same across a daemon restart: which channel the room is on is
+ * kept on the wait, because the agent's table of its channel rooms is
+ * memory and starts empty -- the nightly upgrade restarts the daemon
+ * under waits that run for hours.
+ */
+static void
+test_a_matrix_wait_survives_a_restart(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GSocket) far_end = NULL;
+	g_autofree gchar *id = NULL;
+
+	g_setenv("CLAWT_TEST_MATRIX_TOKEN", "syt_test", TRUE);
+	daemon_setup_with(&fixture, MATRIX_KUDU);
+	g_object_unref(link_agent(&fixture, "kudu", TRUE));
+	id = wait_from_matrix(&fixture);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	g_assert_false(clawt_agent_get_channel_room(
+		clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+		                        "kudu"), MATRIX_ROOM, NULL, NULL));
+
+	far_end = link_agent(&fixture, "kudu", TRUE);
+	the_cake_is_done(&fixture, id);
+
+	assert_handed_to_matrix(far_end, id);
+	g_assert_cmpuint(mailbox_count(&fixture, "kudu"), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A runtime that cannot take it still gets told -- in the operator's
+ * chat, as before -- and the notice says the Matrix conversation was
+ * not, so the agent knows somebody there is still waiting.
+ */
+static void
+test_a_matrix_wait_falls_back_saying_so(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtMailboxFilter all_items = { -1, 0, TRUE };
+	g_autoptr(GSocket) far_end = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *frames = NULL;
+	g_autofree gchar *body = NULL;
+	ClawtAgent *kudu;
+
+	g_setenv("CLAWT_TEST_MATRIX_TOKEN", "syt_test", TRUE);
+	daemon_setup_with(&fixture, MATRIX_KUDU);
+	far_end = link_agent(&fixture, "kudu", FALSE);
+
+	id = wait_from_matrix(&fixture);
+	g_free(read_link(far_end));
+	the_cake_is_done(&fixture, id);
+
+	frames = read_link(far_end);
+	g_assert_null(strstr(frames, "\"channel\":\"matrix\""));
+
+	/* Linked, so it was handed over at once: every item, delivered too. */
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "kudu");
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(kudu), &all_items);
+	g_assert_cmpuint(items->len, ==, 1);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(g_ptr_array_index(items, 0)),
+	                ==, clawt_room_get_id(clawt_room_manager_get_direct(
+	                        fixture.daemon->rooms, "user", "kudu")));
+	body = clawt_mailbox_item_dup_delivered_body(g_ptr_array_index(items, 0));
+	g_assert_nonnull(strstr(body, "The wait you set is over"));
+	g_assert_nonnull(strstr(body, "from the Matrix room " MATRIX_ROOM));
+	g_assert_nonnull(strstr(body, "has not been told"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A wait whose stored channel is Matrix, for a room the agent's Matrix
+ * binding no longer listens in, falls back to the operator's chat --
+ * and says so, naming the room.  Without the note this is the original
+ * failure: a notice saying its closing text goes nowhere, and nobody in
+ * the Matrix room told.
+ */
+static void
+test_a_matrix_wait_for_a_room_no_longer_listened_in_says_so(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtMailboxFilter all_items = { -1, 0, TRUE };
+	g_autoptr(GSocket) far_end = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *narrowed = NULL;
+	g_autofree gchar *frames = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *kudu;
+
+	g_setenv("CLAWT_TEST_MATRIX_TOKEN", "syt_test", TRUE);
+	daemon_setup_with(&fixture, MATRIX_KUDU);
+	g_object_unref(link_agent(&fixture, "kudu", TRUE));
+	id = wait_from_matrix(&fixture);
+	daemon_stop(&fixture);
+
+	/* The binding now listens in another room only. */
+	g_assert_true(g_file_get_contents(fixture.config_path, &yaml, NULL,
+	                                  &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(yaml, "{env: CLAWT_TEST_MATRIX_TOKEN}\n"));
+	{
+		g_auto(GStrv) halves = g_strsplit(yaml,
+			"{env: CLAWT_TEST_MATRIX_TOKEN}\n", 2);
+
+		narrowed = g_strconcat(halves[0],
+			"{env: CLAWT_TEST_MATRIX_TOKEN}\n"
+			"    rooms: [\"!elsewhere:example.invalid\"]\n",
+			halves[1], NULL);
+	}
+	g_assert_true(g_file_set_contents(fixture.config_path, narrowed, -1,
+	                                  &error));
+	g_assert_no_error(error);
+
+	daemon_start(&fixture);
+	far_end = link_agent(&fixture, "kudu", TRUE);
+	the_cake_is_done(&fixture, id);
+
+	frames = read_link(far_end);
+	g_assert_null(strstr(frames, "\"channel\":\"matrix\""));
+
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "kudu");
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(kudu), &all_items);
+	g_assert_cmpuint(items->len, ==, 1);
+	body = clawt_mailbox_item_dup_delivered_body(g_ptr_array_index(items, 0));
+	g_assert_nonnull(strstr(body, "The wait you set is over"));
+	g_assert_nonnull(strstr(body, "from the Matrix room " MATRIX_ROOM));
+	g_assert_nonnull(strstr(body, "no longer listens"));
+	g_assert_nonnull(strstr(body, "has not been told"));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2268,6 +2595,14 @@ main(int argc, char *argv[])
 	                test_a_satisfied_wait_is_a_mailbox_delivery);
 	g_test_add_func("/waits/daemon/restart",
 	                test_waits_survive_a_daemon_restart);
+	g_test_add_func("/waits/daemon/matrix-wait-wakes-that-conversation",
+	                test_a_wait_set_from_matrix_wakes_that_conversation);
+	g_test_add_func("/waits/daemon/matrix-wait-survives-a-restart",
+	                test_a_matrix_wait_survives_a_restart);
+	g_test_add_func("/waits/daemon/matrix-wait-falls-back-saying-so",
+	                test_a_matrix_wait_falls_back_saying_so);
+	g_test_add_func("/waits/daemon/matrix-wait-for-a-room-no-longer-listened-in",
+	                test_a_matrix_wait_for_a_room_no_longer_listened_in_says_so);
 	g_test_add_func("/waits/daemon/unsaved-exec-leaf",
 	                test_an_unsaved_exec_leaf_needs_computer_exec);
 	g_test_add_func("/waits/daemon/pending-waits-spend-exec-limit",

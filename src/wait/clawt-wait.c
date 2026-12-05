@@ -42,6 +42,8 @@ wait_clear(
 	g_free(self->id);
 	g_free(self->agent_id);
 	g_free(self->room_id);
+	g_free(self->channel);
+	g_free(self->peer);
 	g_free(self->label);
 	g_free(self->note);
 	g_free(self->job);
@@ -835,10 +837,11 @@ duration_words(
 	                       minutes / (24 * 60), (minutes / 60) % 24);
 }
 
-gchar *
-clawt_wait_compose_notice(
-	ClawtWait *self,
-	gint64     now
+static gchar *
+compose_notice(
+	ClawtWait   *self,
+	const gchar *channel_label,
+	gint64       now
 ){
 	g_autoptr(GString) body = NULL;
 	g_autofree gchar *label = NULL;
@@ -924,13 +927,49 @@ clawt_wait_compose_notice(
 		g_string_append_printf(body,
 			"\nWhen you set it, you asked to be reminded:\n%s\n", note);
 
-	g_string_append_printf(body,
-		"\n[clawtilla] This was wait %s. If your operator asked to be told, "
-		"tell them now with clawtilla_message_user. This notice closes "
-		"the exchange -- nothing you write at the end of this turn is sent "
-		"anywhere.", self->id);
+	/*
+	 * Where the closing text goes is the one thing that differs.  In a
+	 * clawtilla room nobody reads it; in a conversation on the agent's
+	 * own channel it is posted to the person the agent was talking to,
+	 * who is very likely the one waiting to hear.
+	 */
+	if (channel_label != NULL)
+		g_string_append_printf(body,
+			"\n[clawtilla] This was wait %s. You are back in the %s "
+			"conversation you set it from: what you write at the end of "
+			"this turn is posted in this room, to whoever you were "
+			"answering, so say there what came of it.", self->id,
+			channel_label);
+	else
+		g_string_append_printf(body,
+			"\n[clawtilla] This was wait %s. If your operator asked to be "
+			"told, tell them now with clawtilla_message_user. This notice "
+			"closes the exchange -- nothing you write at the end of this "
+			"turn is sent anywhere.", self->id);
 
 	return g_string_free(g_steal_pointer(&body), FALSE);
+}
+
+gchar *
+clawt_wait_compose_notice(
+	ClawtWait *self,
+	gint64     now
+){
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return compose_notice(self, NULL, now);
+}
+
+gchar *
+clawt_wait_compose_channel_notice(
+	ClawtWait   *self,
+	const gchar *channel_label,
+	gint64       now
+){
+	g_return_val_if_fail(self != NULL, NULL);
+	g_return_val_if_fail(channel_label != NULL, NULL);
+
+	return compose_notice(self, channel_label, now);
 }
 
 /* ── The stored form ─────────────────────────────────────────────── */
@@ -972,6 +1011,8 @@ clawt_wait_to_json(
 	add_string(builder, "id", self->id);
 	add_string(builder, "agent", self->agent_id);
 	add_string(builder, "room", self->room_id);
+	add_string(builder, "channel", self->channel);
+	add_string(builder, "peer", self->peer);
 	add_string(builder, "label", self->label);
 	add_string(builder, "note", self->note);
 	add_string(builder, "job", self->job);
@@ -1109,6 +1150,9 @@ clawt_wait_from_json(
 	wait->id = dup_member(object, "id");
 	wait->agent_id = dup_member(object, "agent");
 	wait->room_id = dup_member(object, "room");
+	/* absent in every record written before 0.78.2: a clawtilla room */
+	wait->channel = dup_member(object, "channel");
+	wait->peer = dup_member(object, "peer");
 	wait->label = dup_member(object, "label");
 	wait->note = dup_member(object, "note");
 	/* absent in every record written before 0.78.0, which is no job */

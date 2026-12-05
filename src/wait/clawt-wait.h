@@ -149,6 +149,12 @@ typedef struct _ClawtWait ClawtWait;
  * @id: the wait's id, `w-` and twelve hex digits
  * @agent_id: who set it, and who is told
  * @room_id: the room it was set from, which is where the notice goes
+ * @channel: (nullable): when @room_id is a conversation on one of the
+ *   agent's own channels rather than a clawtilla room -- `matrix` -- that
+ *   channel, as the agent's runtime named it when the wait was set
+ *   (since 0.78.2)
+ * @peer: (nullable): for @channel, whose conversation it is, as the
+ *   runtime keyed its session (since 0.78.2)
  * @label: the agent's own words for what it is waiting for
  * @note: (nullable): what the agent asked to be reminded of when it ends
  * @job: (nullable): the background job it is waiting on, as the agent
@@ -189,6 +195,8 @@ struct _ClawtWait {
 	gchar           *id;
 	gchar           *agent_id;
 	gchar           *room_id;
+	gchar           *channel;
+	gchar           *peer;
 	gchar           *label;
 	gchar           *note;
 	gchar           *job;
@@ -628,6 +636,30 @@ gchar *
 clawt_wait_compose_notice(
 	ClawtWait *self,
 	gint64     now
+);
+
+/**
+ * clawt_wait_compose_channel_notice:
+ * @self: a wait that has ended
+ * @channel_label: the channel the conversation is on, as a person names
+ *   it: `Matrix`
+ * @now: the current time, in µs
+ *
+ * The same notice, for a wait set from a conversation on one of the
+ * agent's own channels and handed back into it.  Only the closing line
+ * differs: there, what the agent writes at the end of the turn *is*
+ * posted, to whoever it was talking to, so the notice says so instead
+ * of saying it goes nowhere.
+ *
+ * Returns: (transfer full): the notice
+ *
+ * Since: 0.78.2
+ */
+gchar *
+clawt_wait_compose_channel_notice(
+	ClawtWait   *self,
+	const gchar *channel_label,
+	gint64       now
 );
 
 /**

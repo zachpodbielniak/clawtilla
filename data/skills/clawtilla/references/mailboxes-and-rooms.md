@@ -138,7 +138,7 @@ clawtilla decision list [--all] ; clawtilla decision answer ID ANSWER
 clawtilla decision dismiss ID ; clawtilla decision delete ID
 ```
 
-- **Waits**: `clawtilla_wait_until` (kinds `url`, `file`, `task`, `computer`, `command`, `condition`; `condition` takes a `when` object, the same tree a conditional routine stores; `hours` default 24, max 168; optional `job`), `clawtilla_wait_list`, `clawtilla_wait_cancel`. The daemon looks, not the model; the ending is exactly one mailbox item into the room it was set from. Limit `orchestration.max_waits_per_agent` (10; `max_waits` per agent). URL waits refuse private addresses and are not offered to `gated`/`none` agents. Stored in `<state_dir>/waits/<id>.json`.
+- **Waits**: `clawtilla_wait_until` (kinds `url`, `file`, `task`, `computer`, `command`, `condition`; `condition` takes a `when` object, the same tree a conditional routine stores; `hours` default 24, max 168; optional `job`), `clawtilla_wait_list`, `clawtilla_wait_cancel`. The daemon looks, not the model; the ending is exactly one mailbox item into the room it was set from, or, for a wait set from a Matrix room on the agent's own channel, a turn in that Matrix conversation (since 0.78.2; falls back to the operator's chat, saying so, when the runtime cannot take it). Limit `orchestration.max_waits_per_agent` (10; `max_waits` per agent). URL waits refuse private addresses and are not offered to `gated`/`none` agents. Stored in `<state_dir>/waits/<id>.json`.
 
 ```bash
 clawtilla wait list [AGENT] ; clawtilla wait cancel ID
