@@ -88,7 +88,7 @@ TOOLS.org          prompt  what this agent actually has
 TOOL_GOTCHAS.org   prompt  footguns, appended as they are found
 PROJECTS.org       prompt  what is in flight and where it lives
 README.org                 what this directory is, for a person
-AGENTS.md                  loader: the org files, in order
+AGENTS.md                  loader: lists the org files, includes none
 CLAUDE.md                  loader: points at AGENTS.md
 .mcp.json          shared  MCP servers this agent may call
 #+end_example

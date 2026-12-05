@@ -45,7 +45,7 @@ static const ClawtWorkspaceFile workspace_files[] = {
       TRUE,  FALSE },
     { "README.org",       "what this directory is, for a person",
       FALSE, FALSE },
-    { "AGENTS.md",        "loader: the org files, in order",
+    { "AGENTS.md",        "loader: lists the org files, includes none",
       FALSE, FALSE },
     { "CLAUDE.md",        "loader: points at AGENTS.md",
       FALSE, FALSE },
@@ -350,10 +350,11 @@ static const gchar AGENTS_ORG[] =
 "#+description: Session workflow, output format and fleet etiquette.\n"
 "\n"
 "This is {{name}}'s workspace. The org files here are the source of\n"
-"truth; ~AGENTS.md~ and ~CLAUDE.md~ are loaders that point at them, so a\n"
-"tool looking for either finds the same set.\n"
+"truth, and they are already in your system prompt; ~AGENTS.md~ (reached\n"
+"through ~CLAUDE.md~) only lists them, so a tool looking for either\n"
+"finds the same set without loading it twice.\n"
 "\n"
-"Note that ~AGENTS.org~ (this file) and ~AGENTS.md~ (the loader) are\n"
+"Note that ~AGENTS.org~ (this file) and ~AGENTS.md~ (the list) are\n"
 "different things. Edit this one.\n"
 "\n"
 "* At the start of a turn\n"
@@ -720,11 +721,12 @@ static const gchar README_ORG[] =
 "| ~TOOL_GOTCHAS.org~ | Footguns, appended as they are found          |\n"
 "| ~PROJECTS.org~     | What is in flight and where it lives          |\n"
 "| ~README.org~       | This file. Not loaded into the prompt         |\n"
-"| ~AGENTS.md~        | Loader: the org files, in order               |\n"
-"| ~CLAUDE.md~        | Loader: one line pointing at ~AGENTS.md~      |\n"
+"| ~AGENTS.md~        | The list of the org files, in load order      |\n"
+"| ~CLAUDE.md~        | One line pointing at ~AGENTS.md~              |\n"
 "\n"
 "~AGENTS.org~ and ~AGENTS.md~ are different things: the org file is\n"
-"content, the markdown file is the loader.\n"
+"content, the markdown file is the list. The list names the files and\n"
+"includes none of them, because they are already in the system prompt.\n"
 "\n"
 "* Also here\n"
 "\n"
@@ -740,17 +742,46 @@ static const gchar README_ORG[] =
 /*
  * The loader.
  *
- * Markdown rather than org because this is the file the agent runtime
+ * Markdown rather than org because this is the file the agent's CLI
  * looks for, and it is deliberately nothing but a list: the content is
  * in the org files, and a loader that also holds content is one that
  * drifts from them.
+ *
+ * It names the files and includes none of them.  libreclaw already
+ * concatenates the identity files into the system prompt, and the CLI
+ * runs in this directory, so a loader that `@`-included them -- as this
+ * one did until 0.82.0 -- made Claude Code load all seven a second time
+ * through CLAUDE.md, on every session of every agent.  The list stays so
+ * a person, or an agent wondering where its persona lives, can find it.
  */
 static const gchar AGENTS_MD[] =
+"# Persona\n"
+"\n"
+"Your persona is already in your system prompt: clawtilla loads these\n"
+"files into it at the start of every session, in this order:\n"
+"\n"
+"{{includes}}\n"
+"\n"
+"Do not read them again to start a session -- you already have them.\n"
+"Open one only to check or change it.\n"
+"\n"
+"The `.org` files are the source of truth. This file is only the list,\n"
+"and it names them rather than including them on purpose: an include\n"
+"would load every one of them a second time.\n";
+
+/*
+ * What every loader before 0.82.0 began and ended with.  Between them
+ * it held nothing but `- @<file>` lines, so one that still matches is
+ * one nobody has edited, and it is rewritten rather than left to go on
+ * loading the persona twice (loader_is_legacy()).
+ */
+static const gchar LEGACY_AGENTS_MD_HEAD[] =
 "# Bootstrap\n"
 "\n"
 "Read the following in order:\n"
+"\n";
+static const gchar LEGACY_AGENTS_MD_TAIL[] =
 "\n"
-"{{includes}}\n"
 "\n"
 "The `.org` files are the source of truth. This file is only the list.\n";
 
@@ -1003,21 +1034,81 @@ computer_section(ClawtAgentConfig *agent)
 "\n");
 }
 
+/*
+ * The loader's list: the files this agent's system prompt is actually
+ * built from, named and not included (see AGENTS_MD).
+ *
+ * The effective list rather than the standard one.  The standard one
+ * gave an agent with a custom persona.identity_files a loader naming
+ * files that were deliberately never scaffolded.
+ */
 static gchar *
-build_includes(void)
+build_includes(ClawtAgentConfig *agent)
 {
-    g_auto(GStrv) names = clawt_workspace_identity_files();
+    g_auto(GStrv) names = clawt_workspace_effective_identity_files(agent);
     GString *out = g_string_new(NULL);
     gsize i;
 
-    for (i = 0; names[i] != NULL; i++)
-        g_string_append_printf(out, "- @%s\n", names[i]);
+    for (i = 0; names != NULL && names[i] != NULL; i++)
+        g_string_append_printf(out, "- `%s`\n", names[i]);
+
+    /* An inline persona.system_prompt reads no files at all. */
+    if (out->len == 0)
+        g_string_append(out, "- (none: this agent's persona is its inline "
+                             "`persona.system_prompt`)\n");
 
     /* No trailing newline: the template supplies the spacing. */
-    if (out->len > 0)
-        g_string_truncate(out, out->len - 1);
+    g_string_truncate(out, out->len - 1);
 
     return g_string_free(out, FALSE);
+}
+
+/*
+ * Whether @contents is a loader exactly as a release before 0.82.0
+ * wrote it: the old head, one or more `- @<file>` lines naming a plain
+ * file, and the old tail, with nothing else anywhere.
+ *
+ * Matched on shape rather than against one rendering, because the
+ * standard set grew over time and an agent created a year ago has a
+ * shorter list than one created last week.  Anything a person changed
+ * -- the 18 loaders one operator fixed by hand, a line of their own --
+ * fails the match and is left alone.
+ */
+static gboolean
+loader_is_legacy(const gchar *contents)
+{
+    const gchar *cursor;
+    const gchar *end;
+    gsize tail_length = strlen(LEGACY_AGENTS_MD_TAIL);
+    guint lines = 0;
+
+    if (contents == NULL || !g_str_has_prefix(contents, LEGACY_AGENTS_MD_HEAD) ||
+        !g_str_has_suffix(contents, LEGACY_AGENTS_MD_TAIL))
+        return FALSE;
+
+    cursor = contents + strlen(LEGACY_AGENTS_MD_HEAD);
+    end = contents + strlen(contents) - tail_length;
+
+    /* The tail begins with the last list line's newline. */
+    while (cursor < end) {
+        const gchar *newline = memchr(cursor, '\n', (gsize)(end - cursor));
+        const gchar *line_end = (newline != NULL) ? newline : end;
+        const gchar *name = cursor + 3;
+        const gchar *c;
+
+        if (line_end - cursor < 4 || strncmp(cursor, "- @", 3) != 0)
+            return FALSE;
+
+        for (c = name; c < line_end; c++) {
+            if (*c == '/' || *c == ' ' || *c == '\t')
+                return FALSE;
+        }
+
+        lines++;
+        cursor = (newline != NULL) ? newline + 1 : end;
+    }
+
+    return lines > 0;
 }
 
 static GHashTable *
@@ -1063,7 +1154,7 @@ build_values(ClawtAgentConfig *agent)
                         g_strdup(type != NULL ? type : "none"));
     g_hash_table_insert(values, g_strdup("computer_section"),
                         computer_section(agent));
-    g_hash_table_insert(values, g_strdup("includes"), build_includes());
+    g_hash_table_insert(values, g_strdup("includes"), build_includes(agent));
 
     /*
      * The provenance rule, from the library rather than written out
@@ -2076,9 +2167,24 @@ clawt_workspace_scaffold_with_mission(ClawtAgentConfig  *agent,
          * Never overwritten.  These are meant to be edited, and a start
          * that quietly restored the defaults would throw away the exact
          * work this exists to make possible.
+         *
+         * Except a loader exactly as an older release wrote it, which
+         * nobody has touched and which `@`-included the whole persona a
+         * second time on every session (see AGENTS_MD).  Rewriting that
+         * one is the only way an existing fleet stops paying for it.
          */
-        if (g_file_test(path, G_FILE_TEST_EXISTS))
-            continue;
+        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+            g_autofree gchar *existing = NULL;
+
+            if (g_strcmp0(workspace_files[i].name, "AGENTS.md") != 0 ||
+                !g_file_get_contents(path, &existing, NULL, NULL) ||
+                !loader_is_legacy(existing))
+                continue;
+
+            g_message("workspace: %s's AGENTS.md included its identity "
+                      "files a second time; rewritten as a plain list",
+                      clawt_agent_config_get_id(agent));
+        }
 
         template = template_for(workspace_files[i].name);
 

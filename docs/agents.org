@@ -33,11 +33,12 @@ Plus four that are not part of the prompt: ~README.org~ describes the
 directory to a person, ~AGENTS.md~ / ~CLAUDE.md~ are loaders, and
 ~.mcp.json~ is how the agent's CLI finds the MCP servers it may call.
 
-~AGENTS.md~ is worth one caveat.  It is written once, from the *standard*
-list rather than the effective one, and never rewritten -- so an agent
-given a custom ~persona.identity_files~ gets a loader naming files that
-were deliberately not scaffolded, and it stays that way.  Edit it by hand
-after changing the list.
+~AGENTS.md~ is worth one caveat.  It is written once, from the agent's
+*effective* list (~persona.identity_files~ when set, the standard set
+otherwise), and then left alone like the org files -- so after changing
+~persona.identity_files~, edit it by hand, or delete it and let the next
+start write it again.  It is only a list, so a stale one misleads a
+reader; it changes nothing the agent loads.
 
 *** Editing them
 
@@ -73,18 +74,33 @@ staying a version behind.
 
 *** The loaders
 
-~AGENTS.md~ lists the org files in order as ~@~-includes.  ~CLAUDE.md~ is
-one line:
+The identity files reach the agent once, through its system prompt:
+libreclaw concatenates them into it at the start of every session.  The
+loaders exist so a tool or a person looking in the workspace finds where
+the persona lives, and they deliberately load nothing.
+
+~AGENTS.md~ *names* the org files in load order and tells the agent they
+are already in its system prompt.  ~CLAUDE.md~ is one line:
 
 #+begin_example
 @AGENTS.md
 #+end_example
 
-So a tool looking for either finds the same set, and there is one list to
-keep current rather than two that drift.
+So a tool looking for either finds the same list, and there is one list
+to keep current rather than two that drift.
+
+Never put ~@~ before a name in ~AGENTS.md~.  The agent's CLI runs in its
+workspace, and Claude Code follows ~@~ includes from ~CLAUDE.md~: a loader
+that included the identity files made every session load all seven a
+second time, on top of the system prompt.  Releases before 0.82.0 wrote
+exactly that loader.  A start rewrites one that is still exactly as such
+a release wrote it -- nothing but ~- @<file>~ lines between the old
+heading and footer -- and says so in the log ("AGENTS.md included its
+identity files a second time; rewritten as a plain list").  One anybody
+has edited is left alone: if yours still has ~@~ lines, take them out.
 
 Note that ~AGENTS.org~ and ~AGENTS.md~ are different things: the org file
-is content, the markdown file is the loader.
+is content, the markdown file is the list.
 
 *** What the defaults already know
 

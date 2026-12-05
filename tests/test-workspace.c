@@ -148,14 +148,275 @@ test_scaffold_writes_the_standard_set(void)
         const gchar *cursor = loader;
 
         for (i = 0; identity[i] != NULL; i++) {
-            g_autofree gchar *include = g_strdup_printf("@%s", identity[i]);
-            const gchar *found = strstr(cursor, include);
+            g_autofree gchar *entry = g_strdup_printf("- `%s`", identity[i]);
+            const gchar *found = strstr(cursor, entry);
 
             g_assert_nonnull(found);
             cursor = found;
         }
     }
 
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Everything Claude Code reaches from the workspace, following `@`
+ * includes from CLAUDE.md the way the CLI does.  @depth bounds a cycle.
+ */
+static void
+collect_includes(ClawtAgentConfig *agent, const gchar *name, GPtrArray *seen,
+                 guint depth)
+{
+    g_autofree gchar *contents = read_workspace_file(agent, name);
+    g_auto(GStrv) lines = NULL;
+    guint i;
+
+    g_assert_cmpuint(depth, <, 8);
+
+    if (contents == NULL)
+        return;
+
+    g_ptr_array_add(seen, g_strdup(name));
+    lines = g_strsplit(contents, "\n", -1);
+
+    for (i = 0; lines[i] != NULL; i++) {
+        const gchar *at = strchr(lines[i], '@');
+        g_autofree gchar *target = NULL;
+        gsize length;
+
+        if (at == NULL)
+            continue;
+
+        /* An include is `@` followed by a path, up to whitespace. */
+        length = strcspn(at + 1, " \t`");
+        if (length == 0)
+            continue;
+
+        target = g_strndup(at + 1, length);
+        collect_includes(agent, target, seen, depth + 1);
+    }
+}
+
+/*
+ * The persona is loaded once.
+ *
+ * libreclaw puts every identity file into the system prompt, and the
+ * agent's CLI runs in its workspace, where Claude Code reads CLAUDE.md
+ * and follows its `@` includes.  The loader used to `@`-include every
+ * identity file, so each was loaded twice on every session of every
+ * agent.  What the CLI reaches from CLAUDE.md must be the two loaders
+ * and nothing else.
+ */
+static void
+test_loader_includes_no_identity_file(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgentConfig *agent;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+    g_auto(GStrv) identity = NULL;
+    g_autofree gchar *loader = NULL;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: scribe\n");
+    agent = first_agent(&fixture);
+
+    g_assert_true(clawt_workspace_scaffold(agent, &error));
+    g_assert_no_error(error);
+
+    collect_includes(agent, "CLAUDE.md", seen, 0);
+
+    g_assert_cmpuint(seen->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(seen, 0), ==, "CLAUDE.md");
+    g_assert_cmpstr(g_ptr_array_index(seen, 1), ==, "AGENTS.md");
+
+    /* And the identity files are where the system prompt comes from. */
+    identity = clawt_workspace_effective_identity_files(agent);
+    g_assert_cmpuint(g_strv_length(identity), ==, 7);
+
+    for (i = 0; identity[i] != NULL; i++)
+        g_assert_false(g_ptr_array_find_with_equal_func(seen, identity[i],
+                                                        g_str_equal, NULL));
+
+    /* It tells the agent so, rather than "read the following". */
+    loader = read_workspace_file(agent, "AGENTS.md");
+    g_assert_nonnull(strstr(loader, "already in your system prompt"));
+    g_assert_null(strstr(loader, "Read the following"));
+
+    fixture_teardown(&fixture);
+}
+
+/* What a release before 0.82.0 wrote, with @names as its list. */
+static gchar *
+legacy_loader(const gchar *const *names)
+{
+    GString *out = g_string_new("# Bootstrap\n\nRead the following in order:\n\n");
+    guint i;
+
+    for (i = 0; names[i] != NULL; i++)
+        g_string_append_printf(out, "%s- @%s", i > 0 ? "\n" : "", names[i]);
+
+    g_string_append(out, "\n\nThe `.org` files are the source of truth. "
+                         "This file is only the list.\n");
+
+    return g_string_free(out, FALSE);
+}
+
+static void
+write_workspace_file(ClawtAgentConfig *agent, const gchar *name,
+                     const gchar *contents)
+{
+    g_autofree gchar *workspace = clawt_agent_config_get_workspace(agent);
+    g_autofree gchar *path = clawt_workspace_file_path(agent, name);
+
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(path, contents, -1, NULL));
+}
+
+/*
+ * An existing fleet is fixed on its next start: a loader exactly as an
+ * older release wrote it -- whatever list it carried, since the standard
+ * set grew over time -- is rewritten, because nobody chose it and it
+ * goes on loading the persona twice.
+ */
+static void
+test_legacy_loader_is_rewritten(void)
+{
+    static const gchar *const older_set[] = {
+        "SOUL.org", "IDENTITY.org", "USER.org", "AGENTS.org", "TOOLS.org",
+        NULL
+    };
+    Fixture fixture = { 0 };
+    ClawtAgentConfig *agent;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+    g_auto(GStrv) current = clawt_workspace_identity_files();
+    guint i;
+
+    for (i = 0; i < 2; i++) {
+        g_autofree gchar *legacy = legacy_loader(
+            i == 0 ? older_set : (const gchar *const *)current);
+        g_autofree gchar *after = NULL;
+
+        fixture_setup(&fixture, "agents:\n  - id: scribe\n");
+        agent = first_agent(&fixture);
+        write_workspace_file(agent, "AGENTS.md", legacy);
+
+        g_assert_true(clawt_workspace_scaffold(agent, &error));
+        g_assert_no_error(error);
+
+        after = read_workspace_file(agent, "AGENTS.md");
+        g_assert_cmpstr(after, !=, legacy);
+        g_assert_null(strchr(after, '@'));
+        g_assert_nonnull(strstr(after, "- `PROJECTS.org`"));
+
+        g_ptr_array_set_size(seen, 0);
+        collect_includes(agent, "CLAUDE.md", seen, 0);
+        g_assert_cmpuint(seen->len, ==, 2);
+
+        /* A second start leaves the rewritten loader as it is. */
+        g_assert_true(clawt_workspace_scaffold(agent, &error));
+        {
+            g_autofree gchar *again = read_workspace_file(agent, "AGENTS.md");
+
+            g_assert_cmpstr(again, ==, after);
+        }
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
+ * A loader anybody has touched is theirs: an extra line, a changed
+ * heading, a hand-fixed list.  Only an untouched legacy loader is
+ * rewritten.
+ */
+static void
+test_edited_loader_is_left_alone(void)
+{
+    static const gchar *const names[] = { "SOUL.org", "TOOLS.org", NULL };
+    g_autofree gchar *legacy = legacy_loader(names);
+    const gchar *edits[4];
+    guint i;
+
+    edits[0] = NULL;
+    edits[1] = "# Bootstrap\n\nRead the following in order:\n\n"
+               "- @SOUL.org\n- @notes/extra.org\n\nThe `.org` files are "
+               "the source of truth. This file is only the list.\n";
+    edits[2] = "# Bootstrap\n\nRead the following in order:\n\n"
+               "- @SOUL.org\nAlso check the wiki.\n\nThe `.org` files "
+               "are the source of truth. This file is only the list.\n";
+    edits[3] = "# Bootstrap\n\nYour persona is in the system prompt.\n";
+
+    for (i = 0; i < G_N_ELEMENTS(edits); i++) {
+        Fixture fixture = { 0 };
+        ClawtAgentConfig *agent;
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *edited = NULL;
+        g_autofree gchar *after = NULL;
+
+        /* The first case is the legacy loader with a line of its own. */
+        edited = (i == 0)
+                 ? g_strconcat(legacy, "Mine.\n", NULL)
+                 : g_strdup(edits[i]);
+
+        fixture_setup(&fixture, "agents:\n  - id: scribe\n");
+        agent = first_agent(&fixture);
+        write_workspace_file(agent, "AGENTS.md", edited);
+
+        g_assert_true(clawt_workspace_scaffold(agent, &error));
+        g_assert_no_error(error);
+
+        after = read_workspace_file(agent, "AGENTS.md");
+        g_assert_cmpstr(after, ==, edited);
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
+ * The list is the agent's own: a custom persona.identity_files is what
+ * it names, not the standard set, and an inline system prompt names no
+ * file at all.
+ */
+static void
+test_loader_lists_the_effective_files(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgentConfig *agent;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *loader = NULL;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: scribe\n"
+                  "    persona:\n"
+                  "      identity_files: [SOUL.org, TOOLS.org]\n");
+    agent = first_agent(&fixture);
+
+    g_assert_true(clawt_workspace_scaffold(agent, &error));
+    g_assert_no_error(error);
+
+    loader = read_workspace_file(agent, "AGENTS.md");
+    g_assert_nonnull(strstr(loader, "- `SOUL.org`\n- `TOOLS.org`\n"));
+    g_assert_null(strstr(loader, "IDENTITY.org"));
+    g_assert_null(strchr(loader, '@'));
+    fixture_teardown(&fixture);
+
+    g_clear_pointer(&loader, g_free);
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: scribe\n"
+                  "    persona:\n"
+                  "      system_prompt: \"You are terse.\"\n");
+    agent = first_agent(&fixture);
+
+    g_assert_true(clawt_workspace_scaffold(agent, &error));
+    g_assert_no_error(error);
+
+    loader = read_workspace_file(agent, "AGENTS.md");
+    g_assert_nonnull(strstr(loader, "persona.system_prompt"));
+    g_assert_null(strstr(loader, "- `SOUL.org`"));
     fixture_teardown(&fixture);
 }
 
@@ -2850,6 +3111,14 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/workspace/loader-includes-no-identity-file",
+                    test_loader_includes_no_identity_file);
+    g_test_add_func("/workspace/legacy-loader-is-rewritten",
+                    test_legacy_loader_is_rewritten);
+    g_test_add_func("/workspace/edited-loader-is-left-alone",
+                    test_edited_loader_is_left_alone);
+    g_test_add_func("/workspace/loader-lists-the-effective-files",
+                    test_loader_lists_the_effective_files);
     g_test_add_func("/workspace/agent-maintains-its-own-files",
                     test_the_agent_is_told_to_maintain_its_own_files);
     g_test_add_func("/workspace/scaffold-writes-the-set",

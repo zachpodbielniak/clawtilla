@@ -106,7 +106,7 @@ Entries `provider:model[@account]`. libreclaw (`ai.fallbacks`) moves a turn refu
 
 ## Workspace and persona files
 
-Scaffolded on first start (or on `agent files`/`edit`); existing files are never overwritten. Prompt order: `SOUL.org`, `IDENTITY.org`, `USER.org`, `AGENTS.org`, `TOOLS.org`, `TOOL_GOTCHAS.org`, `PROJECTS.org`. Also `README.org`, loaders `AGENTS.md` (written once, from the standard list -- edit by hand after customising `identity_files`) and `CLAUDE.md` (`@AGENTS.md`), `.mcp.json` (clawtilla owns keys prefixed `clawtilla-`), `skills/`, `MEMORY.md` (agent-written).
+Scaffolded on first start (or on `agent files`/`edit`); existing files are never overwritten. Prompt order: `SOUL.org`, `IDENTITY.org`, `USER.org`, `AGENTS.org`, `TOOLS.org`, `TOOL_GOTCHAS.org`, `PROJECTS.org`. Also `README.org`, loaders `AGENTS.md` (written once, from the effective list -- edit by hand or delete after customising `identity_files`) and `CLAUDE.md` (`@AGENTS.md`), `.mcp.json` (clawtilla owns keys prefixed `clawtilla-`), `skills/`, `MEMORY.md` (agent-written). The identity files are already in the system prompt, so `AGENTS.md` only *names* them: never `@`-include an identity file there, or Claude Code (which follows `@` from `CLAUDE.md` in the workspace) loads the persona twice. A start rewrites an untouched pre-0.82.0 loader that did; an edited one is left alone.
 
 ```bash
 clawtilla agent files researcher

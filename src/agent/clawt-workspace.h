@@ -46,13 +46,15 @@ typedef struct {
  *
  * The standard file set, in the order an agent should read it.
  *
- * The org files are the content and the source of truth. AGENTS.md is a
- * loader that @-includes them in this order, and CLAUDE.md is one line
- * pointing at AGENTS.md -- so a tool that looks for either finds the same
- * set, and there is one list to keep current rather than two that drift.
+ * The org files are the content and the source of truth, and libreclaw
+ * concatenates them into the system prompt. AGENTS.md lists them in this
+ * order without including any (an `@` include would load each a second
+ * time), and CLAUDE.md is one line pointing at AGENTS.md -- so a tool that
+ * looks for either finds the same list, and there is one list to keep
+ * current rather than two that drift.
  *
  * Note that AGENTS.org and AGENTS.md are different things: the org file
- * is how the agent works, the markdown file is the loader.
+ * is how the agent works, the markdown file is the list.
  *
  * Returns: (transfer none) (array length=n_files): the file set
  */
