@@ -818,6 +818,12 @@ runtime.process_timeout_ms bounds it). The default is 30 minutes.
 Rendered as libreclaw ai.background_wait_ms. Values must be between 0
 and 2147483647.
 
+A safety net: an agent whose CLI is Claude Code runs with its
+background tasks turned off (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS in
+its Claude settings), because a turn waiting on one holds every
+message behind it. Such an agent runs a long job with systemd-run
+--user and hears that it ended through clawtilla_wait_until.
+
 ### `agents.runtime.idle_stop_hours`
 
 - Type: integer

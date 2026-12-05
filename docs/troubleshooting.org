@@ -869,6 +869,15 @@ Only what a *person* sends is held.  An agent messaging a busy peer goes
 straight to the mailbox, and so does anything sent to an agent that is
 not working.
 
+It is held only while the agent is busy *in your conversation*.  Under
+~session.routing_mode: room~ or ~sender-room~ your direct room is a
+session of its own, so an agent working in another room -- a peer's
+question, a task room -- takes your message at once.  It is also held
+for the moment between a message reaching the agent and its turn
+showing as typing, when which room is busy is not yet known.  Under
+~routing_mode: agent~ every room is one session, and a turn in any room
+holds it.
+
 ** The whole fleet went quiet at once
 
 The account's session usage allowance is spent. It is per *account*, so

@@ -1535,7 +1535,9 @@ A routine with ~read_only~ or ~proactive~ set runs in a room where every non-~re
 
 *** The Claude hook
 
-For an agent with any rules, the daemon writes =<state_dir>/claude-settings.json= with a =PreToolUse= hook and names it as ~ai.claude.settings_path~ in the agent's generated config; libreclaw hands it to claude-code as =--settings= and merges it into claude-tmux's own settings. With no rules, no file is written and nothing runs per call.
+For an agent with any rules, the daemon writes =<state_dir>/claude-settings.json= with a =PreToolUse= hook and names it as ~ai.claude.settings_path~ in the agent's generated config; libreclaw hands it to claude-code as =--settings= and merges it into claude-tmux's own settings. With no rules there is no hook and nothing runs per call.
+
+The same file carries an =env= block for every agent whose CLI is Claude Code (claude-code or claude-tmux), rules or not: =CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1=. That takes =run_in_background= off Bash and the sub-agent tools, and stops the CLI moving a slow command to the background at its timeout. A turn that ends with a background job still running stays open until the job reports back, for up to ~runtime.background_wait_ms~, and holds every message for that session behind it; on one fleet that was the largest single cause of late messages. A long job is run with ~systemd-run --user --unit=NAME~ instead, and ~clawtilla_wait_until~ says when it ended. It is in the settings rather than the agent's =env:= so that it reaches the CLI under the embedded runtime too. An agent on any other CLI with no rules gets no file.
 
 The hook asks ~policy.check~ with the agent's token and waits as long as an ~ask~ can take. It *fails closed*: no daemon, no token, or an unreadable call blocks the tool with the reason, because a rule that lapses while the daemon restarts is not a rule. A daemon that hangs up while the hook waits blocks the call the same way.
 

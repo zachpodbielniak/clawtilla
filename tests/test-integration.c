@@ -24,6 +24,7 @@
 
 typedef struct {
     gchar       *dir;
+    gchar       *state;   /* researcher's state dir, inside @dir */
     ClawtConfig *config;
 } Fixture;
 
@@ -34,6 +35,12 @@ fixture_setup(Fixture *fixture, const gchar *body)
     g_autoptr(GError) error = NULL;
 
     fixture->dir = g_dir_make_tmp("clawt-int-XXXXXX", NULL);
+    /*
+     * Real and writable: a claude-code agent's Claude settings are
+     * written into it beside the .mcp.json.
+     */
+    fixture->state = g_build_filename(fixture->dir, "state", "researcher",
+                                      NULL);
 
     yaml = g_strdup_printf(
         "daemon:\n"
@@ -57,6 +64,7 @@ fixture_teardown(Fixture *fixture)
         clawt_test_remove_tree(fixture->dir);
 
     g_clear_pointer(&fixture->dir, g_free);
+    g_clear_pointer(&fixture->state, g_free);
 }
 
 static ClawtAgentConfig *
@@ -965,7 +973,7 @@ test_an_mcp_integration_reaches_the_agent(void)
     g_assert_true(clawt_workspace_scaffold(agent, &error));
     g_assert_true(clawt_workspace_write_mcp_config(fixture.config, agent,
                                                    "/run/c.sock",
-                                                   "/state/researcher",
+                                                   fixture.state,
                                                    &error));
     g_assert_no_error(error);
 
@@ -1007,7 +1015,7 @@ test_a_descoped_integration_is_removed(void)
     g_assert_true(clawt_workspace_scaffold(agent, &error));
     g_assert_true(clawt_workspace_write_mcp_config(fixture.config, agent,
                                                    "/run/c.sock",
-                                                   "/state/researcher",
+                                                   fixture.state,
                                                    &error));
 
     with = mcp_json_of(&fixture, "researcher");
@@ -1032,7 +1040,7 @@ test_a_descoped_integration_is_removed(void)
 
     g_assert_true(clawt_workspace_write_mcp_config(fixture.config, agent,
                                                    "/run/c.sock",
-                                                   "/state/researcher",
+                                                   fixture.state,
                                                    &error));
     g_assert_no_error(error);
 
@@ -1076,7 +1084,7 @@ test_an_mcp_env_secret_is_resolved(void)
     g_assert_true(clawt_workspace_scaffold(agent, &error));
     g_assert_true(clawt_workspace_write_mcp_config(fixture.config, agent,
                                                    "/run/c.sock",
-                                                   "/state/researcher",
+                                                   fixture.state,
                                                    &error));
     g_assert_no_error(error);
 

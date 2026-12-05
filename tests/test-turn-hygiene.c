@@ -1190,6 +1190,95 @@ test_a_steer_is_held_out_of_the_transcript(void)
     fixture_teardown(&fixture);
 }
 
+/* Whether the event log has a @kind about @subject. */
+static gboolean
+saw_event(Fixture *fixture, const gchar *kind, const gchar *subject)
+{
+    g_autoptr(GPtrArray) events = clawt_event_bus_replay(
+        clawt_daemon_get_event_bus(fixture->daemon), 0, NULL);
+    guint i;
+
+    for (i = 0; events != NULL && i < events->len; i++) {
+        ClawtEvent *event = g_ptr_array_index(events, i);
+
+        if (g_strcmp0(clawt_event_get_kind(event), kind) == 0 &&
+            g_strcmp0(clawt_event_get_subject(event), subject) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* @agent_id starts a turn in @room_id, as its typing indicator says. */
+static void
+start_turn_in(Fixture *fixture, const gchar *agent_id, const gchar *room_id)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture->daemon), agent_id);
+
+    g_assert_nonnull(agent);
+    clawt_agent_note_typing(agent, room_id, TRUE);
+    clawt_agent_set_activity(agent, TRUE, NULL);
+}
+
+static gboolean
+send_is_held(Fixture *fixture, const gchar *agent_id)
+{
+    g_autofree gchar *payload = g_strdup_printf(
+        "{\"target\":\"%s\",\"body\":\"one more thing\"}", agent_id);
+    g_autoptr(JsonNode) reply = request(fixture, "msg.send", payload);
+    gboolean held;
+
+    g_assert_nonnull(reply);
+    held = json_object_get_boolean_member(payload_of(reply), "steered");
+    g_assert_cmpint(json_object_get_int_member(payload_of(reply), "queued"),
+                    ==, held ? 0 : 1);
+    return held;
+}
+
+/*
+ * A person's message is held only while the session it is for is busy.
+ *
+ * Outside agent mode the person's direct room is a session of its own, so
+ * a turn in another room -- a peer's question, a task room -- says nothing
+ * about whether it can take the message now.  Holding it until every
+ * room settled cost one agent 36.8 h in a month (#37).  In agent mode
+ * every room is one session, so a turn anywhere still holds it.
+ */
+static void
+test_a_person_waits_only_for_their_own_session(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *dev_peer = clawt_room_manager_direct_id("dev", "lead");
+    g_autofree gchar *dev_user = clawt_room_manager_direct_id("user", "dev");
+    g_autofree gchar *lead_peer = clawt_room_manager_direct_id("lead", "dev");
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: dev\n    session:\n      routing_mode: room\n"
+                  "  - id: lead\n    session:\n      routing_mode: agent\n");
+
+    /*
+     * Room mode, busy with a peer: straight to the mailbox.  Failed
+     * before the fix: held (steered) until the peer's turn settled.
+     */
+    start_turn_in(&fixture, "dev", dev_peer);
+    g_assert_false(send_is_held(&fixture, "dev"));
+    g_assert_true(saw_event(&fixture, "mailbox.queued", "dev"));
+    g_assert_false(saw_event(&fixture, "message.steered", "dev"));
+
+    /* Busy in the person's own room: held, as before. */
+    start_turn_in(&fixture, "dev", dev_user);
+    g_assert_true(send_is_held(&fixture, "dev"));
+    g_assert_true(saw_event(&fixture, "message.steered", "dev"));
+
+    /* Agent mode is one session for every room: busy anywhere holds it. */
+    start_turn_in(&fixture, "lead", lead_peer);
+    g_assert_true(send_is_held(&fixture, "lead"));
+
+    fixture_teardown(&fixture);
+}
+
 static void
 test_queued_follow_ups_are_visible_in_mailbox(void)
 {
@@ -1510,6 +1599,8 @@ main(int argc, char **argv)
     g_test_add_func("/turn-hygiene/two-daemons-do-not-share-a-draft",
                     test_two_daemons_do_not_share_a_draft);
 
+    g_test_add_func("/turn-hygiene/a-person-waits-only-for-their-own-session",
+                    test_a_person_waits_only_for_their_own_session);
     g_test_add_func("/turn-hygiene/queued-follow-ups-visible-in-mailbox",
                     test_queued_follow_ups_are_visible_in_mailbox);
     g_test_add_func("/turn-hygiene/a-steer-is-held-out-of-the-transcript",

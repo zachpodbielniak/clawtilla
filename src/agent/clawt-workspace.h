@@ -203,14 +203,28 @@ clawt_workspace_write_mcp_config(ClawtConfig      *config,
  * clawt_workspace_claude_settings_path:
  * @state_dir: the agent's state directory
  *
- * Where the Claude settings carrying an agent's PreToolUse policy hook
- * live. Written by clawt_workspace_write_mcp_config() for an agent with
- * action rules, and named in its generated config as
- * `ai.claude.settings_path`.
+ * Where the Claude settings an agent's CLI is started with live: the
+ * PreToolUse policy hook for an agent with action rules, and the
+ * environment that turns Claude Code's background tasks off for every
+ * agent that runs it.  Written by clawt_workspace_write_mcp_config() for
+ * an agent clawt_workspace_agent_needs_claude_settings() is true of, and
+ * named in its generated config as `ai.claude.settings_path`.
  *
  * Returns: (transfer full): the path
  */
 gchar *clawt_workspace_claude_settings_path(const gchar *state_dir);
+
+/**
+ * clawt_workspace_agent_needs_claude_settings:
+ * @agent: an agent
+ *
+ * Whether @agent is given Claude settings: it has action rules (the
+ * policy hook), or its CLI is Claude Code (the environment that turns
+ * the CLI's background tasks off).
+ *
+ * Returns: %TRUE if the settings are written and named
+ */
+gboolean clawt_workspace_agent_needs_claude_settings(ClawtAgentConfig *agent);
 
 /**
  * clawt_workspace_update_tools_org:

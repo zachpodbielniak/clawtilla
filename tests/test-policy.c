@@ -600,7 +600,8 @@ test_hook_settings_follow_rules(void)
     g_autofree gchar *dir = g_dir_make_tmp("clawt-policy-h-XXXXXX", NULL);
     g_autofree gchar *yaml = g_strdup_printf(
         "defaults:\n  workspace_root: \"%s/agents\"\n"
-        "agents:\n  - id: ruled\n    policy:\n      rules: [\"exec=ask\"]\n  - id: free\n",
+        "agents:\n  - id: ruled\n    policy:\n      rules: [\"exec=ask\"]\n"
+        "  - id: free\n    model:\n      provider: codex-cli\n",
         dir);
     g_autoptr(ClawtConfig) config = load(yaml);
     g_autofree gchar *state = g_build_filename(dir, "state", NULL);
@@ -624,7 +625,11 @@ test_hook_settings_follow_rules(void)
     g_assert_true(lc_config_load_from_path(parsed, rendered_path, &error));
     g_assert_cmpstr(lc_config_get_ai_claude_settings(parsed), ==, settings);
 
-    /* No rules: no file, no setting. The free agent pays nothing per call. */
+    /*
+     * No rules: no file, no setting. The free agent pays nothing per call.
+     * Not Claude Code, so not given the background-task switch either:
+     * see test_claude_settings_turn_off_background_tasks().
+     */
     g_assert_true(clawt_workspace_scaffold(free_agent, &error));
     g_assert_true(clawt_workspace_write_mcp_config(config, free_agent, "/run/d.sock", state,
                                                    &error));
@@ -632,6 +637,103 @@ test_hook_settings_follow_rules(void)
     g_clear_pointer(&rendered, g_free);
     rendered = clawt_config_render_agent(config, free_agent, "/tmp/s.sock", state, NULL);
     g_assert_null(strstr(rendered, "settings_path"));
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * Every agent that runs Claude Code gets settings, rules or not, and the
+ * settings turn the CLI's background tasks off.
+ *
+ * A background job keeps the CLI's turn open after its `result`: the run
+ * reads on, for up to background_wait_ms, and nothing else reaches that
+ * session meanwhile -- the largest single cause of late messages on a
+ * real fleet (#36).  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS takes
+ * `run_in_background` off Bash and the sub-agent tools and stops the CLI
+ * moving a slow command to the background at its timeout.  It goes in the
+ * settings' `env`, which Claude Code applies at start, so it reaches the
+ * CLI under either runtime.  A CLI that is not Claude Code is left alone.
+ */
+static JsonObject *
+settings_root(JsonParser *parser, const gchar *path)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(json_parser_load_from_file(parser, path, &error));
+    g_assert_no_error(error);
+    return json_node_get_object(json_parser_get_root(parser));
+}
+
+static void
+test_claude_settings_turn_off_background_tasks(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-policy-b-XXXXXX", NULL);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "agents:\n"
+        "  - id: plain\n"
+        "  - id: ruled\n    policy:\n      rules: [\"exec=ask\"]\n"
+        "  - id: other\n    model:\n      provider: codex-cli\n",
+        dir);
+    g_autoptr(ClawtConfig) config = load(yaml);
+    const gchar *ids[] = { "plain", "ruled" };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(ids); i++) {
+        g_autofree gchar *state = g_build_filename(dir, "state", ids[i], NULL);
+        g_autofree gchar *settings = clawt_workspace_claude_settings_path(state);
+        g_autofree gchar *rendered_path = g_build_filename(state, "rendered.yaml", NULL);
+        g_autofree gchar *rendered = NULL;
+        g_autoptr(JsonParser) parser = json_parser_new();
+        g_autoptr(LcConfig) parsed = lc_config_new();
+        ClawtAgentConfig *agent = clawt_config_get_agent(config, ids[i]);
+        JsonObject *root;
+        JsonObject *env;
+
+        g_assert_true(clawt_workspace_scaffold(agent, &error));
+        g_assert_true(clawt_workspace_write_mcp_config(config, agent, "/run/d.sock",
+                                                       state, &error));
+        g_assert_no_error(error);
+
+        /* Failed before the fix for "plain": no rules, so no file at all. */
+        g_assert_true(g_file_test(settings, G_FILE_TEST_EXISTS));
+        root = settings_root(parser, settings);
+        g_assert_true(json_object_has_member(root, "env"));
+        env = json_object_get_object_member(root, "env");
+        g_assert_cmpstr(json_object_get_string_member(env,
+                            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"), ==, "1");
+
+        /* The hook still follows the rules alone. */
+        g_assert_cmpint(json_object_has_member(root, "hooks"), ==,
+                        g_strcmp0(ids[i], "ruled") == 0);
+
+        /* And the CLI is told where the settings are. */
+        rendered = clawt_config_render_agent(config, agent, "/tmp/s.sock", state, NULL);
+        g_assert_true(g_file_set_contents(rendered_path, rendered, -1, NULL));
+        g_assert_true(lc_config_load_from_path(parsed, rendered_path, &error));
+        g_assert_no_error(error);
+        g_assert_cmpstr(lc_config_get_ai_claude_settings(parsed), ==, settings);
+
+        /* The safety net stays: 0 would mean no limit in ai-glib. */
+        g_assert_cmpint(lc_config_get_ai_background_wait_ms(parsed), ==, 1800000);
+    }
+
+    /* Not Claude Code, no rules: no file, no setting, as before. */
+    {
+        g_autofree gchar *state = g_build_filename(dir, "state", "other", NULL);
+        g_autofree gchar *settings = clawt_workspace_claude_settings_path(state);
+        g_autofree gchar *rendered = NULL;
+        ClawtAgentConfig *agent = clawt_config_get_agent(config, "other");
+
+        g_assert_true(clawt_workspace_scaffold(agent, &error));
+        g_assert_true(clawt_workspace_write_mcp_config(config, agent, "/run/d.sock",
+                                                       state, &error));
+        g_assert_no_error(error);
+        g_assert_false(g_file_test(settings, G_FILE_TEST_EXISTS));
+        rendered = clawt_config_render_agent(config, agent, "/tmp/s.sock", state, NULL);
+        g_assert_null(strstr(rendered, "settings_path"));
+    }
 
     clawt_test_remove_tree(dir);
 }
@@ -804,6 +906,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/daemon/agent-decision-defaults", test_agent_decision_defaults);
     g_test_add_func("/policy/daemon/hand-back", test_hand_back_refuses_and_files);
     g_test_add_func("/policy/hook-settings-follow-rules", test_hook_settings_follow_rules);
+    g_test_add_func("/policy/claude-settings-turn-off-background-tasks",
+                    test_claude_settings_turn_off_background_tasks);
     g_test_add_func("/policy/hook-deadline-below-timeout", test_hook_deadline_below_timeout);
 
     return g_test_run();
