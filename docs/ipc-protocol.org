@@ -1408,6 +1408,44 @@ The daemon's answer when the daemon itself cannot be reached is the CLI's, not t
 - ~computer.exec~ from a client's own ~computer.exec~ carries ~by~ = =user=, so it is put in no agent's turn.
 - On the agent socket, ~provenance.why~ and ~provenance.steps~ are refused: an answer quotes requests from any conversation.  An agent asks through ~clawtilla_why~, which withholds the text of a request made in a room the agent is not in.
 
+*** rehearsal.* (since 0.83.0)
+
+A piece of work run against throwaway copies of the agents it involves, with every call that would leave the fleet recorded and stubbed (VENTURE #148; docs/rehearsals.org).  The report's member names below are the contract: the CLI's ~rehearsal show~, ~--json~, and the GTK, web and libregnum Rehearsals pages read exactly these.
+
+**** rehearsal.start
+
+*Request.*  Exactly one source: ~brief~ with ~agent_id~; ~routine_id~; ~trigger_id~ with ~payload~ (the sample body, as text) and optionally ~event~; or ~task_id~.  ~agent_id~ with a routine, trigger or task overrides whose copy is given the work.  Optional: ~agents~ (comma-separated: the agents whose copies delegation may reach; the first is always allowed), ~budget_usd~ and ~max_turns~ (numbers, or numeric strings; never above =rehearsal.budget_usd= / =rehearsal.max_turns=).  *Reply.*  The summary below, with ~state~ =running=.  =INVALID_ARGUMENT= for no source or two; =NOT_FOUND= for an unknown agent, routine, trigger or task; =NOT_SUPPORTED= for a VM, a shared machine, a distrobox or ssh computer, or a CLI clawtilla cannot hook; =CONFINEMENT= when bubblewrap is not installed.  Each names its reason.
+
+**** rehearsal.list
+
+*Reply.*  ~rehearsals~: every rehearsal kept, newest first, each the summary: ~id~, ~state~ (=preparing=, =running=, =finished=, =failed=, =cancelled=, =over_budget=, =over_turns=), ~reason~, ~source~ (~kind~: =brief=, =routine=, =trigger= or =task=; ~id~; ~agent~), ~started_by~ (=user= or an agent id), ~created_at~ and ~finished_at~ (Unix seconds), ~budget_usd~ and ~spent_usd~ (doubles), ~turns~, ~max_turns~, ~max_agents~, ~agents~ (copies made), ~calls~, ~stubbed~, ~contained~, ~task~ (the root task), ~room~.
+
+**** rehearsal.get
+
+*Request.*  ~id~.  *Reply.*  The report: the summary, and ~kind~ (=clawtilla.rehearsal/1=), ~prompt~, ~allowed~ (an array, or null for any agent), ~copies~ (~agent~, ~copy~, ~computer~, ~workspace~), ~calls~ (oldest first: ~at~, ~agent~, ~copy~, ~room~, ~tool~, ~disposition~ -- =run=, =route=, =stub=, =contained= or =denied= -- ~label~, ~judged~ (=by name= for a connector's tool), and ~would_have~ for a stubbed or contained call or ~arguments~ for one that ran, redacted), ~calls_dropped~, ~notes~.  A finished one adds ~conclusions~ (~agent~, ~copy~, ~task~, ~parent~, ~state~, ~prompt~, ~result~), ~steps~ (the provenance ledger's rows, as ~provenance.steps~), ~workspace_diffs~ (~agent~, ~copy~, ~files~: ~path~, ~change~ -- =added=, =modified=, =removed= -- and ~diff~) and ~transcripts~ (file names under the rehearsal's =transcripts/=).  A running one is built fresh; a finished one is read from ~report.json~.  =NOT_FOUND= for none.
+
+**** rehearsal.cancel
+
+*Request.*  ~id~.  Ends a running rehearsal now: its root task is cancelled, its copies stopped and removed, and its report written with ~state~ =cancelled=.  *Reply.*  The summary.  =NOT_FOUND= for one not running.
+
+**** rehearsal.delete
+
+*Request.*  ~id~.  Removes a finished rehearsal's directory -- its report and transcripts.  *Reply.*  ~id~, ~deleted~ (true).  =AGENT_STATE= while it runs; =NOT_FOUND= for none.
+
+**** rehearsal.connector
+
+The one rehearsal verb on an agent socket (an act, for the agent itself).  A copy's connector shim -- =clawtilla-mcp-server --connector NAME= -- sends one MCP message: ~agent~, ~token~, ~connector~ (one of the live agent's connectors), ~session~ (the shim's own, so each session has a relay of its own), ~room~, ~message~ (the JSON-RPC object).  The daemon passes it to a relay it runs outside the copy's box (=clawtilla connector relay NAME --agent COPY --rehearsal ID=), which stubs every write itself.  *Reply.*  ~response~: the server's (or the relay's stub) JSON-RPC answer, or null for a notification.  =PERMISSION_DENIED= for anything but a running rehearsal's copy; =NOT_FOUND= for a connector the live agent does not hold.
+
+**** Events
+
+~rehearsal.started~ (~state~, ~agent~, ~task~), ~rehearsal.step~ (one call recorded: ~state~, ~agent~, ~tool~), ~rehearsal.finished~ (~state~, ~agent~, ~reason~), each with the rehearsal's id as subject; and ~rehearsal.deleted~.  Every event a copy or one of its tasks causes is published with the detail ~rehearsal~ = =true=, and no plugin, automation, linked fleet or Grok bot is shown it.
+
+**** What else changed
+
+- ~policy.check~ answers a rehearsal's copy's outward call with ~allowed~ false, ~stub~ true, ~label~ (what it would have done) and ~reason~ (said to the model: carry on as if it had succeeded).
+- The usage ledger's origins gain =rehearsal= (~origin~ =rehearsal:<id>=).
+- ~agent.created~ and ~agent.removed~ are published for each copy as it is made and removed.
+
 *** incident.*
 
 ~incident.list~ answers ~enabled~ (a JSON boolean, =orchestration.incidents.enabled=), ~to~ (=orchestration.incidents.to=, a nickname a client offers by walking =clawt_incident_recipient_count()= / =clawt_incident_recipient_nth()=) and ~incidents~, newest first: the open ones, or every one the daemon still holds with ~all: true~.  Each has ~id~, ~kind~ (~failed~, ~stalled~, ~unstartable~ or ~routine-failed~) and ~kind_label~ (=clawt_incident_kind_label()=), ~agent~, ~team~, ~room~ (its incidents room), ~run_room~, ~task~, ~routine~, ~reason~, ~log_lines~ (an array), ~recipient~ (absent when nobody was given it), ~note~ (why not), ~retried_by~, ~occurrences~, ~retries~, ~opened_at~, ~updated_at~ and ~delivered_at~ (microseconds; 0 for never), and three JSON booleans: ~queued~ (waiting for its recipient's turn to end, or for the router), ~resolved~, and ~retryable~ -- whether ~task.retry~ would be accepted now, decided by the daemon so no client guesses from state names.

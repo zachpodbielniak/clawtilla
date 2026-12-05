@@ -748,7 +748,7 @@ page already had for its four halves.
 | Chat | the transcript and composer |
 | Agent | Overview, Mailbox |
 | Computer | one page, which draws its own Shell / Screen / Mounts / Exchange / Browser row |
-| Automation | Routines, Schedule, Triggers |
+| Automation | Routines, Schedule, Triggers, Rehearsals |
 | Work | Tasks, Decisions, Flow, Activity, Fleet |
 | Library | Skills, Memory |
 
@@ -3233,6 +3233,16 @@ the bottom without the client noticing it stopped following.
 Messages carry the time they were sent. What you were typing is kept per
 agent, so clicking another agent and coming back does not lose it.
 
+
+*** The Rehearsals tab
+
+Under Automation, a rehearsal (VENTURE #148, [[file:rehearsals.org][rehearsals.org]]) runs a piece of work against throwaway copies of the agents it involves and reports what would have happened.  Code: ~clients/gtk/gtk-rehearsals.c~.
+
+*The page.*  A list on the left, from ~rehearsal.list~: one row per rehearsal kept, newest first, titled with =clawt_rehearsal_summary_line()= in a monospace font (id, state, source kind, agent, spent and budget, calls, stubbed, contained) with the source and any reason under it.  Choosing a row sends ~rehearsal.get~ ~{"id"}~ and draws =clawt_rehearsal_render_text()= -- the same text ~clawtilla rehearsal show~ prints -- in a read-only monospace view.  The held lines are washed in amber and bold: every line whose first word is a held disposition (~stub~ or ~contained~, =clawt_rehearsal_disposition_is_held()=), and in the "What would have left the fleet" section the quoted body under each.  *Cancel* sends ~rehearsal.cancel~ and is sensitive only while =clawt_rehearsal_state_is_running()= says the rehearsal runs; *Remove* sends ~rehearsal.delete~ and is sensitive only once it has stopped.  A failed list or report is the daemon's sentence in place, not a toast.  The page reads the list again when it is shown and on every bus event whose kind starts with ~rehearsal.~ (~rehearsal.started~, ~rehearsal.step~, ~rehearsal.finished~, ~rehearsal.deleted~), re-reading the selected report with it; it has no timer.
+
+*Rehearse...*  The page's button opens a small form: the agent (a combo of ~agent.list~, as the routine and trigger editors pick one), the brief (multi-line, required) and an optional budget in US dollars.  It sends ~rehearsal.start~ with ~agent_id~, ~brief~ and, only when one was typed, ~budget_usd~ as a string; a budget that is not a non-negative number is refused on the form.
+
+*Rehearse on other things.*  The same start, from where the work lives: *Rehearse* beside *Run now* in a routine's editor (~{"routine_id"}~), beside the inspection buttons in a trigger's editor (~{"trigger_id", "payload": "{}"}~, an empty sample body), and under the prompt in a task's details (~{"task_id"}~).  *Rehearse...* in an agent's right-click menu and beside Start / Stop / Restart on its Overview opens the form with that agent chosen; both are off for a shadow agent.  Every start goes through =clawt_gtk_rehearsal_start()=: a refusal is the daemon's own sentence, toasted; a start toasts the new rehearsal's ~id~, closes the dialog it came from, and opens the Rehearsals page with that rehearsal selected.
 
 *** The Flow tab
 

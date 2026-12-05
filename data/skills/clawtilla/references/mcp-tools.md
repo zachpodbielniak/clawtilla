@@ -177,6 +177,7 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla_task_status` | how one delegated task is going | task_id* | none | read |
 | `clawtilla_task_result` | result of a finished task | task_id* | none | read |
 | `clawtilla_why` | who wrote a line and why: commit, task, turn, agent, edit step, delegation chain, request (text of a request in a room you are not in is withheld) | path*, line*, line_end, repo, task | none | read |
+| `clawtilla_rehearse` | run work against throwaway copies: reads real, outward calls stubbed, delegation reaches copies; returns the id, the report arrives as a message ([rehearsals.md](rehearsals.md)) | agent_id, brief, routine_id, trigger_id, payload, task_id, agents, budget_usd, max_turns | fleet admin | fleet_admin, **asks by default** |
 | `clawtilla_task_cancel` | cancel a task you delegated and all it spawned | task_id* | none | delete |
 | `clawtilla_task_complete` | report your assigned task done, with its result | task_id*, result* | none | message |
 | `clawtilla_task_progress` | keep your task open one more turn, with a note | task_id*, note* | none | message |
