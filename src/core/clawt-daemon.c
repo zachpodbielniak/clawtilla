@@ -2253,6 +2253,28 @@ on_link_typing(ClawtLinkServer *server,
     agent = clawt_agent_manager_get(self->agents, agent_id);
 
     /*
+     * Only a room the agent may act in (VENTURE #117).  The frame's
+     * room_id is whatever the link client wrote, and a confined agent
+     * holds the link token.  Taken as given, a frame naming another
+     * agent's room started that room's turn budget -- whose expiry
+     * stalls a two-member room -- and made clawt_agent_is_typing_in()
+     * TRUE for it, which is the check call_room() trusts a tool's
+     * turn_room by.  Dropped before anything is recorded or published.
+     *
+     * A FALSE for a room the agent is already typing in is let through
+     * whatever the membership says now: the agent may have been
+     * removed from the room mid-turn, and refusing the settle would
+     * leave that turn and its budget open for good.
+     */
+    if (agent != NULL && room_id != NULL &&
+        !clawt_daemon_agent_may_type_in_room(self, agent_id, room_id) &&
+        !(!typing && clawt_agent_is_typing_in(agent, room_id))) {
+        g_message("link: agent '%s' sent a typing frame for room '%s', "
+                  "which it is not in; ignored", agent_id, room_id);
+        return;
+    }
+
+    /*
      * Which begins this room's turn if the room was not already typing,
      * and reports whether the *agent* went from idle to busy or back.
      *

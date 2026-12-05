@@ -2854,6 +2854,30 @@ void clawt_daemon_turn_settle(ClawtDaemon *self, const gchar *agent_id);
  */
 void clawt_daemon_turn_begin_room(ClawtDaemon *self, const gchar *agent_id,
                                   const gchar *room_id);
+
+/*
+ * clawt_daemon_agent_may_type_in_room:
+ * @self: the daemon
+ * @agent_id: the agent the link socket's typing frame comes from
+ * @room_id: the room the frame names
+ *
+ * Whether a chat.typing frame from @agent_id may start or end a turn in
+ * @room_id (VENTURE #117): the act half of the agent socket's room rule
+ * (agent_may_name_room(), VENTURE #75 and #87), plus the agent's own
+ * direct rooms that are not made yet.
+ *
+ * A room the daemon has: only a member.  An unknown `dm:<a>:<b>`: only
+ * if @agent_id is one of the pair.  Any other unknown derived id
+ * (routine:, trigger:, inbox:, skill-test:, ...): only if it would be
+ * @agent_id's own.  Any other room the daemon does not have is one of
+ * the agent's own channel conversations, held in libreclaw and not
+ * here, and is allowed.
+ *
+ * Returns: %TRUE when the frame may be taken
+ */
+gboolean clawt_daemon_agent_may_type_in_room(ClawtDaemon *self,
+                                             const gchar *agent_id,
+                                             const gchar *room_id);
 ClawtRoom *clawt_daemon_create_room(ClawtDaemon  *self,
                                     const gchar  *room_id,
                                     const gchar  *name,

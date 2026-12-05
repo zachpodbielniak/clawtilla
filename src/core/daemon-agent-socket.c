@@ -431,6 +431,70 @@ agent_may_name_room(ClawtDaemon      *self,
 }
 
 /*
+ * Whether @agent_id is one half of the direct-room id @room_id,
+ * `dm:<a>:<b>` (clawt-room-manager.c sorts the pair).
+ */
+static gboolean
+dm_room_has_half(const gchar *room_id, const gchar *agent_id)
+{
+    g_auto(GStrv) parts = NULL;
+
+    if (!g_str_has_prefix(room_id, "dm:"))
+        return FALSE;
+
+    parts = g_strsplit(room_id + 3, ":", 2);
+
+    return parts[0] != NULL && parts[1] != NULL &&
+           (g_strcmp0(parts[0], agent_id) == 0 ||
+            g_strcmp0(parts[1], agent_id) == 0);
+}
+
+/*
+ * The act half of agent_may_name_room(), for the link socket's typing
+ * frame (VENTURE #117).  The same cases in the same order, so the two
+ * cannot drift into different answers for one room, plus one: an
+ * unknown direct room naming the agent as one of its pair.  The router
+ * makes a `dm:` room as it delivers, so libreclaw's frame can name one
+ * the daemon has not made yet, and it is the agent's own conversation.
+ * #87 refuses it on the agent socket because an act there stores the
+ * id for later; a typing frame stores nothing past the turn.
+ */
+gboolean
+clawt_daemon_agent_may_type_in_room(
+    ClawtDaemon *self,
+    const gchar *agent_id,
+    const gchar *room_id
+){
+    ClawtRoom *room;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (agent_id == NULL || room_id == NULL || *room_id == '\0')
+        return FALSE;
+
+    /* A room of this daemon's: its members, and nobody else. */
+    room = (self->rooms != NULL)
+        ? clawt_room_manager_get(self->rooms, room_id) : NULL;
+
+    if (room != NULL)
+        return clawt_room_has_member(room, agent_id);
+
+    /*
+     * Not one of ours.  A derived id names somebody's routine, trigger,
+     * inbox or skill test, and only the agent it would belong to may
+     * use it; anything else is a conversation on the agent's own
+     * channels, which lives in libreclaw.
+     */
+    if (dm_room_has_half(room_id, agent_id))
+        return TRUE;
+
+    if (room_id_is_derived(room_id))
+        return derived_room_is_agents(self, agent_id, room_id);
+
+    return TRUE;
+}
+
+/*
  * The agent filter (ClawtIpcAgentFilter): one request on @agent_id's own
  * socket, served or refused.
  *

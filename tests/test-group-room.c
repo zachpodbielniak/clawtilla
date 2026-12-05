@@ -220,6 +220,119 @@ test_an_agent_settling_releases_every_room_it_held(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A pair room with a turn budget, and an agent that is not in it.
+ *
+ * Two members because that is the case the budget's expiry stalls
+ * (clawt_loop_guard_stall_room()); a larger room only gets a note.
+ */
+static const gchar *PAIR_WITH_OUTSIDER_YAML =
+    "agents:\n"
+    "  - id: alice\n"
+    "  - id: bob\n"
+    "  - id: mallory\n"
+    "rooms:\n"
+    "  - id: pair\n"
+    "    members: [alice, bob]\n"
+    "    turn_timeout_seconds: 60\n";
+
+/*
+ * A typing frame naming a room the agent is not in changes nothing
+ * (VENTURE #117).
+ *
+ * The frame's room_id is the link client's to write, and a confined
+ * agent holds the link token.  Before the check, mallory's frame for
+ * alice and bob's room started that room's budget under mallory's name
+ * -- an expiry stalls the pair -- and made mallory "typing in" it,
+ * which is the one test call_room() puts a tool's turn_room claim to.
+ * Driven through the link server's signal, as a frame off the socket
+ * would be.
+ */
+static void
+test_a_typing_frame_for_a_foreign_room_is_ignored(void)
+{
+    Fixture fixture = { 0 };
+    ClawtLinkServer *links;
+    ClawtAgent *mallory;
+
+    fixture_setup(&fixture, PAIR_WITH_OUTSIDER_YAML);
+
+    links = clawt_daemon_get_link_server(fixture.daemon);
+    mallory = clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "mallory");
+    g_assert_nonnull(mallory);
+
+    g_signal_emit_by_name(links, "typing", "mallory", "pair", TRUE);
+
+    /* No turn in the room, so call_room() stays on its fallback. */
+    g_assert_false(clawt_agent_is_typing_in(mallory, "pair"));
+    g_assert_cmpuint(clawt_agent_get_typing_rooms(mallory), ==, 0);
+
+    /* And no budget started under anybody's name. */
+    g_assert_cmpuint(holds_by(fixture.daemon, "mallory"), ==, 0);
+    g_assert_cmpuint(g_hash_table_size(fixture.daemon->room_holder), ==, 0);
+
+    /*
+     * A derived room that would be somebody else's is the same refusal:
+     * inbox:alice:… is alice's, whatever mallory says.
+     */
+    g_signal_emit_by_name(links, "typing", "mallory", "inbox:alice:ops",
+                          TRUE);
+    g_assert_false(clawt_agent_is_typing_in(mallory, "inbox:alice:ops"));
+
+    /* And so is a direct room between two other parties. */
+    g_signal_emit_by_name(links, "typing", "mallory", "dm:alice:bob", TRUE);
+    g_assert_false(clawt_agent_is_typing_in(mallory, "dm:alice:bob"));
+
+    /*
+     * Its own direct room is taken even before the router has made it:
+     * libreclaw can name a `dm:` room the daemon makes as it delivers.
+     */
+    g_signal_emit_by_name(links, "typing", "mallory", "dm:mallory:user",
+                          TRUE);
+    g_assert_true(clawt_agent_is_typing_in(mallory, "dm:mallory:user"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * And a member's frame for its own room still arms that room's budget,
+ * so the check above did not switch `rooms.turn_timeout_seconds` off.
+ * A room the daemon does not have is a channel conversation of the
+ * agent's own, and is still recorded.
+ */
+static void
+test_a_typing_frame_for_an_own_room_arms_its_budget(void)
+{
+    Fixture fixture = { 0 };
+    ClawtLinkServer *links;
+    ClawtAgent *alice;
+
+    fixture_setup(&fixture, PAIR_WITH_OUTSIDER_YAML);
+
+    links = clawt_daemon_get_link_server(fixture.daemon);
+    alice = clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "alice");
+    g_assert_nonnull(alice);
+
+    g_signal_emit_by_name(links, "typing", "alice", "pair", TRUE);
+
+    g_assert_true(clawt_agent_is_typing_in(alice, "pair"));
+    g_assert_cmpuint(holds_by(fixture.daemon, "alice"), ==, 1);
+
+    g_signal_emit_by_name(links, "typing", "alice", "!matrix-dm:example",
+                          TRUE);
+    g_assert_true(clawt_agent_is_typing_in(alice, "!matrix-dm:example"));
+
+    /* The falling edge still settles it. */
+    g_signal_emit_by_name(links, "typing", "alice", "pair", FALSE);
+
+    g_assert_false(clawt_agent_is_typing_in(alice, "pair"));
+    g_assert_cmpuint(holds_by(fixture.daemon, "alice"), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
 
 /* ── The router, the mention rule and the loop guard ─────────────── */
 
@@ -1597,6 +1710,10 @@ main(int argc, char **argv)
                     test_two_members_hold_one_room_at_once);
     g_test_add_func("/group/room/settling-one-leaves-the-other",
                     test_one_member_settling_leaves_the_other_holding);
+    g_test_add_func("/group/room/typing-for-a-foreign-room-is-ignored",
+                    test_a_typing_frame_for_a_foreign_room_is_ignored);
+    g_test_add_func("/group/room/typing-for-an-own-room-arms-its-budget",
+                    test_a_typing_frame_for_an_own_room_arms_its_budget);
     g_test_add_func("/group/room/agent-settle-releases-every-room",
                     test_an_agent_settling_releases_every_room_it_held);
     g_test_add_func("/group/room/one-overrun-does-not-stall-a-group",
