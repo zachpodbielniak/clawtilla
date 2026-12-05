@@ -198,11 +198,14 @@ history.  The operator can put a directive on the fork's second
 message.  The block is at most ~sessions.fork_replay_max_bytes~
 (default 32768, never below 1024): when the history is longer it keeps
 the first message and the most recent ones that fit, and says how many
-it left out and where.  The block is built from the
+it left out and where.  The choice is one pass back from the newest
+line, measured rather than built, so a history of thousands of lines
+costs milliseconds on the main loop.  The block is built from the
 fork's own copy, so the source can move on or be deleted meanwhile.
 It is handed over once: the row's ~replay_pending~ is cleared when the
 link takes the delivery, and a delivery the link refused carries it
-again when it is retried.
+again when it is retried -- the same block, kept in memory until it is
+spent rather than built again.
 
 *** Which forks are native
 

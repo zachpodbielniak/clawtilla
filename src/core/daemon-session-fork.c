@@ -787,6 +787,7 @@ clawt_daemon_session_preface(ClawtMailboxRouter *router,
 	g_autoptr(JsonObject) lineage = NULL;
 	g_autoptr(GPtrArray) history = NULL;
 	g_autoptr(GPtrArray) copied = NULL;
+	g_autofree gchar *preface = NULL;
 	ClawtRoom *room;
 	guint i;
 
@@ -815,6 +816,9 @@ clawt_daemon_session_preface(ClawtMailboxRouter *router,
 
 	/* Delivered: the replay is spent, and the row says so. */
 	if (consume) {
+		if (self->session_prefaces != NULL)
+			g_hash_table_remove(self->session_prefaces, room_id);
+
 		g_autofree gchar *spent = lineage_json(
 			json_object_get_string_member_with_default(lineage,
 				"room", ""),
@@ -831,6 +835,15 @@ clawt_daemon_session_preface(ClawtMailboxRouter *router,
 		clawt_session_store_set_forked_from(self->sessions, agent, sid,
 						    spent, NULL);
 		return NULL;
+	}
+
+	/* Built once for this fork; a retried delivery reads it back. */
+	if (self->session_prefaces != NULL) {
+		const gchar *built = g_hash_table_lookup(self->session_prefaces,
+							 room_id);
+
+		if (built != NULL)
+			return g_strdup(built);
 	}
 
 	/*
@@ -853,12 +866,24 @@ clawt_daemon_session_preface(ClawtMailboxRouter *router,
 			g_ptr_array_add(copied, message);
 	}
 
-	return clawt_session_fork_preamble(
+	preface = clawt_session_fork_preamble(
 		json_object_get_string_member_with_default(lineage, "name",
 							   NULL),
 		json_object_get_string_member_with_default(lineage, "room",
 							   room_id),
 		copied, (gsize)MAX(replay_max_bytes(self), 0));
+
+	if (preface == NULL)
+		return NULL;
+
+	if (self->session_prefaces == NULL)
+		self->session_prefaces = g_hash_table_new_full(g_str_hash,
+			g_str_equal, g_free, g_free);
+
+	g_hash_table_replace(self->session_prefaces, g_strdup(room_id),
+			     g_strdup(preface));
+
+	return g_steal_pointer(&preface);
 }
 
 /* ── The turn record ─────────────────────────────────────────────── */
@@ -892,4 +917,5 @@ clawt_daemon_sessions_forks_teardown(ClawtDaemon *self)
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
 	g_clear_pointer(&self->session_forks, g_hash_table_unref);
+	g_clear_pointer(&self->session_prefaces, g_hash_table_unref);
 }

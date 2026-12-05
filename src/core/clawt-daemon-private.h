@@ -475,6 +475,12 @@ struct _ClawtDaemon {
     GHashTable        *session_drops;
     /* Forks waiting on chat.session_forked, by envelope id (#152). */
     GHashTable        *session_forks;
+    /*
+     * A replayed fork's built preface, by room id, until it is spent:
+     * a delivery the link refuses is handed again, and must not build
+     * the whole history again (#152).
+     */
+    GHashTable        *session_prefaces;
     gint64             sessions_clock;
 
     /*
