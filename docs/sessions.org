@@ -14,8 +14,9 @@ clawtilla.yaml, the same way a ~task:~ room is not.  Members are the
 operator (~user~) and that agent.
 
 The metadata is a row in ~<state_dir>/sessions.db~, table ~sessions~.
-~forked_from~ is a column and is always JSON null.  Forking is a later
-story.  The transcript is
+~forked_from~ is a column: JSON null for a session somebody started, and
+the lineage of one that was forked (see "Forking" below).  The
+transcript is
 ~transcripts/session:<agent>:<sid>.ndjson~.  A transcript with no row
 still comes back, and a row with no transcript still creates the room.
 
@@ -103,14 +104,18 @@ drop was not answered.  Neither of those marks the row dropped.
 * IPC
 
 ~session.list~, ~session.new~, ~session.rename~, ~session.archive~,
-~session.delete~, ~session.reset~.  Events: ~session.created~,
-~session.changed~, ~session.deleted~.  A list object has ~agent~, ~sid~,
-~name~, ~room~, ~last_ts~, ~unread~, ~archived~ and ~forked_from~ (JSON
-null).  ~session.new~ answers ~sid~, ~room~, ~name~, ~agent~.
+~session.delete~, ~session.reset~, ~session.fork~.  Events:
+~session.created~, ~session.changed~, ~session.deleted~.  A list object
+has ~agent~, ~sid~, ~name~, ~room~, ~last_ts~, ~unread~, ~archived~ and
+~forked_from~ (JSON null, or the lineage object of a fork).
+~session.new~ answers ~sid~, ~room~, ~name~, ~agent~.  The frames are in
+~docs/ipc-protocol.org~, "Named sessions".
 
 The CLI is ~clawtilla session list|new|rename|archive|rm|reset <agent>~
 and ~clawtilla chat <agent> --session <sid|name>~.  ~session rm~ needs
-~--yes~ and prints the loss when it is refused.
+~--yes~ and prints the loss when it is refused.  ~clawtilla session fork
+<room> <message-id> [--name <name>]~ forks; ~session list~ has a last
+column, ~room@message~ for a fork and ~-~ otherwise.
 
 The chat header in GTK, the web client and lrg offers New session, the
 list (name, last activity, unread), Rename and Archive.  Last activity
@@ -123,3 +128,123 @@ deleted, the client switches to the agent's main ~dm:~ room.  A web
 where it is and does not send that page to the main room.  GTK
 ~Ctrl+Shift+S~ cycles Main and the open sessions.  ~Ctrl+Shift+N~
 opens a new one.  Matrix and other channels are out of scope.
+
+* Forking
+
+Since 0.82.0 (VENTURE #152).  Every message in a conversation with one
+agent -- a session room, or the operator's main ~dm:~ room with the
+agent -- can start a new session: *Fork from here*.  The new session's
+history is the conversation up to and including that message, and it
+opens.  The original is untouched, so the operator can say something
+different at that point and compare the two.  A fork at the agent's
+answer includes the answer.
+
+** What is copied
+
+Every transcript line up to and including the message is copied into
+~transcripts/session:<agent>:<new sid>.ndjson~:
+
+- each copy has a new id, and keeps the original's in ~forked_from~, so
+  whatever looks for the turn a line came from can still find it;
+- the timestamps are kept, so the clients' day separators read
+  truthfully;
+- sender, body, task id, and the marks a client draws a line by
+  (interrupted, consultation, a handed-back answer) come along; nothing
+  that routed the line does -- a copied line invites no reply, and a
+  task id in it is shown, not re-owned.
+
+After the copy the daemon records one note of its own in the new room,
+saying where the fork came from and which mode it used: "Forked from
+"refactor IPC" at 2026-12-05 14:02 -- native fork" or "... -- replayed
+23 messages".  It is recorded, never delivered: it is the operator's.
+
+The session row records ~forked_from~: ~room~, ~message~, ~ts~ (the
+message's time), ~name~ (the source's name then), ~mode~, ~replayed~
+(lines copied) and ~replay_pending~.  The dropdown in every client draws
+it as "forked from <name> at 14:02" (~clawt_session_lineage_label()~,
+with the date when it was not today).  The default name of a fork is
+"Fork of <source name>".
+
+** The agent's context: native or replay
+
+The transcript is the operator's copy of the conversation; the agent's
+is its CLI session.  A fork carries it one of two ways.
+
+*Native.*  libreclaw 0.31.0 records, for every answered turn, the CLI
+session id the turn left, keyed by the ~message_id~ of the delivery it
+answered, and answers ~chat.session_fork {from_key, at_message, new_key}~
+by starting the new key with the CLI's own fork (Claude Code's
+~--resume <id> --fork-session~).  Its hello lists ~session_fork~.  The
+daemon names the delivery, not the room message: the ~message_id~ on
+the wire is the mailbox item's id.  To know which delivery a turn took
+and which line answered it, the reply path records both in
+~sessions.db~, table ~session_turns~ (room, item id, the room message the
+item carried, the answering line, time).
+
+*Replay.*  Everything else.  The first delivery into the new room
+carries the copied history in front of the operator's message, as a
+block the daemon writes: a heading naming the source, then every line
+as ~sender: body~, inside a code fence the history cannot close.  Every
+body -- and the daemon's own old notices, which are history here -- is
+escaped with ~clawt_preamble_escape_all()~, so a forged ~[clawtilla]~
+line in the history arrives defused, not as the daemon speaking.  The
+block is at most ~sessions.fork_replay_max_bytes~ (default 32768,
+never below 1024): when the history is longer it keeps the first
+message and the most recent ones that fit, and says how many it left
+out and where.  The block is built from the fork's own copy, so the
+source can move on or be deleted meanwhile.  It is handed over once:
+the row's ~replay_pending~ is cleared when the link takes the delivery,
+and a delivery the link refused carries it again when it is retried.
+
+*** Which forks are native
+
+Claude Code keeps *one* session id across the turns of a conversation:
+~--resume A~ appends to A.  So the id libreclaw recorded after an early
+turn can be the very id the latest turn left, and resuming it with
+~--fork-session~ forks the conversation *as it is now*, later turns and
+all -- not as it was at that message.  clawtilla cannot read the ids
+libreclaw recorded (the answer carries none), so it cannot tell an id
+that still names the earlier point from one that has moved on.  The
+rule implemented is therefore *latest-only*: a fork is native only when
+
+- the agent's hello listed ~session_fork~;
+- the room is a session room (the main ~dm:~ room has no explicit key);
+- the message is the answer of the room's latest recorded turn; and
+- nothing was said in the room after it but the agent's own lines --
+  a later operator message may already be in the CLI session, queued
+  or mid-turn.
+
+Anything else is a replay, and so is every answer from the agent other
+than ~mode: native~ (~cli_cannot_fork~, ~no_record~, ~login_gone~,
+~busy~, and the request errors), and no answer within ten seconds.  A
+fork at the operator's message is a replay too: the CLI already holds
+the answer to it.  The ~session.fork~ answer carries ~why~ for a replay.
+
+** What does not fork
+
+These belong to the conversation that started them, and stay there:
+
+- tasks the original session started;
+- held deliveries -- whatever is queued for the agent in the original
+  room stays queued there;
+- decisions and pending policy asks;
+- a turn in progress.
+
+A deleted session cannot be forked: its room is forgotten at once, and a
+fork that names it is refused as ~not found~ even while the row waits
+for its drop.  A fork is a new row: it never inherits the source's
+archived, deleted or dropped state.
+
+The forked session starts idle.  A fork at a message whose turn is
+still running -- the message the agent is answering, or anything after
+it -- is refused: "<agent> is still answering that message; fork from
+it once the turn has ended".  A fork at an answered message before the
+running turn is allowed.
+
+** Not done
+
+- "Fork into a rehearsal" is noted for the rehearsal story.
+- The fork note names the source; no client links it back to the
+  original message yet.
+- A native fork from the main ~dm:~ room: it has no explicit libreclaw
+  key, so it always replays.

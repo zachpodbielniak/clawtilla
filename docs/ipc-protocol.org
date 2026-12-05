@@ -3276,7 +3276,13 @@ Since 0.82.0.  One agent can hold several conversations.  The room id is
 
 ~session.list~ (~agent~, optional ~archived~) answers ~sessions~, an
 array of objects with ~agent~, ~sid~, ~name~, ~room~, ~last_ts~,
-~unread~, ~archived~ and ~forked_from~.  ~forked_from~ is JSON null.
+~unread~, ~archived~ and ~forked_from~.  ~forked_from~ is JSON null for
+a session somebody started, and for a fork (since 0.82.0, VENTURE #152)
+an object: ~room~ and ~message~ (the conversation and the message it was
+forked at), ~ts~ (that message's time, Unix seconds), ~name~ (the
+source's name then), ~mode~ (~native~ or ~replay~), ~replayed~ (how many
+lines were copied) and ~replay_pending~ (the history is still owed to
+the agent's first delivery).
 
 ~session.new~ (~agent~, optional ~name~) answers ~sid~, ~room~, ~name~,
 ~agent~.  At ~agents.sessions.max_open~ it is ~loop_limit~.  If that
@@ -3303,8 +3309,32 @@ reset (the agent's link closed before the session drop was answered),
 and 30 seconds with no answer fails it (the session drop was not
 answered).  It does not call the wipe behind ~agent.reset~.
 
+~session.fork~ (~room~, ~message_id~, optional ~name~) starts a new
+session with the same agent whose history is ~room~ up to and including
+~message_id~, and answers ~agent~, ~sid~, ~room~, ~name~, ~mode~
+(~native~: the CLI's own fork; ~replay~: the history goes to the agent
+with the first message sent there), ~replayed~ (lines replayed, 0 for
+native), ~why~ (with ~replay~, why it is not native) and ~forked_from~
+(the object above).  ~room~ is a session room or the operator's direct
+room with an agent; any other room is ~invalid_argument~.  A message
+not in the room is ~not_found~.  A message whose turn is still running
+-- or one after it -- is ~agent_state~, saying the agent is still
+answering it.  The fork counts against ~agents.sessions.max_open~
+(~loop_limit~).  The default name is "Fork of <source name>".
+
+A native fork waits for the agent's ~chat.session_forked~ (at most ten
+seconds; no answer is a replay), so it needs a connection that can be
+answered later.  ~clawt_daemon_handle_request()~ in process always gets
+a replay, with ~why~ saying so.  See ~docs/sessions.org~, "Forking",
+for which forks are native.
+
 Events, with the room id as the subject: ~session.created~,
 ~session.changed~, ~session.deleted~.  GTK, the web client and lrg
 reload the session list for the agent on screen on any of the three,
 and a deleted room that is the one on screen goes back to that agent's
-main ~dm:~ room.
+main ~dm:~ room.  A fork publishes
+~session.created~ for the new room once its mode is settled, so the
+clients reload the same way.
+
+The transcript lines a fork copied carry ~forked_from~, the original
+line's id, in ~room.history~ (since 0.82.0).
