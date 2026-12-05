@@ -1852,6 +1852,7 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
     const gchar *assignee_id = clawt_task_get_assignee(task);
     const gchar *task_id = clawt_task_get_id(task);
     ClawtTask *parent;
+    gboolean person_may_wait;
 
     if (target == NULL || self->router == NULL || self->rooms == NULL)
         return;
@@ -1974,6 +1975,15 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
     parent = clawt_task_manager_get(self->tasks,
                                     clawt_task_get_parent_id(task));
 
+    /*
+     * Whether a person may be waiting on this outcome: no open parent
+     * (the notice tells the delegator to pass it on now), or an open
+     * parent that a person -- not an agent -- asked for.
+     */
+    person_may_wait = parent == NULL || clawt_task_is_finished(parent) ||
+        clawt_agent_manager_get(self->agents,
+                                clawt_task_get_origin(parent)) == NULL;
+
     if (parent != NULL && !clawt_task_is_finished(parent))
         g_string_append_printf(body,
             "This work belongs to your own task %s for '%s'. Fold the "
@@ -2005,6 +2015,18 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
     clawt_message_set_depth(message, 0);
     clawt_message_set_invites_reply(message, FALSE);
     clawt_message_set_only_for(message, clawt_task_get_origin(task));
+
+    /*
+     * The delegation's answer, and so -- when a person may be waiting on
+     * it -- not a notice a digest may hold (orchestration.mailbox.
+     * digest_seconds): high, like an ask's answer or a fired wait.  A
+     * coordinator defaults to a 600 s digest, which would otherwise sit
+     * on "person -> chief -> worker -> done" for up to that long.  A
+     * settle inside an agent-to-agent chain stays normal and may be
+     * folded into a digest with the rest of that chain's news.
+     */
+    if (person_may_wait)
+        clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
 
     if (clawt_mailbox_router_send(self->router, message, &error) < 0) {
         g_warning("daemon: task %s settled and its delegator %s could not "

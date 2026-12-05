@@ -142,6 +142,14 @@ connected agent otherwise takes every delivery at its socket, which left
 nothing in the queue for a merge to find.  See "Results wait for the
 turn they would interrupt" in [[file:orchestration.org][orchestration.org]].
 
+*** Notices held for a digest
+
+An agent with ~mailbox.digest_seconds~ above zero (since 0.82.0; a coordinator gets 600 by default, see "Bounding what a coordinator re-reads" in [[file:configuration.org][configuration.org]]) has its *notices* left in the queue, ~pending~, until the oldest of them has waited the window; the drain then leases them together and hands them over as one sectioned turn, by the same ~clawt_mailbox_lease_id()~ path as merged results.  A notice is the daemon's own message that asks for no answer, or a peer's ~reply: none~ message, at ~low~ or ~normal~ priority.  A person's message, a question, an answer to one and anything ~high~ or ~urgent~ is never held.  Ask answers, decision answers, fired waits, and a settled task's notice that a person may be waiting on (no open parent task, or one a person asked for) are sent ~high~ for exactly that reason; a settle inside an agent-to-agent chain stays ~normal~ and may be folded in.  The window is checked by the drain and by the sweep, so a held notice can wait up to the window plus one sweep interval.  Held notices are ordinary pending rows: a daemon restart keeps them, with their ~created_at~, so the window is not restarted either.
+
+*** A new task held for a fresh session
+
+An agent with ~session.fresh_on_task~ has the first item of a task it has not seen left in the queue while the daemon drops its session (~mailbox.fresh_session~ on the bus), then delivered first thing in the new one, after the session brief.  Nothing is handed over while that runs.  The item also waits while the agent is busy with a turn -- including the moment just after a delivery, before the turn raises its typing indicator -- since dropping the session then would stop the agent in the middle of that turn; the drain at the turn's end asks again.
+
 ** Retry and dead letters
 
 Exponential backoff with jitter.  The delay is ~backoff_seconds~ shifted
@@ -433,7 +441,10 @@ This is the single most misleading thing about the queue, and it has cost a sess
 Delivery acknowledges an item the moment it reaches the socket, and the
 message arrives as an ordinary turn.  So the mailbox holds only what
 queued while the agent was *stopped* -- and for an agent that is up and
-connected, the steady state is zero.  An empty delivery queue is not evidence
+connected, the steady state is zero.  The exceptions are deliberate and
+short-lived: results held behind a turn in their room, notices held for
+a digest (a coordinator's queue routinely holds a few for up to its
+window), and a new task held while a fresh session starts.  An empty delivery queue is not evidence
 that nothing arrived. The client Mailbox view also lists queued follow-ups
 held while the agent is busy; those are separate from this durable queue
 and are described below.
@@ -536,7 +547,16 @@ Each dead item carries the error that killed it.  Dead letters are never
 swept, so this list is as long as the fleet's history of failures --
 which is the point.
 
-*** 7. Is the queue full?
+*** 7. Are they notices held for a digest?
+
+Pending items from ~clawtilla~ (or ~reply: none~ messages from peers) on
+an agent with ~mailbox.digest_seconds~ above zero are waiting for the
+window, counted from the oldest of them --- see "Notices held for a
+digest" above.  They go out together within the window plus one sweep.
+Nothing is wrong; set ~mailbox.digest_seconds: 0~ on the agent if it
+should hear each one at once.
+
+*** 8. Is the queue full?
 
 A ~max_depth~ hit with ~overflow: reject~ makes senders fail rather than
 the queue grow, so the symptom is at the sending end, not here.  The

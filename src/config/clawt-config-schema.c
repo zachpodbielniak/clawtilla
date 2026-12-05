@@ -1109,7 +1109,9 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "0 retries immediately.", "0.1.0" },
 
-{ "orchestration.mailbox.digest_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+/* Commented: written out, it would shadow the coordinators' 600 s default. */
+{ "orchestration.mailbox.digest_seconds", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_PER_AGENT | CLAWT_SCHEMA_FLAG_COMMENTED,
   "0", NULL,
   "How long an agent's notices are held, so that what arrives in one window\n"
   "is handed over as one turn rather than one turn each. 0 holds nothing.\n"
@@ -1120,7 +1122,9 @@ static const ClawtSchemaEntry schema[] = {
   "answer to one, and anything sent at high or urgent priority are never\n"
   "held -- urgent is how a sender says \"now\", and goes ahead of the queue\n"
   "as it always did. A wait coming true is sent high: the agent asked to be\n"
-  "woken by it. The window runs from the oldest notice held,\n"
+  "woken by it. So is a settled task's notice that a person may be\n"
+  "waiting on (no open parent task, or one a person asked for). The\n"
+  "window runs from the oldest notice held, plus up to one sweep,\n"
   "so a steady trickle cannot hold them for ever. For an agent with\n"
   "`session.routing_mode: agent` one digest takes every room's notices;\n"
   "otherwise each room has its own.\n"

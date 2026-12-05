@@ -6776,6 +6776,14 @@ test_a_settled_task_notifies_its_delegator(void)
                                 "reported it done itself"));
 
         /*
+         * No parent task: the delegator is told to pass the outcome on
+         * now, so a person may be waiting.  High, so a notice digest
+         * never holds it.
+         */
+        g_assert_cmpint(clawt_mailbox_item_get_priority(item), ==,
+                        CLAWT_PRIORITY_HIGH);
+
+        /*
          * No conversation was recorded on the task -- created straight
          * through the manager, as before the field was wired -- so the
          * notice falls back to the delegator-assignee room.  Pinned so
@@ -7267,6 +7275,15 @@ test_the_notice_steers_a_mid_chain_settle_into_the_parent(void)
         g_assert_nonnull(strstr(body, clawt_task_get_id(parent)));
         g_assert_nonnull(strstr(body, "clawtilla_task_progress"));
         g_assert_null(strstr(body, "clawtilla_message_user"));
+
+        /*
+         * Inside an agent-to-agent chain (alpha, an agent, asked for the
+         * parent): nobody is waiting on this one notice, so it stays
+         * normal and a digest may fold it in with the chain's news.
+         */
+        g_assert_cmpint(clawt_mailbox_item_get_priority(
+                            g_ptr_array_index(items, 0)), ==,
+                        CLAWT_PRIORITY_NORMAL);
     }
 
     fixture_teardown(&fixture);

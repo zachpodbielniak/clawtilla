@@ -38,8 +38,11 @@ G_BEGIN_DECLS
  * it is in -- by a person or a peer if anybody has spoken there, else
  * clawtilla's last notice.  Nothing the agent said itself.
  *
- * This is all a fresh session knows, so it leaves nothing open out:
- * only the length of each line is capped.
+ * This is all a fresh session knows, so nothing open is left out
+ * silently: the newest %CLAWT_SESSION_BRIEF_MAX_TASKS tasks and the
+ * %CLAWT_SESSION_BRIEF_MAX_ROOMS most recent rooms are listed, and the
+ * rest are counted ("... and N older").  Each line's length is capped,
+ * and every quoted part goes through clawt_preamble_escape_all().
  *
  * Returns: (transfer full): the brief
  */

@@ -1001,7 +1001,9 @@ orchestration:
     # answer to one, and anything sent at high or urgent priority are never
     # held -- urgent is how a sender says "now", and goes ahead of the queue
     # as it always did. A wait coming true is sent high: the agent asked to be
-    # woken by it. The window runs from the oldest notice held,
+    # woken by it. So is a settled task's notice that a person may be
+    # waiting on (no open parent task, or one a person asked for). The
+    # window runs from the oldest notice held, plus up to one sweep,
     # so a steady trickle cannot hold them for ever. For an agent with
     # `session.routing_mode: agent` one digest takes every room's notices;
     # otherwise each room has its own.

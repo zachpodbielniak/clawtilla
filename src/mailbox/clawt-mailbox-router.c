@@ -2236,14 +2236,27 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 			continue;
 
 		if (fresh_enabled && task_is_new(self, agent_id, candidate)) {
-			/* Asked again on the drain the turn's end makes. */
-			if (clawt_agent_get_typing_rooms(agent) > 0)
+			gboolean wanted = fresh_session_wanted(self, agent_id, now);
+
+			/*
+			 * A fresh session is due, but a turn is running: asked
+			 * again on the drain the turn's end makes.  Busy, not only
+			 * typing: a delivery sets the agent busy at once, but its
+			 * turn raises the typing indicator later, so a drain that
+			 * has just handed over an item sees no room typing -- and
+			 * dropping the session then would stop the agent in the
+			 * middle of the turn it was just given.  A new task inside
+			 * fresh_min_seconds wants no fresh session and goes to the
+			 * running one as usual.
+			 */
+			if (wanted && (clawt_agent_get_busy(agent) ||
+			               clawt_agent_get_typing_rooms(agent) > 0))
 				continue;
 
 			task_seen(self, agent_id,
 			          clawt_mailbox_item_get_task_id(candidate));
 
-			if (fresh_session_wanted(self, agent_id, now)) {
+			if (wanted) {
 				*fresh = TRUE;
 				return NULL;
 			}

@@ -160,6 +160,19 @@ read_all(Fixture *fixture, const gchar *agent_id)
 	return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/*
+ * Ends @agent_id's turn, as its typing indicator falling would.  A
+ * delivery sets the agent busy at once, and a fresh session is never
+ * started under a running turn, so a test that hands a task over and
+ * then expects the next new task to start one ends the turn between.
+ */
+static void
+end_turn(Fixture *fixture, const gchar *agent_id)
+{
+	clawt_agent_set_activity(clawt_agent_manager_get(fixture->agents,
+	                                                 agent_id), FALSE, NULL);
+}
+
 /* A settle notice into @room for @agent_id, as send_settle_notice() does. */
 static void
 send_notice(Fixture *fixture, const gchar *room, const gchar *agent_id,
@@ -452,9 +465,23 @@ test_a_new_task_starts_a_fresh_session(void)
 	g_assert_nonnull(strstr(delivered, "ship the release"));
 	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
 
-	/* The new task: held, and the daemon asked for a fresh session. */
+	/*
+	 * The new task while the old one's turn is still running -- busy,
+	 * with no room typing yet, as just after a delivery.  Dropping the
+	 * session now would stop the agent in the middle of that turn, so
+	 * the task waits and no fresh session is asked for.
+	 */
+	clawt_agent_set_activity(lead, TRUE, NULL);
 	task = start_task(&fixture, "chief", "lead", "build the widget");
 	send_task(&fixture, "chief", "lead", task, "please build the widget");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(lead)),
+	                 ==, 1);
+
+	/* The turn ends: held, and the daemon asked for a fresh session. */
+	end_turn(&fixture, "lead");
+	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "lead"),
+	                 ==, 0);
 	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
 	g_assert_cmpstr(fixture.fresh_agent, ==, "lead");
 	g_clear_pointer(&delivered, g_free);
@@ -524,6 +551,12 @@ test_fresh_sessions_are_rate_limited(void)
 	delivered = read_all(&fixture, "lead");
 	g_assert_nonnull(strstr(delivered, "task two"));
 
+	/*
+	 * Task two's turn ends first: a fresh session is never started
+	 * under a running turn (busy just after a delivery counts).
+	 */
+	end_turn(&fixture, "lead");
+
 	fixture.offset = 601;
 	third = start_task(&fixture, "chief", "lead", "three");
 	send_task(&fixture, "chief", "lead", third, "task three");
@@ -571,6 +604,7 @@ test_a_routine_run_is_no_fresh_session(void)
 	g_assert_null(strstr(delivered, "This is a fresh session"));
 	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(
 		clawt_agent_manager_get(fixture.agents, "lead"))), ==, 0);
+	end_turn(&fixture, "lead");
 
 	asked = start_task(&fixture, "chief", "lead", "build it");
 	send_task(&fixture, "chief", "lead", asked, "please build it");
@@ -604,6 +638,7 @@ test_finished_tasks_are_forgotten(void)
 		fixture.router, "lead"), ==, 1);
 
 	g_assert_true(clawt_task_manager_complete(fixture.tasks, first, "done"));
+	end_turn(&fixture, "lead");
 
 	fixture.offset = 601;
 	second = start_task(&fixture, "chief", "lead", "two");
