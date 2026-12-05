@@ -2305,6 +2305,8 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
              * arrived live drew its run header with no time at all
              * until the conversation was reopened.
              */
+            /* The id rides along so the row can be forked (#152). */
+            self->appending_message_id = clawt_event_get_detail(event, "id");
             clawt_gtk_append_message_marked(self, from != NULL ? from : "?",
                                      body != NULL ? body : "",
                                      g_strcmp0(from, "user") == 0,
@@ -2315,6 +2317,7 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                      clawt_event_get_detail_int(event, "consult"),
                                      clawt_event_get_detail_int(event, "interrupted") != 0,
                                      NULL);
+            self->appending_message_id = NULL;
             clawt_gtk_mark_crosstalk(self,
                                      clawt_event_get_detail(event, "crosstalk_room"),
                                      clawt_event_get_detail(event, "answer_from"));

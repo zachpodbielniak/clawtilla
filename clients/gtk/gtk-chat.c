@@ -1014,7 +1014,13 @@ on_conversation_action(ClawtWindow *self, const gchar *action, gpointer target)
 static void
 on_message_action(ClawtWindow *self, const gchar *action, gpointer target)
 {
-    const gchar *body = target;
+    GtkWidget *row = target;
+    const gchar *body = g_object_get_data(G_OBJECT(row), "body");
+
+    if (g_strcmp0(action, "fork") == 0) {
+        clawt_gtk_fork_popup(self, row);
+        return;
+    }
 
     if (g_strcmp0(action, "copy-markdown") == 0) {
         copy_text(self, body, "Message");
@@ -2823,6 +2829,15 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
         { "Copy as text",     "copy-text" },
         { "Copy as org",      "copy-org" }
     };
+    /* The same, in a conversation that can be forked (#152). */
+    static const MenuEntry message_menu_fork[] = {
+        { "Copy",             "copy-markdown" },
+        { "Copy as text",     "copy-text" },
+        { "Copy as org",      "copy-org" },
+        { NULL, NULL },
+        { "Fork from here\xe2\x80\xa6", "fork" }
+    };
+    g_autofree gchar *fork_room = NULL;
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *text = gtk_label_new(NULL);
     gtk_widget_add_css_class(row, "clawt-chat-run");
@@ -3205,9 +3220,26 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
      * actually said rather than what the label happens to render.
      */
     g_object_set_data_full(G_OBJECT(row), "body", g_strdup(body), g_free);
-    add_context_menu(self, row, message_menu, G_N_ELEMENTS(message_menu),
-                     on_message_action,
-                     g_object_get_data(G_OBJECT(row), "body"));
+
+    /*
+     * A message of the chat transcript, with an id, in a conversation
+     * with one agent can be forked: its row keeps the id and the room.
+     */
+    if (view->into == self->transcript && self->appending_message_id != NULL)
+        fork_room = clawt_gtk_fork_room(self);
+
+    if (fork_room != NULL) {
+        g_object_set_data_full(G_OBJECT(row), "message-id",
+                               g_strdup(self->appending_message_id), g_free);
+        g_object_set_data_full(G_OBJECT(row), "room",
+                               g_steal_pointer(&fork_room), g_free);
+        add_context_menu(self, row, message_menu_fork,
+                         G_N_ELEMENTS(message_menu_fork), on_message_action,
+                         row);
+    } else {
+        add_context_menu(self, row, message_menu, G_N_ELEMENTS(message_menu),
+                         on_message_action, row);
+    }
     gtk_widget_set_margin_start(row, CHAT_ROW_MARGIN);
     gtk_widget_set_margin_end(row, CHAT_ROW_MARGIN);
 
@@ -5471,6 +5503,7 @@ clawt_gtk_load_history(ClawtWindow *self)
             clawt_gtk_append_round_marks(self,
                                      clawt_json_int(message, "round", 0),
                                      NULL, NULL, TRUE);
+            self->appending_message_id = id;
             clawt_gtk_append_message_marked(self, sender,
                                      clawt_json_string(message, "body", ""),
                                      g_strcmp0(sender, "user") == 0, ts,
@@ -5479,6 +5512,7 @@ clawt_gtk_load_history(ClawtWindow *self)
                                      clawt_json_int(message, "consult", 0),
                                      clawt_json_int(message, "interrupted", 0) != 0,
                                      clawt_json_string(message, "steered", NULL));
+            self->appending_message_id = NULL;
             clawt_gtk_mark_crosstalk(self,
                                      clawt_json_string(message, "crosstalk_room", NULL),
                                      clawt_json_string(message, "answer_from", NULL));
@@ -5717,6 +5751,142 @@ session_show(ClawtWindow *self, JsonObject *row)
 
     clawt_gtk_load_history(self);
     clawt_gtk_fill_conversation_menu(self);
+}
+
+/* ── Fork from here (VENTURE #152) ────────────────────────────────── */
+
+gchar *
+clawt_gtk_fork_room(ClawtWindow *self)
+{
+    /*
+     * A session, or the operator's main conversation with the selected
+     * agent.  A group room and a conversation between two agents are
+     * not a session's to fork.
+     */
+    if (self->selected_room_entry != NULL || self->selected_agent == NULL ||
+        self->selected_conversation != NULL)
+        return NULL;
+
+    if (self->selected_session != NULL)
+        return g_strdup(self->selected_session);
+
+    return clawt_room_manager_direct_id("user", self->selected_agent);
+}
+
+/* The fork was confirmed: ask, open the new session, say how it went. */
+static void
+on_fork_confirmed(GtkButton *button, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    const gchar *room = g_object_get_data(G_OBJECT(self->fork_popover),
+                                          "room");
+    const gchar *message_id = g_object_get_data(G_OBJECT(self->fork_popover),
+                                                "message-id");
+    g_autoptr(JsonNode) reply = NULL;
+    JsonObject *answer;
+    g_autofree gchar *said = NULL;
+
+    (void)button;
+
+    gtk_popover_popdown(GTK_POPOVER(self->fork_popover));
+
+    if (room == NULL || message_id == NULL)
+        return;
+
+    reply = clawt_window_request(
+        self, "session.fork",
+        clawt_build_payload("room", room, "message_id", message_id, NULL));
+
+    if (reply == NULL)
+        return;
+
+    answer = clawt_payload_of(reply);
+
+    if (g_strcmp0(clawt_json_string(answer, "mode", NULL), "native") == 0)
+        said = g_strdup("Forked: native fork.");
+    else
+        said = g_strdup_printf("Forked: replayed %" G_GINT64_FORMAT
+                               " messages to the agent with your first "
+                               "message.",
+                               clawt_json_int(answer, "replayed", 0));
+
+    session_show(self, answer);
+    clawt_gtk_fill_session_menu(self);
+    clawt_window_toast(self, said);
+}
+
+/* The scroller is going away: take the popover off it first. */
+static void
+on_fork_owner_destroyed(GtkWidget *widget, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    (void)widget;
+
+    if (self->fork_popover != NULL &&
+        gtk_widget_get_parent(self->fork_popover) != NULL)
+        gtk_widget_unparent(self->fork_popover);
+
+    self->fork_popover = NULL;
+}
+
+void
+clawt_gtk_fork_popup(ClawtWindow *self, GtkWidget *row)
+{
+    GtkWidget *scroller = GTK_WIDGET(self->transcript_scroll);
+    graphene_rect_t bounds;
+    GdkRectangle at;
+
+    if (scroller == NULL ||
+        g_object_get_data(G_OBJECT(row), "message-id") == NULL)
+        return;
+
+    /*
+     * One popover, made once and parented to the scroller.  A plain
+     * button: it does nothing until it is clicked, unlike a list row,
+     * which a popover taking the focus would activate.
+     */
+    if (self->fork_popover == NULL) {
+        GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        GtkWidget *label = gtk_label_new(
+            "A new session with this conversation up to and including "
+            "this message. The original is not changed.");
+        GtkWidget *button = gtk_button_new_with_label("Fork from here");
+
+        gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(label), 36);
+        gtk_widget_add_css_class(button, "suggested-action");
+        g_signal_connect(button, "clicked", G_CALLBACK(on_fork_confirmed),
+                         self);
+        gtk_box_append(GTK_BOX(box), label);
+        gtk_box_append(GTK_BOX(box), button);
+
+        self->fork_popover = gtk_popover_new();
+        gtk_popover_set_has_arrow(GTK_POPOVER(self->fork_popover), TRUE);
+        gtk_popover_set_child(GTK_POPOVER(self->fork_popover), box);
+        gtk_widget_set_parent(self->fork_popover, scroller);
+        g_signal_connect(scroller, "destroy",
+                         G_CALLBACK(on_fork_owner_destroyed), self);
+    }
+
+    g_object_set_data_full(G_OBJECT(self->fork_popover), "room",
+                           g_strdup(g_object_get_data(G_OBJECT(row), "room")),
+                           g_free);
+    g_object_set_data_full(G_OBJECT(self->fork_popover), "message-id",
+                           g_strdup(g_object_get_data(G_OBJECT(row),
+                                                      "message-id")),
+                           g_free);
+
+    /* Pointing at the row, in the scroller's coordinates. */
+    if (!gtk_widget_compute_bounds(row, scroller, &bounds))
+        graphene_rect_init(&bounds, 0, 0, 1, 1);
+
+    at.x = (gint)bounds.origin.x;
+    at.y = (gint)bounds.origin.y;
+    at.width = MAX((gint)bounds.size.width, 1);
+    at.height = MAX((gint)bounds.size.height, 1);
+    gtk_popover_set_pointing_to(GTK_POPOVER(self->fork_popover), &at);
+    gtk_popover_popup(GTK_POPOVER(self->fork_popover));
 }
 
 static void
@@ -6163,8 +6333,12 @@ clawt_gtk_fill_session_menu(ClawtWindow *self)
         const gchar *name = clawt_json_string(one, "name", sid);
         gint64 unread = clawt_json_int(one, "unread", 0);
         gint64 last_ts = clawt_json_int(one, "last_ts", 0);
-        g_autofree gchar *label = session_activity_label(name, last_ts,
-                                                         unread);
+        g_autofree gchar *activity = session_activity_label(name, last_ts,
+                                                            unread);
+        g_autofree gchar *lineage = clawt_session_lineage_label(one);
+        g_autofree gchar *label = (lineage != NULL)
+            ? g_strdup_printf("%s \xe2\x80\x94 %s", activity, lineage)
+            : g_strdup(activity);
         g_autoptr(GMenuItem) item = g_menu_item_new(label, NULL);
 
         if (g_strcmp0(sid, self->selected_session_sid) == 0) {

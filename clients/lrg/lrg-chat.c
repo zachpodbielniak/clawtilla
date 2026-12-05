@@ -106,6 +106,7 @@ typedef struct {
     gchar       *session_room;   /* session:<agent>:<sid>, when one is open */
     gchar       *session_sid;
     gchar       *session_name;
+    const gchar *appending_id;   /* the message being drawn, borrowed (#152) */
     gchar       *open_peer;      /* --open's peer, for the next settle */
     guint        history_generation;
     guint        history_inflight;
@@ -667,6 +668,51 @@ on_message_menu(GSimpleAction *action, GVariant *parameter,
         copy_as(chat.app, body, clawt_lrg_export_format(name), "Message");
 }
 
+/* ── Fork from here (VENTURE #152) ────────────────────────────────── */
+
+static void
+on_session_forked_reply(ClawtLrgApp *app, JsonNode *reply,
+                        const GError *error, gpointer user_data);
+
+/*
+ * The room a message on screen forks from: the open session, or the
+ * operator's main room with the agent.  A group room and a peer
+ * conversation are not one agent's session to fork.
+ */
+static gchar *
+fork_room(ClawtLrgApp *app)
+{
+    if (app == NULL || app->agent_id == NULL || room_entry(app) != NULL ||
+        chat.conversation != NULL)
+        return NULL;
+
+    if (chat.session_room != NULL)
+        return g_strdup(chat.session_room);
+
+    return clawt_room_manager_direct_id("user", app->agent_id);
+}
+
+/* "room\nmessage-id", kept on the action; asks the daemon to fork. */
+static void
+on_message_fork(GSimpleAction *action, GVariant *parameter,
+                gpointer user_data)
+{
+    const gchar *target = user_data;
+    g_auto(GStrv) parts = g_strsplit(target, "\n", 2);
+
+    (void)action;
+    (void)parameter;
+
+    if (g_strv_length(parts) != 2)
+        return;
+
+    clawt_lrg_request(chat.app, "session.fork",
+                      clawt_ipc_payload_new("room", parts[0],
+                                            "message_id", parts[1], NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_session_forked_reply, NULL,
+                      NULL);
+}
+
 /*
  * Right-clicking a message copies what was actually said, not what the
  * label renders: the body travels with the row's actions.
@@ -680,6 +726,8 @@ attach_message_menu(LrgWidget *row, const gchar *body)
     g_autoptr(GSimpleActionGroup) group = g_simple_action_group_new();
     g_autoptr(GMenu) menu = g_menu_new();
     gchar *kept = g_strdup(body);
+    g_autofree gchar *room = (chat.appending_id != NULL)
+        ? fork_room(chat.app) : NULL;
     gsize i;
 
     g_object_set_data_full(G_OBJECT(row), "clawt-body", kept, g_free);
@@ -695,6 +743,20 @@ attach_message_menu(LrgWidget *row, const gchar *body)
     g_menu_append(menu, "Copy", "msg.copy-markdown");
     g_menu_append(menu, "Copy as text", "msg.copy-text");
     g_menu_append(menu, "Copy as org", "msg.copy-org");
+
+    /* A message with an id, in a conversation with one agent: forkable. */
+    if (room != NULL) {
+        g_autoptr(GSimpleAction) fork = g_simple_action_new("fork", NULL);
+        g_autoptr(GMenu) section = g_menu_new();
+
+        g_signal_connect_data(fork, "activate", G_CALLBACK(on_message_fork),
+                              g_strdup_printf("%s\n%s", room,
+                                              chat.appending_id),
+                              (GClosureNotify)(void (*)(void))g_free, 0);
+        g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(fork));
+        g_menu_append(section, "Fork from here", "msg.fork");
+        g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+    }
 
     lrg_widget_insert_action_group(row, "msg", G_ACTION_GROUP(group));
     lrg_widget_set_context_menu(row, G_MENU_MODEL(menu));
@@ -3168,6 +3230,7 @@ draw_history(ClawtLrgApp *app, JsonNode *history, GPtrArray *steps,
 
         append_round_marks(app, clawt_ipc_payload_int(message, "round", 0),
                            NULL, NULL, TRUE);
+        chat.appending_id = clawt_ipc_payload_string(message, "id");
         append_message(app, sender != NULL ? sender : "?",
                        clawt_ipc_payload_string(message, "body") != NULL
                            ? clawt_ipc_payload_string(message, "body") : "",
@@ -3179,6 +3242,7 @@ draw_history(ClawtLrgApp *app, JsonNode *history, GPtrArray *steps,
                        clawt_ipc_payload_int(message, "consult", 0),
                        clawt_ipc_payload_int(message, "interrupted", 0) != 0,
                        clawt_ipc_payload_string(message, "steered"));
+        chat.appending_id = NULL;
         append_crosstalk_marks(app,
                                clawt_ipc_payload_string(message,
                                                         "crosstalk_room"),
@@ -3462,6 +3526,34 @@ on_session_made(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     adopt_session(app, clawt_ipc_payload_string(root, "room"),
                   clawt_ipc_payload_string(root, "sid"),
                   clawt_ipc_payload_string(root, "name"));
+}
+
+/* The fork is made: open it, and say how the agent got its context. */
+static void
+on_session_forked_reply(ClawtLrgApp *app, JsonNode *reply,
+                        const GError *error, gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    g_autofree gchar *said = NULL;
+
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL || root == NULL)
+        return;
+
+    if (g_strcmp0(clawt_ipc_payload_string(root, "mode"), "native") == 0)
+        said = g_strdup("Forked: native fork.");
+    else
+        said = g_strdup_printf("Forked: replayed %" G_GINT64_FORMAT
+                               " messages to the agent with your first "
+                               "message.",
+                               clawt_ipc_payload_int(root, "replayed", 0));
+
+    adopt_session(app, clawt_ipc_payload_string(root, "room"),
+                  clawt_ipc_payload_string(root, "sid"),
+                  clawt_ipc_payload_string(root, "name"));
+    clawt_lrg_toast(app, said);
 }
 
 static void
@@ -3757,6 +3849,7 @@ on_session_list_menu(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         gint64 unread = clawt_ipc_payload_int(one, "unread", 0);
         gint64 last_ts = clawt_ipc_payload_int(one, "last_ts", 0);
         g_autofree gchar *label = NULL;
+        g_autofree gchar *lineage = NULL;
         g_autoptr(GMenuItem) item = NULL;
 
         if (sid == NULL)
@@ -3764,6 +3857,15 @@ on_session_list_menu(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
         label = session_activity_label(name != NULL ? name : "session",
                                        last_ts, unread);
+        lineage = clawt_session_lineage_label(one);
+
+        if (lineage != NULL) {
+            gchar *with_lineage = g_strdup_printf("%s \xe2\x80\x94 %s",
+                                                  label, lineage);
+
+            g_free(label);
+            label = with_lineage;
+        }
         item = g_menu_item_new(label, NULL);
         g_menu_item_set_action_and_target_value(item, "chat.session",
                                                 g_variant_new_string(sid));
@@ -6199,6 +6301,7 @@ on_message_event(ClawtLrgApp *app, ClawtEvent *event)
          * own time, as the history's `ts` is.  This passed 0, so a live
          * message had no time in its header until the room was reopened.
          */
+        chat.appending_id = clawt_event_get_detail(event, "id");
         append_message(app, from != NULL ? from : "?",
                        body != NULL ? body : "",
                        clawt_event_get_timestamp(event) / G_USEC_PER_SEC,
@@ -6208,6 +6311,7 @@ on_message_event(ClawtLrgApp *app, ClawtEvent *event)
                        clawt_event_get_detail_int(event, "consult"),
                        clawt_event_get_detail_int(event, "interrupted") != 0,
                        NULL);
+        chat.appending_id = NULL;
         append_crosstalk_marks(app,
                                clawt_event_get_detail(event, "crosstalk_room"),
                                clawt_event_get_detail(event, "answer_from"));

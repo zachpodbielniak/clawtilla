@@ -895,6 +895,17 @@ struct _ClawtWindow {
      * this room's history and the libreclaw session key change.
      */
     gchar             *selected_session;
+
+    /*
+     * Fork from here (VENTURE #152).  appending_message_id is borrowed
+     * for the length of one append: the id of the message being drawn,
+     * so its row can be forked.  fork_popover is the one confirmation
+     * popover, parented to the transcript's scroller rather than to a
+     * row -- the transcript is rebuilt while it is open, and a popover
+     * hanging off the list scrolls it when it takes the focus.
+     */
+    const gchar       *appending_message_id;
+    GtkWidget         *fork_popover;
     gchar             *selected_session_sid;
     gchar             *selected_session_name;
     GtkWidget         *session_bar;
@@ -1330,6 +1341,18 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self);
 /* The named-session switcher. Visible whenever an agent is selected. */
 void
 clawt_gtk_fill_session_menu(ClawtWindow *self);
+
+/*
+ * The room the selected conversation forks from -- a session, or the
+ * operator's main room with the selected agent -- or NULL when it is a
+ * group room or two agents' conversation (VENTURE #152).
+ */
+gchar *
+clawt_gtk_fork_room(ClawtWindow *self);
+
+/* Offers "Fork from here" for @row, which carries message-id and room. */
+void
+clawt_gtk_fork_popup(ClawtWindow *self, GtkWidget *row);
 
 void
 clawt_gtk_clear_session(ClawtWindow *self);

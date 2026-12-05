@@ -1107,6 +1107,16 @@ clawt_web_stylesheet(void)
     /* What a turn that asked a teammate ended with: there, and quiet. */
     ".msg-interim .msg-body{opacity:.6}"
     /*
+     * Fork from here (#152): under the message, out of the way until the
+     * message is pointed at or the button has the keyboard -- a button on
+     * every line of a long conversation would be most of what it shows.
+     */
+    ".msg-fork{margin:2px 0 0 var(--chat-gutter);opacity:0;"
+      "transition:opacity .1s}"
+    ".msg:hover .msg-fork,.msg-fork:focus-within{opacity:1}"
+    ".msg-fork button{font-size:.8em;padding:2px 8px}"
+    ".session-lineage{display:block;font-size:.75em;opacity:.75}"
+    /*
      * A cross-talk summary: the daemon's note about a conversation
      * between agents, boxed in the info tone, with its Flow links under.
      */

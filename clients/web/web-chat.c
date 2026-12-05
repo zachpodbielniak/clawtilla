@@ -230,10 +230,41 @@ change_note_element(JsonObject *message)
     return HTMX_ELEMENT(g_steal_pointer(&row));
 }
 
+/*
+ * "Fork from here" under one message (VENTURE #152): a form posting
+ * op=fork to the agent's session route, which opens the new session.
+ * A form rather than a script, so it works without JavaScript.
+ */
+static HtmxElement *
+fork_form(const gchar *agent_id, const gchar *room, const gchar *message_id)
+{
+    g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL, FALSE);
+    g_autofree gchar *action = g_strdup_printf("/a/%s/session", escaped);
+    g_autoptr(HtmxForm) form = clawt_web_form(action);
+    g_autoptr(HtmxButton) button = clawt_web_button("Fork from here", NULL);
+
+    htmx_element_add_class(HTMX_ELEMENT(form), "msg-fork");
+    htmx_node_add_child(HTMX_NODE(form),
+                        HTMX_NODE(htmx_input_new_hidden("op", "fork")));
+    htmx_node_add_child(HTMX_NODE(form),
+                        HTMX_NODE(htmx_input_new_hidden("room", room)));
+    htmx_node_add_child(HTMX_NODE(form),
+                        HTMX_NODE(htmx_input_new_hidden("message_id",
+                                                        message_id)));
+    htmx_element_set_attribute(HTMX_ELEMENT(button), "type", "submit");
+    htmx_element_set_attribute(HTMX_ELEMENT(button), "title",
+                               "A new session with this conversation up to "
+                               "and including this message. The original "
+                               "is not changed.");
+    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(button));
+
+    return HTMX_ELEMENT(g_steal_pointer(&form));
+}
+
 static HtmxElement *
 message_element(JsonObject *message, const gchar *agent_id,
                 gboolean has_avatar, gboolean run_start, const gchar *color,
-                const gchar *fold_viewer)
+                const gchar *fold_viewer, const gchar *fork_room)
 {
     const gchar *sender = clawt_web_member(message, "sender", "?");
     const gchar *body = clawt_web_member(message, "body", "");
@@ -642,6 +673,11 @@ message_element(JsonObject *message, const gchar *agent_id,
         htmx_node_set_text_content(HTMX_NODE(waiting), note);
         htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(waiting));
     }
+
+    /* Fork from here, in a conversation with one agent. */
+    if (fork_room != NULL && clawt_web_member(message, "id", NULL) != NULL)
+        clawt_web_add(row, fork_form(agent_id, fork_room,
+                                     clawt_web_member(message, "id", NULL)));
 
     return g_steal_pointer(&row);
 }
@@ -1107,6 +1143,17 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
         g_autofree gchar *run_day = NULL;
         gint64 run_round = 0;
         g_autoptr(JsonNode) agent_reply = clawt_web_find_agent(app, agent_id);
+        /*
+         * The room a message here forks from: a session, or the
+         * operator's main room with this agent -- never a room page
+         * (agent_id is then the room's) or two agents' conversation.
+         */
+        g_autofree gchar *fork_room =
+            (peer != NULL || clawt_web_root(agent_reply) == NULL)
+                ? NULL
+                : (session_room != NULL && session_room[0] != '\0')
+                    ? g_strdup(session_room)
+                    : clawt_room_manager_direct_id("user", agent_id);
         g_autofree gchar *color = g_strdup(clawt_web_member(
             clawt_web_member_object(clawt_web_root(agent_reply), "settings"),
             "color", NULL));
@@ -1236,7 +1283,8 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
                                            * room's id in agent_id.
                                            */
                                           peer != NULL ? agent_id
-                                                       : NULL));
+                                                       : NULL,
+                                          fork_room));
             /* A message's tick in a conversation with another fleet (0.73.0). */
             {
                 const gchar *tick = clawt_fed_delivery_label(
@@ -2025,6 +2073,7 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         gint64 last_ts = clawt_web_member_int(one, "last_ts", 0);
         g_autofree gchar *label = session_activity_label(name, last_ts,
                                                          unread);
+        g_autofree gchar *lineage = clawt_session_lineage_label(one);
         g_autofree gchar *quoted = g_uri_escape_string(room, NULL, FALSE);
         g_autofree gchar *href = g_strdup_printf("/a/%s/chat?session=%s",
                                                  escaped, quoted);
@@ -2032,6 +2081,16 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
 
         htmx_element_add_class(HTMX_ELEMENT(link), "tab");
         htmx_node_set_text_content(HTMX_NODE(link), label);
+
+        /* A fork says where it came from (#152), as text and on hover. */
+        if (lineage != NULL) {
+            g_autoptr(HtmxSpan) from = htmx_span_new();
+
+            htmx_element_add_class(HTMX_ELEMENT(from), "session-lineage");
+            htmx_node_set_text_content(HTMX_NODE(from), lineage);
+            htmx_node_add_child(HTMX_NODE(link), HTMX_NODE(from));
+            htmx_element_set_attribute(HTMX_ELEMENT(link), "title", lineage);
+        }
 
         if (g_strcmp0(session_room, room) == 0)
             htmx_element_set_attribute(HTMX_ELEMENT(link), "aria-current",
@@ -4177,6 +4236,30 @@ on_session(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     if (name != NULL && name[0] == '\0')
         name = NULL;
+
+    /* Fork from here (VENTURE #152): opens the new session. */
+    if (g_strcmp0(op, "fork") == 0) {
+        g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+        g_autoptr(JsonNode) reply = NULL;
+
+        clawt_web_payload_set(payload, "room",
+                              clawt_web_form_value(request, "room"));
+        clawt_web_payload_set(payload, "message_id",
+                              clawt_web_form_value(request, "message_id"));
+        clawt_web_payload_set(payload, "name", name);
+        reply = clawt_web_app_call(app, "session.fork",
+                                   clawt_web_payload_take(
+                                       g_steal_pointer(&payload)));
+
+        if (reply == NULL)
+            return clawt_web_error_page(app, request, agent_id,
+                                        CLAWT_PAGE_CHAT,
+                                        clawt_web_app_last_error(app));
+
+        return chat_hx_redirect(agent_id,
+                                clawt_web_member(clawt_web_root(reply),
+                                                 "room", NULL));
+    }
 
     if (g_strcmp0(op, "new") == 0)
         kind = "session.new";
