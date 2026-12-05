@@ -695,6 +695,17 @@ struct _ClawtDaemon {
     /* a skill test's run task id -> the scratch agent's id (0.50.0) */
     GHashTable *scratch_agents;
 
+    /*
+     * Rehearsals (VENTURE #148, daemon-rehearsal.c): id -> rehearsal,
+     * those this daemon ran.  Finished ones on disk are read from there.
+     * The two flags are test doors: register copies without starting a
+     * process, and answer "is bwrap here" without looking.
+     */
+    GHashTable *rehearsals;
+    guint       rehearsal_prune_id;
+    gboolean    rehearsal_no_start;
+    gboolean  (*rehearsal_bwrap_probe)(void);
+
     gchar   *libreclaw_binary;
     gchar   *state_dir;
 
@@ -2024,6 +2035,51 @@ void clawt_daemon_skill_tests_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_skill_tests_readd(ClawtDaemon *self, ClawtConfig *previous);
 void clawt_daemon_skill_tests_teardown(ClawtDaemon *self);
 void clawt_daemon_skill_tests_sweep(ClawtDaemon *self);
+
+/*
+ * daemon-rehearsal.c (VENTURE #148).  rehearsal_of() names the rehearsal
+ * an agent is a copy for, from the configuration only a scratch agent
+ * can claim it in; note_call() records one call a copy made; can_copy()
+ * is the refusal (VM, shared machine, unhookable CLI, no bwrap), with
+ * the computer type a copy would get; begin() starts one, as the CLI
+ * and tests do; settled(), turn_began() and charge() are the daemon's
+ * hooks for the root task's end, the turn limit and the budget;
+ * quarantines() says an event is a rehearsal's, which no plugin,
+ * automation, linked fleet, Grok bot or trigger is shown.
+ */
+const gchar *clawt_daemon_rehearsal_of(ClawtDaemon *self,
+                                       const gchar *agent_id);
+void clawt_daemon_rehearsal_note_call(ClawtDaemon               *self,
+                                      const gchar               *agent_id,
+                                      const gchar               *room,
+                                      const gchar               *tool,
+                                      ClawtRehearsalDisposition  disposition,
+                                      const gchar               *label,
+                                      JsonObject                *arguments);
+gboolean clawt_daemon_rehearsal_can_copy(ClawtDaemon  *self,
+                                         const gchar  *agent_id,
+                                         gchar       **out_computer,
+                                         GError      **error);
+const gchar *clawt_daemon_rehearsal_begin(ClawtDaemon  *self,
+                                          JsonObject   *spec,
+                                          const gchar  *started_by,
+                                          GError      **error);
+void clawt_daemon_rehearsal_settled(ClawtDaemon *self, ClawtTask *task);
+void clawt_daemon_rehearsal_turn_began(ClawtDaemon *self,
+                                       const gchar *agent_id);
+gboolean clawt_daemon_rehearsal_charge(ClawtDaemon *self,
+                                       const gchar *agent_id,
+                                       gint64       cost_micros);
+gboolean clawt_daemon_rehearsal_quarantines(ClawtDaemon *self,
+                                            ClawtEvent  *event);
+void clawt_daemon_rehearsal_setup(ClawtDaemon *self);
+void clawt_daemon_rehearsal_readd(ClawtDaemon *self, ClawtConfig *previous);
+void clawt_daemon_rehearsal_teardown(ClawtDaemon *self);
+JsonNode *clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
+                                        const gchar  *kind,
+                                        JsonNode     *request,
+                                        JsonObject   *payload,
+                                        gboolean     *handled);
 gchar *clawt_daemon_skill_test_verdict(const gchar         *result,
                                        const gchar * const *expect,
                                        const gchar * const *reject);

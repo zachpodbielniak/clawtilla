@@ -800,6 +800,17 @@ clawt_integration_resolve_for_agent(ClawtConfig      *config,
     agent_id = clawt_agent_config_get_id(agent);
 
     /*
+     * A rehearsal's copy (VENTURE #148) has none, of any kind and from
+     * any scope: a channel would answer real people, a notifier would
+     * buzz a phone, a mirror would write tickets.  Its connectors reach
+     * it another way -- through the daemon, stubbed (docs/rehearsals.org)
+     * -- and are resolved from the live agent it stands in for.  Here,
+     * at the one resolver, so no caller can forget to ask.
+     */
+    if (clawt_agent_config_get_rehearsal_id(agent) != NULL)
+        return out;
+
+    /*
      * The agent's own blocks first.
      *
      * Order is the conflict rule: an inline block is the more specific

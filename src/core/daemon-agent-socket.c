@@ -132,6 +132,9 @@ static const AgentVerb agent_verbs[] = {
       "desktop relay: the agent's own screen" },
     { "computer.control",         AGENT_VERB_ACT,  AGENT_VERB_SELF,
       "desktop relay: may the agent act on its own screen now" },
+    { "rehearsal.connector",      AGENT_VERB_ACT,  AGENT_VERB_SELF,
+      "a rehearsal's copy: one MCP line to its live agent's connector, "
+      "through a relay the daemon runs that stubs every write" },
 
     /* ── read: fleet state, no secrets ──────────────────────────── */
     { "control.status",           AGENT_VERB_READ, AGENT_VERB_BARE,

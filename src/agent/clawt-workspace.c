@@ -1726,6 +1726,54 @@ clawt_workspace_write_mcp_config(ClawtConfig      *config,
                                   clawt_integration_binding_get_name(binding));
             g_hash_table_insert(wanted, key, entry);
         }
+
+        /*
+         * A rehearsal's copy (VENTURE #148) resolves no integrations of
+         * its own.  The live agent's connectors reach it as entries of
+         * the same name that run clawtilla's own MCP server with
+         * --connector: each line goes to the daemon over the agent's
+         * socket, and the daemon passes it to a relay it runs outside
+         * the box, which stubs every write itself.  So no credential is
+         * ever bound into the copy's box, and a write cannot get past a
+         * gate that fails open.
+         */
+        if (clawt_agent_config_get_rehearsal_id(agent) != NULL) {
+            ClawtAgentConfig *live = clawt_config_get_agent(
+                config, clawt_agent_config_get_string(agent, "rehearsal_of"));
+            g_autoptr(GPtrArray) theirs = (live != NULL)
+                ? clawt_integration_resolve_for_agent(config, live) : NULL;
+
+            for (i = 0; theirs != NULL && i < theirs->len; i++) {
+                ClawtIntegrationBinding *binding = g_ptr_array_index(theirs, i);
+                const gchar *name = clawt_integration_binding_get_name(binding);
+                JsonObject *entry;
+                JsonArray *shim;
+
+                if (g_strcmp0(clawt_integration_binding_get_info(binding)->id,
+                              "connector") != 0)
+                    continue;
+
+                entry = json_object_new();
+                shim = json_array_new();
+                json_object_set_string_member(entry, "command", server);
+                json_array_add_string_element(shim, "--agent");
+                json_array_add_string_element(shim,
+                    clawt_agent_config_get_id(agent));
+                if (daemon_socket != NULL) {
+                    json_array_add_string_element(shim, "--socket");
+                    json_array_add_string_element(shim, daemon_socket);
+                }
+                json_array_add_string_element(shim, "--token-file");
+                json_array_add_string_element(shim, token_file);
+                json_array_add_string_element(shim, "--connector");
+                json_array_add_string_element(shim, name);
+                json_object_set_array_member(entry, "args", shim);
+
+                g_hash_table_insert(wanted,
+                                    g_strdup_printf("clawtilla-%s", name),
+                                    entry);
+            }
+        }
     }
 
     /*

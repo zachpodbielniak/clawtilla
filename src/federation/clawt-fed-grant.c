@@ -845,9 +845,11 @@ strictness(
     case CLAWT_POLICY_REVIEW:    return 1;
     case CLAWT_POLICY_ASK:       return 2;
     case CLAWT_POLICY_HAND_BACK: return 3;
-    case CLAWT_POLICY_DENY:      return 4;
+    /* a rehearsal's answer: nothing runs, but less than a refusal */
+    case CLAWT_POLICY_STUB:      return 4;
+    case CLAWT_POLICY_DENY:      return 5;
     }
-    return 4;
+    return 5;
 }
 
 ClawtPolicyMode

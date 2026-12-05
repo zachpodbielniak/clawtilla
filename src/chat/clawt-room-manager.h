@@ -232,6 +232,25 @@ ClawtRoom *clawt_room_manager_get_inbox(ClawtRoomManager *self,
                                         const gchar      *agent_id);
 
 /**
+ * clawt_room_manager_get_rehearsal:
+ * @self: a #ClawtRoomManager
+ * @rehearsal_id: the rehearsal
+ * @agent_id: the copy the work is given to
+ *
+ * The room a rehearsal's work is handed over in: `rehearsal:<id>`, whose
+ * members are `rehearsal` -- the sender -- and the copy.  Nobody from
+ * the live fleet is in it, so nothing said there reaches anybody but
+ * the copy (VENTURE #148).
+ *
+ * Returns: (transfer none): the room
+ *
+ * Since: 0.83.0
+ */
+ClawtRoom *clawt_room_manager_get_rehearsal(ClawtRoomManager *self,
+                                            const gchar      *rehearsal_id,
+                                            const gchar      *agent_id);
+
+/**
  * clawt_room_manager_get_skill_test:
  * @self: a #ClawtRoomManager
  * @skill: which skill is under test

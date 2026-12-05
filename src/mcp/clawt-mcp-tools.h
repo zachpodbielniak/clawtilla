@@ -937,6 +937,121 @@ gchar *clawt_mcp_tools_relay_outward_label(const gchar      *tool,
                                            ClawtActionClass  action);
 
 /**
+ * clawt_mcp_tools_rehearsal_disposition:
+ * @tool: a tool name, clawtilla's or a plugin's
+ * @computer: the calling copy's computer type
+ * @out_label: (out) (optional) (transfer full) (nullable): for a stub,
+ *   what the call would have done
+ *
+ * What a rehearsal (VENTURE #148) does with a call to @tool, before the
+ * agent's action rules have their say.
+ *
+ * %CLAWT_REHEARSAL_STUB exactly when clawt_mcp_tools_outward_label()
+ * says the call is outward: one predicate, read by the outward mark and
+ * by the stub, so the two cannot drift.  Otherwise the tools that name
+ * another agent are %CLAWT_REHEARSAL_ROUTE, an allowlist of reads and
+ * of writes to the copy's own state is %CLAWT_REHEARSAL_RUN, and every
+ * other registered tool -- one added later included -- is
+ * %CLAWT_REHEARSAL_CONTAINED.  A name with no definition (a plugin's
+ * tool) is outward to the classifier, and so a stub.
+ *
+ * Returns: the disposition
+ *
+ * Since: 0.83.0
+ */
+ClawtRehearsalDisposition clawt_mcp_tools_rehearsal_disposition(
+    const gchar       *tool,
+    ClawtComputerType  computer,
+    gchar            **out_label);
+
+/**
+ * clawt_mcp_tools_tool_count:
+ *
+ * Returns: how many tools clawtilla defines
+ *
+ * Since: 0.83.0
+ */
+guint clawt_mcp_tools_tool_count(void);
+
+/**
+ * clawt_mcp_tools_tool_nth:
+ * @n: an index below clawt_mcp_tools_tool_count()
+ *
+ * For a test that walks every registered tool.
+ *
+ * Returns: (transfer none) (nullable): the @n-th tool's name
+ *
+ * Since: 0.83.0
+ */
+const gchar *clawt_mcp_tools_tool_nth(guint n);
+
+/**
+ * ClawtMcpRehearsalHooks:
+ * @of_agent: the rehearsal @agent_id is a copy for, or %NULL for a live
+ *   agent; the string is the daemon's
+ * @record: one call a copy made, with what the rehearsal did with it, a
+ *   label (nullable) and its arguments (nullable, transfer none)
+ * @resolve: the copy that stands for @target in @agent_id's rehearsal,
+ *   made the first time it is named; %NULL with @why set when the
+ *   rehearsal may not reach @target
+ * @rehearse: starts a rehearsal for clawtilla_rehearse; returns the text
+ *   for the model, setting @is_error on a refusal
+ *
+ * What the daemon supplies for rehearsals (VENTURE #148).  Unset, no
+ * agent is anybody's copy and clawtilla_rehearse says rehearsals are not
+ * run.
+ *
+ * Since: 0.83.0
+ */
+typedef struct {
+    const gchar *(*of_agent)(const gchar *agent_id,
+                             gpointer     user_data);
+    void (*record)(const gchar               *agent_id,
+                   const gchar               *room,
+                   const gchar               *tool,
+                   ClawtRehearsalDisposition  disposition,
+                   const gchar               *label,
+                   JsonObject                *arguments,
+                   gpointer                   user_data);
+    gchar *(*resolve)(const gchar  *agent_id,
+                      const gchar  *target,
+                      gchar       **why,
+                      gpointer      user_data);
+    gchar *(*rehearse)(const gchar *agent_id,
+                       const gchar *room,
+                       JsonObject  *arguments,
+                       gboolean    *is_error,
+                       gpointer     user_data);
+} ClawtMcpRehearsalHooks;
+
+/**
+ * clawt_mcp_tools_set_rehearsal_hooks:
+ * @self: a #ClawtMcpTools
+ * @hooks: (nullable): the hooks, copied
+ * @user_data: passed to each hook
+ * @destroy: frees @user_data
+ *
+ * Since: 0.83.0
+ */
+void clawt_mcp_tools_set_rehearsal_hooks(ClawtMcpTools                *self,
+                                         const ClawtMcpRehearsalHooks *hooks,
+                                         gpointer                      user_data,
+                                         GDestroyNotify                destroy);
+
+/**
+ * clawt_mcp_tools_rehearsal_of:
+ * @self: a #ClawtMcpTools
+ * @agent_id: (nullable): an agent
+ *
+ * Returns: (transfer none) (nullable): the rehearsal @agent_id is a copy
+ *   for, or %NULL for a live agent
+ *
+ * Since: 0.83.0
+ */
+const gchar *clawt_mcp_tools_rehearsal_of(ClawtMcpTools *self,
+                                          const gchar   *agent_id);
+
+/**
  * clawt_mcp_tools_action_class:
  * @tool: a clawtilla tool name
  * @out_action: (out): its class

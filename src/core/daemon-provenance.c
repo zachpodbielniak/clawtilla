@@ -88,8 +88,12 @@ clawt_daemon_provenance_note_step(ClawtDaemon *self, ClawtTurnStep *step)
 
     row = clawt_provenance_step_from_turn(step, turn, task);
 
-    if (row != NULL)
+    if (row != NULL) {
+        /* a rehearsal's copy's step is the rehearsal's (#148) */
+        row->rehearsal_id = g_strdup(clawt_daemon_rehearsal_of(
+            self, clawt_turn_step_get_agent_id(step)));
         clawt_provenance_record(self->provenance, row);
+    }
 }
 
 /*
@@ -123,6 +127,7 @@ on_tool_call(const gchar *agent_id,
     row->room = g_strdup(room);
     row->tool = g_strdup(tool);
     row->detail = clawt_provenance_tool_detail(tool, arguments);
+    row->rehearsal_id = g_strdup(clawt_daemon_rehearsal_of(self, agent_id));
 
     clawt_provenance_record(self->provenance, row);
 }

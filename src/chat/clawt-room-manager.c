@@ -480,6 +480,18 @@ clawt_room_manager_get_skill_test(ClawtRoomManager *self,
     return get_owned_room(self, "skill-test", skill, agent_id);
 }
 
+ClawtRoom *
+clawt_room_manager_get_rehearsal(ClawtRoomManager *self,
+                                 const gchar      *rehearsal_id,
+                                 const gchar      *agent_id)
+{
+    g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), NULL);
+    g_return_val_if_fail(rehearsal_id != NULL, NULL);
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    return get_owned_room(self, "rehearsal", rehearsal_id, agent_id);
+}
+
 gchar *
 clawt_room_manager_task_room_id(const gchar *task_id)
 {

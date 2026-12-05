@@ -738,6 +738,29 @@ clawt_action_class_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register ClawtRehearsalDisposition as a GLib enum type */
+GType
+clawt_rehearsal_disposition_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_REHEARSAL_RUN, "CLAWT_REHEARSAL_RUN", "run" },
+            { CLAWT_REHEARSAL_ROUTE, "CLAWT_REHEARSAL_ROUTE", "route" },
+            { CLAWT_REHEARSAL_STUB, "CLAWT_REHEARSAL_STUB", "stub" },
+            { CLAWT_REHEARSAL_CONTAINED, "CLAWT_REHEARSAL_CONTAINED",
+              "contained" },
+            { CLAWT_REHEARSAL_DENIED, "CLAWT_REHEARSAL_DENIED", "denied" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id =
+            g_enum_register_static("ClawtRehearsalDisposition", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register ClawtPolicyMode as a GLib enum type */
 GType
 clawt_policy_mode_get_type(void)
@@ -2273,6 +2296,8 @@ static const struct {
     { CLAWT_PAGE_ROUTINES,  CLAWT_SECTION_AUTOMATION, "routines",  "Routines" },
     { CLAWT_PAGE_SCHEDULE,  CLAWT_SECTION_AUTOMATION, "schedule",  "Schedule" },
     { CLAWT_PAGE_TRIGGERS,  CLAWT_SECTION_AUTOMATION, "triggers",  "Triggers" },
+    { CLAWT_PAGE_REHEARSALS, CLAWT_SECTION_AUTOMATION, "rehearsals",
+      "Rehearsals" },
     { CLAWT_PAGE_TASKS,     CLAWT_SECTION_WORK,       "tasks",     "Tasks" },
     { CLAWT_PAGE_DECISIONS, CLAWT_SECTION_WORK,       "decisions", "Decisions" },
     { CLAWT_PAGE_FLOW,      CLAWT_SECTION_WORK,       "flow",      "Flow" },

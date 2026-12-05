@@ -6546,6 +6546,283 @@ why_from_blame_alone(JsonObject *blame, const gchar *reason)
  * another machine that cannot see it -- and the blame goes to the daemon
  * with the request, which joins it to the task tree and the ledger.
  */
+/* ── Rehearsals (VENTURE #148) ───────────────────────────────────── */
+
+static const gchar rehearse_usage[] =
+"Usage: clawtilla rehearse --agent ID \"BRIEF\"\n"
+"       clawtilla rehearse --routine ID\n"
+"       clawtilla rehearse --trigger ID [--payload FILE|-] [--event NAME]\n"
+"       clawtilla rehearse --task ID\n"
+"         [--agents A,B,...] [--budget USD] [--max-turns N] [--json]\n"
+"\n"
+"Runs the work against throwaway copies of the agents it involves.\n"
+"Reads run for real; every call that would reach outside the fleet --\n"
+"a message to you, a connector's write, a command on the host, a click\n"
+"-- is recorded and answered with a stub, and delegation reaches only\n"
+"copies.  It returns at once with the rehearsal's id; read the report\n"
+"with `clawtilla rehearsal show <id>` once it has ended.\n"
+"\n"
+"Refused, with the reason, for an agent in a VM, on a shared machine,\n"
+"on a CLI clawtilla cannot hook, or where bubblewrap is not installed:\n"
+"a copy is never run unconfined.\n"
+"\n"
+"  --agents   the agents whose copies delegation may reach (default:\n"
+"             any, up to rehearsal.max_agents)\n"
+"  --budget   the most it may spend (default rehearsal.budget_usd)\n"
+"\n"
+"Examples:\n"
+"  clawtilla rehearse --agent chief \"Plan next week's releases\"\n"
+"  clawtilla rehearse --routine daily-brief --budget 0.50\n"
+"  clawtilla rehearse --trigger forge-push --payload push.json\n"
+"  clawtilla rehearse --task task-01m8... --agents chief,coder\n";
+
+static gint
+cmd_rehearse(int argc, char *argv[])
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autofree gchar *payload_text = NULL;
+    const gchar *agent = NULL;
+    const gchar *routine = NULL;
+    const gchar *trigger = NULL;
+    const gchar *task = NULL;
+    const gchar *payload_file = NULL;
+    const gchar *event = NULL;
+    const gchar *agents = NULL;
+    const gchar *budget = NULL;
+    const gchar *turns = NULL;
+    const gchar *brief = NULL;
+    gboolean json = FALSE;
+    JsonObject *result;
+    gint i;
+
+    for (i = 2; i < argc; i++) {
+        const gchar *arg = argv[i];
+        const gchar *next = (i + 1 < argc) ? argv[i + 1] : NULL;
+
+        if (g_strcmp0(arg, "-h") == 0 || g_strcmp0(arg, "--help") == 0) {
+            g_print("%s", rehearse_usage);
+            return EXIT_SUCCESS;
+        } else if (g_strcmp0(arg, "--json") == 0) {
+            json = TRUE;
+        } else if (next != NULL && g_strcmp0(arg, "--agent") == 0) {
+            agent = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--routine") == 0) {
+            routine = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--trigger") == 0) {
+            trigger = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--task") == 0) {
+            task = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--payload") == 0) {
+            payload_file = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--event") == 0) {
+            event = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--agents") == 0) {
+            agents = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--budget") == 0) {
+            budget = argv[++i];
+        } else if (next != NULL && g_strcmp0(arg, "--max-turns") == 0) {
+            turns = argv[++i];
+        } else if (arg[0] == '-') {
+            g_printerr("clawtilla rehearse: unknown option '%s'\n%s", arg,
+                       rehearse_usage);
+            return EXIT_FAILURE;
+        } else if (brief == NULL) {
+            brief = arg;
+        } else {
+            g_printerr("clawtilla rehearse: one brief, quoted\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    if ((brief != NULL) + (routine != NULL) + (trigger != NULL) +
+        (task != NULL) != 1) {
+        g_printerr("%s", rehearse_usage);
+        return EXIT_FAILURE;
+    }
+
+    if (payload_file != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (g_strcmp0(payload_file, "-") == 0) {
+            g_autoptr(GIOChannel) in = g_io_channel_unix_new(0);
+
+            if (g_io_channel_read_to_end(in, &payload_text, NULL, &error) !=
+                G_IO_STATUS_NORMAL)
+                payload_text = NULL;
+        } else if (!g_file_get_contents(payload_file, &payload_text, NULL,
+                                        &error)) {
+            payload_text = NULL;
+        }
+
+        if (payload_text == NULL) {
+            g_printerr("clawtilla rehearse: the payload could not be read: "
+                       "%s\n", error != NULL ? error->message : "?");
+            return EXIT_FAILURE;
+        }
+    }
+
+    json_builder_begin_object(builder);
+#define MEMBER(name_, value_) \
+    if ((value_) != NULL) { \
+        json_builder_set_member_name(builder, (name_)); \
+        json_builder_add_string_value(builder, (value_)); \
+    }
+    MEMBER("agent_id", agent)
+    MEMBER("brief", brief)
+    MEMBER("routine_id", routine)
+    MEMBER("trigger_id", trigger)
+    MEMBER("task_id", task)
+    MEMBER("payload", payload_text)
+    MEMBER("event", event)
+    MEMBER("agents", agents)
+    MEMBER("budget_usd", budget)
+    MEMBER("max_turns", turns)
+#undef MEMBER
+    json_builder_end_object(builder);
+
+    client = connect_to_daemon();
+    if (client == NULL)
+        return EXIT_FAILURE;
+
+    reply = call(client, "rehearsal.start", json_builder_get_root(builder));
+    if (reply == NULL)
+        return EXIT_FAILURE;
+
+    if (json) {
+        g_autofree gchar *text = json_to_string(reply, TRUE);
+
+        g_print("%s\n", text);
+        return EXIT_SUCCESS;
+    }
+
+    result = json_node_get_object(reply);
+    g_print("Rehearsal %s started (budget $%.2f, %" G_GINT64_FORMAT
+            " turns).\n",
+            member_or(result, "id", "?"),
+            json_object_get_double_member_with_default(result, "budget_usd",
+                                                       0),
+            json_object_get_int_member_with_default(result, "max_turns", 0));
+    g_print("  clawtilla rehearsal show %s\n", member_or(result, "id", "?"));
+    return EXIT_SUCCESS;
+}
+
+static const gchar rehearsal_usage[] =
+"Usage: clawtilla rehearsal <list|show|cancel|rm> [ID] [--json]\n"
+"\n"
+"  list         every rehearsal kept, newest first\n"
+"  show ID      its report: each call and what became of it, what each\n"
+"               copy concluded, what changed, what it cost\n"
+"  cancel ID    end a running one now; its report is written\n"
+"  rm ID        remove a finished one's report and transcripts\n"
+"\n"
+"Examples:\n"
+"  clawtilla rehearsal list\n"
+"  clawtilla rehearsal show rh1a2b3c4d\n"
+"  clawtilla rehearsal show rh1a2b3c4d --json | yq -P\n"
+"  clawtilla rehearsal cancel rh1a2b3c4d\n";
+
+/* One line per rehearsal, and the report: the library's, as every client. */
+static void
+print_rehearsal_summary(JsonObject *r)
+{
+    g_autofree gchar *line = clawt_rehearsal_summary_line(r);
+
+    g_print("%s\n", line);
+}
+
+static void
+print_rehearsal_report(JsonObject *r)
+{
+    g_autofree gchar *text = clawt_rehearsal_render_text(r);
+
+    g_print("%s", text);
+}
+
+static gint
+cmd_rehearsal(int argc, char *argv[])
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    const gchar *verb = (argc > 2) ? argv[2] : "list";
+    const gchar *id = NULL;
+    gboolean json = FALSE;
+    gint i;
+
+    for (i = 3; i < argc; i++) {
+        if (g_strcmp0(argv[i], "--json") == 0)
+            json = TRUE;
+        else if (id == NULL && argv[i][0] != '-')
+            id = argv[i];
+    }
+
+    if (g_strcmp0(verb, "-h") == 0 || g_strcmp0(verb, "--help") == 0 ||
+        g_strcmp0(verb, "help") == 0) {
+        g_print("%s", rehearsal_usage);
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "list") != 0 && g_strcmp0(verb, "show") != 0 &&
+        g_strcmp0(verb, "cancel") != 0 && g_strcmp0(verb, "rm") != 0) {
+        g_printerr("%s", rehearsal_usage);
+        return EXIT_FAILURE;
+    }
+
+    if (g_strcmp0(verb, "list") != 0 && id == NULL) {
+        g_printerr("clawtilla rehearsal %s: which rehearsal?\n", verb);
+        return EXIT_FAILURE;
+    }
+
+    client = connect_to_daemon();
+    if (client == NULL)
+        return EXIT_FAILURE;
+
+    reply = call(client,
+                 g_strcmp0(verb, "list") == 0 ? "rehearsal.list"
+                 : g_strcmp0(verb, "show") == 0 ? "rehearsal.get"
+                 : g_strcmp0(verb, "cancel") == 0 ? "rehearsal.cancel"
+                 : "rehearsal.delete",
+                 g_strcmp0(verb, "list") == 0 ? NULL
+                                              : build_payload("id", id, NULL));
+    if (reply == NULL)
+        return EXIT_FAILURE;
+
+    if (json) {
+        g_autofree gchar *text = json_to_string(reply, TRUE);
+
+        g_print("%s\n", text);
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "list") == 0) {
+        JsonArray *list = json_object_get_array_member(
+            json_node_get_object(reply), "rehearsals");
+
+        if (list == NULL || json_array_get_length(list) == 0) {
+            g_print("No rehearsals. Start one with:\n"
+                    "  clawtilla rehearse --agent <id> \"<brief>\"\n");
+            return EXIT_SUCCESS;
+        }
+
+        for (i = 0; i < (gint)json_array_get_length(list); i++)
+            print_rehearsal_summary(json_array_get_object_element(list, i));
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "show") == 0) {
+        print_rehearsal_report(json_node_get_object(reply));
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "cancel") == 0)
+        g_print("Rehearsal %s cancelled; its report is written.\n", id);
+    else
+        g_print("Rehearsal %s removed.\n", id);
+
+    return EXIT_SUCCESS;
+}
+
 static gint
 cmd_why(int argc, char *argv[])
 {
@@ -10316,8 +10593,15 @@ on_connector_catalogued(ClawtMcpDirectory *directory, gpointer user_data)
                    "count: %s\n", report->name, error->message);
 }
 
+/*
+ * @rehearsal_id: the rehearsal this relay serves (VENTURE #148), or
+ * NULL.  The daemon starts such a relay itself, outside the copy's box,
+ * and the relay stubs every write by the outward classifier before
+ * anything else may see the call (ClawtMcpRelayPolicy.rehearsal_id).
+ */
 static gint
-connector_relay(const gchar *name, const gchar *agent_id, gboolean app_call)
+connector_relay(const gchar *name, const gchar *agent_id, gboolean app_call,
+                const gchar *rehearsal_id)
 {
     g_autoptr(ClawtConfig) config = NULL;
     g_autoptr(ClawtIntegrationBinding) binding = NULL;
@@ -10380,6 +10664,18 @@ connector_relay(const gchar *name, const gchar *agent_id, gboolean app_call)
     }
 
     plan->unauthorized = connector_unauthorized;
+
+    /*
+     * A rehearsal's relay: every write stubbed here, fail-closed, and no
+     * app may make calls of its own through it.
+     */
+    if (rehearsal_id != NULL) {
+        if (app_call) {
+            g_printerr("clawtilla: a rehearsal's relay takes no app calls\n");
+            return EXIT_FAILURE;
+        }
+        plan->rehearsal_id = g_strdup(rehearsal_id);
+    }
 
     /*
      * Several accounts on one service: this account's tools carry its
@@ -11100,14 +11396,19 @@ cmd_connector(int argc, char *argv[])
         gboolean app_call = FALSE;
         gint arg;
 
+        const gchar *rehearsal_id = NULL;
+
         for (arg = 4; arg < argc; arg++) {
             if (g_strcmp0(argv[arg], "--agent") == 0 && arg + 1 < argc)
                 agent_id = argv[++arg];
             else if (g_strcmp0(argv[arg], "--app-call") == 0)
                 app_call = TRUE;
+            else if (g_strcmp0(argv[arg], "--rehearsal") == 0 &&
+                     arg + 1 < argc)
+                rehearsal_id = argv[++arg];
         }
 
-        return connector_relay(name, agent_id, app_call);
+        return connector_relay(name, agent_id, app_call, rehearsal_id);
     }
 
     client = connect_to_daemon();
@@ -15739,6 +16040,12 @@ static const ClawtVerb verbs[] = {
     { "why",     "<file>[:<line>[-<line>]] [--json] [--tree]",
       "Who wrote a line, in which turn, asked by whom, saying what",
       cmd_why },
+    { "rehearse", "--agent ID \"BRIEF\" | --routine ID | --trigger ID | --task ID",
+      "Run work against throwaway copies; stub everything that leaves",
+      cmd_rehearse },
+    { "rehearsal", "<list|show|cancel|rm> [ID]",
+      "Rehearsals: their reports, and ending or removing one",
+      cmd_rehearsal },
     { "decision", "<verb>",  "Answer what an agent has asked you",
       cmd_decision },
     { "wait",    "<verb>",   "What agents are waiting for (list, cancel)",

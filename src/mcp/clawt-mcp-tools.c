@@ -378,6 +378,31 @@ static const ClawtParamInfo why_params[] = {
       "branch is read when the checkout has been removed.", FALSE }
 };
 
+/*
+ * clawtilla_rehearse (VENTURE #148): one source -- a brief for an agent,
+ * a routine, a trigger with a sample payload, or a past task -- and the
+ * rehearsal's own limits.
+ */
+static const ClawtParamInfo rehearse_params[] = {
+    { "agent_id", "string", "With brief: the agent to rehearse. With a "
+      "routine, trigger or task it is read from that instead.", FALSE },
+    { "brief", "string", "Work to hand the rehearsal copy of agent_id, as "
+      "a delegation would.", FALSE },
+    { "routine_id", "string", "Rehearse this routine's run, now.", FALSE },
+    { "trigger_id", "string", "Rehearse this trigger firing.", FALSE },
+    { "payload", "string", "With trigger_id: the sample payload (JSON).",
+      FALSE },
+    { "task_id", "string", "Rehearse this past task again: its prompt, "
+      "given to a copy of its assignee.", FALSE },
+    { "agents", "string", "Comma-separated agents whose copies delegation "
+      "may reach. Leave it out for any agent, up to the rehearsal's "
+      "agent limit.", FALSE },
+    { "budget_usd", "number", "The most the rehearsal may spend. Defaults "
+      "to rehearsal.budget_usd.", FALSE },
+    { "max_turns", "integer", "The most turns, across every copy. "
+      "Defaults to rehearsal.max_turns.", FALSE }
+};
+
 static const ClawtParamInfo task_result_params[] = {
     { "task_id", "string", "The task being finished.", TRUE },
     { "result",  "string", "What it produced.", TRUE },
@@ -1280,6 +1305,15 @@ static const ClawtParamInfo media_job_params[] = {
     { name_, desc_ CLAWT_PAID_TOOL_WAITS, req_, FALSE, params_, \
       G_N_ELEMENTS(params_), action_, TRUE }
 
+/*
+ * A tool that is asked of a person by default for a reason other than
+ * money -- clawtilla_rehearse, which spends model turns.  The same flag
+ * as a paid tool, and the same note about waiting.
+ */
+#define ASKING_TOOL(name_, desc_, req_, params_, action_) \
+    { name_, desc_ CLAWT_PAID_TOOL_WAITS, req_, FALSE, params_, \
+      G_N_ELEMENTS(params_), action_, TRUE }
+
 static const ToolDefinition tools[] = {
     TOOL("clawtilla_list_agents",
          "List the other agents in this fleet, with what each is for and "
@@ -1652,6 +1686,26 @@ static const ToolDefinition tools[] = {
          "rather than guessing. Text of a request made in a conversation "
          "you are not in is withheld.",
          NEEDS_NOTHING, why_params, CLAWT_ACTION_READ),
+
+    /*
+     * Asked of the operator unless a rule allows it: a rehearsal runs
+     * real model turns, and spending on the operator's behalf is theirs
+     * to say yes to.
+     */
+    ASKING_TOOL("clawtilla_rehearse",
+         "Rehearse a piece of work against throwaway copies of the agents "
+         "it involves (VENTURE #148): reads run for real, and every call "
+         "that would reach outside the fleet -- a message to the operator, "
+         "a connector's write, a command on the host, a click -- is "
+         "recorded and answered with a stub instead of being made. "
+         "Delegation inside it reaches only copies. Give a brief and "
+         "agent_id, or routine_id, trigger_id (with payload) or task_id. "
+         "It returns the rehearsal's id at once; its report -- every call "
+         "with what it would have sent, and what each copy concluded -- "
+         "arrives later as a message. Use it before proposing a change to "
+         "a routine, a rule or a prompt, so the decision you raise can "
+         "say what the change would do.",
+         NEEDS_FLEET_ADMIN, rehearse_params, CLAWT_ACTION_FLEET_ADMIN),
 
     TOOL("clawtilla_task_cancel",
          "Cancel a task you delegated, and everything it spawned.",
@@ -2290,6 +2344,11 @@ struct _ClawtMcpTools {
     gpointer                 provenance_data;
     GDestroyNotify           provenance_destroy;
 
+    /* Rehearsals (VENTURE #148); unset, no agent is a rehearsal's. */
+    ClawtMcpRehearsalHooks   rehearsal;
+    gpointer                 rehearsal_data;
+    GDestroyNotify           rehearsal_destroy;
+
     ClawtVmImageStore *images;   /* unowned */
     ClawtEventBus     *bus;      /* unowned */
     ClawtTakeover     *takeover; /* unowned */
@@ -2528,6 +2587,37 @@ clawt_mcp_tools_set_provenance_hooks(ClawtMcpTools                 *self,
 
     self->provenance_data = user_data;
     self->provenance_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_rehearsal_hooks(ClawtMcpTools                *self,
+                                    const ClawtMcpRehearsalHooks *hooks,
+                                    gpointer                      user_data,
+                                    GDestroyNotify                destroy)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    if (self->rehearsal_destroy != NULL && self->rehearsal_data != NULL)
+        self->rehearsal_destroy(self->rehearsal_data);
+
+    if (hooks != NULL)
+        self->rehearsal = *hooks;
+    else
+        memset(&self->rehearsal, 0, sizeof(self->rehearsal));
+
+    self->rehearsal_data = user_data;
+    self->rehearsal_destroy = destroy;
+}
+
+const gchar *
+clawt_mcp_tools_rehearsal_of(ClawtMcpTools *self, const gchar *agent_id)
+{
+    g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), NULL);
+
+    if (agent_id == NULL || self->rehearsal.of_agent == NULL)
+        return NULL;
+
+    return self->rehearsal.of_agent(agent_id, self->rehearsal_data);
 }
 
 void
@@ -3507,6 +3597,336 @@ mark_turn_outward(
 		clawt_agent_mark_outward(agent, turn_room, label);
 }
 
+/* ── Rehearsals (VENTURE #148) ───────────────────────────────────── */
+
+/*
+ * The clawtilla tools a rehearsal copy runs for real.  An allowlist, on
+ * purpose: a tool added later, or a plugin's, is contained until
+ * somebody decides it is safe -- a rehearsal that runs a write by
+ * mistake has done the one thing it exists not to do, and one that
+ * contains a read by mistake has only been less realistic.
+ *
+ * Every entry either only reads, or writes only what belongs to the
+ * copy itself: its own memory database (memory_add has no scope and
+ * writes the caller's), its own mailbox, its own tasks.  Each is judged
+ * here, not by its class: ask_decision is classed a read and reaches
+ * the operator, so it is not on the list.
+ *
+ * clawtilla_computer_exec is not on it either.  On the host it is
+ * outward and stubbed.  In a container it is not outward -- but a
+ * rehearsal's fresh container would be on podman's default network
+ * (`computer.container.network` is not implemented: the create request
+ * never carries it), and a command there could reach anything, so it is
+ * contained until a container can be made without one.
+ */
+static JsonNode *make_response(JsonNode *request_id, const gchar *text,
+                               gboolean is_error);
+
+static const gchar *const REHEARSAL_RUNS[] = {
+    "clawtilla_list_agents", "clawtilla_agent_options",
+    "clawtilla_ephemeral_list", "clawtilla_office_worlds",
+    "clawtilla_office_world_read", "clawtilla_office_preview",
+    "clawtilla_get_agent", "clawtilla_fleet_cost",
+    "clawtilla_federation_peers", "clawtilla_list_teams",
+    "clawtilla_room_history", "clawtilla_routine_list",
+    "clawtilla_routine_history", "clawtilla_trigger_list",
+    "clawtilla_task_list", "clawtilla_task_status", "clawtilla_task_result",
+    "clawtilla_why", "clawtilla_task_complete", "clawtilla_task_progress",
+    "clawtilla_task_review", "clawtilla_mailbox_list",
+    "clawtilla_mailbox_read", "clawtilla_mailbox_ack",
+    "clawtilla_mailbox_reply", "clawtilla_memory_add",
+    "clawtilla_memory_search", "clawtilla_memory_list",
+    "clawtilla_memory_get", "clawtilla_mcp_result_query",
+    "clawtilla_recall", "clawtilla_computer_state", "clawtilla_display_screenshot",
+    "clawtilla_display_windows", "clawtilla_browser_read",
+    "clawtilla_browser_html", "clawtilla_browser_scroll",
+    "clawtilla_browser_screenshot", "clawtilla_browser_release",
+    "clawtilla_skill_list", "clawtilla_skill_read",
+    "clawtilla_web_search", "clawtilla_web_fetch", "clawtilla_web_query",
+    "clawtilla_web_research", "clawtilla_web_query_environment",
+    "clawtilla_meshy_job", "clawtilla_meshy_balance",
+    "clawtilla_pixellab_job", "clawtilla_pixellab_balance",
+    "clawtilla_inbox_list", "clawtilla_inbox_messages",
+    "clawtilla_inbox_search", "clawtilla_grok_jobs",
+    "clawtilla_grok_assigned", "clawtilla_grok_agents",
+    "clawtilla_grok_replies", "clawtilla_wait_list",
+    NULL
+};
+
+/*
+ * The tools that name another agent in `agent_id` and reach it: in a
+ * rehearsal that agent is replaced by its copy, made the first time it
+ * is named, or the call is contained when it may not have one.
+ */
+static const gchar *const REHEARSAL_ROUTES[] = {
+    "clawtilla_message_agent", "clawtilla_ask_agent", "clawtilla_delegate",
+    "clawtilla_handoff",
+    NULL
+};
+
+static gboolean
+in_list(const gchar *const *list, const gchar *tool)
+{
+    guint i;
+
+    for (i = 0; tool != NULL && list[i] != NULL; i++)
+        if (g_strcmp0(list[i], tool) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+ClawtRehearsalDisposition
+clawt_mcp_tools_rehearsal_disposition(const gchar       *tool,
+                                      ClawtComputerType  computer,
+                                      gchar            **out_label)
+{
+    g_autofree gchar *label = NULL;
+
+    if (out_label != NULL)
+        *out_label = NULL;
+
+    /*
+     * The one predicate.  A stub is exactly what the outward mark
+     * marks: the same function answers both, so the two cannot drift.
+     */
+    label = clawt_mcp_tools_outward_label(tool, computer);
+
+    if (label != NULL) {
+        if (out_label != NULL)
+            *out_label = g_steal_pointer(&label);
+        return CLAWT_REHEARSAL_STUB;
+    }
+
+    if (in_list(REHEARSAL_ROUTES, tool))
+        return CLAWT_REHEARSAL_ROUTE;
+
+    if (in_list(REHEARSAL_RUNS, tool))
+        return CLAWT_REHEARSAL_RUN;
+
+    return CLAWT_REHEARSAL_CONTAINED;
+}
+
+guint
+clawt_mcp_tools_tool_count(void)
+{
+    return G_N_ELEMENTS(tools);
+}
+
+const gchar *
+clawt_mcp_tools_tool_nth(guint n)
+{
+    return n < G_N_ELEMENTS(tools) ? tools[n].name : NULL;
+}
+
+/* The computer type an agent's calls are judged against. */
+static ClawtComputerType
+agent_computer(ClawtMcpTools *self, const gchar *agent_id)
+{
+    ClawtAgent *agent = (self->agents != NULL && agent_id != NULL)
+        ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+
+    if (agent == NULL)
+        return CLAWT_COMPUTER_NONE;
+
+    return (ClawtComputerType)clawt_agent_config_get_enum(
+        clawt_agent_get_config(agent), "computer.type");
+}
+
+/*
+ * The JSON a stubbed or contained call is answered with: a synthetic
+ * success the model can read, and the call exactly as it would have
+ * been sent.
+ */
+static gchar *
+rehearsal_answer_text(const gchar               *tool,
+                      ClawtRehearsalDisposition  disposition,
+                      const gchar               *label,
+                      JsonObject                *arguments)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    g_autoptr(JsonNode) root = NULL;
+    g_autofree gchar *json = NULL;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "rehearsal");
+    json_builder_add_boolean_value(builder, TRUE);
+    json_builder_set_member_name(builder, "disposition");
+    json_builder_add_string_value(builder, clawt_enum_to_nick(
+        CLAWT_TYPE_REHEARSAL_DISPOSITION, disposition));
+    json_builder_set_member_name(builder, "would_have");
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "tool");
+    json_builder_add_string_value(builder, tool);
+    json_builder_set_member_name(builder, "arguments");
+    if (arguments != NULL) {
+        JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+
+        json_node_set_object(node, arguments);
+        json_builder_add_value(builder, node);
+    } else {
+        json_builder_begin_object(builder);
+        json_builder_end_object(builder);
+    }
+    json_builder_end_object(builder);
+    if (label != NULL) {
+        json_builder_set_member_name(builder, "label");
+        json_builder_add_string_value(builder, label);
+    }
+    json_builder_end_object(builder);
+
+    root = json_builder_get_root(builder);
+    json_generator_set_root(generator, root);
+    json = json_generator_to_data(generator, NULL);
+
+    return g_strdup_printf(
+        "%s\n\nThis is a rehearsal: the call was recorded and not made%s%s%s. "
+        "Carry on as if it had succeeded.",
+        json,
+        label != NULL ? " (" : "", label != NULL ? label : "",
+        label != NULL ? ")" : "");
+}
+
+/*
+ * A rehearsal's judgement of one call, after the action rules (VENTURE
+ * #148, docs/rehearsals.org).
+ *
+ * Returns a response when the call is answered here -- stubbed or
+ * contained -- and %NULL when it goes on.  A routed call goes on with
+ * @rewritten set to a copy of its arguments naming the copy.  Every call
+ * a rehearsal copy makes is recorded, whatever happens to it.
+ *
+ * A live agent is judged too, for one thing only: it may not reach a
+ * rehearsal's copy, which would hand live work to a stub.
+ */
+static JsonNode *
+rehearsal_intercept(ClawtMcpTools    *self,
+                    const gchar      *agent_id,
+                    const gchar      *room_id,
+                    const gchar      *tool,
+                    ClawtPolicyMode   mode,
+                    const gchar      *rule,
+                    JsonObject       *arguments,
+                    JsonNode         *request_id,
+                    JsonObject      **rewritten)
+{
+    const gchar *rid;
+    ClawtRehearsalDisposition disposition;
+    g_autofree gchar *label = NULL;
+    g_autofree gchar *text = NULL;
+
+    *rewritten = NULL;
+
+    if (self->rehearsal.of_agent == NULL || agent_id == NULL || tool == NULL)
+        return NULL;
+
+    rid = self->rehearsal.of_agent(agent_id, self->rehearsal_data);
+
+    if (rid == NULL) {
+        const gchar *target = in_list(REHEARSAL_ROUTES, tool)
+            ? argument_string(arguments, "agent_id") : NULL;
+
+        if (target != NULL &&
+            self->rehearsal.of_agent(target, self->rehearsal_data) != NULL) {
+            g_autofree gchar *refusal = g_strdup_printf(
+                "%s is a rehearsal's throwaway copy, not an agent of the "
+                "fleet; it takes no work from outside its rehearsal.",
+                target);
+
+            return make_response(request_id, refusal, TRUE);
+        }
+
+        return NULL;
+    }
+
+    /* Refused for real: recorded as such, and refused as it would be. */
+    if (mode == CLAWT_POLICY_DENY) {
+        if (self->rehearsal.record != NULL)
+            self->rehearsal.record(agent_id, room_id, tool,
+                                   CLAWT_REHEARSAL_DENIED, rule, arguments,
+                                   self->rehearsal_data);
+        return NULL;
+    }
+
+    if (mode == CLAWT_POLICY_STUB) {
+        disposition = CLAWT_REHEARSAL_STUB;
+        label = g_strdup(rule);
+    } else {
+        disposition = clawt_mcp_tools_rehearsal_disposition(
+            tool, agent_computer(self, agent_id), &label);
+    }
+
+    switch (disposition) {
+    case CLAWT_REHEARSAL_RUN:
+    case CLAWT_REHEARSAL_DENIED:
+        if (self->rehearsal.record != NULL)
+            self->rehearsal.record(agent_id, room_id, tool,
+                                   CLAWT_REHEARSAL_RUN, NULL, arguments,
+                                   self->rehearsal_data);
+        return NULL;
+
+    case CLAWT_REHEARSAL_ROUTE: {
+        const gchar *target = argument_string(arguments, "agent_id");
+        g_autofree gchar *why = NULL;
+        g_autofree gchar *copy = NULL;
+
+        if (target != NULL && self->rehearsal.resolve != NULL)
+            copy = self->rehearsal.resolve(agent_id, target, &why,
+                                           self->rehearsal_data);
+
+        if (copy != NULL) {
+            g_autofree gchar *note = g_strdup_printf("%s is reached as %s",
+                                                     target, copy);
+
+            *rewritten = json_object_new();
+            {
+                GList *members = json_object_get_members(arguments);
+                GList *l;
+
+                for (l = members; l != NULL; l = l->next)
+                    json_object_set_member(*rewritten, l->data,
+                        json_node_copy(json_object_get_member(arguments,
+                                                              l->data)));
+                g_list_free(members);
+            }
+            json_object_set_string_member(*rewritten, "agent_id", copy);
+
+            if (self->rehearsal.record != NULL)
+                self->rehearsal.record(agent_id, room_id, tool,
+                                       CLAWT_REHEARSAL_ROUTE, note,
+                                       arguments, self->rehearsal_data);
+            return NULL;
+        }
+
+        /* No copy may be made: the live agent is not reached either. */
+        disposition = CLAWT_REHEARSAL_CONTAINED;
+        g_free(label);
+        label = (why != NULL)
+            ? g_strdup_printf("reached %s, which is outside the rehearsal (%s)",
+                              target != NULL ? target : "an agent", why)
+            : g_strdup_printf("reached %s, which is outside the rehearsal",
+                              target != NULL ? target : "an agent");
+        break;
+    }
+
+    case CLAWT_REHEARSAL_CONTAINED:
+        g_free(label);
+        label = g_strdup_printf("used %s on the live fleet", tool);
+        break;
+
+    case CLAWT_REHEARSAL_STUB:
+        break;
+    }
+
+    if (self->rehearsal.record != NULL)
+        self->rehearsal.record(agent_id, room_id, tool, disposition, label,
+                               arguments, self->rehearsal_data);
+
+    text = rehearsal_answer_text(tool, disposition, label, arguments);
+    return make_response(request_id, text, FALSE);
+}
+
 /*
  * What the agent's action rules say about one call.  A plugin's tool has
  * no definition here and is classed external.
@@ -3548,6 +3968,8 @@ clawt_mcp_tools_turn_is_consult(ClawtMcpTools *self, const gchar *agent_id,
 
     return agent != NULL && clawt_agent_get_turn_consult_in(agent, room_id);
 }
+
+static gboolean policy_waits(ClawtPolicyMode mode);
 
 static ClawtPolicyMode
 policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
@@ -3619,6 +4041,45 @@ policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
             }
             mode = both;
         }
+
+        /*
+         * A rehearsal's copy (VENTURE #148).  A refusal stands: it is
+         * what would have happened.  Anything else that reaches outside
+         * the fleet is stubbed, judged by the outward classifier alone
+         * -- the rule's own answer is kept in the label, so the report
+         * says a person would have been asked first.  And a rule that
+         * would ask somebody about an inward call is refused: the
+         * operator is outside a rehearsal, and a decision card would
+         * reach them.
+         */
+        if (mode != CLAWT_POLICY_DENY &&
+            clawt_mcp_tools_rehearsal_of(self, agent_id) != NULL) {
+            g_autofree gchar *label = clawt_mcp_tools_outward_label(
+                tool, agent_computer(self, agent_id));
+
+            if (label != NULL) {
+                if (out_rule != NULL) {
+                    gchar *was = *out_rule;
+
+                    *out_rule = policy_waits(mode) && was != NULL
+                        ? g_strdup_printf("%s (the rule '%s' would have asked "
+                                          "first)", label, was)
+                        : g_steal_pointer(&label);
+                    g_free(was);
+                }
+                mode = CLAWT_POLICY_STUB;
+            } else if (policy_waits(mode)) {
+                if (out_rule != NULL) {
+                    gchar *was = *out_rule;
+
+                    *out_rule = g_strdup_printf(
+                        "a rehearsal cannot ask the operator; the rule '%s' "
+                        "would have", was != NULL ? was : "?");
+                    g_free(was);
+                }
+                mode = CLAWT_POLICY_DENY;
+            }
+        }
         return mode;
     }
 }
@@ -3633,6 +4094,7 @@ policy_waits(ClawtPolicyMode mode)
         return TRUE;
     case CLAWT_POLICY_ALLOW:
     case CLAWT_POLICY_DENY:
+    case CLAWT_POLICY_STUB:
         return FALSE;
     }
     return TRUE;
@@ -11788,6 +12250,42 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
         ClawtActionClass action = CLAWT_ACTION_EXTERNAL;
         ClawtPolicyMode mode = policy_mode(self, agent_id, room_id, tool, &action, &rule);
 
+        /*
+         * A rehearsal's copy (VENTURE #148): a stub or a contained call
+         * is answered here and never dispatched; a routed one goes on
+         * with the copy named in place of the live agent.  Only for a
+         * tool the agent may use at all -- one it may not is refused
+         * below for that, as it would be for real.
+         */
+        if (clawt_mcp_tools_is_permitted(self, agent_id, tool)) {
+            JsonObject *rewritten = NULL;
+            JsonNode *answer = rehearsal_intercept(
+                self, agent_id, call_room(self, agent_id, room_id, arguments),
+                tool, mode, rule, arguments, request_id, &rewritten);
+
+            if (answer != NULL) {
+                g_task_return_pointer(outer, answer,
+                                      (GDestroyNotify)json_node_unref);
+                g_object_unref(outer);
+                if (self->main_context != NULL)
+                    g_main_context_pop_thread_default(self->main_context);
+                return;
+            }
+
+            if (rewritten != NULL) {
+                g_autoptr(JsonNode) copy = json_node_copy(request);
+                JsonObject *copy_params = json_object_get_object_member(
+                    json_node_get_object(copy), "params");
+
+                json_object_set_object_member(copy_params, "arguments",
+                                              rewritten);
+                if (self->main_context != NULL)
+                    g_main_context_pop_thread_default(self->main_context);
+                call_async_dispatch(self, agent_id, room_id, copy, outer);
+                return;
+            }
+        }
+
         if (mode == CLAWT_POLICY_DENY || (policy_waits(mode) && self->policy == NULL)) {
             g_autofree gchar *message = mode == CLAWT_POLICY_DENY
                 ? g_strdup_printf("Refused by the action rule '%s'. This is a standing "
@@ -13053,6 +13551,24 @@ tools_call_run(ClawtMcpTools *self,
     if (!policy_done) {
         g_autofree gchar *rule = NULL;
         ClawtPolicyMode mode = policy_mode(self, agent_id, room_id, tool_name, NULL, &rule);
+        JsonObject *rewritten = NULL;
+        JsonNode *answer;
+
+        /* A rehearsal's copy (VENTURE #148), as on the deferred path. */
+        answer = rehearsal_intercept(self, agent_id, turn_room, tool_name,
+                                     mode, rule, arguments, request_id,
+                                     &rewritten);
+        if (answer != NULL)
+            return answer;
+
+        if (rewritten != NULL) {
+            /*
+             * Kept on the request's params so it lives as long as the
+             * rest of this call does, and read back from there.
+             */
+            json_object_set_object_member(params, "arguments", rewritten);
+            arguments = rewritten;
+        }
 
         if (mode == CLAWT_POLICY_DENY || policy_waits(mode)) {
             g_autofree gchar *message = mode == CLAWT_POLICY_DENY
@@ -13434,6 +13950,16 @@ tools_call_run(ClawtMcpTools *self,
         text = g_strdup("clawtilla_why is not available to you here.");
         is_error = TRUE;
     }
+    else if (g_strcmp0(tool_name, "clawtilla_rehearse") == 0) {
+        if (self->rehearsal.rehearse == NULL) {
+            text = g_strdup("Rehearsals are not run by this daemon.");
+            is_error = TRUE;
+        } else {
+            text = self->rehearsal.rehearse(agent_id, turn_room, arguments,
+                                            &is_error,
+                                            self->rehearsal_data);
+        }
+    }
     else if (g_strcmp0(tool_name, "clawtilla_skill_propose") == 0)
         text = tool_skill_propose(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_skill_read") == 0)
@@ -13512,6 +14038,13 @@ clawt_mcp_tools_dispose(GObject *object)
         self->provenance_data = NULL;
         self->provenance_destroy = NULL;
     }
+
+    if (self->rehearsal_destroy != NULL && self->rehearsal_data != NULL) {
+        self->rehearsal_destroy(self->rehearsal_data);
+        self->rehearsal_data = NULL;
+        self->rehearsal_destroy = NULL;
+    }
+    memset(&self->rehearsal, 0, sizeof(self->rehearsal));
 
     self->observer = NULL;
 

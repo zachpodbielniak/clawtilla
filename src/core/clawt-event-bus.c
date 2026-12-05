@@ -17,6 +17,9 @@ struct _ClawtEventBus {
     guint      capacity;
     guint64    cursor;
     guint64    oldest_held;  /* cursor of history[0], 0 when empty */
+
+    ClawtEventStampFunc stamp;
+    gpointer            stamp_data;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtEventBus, clawt_event_bus, G_TYPE_OBJECT)
@@ -52,6 +55,10 @@ clawt_event_bus_publish(ClawtEventBus *self, ClawtEvent *event)
 
     self->cursor++;
     clawt_event_set_cursor(event, self->cursor);
+
+    /* Marked before it is kept or seen: a rehearsal's, for one (#148). */
+    if (self->stamp != NULL)
+        self->stamp(event, self->stamp_data);
 
     /*
      * Delivered but not kept.  The ring is small and shared, and a turn
@@ -100,6 +107,24 @@ clawt_event_bus_emit(ClawtEventBus *self, const gchar *kind,
     event = clawt_event_new(kind, subject);
 
     return clawt_event_bus_publish(self, event);
+}
+
+void
+clawt_event_bus_set_stamp_func(ClawtEventBus       *self,
+                               ClawtEventStampFunc  func,
+                               gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_EVENT_BUS(self));
+
+    self->stamp = func;
+    self->stamp_data = user_data;
+}
+
+gboolean
+clawt_event_is_rehearsal(ClawtEvent *event)
+{
+    return event != NULL &&
+           clawt_event_get_detail(event, "rehearsal") != NULL;
 }
 
 GPtrArray *

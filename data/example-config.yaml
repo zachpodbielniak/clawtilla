@@ -2973,6 +2973,38 @@ provenance:
   # step of that turn. 0 keeps every row.
   keep_days: 365
 
+# Rehearsals: a piece of work run against throwaway copies of the agents
+# it involves, so its consequences can be read before anything leaves
+# the machine. Reads run for real; every call that would reach outside
+# the fleet is recorded and answered with a stub. See docs/rehearsals.org.
+#
+# These are the defaults a rehearsal starts with; `clawtilla rehearse`
+# and clawtilla_rehearse may ask for less, never for more than
+# max_agents.
+rehearsal:
+
+  # The most one rehearsal may spend, in US dollars, across every copy.
+  #
+  # Its spend is charged to the usage ledger as rehearsal:<id>, never to a
+  # real task's budget. A watchdog ends the rehearsal when it is reached,
+  # with the report so far. A rehearsal started with a budget of its own
+  # uses that instead.
+  budget_usd: 2.0
+
+  # The most turns one rehearsal may run, counted across every copy. The
+  # watchdog ends it at the next turn past this.
+  max_turns: 40
+
+  # The most agents one rehearsal copies, the first included. A
+  # delegation to one more is not made: it is recorded as contained, and
+  # the live agent is not reached either.
+  max_agents: 4
+
+  # Days a finished rehearsal's report and transcripts are kept under
+  # <state_dir>/rehearsals. The copies themselves are removed as soon as
+  # it finishes. Pruned at start and then hourly; 0 keeps them all.
+  keep_days: 14
+
 # How a task's own checkout records who wrote what.
 #
 # A task that names a repository gets a checkout of its own. Its commits

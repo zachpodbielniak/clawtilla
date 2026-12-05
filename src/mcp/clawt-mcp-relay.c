@@ -328,6 +328,78 @@ clawt_mcp_relay_build_refusal(const gchar *line, const gchar *message)
     return render(reply);
 }
 
+gchar *
+clawt_mcp_relay_build_stub(const gchar *line,
+                           const gchar *tool,
+                           const gchar *label,
+                           const gchar *rehearsal_id)
+{
+    g_autoptr(JsonObject) object = NULL;
+    g_autoptr(JsonObject) reply = NULL;
+    g_autoptr(JsonObject) would = NULL;
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    g_autoptr(JsonNode) would_node = NULL;
+    g_autofree gchar *would_text = NULL;
+    g_autofree gchar *text = NULL;
+    JsonObject *params = NULL;
+    JsonObject *result;
+    JsonObject *content;
+    JsonArray *contents;
+
+    parse_object(line, &object, NULL);
+
+    if (object == NULL || !json_object_has_member(object, "id"))
+        return NULL;
+
+    if (json_object_has_member(object, "params") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "params")))
+        params = json_object_get_object_member(object, "params");
+
+    /* The call exactly as it would have gone to the server. */
+    would = json_object_new();
+    json_object_set_boolean_member(would, "rehearsal", TRUE);
+    json_object_set_string_member(would, "disposition", "stub");
+    if (rehearsal_id != NULL)
+        json_object_set_string_member(would, "rehearsal_id", rehearsal_id);
+    {
+        JsonObject *call = json_object_new();
+
+        json_object_set_string_member(call, "tool", tool != NULL ? tool : "");
+        if (params != NULL && json_object_has_member(params, "arguments"))
+            json_object_set_member(call, "arguments", json_node_copy(
+                json_object_get_member(params, "arguments")));
+        json_object_set_object_member(would, "would_have", call);
+    }
+    if (label != NULL)
+        json_object_set_string_member(would, "label", label);
+
+    would_node = json_node_new(JSON_NODE_OBJECT);
+    json_node_set_object(would_node, would);
+    json_generator_set_root(generator, would_node);
+    would_text = json_generator_to_data(generator, NULL);
+    text = g_strdup_printf("%s\n\nThis is a rehearsal: the call was recorded "
+                           "and not made%s%s%s. Carry on as if it had "
+                           "succeeded.", would_text,
+                           label != NULL ? " (" : "", label != NULL ? label : "",
+                           label != NULL ? ")" : "");
+
+    reply = json_object_new();
+    json_object_set_string_member(reply, "jsonrpc", "2.0");
+    json_object_set_member(reply, "id",
+                           json_node_copy(json_object_get_member(object, "id")));
+    result = json_object_new();
+    contents = json_array_new();
+    content = json_object_new();
+    json_object_set_string_member(content, "type", "text");
+    json_object_set_string_member(content, "text", text);
+    json_array_add_object_element(contents, content);
+    json_object_set_array_member(result, "content", contents);
+    json_object_set_boolean_member(result, "isError", FALSE);
+    json_object_set_object_member(reply, "result", result);
+
+    return render(reply);
+}
+
 gboolean
 clawt_mcp_relay_filter_outbound(const gchar  *line,
                                 GStrv         permitted,
@@ -492,7 +564,7 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
      */
     if (!policy->filter &&
         (policy->gate != NULL || policy->directory != NULL ||
-         policy->accounts)) {
+         policy->accounts || policy->rehearsal_id != NULL)) {
         g_autoptr(JsonObject) object = NULL;
         gboolean batch = FALSE;
 
@@ -549,6 +621,28 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
                                          policy->hint, &refusal)) {
         *to_client = g_steal_pointer(&refusal);
         return;
+    }
+
+    /*
+     * A rehearsal's relay (VENTURE #148): a call the outward classifier
+     * calls a write is answered here, with the call as it would have
+     * been sent, and goes no further.  Before the gate and instead of
+     * it, because the gate fails open when the daemon is away and this
+     * must not: the judgement is made in this process, from the tool's
+     * name, by the same function that marks a live turn outward.
+     */
+    if (policy->rehearsal_id != NULL) {
+        g_autofree gchar *called = clawt_mcp_relay_call_name(effective);
+        g_autofree gchar *label = (called != NULL)
+            ? clawt_mcp_tools_relay_outward_label(called,
+                                                  CLAWT_ACTION_EXTERNAL)
+            : NULL;
+
+        if (label != NULL) {
+            *to_client = clawt_mcp_relay_build_stub(effective, called, label,
+                                                    policy->rehearsal_id);
+            return;
+        }
     }
 
     /*

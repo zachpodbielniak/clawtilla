@@ -149,6 +149,7 @@ clawt_connector_plan_free(ClawtConnectorPlan *self)
     clawt_mcp_results_free(self->results);
     clawt_mcp_apps_free(self->apps);
     g_free(self->gateway);
+    g_free(self->rehearsal_id);
 
     g_free(self);
 }
@@ -1246,6 +1247,9 @@ policy_from_plan(ClawtConnectorPlan  *plan,
     /* The budget and apps, which the caller set up for this agent. */
     policy->results = plan->results;
     policy->apps = plan->apps;
+
+    /* A rehearsal's relay stubs every write itself (VENTURE #148). */
+    policy->rehearsal_id = plan->rehearsal_id;
 }
 
 gint

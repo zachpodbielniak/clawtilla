@@ -343,6 +343,12 @@ typedef struct {
 	guint             refused_today;
 	gint              refused_day;     /* local day the count is for */
 	guint             connections;
+
+	/*
+	 * A rehearsal's copy (VENTURE #148): the only hosts it may reach,
+	 * by name -- its model provider's.  NULL for every other agent.
+	 */
+	gchar           **only_hosts;
 } AgentGate;
 
 struct _ClawtEgressGate {
@@ -392,6 +398,7 @@ agent_gate_free(
 	agent_gate_stop_service(agent);
 	g_free(agent->agent_id);
 	g_free(agent->path);
+	g_strfreev(agent->only_hosts);
 	g_queue_free_full(agent->refusals,
 	                  (GDestroyNotify)clawt_egress_refusal_free);
 	g_free(agent);
@@ -1172,6 +1179,24 @@ conn_resolve(
 	Conn *conn
 ){
 	g_autoptr(GInetAddress) literal = NULL;
+	AgentGate *agent = (conn->agent_id != NULL)
+		? g_hash_table_lookup(conn->gate->agents, conn->agent_id) : NULL;
+
+	/*
+	 * A rehearsal's copy reaches its model provider and nothing else:
+	 * judged by the name asked for, before anything is resolved, so no
+	 * other host is even looked up.  Every check after this still
+	 * applies to the hosts it may reach -- the addresses they resolve to
+	 * are judged as anybody's are.
+	 */
+	if (agent != NULL && agent->only_hosts != NULL &&
+	    !g_strv_contains((const gchar * const *)agent->only_hosts,
+	                     conn->request->host)) {
+		conn_refuse(conn, NULL,
+		            "this agent is a rehearsal's copy, and reaches its "
+		            "model provider and nothing else");
+		return;
+	}
 
 	literal = g_inet_address_new_from_string(conn->request->host);
 
@@ -1298,6 +1323,22 @@ on_incoming(
 	conn_read(conn);
 
 	return TRUE;
+}
+
+void
+clawt_egress_gate_set_only_hosts(
+	ClawtEgressGate     *self,
+	const gchar         *agent_id,
+	const gchar * const *hosts
+){
+	AgentGate *agent;
+
+	g_return_if_fail(CLAWT_IS_EGRESS_GATE(self));
+	g_return_if_fail(agent_id != NULL);
+
+	agent = agent_gate_get(self, agent_id);
+	g_strfreev(agent->only_hosts);
+	agent->only_hosts = (hosts != NULL) ? g_strdupv((gchar **)hosts) : NULL;
 }
 
 gchar *
