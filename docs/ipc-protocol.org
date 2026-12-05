@@ -3164,6 +3164,23 @@ reached, so the events it missed are replayed.  Nothing about that is
 new --- it was simply unreachable, because the disconnection it starts
 from never happened.
 
+Keepalive only probes a connection that is *idle*.  A connection the
+client is still writing to --- a federation peer suspended halfway
+through being sent a transcript --- is not idle, and a peer that stops
+reading just lets the kernel's send buffer fill.  So the client never
+writes on its caller's loop with a blocking call: a frame goes out with
+a non-blocking write when the socket takes it, and whatever would have
+blocked is queued and written one async write at a time on the client's
+own context.  Each frame in flight is bounded by *progress*, not size:
+one that moves no bytes for =WRITE_TIMEOUT_MS= in =clawt-client.c= (30 s;
+~clawt_client_set_write_timeout()~) closes the socket and drops the
+connection.  Every request waiting on it fails as
+~CLAWT_ERROR_NOT_CONNECTED~ with a message naming the stall ("a write to
+<peer> made no progress for 30000 ms"), which is how a federation link
+learns its peer is offline.  ~clawt_client_disconnect()~ closes the
+socket before the stream for the same reason: a TLS stream's close sends
+a close-notify, one more write to a peer that may have stopped reading.
+
 ** Backpressure
 
 A client that stops reading has its outbound queue capped and is then

@@ -2103,7 +2103,7 @@ Keepalive only probes a connection that is idle.  One with requests
 still going out --- a federation peer that suspended in the middle of
 being sent a transcript --- is not idle, so the client bounds each write
 instead: a frame that makes no progress for 30 seconds drops the
-connection, its waiting requests fail as not connected, and a federation
+connection, its waiting requests fail as not connected (naming the stall), and a federation
 link shows its peer offline.  The journal says so:
 
 #+begin_example

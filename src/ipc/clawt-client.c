@@ -140,7 +140,7 @@ static gboolean try_reconnect(gpointer user_data);
 static void schedule_reconnect(ClawtClient *self);
 static void ensure_context(ClawtClient *self);
 static void write_next(ClawtClient *self);
-static void handle_disconnect(ClawtClient *self);
+static void handle_disconnect(ClawtClient *self, const gchar *reason);
 
 /*
  * One outstanding request.
@@ -415,7 +415,7 @@ drop_writes(ClawtClient *self)
  * peer that has stopped taking them.
  */
 static void
-abandon_connection(ClawtClient *self)
+abandon_connection(ClawtClient *self, const gchar *reason)
 {
     GSocket *socket = NULL;
 
@@ -428,13 +428,14 @@ abandon_connection(ClawtClient *self)
     if (socket != NULL)
         g_socket_close(socket, NULL);
 
-    handle_disconnect(self);
+    handle_disconnect(self, reason);
 }
 
 static gboolean
 on_write_timeout(gpointer user_data)
 {
     ClawtClient *self = user_data;
+    g_autofree gchar *reason = NULL;
 
     g_clear_pointer(&self->write_timer, g_source_unref);
 
@@ -442,7 +443,9 @@ on_write_timeout(gpointer user_data)
               "has stopped reading, so the connection is dropped",
               peer_name(self), self->write_timeout_ms);
 
-    abandon_connection(self);
+    reason = g_strdup_printf("a write to %s made no progress for %u ms",
+                             peer_name(self), self->write_timeout_ms);
+    abandon_connection(self, reason);
 
     return G_SOURCE_REMOVE;
 }
@@ -509,6 +512,7 @@ on_frame_written(GObject *source, GAsyncResult *result, gpointer user_data)
     Write *w = user_data;
     ClawtClient *self = w->self;
     g_autoptr(GError) error = NULL;
+    g_autofree gchar *reason = NULL;
     gssize n;
 
     n = g_output_stream_write_finish(G_OUTPUT_STREAM(source), result,
@@ -532,8 +536,11 @@ on_frame_written(GObject *source, GAsyncResult *result, gpointer user_data)
          */
         g_debug("ipc: a write to %s failed: %s", peer_name(self),
                 error->message);
+        reason = g_strdup_printf("a write to %s failed: %s",
+                                 peer_name(self), error->message);
+        /* Torn down while @w still holds its ref on the client. */
+        abandon_connection(self, reason);
         write_free(w);
-        abandon_connection(self);
         return;
     }
 
@@ -786,8 +793,15 @@ fail_all_pending(ClawtClient *self, const gchar *reason)
     }
 }
 
+/*
+ * Tears the current connection down and fails what waits on it.
+ *
+ * @reason: what each outstanding request is failed with -- the peer
+ *   closing, or the stall or write error that made this side give up,
+ *   so a caller is told what actually happened.
+ */
 static void
-handle_disconnect(ClawtClient *self)
+handle_disconnect(ClawtClient *self, const gchar *reason)
 {
     if (self->stream == NULL)
         return;
@@ -798,7 +812,7 @@ handle_disconnect(ClawtClient *self)
     g_clear_object(&self->stream);
     self->output = NULL;
 
-    fail_all_pending(self, "the daemon closed the connection");
+    fail_all_pending(self, reason);
 
     /*
      * Scheduled *before* the signal, not after.
@@ -974,7 +988,7 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
 
     if (line == NULL) {
-        handle_disconnect(self);
+        handle_disconnect(self, "the daemon closed the connection");
         return;
     }
 
@@ -1654,12 +1668,15 @@ clawt_client_disconnect(ClawtClient *self)
         return;
 
     /*
-     * With frames still going out, the socket is closed first: closing
-     * a TLS stream sends a close-notify, a blocking write behind the
-     * half-sent frame to a peer that may have stopped reading -- the
-     * hang abandon_connection() avoids, reached from here instead.
+     * The socket is closed first, always: closing a TLS stream sends a
+     * close-notify, a blocking write to a peer that may have stopped
+     * reading -- the hang abandon_connection() avoids, reached from here
+     * instead.  It is not only a frame in flight that makes that write
+     * block: the async write that filled the kernel's send buffer has
+     * already completed, so "nothing writing, buffer full" is ordinary.
+     * The line protocol never relies on a close-notify.
      */
-    if (self->writing != NULL && self->connection != NULL)
+    if (self->connection != NULL)
         g_socket_close(g_socket_connection_get_socket(self->connection),
                        NULL);
 

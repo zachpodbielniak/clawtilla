@@ -231,6 +231,7 @@ peer_stop(StalledPeer *peer)
 typedef struct {
     guint answered;
     guint failed_not_connected;
+    guint named_the_stall;      /* failed saying the write made no progress */
 } Outcomes;
 
 static void
@@ -245,6 +246,30 @@ on_request_done(GObject *source, GAsyncResult *result, gpointer user_data)
 
     if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED))
         outcomes->failed_not_connected++;
+
+    /*
+     * The caller is told why: not "the daemon closed the connection",
+     * which it did not, but the stall that made this side give up.
+     */
+    if (error != NULL && strstr(error->message, "made no progress") != NULL)
+        outcomes->named_the_stall++;
+}
+
+/*
+ * Counts the stall warning and lets it through without failing the
+ * test.  g_test_expect_message() would make every *other* message fatal
+ * too (AGENTS.md, "In tests"), so the warning is swallowed here instead.
+ */
+static void
+count_stall_warning(const gchar    *log_domain,
+                    GLogLevelFlags  log_level,
+                    const gchar    *message,
+                    gpointer        user_data)
+{
+    guint *warnings = user_data;
+
+    if (strstr(message, "made no progress for 300 ms") != NULL)
+        (*warnings)++;
 }
 
 /* Queues REQUEST_COUNT large requests; returns how long that took, ms. */
@@ -314,7 +339,7 @@ test_loop_keeps_turning(void)
     g_autoptr(GMainContext) context = g_main_context_new();
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(GError) error = NULL;
-    Outcomes outcomes = { 0, 0 };
+    Outcomes outcomes = { 0, 0, 0 };
     gboolean ticked = FALSE;
     gint64 queued_ms;
     gint64 started;
@@ -365,9 +390,10 @@ test_loop_keeps_turning(void)
 
 /*
  * A peer that stops reading and never hangs up is let go at the write
- * timeout: the connection is dropped, ::disconnected is emitted (which
- * is what marks a federation link offline), and every request waiting
- * on it is failed as not connected.
+ * timeout: the connection is dropped, ::disconnected is emitted, and
+ * every request waiting on it is failed as not connected, saying the
+ * write made no progress.  That NOT_CONNECTED failure is what marks a
+ * federation link offline (clawt-fed-link.c).
  */
 static void
 test_stalled_write_drops_connection(void)
@@ -376,8 +402,11 @@ test_stalled_write_drops_connection(void)
     g_autoptr(GMainContext) context = g_main_context_new();
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(GError) error = NULL;
-    Outcomes outcomes = { 0, 0 };
+    Outcomes outcomes = { 0, 0, 0 };
     guint disconnects = 0;
+    guint warnings = 0;
+    guint handler;
+    GLogLevelFlags fatal;
     gint64 started;
     gint64 elapsed_ms;
 
@@ -391,12 +420,15 @@ test_stalled_write_drops_connection(void)
     g_assert_true(clawt_client_connect(client, &error));
     g_assert_no_error(error);
 
-    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
-                          "ipc: a write to * made no progress for 300 ms*");
+    fatal = g_log_set_always_fatal(0);
+    handler = g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                                count_stall_warning, &warnings);
     started = g_get_monotonic_time();
     send_many(client, &outcomes);
     iterate_until_answered(context, &outcomes, 10000);
-    g_test_assert_expected_messages();
+    g_log_remove_handler(G_LOG_DOMAIN, handler);
+    g_log_set_always_fatal(fatal);
+    g_assert_cmpuint(warnings, ==, 1);
     elapsed_ms = (g_get_monotonic_time() - started) / 1000;
     alarm(0);
 
@@ -404,6 +436,7 @@ test_stalled_write_drops_connection(void)
                    elapsed_ms);
     g_assert_cmpuint(outcomes.answered, ==, REQUEST_COUNT);
     g_assert_cmpuint(outcomes.failed_not_connected, ==, REQUEST_COUNT);
+    g_assert_cmpuint(outcomes.named_the_stall, ==, REQUEST_COUNT);
     g_assert_cmpuint(disconnects, ==, 1);
     g_assert_false(clawt_client_is_connected(client));
     g_assert_cmpint(elapsed_ms, >=, 300);
