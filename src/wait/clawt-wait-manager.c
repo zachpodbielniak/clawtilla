@@ -526,6 +526,7 @@ clawt_wait_manager_report(
 	guint gap;
 	guint failures_before;
 	gboolean news;
+	gboolean keep;
 
 	g_return_if_fail(CLAWT_IS_WAIT_MANAGER(self));
 	g_return_if_fail(wait != NULL);
@@ -548,13 +549,22 @@ clawt_wait_manager_report(
 
 	/*
 	 * Whether a person looking at the list would see anything new.  A
-	 * look that saw what the last one saw is written to disk -- the
-	 * schedule moved -- and announced to nobody: a file wait is looked
-	 * at every fifteen seconds, and an event each time would fill the
-	 * event log with "still not there" and redraw every client's agent
-	 * view four times a minute.
+	 * look that saw what the last one saw is announced to nobody: a file
+	 * wait is looked at every fifteen seconds, and an event each time
+	 * would fill the event log with "still not there" and redraw every
+	 * client's agent view four times a minute.
 	 */
 	news = (g_strcmp0(seen, wait->last_result) != 0);
+
+	/*
+	 * And whether a restart would need it.  The write is fsync'd and runs
+	 * on the main loop, so a look that changed only the counters --
+	 * checks, last_check_at, next_check_at -- is not written: they ride
+	 * along with the next write.  A restart that comes first reads the
+	 * older counters back and looks again at once, which a pending wait
+	 * would have done soon anyway.
+	 */
+	keep = (seen != NULL && news);
 
 	if (seen != NULL) {
 		g_free(wait->last_result);
@@ -584,7 +594,8 @@ clawt_wait_manager_report(
 	gap = clawt_wait_interval_seconds(wait->kind, wait->failures);
 	wait->next_check_at = now + (gint64)gap * G_USEC_PER_SEC;
 
-	save_or_warn(self, wait);
+	if (keep || failures_before != wait->failures)
+		save_or_warn(self, wait);
 
 	if (news || (failures_before == 0) != (wait->failures == 0))
 		emit_changed(self, wait);

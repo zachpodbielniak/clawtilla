@@ -693,6 +693,108 @@ test_a_wait_survives_a_restart(void)
 	manager_teardown(&fixture);
 }
 
+/* What the wait's file holds now, read whole. */
+static gchar *
+wait_file_text(ManagerFixture *fixture, ClawtWait *wait)
+{
+	g_autofree gchar *name = g_strconcat(wait->id, ".json", NULL);
+	g_autofree gchar *path = g_build_filename(fixture->dir, name, NULL);
+	g_autoptr(GError) error = NULL;
+	gchar *text = NULL;
+
+	g_assert_true(g_file_get_contents(path, &text, NULL, &error));
+	g_assert_no_error(error);
+
+	return text;
+}
+
+/*
+ * A look that saw what the last one saw is not written: the write is
+ * fsync'd on the main loop, and a file wait is looked at every fifteen
+ * seconds.  What a restart needs -- what the last look saw, the failures
+ * the backoff counts -- is still written the moment it changes.
+ */
+static void
+test_a_quiet_look_is_not_written(void)
+{
+	ManagerFixture fixture = { 0 };
+	g_autoptr(ClawtWait) wait = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *after_first = NULL;
+	gint64 now = 1100 * HOUR;
+	gint64 at;
+	ClawtWait *read;
+	guint i;
+
+	manager_setup(&fixture);
+	wait = add_file_wait(&fixture, "kudu", 2, 0, now, &error);
+	g_assert_no_error(error);
+
+	/* The first look saw something new: written. */
+	fixture.answer = CLAWT_WAIT_NOT_YET;
+	fixture.seen = "no such file";
+	at = wait->next_check_at;
+	clawt_wait_manager_tick(fixture.manager, at);
+	g_assert_cmpuint(fixture.probes, ==, 1);
+	after_first = wait_file_text(&fixture, wait);
+
+	/* Twenty more that saw the same: the file is not touched. */
+	for (i = 0; i < 20; i++) {
+		g_autofree gchar *now_text = NULL;
+
+		at = wait->next_check_at;
+		clawt_wait_manager_tick(fixture.manager, at);
+		now_text = wait_file_text(&fixture, wait);
+		g_assert_cmpstr(now_text, ==, after_first);
+	}
+	g_assert_cmpuint(fixture.probes, ==, 21);
+	g_assert_cmpuint(wait->checks, ==, 21);
+
+	/* A look that went unanswered starts the backoff: written. */
+	fixture.answer = CLAWT_WAIT_UNANSWERED;
+	fixture.seen = "no such file";
+	clawt_wait_manager_tick(fixture.manager, wait->next_check_at);
+	{
+		g_autofree gchar *text = wait_file_text(&fixture, wait);
+
+		g_assert_cmpstr(text, !=, after_first);
+	}
+
+	/* And one that sees something else is written too. */
+	fixture.answer = CLAWT_WAIT_NOT_YET;
+	fixture.seen = "file is empty";
+	clawt_wait_manager_tick(fixture.manager, wait->next_check_at);
+	g_assert_cmpuint(fixture.probes, ==, 23);
+
+	g_clear_object(&fixture.manager);
+	manager_open(&fixture);
+
+	read = clawt_wait_manager_get(fixture.manager, wait->id);
+	g_assert_nonnull(read);
+	g_assert_cmpstr(read->last_result, ==, "file is empty");
+	g_assert_cmpuint(read->failures, ==, 0);
+	g_assert_cmpuint(read->checks, ==, 23);
+	g_assert_cmpint(read->last_check_at, ==, wait->last_check_at);
+	g_assert_cmpint(read->next_check_at, ==, wait->next_check_at);
+
+	/* Quiet looks after that are lost to a restart, and only they are. */
+	clawt_wait_manager_tick(fixture.manager, read->next_check_at);
+	clawt_wait_manager_tick(fixture.manager, read->next_check_at);
+	g_assert_cmpuint(read->checks, ==, 25);
+	at = read->last_check_at;
+
+	g_clear_object(&fixture.manager);
+	manager_open(&fixture);
+
+	read = clawt_wait_manager_get(fixture.manager, wait->id);
+	g_assert_nonnull(read);
+	g_assert_cmpstr(read->last_result, ==, "file is empty");
+	g_assert_cmpuint(read->checks, ==, 23);
+	g_assert_cmpint(read->last_check_at, <, at);
+
+	manager_teardown(&fixture);
+}
+
 /* The limit is reached, refused with a count, and frees up on an end. */
 static void
 test_the_per_agent_limit_is_reached(void)
@@ -2146,6 +2248,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/waits/symlink-swap",
 	                test_a_swapped_symlink_is_not_followed);
 	g_test_add_func("/waits/manager/restart", test_a_wait_survives_a_restart);
+	g_test_add_func("/waits/manager/quiet-look",
+	                test_a_quiet_look_is_not_written);
 	g_test_add_func("/waits/manager/limit",
 	                test_the_per_agent_limit_is_reached);
 	g_test_add_func("/waits/manager/cancel", test_cancel);
