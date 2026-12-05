@@ -1745,9 +1745,185 @@ on_task_changes(HtmxRequest *request, GHashTable *params, gpointer user_data)
     htmx_node_set_text_content(HTMX_NODE(back), "Back to the task");
     htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
     clawt_web_add(pad, clawt_web_section_title("Changes"));
+    clawt_web_add(pad, clawt_web_text(
+        "Pick a line of a file to see who wrote it and why.", "small muted"));
     htmx_element_add_class(pre, "console");
-    htmx_node_set_text_content(HTMX_NODE(pre), text->str);
+    htmx_element_add_class(pre, "diff-why");
+
+    /*
+     * One element per line of the diff.  A line of a current file -- added
+     * or unchanged -- is a link to its Why? (VENTURE #149); the library
+     * says which, so the three clients agree on what a click asks about.
+     */
+    {
+        g_auto(GStrv) lines = g_strsplit(text->str, "\n", -1);
+        const gchar *diff = clawt_web_member(root, "diff", "");
+        guint i;
+
+        for (i = 0; lines[i] != NULL; i++) {
+            g_autofree gchar *path = NULL;
+            g_autofree gchar *line_text = g_strconcat(lines[i], "\n", NULL);
+            guint line = 0;
+
+            if (lines[i + 1] == NULL && *lines[i] == '\0')
+                break;
+
+            if (clawt_provenance_diff_locate(diff, i, &path, &line)) {
+                g_autofree gchar *escaped_path = g_uri_escape_string(
+                    path, NULL, FALSE);
+                g_autofree gchar *href = g_strdup_printf(
+                    "/tasks/%s/why?path=%s&line=%u", escaped, escaped_path,
+                    line);
+                HtmxA *link = htmx_a_new_with_href(href);
+
+                htmx_element_add_class(HTMX_ELEMENT(link), "diff-line");
+                htmx_node_set_text_content(HTMX_NODE(link), line_text);
+                htmx_node_add_child(HTMX_NODE(pre), HTMX_NODE(link));
+            } else {
+                HtmxSpan *plain = htmx_span_new();
+
+                htmx_node_set_text_content(HTMX_NODE(plain), line_text);
+                htmx_node_add_child(HTMX_NODE(pre), HTMX_NODE(plain));
+            }
+        }
+    }
+
     htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(g_steal_pointer(&pre)));
+    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
+    html = clawt_web_page(app, NULL, CLAWT_PAGE_TASKS, view, request);
+
+    return clawt_web_html_response(html);
+}
+
+/*
+ * A hop's link, when it has somewhere to go: the task's page, the room at
+ * the message, the agent.  Read from the member names provenance.why
+ * documents (docs/ipc-protocol.org, "provenance.*").
+ */
+static void
+why_hop_links(HtmxDiv *row, JsonObject *hop)
+{
+    const gchar *task = clawt_web_member(hop, "task", NULL);
+    const gchar *room = clawt_web_member(hop, "room", NULL);
+    const gchar *message = clawt_web_member(hop, "message", NULL);
+    const gchar *agent = clawt_web_member(hop, "agent", NULL);
+
+    if (task != NULL) {
+        g_autofree gchar *escaped = g_uri_escape_string(task, NULL, FALSE);
+        g_autofree gchar *href = g_strdup_printf("/tasks/%s", escaped);
+        HtmxA *link = htmx_a_new_with_href(href);
+
+        htmx_node_set_text_content(HTMX_NODE(link), "task");
+        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+    }
+
+    if (room != NULL) {
+        g_autofree gchar *escaped = g_uri_escape_string(room, NULL, FALSE);
+        g_autofree gchar *anchor = clawt_web_message_anchor(message);
+        g_autofree gchar *href = g_strdup_printf("/r/%s%s%s", escaped,
+                                                 anchor != NULL ? "#" : "",
+                                                 anchor != NULL ? anchor : "");
+        HtmxA *link = htmx_a_new_with_href(href);
+
+        htmx_node_set_text_content(HTMX_NODE(link),
+                                   message != NULL ? "the message" : "room");
+        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+    }
+
+    if (agent != NULL) {
+        g_autofree gchar *href = clawt_web_agent_url(agent, CLAWT_PAGE_CHAT);
+        HtmxA *link = htmx_a_new_with_href(href);
+
+        htmx_node_set_text_content(HTMX_NODE(link), agent);
+        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+    }
+}
+
+/* Who wrote a line of a task's checkout, and why: provenance.why. */
+static HtmxResponse *
+on_task_why(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *id = clawt_web_param(params, "task");
+    const gchar *path = htmx_request_get_query_param(request, "path");
+    const gchar *line = htmx_request_get_query_param(request, "line");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxElement) view = HTMX_ELEMENT(htmx_main_new());
+    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autofree gchar *escaped = g_uri_escape_string(id, NULL, FALSE);
+    g_autofree gchar *back_href = g_strdup_printf("/tasks/%s/changes",
+                                                  escaped);
+    g_autofree gchar *heading = NULL;
+    g_autofree gchar *html = NULL;
+    HtmxA *back = htmx_a_new_with_href(back_href);
+    JsonArray *answers;
+    guint i;
+
+    if (path == NULL || line == NULL)
+        return task_page(app, request, id, "Pick a line of the changes.");
+
+    clawt_web_payload_set(payload, "task", id);
+    clawt_web_payload_set(payload, "path", path);
+    clawt_web_payload_set_int(payload, "line",
+                              g_ascii_strtoll(line, NULL, 10));
+    reply = clawt_web_app_call(app, "provenance.why",
+                               clawt_web_payload_take(g_steal_pointer(&payload)));
+
+    if (reply == NULL)
+        return task_page(app, request, id, clawt_web_app_last_error(app));
+
+    htmx_element_add_class(view, "view");
+    htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
+    htmx_node_set_text_content(HTMX_NODE(back), "Back to the changes");
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
+    heading = g_strdup_printf("Why? %s:%s", path, line);
+    clawt_web_add(pad, clawt_web_section_title(heading));
+
+    answers = clawt_web_member_array(clawt_web_root(reply), "answers");
+
+    for (i = 0; answers != NULL && i < json_array_get_length(answers); i++) {
+        JsonObject *answer = json_array_get_object_element(answers, i);
+        JsonObject *commit = clawt_web_member_object(answer, "commit");
+        JsonArray *hops = clawt_web_member_array(answer, "hops");
+        JsonArray *checks = clawt_web_member_array(answer, "checks");
+        g_autoptr(HtmxDiv) card = htmx_div_new();
+        guint j;
+
+        htmx_element_add_class(HTMX_ELEMENT(card), "why-answer");
+
+        if (commit != NULL) {
+            g_autofree gchar *title = g_strdup_printf("%s  \"%s\"",
+                clawt_web_member(commit, "short", ""),
+                clawt_web_member(commit, "summary", ""));
+
+            clawt_web_add(card, clawt_web_text(title, "why-commit"));
+        }
+
+        if (clawt_web_member(answer, "said", NULL) != NULL)
+            clawt_web_add(card, clawt_web_notice(
+                clawt_web_member(answer, "said", NULL), "info"));
+
+        for (j = 0; hops != NULL && j < json_array_get_length(hops); j++) {
+            JsonObject *hop = json_array_get_object_element(hops, j);
+            g_autoptr(HtmxDiv) row = htmx_div_new();
+
+            htmx_element_add_class(HTMX_ELEMENT(row), "why-hop");
+            clawt_web_add(row, clawt_web_text(
+                clawt_web_member(hop, "label", ""), "why-label"));
+            clawt_web_add(row, clawt_web_text(
+                clawt_web_member(hop, "text", ""), "why-text"));
+            why_hop_links(row, hop);
+            htmx_node_add_child(HTMX_NODE(card), HTMX_NODE(g_steal_pointer(&row)));
+        }
+
+        for (j = 0; checks != NULL && j < json_array_get_length(checks); j++)
+            clawt_web_add(card, clawt_web_text(
+                json_array_get_string_element(checks, j), "small muted"));
+
+        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(g_steal_pointer(&card)));
+    }
+
     htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
     html = clawt_web_page(app, NULL, CLAWT_PAGE_TASKS, view, request);
 
@@ -1964,6 +2140,7 @@ clawt_web_register_work(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/tasks/:task/link", on_task_link, app);
     htmx_router_post(router, "/tasks/:task/review", on_task_review, app);
     htmx_router_get(router, "/tasks/:task/changes", on_task_changes, app);
+    htmx_router_get(router, "/tasks/:task/why", on_task_why, app);
     htmx_router_post(router, "/tasks/:task/checkout_remove",
                      on_task_checkout_remove, app);
     htmx_router_post(router, "/tasks/:task/venture_retry",

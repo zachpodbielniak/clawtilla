@@ -6446,6 +6446,278 @@ cmd_office(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+/*
+ * `clawtilla why`'s answer when the daemon cannot be asked: what the
+ * commit itself says, in the provenance.why reply's shape so the one
+ * renderer prints it, and said plainly to be only that.
+ */
+static JsonNode *
+why_from_blame_alone(JsonObject *blame, const gchar *reason)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    JsonArray *commits = json_object_has_member(blame, "commits")
+        ? json_object_get_array_member(blame, "commits") : NULL;
+    guint i;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "path");
+    json_builder_add_string_value(builder, member_or(blame, "path", ""));
+    json_builder_set_member_name(builder, "answers");
+    json_builder_begin_array(builder);
+
+    for (i = 0; commits != NULL && i < json_array_get_length(commits); i++) {
+        JsonObject *commit = json_array_get_object_element(commits, i);
+        JsonObject *trailers = json_object_has_member(commit, "trailers")
+            ? json_object_get_object_member(commit, "trailers") : NULL;
+        static const gchar *const keys[] = {
+            CLAWT_PROVENANCE_TRAILER_TASK, CLAWT_PROVENANCE_TRAILER_AGENT,
+            CLAWT_PROVENANCE_TRAILER_TURN, CLAWT_PROVENANCE_TRAILER_REQUEST,
+            NULL
+        };
+        guint k;
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "lines");
+        json_builder_add_value(builder, json_node_copy(
+            json_object_get_member(commit, "lines")));
+
+        if (json_object_get_boolean_member_with_default(commit, "uncommitted",
+                                                        FALSE)) {
+            json_builder_set_member_name(builder, "said");
+            json_builder_add_string_value(builder, "Not committed yet, so no "
+                                                   "history says who wrote it.");
+            json_builder_end_object(builder);
+            continue;
+        }
+
+        json_builder_set_member_name(builder, "commit");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "short");
+        json_builder_add_string_value(builder, member_or(commit, "short", ""));
+        json_builder_set_member_name(builder, "summary");
+        json_builder_add_string_value(builder, member_or(commit, "summary", ""));
+        json_builder_end_object(builder);
+
+        json_builder_set_member_name(builder, "said");
+        json_builder_add_string_value(builder, reason);
+
+        json_builder_set_member_name(builder, "hops");
+        json_builder_begin_array(builder);
+
+        for (k = 0; keys[k] != NULL; k++) {
+            JsonArray *values = (trailers != NULL &&
+                                 json_object_has_member(trailers, keys[k]))
+                ? json_object_get_array_member(trailers, keys[k]) : NULL;
+            guint v;
+
+            for (v = 0; values != NULL && v < json_array_get_length(values);
+                 v++) {
+                g_autofree gchar *line = g_strdup_printf(
+                    "%s: %s", keys[k],
+                    json_array_get_string_element(values, v));
+
+                json_builder_begin_object(builder);
+                json_builder_set_member_name(builder, "kind");
+                json_builder_add_string_value(builder, "trailer");
+                json_builder_set_member_name(builder, "label");
+                json_builder_add_string_value(builder, "trailer");
+                json_builder_set_member_name(builder, "text");
+                json_builder_add_string_value(builder, line);
+                json_builder_end_object(builder);
+            }
+        }
+
+        json_builder_end_array(builder);
+        json_builder_end_object(builder);
+    }
+
+    json_builder_end_array(builder);
+    json_builder_end_object(builder);
+
+    return json_builder_get_root(builder);
+}
+
+/*
+ * `clawtilla why <file>[:<line>[-<line>]]`: who wrote these lines, in
+ * which turn, asked by whom, saying what (VENTURE #149).
+ *
+ * git runs here, on the file as this machine has it -- the fast path for
+ * a repository that is local, and the only path when the daemon is on
+ * another machine that cannot see it -- and the blame goes to the daemon
+ * with the request, which joins it to the task tree and the ledger.
+ */
+static gint
+cmd_why(int argc, char *argv[])
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) blame = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *absolute = NULL;
+    g_autofree gchar *text = NULL;
+    const gchar *spec = NULL;
+    const gchar *colon;
+    gboolean json = FALSE;
+    gboolean tree = FALSE;
+    guint64 first = 0;
+    guint64 last = 0;
+    gint i;
+
+    for (i = 2; i < argc; i++) {
+        if (g_strcmp0(argv[i], "--json") == 0) {
+            json = TRUE;
+        } else if (g_strcmp0(argv[i], "--tree") == 0) {
+            tree = TRUE;
+        } else if (g_strcmp0(argv[i], "-h") == 0 ||
+                   g_strcmp0(argv[i], "--help") == 0) {
+            g_print("Usage: clawtilla why <file>[:<line>[-<line>]] [--json] "
+                    "[--tree]\n"
+                    "\n"
+                    "Who wrote these lines, and why: git blame to the commit,\n"
+                    "its Clawtilla-* trailers (or its clawtilla/<id> branch)\n"
+                    "to the task and turn, the provenance ledger to the tool\n"
+                    "step that edited the file, and the task tree up to the\n"
+                    "message that asked for the work.  A line no agent wrote\n"
+                    "is said to be that; one whose task cannot be seen any\n"
+                    "more says what is missing.  Never a guess.\n"
+                    "\n"
+                    "With no line, the whole file (at most 2000 lines).\n"
+                    "\n"
+                    "  --json   the provenance.why reply, as data\n"
+                    "  --tree   every task in the delegation chain, not only\n"
+                    "           who asked directly and the root's request\n"
+                    "\n"
+                    "Examples:\n"
+                    "  clawtilla why src/foo.c:212\n"
+                    "  clawtilla why src/foo.c:200-220 --tree\n"
+                    "  clawtilla why src/foo.c:212 --json | yq -P\n");
+            return EXIT_SUCCESS;
+        } else if (argv[i][0] == '-') {
+            g_printerr("clawtilla why: unknown option '%s'\n", argv[i]);
+            return EXIT_FAILURE;
+        } else if (spec == NULL) {
+            spec = argv[i];
+        } else {
+            g_printerr("clawtilla why: one file at a time\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (spec == NULL) {
+        g_printerr("Usage: clawtilla why <file>[:<line>[-<line>]] [--json] "
+                   "[--tree]\n");
+        return EXIT_FAILURE;
+    }
+
+    /*
+     * The last colon starts the line only when a digit follows it, so a
+     * file name with a colon in it still works without a line.
+     */
+    colon = strrchr(spec, ':');
+
+    if (colon != NULL && g_ascii_isdigit(colon[1])) {
+        gchar *end = NULL;
+
+        file = g_strndup(spec, (gsize)(colon - spec));
+        first = g_ascii_strtoull(colon + 1, &end, 10);
+        last = first;
+
+        if (end != NULL && *end == '-')
+            last = g_ascii_strtoull(end + 1, &end, 10);
+
+        if (end == NULL || *end != '\0' || first == 0 || last < first ||
+            last > G_MAXUINT) {
+            g_printerr("clawtilla why: '%s' is not <line> or "
+                       "<line>-<line>, counted from 1\n", colon + 1);
+            return EXIT_FAILURE;
+        }
+    } else {
+        g_autofree gchar *contents = NULL;
+        gsize length = 0;
+        gsize n;
+
+        file = g_strdup(spec);
+
+        if (!g_file_get_contents(file, &contents, &length, &error)) {
+            g_printerr("clawtilla why: %s\n", error->message);
+            return EXIT_FAILURE;
+        }
+
+        first = 1;
+        last = 0;
+        for (n = 0; n < length; n++)
+            if (contents[n] == '\n')
+                last++;
+        if (length > 0 && contents[length - 1] != '\n')
+            last++;
+        if (last == 0) {
+            g_printerr("clawtilla why: %s is empty\n", file);
+            return EXIT_FAILURE;
+        }
+    }
+
+    absolute = g_canonicalize_filename(file, NULL);
+
+    blame = clawt_provenance_blame(absolute, NULL, NULL, (guint)first,
+                                   (guint)last, &error);
+    if (blame == NULL) {
+        g_printerr("clawtilla why: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
+
+    client = connect_to_daemon();
+
+    if (client == NULL) {
+        g_autoptr(JsonNode) alone = why_from_blame_alone(
+            json_node_get_object(blame),
+            "The daemon could not be reached, so only what the commit says "
+            "is shown: not its task, steps or request.");
+
+        if (json) {
+            text = json_to_string(alone, TRUE);
+            g_print("%s\n", text);
+        } else {
+            text = clawt_provenance_render_text(json_node_get_object(alone),
+                                                tree);
+            g_print("%s", text);
+        }
+
+        return EXIT_SUCCESS;
+    }
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "repo");
+    json_builder_add_string_value(builder, member_or(
+        json_node_get_object(blame), "repo", ""));
+    json_builder_set_member_name(builder, "path");
+    json_builder_add_string_value(builder, member_or(
+        json_node_get_object(blame), "path", ""));
+    json_builder_set_member_name(builder, "line");
+    json_builder_add_int_value(builder, (gint64)first);
+    json_builder_set_member_name(builder, "line_end");
+    json_builder_add_int_value(builder, (gint64)last);
+    json_builder_set_member_name(builder, "blame");
+    json_builder_add_value(builder, json_node_ref(blame));
+    json_builder_end_object(builder);
+
+    reply = call(client, "provenance.why", json_builder_get_root(builder));
+    if (reply == NULL)
+        return EXIT_FAILURE;
+
+    if (json) {
+        text = json_to_string(reply, TRUE);
+        g_print("%s\n", text);
+    } else {
+        text = clawt_provenance_render_text(json_node_get_object(reply), tree);
+        g_print("%s", text);
+    }
+
+    return EXIT_SUCCESS;
+}
+
 static gboolean
 limits_pending(JsonObject *root)
 {
@@ -15464,6 +15736,9 @@ static const ClawtVerb verbs[] = {
       cmd_policy_hook },
     { "task",    "<verb>",   "Tasks: list, board, show, create, assign, comment, link, unlink, review, diff, checkout-remove, venture-retry, cancel, unblock, retry, incidents",
       cmd_task },
+    { "why",     "<file>[:<line>[-<line>]] [--json] [--tree]",
+      "Who wrote a line, in which turn, asked by whom, saying what",
+      cmd_why },
     { "decision", "<verb>",  "Answer what an agent has asked you",
       cmd_decision },
     { "wait",    "<verb>",   "What agents are waiting for (list, cancel)",

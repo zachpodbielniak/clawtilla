@@ -230,6 +230,23 @@ change_note_element(JsonObject *message)
     return HTMX_ELEMENT(g_steal_pointer(&row));
 }
 
+gchar *
+clawt_web_message_anchor(const gchar *message_id)
+{
+    const gchar *p;
+
+    if (message_id == NULL || *message_id == '\0')
+        return NULL;
+
+    /* A message id is daemon data: only the characters ids are made of. */
+    for (p = message_id; *p != '\0'; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '-' && *p != '_')
+            return NULL;
+    }
+
+    return g_strconcat("msg-", message_id, NULL);
+}
+
 static HtmxElement *
 message_element(JsonObject *message, const gchar *agent_id,
                 gboolean has_avatar, gboolean run_start, const gchar *color,
@@ -278,6 +295,15 @@ message_element(JsonObject *message, const gchar *agent_id,
 
     htmx_element_add_class(row, "msg");
     htmx_element_add_class(row, run_start ? "run-start" : "run-cont");
+
+    /* So a Why? hop can link to this message in its room (#149). */
+    {
+        g_autofree gchar *anchor = clawt_web_message_anchor(
+            clawt_web_member(message, "id", NULL));
+
+        if (anchor != NULL)
+            htmx_element_set_id(row, anchor);
+    }
 
     if (from_user)
         htmx_element_add_class(row, "msg-self");

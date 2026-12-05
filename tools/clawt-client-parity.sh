@@ -162,6 +162,13 @@ declare -A AFFORDANCES=(
     #
     ["conversation files"]="clawt_gtk_show_conversation_files|clawt_web_files_grid|clawt_lrg_gallery_rows"
     ["file thumbnails"]="gallery_preview|/thumb?size=|on_gallery_thumbnail"
+    #
+    # Why? on a task's diff (VENTURE #149): a line of the Changes view
+    # asks provenance.why (layer 1 compares the kind), and the chain is
+    # drawn hop by hop with links to the task, the room and the agent.
+    #
+    ["why on a diff line"]="on_diff_clicked|diff-why|on_diff_why"
+    ["why hop links"]="on_why_link|why_hop_links|on_why_link_clicked"
     ["unread count"]="clawt-unread-badge|unread-badge|unread-badge"
     ["unread tab total"]="adw_view_stack_page_set_badge_number|unread_total|clawt_lrg_unread_badge"
     ["message runs"]="clawt_chat_run_is_start|clawt_chat_run_is_start|clawt_chat_run_is_start"

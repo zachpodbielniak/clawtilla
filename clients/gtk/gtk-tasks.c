@@ -417,9 +417,199 @@ on_comment_send(GtkButton *button, gpointer user_data)
     adw_dialog_close(dialog->dialog);
 }
 
+/* ── Why? (VENTURE #149) ─────────────────────────────────────────── */
+
+/* A hop's link: the task, the room, or the agent, by what it carries. */
+static void
+on_why_link(GtkButton *button, gpointer user_data)
+{
+    ClawtWindow *window = user_data;
+    const gchar *what = g_object_get_data(G_OBJECT(button), "what");
+    const gchar *target = g_object_get_data(G_OBJECT(button), "target");
+    AdwDialog *dialog = g_object_get_data(G_OBJECT(button), "dialog");
+
+    if (g_strcmp0(what, "task") == 0) {
+        clawt_gtk_show_task(window, target);
+        return;
+    }
+
+    /* A room or an agent is a page of the window, under the dialog. */
+    if (dialog != NULL)
+        adw_dialog_close(dialog);
+
+    if (g_strcmp0(what, "room") == 0)
+        clawt_gtk_select_room(window, target);
+    else
+        clawt_gtk_select_agent(window, target);
+}
+
+static void
+add_why_link(GtkWidget *row, ClawtWindow *window, AdwDialog *dialog,
+             const gchar *what, const gchar *target, const gchar *label)
+{
+    GtkWidget *button;
+
+    if (target == NULL)
+        return;
+
+    button = gtk_button_new_with_label(label);
+    gtk_widget_add_css_class(button, "flat");
+    gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+    g_object_set_data_full(G_OBJECT(button), "what", g_strdup(what), g_free);
+    g_object_set_data_full(G_OBJECT(button), "target", g_strdup(target),
+                           g_free);
+    g_object_set_data(G_OBJECT(button), "dialog", dialog);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_why_link), window);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), button);
+}
+
+/*
+ * The chain for one line, from provenance.why: a group per commit, a row
+ * per hop -- its label and text, read from the member names
+ * docs/ipc-protocol.org documents -- with a button to each place the hop
+ * names.  GTK has no way to scroll a transcript to one message, so a
+ * room link opens the room and the hop's text says when it was said.
+ */
+static void
+show_why(ClawtWindow *window, const gchar *task_id, const gchar *path,
+         guint line)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *line_text = g_strdup_printf("%u", line);
+    g_autofree gchar *title = g_strdup_printf("Why? %s:%u", path, line);
+    JsonArray *answers;
+    AdwDialog *dialog;
+    GtkWidget *page;
+    GtkWidget *toolbar;
+    guint i;
+
+    reply = clawt_window_request(window, "provenance.why",
+                                 clawt_build_payload("task", task_id,
+                                                     "path", path,
+                                                     "line", line_text,
+                                                     NULL));
+    if (reply == NULL)
+        return;
+
+    dialog = adw_dialog_new();
+    page = adw_preferences_page_new();
+    answers = json_object_has_member(clawt_payload_of(reply), "answers")
+        ? json_object_get_array_member(clawt_payload_of(reply), "answers")
+        : NULL;
+
+    for (i = 0; answers != NULL && i < json_array_get_length(answers); i++) {
+        JsonObject *answer = json_array_get_object_element(answers, i);
+        JsonObject *commit = json_object_has_member(answer, "commit")
+            ? json_object_get_object_member(answer, "commit") : NULL;
+        JsonArray *hops = json_object_has_member(answer, "hops")
+            ? json_object_get_array_member(answer, "hops") : NULL;
+        JsonArray *checks = json_object_has_member(answer, "checks")
+            ? json_object_get_array_member(answer, "checks") : NULL;
+        GtkWidget *group = adw_preferences_group_new();
+        g_autofree gchar *heading = NULL;
+        g_autofree gchar *escaped = NULL;
+        guint j;
+
+        heading = commit != NULL
+            ? g_strdup_printf("%s  \"%s\"",
+                              clawt_json_string(commit, "short", ""),
+                              clawt_json_string(commit, "summary", ""))
+            : g_strdup("Not committed");
+        escaped = g_markup_escape_text(heading, -1);
+        adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), escaped);
+        if (clawt_json_string(answer, "said", NULL) != NULL) {
+            g_autofree gchar *said = g_markup_escape_text(
+                clawt_json_string(answer, "said", ""), -1);
+
+            adw_preferences_group_set_description(
+                ADW_PREFERENCES_GROUP(group), said);
+        }
+
+        for (j = 0; hops != NULL && j < json_array_get_length(hops); j++) {
+            JsonObject *hop = json_array_get_object_element(hops, j);
+            GtkWidget *row = adw_action_row_new();
+
+            /* Plain text: a request quotes whatever somebody typed. */
+            adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row),
+                                               FALSE);
+            adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
+                                          clawt_json_string(hop, "label", ""));
+            adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+                                        clawt_json_string(hop, "text", ""));
+            adw_action_row_set_subtitle_selectable(ADW_ACTION_ROW(row), TRUE);
+
+            add_why_link(row, window, dialog, "task",
+                         clawt_json_string(hop, "task", NULL), "Task");
+            add_why_link(row, window, dialog, "room",
+                         clawt_json_string(hop, "room", NULL), "Room");
+            add_why_link(row, window, dialog, "agent",
+                         clawt_json_string(hop, "agent", NULL), "Agent");
+            adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+        }
+
+        for (j = 0; checks != NULL && j < json_array_get_length(checks); j++) {
+            GtkWidget *row = adw_action_row_new();
+
+            adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row),
+                                               FALSE);
+            adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "note");
+            adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+                json_array_get_string_element(checks, j));
+            adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+        }
+
+        adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                                 ADW_PREFERENCES_GROUP(group));
+    }
+
+    toolbar = adw_toolbar_view_new();
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar),
+                                 adw_header_bar_new());
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
+
+    adw_dialog_set_title(dialog, title);
+    adw_dialog_set_content_width(dialog, 760);
+    adw_dialog_set_content_height(dialog, 560);
+    adw_dialog_set_child(dialog, toolbar);
+    adw_dialog_present(dialog, GTK_WIDGET(window));
+}
+
+/* A click on a line of the diff: its Why?, when it is a line of a file. */
+static void
+on_diff_clicked(GtkGestureClick *gesture, gint presses, gdouble x,
+                gdouble y, gpointer user_data)
+{
+    ClawtWindow *window = user_data;
+    GtkWidget *view = gtk_event_controller_get_widget(
+        GTK_EVENT_CONTROLLER(gesture));
+    const gchar *diff = g_object_get_data(G_OBJECT(view), "diff");
+    const gchar *task_id = g_object_get_data(G_OBJECT(view), "task");
+    g_autofree gchar *path = NULL;
+    GtkTextIter iter;
+    gint bx = 0;
+    gint by = 0;
+    guint line = 0;
+
+    (void)presses;
+
+    gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(view),
+                                          GTK_TEXT_WINDOW_WIDGET, (gint)x,
+                                          (gint)y, &bx, &by);
+    if (!gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(view), &iter, bx,
+                                            by))
+        return;
+
+    if (!clawt_provenance_diff_locate(diff, (guint)gtk_text_iter_get_line(
+                                                &iter), &path, &line))
+        return;
+
+    show_why(window, task_id, path, line);
+}
+
 /*
  * What the task's checkout changed: the diff in a dialog of its own,
  * monospaced, with the untracked files and a note when it was cut short.
+ * A click on a line of a file asks why it is there.
  */
 static void
 on_show_changes(GtkButton *button, gpointer user_data)
@@ -467,6 +657,21 @@ on_show_changes(GtkButton *button, gpointer user_data)
     gtk_text_view_set_top_margin(GTK_TEXT_VIEW(body), 8);
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(body)),
                              text->str, -1);
+    gtk_widget_set_tooltip_text(body, "Click a line of a file to see who "
+                                      "wrote it and why");
+
+    {
+        GtkGesture *click = gtk_gesture_click_new();
+
+        g_object_set_data_full(G_OBJECT(body), "diff",
+                               g_strdup(clawt_json_string(object, "diff", "")),
+                               g_free);
+        g_object_set_data_full(G_OBJECT(body), "task",
+                               g_strdup(dialog->task_id), g_free);
+        g_signal_connect(click, "released", G_CALLBACK(on_diff_clicked),
+                         dialog->window);
+        gtk_widget_add_controller(body, GTK_EVENT_CONTROLLER(click));
+    }
 
     scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), body);
