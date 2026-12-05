@@ -662,7 +662,7 @@ assert_details_reach_the_pod(ClawtEventBus *bus, ClawtEvent *event,
  * The events a fleet's failures are told by.  Each was published and
  * none could be bound: agent.failover (a backend change, or an agent
  * whose every turn is refused), wait.changed, decision.settled,
- * incident.opened, and trigger.dropped -- with the details each one
+ * incident.opened, trigger.dropped and task.stuck -- with the details each one
  * carries, which the forwarder's fixed list would otherwise drop, and
  * the agent each is about, which is what a scoped pod is matched on.
  */
@@ -681,6 +681,7 @@ test_failure_events_reach_the_pod(void)
     g_autoptr(ClawtEvent) incident = clawt_event_new("incident.opened",
                                                      "inc-1");
     g_autoptr(ClawtEvent) dropped = clawt_event_new("trigger.dropped", "ci");
+    g_autoptr(ClawtEvent) stuck = clawt_event_new("task.stuck", "task-1");
     Fired fired = { 0 };
     static const gchar *const on_failover[] = {
         "state", "reason", "provider", "model", "primary_provider",
@@ -695,6 +696,8 @@ test_failure_events_reach_the_pod(void)
                                                 NULL };
     static const gchar *const on_dropped[] = { "reason", "delivery",
                                                "max_pending", NULL };
+    static const gchar *const on_stuck[] = { "task", "signal", "since",
+                                             "child", "message", NULL };
     guint i;
 
     g_signal_connect(instance, "event-fired", G_CALLBACK(on_fired), &fired);
@@ -728,6 +731,13 @@ test_failure_events_reach_the_pod(void)
     assert_details_reach_the_pod(bus, incident, &fired,
                                  "on_incident_opened", "researcher",
                                  on_incident);
+
+    /* src/core/daemon-stuck.c: about a task, scoped by its owner */
+    clawt_event_set_detail(stuck, "agent", "researcher");
+    for (i = 0; on_stuck[i] != NULL; i++)
+        clawt_event_set_detail(stuck, on_stuck[i], "x");
+    assert_details_reach_the_pod(bus, stuck, &fired, "on_task_stuck",
+                                 "researcher", on_stuck);
 
     /* src/core/daemon-trigger.c: about a trigger, so no agent */
     for (i = 0; on_dropped[i] != NULL; i++)

@@ -239,6 +239,38 @@ clawtilla task board --agent oxpecker --json     # the task.board reply itself
 
 The text is =clawt_board_render_text()= over the very reply ~--json~ prints.  See [[file:clients.org][clients.org]].
 
+* Stuck tasks: noticed the minute they stick (since 0.78.0)
+
+A *stuck* task is open and nobody is moving it, with nothing failing.  The daemon notices three ways it happens, from what it already knows -- each agent's activity (~idle~, ~waiting~, ~working~, the rule of =clawt_board_agent_activity()=) and the task records -- and says so once, as a ~task.stuck~ event on the bus.  Not the ~stalled~ state (a limit stopping the work) and not the board's ~quiet~ (drawn on asking): a stuck task is said the moment it is stuck, to anyone listening, a pod included.
+
+| Signal              | Stuck when                                                                                                  | Budget key                                      | Default |
+|---------------------+-------------------------------------------------------------------------------------------------------------+-------------------------------------------------+---------|
+| ~orphaned~          | its owner is ~idle~ while the task is ~pending~ or ~running~, with no child still open                       | ~orchestration.stuck.orphaned_minutes~          | 5       |
+| ~missed_handback~   | a child settled and the owner has not started a turn since, ~idle~ or ~waiting~                             | ~orchestration.stuck.missed_handback_minutes~   | 5       |
+| ~hung_turn~         | its owner is ~working~, nothing about it or its task has been heard for the budget, and its processes are not using the CPU | ~orchestration.stuck.hung_turn_minutes~ | 30      |
+
+0 turns a signal off.  The budgets are fleet-wide and a reload reaches them: an armed timer is re-armed against the new budget, counted from when its condition began.
+
+*No sweep.*  Each signal is one GLib timeout source per task (orphaned, missed hand-back) or per agent (hung turn), armed when its condition starts and destroyed when it stops.  Nothing walks the task list on a clock: the watch (=ClawtStuckWatch=, src/task/clawt-stuck-watch.c) is seeded once at daemon start from the task manager and every agent's activity, and fed after that from the bus (src/core/daemon-stuck.c).  A healthy fleet holds no timer except one per working agent, and an event costs a timestamp: the hung-turn timer reads it when it fires and waits out the rest.
+
+- *Orphaned.*  The clock starts when the condition does -- the owner going idle, or an idle owner being handed the task -- and anything that ends it (a turn, a wait set, the task finishing or moving on) takes it down; the next idle spell is counted from scratch.  An agent on a pending clawtilla wait is ~waiting~, not idle, and is never orphaned; neither is a delegator whose child is still open, which is waiting on the child.  ~blocked~, ~unassigned~ and ~review~ tasks are nobody's to move and are not watched.  A stopped agent is idle: work handed to an agent that is not running is orphaned too, which is the point.
+- *Missed hand-back.*  The child's settle notice is in the owner's mailbox; the owner has not taken a turn since.  If the owner was mid-turn when the child settled, that turn is not the hand-back, and the clock starts when it ends.  Any turn after that clears it.  A child the owner cancelled itself (~cancelled_by~ is the owner) owes it nothing.  One stall, one report: a task waiting on its hand-back is not reported as orphaned as well.
+- *Hung turn.*  Anything on the bus about the agent (its ~agent~ detail, a message's ~from~, the subject of an ~agent.*~, ~turn.*~ or ~wait.*~ event) or about its task (a ~task~ detail, the subject of a ~task.*~ event) counts as heard -- a step, a message, a progress note, a wait, a cost.  Not ~agent.typing~: libreclaw refreshes its typing indicator every 25 seconds for as long as its process lives, whatever the CLI under it is doing, so a hung turn types for ever.  Nor ~agent.activity~, ~office.presence~, the ~computer.frame~ kinds or the ~federation~ presence kinds, which are derived rather than heard.  Before saying so the agent's process tree is measured over the last sixth of the budget (five minutes of thirty) against =agents.runtime.busy_cpu_percent=, the same reading the turn watchdog takes: a silent turn running a long build or a test suite is busy, not hung, and is measured again every sixth until it says something or goes still.  An embedded agent, or one with that threshold at 0, has no tree to measure and counts as not using the CPU.  The report names the task whose room the turn is in (~task:ID~), else an open task the agent owns; a working agent that owns none is not a stuck task and is not reported.  Only reported: =agents.runtime.turn_timeout_seconds= is what stops a turn.
+
+Each fires once per stall.  A reported orphan or hand-back is not said again until its condition clears and starts over; a reported hung turn, until something is heard from it and it goes silent again.
+
+** The event
+
+~task.stuck~: subject the task; details ~task~ (the same id), ~agent~ (the owner: idle, owed a turn, or in the hung turn), ~signal~ (=orphaned=, =missed_handback= or =hung_turn=), ~since~ (Unix seconds: when the owner went idle with it, when the child settled, or the last thing heard), ~child~ (for a missed hand-back, the child that settled) and ~message~, a sentence -- "Task task-... (title) is stuck: kudu has been idle for 5 min with it still open."  It is a notice (=clawt_alert_tier_for_event()=), so the clients' notification list carries it with that sentence, and the daemon log says it once.  A pod binds it as ~on_task_stuck~ ([[file:automation.org][automation.org]]):
+
+#+begin_src
+pod fleet = clawtilla->new();
+
+fleet->on_task_stuck where event->signal == "missed_handback" =>
+    clawtilla->message_agent(agent: "{event->agent}",
+                             body: "{event->message} Read your mailbox.");
+#+end_src
+
 * What the lists say about themselves
 
 ~task.list~ carries ~kept~ (whether this daemon has a task store), ~retention_days~, and still ~since~, the daemon's start. Every client and the CLI put =clawt_task_list_caption()= over the Tasks and Problems lists: "Tasks still open, and those that finished in the last day. Every task is kept for 180 days with a record of what happened to it, across restarts; older ones are in the history (clawtilla task list --history)."  A daemon whose ~tasks.db~ would not open keeps working in memory, says so once in its log, and its lists carry the old caption instead (=clawt_held_since_caption()=): "Since the daemon started at 09:14. Tasks and problems are held in memory, so a daemon restart clears this list; ...".  Saying "kept" when they are not would be the lie that caption was written to stop.
@@ -321,6 +353,9 @@ What each agent may call is decided by the ~tools/list~ gate; the =# BEGIN clawt
 | ~orchestration.checkout_keep_days~      | 14      | 0.39.0 | when a finished task's clean checkout is removed            |
 | ~orchestration.board_quiet_minutes~     | 20      | 0.78.0 | when a running card with nothing heard is flagged quiet; 0 off |
 | ~orchestration.board_window~            | today   | 0.78.0 | how far back the board's done column reaches               |
+| ~orchestration.stuck.orphaned_minutes~  | 5       | 0.78.0 | an idle owner with an open task is ~task.stuck~; 0 off      |
+| ~orchestration.stuck.missed_handback_minutes~ | 5 | 0.78.0 | a settled child's owner without a turn is ~task.stuck~; 0 off |
+| ~orchestration.stuck.hung_turn_minutes~ | 30      | 0.78.0 | a silent, CPU-idle turn is ~task.stuck~; 0 off              |
 | ~agents.review_by~                      | empty   | 0.38.0 | who reviews an agent's work                                 |
 | ~projects~                              | none    | 0.40.0 | projects, their goals, directories, reviewers and budgets   |
 

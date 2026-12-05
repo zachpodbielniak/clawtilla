@@ -170,6 +170,10 @@ see security.md).
 | `orchestration.incidents` | section |  |  | Reports of runs that broke, sent to whoever leads the team. |
 | `orchestration.incidents.enabled` | boolean | `true` |  | Whether broken runs open incidents at all. |
 | `orchestration.incidents.to` | enum | `lead` |  | Who an incident report goes to: lead, chief or none. |
+| `orchestration.stuck` | section |  |  | Noticing a stuck task the minute it is stuck. |
+| `orchestration.stuck.orphaned_minutes` | integer | `5` |  | How long an agent may be idle while it still owns an open task. |
+| `orchestration.stuck.missed_handback_minutes` | integer | `5` |  | How long a task's owner may go without starting a turn after one of its children settled. |
+| `orchestration.stuck.hung_turn_minutes` | integer | `30` |  | How long a working agent may go with nothing heard of it or its task before its turn is called hung. |
 
 ## `memories` ([config/memories.md](config/memories.md))
 

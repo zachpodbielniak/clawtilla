@@ -1546,6 +1546,19 @@ it: the root's brief, its id and its assignee), ~count~ and ~limit~
 (integers), ~agent~ (the root's assignee, for a pod's scope) and
 ~message~, the sentence ~clawt_loop_guard_tree_alert_text()~ writes.
 
+~task.stuck~ (since 0.78.0) is published once when an open task stops
+moving with nothing failing: its owner idle with it
+(=orchestration.stuck.orphaned_minutes=), a settled child's owner not
+taking a turn (=orchestration.stuck.missed_handback_minutes=), or the
+owner's turn silent with its processes off the CPU
+(=orchestration.stuck.hung_turn_minutes=).  Subject the task's id;
+details ~task~ (the same), ~agent~ (the owner), ~signal~ (=orphaned=,
+=missed_handback= or =hung_turn=), ~since~ (Unix seconds, when the
+condition began), ~child~ (a missed hand-back's settled child) and
+~message~, a sentence.  A notice.  Each is a timer per task or agent,
+armed by the events that start its condition: there is no sweep.  See
+[[file:tasks.org][tasks.org]], "Stuck tasks".
+
 ~crosstalk.pair_budget~ (since 0.34.0) is published once when two agents
 use =orchestration.pair_message_budget=, and not again until the pair's
 count has started over.  Subject the agent whose request was the last one

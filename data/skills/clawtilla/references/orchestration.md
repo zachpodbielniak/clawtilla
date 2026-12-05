@@ -185,4 +185,4 @@ Moves an existing task and its responsibility; delegation creates new work and k
 | `session.routing_mode` | `clawtilla agent set <id> session.routing_mode agent` | re-keys sessions; each conversation starts fresh once |
 | `rooms.max_chain`, `rooms.max_hops` | file or clients' Orchestration page | reload |
 
-Diagnose with `clawtilla event list` (`message.refused`, `task.tree_budget`, `crosstalk.pair_budget`, `turn.timed_out`), `clawtilla room history <room>`, `clawtilla activity`, `clawtilla task list`.
+Diagnose with `clawtilla event list` (`message.refused`, `task.tree_budget`, `crosstalk.pair_budget`, `turn.timed_out`, `task.stuck`), `clawtilla room history <room>`, `clawtilla activity`, `clawtilla task list`.

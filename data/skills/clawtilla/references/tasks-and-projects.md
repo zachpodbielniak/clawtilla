@@ -112,6 +112,24 @@ projects:
 - Waiting, not idle (0.78.0): an agent with a pending wait and no turn is `activity: waiting` on `agent.list` and the board's header/lanes, with `wait_label` and `waiting_since`. Give `clawtilla_wait_until` a `job` ("gate g39 in clawt-oxpecker") and that is what the Fleet shows instead of the label.
 - `clawtilla task board --agent A [--team T] [--window today|6h|7d] [--no-timeline] [--json]`; text = `clawt_board_render_text()` over the same JSON.
 
+## Stuck tasks (`task.stuck`, since 0.78.0)
+
+An open task nobody is moving, nothing failed. Said once per stall as the bus event `task.stuck` (subject the task; details `task`, `agent` = the owner, `signal`, `since` = Unix seconds the condition began, `child` for a hand-back, `message` = a sentence). A notice in the clients; a pod binds `on_task_stuck`. Rules: docs/tasks.org "Stuck tasks".
+
+| `signal` | When | Key (`orchestration.stuck.`) | Default |
+|---|---|---|---|
+| `orphaned` | owner `idle` while the task is pending/running with no open child | `orphaned_minutes` | 5 |
+| `missed_handback` | a child settled; owner has not started a turn since (idle or waiting; if it was mid-turn, counted from that turn's end) | `missed_handback_minutes` | 5 |
+| `hung_turn` | owner `working`, nothing heard about it or its task, and its process tree under `agents.runtime.busy_cpu_percent` over the last sixth of the budget | `hung_turn_minutes` | 30 |
+
+- 0 turns one off; fleet-wide; `clawtilla config reload` reaches it (armed timers re-armed from when their condition began).
+- No sweep: one GLib timeout per task (orphaned, hand-back) or per working agent (hung), armed when the condition starts, destroyed when it stops. Seeded once at daemon start; fed from the bus after.
+- Never stuck: an agent with a pending clawtilla wait (`waiting`); a delegator with a child still open; `blocked`/`unassigned`/`review` tasks; a child its parent's owner cancelled itself; a silent turn whose processes use the CPU (a build, a test run -- re-measured every sixth of the budget).
+- Heard (resets a hung turn): any bus event naming the agent (`agent` detail, a message's `from`, the subject of `agent.*`/`turn.*`/`wait.*`) or its task (`task` detail, subject of `task.*`). Not `agent.typing` -- libreclaw refreshes it every 25 s for as long as its process lives, so a hung turn types for ever -- nor `agent.activity`, `office.presence`, `computer.frame*`, `federation.presence/typing/roster`.
+- A hung turn is reported against the task whose room (`task:ID`) the turn is in, else an open task the agent owns; a working agent with no task is not reported. Reported only: `agents.runtime.turn_timeout_seconds` is what stops a turn.
+- A stopped agent is `idle`: work handed to an agent that is not running is orphaned after 5 minutes. That is the signal working, not noise -- start the agent, or cancel the task and hand it to somebody running.
+- Not the `stalled` state (a limit stopped it) and not the board's `quiet` (drawn when asked).
+
 ## Task CLI summary
 
 ```
@@ -154,3 +172,6 @@ clawtilla history restore <id>                              # goes through the e
 | `repo` refused | ssh/remote-podman assignee, or bad path/base; refusal quotes git |
 | project work refused `LOOP_LIMIT` | hard stop hit: raise `monthly_budget_usd` or wait for the month |
 | delegator never heard back | check `clawtilla task show --journal`; settle notice goes to the delegating room |
+| `task.stuck` `orphaned` | the owner is idle (often stopped) with the task open: `clawtilla agent start <owner>`, or `clawtilla task cancel <id>` and delegate it again |
+| `task.stuck` `missed_handback` | the owner's mailbox holds the settle notice: is the owner running, held (`agent.failover`), or over its daily cap? |
+| `task.stuck` `hung_turn` | `clawtilla activity`, then `clawtilla agent interrupt <owner>` if the CLI is wedged |

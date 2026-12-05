@@ -405,6 +405,39 @@ clawt_daemon_turn_get_busy_watch(ClawtDaemon *self)
     return self->busy_watch;
 }
 
+gboolean
+clawt_daemon_turn_tree_busy(ClawtDaemon *self, const gchar *key,
+                            const gchar *agent_id, gboolean begin)
+{
+    gint64 threshold;
+    gint percent = -1;
+    gint pid;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (self->busy_watch == NULL || key == NULL || agent_id == NULL)
+        return FALSE;
+
+    threshold = agent_runtime_int(self, agent_id, "runtime.busy_cpu_percent");
+    pid = agent_root_pid(self, agent_id);
+
+    if (threshold <= 0 || pid <= 0) {
+        clawt_busy_watch_forget(self->busy_watch, key);
+        return FALSE;
+    }
+
+    /* a baseline is a first sample: nothing to compare with, never busy */
+    if (begin)
+        clawt_busy_watch_forget(self->busy_watch, key);
+
+    clawt_busy_watch_refresh(self->busy_watch);
+
+    return clawt_busy_watch_sample(self->busy_watch, key, pid,
+                                   g_get_monotonic_time(),
+                                   (guint)MIN(threshold, (gint64)G_MAXUINT),
+                                   &percent) && !begin;
+}
+
 /*
  * Before the sweep collects the expired turns: every watched agent whose
  * process tree has used the CPU since the last sweep is working, and is

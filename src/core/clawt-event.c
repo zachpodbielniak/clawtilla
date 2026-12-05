@@ -337,6 +337,14 @@ clawt_alert_tier_for_event(ClawtEvent *event)
     if (g_strcmp0(kind, "task.tree_budget") == 0)
         return CLAWT_ALERT_NOTICE;
 
+    /*
+     * A task stuck with nothing failing (daemon-stuck.c): a notice, since
+     * the point of saying so is that nothing else will -- an orphaned task
+     * or an unread hand-back sits there quietly until somebody looks.
+     */
+    if (g_strcmp0(kind, "task.stuck") == 0)
+        return CLAWT_ALERT_NOTICE;
+
     /* Two agents out of rounds with each other: the same, for a pair. */
     if (g_strcmp0(kind, "crosstalk.pair_budget") == 0)
         return CLAWT_ALERT_NOTICE;

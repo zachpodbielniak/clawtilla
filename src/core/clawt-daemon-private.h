@@ -554,6 +554,9 @@ struct _ClawtDaemon {
     GHashTable        *idle_started;   /* agent -> gint64 unix start */
     GHashTable        *idle_stopped;   /* agents asleep until a message */
     gulong             idle_bus_handler;
+    /* Stuck tasks: the watch and what feeds it (daemon-stuck.c). */
+    ClawtStuckWatch   *stuck;
+    gulong             stuck_bus_handler;
     /* daemon-task.c: an answer from a waited-on agent ends the wait. */
     gulong             waits_bus_handler;
 
@@ -2874,6 +2877,27 @@ void clawt_daemon_turn_set_pid_func(ClawtDaemon *self,
                                     gint (*func)(ClawtDaemon *self,
                                                  const gchar *agent_id));
 ClawtBusyWatch *clawt_daemon_turn_get_busy_watch(ClawtDaemon *self);
+
+/*
+ * Whether @agent_id's process tree is using the CPU, measured under its
+ * own @key so the turn watchdog's samples are not disturbed: @begin takes
+ * a baseline and answers FALSE, then each call answers for the time since
+ * the one before, against the agent's runtime.busy_cpu_percent.  FALSE for
+ * an embedded agent, a threshold of 0 or no process.  For the hung-turn
+ * signal (daemon-stuck.c).
+ */
+gboolean clawt_daemon_turn_tree_busy(ClawtDaemon *self, const gchar *key,
+                                     const gchar *agent_id, gboolean begin);
+
+/*
+ * Stuck tasks (daemon-stuck.c): a #ClawtStuckWatch fed from the bus,
+ * seeded from the task manager and every agent's activity at setup, its
+ * budgets from orchestration.stuck.* (configure, also on a reload), and
+ * its one signal published as `task.stuck`.
+ */
+void clawt_daemon_stuck_setup(ClawtDaemon *self);
+void clawt_daemon_stuck_configure(ClawtDaemon *self);
+void clawt_daemon_stuck_teardown(ClawtDaemon *self);
 
 void clawt_daemon_turn_settle_room(ClawtDaemon *self, const gchar *agent_id,
                                    const gchar *room_id);

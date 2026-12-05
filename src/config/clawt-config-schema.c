@@ -1304,6 +1304,51 @@ static const ClawtSchemaEntry schema[] = {
   "Never the agent whose run broke, and never the agent that delegated\n"
   "the task -- it already has the settle notice.", "0.17.0" },
 
+{ "orchestration.stuck", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Noticing a stuck task the minute it is stuck.\n"
+  "\n"
+  "Three ways an open task stops moving with nothing failing, each read\n"
+  "from the agents' activity (idle, waiting, working) and the task\n"
+  "records, and each said once as a `task.stuck` event on the bus, which\n"
+  "a pod can bind as on_task_stuck. Each is a timer armed when its\n"
+  "condition starts and taken down when it stops: there is no sweep, and\n"
+  "a healthy fleet holds no timer at all. Not the `stalled` task state,\n"
+  "which is a limit stopping the work: a stuck task is still open.\n"
+  "See docs/tasks.org, \"Stuck tasks\".", "0.78.0" },
+
+{ "orchestration.stuck.orphaned_minutes", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "5", NULL,
+  "How long an agent may be idle while it still owns an open task.\n"
+  "\n"
+  "Open is pending or running, with none of it handed on: a task with a\n"
+  "child still open is waiting on that child, not orphaned. An agent with\n"
+  "a clawtilla wait pending is waiting, not idle. 0 turns the signal\n"
+  "off.", "0.78.0" },
+
+{ "orchestration.stuck.missed_handback_minutes", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "5", NULL,
+  "How long a task's owner may go without starting a turn after one of\n"
+  "its children settled.\n"
+  "\n"
+  "Counted while the owner is idle or waiting; if it was mid-turn when\n"
+  "the child settled, from the end of that turn. A child the owner\n"
+  "cancelled itself owes it nothing. 0 turns the signal off.", "0.78.0" },
+
+{ "orchestration.stuck.hung_turn_minutes", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "30", NULL,
+  "How long a working agent may go with nothing heard of it or its task\n"
+  "before its turn is called hung.\n"
+  "\n"
+  "Anything on the bus about the agent or its task counts -- a step, a\n"
+  "message, a progress note, a wait -- except the typing keep-alive and\n"
+  "the presence and frame events derived from it. Before saying so the\n"
+  "agent's process tree is measured over the last sixth of this, against\n"
+  "agents.runtime.busy_cpu_percent: one using the CPU (a long build, a\n"
+  "test run) is not hung, and is measured again every sixth until it\n"
+  "says something or goes still. Only reported. Nothing is stopped:\n"
+  "agents.runtime.turn_timeout_seconds is the limit that stops a turn.\n"
+  "0 turns the signal off.", "0.78.0" },
+
 { "memories", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "What an agent remembers between conversations.\n"
   "\n"

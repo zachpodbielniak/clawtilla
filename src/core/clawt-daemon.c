@@ -6114,6 +6114,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_handoff_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
     clawt_daemon_media_teardown(self);
@@ -7482,6 +7483,9 @@ configure_limits(ClawtDaemon *self)
      * lets start call this before the objects exist.
      */
     clawt_daemon_turn_configure(self);
+
+    /* orchestration.stuck.*, likewise a no-op before its setup */
+    clawt_daemon_stuck_configure(self);
 }
 
 /*
@@ -8558,6 +8562,13 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_wait_setup(self);
 
     /*
+     * Stuck tasks, after the waits (an agent's activity counts them) and
+     * the tasks, which it seeds from; it arms timers, so after start can
+     * no longer refuse.
+     */
+    clawt_daemon_stuck_setup(self);
+
+    /*
      * After the trigger listener, whose Grok routes it answers, and after
      * the tools exist, whose clawtilla_grok_* it supplies.
      */
@@ -8762,6 +8773,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_handoff_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
     clawt_daemon_media_teardown(self);
