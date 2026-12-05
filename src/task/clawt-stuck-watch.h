@@ -24,7 +24,7 @@
  * None of them is a sweep.  Each is one GLib timeout source per task (the
  * first two) or per agent (the third), armed when its condition starts
  * and taken down the moment it stops, so a healthy fleet holds no timer
- * at all and a busy one costs a timestamp per event.  A timer fires once
+ * but one per working agent, and an event costs a timestamp.  A timer fires once
  * per stall: it is armed again only when the condition has cleared and
  * started over -- or, for a hung turn, when the next event about it
  * shows it was not hung after all.
@@ -61,7 +61,7 @@ G_BEGIN_DECLS
  * @CLAWT_STUCK_HUNG_TURN: the owner is working, nothing has been heard
  *   for the budget, and its processes are not using the CPU
  *
- * Which of the three ways a task is stuck (since 0.78.0).  Spelled on
+ * Which of the three ways a task is stuck (since 0.82.0).  Spelled on
  * the wire by clawt_stuck_signal_nick().
  */
 typedef enum {

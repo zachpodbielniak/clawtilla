@@ -18,10 +18,13 @@
  *     the task a hung turn is reported against;
  *   - everything else about an agent or a task is something heard.
  *
- * Seeded once at setup from the task manager and every agent's activity,
- * so a restarted daemon picks up where the last one was; nothing after
- * that reads the whole fleet, and nothing runs on a clock but the watch's
- * own per-task and per-agent timers.
+ * Seeded once at setup from the task manager and every agent's activity;
+ * nothing after that reads the whole fleet, and nothing runs on a clock
+ * but the watch's own per-task and per-agent timers.  What the watch has
+ * reported is memory only: a restarted daemon starts every clock over
+ * from the seed, so a stall it had reported may be reported again a
+ * budget later, and a hand-back owed by a child that settled before the
+ * restart is seen as the parent's owner being orphaned instead.
  */
 
 #include "clawtilla.h"
@@ -103,6 +106,28 @@ feed_task(ClawtDaemon *self, ClawtTask *task)
                                   hands_back);
 }
 
+/*
+ * Drops @agent_id's hung-turn CPU baseline from the shared busy watch.
+ *
+ * The baseline is kept under "stuck:<agent>", which the turn code's own
+ * cleanup (it forgets the bare agent id) never reaches.  Without this an
+ * agent that is removed -- an ephemeral one, made and dropped all day --
+ * leaves its entry behind for the life of the daemon.  Called when the
+ * agent stops working and when it is removed; the next measurement then
+ * starts from a fresh first sample, which is what a new turn wants.
+ */
+static void
+forget_cpu_baseline(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autofree gchar *key = NULL;
+
+    if (self->busy_watch == NULL || agent_id == NULL)
+        return;
+
+    key = g_strconcat(CPU_KEY_PREFIX, agent_id, NULL);
+    clawt_busy_watch_forget(self->busy_watch, key);
+}
+
 static void
 on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
@@ -127,9 +152,14 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
         const gchar *nick = clawt_event_get_detail(event, "activity");
 
         if (subject != NULL &&
-            clawt_enum_from_nick(CLAWT_TYPE_AGENT_ACTIVITY, nick, &value))
+            clawt_enum_from_nick(CLAWT_TYPE_AGENT_ACTIVITY, nick, &value)) {
             clawt_stuck_watch_set_activity(self->stuck, subject,
                                            (ClawtAgentActivity)value);
+
+            /* Out of its turn: no hung-turn measurement left to keep. */
+            if ((ClawtAgentActivity)value != CLAWT_AGENT_ACTIVITY_WORKING)
+                forget_cpu_baseline(self, subject);
+        }
         return;
     }
 
@@ -151,6 +181,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
     if (g_strcmp0(what, "agent.removed") == 0) {
         clawt_stuck_watch_forget_agent(self->stuck, subject);
+        forget_cpu_baseline(self, subject);
         return;
     }
 

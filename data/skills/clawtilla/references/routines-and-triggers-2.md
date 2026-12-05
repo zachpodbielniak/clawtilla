@@ -35,7 +35,7 @@ Names are `on_*` (the DSL cannot parse dots). Every event carries `timestamp` (m
 | `on_agent_typing` | `typing` (`"true"`/`"false"`), `peer`, `room` |
 | `on_message` | `id`, `from`, `to`, `body`, `task` (subject = room) |
 | `on_task_changed` | `state`, `agent` (assignee); fires for **every** state -- guard on `completed` |
-| `on_task_stuck` | `task`, `agent` (owner), `signal` (`orphaned`, `missed_handback`, `hung_turn`), `since`, `child`, `message`; once per stall (since 0.78.0, see [tasks-and-projects.md](tasks-and-projects.md)) |
+| `on_task_stuck` | `task`, `agent` (owner), `signal` (`orphaned`, `missed_handback`, `hung_turn`), `since`, `child`, `message`; once per stall (since 0.82.0, see [tasks-and-projects.md](tasks-and-projects.md)) |
 | `on_routine_ran` / `on_routine_changed` | -- (subject = routine id) |
 | `on_routine_turned_off` | `agent`, `failures`, `error` |
 | `on_integration_changed` | -- (subject = instance) |

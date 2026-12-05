@@ -299,7 +299,6 @@ task_evaluate(TaskRec *rec)
             if (rec->mode != CLAWT_STUCK_MISSED_HANDBACK) {
                 task_clear(rec);
                 rec->mode = CLAWT_STUCK_MISSED_HANDBACK;
-                rec->since_mono = g_get_monotonic_time();
                 /*
                  * The clock from now -- the settle, or the end of the turn
                  * that was running then -- and the report from the settle.
@@ -486,7 +485,8 @@ on_turn_timer(gpointer data)
      * Silent for the budget but working the CPU -- a long build, a test
      * suite.  Not hung; measured again a window later, from here.
      */
-    if (self->cpu(rec->id, FALSE, self->cpu_data)) {
+    /* The CPU hook may have been taken away mid-measurement. */
+    if (self->cpu != NULL && self->cpu(rec->id, FALSE, self->cpu_data)) {
         timer_arm(self, &rec->timer, window, on_turn_timer, rec);
         return G_SOURCE_REMOVE;
     }

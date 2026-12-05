@@ -744,7 +744,9 @@ from the agents' activity (idle, waiting, working) and the task
 records, and each said once as a `task.stuck` event on the bus, which
 a pod can bind as on_task_stuck. Each is a timer armed when its
 condition starts and taken down when it stops: there is no sweep, and
-a healthy fleet holds no timer at all. Not the `stalled` task state,
+a healthy fleet holds no timer except one per working agent. A
+restarted daemon starts every clock over, so a stall it had already
+reported may be reported again. Not the `stalled` task state,
 which is a limit stopping the work: a stuck task is still open.
 See docs/tasks.org, "Stuck tasks".
 
@@ -752,7 +754,7 @@ See docs/tasks.org, "Stuck tasks".
 
 - Type: integer
 - Default: `5`
-- Since: 0.78.0
+- Since: 0.82.0
 
 How long an agent may be idle while it still owns an open task.
 
@@ -765,7 +767,7 @@ off.
 
 - Type: integer
 - Default: `5`
-- Since: 0.78.0
+- Since: 0.82.0
 
 How long a task's owner may go without starting a turn after one of
 its children settled.
@@ -778,7 +780,7 @@ cancelled itself owes it nothing. 0 turns the signal off.
 
 - Type: integer
 - Default: `30`
-- Since: 0.78.0
+- Since: 0.82.0
 
 How long a working agent may go with nothing heard of it or its task
 before its turn is called hung.

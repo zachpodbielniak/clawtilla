@@ -1546,7 +1546,7 @@ it: the root's brief, its id and its assignee), ~count~ and ~limit~
 (integers), ~agent~ (the root's assignee, for a pod's scope) and
 ~message~, the sentence ~clawt_loop_guard_tree_alert_text()~ writes.
 
-~task.stuck~ (since 0.78.0) is published once when an open task stops
+~task.stuck~ (since 0.82.0) is published once when an open task stops
 moving with nothing failing: its owner idle with it
 (=orchestration.stuck.orphaned_minutes=), a settled child's owner not
 taking a turn (=orchestration.stuck.missed_handback_minutes=), or the

@@ -101,7 +101,7 @@ event name, and every event podomation ships is named that way.
 | ~on_agent_typing~ | A turn began or ended | ~typing~, ~peer~, ~room~ |
 | ~on_message~ | A message was routed | ~id~, ~from~, ~to~, ~body~, ~task~ |
 | ~on_task_changed~ | A delegated task changed state | ~state~, ~agent~ |
-| ~on_task_stuck~ | An open task stopped moving with nothing failing: its owner idle with it, a child's hand-back not taken, or a hung turn (since 0.78.0; see [[file:tasks.org][tasks.org]], "Stuck tasks") | ~agent~, ~task~, ~signal~ (=orphaned=, =missed_handback=, =hung_turn=), ~since~, ~child~, ~message~ |
+| ~on_task_stuck~ | An open task stopped moving with nothing failing: its owner idle with it, a child's hand-back not taken, or a hung turn (since 0.82.0; see [[file:tasks.org][tasks.org]], "Stuck tasks") | ~agent~, ~task~, ~signal~ (=orphaned=, =missed_handback=, =hung_turn=), ~since~, ~child~, ~message~ |
 | ~on_wait_changed~ | One of an agent's waits held, expired, was cancelled or ended | ~agent~, ~wait~, ~state~ |
 | ~on_decision_settled~ | A decision was answered, dismissed or took its default | ~agent~, ~decision~, ~how~, ~room~, ~answer~, ~via~ |
 | ~on_incident_opened~ | A run failed in a way that opened an incident | ~agent~, ~kind~, ~room~, ~team~, ~task~, ~routine~, ~recipient~, ~occurrences~ |

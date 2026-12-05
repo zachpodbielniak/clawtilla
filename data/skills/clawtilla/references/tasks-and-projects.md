@@ -112,9 +112,9 @@ projects:
 - Waiting, not idle (0.78.0): an agent with a pending wait and no turn is `activity: waiting` on `agent.list` and the board's header/lanes, with `wait_label` and `waiting_since`. Give `clawtilla_wait_until` a `job` ("gate g39 in clawt-oxpecker") and that is what the Fleet shows instead of the label.
 - `clawtilla task board --agent A [--team T] [--window today|6h|7d] [--no-timeline] [--json]`; text = `clawt_board_render_text()` over the same JSON.
 
-## Stuck tasks (`task.stuck`, since 0.78.0)
+## Stuck tasks (`task.stuck`, since 0.82.0)
 
-An open task nobody is moving, nothing failed. Said once per stall as the bus event `task.stuck` (subject the task; details `task`, `agent` = the owner, `signal`, `since` = Unix seconds the condition began, `child` for a hand-back, `message` = a sentence). A notice in the clients; a pod binds `on_task_stuck`. Rules: docs/tasks.org "Stuck tasks".
+An open task nobody is moving, nothing failed. Said once per stall as the bus event `task.stuck` (subject the task; details `task`, `agent` = the owner, `signal`, `since` = Unix seconds the condition began, `child` for a hand-back, `message` = a sentence). A notice in the clients; a pod binds `on_task_stuck`. A daemon restart starts the clocks over and may repeat a report. Rules: docs/tasks.org "Stuck tasks".
 
 | `signal` | When | Key (`orchestration.stuck.`) | Default |
 |---|---|---|---|

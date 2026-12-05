@@ -1338,9 +1338,11 @@ static const ClawtSchemaEntry schema[] = {
   "records, and each said once as a `task.stuck` event on the bus, which\n"
   "a pod can bind as on_task_stuck. Each is a timer armed when its\n"
   "condition starts and taken down when it stops: there is no sweep, and\n"
-  "a healthy fleet holds no timer at all. Not the `stalled` task state,\n"
+  "a healthy fleet holds no timer except one per working agent. A\n"
+  "restarted daemon starts every clock over, so a stall it had already\n"
+  "reported may be reported again. Not the `stalled` task state,\n"
   "which is a limit stopping the work: a stuck task is still open.\n"
-  "See docs/tasks.org, \"Stuck tasks\".", "0.78.0" },
+  "See docs/tasks.org, \"Stuck tasks\".", "0.82.0" },
 
 { "orchestration.stuck.orphaned_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "5", NULL,
@@ -1349,7 +1351,7 @@ static const ClawtSchemaEntry schema[] = {
   "Open is pending or running, with none of it handed on: a task with a\n"
   "child still open is waiting on that child, not orphaned. An agent with\n"
   "a clawtilla wait pending is waiting, not idle. 0 turns the signal\n"
-  "off.", "0.78.0" },
+  "off.", "0.82.0" },
 
 { "orchestration.stuck.missed_handback_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "5", NULL,
@@ -1358,7 +1360,7 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Counted while the owner is idle or waiting; if it was mid-turn when\n"
   "the child settled, from the end of that turn. A child the owner\n"
-  "cancelled itself owes it nothing. 0 turns the signal off.", "0.78.0" },
+  "cancelled itself owes it nothing. 0 turns the signal off.", "0.82.0" },
 
 { "orchestration.stuck.hung_turn_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "30", NULL,
@@ -1373,7 +1375,7 @@ static const ClawtSchemaEntry schema[] = {
   "test run) is not hung, and is measured again every sixth until it\n"
   "says something or goes still. Only reported. Nothing is stopped:\n"
   "agents.runtime.turn_timeout_seconds is the limit that stops a turn.\n"
-  "0 turns the signal off.", "0.78.0" },
+  "0 turns the signal off.", "0.82.0" },
 
 { "memories", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "What an agent remembers between conversations.\n"
