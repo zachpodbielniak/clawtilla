@@ -125,6 +125,16 @@ Two agents told to "work in ~/src/proj" work on top of each other, and nobody ca
 - *Clean-up.* Hourly, every agent's =tasks/= directory: a checkout whose task finished more than ~orchestration.checkout_keep_days~ (default 14) ago is removed as above, unless it is dirty.  A directory whose task is unknown is left alone -- there is no record of which repository to give its branch back to.
 - *On the wire.* A task object carries ~checkout~: ~repo~, ~path~, ~branch~, ~base~, ~mode~ and ~present~.
 
+** Provenance in a checkout: trailers and identity (since 0.82.0)
+
+Every commit an agent makes in its checkout says who made it and for what, so =clawtilla why= (docs/provenance.org) can walk back from a line to the request.  Set up when the checkout is opened (=clawt_provenance_install()=), in the checkout's own configuration only:
+
+- *Identity.*  ~user.name~ is the assignee's id and ~user.email~ is ~checkout.author_email~ with ={agent}= replaced (default ={agent}@clawtilla.invalid=), so =git log --author=kudu= finds its work.
+- *Trailers.*  =core.hooksPath= names =<git dir>/clawtilla/hooks=, whose =prepare-commit-msg= appends =Clawtilla-Task=, =Clawtilla-Agent=, =Clawtilla-Turn= and =Clawtilla-Request= from =<git dir>/clawtilla/provenance=.  The daemon rewrites that file at every turn's start, so the trailers name the turn that made the commit.  An =--amend= or a squash keeps the trailers already in the message and adds the new turn's beside them (=addIfDifferent=); =--no-verify= skips =commit-msg= and not this hook.  Every other client hook in that directory is a shim that runs the repository's own hook of the same name, so the operator's =pre-commit= still runs.
+- *The operator's repository is not touched.*  A worktree's keys go in its per-worktree configuration (=git config --worktree=); git reads that only with =extensions.worktreeConfig= set in the shared configuration, which is set once when missing and left set -- the one write outside the checkout, and not a hook or an identity.  A clone keeps everything in the clone, with a relative hooks path, so a container or VM finds the hook at the same place as the host.  The files are under the git directory, not the work tree, so =git add -A= cannot commit them.
+- *A failure to install* is a warning and the checkout is kept: the commits then carry no trailers, and =why= says so rather than guessing.  A checkout made before 0.82.0 has no hook; its commits are found by branch while the branch exists.
+- *The task's request.*  A task carries ~request_message~ (since 0.82.0): the room message that asked for it -- the message the delegating turn was answering (=clawtilla_delegate=), or the operator's own message that handed it over (~task.create~).  And the journal entry that moves a task to =running= names the turn (=running in turn <id>=); a later turn on a task already running adds a =turn <id>= row.
+
 * Projects: what work is for, and what it may spend (since 0.40.0)
 
 A *project* (~projects:~) is a piece of work the fleet is pointed at: what it is for (~goal~), where it lives (~directory~, a host path), who reviews its work (~review_by~), who works in it (~agents~), and what it may spend in a calendar month (~monthly_budget_usd~, ~budget_warn_percent~, ~budget_hard_stop~).  Optional: a fleet with none works exactly as before.

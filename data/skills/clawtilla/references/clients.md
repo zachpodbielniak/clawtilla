@@ -117,6 +117,7 @@ Same protocol on the unix socket (`daemon.socket`, default `$XDG_RUNTIME_DIR/cla
 | `room.list`, `room.history`, `room.steps`, `room.read` | rooms and transcripts |
 | `task.list`, `decision.list`, `decision.answer`, `activity.list`, `notice.list`, `mailbox.list` | work in flight |
 | `task.board` (`agent` or `team`, `window`, `timeline`) | one agent's work by column: `header`, seven `columns` of cards with worker `chips`, `lanes`, `totals` (0.78.0; CLI `clawtilla task board --agent A [--json]`; GTK and lrg Tasks views List / Board / Timeline, plus an Agent-page status card that opens Board filtered to that agent; rows in `clients/lrg/lrg-board-model.c`) |
+| `provenance.why` (`path`, `line`, `line_end`, `repo` or `task`, `blame`), `provenance.steps` (`turn`, `task` or `rehearsal_id`) | from a line to the request: `answers` of `hops` (`task`, `agent`, `step`, `asked_by`, `request`, `cost`) with `checks`; the ledger's rows (0.82.0; CLI `clawtilla why`; the *Why?* view on a task's Changes in GTK, web and lrg; refused on the agent socket -- agents use `clawtilla_why`) |
 | `config.show`, `config.render` (`agent`), `config.validate` | YAML text, validation |
 | `event.list`, `sentinel.scan`, `sentinel.report` | history and issues |
 

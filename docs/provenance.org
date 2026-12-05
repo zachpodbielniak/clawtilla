@@ -1,0 +1,98 @@
+#+title: Provenance -- from a line of code to the request
+#+description: clawtilla why, commit trailers, the provenance ledger and their limits (VENTURE #149)
+
+* What it answers
+
+#+begin_example
+$ clawtilla why src/foo.c:212
+src/foo.c:212  a1b2c3d  "fix(foo): bound the read"
+  task     task-01m8...  "Bound the IPC frame read"   (completed, reviewed by mongoose)
+  agent    kudu  model sonnet, turn turn-01m8...  2026-12-03 14:02
+  step     Edit /…/tasks/01m8…/src/foo.c (turn step 7 of 12)  2026-12-03 14:01
+  asked by sandcat in dm:operator:sandcat -> parent task-01m7... "Harden IPC"
+  request  user in dm:sandcat:user, 2026-12-03 13:40:
+           "the frame cap is checked after the read -- fix it where the buffer grows"
+  cost     $0.42 (this task), $1.90 (tree), as spent since the daemon started
+#+end_example
+
+Any line an agent wrote answers "who, in which turn, asked by whom, saying what" in one command, and a reviewer can read the request beside the diff and judge the code against what was asked rather than what was guessed.  Since 0.82.0.
+
+The chain is four records joined:
+
+1. *git* -- =git blame -w -M -C= to the commit (whitespace rewrites, moves and copies, including a merge that rewrote a line, are followed back to the commit that wrote it).
+2. *The commit's trailers* -- =Clawtilla-Task=, =Clawtilla-Agent=, =Clawtilla-Turn=, =Clawtilla-Request= -- or, for a commit with none, the =clawtilla/<id>= branch that contains it.
+3. *The provenance ledger* -- =<state_dir>/provenance.db=, one row per step a turn took that can change something -- narrowed to the commit's turn and the file, and the nearest file step before the commit is "the step".
+4. *The task tree* -- the task, its parents up to the root, each one's =request_message=, and the room that message is in.
+
+* Where it runs
+
+- *CLI*: =clawtilla why <file>[:<line>[-<line>]] [--json] [--tree]=.  git runs in the CLI on the file as this machine has it (the fast path for a local repository, and the only one when the daemon is on another machine that cannot see it) and the blame goes to the daemon with ~provenance.why~, which joins it.  With the daemon unreachable it prints what the commit itself says and says that is all.  =--json= is the reply; =--tree= prints every task in the delegation chain, not only who asked directly and the root's request.  With no line, the whole file (at most 2000 lines).
+- *IPC*: ~provenance.why~ and ~provenance.steps~ (docs/ipc-protocol.org, "provenance.*"), the member names every client reads.
+- *Clients*: a *Why?* view on a task's diff in GTK, the web client and the libregnum client: pick a line of the diff, and the chain is shown with each hop linking to its task, the room at that message, and the agent.
+- *Agent tool*: =clawtilla_why= (READ), for a reviewer or an agent chasing a regression.  It withholds the *text* of a request made in a room the asking agent is not a member of, naming the room and the time instead; the agent socket refuses =provenance.*= outright, because an answer quotes requests from any conversation.
+- *cmacs*: an =M-x clawtilla-why= that runs the CLI with =--json= on the line at point and renders the chain in an org buffer belongs in the cmacs repository, not here.  It is not written yet.
+
+* Writing it: the checkout
+
+When a task's checkout is opened (docs/tasks.org, "Provenance in a checkout"), =clawt_provenance_install()= sets it up, touching nothing but the checkout's own configuration and git directory:
+
+- =core.hooksPath= names =<git dir>/clawtilla/hooks=, holding a =prepare-commit-msg= that appends the four trailers from =<git dir>/clawtilla/provenance=, and a shim for every other client hook that runs the repository's own one when there is one -- so the operator's =pre-commit= still runs in the checkout.
+- ~user.name~ is the agent's id and ~user.email~ is =checkout.author_email= (default ={agent}@clawtilla.invalid=), so =git log --author= finds an agent's work too.
+
+A *worktree* shares the repository's configuration, so its keys go in its per-worktree file (=git config --worktree=), which git reads only when =extensions.worktreeConfig= is set in the shared configuration.  That one key is set when missing and left set; it is the only write clawtilla makes outside a checkout, and it changes no hook and no identity.  A *clone* (container, VM, bwrap agents) keeps everything in the clone, with a relative hooks path, so the hook is found at the same place inside the guest as on the host.  The files live under the git directory rather than the work tree so a =git add -A= can never commit them.
+
+At every turn's rising edge on a task with a checkout, the daemon rewrites the turn file with the task, the agent, the turn and the request (the task's =request_message=, or for a task made before 0.82.0 the turn's own message).  So the hook stamps the turn that made the commit.
+
+*Amend and squash keep the trailers*: the hook runs on every commit (=prepare-commit-msg= is not skipped by =--no-verify=) with =git interpret-trailers --if-exists addIfDifferent=, so an amend in a later turn keeps the message's trailers and adds the new turn's beside them, and a squash made with =reset --soft= and a fresh commit carries the turn that made it.  A commit shaped by two turns names both, and =why= follows the last and says so.
+
+* The ledger
+
+=<state_dir>/provenance.db=, table =steps(turn, agent, task, room, at, tool, class, path, detail, rehearsal_id)=, one row per step:
+
+| Class | From | Path | Detail |
+|-------+------+------+--------|
+| =file= | a streamed ~turn.step~ of Write, Edit, MultiEdit, NotebookEdit (any MCP prefix, any case) | the tool's =file_path= as the runtime previewed it | the same |
+| =file_failed= | the runtime's failure step for one of those | none: the runtime sends no arguments with a failure | none |
+| =shell= | a streamed Bash step | *none* | the command (its first line, 160 characters) |
+| =exec= | ~computer.exec~ on the bus: the agent's =clawtilla_computer_exec=, or a client's own (=by=: =user=, in no turn) | none | =exit N: command= |
+| =clawtilla= | every =clawtilla_*= tool call as ~tool.rpc~ served it, before the permission check | none | the first telling argument |
+
+Reading, searching and thinking change nothing and are not kept.
+
+*Off the agent's path.*  =clawt_provenance_record()= copies the row into a queue and returns; a thread of the ledger's own writes queued rows in one transaction per batch (every 2 seconds, or at 256 rows) on a connection of its own, in WAL so reads are never blocked.  A read sees queued rows as well as written ones.  A slow disk therefore never stretches a turn: =/provenance/ledger/never-blocks-the-loop= makes the disk take 400 ms a batch and proves an unrelated 10 ms timer on the recording loop keeps firing.
+
+*No secret reaches it.*  Every detail passes through =clawt_redact_secrets()= when it is recorded -- before the queue, so not even memory holds a raw one -- and is clipped to 512 characters.  A tool whose name names a secret (=clawtilla_browser_fill_secret=, =clawtilla_secret_ref=) records its name and *no* detail: what it carries is a one-shot reference or worse.  An argument whose name says password, token, secret, credential or passphrase is never chosen as a detail.  Redaction is best effort (an opaque token on its own has no shape to recognise), which is why the shell's preview is one line of 160 characters and nothing more.
+
+*Retention*: =provenance.keep_days= (default 365), pruned at start and hourly on the writer thread.
+
+** For rehearsals (#148)
+
+The ledger is the one step store: a rehearsal records into the same table with =rehearsal_id= set and no schema change.
+
+- =clawt_provenance_record(ledger, step)= with a =ClawtProvenanceStep= (=clawt_provenance_step_new(class)=, then its plain fields: =turn=, =agent=, =task=, =room=, =at= in microseconds, =tool=, =step_class= -- one of the classes above or the rehearsal's own, e.g. =would_send= -- =path=, =detail=, =rehearsal_id=).  The ledger redacts and clips the detail and queues it.
+- =clawt_provenance_steps_for_rehearsal(ledger, id, &error)= reads them back oldest first; =provenance.steps {rehearsal_id}= is the same over IPC.
+- =clawt_provenance_flush()= waits until everything recorded is on disk (shutdown and tests only).
+
+The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the file would not open.
+
+* Resolution, and the answers that are not confident
+
+=why= resolves in this order: =git blame=; the commit's trailers; with none, the =clawtilla/<id>= branch that contains the commit -- but only one whose task's base is *not* an ancestor of the commit, since a branch also contains everything it started from; with neither, "not written in a clawtilla checkout".  It never guesses:
+
+- *A line no agent wrote* says so (=verdict= =not_agent=), and adds that a task whose branch was deleted would look the same.
+- *An agent's commit whose branch is gone and that has no trailers* (anything committed before 0.82.0, or with the hook bypassed) is recognised by its author address -- anything ending in what follows ={agent}= in =checkout.author_email= -- and answered =unknown=: an agent wrote it, and the task, turn and request cannot be seen.
+- *Several* =clawtilla/= branches containing a commit with no trailers: =unknown=, listing them.
+- *A task the daemon no longer knows* (pruned after =orchestration.task_retention_days=, or another fleet's): only what the commit says.
+- *Not committed yet*: =uncommitted=.
+- *A trailer is never trusted alone.*  When the ledger says the commit's turn worked on another task, or was another agent's, the answer carries a =checks= entry saying so.
+- *Bash.*  A shell can change any file and the ledger records its command, not what it touched.  When no file step of the turn names the file but the turn ran a shell, the step hop says "changed in a turn that ran a shell" and quotes the last command before the commit, rather than naming a step.
+- *The ledger's own gaps*: a turn with no rows (older than =provenance.keep_days=, or before 0.82.0) is a =checks= entry, and so is a turn with rows none of which edits the file.
+- *Cost* is what the loop guard has seen spent since the daemon started; it is not stored, so a daemon restart forgets it.
+
+* Turn ids
+
+A turn's id (=turn-<sortable>=) is minted by =clawt_agent_begin_turn()= and lives on the turn's record (=clawt_agent_get_turn_id_in()=).  It is written on the task journal entry that moves the task to =running= (=running in turn <id>=), or a =turn <id>= row for a later turn of a task already running; on ~turn.cost~; on every ledger row; and in the commit's =Clawtilla-Turn=.  The mailbox's own turn records are deleted when a turn closes; the turn id is what outlives them.
+
+* The request message
+
+=clawtilla_delegate= stores the id of the room message the delegating turn was answering as the task's =request_message=, beside =origin= and =room=; a task the operator made from a client stores the operator's message that handed it over.  It is a task field, stored through =clawt_task_to_json()= like every other.  =why= quotes the highest =request_message= in the chain (clipped to 600 characters), from the room that holds it; a room that no longer holds it is said to.

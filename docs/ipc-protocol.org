@@ -1348,6 +1348,66 @@ Errors: neither ~agent~ nor ~team~, a ~team~ with no lead and no ~agent~, or a b
 
 *~phase~ on the agent tools.*  ~clawtilla_task_progress~ and ~clawtilla_task_complete~ take an optional ~phase~ (since 0.78.0): ~planning~, ~delegated~, ~reviewing~, ~gating~, ~landing~ or ~blocked~.  Anything else refuses the call with the six listed and records nothing.  It rides the existing ~tool.rpc~ path; no agent-side verb was added.  A task object in ~task.list~ and ~task.show~ is unchanged; the phase is read from ~task.board~.
 
+*** provenance.* (since 0.82.0)
+:PROPERTIES:
+:CUSTOM_ID: provenance
+:END:
+
+From a line of code back to the request that caused it (VENTURE #149; docs/provenance.org says how it is put together).  The member names below are the contract: the CLI's text, ~--json~, and the GTK, web and libregnum *Why?* views read exactly these, and =clawt_provenance_render_text()= is the one renderer of the text.
+
+**** provenance.why
+
+Answered later (deferred): git runs on a worker.
+
+*Request.*  ~path~ (required): the file, absolute on the daemon's machine, or relative to ~repo~ or to ~task~'s checkout.  ~line~ (required, from 1) and ~line_end~ (optional, the last line of a range; at most 2000 lines).  ~repo~: a directory inside the repository.  ~task~: a task whose checkout the path is in -- the checkout as it stands, or once it has been removed its branch in the repository (the answer then has ~rev~).  ~blame~ (optional): a =clawt_provenance_blame()= object the client made itself, which the daemon joins instead of running git -- the CLI's fast path, and how a CLI reaches a daemon on another machine that cannot see the file.  Refused (=INVALID_ARGUMENT=) for a path outside a git repository or outside ~repo~, and for a relative path with neither ~repo~ nor ~task~; =NOT_FOUND= for a ~task~ with no checkout.
+
+*Reply.*
+
+| Member | Type | What |
+|--------+------+------|
+| ~repo~ | string | the repository's top directory |
+| ~path~ | string | the file, relative to ~repo~ |
+| ~line~, ~line_end~ | int | the lines asked about |
+| ~rev~ | string, optional | the revision read, when not the work tree |
+| ~answers~ | array | one per commit the lines come from, in the order of the first line each answers |
+
+*An answer:*
+
+| Member | Type | What |
+|--------+------+------|
+| ~lines~ | array of int | the lines it answers for |
+| ~verdict~ | string | ~agent~ (a task is named), ~not_agent~ (nothing ties the commit to a clawtilla checkout), ~unknown~ (an agent's by its identity or several branches, but the task cannot be named), ~uncommitted~ |
+| ~said~ | string, optional | one plain sentence when the verdict is not a plain ~agent~ |
+| ~commit~ | object, absent when uncommitted | ~sha~, ~short~, ~summary~, ~author~, ~email~, ~at~ (author time), ~committed_at~ |
+| ~source~ | string | ~trailers~, ~branch~ (no trailers; the one ~clawtilla/<id>~ branch that contains the commit and did not start from it), ~none~ |
+| ~trailers~ | object | the last ~task~, ~agent~, ~turn~ and ~request~ the commit's trailers name, each optional |
+| ~hops~ | array | the chain, in this order |
+| ~checks~ | array of string | disagreements between the trailers and the ledger, and what could not be seen |
+
+*A hop* always has ~kind~, ~label~ (what the text view prints before it) and ~text~ (one line, or a line and the quoted request); the link members a client turns into links are ~task~, ~room~ (with ~message~ for the message in it) and ~agent~.  By ~kind~:
+
+| ~kind~ | Members besides ~kind~, ~label~, ~text~ |
+|--------+------|
+| ~task~ | ~task~, ~title~, ~state~, ~reviewer~, ~agent~ (the assignee), ~room~ (where the work happens) |
+| ~agent~ | ~agent~, ~model~, ~model_from~ (~task~, or ~configured now~ when the task did not pin one), ~turn~, ~at~ |
+| ~step~ | ~tool~, ~path~, ~class~ (a ledger class), ~turn~, ~agent~, ~room~, ~at~, and for a file step ~index~ and ~count~ (its place among the turn's rows); ~shell_only~ (=true=) when no file step names the file and the turn ran a shell |
+| ~asked_by~ | ~agent~ (who delegated), ~room~, ~message~, ~task~ (the task at this depth), ~parent~, ~depth~ (1 is the direct delegator; the text view prints deeper ones only with ~--tree~) |
+| ~request~ | ~room~, ~message~, ~task~ (the highest task in the chain that recorded one), ~sender~, ~at~, ~body~ (the message, clipped to 600 characters; absent when withheld or no longer held) |
+| ~cost~ | ~task_usd~ and ~tree_usd~ (doubles: spend the daemon has seen since it started, on this task's subtree and on the root's), ~task~, ~root~ |
+
+The daemon's answer when the daemon itself cannot be reached is the CLI's, not this frame: it prints the commit and its trailers (hops of ~kind~ =trailer=) and says so.
+
+**** provenance.steps
+
+*Request.*  One of ~turn~, ~task~ or ~rehearsal_id~.  *Reply.*  ~steps~: the ledger's rows, oldest first, including rows still queued for the writer.  A row: ~id~, ~turn~, ~agent~, ~task~, ~room~, ~at~ (Unix seconds), ~at_us~, ~tool~, ~class~ (~file~, ~file_failed~, ~shell~, ~exec~, ~clawtilla~, or a rehearsal's own), ~path~ (file steps only), ~detail~ (redacted), ~rehearsal_id~; a member that is not set is absent.  =NOT_FOUND= when the daemon has no ledger.
+
+**** What else changed
+
+- A task object (~task.list~, ~task.show~, ~task.changed~'s re-read) carries ~request_message~: the room message id that asked for it, in its ~room~.
+- ~turn.cost~ carries ~turn~ beside ~task~: the turn the spend was drained on.
+- ~computer.exec~ from a client's own ~computer.exec~ carries ~by~ = =user=, so it is put in no agent's turn.
+- On the agent socket, ~provenance.why~ and ~provenance.steps~ are refused: an answer quotes requests from any conversation.  An agent asks through ~clawtilla_why~, which withholds the text of a request made in a room the agent is not in.
+
 *** incident.*
 
 ~incident.list~ answers ~enabled~ (a JSON boolean, =orchestration.incidents.enabled=), ~to~ (=orchestration.incidents.to=, a nickname a client offers by walking =clawt_incident_recipient_count()= / =clawt_incident_recipient_nth()=) and ~incidents~, newest first: the open ones, or every one the daemon still holds with ~all: true~.  Each has ~id~, ~kind~ (~failed~, ~stalled~, ~unstartable~ or ~routine-failed~) and ~kind_label~ (=clawt_incident_kind_label()=), ~agent~, ~team~, ~room~ (its incidents room), ~run_room~, ~task~, ~routine~, ~reason~, ~log_lines~ (an array), ~recipient~ (absent when nobody was given it), ~note~ (why not), ~retried_by~, ~occurrences~, ~retries~, ~opened_at~, ~updated_at~ and ~delivered_at~ (microseconds; 0 for never), and three JSON booleans: ~queued~ (waiting for its recipient's turn to end, or for the router), ~resolved~, and ~retryable~ -- whether ~task.retry~ would be accepted now, decided by the daemon so no client guesses from state names.
