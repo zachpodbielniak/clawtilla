@@ -6121,6 +6121,7 @@ refresh(ClawtLrgApp *app)
         /* --open named a peer conversation of the agent already shown */
         g_free(chat.conversation);
         chat.conversation = g_steal_pointer(&chat.open_peer);
+        clear_named_session();
         load_history(app);
     } else if (key != NULL && chat.room == NULL &&
                chat.history_inflight == 0) {
