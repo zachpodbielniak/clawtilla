@@ -75,12 +75,32 @@ G_BEGIN_DECLS
 #define CLAWT_IPC_KEEPALIVE_COUNT 3
 
 /**
+ * CLAWT_IPC_USER_TIMEOUT_MS:
+ *
+ * How long data sent on a network connection may go unacknowledged
+ * before the kernel ends the connection (`TCP_USER_TIMEOUT`).
+ *
+ * Keepalive covers only an idle connection; one with bytes in flight is
+ * not idle, so a peer that vanished mid-write -- a laptop suspended, a
+ * route gone -- was otherwise held until the kernel's retransmissions
+ * ran out (`tcp_retries2`, about fifteen minutes), with the peer still
+ * listed as connected and nothing it was owed delivered.  Equal to the
+ * keepalive budget above, so neither bound outlives the other.
+ */
+#define CLAWT_IPC_USER_TIMEOUT_MS \
+    ((CLAWT_IPC_KEEPALIVE_IDLE_SECONDS + \
+      (CLAWT_IPC_KEEPALIVE_INTERVAL_SECONDS * CLAWT_IPC_KEEPALIVE_COUNT)) \
+     * 1000)
+
+/**
  * clawt_ipc_socket_keepalive:
  * @socket: the socket a client connection is carried on
  * @error: (nullable): where a failure to configure the socket is put
  *
  * Arms TCP keepalive, so that a connection whose route has gone away is
- * reported as broken rather than believed in for ever.
+ * reported as broken rather than believed in for ever, and
+ * `TCP_USER_TIMEOUT` (%CLAWT_IPC_USER_TIMEOUT_MS), so that one whose
+ * peer vanished with data in flight is too.
  *
  * A unix socket cannot die quietly -- the peer's exit closes it and the
  * reader is told at once -- so this is a no-op for one, and a request for

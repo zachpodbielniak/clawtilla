@@ -3147,6 +3147,7 @@ the daemon accepts --- is armed with keepalive when it is opened:
 | ~CLAWT_IPC_KEEPALIVE_IDLE_SECONDS~ | 30 | silence before the kernel starts probing |
 | ~CLAWT_IPC_KEEPALIVE_INTERVAL_SECONDS~ | 10 | between probes once one goes unanswered |
 | ~CLAWT_IPC_KEEPALIVE_COUNT~ | 3 | unanswered probes that end it |
+| ~CLAWT_IPC_USER_TIMEOUT_MS~ | 60000 | how long sent data may go unacknowledged (~TCP_USER_TIMEOUT~) |
 
 ~SO_KEEPALIVE~ on its own is not the fix, which is why the three timers
 are set as well.  The kernel's default idle is *two hours*: a connection
@@ -3181,10 +3182,32 @@ learns its peer is offline.  ~clawt_client_disconnect()~ closes the
 socket before the stream for the same reason: a TLS stream's close sends
 a close-notify, one more write to a peer that may have stopped reading.
 
+The daemon's end is bounded the same way.  Replies and events are
+written to each client one async write at a time, and a write that
+moves no bytes for =WRITE_TIMEOUT_MS= in =clawt-ipc-server.c= (30 s;
+~clawt_ipc_server_set_write_timeout()~) drops that client with "ipc: a
+write to a federated fleet made no progress for 30000 ms" (or "a
+client").  Dropping a client closes its *socket first*, then the TLS
+stream over it.  The other order sent the close-notify into a send
+buffer the vanished peer had already filled, and that write blocked the
+daemon's only loop until the kernel gave up --- about fifteen minutes,
+during which no agent's tool call, no ~clawtilla status~ and no other
+fleet was answered.
+
+A connection that has nothing left to write but whose last bytes were
+never acknowledged is caught by ~TCP_USER_TIMEOUT~, set beside the
+keepalive timers on both ends: data in flight for longer than
+~CLAWT_IPC_USER_TIMEOUT_MS~ ends the connection, so the read fails and
+the usual disconnect follows.  Without it that case lasted the kernel's
+whole retransmit budget (~tcp_retries2~, about fifteen minutes), with
+the peer listed as connected and requests to it waiting for an answer
+that could not come.
+
 ** Backpressure
 
 A client that stops reading has its outbound queue capped and is then
-disconnected.  Otherwise a paused GUI or a suspended terminal grows the
+disconnected --- or dropped sooner, by the write-progress bound above,
+if nothing it is sent moves for 30 seconds.  Otherwise a paused GUI or a suspended terminal grows the
 daemon's memory without bound while looking healthy.  Dropping a client
 is recoverable; running the daemon out of memory is not.
 

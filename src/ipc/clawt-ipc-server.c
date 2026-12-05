@@ -44,6 +44,20 @@
 #define CLAWT_IPC_READ_CHUNK_BYTES (64 * 1024)
 
 /*
+ * How long a write to a client may make no progress before the client
+ * is dropped.
+ *
+ * The queue cap above bounds memory, not time: a federated fleet that
+ * suspended mid-connection stops taking bytes, and the daemon then waits
+ * for the cap -- and, before the close was made non-blocking, for the
+ * kernel's retransmit timeout after it -- with the peer still listed as
+ * connected.  Keepalive cannot help, because a connection with
+ * unacknowledged data is not idle.  The same bound the client end has
+ * (clawt_client_set_write_timeout()).
+ */
+#define WRITE_TIMEOUT_MS (30 * 1000)
+
+/*
  * Reference counted, because a pending async read outlives the client it
  * belongs to.
  *
@@ -108,7 +122,22 @@ typedef struct {
     gchar            *peer_fleet;
     GString          *pending;     /* queued outbound bytes, not yet sent */
     GBytes           *writing_bytes; /* the immutable buffer being written */
+    gsize             write_offset;  /* how much of it has gone */
     gboolean          writing;
+
+    /*
+     * Armed for every write call and re-armed whenever one makes
+     * progress, so the bound is on a peer taking nothing rather than on
+     * the size of a frame.  Holds a reference to the client.
+     */
+    GSource          *write_timer;
+
+    /*
+     * Cancelled when the client is closed, so the read and the write in
+     * flight complete at once instead of waiting on a socket nobody will
+     * ever service again.
+     */
+    GCancellable     *io_cancel;
 
     /*
      * What has arrived and is not yet a whole frame, bounded by
@@ -186,6 +215,9 @@ struct _ClawtIpcServer {
     ClawtIpcAgentFilter  agent_filter;
     gpointer             agent_filter_data;
     GDestroyNotify       agent_filter_destroy;
+
+    /* WRITE_TIMEOUT_MS unless a test asked for less. */
+    guint                write_timeout_ms;
 
     /*
      * Whose request is being handled right now.
@@ -510,6 +542,14 @@ clawt_ipc_server_get_socket_path(ClawtIpcServer *self)
     return self->socket_path;
 }
 
+void
+clawt_ipc_server_set_write_timeout(ClawtIpcServer *self, guint timeout_ms)
+{
+    g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
+
+    self->write_timeout_ms = (timeout_ms > 0) ? timeout_ms : WRITE_TIMEOUT_MS;
+}
+
 guint
 clawt_ipc_server_count_clients(ClawtIpcServer *self)
 {
@@ -532,6 +572,7 @@ client_free(gpointer data)
         g_string_free(client->inbound, TRUE);
 
     g_clear_pointer(&client->writing_bytes, g_bytes_unref);
+    g_clear_object(&client->io_cancel);
     g_free(client->device_id);
     g_free(client->agent_id);
     g_free(client->peer_fleet);
@@ -561,13 +602,48 @@ client_unref(gpointer data)
     client_free(client);
 }
 
+/* Stops the write-progress timer, if one is armed. */
+static void
+client_disarm_write_timer(Client *client)
+{
+    if (client->write_timer == NULL)
+        return;
+
+    g_source_destroy(client->write_timer);
+    g_clear_pointer(&client->write_timer, g_source_unref);
+}
+
+/*
+ * Drops a client, never waiting on it.
+ *
+ * The socket is closed first, always, and only then the streams over
+ * it.  Closing a TLS stream sends a close-notify: a blocking write, on
+ * the daemon's only loop, to a peer that may have stopped reading.  A
+ * federated fleet that suspended mid-connection left the send buffer
+ * full, so the close-notify waited for the kernel's retransmit timeout
+ * -- about fifteen minutes -- and every tool call of every agent queued
+ * behind it.  The client end was fixed the same way in #44; the line
+ * protocol never relies on a close-notify.
+ */
 static void
 client_close(Client *client)
 {
+    GSocket *socket = NULL;
+
     if (client->closing)
         return;
 
     client->closing = TRUE;
+
+    client_disarm_write_timer(client);
+
+    if (client->io_cancel != NULL)
+        g_cancellable_cancel(client->io_cancel);
+
+    if (client->connection != NULL)
+        socket = g_socket_connection_get_socket(client->connection);
+    if (socket != NULL)
+        g_socket_close(socket, NULL);
 
     if (client->tls != NULL)
         g_io_stream_close(client->tls, NULL, NULL);
@@ -577,15 +653,77 @@ client_close(Client *client)
     g_ptr_array_remove(client->server->clients, client);
 }
 
+static gboolean
+on_write_timeout(gpointer user_data)
+{
+    Client *client = user_data;
+
+    g_clear_pointer(&client->write_timer, g_source_unref);
+
+    g_warning("ipc: a write to a %s made no progress for %u ms; it has "
+              "stopped reading, so its connection is dropped",
+              client->peer_fleet != NULL ? "federated fleet" : "client",
+              client->server->write_timeout_ms);
+
+    client_close(client);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void on_write_done(GObject *source, GAsyncResult *result,
+                          gpointer user_data);
+
+/*
+ * Writes what is left of the buffer in flight, with the timer re-armed.
+ *
+ * A write at a time rather than g_output_stream_write_all_async(), so
+ * that a slow but healthy client -- a large transcript over a thin
+ * link -- keeps going for as long as bytes keep moving, and only one
+ * that takes nothing at all is given up on.
+ */
+static void
+write_rest(Client *client)
+{
+    const guchar *data;
+    gsize length = 0;
+
+    client_disarm_write_timer(client);
+
+    client->write_timer = g_timeout_source_new(client->server->write_timeout_ms);
+    g_source_set_callback(client->write_timer, on_write_timeout,
+                          client_ref(client), client_unref);
+    g_source_attach(client->write_timer, g_main_context_get_thread_default());
+
+    /*
+     * The pointer and the length are taken before the call, not inside
+     * its argument list: C does not define the order arguments are
+     * evaluated, so passing g_bytes_get_data(..., &length) alongside
+     * `length` can hand over a length read before it was set.
+     */
+    data = g_bytes_get_data(client->writing_bytes, &length);
+
+    g_output_stream_write_async(client->output,
+                                data + client->write_offset,
+                                length - client->write_offset,
+                                G_PRIORITY_DEFAULT, client->io_cancel,
+                                on_write_done, client_ref(client));
+}
+
 static void
 on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     g_autoptr(Client) client = user_data;
     g_autoptr(GError) error = NULL;
-    gsize written = 0;
+    gssize written;
 
-    if (!g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result,
-                                          &written, &error)) {
+    written = g_output_stream_write_finish(G_OUTPUT_STREAM(source), result,
+                                           &error);
+
+    /* Closed while the write was out: there is nothing left to do. */
+    if (client->closing)
+        return;
+
+    if (written < 0) {
         client->writing = FALSE;
         g_clear_pointer(&client->writing_bytes, g_bytes_unref);
 
@@ -598,6 +736,14 @@ on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
+    client->write_offset += (gsize)written;
+
+    if (client->write_offset < g_bytes_get_size(client->writing_bytes)) {
+        write_rest(client);
+        return;
+    }
+
+    client_disarm_write_timer(client);
     client->writing = FALSE;
     g_clear_pointer(&client->writing_bytes, g_bytes_unref);
 
@@ -609,43 +755,29 @@ on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
 static void
 flush_pending(Client *client)
 {
-    gsize length = 0;
-
     if (client->writing || client->closing || client->pending->len == 0)
         return;
 
     /*
      * The bytes being written are detached from the queue first.
      *
-     * g_output_stream_write_all_async() keeps the pointer and length it
-     * is given for as long as the write takes, which for a peer that has
-     * stopped reading is many main-loop turns.  Appending to the same
-     * GString in that window can reallocate it, and GIO then reads freed
-     * memory -- sending whatever now occupies it to the peer, which may
-     * be another client's data.  Handing over an immutable copy costs one
-     * memcpy per flush and removes the whole class of problem.
+     * An async write keeps the pointer and length it is given for as
+     * long as the write takes, which for a peer that has stopped reading
+     * is many main-loop turns.  Appending to the same GString in that
+     * window can reallocate it, and GIO then reads freed memory --
+     * sending whatever now occupies it to the peer, which may be another
+     * client's data.  Handing over an immutable copy costs one memcpy
+     * per flush and removes the whole class of problem.
      */
     g_clear_pointer(&client->writing_bytes, g_bytes_unref);
     client->writing_bytes = g_bytes_new(client->pending->str,
                                         client->pending->len);
+    client->write_offset = 0;
     g_string_truncate(client->pending, 0);
 
     client->writing = TRUE;
 
-    /*
-     * The pointer and the length are taken before the call, not inside
-     * its argument list: C does not define the order arguments are
-     * evaluated, so passing g_bytes_get_data(..., &length) alongside
-     * `length` can hand over a length read before it was set.
-     */
-    {
-        const guchar *data = g_bytes_get_data(client->writing_bytes,
-                                              &length);
-
-        g_output_stream_write_all_async(client->output, data, length,
-                                        G_PRIORITY_DEFAULT, NULL,
-                                        on_write_done, client_ref(client));
-    }
+    write_rest(client);
 }
 
 static void
@@ -1133,7 +1265,8 @@ read_next(Client *client)
 
     g_input_stream_read_async(client->input, client->chunk,
                               sizeof client->chunk, G_PRIORITY_DEFAULT,
-                              NULL, on_bytes_read, client_ref(client));
+                              client->io_cancel, on_bytes_read,
+                              client_ref(client));
 }
 
 /*
@@ -1154,6 +1287,7 @@ accept_client(ClawtIpcServer *self, GSocketConnection *connection,
     client->connection = g_object_ref(connection);
     client->pending = g_string_new(NULL);
     client->inbound = g_string_new(NULL);
+    client->io_cancel = g_cancellable_new();
     client->agent_id = g_strdup(agent_id);
 
     /*
@@ -1956,6 +2090,7 @@ static void
 clawt_ipc_server_init(ClawtIpcServer *self)
 {
     self->clients = g_ptr_array_new_with_free_func(client_unref);
+    self->write_timeout_ms = WRITE_TIMEOUT_MS;
     self->agent_sockets = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, agent_socket_free);
 }

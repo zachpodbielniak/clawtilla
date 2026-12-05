@@ -2110,9 +2110,23 @@ link shows its peer offline.  The journal says so:
 ipc: a write to <peer> made no progress for 30000 ms; the peer has stopped reading, so the connection is dropped
 #+end_example
 
-Writes never block the daemon's loop while they wait.  Before this, a
-peer that stopped reading held every agent's tools, and ~clawtilla
-status~, until the kernel gave up on the connection many minutes later.
+The daemon bounds its own writes to each client the same way, so a
+federated fleet that suspends while the daemon is sending to it is
+dropped after 30 seconds rather than when its queue reaches 17 MiB:
+
+#+begin_example
+ipc: a write to a federated fleet made no progress for 30000 ms; it has stopped reading, so its connection is dropped
+#+end_example
+
+Writes never block the daemon's loop while they wait, and neither does
+dropping the connection: the socket is closed before the TLS stream, so
+no close-notify is written into a buffer the peer will never drain.
+Before 0.82.0 that close-notify did block, and a federated fleet going
+offline left *every* agent's tools, and ~clawtilla status~, unanswered
+for fifteen to twenty minutes, or until the fleet came back or the
+daemon was restarted.  A connection whose last bytes were never
+acknowledged is ended by ~TCP_USER_TIMEOUT~ after a minute, where it
+used to last the kernel's whole retransmit budget.
 
 If it does *not* catch up, check the version at both ends --- the arming
 happens when the connection is opened, so a client built before this

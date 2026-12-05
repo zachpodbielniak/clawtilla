@@ -78,6 +78,19 @@ clawt_ipc_socket_keepalive(GSocket *socket, GError **error)
         return FALSE;
 #endif
 
+    /*
+     * Keepalive never probes a connection with unacknowledged data, so
+     * a peer that vanished mid-write is otherwise held until the
+     * kernel's retransmissions run out -- about fifteen minutes, during
+     * which the daemon believes a federated fleet is connected and a
+     * request to it waits for an answer that cannot come.
+     */
+#ifdef TCP_USER_TIMEOUT
+    if (!set_tcp_option(fd, TCP_USER_TIMEOUT, "the unacknowledged-data timeout",
+                        CLAWT_IPC_USER_TIMEOUT_MS, error))
+        return FALSE;
+#endif
+
     return TRUE;
 }
 

@@ -383,6 +383,22 @@ gboolean clawt_ipc_server_start(ClawtIpcServer *self, GError **error);
 void clawt_ipc_server_stop(ClawtIpcServer *self);
 
 /**
+ * clawt_ipc_server_set_write_timeout:
+ * @self: a #ClawtIpcServer
+ * @timeout_ms: how long a write to a client may make no progress, in
+ *   milliseconds; 0 restores the default of 30 seconds
+ *
+ * Replies and events are written without blocking the daemon's loop.  A
+ * client that stops reading -- a federated fleet that suspended
+ * mid-connection -- would otherwise hold its queue until it grew past
+ * the cap, so a write that moves nothing for this long drops the client.
+ * The bound is on progress, not on a frame's size: a slow client that is
+ * still reading is never dropped by it.
+ */
+void clawt_ipc_server_set_write_timeout(ClawtIpcServer *self,
+                                        guint timeout_ms);
+
+/**
  * clawt_ipc_server_count_clients:
  * @self: a #ClawtIpcServer
  *

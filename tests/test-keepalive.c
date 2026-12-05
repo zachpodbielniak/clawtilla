@@ -91,6 +91,15 @@ test_a_tcp_socket_is_armed(void)
                     CLAWT_IPC_KEEPALIVE_INTERVAL_SECONDS);
     g_assert_cmpint(socket_option(fd, IPPROTO_TCP, TCP_KEEPCNT), ==,
                     CLAWT_IPC_KEEPALIVE_COUNT);
+
+    /*
+     * Keepalive never probes a connection with unacknowledged data, so
+     * without this a peer that vanished mid-write held the connection
+     * for the kernel's whole retransmit budget -- about fifteen minutes,
+     * during which every agent's federated tools went unanswered.
+     */
+    g_assert_cmpint(socket_option(fd, IPPROTO_TCP, TCP_USER_TIMEOUT), ==,
+                    CLAWT_IPC_USER_TIMEOUT_MS);
 }
 
 /*
@@ -112,6 +121,13 @@ test_a_dead_route_is_noticed_before_a_request_gives_up(void)
 
     /* clawt_client_request()'s own timeout, which it does not export. */
     g_assert_cmpint(budget, <, 120);
+
+    /*
+     * The same holds for a peer that vanished with data in flight, which
+     * keepalive does not cover.
+     */
+    g_assert_cmpint(CLAWT_IPC_USER_TIMEOUT_MS, <, 120 * 1000);
+    g_assert_cmpint(CLAWT_IPC_USER_TIMEOUT_MS, ==, budget * 1000);
 
     /*
      * And not so eager that an ordinary pause between messages looks
