@@ -128,6 +128,37 @@ const gchar   *clawt_task_get_thread_room(ClawtTask *self);
 void           clawt_task_set_thread_room(ClawtTask *self, const gchar *room);
 
 /**
+ * clawt_task_get_request_message:
+ * @self: a #ClawtTask
+ *
+ * The id of the room message that asked for this work: the message that
+ * started the delegator's turn when it called clawtilla_delegate, or the
+ * operator's own message for a task made from a client.  Its room is
+ * clawt_task_get_room().  `clawtilla why` reads it to say who asked and
+ * in what words.
+ *
+ * Returns: (transfer none) (nullable): the message id, or %NULL when the
+ *   turn was started by nothing the daemon delivered (a routine, a
+ *   trigger, a channel of the agent's own)
+ *
+ * Since: 0.82.0
+ */
+const gchar   *clawt_task_get_request_message(ClawtTask *self);
+
+/**
+ * clawt_task_set_request_message:
+ * @self: a #ClawtTask
+ * @message_id: (nullable): the message's id, or %NULL
+ *
+ * Recorded where the task is made.  Stored through clawt_task_to_json()
+ * like every other field.
+ *
+ * Since: 0.82.0
+ */
+void           clawt_task_set_request_message(ClawtTask   *self,
+                                              const gchar *message_id);
+
+/**
  * clawt_task_get_remote_peer:
  * @self: a #ClawtTask
  *

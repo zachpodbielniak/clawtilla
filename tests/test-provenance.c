@@ -1,0 +1,1138 @@
+/*
+ * test-provenance.c - The provenance ledger and the git half (VENTURE #149)
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * The library on its own: which steps are kept, the ledger's writer
+ * thread (and that a slow disk never holds up the loop recording into
+ * it), redaction, the checkout's hook and identity against a real local
+ * repository, blame, and the diff locator.  test-provenance-daemon.c
+ * covers the daemon's wiring of the same.
+ */
+
+#include "clawtilla.h"
+#include "clawt-test-util.h"
+#include "task/clawt-provenance-private.h"
+
+#include <gio/gio.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+/* ── Helpers ─────────────────────────────────────────────────────── */
+
+/*
+ * Runs a command in @directory to completion and returns its stdout,
+ * failing the test on a non-zero exit.  HOME is the test's (a path that
+ * does not exist under `make test`), so no identity or hook of the
+ * person running the suite reaches a repository made here.
+ */
+static gchar *
+run_in(const gchar *directory, const gchar *const *argv)
+{
+	g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
+		G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+	g_autoptr(GSubprocess) process = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *err = NULL;
+
+	g_subprocess_launcher_set_cwd(launcher, directory);
+	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_NOSYSTEM", "1", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+	g_subprocess_launcher_unsetenv(launcher, "GIT_AUTHOR_NAME");
+	g_subprocess_launcher_unsetenv(launcher, "GIT_AUTHOR_EMAIL");
+	g_subprocess_launcher_unsetenv(launcher, "GIT_COMMITTER_NAME");
+	g_subprocess_launcher_unsetenv(launcher, "GIT_COMMITTER_EMAIL");
+
+	process = g_subprocess_launcher_spawnv(launcher, argv, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_subprocess_communicate_utf8(process, NULL, NULL, &out,
+	                                            &err, &error));
+	g_assert_no_error(error);
+
+	if (!g_subprocess_get_successful(process))
+		g_error("%s failed in %s: %s", argv[0], directory, err);
+
+	return g_steal_pointer(&out);
+}
+
+#define GIT(dir, ...) \
+	g_free(run_in((dir), (const gchar *const[]){ "git", __VA_ARGS__, NULL }))
+
+static gchar *
+git_out(const gchar *directory, const gchar *const *args)
+{
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	guint i;
+
+	g_ptr_array_add(argv, (gpointer)"git");
+	for (i = 0; args[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)args[i]);
+	g_ptr_array_add(argv, NULL);
+
+	return g_strstrip(run_in(directory,
+	                         (const gchar *const *)argv->pdata));
+}
+
+#define GIT_OUT(dir, ...) \
+	git_out((dir), (const gchar *const[]){ __VA_ARGS__, NULL })
+
+static void
+write_file(const gchar *directory, const gchar *name, const gchar *text)
+{
+	g_autofree gchar *path = g_build_filename(directory, name, NULL);
+	g_autofree gchar *parent = g_path_get_dirname(path);
+
+	g_assert_cmpint(g_mkdir_with_parents(parent, 0755), ==, 0);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+/*
+ * A repository with one commit by "Operator <op@example.org>", whose own
+ * identity is set in its configuration -- the thing R2 says is never
+ * changed -- and an operator pre-commit hook that records it ran.
+ */
+static gchar *
+make_operator_repo(const gchar *root)
+{
+	g_autofree gchar *repo = g_build_filename(root, "repo", NULL);
+	g_autofree gchar *hook = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(repo, 0755), ==, 0);
+	GIT(repo, "init", "-q", "-b", "master");
+	GIT(repo, "config", "user.name", "Operator");
+	GIT(repo, "config", "user.email", "op@example.org");
+	write_file(repo, "src/foo.c", "one\ntwo\nthree\n");
+	GIT(repo, "add", "-A");
+	GIT(repo, "commit", "-q", "-m", "feat: the start");
+
+	hook = g_build_filename(repo, ".git", "hooks", "pre-commit", NULL);
+	g_assert_true(g_file_set_contents(hook,
+		"#!/bin/sh\necho ran >> \"$(git rev-parse --git-common-dir)/"
+		"operator-hook-ran\"\n", -1, NULL));
+	g_assert_cmpint(g_chmod(hook, 0755), ==, 0);
+
+	return g_steal_pointer(&repo);
+}
+
+/* ── What is recorded ────────────────────────────────────────────── */
+
+static void
+test_classify(void)
+{
+	g_assert_cmpstr(clawt_provenance_classify_tool("Edit"), ==,
+	                CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(clawt_provenance_classify_tool("Write"), ==,
+	                CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(clawt_provenance_classify_tool("MultiEdit"), ==,
+	                CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(clawt_provenance_classify_tool("NotebookEdit"), ==,
+	                CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(clawt_provenance_classify_tool("edit"), ==,
+	                CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(clawt_provenance_classify_tool("Bash"), ==,
+	                CLAWT_PROVENANCE_CLASS_SHELL);
+	g_assert_cmpstr(clawt_provenance_classify_tool("mcp__x__Write"), ==,
+	                CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_null(clawt_provenance_classify_tool("Read"));
+	g_assert_null(clawt_provenance_classify_tool("Grep"));
+	g_assert_null(clawt_provenance_classify_tool(
+		"mcp__clawtilla__clawtilla_delegate"));
+	g_assert_null(clawt_provenance_classify_tool(NULL));
+}
+
+static void
+test_step_from_turn(void)
+{
+	g_autofree gchar *long_path = NULL;
+	g_autoptr(ClawtTurnStep) edit = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Edit",
+		"/w/tasks/x/src/foo.c", FALSE);
+	g_autoptr(ClawtTurnStep) bash = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Bash",
+		"make test", FALSE);
+	g_autoptr(ClawtTurnStep) failed = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Edit", NULL, TRUE);
+	g_autoptr(ClawtTurnStep) read = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Read", "/etc/passwd",
+		FALSE);
+	g_autoptr(ClawtTurnStep) notebook = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "NotebookEdit",
+		"print('x/y')", FALSE);
+	g_autoptr(ClawtTurnStep) clipped = NULL;
+	g_autoptr(ClawtProvenanceStep) row = NULL;
+
+	row = clawt_provenance_step_from_turn(edit, "turn-1", "task-1");
+	g_assert_nonnull(row);
+	g_assert_cmpstr(row->step_class, ==, CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(row->path, ==, "/w/tasks/x/src/foo.c");
+	g_assert_cmpstr(row->turn, ==, "turn-1");
+	g_assert_cmpstr(row->task, ==, "task-1");
+	g_assert_cmpstr(row->agent, ==, "kudu");
+	g_assert_cmpstr(row->room, ==, "dm:a:b");
+	g_clear_pointer(&row, clawt_provenance_step_free);
+
+	/* A shell: its command, and no path. */
+	row = clawt_provenance_step_from_turn(bash, "turn-1", "task-1");
+	g_assert_cmpstr(row->step_class, ==, CLAWT_PROVENANCE_CLASS_SHELL);
+	g_assert_null(row->path);
+	g_assert_cmpstr(row->detail, ==, "make test");
+	g_clear_pointer(&row, clawt_provenance_step_free);
+
+	row = clawt_provenance_step_from_turn(failed, "turn-1", NULL);
+	g_assert_cmpstr(row->step_class, ==, CLAWT_PROVENANCE_CLASS_FILE_FAILED);
+	g_assert_null(row->path);
+	g_clear_pointer(&row, clawt_provenance_step_free);
+
+	g_assert_null(clawt_provenance_step_from_turn(read, "turn-1", NULL));
+
+	/* NotebookEdit's preview is a path only when it names a notebook. */
+	row = clawt_provenance_step_from_turn(notebook, "turn-1", NULL);
+	g_assert_null(row->path);
+	g_clear_pointer(&row, clawt_provenance_step_free);
+
+	/* A path the runtime clipped names some other file: none at all. */
+	long_path = g_strnfill(157, 'a');
+	{
+		g_autofree gchar *detail = g_strconcat(long_path, "...", NULL);
+
+		clipped = clawt_turn_step_new(CLAWT_STEP_TOOL, "kudu", "dm:a:b",
+		                              NULL, "Write", detail, FALSE);
+	}
+	row = clawt_provenance_step_from_turn(clipped, "turn-1", NULL);
+	g_assert_null(row->path);
+	g_assert_nonnull(row->detail);
+}
+
+/* ── The ledger ──────────────────────────────────────────────────── */
+
+typedef struct {
+	gchar           *dir;
+	gchar           *path;
+	ClawtProvenance *ledger;
+} Ledger;
+
+static void
+ledger_open(Ledger *fixture)
+{
+	g_autoptr(GError) error = NULL;
+
+	fixture->dir = g_dir_make_tmp("clawt-provenance-XXXXXX", NULL);
+	fixture->path = g_build_filename(fixture->dir, "provenance.db", NULL);
+	fixture->ledger = clawt_provenance_new(fixture->path, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(fixture->ledger);
+}
+
+static void
+ledger_close(Ledger *fixture)
+{
+	g_clear_object(&fixture->ledger);
+	clawt_test_remove_tree(fixture->dir);
+	g_free(fixture->dir);
+	g_free(fixture->path);
+}
+
+static ClawtProvenanceStep *
+make_row(const gchar *step_class, const gchar *turn, const gchar *task,
+         const gchar *path, const gchar *detail)
+{
+	ClawtProvenanceStep *row = clawt_provenance_step_new(step_class);
+
+	row->turn = g_strdup(turn);
+	row->task = g_strdup(task);
+	row->agent = g_strdup("kudu");
+	row->room = g_strdup("dm:kudu:sandcat");
+	row->tool = g_strdup("Edit");
+	row->path = g_strdup(path);
+	row->detail = g_strdup(detail);
+
+	return row;
+}
+
+static void
+test_ledger_round_trip(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtProvenanceStep) one = make_row(
+		CLAWT_PROVENANCE_CLASS_FILE, "turn-a", "task-x", "src/a.c", "src/a.c");
+	g_autoptr(ClawtProvenanceStep) two = make_row(
+		CLAWT_PROVENANCE_CLASS_SHELL, "turn-a", "task-x", NULL, "make");
+	g_autoptr(ClawtProvenanceStep) other = make_row(
+		CLAWT_PROVENANCE_CLASS_FILE, "turn-b", "task-y", "src/b.c", NULL);
+	g_autoptr(ClawtProvenanceStep) rehearsed = make_row(
+		"would_send", NULL, NULL, NULL, "an e-mail that was stubbed");
+
+	ledger_open(&fixture);
+
+	/* Queued and not written: a read still sees it. */
+	clawt_provenance_set_flush_interval(fixture.ledger, 60000);
+	one->at = 1000;
+	two->at = 2000;
+	clawt_provenance_record(fixture.ledger, two);
+	clawt_provenance_record(fixture.ledger, one);
+	g_assert_cmpuint(clawt_provenance_get_pending(fixture.ledger), ==, 2);
+
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-a", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(rows->len, ==, 2);
+	/* oldest first, by when, not by when recorded */
+	g_assert_cmpstr(((ClawtProvenanceStep *)g_ptr_array_index(rows, 0))->path,
+	                ==, "src/a.c");
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	clawt_provenance_record(fixture.ledger, other);
+	rehearsed->rehearsal_id = g_strdup("rehearsal-1");
+	clawt_provenance_record(fixture.ledger, rehearsed);
+	clawt_provenance_flush(fixture.ledger);
+	g_assert_cmpuint(clawt_provenance_get_pending(fixture.ledger), ==, 0);
+
+	/* Written, and read back the same -- once each, never twice. */
+	rows = clawt_provenance_steps_for_task(fixture.ledger, "task-x", &error);
+	g_assert_cmpuint(rows->len, ==, 2);
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	rows = clawt_provenance_steps_for_rehearsal(fixture.ledger, "rehearsal-1",
+	                                            &error);
+	g_assert_cmpuint(rows->len, ==, 1);
+	g_assert_cmpstr(((ClawtProvenanceStep *)g_ptr_array_index(rows, 0))
+	                    ->step_class, ==, "would_send");
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	/* And across a reopen: ids carry on, rows survive. */
+	g_clear_object(&fixture.ledger);
+	fixture.ledger = clawt_provenance_new(fixture.path, &error);
+	g_assert_no_error(error);
+	clawt_provenance_record(fixture.ledger, one);
+	clawt_provenance_flush(fixture.ledger);
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-a", &error);
+	g_assert_cmpuint(rows->len, ==, 3);
+
+	ledger_close(&fixture);
+}
+
+/*
+ * R5: recording into the ledger never holds up the loop that records.
+ * The disk is made to take 400 ms per batch and the batch timer is 1 ms,
+ * so a ledger that wrote on the caller's thread would hold this loop for
+ * 400 ms at a time; an unrelated 10 ms timer is what tells the two
+ * apart (the IPC-handler test pattern).
+ */
+typedef struct {
+	ClawtProvenance *ledger;
+	guint            ticks;
+	guint            recorded;
+	gint64           worst_record_us;
+} Clock;
+
+static gboolean
+on_tick(gpointer data)
+{
+	Clock *clock = data;
+
+	clock->ticks++;
+	return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+on_record(gpointer data)
+{
+	Clock *clock = data;
+	g_autoptr(ClawtProvenanceStep) row = make_row(
+		CLAWT_PROVENANCE_CLASS_FILE, "turn-busy", "task-busy", "src/x.c",
+		"src/x.c");
+	gint64 before = g_get_monotonic_time();
+
+	clawt_provenance_record(clock->ledger, row);
+	clock->worst_record_us = MAX(clock->worst_record_us,
+	                             g_get_monotonic_time() - before);
+	clock->recorded++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+test_ledger_never_blocks_the_loop(void)
+{
+	Ledger fixture = { 0 };
+	Clock clock = { 0 };
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GSource) tick = g_timeout_source_new(10);
+	g_autoptr(GSource) record = g_timeout_source_new(5);
+	g_autoptr(GPtrArray) rows = NULL;
+	gint64 deadline;
+
+	ledger_open(&fixture);
+	clawt_provenance_set_write_delay(fixture.ledger, 400);
+	clawt_provenance_set_flush_interval(fixture.ledger, 1);
+	clock.ledger = fixture.ledger;
+
+	g_source_set_callback(tick, on_tick, &clock, NULL);
+	g_source_attach(tick, context);
+	g_source_set_callback(record, on_record, &clock, NULL);
+	g_source_attach(record, context);
+
+	deadline = g_get_monotonic_time() + 1200 * G_TIME_SPAN_MILLISECOND;
+	while (g_get_monotonic_time() < deadline)
+		g_main_context_iteration(context, TRUE);
+
+	g_source_destroy(tick);
+	g_source_destroy(record);
+
+	/*
+	 * 1.2 s of 10 ms ticks is 120; a loop held 400 ms per batch would
+	 * manage a handful.  The bound leaves room for a loaded machine.
+	 */
+	g_assert_cmpuint(clock.ticks, >=, 40);
+	g_assert_cmpuint(clock.recorded, >=, 40);
+	g_assert_cmpint(clock.worst_record_us, <, 50 * 1000);
+
+	/* Everything recorded is there once the slow disk has caught up. */
+	clawt_provenance_flush(fixture.ledger);
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-busy", NULL);
+	g_assert_cmpuint(rows->len, ==, clock.recorded);
+
+	ledger_close(&fixture);
+}
+
+/* A file's bytes contain @needle. */
+static gboolean
+file_contains(const gchar *path, const gchar *needle)
+{
+	g_autofree gchar *contents = NULL;
+	gsize length = 0;
+	gsize i;
+	gsize n = strlen(needle);
+
+	if (!g_file_get_contents(path, &contents, &length, NULL))
+		return FALSE;
+
+	for (i = 0; i + n <= length; i++)
+		if (memcmp(contents + i, needle, n) == 0)
+			return TRUE;
+
+	return FALSE;
+}
+
+/* Everything sqlite has for @path: the file and its write-ahead log. */
+static gboolean
+ledger_files_contain(const gchar *path, const gchar *needle)
+{
+	g_autofree gchar *wal = g_strconcat(path, "-wal", NULL);
+
+	return file_contains(path, needle) || file_contains(wal, needle);
+}
+
+#define TOKEN_IN_A_COMMAND "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
+
+/* R6: a detail is redacted before it is queued, so before the disk. */
+static void
+test_ledger_redacts(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(ClawtProvenanceStep) shell = make_row(
+		CLAWT_PROVENANCE_CLASS_SHELL, "turn-r", "task-r", NULL,
+		"curl -H 'Authorization: token " TOKEN_IN_A_COMMAND "' api");
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Bash",
+		"GITHUB_TOKEN=" TOKEN_IN_A_COMMAND " gh pr list", FALSE);
+	g_autoptr(ClawtProvenanceStep) from_step = NULL;
+
+	ledger_open(&fixture);
+	clawt_provenance_record(fixture.ledger, shell);
+	from_step = clawt_provenance_step_from_turn(step, "turn-r", "task-r");
+	clawt_provenance_record(fixture.ledger, from_step);
+
+	/* Not even in the queue. */
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-r", NULL);
+	g_assert_cmpuint(rows->len, ==, 2);
+	g_assert_null(strstr(((ClawtProvenanceStep *)g_ptr_array_index(rows, 0))
+	                         ->detail, TOKEN_IN_A_COMMAND));
+	g_assert_null(strstr(((ClawtProvenanceStep *)g_ptr_array_index(rows, 1))
+	                         ->detail, TOKEN_IN_A_COMMAND));
+
+	clawt_provenance_flush(fixture.ledger);
+	g_assert_false(ledger_files_contain(fixture.path, TOKEN_IN_A_COMMAND));
+	/* the rest of the command is still there to read */
+	g_assert_true(ledger_files_contain(fixture.path, "gh pr list"));
+
+	ledger_close(&fixture);
+}
+
+/*
+ * R6: a clawtilla_browser_fill_secret call records its name and no
+ * value -- not the reference it was called with, not anything else.
+ */
+static void
+test_secret_tools_record_nothing(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(ClawtProvenanceStep) row = NULL;
+	g_autofree gchar *detail = NULL;
+	JsonObject *arguments;
+
+	g_assert_true(json_parser_load_from_data(parser,
+		"{\"secret\":\"secret-ref:9f8e7d6c5b4a\",\"selector\":\"#pw\","
+		"\"submit\":true}", -1, NULL));
+	arguments = json_node_get_object(json_parser_get_root(parser));
+
+	g_assert_null(clawt_provenance_tool_detail(
+		"clawtilla_browser_fill_secret", arguments));
+	g_assert_null(clawt_provenance_tool_detail("clawtilla_secret_ref",
+	                                           arguments));
+
+	/*
+	 * The name guard is what holds here: `name` is an argument the
+	 * preview would otherwise choose, and on clawtilla_secret_ref it is
+	 * the vault entry.
+	 */
+	{
+		g_autoptr(JsonParser) entry = json_parser_new();
+
+		g_assert_true(json_parser_load_from_data(entry,
+			"{\"name\":\"site-pass\"}", -1, NULL));
+		g_assert_null(clawt_provenance_tool_detail(
+			"clawtilla_secret_ref",
+			json_node_get_object(json_parser_get_root(entry))));
+		g_assert_null(clawt_provenance_tool_detail(
+			"mcp__clawtilla__clawtilla_secret_ref",
+			json_node_get_object(json_parser_get_root(entry))));
+	}
+
+	/* An argument that names a secret is skipped on any tool. */
+	{
+		g_autoptr(JsonParser) other = json_parser_new();
+
+		g_assert_true(json_parser_load_from_data(other,
+			"{\"password\":\"hunter2\",\"url\":\"https://example.org\"}",
+			-1, NULL));
+		detail = clawt_provenance_tool_detail(
+			"clawtilla_browser_open",
+			json_node_get_object(json_parser_get_root(other)));
+		g_assert_cmpstr(detail, ==, "https://example.org");
+	}
+
+	ledger_open(&fixture);
+	row = clawt_provenance_step_new(CLAWT_PROVENANCE_CLASS_CLAWTILLA);
+	row->tool = g_strdup("clawtilla_browser_fill_secret");
+	row->turn = g_strdup("turn-s");
+	row->detail = clawt_provenance_tool_detail(row->tool, arguments);
+	clawt_provenance_record(fixture.ledger, row);
+	clawt_provenance_flush(fixture.ledger);
+
+	g_assert_true(ledger_files_contain(fixture.path,
+	                                   "clawtilla_browser_fill_secret"));
+	g_assert_false(ledger_files_contain(fixture.path, "secret-ref:"));
+	g_assert_false(ledger_files_contain(fixture.path, "9f8e7d6c5b4a"));
+
+	ledger_close(&fixture);
+}
+
+/* ── R4: real libreclaw step frames ──────────────────────────────── */
+
+typedef struct {
+	ClawtProvenance *ledger;
+	guint            steps;
+	gboolean         added;
+} Frames;
+
+static void
+on_frame_link_added(ClawtLinkServer *server, const gchar *agent_id,
+                    gpointer data)
+{
+	Frames *frames = data;
+
+	(void)server;
+	(void)agent_id;
+	frames->added = TRUE;
+}
+
+/* What the daemon does with a step, minus the turn lookup. */
+static void
+on_frame_step(ClawtLinkServer *server, ClawtTurnStep *step, gpointer data)
+{
+	Frames *frames = data;
+	g_autoptr(ClawtProvenanceStep) row = clawt_provenance_step_from_turn(
+		step, "turn-frames", "task-frames");
+
+	(void)server;
+	frames->steps++;
+
+	if (row != NULL)
+		clawt_provenance_record(frames->ledger, row);
+}
+
+static gboolean
+pump_until(gboolean *flag, guint *count, guint want, guint max_ms)
+{
+	gint64 deadline = g_get_monotonic_time() +
+	                  (gint64)max_ms * G_TIME_SPAN_MILLISECOND;
+
+	while (g_get_monotonic_time() < deadline) {
+		if (flag != NULL && *flag)
+			return TRUE;
+		if (count != NULL && *count >= want)
+			return TRUE;
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+
+	return FALSE;
+}
+
+static void
+test_real_step_frames(void)
+{
+	Ledger fixture = { 0 };
+	Frames frames = { 0 };
+	g_autoptr(ClawtLinkServer) server = NULL;
+	g_autoptr(LcClawtillaChannel) channel = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autofree gchar *socket_path = NULL;
+	ClawtProvenanceStep *row;
+
+	ledger_open(&fixture);
+	frames.ledger = fixture.ledger;
+	socket_path = g_build_filename(fixture.dir, "agents.sock", NULL);
+	server = clawt_link_server_new(socket_path);
+	g_signal_connect(server, "link-added", G_CALLBACK(on_frame_link_added),
+	                 &frames);
+	g_signal_connect(server, "step", G_CALLBACK(on_frame_step), &frames);
+	g_assert_true(clawt_link_server_start(server, &error));
+	g_assert_no_error(error);
+
+	channel = lc_clawtilla_channel_new(socket_path, "kudu");
+	lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+	g_assert_true(pump_until(&frames.added, NULL, 0, 3000));
+
+	/*
+	 * The frames libreclaw's session makes for these calls: a tool step
+	 * whose detail is the preview of `file_path` (or `command`), and a
+	 * failure with the name and nothing else.
+	 */
+	{
+		LcTurnStep *write = lc_turn_step_new(LC_TURN_STEP_TOOL, NULL, "Write",
+		                                     "/w/tasks/x/src/new.c", FALSE);
+		LcTurnStep *edit = lc_turn_step_new(LC_TURN_STEP_TOOL, NULL, "Edit",
+		                                    "/w/tasks/x/src/foo.c", FALSE);
+		LcTurnStep *bash = lc_turn_step_new(LC_TURN_STEP_TOOL, NULL, "Bash",
+		                                    "sed -i s/a/b/ src/foo.c", FALSE);
+		LcTurnStep *read = lc_turn_step_new(LC_TURN_STEP_TOOL, NULL, "Read",
+		                                    "/w/tasks/x/src/foo.c", FALSE);
+		LcTurnStep *failed = lc_turn_step_new(LC_TURN_STEP_TOOL, NULL, "Edit",
+		                                      NULL, TRUE);
+
+		lc_channel_send_step(LC_CHANNEL(channel), "dm:kudu:sandcat", write);
+		lc_channel_send_step(LC_CHANNEL(channel), "dm:kudu:sandcat", read);
+		lc_channel_send_step(LC_CHANNEL(channel), "dm:kudu:sandcat", edit);
+		lc_channel_send_step(LC_CHANNEL(channel), "dm:kudu:sandcat", bash);
+		lc_channel_send_step(LC_CHANNEL(channel), "dm:kudu:sandcat", failed);
+
+		lc_turn_step_free(write);
+		lc_turn_step_free(edit);
+		lc_turn_step_free(bash);
+		lc_turn_step_free(read);
+		lc_turn_step_free(failed);
+	}
+
+	g_assert_true(pump_until(NULL, &frames.steps, 5, 3000));
+	clawt_provenance_flush(fixture.ledger);
+
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-frames",
+	                                       &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(rows->len, ==, 4);  /* the Read is not kept */
+
+	row = g_ptr_array_index(rows, 0);
+	g_assert_cmpstr(row->tool, ==, "Write");
+	g_assert_cmpstr(row->step_class, ==, CLAWT_PROVENANCE_CLASS_FILE);
+	g_assert_cmpstr(row->path, ==, "/w/tasks/x/src/new.c");
+	g_assert_cmpstr(row->agent, ==, "kudu");
+	g_assert_cmpstr(row->room, ==, "dm:kudu:sandcat");
+
+	row = g_ptr_array_index(rows, 1);
+	g_assert_cmpstr(row->tool, ==, "Edit");
+	g_assert_cmpstr(row->path, ==, "/w/tasks/x/src/foo.c");
+
+	row = g_ptr_array_index(rows, 2);
+	g_assert_cmpstr(row->tool, ==, "Bash");
+	g_assert_cmpstr(row->step_class, ==, CLAWT_PROVENANCE_CLASS_SHELL);
+	g_assert_null(row->path);
+	g_assert_cmpstr(row->detail, ==, "sed -i s/a/b/ src/foo.c");
+
+	row = g_ptr_array_index(rows, 3);
+	g_assert_cmpstr(row->step_class, ==, CLAWT_PROVENANCE_CLASS_FILE_FAILED);
+
+	g_clear_object(&channel);
+	clawt_link_server_stop(server);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	ledger_close(&fixture);
+}
+
+/* ── The git half ────────────────────────────────────────────────── */
+
+/* The value lines of @key in HEAD's trailers, joined with commas. */
+static gchar *
+head_trailer(const gchar *checkout, const gchar *key)
+{
+	g_autofree gchar *format = g_strdup_printf(
+		"--format=%%(trailers:key=%s,valueonly,separator=%%x2C)", key);
+
+	return GIT_OUT(checkout, "log", "-1", format);
+}
+
+/* Installs and writes a turn, the way checkout open and turn start do. */
+static void
+start_turn(const gchar *checkout, const gchar *turn)
+{
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(clawt_provenance_write_turn(checkout, "task-01kudu",
+	                                          "kudu", turn, "msg-01ask",
+	                                          &error));
+	g_assert_no_error(error);
+}
+
+static void
+check_trailers_survive(const gchar *checkout)
+{
+	g_autofree gchar *task = NULL;
+	g_autofree gchar *agent = NULL;
+	g_autofree gchar *turn = NULL;
+	g_autofree gchar *request = NULL;
+	g_autofree gchar *author = NULL;
+
+	/* R1: a commit carries all four. */
+	start_turn(checkout, "turn-01one");
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+
+	task = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TASK);
+	agent = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_AGENT);
+	turn = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TURN);
+	request = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_REQUEST);
+	g_assert_cmpstr(task, ==, "task-01kudu");
+	g_assert_cmpstr(agent, ==, "kudu");
+	g_assert_cmpstr(turn, ==, "turn-01one");
+	g_assert_cmpstr(request, ==, "msg-01ask");
+
+	/* Committed as the agent, from the checkout's own identity. */
+	author = GIT_OUT(checkout, "log", "-1", "--format=%an <%ae>");
+	g_assert_cmpstr(author, ==, "kudu <kudu@clawtilla.invalid>");
+
+	/* --amend in a later turn: kept, and that turn added beside it. */
+	g_clear_pointer(&turn, g_free);
+	g_clear_pointer(&task, g_free);
+	start_turn(checkout, "turn-02two");
+	GIT(checkout, "commit", "-q", "--amend", "-m", "fix(foo): bound it");
+	turn = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TURN);
+	task = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TASK);
+	g_assert_cmpstr(turn, ==, "turn-02two");
+	g_assert_cmpstr(task, ==, "task-01kudu");
+
+	/* --amend --no-edit keeps the old message, trailers and all, once. */
+	g_clear_pointer(&turn, g_free);
+	GIT(checkout, "commit", "-q", "--amend", "--no-edit");
+	turn = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TURN);
+	g_assert_cmpstr(turn, ==, "turn-02two");
+
+	/* A squash without an editor: two commits folded by reset --soft. */
+	g_clear_pointer(&turn, g_free);
+	g_clear_pointer(&task, g_free);
+	start_turn(checkout, "turn-03three");
+	write_file(checkout, "src/foo.c", "one\nTWO\nTHREE\n");
+	GIT(checkout, "commit", "-q", "-am", "wip");
+	write_file(checkout, "src/bar.c", "bar\n");
+	GIT(checkout, "add", "src/bar.c");
+	GIT(checkout, "commit", "-q", "-m", "wip 2");
+	GIT(checkout, "reset", "-q", "--soft", "HEAD~2");
+	GIT(checkout, "commit", "-q", "-m", "squashed");
+	turn = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TURN);
+	task = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TASK);
+	g_assert_cmpstr(turn, ==, "turn-03three");
+	g_assert_cmpstr(task, ==, "task-01kudu");
+
+	/* And --no-verify does not skip it: prepare-commit-msg always runs. */
+	g_clear_pointer(&turn, g_free);
+	write_file(checkout, "src/baz.c", "baz\n");
+	GIT(checkout, "add", "src/baz.c");
+	GIT(checkout, "commit", "-q", "--no-verify", "-m", "no verify");
+	turn = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TURN);
+	g_assert_cmpstr(turn, ==, "turn-03three");
+}
+
+/* R1 and R2, on a worktree: the operator's repository is not touched. */
+static void
+test_worktree_trailers_and_operator_untouched(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-git-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *checkout = g_build_filename(root, "tasks", "01kudu",
+	                                              NULL);
+	g_autofree gchar *config_before = NULL;
+	g_autofree gchar *config_after = NULL;
+	g_autofree gchar *config_path = g_build_filename(repo, ".git", "config",
+	                                                 NULL);
+	g_autofree gchar *hooks_before = NULL;
+	g_autofree gchar *hooks_after = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *email = NULL;
+	g_autofree gchar *main_trailers = NULL;
+	g_autofree gchar *ran = NULL;
+	g_autofree gchar *ran_path = g_build_filename(repo, ".git",
+	                                              "operator-hook-ran", NULL);
+	g_autoptr(GError) error = NULL;
+	g_auto(GStrv) before_lines = NULL;
+	g_auto(GStrv) after_lines = NULL;
+	guint i;
+
+	g_assert_true(g_file_get_contents(config_path, &config_before, NULL,
+	                                  NULL));
+	{
+		g_autofree gchar *hooks = g_build_filename(repo, ".git", "hooks",
+		                                           NULL);
+		hooks_before = run_in(hooks, (const gchar *const[]){ "ls", "-l",
+		                                                     NULL });
+	}
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, checkout,
+	                                         "clawtilla/01kudu",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_provenance_install(checkout, TRUE, "kudu",
+	                                       "kudu@clawtilla.invalid", &error));
+	g_assert_no_error(error);
+
+	check_trailers_survive(checkout);
+
+	/* The operator's own hook still ran in the checkout, through its shim. */
+	g_assert_true(g_file_get_contents(ran_path, &ran, NULL, NULL));
+	g_assert_nonnull(strstr(ran, "ran"));
+
+	/* R2: identity, hooks and hooksPath in the operator's repository. */
+	name = GIT_OUT(repo, "config", "user.name");
+	email = GIT_OUT(repo, "config", "user.email");
+	g_assert_cmpstr(name, ==, "Operator");
+	g_assert_cmpstr(email, ==, "op@example.org");
+	{
+		g_autofree gchar *hooks = g_build_filename(repo, ".git", "hooks",
+		                                           NULL);
+		hooks_after = run_in(hooks, (const gchar *const[]){ "ls", "-l",
+		                                                    NULL });
+	}
+	g_assert_cmpstr(hooks_before, ==, hooks_after);
+
+	/*
+	 * The shared configuration differs by exactly one line: the
+	 * extension that lets a worktree have keys of its own.
+	 */
+	g_assert_true(g_file_get_contents(config_path, &config_after, NULL,
+	                                  NULL));
+	before_lines = g_strsplit(config_before, "\n", -1);
+	after_lines = g_strsplit(config_after, "\n", -1);
+	for (i = 0; after_lines[i] != NULL; i++) {
+		gchar *line = g_strstrip(after_lines[i]);
+
+		g_assert_null(strstr(line, "hooksPath"));
+		g_assert_null(strstr(line, "kudu"));
+	}
+	g_assert_nonnull(strstr(config_after, "worktreeConfig = true"));
+	g_assert_cmpuint(g_strv_length(after_lines), <=,
+	                 g_strv_length(before_lines) + 2);
+
+	/* A commit in the operator's own work tree: their name, no trailers. */
+	write_file(repo, "src/foo.c", "operator\ntwo\nthree\n");
+	GIT(repo, "commit", "-q", "-am", "chore: by hand");
+	main_trailers = GIT_OUT(repo, "log", "-1", "--format=%an|%(trailers)");
+	g_assert_cmpstr(main_trailers, ==, "Operator|");
+
+	clawt_test_remove_tree(root);
+}
+
+/* R1 on a clone, whose hook path is relative so a guest finds it too. */
+static void
+test_clone_trailers(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-clone-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *checkout = g_build_filename(root, "tasks", "01kudu",
+	                                              NULL);
+	g_autofree gchar *hooks_path = NULL;
+	g_autofree gchar *name = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, checkout,
+	                                         "clawtilla/01kudu",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_true(clawt_provenance_install(checkout, FALSE, "kudu",
+	                                       "kudu@clawtilla.invalid", &error));
+	g_assert_no_error(error);
+
+	hooks_path = GIT_OUT(checkout, "config", "core.hooksPath");
+	g_assert_false(g_path_is_absolute(hooks_path));
+
+	check_trailers_survive(checkout);
+
+	name = GIT_OUT(repo, "config", "user.name");
+	g_assert_cmpstr(name, ==, "Operator");
+
+	clawt_test_remove_tree(root);
+}
+
+/* A turn file is never written where no hook was installed. */
+static void
+test_turn_file_only_where_installed(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-none-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autoptr(GError) error = NULL;
+
+	g_assert_false(clawt_provenance_write_turn(repo, "task-1", "kudu",
+	                                           "turn-1", NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+
+	/* and a newline cannot forge a second trailer */
+	{
+		g_autofree gchar *checkout = g_build_filename(root, "c", NULL);
+		g_autofree gchar *trailer = NULL;
+
+		g_clear_error(&error);
+		g_assert_true(clawt_task_checkout_create(repo, NULL, checkout,
+		                                         "clawtilla/c",
+		                                         CLAWT_CHECKOUT_CLONE, NULL,
+		                                         &error));
+		g_assert_true(clawt_provenance_install(checkout, FALSE, "kudu",
+		                                       "kudu@clawtilla.invalid",
+		                                       &error));
+		g_assert_true(clawt_provenance_write_turn(
+			checkout, "task-1", "kudu", "turn-1\nClawtilla-Task: task-evil",
+			NULL, &error));
+		write_file(checkout, "x", "x\n");
+		GIT(checkout, "add", "x");
+		GIT(checkout, "commit", "-q", "-m", "x");
+		trailer = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TASK);
+		g_assert_cmpstr(trailer, ==, "task-1");
+	}
+
+	clawt_test_remove_tree(root);
+}
+
+/* Blame: trailers, a human commit, uncommitted lines, refusals. */
+static void
+test_blame(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-blame-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *checkout = g_build_filename(root, "tasks", "01kudu",
+	                                              NULL);
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *outside = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	JsonObject *top;
+	JsonArray *commits;
+	JsonObject *commit;
+	JsonObject *trailers;
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, checkout,
+	                                         "clawtilla/01kudu",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_true(clawt_provenance_install(checkout, TRUE, "kudu",
+	                                       "kudu@clawtilla.invalid", &error));
+	start_turn(checkout, "turn-01one");
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+
+	/* Line 2 is the agent's, line 1 the operator's: two answers. */
+	file = g_build_filename(checkout, "src", "foo.c", NULL);
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 2, &error);
+	g_assert_no_error(error);
+	top = json_node_get_object(answer);
+	g_assert_cmpstr(json_object_get_string_member(top, "path"), ==,
+	                "src/foo.c");
+	commits = json_object_get_array_member(top, "commits");
+	g_assert_cmpuint(json_array_get_length(commits), ==, 2);
+
+	commit = json_array_get_object_element(commits, 0);
+	g_assert_cmpstr(json_object_get_string_member(commit, "summary"), ==,
+	                "feat: the start");
+	g_assert_cmpstr(json_object_get_string_member(commit, "email"), ==,
+	                "op@example.org");
+	trailers = json_object_get_object_member(commit, "trailers");
+	g_assert_cmpuint(json_object_get_size(trailers), ==, 0);
+	/* no trailers: the branches are asked, and none of ours contains it */
+	g_assert_true(json_object_has_member(commit, "branch_tasks"));
+
+	commit = json_array_get_object_element(commits, 1);
+	trailers = json_object_get_object_member(commit, "trailers");
+	g_assert_cmpstr(json_array_get_string_element(
+		json_object_get_array_member(trailers, CLAWT_PROVENANCE_TRAILER_TASK),
+		0), ==, "task-01kudu");
+	g_assert_false(json_object_has_member(commit, "branch_tasks"));
+	g_clear_pointer(&answer, json_node_unref);
+
+	/* A trailer-less commit on the clawtilla/ branch is found by branch. */
+	GIT(checkout, "config", "--worktree", "core.hooksPath", "/nonexistent");
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\nfour\n");
+	GIT(checkout, "commit", "-q", "-am", "no trailers");
+	answer = clawt_provenance_blame("src/foo.c", checkout, NULL, 4, 4, &error);
+	g_assert_no_error(error);
+	commit = json_array_get_object_element(json_object_get_array_member(
+		json_node_get_object(answer), "commits"), 0);
+	g_assert_cmpstr(json_array_get_string_element(
+		json_object_get_array_member(commit, "branch_tasks"), 0), ==,
+		"task-01kudu");
+	g_clear_pointer(&answer, json_node_unref);
+
+	/* Uncommitted, and a file git does not track yet. */
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\nfour\nfive\n");
+	write_file(checkout, "src/new.c", "new\n");
+	answer = clawt_provenance_blame("src/foo.c", checkout, NULL, 5, 5, &error);
+	g_assert_no_error(error);
+	commit = json_array_get_object_element(json_object_get_array_member(
+		json_node_get_object(answer), "commits"), 0);
+	g_assert_true(json_object_get_boolean_member(commit, "uncommitted"));
+	g_clear_pointer(&answer, json_node_unref);
+	answer = clawt_provenance_blame("src/new.c", checkout, NULL, 1, 1, &error);
+	g_assert_no_error(error);
+	commit = json_array_get_object_element(json_object_get_array_member(
+		json_node_get_object(answer), "commits"), 0);
+	g_assert_true(json_object_get_boolean_member(commit, "uncommitted"));
+	g_clear_pointer(&answer, json_node_unref);
+
+	/* Outside a repository, and out of the repository named: refused. */
+	outside = g_build_filename(root, "loose.txt", NULL);
+	g_assert_true(g_file_set_contents(outside, "x\n", -1, NULL));
+	answer = clawt_provenance_blame(outside, NULL, NULL, 1, 1, &error);
+	g_assert_null(answer);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	answer = clawt_provenance_blame("../../loose.txt", checkout, NULL, 1, 1,
+	                                &error);
+	g_assert_null(answer);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+
+	clawt_test_remove_tree(root);
+}
+
+/* ── Clients' helpers ────────────────────────────────────────────── */
+
+static void
+test_diff_locate(void)
+{
+	static const gchar diff[] =
+		"diff --git a/src/foo.c b/src/foo.c\n"     /* 0 */
+		"index 1..2 100644\n"                      /* 1 */
+		"--- a/src/foo.c\n"                        /* 2 */
+		"+++ b/src/foo.c\n"                        /* 3 */
+		"@@ -10,3 +10,4 @@ fn\n"                    /* 4 */
+		" ten\n"                                   /* 5: 10 */
+		"-eleven\n"                                /* 6 */
+		"+ELEVEN\n"                                /* 7: 11 */
+		"++++ a line that looks like a header\n"   /* 8: 12 */
+		" twelve\n"                                /* 9: 13 */
+		"diff --git a/gone.c b/gone.c\n"           /* 10 */
+		"--- a/gone.c\n"                           /* 11 */
+		"+++ /dev/null\n"                          /* 12 */
+		"@@ -1 +0,0 @@\n"                          /* 13 */
+		"-gone\n";                                 /* 14 */
+	g_autofree gchar *path = NULL;
+	guint line = 0;
+
+	g_assert_true(clawt_provenance_diff_locate(diff, 5, &path, &line));
+	g_assert_cmpstr(path, ==, "src/foo.c");
+	g_assert_cmpuint(line, ==, 10);
+	g_clear_pointer(&path, g_free);
+
+	g_assert_true(clawt_provenance_diff_locate(diff, 7, &path, &line));
+	g_assert_cmpuint(line, ==, 11);
+	g_clear_pointer(&path, g_free);
+
+	g_assert_true(clawt_provenance_diff_locate(diff, 8, &path, &line));
+	g_assert_cmpuint(line, ==, 12);
+	g_clear_pointer(&path, g_free);
+
+	g_assert_true(clawt_provenance_diff_locate(diff, 9, NULL, &line));
+	g_assert_cmpuint(line, ==, 13);
+
+	g_assert_false(clawt_provenance_diff_locate(diff, 6, NULL, NULL));
+	g_assert_false(clawt_provenance_diff_locate(diff, 3, NULL, NULL));
+	g_assert_false(clawt_provenance_diff_locate(diff, 14, NULL, NULL));
+	g_assert_false(clawt_provenance_diff_locate(diff, 99, NULL, NULL));
+}
+
+static void
+test_render_text(void)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *flat = NULL;
+	g_autofree gchar *tree = NULL;
+
+	g_assert_true(json_parser_load_from_data(parser,
+		"{\"path\":\"src/foo.c\",\"answers\":[{\"lines\":[212,213],"
+		"\"commit\":{\"short\":\"a1b2c3d\",\"summary\":\"fix(foo): bound\"},"
+		"\"hops\":["
+		"{\"kind\":\"task\",\"label\":\"task\",\"text\":\"task-1  \\\"Bound\\\"\"},"
+		"{\"kind\":\"asked_by\",\"label\":\"asked by\",\"text\":\"chief\","
+		"\"depth\":1},"
+		"{\"kind\":\"asked_by\",\"label\":\"asked by\",\"text\":\"root\","
+		"\"depth\":2},"
+		"{\"kind\":\"request\",\"label\":\"request\","
+		"\"text\":\"user in dm:a:b:\\n\\\"fix it\\\"\"}],"
+		"\"checks\":[\"a note\"]}]}", -1, NULL));
+
+	flat = clawt_provenance_render_text(
+		json_node_get_object(json_parser_get_root(parser)), FALSE);
+	tree = clawt_provenance_render_text(
+		json_node_get_object(json_parser_get_root(parser)), TRUE);
+
+	g_assert_true(g_str_has_prefix(flat,
+		"src/foo.c:212-213  a1b2c3d  \"fix(foo): bound\"\n"));
+	g_assert_nonnull(strstr(flat, "  task     task-1  \"Bound\"\n"));
+	g_assert_nonnull(strstr(flat, "  asked by chief\n"));
+	g_assert_null(strstr(flat, "root"));
+	g_assert_nonnull(strstr(tree, "  asked by root\n"));
+	g_assert_nonnull(strstr(flat, "  request  user in dm:a:b:\n"
+	                              "           \"fix it\"\n"));
+	g_assert_nonnull(strstr(flat, "  note     a note\n"));
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/provenance/classify", test_classify);
+	g_test_add_func("/provenance/step-from-turn", test_step_from_turn);
+	g_test_add_func("/provenance/ledger/round-trip", test_ledger_round_trip);
+	g_test_add_func("/provenance/ledger/never-blocks-the-loop",
+	                test_ledger_never_blocks_the_loop);
+	g_test_add_func("/provenance/ledger/redacts", test_ledger_redacts);
+	g_test_add_func("/provenance/ledger/secret-tools-record-nothing",
+	                test_secret_tools_record_nothing);
+	g_test_add_func("/provenance/ledger/real-step-frames",
+	                test_real_step_frames);
+	g_test_add_func("/provenance/git/worktree-trailers-operator-untouched",
+	                test_worktree_trailers_and_operator_untouched);
+	g_test_add_func("/provenance/git/clone-trailers", test_clone_trailers);
+	g_test_add_func("/provenance/git/turn-file-only-where-installed",
+	                test_turn_file_only_where_installed);
+	g_test_add_func("/provenance/git/blame", test_blame);
+	g_test_add_func("/provenance/diff-locate", test_diff_locate);
+	g_test_add_func("/provenance/render-text", test_render_text);
+
+	return g_test_run();
+}

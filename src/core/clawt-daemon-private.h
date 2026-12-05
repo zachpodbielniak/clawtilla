@@ -477,6 +477,15 @@ struct _ClawtDaemon {
     gint64             notices_clock;
 
     /*
+     * The provenance ledger (daemon-provenance.c, VENTURE #149):
+     * <state_dir>/provenance.db, fed from turn steps, the bus's
+     * computer.exec and the tools' tool.rpc calls.  NULL when it would
+     * not open.  Pruned on the hourly task tick.
+     */
+    ClawtProvenance   *provenance;
+    gulong             provenance_bus_handler;
+
+    /*
      * Where clawt_daemon_notify() sends a notification instead of the
      * notifiers: a test's recorder, since a hermetic suite has nobody to
      * buzz.  NULL is the operator's path.
@@ -2180,6 +2189,42 @@ clawt_daemon_handle_notice(
  */
 void clawt_daemon_notices_setup(ClawtDaemon *self);
 void clawt_daemon_notices_teardown(ClawtDaemon *self);
+
+/*
+ * daemon-provenance.c (VENTURE #149): opens provenance.db, prunes it,
+ * listens to the bus and hooks the tools; and the reverse.  Both are
+ * safe to repeat.
+ */
+void clawt_daemon_provenance_setup(ClawtDaemon *self);
+void clawt_daemon_provenance_teardown(ClawtDaemon *self);
+
+/* provenance.keep_days, queued for the ledger's own thread. */
+void clawt_daemon_provenance_prune(ClawtDaemon *self);
+
+/*
+ * A turn began in @room_id: the task's checkout learns which turn its
+ * next commit belongs to.
+ */
+void clawt_daemon_provenance_turn_began(ClawtDaemon *self,
+                                        ClawtAgent  *agent,
+                                        const gchar *room_id);
+
+/*
+ * One streamed step, unredacted as it arrived: kept in the ledger when
+ * it can change a file (clawt_provenance_step_from_turn() decides).
+ */
+void clawt_daemon_provenance_note_step(ClawtDaemon   *self,
+                                       ClawtTurnStep *step);
+
+/* provenance.why, provenance.steps */
+JsonNode *
+clawt_daemon_handle_provenance(
+    ClawtDaemon  *self,
+    const gchar  *kind,
+    JsonNode     *request,
+    JsonObject   *payload,
+    gboolean     *handled
+);
 
 /*
  * clawt_daemon_notices_now:

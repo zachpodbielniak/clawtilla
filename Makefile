@@ -254,6 +254,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/task/clawt-task.h \
 	$(SRCDIR)/task/clawt-task-manager.h \
 	$(SRCDIR)/task/clawt-board.h \
+	$(SRCDIR)/task/clawt-provenance.h \
 	$(SRCDIR)/task/clawt-stuck-watch.h \
 	$(SRCDIR)/task/clawt-handoff.h \
 	$(SRCDIR)/task/clawt-handoff-store.h \
@@ -340,6 +341,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-team.c \
 	$(SRCDIR)/core/daemon-room.c \
 	$(SRCDIR)/core/daemon-notice.c \
+	$(SRCDIR)/core/daemon-provenance.c \
 	$(SRCDIR)/core/daemon-turn.c \
 	$(SRCDIR)/core/daemon-handoff.c \
 	$(SRCDIR)/core/daemon-search.c \
@@ -559,6 +561,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/task/clawt-task.c \
 	$(SRCDIR)/task/clawt-task-manager.c \
 	$(SRCDIR)/task/clawt-board.c \
+	$(SRCDIR)/task/clawt-provenance.c \
+	$(SRCDIR)/task/clawt-provenance-git.c \
 	$(SRCDIR)/task/clawt-stuck-watch.c \
 	$(SRCDIR)/task/clawt-handoff.c \
 	$(SRCDIR)/task/clawt-handoff-store.c \

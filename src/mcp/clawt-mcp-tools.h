@@ -594,6 +594,47 @@ void clawt_mcp_tools_set_grok_hooks(ClawtMcpTools           *self,
                                     GDestroyNotify           destroy);
 
 /**
+ * ClawtMcpProvenanceHooks:
+ * @record: one clawtilla tool call as it arrives, before the permission
+ *   check, with the room it belongs to (nullable) and its arguments
+ *   (nullable, transfer none): for the provenance ledger
+ * @why: answers clawtilla_why exactly once through @reply, with text for
+ *   the model; @room is the turn's (nullable)
+ *
+ * What the daemon supplies for provenance (VENTURE #149).  Unset,
+ * nothing is recorded and clawtilla_why says provenance is not kept.
+ *
+ * Since: 0.82.0
+ */
+typedef struct {
+    void (*record)(const gchar *agent_id,
+                   const gchar *room,
+                   const gchar *tool,
+                   JsonObject  *arguments,
+                   gpointer     user_data);
+    void (*why)(const gchar       *agent_id,
+                const gchar       *room,
+                JsonObject        *arguments,
+                ClawtMcpGrokReply  reply,
+                gpointer           reply_data,
+                gpointer           user_data);
+} ClawtMcpProvenanceHooks;
+
+/**
+ * clawt_mcp_tools_set_provenance_hooks:
+ * @self: a #ClawtMcpTools
+ * @hooks: (nullable): the hooks, copied
+ * @user_data: passed to each hook
+ * @destroy: frees @user_data
+ *
+ * Since: 0.82.0
+ */
+void clawt_mcp_tools_set_provenance_hooks(ClawtMcpTools                 *self,
+                                          const ClawtMcpProvenanceHooks *hooks,
+                                          gpointer                       user_data,
+                                          GDestroyNotify                 destroy);
+
+/**
  * ClawtMcpMediaReply:
  * @text: what the agent is told
  * @image: (nullable): a small picture to show it inline, or %NULL

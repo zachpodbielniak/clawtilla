@@ -1,0 +1,552 @@
+/*
+ * clawt-provenance.h - From a line of code back to the request (VENTURE #149)
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * Two halves.
+ *
+ * The *ledger* (`<state_dir>/provenance.db`) is one row per step a turn
+ * took that can change a file or the outside world: a Write or an Edit
+ * with its path, a Bash command (no path -- a shell can touch anything,
+ * and the ledger does not pretend to know what), a command on a computer,
+ * a clawtilla tool call.  It is the one step store: rehearsals (#148)
+ * write their steps here too, marked with a rehearsal id.  Rows are
+ * queued in memory and written by a thread of the ledger's own, in
+ * batches, so a slow disk never stretches a turn.
+ *
+ * The *git half* puts provenance into the repository: a checkout gets a
+ * `prepare-commit-msg` hook that appends `Clawtilla-*` trailers read
+ * from a file the daemon rewrites at every turn start, and an author
+ * identity of its own -- all in the checkout's own configuration, never
+ * the operator's.  And it reads it back out: `git blame` to a commit,
+ * the commit's trailers, and the `clawtilla/<id>` branch when there are
+ * none.
+ *
+ * What joins the two -- the task tree, the request message, the room --
+ * is the daemon's (daemon-provenance.c), because only it holds them.
+ */
+
+#pragma once
+
+#if !defined(CLAWT_INSIDE) && !defined(CLAWT_COMPILATION)
+#error "Only <clawtilla.h> can be included directly."
+#endif
+
+#include <gio/gio.h>
+#include <json-glib/json-glib.h>
+
+#include "clawt-enums.h"
+#include "chat/clawt-turn-step.h"
+
+G_BEGIN_DECLS
+
+/* ── Step classes ────────────────────────────────────────────────── */
+
+/**
+ * CLAWT_PROVENANCE_CLASS_FILE:
+ *
+ * A tool that writes a file it names: Write, Edit, MultiEdit,
+ * NotebookEdit.  The row's path is the file.
+ */
+#define CLAWT_PROVENANCE_CLASS_FILE "file"
+
+/**
+ * CLAWT_PROVENANCE_CLASS_FILE_FAILED:
+ *
+ * One of the file tools reporting that it failed.  The runtime sends no
+ * arguments with a failure, so the row has no path of its own; it
+ * follows the started step it belongs to.
+ */
+#define CLAWT_PROVENANCE_CLASS_FILE_FAILED "file_failed"
+
+/**
+ * CLAWT_PROVENANCE_CLASS_SHELL:
+ *
+ * A shell command the agent's CLI ran itself (Bash).  The command is the
+ * detail and the row has no path: a shell can change any file, so a
+ * turn that ran one can only be said to have *possibly* changed a line.
+ */
+#define CLAWT_PROVENANCE_CLASS_SHELL "shell"
+
+/**
+ * CLAWT_PROVENANCE_CLASS_EXEC:
+ *
+ * A command run on a computer (`computer.exec`): the agent's
+ * clawtilla_computer_exec, or the operator's own from a client.  No path,
+ * for the same reason as %CLAWT_PROVENANCE_CLASS_SHELL.
+ */
+#define CLAWT_PROVENANCE_CLASS_EXEC "exec"
+
+/**
+ * CLAWT_PROVENANCE_CLASS_CLAWTILLA:
+ *
+ * A `clawtilla_*` tool call, as `tool.rpc` served it.
+ */
+#define CLAWT_PROVENANCE_CLASS_CLAWTILLA "clawtilla"
+
+/**
+ * CLAWT_PROVENANCE_DETAIL_MAX:
+ *
+ * The longest detail a row keeps, in characters.  A detail is a preview
+ * -- the runtime already clips a tool's argument to 160 -- and a cap here
+ * keeps a command line pasted into a clawtilla tool from making one row
+ * the size of a file.
+ */
+#define CLAWT_PROVENANCE_DETAIL_MAX (512)
+
+/* ── One step ────────────────────────────────────────────────────── */
+
+/**
+ * ClawtProvenanceStep:
+ * @id: the row's id in the ledger, increasing in the order rows were
+ *   recorded; 0 for a step not written yet
+ * @turn: (nullable): the turn it belongs to (clawt_agent_get_turn_id_in())
+ * @agent: (nullable): the agent that took it
+ * @task: (nullable): the task the turn was working on
+ * @room: (nullable): the room the turn ran in
+ * @at: when, in microseconds since the epoch
+ * @tool: (nullable): the tool's name as its caller spelled it
+ * @step_class: one of the `CLAWT_PROVENANCE_CLASS_*` names, or a class
+ *   of the writer's own (a rehearsal's)
+ * @path: (nullable): the file a file step names; %NULL for every other
+ *   class
+ * @detail: (nullable): what it was asked to do, one line, redacted
+ * @rehearsal_id: (nullable): the rehearsal it was taken in (#148);
+ *   %NULL for a real turn
+ *
+ * One row of the ledger.  Plain fields, because #148 builds these too.
+ */
+typedef struct _ClawtProvenanceStep ClawtProvenanceStep;
+
+struct _ClawtProvenanceStep {
+    gint64  id;
+    gchar  *turn;
+    gchar  *agent;
+    gchar  *task;
+    gchar  *room;
+    gint64  at;
+    gchar  *tool;
+    gchar  *step_class;
+    gchar  *path;
+    gchar  *detail;
+    gchar  *rehearsal_id;
+};
+
+GType clawt_provenance_step_get_type(void) G_GNUC_CONST;
+#define CLAWT_TYPE_PROVENANCE_STEP (clawt_provenance_step_get_type())
+
+/**
+ * clawt_provenance_step_new:
+ * @step_class: the step's class
+ *
+ * An empty step of @step_class, stamped now.
+ *
+ * Returns: (transfer full): a new #ClawtProvenanceStep
+ */
+ClawtProvenanceStep *clawt_provenance_step_new(const gchar *step_class);
+
+/**
+ * clawt_provenance_step_copy:
+ * @self: a #ClawtProvenanceStep
+ *
+ * Returns: (transfer full): a deep copy
+ */
+ClawtProvenanceStep *clawt_provenance_step_copy(const ClawtProvenanceStep *self);
+
+/**
+ * clawt_provenance_step_free:
+ * @self: (nullable): a #ClawtProvenanceStep
+ */
+void clawt_provenance_step_free(ClawtProvenanceStep *self);
+
+/**
+ * clawt_provenance_step_to_json:
+ * @self: a #ClawtProvenanceStep
+ * @builder: a builder positioned where a value goes
+ *
+ * Adds the step as an object, with the member names `provenance.steps`
+ * documents: `id`, `turn`, `agent`, `task`, `room`, `at` (Unix seconds),
+ * `at_us`, `tool`, `class`, `path`, `detail`, `rehearsal_id`.  A %NULL
+ * field is left out.
+ */
+void clawt_provenance_step_to_json(const ClawtProvenanceStep *self,
+                                   JsonBuilder               *builder);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtProvenanceStep, clawt_provenance_step_free)
+
+/* ── What gets recorded ──────────────────────────────────────────── */
+
+/**
+ * clawt_provenance_classify_tool:
+ * @tool: (nullable): a tool's name, possibly with an MCP prefix
+ *   (`mcp__server__name`)
+ *
+ * Which class a *streamed* step of @tool is recorded under: the file
+ * tools and the shell.  Everything else a CLI does in a turn -- reading,
+ * searching, thinking -- changes nothing and is not kept, and a
+ * clawtilla tool is recorded from `tool.rpc` instead, where its
+ * arguments and room are known.
+ *
+ * Matched on the name after the last `__`, ignoring case.
+ *
+ * Returns: (nullable): %CLAWT_PROVENANCE_CLASS_FILE,
+ *   %CLAWT_PROVENANCE_CLASS_SHELL, or %NULL for a step that is not kept
+ */
+const gchar *clawt_provenance_classify_tool(const gchar *tool);
+
+/**
+ * clawt_provenance_step_from_turn:
+ * @step: a streamed step, its text and detail as the runtime sent them
+ * @turn: (nullable): the turn it belongs to
+ * @task: (nullable): the task that turn is working on
+ *
+ * The ledger row for one streamed step, or %NULL when the step is not
+ * kept (see clawt_provenance_classify_tool()).  A file tool's detail is
+ * its path -- the runtime previews `file_path`/`path` first -- unless
+ * the runtime clipped it, when the row keeps the detail and no path
+ * rather than a path that names a different file.  The detail is
+ * redacted.
+ *
+ * Returns: (transfer full) (nullable): the row
+ */
+ClawtProvenanceStep *clawt_provenance_step_from_turn(ClawtTurnStep *step,
+                                                     const gchar   *turn,
+                                                     const gchar   *task);
+
+/**
+ * clawt_provenance_tool_detail:
+ * @tool: a clawtilla tool's name
+ * @arguments: (nullable): what it was called with
+ *
+ * A one-line preview of a clawtilla tool call for the ledger: the first
+ * of a few telling arguments (`command`, `agent_id`, `task`, `path`,
+ * `url`, `name`, ...), clipped and redacted.
+ *
+ * Nothing at all for a tool that handles a secret -- any whose name
+ * names one (clawtilla_browser_fill_secret, clawtilla_secret_ref) -- or
+ * for an argument that does: what such a call carries is a one-shot
+ * reference or worse, and the ledger is kept for a year.
+ *
+ * Returns: (transfer full) (nullable): the preview
+ */
+gchar *clawt_provenance_tool_detail(const gchar *tool, JsonObject *arguments);
+
+/* ── The ledger ──────────────────────────────────────────────────── */
+
+#define CLAWT_TYPE_PROVENANCE (clawt_provenance_get_type())
+G_DECLARE_FINAL_TYPE(ClawtProvenance, clawt_provenance, CLAWT, PROVENANCE,
+                     GObject)
+
+/**
+ * clawt_provenance_new:
+ * @path: the database file, made if missing
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Opens the ledger and starts its writer thread.  The schema is applied
+ * here, on the caller's thread, so a file that cannot be opened is an
+ * error now rather than a silent thread later.
+ *
+ * Returns: (transfer full) (nullable): the ledger, or %NULL with @error
+ */
+ClawtProvenance *clawt_provenance_new(const gchar *path, GError **error);
+
+/**
+ * clawt_provenance_get_path:
+ * @self: a #ClawtProvenance
+ *
+ * Returns: (transfer none): the database file
+ */
+const gchar *clawt_provenance_get_path(ClawtProvenance *self);
+
+/**
+ * clawt_provenance_set_flush_interval:
+ * @self: a #ClawtProvenance
+ * @milliseconds: how long a queued row may wait for its batch; at least 1
+ *
+ * The batching timer.  A batch is also written early once
+ * 256 rows are waiting.
+ */
+void clawt_provenance_set_flush_interval(ClawtProvenance *self,
+                                         guint            milliseconds);
+
+/**
+ * clawt_provenance_record:
+ * @self: a #ClawtProvenance
+ * @step: the row; copied
+ *
+ * Queues a row and returns.  Never touches the disk: the writer thread
+ * does, on its own connection, in batches.  The detail is redacted
+ * (clawt_redact_secrets()) and clipped to %CLAWT_PROVENANCE_DETAIL_MAX
+ * before it is queued, so nothing unredacted is held even in memory.
+ * A step with no `at` is stamped now.
+ *
+ * This is the whole write API, for real turns and rehearsals alike: a
+ * rehearsal sets @step's `rehearsal_id`.
+ */
+void clawt_provenance_record(ClawtProvenance           *self,
+                             const ClawtProvenanceStep *step);
+
+/**
+ * clawt_provenance_flush:
+ * @self: a #ClawtProvenance
+ *
+ * Waits until every row queued before the call is on disk.  Blocks:
+ * for shutdown and tests, never for a turn.
+ */
+void clawt_provenance_flush(ClawtProvenance *self);
+
+/**
+ * clawt_provenance_get_pending:
+ * @self: a #ClawtProvenance
+ *
+ * Returns: how many rows are queued and not yet written
+ */
+guint clawt_provenance_get_pending(ClawtProvenance *self);
+
+/**
+ * clawt_provenance_steps_for_turn:
+ * @self: a #ClawtProvenance
+ * @turn: a turn id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Every row of @turn, oldest first -- including rows still queued, so a
+ * reader never misses a step because the batch had not gone out.
+ *
+ * Returns: (transfer full) (element-type ClawtProvenanceStep) (nullable):
+ *   the rows, or %NULL with @error
+ */
+GPtrArray *clawt_provenance_steps_for_turn(ClawtProvenance  *self,
+                                           const gchar      *turn,
+                                           GError          **error);
+
+/**
+ * clawt_provenance_steps_for_task:
+ * @self: a #ClawtProvenance
+ * @task: a task id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * As clawt_provenance_steps_for_turn(), for every turn on @task.
+ *
+ * Returns: (transfer full) (element-type ClawtProvenanceStep) (nullable):
+ *   the rows, or %NULL with @error
+ */
+GPtrArray *clawt_provenance_steps_for_task(ClawtProvenance  *self,
+                                           const gchar      *task,
+                                           GError          **error);
+
+/**
+ * clawt_provenance_steps_for_rehearsal:
+ * @self: a #ClawtProvenance
+ * @rehearsal_id: a rehearsal's id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * As clawt_provenance_steps_for_turn(), for every row #148 recorded
+ * under @rehearsal_id.
+ *
+ * Returns: (transfer full) (element-type ClawtProvenanceStep) (nullable):
+ *   the rows, or %NULL with @error
+ */
+GPtrArray *clawt_provenance_steps_for_rehearsal(ClawtProvenance  *self,
+                                                const gchar      *rehearsal_id,
+                                                GError          **error);
+
+/**
+ * clawt_provenance_prune:
+ * @self: a #ClawtProvenance
+ * @keep_days: rows older than this many days go; 0 keeps every row
+ *
+ * Queues the prune for the writer thread and returns.
+ */
+void clawt_provenance_prune(ClawtProvenance *self, guint keep_days);
+
+/* ── The git half ────────────────────────────────────────────────── */
+
+/**
+ * CLAWT_PROVENANCE_TRAILER_TASK:
+ *
+ * The commit trailer naming the task (`Clawtilla-Task: task-...`).
+ */
+#define CLAWT_PROVENANCE_TRAILER_TASK "Clawtilla-Task"
+
+/**
+ * CLAWT_PROVENANCE_TRAILER_AGENT:
+ *
+ * The commit trailer naming the agent.
+ */
+#define CLAWT_PROVENANCE_TRAILER_AGENT "Clawtilla-Agent"
+
+/**
+ * CLAWT_PROVENANCE_TRAILER_TURN:
+ *
+ * The commit trailer naming the turn.
+ */
+#define CLAWT_PROVENANCE_TRAILER_TURN "Clawtilla-Turn"
+
+/**
+ * CLAWT_PROVENANCE_TRAILER_REQUEST:
+ *
+ * The commit trailer naming the message that asked for the work.
+ */
+#define CLAWT_PROVENANCE_TRAILER_REQUEST "Clawtilla-Request"
+
+/**
+ * clawt_provenance_git_dir:
+ * @checkout: a checkout's top directory
+ *
+ * The checkout's own git directory, read from `.git` without running
+ * git: the directory itself, or what a worktree's `.git` file points at.
+ *
+ * Returns: (transfer full) (nullable): the directory, or %NULL when
+ *   @checkout has no `.git`
+ */
+gchar *clawt_provenance_git_dir(const gchar *checkout);
+
+/**
+ * clawt_provenance_install:
+ * @checkout: the checkout's top directory
+ * @worktree: whether it is a `git worktree` of the operator's repository
+ *   (%TRUE) or a clone of its own (%FALSE)
+ * @agent_id: whose identity it commits under
+ * @author_email: the e-mail address to commit as
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Makes the checkout record provenance, touching nothing but the
+ * checkout's own configuration and git directory:
+ *
+ * - `core.hooksPath` names `<git dir>/clawtilla/hooks`, holding a
+ *   `prepare-commit-msg` that appends the four trailers from
+ *   `<git dir>/clawtilla/provenance`, and a shim for every other client
+ *   hook that runs the repository's own one when it has one -- so the
+ *   operator's hooks still run in the checkout, unmodified.
+ * - `user.name` is @agent_id and `user.email` @author_email.
+ *
+ * For a worktree both go in its per-worktree configuration
+ * (`git config --worktree`), which needs `extensions.worktreeConfig` in
+ * the repository: set when missing, and the only key this ever writes
+ * outside the checkout.  Without it the worktree's `core.hooksPath` and
+ * `user.*` would land in the shared configuration -- the operator's.
+ * A clone's are in the clone, with a relative hooks path, so the hook
+ * is found at the same place inside a container or VM as on the host.
+ *
+ * Returns: %TRUE when the checkout records provenance
+ */
+gboolean clawt_provenance_install(const gchar  *checkout,
+                                  gboolean      worktree,
+                                  const gchar  *agent_id,
+                                  const gchar  *author_email,
+                                  GError      **error);
+
+/**
+ * clawt_provenance_write_turn:
+ * @checkout: the checkout's top directory
+ * @task: (nullable): the task
+ * @agent: (nullable): the agent
+ * @turn: (nullable): the turn now starting
+ * @request: (nullable): the message that asked for the work
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Rewrites `<git dir>/clawtilla/provenance`, which the hook reads at
+ * every commit.  One `Key: value` line per trailer.  Written without an
+ * fsync: it is rewritten every turn and losing it to a crash costs one
+ * commit its trailers, which `why` then says.
+ *
+ * Returns: %TRUE when written
+ */
+gboolean clawt_provenance_write_turn(const gchar  *checkout,
+                                     const gchar  *task,
+                                     const gchar  *agent,
+                                     const gchar  *turn,
+                                     const gchar  *request,
+                                     GError      **error);
+
+/**
+ * clawt_provenance_blame:
+ * @path: the file, absolute, or relative to @repo
+ * @repo: (nullable): a directory inside the repository; %NULL to take
+ *   the repository @path is in
+ * @rev: (nullable): the revision to blame, e.g. a branch; %NULL for the
+ *   work tree as it stands
+ * @first: the first line, from 1
+ * @last: the last line; 0 or below @first for @first alone
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The git half of `why`, run to completion: `git blame -w -M -C
+ * --porcelain` over the lines, then for each commit its subject, author,
+ * trailers, and -- only when it has no trailers -- the `clawtilla/<id>`
+ * branches that contain it.  Blocks on git, so run it off the main loop.
+ *
+ * Refused (%CLAWT_ERROR_INVALID_ARGUMENT) for a path outside a git
+ * repository, and for one outside @repo.
+ *
+ * The answer is an object: `repo` (the top directory), `path` (relative
+ * to it), `line`, `line_end`, and `commits`, an array of objects each
+ * with `lines` (the line numbers it answers for), `uncommitted`, and,
+ * when committed, `sha`, `short`, `summary`, `author`, `email`, `at`
+ * (Unix seconds, the author date), `committed_at`, `trailers` (object
+ * of arrays, keyed by the trailer names above) and `branch_tasks`
+ * (array of task ids whose `clawtilla/` branch contains the commit).
+ *
+ * Returns: (transfer full) (nullable): the answer, or %NULL with @error
+ */
+JsonNode *clawt_provenance_blame(const gchar  *path,
+                                 const gchar  *repo,
+                                 const gchar  *rev,
+                                 guint         first,
+                                 guint         last,
+                                 GError      **error);
+
+/**
+ * clawt_provenance_is_ancestor:
+ * @repo: a directory inside the repository
+ * @commit: a commit
+ * @of: another commit
+ *
+ * Whether @commit is @of or one of its ancestors (`git merge-base
+ * --is-ancestor`).  What tells a commit a task's branch *made* from one
+ * it started from: the branch contains both, and only the second is an
+ * ancestor of the task's base.  Blocks on git.
+ *
+ * Returns: %TRUE when it is; %FALSE when it is not or git could not say
+ */
+gboolean clawt_provenance_is_ancestor(const gchar *repo,
+                                      const gchar *commit,
+                                      const gchar *of);
+
+/**
+ * clawt_provenance_diff_locate:
+ * @diff: a unified diff (`git diff` output)
+ * @index: a line of @diff, from 0
+ * @out_path: (out) (transfer full) (optional): the file, as the diff
+ *   names it on its `+++ b/` side
+ * @out_line: (out) (optional): the line number in the new file
+ *
+ * What a click on a line of a task's diff asks about: the file and line
+ * number of an added or unchanged line.  A removed line, a header or a
+ * line outside a hunk is in no current file and has no answer.
+ *
+ * Returns: %TRUE when @index is a line of a current file
+ */
+gboolean clawt_provenance_diff_locate(const gchar  *diff,
+                                      guint         index,
+                                      gchar       **out_path,
+                                      guint        *out_line);
+
+/**
+ * clawt_provenance_render_text:
+ * @answer: a `provenance.why` reply
+ * @tree: print every hop of the delegation chain rather than only the
+ *   root's request
+ *
+ * The answer as `clawtilla why` prints it: a heading per commit, then
+ * one line per hop, label first.  Reads exactly the members
+ * docs/ipc-protocol.org documents, so every client that shows text
+ * shows the same words.
+ *
+ * Returns: (transfer full): the text
+ */
+gchar *clawt_provenance_render_text(JsonObject *answer, gboolean tree);
+
+G_END_DECLS

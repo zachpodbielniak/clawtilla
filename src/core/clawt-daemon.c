@@ -2378,11 +2378,24 @@ on_link_typing(ClawtLinkServer *server,
          *
          * A no-op for a task already running, so the operator and
          * routine paths that start theirs at delivery are unaffected.
+         *
+         * On the room's rising edge the journal entry also names the
+         * turn (VENTURE #149), and the task's checkout is told which
+         * turn its next commit belongs to.  Only on the edge: libreclaw
+         * repeats the same TRUE every 25 seconds, and a journal row per
+         * keepalive is a history nobody can read.
          */
-        if (self->tasks != NULL)
+        if (self->tasks != NULL && (edge & CLAWT_TYPING_EDGE_ROOM) != 0) {
+            clawt_task_manager_start_in_turn(
+                self->tasks,
+                clawt_agent_get_turn_task_id_in(agent, room_id),
+                clawt_agent_get_turn_id_in(agent, room_id));
+            clawt_daemon_provenance_turn_began(self, agent, room_id);
+        } else if (self->tasks != NULL) {
             clawt_task_manager_start(
                 self->tasks,
                 clawt_agent_get_turn_task_id_in(agent, room_id));
+        }
     }
 
     /*
@@ -2669,7 +2682,7 @@ origin_for_turn(
  */
 static void
 charge_turn_to_task(ClawtDaemon *self, const gchar *agent_id,
-                    const gchar *task_id)
+                    const gchar *task_id, const gchar *turn_id)
 {
     g_autofree gchar *state_dir = NULL;
     g_autofree gchar *db_path = NULL;
@@ -2701,6 +2714,10 @@ charge_turn_to_task(ClawtDaemon *self, const gchar *agent_id,
 
         if (task_id != NULL)
             clawt_event_set_detail(event, "task", task_id);
+
+        /* The turn the spend was drained on (VENTURE #149). */
+        if (turn_id != NULL)
+            clawt_event_set_detail(event, "turn", turn_id);
 
         clawt_event_bus_publish(self->bus, event);
     }
@@ -3223,7 +3240,15 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
      * Before the reply is routed, so the spend is on the books by the
      * time the guard is asked whether the next message may be sent.
      */
-    charge_turn_to_task(self, agent_id, thread_id);
+    {
+        ClawtAgent *spender = (self->agents != NULL)
+            ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+
+        charge_turn_to_task(self, agent_id, thread_id,
+                            spender != NULL
+                                ? clawt_agent_get_turn_id_in(spender, room_id)
+                                : NULL);
+    }
 
     /*
      * A task id on the *last* message of a turn means the delegated work
@@ -6206,6 +6231,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_handoff_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
@@ -8757,6 +8783,11 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * starts listening to the bus here.
      */
     clawt_daemon_notices_setup(self);
+    /*
+     * The provenance ledger, after the bus (it listens for
+     * computer.exec) and the tools (it hooks their calls).
+     */
+    clawt_daemon_provenance_setup(self);
     /* the ephemeral tools' hooks and the reap-reminder sweep */
     clawt_daemon_ephemeral_setup(self);
     clawt_daemon_office_custodial_setup(self);
@@ -8991,6 +9022,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_handoff_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
@@ -10504,6 +10536,13 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
         json_builder_add_string_value(builder, clawt_task_get_room(task));
     }
 
+    /* The message in that room that asked for it (0.82.0, VENTURE #149). */
+    if (clawt_task_get_request_message(task) != NULL) {
+        json_builder_set_member_name(builder, "request_message");
+        json_builder_add_string_value(builder,
+                                      clawt_task_get_request_message(task));
+    }
+
     /*
      * What it waits for, and which of that still holds it: a task held
      * for its blockers says for what.  Only when there is any.
@@ -11672,6 +11711,12 @@ clawt_daemon_on_ipc_exec_finished(GObject *source, GAsyncResult *result,
         clawt_event_set_detail_int(
             event, "exit",
             (exec != NULL) ? clawt_exec_result_get_exit_status(exec) : -1);
+
+        /*
+         * Who ran it: a client, not the agent's own turn -- so the
+         * provenance ledger puts it in no turn (VENTURE #149).
+         */
+        clawt_event_set_detail(event, "by", "user");
         clawt_event_bus_publish(job->daemon->bus, event);
         clawt_event_free(event);
     }
@@ -11844,6 +11889,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_notice,
     clawt_daemon_handle_mailbox,
     clawt_daemon_handle_task,
+    clawt_daemon_handle_provenance,
     clawt_daemon_handle_computer,
     clawt_daemon_handle_screen,
     clawt_daemon_handle_design,

@@ -501,6 +501,26 @@ guint clawt_task_manager_cancel(ClawtTaskManager *self,
                                 const gchar      *who);
 
 /**
+ * clawt_task_manager_start_in_turn:
+ * @self: a #ClawtTaskManager
+ * @task_id: (nullable): a task id
+ * @turn_id: (nullable): the turn now working on it
+ *
+ * As clawt_task_manager_start(), and the journal entry it writes names
+ * @turn_id (0.82.0, VENTURE #149): `running in turn <id>`.  A task that
+ * is running already -- started at delivery, or on its second turn --
+ * gets a journal entry `turn <id>` instead, so every turn that worked on
+ * a task is in its history.  A finished or unknown task is left alone.
+ *
+ * Returns: %TRUE if it was pending
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_task_manager_start_in_turn(ClawtTaskManager *self,
+                                          const gchar      *task_id,
+                                          const gchar      *turn_id);
+
+/**
  * clawt_task_manager_start:
  * @self: a #ClawtTaskManager
  * @task_id: a task id

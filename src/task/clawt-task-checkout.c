@@ -582,11 +582,77 @@ clawt_task_checkout_open(
 
 	guest = guest_path_for(assignee, short_id);
 
+	/*
+	 * Provenance (VENTURE #149): the checkout's own hook and identity.
+	 * A failure here costs the commits their trailers, not the work its
+	 * checkout, so it is said and the checkout kept -- `why` then reports
+	 * the commits as carrying no trailers rather than guessing.
+	 */
+	{
+		g_autoptr(GError) provenance_error = NULL;
+		g_autofree gchar *email = clawt_task_checkout_author_email(
+			assignee);
+
+		if (!clawt_provenance_install(destination,
+		                              mode == CLAWT_CHECKOUT_WORKTREE,
+		                              clawt_agent_config_get_id(assignee),
+		                              email, &provenance_error))
+			g_warning("checkout %s: its commits will carry no provenance: %s",
+			          destination, provenance_error->message);
+	}
+
 	clawt_task_set_checkout(task, expanded, destination, branch, commit,
 	                        mode);
 	clawt_task_set_checkout_guest(task, guest);
 
 	return TRUE;
+}
+
+gchar *
+clawt_task_checkout_author_email(
+	ClawtAgentConfig *assignee
+){
+	ClawtConfig *fleet;
+	const gchar *template = NULL;
+	const gchar *id;
+	g_auto(GStrv) parts = NULL;
+
+	g_return_val_if_fail(assignee != NULL, NULL);
+
+	id = clawt_agent_config_get_id(assignee);
+	fleet = clawt_agent_config_get_config(assignee);
+
+	if (fleet != NULL)
+		template = clawt_config_get_string(fleet, "checkout.author_email");
+
+	if (template == NULL || *template == '\0')
+		template = CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL;
+
+	/* Every {agent}, by splitting on it: an id has no braces in it. */
+	parts = g_strsplit(template, "{agent}", -1);
+
+	return g_strjoinv(id, parts);
+}
+
+gchar *
+clawt_task_checkout_author_suffix(
+	ClawtConfig *config
+){
+	const gchar *template = (config != NULL)
+		? clawt_config_get_string(config, "checkout.author_email") : NULL;
+	const gchar *placeholder;
+
+	if (template == NULL || *template == '\0')
+		template = CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL;
+
+	placeholder = strstr(template, "{agent}");
+
+	/* Only a template that ends in a fixed part names a recognisable one. */
+	if (placeholder == NULL || placeholder[strlen("{agent}")] == '\0' ||
+	    strstr(placeholder + strlen("{agent}"), "{agent}") != NULL)
+		return NULL;
+
+	return g_strdup(placeholder + strlen("{agent}"));
 }
 
 gchar *

@@ -3248,6 +3248,45 @@ static const ClawtSchemaEntry schema[] = {
   "Pruned at start and then hourly, whichever of this and notices.keep\n"
   "drops a notice first. 0 keeps them until notices.keep.", "0.52.0" },
 
+/* ── provenance (0.82.0) ─────────────────────────────────────────── */
+{ "provenance", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The provenance ledger: what `clawtilla why` reads to go from a line of\n"
+  "code to the step, turn, task and request that wrote it.\n"
+  "\n"
+  "<state_dir>/provenance.db keeps one row per step that can change\n"
+  "something: a file tool's edit with its path, a shell command, a command\n"
+  "on a computer, a clawtilla tool call. Rows are written by a thread of\n"
+  "the ledger's own, in batches, never on a turn's path. See\n"
+  "docs/provenance.org.", "0.82.0" },
+
+{ "provenance.keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "365", NULL,
+  "Days a ledger row is kept.\n"
+  "\n"
+  "Pruned at start and then hourly. A commit older than this still names\n"
+  "its task and turn in its trailers; `why` then says the ledger has no\n"
+  "step of that turn. 0 keeps every row.", "0.82.0" },
+
+/* ── checkout (0.82.0) ───────────────────────────────────────────── */
+{ "checkout", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "How a task's own checkout records who wrote what.\n"
+  "\n"
+  "A task that names a repository gets a checkout of its own. Its commits\n"
+  "are made under the assignee's identity and carry Clawtilla-Task,\n"
+  "-Agent, -Turn and -Request trailers, both set in the checkout's own\n"
+  "configuration and never the repository's. See docs/tasks.org,\n"
+  "\"Provenance in a checkout\".", "0.82.0" },
+
+{ "checkout.author_email", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "{agent}@clawtilla.invalid", NULL,
+  "The e-mail address a checkout commits as. `{agent}` is replaced by the\n"
+  "assignee's id; the name is always the id.\n"
+  "\n"
+  "The default's .invalid domain can never be anybody's real address, and\n"
+  "`why` reads an author ending in what follows `{agent}` here as an\n"
+  "agent's even when the commit's trailers and branch are gone. Applies to\n"
+  "checkouts made after the change.", "0.82.0" },
+
 /* ── office (0.56.0) ─────────────────────────────────────────────── */
 { "office", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "The office: the fleet drawn as people in a building.\n"

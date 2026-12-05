@@ -122,6 +122,46 @@ add_incident_object(
 }
 
 /*
+ * The operator's message that handed @task over is its request
+ * (VENTURE #149): the newest message in the operator's conversation with
+ * the assignee, when it is the operator's and carries this task.  The
+ * router appends it before it returns, so it is there to read; anything
+ * else there is left alone rather than guessed at.
+ */
+static void
+note_operator_request(ClawtDaemon *self, ClawtTask *task)
+{
+	g_autoptr(GPtrArray) last = NULL;
+	ClawtMessage *message;
+	ClawtRoom *room;
+
+	if (self->rooms == NULL || clawt_task_get_assignee(task) == NULL ||
+	    clawt_task_get_request_message(task) != NULL)
+		return;
+
+	room = clawt_room_manager_get_direct(self->rooms, "user",
+	                                     clawt_task_get_assignee(task));
+	if (room == NULL)
+		return;
+
+	last = clawt_room_get_history(room, 1);
+	if (last == NULL || last->len == 0)
+		return;
+
+	message = g_ptr_array_index(last, 0);
+
+	if (g_strcmp0(clawt_message_get_sender_id(message), "user") != 0 ||
+	    g_strcmp0(clawt_message_get_task_id(message),
+	              clawt_task_get_id(task)) != 0)
+		return;
+
+	clawt_task_set_request_message(task, clawt_message_get_id(message));
+	if (clawt_task_get_room(task) == NULL)
+		clawt_task_set_room(task, clawt_room_get_id(room));
+	clawt_task_manager_save(self->tasks, task, NULL);
+}
+
+/*
  * Hands an operator's task to its assignee: the work and the task
  * contract, from `user`, into the conversation the two already share.
  * A send that is refused fails the task, so it is not left `pending`
@@ -141,8 +181,10 @@ clawt_daemon_deliver_operator_task(
 
 	if (clawt_mailbox_router_send_to(self->router, "user",
 	                                 clawt_task_get_assignee(task), body,
-	                                 clawt_task_get_id(task), 0, error) >= 0)
+	                                 clawt_task_get_id(task), 0, error) >= 0) {
+		note_operator_request(self, task);
 		return TRUE;
+	}
 
 	clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
 	                        "it could not be handed to its assignee");
@@ -1954,6 +1996,9 @@ on_task_prune_tick(
 	 * notices.keep_days, and any mute that has lapsed.
 	 */
 	clawt_daemon_notices_prune(self, now);
+
+	/* And the provenance ledger's provenance.keep_days (VENTURE #149). */
+	clawt_daemon_provenance_prune(self);
 
 	return G_SOURCE_CONTINUE;
 }

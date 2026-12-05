@@ -366,6 +366,18 @@ static const ClawtParamInfo task_id_params[] = {
     { "task_id", "string", "The task.", TRUE }
 };
 
+static const ClawtParamInfo why_params[] = {
+    { "path", "string", "The file, as an absolute path on the daemon's "
+      "machine, or relative to repo -- or to task's checkout.", TRUE },
+    { "line", "integer", "The line, counted from 1.", TRUE },
+    { "line_end", "integer", "The last line of a range; leave it out for "
+      "one line.", FALSE },
+    { "repo", "string", "A directory inside the repository, when path is "
+      "relative.", FALSE },
+    { "task", "string", "A task whose checkout path is relative to; its "
+      "branch is read when the checkout has been removed.", FALSE }
+};
+
 static const ClawtParamInfo task_result_params[] = {
     { "task_id", "string", "The task being finished.", TRUE },
     { "result",  "string", "What it produced.", TRUE },
@@ -1628,6 +1640,19 @@ static const ToolDefinition tools[] = {
          "review.",
          NEEDS_NOTHING, task_id_params, CLAWT_ACTION_READ),
 
+    TOOL("clawtilla_why",
+         "Who wrote a line of code, and why: git blame to the commit, its "
+         "Clawtilla-* trailers (or its clawtilla/<id> branch) to the task, "
+         "turn and agent, the tool step that edited the file, and the "
+         "delegation chain up to the message that asked for it. Use it "
+         "reviewing a change or chasing a regression, to judge code "
+         "against what was asked. It says plainly when a line was not "
+         "written by an agent, when the commit's trailers and the ledger "
+         "disagree, and when a turn changed files only through a shell, "
+         "rather than guessing. Text of a request made in a conversation "
+         "you are not in is withheld.",
+         NEEDS_NOTHING, why_params, CLAWT_ACTION_READ),
+
     TOOL("clawtilla_task_cancel",
          "Cancel a task you delegated, and everything it spawned.",
          NEEDS_NOTHING, task_id_params, CLAWT_ACTION_DELETE),
@@ -2261,6 +2286,10 @@ struct _ClawtMcpTools {
     gpointer                 observer_data;
     GDestroyNotify           observer_destroy;
 
+    ClawtMcpProvenanceHooks  provenance;
+    gpointer                 provenance_data;
+    GDestroyNotify           provenance_destroy;
+
     ClawtVmImageStore *images;   /* unowned */
     ClawtEventBus     *bus;      /* unowned */
     ClawtTakeover     *takeover; /* unowned */
@@ -2479,6 +2508,26 @@ clawt_mcp_tools_set_grok_hooks(ClawtMcpTools           *self,
 
     self->grok_data = user_data;
     self->grok_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_provenance_hooks(ClawtMcpTools                 *self,
+                                     const ClawtMcpProvenanceHooks *hooks,
+                                     gpointer                       user_data,
+                                     GDestroyNotify                 destroy)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    if (self->provenance_destroy != NULL && self->provenance_data != NULL)
+        self->provenance_destroy(self->provenance_data);
+
+    if (hooks != NULL)
+        self->provenance = *hooks;
+    else
+        memset(&self->provenance, 0, sizeof(self->provenance));
+
+    self->provenance_data = user_data;
+    self->provenance_destroy = destroy;
 }
 
 void
@@ -2971,9 +3020,19 @@ clawt_mcp_tools_set_observer(ClawtMcpTools            *self,
  */
 static void
 observe_call(ClawtMcpTools *self, const gchar *agent_id,
-             const gchar *tool_name, JsonObject *arguments)
+             const gchar *room_id, const gchar *tool_name,
+             JsonObject *arguments)
 {
     g_autofree gchar *args = NULL;
+
+    /*
+     * The provenance ledger hears of the call here for the same reason
+     * the observer does: both dispatch paths come through (VENTURE #149).
+     */
+    if (self->provenance.record != NULL && agent_id != NULL &&
+        tool_name != NULL)
+        self->provenance.record(agent_id, room_id, tool_name, arguments,
+                                self->provenance_data);
 
     if (self->observer == NULL || agent_id == NULL || tool_name == NULL)
         return;
@@ -7556,6 +7615,18 @@ tool_delegate(ClawtMcpTools *self,
     clawt_task_set_room(task, turn_room);
 
     /*
+     * And the message in it that this turn is answering (VENTURE #149):
+     * the request `clawtilla why` quotes.  The daemon's own record of
+     * the delivery, never anything the model said.
+     */
+    {
+        ClawtAgent *from = clawt_agent_manager_get(self->agents, agent_id);
+
+        clawt_task_set_request_message(task, from != NULL
+            ? clawt_agent_get_turn_message_id_in(from, turn_room) : NULL);
+    }
+
+    /*
      * Who reviews it: the call's own `review`, else the assignee's
      * agents.review_by.  A spelling naming nobody or the assignee itself
      * was refused before anything was sent.
@@ -11193,6 +11264,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
     if (g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_why") != 0 &&
         clawt_media_service_for_tool(tool_name) == NULL &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_web_") &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_inbox_") &&
@@ -11500,6 +11572,34 @@ grok_call_start(ClawtMcpTools *self, const gchar *agent_id,
                         self->grok_data);
 }
 
+/*
+ * clawtilla_why, on its way to the daemon (VENTURE #149).  The daemon
+ * runs git off the loop and answers through the same reply a Grok
+ * dispatch uses: text, and whether it is a refusal.
+ */
+static void
+why_call_start(ClawtMcpTools *self, const gchar *agent_id,
+               const gchar *room_id, JsonObject *arguments,
+               JsonNode *request_id, GTask *outer)
+{
+    GrokAsync *async = g_new0(GrokAsync, 1);
+
+    async->outer = outer;
+    async->request_id = request_id != NULL ? json_node_ref(request_id)
+                                           : NULL;
+
+    if (self->provenance.why == NULL) {
+        on_grok_dispatched("Provenance is not kept by this daemon.", TRUE,
+                           async);
+        return;
+    }
+
+    self->provenance.why(agent_id,
+                         call_room(self, agent_id, room_id, arguments),
+                         arguments, on_grok_dispatched, async,
+                         self->provenance_data);
+}
+
 static gchar *
 tool_grok_jobs(ClawtMcpTools *self, const gchar *agent_id,
                gboolean *is_error)
@@ -11673,7 +11773,9 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
     if (json_object_has_member(params, "arguments"))
         arguments = json_object_get_object_member(params, "arguments");
 
-    observe_call(self, agent_id, argument_string(params, "name"), arguments);
+    observe_call(self, agent_id,
+                 call_room(self, agent_id, room_id, arguments),
+                 argument_string(params, "name"), arguments);
 
     /*
      * Action rules first.  A rule that wants a person or a model answers
@@ -12711,6 +12813,12 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    if (g_strcmp0(tool, "clawtilla_why") == 0) {
+        why_call_start(self, agent_id, room_id, arguments, request_id,
+                       outer);
+        return;
+    }
+
     /*
      * A routine test evaluates leaves that wait on commands, URLs and
      * services.  Answered here it held the daemon's main loop for a
@@ -12923,7 +13031,7 @@ tools_call_run(ClawtMcpTools *self,
      */
     turn_room = call_room(self, agent_id, room_id, arguments);
 
-    observe_call(self, agent_id, tool_name, arguments);
+    observe_call(self, agent_id, turn_room, tool_name, arguments);
 
     if (!clawt_mcp_tools_is_permitted(self, agent_id, tool_name)) {
         /*
@@ -13321,6 +13429,11 @@ tools_call_run(ClawtMcpTools *self,
         text = g_strdup("Grok dispatch is not available to you.");
         is_error = TRUE;
     }
+    else if (g_strcmp0(tool_name, "clawtilla_why") == 0) {
+        /* Only from a route that cannot wait: why always runs git. */
+        text = g_strdup("clawtilla_why is not available to you here.");
+        is_error = TRUE;
+    }
     else if (g_strcmp0(tool_name, "clawtilla_skill_propose") == 0)
         text = tool_skill_propose(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_skill_read") == 0)
@@ -13392,6 +13505,12 @@ clawt_mcp_tools_dispose(GObject *object)
         self->observer_destroy(self->observer_data);
         self->observer_data = NULL;
         self->observer_destroy = NULL;
+    }
+
+    if (self->provenance_destroy != NULL && self->provenance_data != NULL) {
+        self->provenance_destroy(self->provenance_data);
+        self->provenance_data = NULL;
+        self->provenance_destroy = NULL;
     }
 
     self->observer = NULL;

@@ -134,6 +134,7 @@
 #include "task/clawt-project.h"
 #include "task/clawt-task-manager.h"
 #include "task/clawt-board.h"
+#include "task/clawt-provenance.h"
 #include "task/clawt-stuck-watch.h"
 #include "task/clawt-handoff.h"
 #include "task/clawt-handoff-store.h"

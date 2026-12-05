@@ -454,6 +454,20 @@ see security.md).
 | `notices.keep` | integer | `500` |  | How many notices are kept, newest first. |
 | `notices.keep_days` | integer | `30` |  | Days a notice is kept. |
 
+## `provenance` ([config/provenance.md](config/provenance.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `provenance` | section |  |  | The provenance ledger: what `clawtilla why` reads to go from a line of code to the step, turn, task and request that wrote it. |
+| `provenance.keep_days` | integer | `365` |  | Days a ledger row is kept. |
+
+## `checkout` ([config/checkout.md](config/checkout.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `checkout` | section |  |  | How a task's own checkout records who wrote what. |
+| `checkout.author_email` | string | `{agent}@clawtilla.invalid` |  | The e-mail address a checkout commits as. |
+
 ## `office` ([config/office.md](config/office.md))
 
 | Key | Type | Default | Agent | Summary |

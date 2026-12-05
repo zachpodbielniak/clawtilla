@@ -163,6 +163,41 @@ ClawtCheckoutMode clawt_task_checkout_mode_for(ClawtAgentConfig  *config,
                                                GError           **error);
 
 /**
+ * CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL:
+ *
+ * `checkout.author_email`'s default: `{agent}` is the assignee's id.
+ */
+#define CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL "{agent}@clawtilla.invalid"
+
+/**
+ * clawt_task_checkout_author_email:
+ * @assignee: the assignee's configuration
+ *
+ * The e-mail address @assignee's checkouts commit as:
+ * `checkout.author_email` with `{agent}` replaced by its id.
+ *
+ * Returns: (transfer full): the address
+ *
+ * Since: 0.82.0
+ */
+gchar *clawt_task_checkout_author_email(ClawtAgentConfig *assignee);
+
+/**
+ * clawt_task_checkout_author_suffix:
+ * @config: (nullable): the fleet's configuration
+ *
+ * What every checkout identity's address ends with -- the part of
+ * `checkout.author_email` after `{agent}` -- so an author can be
+ * recognised as an agent's when nothing else about a commit says so.
+ *
+ * Returns: (transfer full) (nullable): the suffix, or %NULL for a
+ *   template that does not end in a fixed part
+ *
+ * Since: 0.82.0
+ */
+gchar *clawt_task_checkout_author_suffix(ClawtConfig *config);
+
+/**
  * clawt_task_checkout_root_for:
  * @config: an agent's configuration
  *
