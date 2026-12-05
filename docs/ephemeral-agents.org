@@ -36,11 +36,19 @@ Nothing in between is special.  A helper is an ordinary agent in every respect a
 
 | Copied | Not copied |
 |--------+------------|
-| =runtime= (including =confine= and =network=), =model=, =tools=, =skills=, limits, =computer= (see below) | its id, name, description, workspace, team and role, =chief_of_staff=, reviewer, =integrations=, =channels=, routines, face and colour, persona, projects |
+| =runtime= (including =confine= and =network=) but =autostart=, =model=, =tools=, =skills=, limits, =prompt_suffix=, =env=, =credentials=, the =libreclaw= passthrough but its startup steps, schedule and channels, =computer= (see below) but =use= | its id, name, description, workspace, team and role, =chief_of_staff=, reviewer, =integrations=, =channels=, routines, face and colour, persona, projects, ~runtime.autostart~, ~computer.use~, and from the =libreclaw= passthrough ~hooks.session_start~, ~cron~, ~heartbeat~ and ~channels~ |
 
 Integrations and channels are left out on purpose: a copied Matrix account or mail login would be two agents answering as one person.  A helper still gets every integration whose scope reaches it, like any agent on its team.
 
 On top of the copy, two settings are forced off: ~tools.ephemeral~ (a helper cannot spawn helpers) and ~tools.manage_fleet~ (it cannot create agents).  Both are checked when the tool is offered *and* when it is called.
+
+Three more are taken away, and they are the ones a parent notices when they leak, because the helper starts doing the parent's job:
+
+- *~runtime.autostart~ is written as ~false~.*  A helper never starts with the daemon by itself; one that was running across a planned restart comes back through the hold like any agent.  Written rather than removed, because an absent key falls back to ~defaults.autostart~.  Before 0.82.0 the copy tried to drop a top-level ~autostart~ the schema has never had, so a helper of an autostarting parent autostarted.
+- *~computer.use~ is never copied.*  With it set, every other ~computer.*~ key reads from the shared machine's entry, so before 0.82.0 a helper of a parent on a shared container ran /in that container/ -- the parent's machine and setup -- whatever the table below says.  A helper of such a parent gets ~computer.type: none~, or a container of its own when it asks for one.
+- *The parent's startup steps, schedule and channels from its ~libreclaw:~ passthrough are not copied* -- ~hooks.session_start~, ~cron~, ~heartbeat~ and ~channels~, the passthrough's spelling of routines and channels.  Every other hook point (~guardian~, ~pre_prompt~, ...) is copied: it may be a restriction, and a helper never has fewer of those than its parent.  ~prompt_suffix~ is copied for the same reason.
+
+The same three are applied to every entry read back from the store, so a helper saved by an older release is put right on the next start.
 
 *The computer is never stronger than the parent's:*
 

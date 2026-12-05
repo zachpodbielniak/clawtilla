@@ -5760,9 +5760,47 @@ clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
  */
 static const gchar *const SCRATCH_DROPPED[] = {
     "id", "name", "description", "workspace", "team", "team_role",
-    "chief_of_staff", "autostart", "review_by", "skills",
+    "chief_of_staff", "review_by", "skills",
     NULL
 };
+
+/*
+ * The mapping @key of @mapping, made empty first when absent or not a
+ * mapping.
+ *
+ * Returns: (transfer none): the member's mapping
+ */
+static YamlMapping *
+ensure_member_mapping(YamlMapping *mapping, const gchar *key)
+{
+    YamlNode *member = yaml_mapping_get_member(mapping, key);
+
+    if (member == NULL || yaml_node_get_node_type(member) != YAML_NODE_MAPPING) {
+        g_autoptr(YamlNode) fresh = yaml_node_new_mapping(NULL);
+
+        yaml_mapping_set_member(mapping, key, fresh);
+        member = yaml_mapping_get_member(mapping, key);
+    }
+
+    return yaml_node_get_mapping(member);
+}
+
+/*
+ * Never starts with the daemon.
+ *
+ * An explicit false rather than a removed key, for two reasons that
+ * both bit.  The key is `runtime.autostart`: the drop lists named a
+ * top-level `autostart` the schema has never had, so they removed
+ * nothing and a copy of an autostarting agent autostarted.  And an
+ * absent key falls back to `defaults.autostart`, so removing the right
+ * one would still start every copy in a fleet that defaults to on.
+ */
+static void
+copy_never_autostarts(YamlMapping *mapping)
+{
+    yaml_mapping_set_string_member(ensure_member_mapping(mapping, "runtime"),
+                                   "autostart", "false");
+}
 
 ClawtAgentConfig *
 clawt_config_add_scratch_agent(ClawtConfig  *self,
@@ -5804,6 +5842,7 @@ clawt_config_add_scratch_agent(ClawtConfig  *self,
     for (i = 0; SCRATCH_DROPPED[i] != NULL; i++)
         if (yaml_mapping_has_member(mapping, SCRATCH_DROPPED[i]))
             yaml_mapping_remove_member(mapping, SCRATCH_DROPPED[i]);
+    copy_never_autostarts(mapping);
 
     yaml_mapping_set_string_member(mapping, "id", id);
     name = g_strdup_printf("Skill test of %s (as %s)", skill, from_id);
@@ -5886,10 +5925,88 @@ clawt_agent_config_is_scratch(ClawtAgentConfig *agent)
  */
 static const gchar *const EPHEMERAL_DROPPED[] = {
     "id", "name", "description", "workspace", "team", "team_role",
-    "chief_of_staff", "autostart", "review_by", "integrations", "channels",
+    "chief_of_staff", "review_by", "integrations", "channels",
     "routines", "face", "color", "avatar", "persona", "projects",
     NULL
 };
+
+/*
+ * What the libreclaw passthrough holds that is the parent's own duty
+ * rather than how it runs -- the passthrough's spelling of what
+ * EPHEMERAL_DROPPED drops as `routines` and `channels`.  `hooks` loses
+ * only `session_start`, the parent's startup steps: every other hook
+ * point (`guardian`, `pre_prompt`, ...) may be a restriction, and a
+ * helper is never more than its parent.
+ */
+static const gchar *const EPHEMERAL_LIBRECLAW_DROPPED[] = {
+    "cron", "heartbeat", "channels",
+    NULL
+};
+
+/*
+ * Takes away what a helper must not have, whatever its entry says.
+ *
+ * Applied to a fresh copy at spawn *and* to every entry read back from
+ * the store, so a helper saved by a release that kept these is put
+ * right on the next start rather than carrying them for as long as it
+ * lives.
+ *
+ *  - It never starts with the daemon (copy_never_autostarts()); one
+ *    that was running across a planned restart is brought back by the
+ *    hold like any other agent.
+ *  - It never shares the parent's machine.  `computer.use` makes every
+ *    other computer.* key read from the shared entry, so the type the
+ *    spawn chose was shadowed and a helper of a parent on a shared
+ *    container ran in that container -- the parent's machine, files and
+ *    setup -- where docs/ephemeral-agents.org promises it none, or a
+ *    container of its own.  A shared machine is never `host` (that is
+ *    refused), so `none` is the most a helper could have had by
+ *    default; the spawn sets `container` over it when one is asked for
+ *    and allowed.
+ *  - It never runs the parent's startup steps, schedule or channels
+ *    from the libreclaw passthrough (EPHEMERAL_LIBRECLAW_DROPPED).
+ */
+static void
+ephemeral_strip_inherited(YamlMapping *mapping)
+{
+    YamlNode *computer;
+    YamlNode *libreclaw;
+    gsize i;
+
+    copy_never_autostarts(mapping);
+
+    computer = yaml_mapping_get_member(mapping, "computer");
+    if (computer != NULL &&
+        yaml_node_get_node_type(computer) == YAML_NODE_MAPPING &&
+        yaml_mapping_has_member(yaml_node_get_mapping(computer), "use")) {
+        g_autoptr(YamlNode) own = yaml_node_new_mapping(NULL);
+
+        yaml_mapping_set_string_member(yaml_node_get_mapping(own), "type",
+                                       "none");
+        yaml_mapping_set_member(mapping, "computer", own);
+    }
+
+    libreclaw = yaml_mapping_get_member(mapping, "libreclaw");
+    if (libreclaw != NULL &&
+        yaml_node_get_node_type(libreclaw) == YAML_NODE_MAPPING) {
+        YamlMapping *passthrough = yaml_node_get_mapping(libreclaw);
+        YamlNode *hooks;
+
+        for (i = 0; EPHEMERAL_LIBRECLAW_DROPPED[i] != NULL; i++)
+            if (yaml_mapping_has_member(passthrough,
+                                        EPHEMERAL_LIBRECLAW_DROPPED[i]))
+                yaml_mapping_remove_member(passthrough,
+                                           EPHEMERAL_LIBRECLAW_DROPPED[i]);
+
+        hooks = yaml_mapping_get_member(passthrough, "hooks");
+        if (hooks != NULL &&
+            yaml_node_get_node_type(hooks) == YAML_NODE_MAPPING &&
+            yaml_mapping_has_member(yaml_node_get_mapping(hooks),
+                                    "session_start"))
+            yaml_mapping_remove_member(yaml_node_get_mapping(hooks),
+                                       "session_start");
+    }
+}
 
 /* An entry from the store or from a spawn, checked and appended. */
 static ClawtAgentConfig *
@@ -5916,6 +6033,7 @@ add_ephemeral_node(ClawtConfig *self, YamlNode *entry, GError **error)
     }
 
     copy = yaml_node_copy(entry);
+    ephemeral_strip_inherited(yaml_node_get_mapping(copy));
     if (self->ephemeral == NULL)
         self->ephemeral = yaml_node_new_sequence(NULL);
     yaml_sequence_add_element(yaml_node_get_sequence(self->ephemeral), copy);

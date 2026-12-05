@@ -111,9 +111,10 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 
 ### What a helper gets
 
-- Copied from the parent: `runtime` (incl. `confine`, `network`), `model`, `tools`, `skills`, limits, a computer per the table below.
-- Not copied: id, name, description, workspace, team/role, `chief_of_staff`, reviewer, `integrations`, `channels`, routines, face/colour, persona, projects. It still gets integrations scoped to its team.
-- Forced off: `tools.ephemeral` (no helpers of helpers), `tools.manage_fleet`; checked at offer and at call.
+- Copied from the parent: `runtime` (incl. `confine`, `network`), `model`, `tools`, `skills`, limits, `prompt_suffix`, `env`, `credentials`, the `libreclaw` passthrough (minus the parts below), a computer per the table below.
+- Not copied: id, name, description, workspace, team/role, `chief_of_staff`, reviewer, `integrations`, `channels`, routines, face/colour, persona, projects, `computer.use` (a helper never runs on its parent's shared machine), and from `libreclaw:` the parent's startup steps (`hooks.session_start`), `cron`, `heartbeat` and `channels`. Other `libreclaw.hooks` (e.g. `guardian`) are kept: they may be restrictions. It still gets integrations scoped to its team.
+- Forced off: `tools.ephemeral` (no helpers of helpers), `tools.manage_fleet` (checked at offer and at call), and `runtime.autostart` (written `false`, so `defaults.autostart` cannot turn it back on).
+- The same strip is applied to helpers restored from `<state_dir>/ephemeral.yaml`, so ones saved before 0.82.0 are corrected on the next start.
 
 | Parent's computer | Helper default | Helper may ask for |
 |---|---|---|

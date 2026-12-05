@@ -133,6 +133,205 @@ test_names(void)
     }
 }
 
+/* ── What a helper does not inherit ─────────────────────────────── */
+
+/*
+ * A parent with everything a helper must not take: it starts with the
+ * daemon (explicitly, and through defaults.autostart for the second
+ * parent), runs on a shared container, and its libreclaw passthrough
+ * carries startup steps, a schedule, a heartbeat and a channel -- next
+ * to a guardian hook, a prompt suffix and an env a helper does keep.
+ */
+static const gchar INHERIT_YAML[] =
+    "defaults:\n"
+    "  autostart: true\n"
+    "computers:\n"
+    "  - id: box\n"
+    "    type: container\n"
+    "agents:\n"
+    "  - id: lead\n"
+    "    prompt_suffix: \"Cite your sources.\"\n"
+    "    env:\n"
+    "      LANG: C.UTF-8\n"
+    "    runtime:\n"
+    "      autostart: true\n"
+    "    computer:\n"
+    "      use: box\n"
+    "    libreclaw:\n"
+    "      hooks:\n"
+    "        enabled: true\n"
+    "        session_start:\n"
+    "          - \"echo read the board\"\n"
+    "        guardian:\n"
+    "          - \"echo check\"\n"
+    "      cron:\n"
+    "        - schedule: \"0 9 * * *\"\n"
+    "          prompt: \"standup\"\n"
+    "      heartbeat:\n"
+    "        enabled: true\n"
+    "      channels:\n"
+    "        webhook:\n"
+    "          endpoints:\n"
+    "            - path: \"/lead\"\n"
+    "      logging:\n"
+    "        level: debug\n"
+    "  - id: quiet\n";
+
+/* Everything ephemeral_strip_inherited() promises, on @helper. */
+static void
+assert_inherits_nothing_it_should_not(ClawtAgentConfig *helper)
+{
+    g_assert_nonnull(helper);
+
+    /* Never starts with the daemon, whatever the parent or defaults say. */
+    g_assert_false(clawt_agent_config_get_boolean(helper, "runtime.autostart"));
+
+    /* Never on the parent's shared machine. */
+    g_assert_false(clawt_agent_config_has_key(helper, "computer.use"));
+    g_assert_cmpstr(clawt_agent_config_get_string(helper, "computer.type"),
+                    ==, "none");
+
+    /* Never the parent's startup steps, schedule or channels... */
+    g_assert_false(clawt_agent_config_has_key(helper,
+                                              "libreclaw.hooks.session_start"));
+    g_assert_false(clawt_agent_config_has_key(helper, "libreclaw.cron"));
+    g_assert_false(clawt_agent_config_has_key(helper, "libreclaw.heartbeat"));
+    g_assert_false(clawt_agent_config_has_key(helper, "libreclaw.channels"));
+
+    /* ...but every restriction and how it runs, never less than the parent. */
+    g_assert_true(clawt_agent_config_has_key(helper, "libreclaw.hooks.guardian"));
+    g_assert_cmpstr(clawt_agent_config_get_string(helper,
+                                                  "libreclaw.hooks.enabled"),
+                    ==, "true");
+    g_assert_cmpstr(clawt_agent_config_get_string(helper,
+                                                  "libreclaw.logging.level"),
+                    ==, "debug");
+    g_assert_cmpstr(clawt_agent_config_get_string(helper, "prompt_suffix"),
+                    ==, "Cite your sources.");
+    g_assert_true(clawt_agent_config_has_key(helper, "env.LANG"));
+}
+
+/*
+ * The copy a spawn makes.  The drop list named a top-level `autostart`
+ * the schema has never had, so a helper of an autostarting parent
+ * autostarted; and `computer.use`, copied with the rest of `computer`,
+ * shadowed the type the spawn chose, so a helper of a parent on a
+ * shared container ran in that container.
+ */
+static void
+test_spawn_copy_strips_inherited(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *helper;
+    ClawtAgentConfig *parent;
+
+    config = clawt_config_load_from_string(INHERIT_YAML, &error);
+    g_assert_no_error(error);
+
+    helper = clawt_config_add_ephemeral_agent(config, "turbo-narwhal", "lead",
+                                              &error);
+    g_assert_no_error(error);
+    assert_inherits_nothing_it_should_not(helper);
+
+    /* The parent is untouched: the copy is what changed. */
+    parent = clawt_config_get_agent(config, "lead");
+    g_assert_true(clawt_agent_config_get_boolean(parent, "runtime.autostart"));
+    g_assert_cmpstr(clawt_agent_config_get_string(parent, "computer.use"),
+                    ==, "box");
+    g_assert_cmpstr(clawt_agent_config_get_string(parent, "computer.type"),
+                    ==, "container");
+    g_assert_true(clawt_agent_config_has_key(parent,
+                                             "libreclaw.hooks.session_start"));
+
+    /* defaults.autostart reaches a copy with no key; false is written. */
+    helper = clawt_config_add_ephemeral_agent(config, "feral-kazoo", "quiet",
+                                              &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(config, "quiet"), "runtime.autostart"));
+    g_assert_false(clawt_agent_config_get_boolean(helper, "runtime.autostart"));
+}
+
+/*
+ * The store is read through the same strip, so a helper saved by a
+ * release that kept these is put right on the next start rather than
+ * carrying them for as long as it lives.
+ */
+static void
+test_restored_entry_strips_inherited(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) skipped = g_ptr_array_new_with_free_func(g_free);
+    ClawtAgentConfig *helper;
+    static const gchar STORE[] =
+        "ephemeral:\n"
+        "  - id: quantum-pickle\n"
+        "    ephemeral_parent: lead\n"
+        "    description: reads the logs\n"
+        "    runtime:\n"
+        "      autostart: true\n"
+        "    computer:\n"
+        "      use: box\n"
+        "    libreclaw:\n"
+        "      hooks:\n"
+        "        enabled: true\n"
+        "        session_start:\n"
+        "          - \"echo read the board\"\n"
+        "        guardian:\n"
+        "          - \"echo check\"\n"
+        "      cron:\n"
+        "        - schedule: \"0 9 * * *\"\n"
+        "          prompt: \"standup\"\n"
+        "      heartbeat:\n"
+        "        enabled: true\n"
+        "      channels:\n"
+        "        webhook:\n"
+        "          endpoints:\n"
+        "            - path: \"/lead\"\n"
+        "      logging:\n"
+        "        level: debug\n"
+        "    prompt_suffix: \"Cite your sources.\"\n"
+        "    env:\n"
+        "      LANG: C.UTF-8\n";
+
+    config = clawt_config_load_from_string(INHERIT_YAML, &error);
+    g_assert_no_error(error);
+
+    g_assert_cmpuint(clawt_config_ephemeral_load(config, STORE, skipped), ==, 1);
+    g_assert_cmpuint(skipped->len, ==, 0);
+
+    helper = clawt_config_get_agent(config, "quantum-pickle");
+    assert_inherits_nothing_it_should_not(helper);
+
+    /* What the entry is stays: its id, its parent, its brief. */
+    g_assert_true(clawt_agent_config_is_ephemeral(helper));
+    g_assert_cmpstr(clawt_agent_config_get_string(helper, "description"), ==,
+                    "reads the logs");
+}
+
+/* A scratch copy, the other copy with the same dead `autostart` entry. */
+static void
+test_scratch_copy_never_autostarts(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-scratch-XXXXXX", NULL);
+    ClawtAgentConfig *scratch;
+
+    config = clawt_config_load_from_string(INHERIT_YAML, &error);
+    g_assert_no_error(error);
+
+    scratch = clawt_config_add_scratch_agent(config, "lead-test", "lead",
+                                             "summarise", dir, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(scratch);
+    g_assert_false(clawt_agent_config_get_boolean(scratch, "runtime.autostart"));
+
+    clawt_test_remove_tree(dir);
+}
+
 /* ── The daemon ─────────────────────────────────────────────────── */
 
 typedef struct {
@@ -345,6 +544,78 @@ test_limits_and_computer(void)
     daemon_teardown(&fixture);
 }
 
+/*
+ * The daemon's half: a parent on a shared container gets a helper with
+ * no machine by default and a container of its *own* when it asks --
+ * never the shared one -- and neither autostarts, before or after a
+ * restart.
+ */
+static void
+test_shared_machine_is_not_inherited(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *plain = NULL;
+    g_autofree gchar *boxed = NULL;
+    guint i;
+
+    fixture.dir = g_dir_make_tmp("clawt-ephemeral-XXXXXX", NULL);
+    fixture.config_path = g_build_filename(fixture.dir, "config.yaml", NULL);
+    yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "computers:\n  - id: box\n    type: container\n"
+        "agents:\n"
+        "  - id: chief\n    chief_of_staff: true\n    runtime:\n      autostart: false\n"
+        "  - id: lynx\n    tools:\n      ephemeral: true\n"
+        "    computer:\n      use: box\n"
+        "    libreclaw:\n      hooks:\n        enabled: true\n"
+        "        session_start:\n          - \"echo read the board\"\n",
+        fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+    g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1, &error));
+    daemon_start(&fixture);
+
+    plain = spawn(&fixture, "lynx", "{\"description\":\"reads\"}", &error);
+    g_assert_no_error(error);
+    boxed = spawn(&fixture, "lynx",
+                  "{\"description\":\"builds\",\"computer\":\"container\"}",
+                  &error);
+    g_assert_no_error(error);
+
+    for (i = 0; i < 2; i++) {
+        ClawtAgentConfig *a = agent(&fixture, plain);
+        ClawtAgentConfig *b = agent(&fixture, boxed);
+
+        g_assert_nonnull(a);
+        g_assert_nonnull(b);
+        g_assert_false(clawt_agent_config_has_key(a, "computer.use"));
+        g_assert_false(clawt_agent_config_has_key(b, "computer.use"));
+        g_assert_cmpstr(clawt_agent_config_get_string(a, "computer.type"), ==,
+                        "none");
+        g_assert_cmpstr(clawt_agent_config_get_string(b, "computer.type"), ==,
+                        "container");
+        g_assert_false(clawt_agent_config_get_boolean(a, "runtime.autostart"));
+        g_assert_false(clawt_agent_config_get_boolean(b, "runtime.autostart"));
+        g_assert_false(clawt_agent_config_has_key(
+            a, "libreclaw.hooks.session_start"));
+
+        /* The parent keeps its machine. */
+        g_assert_cmpstr(clawt_agent_config_get_string(agent(&fixture, "lynx"),
+                                                      "computer.use"),
+                        ==, "box");
+
+        /* And again after the store has been written and read back. */
+        if (i == 0) {
+            daemon_stop(&fixture);
+            daemon_start(&fixture);
+        }
+    }
+
+    daemon_teardown(&fixture);
+}
+
 /* Only the parent or the operator; open work needs force. */
 static void
 test_reap_rules(void)
@@ -488,9 +759,17 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/ephemeral/well-known-table", test_well_known_table);
     g_test_add_func("/ephemeral/find-by-tag-and-warnings", test_find_by_tag_and_warnings);
     g_test_add_func("/ephemeral/names", test_names);
+    g_test_add_func("/ephemeral/spawn-copy-strips-inherited",
+                    test_spawn_copy_strips_inherited);
+    g_test_add_func("/ephemeral/restored-entry-strips-inherited",
+                    test_restored_entry_strips_inherited);
+    g_test_add_func("/ephemeral/scratch-copy-never-autostarts",
+                    test_scratch_copy_never_autostarts);
     g_test_add_func("/ephemeral/permission-defaults", test_permission_defaults);
     g_test_add_func("/ephemeral/spawn-records-and-lists", test_spawn_records_and_lists);
     g_test_add_func("/ephemeral/limits-and-computer", test_limits_and_computer);
+    g_test_add_func("/ephemeral/shared-machine-is-not-inherited",
+                    test_shared_machine_is_not_inherited);
     g_test_add_func("/ephemeral/reap-rules", test_reap_rules);
     g_test_add_func("/ephemeral/persists-and-reparents", test_persists_and_reparents);
     g_test_add_func("/ephemeral/reminder-once", test_reminder_once);
