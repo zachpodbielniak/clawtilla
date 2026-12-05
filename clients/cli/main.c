@@ -2873,7 +2873,9 @@ cmd_session(gint argc, gchar **argv)
 
     if (verb == NULL || agent == NULL) {
         g_printerr("Usage: clawtilla session "
-                   "<list|new|rename|archive|rm|reset> <agent> ...\n");
+                   "<list|new|rename|archive|rm|reset> <agent> ...\n"
+                   "       clawtilla session fork <room> <message-id> "
+                   "[--name <name>]\n");
         return EXIT_FAILURE;
     }
 
@@ -2881,6 +2883,64 @@ cmd_session(gint argc, gchar **argv)
 
     if (client == NULL)
         return EXIT_FAILURE;
+
+    /*
+     * fork names a room, not an agent: the message is in a conversation
+     * already, and the room says which agent it is with (VENTURE #152).
+     * The reply says whether the agent's own context was forked or the
+     * history will be replayed to it.
+     */
+    if (g_strcmp0(verb, "fork") == 0) {
+        const gchar *room = agent;
+        const gchar *message_id = NULL;
+        const gchar *name = NULL;
+        JsonObject *root;
+        gint i;
+
+        for (i = 4; i < argc; i++) {
+            if (g_strcmp0(argv[i], "--name") == 0 && i + 1 < argc)
+                name = argv[++i];
+            else if (message_id == NULL)
+                message_id = argv[i];
+            else {
+                message_id = NULL;
+                break;
+            }
+        }
+
+        if (message_id == NULL) {
+            g_printerr("Usage: clawtilla session fork <room> <message-id> "
+                       "[--name <name>]\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "session.fork",
+                     build_payload("room", room, "message_id", message_id,
+                                   "name", name, NULL));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        root = clawt_ipc_reply_object(reply);
+        g_print("%s\t%s\t%s\t%s\n",
+                clawt_ipc_payload_string(root, "sid"),
+                clawt_ipc_payload_string(root, "room"),
+                clawt_ipc_payload_string(root, "name"),
+                clawt_ipc_payload_string(root, "mode"));
+
+        if (g_strcmp0(clawt_ipc_payload_string(root, "mode"), "replay") == 0)
+            g_print("The history (%" G_GINT64_FORMAT " messages) is handed "
+                    "to the agent with the first message you send there%s%s"
+                    "\n",
+                    clawt_ipc_payload_int(root, "replayed", 0),
+                    clawt_ipc_payload_string(root, "why") != NULL
+                        ? ": not a native fork because "
+                        : ".",
+                    clawt_ipc_payload_string(root, "why") != NULL
+                        ? clawt_ipc_payload_string(root, "why") : "");
+
+        return EXIT_SUCCESS;
+    }
 
     if (g_strcmp0(verb, "list") == 0) {
         JsonObject *root;
@@ -2903,19 +2963,36 @@ cmd_session(gint argc, gchar **argv)
         if (root != NULL && json_object_has_member(root, "sessions"))
             sessions = json_object_get_array_member(root, "sessions");
 
-        g_print("sid\tname\troom\tlast\tunread\n");
+        g_print("sid\tname\troom\tlast\tunread\tforked_from\n");
 
         for (i = 0; sessions != NULL &&
              i < json_array_get_length(sessions); i++) {
             JsonObject *one = json_array_get_object_element(sessions, i);
 
+            JsonObject *lineage = NULL;
+            g_autofree gchar *forked = NULL;
+
+            /* The lineage, as "room@message", or "-" for none (#152). */
+            if (json_object_has_member(one, "forked_from") &&
+                JSON_NODE_HOLDS_OBJECT(json_object_get_member(one,
+                                                              "forked_from")))
+                lineage = json_object_get_object_member(one, "forked_from");
+
+            forked = lineage != NULL
+                ? g_strdup_printf("%s@%s",
+                                  clawt_ipc_payload_string(lineage, "room"),
+                                  clawt_ipc_payload_string(lineage,
+                                                           "message"))
+                : g_strdup("-");
+
             g_print("%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT
-                    "\n",
+                    "\t%s\n",
                     clawt_ipc_payload_string(one, "sid"),
                     clawt_ipc_payload_string(one, "name"),
                     clawt_ipc_payload_string(one, "room"),
                     clawt_ipc_payload_int(one, "last_ts", 0),
-                    clawt_ipc_payload_int(one, "unread", 0));
+                    clawt_ipc_payload_int(one, "unread", 0),
+                    forked);
         }
 
         return EXIT_SUCCESS;
@@ -15726,7 +15803,7 @@ static const ClawtVerb verbs[] = {
     { "chat",    "<agent> [--session <sid|name>]",
       "Interactive chat with one agent",
       cmd_chat },
-    { "session", "<list|new|rename|archive|rm|reset>",
+    { "session", "<list|new|rename|archive|rm|reset|fork>",
       "Named sessions with one agent",
       cmd_session },
     { "mailbox", "<verb>",   "Inspect and manage an agent's mailbox",

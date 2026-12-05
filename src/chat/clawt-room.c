@@ -652,6 +652,13 @@ append_to_transcript(ClawtRoom     *self,
 			clawt_message_get_answer_from(message));
 	}
 
+	/* A line a fork copied: the original's id (since 0.82.0). */
+	if (clawt_message_get_forked_from(message) != NULL) {
+		json_builder_set_member_name(builder, "forked_from");
+		json_builder_add_string_value(builder,
+			clawt_message_get_forked_from(message));
+	}
+
 	if (clawt_message_get_waiting_on(message) != NULL) {
 		json_builder_set_member_name(builder, "waiting_on");
 		json_builder_add_string_value(builder,

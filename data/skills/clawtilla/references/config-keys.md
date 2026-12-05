@@ -792,3 +792,4 @@ see security.md).
 |---|---|---|---|---|
 | `sessions` | section |  |  | Named conversations, across the fleet. |
 | `sessions.archive_drop_days` | integer | `7` |  | How many days an archived session keeps its libreclaw conversation. |
+| `sessions.fork_replay_max_bytes` | integer | `32768` |  | How long the history a replayed fork hands the agent may be, in bytes. |

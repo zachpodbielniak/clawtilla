@@ -12,8 +12,13 @@
  * configuration.  The rows live in <state_dir>/sessions.db, and the
  * transcript lives beside the other rooms'.
  *
- * forked_from is a column and a member so a later story can fill it.
- * Nothing here writes it.
+ * forked_from says where a forked session came from (VENTURE #152): a
+ * JSON object, or NULL for a session somebody started.  The store also
+ * keeps one small table of its own beside the rows, session_turns: which
+ * delivery each answered turn of a session room took and which message
+ * answered it, so a fork can tell whether the message it starts from is
+ * the conversation's latest answer -- the only point the CLI's own fork
+ * reproduces (docs/sessions.org, "Forking").
  */
 
 #pragma once
@@ -67,7 +72,9 @@ G_DECLARE_FINAL_TYPE(ClawtSessionStore, clawt_session_store, CLAWT,
  * @last_ts: seconds of the last message, or 0
  * @archived: hidden from the open list
  * @archived_at: when it was archived, or 0
- * @forked_from: always %NULL; the column is there for a later story
+ * @forked_from: (nullable): where a forked session came from, as JSON
+ *   text (an object with room, message, ts, name, mode, replayed and
+ *   replay_pending), or %NULL for a session nobody forked
  * @dropped_at: when the libreclaw session was dropped after archive, or 0
  * @deleted: hidden from session.list until the drop lands, or the row
  *   is discarded because nothing will drop it
@@ -435,5 +442,192 @@ gboolean clawt_session_store_remove(ClawtSessionStore *self,
 GPtrArray *clawt_session_store_due(ClawtSessionStore *self,
 				   gint64             days,
 				   gint64             now);
+
+/**
+ * ClawtSessionTurn:
+ * @room: the session room
+ * @item_id: the mailbox delivery the turn took -- the message_id the
+ *   link sent, which is what libreclaw keys its per-turn record on
+ * @input_id: (nullable): the room message that delivery carried
+ * @reply_id: the room message that answered it, the latest when a turn
+ *   wrote more than one
+ * @ts: seconds, when the answer was recorded
+ *
+ * One answered turn of a session room.
+ *
+ * Since: 0.82.0
+ */
+typedef struct {
+	gchar  *room;
+	gchar  *item_id;
+	gchar  *input_id;
+	gchar  *reply_id;
+	gint64  ts;
+} ClawtSessionTurn;
+
+/**
+ * clawt_session_turn_free:
+ * @turn: (nullable): a #ClawtSessionTurn
+ *
+ * Since: 0.82.0
+ */
+void clawt_session_turn_free(ClawtSessionTurn *turn);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtSessionTurn, clawt_session_turn_free)
+
+/**
+ * clawt_session_store_set_forked_from:
+ * @self: a #ClawtSessionStore
+ * @agent: the agent
+ * @sid: the session id
+ * @forked_from: (nullable): the lineage as JSON text, or %NULL to clear it
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: %TRUE if a row was changed
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_session_store_set_forked_from(ClawtSessionStore *self,
+					     const gchar       *agent,
+					     const gchar       *sid,
+					     const gchar       *forked_from,
+					     GError           **error);
+
+/**
+ * clawt_session_store_record_turn:
+ * @self: a #ClawtSessionStore
+ * @room: the session room the answer went into
+ * @item_id: the delivery the turn took
+ * @input_id: (nullable): the room message that delivery carried
+ * @reply_id: the answer's room message
+ * @ts: seconds, or 0 for now
+ *
+ * Records that a turn of @room answered.  A second answer from the same
+ * turn (a progress note, then the reply) replaces the first, and the
+ * row becomes the room's latest.
+ *
+ * Returns: %TRUE if it was written
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_session_store_record_turn(ClawtSessionStore *self,
+					 const gchar       *room,
+					 const gchar       *item_id,
+					 const gchar       *input_id,
+					 const gchar       *reply_id,
+					 gint64             ts);
+
+/**
+ * clawt_session_store_latest_turn: (skip)
+ * @self: a #ClawtSessionStore
+ * @room: a session room
+ *
+ * The turn of @room that answered last.
+ *
+ * Returns: (transfer full) (nullable): the turn, or %NULL when none has
+ *   been recorded
+ *
+ * Since: 0.82.0
+ */
+ClawtSessionTurn *clawt_session_store_latest_turn(ClawtSessionStore *self,
+						  const gchar       *room);
+
+/**
+ * clawt_session_store_forget_turns:
+ * @self: a #ClawtSessionStore
+ * @room: a session room
+ *
+ * Deletes every turn recorded for @room: the session was deleted or
+ * reset, and the conversation those turns named is gone.
+ *
+ * Returns: %TRUE if the statement ran
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_session_store_forget_turns(ClawtSessionStore *self,
+					  const gchar       *room);
+
+/**
+ * CLAWT_SESSION_FORK_REPLAY_MIN:
+ *
+ * The smallest replay preamble clawt_session_fork_preamble() builds,
+ * whatever sessions.fork_replay_max_bytes says: below this not even the
+ * heading and one message fit.
+ */
+#define CLAWT_SESSION_FORK_REPLAY_MIN 1024
+
+/**
+ * clawt_session_fork_native_why:
+ * @link_can_fork: the agent's hello listed session_fork
+ * @source_is_session: the source room is a session room, so it has an
+ *   explicit libreclaw key to fork from
+ * @latest: (nullable): the source room's latest answered turn
+ * @history: (element-type ClawtMessage): the source room's history,
+ *   oldest first
+ * @point: the index in @history of the message the fork starts after
+ * @agent_id: the agent
+ *
+ * The rule that decides whether a fork may use the CLI's own fork
+ * instead of replaying the transcript (VENTURE #152).  libreclaw
+ * resumes the CLI session recorded after a turn; Claude Code keeps one
+ * session id across turns, so that id is the conversation as it stands
+ * *now*, not as it stood after an earlier turn.  clawtilla cannot read
+ * the ids libreclaw recorded, so only the latest answer is safe: the
+ * point must be the reply of the room's latest answered turn, and
+ * nothing may have been said in the room after it but the agent's own
+ * lines.
+ *
+ * Returns: (nullable): %NULL when the fork may be native, otherwise
+ *   why it is a replay, as a static string
+ *
+ * Since: 0.82.0
+ */
+const gchar *clawt_session_fork_native_why(gboolean                link_can_fork,
+					   gboolean                source_is_session,
+					   const ClawtSessionTurn *latest,
+					   GPtrArray              *history,
+					   guint                   point,
+					   const gchar            *agent_id);
+
+/**
+ * clawt_session_fork_preamble:
+ * @source_name: (nullable): the name of the conversation forked from
+ * @source_room: the room forked from
+ * @messages: (element-type ClawtMessage): the copied history, oldest
+ *   first
+ * @max_bytes: sessions.fork_replay_max_bytes; raised to
+ *   %CLAWT_SESSION_FORK_REPLAY_MIN when smaller
+ *
+ * The catch-up a replayed fork's first delivery carries.  Every body is
+ * escaped with clawt_preamble_escape_all(), because it sits after a
+ * "sender:" label the daemon wrote, and the whole history is fenced, so
+ * a forged `[clawtilla]` line in it cannot speak as the daemon.  When
+ * the history does not fit, the first message is kept, then the most
+ * recent ones that fit, and the heading says how many were left out.
+ *
+ * Returns: (transfer full) (nullable): the preamble, never longer than
+ *   the cap, or %NULL when @messages is empty
+ *
+ * Since: 0.82.0
+ */
+gchar *clawt_session_fork_preamble(const gchar *source_name,
+				   const gchar *source_room,
+				   GPtrArray   *messages,
+				   gsize        max_bytes);
+
+/**
+ * clawt_session_lineage_label:
+ * @session: a session.list element
+ *
+ * What a session dropdown says about where a forked session came from:
+ * "forked from NAME at 14:02", with the date as well when the fork
+ * point was not today.  One wording for every client.
+ *
+ * Returns: (transfer full) (nullable): the label, or %NULL for a
+ *   session nobody forked
+ *
+ * Since: 0.82.0
+ */
+gchar *clawt_session_lineage_label(JsonObject *session);
 
 G_END_DECLS

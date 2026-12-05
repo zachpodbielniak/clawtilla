@@ -23,6 +23,7 @@ struct _ClawtMessage {
     gchar *only_for;
 	gchar *delivered_body;
 	gchar *answer_from;
+	gchar *forked_from;
 	gchar *waiting_on;
 	gchar *reply_to;
 	gchar *request_room;
@@ -136,6 +137,7 @@ clawt_message_copy(ClawtMessage *self)
     copy->only_for = g_strdup(self->only_for);
 	copy->delivered_body = g_strdup(self->delivered_body);
 	copy->answer_from = g_strdup(self->answer_from);
+	copy->forked_from = g_strdup(self->forked_from);
 	copy->waiting_on = g_strdup(self->waiting_on);
 	copy->reply_to = g_strdup(self->reply_to);
 	copy->request_room = g_strdup(self->request_room);
@@ -185,6 +187,7 @@ clawt_message_free(ClawtMessage *self)
     g_free(self->only_for);
 	g_free(self->delivered_body);
 	g_free(self->answer_from);
+	g_free(self->forked_from);
 	g_free(self->waiting_on);
 	g_free(self->reply_to);
 	g_free(self->request_room);
@@ -242,6 +245,7 @@ SETTER(parent_id, parent_id)
 SETTER(only_for, only_for)
 SETTER(delivered_body, delivered_body)
 SETTER(answer_from, answer_from)
+SETTER(forked_from, forked_from)
 SETTER(waiting_on, waiting_on)
 SETTER(reply_to, reply_to)
 SETTER(model, model)
@@ -946,6 +950,13 @@ clawt_message_get_answer_from(ClawtMessage *self)
 {
 	g_return_val_if_fail(self != NULL, NULL);
 	return self->answer_from;
+}
+
+const gchar *
+clawt_message_get_forked_from(ClawtMessage *self)
+{
+	g_return_val_if_fail(self != NULL, NULL);
+	return self->forked_from;
 }
 
 const gchar *

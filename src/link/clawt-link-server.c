@@ -62,6 +62,7 @@ enum {
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
     SIGNAL_SESSION_DROPPED,
+    SIGNAL_SESSION_FORKED,
     SIGNAL_LINK_CONTESTED,
     N_SIGNALS
 };
@@ -204,6 +205,28 @@ on_link_session_dropped(ClawtLink   *link,
     g_signal_emit(self, signals[SIGNAL_SESSION_DROPPED], 0,
                   clawt_link_get_agent_id(link), envelope_id, session_key,
                   dropped, reason, error_text);
+}
+
+/* Relays one chat.session_forked, with the agent the link belongs to. */
+static void
+on_link_session_forked(ClawtLink   *link,
+                       const gchar *envelope_id,
+                       const gchar *from_key,
+                       const gchar *at_message,
+                       const gchar *new_key,
+                       const gchar *mode,
+                       const gchar *reason,
+                       const gchar *error_text,
+                       gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    (void)from_key;
+    (void)at_message;
+
+    g_signal_emit(self, signals[SIGNAL_SESSION_FORKED], 0,
+                  clawt_link_get_agent_id(link), envelope_id, new_key,
+                  mode, reason, error_text);
 }
 
 /*
@@ -452,6 +475,8 @@ on_incoming(GSocketService    *service,
     g_signal_connect(link, "steered", G_CALLBACK(on_link_steered), self);
     g_signal_connect(link, "session-dropped",
                      G_CALLBACK(on_link_session_dropped), self);
+    g_signal_connect(link, "session-forked",
+                     G_CALLBACK(on_link_session_forked), self);
     g_signal_connect(link, "closed", G_CALLBACK(on_link_closed), self);
 
     /*
@@ -898,6 +923,24 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 6,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING);
+
+    /**
+     * ClawtLinkServer::session-forked:
+     * @self: the server
+     * @agent_id: the agent
+     * @envelope_id: the id of the chat.session_fork this answers
+     * @new_key: (nullable): the new session's key, echoed
+     * @mode: (nullable): native or unavailable
+     * @reason: (nullable): why it is unavailable
+     * @error_text: (nullable): the error member
+     *
+     * See #ClawtLink::session-forked.  Since: 0.82.0
+     */
+    signals[SIGNAL_SESSION_FORKED] =
+        g_signal_new("session-forked", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 6,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
 
     /**
      * ClawtLinkServer::link-contested:

@@ -473,6 +473,8 @@ struct _ClawtDaemon {
      */
     ClawtSessionStore *sessions;
     GHashTable        *session_drops;
+    /* Forks waiting on chat.session_forked, by envelope id (#152). */
+    GHashTable        *session_forks;
     gint64             sessions_clock;
 
     /*
@@ -2194,6 +2196,70 @@ void clawt_daemon_on_session_dropped(ClawtLinkServer *server,
                                      const gchar    *reason,
                                      const gchar    *error_text,
                                      ClawtDaemon    *self);
+
+/*
+ * Forking a conversation into a new session (daemon-session-fork.c,
+ * VENTURE #152).
+ */
+
+/*
+ * ClawtDaemonSessionForkDone:
+ * @self: the daemon
+ * @answer: (nullable) (transfer none): the session.fork answer object
+ * @error: (nullable): why there is no answer
+ * @user_data: what was passed to clawt_daemon_session_fork()
+ *
+ * Called exactly once for every fork clawt_daemon_session_fork()
+ * accepted: at once for a replay, or when the agent answers (or does
+ * not, within the timeout) for a native fork.
+ */
+typedef void (*ClawtDaemonSessionForkDone)(ClawtDaemon  *self,
+                                           JsonNode     *answer,
+                                           const GError *error,
+                                           gpointer      user_data);
+
+/*
+ * Starts the fork of @room_id at @message_id.  %FALSE with @error for
+ * a refusal (no such room or message, not a one-agent conversation,
+ * the message's turn still running, the agent at its open-session cap);
+ * @done is then not called.  @allow_native %FALSE forces a replay, for
+ * a caller that cannot wait for the agent's answer.
+ */
+gboolean clawt_daemon_session_fork(ClawtDaemon               *self,
+                                   const gchar               *room_id,
+                                   const gchar               *message_id,
+                                   const gchar               *name,
+                                   gboolean                   allow_native,
+                                   ClawtDaemonSessionForkDone done,
+                                   gpointer                   user_data,
+                                   GError                   **error);
+
+void clawt_daemon_on_session_forked(ClawtLinkServer *server,
+                                    const gchar     *agent_id,
+                                    const gchar     *envelope_id,
+                                    const gchar     *new_key,
+                                    const gchar     *mode,
+                                    const gchar     *reason,
+                                    const gchar     *error_text,
+                                    ClawtDaemon     *self);
+
+/* The router's preface source: a replayed fork's history, once. */
+gchar *clawt_daemon_session_preface(ClawtMailboxRouter *router,
+                                    const gchar        *agent_id,
+                                    const gchar        *room_id,
+                                    gboolean            consume,
+                                    gpointer            user_data);
+
+/* Records an answered turn of a session room, for the native rule. */
+void clawt_daemon_session_note_answer(ClawtDaemon      *self,
+                                      const gchar      *room_id,
+                                      ClawtMailboxItem *input,
+                                      ClawtMessage     *reply);
+
+/* Watches a session room for its first message (the auto-title). */
+void clawt_daemon_session_watch(ClawtDaemon *self, ClawtRoom *room);
+
+void clawt_daemon_sessions_forks_teardown(ClawtDaemon *self);
 
 JsonNode *
 clawt_daemon_handle_room(

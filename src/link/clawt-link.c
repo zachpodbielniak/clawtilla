@@ -29,6 +29,7 @@ enum {
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
     SIGNAL_SESSION_DROPPED,
+    SIGNAL_SESSION_FORKED,
     SIGNAL_CLOSED,
     N_SIGNALS
 };
@@ -53,6 +54,7 @@ struct _ClawtLink {
     gboolean  can_inject;  /* ... and "inject": another channel's session */
     gboolean  can_session_key;  /* "session_key": an explicit libreclaw key */
     gboolean  can_session_drop; /* "session_drop": chat.session_drop */
+    gboolean  can_session_fork; /* "session_fork": chat.session_fork */
 
     ClawtLinkMcpHandler mcp_handler;
     gpointer            mcp_data;
@@ -175,6 +177,7 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_inject = FALSE;
     self->can_session_key = FALSE;
     self->can_session_drop = FALSE;
+    self->can_session_fork = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -213,6 +216,17 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     g_strcmp0(json_node_get_string(element),
                               "session_drop") == 0)
                     self->can_session_drop = TRUE;
+
+                /*
+                 * "session_fork" (libreclaw 0.31.0).  Without it a fork
+                 * is always a replay: an older agent ignores the frame
+                 * and never answers, so asking would only wait.
+                 */
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "session_fork") == 0)
+                    self->can_session_fork = TRUE;
             }
         }
     }
@@ -433,6 +447,43 @@ handle_session_dropped(ClawtLink *self, const LcBridgeFrame *frame)
                   session_key, dropped, reason, error_text);
 }
 
+/*
+ * The answer to one chat.session_fork.  Like a drop's answer it is
+ * telemetry about a request the daemon made, never a message.  Members
+ * that are not strings read as absent: the daemon decides on mode, and
+ * anything but "native" is a replay.
+ */
+static void
+handle_session_forked(ClawtLink *self, const LcBridgeFrame *frame)
+{
+    const gchar *from_key;
+    const gchar *at_message;
+    const gchar *new_key;
+    const gchar *mode;
+    const gchar *reason;
+    const gchar *error_text;
+
+    if (frame->payload == NULL || self->agent_id == NULL ||
+        !self->can_session_fork || frame->id == NULL)
+        return;
+
+    from_key = json_object_get_string_member_with_default(
+        frame->payload, "from_key", NULL);
+    at_message = json_object_get_string_member_with_default(
+        frame->payload, "at_message", NULL);
+    new_key = json_object_get_string_member_with_default(
+        frame->payload, "new_key", NULL);
+    mode = json_object_get_string_member_with_default(frame->payload,
+                                                      "mode", NULL);
+    reason = json_object_get_string_member_with_default(frame->payload,
+                                                        "reason", NULL);
+    error_text = json_object_get_string_member_with_default(frame->payload,
+                                                            "error", NULL);
+
+    g_signal_emit(self, signals[SIGNAL_SESSION_FORKED], 0, frame->id,
+                  from_key, at_message, new_key, mode, reason, error_text);
+}
+
 static void
 handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
 {
@@ -513,6 +564,10 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED:
         handle_session_dropped(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_SESSION_FORKED:
+        handle_session_forked(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_MCP_REQUEST:
@@ -807,6 +862,51 @@ clawt_link_session_drop(ClawtLink    *self,
     json_object_set_string_member(payload, "session_key", session_key);
 
     return send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROP, id, payload,
+                      error);
+}
+
+gboolean
+clawt_link_get_can_session_fork(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_session_fork;
+}
+
+void
+clawt_link_set_can_session_fork(ClawtLink *self, gboolean can_session_fork)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_session_fork = can_session_fork;
+}
+
+gboolean
+clawt_link_session_fork(ClawtLink    *self,
+                        const gchar  *from_key,
+                        const gchar  *at_message,
+                        const gchar  *new_key,
+                        const gchar  *id,
+                        GError      **error)
+{
+    g_autoptr(JsonObject) payload = json_object_new();
+
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(from_key != NULL, FALSE);
+    g_return_val_if_fail(at_message != NULL, FALSE);
+    g_return_val_if_fail(new_key != NULL, FALSE);
+
+    if (!self->can_session_fork) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the agent's libreclaw cannot fork a session");
+        return FALSE;
+    }
+
+    json_object_set_string_member(payload, "from_key", from_key);
+    json_object_set_string_member(payload, "at_message", at_message);
+    json_object_set_string_member(payload, "new_key", new_key);
+
+    return send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_FORK, id, payload,
                       error);
 }
 
@@ -1169,6 +1269,26 @@ clawt_link_class_init(ClawtLinkClass *klass)
                      0, NULL, NULL, NULL, G_TYPE_NONE, 5,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN,
                      G_TYPE_STRING, G_TYPE_STRING);
+
+    /**
+     * ClawtLink::session-forked:
+     * @self: the link
+     * @envelope_id: the id of the chat.session_fork this answers
+     * @from_key: (nullable): the source session's key, echoed
+     * @at_message: (nullable): the delivery id the fork names, echoed
+     * @new_key: (nullable): the new session's key, echoed
+     * @mode: (nullable): native or unavailable
+     * @reason: (nullable): why it is unavailable
+     * @error_text: (nullable): the error member
+     *
+     * The agent answered one chat.session_fork.  Since: 0.82.0
+     */
+    signals[SIGNAL_SESSION_FORKED] =
+        g_signal_new("session-forked", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 7,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING);
 
     signals[SIGNAL_CLOSED] =
         g_signal_new("closed", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,

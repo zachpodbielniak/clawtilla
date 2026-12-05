@@ -1277,6 +1277,13 @@ clawt_daemon_handle_room(
 					clawt_message_get_answer_from(message));
 			}
 
+			/* A line a fork copied, and the original it copies. */
+			if (clawt_message_get_forked_from(message) != NULL) {
+				json_builder_set_member_name(builder, "forked_from");
+				json_builder_add_string_value(builder,
+					clawt_message_get_forked_from(message));
+			}
+
 			if (clawt_message_get_waiting_on(message) != NULL) {
 				json_builder_set_member_name(builder, "waiting_on");
 				json_builder_add_string_value(builder,

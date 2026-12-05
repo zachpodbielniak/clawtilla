@@ -714,6 +714,32 @@ void clawt_message_set_answer_from(ClawtMessage *self,
 const gchar *clawt_message_get_answer_from(ClawtMessage *self);
 
 /**
+ * clawt_message_set_forked_from:
+ * @self: a #ClawtMessage
+ * @message_id: (nullable): the id of the message this one is a copy of
+ *
+ * Marks a line a fork copied into a new session (VENTURE #152).  The
+ * copy has an id of its own; this keeps the original's, so whatever
+ * looks for the turn a message came from can still find it.  Kept in
+ * the transcript and sent to clients as `forked_from`.
+ *
+ * Since: 0.82.0
+ */
+void clawt_message_set_forked_from(ClawtMessage *self,
+                                   const gchar  *message_id);
+
+/**
+ * clawt_message_get_forked_from:
+ * @self: a #ClawtMessage
+ *
+ * Returns: (transfer none) (nullable): the original message's id, or
+ *   %NULL for a message that was not copied by a fork
+ *
+ * Since: 0.82.0
+ */
+const gchar *clawt_message_get_forked_from(ClawtMessage *self);
+
+/**
  * clawt_message_set_waiting_on:
  * @self: a #ClawtMessage
  * @agent_id: (nullable): the agent the turn that wrote this asked

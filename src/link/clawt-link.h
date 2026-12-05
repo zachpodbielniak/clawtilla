@@ -336,6 +336,57 @@ gboolean clawt_link_session_drop(ClawtLink    *self,
                                  GError      **error);
 
 /**
+ * clawt_link_get_can_session_fork:
+ * @self: a #ClawtLink
+ *
+ * Whether chat.session_fork may be sent: the hello listed
+ * "session_fork" in features (libreclaw 0.31.0).
+ *
+ * Returns: %TRUE if clawt_link_session_fork() may be used
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_link_get_can_session_fork(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_session_fork:
+ * @self: a #ClawtLink
+ * @can_session_fork: what the agent said
+ *
+ * For tests standing in for an agent's hello.
+ *
+ * Since: 0.82.0
+ */
+void clawt_link_set_can_session_fork(ClawtLink *self,
+                                     gboolean   can_session_fork);
+
+/**
+ * clawt_link_session_fork:
+ * @self: a #ClawtLink
+ * @from_key: the session to fork
+ * @at_message: the message_id of the delivery whose turn the fork
+ *   starts after -- the id the link sent, not the room message's
+ * @new_key: the new session's key
+ * @id: (nullable): the envelope id the answer echoes
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Asks the agent to start @new_key as a copy of @from_key as it stood
+ * after @at_message's turn, with the CLI's own fork.  Refused when the
+ * hello did not list session_fork.  The answer is
+ * #ClawtLink::session-forked.
+ *
+ * Returns: %TRUE if the frame reached the socket
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_link_session_fork(ClawtLink    *self,
+                                 const gchar  *from_key,
+                                 const gchar  *at_message,
+                                 const gchar  *new_key,
+                                 const gchar  *id,
+                                 GError      **error);
+
+/**
  * clawt_link_deliver_channel:
  * @self: a #ClawtLink
  * @channel: the agent's channel the conversation is on, e.g. "matrix"

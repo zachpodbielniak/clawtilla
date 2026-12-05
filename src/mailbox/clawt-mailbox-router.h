@@ -157,6 +157,44 @@ void clawt_mailbox_router_set_fresh_session_func(
 	gpointer                            user_data);
 
 /**
+ * ClawtMailboxRouterPrefaceFunc:
+ * @router: the router
+ * @agent_id: the agent a delivery is going to
+ * @room_id: the room it belongs to
+ * @consume: %FALSE to ask for the preface, %TRUE to say it was delivered
+ * @user_data: what was passed with the function
+ *
+ * A one-off block of text to put in front of the next delivery into
+ * @room_id -- a forked session's replayed history (VENTURE #152).  The
+ * router asks with @consume %FALSE while it builds the delivery, and
+ * calls again with %TRUE once the link took it, so a delivery the link
+ * refused carries the preface again when it is retried.
+ *
+ * Returns: (transfer full) (nullable): the preface, or %NULL for none;
+ *   ignored when @consume is %TRUE
+ *
+ * Since: 0.82.0
+ */
+typedef gchar *(*ClawtMailboxRouterPrefaceFunc)(ClawtMailboxRouter *router,
+                                                const gchar        *agent_id,
+                                                const gchar        *room_id,
+                                                gboolean            consume,
+                                                gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_preface_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the preface source, or %NULL for none
+ * @user_data: passed to @func
+ *
+ * Since: 0.82.0
+ */
+void clawt_mailbox_router_set_preface_func(
+	ClawtMailboxRouter            *self,
+	ClawtMailboxRouterPrefaceFunc  func,
+	gpointer                       user_data);
+
+/**
  * ClawtMailboxRouterTaskFunc:
  * @router: the router
  * @task_id: a task

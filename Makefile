@@ -341,6 +341,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-team.c \
 	$(SRCDIR)/core/daemon-room.c \
 	$(SRCDIR)/core/daemon-session.c \
+	$(SRCDIR)/core/daemon-session-fork.c \
 	$(SRCDIR)/core/daemon-notice.c \
 	$(SRCDIR)/core/daemon-turn.c \
 	$(SRCDIR)/core/daemon-handoff.c \

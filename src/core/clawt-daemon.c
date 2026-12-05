@@ -3194,6 +3194,14 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
 		correlate_answer(message, input, destination);
 
 		/*
+		 * Which delivery a session room's turn took and which line
+		 * answered it: what decides whether a fork from this answer
+		 * can use the CLI's own fork (VENTURE #152).
+		 */
+		clawt_daemon_session_note_answer(self, destination, input,
+						 message);
+
+		/*
 		 * The answer to a consultation says so, for the clients.  Marked
 		 * ANSWERED, never ASKED: the router carries only a question onto
 		 * the item, so the asker's next turn is not a consultation.
@@ -8355,6 +8363,10 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_mailbox_router_set_scheduled_task_func(self->router,
                                                  on_task_is_scheduled,
                                                  self);
+    /* A replayed fork's history, on its first delivery (#152). */
+    clawt_mailbox_router_set_preface_func(self->router,
+                                          clawt_daemon_session_preface,
+                                          self);
     clawt_mailbox_router_set_transcript_index(self->router,
                                               self->transcripts);
 
@@ -8573,6 +8585,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_link_steered), self);
     g_signal_connect(self->link_server, "session-dropped",
                      G_CALLBACK(clawt_daemon_on_session_dropped), self);
+    g_signal_connect(self->link_server, "session-forked",
+                     G_CALLBACK(clawt_daemon_on_session_forked), self);
     g_signal_connect(self->link_server, "typing",
                      G_CALLBACK(on_link_typing), self);
     g_signal_connect(self->link_server, "link-contested",

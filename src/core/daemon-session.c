@@ -187,6 +187,14 @@ session_title(const gchar *body)
 static void
 watch_session_room(ClawtDaemon *self, ClawtRoom *room);
 
+void
+clawt_daemon_session_watch(ClawtDaemon *self, ClawtRoom *room)
+{
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	watch_session_room(self, room);
+}
+
 static void
 on_session_message(ClawtRoom    *room,
 		   ClawtMessage *message,
@@ -554,6 +562,18 @@ clawt_daemon_on_session_dropped(ClawtLinkServer *server,
 
 	message = clawt_session_drop_message(reason, dropped, error_text);
 
+	/*
+	 * The conversation is gone, so the turns recorded for it name
+	 * nothing a native fork could resume (VENTURE #152).  A row the
+	 * sweep removes below forgets its turns with it.
+	 */
+	if (message == NULL && self->sessions != NULL) {
+		g_autofree gchar *dropped_room = clawt_session_room_id(
+			wait->agent, wait->sid);
+
+		clawt_session_store_forget_turns(self->sessions, dropped_room);
+	}
+
 	if (wait->sweep) {
 		g_autoptr(ClawtSessionRow) row = NULL;
 
@@ -808,6 +828,9 @@ void
 clawt_daemon_sessions_teardown(ClawtDaemon *self)
 {
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	/* Forks first: a waiting one answers its caller as it goes. */
+	clawt_daemon_sessions_forks_teardown(self);
 
 	if (self->sessions_sweep != NULL) {
 		g_source_destroy(self->sessions_sweep);
@@ -1178,6 +1201,99 @@ session_reset(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	return NULL;
 }
 
+/* Answers a deferred session.fork once the fork has settled. */
+static void
+on_fork_answered(ClawtDaemon  *self,
+		 JsonNode     *answer,
+		 const GError *error,
+		 gpointer      user_data)
+{
+	ClawtIpcPending *pending = user_data;
+
+	(void)self;
+
+	if (answer != NULL)
+		clawt_ipc_pending_respond(pending,
+			clawt_ipc_response_new(
+				clawt_ipc_pending_get_request(pending),
+				json_node_copy(answer)));
+	else
+		clawt_ipc_pending_respond(pending,
+			clawt_ipc_error_new(
+				clawt_ipc_pending_get_request(pending),
+				error != NULL ? error->code : CLAWT_ERROR_FAILED,
+				error != NULL ? error->message
+					      : "the fork failed"));
+}
+
+/* Keeps a fork's answer for a caller that cannot be answered later. */
+static void
+on_fork_answered_now(ClawtDaemon  *self,
+		     JsonNode     *answer,
+		     const GError *error,
+		     gpointer      user_data)
+{
+	JsonNode **out = user_data;
+
+	(void)self;
+	(void)error;
+
+	if (answer != NULL)
+		*out = json_node_copy(answer);
+}
+
+static JsonNode *
+session_fork(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+	const gchar *room = clawt_ipc_payload_string(payload, "room");
+	const gchar *message_id = clawt_ipc_payload_string(payload,
+							   "message_id");
+	const gchar *name = clawt_ipc_payload_string(payload, "name");
+	g_autoptr(GError) error = NULL;
+	ClawtIpcPending *pending;
+
+	/*
+	 * A native fork waits for the agent's answer, which only a
+	 * connection can do.  An in-process caller gets a replay, which
+	 * settles before this returns.
+	 */
+	if (!clawt_ipc_server_can_defer(self->ipc_server)) {
+		JsonNode *answer = NULL;
+
+		if (!clawt_daemon_session_fork(self, room, message_id, name,
+					       FALSE, on_fork_answered_now,
+					       &answer, &error))
+			return clawt_ipc_error_new(request, error->code,
+						   error->message);
+
+		if (answer == NULL)
+			return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+						   "the fork did not settle");
+
+		{
+			JsonNode *response = clawt_ipc_response_new(request,
+								    answer);
+
+			return response;
+		}
+	}
+
+	pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+	if (pending == NULL)
+		return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+					   "this request cannot be answered "
+					   "later");
+
+	if (!clawt_daemon_session_fork(self, room, message_id, name, TRUE,
+				       on_fork_answered, pending, &error))
+		clawt_ipc_pending_respond(pending,
+			clawt_ipc_error_new(request, error->code,
+					    error->message));
+
+	return NULL;
+}
+
 JsonNode *
 clawt_daemon_handle_session(ClawtDaemon *self,
 			    const gchar *kind,
@@ -1204,6 +1320,9 @@ clawt_daemon_handle_session(ClawtDaemon *self,
 
 	if (g_strcmp0(kind, "session.reset") == 0)
 		return session_reset(self, request, payload);
+
+	if (g_strcmp0(kind, "session.fork") == 0)
+		return session_fork(self, request, payload);
 
 	*handled = FALSE;
 

@@ -227,6 +227,10 @@ load_room(ClawtRoomManager *self, ClawtRoom *room)
 			clawt_message_set_answer_from(message,
 				json_object_get_string_member(object, "answer_from"));
 
+		if (json_object_has_member(object, "forked_from"))
+			clawt_message_set_forked_from(message,
+				json_object_get_string_member(object, "forked_from"));
+
 		if (json_object_has_member(object, "waiting_on"))
 			clawt_message_set_waiting_on(message,
 				json_object_get_string_member(object, "waiting_on"));

@@ -55,6 +55,8 @@ struct _ClawtMailboxRouter {
 	gpointer fresh_data;
 	ClawtMailboxRouterTaskFunc scheduled_func;  /* a routine/trigger run? */
 	gpointer scheduled_data;
+	ClawtMailboxRouterPrefaceFunc preface_func;
+	gpointer preface_data;
 	gint64 born_at;
 	GHashTable *fresh_seen;     /* agent -> set of task ids */
 	GHashTable *fresh_last;     /* agent -> gint64 *, when it last had one */
@@ -2455,6 +2457,51 @@ record_merge_note(ClawtMailboxRouter *self, ClawtRoom *room,
 }
 
 /*
+ * Puts the room's one-off preface, when it has one, in front of @body.
+ * See clawt_mailbox_router_set_preface_func(): asked without consuming
+ * it, because a delivery the link refuses is handed again and must
+ * carry it again.
+ *
+ * Returns: (transfer full): the body to deliver; @body is consumed
+ */
+static gchar *
+with_preface(ClawtMailboxRouter *self, const gchar *agent_id,
+             const gchar *room_id, gchar *body)
+{
+	g_autofree gchar *preface = NULL;
+
+	if (self->preface_func == NULL || room_id == NULL || body == NULL)
+		return body;
+
+	preface = self->preface_func(self, agent_id, room_id, FALSE,
+		self->preface_data);
+
+	if (preface == NULL)
+		return body;
+
+	{
+		gchar *joined = g_strconcat(preface, "\n\n", body, NULL);
+
+		g_free(body);
+		return joined;
+	}
+}
+
+/* The preface reached the agent: it is spent. */
+static void
+spend_preface(ClawtMailboxRouter *self, const gchar *agent_id,
+              const gchar *room_id)
+{
+	g_autofree gchar *spent = NULL;
+
+	if (self->preface_func == NULL || room_id == NULL)
+		return;
+
+	spent = self->preface_func(self, agent_id, room_id, TRUE,
+		self->preface_data);
+}
+
+/*
  * Whether to ask the agent to steer @item into its running turn.
  *
  * The facts are gathered here, where the delivery and the agent's turn
@@ -2549,6 +2596,8 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 
 	body = compose_single(self, agent_id, item, &item_room, &peer, &replies);
 	body = with_ack_notes(self, agent_id, body);
+	body = with_preface(self, agent_id, clawt_mailbox_item_get_room(item),
+		body);
 
 	/*
 	 * A peer's text may not carry a $OVERRIDE: libreclaw honoured one
@@ -2585,6 +2634,8 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		                   NULL);
 		return FALSE;
 	}
+
+	spend_preface(self, agent_id, clawt_mailbox_item_get_room(item));
 
     /*
      * One delivery, one entry, one turn.
@@ -2809,6 +2860,7 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		"also in.", room_id, room_id);
 
 	text = with_ack_notes(self, agent_id, g_string_free(g_steal_pointer(&body), FALSE));
+	text = with_preface(self, agent_id, room_id, text);
 
 	if (!clawt_link_deliver_full(link, room_id, from, NULL, text, task_id,
 	                             session_peer_for(room, agent_id), NULL,
@@ -2820,6 +2872,8 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 				error != NULL ? error->message : "delivery failed", NULL);
 		return FALSE;
 	}
+
+	spend_preface(self, agent_id, room_id);
 
 	/*
 	 * The turn's input is the merged item itself: what the agent was
@@ -3143,6 +3197,18 @@ clawt_mailbox_router_set_fresh_session_func(
 
 	self->fresh_func = func;
 	self->fresh_data = user_data;
+}
+
+void
+clawt_mailbox_router_set_preface_func(
+	ClawtMailboxRouter            *self,
+	ClawtMailboxRouterPrefaceFunc  func,
+	gpointer                       user_data)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->preface_func = func;
+	self->preface_data = user_data;
 }
 
 void

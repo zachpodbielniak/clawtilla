@@ -32,3 +32,19 @@ when the room has no session key, when the agent is gone from the
 config, or when the link is up and cannot drop.
 
 Not rendered into libreclaw: the daemon does this.
+
+### `sessions.fork_replay_max_bytes`
+
+- Type: integer
+- Default: `32768`
+- Since: 0.82.0
+
+How long the history a replayed fork hands the agent may be, in bytes.
+
+A fork that cannot use the CLI's own fork hands the agent the
+conversation up to the fork point with the first message sent in the
+new session. When that history is longer than this, the first message
+and the most recent ones that fit are kept, and the agent is told how
+many were left out. Values below 1024 are read as 1024.
+
+Not rendered into libreclaw: the daemon does this.

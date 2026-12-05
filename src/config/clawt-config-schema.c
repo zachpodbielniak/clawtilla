@@ -6253,6 +6253,18 @@ static const ClawtSchemaEntry schema[] = {
   "when the room has no session key, when the agent is gone from the\n"
   "config, or when the link is up and cannot drop.\n"
   "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
+
+{ "sessions.fork_replay_max_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "32768", NULL,
+  "How long the history a replayed fork hands the agent may be, in bytes.\n"
+  "\n"
+  "A fork that cannot use the CLI's own fork hands the agent the\n"
+  "conversation up to the fork point with the first message sent in the\n"
+  "new session. When that history is longer than this, the first message\n"
+  "and the most recent ones that fit are kept, and the agent is told how\n"
+  "many were left out. Values below 1024 are read as 1024.\n"
+  "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" }
 };
 
