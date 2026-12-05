@@ -23,6 +23,18 @@
  */
 #define REQUEST_TIMEOUT_SECONDS 120
 
+/*
+ * How long a frame may make no progress before the peer is given up on.
+ *
+ * Writes never block the caller's loop, but a peer that has stopped
+ * reading -- a federation peer that suspended mid-connection -- would
+ * otherwise hold its queue, and every request waiting behind it, until
+ * the kernel's retransmit timeout many minutes later.  Keepalive does
+ * not help there: it only probes an idle connection, and one with
+ * unacknowledged data is not idle.
+ */
+#define WRITE_TIMEOUT_MS (30 * 1000)
+
 #define RECONNECT_BASE_SECONDS 1
 #define RECONNECT_MAX_SECONDS 60
 
@@ -60,6 +72,24 @@ struct _ClawtClient {
     GSocketConnection *connection;
     GDataInputStream *input;
     GOutputStream    *output;
+
+    /*
+     * Outgoing frames, written without blocking.
+     *
+     * A frame used to be written with g_output_stream_write_all() on the
+     * caller's context, so a peer that stopped reading held that context
+     * until the kernel gave up: on 2026-12-01 a federation peer suspended
+     * mid-connection and clawtillad's loop -- status, every agent's
+     * tools -- stopped for over five minutes.  Now a frame that does not
+     * go out at once waits here, one async write is in flight at a time
+     * (a stream allows no more), and a write that outlasts
+     * `write_timeout_ms' drops the connection.
+     */
+    GQueue       *outgoing;         /* GBytes*, waiting their turn */
+    GBytes       *writing;          /* the one in flight, or NULL */
+    GSource      *write_timer;      /* bounds `writing' */
+    guint         write_timeout_ms;
+    GCancellable *io_cancel;        /* this connection's read and write */
 
     /*
      * That somebody has asked for the event stream -- not that the
@@ -109,6 +139,8 @@ static void read_next(ClawtClient *self);
 static gboolean try_reconnect(gpointer user_data);
 static void schedule_reconnect(ClawtClient *self);
 static void ensure_context(ClawtClient *self);
+static void write_next(ClawtClient *self);
+static void handle_disconnect(ClawtClient *self);
 
 /*
  * One outstanding request.
@@ -293,6 +325,8 @@ static gboolean
 send_frame(ClawtClient *self, JsonNode *frame, GError **error)
 {
     g_autofree gchar *line = NULL;
+    gsize length;
+    gsize written = 0;
 
     if (self->output == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
@@ -301,9 +335,253 @@ send_frame(ClawtClient *self, JsonNode *frame, GError **error)
     }
 
     line = clawt_ipc_frame_to_line(frame);
+    length = strlen(line);
 
-    return g_output_stream_write_all(self->output, line, strlen(line), NULL,
-                                     NULL, error);
+    /*
+     * Straight out when the socket will take it, which is nearly always:
+     * the frame is then on its way before this returns, as it was when
+     * the write blocked, so a caller that sends and disconnects at once
+     * still sends.  Only the part that would have blocked is queued.
+     */
+    if (self->writing == NULL && g_queue_is_empty(self->outgoing) &&
+        G_IS_POLLABLE_OUTPUT_STREAM(self->output) &&
+        g_pollable_output_stream_can_poll(
+            G_POLLABLE_OUTPUT_STREAM(self->output))) {
+        g_autoptr(GError) local = NULL;
+        gssize n;
+
+        n = g_pollable_output_stream_write_nonblocking(
+            G_POLLABLE_OUTPUT_STREAM(self->output), line, length, NULL,
+            &local);
+
+        if (n < 0) {
+            if (!g_error_matches(local, G_IO_ERROR,
+                                 G_IO_ERROR_WOULD_BLOCK)) {
+                g_propagate_error(error, g_steal_pointer(&local));
+                return FALSE;
+            }
+
+            n = 0;
+        }
+
+        written = (gsize)n;
+
+        if (written == length)
+            return TRUE;
+    }
+
+    g_queue_push_tail(self->outgoing,
+                      g_bytes_new(line + written, length - written));
+    write_next(self);
+
+    return TRUE;
+}
+
+/* The far end, for a message. */
+static const gchar *
+peer_name(ClawtClient *self)
+{
+    return (self->socket_path != NULL) ? self->socket_path : self->host;
+}
+
+/*
+ * Forgets every write of the current connection: the queue, the one in
+ * flight and its timer.  The read is cancelled with it, since both are
+ * on the one cancellable and the connection is going.
+ */
+static void
+drop_writes(ClawtClient *self)
+{
+    if (self->io_cancel != NULL)
+        g_cancellable_cancel(self->io_cancel);
+    g_clear_object(&self->io_cancel);
+
+    if (self->write_timer != NULL) {
+        g_source_destroy(self->write_timer);
+        g_clear_pointer(&self->write_timer, g_source_unref);
+    }
+
+    g_clear_pointer(&self->writing, g_bytes_unref);
+
+    while (!g_queue_is_empty(self->outgoing))
+        g_bytes_unref(g_queue_pop_head(self->outgoing));
+}
+
+/*
+ * Gives up on a connection whose peer is not there to say so.
+ *
+ * The socket is closed outright rather than through the stream: a TLS
+ * stream's close sends a close-notify, which is one more write to a
+ * peer that has stopped taking them.
+ */
+static void
+abandon_connection(ClawtClient *self)
+{
+    GSocket *socket = NULL;
+
+    if (self->connection != NULL)
+        socket = g_socket_connection_get_socket(self->connection);
+
+    if (self->io_cancel != NULL)
+        g_cancellable_cancel(self->io_cancel);
+
+    if (socket != NULL)
+        g_socket_close(socket, NULL);
+
+    handle_disconnect(self);
+}
+
+static gboolean
+on_write_timeout(gpointer user_data)
+{
+    ClawtClient *self = user_data;
+
+    g_clear_pointer(&self->write_timer, g_source_unref);
+
+    g_warning("ipc: a write to %s made no progress for %u ms; the peer "
+              "has stopped reading, so the connection is dropped",
+              peer_name(self), self->write_timeout_ms);
+
+    abandon_connection(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* One frame in flight: what it holds alive until GIO is done with it. */
+typedef struct {
+    ClawtClient *self;
+    GBytes      *bytes;
+    gsize        offset;    /* how much of it has gone */
+} Write;
+
+static void
+write_free(Write *w)
+{
+    g_bytes_unref(w->bytes);
+    g_object_unref(w->self);
+    g_free(w);
+}
+
+static void on_frame_written(GObject *source, GAsyncResult *result,
+                             gpointer user_data);
+
+/*
+ * Writes what is left of the frame in flight, with the timer re-armed.
+ *
+ * A write at a time rather than g_output_stream_write_all_async(), so
+ * that the bound is on a peer taking nothing, not on the frame's size:
+ * a large transcript over a slow but healthy link keeps going for as
+ * long as bytes keep moving.
+ */
+static void
+write_rest(ClawtClient *self, Write *w)
+{
+    gconstpointer data;
+    gsize size;
+
+    data = g_bytes_get_data(w->bytes, &size);
+
+    if (self->write_timer != NULL) {
+        g_source_destroy(self->write_timer);
+        g_clear_pointer(&self->write_timer, g_source_unref);
+    }
+
+    /* On the client's own context, for the reason read_next() gives. */
+    self->write_timer = g_timeout_source_new(self->write_timeout_ms);
+    g_source_set_callback(self->write_timer, on_write_timeout, self, NULL);
+    g_source_attach(self->write_timer, self->context);
+
+    if (self->context != NULL)
+        g_main_context_push_thread_default(self->context);
+
+    g_output_stream_write_async(self->output,
+                                (const guint8 *)data + w->offset,
+                                size - w->offset, G_PRIORITY_DEFAULT,
+                                self->io_cancel, on_frame_written, w);
+
+    if (self->context != NULL)
+        g_main_context_pop_thread_default(self->context);
+}
+
+static void
+on_frame_written(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    Write *w = user_data;
+    ClawtClient *self = w->self;
+    g_autoptr(GError) error = NULL;
+    gssize n;
+
+    n = g_output_stream_write_finish(G_OUTPUT_STREAM(source), result,
+                                     &error);
+
+    /*
+     * A write from a connection already let go of -- cancelled, or
+     * outlived by a newer one -- has nothing left to report to.
+     */
+    if (G_OUTPUT_STREAM(source) != self->output ||
+        self->writing != w->bytes) {
+        write_free(w);
+        return;
+    }
+
+    if (n < 0) {
+        /*
+         * Not a warning: a peer that went away is noticed by whichever
+         * of the read and the write gets there first, and the read's
+         * hang-up is not logged either.
+         */
+        g_debug("ipc: a write to %s failed: %s", peer_name(self),
+                error->message);
+        write_free(w);
+        abandon_connection(self);
+        return;
+    }
+
+    w->offset += (gsize)n;
+
+    if (w->offset < g_bytes_get_size(w->bytes)) {
+        write_rest(self, w);
+        return;
+    }
+
+    if (self->write_timer != NULL) {
+        g_source_destroy(self->write_timer);
+        g_clear_pointer(&self->write_timer, g_source_unref);
+    }
+
+    g_clear_pointer(&self->writing, g_bytes_unref);
+    write_free(w);
+    write_next(self);
+}
+
+/* Starts the next queued frame, if none is in flight. */
+static void
+write_next(ClawtClient *self)
+{
+    Write *w;
+
+    if (self->writing != NULL || self->output == NULL)
+        return;
+
+    self->writing = g_queue_pop_head(self->outgoing);
+
+    if (self->writing == NULL)
+        return;
+
+    w = g_new0(Write, 1);
+    w->self = g_object_ref(self);
+    w->bytes = g_bytes_ref(self->writing);
+
+    write_rest(self, w);
+}
+
+void
+clawt_client_set_write_timeout(ClawtClient *self, guint timeout_ms)
+{
+    g_return_if_fail(CLAWT_IS_CLIENT(self));
+
+    self->write_timeout_ms = (timeout_ms > 0) ? timeout_ms
+                                               : WRITE_TIMEOUT_MS;
 }
 
 /*
@@ -514,6 +792,7 @@ handle_disconnect(ClawtClient *self)
     if (self->stream == NULL)
         return;
 
+    drop_writes(self);
     g_clear_object(&self->input);
     g_clear_object(&self->connection);
     g_clear_object(&self->stream);
@@ -686,6 +965,14 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
     line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
                                                 result, NULL, NULL);
 
+    /*
+     * A read from a connection already let go of: dropped for a stalled
+     * write, or closed by the caller.  It is not this connection's
+     * hang-up, and acting on it could tear down a newer one.
+     */
+    if (G_DATA_INPUT_STREAM(source) != self->input)
+        return;
+
     if (line == NULL) {
         handle_disconnect(self);
         return;
@@ -746,7 +1033,7 @@ read_next(ClawtClient *self)
         g_main_context_push_thread_default(self->context);
 
     g_data_input_stream_read_line_async(self->input, G_PRIORITY_DEFAULT,
-                                        NULL, on_line_read,
+                                        self->io_cancel, on_line_read,
                                         g_object_ref(self));
 
     if (self->context != NULL)
@@ -1007,6 +1294,7 @@ adopt_connection(ClawtClient *self, GSocketConnection *connection)
     g_data_input_stream_set_newline_type(self->input,
                                          G_DATA_STREAM_NEWLINE_TYPE_ANY);
     self->output = g_io_stream_get_output_stream(self->stream);
+    self->io_cancel = g_cancellable_new();
 
     ensure_context(self);
     read_next(self);
@@ -1365,6 +1653,17 @@ clawt_client_disconnect(ClawtClient *self)
     if (self->stream == NULL)
         return;
 
+    /*
+     * With frames still going out, the socket is closed first: closing
+     * a TLS stream sends a close-notify, a blocking write behind the
+     * half-sent frame to a peer that may have stopped reading -- the
+     * hang abandon_connection() avoids, reached from here instead.
+     */
+    if (self->writing != NULL && self->connection != NULL)
+        g_socket_close(g_socket_connection_get_socket(self->connection),
+                       NULL);
+
+    drop_writes(self);
     g_io_stream_close(self->stream, NULL, NULL);
 
     g_clear_object(&self->input);
@@ -1800,6 +2099,8 @@ clawt_client_finalize(GObject *object)
 
     g_queue_free_full(g_steal_pointer(&self->incoming),
                       (GDestroyNotify)clawt_event_free);
+    g_queue_free_full(g_steal_pointer(&self->outgoing),
+                      (GDestroyNotify)g_bytes_unref);
     g_clear_pointer(&self->pending, g_hash_table_unref);
     g_clear_pointer(&self->context, g_main_context_unref);
     g_free(self->socket_path);
@@ -1885,4 +2186,6 @@ clawt_client_init(ClawtClient *self)
     self->pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                           pending_free);
     self->incoming = g_queue_new();
+    self->outgoing = g_queue_new();
+    self->write_timeout_ms = WRITE_TIMEOUT_MS;
 }

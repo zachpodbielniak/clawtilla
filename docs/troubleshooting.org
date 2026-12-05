@@ -2090,6 +2090,21 @@ re-subscribes from the cursor it had reached, so the events it missed
 are replayed into the transcript.  You will see a short gap and then the
 conversation catching up.
 
+Keepalive only probes a connection that is idle.  One with requests
+still going out --- a federation peer that suspended in the middle of
+being sent a transcript --- is not idle, so the client bounds each write
+instead: a frame that makes no progress for 30 seconds drops the
+connection, its waiting requests fail as not connected, and a federation
+link shows its peer offline.  The journal says so:
+
+#+begin_example
+ipc: a write to <peer> made no progress for 30000 ms; the peer has stopped reading, so the connection is dropped
+#+end_example
+
+Writes never block the daemon's loop while they wait.  Before this, a
+peer that stopped reading held every agent's tools, and ~clawtilla
+status~, until the kernel gave up on the connection many minutes later.
+
 If it does *not* catch up, check the version at both ends --- the arming
 happens when the connection is opened, so a client built before this
 change goes on believing in a connection its daemon has already given up
