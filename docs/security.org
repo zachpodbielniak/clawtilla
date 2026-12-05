@@ -414,6 +414,13 @@ computer built with no fleet config calls the same helper
 (=clawt_config_display_dir()= with no config), so its directory is
 =~/.clawtilla/displays/<agent>= and not
 ~$XDG_STATE_HOME/clawtilla/displays~.
+The display directory is canonicalised on every check too, for the
+directory, its children and its ancestors alike, so one replaced by a
+symlink after the daemon started is judged by where it points now:
+its new target, a password under it and the target's parent are all
+refused.  Before VENTURE #116 only the children were judged that way,
+and the directory and its ancestors were left to the guards the daemon
+remembered at start (CWE-59, CWE-284).
 
 The same refusal covers a VM's console password (VENTURE #124).
 clawtilla keeps each guest's at

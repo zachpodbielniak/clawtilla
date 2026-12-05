@@ -1250,12 +1250,21 @@ clawt_mount_exposes_sockets(const gchar *path,
 
     /*
      * vncpasswd is a file under the display directory, one per desktop.
-     * The directory itself was matched above.  Anything inside it is a
-     * password or the desktop state beside that password.
+     * Anything inside it is a password or the desktop state beside that
+     * password, and the directory and its parents hold all of them.
+     *
+     * All three from display_canon, worked out on every call.  The
+     * directory and its parents used to be left to the guards above,
+     * which a config-less clawt_mount_validate() takes from daemon start
+     * (clawt_mount_use_config_sockets()): a display directory replaced
+     * by a symlink afterwards was judged by where it pointed then, so
+     * its new target and the target's parent were let through
+     * (VENTURE #116, the display half of what #91 fixed for
+     * agent-sockets).
      */
     if (display_canon != NULL &&
-        g_strcmp0(canon, display_canon) != 0 &&
-        clawt_path_is_within(canon, display_canon)) {
+        (clawt_path_is_within(canon, display_canon) ||
+         clawt_path_is_within(display_canon, canon))) {
         refuse_exposure(error, path, display_canon, TRUE);
         return TRUE;
     }

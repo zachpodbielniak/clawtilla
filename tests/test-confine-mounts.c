@@ -780,6 +780,73 @@ test_symlinked_agent_sockets_after_start(void)
 	tree_teardown(&tree);
 }
 
+/*
+ * The same for the display directory (VENTURE #116).  The daemon
+ * remembers it with the socket guards at start; <state_dir>/displays
+ * replaced afterwards by a link to a directory outside the socket
+ * directory.  A config-less check of the target, of a password file
+ * under it and of the target's parent is refused with the VNC-password
+ * message, though the remembered guard was canonicalised before the
+ * link existed.  A sibling of the socket directory stays allowed.
+ *
+ * Before the fix only the target's children were judged from the
+ * display directory as it is now; the target itself and its parent
+ * went through.
+ */
+static void
+test_symlinked_display_root_after_start(void)
+{
+	Tree tree = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *displays = NULL;
+	g_autofree gchar *holder = NULL;
+	g_autofree gchar *alien = NULL;
+	g_autofree gchar *desktop = NULL;
+	g_autofree gchar *password = NULL;
+
+	tree_setup(&tree);
+
+	displays = g_build_filename(tree.state, "displays", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(displays, 0700), ==, 0);
+
+	config = load_own_mount(&tree, tree.clients);
+	clawt_mount_use_config_sockets(config);
+
+	holder = g_build_filename(tree.base, "display-holder", NULL);
+	alien = g_build_filename(holder, "alien-displays", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(alien, 0700), ==, 0);
+	g_assert_cmpint(g_rmdir(displays), ==, 0);
+	g_assert_cmpint(symlink(alien, displays), ==, 0);
+
+	desktop = g_build_filename(alien, "boxed", NULL);
+	password = g_build_filename(desktop, "vncpasswd", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(desktop, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(password, "secret", 6, NULL));
+
+	g_assert_true(clawt_mount_exposes_sockets(alien, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(password, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_true(clawt_mount_exposes_sockets(holder, NULL, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT);
+	g_assert_nonnull(strstr(error->message, "VNC password"));
+	g_clear_error(&error);
+
+	g_assert_false(clawt_mount_exposes_sockets(tree.sibling, NULL,
+	                                           &error));
+	g_assert_no_error(error);
+
+	clawt_mount_use_config_sockets(NULL);
+	tree_teardown(&tree);
+}
+
 /* ── VENTURE #90: servers the agent keeps in its own .mcp.json ─── */
 
 /*
@@ -1750,6 +1817,8 @@ main(int argc, char *argv[])
 	                test_helper_skips_volume_and_refuses_bind);
 	g_test_add_func("/confine-mounts/symlinked-agent-sockets",
 	                test_symlinked_agent_sockets);
+	g_test_add_func("/confine-mounts/symlinked-display-root-after-start",
+	                test_symlinked_display_root_after_start);
 	g_test_add_func("/confine-mounts/symlinked-agent-sockets-after-start",
 	                test_symlinked_agent_sockets_after_start);
 
