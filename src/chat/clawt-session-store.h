@@ -219,7 +219,7 @@ void clawt_session_add_object(JsonBuilder            *builder,
 ClawtSessionStore *clawt_session_store_new(const gchar *path, GError **error);
 
 /**
- * clawt_session_store_add:
+ * clawt_session_store_add: (skip)
  * @self: a #ClawtSessionStore
  * @agent: the agent
  * @sid: the session id
@@ -248,7 +248,7 @@ ClawtSessionRow *clawt_session_store_add(ClawtSessionStore *self,
 					 GError           **error);
 
 /**
- * clawt_session_store_get:
+ * clawt_session_store_get: (skip)
  * @self: a #ClawtSessionStore
  * @agent: the agent
  * @sid: the session id
