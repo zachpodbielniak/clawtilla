@@ -97,8 +97,16 @@ clawt_daemon_tree_charge(
 	 * root_of(), so a task's figure is what its whole subtree cost and
 	 * orchestration.task_budget_usd bounds a fan-out in money, not only
 	 * one assignee's turns.
+	 *
+	 * A best-of candidate stops here.  Its own cap is the one the guard
+	 * checks on its id, so one attempt cannot spend the siblings' money.
+	 * The group's displayed spend is the sum of the candidates, not this
+	 * walk.  The message budget still walks the tree.
 	 */
 	task = self->tasks != NULL ? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	if (task != NULL && clawt_task_get_candidate_index(task) >= 0)
+		return;
 
 	for (steps = 0; task != NULL && steps < TREE_WALK_LIMIT; steps++) {
 		const gchar *parent_id = clawt_task_get_parent_id(task);

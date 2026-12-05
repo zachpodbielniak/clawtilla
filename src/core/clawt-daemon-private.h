@@ -108,6 +108,11 @@ struct _ClawtDaemon {
      */
     ClawtTaskStore     *task_store;
     GSource            *task_prune;
+    /* group id -> GSource, one-shot best-of deadlines.  The value's
+     * unref is the hash's; the callback must not unref the running
+     * source out from under the context. */
+    GHashTable         *best_of_deadlines;
+    GSource            *best_of_firing;
     /* every version of the config, the persona files and the skills */
     ClawtRevisions     *revisions;
     /* who and why for the save being made now (a restore), else NULL */
@@ -2357,6 +2362,41 @@ gchar *clawt_daemon_review_for_tools(const gchar  *reviewer,
 void clawt_daemon_tasks_on_blockers_changed(ClawtTaskManager *manager,
                                             const gchar      *task_id,
                                             gpointer          user_data);
+
+/* ── Defined in daemon-best-of.c ─────────────────────────────────── */
+
+void clawt_daemon_best_of_on_changed(ClawtDaemon *self, ClawtTask *task);
+void clawt_daemon_best_of_resume(ClawtDaemon *self);
+void clawt_daemon_best_of_stop(ClawtDaemon *self);
+gboolean clawt_daemon_best_of_describe_settle(ClawtDaemon *self,
+                                              ClawtTask   *task,
+                                              gint         state,
+                                              GString     *body);
+gboolean clawt_daemon_best_of_settle(ClawtDaemon   *self,
+                                     ClawtDecision *decision,
+                                     const gchar   *how);
+void clawt_daemon_best_of_add_group(ClawtDaemon *self,
+                                    JsonBuilder *builder,
+                                    ClawtTask   *task);
+JsonNode *clawt_daemon_best_of_rank_frame(ClawtDaemon *self,
+                                          JsonNode    *request,
+                                          JsonObject  *payload);
+gchar *clawt_daemon_tasks_rank(ClawtDaemon  *self,
+                               const gchar  *who,
+                               const gchar  *group_id,
+                               const gchar  *pick,
+                               const gchar  *ranking,
+                               const gchar  *reasons,
+                               const gchar  *merge_suggestion,
+                               GError      **error);
+gchar *clawt_daemon_rank_for_tools(const gchar  *who,
+                                   const gchar  *group_id,
+                                   const gchar  *pick,
+                                   const gchar  *ranking,
+                                   const gchar  *reasons,
+                                   const gchar  *merge_suggestion,
+                                   gpointer      user_data,
+                                   GError      **error);
 
 JsonNode *
 clawt_daemon_handle_computer(

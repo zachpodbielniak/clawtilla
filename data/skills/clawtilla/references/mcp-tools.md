@@ -1,7 +1,7 @@
 # clawtilla MCP tools (1/2): how tools reach an agent, messaging, tasks, decisions
 
 Every `clawtilla_*` orchestration tool registered in the `tools[]` table of
-src/mcp/clawt-mcp-tools.c (120 names). This file covers the mechanics, the
+src/mcp/clawt-mcp-tools.c (121 names). This file covers the mechanics, the
 permission gates, messaging, rooms, mailbox, delegation and tasks, and
 decisions. [mcp-tools-2.md](mcp-tools-2.md) covers fleet management,
 ephemeral helpers, routines and waits, memories, skills, computers, the
@@ -95,7 +95,8 @@ See [security.md](security.md).
 - **Consultations withhold acting tools.** In a turn started by
   `clawtilla_ask_agent consult: true` or `clawtilla_delegate mode: consult`,
   every tool whose class is not `read` is denied, except
-  `clawtilla_task_complete` (how the answer is reported).
+  `clawtilla_task_complete` (how the answer is reported) and
+  `clawtilla_rank_candidates` (how a best-of reviewer answers).
 - **Read-only routine runs** deny every non-`read` tool; report with
   `clawtilla_ask_decision` instead.
 - **Conditional routines.** `clawtilla_routine_add` and `_update` take
@@ -168,7 +169,8 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_delegate` *hop* | hand work to an agent, get a task id; `agent_id` may be `AGENT@ALIAS` in a linked fleet (a proxy task here, with `tools.federation`; only agent_id, task, reason apply) | agent_id*, task*, reason, model, thread (standing/new), mode (work/consult), after, review, repo, base, project, turn_room | assign | message |
+| `clawtilla_delegate` *hop* | hand work to an agent, get a task id; `agent_id` may be `AGENT@ALIAS` in a linked fleet (a proxy task here, with `tools.federation`; only agent_id, task, reason apply). `candidates` (`[{agent_id, model?}]`) or `n` plus `agent_id` (cycles `models`) opens a best-of: one brief, N attempts, one settle. Refuses `mode: consult`, `after`, both shapes at once, N above `orchestration.best_of_max` (4), and a reviewer who is an attempt. Thread is forced to `new`. Attempts are not told they are one of N | agent_id*, task*, reason, model, models, candidates, n, deadline_seconds, auto_pick, thread (standing/new), mode (work/consult), after, review, repo, base, project, turn_room | assign | message |
+| `clawtilla_rank_candidates` | the reviewer's verdict on a best-of group while it is `ranking`. `pick` is a candidate id, `accept` or `reject`. Without `auto_pick` this records the recommendation and the operator's card (`best-of-<group>`) decides; with it the pick stands | group_id* (or task_id), pick*, ranking, reasons, merge_suggestion | none | message |
 | `clawtilla_handoff` *hop* | give a task you own to another agent, at turn end | task_id*, agent_id*, reason*, turn_room | handoff | message |
 | `clawtilla_task_retry` *hop* | re-queue a failed or stalled run (two retries per incident) | incident_id or task_id, reason, turn_room | retry | message |
 | `clawtilla_task_link` | change what a waiting task is held `after` | task_id*, after*, remove | assign | message |

@@ -247,7 +247,9 @@ static const ClawtParamInfo ask_agent_params[] = {
 };
 
 static const ClawtParamInfo delegate_params[] = {
-    { "agent_id", "string", "Who should do the work.", TRUE },
+    { "agent_id", "string", "Who should do the work. With n, every attempt "
+                            "is this agent. Leave it out when candidates "
+                            "names who tries.", FALSE },
     { "task",     "string", "What they should do. Be specific: they cannot "
                             "see this conversation.", TRUE },
     { "reason",   "string", "Why this agent. Recorded for the audit trail.",
@@ -295,7 +297,42 @@ static const ClawtParamInfo delegate_params[] = {
     { "project",  "string",
       "The project this work is part of, by id (see PROJECTS.org). Left "
       "out, it is your own task's project, or the one whose directory the "
-      "repo is.", FALSE }
+      "repo is.", FALSE },
+    { "candidates", "array",
+      "Best-of: a list of {agent_id, model?} attempts of the same task. "
+      "Do not pass n as well. Each attempt gets its own task and "
+      "checkout from one pinned base. You get one settle notice.",
+      FALSE },
+    { "n", "integer",
+      "Best-of: how many attempts, all by agent_id. model, or models, "
+      "picks the model for each. Do not pass candidates as well.",
+      FALSE },
+    { "models", "array",
+      "With n: model names, cycled across the attempts. Leave it out to "
+      "use model, or the assignee's own.", FALSE },
+    { "auto_pick", "boolean",
+      "Best-of: the reviewer's pick stands without an operator. Leave "
+      "it out for orchestration.best_of_auto_pick.", FALSE },
+    { "deadline_seconds", "integer",
+      "Best-of: cancel whatever is still running after this many seconds "
+      "and rank what finished. Leave it out for "
+      "orchestration.best_of_deadline_seconds. 0 waits for every attempt.",
+      FALSE }
+};
+
+static const ClawtParamInfo rank_candidates_params[] = {
+    { "group_id", "string", "The best-of group you were asked to rank.",
+      TRUE },
+    { "pick", "string",
+      "The candidate to keep, accept for the recommended one, or reject "
+      "to keep none.", TRUE },
+    { "ranking", "string",
+      "Candidate ids, best first, separated by commas. An array of ids "
+      "is accepted too.", FALSE },
+    { "reasons", "string",
+      "Why, as a JSON object (or a string the operator can read).", FALSE },
+    { "merge_suggestion", "string",
+      "What to keep from the attempts that were not chosen.", FALSE }
 };
 
 static const ClawtParamInfo task_review_params[] = {
@@ -1408,8 +1445,16 @@ static const ToolDefinition tools[] = {
          "belonging to another team, send it to the chief of staff rather "
          "than to that team directly. thread: new runs it in a "
          "conversation of its own; mode: consult asks for an answer "
-         "rather than work.",
+         "rather than work. candidates, or n with agent_id, runs the "
+         "same brief N times and you are asked to pick once.",
          NEEDS_ASSIGNMENT, delegate_params, CLAWT_ACTION_MESSAGE),
+
+    TOOL("clawtilla_rank_candidates",
+         "Rank a best-of you were asked to judge. pick is the candidate "
+         "id to keep, accept for the one you recommend, or reject to "
+         "keep none. Only the reviewer can call this while it is "
+         "ranking; the operator picks from the card after that.",
+         NEEDS_NOTHING, rank_candidates_params, CLAWT_ACTION_MESSAGE),
 
     TOOL("clawtilla_task_review",
          "Give your verdict on a result you were asked to review. Accept "
@@ -2146,6 +2191,8 @@ struct _ClawtMcpTools {
 
     ClawtMcpReviewFunc  review;
     gpointer            review_data;
+    ClawtMcpRankFunc    rank;
+    gpointer            rank_data;
     ClawtMcpProjectFunc project;
     gpointer            project_data;
     ClawtMcpDeliverFunc deliver;
@@ -3468,7 +3515,8 @@ clawt_mcp_tools_consult_withholds(const gchar *tool, ClawtActionClass action)
      * asked for, and clawtilla_task_complete is how.  It reaches the
      * delegator, which is the consultation working, not acting.
      */
-    if (g_strcmp0(tool, "clawtilla_task_complete") == 0)
+    if (g_strcmp0(tool, "clawtilla_task_complete") == 0 ||
+        g_strcmp0(tool, "clawtilla_rank_candidates") == 0)
         return FALSE;
 
     return action != CLAWT_ACTION_READ;
@@ -7323,6 +7371,107 @@ clawt_mcp_tools_set_review_func(ClawtMcpTools       *self,
     self->review_data = user_data;
 }
 
+void
+clawt_mcp_tools_set_rank_func(ClawtMcpTools    *self,
+                              ClawtMcpRankFunc  func,
+                              gpointer          user_data)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    self->rank = func;
+    self->rank_data = user_data;
+}
+
+/*
+ * ranking may be a comma string or an array of ids.  reasons may be a
+ * string or a JSON object.  Both are stored as text; the group object
+ * parses reasons back into an object for the clients.
+ */
+static gchar *
+rank_argument_text(JsonObject *arguments, const gchar *name, gboolean join_ids)
+{
+    JsonNode *node;
+    JsonArray *array;
+    g_autoptr(GString) joined = NULL;
+    guint i;
+
+    if (arguments == NULL || !json_object_has_member(arguments, name))
+        return NULL;
+
+    node = json_object_get_member(arguments, name);
+
+    if (JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_STRING)
+        return g_strdup(json_node_get_string(node));
+
+    if (!join_ids || !JSON_NODE_HOLDS_ARRAY(node)) {
+        if (JSON_NODE_HOLDS_OBJECT(node))
+            return json_to_string(node, FALSE);
+        return NULL;
+    }
+
+    array = json_node_get_array(node);
+    joined = g_string_new("");
+
+    for (i = 0; i < json_array_get_length(array); i++) {
+        JsonNode *element = json_array_get_element(array, i);
+
+        if (element == NULL || !JSON_NODE_HOLDS_VALUE(element) ||
+            json_node_get_value_type(element) != G_TYPE_STRING)
+            continue;
+
+        if (joined->len > 0)
+            g_string_append_c(joined, ',');
+
+        g_string_append(joined, json_node_get_string(element));
+    }
+
+    return g_string_free(g_steal_pointer(&joined), FALSE);
+}
+
+static gchar *
+tool_rank_candidates(ClawtMcpTools *self,
+                     const gchar   *agent_id,
+                     JsonObject    *arguments,
+                     gboolean      *is_error)
+{
+    const gchar *group_id = argument_string(arguments, "group_id");
+    const gchar *pick = argument_string(arguments, "pick");
+    g_autofree gchar *ranking = NULL;
+    g_autofree gchar *reasons = NULL;
+    g_autofree gchar *merge = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *said;
+
+    if (group_id == NULL)
+        group_id = argument_string(arguments, "task_id");
+
+    if (group_id == NULL || pick == NULL) {
+        *is_error = TRUE;
+        return g_strdup("Name the group (group_id) and the pick.");
+    }
+
+    if (self->rank == NULL) {
+        *is_error = TRUE;
+        return g_strdup("Ranking is not available here.");
+    }
+
+    ranking = rank_argument_text(arguments, "ranking", TRUE);
+    reasons = rank_argument_text(arguments, "reasons", FALSE);
+    merge = rank_argument_text(arguments, "merge_suggestion", FALSE);
+    said = self->rank(agent_id, group_id, pick, ranking, reasons, merge,
+                      self->rank_data, &error);
+
+    if (said == NULL) {
+        *is_error = TRUE;
+        return g_strdup_printf("No ranking recorded: %s.",
+                               error != NULL ? error->message
+                                             : "no reason given");
+    }
+
+    return said;
+}
+
 static gchar *
 tool_task_link(ClawtMcpTools *self,
                const gchar   *agent_id,
@@ -7400,6 +7549,605 @@ tool_task_link(ClawtMcpTools *self,
     }
 }
 
+typedef struct {
+	gchar *agent;
+	gchar *model;
+} BestOfAttempt;
+
+static void
+best_of_attempt_free(gpointer data)
+{
+	BestOfAttempt *attempt = data;
+
+	if (attempt == NULL)
+		return;
+
+	g_free(attempt->agent);
+	g_free(attempt->model);
+	g_free(attempt);
+}
+
+static gboolean
+best_of_names(GPtrArray *attempts, const gchar *agent)
+{
+	guint i;
+
+	for (i = 0; attempts != NULL && i < attempts->len; i++) {
+		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
+
+		if (g_strcmp0(attempt->agent, agent) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static gchar *
+best_of_pick_reviewer(ClawtMcpTools  *self,
+                      const gchar    *origin,
+                      const gchar    *spec,
+                      GPtrArray      *attempts,
+                      const gchar   **note,
+                      GError        **error)
+{
+	ClawtConfig *fleet;
+	g_autofree gchar *resolved = NULL;
+
+	fleet = clawt_agent_manager_get_config(self->agents);
+	*note = NULL;
+
+	if (spec == NULL) {
+		if (best_of_names(attempts, origin)) {
+			*note = "you are one of the candidates, so the operator "
+			        "ranks it";
+			return g_strdup("user");
+		}
+
+		*note = "review was left out, so you rank it";
+		return g_strdup(origin);
+	}
+
+	if (*spec == '\0' || g_strcmp0(spec, "none") == 0) {
+		*note = "review is none, so the operator's card is the verdict "
+		        "and no model turn is spent";
+		return NULL;
+	}
+
+	/*
+	 * resolve_reviewer only looks up lead when the assignee is set,
+	 * and the group is not one of the attempts.  The lead of the
+	 * delegator is the one who can see every attempt.
+	 */
+	if (g_strcmp0(spec, "lead") == 0) {
+		const gchar *lead = NULL;
+
+		if (fleet != NULL)
+			lead = clawt_incident_resolve_recipient(
+				fleet, origin, CLAWT_INCIDENT_TO_LEAD, NULL);
+
+		if (lead != NULL && best_of_names(attempts, lead)) {
+			g_set_error(error, CLAWT_ERROR,
+			            CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is one of the candidates and cannot "
+			            "rank them", lead);
+			return NULL;
+		}
+
+		if (lead == NULL) {
+			*note = "there is no lead who can rank it, so the "
+			        "operator does";
+			return g_strdup("user");
+		}
+
+		return g_strdup(lead);
+	}
+
+	resolved = clawt_task_resolve_reviewer(fleet, spec, origin, NULL,
+	                                       error);
+
+	if (error != NULL && *error != NULL)
+		return NULL;
+
+	if (resolved != NULL && best_of_names(attempts, resolved)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is one of the candidates and cannot rank them",
+		            resolved);
+		return NULL;
+	}
+
+	return g_steal_pointer(&resolved);
+}
+
+static gboolean
+best_of_add_attempt(GPtrArray *attempts, const gchar *agent, const gchar *model)
+{
+	BestOfAttempt *attempt;
+
+	if (agent == NULL || *agent == '\0')
+		return FALSE;
+
+	attempt = g_new0(BestOfAttempt, 1);
+	attempt->agent = g_strdup(agent);
+
+	if (model != NULL && *model != '\0')
+		attempt->model = g_strdup(model);
+
+	g_ptr_array_add(attempts, attempt);
+
+	return TRUE;
+}
+
+/*
+ * One brief, N attempts.  Nothing is created until every attempt, the
+ * reviewer and the budget can be refused by name.  Thread is always
+ * new: a shared conversation would let the attempts read each other.
+ * The assignment text does not say they are one of N.
+ */
+static gchar *
+tool_delegate_best_of(ClawtMcpTools *self,
+                      const gchar   *agent_id,
+                      const gchar   *turn_room,
+                      JsonObject    *arguments,
+                      gboolean      *is_error)
+{
+	const gchar *work = argument_string(arguments, "task");
+	const gchar *mode = argument_string(arguments, "mode");
+	const gchar *thread = argument_string(arguments, "thread");
+	const gchar *after = argument_string(arguments, "after");
+	const gchar *spec = argument_string(arguments, "review");
+	const gchar *repo = argument_string(arguments, "repo");
+	const gchar *base_arg = argument_string(arguments, "base");
+	const gchar *reason = argument_string(arguments, "reason");
+	ClawtConfig *fleet = NULL;
+	g_autoptr(GPtrArray) attempts = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *reviewer = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *pinned = NULL;
+	const gchar *reviewer_note = NULL;
+	gboolean has_n;
+	gboolean has_candidates;
+	gint max_n;
+	gint deadline;
+	gboolean auto_pick;
+	guint i;
+
+	*is_error = TRUE;
+	has_n = json_object_has_member(arguments, "n");
+	has_candidates = json_object_has_member(arguments, "candidates");
+
+	if (has_n && has_candidates)
+		return g_strdup("Pass candidates or n, not both. Nothing was "
+		                "delegated.");
+
+	if (work == NULL || *work == '\0')
+		return g_strdup("task is required. Nothing was delegated.");
+
+	if (mode != NULL && *mode != '\0' &&
+	    g_strcmp0(mode, "work") != 0 && g_strcmp0(mode, "consult") != 0)
+		return g_strdup_printf("mode is work or consult, not '%s'. "
+		                       "Nothing was delegated.", mode);
+
+	if (g_strcmp0(mode, "consult") == 0)
+		return g_strdup("consult and a best-of cannot be combined. "
+		                "Nothing was delegated.");
+
+	if (thread != NULL && *thread != '\0' &&
+	    g_strcmp0(thread, "new") != 0 &&
+	    g_strcmp0(thread, "standing") != 0)
+		return g_strdup_printf("thread is standing or new, not '%s'. "
+		                       "Nothing was delegated.", thread);
+
+	if (after != NULL && *after != '\0')
+		return g_strdup("best-of does not take after; nothing was "
+		                "delegated.");
+
+	if (self->tasks == NULL || !can_deliver(self))
+		return g_strdup("Delegation is not available.");
+
+	if (self->agents != NULL)
+		fleet = clawt_agent_manager_get_config(self->agents);
+
+	max_n = (fleet != NULL)
+	    ? (gint)clawt_config_get_int(fleet, "orchestration.best_of_max")
+	    : 4;
+
+	if (max_n <= 0)
+		max_n = 4;
+
+	attempts = g_ptr_array_new_with_free_func(best_of_attempt_free);
+
+	if (has_n) {
+		JsonNode *node = json_object_get_member(arguments, "n");
+		const gchar *assignee = argument_string(arguments, "agent_id");
+		const gchar *model = argument_string(arguments, "model");
+		JsonArray *models = NULL;
+		gint n;
+
+		if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+		    json_node_get_value_type(node) != G_TYPE_INT64)
+			return g_strdup("n must be an integer. Nothing was "
+			                "delegated.");
+
+		n = (gint)json_node_get_int(node);
+
+		if (n < 1)
+			return g_strdup("n must be at least 1. Nothing was "
+			                "delegated.");
+
+		if (n > max_n)
+			return g_strdup_printf(
+				"n is %d and orchestration.best_of_max is %d. "
+				"Nothing was delegated.", n, max_n);
+
+		if (assignee == NULL || *assignee == '\0')
+			return g_strdup("n needs agent_id. Nothing was "
+			                "delegated.");
+
+		if (json_object_has_member(arguments, "models")) {
+			JsonNode *models_node = json_object_get_member(arguments,
+			                                               "models");
+
+			if (models_node == NULL ||
+			    !JSON_NODE_HOLDS_ARRAY(models_node))
+				return g_strdup("models is a list of model names. "
+				                "Nothing was delegated.");
+
+			models = json_node_get_array(models_node);
+		}
+
+		for (i = 0; i < (guint)n; i++) {
+			const gchar *use = model;
+
+			if (models != NULL && json_array_get_length(models) > 0) {
+				JsonNode *element = json_array_get_element(
+					models, i % json_array_get_length(models));
+
+				if (element == NULL ||
+				    !JSON_NODE_HOLDS_VALUE(element) ||
+				    json_node_get_value_type(element) != G_TYPE_STRING)
+					return g_strdup("models must be model names. "
+					                "Nothing was delegated.");
+
+				use = json_node_get_string(element);
+			}
+
+			if (!best_of_add_attempt(attempts, assignee, use))
+				return g_strdup("n needs agent_id. Nothing was "
+				                "delegated.");
+		}
+	} else {
+		JsonNode *node = json_object_get_member(arguments, "candidates");
+		JsonArray *list;
+		guint n;
+
+		if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
+			return g_strdup("candidates is a list of attempts. "
+			                "Nothing was delegated.");
+
+		list = json_node_get_array(node);
+		n = json_array_get_length(list);
+
+		if (n == 0)
+			return g_strdup("candidates is empty. Nothing was "
+			                "delegated.");
+
+		if ((gint)n > max_n)
+			return g_strdup_printf(
+				"candidates has %u attempts and "
+				"orchestration.best_of_max is %d. Nothing was "
+				"delegated.", n, max_n);
+
+		for (i = 0; i < n; i++) {
+			JsonNode *element = json_array_get_element(list, i);
+			JsonObject *one;
+			const gchar *assignee;
+			const gchar *model = NULL;
+
+			if (element == NULL || !JSON_NODE_HOLDS_OBJECT(element))
+				return g_strdup("each candidate is "
+				                "{agent_id, model?}. Nothing was "
+				                "delegated.");
+
+			one = json_node_get_object(element);
+
+			if (!json_object_has_member(one, "agent_id") ||
+			    json_node_get_value_type(
+			        json_object_get_member(one, "agent_id")) !=
+			        G_TYPE_STRING)
+				return g_strdup("each candidate needs agent_id. "
+				                "Nothing was delegated.");
+
+			assignee = json_object_get_string_member(one, "agent_id");
+
+			if (json_object_has_member(one, "model") &&
+			    json_node_get_value_type(
+			        json_object_get_member(one, "model")) ==
+			        G_TYPE_STRING)
+				model = json_object_get_string_member(one, "model");
+
+			if (!best_of_add_attempt(attempts, assignee, model))
+				return g_strdup("each candidate needs agent_id. "
+				                "Nothing was delegated.");
+		}
+	}
+
+	for (i = 0; i < attempts->len; i++) {
+		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
+		ClawtAgent *from;
+		ClawtAgent *to;
+		g_autofree gchar *refusal = NULL;
+
+		if (strchr(attempt->agent, '@') != NULL)
+			return g_strdup("best-of stays in this fleet. Nothing "
+			                "was delegated.");
+
+		if (clawt_agent_manager_get(self->agents, attempt->agent) == NULL)
+			return g_strdup_printf(
+				"There is no agent called '%s'. Nothing was "
+				"delegated.", attempt->agent);
+
+		from = clawt_agent_manager_get(self->agents, agent_id);
+		to = clawt_agent_manager_get(self->agents, attempt->agent);
+
+		if (!clawt_team_may_assign(
+		        from != NULL ? clawt_agent_get_config(from) : NULL,
+		        to != NULL ? clawt_agent_get_config(to) : NULL,
+		        &refusal))
+			return g_strdup(refusal != NULL
+			                ? refusal : "that is not yours to assign");
+	}
+
+	reviewer = best_of_pick_reviewer(self, agent_id, spec, attempts,
+	                                 &reviewer_note, &error);
+
+	if (error != NULL) {
+		return g_strdup_printf("Not delegated: %s. Nothing was "
+		                       "delegated.", error->message);
+	}
+
+	if (json_object_has_member(arguments, "deadline_seconds")) {
+		JsonNode *node = json_object_get_member(arguments,
+		                                        "deadline_seconds");
+
+		if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+		    json_node_get_value_type(node) != G_TYPE_INT64)
+			return g_strdup("deadline_seconds must be an integer. "
+			                "Nothing was delegated.");
+
+		deadline = (gint)json_node_get_int(node);
+
+		if (deadline < 0)
+			return g_strdup("deadline_seconds cannot be negative. "
+			                "Nothing was delegated.");
+	} else {
+		deadline = (fleet != NULL)
+		    ? (gint)clawt_config_get_int(
+		          fleet, "orchestration.best_of_deadline_seconds")
+		    : 0;
+
+		if (deadline < 0)
+			deadline = 0;
+	}
+
+	if (json_object_has_member(arguments, "auto_pick"))
+		auto_pick = argument_boolean(arguments, "auto_pick", FALSE);
+	else if (fleet != NULL)
+		auto_pick = clawt_config_get_boolean(
+			fleet, "orchestration.best_of_auto_pick");
+	else
+		auto_pick = FALSE;
+
+	if (repo != NULL && *repo == '\0')
+		repo = NULL;
+
+	{
+		ClawtTask *group;
+		const gchar *parent;
+
+		parent = delegating_from_task(self, agent_id, turn_room);
+		group = clawt_task_manager_create(self->tasks, agent_id, agent_id,
+		                                  work, parent, &error);
+
+		if (group == NULL)
+			return g_strdup(error->message);
+
+		group_id = g_strdup(clawt_task_get_id(group));
+		clawt_task_set_best_of(group, TRUE);
+		clawt_task_set_best_of_count(group, (gint)attempts->len);
+		clawt_task_set_reviewer(group, reviewer);
+		clawt_task_set_auto_pick(group, auto_pick);
+		clawt_task_set_deadline_seconds(group, deadline);
+		clawt_task_set_room(group, turn_room);
+		clawt_task_set_reason(group, reason);
+		clawt_task_manager_save(self->tasks, group, "best-of opened");
+
+		if (self->project != NULL &&
+		    !self->project(group, argument_string(arguments, "project"),
+		                   TRUE, self->project_data, &error)) {
+			g_autofree gchar *why = g_strdup(error->message);
+
+			clawt_task_manager_cancel(self->tasks, group_id, why,
+			                          agent_id);
+			return g_strdup_printf("Not delegated: %s.", why);
+		}
+	}
+
+	for (i = 0; i < attempts->len; i++) {
+		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
+		ClawtTask *child;
+		ClawtAgent *to;
+		ClawtRoom *room;
+
+		g_clear_error(&error);
+		child = clawt_task_manager_create(self->tasks, agent_id,
+		                                  attempt->agent, work, group_id,
+		                                  &error);
+
+		if (child == NULL) {
+			g_autofree gchar *why = g_strdup(error->message);
+
+			clawt_task_manager_cancel(self->tasks, group_id, why,
+			                          agent_id);
+			return g_strdup_printf("Not delegated: %s.", why);
+		}
+
+		clawt_task_set_group_id(child, group_id);
+		clawt_task_set_candidate_index(child, (gint)i);
+		clawt_task_set_model(child, attempt->model);
+		clawt_task_set_room(child, turn_room);
+		clawt_task_set_reviewer(child, NULL);
+		to = clawt_agent_manager_get(self->agents, attempt->agent);
+
+		if (repo != NULL &&
+		    !clawt_task_checkout_open(
+		        child, to != NULL ? clawt_agent_get_config(to) : NULL,
+		        repo, pinned != NULL ? pinned : base_arg, &error)) {
+			g_autofree gchar *why = g_strdup(error->message);
+
+			clawt_task_manager_cancel(self->tasks, group_id, why,
+			                          agent_id);
+			return g_strdup_printf("Not delegated: %s.", why);
+		}
+
+		if (pinned == NULL && clawt_task_get_checkout_base(child) != NULL)
+			pinned = g_strdup(clawt_task_get_checkout_base(child));
+
+		if (self->room_manager == NULL)
+			room = NULL;
+		else
+			room = clawt_room_manager_get_task(
+				self->room_manager, clawt_task_get_id(child),
+				agent_id, attempt->agent);
+
+		if (room == NULL) {
+			clawt_task_manager_cancel(
+				self->tasks, group_id,
+				"its own room could not be made", agent_id);
+			return g_strdup("thread: new is not available, so nothing "
+			                "was delegated.");
+		}
+
+		clawt_task_set_thread_room(child, clawt_room_get_id(room));
+
+		if (self->project != NULL &&
+		    !self->project(child, argument_string(arguments, "project"),
+		                   TRUE, self->project_data, &error)) {
+			g_autofree gchar *why = g_strdup(error->message);
+
+			clawt_task_manager_cancel(self->tasks, group_id, why,
+			                          agent_id);
+			return g_strdup_printf("Not delegated: %s.", why);
+		}
+
+		clawt_task_manager_save(self->tasks, child, NULL);
+	}
+
+	if (pinned != NULL) {
+		ClawtTask *group = clawt_task_manager_get(self->tasks, group_id);
+
+		if (group != NULL) {
+			clawt_task_set_pinned_base(group, pinned);
+			clawt_task_manager_save(self->tasks, group,
+			                        "best-of base pinned");
+		}
+	}
+
+	clawt_task_manager_start(self->tasks, group_id);
+
+	for (i = 0; i < attempts->len; i++) {
+		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
+		ClawtTask *child;
+		g_autofree gchar *guidance = NULL;
+		g_autofree gchar *delivered = NULL;
+
+		g_clear_error(&error);
+		child = NULL;
+
+		{
+			g_autoptr(GPtrArray) kids = NULL;
+			guint k;
+
+			kids = clawt_task_manager_list_children(self->tasks, group_id);
+
+			for (k = 0; kids != NULL && k < kids->len; k++) {
+				ClawtTask *one = g_ptr_array_index(kids, k);
+
+				if (clawt_task_get_candidate_index(one) == (gint)i)
+					child = one;
+			}
+		}
+
+		if (child == NULL) {
+			clawt_task_manager_cancel(self->tasks, group_id,
+			                          "a candidate went missing",
+			                          agent_id);
+			return g_strdup("Not delegated: a candidate went missing.");
+		}
+
+		guidance = clawt_task_assignment_guidance_for(child);
+		delivered = g_strconcat(work, guidance != NULL ? guidance : "",
+		                        NULL);
+
+		if (!dispatch_delivery(
+		        self, agent_id, clawt_task_get_thread_room(child),
+		        delivered, clawt_task_get_id(child),
+		        outbound_depth(self, agent_id, turn_room),
+		        CLAWT_PRIORITY_NORMAL, turn_room, 0, &error)) {
+			g_autofree gchar *why = g_strdup(
+				error != NULL ? error->message : "delivery failed");
+
+			clawt_task_manager_cancel(self->tasks, group_id, why,
+			                          agent_id);
+			return g_strdup(why);
+		}
+
+		(void)attempt;
+	}
+
+	{
+		g_autoptr(GString) out = g_string_new(NULL);
+		g_autoptr(GPtrArray) kids = NULL;
+
+		*is_error = FALSE;
+		kids = clawt_task_manager_list_children(self->tasks, group_id);
+		g_string_append_printf(
+			out,
+			"Best-of %s opened with %u attempts. You will get exactly "
+			"one settle notice when the pick stands. Each attempt "
+			"runs in a room of its own: thread was forced to new, "
+			"and the attempts are not told they are one of N.\n",
+			group_id, attempts->len);
+
+		if (reviewer_note != NULL)
+			g_string_append_printf(out, "Reviewer: %s (%s).\n",
+			                       reviewer != NULL ? reviewer : "the operator",
+			                       reviewer_note);
+		else if (reviewer != NULL)
+			g_string_append_printf(out, "Reviewer: %s.\n", reviewer);
+		else
+			g_string_append(out, "Reviewer: the operator.\n");
+
+		for (i = 0; kids != NULL && i < kids->len; i++) {
+			ClawtTask *child = g_ptr_array_index(kids, i);
+
+			g_string_append_printf(
+				out,
+				"Candidate %d: %s as task %s, model %s, room %s.\n",
+				clawt_task_get_candidate_index(child),
+				clawt_task_get_assignee(child) != NULL
+					? clawt_task_get_assignee(child) : "nobody",
+				clawt_task_get_id(child),
+				clawt_task_get_model(child) != NULL
+					? clawt_task_get_model(child) : "the assignee's",
+				clawt_task_get_thread_room(child) != NULL
+					? clawt_task_get_thread_room(child) : "(none)");
+		}
+
+		return g_string_free(g_steal_pointer(&out), FALSE);
+	}
+}
+
 static gchar *
 tool_delegate(ClawtMcpTools *self,
               const gchar   *agent_id,
@@ -7419,6 +8167,12 @@ tool_delegate(ClawtMcpTools *self,
     const gchar *target;
     ClawtTask *task;
     guint i;
+
+    if (arguments != NULL &&
+        (json_object_has_member(arguments, "candidates") ||
+         json_object_has_member(arguments, "n")))
+        return tool_delegate_best_of(self, agent_id, turn_room, arguments,
+                                     is_error);
 
     if (assignee == NULL || work == NULL) {
         *is_error = TRUE;
@@ -13002,6 +13756,8 @@ tools_call_run(ClawtMcpTools *self,
         text = tool_task_link(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_task_review") == 0)
         text = tool_task_review(self, agent_id, arguments, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_rank_candidates") == 0)
+        text = tool_rank_candidates(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_task_retry") == 0)
         text = tool_task_retry(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_trigger_list") == 0)

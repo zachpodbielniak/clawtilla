@@ -272,8 +272,13 @@ clawt_venture_mirror_ticket_status(gint state)
     case CLAWT_TASK_PENDING:    return "todo";
     case CLAWT_TASK_RUNNING:    return "in_progress";
     case CLAWT_TASK_REVIEW:     return "review";
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+        return "review";
     case CLAWT_TASK_COMPLETED:  return "done";
+    case CLAWT_TASK_CHOSEN:     return "done";
     case CLAWT_TASK_CANCELLED:  return "cancelled";
+    case CLAWT_TASK_NOT_CHOSEN: return "cancelled";
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_FAILED:
     case CLAWT_TASK_STALLED:
@@ -1186,7 +1191,8 @@ step_run(Job *job)
                                               500);
 
         json_object_set_string_member(o, "state",
-            state == CLAWT_TASK_COMPLETED ? "succeeded"
+            (state == CLAWT_TASK_COMPLETED || state == CLAWT_TASK_CHOSEN ||
+             state == CLAWT_TASK_NOT_CHOSEN) ? "succeeded"
             : state == CLAWT_TASK_CANCELLED ? "cancelled" : "failed");
         json_object_set_string_member(o, "cost", cost);
         if (*summary != '\0')
@@ -1362,6 +1368,16 @@ step_link(Job *job)
     gint64 repo = receipt_int(job, "_repo");
     g_autoptr(JsonNode) node = NULL;
     JsonObject *o;
+
+    /*
+     * A candidate never gets the ticket link.  The group does, and at
+     * the settle its checkout is the winner's, so that one link is the
+     * winning branch.  The candidate still records an external run.
+     */
+    if (clawt_task_get_candidate_index(job->task) >= 0) {
+        step_run(job);
+        return;
+    }
 
     if (branch == NULL || repo <= 0 || receipt_int(job, "_link") != 0) {
         if (!step_pull_request(job))

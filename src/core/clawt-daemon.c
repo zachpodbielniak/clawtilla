@@ -1829,6 +1829,30 @@ settle_notice_target(ClawtDaemon *self, ClawtTask *task, gint state)
 {
     const gchar *origin = clawt_task_get_origin(task);
 
+    /*
+     * A candidate's own ending is not news.  The group settles once,
+     * and that notice is the one the delegator gets.
+     */
+    if (clawt_task_is_best_of_candidate(task))
+        return NULL;
+
+    /*
+     * The group is assigned to the delegator, so origin and assignee
+     * are the same person and the test below would swallow the only
+     * notice the fan-out owes.  A cancel the delegator performed is
+     * still not news to them.
+     */
+    if (clawt_task_is_best_of_group(task)) {
+        if (origin == NULL)
+            return NULL;
+
+        if (state == CLAWT_TASK_CANCELLED &&
+            g_strcmp0(clawt_task_get_cancelled_by(task), origin) == 0)
+            return NULL;
+
+        return clawt_agent_manager_get(self->agents, origin);
+    }
+
     if (origin == NULL ||
         g_strcmp0(origin, clawt_task_get_assignee(task)) == 0)
         return NULL;
@@ -1948,14 +1972,34 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
      * Every terminal state spelled out, no default: -Wswitch is what
      * catches the next state being added and reported as nothing.
      */
+    if (clawt_daemon_best_of_describe_settle(self, task, state, body))
+        goto best_of_settled;
+
     switch ((ClawtTaskState)state) {
     case CLAWT_TASK_PENDING:
     case CLAWT_TASK_RUNNING:
     case CLAWT_TASK_UNASSIGNED:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
         /* not settled: a delegator hears when it ends, not before */
         return;
+
+    case CLAWT_TASK_CHOSEN:
+        g_string_append_printf(body,
+            "Task %s was chosen. You delegated it to '%s': \"%s\"\n\n",
+            task_id, assignee_id, clipped != NULL ? clipped : "");
+        if (result != NULL)
+            g_string_append_printf(body, "The result:\n%s\n\n", result);
+        break;
+
+    case CLAWT_TASK_NOT_CHOSEN:
+        g_string_append_printf(body,
+            "Task %s was not chosen. You delegated it to '%s': \"%s\"\n\n"
+            "Stop waiting on it.\n\n",
+            task_id, assignee_id, clipped != NULL ? clipped : "");
+        break;
 
     case CLAWT_TASK_COMPLETED:
         g_string_append_printf(body,
@@ -2011,6 +2055,7 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
         break;
     }
 
+best_of_settled:
     /*
      * Which way the report goes next.  The daemon knows whether this
      * task is itself part of a larger one, and the wrong steer is what
@@ -2156,6 +2201,9 @@ on_task_changed(ClawtTaskManager *manager,
      * refused.
      */
     /* a skill test's run, checked against its expectations */
+    if (task != NULL)
+        clawt_daemon_best_of_on_changed(self, task);
+
     if (task != NULL && clawt_task_is_finished(task))
         clawt_daemon_skill_tests_settled(self, task);
 
@@ -8344,6 +8392,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                                  self);
     clawt_mailbox_router_set_transcript_index(self->router,
                                               self->transcripts);
+    clawt_daemon_best_of_resume(self);
 
     /*
      * And what the fleet said before there was an index to say it into.
@@ -8409,6 +8458,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                      self);
     clawt_mcp_tools_set_review_func(self->mcp_tools,
                                     clawt_daemon_review_for_tools, self);
+    clawt_mcp_tools_set_rank_func(self->mcp_tools,
+                                  clawt_daemon_rank_for_tools, self);
     clawt_mcp_tools_set_deliver_reply_func(self->mcp_tools, deliver_for_tools,
                                      self, NULL);
 

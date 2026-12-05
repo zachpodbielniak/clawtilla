@@ -636,6 +636,43 @@ clawt_task_manager_start(ClawtTaskManager *self, const gchar *task_id)
 }
 
 gboolean
+clawt_task_manager_best_of_set(ClawtTaskManager *self,
+                               const gchar      *task_id,
+                               ClawtTaskState    state,
+                               const gchar      *result,
+                               const gchar      *reason)
+{
+    ClawtTask *task;
+    g_autofree gchar *what = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL)
+        return FALSE;
+
+    /*
+     * Not clawt_task_manager_complete(): that refuses a task that is
+     * not with its assignee, and a reviewer on the group would bounce
+     * the settle into an ordinary review.  A best-of group is finished
+     * by the ranking, not by the delegator it is assigned to.
+     */
+    if (result != NULL)
+        clawt_task_set_result(task, result);
+
+    if (reason != NULL)
+        clawt_task_set_reason(task, reason);
+
+    clawt_task_set_state(task, state);
+    what = g_strdup_printf("best-of -> %s",
+                           clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE, state));
+    emit_changed(self, task, what);
+
+    return TRUE;
+}
+
+gboolean
 clawt_task_manager_complete(ClawtTaskManager *self,
                             const gchar      *task_id,
                             const gchar      *result)
@@ -1268,6 +1305,8 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
     case CLAWT_TASK_UNASSIGNED:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "task %s is %s, not failed or stalled: it has not "
                     "ended -- %s has it, or it is waiting on somebody -- so "
@@ -1278,6 +1317,8 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
         return FALSE;
 
     case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "task %s already completed; retrying it would redo "
                     "finished work. Delegate anything further as new work.",

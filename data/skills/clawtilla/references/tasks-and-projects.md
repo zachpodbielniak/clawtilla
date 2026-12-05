@@ -19,6 +19,10 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 | `failed` | broke, or the agent/daemon went away under it | yes | no | yes |
 | `stalled` | a limit stopped it (watchdog, room budget, loop guard, progress guard) | yes | no | yes |
 | `cancelled` | somebody cancelled it | yes | no | no |
+| `ranking` | best-of group, attempts finished, reviewer has not answered | no | yes | no |
+| `awaiting_pick` | best-of group waiting on the operator's card | no | yes | no |
+| `chosen` | best-of attempt the pick kept | yes | no | no |
+| `not_chosen` | best-of attempt the pick passed over (tone info, not pending's neutral) | yes | no | no |
 
 - Code asks predicates, never compares states: `clawt_task_state_is_finished()`, `_is_active()` (pending, running), `_is_cancellable()`, `_is_retryable()`. Waiting states (`unassigned`, `blocked`, `review`) are not active: turn timeouts, crash handling and restart reconcile ignore them.
 - Badge colour: `clawt_task_state_tone()` (completed green, failed/cancelled red, stalled amber, running blue, pending grey).
@@ -69,6 +73,10 @@ An assigned operator task is sent as `user` with the task contract. A comment on
 - Finishing moves it to `review`; `review-requested` fires once per result. Agent reviewer is notified; the operator gets inbox decision `review-<task id>`.
 - Verdicts: agent `clawtilla_task_review` (`task_id`, `accept`, `notes` required when not accepting); operator `clawtilla task review <id> accept` or `clawtilla task review <id> changes "<what>"`. Changes send it back to `pending` and bump `review_round`. After `orchestration.review_rounds` (3; 0 = unlimited) the operator decides. Each verdict renews the tree budget.
 - Set per agent: `clawtilla agent set builder review_by lead`.
+
+## Best-of (since 0.81.0)
+
+One `clawtilla_delegate` with `candidates: [{agent_id, model?}]` or `n` plus `agent_id` (optional `models` cycled). Not both. `mode: consult` and `after` are refused. The group is the delegator's task; each attempt is a child in its own room (`thread` is forced to `new`) and is not told it is one of N. Checkouts share one pinned base commit. The group stays `running` until every attempt has finished or `deadline_seconds` (else `orchestration.best_of_deadline_seconds`, 0 = none) cancels stragglers. Reviewer is never an attempt's assignee (`review` omitted = the delegator, or the operator when the delegator is an attempt; `none` = card only). `clawtilla_rank_candidates` is the only verdict (also `task.rank` and decision `best-of-<group>`). `auto_pick` (argument or `orchestration.best_of_auto_pick`) lets the reviewer's pick stand; otherwise the card asks. One settle notice to the delegator, attempts folded. `orchestration.best_of_max` (4) caps N. Up front, N × `orchestration.task_budget_usd` is checked against a hard-stop project and refused by name; each candidate's own dollar cap is not shared, the group's spend is the sum. VENTURE links the winning branch only. `clawtilla task candidates <group>`, `clawtilla task pick <group> <id|accept|reject>`, `clawtilla task diff <candidate>`. `task.show` carries `group`. There is no `task.get` and no `clawtilla delegate` CLI.
 
 ## Checkouts (`repo`, since 0.39.0)
 

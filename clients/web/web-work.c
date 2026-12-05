@@ -1367,6 +1367,124 @@ add_dated_line(HtmxDiv *list, const gchar *title, gint64 at,
     htmx_node_add_child(HTMX_NODE(list), HTMX_NODE(row));
 }
 
+/* One brief, N attempts: the list, a pick, and two diffs side by side. */
+static void
+add_best_of(HtmxDiv *pad, JsonObject *root, JsonObject *task,
+            const gchar *page_id)
+{
+    JsonObject *group;
+    JsonArray *cands;
+    g_autofree gchar *group_id = NULL;
+    g_autofree gchar *escaped = NULL;
+    g_autofree gchar *rank_action = NULL;
+    g_autofree gchar *compare_action = NULL;
+    g_autofree gchar *blurb = NULL;
+    g_autoptr(GPtrArray) ids = NULL;
+    g_autoptr(GPtrArray) labels = NULL;
+    const gchar *stored;
+    guint c;
+
+    if (root == NULL || !json_object_has_member(root, "group") ||
+        task == NULL)
+        return;
+
+    group = json_object_get_object_member(root, "group");
+    cands = clawt_web_member_array(group, "candidates");
+    group_id = g_strdup(
+        json_object_get_boolean_member_with_default(task, "best_of", FALSE)
+            ? page_id
+            : clawt_web_member(task, "group_id", page_id));
+    escaped = g_uri_escape_string(group_id, NULL, FALSE);
+    rank_action = g_strdup_printf("/tasks/%s/rank", escaped);
+    compare_action = g_strdup_printf("/tasks/%s/compare", escaped);
+    stored = clawt_web_member(group, "pick", "");
+    blurb = g_strdup_printf(
+        "%s. $%.2f across the attempts.%s%s",
+        clawt_web_member(group, "state", "?"),
+        json_object_get_double_member_with_default(group, "spend_usd", 0),
+        (stored != NULL && *stored != '\0') ? " Recommended " : "",
+        (stored != NULL && *stored != '\0') ? stored : "");
+
+    clawt_web_add(pad, clawt_web_section_title("best-of candidates"));
+    clawt_web_add(pad, clawt_web_text(blurb, "lede"));
+
+    if (clawt_web_member(group, "merge_suggestion", NULL) != NULL)
+        clawt_web_add(pad, clawt_web_text(
+            clawt_web_member(group, "merge_suggestion", ""), "small"));
+
+    ids = g_ptr_array_new();
+    labels = g_ptr_array_new_with_free_func(g_free);
+
+    for (c = 0; cands != NULL && c < json_array_get_length(cands); c++) {
+        JsonObject *cand = json_array_get_object_element(cands, c);
+        const gchar *cid = clawt_web_member(cand, "id", "");
+        g_autofree gchar *line = g_strdup_printf(
+            "#%" G_GINT64_FORMAT " %s · %s · %s · $%.2f",
+            clawt_web_member_int(cand, "index", 0),
+            clawt_web_member(cand, "assignee", "?"),
+            clawt_web_member(cand, "model", ""),
+            clawt_web_member(cand, "state", "?"),
+            json_object_get_double_member_with_default(cand, "spend_usd", 0));
+        g_autoptr(HtmxForm) form = clawt_web_form(rank_action);
+        const gchar *stat = clawt_web_member(cand, "diffstat", "");
+
+        clawt_web_add(form, clawt_web_text(line, "list-item-title"));
+        clawt_web_add(form, clawt_web_text(cid, "small muted"));
+
+        if (stat != NULL && *stat != '\0')
+            clawt_web_add(form, clawt_web_text(stat, "small"));
+
+        clawt_web_add(form, clawt_web_hidden("pick", cid));
+        add_submit(form, "Choose");
+        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(form));
+        g_ptr_array_add(ids, (gpointer)cid);
+        g_ptr_array_add(labels, g_strdup_printf("%s  %s", cid,
+                                                clawt_web_member(cand,
+                                                                 "assignee",
+                                                                 "")));
+    }
+
+    g_ptr_array_add(ids, NULL);
+    g_ptr_array_add(labels, NULL);
+
+    if (ids->len > 2) {
+        g_autoptr(HtmxForm) form = htmx_form_new();
+        const gchar *right = NULL;
+
+        if (cands != NULL && json_array_get_length(cands) > 1)
+            right = clawt_web_member(
+                json_array_get_object_element(cands, 1), "id", NULL);
+
+        htmx_element_set_attribute(HTMX_ELEMENT(form), "action",
+                                   compare_action);
+        htmx_element_set_attribute(HTMX_ELEMENT(form), "method", "get");
+        clawt_web_add(form, clawt_web_select_field(
+            "Left", "left", (const gchar *const *)ids->pdata,
+            (const gchar *const *)labels->pdata, NULL));
+        clawt_web_add(form, clawt_web_select_field(
+            "Right", "right", (const gchar *const *)ids->pdata,
+            (const gchar *const *)labels->pdata, right));
+        add_submit(form, "Compare");
+        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(form));
+    }
+
+    if (stored != NULL && *stored != '\0') {
+        g_autoptr(HtmxForm) form = clawt_web_form(rank_action);
+
+        clawt_web_add(form, clawt_web_hidden("pick", "accept"));
+        add_submit(form, "Accept the pick");
+        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(form));
+    }
+
+    {
+        g_autoptr(HtmxForm) form = clawt_web_form(rank_action);
+
+        clawt_web_add(form, clawt_web_hidden("pick", "reject"));
+        add_submit(form, "Reject all");
+        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(form));
+    }
+}
+
 /* A task's page body: what was asked, its thread, a comment box, history. */
 static HtmxDiv *
 task_page_body(ClawtWebApp *app, const gchar *id, const gchar *notice)
@@ -1428,6 +1546,8 @@ task_page_body(ClawtWebApp *app, const gchar *id, const gchar *notice)
             htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(result));
         }
     }
+
+    add_best_of(pad, root, task, id);
 
     /*
      * What it waits for: each with Stop waiting, and for a backlog or
@@ -1790,6 +1910,134 @@ on_task_venture_retry(HtmxRequest *request, GHashTable *params,
                                    : "Sending to VENTURE again.");
 }
 
+static void
+append_task_diff(GString *text, JsonObject *root)
+{
+    JsonArray *untracked;
+    guint i;
+    gsize start;
+
+    start = text->len;
+
+    if (root == NULL) {
+        g_string_append(text, "No diff.\n");
+        return;
+    }
+
+    g_string_append(text, clawt_web_member(root, "diff", ""));
+    untracked = clawt_web_member_array(root, "untracked");
+
+    for (i = 0; untracked != NULL && i < json_array_get_length(untracked); i++)
+        g_string_append_printf(text, "new, not yet added: %s\n",
+                               json_array_get_string_element(untracked, i));
+
+    if (text->len == start)
+        g_string_append(text, "No changes yet.\n");
+
+    if (json_object_get_boolean_member_with_default(root, "truncated", FALSE))
+        g_string_append(text,
+                        "\n(cut short: read the rest in the checkout)\n");
+}
+
+/* Two attempts, each diff in its own pre, from the compare form. */
+static HtmxResponse *
+on_task_compare(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *id = clawt_web_param(params, "task");
+    const gchar *left = htmx_request_get_query_param(request, "left");
+    const gchar *right = htmx_request_get_query_param(request, "right");
+    g_autoptr(HtmxElement) view = HTMX_ELEMENT(htmx_main_new());
+    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autoptr(HtmxElement) left_pre = HTMX_ELEMENT(htmx_pre_new());
+    g_autoptr(HtmxElement) right_pre = HTMX_ELEMENT(htmx_pre_new());
+    g_autofree gchar *left_text = NULL;
+    g_autofree gchar *right_text = NULL;
+    g_autofree gchar *escaped = NULL;
+    g_autofree gchar *back_href = NULL;
+    g_autofree gchar *html = NULL;
+    HtmxA *back;
+    GString *one;
+
+    one = g_string_new(NULL);
+
+    if (left != NULL && *left != '\0') {
+        g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+        g_autoptr(JsonNode) reply = NULL;
+
+        clawt_web_payload_set(payload, "task", left);
+        reply = clawt_web_app_call(app, "task.diff",
+                                   clawt_web_payload_take(
+                                       g_steal_pointer(&payload)));
+        append_task_diff(one, reply != NULL ? clawt_web_root(reply) : NULL);
+    } else {
+        g_string_append(one, "Pick a left attempt.\n");
+    }
+
+    left_text = g_string_free(one, FALSE);
+    one = g_string_new(NULL);
+
+    if (right != NULL && *right != '\0') {
+        g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+        g_autoptr(JsonNode) reply = NULL;
+
+        clawt_web_payload_set(payload, "task", right);
+        reply = clawt_web_app_call(app, "task.diff",
+                                   clawt_web_payload_take(
+                                       g_steal_pointer(&payload)));
+        append_task_diff(one, reply != NULL ? clawt_web_root(reply) : NULL);
+    } else {
+        g_string_append(one, "Pick a right attempt.\n");
+    }
+
+    right_text = g_string_free(one, FALSE);
+    escaped = g_uri_escape_string(id != NULL ? id : "", NULL, FALSE);
+    back_href = g_strdup_printf("/tasks/%s", escaped);
+    back = htmx_a_new_with_href(back_href);
+    htmx_element_add_class(view, "view");
+    htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
+    htmx_node_set_text_content(HTMX_NODE(back), "Back to the task");
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
+    clawt_web_add(pad, clawt_web_section_title("best-of candidates"));
+    htmx_element_add_class(left_pre, "console");
+    htmx_element_add_class(right_pre, "console");
+    htmx_node_set_text_content(HTMX_NODE(left_pre), left_text);
+    htmx_node_set_text_content(HTMX_NODE(right_pre), right_text);
+    htmx_node_add_child(HTMX_NODE(pad),
+                        HTMX_NODE(g_steal_pointer(&left_pre)));
+    htmx_node_add_child(HTMX_NODE(pad),
+                        HTMX_NODE(g_steal_pointer(&right_pre)));
+    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
+    html = clawt_web_page(app, NULL, CLAWT_PAGE_TASKS, view, request);
+
+    return clawt_web_html_response(html);
+}
+
+static HtmxResponse *
+on_task_rank(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *id = clawt_web_param(params, "task");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    const gchar *pick = clawt_web_form_value(request, "pick");
+
+    clawt_web_payload_set(payload, "task", id);
+
+    if (pick != NULL)
+        clawt_web_payload_set(payload, "pick", pick);
+
+    reply = clawt_web_app_call(app, "task.rank",
+                               clawt_web_payload_take(
+                                   g_steal_pointer(&payload)));
+
+    if (reply == NULL)
+        return task_page(app, request, id, clawt_web_app_last_error(app));
+
+    return task_page(app, request, id,
+                     clawt_web_member(clawt_web_root(reply), "said", "Done."));
+}
+
 static HtmxResponse *
 on_task_review(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -1963,7 +2211,9 @@ clawt_web_register_work(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/tasks/:task/comment", on_task_comment, app);
     htmx_router_post(router, "/tasks/:task/link", on_task_link, app);
     htmx_router_post(router, "/tasks/:task/review", on_task_review, app);
+    htmx_router_post(router, "/tasks/:task/rank", on_task_rank, app);
     htmx_router_get(router, "/tasks/:task/changes", on_task_changes, app);
+    htmx_router_get(router, "/tasks/:task/compare", on_task_compare, app);
     htmx_router_post(router, "/tasks/:task/checkout_remove",
                      on_task_checkout_remove, app);
     htmx_router_post(router, "/tasks/:task/venture_retry",

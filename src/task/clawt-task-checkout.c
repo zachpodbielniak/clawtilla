@@ -417,6 +417,90 @@ clawt_task_checkout_diff_finish(
 	return text;
 }
 
+/*
+ * Cuts @text on a newline at @max_bytes.  The last line shown stays
+ * whole, matching diff_in_thread(), so a ranking prompt never ends
+ * mid-line.  @text is modified and returned.
+ */
+static gchar *
+cap_diff_text(
+	gchar    *text,
+	gsize     max_bytes,
+	gboolean *out_truncated
+){
+	gchar *cut;
+
+	if (out_truncated != NULL)
+		*out_truncated = FALSE;
+
+	if (text == NULL)
+		return NULL;
+
+	if (max_bytes < 1024)
+		max_bytes = 1024;
+
+	if (strlen(text) <= max_bytes)
+		return text;
+
+	cut = g_strrstr_len(text, (gssize)max_bytes, "\n");
+
+	if (cut != NULL)
+		cut[1] = '\0';
+	else
+		text[max_bytes] = '\0';
+
+	if (out_truncated != NULL)
+		*out_truncated = TRUE;
+
+	return text;
+}
+
+gchar *
+clawt_task_checkout_diffstat_sync(
+	const gchar  *destination,
+	const gchar  *base,
+	GError      **error
+){
+	const gchar *args[] = {
+		"diff", "--stat", "--no-color", "--no-ext-diff", NULL, NULL
+	};
+	gchar *out = NULL;
+
+	g_return_val_if_fail(destination != NULL, NULL);
+	g_return_val_if_fail(base != NULL, NULL);
+
+	args[4] = base;
+
+	if (!run_git(destination, args, &out, error))
+		return NULL;
+
+	return out;
+}
+
+gchar *
+clawt_task_checkout_diff_sync(
+	const gchar  *destination,
+	const gchar  *base,
+	gsize         max_bytes,
+	gboolean     *out_truncated,
+	GError      **error
+){
+	const gchar *args[] = {
+		"diff", "--no-color", "--no-ext-diff", NULL, NULL
+	};
+	gchar *out = NULL;
+
+	g_return_val_if_fail(destination != NULL, NULL);
+	g_return_val_if_fail(base != NULL, NULL);
+
+	args[3] = base;
+
+	if (!run_git(destination, args, &out, error))
+		return NULL;
+
+	return cap_diff_text(out, max_bytes, out_truncated);
+}
+
 /* ── For a task and its assignee ─────────────────────────────────── */
 
 /*

@@ -24,6 +24,7 @@ Source docs: docs/orchestration.org (the long version), AGENTS.md "Orchestration
 | one answer to a question | `clawtilla_message_agent` (`agent_id`, `body`) or `clawtilla_ask_agent` (`agent_id`, `message`) | answer arrives as a new turn; END YOUR TURN, do not sleep/poll the room |
 | an opinion that must not turn into work | `clawtilla_ask_agent` `consult: true`, or `clawtilla_delegate` `mode: "consult"` | consulted turn gets no tool that acts |
 | work that takes a while | `clawtilla_delegate` (`agent_id`, `task`, optional `reason`, `model`, `thread`, `mode`, `after`, `review`, `repo`, `base`, `project`) | returns a task id now; settle notice comes back to the room you delegated from |
+| the same brief, N attempts, one pick | `clawtilla_delegate` with `candidates` or `n` (not both; not with `consult` or `after`) | one group, N checkouts from one base, one settle notice; see Best-of below |
 | work you own that belongs to someone else | `clawtilla_handoff` (`task_id`, `agent_id`, `reason` required) | runs at your turn end; ownership moves |
 | separable work, nobody suitable/free | `clawtilla_ephemeral_spawn` then `clawtilla_delegate` | reap when done |
 | a human choice that changes the work | `clawtilla_ask_decision` (with a `default`) | keep going on the default |
@@ -85,7 +86,7 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 |---|---|---|---|---|
 | `max_hops` | 8 | depth per turn (a turn is one depth; drops at a turn no delivery preceded) | new chain | hop tools (`message_agent`, `ask_agent`, `delegate`, `handoff`) NOT OFFERED; room/post/history tools stay; also caps task depth |
 | `rate_limit_per_minute` | 30 | messages per sender, sliding 60 s | time | send refused |
-| `task_budget_usd` | 5.0 | provider-reported spend booked on the task and every ancestor, so one budget covers a fan-out | never | messages on that task, or on any task in its tree once the root is over, refused: "Stop and report what you have" |
+| `task_budget_usd` | 5.0 | provider-reported spend booked on the task and every ancestor, so one budget covers a fan-out. A best-of candidate (`candidate_index` >= 0) is the exception: its spend stops on that candidate and does not walk to the group. The group's shown spend is the sum of its candidates | never | messages on that task, or on any task in its tree once the root is over, refused: "Stop and report what you have" |
 | `tree_message_budget` | 60 | deliberate requests per root task tree (one per call) | any task in the tree settling (before the settle notice) | hop tools withheld from that tree; alert `task.tree_budget` |
 | `pair_message_budget` | 12 | rounds of requests between two agents (one per sender turn); groups not counted | a person/routine/trigger writing to either, or `pair_quiet_minutes` (30) of silence | request refused (not withheld; may ask others); alert `crosstalk.pair_budget`; in memory, restart resets |
 | `cycle_window` / `cycle_seconds` | 10 / 300 | byte-identical (sender, room, body); also the 6th near-identical (numbers stripped) | window expiry | refused; an agent's exact repeat STALLS the room until a person speaks in it |
@@ -129,7 +130,7 @@ Set: `clawtilla agent set <id> steer peers`.
 
 ## Consultations
 
-`clawtilla_ask_agent` `consult: true` or `clawtilla_delegate` `mode: "consult"`. The consulted turn is offered only `read`-class tools plus `clawtilla_task_complete`; calls to acting tools (and the CLI's own Bash/edit via the `policy.check` hook, on claude-code/claude-tmux) are refused. Per turn, stored on the delivery, survives restart. Only the question is a consultation; the answer never makes the asker's next turn one. `consult` with `reply: none`, or an unknown `mode`, is refused.
+`clawtilla_ask_agent` `consult: true` or `clawtilla_delegate` `mode: "consult"`. The consulted turn is offered only `read`-class tools plus `clawtilla_task_complete` and `clawtilla_rank_candidates`; calls to acting tools (and the CLI's own Bash/edit via the `policy.check` hook, on claude-code/claude-tmux) are refused. Per turn, stored on the delivery, survives restart. Only the question is a consultation; the answer never makes the asker's next turn one. `consult` with `reply: none`, or an unknown `mode`, is refused. `consult` together with `candidates` or `n` is refused: a best-of is acting work.
 
 ## Acknowledgement check
 
@@ -148,7 +149,11 @@ Set: `clawtilla agent set <id> steer peers`.
 - Agent: `clawtilla_ask_decision` (`question`, `options`, `default` required, `default_reason`, `reversible_hours`, `task_id`). The agent KEEPS WORKING on the default; an answer arrives later as a message and redirects. Bar: file only when branches produce materially different work or the choice is not cheaply reversible.
 - Inside delegated work the decision is routed to the delegating agent first (`routed_to`); it answers with `clawtilla_decision_answer` (`decision_id`, `answer`). The operator sees it too and the first answer wins.
 - Operator: `clawtilla decision list [--all]`, `clawtilla decision answer <id> "<text>"` (free text), `clawtilla decision dismiss <id>`, `clawtilla decision delete <id>`; Decisions page; inline in the chat it was asked from. Outcomes stay distinct: answered, defaulted, dismissed. Answering twice is refused.
-- Policy asks (action rules, see [security.md](security.md)) and review verdicts (`review-<task>`) land in the same inbox.
+- Policy asks (action rules, see [security.md](security.md)) and review verdicts (`review-<task>`) land in the same inbox. A best-of that is waiting for a pick files `best-of-<group>` in the same inbox (accept the recorded pick, choose another completed candidate, or reject all). `auto_pick` still files that card, after the pick, as information.
+
+## Best-of (since 0.81.0)
+
+One brief, N attempts, one reasoned pick. `clawtilla_delegate` takes `candidates` (agent ids, duplicates allowed) or `n` plus `agent_id` (not both). `models` cycles with `n`; otherwise every attempt uses `model`. Cap `orchestration.best_of_max` (default 4). Each attempt is its own task and checkout from one pinned base, on a fresh thread, and is not told it is one of N. The group is assigned to the delegator. Exactly one settle notice comes back, folded like a merged delivery, when the pick stands or every attempt is rejected. Cancelling the group cancels every attempt; cancelling one attempt does not cancel the group. The reviewer is never one of the attempts (`review: "delegator"` names the delegator only when they are not an attempt; otherwise the operator ranks it). The reviewer calls `clawtilla_rank_candidates` while the group is ranking; the operator picks from the `best-of-<group>` card, `clawtilla task pick`, or IPC `task.rank`. `orchestration.best_of_auto_pick` (or the call's `auto_pick`) lets the reviewer's verdict stand without a second card wait. `orchestration.best_of_deadline_seconds` (or the call's `deadline_seconds`, 0 = none) cancels attempts still open when the clock passes, then ranks what finished. Opening a best-of checks N times `orchestration.task_budget_usd` against a project's hard stop before any attempt is dispatched; the refusal names the product. The long form is [tasks-and-projects.md](tasks-and-projects.md).
 
 ## Waits (`clawtilla_wait_until` / `_list` / `_cancel`)
 

@@ -829,11 +829,32 @@ static const ClawtSchemaEntry schema[] = {
   "above it, so a task's figure is what its whole subtree cost.  A\n"
   "message on any task is refused once that task, or the root of its\n"
   "tree, has spent the cap -- one budget for a whole fan-out, not one\n"
-  "per subtask (per subtask until 0.65.2).  So the default bounds\n"
-  "everything a chief's assignment grows into; raise it for fleets that\n"
-  "do large delegated work.  orchestration.tree_message_budget bounds the\n"
-  "same tree in messages, a project's monthly_budget_usd its month.\n"
-  "0 disables the cap.", "0.1.0" },
+  "per subtask (per subtask until 0.65.2).  A best-of candidate is the\n"
+  "exception: its dollars stay on that candidate, so one attempt cannot\n"
+  "spend what its siblings are allowed, and the group's spend is the sum\n"
+  "of them.  The message budget stays shared across the tree.  So the\n"
+  "default bounds everything a chief's assignment grows into; raise it\n"
+  "for fleets that do large delegated work.\n"
+  "orchestration.tree_message_budget bounds the same tree in messages, a\n"
+  "project's monthly_budget_usd its month.  0 disables the cap.", "0.1.0" },
+
+{ "orchestration.best_of_max", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "4", NULL,
+  "How many candidates one best-of delegation may open.  A call that\n"
+  "asks for more is refused by name, and nothing is created.", "0.81.0" },
+
+{ "orchestration.best_of_auto_pick", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Whether a best-of reviewer's pick stands on its own.  Off, the\n"
+  "operator confirms it on a decision card.  A call's auto_pick argument\n"
+  "wins over this when the call sets one.", "0.81.0" },
+
+{ "orchestration.best_of_deadline_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "0", NULL,
+  "How long a best-of group waits for every candidate before the ones\n"
+  "still going are cancelled and the ranking begins.  0 waits with no\n"
+  "deadline.  A call's deadline_seconds argument wins over this when the\n"
+  "call sets one.", "0.81.0" },
 
 { "orchestration.idle_hours", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "72", NULL,

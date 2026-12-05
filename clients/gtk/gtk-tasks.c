@@ -636,6 +636,147 @@ dated_row(const gchar *title, gint64 at, const gchar *body)
  * Everything known about one task: what was asked, its thread (comments,
  * progress, results), its history, and a box to comment in.
  */
+/* The diff text of one attempt, for the side-by-side view. */
+static gchar *
+best_of_diff_text(ClawtWindow *window, const gchar *task_id)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    JsonObject *object;
+    JsonArray *untracked;
+    GString *text;
+    guint i;
+
+    reply = clawt_window_request(window, "task.diff",
+                                 clawt_build_payload("task", task_id, NULL));
+    text = g_string_new(NULL);
+
+    if (reply == NULL) {
+        g_string_append(text, "No diff.\n");
+        return g_string_free(text, FALSE);
+    }
+
+    object = clawt_payload_of(reply);
+    g_string_append(text, clawt_json_string(object, "diff", ""));
+    untracked = json_object_has_member(object, "untracked")
+        ? json_object_get_array_member(object, "untracked") : NULL;
+
+    for (i = 0; untracked != NULL && i < json_array_get_length(untracked); i++)
+        g_string_append_printf(text, "new, not yet added: %s\n",
+                               json_array_get_string_element(untracked, i));
+
+    if (text->len == 0)
+        g_string_append(text, "No changes yet.\n");
+
+    if (json_object_get_boolean_member_with_default(object, "truncated",
+                                                    FALSE))
+        g_string_append(text,
+                        "\n(cut short: read the rest in the checkout)\n");
+
+    return g_string_free(text, FALSE);
+}
+
+static GtkWidget *
+best_of_diff_view(const gchar *text)
+{
+    GtkWidget *body;
+    GtkWidget *scroll;
+
+    body = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(body), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(body), TRUE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(body), 8);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(body), 8);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(body)),
+                             text != NULL ? text : "", -1);
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), body);
+    gtk_widget_set_hexpand(scroll, TRUE);
+    gtk_widget_set_vexpand(scroll, TRUE);
+
+    return scroll;
+}
+
+/* Two attempts, each diff in its own pane. */
+static void
+on_best_of_compare(GtkButton *button, gpointer user_data)
+{
+    TaskDialog *dialog = user_data;
+    GtkWidget *left = g_object_get_data(G_OBJECT(button), "left");
+    GtkWidget *right = g_object_get_data(G_OBJECT(button), "right");
+    GtkStringObject *left_item;
+    GtkStringObject *right_item;
+    const gchar *left_id;
+    const gchar *right_id;
+    g_autofree gchar *left_text = NULL;
+    g_autofree gchar *right_text = NULL;
+    GtkWidget *panes;
+    GtkWidget *toolbar;
+    AdwDialog *view;
+
+    left_item = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(left));
+    right_item = gtk_drop_down_get_selected_item(GTK_DROP_DOWN(right));
+    left_id = (left_item != NULL)
+        ? gtk_string_object_get_string(left_item) : NULL;
+    right_id = (right_item != NULL)
+        ? gtk_string_object_get_string(right_item) : NULL;
+
+    if (left_id == NULL || right_id == NULL)
+        return;
+
+    left_text = best_of_diff_text(dialog->window, left_id);
+    right_text = best_of_diff_text(dialog->window, right_id);
+    panes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append(GTK_BOX(panes), best_of_diff_view(left_text));
+    gtk_box_append(GTK_BOX(panes), best_of_diff_view(right_text));
+    toolbar = adw_toolbar_view_new();
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar),
+                                 adw_header_bar_new());
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), panes);
+    view = adw_dialog_new();
+    adw_dialog_set_title(view, "best-of candidates");
+    adw_dialog_set_content_width(view, 1100);
+    adw_dialog_set_content_height(view, 700);
+    adw_dialog_set_child(view, toolbar);
+    adw_dialog_present(view, GTK_WIDGET(dialog->window));
+}
+
+/* The operator's pick: accept, reject, or one candidate's id. */
+static void
+on_best_of_pick(GtkButton *button, gpointer user_data)
+{
+    TaskDialog *dialog = user_data;
+    const gchar *pick = g_object_get_data(G_OBJECT(button), "pick");
+    const gchar *group_id = g_object_get_data(G_OBJECT(button), "group-id");
+    g_autoptr(JsonNode) reply = NULL;
+
+    reply = clawt_window_request(dialog->window, "task.rank",
+                                 clawt_build_payload("task", group_id,
+                                                     "pick", pick, NULL));
+
+    if (reply == NULL)
+        return;
+
+    clawt_window_toast(dialog->window,
+                       clawt_json_string(clawt_payload_of(reply), "said",
+                                         "Done"));
+    clawt_gtk_refresh_tasks(dialog->window);
+    adw_dialog_close(dialog->dialog);
+}
+
+static GtkWidget *
+best_of_pick_button(const gchar *label, const gchar *group_id,
+                    const gchar *pick, TaskDialog *dialog)
+{
+    GtkWidget *button = gtk_button_new_with_label(label);
+
+    g_object_set_data_full(G_OBJECT(button), "pick", g_strdup(pick), g_free);
+    g_object_set_data_full(G_OBJECT(button), "group-id", g_strdup(group_id),
+                           g_free);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_best_of_pick), dialog);
+
+    return button;
+}
+
 static void
 on_task_details(GtkButton *button, gpointer user_data)
 {
@@ -943,6 +1084,114 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
 
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(about));
+
+    /*
+     * One brief, N attempts. The group object is on task.show whether
+     * this page is the group or one of its candidates.
+     */
+    if (json_object_has_member(root, "group")) {
+        JsonObject *group = json_object_get_object_member(root, "group");
+        JsonArray *cands = json_object_has_member(group, "candidates")
+            ? json_object_get_array_member(group, "candidates") : NULL;
+        GtkWidget *best = adw_preferences_group_new();
+        GtkWidget *picks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        g_autoptr(GPtrArray) ids = g_ptr_array_new();
+        g_autofree gchar *blurb = NULL;
+        const gchar *group_id;
+        const gchar *stored_pick;
+        guint c;
+
+        group_id = json_object_get_boolean_member_with_default(
+                       task, "best_of", FALSE)
+            ? task_id
+            : clawt_json_string(task, "group_id", task_id);
+        stored_pick = clawt_json_string(group, "pick", "");
+        blurb = g_strdup_printf(
+            "%s. $%.2f across the attempts.%s%s",
+            clawt_json_string(group, "state", "?"),
+            json_object_get_double_member_with_default(group, "spend_usd", 0),
+            (stored_pick != NULL && *stored_pick != '\0') ? " Recommended " : "",
+            (stored_pick != NULL && *stored_pick != '\0') ? stored_pick : "");
+        adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(best),
+                                        "best-of candidates");
+        adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(best),
+                                              blurb);
+
+        for (c = 0; cands != NULL && c < json_array_get_length(cands); c++) {
+            JsonObject *cand = json_array_get_object_element(cands, c);
+            const gchar *cid = clawt_json_string(cand, "id", "");
+            GtkWidget *row = adw_action_row_new();
+            g_autofree gchar *line = g_strdup_printf(
+                "#%" G_GINT64_FORMAT " %s · %s · %s · $%.2f",
+                clawt_json_int(cand, "index", 0),
+                clawt_json_string(cand, "assignee", "?"),
+                clawt_json_string(cand, "model", ""),
+                clawt_json_string(cand, "state", "?"),
+                json_object_get_double_member_with_default(cand, "spend_usd",
+                                                           0));
+
+            clawt_gtk_set_row_text(row, cid, line);
+            adw_action_row_add_suffix(
+                ADW_ACTION_ROW(row),
+                best_of_pick_button("Choose", group_id, cid, dialog));
+            adw_preferences_group_add(ADW_PREFERENCES_GROUP(best), row);
+
+            if (clawt_json_string(cand, "diffstat", NULL) != NULL) {
+                GtkWidget *stat = gtk_label_new(
+                    clawt_json_string(cand, "diffstat", ""));
+
+                gtk_label_set_wrap(GTK_LABEL(stat), TRUE);
+                gtk_label_set_xalign(GTK_LABEL(stat), 0.0f);
+                gtk_widget_add_css_class(stat, "caption");
+                adw_preferences_group_add(ADW_PREFERENCES_GROUP(best), stat);
+            }
+
+            g_ptr_array_add(ids, (gpointer)cid);
+        }
+
+        g_ptr_array_add(ids, NULL);
+
+        if (ids->len > 2) {
+            GtkWidget *left = gtk_drop_down_new_from_strings(
+                (const gchar *const *)ids->pdata);
+            GtkWidget *right = gtk_drop_down_new_from_strings(
+                (const gchar *const *)ids->pdata);
+            GtkWidget *compare = gtk_button_new_with_label("Compare");
+            GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+
+            if (cands != NULL && json_array_get_length(cands) > 1)
+                gtk_drop_down_set_selected(GTK_DROP_DOWN(right), 1);
+
+            g_object_set_data(G_OBJECT(compare), "left", left);
+            g_object_set_data(G_OBJECT(compare), "right", right);
+            g_signal_connect(compare, "clicked",
+                             G_CALLBACK(on_best_of_compare), dialog);
+            gtk_box_append(GTK_BOX(line), left);
+            gtk_box_append(GTK_BOX(line), right);
+            gtk_box_append(GTK_BOX(line), compare);
+            adw_preferences_group_add(ADW_PREFERENCES_GROUP(best), line);
+        }
+
+        if (stored_pick != NULL && *stored_pick != '\0')
+            gtk_box_append(GTK_BOX(picks),
+                           best_of_pick_button("Accept the pick", group_id,
+                                               "accept", dialog));
+
+        gtk_box_append(GTK_BOX(picks),
+                       best_of_pick_button("Reject all", group_id, "reject",
+                                           dialog));
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(best), picks);
+
+        if (clawt_json_string(group, "merge_suggestion", NULL) != NULL)
+            adw_preferences_group_add(
+                ADW_PREFERENCES_GROUP(best),
+                gtk_label_new(clawt_json_string(group, "merge_suggestion",
+                                                "")));
+
+        adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                                 ADW_PREFERENCES_GROUP(best));
+    }
+
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(thread));
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),

@@ -700,6 +700,113 @@ const gchar *clawt_task_get_reviewer(ClawtTask *self);
 void clawt_task_set_reviewer(ClawtTask *self, const gchar *reviewer);
 
 /**
+ * clawt_task_get_group_id:
+ * @self: a #ClawtTask
+ *
+ * The best-of group this candidate belongs to.
+ *
+ * Returns: (transfer none) (nullable): the group id, or %NULL
+ */
+const gchar *clawt_task_get_group_id(ClawtTask *self);
+
+/**
+ * clawt_task_set_group_id:
+ * @self: a #ClawtTask
+ * @group_id: (nullable): the group, or %NULL to clear it
+ */
+void clawt_task_set_group_id(ClawtTask *self, const gchar *group_id);
+
+/**
+ * clawt_task_get_candidate_index:
+ * @self: a #ClawtTask
+ *
+ * Which attempt this is inside its group, from 0.  -1 when it is not
+ * a candidate: 0 is a real index.
+ *
+ * Returns: the index, or -1
+ */
+gint clawt_task_get_candidate_index(ClawtTask *self);
+
+/**
+ * clawt_task_set_candidate_index:
+ * @self: a #ClawtTask
+ * @index: the index, or -1 for none
+ */
+void clawt_task_set_candidate_index(ClawtTask *self, gint index);
+
+/**
+ * clawt_task_get_best_of:
+ * @self: a #ClawtTask
+ *
+ * Whether this task is a best-of group.
+ *
+ * Returns: %TRUE for a group
+ */
+gboolean clawt_task_get_best_of(ClawtTask *self);
+
+/**
+ * clawt_task_set_best_of:
+ * @self: a #ClawtTask
+ * @best_of: whether it is a group
+ */
+void clawt_task_set_best_of(ClawtTask *self, gboolean best_of);
+
+/**
+ * clawt_task_get_best_of_count:
+ * @self: a #ClawtTask
+ *
+ * Returns: how many candidates the group was opened with, or 0
+ */
+gint clawt_task_get_best_of_count(ClawtTask *self);
+
+void clawt_task_set_best_of_count(ClawtTask *self, gint count);
+
+/**
+ * clawt_task_get_auto_pick:
+ * @self: a #ClawtTask
+ *
+ * Returns: whether the reviewer's pick stands without an operator
+ */
+gboolean clawt_task_get_auto_pick(ClawtTask *self);
+
+void clawt_task_set_auto_pick(ClawtTask *self, gboolean auto_pick);
+
+gint64 clawt_task_get_deadline_at(ClawtTask *self);
+void clawt_task_set_deadline_at(ClawtTask *self, gint64 deadline_at);
+gint clawt_task_get_deadline_seconds(ClawtTask *self);
+void clawt_task_set_deadline_seconds(ClawtTask *self, gint seconds);
+
+const gchar *clawt_task_get_rank_order(ClawtTask *self);
+void clawt_task_set_rank_order(ClawtTask *self, const gchar *order);
+const gchar *clawt_task_get_rank_pick(ClawtTask *self);
+void clawt_task_set_rank_pick(ClawtTask *self, const gchar *pick);
+const gchar *clawt_task_get_rank_reasons(ClawtTask *self);
+void clawt_task_set_rank_reasons(ClawtTask *self, const gchar *reasons);
+const gchar *clawt_task_get_rank_merge(ClawtTask *self);
+void clawt_task_set_rank_merge(ClawtTask *self, const gchar *merge);
+const gchar *clawt_task_get_pinned_base(ClawtTask *self);
+void clawt_task_set_pinned_base(ClawtTask *self, const gchar *base);
+
+gboolean clawt_task_get_rank_sent(ClawtTask *self);
+void clawt_task_set_rank_sent(ClawtTask *self, gboolean sent);
+
+/**
+ * clawt_task_is_best_of_group:
+ * @self: (nullable): a #ClawtTask
+ *
+ * Returns: %TRUE when it is the group, not one of its candidates
+ */
+gboolean clawt_task_is_best_of_group(ClawtTask *self);
+
+/**
+ * clawt_task_is_best_of_candidate:
+ * @self: (nullable): a #ClawtTask
+ *
+ * Returns: %TRUE when it is one attempt inside a group
+ */
+gboolean clawt_task_is_best_of_candidate(ClawtTask *self);
+
+/**
  * clawt_task_get_review_round:
  * @self: a #ClawtTask
  *

@@ -84,6 +84,12 @@ test_the_tones_are_the_ones_intended(void)
                     "neutral");
     g_assert_cmpstr(clawt_task_state_tone(CLAWT_TASK_BLOCKED), ==, "warn");
     g_assert_cmpstr(clawt_task_state_tone(CLAWT_TASK_REVIEW), ==, "info");
+    g_assert_cmpstr(clawt_task_state_tone(CLAWT_TASK_RANKING), ==, "info");
+    g_assert_cmpstr(clawt_task_state_tone(CLAWT_TASK_AWAITING_PICK), ==,
+                    "warn");
+    g_assert_cmpstr(clawt_task_state_tone(CLAWT_TASK_CHOSEN), ==, "good");
+    /* finished, so not pending's neutral */
+    g_assert_cmpstr(clawt_task_state_tone(CLAWT_TASK_NOT_CHOSEN), ==, "info");
 }
 
 /*
@@ -109,7 +115,11 @@ test_every_state_is_classified(void)
         { CLAWT_TASK_STALLED,    TRUE,  FALSE, FALSE, TRUE  },
         { CLAWT_TASK_UNASSIGNED, FALSE, FALSE, TRUE,  FALSE },
         { CLAWT_TASK_BLOCKED,    FALSE, FALSE, TRUE,  FALSE },
-        { CLAWT_TASK_REVIEW,     FALSE, FALSE, TRUE,  FALSE },
+        { CLAWT_TASK_REVIEW,        FALSE, FALSE, TRUE,  FALSE },
+        { CLAWT_TASK_RANKING,       FALSE, FALSE, TRUE,  FALSE },
+        { CLAWT_TASK_AWAITING_PICK, FALSE, FALSE, TRUE,  FALSE },
+        { CLAWT_TASK_CHOSEN,        TRUE,  FALSE, FALSE, FALSE },
+        { CLAWT_TASK_NOT_CHOSEN,    TRUE,  FALSE, FALSE, FALSE },
     };
     g_autoptr(GEnumClass) states = g_type_class_ref(CLAWT_TYPE_TASK_STATE);
     guint i;

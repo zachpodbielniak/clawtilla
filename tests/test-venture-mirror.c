@@ -1069,9 +1069,17 @@ test_status_map(void)
                     ==, "blocked");
     g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_REVIEW),
                     ==, "review");
+    g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_RANKING),
+                    ==, "review");
+    g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_AWAITING_PICK),
+                    ==, "review");
     g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_COMPLETED),
                     ==, "done");
+    g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_CHOSEN),
+                    ==, "done");
     g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_CANCELLED),
+                    ==, "cancelled");
+    g_assert_cmpstr(clawt_venture_mirror_ticket_status(CLAWT_TASK_NOT_CHOSEN),
                     ==, "cancelled");
 }
 

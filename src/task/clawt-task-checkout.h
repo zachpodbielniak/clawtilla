@@ -134,6 +134,43 @@ gchar *clawt_task_checkout_diff_finish(GAsyncResult   *result,
                                        GError        **error);
 
 /**
+ * clawt_task_checkout_diffstat_sync:
+ * @destination: the checkout
+ * @base: the commit it started from
+ * @error: (out) (optional): return location for a #GError
+ *
+ * `git diff --stat <base>` on the calling thread.  The ranking consult
+ * and task.show need the stat before they can answer, and a best-of is
+ * at most a handful of checkouts, so the async job is the wrong shape.
+ *
+ * Returns: (transfer full) (nullable): the stat, or %NULL on failure
+ */
+gchar *clawt_task_checkout_diffstat_sync(const gchar  *destination,
+                                         const gchar  *base,
+                                         GError      **error);
+
+/**
+ * clawt_task_checkout_diff_sync:
+ * @destination: the checkout
+ * @base: the commit it started from
+ * @max_bytes: how much diff to return at most; cut on a newline
+ * @out_truncated: (out) (optional): whether the diff was cut
+ * @error: (out) (optional): return location for a #GError
+ *
+ * `git diff <base>` on the calling thread, capped the way
+ * clawt_task_checkout_diff_async() caps.  A best-of ranking is a
+ * mailbox message, not a held tool result, so the caller says the diff
+ * was cut and points at task.diff rather than inventing a hold id.
+ *
+ * Returns: (transfer full) (nullable): the diff, or %NULL on failure
+ */
+gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
+                                     const gchar  *base,
+                                     gsize         max_bytes,
+                                     gboolean     *out_truncated,
+                                     GError      **error);
+
+/**
  * clawt_task_checkout_is_dirty:
  * @destination: the checkout
  *

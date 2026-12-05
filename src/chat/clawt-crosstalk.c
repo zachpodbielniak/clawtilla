@@ -691,10 +691,14 @@ decide_outcome(
 		case CLAWT_TASK_UNASSIGNED:
 		case CLAWT_TASK_BLOCKED:
 		case CLAWT_TASK_REVIEW:
+		case CLAWT_TASK_RANKING:
+		case CLAWT_TASK_AWAITING_PICK:
 			/* not ended: the exchange is still waiting on it */
 			running = TRUE;
 			break;
 		case CLAWT_TASK_COMPLETED:
+		case CLAWT_TASK_CHOSEN:
+		case CLAWT_TASK_NOT_CHOSEN:
 			break;
 		case CLAWT_TASK_FAILED:
 			failed = TRUE;
@@ -1321,6 +1325,14 @@ task_state_words(
 		return "blocked";
 	case CLAWT_TASK_REVIEW:
 		return "in review";
+	case CLAWT_TASK_RANKING:
+		return "ranking";
+	case CLAWT_TASK_AWAITING_PICK:
+		return "awaiting a pick";
+	case CLAWT_TASK_CHOSEN:
+		return "chosen";
+	case CLAWT_TASK_NOT_CHOSEN:
+		return "not chosen";
 	}
 
 	return "unknown";

@@ -248,6 +248,42 @@ clawt_daemon_project_place(
 	if (!clawt_daemon_project_admit(self, spec->id, error))
 		return FALSE;
 
+	/*
+	 * A best-of group is N attempts, each allowed its own
+	 * task_budget_usd.  Admit only notices a budget that is already
+	 * spent; this is the check that the product would pass a hard stop
+	 * before any candidate is made.  It does not charge.
+	 */
+	if (clawt_task_get_best_of(task) && spec->budget_hard_stop &&
+	    spec->monthly_budget_usd > 0.0) {
+		gint count = clawt_task_get_best_of_count(task);
+		gdouble unit = (self->config != NULL)
+			? clawt_config_get_double(self->config,
+			                          "orchestration.task_budget_usd")
+			: 0.0;
+
+		if (count > 0 && unit > 0.0) {
+			gint64 now_us = g_get_real_time() / G_USEC_PER_SEC;
+			gint64 micros = clawt_daemon_project_spend(self, spec->id,
+			                                           now_us);
+			gint64 cap = (gint64)(spec->monthly_budget_usd * 1000000.0);
+			gdouble product = (gdouble)count * unit;
+			gint64 estimate = (gint64)(product * 1000000.0);
+
+			if (micros + estimate > cap) {
+				g_autofree gchar *spent = clawt_usage_format_cost(micros);
+
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+				            "best-of of %d attempts at $%.2f each is "
+				            "$%.2f, and project %s has spent %s of its "
+				            "$%.2f budget; that would pass the hard stop",
+				            count, unit, product, spec->id, spent,
+				            spec->monthly_budget_usd);
+				return FALSE;
+			}
+		}
+	}
+
 	brief = clawt_project_spec_brief(spec);
 
 	/*

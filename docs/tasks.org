@@ -21,12 +21,16 @@ This page is the reference for the work model. How tasks fit into delegation, cr
 | ~running~     | its assignee has started a turn on it                         | no       | yes         | no        |
 | ~blocked~     | held until the tasks it waits for complete, or until whoever its assignee said it waits on answers | no       | yes         | no        |
 | ~review~      | finished by its assignee, waiting for the reviewer's verdict  | no       | yes         | no        |
+| ~ranking~     | a best-of group whose attempts have finished, waiting for the reviewer | no | yes | no |
+| ~awaiting_pick~ | a best-of group whose reviewer has answered, or whose verdict is the operator's card | no | yes | no |
 | ~completed~   | done (accepted, when it had a reviewer)                       | yes      | no          | no        |
+| ~chosen~      | a best-of attempt the pick kept                               | yes      | no          | no        |
+| ~not_chosen~  | a best-of attempt the pick did not keep                       | yes      | no          | no        |
 | ~failed~      | it broke, or the agent or daemon went away under it           | yes      | no          | yes       |
 | ~stalled~     | a limit stopped it                                            | yes      | no          | yes       |
 | ~cancelled~   | somebody cancelled it                                         | yes      | no          | no        |
 
-Code asks the library instead of comparing states: =clawt_task_state_is_finished()=, =clawt_task_state_is_active()= (~pending~ and ~running~: what a turn timeout, an agent crash, the idle guard and the restart reconcile are about), =clawt_task_state_is_cancellable()= and =clawt_task_state_is_retryable()=. The three waiting states (~unassigned~, ~blocked~, ~review~) were appended to the enum in 0.36.0, so a stored or wire value means what it always did.
+Code asks the library instead of comparing states: =clawt_task_state_is_finished()=, =clawt_task_state_is_active()= (~pending~ and ~running~: what a turn timeout, an agent crash, the idle guard and the restart reconcile are about), =clawt_task_state_is_cancellable()= and =clawt_task_state_is_retryable()=. The three waiting states (~unassigned~, ~blocked~, ~review~) were appended to the enum in 0.36.0, so a stored or wire value means what it always did. ~ranking~, ~awaiting_pick~, ~chosen~ and ~not_chosen~ (0.81.0) are best-of only: the first two wait, so a restart does not fail them, and the last two are finished. ~not_chosen~ is info, not the neutral tone of ~pending~, so a finished attempt never paints as still waiting. Every predicate switch names each state and has no =default:=.
 
 #+begin_example
             task.create (no agent)          task.assign
@@ -38,6 +42,10 @@ Code asks the library instead of comparing states: =clawt_task_state_is_finished
                                                        └──── review ◄──────┘ (has a reviewer)
                      any unfinished state ──► cancelled        running ──► failed / stalled (retry: back to pending)
 #+end_example
+
+* Best-of groups (0.81.0)
+
+One ~clawtilla_delegate~ can open N attempts of the same brief.  The group task is assigned to the delegator and stays ~running~ until the attempts have finished or the deadline cancels the ones still going.  It then moves to ~ranking~ (a reviewer was named) or ~awaiting_pick~ (the operator's card).  ~chosen~ and ~not_chosen~ are the attempts after the pick; the group's own result is the winner's, plus a merge suggestion when one was given.  Cancelling the group cancels every attempt.  Cancelling one attempt leaves the group ~running~.  Fields ~group_id~ and ~candidate_index~ are stored only through the task JSON.  ~task.show~ answers ~group~ for the group and for an attempt.  The CLI is ~clawtilla task candidates <group>~ and ~clawtilla task pick <group> <candidate|accept|reject>~.  GTK, the web client and libregnum draw the same list, a pick, and a diff of two attempts.  The rules for who ranks, the single settle notice and the budget are in [[file:orchestration.org][orchestration.org]] and [[file:spending.org][spending.org]].
 
 * Waiting on somebody
 

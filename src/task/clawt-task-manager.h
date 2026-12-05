@@ -168,6 +168,27 @@ GPtrArray *clawt_task_manager_list_children(ClawtTaskManager *self,
                                             const gchar      *task_id);
 
 /**
+ * clawt_task_manager_best_of_set:
+ * @self: a #ClawtTaskManager
+ * @task_id: a task id
+ * @state: the state to record
+ * @result: (nullable): a result to record, or %NULL to leave it
+ * @reason: (nullable): a reason to record, or %NULL to leave it
+ *
+ * Moves a best-of group or candidate to @state.  Unlike
+ * clawt_task_manager_complete(), it does not refuse a task that is not
+ * with its assignee, and a reviewer on the task does not bounce it
+ * into an ordinary review.
+ *
+ * Returns: %TRUE if the task existed
+ */
+gboolean clawt_task_manager_best_of_set(ClawtTaskManager *self,
+                                        const gchar      *task_id,
+                                        ClawtTaskState    state,
+                                        const gchar      *result,
+                                        const gchar      *reason);
+
+/**
  * clawt_task_manager_note_progress:
  * @self: a #ClawtTaskManager
  * @task_id: a task id
