@@ -6204,6 +6204,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_tree_teardown(self);
     clawt_daemon_crosstalk_teardown(self);
     clawt_daemon_handoff_teardown(self);
+    clawt_daemon_sessions_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
     clawt_daemon_stuck_teardown(self);
@@ -8558,6 +8559,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_link_failover), self);
     g_signal_connect(self->link_server, "steered",
                      G_CALLBACK(on_link_steered), self);
+    g_signal_connect(self->link_server, "session-dropped",
+                     G_CALLBACK(clawt_daemon_on_session_dropped), self);
     g_signal_connect(self->link_server, "typing",
                      G_CALLBACK(on_link_typing), self);
     g_signal_connect(self->link_server, "link-contested",
@@ -8749,6 +8752,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * the file seeds a mark at every room's newest message, and a room
      * not yet loaded would be left to count its whole history.
      */
+    clawt_daemon_sessions_setup(self);
+    clawt_daemon_sessions_restore(self);
     clawt_daemon_reads_setup(self);
 
     /*
@@ -8989,6 +8994,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_tree_teardown(self);
     clawt_daemon_crosstalk_teardown(self);
     clawt_daemon_handoff_teardown(self);
+    clawt_daemon_sessions_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
     clawt_daemon_stuck_teardown(self);
@@ -9190,6 +9196,8 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
 
     clawt_room_manager_load(self->rooms, self->config);
     clawt_room_manager_load_direct(self->rooms);
+    clawt_daemon_sessions_setup(self);
+    clawt_daemon_sessions_restore(self);
 
     /*
      * The notifier holds a reference too, and this is also when it
@@ -11841,6 +11849,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_revision,
     clawt_daemon_handle_fleet,
     clawt_daemon_handle_room,
+    clawt_daemon_handle_session,
     clawt_daemon_handle_notice,
     clawt_daemon_handle_mailbox,
     clawt_daemon_handle_task,

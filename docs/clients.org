@@ -2739,8 +2739,8 @@ is a second way to do anything. A command never reaches the agent, and
 an unrecognised one says so rather than being sent: a mistyped command
 arriving as a message is how somebody learns not to trust the feature.
 
-Nineteen in total, counting the five under *More commands* below, and
-the web composer answers the same nineteen by the same names.  Three
+Twenty-one in total, counting the commands under *More commands* below, and
+the web composer answers the same twenty-one by the same names.  Three
 mean something slightly different in a browser -- ~/compose~ opens a
 full-page box rather than ~$EDITOR~, ~/copy~ shows the text to select
 rather than reaching a clipboard on a machine that may not be yours, and
@@ -3110,6 +3110,7 @@ screenful of it.
 | ~/interrupt~ | stop what it is doing now; leave it running |
 | ~/reset~ | start the agent's AI session again, from nothing |
 | ~/retry~ | send your last message again |
+| ~/session new\|<name>~ | open a named session with this agent, or rename the one on screen |
 | ~/export [org]~ | save the conversation |
 | ~/copy [org]~ | copy the conversation |
 
@@ -3150,11 +3151,13 @@ the code that lowers the indicator, so that frame may never arrive, and a
 Stop button still sitting there after a successful stop reads as the
 press having failed.
 
-~/reset~ is for an agent that has got itself wedged. It stops the agent,
-moves its session files aside, clears its stored sessions from
-libreclaw's database, and starts it again if it was running -- so the
-next turn opens a new CLI session instead of resuming the old one with
-~--resume~.
+~/reset~ in the main room is for an agent that has got itself wedged. It
+stops the agent, moves its session files aside, clears its stored
+sessions from libreclaw's database, and starts it again if it was
+running -- so the next turn opens a new CLI session instead of resuming
+the old one with ~--resume~.  ~/reset~ in a named session
+(~docs/sessions.org~) drops only that session's libreclaw conversation
+and says so.  It does not move the session files aside.
 
 Both places matter: libreclaw restores a session from the files *or* the
 database, so clearing only one leaves the agent resuming from the other

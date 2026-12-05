@@ -2749,21 +2749,270 @@ cmd_send(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+typedef struct {
+    const gchar *agent;
+    const gchar *room;
+} ChatWatch;
+
 static void
 on_chat_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 {
-    const gchar *agent_id = user_data;
+    ChatWatch *watch = user_data;
 
     (void)client;
 
     if (g_strcmp0(clawt_event_get_kind(event), "message") != 0)
         return;
 
-    if (g_strcmp0(clawt_event_get_detail(event, "from"), agent_id) != 0)
+    if (g_strcmp0(clawt_event_get_detail(event, "from"), watch->agent) != 0)
         return;
 
-    g_print("\n%s: %s\n> ", agent_id,
+    /*
+     * A named session only prints what landed in that room. The agent's
+     * main conversation can still be moving while this one is open.
+     */
+    if (watch->room != NULL &&
+        g_strcmp0(clawt_event_get_subject(event), watch->room) != 0)
+        return;
+
+    g_print("\n%s: %s\n> ", watch->agent,
             clawt_event_get_detail(event, "body"));
+}
+
+/* Words from @from, joined by spaces. NULL when there are none. */
+static gchar *
+join_from(gint argc, gchar **argv, gint from)
+{
+    GString *text;
+    gint i;
+
+    if (from >= argc)
+        return NULL;
+
+    text = g_string_new(argv[from]);
+
+    for (i = from + 1; i < argc; i++)
+        g_string_append_printf(text, " %s", argv[i]);
+
+    return g_string_free(text, FALSE);
+}
+
+/*
+ * The open session named by a sid or, if that misses, by its exact name.
+ *
+ * Returns FALSE with a line on stderr. The copies outlive the reply.
+ */
+static gboolean
+resolve_session(ClawtClient *client, const gchar *agent, const gchar *which,
+                gchar **room_out, gchar **sid_out, gchar **name_out)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    JsonObject *root;
+    JsonArray *sessions = NULL;
+    JsonObject *by_sid = NULL;
+    JsonObject *by_name = NULL;
+    guint names = 0;
+    guint i;
+    JsonObject *found;
+
+    reply = call(client, "session.list",
+                 build_payload("agent", agent, NULL));
+
+    if (reply == NULL)
+        return FALSE;
+
+    root = clawt_ipc_reply_object(reply);
+
+    if (root != NULL && json_object_has_member(root, "sessions"))
+        sessions = json_object_get_array_member(root, "sessions");
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+
+        if (g_strcmp0(clawt_ipc_payload_string(one, "sid"), which) == 0)
+            by_sid = one;
+
+        if (g_strcmp0(clawt_ipc_payload_string(one, "name"), which) == 0) {
+            by_name = one;
+            names++;
+        }
+    }
+
+    if (by_sid != NULL)
+        found = by_sid;
+    else if (names == 1)
+        found = by_name;
+    else if (names > 1) {
+        g_printerr("clawtilla: more than one session is named \"%s\"\n",
+                   which);
+        return FALSE;
+    } else {
+        g_printerr("clawtilla: no such session\n");
+        return FALSE;
+    }
+
+    if (room_out != NULL)
+        *room_out = g_strdup(clawt_ipc_payload_string(found, "room"));
+
+    if (sid_out != NULL)
+        *sid_out = g_strdup(clawt_ipc_payload_string(found, "sid"));
+
+    if (name_out != NULL)
+        *name_out = g_strdup(clawt_ipc_payload_string(found, "name"));
+
+    return TRUE;
+}
+
+static gint
+cmd_session(gint argc, gchar **argv)
+{
+    const gchar *verb = (argc > 2) ? argv[2] : NULL;
+    const gchar *agent = (argc > 3) ? argv[3] : NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+
+    if (verb == NULL || agent == NULL) {
+        g_printerr("Usage: clawtilla session "
+                   "<list|new|rename|archive|rm|reset> <agent> ...\n");
+        return EXIT_FAILURE;
+    }
+
+    client = connect_to_daemon();
+
+    if (client == NULL)
+        return EXIT_FAILURE;
+
+    if (g_strcmp0(verb, "list") == 0) {
+        JsonObject *root;
+        JsonArray *sessions = NULL;
+        guint i;
+
+        if (argc != 4) {
+            g_printerr("Usage: clawtilla session list <agent>\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "session.list",
+                     build_payload("agent", agent, NULL));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        root = clawt_ipc_reply_object(reply);
+
+        if (root != NULL && json_object_has_member(root, "sessions"))
+            sessions = json_object_get_array_member(root, "sessions");
+
+        g_print("sid\tname\troom\tlast\tunread\n");
+
+        for (i = 0; sessions != NULL &&
+             i < json_array_get_length(sessions); i++) {
+            JsonObject *one = json_array_get_object_element(sessions, i);
+
+            g_print("%s\t%s\t%s\t%" G_GINT64_FORMAT "\t%" G_GINT64_FORMAT
+                    "\n",
+                    clawt_ipc_payload_string(one, "sid"),
+                    clawt_ipc_payload_string(one, "name"),
+                    clawt_ipc_payload_string(one, "room"),
+                    clawt_ipc_payload_int(one, "last_ts", 0),
+                    clawt_ipc_payload_int(one, "unread", 0));
+        }
+
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "new") == 0) {
+        g_autofree gchar *name = join_from(argc, argv, 4);
+        JsonObject *root;
+
+        g_print("Persona, memories, skills and tasks are shared. This "
+                "session has its own history and CLI context.\n");
+
+        reply = call(client, "session.new",
+                     build_payload("agent", agent, "name", name, NULL));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        root = clawt_ipc_reply_object(reply);
+        g_print("%s\t%s\t%s\n",
+                clawt_ipc_payload_string(root, "sid"),
+                clawt_ipc_payload_string(root, "room"),
+                clawt_ipc_payload_string(root, "name"));
+
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "rename") == 0) {
+        const gchar *sid = (argc > 4) ? argv[4] : NULL;
+        g_autofree gchar *name = join_from(argc, argv, 5);
+
+        if (sid == NULL || name == NULL) {
+            g_printerr("Usage: clawtilla session rename <agent> <sid> "
+                       "<name>\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "session.rename",
+                     build_payload("agent", agent, "sid", sid, "name", name,
+                                   NULL));
+
+        return reply != NULL ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    if (g_strcmp0(verb, "archive") == 0 || g_strcmp0(verb, "reset") == 0) {
+        const gchar *sid = (argc > 4) ? argv[4] : NULL;
+        const gchar *kind = (g_strcmp0(verb, "archive") == 0)
+            ? "session.archive" : "session.reset";
+
+        if (sid == NULL || argc != 5) {
+            g_printerr("Usage: clawtilla session %s <agent> <sid>\n", verb);
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, kind,
+                     build_payload("agent", agent, "sid", sid, NULL));
+
+        return reply != NULL ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    if (g_strcmp0(verb, "rm") == 0) {
+        const gchar *sid = NULL;
+        gboolean yes = FALSE;
+        gint i;
+
+        for (i = 4; i < argc; i++) {
+            if (g_strcmp0(argv[i], "--yes") == 0)
+                yes = TRUE;
+            else if (sid == NULL)
+                sid = argv[i];
+            else {
+                g_printerr("Usage: clawtilla session rm <agent> <sid> "
+                           "[--yes]\n");
+                return EXIT_FAILURE;
+            }
+        }
+
+        if (sid == NULL) {
+            g_printerr("Usage: clawtilla session rm <agent> <sid> [--yes]\n");
+            return EXIT_FAILURE;
+        }
+
+        /*
+         * Without --yes the daemon refuses and says what would be lost.
+         * call() prints that sentence. Nothing is deleted.
+         */
+        reply = call(client, "session.delete",
+                     build_payload("agent", agent, "sid", sid,
+                                   "confirm", yes ? "true" : NULL, NULL));
+
+        return reply != NULL ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    g_printerr("Usage: clawtilla session "
+               "<list|new|rename|archive|rm|reset> <agent> ...\n");
+
+    return EXIT_FAILURE;
 }
 
 static gint
@@ -2771,11 +3020,34 @@ cmd_chat(int argc, char *argv[])
 {
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(GMainContext) context = NULL;
-    const gchar *agent_id = (argc > 2) ? argv[2] : NULL;
+    const gchar *agent_id = NULL;
+    const gchar *session_query = NULL;
+    g_autofree gchar *session_room = NULL;
+    g_autofree gchar *session_name = NULL;
+    ChatWatch watch;
     gchar line[4096];
+    gint i;
+
+    for (i = 2; i < argc; i++) {
+        if (g_strcmp0(argv[i], "--session") == 0) {
+            if (session_query != NULL || i + 1 >= argc) {
+                g_printerr("Usage: clawtilla chat <agent> "
+                           "[--session <sid|name>]\n");
+                return EXIT_FAILURE;
+            }
+
+            session_query = argv[++i];
+        } else if (agent_id == NULL) {
+            agent_id = argv[i];
+        } else {
+            g_printerr("Usage: clawtilla chat <agent> "
+                       "[--session <sid|name>]\n");
+            return EXIT_FAILURE;
+        }
+    }
 
     if (agent_id == NULL) {
-        g_printerr("Usage: clawtilla chat <agent>\n");
+        g_printerr("Usage: clawtilla chat <agent> [--session <sid|name>]\n");
         return EXIT_FAILURE;
     }
 
@@ -2783,15 +3055,25 @@ cmd_chat(int argc, char *argv[])
     if (client == NULL)
         return EXIT_FAILURE;
 
-    g_signal_connect(client, "event", G_CALLBACK(on_chat_event),
-                     (gpointer)agent_id);
+    if (session_query != NULL &&
+        !resolve_session(client, agent_id, session_query, &session_room,
+                         NULL, &session_name))
+        return EXIT_FAILURE;
+
+    watch.agent = agent_id;
+    watch.room = session_room;
+    g_signal_connect(client, "event", G_CALLBACK(on_chat_event), &watch);
 
     if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
         g_printerr("clawtilla: could not subscribe to the event stream\n");
         return EXIT_FAILURE;
     }
 
-    g_print("Chatting with %s. Ctrl-D to leave.\n> ", agent_id);
+    if (session_room != NULL)
+        g_print("Chatting with %s in %s. Ctrl-D to leave.\n> ", agent_id,
+                session_name != NULL ? session_name : session_room);
+    else
+        g_print("Chatting with %s. Ctrl-D to leave.\n> ", agent_id);
 
     context = g_main_context_ref(g_main_context_default());
 
@@ -2806,7 +3088,10 @@ cmd_chat(int argc, char *argv[])
         }
 
         reply = call(client, "msg.send",
-                     build_payload("target", agent_id, "body", line, NULL));
+                     build_payload("target",
+                                   session_room != NULL ? session_room
+                                                        : agent_id,
+                                   "body", line, NULL));
 
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -15438,8 +15723,12 @@ static const ClawtVerb verbs[] = {
       cmd_agent },
     { "send",    "<target> <message>", "Send a message to an agent or room",
       cmd_send },
-    { "chat",    "<agent>",  "Interactive chat with one agent",
+    { "chat",    "<agent> [--session <sid|name>]",
+      "Interactive chat with one agent",
       cmd_chat },
+    { "session", "<list|new|rename|archive|rm|reset>",
+      "Named sessions with one agent",
+      cmd_session },
     { "mailbox", "<verb>",   "Inspect and manage an agent's mailbox",
       cmd_mailbox },
     { "room",    "<verb>",   "Manage rooms",

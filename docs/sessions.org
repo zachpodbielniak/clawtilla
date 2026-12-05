@@ -1,0 +1,89 @@
+#+title: Sessions
+#+description: Several conversations with one agent.
+
+A session is a named conversation with one agent.  The main direct room
+(~dm:~) stays the main session, and its routing is unchanged.  Each
+session is a room of its own and a libreclaw session of its own.
+Persona, managed regions, memories, skills and tasks are shared.  What
+is per session is the conversation history and the CLI context.
+
+The room id is ~session:<agent>:<sid>~.  ~sid~ comes from
+~clawt_generate_id()~ and contains no colon.  The room is owned by the
+daemon.  It is not declared, and it is not written into ~rooms:~ in
+clawtilla.yaml, the same way a ~task:~ room is not.  Members are the
+operator (~user~) and that agent.
+
+The metadata is a row in ~<state_dir>/sessions.db~, table ~sessions~.
+~forked_from~ is a column and is always JSON null.  Forking is a later
+story.  The transcript is
+~transcripts/session:<agent>:<sid>.ndjson~.  A transcript with no row
+still comes back, and a row with no transcript still creates the room.
+
+* The libreclaw key
+
+Deliveries into a session room carry ~session_key~, and only when the
+agent's ~control.hello~ lists ~session_key~.  The main ~dm:~ room never
+gets one.  The key is ~clawtilla:session:<agent>:<sid>:user~.  libreclaw
+reads the channel up to the first colon, the sender after the last, and
+the room as everything between, so the room stays
+~session:<agent>:<sid>~ and the sender is ~user~ whoever wrote the
+message.  A shorter key would parse the sid as the sender.
+
+An agent whose hello does not list ~session_key~ or ~session_drop~ is
+never sent either.
+
+* Opening, naming, archiving, deleting
+
+New creates the room and opens it.  The default name is "New session".
+The first message from the operator, while the name is still that,
+becomes the name: the first line, at most 48 UTF-8 characters.  That is
+the first operator message, not a wait for the turn to return.
+
+Archive hides the session and keeps the transcript.  The libreclaw
+conversation is dropped after ~sessions.archive_drop_days~ (default 7).
+0 drops it immediately.  The sweep runs when the daemon starts and when
+a session is archived, not on every list.  A drop that does not land
+leaves ~dropped_at~ at 0 so the next sweep tries again.
+
+Delete removes the room, the transcript and asks libreclaw to drop the
+session.  The confirmation is: Delete "<name>"? The transcript and the
+libreclaw conversation cannot come back. Send again with confirm.
+Delete does not wait for the drop.  A session that is mid-turn may
+survive in libreclaw until something else drops it.
+
+~agents.sessions.max_open~ (default 8) is how many of one agent's
+sessions may be open.  It is enforced on ~session.new~ only.  Restore
+does not refuse.  It is not ~agents.session.max_sessions~, which is
+libreclaw's own cap, and neither new key is rendered into libreclaw's
+config.yaml.
+
+* Reset
+
+~session.reset~ sends ~chat.session_drop~ for that session's key only.
+It is not ~agent.reset~, which still wipes every stored session.  ~/reset~
+in a session room resets that session.  ~/reset~ in the main room keeps
+today's behaviour.  The confirmation says which.
+
+On reason ~busy~ the operator is told: That session is mid-turn.
+Nothing was cleared. Ask again after the turn.  When the agent's
+libreclaw is too old, or there is no link: the agent's libreclaw is too
+old.  ~absent~ is success with ~dropped~ false.  ~failed~ is an error
+carrying the ~error~ member.  ~invalid~ is: That session key is not one
+this agent can drop.
+
+* IPC
+
+~session.list~, ~session.new~, ~session.rename~, ~session.archive~,
+~session.delete~, ~session.reset~.  Events: ~session.created~,
+~session.changed~, ~session.deleted~.  A list object has ~agent~, ~sid~,
+~name~, ~room~, ~last_ts~, ~unread~, ~archived~ and ~forked_from~ (JSON
+null).  ~session.new~ answers ~sid~, ~room~, ~name~, ~agent~.
+
+The CLI is ~clawtilla session list|new|rename|archive|rm|reset <agent>~
+and ~clawtilla chat <agent> --session <sid|name>~.  ~session rm~ needs
+~--yes~ and prints the loss when it is refused.
+
+The chat header in GTK, the web client and lrg offers New session, the
+list (name, last activity, unread), Rename and Archive.  Each client
+sends and reads history on the session room id.  Matrix and other
+channels are out of scope.

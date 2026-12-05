@@ -665,7 +665,8 @@ test_slash_commands(void)
     static const gchar *const expected[] = {
         "/agents", "/attach", "/clear", "/compose", "/copy", "/edit",
         "/export", "/files", "/flow", "/help", "/interrupt", "/memory",
-        "/new", "/recall", "/reset", "/restart", "/retry", "/start", "/stop",
+        "/new", "/recall", "/reset", "/restart", "/retry", "/session",
+        "/start", "/stop",
         "/tasks", NULL
     };
     guint n = 0;

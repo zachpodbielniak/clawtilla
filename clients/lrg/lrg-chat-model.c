@@ -1093,6 +1093,7 @@ static const ClawtLrgSlashCommand slash_commands[] = {
     { "/tasks",     NULL,      "go to the task board" },
     { "/reset",     NULL,      "start the agent's AI session again, from nothing" },
     { "/retry",     NULL,      "send your last message again" },
+    { "/session",   "new|<name>", "open, rename or archive a named session" },
     { "/export",    "[org]",   "save the conversation: text, markdown or org" },
     { "/copy",      "[org]",   "copy the conversation: text, markdown or org" },
     { "/clear",     NULL,      "clear this transcript on screen only" },
@@ -1193,7 +1194,7 @@ clawt_lrg_slash_needs_agent(const gchar *name)
      */
     static const gchar *const agent_scoped[] = {
         "/start", "/stop", "/restart", "/interrupt", "/reset", "/retry",
-        "/export", "/copy", "/files", "/edit", "/memory", NULL
+        "/session", "/export", "/copy", "/files", "/edit", "/memory", NULL
     };
 
     return g_strv_contains(agent_scoped, name != NULL ? name : "");

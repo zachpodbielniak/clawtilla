@@ -27,6 +27,8 @@
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
 
+#include <string.h>
+
 #include <glib/gstdio.h>
 
 /*
@@ -241,7 +243,7 @@ agent_holds_connector(ClawtDaemon *self, const gchar *agent_id,
  */
 static const gchar *const derived_room_prefixes[] = {
     "dm:", "routine:", "trigger:", "task:", "inbox:", "skill-test:",
-    "incidents:", "fed:", "fedroom:"
+    "incidents:", "fed:", "fedroom:", "session:"
 };
 
 /*
@@ -337,6 +339,15 @@ derived_room_is_agents(
 
         return skills != NULL && g_strcmp0(skills[0], parts[1]) == 0;
     }
+
+    /*
+     * session:<agent>:<sid> is that agent's own named conversation.
+     * The sid has no colon (clawt_generate_id's alphabet), so a third
+     * part that still contains one is not a session this agent owns.
+     */
+    if (g_strcmp0(parts[0], "session") == 0)
+        return n_parts == 3 && g_strcmp0(parts[1], agent_id) == 0 &&
+               parts[2][0] != '\0' && strchr(parts[2], ':') == NULL;
 
     return FALSE;
 }

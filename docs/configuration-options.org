@@ -6288,6 +6288,28 @@ with 0 in the rendered config.
 This is libreclaw's own value (its session.max_parked); the daemon
 renders this straight through.
 
+** =agents.sessions=
+
+Named conversations with this agent, each its own room and its own
+libreclaw session. The main direct room is unchanged.
+
+Not rendered into libreclaw: the daemon does this.
+
+*** =agents.sessions.max_open=
+
+- Type :: integer
+- Default :: =8=
+- Since :: 0.82.0
+
+How many of this agent's sessions may be open at once.
+
+Enforced only when the operator asks for a new session. Restoring a
+session that already exists does not refuse. 0 or less refuses a new
+one. Distinct from agents.session.max_sessions, which is libreclaw's
+own cap on live runtime sessions.
+
+Not rendered into libreclaw: the daemon does this.
+
 ** =agents.runtime=
 
 How this agent's libreclaw instance is hosted.
@@ -8595,3 +8617,24 @@ Merged verbatim into this agent's generated libreclaw config.yaml.
 An escape hatch for libreclaw settings clawtilla does not model. What is
 here wins over what clawtilla generates, so it can also be used to
 override something deliberately.
+
+** =sessions=
+
+Named conversations, across the fleet.
+
+Not rendered into libreclaw: the daemon does this.
+
+*** =sessions.archive_drop_days=
+
+- Type :: integer
+- Default :: =7=
+- Since :: 0.82.0
+
+How many days an archived session keeps its libreclaw conversation.
+
+0 drops that conversation as soon as the session is archived. The
+transcript stays until the session is deleted. A drop that does not
+land is tried again the next time a session is archived or the
+daemon starts.
+
+Not rendered into libreclaw: the daemon does this.

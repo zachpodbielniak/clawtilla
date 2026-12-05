@@ -696,6 +696,28 @@ with 0 in the rendered config.
 This is libreclaw's own value (its session.max_parked); the daemon
 renders this straight through.
 
+## `agents.sessions`
+
+Named conversations with this agent, each its own room and its own
+libreclaw session. The main direct room is unchanged.
+
+Not rendered into libreclaw: the daemon does this.
+
+### `agents.sessions.max_open`
+
+- Type: integer
+- Default: `8`
+- Since: 0.82.0
+
+How many of this agent's sessions may be open at once.
+
+Enforced only when the operator asks for a new session. Restoring a
+session that already exists does not refuse. 0 or less refuses a new
+one. Distinct from agents.session.max_sessions, which is libreclaw's
+own cap on live runtime sessions.
+
+Not rendered into libreclaw: the daemon does this.
+
 ## `agents.runtime`
 
 How this agent's libreclaw instance is hosted.

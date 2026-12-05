@@ -76,7 +76,7 @@ runs the same daemon in the foreground.
 | `reap <agent> [--force]` | end an ephemeral agent; `--force` drops its open work |
 | `start` / `stop` / `restart <agent>` | lifecycle |
 | `interrupt <agent>` | stop what it is doing now; leave it running |
-| `reset <agent>` | clear its session -- the only way an identity (`persona.*`) change applies |
+| `reset <agent>` | clear every stored libreclaw session (`clawtilla agent reset`). This is not `session reset`, which drops one named conversation |
 | `logs <agent>` | its log |
 | `set <agent> <key> <value>` | change one agent-relative key (`model.model`, `tools.allow`, ...); lists are comma-separated; prints whether to restart or reset |
 | `files <agent>` / `edit <agent> [FILE...]` | the org files that become its prompt; open in `$EDITOR` |
@@ -97,7 +97,13 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | Command | What it does |
 |---|---|
 | `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held (steered) until the turn ends. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`) |
-| `clawtilla chat <agent>` | interactive chat |
+| `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; `--session` sends into that named session's room |
+| `clawtilla session list <agent>` | named sessions: name, room, last activity, unread |
+| `clawtilla session new <agent> [name]` | open one; default name `New session` |
+| `clawtilla session rename <agent> <sid> <name>` | rename it |
+| `clawtilla session archive <agent> <sid>` | hide it; the transcript stays |
+| `clawtilla session rm <agent> <sid> [--yes]` | delete it; without `--yes` prints the loss and deletes nothing |
+| `clawtilla session reset <agent> <sid>` | drop that one libreclaw conversation; not `agent reset` |
 | `clawtilla mailbox list <agent>` / `dead <agent>` | queued items / dead-lettered ones (a running agent's mailbox is empty: delivery acks at the socket) |
 | `clawtilla mailbox ack <agent> <item>` / `requeue <agent> <item>` | settle or retry one item |
 | `clawtilla mailbox purge <agent>` | drop expired items |

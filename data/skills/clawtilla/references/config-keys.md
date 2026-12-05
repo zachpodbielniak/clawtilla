@@ -613,6 +613,8 @@ see security.md).
 | `agents.session.fresh_on_task` | boolean | `false` |  | Whether a new task starts this agent on a fresh session. |
 | `agents.session.fresh_min_seconds` | integer | `600` |  | The least time between two fresh sessions (`session.fresh_on_task`). |
 | `agents.session.max_parked` | integer | `0` |  | How many parked conversations libreclaw keeps for this agent. |
+| `agents.sessions` | section |  |  | Named conversations with this agent, each its own room and its own libreclaw session. |
+| `agents.sessions.max_open` | integer | `8` |  | How many of this agent's sessions may be open at once. |
 | `agents.runtime` | section |  |  | How this agent's libreclaw instance is hosted. |
 | `agents.runtime.type` | enum | `process` |  | process or embedded. |
 | `agents.runtime.confine` | enum |  |  | Run this agent's own CLI inside a bubblewrap sandbox: none or bwrap. Defaults to defaults.confine. |
@@ -783,3 +785,10 @@ see security.md).
 | `agents.tools.schedule_min_minutes` | integer | `15` |  | The shortest gap between two runs of a routine this agent schedules, in minutes. |
 | `agents.mailbox` | section |  |  | Per-agent overrides of orchestration.mailbox. |
 | `agents.libreclaw` | mapping |  |  | Merged verbatim into this agent's generated libreclaw config.yaml. |
+
+## `sessions` ([config/sessions.md](config/sessions.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `sessions` | section |  |  | Named conversations, across the fleet. |
+| `sessions.archive_drop_days` | integer | `7` |  | How many days an archived session keeps its libreclaw conversation. |

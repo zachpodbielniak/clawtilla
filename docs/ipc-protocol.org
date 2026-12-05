@@ -3268,3 +3268,26 @@ connects to it, so there is no example of that in the tree to copy.
 
 An embedding host can skip the socket entirely and call
 ~clawt_daemon_handle_request()~ with the same frames.
+
+* Named sessions
+
+Since 0.82.0.  One agent can hold several conversations.  The room id is
+~session:<agent>:<sid>~.  See ~docs/sessions.org~.
+
+~session.list~ (~agent~, optional ~archived~) answers ~sessions~, an
+array of objects with ~agent~, ~sid~, ~name~, ~room~, ~last_ts~,
+~unread~, ~archived~ and ~forked_from~.  ~forked_from~ is JSON null.
+
+~session.new~ (~agent~, optional ~name~) answers ~sid~, ~room~, ~name~,
+~agent~.  At ~agents.sessions.max_open~ it is ~loop_limit~.
+
+~session.rename~ (~agent~, ~sid~, ~name~).  ~session.archive~ (~agent~,
+~sid~) hides it and keeps the transcript.  ~session.delete~ (~agent~,
+~sid~, ~confirm~) without ~confirm: true~ answers the loss sentence and
+deletes nothing.  ~session.reset~ (~agent~, ~sid~) is one
+~chat.session_drop~ for ~clawtilla:session:<agent>:<sid>:user~ and waits
+for ~chat.session_dropped~.  It does not call the wipe behind
+~agent.reset~.
+
+Events, with the room id as the subject: ~session.created~,
+~session.changed~, ~session.deleted~.

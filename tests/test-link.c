@@ -1076,6 +1076,178 @@ test_deliver_carries_the_session_peer(void)
 }
 
 /*
+ * A session room names its libreclaw session on the frame.  A dm room
+ * does not: chiefs stay on one main session.  Two session rooms on one
+ * agent are two keys.  An agent whose hello did not list session_key
+ * is never sent the member (VENTURE #150, R1).
+ *
+ * The key is clawtilla:<room>:user.  lc_session_key_parse takes the
+ * channel up to the first colon and the sender after the last, so the
+ * room is everything between -- session:<agent>:<sid> -- and the
+ * operator's sender id in this tree is "user".
+ */
+static void
+test_session_room_carries_a_session_key(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    g_autoptr(JsonObject) delivered = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+    ClawtLink *link;
+
+    fixture_setup(&fixture);
+    g_signal_connect(fixture.server, "link-added",
+                     G_CALLBACK(on_link_added), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+
+    g_assert_true(client_connect(&client, fixture.socket_path));
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{"
+        "\"agent_id\":\"chief\","
+        "\"features\":[\"session_key\",\"session_drop\",\"steer\"]}}");
+    g_assert_true(pump_until(have_added, &capture, 2000));
+    welcome = client_read(&client, NULL);
+    link = clawt_link_server_get_link(fixture.server, "chief");
+
+    g_assert_true(clawt_link_deliver(
+        link, "session:chief:sidone", "user", NULL, "fact about A",
+        NULL, NULL, &error));
+    g_assert_no_error(error);
+
+    delivered = client_read(&client, &kind);
+    g_assert_cmpstr(kind, ==, "chat.message_in");
+    payload = json_object_get_object_member(delivered, "payload");
+    g_assert_true(json_object_has_member(payload, "session_key"));
+    g_assert_cmpstr(json_object_get_string_member(payload, "session_key"),
+                    ==, "clawtilla:session:chief:sidone:user");
+
+    g_assert_true(clawt_link_deliver(
+        link, "session:chief:sidtwo", "researcher", NULL, "fact about B",
+        NULL, NULL, &error));
+    g_assert_no_error(error);
+
+    g_clear_pointer(&delivered, json_object_unref);
+    g_clear_pointer(&kind, g_free);
+    delivered = client_read(&client, &kind);
+    payload = json_object_get_object_member(delivered, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "session_key"),
+                    ==, "clawtilla:session:chief:sidtwo:user");
+
+    /* The main room keeps today's resolution: no explicit key. */
+    g_assert_true(clawt_link_deliver(
+        link, "dm:chief:user", "user", NULL, "the main session",
+        NULL, NULL, &error));
+    g_assert_no_error(error);
+
+    g_clear_pointer(&delivered, json_object_unref);
+    g_clear_pointer(&kind, g_free);
+    delivered = client_read(&client, &kind);
+    payload = json_object_get_object_member(delivered, "payload");
+    g_assert_false(json_object_has_member(payload, "session_key"));
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
+/* Without the feature the member stays off, even for a session room. */
+static void
+test_session_key_is_omitted_without_the_feature(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    g_autoptr(JsonObject) delivered = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    g_signal_connect(fixture.server, "link-added",
+                     G_CALLBACK(on_link_added), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+
+    g_assert_true(client_connect(&client, fixture.socket_path));
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{"
+        "\"agent_id\":\"chief\"}}");
+    g_assert_true(pump_until(have_added, &capture, 2000));
+    welcome = client_read(&client, NULL);
+
+    g_assert_true(clawt_link_deliver(
+        clawt_link_server_get_link(fixture.server, "chief"),
+        "session:chief:sidone", "user", NULL, "still one session",
+        NULL, NULL, &error));
+    g_assert_no_error(error);
+
+    delivered = client_read(&client, &kind);
+    payload = json_object_get_object_member(delivered, "payload");
+    g_assert_false(json_object_has_member(payload, "session_key"));
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * session.reset is one chat.session_drop, and the frame names that
+ * session's key only (VENTURE #150, R3).  The other session is not on
+ * the frame, so a drop of one cannot be a drop of both.
+ */
+static void
+test_session_drop_names_that_sessions_key(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    g_autoptr(JsonObject) dropped = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+    ClawtLink *link;
+
+    fixture_setup(&fixture);
+    g_signal_connect(fixture.server, "link-added",
+                     G_CALLBACK(on_link_added), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+
+    g_assert_true(client_connect(&client, fixture.socket_path));
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{"
+        "\"agent_id\":\"chief\","
+        "\"features\":[\"session_key\",\"session_drop\",\"steer\"]}}");
+    g_assert_true(pump_until(have_added, &capture, 2000));
+    welcome = client_read(&client, NULL);
+    link = clawt_link_server_get_link(fixture.server, "chief");
+
+    g_assert_true(clawt_link_session_drop(
+        link, "clawtilla:session:chief:sidone:user", "drop-one", &error));
+    g_assert_no_error(error);
+
+    dropped = client_read(&client, &kind);
+    g_assert_cmpstr(kind, ==, "chat.session_drop");
+    g_assert_cmpstr(json_object_get_string_member(dropped, "id"),
+                    ==, "drop-one");
+    payload = json_object_get_object_member(dropped, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "session_key"),
+                    ==, "clawtilla:session:chief:sidone:user");
+    g_assert_false(json_object_has_member(payload, "session_key") &&
+                   g_strcmp0(json_object_get_string_member(payload,
+                                                           "session_key"),
+                             "clawtilla:session:chief:sidtwo:user") == 0);
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
+/*
  * A typing frame has to reach whoever is watching the server.
  *
  * ClawtLink parsed chat.typing and emitted ::typing from the very first
@@ -1203,6 +1375,12 @@ main(int argc, char *argv[])
     g_test_add_func("/link/deliver", test_deliver_reaches_the_agent);
     g_test_add_func("/link/deliver-carries-the-session-peer",
                     test_deliver_carries_the_session_peer);
+    g_test_add_func("/link/session-key-on-session-rooms",
+                    test_session_room_carries_a_session_key);
+    g_test_add_func("/link/session-key-needs-the-feature",
+                    test_session_key_is_omitted_without_the_feature);
+    g_test_add_func("/link/session-drop-names-that-sessions-key",
+                    test_session_drop_names_that_sessions_key);
     g_test_add_func("/link/real-channel", test_real_channel_talks_to_the_server);
 
     return g_test_run();

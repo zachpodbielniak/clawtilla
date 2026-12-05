@@ -1665,7 +1665,35 @@ page_with_banner(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
      * other string, and the smoke run's check for the refusal failed.
      */
     g_autofree gchar *said = g_strdup(text);
-    HtmxElement *body = clawt_web_view_body(app, agent_id, view);
+    HtmxElement *body;
+
+    /*
+     * A chat post has to come back on the session it was sent from.
+     * clawt_web_view_body() has no request, so the session is read here:
+     * the query for a composer (multipart drops hidden fields) and the
+     * form for a urlencoded session action.
+     */
+    if (view == CLAWT_PAGE_CHAT) {
+        const gchar *session = htmx_request_get_query_param(request,
+                                                            "session");
+        const gchar *peer = htmx_request_get_query_param(request, "with");
+
+        if (session == NULL || session[0] == '\0')
+            session = clawt_web_form_value(request, "session");
+
+        if (session != NULL && session[0] == '\0')
+            session = NULL;
+
+        if (peer != NULL && peer[0] == '\0')
+            peer = NULL;
+
+        body = clawt_web_chat_body_full(
+            app, agent_id,
+            htmx_request_get_query_param(request, "clear") != NULL,
+            peer, session);
+    } else {
+        body = clawt_web_view_body(app, agent_id, view);
+    }
 
     return banner_around(app, request, agent_id, view, body, said, tone);
 }
@@ -1810,10 +1838,15 @@ on_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
          * swallows everything.
          */
         const gchar *peer = htmx_request_get_query_param(request, "with");
+        const gchar *session = htmx_request_get_query_param(request, "session");
+
+        if (session != NULL && session[0] == '\0')
+            session = NULL;
 
         body = clawt_web_chat_body_full(
             app, agent_id,
-            htmx_request_get_query_param(request, "clear") != NULL, peer);
+            htmx_request_get_query_param(request, "clear") != NULL, peer,
+            session);
     } else if (view == CLAWT_PAGE_SCHEDULE) {
         /* The window and filters are in the query, which only this has. */
         body = clawt_web_schedule_body(app, agent_id, request);

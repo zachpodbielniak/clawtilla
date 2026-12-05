@@ -1540,6 +1540,52 @@ test_a_crash_forgets_the_turns_that_died_with_it(void)
 }
 
 /*
+ * Two session rooms mid-turn on one agent are two turns (VENTURE #150,
+ * R2).  Hop depth, the replies flag and the task id are keyed by the
+ * room, so neither session reads the other's.
+ */
+static void
+test_two_session_rooms_keep_separate_turn_state(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtAgent) agent = NULL;
+
+    fixture_setup(&fixture);
+    fixture.config = load_config(&fixture, "agents:\n  - id: chief\n");
+
+    agent = clawt_agent_new(clawt_config_get_agent(fixture.config, "chief"),
+                            NULL);
+
+    clawt_agent_deliver_turn(agent, "session:chief:aaaa", 2, TRUE,
+                             "user", "task-a");
+    clawt_agent_deliver_turn(agent, "session:chief:bbbb", 7, FALSE,
+                             "user", "task-b");
+    clawt_agent_note_typing(agent, "session:chief:aaaa", TRUE);
+    clawt_agent_note_typing(agent, "session:chief:bbbb", TRUE);
+
+    g_assert_true(clawt_agent_is_typing_in(agent, "session:chief:aaaa"));
+    g_assert_true(clawt_agent_is_typing_in(agent, "session:chief:bbbb"));
+    g_assert_cmpint(clawt_agent_get_hop_depth_in(agent,
+                                                 "session:chief:aaaa"),
+                    ==, 2);
+    g_assert_cmpint(clawt_agent_get_hop_depth_in(agent,
+                                                 "session:chief:bbbb"),
+                    ==, 7);
+    g_assert_true(clawt_agent_get_turn_replies_in(agent,
+                                                  "session:chief:aaaa"));
+    g_assert_false(clawt_agent_get_turn_replies_in(agent,
+                                                   "session:chief:bbbb"));
+    g_assert_cmpstr(clawt_agent_get_turn_task_id_in(agent,
+                                                    "session:chief:aaaa"),
+                    ==, "task-a");
+    g_assert_cmpstr(clawt_agent_get_turn_task_id_in(agent,
+                                                    "session:chief:bbbb"),
+                    ==, "task-b");
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * What the ::log-line signal carries is redacted too.
  *
  * The ring buffer was built from clawt_redact_secrets() and the signal
@@ -1744,6 +1790,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/agent/a-second-room-is-a-room-edge",
                     test_a_second_room_is_a_room_edge_and_not_an_agent_one);
+    g_test_add_func("/agent/two-session-rooms-keep-separate-turn-state",
+                    test_two_session_rooms_keep_separate_turn_state);
 
     return g_test_run();
 }

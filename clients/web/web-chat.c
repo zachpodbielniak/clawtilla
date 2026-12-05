@@ -747,7 +747,7 @@ conversation_switcher(ClawtWebApp *app, const gchar *agent_id,
  */
 static GPtrArray *
 fetch_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer,
-            gboolean live)
+            gboolean live, const gchar *session_room)
 {
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
@@ -758,8 +758,13 @@ fetch_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer,
     steps = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_turn_step_free);
 
-    clawt_web_payload_set(payload, "room", peer != NULL ? peer : agent_id);
-    clawt_web_payload_set(payload, "as", peer != NULL ? agent_id : "user");
+    if (session_room != NULL && session_room[0] != '\0') {
+        clawt_web_payload_set(payload, "room", session_room);
+        clawt_web_payload_set(payload, "as", "user");
+    } else {
+        clawt_web_payload_set(payload, "room", peer != NULL ? peer : agent_id);
+        clawt_web_payload_set(payload, "as", peer != NULL ? agent_id : "user");
+    }
 
     if (live)
         clawt_web_payload_set(payload, "live", "true");
@@ -890,10 +895,12 @@ steps_block(GPtrArray *steps, guint from, guint end)
  * would draw the turn that just finished a second time.
  */
 static HtmxElement *
-turn_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer)
+turn_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer,
+           const gchar *session_room)
 {
     g_autoptr(HtmxDiv) box = htmx_div_new();
-    g_autoptr(GPtrArray) steps = fetch_steps(app, agent_id, peer, TRUE);
+    g_autoptr(GPtrArray) steps = fetch_steps(app, agent_id, peer, TRUE,
+                                             session_room);
 
     htmx_element_add_class(HTMX_ELEMENT(box), "turn-steps");
     htmx_element_set_id(HTMX_ELEMENT(box), "turn-steps");
@@ -902,7 +909,14 @@ turn_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer)
         g_autofree gchar *url = NULL;
         g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL, FALSE);
 
-        url = g_strdup_printf("/f/a/%s/steps", escaped);
+        if (session_room != NULL && session_room[0] != '\0') {
+            g_autofree gchar *quoted = g_uri_escape_string(session_room,
+                                                           NULL, FALSE);
+
+            url = g_strdup_printf("/f/a/%s/steps?session=%s", escaped, quoted);
+        } else {
+            url = g_strdup_printf("/f/a/%s/steps", escaped);
+        }
         htmx_element_set_attribute(HTMX_ELEMENT(box), "hx-get", url);
         htmx_element_set_attribute(HTMX_ELEMENT(box), "hx-trigger",
                                    "sse:step");
@@ -971,7 +985,7 @@ unread_rule(void)
 
 static HtmxElement *
 transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
-           const gchar *peer)
+           const gchar *peer, const gchar *session_room)
 {
     g_autoptr(HtmxDiv) scroll = htmx_div_new();
     g_autoptr(HtmxDiv) inner = htmx_div_new();
@@ -997,7 +1011,13 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
          * With the peer, or the refresh would swap the operator's own
          * chat in over the peer conversation on the first fleet event.
          */
-        if (peer != NULL) {
+        if (session_room != NULL && session_room[0] != '\0') {
+            g_autofree gchar *quoted = g_uri_escape_string(session_room,
+                                                           NULL, FALSE);
+
+            url = g_strdup_printf("/f/a/%s/transcript?session=%s", escaped,
+                                  quoted);
+        } else if (peer != NULL) {
             g_autofree gchar *with = g_uri_escape_string(peer, NULL, FALSE);
 
             url = g_strdup_printf("/f/a/%s/transcript?with=%s", escaped,
@@ -1046,8 +1066,15 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
      * peer. The daemon resolves either from a member and a viewer, so
      * neither client has to know how a direct room is named.
      */
-    clawt_web_payload_set(payload, "room", peer != NULL ? peer : agent_id);
-    clawt_web_payload_set(payload, "as", peer != NULL ? agent_id : "user");
+    if (session_room != NULL && session_room[0] != '\0') {
+        clawt_web_payload_set(payload, "room", session_room);
+        clawt_web_payload_set(payload, "as", "user");
+    } else {
+        clawt_web_payload_set(payload, "room",
+                              peer != NULL ? peer : agent_id);
+        clawt_web_payload_set(payload, "as",
+                              peer != NULL ? agent_id : "user");
+    }
     clawt_web_payload_set_int(payload, "limit", 200);
 
     reply = clawt_web_app_call(app, "room.history",
@@ -1102,7 +1129,8 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
          * because the two stamps are in different units and because the
          * GTK client merges the same two lists.
          */
-        g_autoptr(GPtrArray) steps = fetch_steps(app, agent_id, peer, FALSE);
+        g_autoptr(GPtrArray) steps = fetch_steps(app, agent_id, peer, FALSE,
+                                                 session_room);
         g_autoptr(JsonNode) asked_reply = NULL;
         JsonArray *asked = NULL;
         guint s_at = 0;
@@ -1274,7 +1302,8 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
      * of the conversation rather than as a panel beside it.
      */
     {
-        g_autoptr(HtmxElement) live = turn_steps(app, agent_id, peer);
+        g_autoptr(HtmxElement) live = turn_steps(app, agent_id, peer,
+                                                 session_room);
 
         htmx_node_add_child(HTMX_NODE(inner), HTMX_NODE(live));
     }
@@ -1358,7 +1387,7 @@ members_include(JsonArray *members, const gchar *name)
 /* ── Slash commands ──────────────────────────────────────────────── */
 
 /*
- * The same nineteen the GTK composer answers, with the same names.
+ * The same twenty-one the GTK composer answers, with the same names.
  *
  * They are handled here rather than sent to the agent for the reason they
  * are there: /reset and /stop are things to do *to* an agent, and a chat
@@ -1391,8 +1420,9 @@ static const struct {
     { "/agents",  NULL,      "who is in the fleet" },
     { "/flow",    NULL,      "go to the conversations between agents" },
     { "/tasks",   NULL,      "go to the task board" },
-    { "/reset",   NULL,      "start the agent's AI session again, from nothing" },
+    { "/reset",   NULL,      "clear this conversation: one named session, or the agent's whole AI session" },
     { "/retry",   NULL,      "send your last message again" },
+    { "/session", "new|<name>", "open, rename or archive a named session" },
     { "/export",  "[org]",   "download the conversation: text, markdown or org" },
     { "/copy",    "[org]",   "show the conversation to copy: text, markdown or org" },
     { "/clear",   NULL,      "clear this transcript on screen only" },
@@ -1401,21 +1431,43 @@ static const struct {
 
 static HtmxElement *
 composer_for(ClawtWebApp *app, const gchar *base, const gchar *target,
-             gboolean busy, gboolean attachments, JsonArray *members)
+             gboolean busy, gboolean attachments, JsonArray *members,
+             const gchar *session_room)
 {
     g_autoptr(HtmxElement) foot = HTMX_ELEMENT(htmx_footer_new());
     g_autoptr(HtmxDiv) inner = htmx_div_new();
     g_autofree gchar *escaped = g_uri_escape_string(target, NULL, FALSE);
-    g_autofree gchar *action = g_strdup_printf("/%s/%s/send", base, escaped);
-    g_autofree gchar *draft_action = g_strdup_printf("/%s/%s/draft", base,
-                                                     escaped);
+    g_autofree gchar *action = NULL;
+    g_autofree gchar *draft_action = NULL;
     const gchar *agent_id = target;
-    g_autofree gchar *key = draft_key_for(app, agent_id);
+    gboolean named = session_room != NULL && session_room[0] != '\0';
+    g_autofree gchar *key = draft_key_for(app, named ? session_room
+                                                     : agent_id);
     g_autofree gchar *draft = clawt_draft_store_get(NULL, key);
-    g_autoptr(HtmxForm) form = clawt_web_form(action);
+    g_autoptr(HtmxForm) form = NULL;
     g_autoptr(HtmxDiv) pop = htmx_div_new();
     g_autoptr(HtmxDiv) pop_inner = htmx_div_new();
     g_autoptr(HtmxTextarea) area = htmx_textarea_new_with_name("body");
+
+    /*
+     * The named session rides on the action URL. The agent composer
+     * posts multipart, and a hidden field in that body is not a form
+     * value -- the query string is, for a send and for a slash command.
+     */
+    if (named) {
+        g_autofree gchar *quoted = g_uri_escape_string(session_room, NULL,
+                                                       FALSE);
+
+        action = g_strdup_printf("/%s/%s/send?session=%s", base, escaped,
+                                 quoted);
+        draft_action = g_strdup_printf("/%s/%s/draft?session=%s", base,
+                                       escaped, quoted);
+    } else {
+        action = g_strdup_printf("/%s/%s/send", base, escaped);
+        draft_action = g_strdup_printf("/%s/%s/draft", base, escaped);
+    }
+
+    form = clawt_web_form(action);
 
     htmx_element_add_class(foot, "composer");
     htmx_element_add_class(HTMX_ELEMENT(inner), "composer-inner");
@@ -1489,7 +1541,7 @@ composer_for(ClawtWebApp *app, const gchar *base, const gchar *target,
          * They are in the table above and reached this list from
          * nowhere: it was filled entirely from `skill.commands`, so what
          * somebody saw after typing `/` was their skills and not one of
-         * the twenty commands the composer actually answers -- no
+         * the twenty-one commands the composer actually answers -- no
          * `/help`, no `/stop`, no `/export` -- while the GTK list has
          * shown both all along.
          *
@@ -1840,7 +1892,7 @@ clawt_web_room_body(ClawtWebApp *app, const gchar *room_id)
         htmx_element_set_attribute(HTMX_ELEMENT(pill), "aria-label",
                                    "Jump to the newest message");
 
-        clawt_web_add(body, transcript(app, room_id, FALSE, NULL));
+        clawt_web_add(body, transcript(app, room_id, FALSE, NULL, NULL));
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pill));
         htmx_node_add_child(HTMX_NODE(main_el), HTMX_NODE(body));
     }
@@ -1866,17 +1918,205 @@ clawt_web_room_body(ClawtWebApp *app, const gchar *room_id)
          */
         clawt_web_add(main_el,
                       composer_for(app, "r", room_id, FALSE,
-                                   file_agent != NULL, members));
+                                   file_agent != NULL, members, NULL));
     }
 
     return g_steal_pointer(&main_el);
 }
 
+/*
+ * Named sessions for this agent.
+ *
+ * Always drawn when an agent is selected, including one with none yet:
+ * New session has to be reachable before the first one exists. The
+ * sentence on that control is the whole of what a new session does and
+ * does not keep to itself.
+ */
+static HtmxElement *
+session_switcher(ClawtWebApp *app, const gchar *agent_id,
+                 const gchar *session_room)
+{
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *sessions;
+    g_autoptr(HtmxDiv) bar = htmx_div_new();
+    g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL, FALSE);
+    g_autofree gchar *own = g_strdup_printf("/a/%s/chat", escaped);
+    g_autofree gchar *action = g_strdup_printf("/a/%s/session", escaped);
+    guint i;
+
+    clawt_web_payload_set(payload, "agent", agent_id);
+    reply = clawt_web_app_call(app, "session.list",
+                               clawt_web_payload_take(g_steal_pointer(&payload)));
+    sessions = clawt_web_member_array(clawt_web_root(reply), "sessions");
+
+    htmx_element_add_class(HTMX_ELEMENT(bar), "tabs");
+    htmx_element_add_class(HTMX_ELEMENT(bar), "session-switcher");
+
+    {
+        g_autoptr(HtmxA) link = htmx_a_new_with_href(own);
+
+        htmx_element_add_class(HTMX_ELEMENT(link), "tab");
+        htmx_node_set_text_content(HTMX_NODE(link), "Main");
+
+        if (session_room == NULL || session_room[0] == '\0')
+            htmx_element_set_attribute(HTMX_ELEMENT(link), "aria-current",
+                                       "page");
+
+        htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(link));
+    }
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+        const gchar *room = clawt_web_member(one, "room", "");
+        const gchar *name = clawt_web_member(one, "name", "session");
+        gint64 unread = clawt_web_member_int(one, "unread", 0);
+        g_autofree gchar *label = (unread > 0)
+            ? g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread)
+            : g_strdup(name);
+        g_autofree gchar *quoted = g_uri_escape_string(room, NULL, FALSE);
+        g_autofree gchar *href = g_strdup_printf("/a/%s/chat?session=%s",
+                                                 escaped, quoted);
+        g_autoptr(HtmxA) link = htmx_a_new_with_href(href);
+
+        htmx_element_add_class(HTMX_ELEMENT(link), "tab");
+        htmx_node_set_text_content(HTMX_NODE(link), label);
+
+        if (g_strcmp0(session_room, room) == 0)
+            htmx_element_set_attribute(HTMX_ELEMENT(link), "aria-current",
+                                       "page");
+
+        htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(link));
+    }
+
+    /*
+     * New session. The sentence is the dialog: what stays the agent's
+     * and what this conversation keeps for itself.
+     */
+    {
+        g_autoptr(HtmxForm) form = clawt_web_form(action);
+        g_autoptr(HtmxDiv) note = htmx_div_new();
+
+        htmx_element_add_class(HTMX_ELEMENT(form), "session-new");
+        htmx_node_add_child(HTMX_NODE(form),
+                            HTMX_NODE(htmx_input_new_hidden("op", "new")));
+        htmx_node_set_text_content(
+            HTMX_NODE(note),
+            "Persona, memories, skills and tasks are shared. This "
+            "session has its own history and CLI context.");
+        htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(note));
+        htmx_node_add_child(HTMX_NODE(form),
+                            HTMX_NODE(htmx_input_new_text("name")));
+
+        {
+            g_autoptr(HtmxButton) open = clawt_web_button("New session",
+                                                          "primary");
+
+            htmx_element_set_attribute(HTMX_ELEMENT(open), "type", "submit");
+            htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(open));
+        }
+
+        htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(form));
+    }
+
+    if (session_room != NULL && session_room[0] != '\0') {
+        g_auto(GStrv) parts = g_strsplit(session_room, ":", 3);
+        const gchar *sid = (parts != NULL && g_strv_length(parts) == 3)
+            ? parts[2] : NULL;
+        const gchar *name = "this session";
+        g_autoptr(HtmxForm) rename = clawt_web_form(action);
+        g_autoptr(HtmxForm) archive = clawt_web_form(action);
+        g_autoptr(HtmxForm) delete_form = clawt_web_form(action);
+
+        for (i = 0; sessions != NULL &&
+             i < json_array_get_length(sessions); i++) {
+            JsonObject *one = json_array_get_object_element(sessions, i);
+
+            if (g_strcmp0(clawt_web_member(one, "room", ""),
+                          session_room) == 0)
+                name = clawt_web_member(one, "name", name);
+        }
+
+        if (sid != NULL) {
+            htmx_node_add_child(HTMX_NODE(rename),
+                                HTMX_NODE(htmx_input_new_hidden("op",
+                                                                "rename")));
+            htmx_node_add_child(HTMX_NODE(rename),
+                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
+            htmx_node_add_child(HTMX_NODE(rename),
+                                HTMX_NODE(htmx_input_new_hidden("session",
+                                                                session_room)));
+            htmx_node_add_child(HTMX_NODE(rename),
+                                HTMX_NODE(htmx_input_new_text("name")));
+
+            {
+                g_autoptr(HtmxButton) button = clawt_web_button("Rename",
+                                                                NULL);
+
+                htmx_element_set_attribute(HTMX_ELEMENT(button), "type",
+                                           "submit");
+                htmx_node_add_child(HTMX_NODE(rename), HTMX_NODE(button));
+            }
+
+            htmx_node_add_child(HTMX_NODE(archive),
+                                HTMX_NODE(htmx_input_new_hidden("op",
+                                                                "archive")));
+            htmx_node_add_child(HTMX_NODE(archive),
+                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
+
+            {
+                g_autoptr(HtmxButton) button = clawt_web_button("Archive",
+                                                                NULL);
+
+                htmx_element_set_attribute(HTMX_ELEMENT(button), "type",
+                                           "submit");
+                htmx_node_add_child(HTMX_NODE(archive), HTMX_NODE(button));
+            }
+
+            htmx_node_add_child(
+                HTMX_NODE(delete_form),
+                HTMX_NODE(htmx_input_new_hidden("op", "delete")));
+            htmx_node_add_child(HTMX_NODE(delete_form),
+                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
+            htmx_node_add_child(
+                HTMX_NODE(delete_form),
+                HTMX_NODE(htmx_input_new_hidden("confirm", "true")));
+
+            {
+                g_autofree gchar *loss = g_strdup_printf(
+                    "Delete \"%s\"? The transcript and the libreclaw "
+                    "conversation cannot come back. Send again with "
+                    "confirm.",
+                    name);
+                g_autoptr(HtmxButton) button = clawt_web_button("Delete",
+                                                                "danger");
+
+                g_autoptr(HtmxDiv) note = htmx_div_new();
+
+                htmx_element_add_class(HTMX_ELEMENT(note), "session-delete");
+                htmx_node_set_text_content(HTMX_NODE(note), loss);
+                htmx_element_set_attribute(HTMX_ELEMENT(button), "type",
+                                           "submit");
+                htmx_node_add_child(HTMX_NODE(delete_form), HTMX_NODE(note));
+                htmx_node_add_child(HTMX_NODE(delete_form), HTMX_NODE(button));
+            }
+
+            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(rename));
+            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(archive));
+            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(delete_form));
+        }
+    }
+
+    return HTMX_ELEMENT(g_steal_pointer(&bar));
+}
+
 HtmxElement *
 clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
-                         gboolean cleared, const gchar *peer)
+                         gboolean cleared, const gchar *peer,
+                         const gchar *session_room)
 {
     g_autoptr(HtmxElement) main_el = HTMX_ELEMENT(htmx_main_new());
+    gboolean in_session = session_room != NULL && session_room[0] != '\0';
 
     htmx_element_add_class(main_el, "chat");
 
@@ -1898,15 +2138,24 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
      * away by the arrival that set it.
      */
     /*
-     * No switcher at all for an agent with no other conversations -- the
-     * function answers NULL then, and handing that on was a critical on
-     * every chat page.
+     * Named sessions first, including an agent that has none yet: New
+     * session has to be reachable before the first one exists. The peer
+     * switcher still answers NULL when there is nobody else, and handing
+     * that on was a critical on every chat page.
+     *
+     * A session room is not a peer. Passing it as the current peer keeps
+     * the Chat tab from claiming the page while a named session is open.
      */
     {
-        HtmxElement *switcher = conversation_switcher(app, agent_id, peer);
+        HtmxElement *peers;
 
-        if (switcher != NULL)
-            clawt_web_add(main_el, switcher);
+        clawt_web_add(main_el, session_switcher(app, agent_id, session_room));
+
+        peers = conversation_switcher(app, agent_id,
+                                      in_session ? session_room : peer);
+
+        if (peers != NULL)
+            clawt_web_add(main_el, peers);
     }
 
     {
@@ -1926,7 +2175,9 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
         htmx_element_set_attribute(HTMX_ELEMENT(pill), "aria-label",
                                    "Jump to the newest message");
 
-        clawt_web_add(body, transcript(app, agent_id, cleared, peer));
+        clawt_web_add(body, transcript(app, agent_id, cleared,
+                                       in_session ? NULL : peer,
+                                       session_room));
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pill));
         htmx_node_add_child(HTMX_NODE(main_el), HTMX_NODE(body));
     }
@@ -1937,7 +2188,7 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
      * open while the conversation updates.  Empty, and so hidden, until
      * somebody asks.
      */
-    if (peer != NULL) {
+    if (peer != NULL && !in_session) {
         g_autoptr(HtmxElement) panel = HTMX_ELEMENT(htmx_aside_new());
 
         htmx_element_set_id(panel, "exchange-panel");
@@ -1951,7 +2202,7 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
      * different one was on screen. Said rather than left blank -- an
      * absent composer reads as the page having failed to render.
      */
-    if (peer == NULL) {
+    if (peer == NULL || in_session) {
         /*
          * Whether it is mid-turn, so Stop is drawn only when there is
          * something to stop -- and only for a runtime that can be
@@ -1969,7 +2220,8 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
                                "interrupt") != NULL;
 
         clawt_web_add(main_el,
-                      composer_for(app, "a", agent_id, busy, TRUE, NULL));
+                      composer_for(app, "a", agent_id, busy, TRUE, NULL,
+                                   session_room));
     }
     else
         clawt_web_add(main_el, clawt_web_text(
@@ -1982,7 +2234,7 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
 HtmxElement *
 clawt_web_chat_body(ClawtWebApp *app, const gchar *agent_id)
 {
-    return clawt_web_chat_body_full(app, agent_id, FALSE, NULL);
+    return clawt_web_chat_body_full(app, agent_id, FALSE, NULL, NULL);
 }
 
 
@@ -2052,20 +2304,25 @@ format_from_word(const gchar *word)
  * reply here, so the web client's export is the same bytes the GTK
  * client's is. Two renderers would differ the first time either changed.
  */
+static gchar *session_sid_for(const gchar *room, const gchar *agent_id);
+
 static gchar *
 conversation_document(ClawtWebApp *app, const gchar *agent_id,
-                      ClawtExportFormat format, GError **error)
+                      const gchar *session_room, ClawtExportFormat format,
+                      GError **error)
 {
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GPtrArray) messages =
         g_ptr_array_new_with_free_func((GDestroyNotify)clawt_message_free);
+    g_autofree gchar *sid = session_sid_for(session_room, agent_id);
     JsonObject *root;
     JsonArray *list;
     const gchar *room;
     guint i;
 
-    clawt_web_payload_set(payload, "room", agent_id);
+    clawt_web_payload_set(payload, "room", sid != NULL ? session_room
+                                                       : agent_id);
     clawt_web_payload_set(payload, "as", "user");
     clawt_web_payload_set_int(payload, "limit", 1000);
 
@@ -2087,6 +2344,259 @@ conversation_document(ClawtWebApp *app, const gchar *agent_id,
     }
 
     return clawt_export_transcript(room, messages, format, error);
+}
+
+/*
+ * The session a composer post is about.
+ *
+ * The query string first: the agent composer posts multipart, and a
+ * hidden field in that body is not a form value. A urlencoded form, the
+ * session bar, still carries it as a field.
+ */
+static const gchar *
+posted_session(HtmxRequest *request)
+{
+    const gchar *session = htmx_request_get_query_param(request, "session");
+
+    if (session == NULL || session[0] == '\0')
+        session = clawt_web_form_value(request, "session");
+
+    if (session == NULL || session[0] == '\0')
+        return NULL;
+
+    return session;
+}
+
+/*
+ * session:<agent>:<sid>, and only for this agent.
+ *
+ * A query string is caller-controlled, so a room that is not one of
+ * this agent's sessions is not a send target.
+ *
+ * Returns: (transfer full) (nullable): the sid
+ */
+static gchar *
+session_sid_for(const gchar *room, const gchar *agent_id)
+{
+    g_auto(GStrv) parts = NULL;
+
+    if (room == NULL || agent_id == NULL)
+        return NULL;
+
+    parts = g_strsplit(room, ":", 3);
+
+    if (parts == NULL || g_strv_length(parts) != 3)
+        return NULL;
+
+    if (g_strcmp0(parts[0], "session") != 0 ||
+        g_strcmp0(parts[1], agent_id) != 0 ||
+        parts[2][0] == '\0' ||
+        strchr(parts[2], ':') != NULL)
+        return NULL;
+
+    return g_strdup(parts[2]);
+}
+
+/* Back to this agent's chat, on one session when there is one. */
+static HtmxResponse *
+chat_hx_redirect(const gchar *agent_id, const gchar *session_room)
+{
+    g_autofree gchar *escaped = g_uri_escape_string(agent_id != NULL
+                                                        ? agent_id : "",
+                                                    NULL, FALSE);
+    g_autofree gchar *url = NULL;
+    HtmxResponse *response;
+
+    if (session_room != NULL && session_room[0] != '\0') {
+        g_autofree gchar *quoted = g_uri_escape_string(session_room, NULL,
+                                                       FALSE);
+
+        url = g_strdup_printf("/a/%s/chat?session=%s", escaped, quoted);
+    } else {
+        url = g_strdup_printf("/a/%s/chat", escaped);
+    }
+
+    response = htmx_response_new();
+    htmx_response_set_status(response, 204);
+    htmx_response_add_header(response, "HX-Redirect", url);
+
+    return response;
+}
+
+/* The name on the row, or the sid when the row has none. */
+static gchar *
+session_name_for(ClawtWebApp *app, const gchar *agent_id, const gchar *sid)
+{
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *sessions;
+    guint i;
+
+    clawt_web_payload_set(payload, "agent", agent_id);
+    reply = clawt_web_app_call(app, "session.list",
+                               clawt_web_payload_take(
+                                   g_steal_pointer(&payload)));
+    sessions = clawt_web_member_array(clawt_web_root(reply), "sessions");
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+
+        if (g_strcmp0(clawt_web_member(one, "sid", ""), sid) == 0)
+            return g_strdup(clawt_web_member(one, "name", sid));
+    }
+
+    return g_strdup(sid);
+}
+
+/*
+ * One session.* call, then the chat it belongs on.
+ *
+ * session.new opens the room the daemon just made. The others stay on
+ * @stay_room, which is NULL once the session is gone.
+ */
+static HtmxResponse *
+session_call(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
+             const gchar *kind, const gchar *sid, const gchar *name,
+             gboolean confirm, const gchar *stay_room)
+{
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+
+    clawt_web_payload_set(payload, "agent", agent_id);
+    clawt_web_payload_set(payload, "sid", sid);
+    clawt_web_payload_set(payload, "name", name);
+
+    if (confirm)
+        clawt_web_payload_set(payload, "confirm", "true");
+
+    reply = clawt_web_app_call(app, kind,
+                               clawt_web_payload_take(
+                                   g_steal_pointer(&payload)));
+
+    if (reply == NULL)
+        return clawt_web_error_page(app, request, agent_id, CLAWT_PAGE_CHAT,
+                                    clawt_web_app_last_error(app));
+
+    if (g_strcmp0(kind, "session.new") == 0)
+        return chat_hx_redirect(agent_id,
+                                clawt_web_member(clawt_web_root(reply),
+                                                 "room", NULL));
+
+    return chat_hx_redirect(agent_id, stay_room);
+}
+
+/* /session, the same verbs the GTK composer answers. */
+static HtmxResponse *
+session_slash(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
+              const gchar *argument)
+{
+    g_autofree gchar *word = NULL;
+    g_autofree gchar *rest = NULL;
+    const gchar *session = posted_session(request);
+    g_autofree gchar *sid = session_sid_for(session, agent_id);
+
+    if (argument == NULL || g_strcmp0(argument, "list") == 0) {
+        g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+        g_autoptr(JsonNode) reply = NULL;
+        JsonArray *sessions;
+        GString *text;
+        guint i;
+
+        clawt_web_payload_set(payload, "agent", agent_id);
+        reply = clawt_web_app_call(app, "session.list",
+                                   clawt_web_payload_take(
+                                       g_steal_pointer(&payload)));
+
+        if (reply == NULL)
+            return clawt_web_error_page(app, request, agent_id,
+                                        CLAWT_PAGE_CHAT,
+                                        clawt_web_app_last_error(app));
+
+        sessions = clawt_web_member_array(clawt_web_root(reply), "sessions");
+        text = g_string_new("Named sessions:");
+
+        if (sessions == NULL || json_array_get_length(sessions) == 0)
+            g_string_append(text, " none. /session new opens one.");
+
+        for (i = 0; sessions != NULL &&
+             i < json_array_get_length(sessions); i++) {
+            JsonObject *one = json_array_get_object_element(sessions, i);
+
+            g_string_append_printf(
+                text, "\n%s (%" G_GINT64_FORMAT " unread) %s",
+                clawt_web_member(one, "name", "session"),
+                clawt_web_member_int(one, "unread", 0),
+                clawt_web_member(one, "sid", ""));
+        }
+
+        {
+            g_autofree gchar *note = g_string_free(text, FALSE);
+
+            return clawt_web_after_action(app, request, agent_id,
+                                          CLAWT_PAGE_CHAT, note);
+        }
+    }
+
+    {
+        const gchar *space = strchr(argument, ' ');
+
+        word = (space != NULL)
+            ? g_strndup(argument, (gsize)(space - argument))
+            : g_strdup(argument);
+
+        if (space != NULL) {
+            rest = g_strdup(space + 1);
+            g_strstrip(rest);
+
+            if (rest[0] == '\0')
+                g_clear_pointer(&rest, g_free);
+        }
+    }
+
+    if (g_strcmp0(word, "new") == 0)
+        return session_call(app, request, agent_id, "session.new", NULL,
+                            rest, FALSE, NULL);
+
+    if (sid == NULL && (g_strcmp0(word, "rename") == 0 ||
+                        g_strcmp0(word, "archive") == 0 ||
+                        g_strcmp0(word, "delete") == 0))
+        return clawt_web_error_page(app, request, agent_id, CLAWT_PAGE_CHAT,
+                                    "Open a named session first.");
+
+    if (g_strcmp0(word, "rename") == 0) {
+        if (rest == NULL)
+            return clawt_web_error_page(app, request, agent_id,
+                                        CLAWT_PAGE_CHAT,
+                                        "Type /session rename <name>.");
+
+        return session_call(app, request, agent_id, "session.rename", sid,
+                            rest, FALSE, session);
+    }
+
+    if (g_strcmp0(word, "archive") == 0)
+        return session_call(app, request, agent_id, "session.archive", sid,
+                            NULL, FALSE, NULL);
+
+    if (g_strcmp0(word, "delete") == 0) {
+        g_autofree gchar *name = session_name_for(app, agent_id, sid);
+
+        if (g_strcmp0(rest, "confirm") != 0) {
+            g_autofree gchar *loss = g_strdup_printf(
+                "Delete \"%s\"? The transcript and the libreclaw "
+                "conversation cannot come back. Send again with confirm.",
+                name);
+
+            return clawt_web_error_page(app, request, agent_id,
+                                        CLAWT_PAGE_CHAT, loss);
+        }
+
+        return session_call(app, request, agent_id, "session.delete", sid,
+                            NULL, TRUE, NULL);
+    }
+
+    return clawt_web_error_page(
+        app, request, agent_id, CLAWT_PAGE_CHAT,
+        "/session new|<name>, rename <name>, archive, delete");
 }
 
 static HtmxResponse *
@@ -2254,9 +2764,43 @@ run_command(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
     if (g_strcmp0(verb, "/interrupt") == 0)
         return clawt_web_chat_interrupt(app, request, agent_id);
 
-    if (g_strcmp0(verb, "/reset") == 0)
+    if (g_strcmp0(verb, "/reset") == 0) {
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+
+        /*
+         * A named session drops that one libreclaw conversation. The
+         * main room keeps today's agent.reset, which clears every one.
+         */
+        if (sid != NULL) {
+            g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+            g_autoptr(JsonNode) reply = NULL;
+            g_autofree gchar *name = session_name_for(app, agent_id, sid);
+            g_autofree gchar *note = NULL;
+
+            clawt_web_payload_set(payload, "agent", agent_id);
+            clawt_web_payload_set(payload, "sid", sid);
+            reply = clawt_web_app_call(app, "session.reset",
+                                       clawt_web_payload_take(
+                                           g_steal_pointer(&payload)));
+
+            if (reply == NULL)
+                return clawt_web_error_page(app, request, agent_id,
+                                            CLAWT_PAGE_CHAT,
+                                            clawt_web_app_last_error(app));
+
+            note = g_strdup_printf(
+                "Session \"%s\" reset. The main conversation was not "
+                "cleared.",
+                name);
+
+            return clawt_web_after_action(app, request, agent_id,
+                                          CLAWT_PAGE_CHAT, note);
+        }
+
         return simple_agent_action(app, request, agent_id, "agent.reset",
                                    "Session cleared.");
+    }
 
     /* ── Going somewhere ── */
 
@@ -2287,7 +2831,19 @@ run_command(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
     if (g_strcmp0(verb, "/compose") == 0) {
         g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL,
                                                         FALSE);
-        g_autofree gchar *url = g_strdup_printf("/a/%s/compose", escaped);
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+        g_autofree gchar *url = NULL;
+
+        if (sid != NULL) {
+            g_autofree gchar *quoted = g_uri_escape_string(session, NULL,
+                                                           FALSE);
+
+            url = g_strdup_printf("/a/%s/compose?session=%s", escaped,
+                                  quoted);
+        } else {
+            url = g_strdup_printf("/a/%s/compose", escaped);
+        }
 
         return clawt_web_redirect(request, url);
     }
@@ -2306,10 +2862,24 @@ run_command(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
     if (g_strcmp0(verb, "/export") == 0 || g_strcmp0(verb, "/copy") == 0) {
         g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL,
                                                         FALSE);
-        g_autofree gchar *url = g_strdup_printf(
-            "/a/%s/%s?format=%s", escaped,
-            g_strcmp0(verb, "/export") == 0 ? "export" : "copy",
-            argument != NULL ? argument : "markdown");
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+        g_autofree gchar *url = NULL;
+
+        if (sid != NULL) {
+            g_autofree gchar *quoted = g_uri_escape_string(session, NULL,
+                                                           FALSE);
+
+            url = g_strdup_printf(
+                "/a/%s/%s?format=%s&session=%s", escaped,
+                g_strcmp0(verb, "/export") == 0 ? "export" : "copy",
+                argument != NULL ? argument : "markdown", quoted);
+        } else {
+            url = g_strdup_printf(
+                "/a/%s/%s?format=%s", escaped,
+                g_strcmp0(verb, "/export") == 0 ? "export" : "copy",
+                argument != NULL ? argument : "markdown");
+        }
 
         return clawt_web_redirect(request, url);
     }
@@ -2317,8 +2887,19 @@ run_command(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
     if (g_strcmp0(verb, "/clear") == 0) {
         g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL,
                                                         FALSE);
-        g_autofree gchar *url = g_strdup_printf("/a/%s/chat?clear=1",
-                                                escaped);
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+        g_autofree gchar *url = NULL;
+
+        if (sid != NULL) {
+            g_autofree gchar *quoted = g_uri_escape_string(session, NULL,
+                                                           FALSE);
+
+            url = g_strdup_printf("/a/%s/chat?clear=1&session=%s", escaped,
+                                  quoted);
+        } else {
+            url = g_strdup_printf("/a/%s/chat?clear=1", escaped);
+        }
 
         /*
          * On screen only, exactly as in the GTK client. Nothing is sent
@@ -2336,7 +2917,13 @@ run_command(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
         g_autofree gchar *last = NULL;
         guint i;
 
-        clawt_web_payload_set(payload, "room", agent_id);
+        {
+            const gchar *session = posted_session(request);
+            g_autofree gchar *sid = session_sid_for(session, agent_id);
+
+            clawt_web_payload_set(payload, "room",
+                                  sid != NULL ? session : agent_id);
+        }
         clawt_web_payload_set(payload, "as", "user");
         clawt_web_payload_set_int(payload, "limit", 100);
 
@@ -2378,6 +2965,9 @@ run_command(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
      * an unknown name comes back from it as an error naming the command
      * rather than as a message to the agent.
      */
+    if (g_strcmp0(verb, "/session") == 0)
+        return session_slash(app, request, agent_id, argument);
+
     return clawt_web_run_skill_command(app, request, agent_id, verb + 1,
                                        argument);
 }
@@ -2402,7 +2992,8 @@ on_export(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *document = NULL;
     HtmxResponse *response;
 
-    document = conversation_document(app, agent_id, format, &error);
+    document = conversation_document(app, agent_id, posted_session(request),
+                                    format, &error);
 
     if (document == NULL)
         return clawt_web_error_page(app, request, agent_id,
@@ -2451,7 +3042,8 @@ on_copy(HtmxRequest *request, GHashTable *params, gpointer user_data)
     HtmxElement *body;
     g_autofree gchar *html = NULL;
 
-    document = conversation_document(app, agent_id, format, &error);
+    document = conversation_document(app, agent_id, posted_session(request),
+                                    format, &error);
 
     if (document == NULL)
         return clawt_web_error_page(app, request, agent_id,
@@ -2532,7 +3124,12 @@ on_compose(HtmxRequest *request, GHashTable *params, gpointer user_data)
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL, FALSE);
-    g_autofree gchar *action = g_strdup_printf("/a/%s/send", escaped);
+    const gchar *session = htmx_request_get_query_param(request, "session");
+    g_autofree gchar *quoted = (session != NULL && session[0] != '\0')
+        ? g_uri_escape_string(session, NULL, FALSE) : NULL;
+    g_autofree gchar *action = (quoted != NULL)
+        ? g_strdup_printf("/a/%s/send?session=%s", escaped, quoted)
+        : g_strdup_printf("/a/%s/send", escaped);
     g_autoptr(HtmxElement) view = HTMX_ELEMENT(htmx_main_new());
     g_autoptr(HtmxDiv) pad = htmx_div_new();
     g_autoptr(HtmxDiv) card = clawt_web_card("Compose", NULL);
@@ -2548,8 +3145,9 @@ on_compose(HtmxRequest *request, GHashTable *params, gpointer user_data)
     {
         g_autoptr(HtmxDiv) row = htmx_div_new();
         g_autoptr(HtmxButton) send = clawt_web_button("Send", "primary");
-        g_autofree gchar *back = clawt_web_agent_url(agent_id,
-                                                     CLAWT_PAGE_CHAT);
+        g_autofree gchar *back = (quoted != NULL)
+            ? g_strdup_printf("/a/%s/chat?session=%s", escaped, quoted)
+            : clawt_web_agent_url(agent_id, CLAWT_PAGE_CHAT);
         g_autoptr(HtmxA) cancel = htmx_a_new_with_href(back);
 
         htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
@@ -2581,7 +3179,13 @@ clawt_web_send_message(ClawtWebApp *app, HtmxRequest *request,
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
 
-    clawt_web_payload_set(payload, "target", agent_id);
+    {
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+
+        clawt_web_payload_set(payload, "target",
+                              sid != NULL ? session : agent_id);
+    }
     clawt_web_payload_set(payload, "body", body);
     clawt_web_payload_set(payload, "from", "user");
 
@@ -2594,7 +3198,10 @@ clawt_web_send_message(ClawtWebApp *app, HtmxRequest *request,
                                     clawt_web_app_last_error(app));
 
     {
-        g_autofree gchar *key = draft_key_for(app, agent_id);
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+        g_autofree gchar *key = draft_key_for(app, sid != NULL ? session
+                                                               : agent_id);
 
         clawt_draft_store_set(NULL, key, NULL, NULL);
     }
@@ -2869,7 +3476,8 @@ on_transcript_fragment(HtmxRequest *request, GHashTable *params,
      */
     clawt_web_app_set_viewing(app, agent_id);
 
-    fragment = transcript(app, agent_id, FALSE, peer);
+    fragment = transcript(app, agent_id, FALSE, peer,
+                          htmx_request_get_query_param(request, "session"));
 
     return clawt_web_fragment_response(fragment);
 }
@@ -2889,9 +3497,8 @@ on_steps_fragment(HtmxRequest *request, GHashTable *params,
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     g_autoptr(HtmxElement) fragment = NULL;
 
-    (void)request;
-
-    fragment = turn_steps(app, agent_id, NULL);
+    fragment = turn_steps(app, agent_id, NULL,
+                          htmx_request_get_query_param(request, "session"));
 
     return clawt_web_fragment_response(fragment);
 }
@@ -3242,7 +3849,10 @@ on_draft(HtmxRequest *request, GHashTable *params, gpointer user_data)
     HtmxResponse *response;
 
     if (agent_id != NULL) {
-        key = draft_key_for(app, agent_id);
+        const gchar *session = posted_session(request);
+        g_autofree gchar *sid = session_sid_for(session, agent_id);
+
+        key = draft_key_for(app, sid != NULL ? session : agent_id);
         clawt_draft_store_set(NULL, key, body, NULL);
     }
 
@@ -3495,10 +4105,51 @@ on_manifest(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return clawt_web_manifest_response();
 }
 
+/*
+ * The session bar. urlencoded, so the fields are form values, unlike
+ * the multipart composer.
+ */
+static HtmxResponse *
+on_session(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *agent_id = clawt_web_param(params, "id");
+    const gchar *op = clawt_web_form_value(request, "op");
+    const gchar *sid = clawt_web_form_value(request, "sid");
+    const gchar *name = clawt_web_form_value(request, "name");
+    const gchar *session = clawt_web_form_value(request, "session");
+    const gchar *kind = NULL;
+    gboolean confirm = FALSE;
+
+    if (sid != NULL && sid[0] == '\0')
+        sid = NULL;
+
+    if (name != NULL && name[0] == '\0')
+        name = NULL;
+
+    if (g_strcmp0(op, "new") == 0)
+        kind = "session.new";
+    else if (g_strcmp0(op, "rename") == 0)
+        kind = "session.rename";
+    else if (g_strcmp0(op, "archive") == 0)
+        kind = "session.archive";
+    else if (g_strcmp0(op, "delete") == 0) {
+        kind = "session.delete";
+        confirm = TRUE;
+    } else {
+        return clawt_web_error_page(app, request, agent_id, CLAWT_PAGE_CHAT,
+                                    "which session action?");
+    }
+
+    return session_call(app, request, agent_id, kind, sid, name, confirm,
+                        g_strcmp0(op, "rename") == 0 ? session : NULL);
+}
+
 void
 clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
 {
     htmx_router_post(router, "/a/:id/send", on_send, app);
+    htmx_router_post(router, "/a/:id/session", on_session, app);
     htmx_router_post(router, "/r/:id/send", on_room_send, app);
     htmx_router_post(router, "/r/:id/draft", on_room_draft, app);
     htmx_router_post(router, "/a/:id/draft", on_draft, app);

@@ -22,6 +22,7 @@
 #include <string.h>
 
 static void         on_send(GtkWidget *widget, gpointer user_data);
+static void         session_show(ClawtWindow *self, JsonObject *row);
 
 /* ── Chat ────────────────────────────────────────────────────────── */
 
@@ -4035,6 +4036,7 @@ static const SlashCommand slash_commands[] = {
     { "/tasks",   NULL,      "go to the task board" },
     { "/reset",   NULL,      "start the agent's AI session again, from nothing" },
     { "/retry",   NULL,      "send your last message again" },
+    { "/session", "new|<name>", "open, rename or archive a named session" },
     { "/export",  "[org]",   "save the conversation: text, markdown or org" },
     { "/copy",    "[org]",   "copy the conversation: text, markdown or org" },
     { "/clear",   NULL,      "clear this transcript on screen only" },
@@ -4502,24 +4504,171 @@ run_slash_command(ClawtWindow *self, const gchar *text, gchar **expanded)
     }
 
     if (g_strcmp0(name, "/reset") == 0) {
-        g_autoptr(JsonNode) reply = clawt_window_request(
-            self, "agent.reset",
-            clawt_build_payload("agent", self->selected_agent, NULL));
+        /*
+         * A named session drops that session's libreclaw conversation
+         * and leaves every other one, including the main room, alone.
+         * The main room keeps today's full wipe.
+         */
+        if (self->selected_session_sid != NULL) {
+            g_autofree gchar *said = g_strdup_printf(
+                "Session \"%s\" reset. The main conversation was not "
+                "cleared.",
+                self->selected_session_name != NULL
+                    ? self->selected_session_name : self->selected_session_sid);
+            g_autoptr(JsonNode) reply = clawt_window_request(
+                self, "session.reset",
+                clawt_build_payload("agent", self->selected_agent,
+                                    "sid", self->selected_session_sid, NULL));
 
-        if (reply != NULL) {
-            JsonObject *result = clawt_payload_of(reply);
-            g_autofree gchar *message = g_strdup_printf(
-                "Session reset: %" G_GINT64_FORMAT " stored session%s "
-                "cleared%s. The next thing you say starts a new one.",
-                clawt_json_int(result, "sessions_cleared", 0),
-                clawt_json_int(result, "sessions_cleared", 0) == 1 ? "" : "s",
-                clawt_json_int(result, "restarted", 0) ? " and the agent "
-                                                          "restarted" : "");
+            if (reply != NULL)
+                append_local(self, said);
 
-            append_local(self, message);
+            return TRUE;
+        }
+
+        {
+            g_autoptr(JsonNode) reply = clawt_window_request(
+                self, "agent.reset",
+                clawt_build_payload("agent", self->selected_agent, NULL));
+
+            if (reply != NULL) {
+                JsonObject *result = clawt_payload_of(reply);
+                g_autofree gchar *message = g_strdup_printf(
+                    "Session reset: %" G_GINT64_FORMAT " stored session%s "
+                    "cleared%s. The next thing you say starts a new one.",
+                    clawt_json_int(result, "sessions_cleared", 0),
+                    clawt_json_int(result, "sessions_cleared", 0) == 1 ? "" : "s",
+                    clawt_json_int(result, "restarted", 0) ? " and the agent "
+                                                              "restarted" : "");
+
+                append_local(self, message);
+            }
         }
 
         clawt_gtk_refresh_agents(self);
+        return TRUE;
+    }
+
+    if (g_strcmp0(name, "/session") == 0) {
+        g_auto(GStrv) words = g_strsplit(rest != NULL ? rest : "", " ", 2);
+        const gchar *verb = (words[0] != NULL) ? words[0] : "";
+        const gchar *arg = (words[1] != NULL && words[1][0] != '\0')
+            ? words[1] : NULL;
+
+        /*
+         * Bare /session lists. new opens one (the dialog carries the
+         * sentence about what is shared). rename, archive and delete
+         * act on the session on screen.
+         */
+        if (*verb == '\0') {
+            g_autoptr(JsonNode) reply = clawt_window_request(
+                self, "session.list",
+                clawt_build_payload("agent", self->selected_agent, NULL));
+            g_autoptr(GString) out = g_string_new(NULL);
+            JsonArray *sessions;
+            guint j;
+
+            if (reply == NULL)
+                return TRUE;
+
+            sessions = json_object_get_array_member(clawt_payload_of(reply),
+                                                    "sessions");
+            g_string_append(out, "Named sessions:\n");
+
+            for (j = 0; sessions != NULL &&
+                 j < json_array_get_length(sessions); j++) {
+                JsonObject *one = json_array_get_object_element(sessions, j);
+
+                g_string_append_printf(
+                    out, "%s%s  %s  unread %" G_GINT64_FORMAT "\n",
+                    g_strcmp0(clawt_json_string(one, "sid", ""),
+                              self->selected_session_sid) == 0 ? "* " : "  ",
+                    clawt_json_string(one, "sid", "?"),
+                    clawt_json_string(one, "name", "?"),
+                    clawt_json_int(one, "unread", 0));
+            }
+
+            if (sessions == NULL || json_array_get_length(sessions) == 0)
+                g_string_append(out, "  (none open)\n");
+
+            append_local(self, out->str);
+            return TRUE;
+        }
+
+        if (g_strcmp0(verb, "new") == 0) {
+            if (arg == NULL) {
+                clawt_gtk_on_session_new(NULL, NULL, self);
+                return TRUE;
+            }
+
+            append_local(self,
+                "Persona, memories, skills and tasks are shared. This "
+                "session has its own history and CLI context.");
+
+            {
+                g_autoptr(JsonNode) reply = clawt_window_request(
+                    self, "session.new",
+                    clawt_build_payload("agent", self->selected_agent,
+                                        "name", arg, NULL));
+
+                if (reply != NULL)
+                    session_show(self, clawt_payload_of(reply));
+            }
+
+            return TRUE;
+        }
+
+        if (self->selected_session_sid == NULL) {
+            append_local(self, "Open a named session first.");
+            return TRUE;
+        }
+
+        if (g_strcmp0(verb, "rename") == 0) {
+            if (arg == NULL) {
+                clawt_gtk_on_session_rename(NULL, NULL, self);
+                return TRUE;
+            }
+
+            if (clawt_window_request(
+                    self, "session.rename",
+                    clawt_build_payload("agent", self->selected_agent,
+                                        "sid", self->selected_session_sid,
+                                        "name", arg, NULL)) != NULL) {
+                g_free(self->selected_session_name);
+                self->selected_session_name = g_strdup(arg);
+                clawt_gtk_fill_conversation_menu(self);
+            }
+
+            return TRUE;
+        }
+
+        if (g_strcmp0(verb, "archive") == 0) {
+            clawt_gtk_on_session_archive(NULL, NULL, self);
+            return TRUE;
+        }
+
+        if (g_strcmp0(verb, "delete") == 0) {
+            if (arg != NULL && g_strcmp0(arg, "confirm") == 0) {
+                if (clawt_window_request(
+                        self, "session.delete",
+                        clawt_build_payload(
+                            "agent", self->selected_agent,
+                            "sid", self->selected_session_sid,
+                            "confirm", "true", NULL)) != NULL) {
+                    clawt_gtk_clear_session(self);
+                    clawt_gtk_load_history(self);
+                    clawt_gtk_fill_conversation_menu(self);
+                }
+
+                return TRUE;
+            }
+
+            clawt_gtk_on_session_delete(NULL, NULL, self);
+            return TRUE;
+        }
+
+        append_local(self, "Usage: /session [new [name]|rename <name>|"
+                           "archive|delete]");
         return TRUE;
     }
 
@@ -4531,8 +4680,11 @@ run_slash_command(ClawtWindow *self, const gchar *text, gchar **expanded)
 
         reply = clawt_window_request(
             self, "room.history",
-            clawt_build_payload("room", self->selected_agent, "as", "user",
-                                NULL));
+            clawt_build_payload(
+                "room",
+                self->selected_session != NULL
+                    ? self->selected_session : self->selected_agent,
+                "as", "user", NULL));
 
         if (reply == NULL)
             return TRUE;
@@ -5135,7 +5287,8 @@ clawt_gtk_load_history(ClawtWindow *self)
      * transcript and returned without ever asking for its history.  A
      * blank pane, no request, and nothing logged.
      */
-    if (self->selected_agent == NULL && self->selected_room_entry == NULL) {
+    if (self->selected_agent == NULL && self->selected_room_entry == NULL &&
+        self->selected_session == NULL) {
         clawt_gtk_reset_transcript(self);
         clawt_gtk_set_activity(self, NULL);
         g_clear_pointer(&self->selected_room, g_free);
@@ -5166,21 +5319,29 @@ clawt_gtk_load_history(ClawtWindow *self)
      * neither client has to know how a direct room is named.
      */
     self->history_inflight++;
-    reply = clawt_window_request(
-        self, "room.history",
-        (self->selected_room_entry != NULL)
+    {
         /*
-         * A group is named directly, because it is a room rather than
-         * somebody's conversation -- there is no counterparty to
-         * resolve it from.
+         * A group is named directly. A named session is its own room,
+         * and the operator is in it, so the viewer is "user". A peer
+         * conversation is read as the agent. The main dm is resolved
+         * from the agent id.
          */
-        ? clawt_build_payload("room", self->selected_room_entry,
-                              "as", "user", NULL)
-        : (self->selected_conversation != NULL)
-        ? clawt_build_payload("room", self->selected_conversation,
-                              "as", self->selected_agent, NULL)
-        : clawt_build_payload("room", self->selected_agent, "as", "user",
-                              NULL));
+        const gchar *room = self->selected_agent;
+        const gchar *as = "user";
+
+        if (self->selected_room_entry != NULL)
+            room = self->selected_room_entry;
+        else if (self->selected_session != NULL)
+            room = self->selected_session;
+        else if (self->selected_conversation != NULL) {
+            room = self->selected_conversation;
+            as = self->selected_agent;
+        }
+
+        reply = clawt_window_request(
+            self, "room.history",
+            clawt_build_payload("room", room, "as", as, NULL));
+    }
     self->history_inflight--;
 
     if (generation != self->history_generation)
@@ -5387,8 +5548,9 @@ on_send(GtkWidget *widget, gpointer user_data)
 
     (void)widget;
 
-    /* A room is somewhere to send to, exactly as an agent is. */
-    if (self->selected_agent == NULL && self->selected_room_entry == NULL)
+    /* A room, or a named session, is somewhere to send to. */
+    if (self->selected_agent == NULL && self->selected_room_entry == NULL &&
+        self->selected_session == NULL)
         return;
 
     body = clawt_gtk_entry_text(self);
@@ -5422,17 +5584,20 @@ on_send(GtkWidget *widget, gpointer user_data)
     full = body_with_attachments(self, body);
 
     /*
-     * The room when one is selected, the agent otherwise.  msg.send
-     * resolves either: a room id names the room, an agent id names the
-     * direct conversation with it.
+     * The room when one is selected, the named session's room next, the
+     * agent otherwise. msg.send resolves either: a room id names the
+     * room, an agent id names the direct conversation with it.
      */
     reply = clawt_window_request(
         self, "msg.send",
-        clawt_build_payload("target",
-                            (self->selected_room_entry != NULL)
-                                ? self->selected_room_entry
-                                : self->selected_agent,
-                            "body", full, "from", "user", NULL));
+        clawt_build_payload(
+            "target",
+            (self->selected_room_entry != NULL)
+                ? self->selected_room_entry
+                : (self->selected_session != NULL)
+                    ? self->selected_session
+                    : self->selected_agent,
+            "body", full, "from", "user", NULL));
 
     if (reply == NULL)
         return;
@@ -5519,6 +5684,374 @@ on_send(GtkWidget *widget, gpointer user_data)
  * room is created the first time two agents speak; an agent that has
  * never delegated has one conversation and no switcher at all.
  */
+/* The shared-persona sentence every New Session surface says. */
+#define SESSION_SHARED_SENTENCE \
+    "Persona, memories, skills and tasks are shared. This session has " \
+    "its own history and CLI context."
+
+void
+clawt_gtk_clear_session(ClawtWindow *self)
+{
+    g_clear_pointer(&self->selected_session, g_free);
+    g_clear_pointer(&self->selected_session_sid, g_free);
+    g_clear_pointer(&self->selected_session_name, g_free);
+}
+
+/*
+ * Open @row, which is either a session.list element or the session.new
+ * reply. Both carry sid, room and name.
+ */
+static void
+session_show(ClawtWindow *self, JsonObject *row)
+{
+    if (row == NULL)
+        return;
+
+    g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
+
+    self->selected_session = g_strdup(clawt_json_string(row, "room", NULL));
+    self->selected_session_sid = g_strdup(clawt_json_string(row, "sid", NULL));
+    self->selected_session_name = g_strdup(clawt_json_string(row, "name",
+                                                            NULL));
+
+    clawt_gtk_load_history(self);
+    clawt_gtk_fill_conversation_menu(self);
+}
+
+static void
+on_new_session_response(AdwAlertDialog *dialog, const gchar *response,
+                        gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    GtkWidget *entry = g_object_get_data(G_OBJECT(dialog), "name-entry");
+    const gchar *typed = gtk_editable_get_text(GTK_EDITABLE(entry));
+    g_autoptr(JsonNode) reply = NULL;
+
+    if (g_strcmp0(response, "open") != 0)
+        return;
+
+    if (typed != NULL && typed[0] == '\0')
+        typed = NULL;
+
+    reply = clawt_window_request(
+        self, "session.new",
+        clawt_build_payload("agent", self->selected_agent, "name", typed,
+                            NULL));
+
+    if (reply != NULL)
+        session_show(self, clawt_payload_of(reply));
+}
+
+void
+clawt_gtk_on_session_new(GSimpleAction *action, GVariant *parameter,
+                         gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    AdwDialog *dialog;
+    GtkWidget *entry;
+
+    (void)action;
+    (void)parameter;
+
+    if (self->selected_agent == NULL)
+        return;
+
+    dialog = adw_alert_dialog_new("New session", SESSION_SHARED_SENTENCE);
+    entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Name (optional)");
+    adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), entry);
+    adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
+                                   "cancel", "Cancel", "open", "Open", NULL);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "open",
+                                             ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "open");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    g_object_set_data(G_OBJECT(dialog), "name-entry", entry);
+    g_signal_connect(dialog, "response", G_CALLBACK(on_new_session_response),
+                     self);
+    adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+static void
+on_rename_session_response(AdwAlertDialog *dialog, const gchar *response,
+                           gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    GtkWidget *entry = g_object_get_data(G_OBJECT(dialog), "name-entry");
+    const gchar *typed = gtk_editable_get_text(GTK_EDITABLE(entry));
+
+    if (g_strcmp0(response, "rename") != 0)
+        return;
+
+    if (typed == NULL || typed[0] == '\0' ||
+        self->selected_session_sid == NULL)
+        return;
+
+    if (clawt_window_request(
+            self, "session.rename",
+            clawt_build_payload("agent", self->selected_agent,
+                                "sid", self->selected_session_sid,
+                                "name", typed, NULL)) == NULL)
+        return;
+
+    g_free(self->selected_session_name);
+    self->selected_session_name = g_strdup(typed);
+    clawt_gtk_fill_conversation_menu(self);
+}
+
+void
+clawt_gtk_on_session_rename(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    AdwDialog *dialog;
+    GtkWidget *entry;
+
+    (void)action;
+    (void)parameter;
+
+    if (self->selected_session_sid == NULL)
+        return;
+
+    dialog = adw_alert_dialog_new("Rename session", NULL);
+    entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry),
+                          self->selected_session_name != NULL
+                              ? self->selected_session_name : "");
+    adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), entry);
+    adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
+                                   "cancel", "Cancel", "rename", "Rename",
+                                   NULL);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "rename");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    g_object_set_data(G_OBJECT(dialog), "name-entry", entry);
+    g_signal_connect(dialog, "response",
+                     G_CALLBACK(on_rename_session_response), self);
+    adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+void
+clawt_gtk_on_session_archive(GSimpleAction *action, GVariant *parameter,
+                             gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    (void)action;
+    (void)parameter;
+
+    if (self->selected_session_sid == NULL)
+        return;
+
+    if (clawt_window_request(
+            self, "session.archive",
+            clawt_build_payload("agent", self->selected_agent,
+                                "sid", self->selected_session_sid, NULL))
+        == NULL)
+        return;
+
+    clawt_gtk_clear_session(self);
+    clawt_gtk_load_history(self);
+    clawt_gtk_fill_conversation_menu(self);
+}
+
+typedef struct {
+    ClawtWindow *window;
+    gchar       *agent;
+    gchar       *sid;
+} SessionDelete;
+
+static void
+session_delete_free(gpointer data, GClosure *closure)
+{
+    SessionDelete *job = data;
+
+    (void)closure;
+
+    g_free(job->agent);
+    g_free(job->sid);
+    g_free(job);
+}
+
+static void
+on_delete_session_response(AdwAlertDialog *dialog, const gchar *response,
+                           gpointer user_data)
+{
+    SessionDelete *job = user_data;
+
+    (void)dialog;
+
+    if (g_strcmp0(response, "delete") != 0)
+        return;
+
+    if (clawt_window_request(
+            job->window, "session.delete",
+            clawt_build_payload("agent", job->agent, "sid", job->sid,
+                                "confirm", "true", NULL)) == NULL)
+        return;
+
+    if (g_strcmp0(job->window->selected_session_sid, job->sid) == 0)
+        clawt_gtk_clear_session(job->window);
+
+    clawt_gtk_load_history(job->window);
+    clawt_gtk_fill_conversation_menu(job->window);
+}
+
+void
+clawt_gtk_on_session_delete(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    AdwDialog *dialog;
+    g_autofree gchar *body = NULL;
+    SessionDelete *job;
+
+    (void)action;
+    (void)parameter;
+
+    if (self->selected_session_sid == NULL)
+        return;
+
+    body = g_strdup_printf(
+        "Delete \"%s\"? The transcript and the libreclaw conversation "
+        "cannot come back. Send again with confirm.",
+        self->selected_session_name != NULL
+            ? self->selected_session_name : self->selected_session_sid);
+
+    dialog = adw_alert_dialog_new("Delete this session?", body);
+    adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
+                                   "cancel", "Cancel", "delete", "Delete",
+                                   NULL);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog),
+                                             "delete",
+                                             ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+
+    job = g_new0(SessionDelete, 1);
+    job->window = self;
+    job->agent = g_strdup(self->selected_agent);
+    job->sid = g_strdup(self->selected_session_sid);
+    g_signal_connect_data(dialog, "response",
+                          G_CALLBACK(on_delete_session_response), job,
+                          session_delete_free, 0);
+    adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+void
+clawt_gtk_on_session_chosen(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    const gchar *sid = g_variant_get_string(parameter, NULL);
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *sessions;
+    guint i;
+
+    g_simple_action_set_state(action, g_variant_new_string(sid));
+
+    if (sid == NULL || *sid == '\0') {
+        g_clear_pointer(&self->selected_conversation, g_free);
+        clawt_gtk_clear_session(self);
+        clawt_gtk_load_history(self);
+        clawt_gtk_fill_conversation_menu(self);
+        return;
+    }
+
+    reply = clawt_window_request(
+        self, "session.list",
+        clawt_build_payload("agent", self->selected_agent, NULL));
+    sessions = (reply != NULL)
+        ? json_object_get_array_member(clawt_payload_of(reply), "sessions")
+        : NULL;
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+
+        if (g_strcmp0(clawt_json_string(one, "sid", ""), sid) == 0) {
+            session_show(self, one);
+            return;
+        }
+    }
+}
+
+void
+clawt_gtk_fill_session_menu(ClawtWindow *self)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *sessions;
+    GAction *action;
+    guint i;
+
+    if (self->session_menu == NULL)
+        return;
+
+    g_menu_remove_all(self->session_menu);
+
+    /*
+     * A group is not one agent's sessions. No agent means nothing to
+     * list. The bar stays hidden in both cases; the peer switcher has
+     * its own rule and is not what makes New session reachable.
+     */
+    if (self->selected_room_entry != NULL || self->selected_agent == NULL) {
+        gtk_widget_set_visible(self->session_bar, FALSE);
+        return;
+    }
+
+    gtk_widget_set_visible(self->session_bar, TRUE);
+
+    {
+        g_autoptr(GMenuItem) item = g_menu_item_new("Main", NULL);
+
+        g_menu_item_set_action_and_target_value(item, "win.session",
+                                                g_variant_new_string(""));
+        g_menu_append_item(self->session_menu, item);
+    }
+
+    g_menu_append(self->session_menu, "New session", "win.session-new");
+
+    reply = clawt_window_request(
+        self, "session.list",
+        clawt_build_payload("agent", self->selected_agent, NULL));
+    sessions = (reply != NULL)
+        ? json_object_get_array_member(clawt_payload_of(reply), "sessions")
+        : NULL;
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+        const gchar *sid = clawt_json_string(one, "sid", "");
+        const gchar *name = clawt_json_string(one, "name", sid);
+        gint64 unread = clawt_json_int(one, "unread", 0);
+        g_autofree gchar *label = (unread > 0)
+            ? g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread)
+            : g_strdup(name);
+        g_autoptr(GMenuItem) item = g_menu_item_new(label, NULL);
+
+        g_menu_item_set_action_and_target_value(item, "win.session",
+                                                g_variant_new_string(sid));
+        g_menu_append_item(self->session_menu, item);
+    }
+
+    if (self->selected_session_sid != NULL) {
+        g_menu_append(self->session_menu, "Rename", "win.session-rename");
+        g_menu_append(self->session_menu, "Archive", "win.session-archive");
+        g_menu_append(self->session_menu, "Delete", "win.session-delete");
+    }
+
+    action = g_action_map_lookup_action(G_ACTION_MAP(self), "session");
+
+    if (action != NULL)
+        g_simple_action_set_state(
+            G_SIMPLE_ACTION(action),
+            g_variant_new_string(self->selected_session_sid != NULL
+                                 ? self->selected_session_sid : ""));
+
+    gtk_menu_button_set_label(
+        GTK_MENU_BUTTON(self->session_button),
+        self->selected_session_name != NULL
+            ? self->selected_session_name : "Sessions");
+}
+
 void
 clawt_gtk_fill_conversation_menu(ClawtWindow *self)
 {
@@ -5528,8 +6061,10 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
     guint peers = 0;
     guint i;
 
-    if (self->conversation_menu == NULL)
+    if (self->conversation_menu == NULL) {
+        clawt_gtk_fill_session_menu(self);
         return;
+    }
 
     g_menu_remove_all(self->conversation_menu);
 
@@ -5552,11 +6087,13 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
             gtk_text_view_set_editable(self->entry, TRUE);
         }
 
+        clawt_gtk_fill_session_menu(self);
         return;
     }
 
     if (self->selected_agent == NULL) {
         gtk_widget_set_visible(self->conversation_bar, FALSE);
+        clawt_gtk_fill_session_menu(self);
         return;
     }
 
@@ -5663,6 +6200,8 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
         gtk_menu_button_set_label(GTK_MENU_BUTTON(self->conversation_button),
                                   label);
     }
+
+    clawt_gtk_fill_session_menu(self);
 }
 
 void
@@ -5675,6 +6214,7 @@ clawt_gtk_on_conversation_chosen(GSimpleAction *action, GVariant *parameter,
     g_simple_action_set_state(action, g_variant_new_string(peer));
 
     g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
 
     if (*peer != '\0')
         self->selected_conversation = g_strdup(peer);
@@ -6064,6 +6604,35 @@ clawt_gtk_build_chat_page(ClawtWindow *self)
         /* Nothing to switch to until an agent has a peer conversation. */
         gtk_widget_set_visible(bar, FALSE);
         gtk_box_prepend(GTK_BOX(box), bar);
+    }
+
+    /*
+     * Named sessions, under the peer switcher. Shown whenever an agent
+     * is selected, including one with no peers and no sessions yet:
+     * New session has to be reachable before the first one exists.
+     */
+    {
+        GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *button = gtk_menu_button_new();
+
+        self->session_menu = g_menu_new();
+
+        gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button),
+                                       G_MENU_MODEL(self->session_menu));
+        gtk_widget_add_css_class(button, "flat");
+        gtk_menu_button_set_label(GTK_MENU_BUTTON(button), "Sessions");
+        gtk_widget_set_tooltip_text(button, "Named sessions (Ctrl+Shift+S)");
+
+        gtk_widget_set_margin_start(bar, 12);
+        gtk_widget_set_margin_end(bar, 12);
+        gtk_widget_set_margin_top(bar, 6);
+        gtk_box_append(GTK_BOX(bar), button);
+
+        self->session_bar = bar;
+        self->session_button = button;
+
+        gtk_widget_set_visible(bar, FALSE);
+        gtk_box_insert_child_after(GTK_BOX(box), bar, self->conversation_bar);
     }
 
     /*

@@ -123,6 +123,7 @@
 #include "chat/clawt-room.h"
 #include "chat/clawt-room-manager.h"
 #include "chat/clawt-read-store.h"
+#include "chat/clawt-session-store.h"
 
 #include "mailbox/clawt-mailbox-router.h"
 #include "mailbox/clawt-session-brief.h"

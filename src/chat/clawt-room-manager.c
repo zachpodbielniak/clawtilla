@@ -12,6 +12,8 @@
 
 #include <string.h>
 
+#include <glib/gstdio.h>
+
 struct _ClawtRoomManager {
     GObject parent_instance;
 
@@ -631,6 +633,52 @@ clawt_room_manager_get_shared(ClawtRoomManager *self, const gchar *host, const g
     return insert_room(self, made);
 }
 
+ClawtRoom *
+clawt_room_manager_get_session(ClawtRoomManager *self,
+                               const gchar      *agent,
+                               const gchar      *sid,
+                               const gchar      *name)
+{
+    g_autofree gchar *room_id = NULL;
+    ClawtRoom *room;
+    const gchar *title;
+
+    g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), NULL);
+    g_return_val_if_fail(agent != NULL, NULL);
+    g_return_val_if_fail(sid != NULL, NULL);
+
+    room_id = clawt_session_room_id(agent, sid);
+
+    if (room_id == NULL)
+        return NULL;
+
+    room = g_hash_table_lookup(self->rooms, room_id);
+
+    /*
+     * A room restored from its transcript has the default name.  The
+     * store's name, passed in on the later pass, replaces that and
+     * nothing that was already titled.
+     */
+    if (room != NULL) {
+        if (name != NULL && name[0] != '\0' &&
+            (clawt_room_get_name(room) == NULL ||
+             g_strcmp0(clawt_room_get_name(room),
+                       CLAWT_SESSION_DEFAULT_NAME) == 0))
+            clawt_room_set_name(room, name);
+
+        return room;
+    }
+
+    title = (name != NULL && name[0] != '\0')
+            ? name : CLAWT_SESSION_DEFAULT_NAME;
+    room = clawt_room_new(room_id, NULL);
+    clawt_room_set_name(room, title);
+    clawt_room_add_member(room, CLAWT_SESSION_OPERATOR);
+    clawt_room_add_member(room, agent);
+
+    return insert_room(self, room);
+}
+
 guint
 clawt_room_manager_load_direct(ClawtRoomManager *self)
 {
@@ -700,6 +748,23 @@ clawt_room_manager_load_direct(ClawtRoomManager *self)
                 restored++;
                 continue;
             }
+        }
+
+        /*
+         * A named session with one agent.  The id carries the members,
+         * the same way a direct room's does.  clawt_room_manager_create()
+         * refuses a colon, so this is the path that brings one back.
+         */
+        if (g_str_has_prefix(room_id, "session:")) {
+            g_autofree gchar *agent = NULL;
+            g_autofree gchar *sid = NULL;
+
+            if (clawt_session_parse(room_id, &agent, &sid)) {
+                clawt_room_manager_get_session(self, agent, sid, NULL);
+                restored++;
+            }
+
+            continue;
         }
 
         if (!g_str_has_prefix(room_id, "dm:"))
@@ -775,6 +840,31 @@ clawt_room_manager_remove(ClawtRoomManager *self, const gchar *room_id)
     g_hash_table_remove(self->rooms, room_id);
 
     return TRUE;
+}
+
+/*
+ * Remove the room and unlink its transcript.
+ *
+ * clawt_room_manager_remove() leaves the file: dropping a room from the
+ * configuration is not a request to forget what was said.  Deleting a
+ * session is that request, and the operator has already confirmed it.
+ */
+gboolean
+clawt_room_manager_forget(ClawtRoomManager *self, const gchar *room_id)
+{
+    g_autofree gchar *path = NULL;
+    gboolean removed;
+
+    g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), FALSE);
+    g_return_val_if_fail(room_id != NULL, FALSE);
+
+    path = transcript_path(self, room_id);
+    removed = clawt_room_manager_remove(self, room_id);
+
+    if (path != NULL)
+        g_unlink(path);
+
+    return removed;
 }
 
 GPtrArray *

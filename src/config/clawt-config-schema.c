@@ -4525,6 +4525,23 @@ static const ClawtSchemaEntry schema[] = {
   "This is libreclaw's own value (its session.max_parked); the daemon\n"
   "renders this straight through.", "0.78.0" },
 
+{ "agents.sessions", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Named conversations with this agent, each its own room and its own\n"
+  "libreclaw session. The main direct room is unchanged.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
+
+{ "agents.sessions.max_open", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "8", NULL,
+  "How many of this agent's sessions may be open at once.\n"
+  "\n"
+  "Enforced only when the operator asks for a new session. Restoring a\n"
+  "session that already exists does not refuse. 0 or less refuses a new\n"
+  "one. Distinct from agents.session.max_sessions, which is libreclaw's\n"
+  "own cap on live runtime sessions.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
+
 { "agents.runtime", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "How this agent's libreclaw instance is hosted.", "0.1.0" },
 
@@ -6211,7 +6228,23 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "An escape hatch for libreclaw settings clawtilla does not model. What is\n"
   "here wins over what clawtilla generates, so it can also be used to\n"
-  "override something deliberately.", "0.1.0" }
+  "override something deliberately.", "0.1.0" },
+
+{ "sessions", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Named conversations, across the fleet.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
+
+{ "sessions.archive_drop_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "7", NULL,
+  "How many days an archived session keeps its libreclaw conversation.\n"
+  "\n"
+  "0 drops that conversation as soon as the session is archived. The\n"
+  "transcript stays until the session is deleted. A drop that does not\n"
+  "land is tried again the next time a session is archived or the\n"
+  "daemon starts.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.82.0" }
 };
 
 const ClawtSchemaEntry *

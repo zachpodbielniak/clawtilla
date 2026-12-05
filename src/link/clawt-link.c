@@ -28,6 +28,7 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
+    SIGNAL_SESSION_DROPPED,
     SIGNAL_CLOSED,
     N_SIGNALS
 };
@@ -50,6 +51,8 @@ struct _ClawtLink {
     gint64    last_seen;
     gboolean  can_steer;   /* the hello listed "steer" in features */
     gboolean  can_inject;  /* ... and "inject": another channel's session */
+    gboolean  can_session_key;  /* "session_key": an explicit libreclaw key */
+    gboolean  can_session_drop; /* "session_drop": chat.session_drop */
 
     ClawtLinkMcpHandler mcp_handler;
     gpointer            mcp_data;
@@ -170,6 +173,8 @@ handle_hello(ClawtLink *self, JsonObject *payload)
      */
     self->can_steer = FALSE;
     self->can_inject = FALSE;
+    self->can_session_key = FALSE;
+    self->can_session_drop = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -190,6 +195,24 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     json_node_get_value_type(element) == G_TYPE_STRING &&
                     g_strcmp0(json_node_get_string(element), "inject") == 0)
                     self->can_inject = TRUE;
+
+                /*
+                 * "session_key" and "session_drop" (libreclaw 0.30.18).
+                 * An agent that did not list them must never be sent
+                 * either: an unknown member is not a session, and a drop
+                 * it cannot answer would clear nothing and report nothing.
+                 */
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "session_key") == 0)
+                    self->can_session_key = TRUE;
+
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "session_drop") == 0)
+                    self->can_session_drop = TRUE;
             }
         }
     }
@@ -378,6 +401,38 @@ handle_steered(ClawtLink *self, JsonObject *payload)
                   outcome, reason, asked);
 }
 
+/*
+ * The answer to one chat.session_drop.  Telemetry about a session the
+ * daemon asked to forget, not a message: nothing here reaches the router.
+ */
+static void
+handle_session_dropped(ClawtLink *self, const LcBridgeFrame *frame)
+{
+    const gchar *session_key;
+    const gchar *reason;
+    const gchar *error_text;
+    gboolean dropped;
+
+    if (frame->payload == NULL || self->agent_id == NULL ||
+        !self->can_session_drop)
+        return;
+
+    session_key = json_object_get_string_member_with_default(
+        frame->payload, "session_key", NULL);
+    reason = json_object_get_string_member_with_default(frame->payload,
+                                                        "reason", NULL);
+    error_text = json_object_get_string_member_with_default(frame->payload,
+                                                            "error", NULL);
+    dropped = json_object_get_boolean_member_with_default(frame->payload,
+                                                          "dropped", FALSE);
+
+    if (session_key == NULL || frame->id == NULL)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_SESSION_DROPPED], 0, frame->id,
+                  session_key, dropped, reason, error_text);
+}
+
 static void
 handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
 {
@@ -454,6 +509,10 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_STEERED:
         handle_steered(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED:
+        handle_session_dropped(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_MCP_REQUEST:
@@ -697,6 +756,61 @@ clawt_link_set_can_inject(ClawtLink *self, gboolean can_inject)
 }
 
 gboolean
+clawt_link_get_can_session_key(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_session_key;
+}
+
+void
+clawt_link_set_can_session_key(ClawtLink *self, gboolean can_session_key)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_session_key = can_session_key;
+}
+
+gboolean
+clawt_link_get_can_session_drop(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_session_drop;
+}
+
+void
+clawt_link_set_can_session_drop(ClawtLink *self, gboolean can_session_drop)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_session_drop = can_session_drop;
+}
+
+gboolean
+clawt_link_session_drop(ClawtLink    *self,
+                        const gchar  *session_key,
+                        const gchar  *id,
+                        GError      **error)
+{
+    g_autoptr(JsonObject) payload = json_object_new();
+
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+
+    if (!self->can_session_drop) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the agent's libreclaw is too old");
+        return FALSE;
+    }
+
+    json_object_set_string_member(payload, "session_key", session_key);
+
+    return send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROP, id, payload,
+                      error);
+}
+
+gboolean
 clawt_link_deliver_channel(ClawtLink    *self,
                            const gchar  *channel,
                            const gchar  *room_id,
@@ -792,6 +906,21 @@ clawt_link_deliver_steer(ClawtLink    *self,
         json_object_set_string_member(payload, "message_id", message_id);
     if (steer && message_id != NULL && self->can_steer)
         json_object_set_boolean_member(payload, "steer", TRUE);
+
+    /*
+     * A session room is its own libreclaw conversation.  The key is the
+     * same whoever sent the message, so a notice from the daemon does
+     * not open a second session beside the operator's.  Omitted for
+     * every other room, and omitted entirely when the agent did not
+     * list the feature: a member it does not know is not a key.
+     */
+    if (self->can_session_key && clawt_session_room_is(room_id)) {
+        g_autofree gchar *session_key = clawt_session_key_for_room(room_id);
+
+        if (session_key != NULL)
+            json_object_set_string_member(payload, "session_key",
+                                          session_key);
+    }
 
     return send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_IN, NULL, payload,
                       error);
@@ -1023,6 +1152,23 @@ clawt_link_class_init(ClawtLinkClass *klass)
                      NULL, NULL, NULL, G_TYPE_NONE, 5,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLink::session-dropped:
+     * @self: the link
+     * @envelope_id: the id of the chat.session_drop this answers
+     * @session_key: the key the agent echoed
+     * @dropped: whether a conversation was forgotten
+     * @reason: (nullable): absent, busy, invalid, unsupported or failed
+     * @error_text: (nullable): the error member, when reason is failed
+     *
+     * The agent answered one chat.session_drop.  Since: 0.82.0
+     */
+    signals[SIGNAL_SESSION_DROPPED] =
+        g_signal_new("session-dropped", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 5,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN,
+                     G_TYPE_STRING, G_TYPE_STRING);
 
     signals[SIGNAL_CLOSED] =
         g_signal_new("closed", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,

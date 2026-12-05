@@ -614,6 +614,7 @@ clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
      */
     g_clear_pointer(&self->selected_agent, g_free);
     g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
 
     g_free(self->selected_room_entry);
     self->selected_room_entry = g_strdup(room_id);
@@ -696,8 +697,10 @@ clawt_gtk_reopen_agent(ClawtWindow *self)
      */
     clawt_gtk_mark_room_read(self, room, NULL);
 
-    if (self->selected_conversation != NULL) {
+    if (self->selected_conversation != NULL ||
+        self->selected_session != NULL) {
         g_clear_pointer(&self->selected_conversation, g_free);
+        clawt_gtk_clear_session(self);
 
         if (self->history_inflight == 0)
             clawt_gtk_load_history(self);
@@ -794,6 +797,7 @@ clawt_gtk_select_agent(ClawtWindow *self, const gchar *agent_id)
      * for every agent it is shown under.
      */
     g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
 
     /*
      * Opening a conversation is the only thing that clears its count.
@@ -2346,6 +2350,7 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                          clawt_event_get_detail(event, "id"));
         } else if (self->history_inflight == 0 &&
                    self->selected_conversation == NULL &&
+                   self->selected_session == NULL &&
                    self->selected_agent != NULL &&
                    clawt_event_get_subject(event) != NULL &&
                    g_strcmp0(clawt_event_get_subject(event),
@@ -4994,6 +4999,8 @@ forget_daemon_state(ClawtWindow *self)
 {
     g_clear_pointer(&self->selected_agent, g_free);
     g_clear_pointer(&self->selected_room, g_free);
+    g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
     g_clear_pointer(&self->flow_room, g_free);
 
     g_hash_table_remove_all(self->shown);
@@ -7037,6 +7044,51 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
                                     G_ACTION(conversation));
         }
 
+        /*
+         * Named sessions. The stateful one is which session is on
+         * screen ("" is the main room). Ctrl+Shift+S opens a new one;
+         * Ctrl+K stays the page finder.
+         */
+        {
+            g_autoptr(GSimpleAction) session =
+                g_simple_action_new_stateful("session",
+                                             G_VARIANT_TYPE_STRING,
+                                             g_variant_new_string(""));
+            g_autoptr(GSimpleAction) session_new =
+                g_simple_action_new("session-new", NULL);
+            g_autoptr(GSimpleAction) session_rename =
+                g_simple_action_new("session-rename", NULL);
+            g_autoptr(GSimpleAction) session_archive =
+                g_simple_action_new("session-archive", NULL);
+            g_autoptr(GSimpleAction) session_delete =
+                g_simple_action_new("session-delete", NULL);
+            const gchar *session_accels[] = { "<Control><Shift>s", NULL };
+
+            g_signal_connect(session, "activate",
+                             G_CALLBACK(clawt_gtk_on_session_chosen), self);
+            g_signal_connect(session_new, "activate",
+                             G_CALLBACK(clawt_gtk_on_session_new), self);
+            g_signal_connect(session_rename, "activate",
+                             G_CALLBACK(clawt_gtk_on_session_rename), self);
+            g_signal_connect(session_archive, "activate",
+                             G_CALLBACK(clawt_gtk_on_session_archive), self);
+            g_signal_connect(session_delete, "activate",
+                             G_CALLBACK(clawt_gtk_on_session_delete), self);
+            g_action_map_add_action(G_ACTION_MAP(self), G_ACTION(session));
+            g_action_map_add_action(G_ACTION_MAP(self), G_ACTION(session_new));
+            g_action_map_add_action(G_ACTION_MAP(self),
+                                    G_ACTION(session_rename));
+            g_action_map_add_action(G_ACTION_MAP(self),
+                                    G_ACTION(session_archive));
+            g_action_map_add_action(G_ACTION_MAP(self),
+                                    G_ACTION(session_delete));
+
+            if (gtk_window_get_application(GTK_WINDOW(self)) != NULL)
+                gtk_application_set_accels_for_action(
+                    gtk_window_get_application(GTK_WINDOW(self)),
+                    "win.session-new", session_accels);
+        }
+
         GSimpleAction *settings_action = g_simple_action_new("settings",
                                                              NULL);
 
@@ -7698,6 +7750,9 @@ clawt_window_dispose(GObject *object)
 
     g_clear_pointer(&self->selected_agent, g_free);
     g_clear_pointer(&self->selected_room, g_free);
+    g_clear_pointer(&self->selected_session, g_free);
+    g_clear_pointer(&self->selected_session_sid, g_free);
+    g_clear_pointer(&self->selected_session_name, g_free);
     g_clear_pointer(&self->flow_room, g_free);
     g_clear_pointer(&self->run_sender, g_free);
     g_clear_pointer(&self->run_day, g_free);

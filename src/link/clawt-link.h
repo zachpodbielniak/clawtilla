@@ -266,6 +266,76 @@ gboolean clawt_link_get_can_inject(ClawtLink *self);
 void clawt_link_set_can_inject(ClawtLink *self, gboolean can_inject);
 
 /**
+ * clawt_link_get_can_session_key:
+ * @self: a #ClawtLink
+ *
+ * Whether deliveries into a session room may carry session_key: the
+ * hello listed "session_key" in features (libreclaw 0.30.18).
+ *
+ * Returns: %TRUE if the member may be sent
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_link_get_can_session_key(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_session_key:
+ * @self: a #ClawtLink
+ * @can_session_key: what the agent said
+ *
+ * For tests standing in for an agent's hello.
+ *
+ * Since: 0.82.0
+ */
+void clawt_link_set_can_session_key(ClawtLink *self,
+                                    gboolean   can_session_key);
+
+/**
+ * clawt_link_get_can_session_drop:
+ * @self: a #ClawtLink
+ *
+ * Whether chat.session_drop may be sent: the hello listed
+ * "session_drop" in features (libreclaw 0.30.18).
+ *
+ * Returns: %TRUE if clawt_link_session_drop() may be used
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_link_get_can_session_drop(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_session_drop:
+ * @self: a #ClawtLink
+ * @can_session_drop: what the agent said
+ *
+ * For tests standing in for an agent's hello.
+ *
+ * Since: 0.82.0
+ */
+void clawt_link_set_can_session_drop(ClawtLink *self,
+                                     gboolean   can_session_drop);
+
+/**
+ * clawt_link_session_drop:
+ * @self: a #ClawtLink
+ * @session_key: the key chat.session_drop names
+ * @id: (nullable): the envelope id the answer echoes
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Asks the agent to forget one libreclaw conversation.  Refused, with
+ * "the agent's libreclaw is too old", when the hello did not list
+ * session_drop.
+ *
+ * Returns: %TRUE if the frame reached the socket
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_link_session_drop(ClawtLink    *self,
+                                 const gchar  *session_key,
+                                 const gchar  *id,
+                                 GError      **error);
+
+/**
  * clawt_link_deliver_channel:
  * @self: a #ClawtLink
  * @channel: the agent's channel the conversation is on, e.g. "matrix"

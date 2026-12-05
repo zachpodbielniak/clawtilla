@@ -78,6 +78,8 @@ typedef struct {
     LrgWidget   *page;
     LrgWidget   *conversation_bar;
     LrgWidget   *conversation_button;
+    LrgWidget   *session_bar;
+    LrgWidget   *session_button;
     LrgWidget   *scroll;
     LrgWidget   *column;
     LrgWidget   *transcript;
@@ -101,6 +103,9 @@ typedef struct {
     gchar       *key;            /* agent id or room id loaded */
     gchar       *room;           /* the room the daemon resolved */
     gchar       *conversation;   /* a peer, when reading one */
+    gchar       *session_room;   /* session:<agent>:<sid>, when one is open */
+    gchar       *session_sid;
+    gchar       *session_name;
     gchar       *open_peer;      /* --open's peer, for the next settle */
     guint        history_generation;
     guint        history_inflight;
@@ -151,6 +156,8 @@ static Chat chat;
 
 static void append_local(ClawtLrgApp *app, const gchar *text);
 static void load_history(ClawtLrgApp *app);
+static void fill_conversation_bar(ClawtLrgApp *app);
+static gchar *editor_text(void);
 static void send_text(ClawtLrgApp *app, const gchar *text);
 static void entry_changed(ClawtLrgApp *app);
 static void conversation_action(ClawtLrgApp *app, const gchar *action);
@@ -223,6 +230,9 @@ notice_connection(ClawtLrgApp *app)
     g_clear_pointer(&chat.key, g_free);
     g_clear_pointer(&chat.room, g_free);
     g_clear_pointer(&chat.conversation, g_free);
+    g_clear_pointer(&chat.session_room, g_free);
+    g_clear_pointer(&chat.session_sid, g_free);
+    g_clear_pointer(&chat.session_name, g_free);
     chat.primed = FALSE;
 }
 
@@ -627,8 +637,11 @@ on_conversation_history(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 static void
 conversation_action(ClawtLrgApp *app, const gchar *action)
 {
-    JsonNode *payload = clawt_lrg_history_payload(room_entry(app), NULL,
-                                                  app->agent_id, "5000");
+    JsonNode *payload = clawt_lrg_history_payload(
+        room_entry(app) != NULL ? room_entry(app) : chat.session_room,
+        (room_entry(app) == NULL && chat.session_room == NULL)
+            ? chat.conversation : NULL,
+        app->agent_id, "5000");
 
     if (payload == NULL) {
         clawt_lrg_toast(app, "there is no conversation to export");
@@ -3321,8 +3334,15 @@ load_history(ClawtLrgApp *app)
     JsonNode *payload;
     HistoryLoad *load;
 
-    payload = clawt_lrg_history_payload(room_entry(app), chat.conversation,
-                                        app->agent_id, NULL);
+    /*
+     * A named session is its own room, read as the operator. A group
+     * room still wins, and a peer conversation is unchanged.
+     */
+    payload = clawt_lrg_history_payload(
+        room_entry(app) != NULL ? room_entry(app) : chat.session_room,
+        (room_entry(app) == NULL && chat.session_room == NULL)
+            ? chat.conversation : NULL,
+        app->agent_id, NULL);
 
     /*
      * No conversation at all -- nothing selected, or the agent removed:
@@ -3354,12 +3374,516 @@ load_history(ClawtLrgApp *app)
                       on_history, load, history_load_free);
 }
 
+/* ── Named sessions ───────────────────────────────────────────────── */
+
+static const gchar SESSION_SHARED_SENTENCE[] =
+    "Persona, memories, skills and tasks are shared. This "
+    "session has its own history and CLI context.";
+
+static void
+clear_named_session(void)
+{
+    g_clear_pointer(&chat.session_room, g_free);
+    g_clear_pointer(&chat.session_sid, g_free);
+    g_clear_pointer(&chat.session_name, g_free);
+}
+
+static void
+fill_session_bar(ClawtLrgApp *app)
+{
+    GAction *action;
+
+    if (chat.session_bar == NULL)
+        return;
+
+    /*
+     * Shown whenever an agent is on screen and no group room is: New
+     * session has to be reachable before the first one exists, including
+     * an agent with no peers.
+     */
+    if (app->agent_id == NULL || room_entry(app) != NULL) {
+        lrg_widget_set_visible(chat.session_bar, FALSE);
+        return;
+    }
+
+    lrg_widget_set_visible(chat.session_bar, TRUE);
+    lrg_button_set_text(LRG_BUTTON(chat.session_button),
+                        chat.session_name != NULL ? chat.session_name
+                                                  : "Sessions");
+
+    action = g_action_map_lookup_action(G_ACTION_MAP(chat.actions),
+                                        "session");
+
+    if (action != NULL)
+        g_simple_action_set_state(
+            G_SIMPLE_ACTION(action),
+            g_variant_new_string(chat.session_sid != NULL
+                                 ? chat.session_sid : ""));
+}
+
+static void
+adopt_session(ClawtLrgApp *app, const gchar *room, const gchar *sid,
+              const gchar *name)
+{
+    if (room == NULL || sid == NULL || sid[0] == '\0')
+        return;
+
+    g_clear_pointer(&chat.conversation, g_free);
+    clear_named_session();
+    chat.session_room = g_strdup(room);
+    chat.session_sid = g_strdup(sid);
+    chat.session_name = g_strdup(name != NULL && name[0] != '\0'
+                                 ? name : "New session");
+    load_history(app);
+    fill_conversation_bar(app);
+}
+
+static void
+leave_session(ClawtLrgApp *app)
+{
+    g_clear_pointer(&chat.conversation, g_free);
+    clear_named_session();
+    load_history(app);
+    fill_conversation_bar(app);
+}
+
+static void
+on_session_made(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL)
+        return;
+
+    adopt_session(app, clawt_ipc_payload_string(root, "room"),
+                  clawt_ipc_payload_string(root, "sid"),
+                  clawt_ipc_payload_string(root, "name"));
+}
+
+static void
+on_session_left(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                gpointer user_data)
+{
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL)
+        return;
+
+    leave_session(app);
+}
+
+static void
+on_session_renamed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                   gpointer user_data)
+{
+    gchar *name = user_data;
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    const gchar *got;
+
+    (void)error;
+
+    if (reply == NULL)
+        return;
+
+    got = clawt_ipc_payload_string(root, "name");
+    g_free(chat.session_name);
+    chat.session_name = g_strdup(got != NULL ? got : name);
+    fill_session_bar(app);
+}
+
+static void
+on_session_open(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                gpointer user_data)
+{
+    gchar *sid = user_data;
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    JsonArray *sessions = NULL;
+    guint i;
+
+    (void)error;
+
+    if (reply == NULL)
+        return;
+
+    if (root != NULL && json_object_has_member(root, "sessions"))
+        sessions = json_object_get_array_member(root, "sessions");
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+
+        if (g_strcmp0(clawt_ipc_payload_string(one, "sid"), sid) == 0) {
+            adopt_session(app, clawt_ipc_payload_string(one, "room"), sid,
+                          clawt_ipc_payload_string(one, "name"));
+            return;
+        }
+    }
+
+    append_local(app, "That session is not open.");
+}
+
+static void
+on_session_reset(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                 gpointer user_data)
+{
+    g_autofree gchar *note = NULL;
+
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL)
+        return;
+
+    note = g_strdup_printf(
+        "Session \"%s\" reset. The main conversation was not cleared.",
+        chat.session_name != NULL ? chat.session_name : "this session");
+    append_local(app, note);
+}
+
+static void
+on_session_lines(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                 gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    JsonArray *sessions = NULL;
+    GString *text;
+    guint i;
+
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL)
+        return;
+
+    if (root != NULL && json_object_has_member(root, "sessions"))
+        sessions = json_object_get_array_member(root, "sessions");
+
+    text = g_string_new("Named sessions:");
+
+    if (sessions == NULL || json_array_get_length(sessions) == 0)
+        g_string_append(text, " none. /session new opens one.");
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+        gint64 unread = clawt_ipc_payload_int(one, "unread", 0);
+
+        g_string_append_printf(
+            text, "\n%s (%" G_GINT64_FORMAT " unread) %s",
+            clawt_ipc_payload_string(one, "name") != NULL
+                ? clawt_ipc_payload_string(one, "name") : "session",
+            unread,
+            clawt_ipc_payload_string(one, "sid") != NULL
+                ? clawt_ipc_payload_string(one, "sid") : "");
+    }
+
+    {
+        g_autofree gchar *note = g_string_free(text, FALSE);
+
+        append_local(app, note);
+    }
+}
+
+static void
+on_session_chosen(GSimpleAction *action, GVariant *parameter,
+                  gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    const gchar *sid = g_variant_get_string(parameter, NULL);
+
+    g_simple_action_set_state(action, g_variant_new_string(sid));
+
+    if (sid[0] == '\0') {
+        leave_session(app);
+        return;
+    }
+
+    clawt_lrg_request(app, "session.list",
+                      clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                      CLAWT_LRG_GUARDED, on_session_open, g_strdup(sid),
+                      g_free);
+}
+
+static void
+on_session_new_action(GSimpleAction *action, GVariant *parameter,
+                      gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+
+    (void)action;
+    (void)parameter;
+
+    if (app->agent_id == NULL)
+        return;
+
+    clawt_lrg_request(app, "session.new",
+                      clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_session_made, NULL, NULL);
+}
+
+static void
+on_session_rename_action(GSimpleAction *action, GVariant *parameter,
+                         gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    g_autofree gchar *text = editor_text();
+
+    (void)action;
+    (void)parameter;
+
+    if (chat.session_sid == NULL)
+        return;
+
+    if (text != NULL)
+        g_strstrip(text);
+
+    if (text == NULL || text[0] == '\0') {
+        append_local(app, "Type /session rename <name>, or a name in the "
+                          "box, then Rename.");
+        return;
+    }
+
+    clawt_lrg_request(app, "session.rename",
+                      clawt_ipc_payload_new("agent", app->agent_id,
+                                            "sid", chat.session_sid,
+                                            "name", text, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_session_renamed,
+                      g_strdup(text), g_free);
+}
+
+static void
+on_session_archive_action(GSimpleAction *action, GVariant *parameter,
+                          gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+
+    (void)action;
+    (void)parameter;
+
+    if (chat.session_sid == NULL)
+        return;
+
+    clawt_lrg_request(app, "session.archive",
+                      clawt_ipc_payload_new("agent", app->agent_id,
+                                            "sid", chat.session_sid, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_session_left, NULL, NULL);
+}
+
+static void
+on_session_delete_action(GSimpleAction *action, GVariant *parameter,
+                         gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    gboolean confirm = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(action),
+                                                        "confirm"));
+
+    (void)parameter;
+
+    if (chat.session_sid == NULL)
+        return;
+
+    clawt_lrg_request(app, "session.delete",
+                      clawt_ipc_payload_new("agent", app->agent_id,
+                                            "sid", chat.session_sid,
+                                            "confirm",
+                                            confirm ? "true" : NULL,
+                                            NULL),
+                      CLAWT_LRG_REQUEST_NONE,
+                      confirm ? on_session_left : NULL, NULL, NULL);
+}
+
+static void
+on_session_list_menu(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                     gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    JsonArray *sessions = NULL;
+    g_autoptr(GMenu) menu = g_menu_new();
+    g_autoptr(GMenu) section = g_menu_new();
+    guint i;
+
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL || chat.session_button == NULL)
+        return;
+
+    if (root != NULL && json_object_has_member(root, "sessions"))
+        sessions = json_object_get_array_member(root, "sessions");
+
+    {
+        g_autoptr(GMenuItem) item = g_menu_item_new("Main", NULL);
+
+        g_menu_item_set_action_and_target_value(item, "chat.session",
+                                                g_variant_new_string(""));
+        g_menu_append_item(menu, item);
+    }
+
+    g_menu_append(section, "New session", "chat.session-new");
+
+    for (i = 0; sessions != NULL && i < json_array_get_length(sessions); i++) {
+        JsonObject *one = json_array_get_object_element(sessions, i);
+        const gchar *sid = clawt_ipc_payload_string(one, "sid");
+        const gchar *name = clawt_ipc_payload_string(one, "name");
+        gint64 unread = clawt_ipc_payload_int(one, "unread", 0);
+        g_autofree gchar *label = NULL;
+        g_autoptr(GMenuItem) item = NULL;
+
+        if (sid == NULL)
+            continue;
+
+        label = (unread > 0)
+            ? g_strdup_printf("%s (%" G_GINT64_FORMAT ")",
+                              name != NULL ? name : "session", unread)
+            : g_strdup(name != NULL ? name : "session");
+        item = g_menu_item_new(label, NULL);
+        g_menu_item_set_action_and_target_value(item, "chat.session",
+                                                g_variant_new_string(sid));
+        g_menu_append_item(section, item);
+    }
+
+    if (chat.session_sid != NULL) {
+        g_menu_append(section, "Rename", "chat.session-rename");
+        g_menu_append(section, "Archive", "chat.session-archive");
+        g_menu_append(section, "Delete", "chat.session-delete");
+        g_menu_append(section, "Yes, delete it", "chat.session-delete-yes");
+    }
+
+    g_menu_append_section(menu, SESSION_SHARED_SENTENCE,
+                          G_MENU_MODEL(section));
+    clawt_lrg_popup_menu(app, chat.session_button, G_MENU_MODEL(menu));
+}
+
+static void
+session_picker(LrgButton *button, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+
+    (void)button;
+
+    if (app->agent_id == NULL)
+        return;
+
+    clawt_lrg_request(app, "session.list",
+                      clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                      CLAWT_LRG_GUARDED, on_session_list_menu, NULL, NULL);
+}
+
+/*
+ * /session, the same verbs the other composers answer. The sentence is
+ * on the menu that New session opens; this path says it once too.
+ */
+static void
+session_slash(ClawtLrgApp *app, const gchar *argument)
+{
+    g_autofree gchar *word = NULL;
+    g_autofree gchar *rest = NULL;
+
+    if (app->agent_id == NULL)
+        return;
+
+    if (argument == NULL || g_strcmp0(argument, "list") == 0) {
+        clawt_lrg_request(app, "session.list",
+                          clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                          CLAWT_LRG_GUARDED, on_session_lines, NULL, NULL);
+        return;
+    }
+
+    {
+        const gchar *space = strchr(argument, ' ');
+
+        word = (space != NULL)
+            ? g_strndup(argument, (gsize)(space - argument))
+            : g_strdup(argument);
+
+        if (space != NULL) {
+            rest = g_strdup(space + 1);
+            g_strstrip(rest);
+
+            if (rest[0] == '\0')
+                g_clear_pointer(&rest, g_free);
+        }
+    }
+
+    if (g_strcmp0(word, "new") == 0) {
+        append_local(app, SESSION_SHARED_SENTENCE);
+        clawt_lrg_request(app, "session.new",
+                          clawt_ipc_payload_new("agent", app->agent_id,
+                                                "name", rest, NULL),
+                          CLAWT_LRG_REQUEST_NONE, on_session_made, NULL,
+                          NULL);
+        return;
+    }
+
+    if (chat.session_sid == NULL) {
+        append_local(app, "Open a named session first.");
+        return;
+    }
+
+    if (g_strcmp0(word, "rename") == 0) {
+        if (rest == NULL) {
+            append_local(app, "Type /session rename <name>.");
+            return;
+        }
+
+        clawt_lrg_request(app, "session.rename",
+                          clawt_ipc_payload_new("agent", app->agent_id,
+                                                "sid", chat.session_sid,
+                                                "name", rest, NULL),
+                          CLAWT_LRG_REQUEST_NONE, on_session_renamed,
+                          g_strdup(rest), g_free);
+        return;
+    }
+
+    if (g_strcmp0(word, "archive") == 0) {
+        clawt_lrg_request(app, "session.archive",
+                          clawt_ipc_payload_new("agent", app->agent_id,
+                                                "sid", chat.session_sid,
+                                                NULL),
+                          CLAWT_LRG_REQUEST_NONE, on_session_left, NULL,
+                          NULL);
+        return;
+    }
+
+    if (g_strcmp0(word, "delete") == 0) {
+        gboolean confirm = g_strcmp0(rest, "confirm") == 0;
+
+        if (!confirm) {
+            g_autofree gchar *name = g_strdup(chat.session_name != NULL
+                                              ? chat.session_name
+                                              : "this session");
+            g_autofree gchar *loss = g_strdup_printf(
+                "Delete \"%s\"? The transcript and the libreclaw "
+                "conversation cannot come back. Send again with confirm.",
+                name);
+
+            append_local(app, loss);
+            return;
+        }
+
+        clawt_lrg_request(app, "session.delete",
+                          clawt_ipc_payload_new("agent", app->agent_id,
+                                                "sid", chat.session_sid,
+                                                "confirm", "true", NULL),
+                          CLAWT_LRG_REQUEST_NONE, on_session_left, NULL,
+                          NULL);
+        return;
+    }
+
+    append_local(app, "/session new|<name>, rename <name>, archive, delete");
+}
+
 /* ── The conversation picker ──────────────────────────────────────── */
 
 static void
 fill_conversation_bar(ClawtLrgApp *app)
 {
     g_autoptr(GPtrArray) peers = NULL;
+
+    fill_session_bar(app);
     g_autofree gchar *label = NULL;
     GAction *action;
     gboolean own;
@@ -3422,6 +3946,7 @@ on_conversation_chosen(GSimpleAction *action, GVariant *parameter,
     const gchar *peer = g_variant_get_string(parameter, NULL);
 
     g_simple_action_set_state(action, g_variant_new_string(peer));
+    clear_named_session();
     g_clear_pointer(&chat.conversation, g_free);
 
     if (*peer != '\0')
@@ -3477,10 +4002,12 @@ clawt_lrg_chat_reopen(ClawtLrgApp *app)
     /* And for every other client, whose counts are the daemon's. */
     clawt_lrg_mark_room_read(app, app->room_id, NULL);
 
-    if (chat.page == NULL || chat.conversation == NULL)
+    if (chat.page == NULL ||
+        (chat.conversation == NULL && chat.session_room == NULL))
         return;
 
     g_clear_pointer(&chat.conversation, g_free);
+    clear_named_session();
     load_history(app);
     fill_conversation_bar(app);
 }
@@ -4875,15 +5402,38 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
     }
 
     if (g_strcmp0(name, "/reset") == 0) {
+        /*
+         * A named session drops that one libreclaw conversation. The
+         * main room keeps agent.reset, which clears every one.
+         */
+        if (chat.session_sid != NULL && room_entry(app) == NULL) {
+            clawt_lrg_request(app, "session.reset",
+                              clawt_ipc_payload_new("agent", agent,
+                                                    "sid", chat.session_sid,
+                                                    NULL),
+                              CLAWT_LRG_REQUEST_NONE, on_session_reset,
+                              NULL, NULL);
+            return;
+        }
+
         clawt_lrg_request(app, "agent.reset",
                           clawt_ipc_payload_new("agent", agent, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_reset, NULL, NULL);
         return;
     }
 
+    if (g_strcmp0(name, "/session") == 0) {
+        session_slash(app, rest);
+        return;
+    }
+
     if (g_strcmp0(name, "/retry") == 0) {
+        const gchar *room = (room_entry(app) == NULL &&
+                             chat.session_room != NULL)
+            ? chat.session_room : agent;
+
         clawt_lrg_request(app, "room.history",
-                          clawt_ipc_payload_new("room", agent, "as", "user",
+                          clawt_ipc_payload_new("room", room, "as", "user",
                                                 NULL),
                           CLAWT_LRG_GUARDED, on_retry_history, NULL, NULL);
         return;
@@ -5079,14 +5629,16 @@ static void
 send_text(ClawtLrgApp *app, const gchar *text)
 {
     const gchar *target = (room_entry(app) != NULL) ? room_entry(app)
-                                                    : app->agent_id;
+                          : (chat.session_room != NULL) ? chat.session_room
+                          : app->agent_id;
     SendJob *job;
 
     /* a room is somewhere to send to, exactly as an agent is */
     if (target == NULL || text == NULL || *text == '\0')
         return;
 
-    if (chat.conversation != NULL && room_entry(app) == NULL)
+    if (chat.conversation != NULL && room_entry(app) == NULL &&
+        chat.session_room == NULL)
         return;
 
     completion_hide();
@@ -5178,6 +5730,41 @@ build_actions(ClawtLrgApp *app, LrgWidget *owner)
         g_signal_connect(action, "activate",
                          G_CALLBACK(on_conversation_chosen), app);
         g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(action));
+    }
+
+    {
+        g_autoptr(GSimpleAction) action = g_simple_action_new_stateful(
+            "session", G_VARIANT_TYPE_STRING, g_variant_new_string(""));
+        g_autoptr(GSimpleAction) make = g_simple_action_new("session-new",
+                                                            NULL);
+        g_autoptr(GSimpleAction) rename = g_simple_action_new(
+            "session-rename", NULL);
+        g_autoptr(GSimpleAction) archive = g_simple_action_new(
+            "session-archive", NULL);
+        g_autoptr(GSimpleAction) drop = g_simple_action_new("session-delete",
+                                                            NULL);
+        g_autoptr(GSimpleAction) drop_yes = g_simple_action_new(
+            "session-delete-yes", NULL);
+
+        g_object_set_data(G_OBJECT(drop_yes), "confirm", GINT_TO_POINTER(1));
+        g_signal_connect(action, "activate",
+                         G_CALLBACK(on_session_chosen), app);
+        g_signal_connect(make, "activate",
+                         G_CALLBACK(on_session_new_action), app);
+        g_signal_connect(rename, "activate",
+                         G_CALLBACK(on_session_rename_action), app);
+        g_signal_connect(archive, "activate",
+                         G_CALLBACK(on_session_archive_action), app);
+        g_signal_connect(drop, "activate",
+                         G_CALLBACK(on_session_delete_action), app);
+        g_signal_connect(drop_yes, "activate",
+                         G_CALLBACK(on_session_delete_action), app);
+        g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(action));
+        g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(make));
+        g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(rename));
+        g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(archive));
+        g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(drop));
+        g_action_map_add_action(G_ACTION_MAP(chat.actions), G_ACTION(drop_yes));
     }
 
     lrg_widget_insert_action_group(chat.page, "chat",
@@ -5374,6 +5961,22 @@ build(ClawtLrgApp *app)
     chat.conversation_bar = bar;
     clawt_lrg_take(page, bar);
 
+    {
+        LrgWidget *sbar = clawt_lrg_hbox(px(app, 8.0f));
+
+        lrg_widget_set_margin(sbar, &bar_margin);
+        clawt_lrg_take(sbar, clawt_lrg_label("Session", "caption"));
+        chat.session_button = clawt_lrg_button("Sessions", "flat",
+                                               G_CALLBACK(session_picker),
+                                               app);
+        lrg_widget_add_class(chat.session_button, "clawt-tab");
+        clawt_lrg_add(sbar, chat.session_button);
+        g_object_unref(chat.session_button);
+        lrg_widget_set_visible(sbar, FALSE);
+        chat.session_bar = sbar;
+        clawt_lrg_take(page, sbar);
+    }
+
     /*
      * The transcript: the hero.  A column bounded by the reader's measure
      * and centred, so a wider window widens the margins rather than the
@@ -5489,6 +6092,7 @@ refresh(ClawtLrgApp *app)
          * under every agent it was shown for.
          */
         g_clear_pointer(&chat.conversation, g_free);
+        clear_named_session();
 
         /* unless --open named one of its peer conversations */
         chat.conversation = g_steal_pointer(&chat.open_peer);
@@ -5804,6 +6408,9 @@ on_event(ClawtLrgApp *app, ClawtEvent *event)
     /* a peer conversation may have begun: the picker gains an entry */
     if (g_str_has_prefix(kind, "room."))
         fill_conversation_bar(app);
+
+    if (g_str_has_prefix(kind, "session."))
+        fill_session_bar(app);
 }
 
 static const ClawtLrgPage page_impl = {

@@ -61,6 +61,7 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
+    SIGNAL_SESSION_DROPPED,
     SIGNAL_LINK_CONTESTED,
     N_SIGNALS
 };
@@ -186,6 +187,23 @@ on_link_steered(ClawtLink   *link,
     g_signal_emit(self, signals[SIGNAL_STEERED], 0,
                   clawt_link_get_agent_id(link), room_id, message_id,
                   outcome, reason, asked);
+}
+
+/* Relays one chat.session_dropped, with the agent the link belongs to. */
+static void
+on_link_session_dropped(ClawtLink   *link,
+                        const gchar *envelope_id,
+                        const gchar *session_key,
+                        gboolean     dropped,
+                        const gchar *reason,
+                        const gchar *error_text,
+                        gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_SESSION_DROPPED], 0,
+                  clawt_link_get_agent_id(link), envelope_id, session_key,
+                  dropped, reason, error_text);
 }
 
 /*
@@ -432,6 +450,8 @@ on_incoming(GSocketService    *service,
     g_signal_connect(link, "step", G_CALLBACK(on_link_step), self);
     g_signal_connect(link, "failover", G_CALLBACK(on_link_failover), self);
     g_signal_connect(link, "steered", G_CALLBACK(on_link_steered), self);
+    g_signal_connect(link, "session-dropped",
+                     G_CALLBACK(on_link_session_dropped), self);
     g_signal_connect(link, "closed", G_CALLBACK(on_link_closed), self);
 
     /*
@@ -860,6 +880,24 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
                      0, NULL, NULL, NULL, G_TYPE_NONE, 6,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLinkServer::session-dropped:
+     * @self: the server
+     * @agent_id: the agent
+     * @envelope_id: the id of the chat.session_drop this answers
+     * @session_key: the key the agent echoed
+     * @dropped: whether a conversation was forgotten
+     * @reason: (nullable): absent, busy, invalid, unsupported or failed
+     * @error_text: (nullable): the error member
+     *
+     * See #ClawtLink::session-dropped.  Since: 0.82.0
+     */
+    signals[SIGNAL_SESSION_DROPPED] =
+        g_signal_new("session-dropped", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 6,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING);
 
     /**
      * ClawtLinkServer::link-contested:

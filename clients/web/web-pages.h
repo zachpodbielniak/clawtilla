@@ -83,13 +83,17 @@ HtmxElement *clawt_web_chat_body(ClawtWebApp *app, const gchar *agent_id);
  * @app: a #ClawtWebApp
  * @agent_id: (nullable): whose chat
  * @cleared: whether /clear has hidden the transcript on this view
+ * @peer: (nullable): a peer conversation, or %NULL for the operator's
+ * @session_room: (nullable): a named session's room id, or %NULL for the
+ *   main conversation. When set, send and history target that room.
  *
  * Returns: (transfer full): the chat view
  */
 HtmxElement *clawt_web_chat_body_full(ClawtWebApp *app,
                                       const gchar *agent_id,
                                       gboolean     cleared,
-                                      const gchar *peer);
+                                      const gchar *peer,
+                                      const gchar *session_room);
 /**
  * clawt_web_room_body:
  * @app: a #ClawtWebApp

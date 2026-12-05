@@ -62,12 +62,14 @@ STUB_BODY(clawt_web_triggers_body, agent_id)
 
 HtmxElement *
 clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
-                         gboolean cleared, const gchar *peer)
+                         gboolean cleared, const gchar *peer,
+                         const gchar *session_room)
 {
 	(void)app;
 	(void)agent_id;
 	(void)cleared;
 	(void)peer;
+	(void)session_room;
 	return NULL;
 }
 

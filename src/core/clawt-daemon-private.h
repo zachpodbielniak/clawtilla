@@ -27,6 +27,7 @@
 #include "plugin/clawt-automation.h"
 #include "task/clawt-handoff-store.h"
 #include "chat/clawt-read-store.h"
+#include "chat/clawt-session-store.h"
 #include "wait/clawt-wait-manager.h"
 #include "task/clawt-routine-runner.h"
 #include "integration/clawt-venture-bridge.h"
@@ -463,6 +464,16 @@ struct _ClawtDaemon {
      * daemon-room.c and chat/clawt-read-store.h.
      */
     ClawtReadStore    *reads;
+
+    /*
+     * Named conversations with one agent (daemon-session.c):
+     * <state_dir>/sessions.db.  session_drops waits on chat.session_drop
+     * by envelope id.  sessions_clock is a test's "now", in seconds, and
+     * 0 means the real clock.
+     */
+    ClawtSessionStore *sessions;
+    GHashTable        *session_drops;
+    gint64             sessions_clock;
 
     /*
      * The fleet's notification list, and the mutes (daemon-notice.c,
@@ -2151,6 +2162,28 @@ clawt_daemon_handle_team(
     JsonObject   *payload,
     gboolean     *handled
 );
+
+JsonNode *
+clawt_daemon_handle_session(
+    ClawtDaemon  *self,
+    const gchar  *kind,
+    JsonNode     *request,
+    JsonObject   *payload,
+    gboolean     *handled
+);
+
+void clawt_daemon_sessions_setup(ClawtDaemon *self);
+void clawt_daemon_sessions_restore(ClawtDaemon *self);
+void clawt_daemon_sessions_teardown(ClawtDaemon *self);
+void clawt_daemon_sessions_sweep(ClawtDaemon *self, gint64 now);
+void clawt_daemon_on_session_dropped(ClawtLinkServer *server,
+                                     const gchar    *agent_id,
+                                     const gchar    *envelope_id,
+                                     const gchar    *session_key,
+                                     gboolean        dropped,
+                                     const gchar    *reason,
+                                     const gchar    *error_text,
+                                     ClawtDaemon    *self);
 
 JsonNode *
 clawt_daemon_handle_room(

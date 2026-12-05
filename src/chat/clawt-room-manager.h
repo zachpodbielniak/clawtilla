@@ -353,6 +353,43 @@ GPtrArray *clawt_room_manager_rooms_for(ClawtRoomManager *self,
  *
  * Returns: how many were restored
  */
+/**
+ * clawt_room_manager_get_session:
+ * @self: a #ClawtRoomManager
+ * @agent: the agent the session is with
+ * @sid: the session id, from clawt_generate_id()
+ * @name: (nullable): the name, or %NULL for "New session"
+ *
+ * The room `session:<agent>:<sid>`, created if it does not exist.
+ * Members are the operator (`user`) and @agent.  clawt_is_valid_id()
+ * rejects a colon, so clawt_room_manager_create() cannot make one of
+ * these; this is the path that does.
+ *
+ * Returns: (transfer none) (nullable): the room, or %NULL when @agent
+ *   or @sid is empty or contains a colon
+ *
+ * Since: 0.82.0
+ */
+ClawtRoom *clawt_room_manager_get_session(ClawtRoomManager *self,
+                                          const gchar      *agent,
+                                          const gchar      *sid,
+                                          const gchar      *name);
+
+/**
+ * clawt_room_manager_forget:
+ * @self: a #ClawtRoomManager
+ * @room_id: the room
+ *
+ * clawt_room_manager_remove() and then the transcript file.  For a
+ * session the operator deleted.  A missing file is not an error.
+ *
+ * Returns: %TRUE if the room was in the manager
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_room_manager_forget(ClawtRoomManager *self,
+                                   const gchar      *room_id);
+
 guint clawt_room_manager_load_direct(ClawtRoomManager *self);
 
 /**

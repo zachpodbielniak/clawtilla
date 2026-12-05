@@ -69,6 +69,7 @@ thing somebody actually sits down to write.
 | ~orchestration~             | [[file:orchestration.org][orchestration.org]]; the mailbox keys in [[file:mailboxes.org][mailboxes.org]]     |
 | ~memories~                  | [[file:agents.org][agents.org]]                                           |
 | ~rooms~                     | [[file:orchestration.org][orchestration.org]]                                    |
+| ~sessions~, ~agents.sessions~ | [[file:sessions.org][sessions.org]]                                         |
 | ~integrations~, ~connectors~ | [[file:integrations.org][integrations.org]], [[file:connectors.org][connectors.org]]                     |
 | ~routines~                  | [[file:routines.org][routines.org]]                                         |
 | ~accounts~, ~agents.model.account~ | [[file:agents.org][agents.org]], under Models                     |

@@ -8,7 +8,7 @@ Source docs: docs/spending.org, docs/provider-usage.org, docs/tasks.org (project
 - Cost is the provider's own per-turn figure (`total_cost_usd` from Claude Code, claude-tmux, Grok build), stored as integer micro-dollars. Only a value >= 0 is believed.
 - `-1` = unknown, never free. A turn that moved tokens and recorded `0` (libreclaw had no price table) is *unpriced*: counted in TURNS and UNPRICED, kept out of every cost sum, shown as `unpriced` (empty cell in CSV).
 - IN counts only NEW input tokens; cached context is billed but not reported as tokens. Trust the cost column, not the token columns.
-- Origin tags live beside it in `sessions/clawtilla-ledger.db` (`turn_origin`). `/reset` (`clawtilla agent reset`) moves `sessions/` aside as `sessions.reset-<timestamp>`, so per-agent history appears to reset (rows still on disk).
+- Origin tags live beside it in `sessions/clawtilla-ledger.db` (`turn_origin`). `/reset` in the main room (`clawtilla agent reset`) moves `sessions/` aside as `sessions.reset-<timestamp>`, so per-agent history appears to reset (rows still on disk). `session.reset` (`clawtilla session reset`) drops one named libreclaw conversation and does not move that directory.
 - A never-run agent costs nothing and no database is created to say so.
 
 ## `clawtilla cost`
@@ -95,7 +95,7 @@ Never re-derive these in a client: `clawt_usage_window_level()` / `clawt_allowan
 | Symptom | Check |
 |---|---|
 | every agent reports $0 | `ls <state_dir>/agents/*/sessions/libreclaw.db`; tool-only turns are not recorded; a locked/unreadable DB counts as zero (`G_MESSAGES_DEBUG=Clawtilla` on the daemon shows it) |
-| numbers reset after `/reset` | expected; old rows in `sessions.reset-<timestamp>` |
+| numbers reset after `/reset` | expected for `clawtilla agent reset`, which moves `sessions/` aside; old rows in `sessions.reset-<timestamp>`. `clawtilla session reset` drops one named conversation and leaves this database where it is |
 | task budget never fires | is it 0 in the file? is the work actually a task (chat has no task id)? |
 | fleet quietly stopped answering | `clawtilla event list` for `spending.limit-reached`; raise the cap or wait for midnight |
 | a login missing from limits | no agent uses it and it is not under `accounts:` |

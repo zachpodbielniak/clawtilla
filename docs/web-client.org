@@ -342,7 +342,7 @@ A Grok job's *Remove* posts to the Grok page's own =/grok/jobs/<id>/remove=, con
 
 *** Slash commands
 
-The same nineteen the GTK composer answers, typed into the message box.
+The same twenty-one the GTK composer answers, typed into the message box.
 Three mean something slightly different in a browser, and the help says
 so rather than leaving anybody to find out.
 
@@ -350,7 +350,7 @@ so rather than leaving anybody to find out.
 |---------------------+-----------------------------------------------------|
 | =/help=             | list them                                           |
 | =/start= =/stop= =/restart= | the agent's lifecycle                       |
-| =/reset=            | start its AI session again, from nothing            |
+| =/reset=            | clear this conversation: one named session, or the agent's whole AI session |
 | =/attach=           | say how to send files: Attach, paste or drop        |
 | =/compose=          | a full-page box, where GTK opens =$EDITOR=          |
 | =/edit [file]=      | open a workspace file *in the page*                 |
@@ -359,14 +359,16 @@ so rather than leaving anybody to find out.
 | =/agents=           | who is in the fleet                                 |
 | =/flow= =/tasks=    | go to those views                                   |
 | =/retry=            | send your last message again                        |
+| =/session new\|<name>= | open a named session, or rename, archive or delete the one on screen |
 | =/export [org]=     | download the conversation                           |
 | =/copy [org]=       | show it to copy, where GTK reaches the clipboard    |
 | =/clear=            | hide the transcript *on screen only*                |
 | =/new=              | create an agent                                     |
 
 =/clear= sends nothing to the daemon.  The history is the daemon's, and a
-command that tidied the view must not be one that destroyed it -- =/reset=
-is the one that clears a session, and it says so.
+command that tidied the view must not be one that destroyed it. =/reset=
+in a named session drops only that libreclaw conversation and says which.
+In the main chat it clears the agent's whole AI session, the same as before.
 
 =/export= and =/copy= go through =clawt_export_transcript()=, the same
 function the GTK client uses, so the two produce the same bytes.  Three

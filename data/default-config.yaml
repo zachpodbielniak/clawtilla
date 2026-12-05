@@ -2264,6 +2264,21 @@ federation:
 # # rather than growing a second set.
 # triggers: []
 
+# Named conversations, across the fleet.
+#
+# Not rendered into libreclaw: the daemon does this.
+sessions:
+
+  # How many days an archived session keeps its libreclaw conversation.
+  #
+  # 0 drops that conversation as soon as the session is archived. The
+  # transcript stays until the session is deleted. A drop that does not
+  # land is tried again the next time a session is archived or the
+  # daemon starts.
+  #
+  # Not rendered into libreclaw: the daemon does this.
+  archive_drop_days: 7
+
 # The fleet.  Empty to start with; `clawtilla agent create` or
 # `clawtilla agent new --ai` fills this in.
 #

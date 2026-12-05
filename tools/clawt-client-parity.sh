@@ -137,6 +137,7 @@ declare -A VOCABULARIES=(
 # shellcheck disable=SC2034
 declare -A AFFORDANCES=(
     ["searchable navigation"]="clawt_gtk_build_navigation|navigation-search|navigation_search_changed"
+    ["named sessions"]="clawt_gtk_fill_session_menu|session_switcher|fill_session_bar"
     ["unread marker"]="unread_marker|unread-rule|unread_rule_new"
     ["live turn steps"]="clawt_gtk_steps_add|turn_steps|steps_add_live"
     ["tool run collapsing"]="clawt_turn_step_run_summary|clawt_turn_step_run_summary|clawt_turn_step_run_summary"

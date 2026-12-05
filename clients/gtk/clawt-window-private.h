@@ -888,6 +888,20 @@ struct _ClawtWindow {
     gchar             *selected_conversation;
 
     /*
+     * A named session of the selected agent, or NULL for its main dm.
+     *
+     * The room id is session:<agent>:<sid>. Send and history target that
+     * room. Persona, memories, skills and tasks stay the agent's; only
+     * this room's history and the libreclaw session key change.
+     */
+    gchar             *selected_session;
+    gchar             *selected_session_sid;
+    gchar             *selected_session_name;
+    GtkWidget         *session_bar;
+    GtkWidget         *session_button;
+    GMenu             *session_menu;
+
+    /*
      * A `--open` target that arrived before the daemon answered, opened
      * by reload_after_connect() once there is a fleet to check it
      * against (gtk-open.c).
@@ -1312,6 +1326,33 @@ clawt_gtk_entry_text(ClawtWindow *self);
 
 void
 clawt_gtk_fill_conversation_menu(ClawtWindow *self);
+
+/* The named-session switcher. Visible whenever an agent is selected. */
+void
+clawt_gtk_fill_session_menu(ClawtWindow *self);
+
+void
+clawt_gtk_clear_session(ClawtWindow *self);
+
+void
+clawt_gtk_on_session_chosen(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data);
+
+void
+clawt_gtk_on_session_new(GSimpleAction *action, GVariant *parameter,
+                         gpointer user_data);
+
+void
+clawt_gtk_on_session_rename(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data);
+
+void
+clawt_gtk_on_session_archive(GSimpleAction *action, GVariant *parameter,
+                             gpointer user_data);
+
+void
+clawt_gtk_on_session_delete(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data);
 
 void
 clawt_gtk_follow_viewport_width(ClawtWindow *self, GtkWidget *scroll);
