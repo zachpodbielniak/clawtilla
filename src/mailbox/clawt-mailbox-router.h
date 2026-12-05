@@ -106,6 +106,115 @@ void clawt_mailbox_router_set_task_manager(ClawtMailboxRouter *self,
                                            ClawtTaskManager   *tasks);
 
 /**
+ * ClawtMailboxRouterClockFunc:
+ * @user_data: what was passed with the function
+ *
+ * Returns: the time now, as a Unix time in seconds
+ */
+typedef gint64 (*ClawtMailboxRouterClockFunc)(gpointer user_data);
+
+/**
+ * clawt_mailbox_router_set_clock:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the clock, or %NULL for the real one
+ * @user_data: passed to @func
+ *
+ * The clock the notice digest reads (`mailbox.digest_seconds`) and the
+ * fresh session's minimum gap (`session.fresh_min_seconds`).  For tests;
+ * the daemon leaves the real one.
+ */
+void clawt_mailbox_router_set_clock(ClawtMailboxRouter          *self,
+                                    ClawtMailboxRouterClockFunc  func,
+                                    gpointer                     user_data);
+
+/**
+ * ClawtMailboxRouterFreshSessionFunc:
+ * @router: the router
+ * @agent_id: the agent whose session is to be dropped
+ * @user_data: what was passed with the function
+ *
+ * Drops @agent_id's session and starts the agent again with none.  Call
+ * clawt_mailbox_router_fresh_session_done() when that is over, whether
+ * or not it worked: until then nothing is delivered to the agent.
+ */
+typedef void (*ClawtMailboxRouterFreshSessionFunc)(ClawtMailboxRouter *router,
+                                                   const gchar        *agent_id,
+                                                   gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_fresh_session_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): what drops a session, or %NULL for never
+ * @user_data: passed to @func
+ *
+ * How an agent with `session.fresh_on_task` gets a fresh session when a
+ * new task reaches it.  The router decides when; @func does it.  Without
+ * one a new task goes to the session there is.
+ */
+void clawt_mailbox_router_set_fresh_session_func(
+	ClawtMailboxRouter                 *self,
+	ClawtMailboxRouterFreshSessionFunc  func,
+	gpointer                            user_data);
+
+/**
+ * ClawtMailboxRouterTaskFunc:
+ * @router: the router
+ * @task_id: a task
+ * @user_data: what was passed with the function
+ *
+ * A yes-or-no question about @task_id.
+ *
+ * Returns: %TRUE for yes
+ */
+typedef gboolean (*ClawtMailboxRouterTaskFunc)(ClawtMailboxRouter *router,
+                                               const gchar        *task_id,
+                                               gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_scheduled_task_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): whether a task is a routine or
+ *   trigger run, or %NULL to treat every task as asked for
+ * @user_data: passed to @func
+ *
+ * Tells the router which tasks a routine or a trigger made.  Such a task
+ * never gives its assignee a fresh session (`session.fresh_on_task`): a
+ * routine on a five-minute schedule would otherwise drop the session
+ * every five minutes.  The task is delivered as any other.
+ */
+void clawt_mailbox_router_set_scheduled_task_func(
+	ClawtMailboxRouter         *self,
+	ClawtMailboxRouterTaskFunc  func,
+	gpointer                    user_data);
+
+/**
+ * clawt_mailbox_router_get_seen_task_count:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: an agent
+ *
+ * How many of @agent_id's tasks the router remembers having delivered,
+ * for the fresh session's "new task" test.  Finished tasks are dropped
+ * as new ones arrive, so this stays near the agent's open tasks.  For
+ * tests.
+ *
+ * Returns: the count
+ */
+guint clawt_mailbox_router_get_seen_task_count(ClawtMailboxRouter *self,
+                                               const gchar        *agent_id);
+
+/**
+ * clawt_mailbox_router_fresh_session_done:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: the agent whose session was dropped
+ *
+ * Ends the hold a fresh session put on @agent_id's deliveries and drains
+ * its mailbox.  The first delivery after it opens with the session brief
+ * (clawt_session_brief_compose()).
+ */
+void clawt_mailbox_router_fresh_session_done(ClawtMailboxRouter *self,
+                                             const gchar        *agent_id);
+
+/**
  * clawt_mailbox_router_set_transcript_index:
  * @self: a #ClawtMailboxRouter
  * @index: (transfer none) (nullable): where to record what was said, or

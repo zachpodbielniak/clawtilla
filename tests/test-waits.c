@@ -1222,6 +1222,9 @@ test_a_satisfied_wait_is_a_mailbox_delivery(void)
 
 	g_assert_cmpstr(clawt_mailbox_item_get_from(item), ==,
 	                CLAWT_SYSTEM_SENDER);
+	/* High, so a notice digest never holds the wake the agent asked for. */
+	g_assert_cmpint(clawt_mailbox_item_get_priority(item), ==,
+	                CLAWT_PRIORITY_HIGH);
 	body = clawt_mailbox_item_dup_delivered_body(item);
 	g_assert_true(g_str_has_prefix(body,
 	                               "[clawtilla] The wait you set is over: "

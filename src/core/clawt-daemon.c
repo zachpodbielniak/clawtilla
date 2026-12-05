@@ -2872,6 +2872,8 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
     clawt_message_set_depth(notice, clawt_message_get_depth(message));
     clawt_message_set_invites_reply(notice, FALSE);
     clawt_message_set_only_for(notice, asker);
+    /* An answer is what the asker is waiting on: never held for a digest. */
+    clawt_message_set_priority(notice, CLAWT_PRIORITY_HIGH);
     clawt_message_set_reply_to(notice, clawt_message_get_reply_to(message));
     clawt_message_set_request_context(notice, request_room,
         clawt_message_get_request_origin(message),
@@ -3938,6 +3940,8 @@ route_decision_to_delegator(ClawtDaemon *self, ClawtDecision *decision)
     clawt_message_set_depth(message, 0);
     clawt_message_set_invites_reply(message, FALSE);
     clawt_message_set_only_for(message, delegator);
+    /* A question somebody is blocked on: never held for a digest. */
+    clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
 
     if (clawt_mailbox_router_send(self->router, message, &error) < 0)
         g_warning("decisions: %s's question could not be put to %s: %s",
@@ -7739,6 +7743,119 @@ autostart_schedule(ClawtDaemon *self)
     g_source_attach(self->autostart_source, self->main_context);
 }
 
+/*
+ * A fresh session for an agent the router decided should have one
+ * (agents.session.fresh_on_task): its process is stopped, the session
+ * it would resume is cleared, and it is started again.  The router has
+ * held its mailbox meanwhile, and opens it again with a session brief
+ * once clawt_mailbox_router_fresh_session_done() is called.
+ *
+ * Not clawt_daemon_stop_agent(), on purpose.  That one fails every task
+ * the agent was working on ("the agent handling this stopped before
+ * finishing"), and the task that asked for this session is one of
+ * them; it also announces agent.stopped, which closes the agent's
+ * browser and runs every plugin hook on a stop.  The agent is not
+ * stopping: it is changing sessions, between turns, with its tasks and
+ * its machine kept.  The usage database is kept too, so the spend
+ * watermark stays valid.
+ */
+typedef struct {
+    ClawtDaemon *daemon;
+    gchar       *agent_id;
+} FreshSessionJob;
+
+static void
+fresh_session_job_free(gpointer data)
+{
+    FreshSessionJob *job = data;
+
+    g_object_unref(job->daemon);
+    g_free(job->agent_id);
+    g_free(job);
+}
+
+static gboolean
+on_fresh_session_idle(gpointer user_data)
+{
+    FreshSessionJob *job = user_data;
+    ClawtDaemon *self = job->daemon;
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, job->agent_id);
+    g_autofree gchar *state_dir = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean was_running;
+    guint cleared;
+
+    if (agent == NULL) {
+        clawt_mailbox_router_fresh_session_done(self->router, job->agent_id);
+        return G_SOURCE_REMOVE;
+    }
+
+    was_running = clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED;
+
+    /* Stopped first: the process holds its session files and database. */
+    if (was_running) {
+        clawt_daemon_agent_socket_close(self, job->agent_id);
+        clawt_agent_stop(agent);
+    }
+
+    state_dir = clawt_config_agent_state_dir(self->config, job->agent_id);
+    cleared = clawt_session_clear(state_dir, &error);
+
+    if (error != NULL)
+        g_warning("agent %s: its session was not fully cleared for a fresh "
+                  "one: %s", job->agent_id, error->message);
+    else
+        g_message("agent %s: fresh session for a new task (%u session "
+                  "row(s) cleared; agents.session.fresh_on_task)",
+                  job->agent_id, cleared);
+
+    g_clear_error(&error);
+
+    if (was_running && !clawt_daemon_start_agent(self, job->agent_id, &error))
+        g_warning("agent %s: did not start again after its session was "
+                  "cleared: %s", job->agent_id, error->message);
+
+    clawt_mailbox_router_fresh_session_done(self->router, job->agent_id);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Whether @task_id is a routine or trigger run, or a task one of them
+ * delegated.  Such a task never earns its assignee a fresh session.
+ */
+static gboolean
+on_task_is_scheduled(ClawtMailboxRouter *router, const gchar *task_id,
+                     gpointer user_data)
+{
+    (void)router;
+
+    return task_source(CLAWT_DAEMON(user_data), task_id) != NULL;
+}
+
+/*
+ * Called from inside the router's drain, so the work is moved to an
+ * idle: stopping a process and starting another under a drain that is
+ * still walking the mailbox is not something to do in place.
+ */
+static void
+on_fresh_session_wanted(ClawtMailboxRouter *router, const gchar *agent_id,
+                        gpointer user_data)
+{
+    ClawtDaemon *self = CLAWT_DAEMON(user_data);
+    FreshSessionJob *job = g_new0(FreshSessionJob, 1);
+    GSource *source = g_idle_source_new();
+
+    (void)router;
+
+    job->daemon = g_object_ref(self);
+    job->agent_id = g_strdup(agent_id);
+    g_source_set_callback(source, on_fresh_session_idle, job,
+                          fresh_session_job_free);
+    g_source_attach(source, self->main_context);
+    g_source_unref(source);
+}
+
 gboolean
 clawt_daemon_start(ClawtDaemon *self, GError **error)
 {
@@ -8131,6 +8248,12 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                             self->guard);
     clawt_mailbox_router_set_event_bus(self->router, self->bus);
     clawt_mailbox_router_set_task_manager(self->router, self->tasks);
+    clawt_mailbox_router_set_fresh_session_func(self->router,
+                                                on_fresh_session_wanted,
+                                                self);
+    clawt_mailbox_router_set_scheduled_task_func(self->router,
+                                                 on_task_is_scheduled,
+                                                 self);
     clawt_mailbox_router_set_transcript_index(self->router,
                                               self->transcripts);
 
@@ -9401,6 +9524,8 @@ clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
         clawt_message_set_depth(message, 0);
         clawt_message_set_invites_reply(message, FALSE);
         clawt_message_set_only_for(message, agent);
+        /* The answer the agent is waiting on: never held for a digest. */
+        clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
 
         if (clawt_mailbox_router_send(self->router, message, &error) < 0)
             g_warning("decisions: could not tell %s its answer: %s", agent,

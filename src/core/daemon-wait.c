@@ -865,6 +865,11 @@ on_wait_ended(
 	clawt_message_set_depth(message, 0);
 	clawt_message_set_invites_reply(message, FALSE);
 	clawt_message_set_only_for(message, wait->agent_id);
+	/*
+	 * High so a notice digest never holds it: the agent asked to be
+	 * woken, so the wake is the answer it is waiting on.
+	 */
+	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
 
 	if (clawt_mailbox_router_send(self->router, message, &error) < 0)
 		g_warning("waits: %s's wait %s ended %s and it could not be told: "
