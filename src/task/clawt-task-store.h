@@ -24,6 +24,19 @@
  * was left in, and what happened.  That is the task's history, which a
  * single row cannot be, and which the operator reads to see how a piece
  * of work got where it is.
+ *
+ * The store's own thread (VENTURE #242).  No statement runs on the
+ * caller's thread: the daemon calls in from its main loop, where a write
+ * waiting on the disk stops every client and timer.  Writes are queued
+ * and return at once; they run on one thread in the order they were made,
+ * so a read queued after a write sees it.  What a caller needs answered
+ * at once -- links, held deliveries, the VENTURE mirror's refs, cursors
+ * and comment ids, SELinux levels, conditional-routine state and log --
+ * is kept in memory, loaded when the store opens and updated by every
+ * write.  Anything else is read with an _async() call.  The blocking
+ * forms of those reads wait for the store's thread and are for opening,
+ * tests and in-process callers with no loop to come back on: never for
+ * code on a running daemon's main loop.
  */
 
 #pragma once
@@ -88,6 +101,58 @@ ClawtTaskStore *clawt_task_store_new(const gchar *path, GError **error);
 const gchar *clawt_task_store_get_path(ClawtTaskStore *self);
 
 /**
+ * clawt_task_store_set_main_context:
+ * @self: a #ClawtTaskStore
+ * @context: (nullable): where _async() calls answer, or %NULL for the
+ *   thread-default context at the time of the call
+ *
+ * Names the context async answers arrive on, as
+ * clawt_mcp_tools_set_main_context() does for the tools: dispatching a
+ * source pushes no thread-default context, so a task made there would
+ * take the process default, which the daemon may not run.
+ */
+void clawt_task_store_set_main_context(ClawtTaskStore *self,
+                                       GMainContext   *context);
+
+/**
+ * clawt_task_store_flush:
+ * @self: a #ClawtTaskStore
+ *
+ * Waits until every job queued so far has run.  For shutdown and tests:
+ * it blocks the caller for as long as the disk takes.
+ */
+void clawt_task_store_flush(ClawtTaskStore *self);
+
+/**
+ * clawt_task_store_get_pending:
+ * @self: a #ClawtTaskStore
+ *
+ * Returns: how many jobs are queued and not yet finished
+ */
+guint clawt_task_store_get_pending(ClawtTaskStore *self);
+
+/**
+ * clawt_task_store_get_failures:
+ * @self: a #ClawtTaskStore
+ *
+ * Queued writes fail with no caller left to tell; each is logged with a
+ * warning and counted here.
+ *
+ * Returns: how many queued writes have failed since the store opened
+ */
+guint clawt_task_store_get_failures(ClawtTaskStore *self);
+
+/**
+ * clawt_task_store_set_delay_for_testing: (skip)
+ * @self: a #ClawtTaskStore
+ * @delay_ms: how long every job waits before it runs
+ *
+ * A slow disk, for tests that show the main loop does not wait on it.
+ */
+void clawt_task_store_set_delay_for_testing(ClawtTaskStore *self,
+                                            guint           delay_ms);
+
+/**
  * clawt_task_store_save:
  * @self: a #ClawtTaskStore
  * @task: the task as it is now
@@ -101,7 +166,10 @@ const gchar *clawt_task_store_get_path(ClawtTaskStore *self);
  * refreshes a field the state machine did not move (a model, a room) is
  * not an event in the task's history.
  *
- * Returns: %TRUE when written
+ * Queued (VENTURE #242): the row is written on the store's thread, and
+ * a failure there is logged and counted, since nobody is waiting.
+ *
+ * Returns: %TRUE when queued
  */
 gboolean clawt_task_store_save(ClawtTaskStore  *self,
                                ClawtTask       *task,
@@ -852,5 +920,251 @@ gboolean clawt_task_store_condition_log(ClawtTaskStore *self,
 GPtrArray *clawt_task_store_condition_history(ClawtTaskStore *self,
                                               const gchar *owner,
                                               guint limit);
+
+/* ── Async reads (VENTURE #242) ──────────────────────────────────────
+ *
+ * Each answers on the store's main context once the store's thread has
+ * read it, after every write queued before it.  The _finish() of each
+ * returns what the blocking form of the same name returns.
+ */
+
+/**
+ * clawt_task_store_get_async: (skip)
+ * @self: a #ClawtTaskStore
+ * @task_id: the task
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called with the answer
+ * @user_data: data for @callback
+ */
+void clawt_task_store_get_async(ClawtTaskStore      *self,
+                                const gchar         *task_id,
+                                GCancellable        *cancellable,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data);
+
+/**
+ * clawt_task_store_get_finish: (skip)
+ * @self: a #ClawtTaskStore
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the task, or %NULL when there is
+ *   no row
+ */
+ClawtTask *clawt_task_store_get_finish(ClawtTaskStore  *self,
+                                       GAsyncResult    *result,
+                                       GError         **error);
+
+/**
+ * clawt_task_store_list_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_list_async(ClawtTaskStore       *self,
+                                 const ClawtTaskQuery *query,
+                                 GCancellable         *cancellable,
+                                 GAsyncReadyCallback   callback,
+                                 gpointer              user_data);
+
+/**
+ * clawt_task_store_list_finish: (skip)
+ *
+ * Returns: (transfer full) (element-type ClawtTask): the page
+ */
+GPtrArray *clawt_task_store_list_finish(ClawtTaskStore  *self,
+                                        GAsyncResult    *result,
+                                        GError         **error);
+
+/**
+ * clawt_task_store_project_tasks_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_project_tasks_async(ClawtTaskStore      *self,
+                                          const gchar         *project,
+                                          gint64               since,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+
+/**
+ * clawt_task_store_project_tasks_finish: (skip)
+ *
+ * Returns: (transfer full) (element-type ClawtTask): the tasks
+ */
+GPtrArray *clawt_task_store_project_tasks_finish(ClawtTaskStore  *self,
+                                                 GAsyncResult    *result,
+                                                 GError         **error);
+
+/**
+ * clawt_task_store_journal_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_journal_async(ClawtTaskStore      *self,
+                                    const gchar         *task_id,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_task_store_journal_finish: (skip)
+ *
+ * Returns: (transfer full): the journal, an array
+ */
+JsonNode *clawt_task_store_journal_finish(ClawtTaskStore  *self,
+                                          GAsyncResult    *result,
+                                          GError         **error);
+
+/**
+ * clawt_task_store_notes_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_notes_async(ClawtTaskStore      *self,
+                                  const gchar         *task_id,
+                                  GCancellable        *cancellable,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             user_data);
+
+/**
+ * clawt_task_store_notes_finish: (skip)
+ *
+ * Returns: (transfer full): the notes, an array
+ */
+JsonNode *clawt_task_store_notes_finish(ClawtTaskStore  *self,
+                                        GAsyncResult    *result,
+                                        GError         **error);
+
+/**
+ * clawt_task_store_note_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_note_async(ClawtTaskStore      *self,
+                                 gint64               note_id,
+                                 GCancellable        *cancellable,
+                                 GAsyncReadyCallback  callback,
+                                 gpointer             user_data);
+
+/**
+ * clawt_task_store_note_finish: (skip)
+ *
+ * Returns: (transfer full) (nullable): the note, or %NULL when gone
+ */
+JsonNode *clawt_task_store_note_finish(ClawtTaskStore  *self,
+                                       GAsyncResult    *result,
+                                       GError         **error);
+
+/**
+ * clawt_task_store_prune_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_prune_async(ClawtTaskStore      *self,
+                                  gint64               finished_before,
+                                  GCancellable        *cancellable,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             user_data);
+
+/**
+ * clawt_task_store_prune_finish: (skip)
+ *
+ * Returns: how many tasks were removed
+ */
+guint clawt_task_store_prune_finish(ClawtTaskStore  *self,
+                                    GAsyncResult    *result,
+                                    GError         **error);
+
+/**
+ * clawt_task_store_outbox_due_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_outbox_due_async(ClawtTaskStore      *self,
+                                       gint64               now,
+                                       guint                limit,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/**
+ * clawt_task_store_outbox_due_finish: (skip)
+ *
+ * Returns: (transfer full) (element-type ClawtVentureOutboxRow): the rows
+ */
+GPtrArray *clawt_task_store_outbox_due_finish(ClawtTaskStore  *self,
+                                              GAsyncResult    *result,
+                                              GError         **error);
+
+/**
+ * clawt_task_store_outbox_revive_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_outbox_revive_async(ClawtTaskStore      *self,
+                                          const gchar         *task_id,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+
+/**
+ * clawt_task_store_outbox_revive_finish: (skip)
+ *
+ * Returns: how many dead rows were queued again
+ */
+guint clawt_task_store_outbox_revive_finish(ClawtTaskStore  *self,
+                                            GAsyncResult    *result,
+                                            GError         **error);
+
+/**
+ * ClawtVentureOutboxState: (skip)
+ * @queued: rows still to send
+ * @dead: rows given up on
+ * @last_error: (nullable): the latest error any of them records
+ *
+ * clawt_task_store_outbox_state()'s answer, in one piece.
+ */
+typedef struct {
+    guint  queued;
+    guint  dead;
+    gchar *last_error;
+} ClawtVentureOutboxState;
+
+/**
+ * clawt_venture_outbox_state_free: (skip)
+ * @state: (nullable): a #ClawtVentureOutboxState
+ */
+void clawt_venture_outbox_state_free(ClawtVentureOutboxState *state);
+
+/**
+ * clawt_task_store_outbox_state_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ */
+void clawt_task_store_outbox_state_async(ClawtTaskStore      *self,
+                                         const gchar         *task_id,
+                                         GCancellable        *cancellable,
+                                         GAsyncReadyCallback  callback,
+                                         gpointer             user_data);
+
+/**
+ * clawt_task_store_outbox_state_finish: (skip)
+ *
+ * Returns: (transfer full): the task's outbox, summed up
+ */
+ClawtVentureOutboxState *clawt_task_store_outbox_state_finish(
+    ClawtTaskStore  *self,
+    GAsyncResult    *result,
+    GError         **error);
 
 G_END_DECLS

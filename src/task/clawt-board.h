@@ -42,6 +42,15 @@
 G_BEGIN_DECLS
 
 /**
+ * CLAWT_BOARD_HISTORY_LIMIT:
+ *
+ * How many completed tasks a board with a long window reads from the
+ * store, and the page a caller reads ahead for it (VENTURE #242).
+ */
+#define CLAWT_BOARD_HISTORY_LIMIT (1000)
+
+
+/**
  * CLAWT_BOARD_QUIET_MINUTES:
  *
  * How long a running card may go without a sign of life before it is

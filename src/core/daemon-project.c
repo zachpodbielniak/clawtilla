@@ -58,22 +58,174 @@ clawt_daemon_project_remember_spend(
 	g_hash_table_replace(self->project_spend, g_strdup(project_id), cached);
 }
 
+/*
+ * What a read of a project's month needs, gathered on the main thread so
+ * the read itself can run anywhere: the store, and each agent's usage
+ * ledger path (VENTURE #242).
+ */
+typedef struct {
+	ClawtTaskStore *store;      /* owned */
+	gchar          *project_id;
+	gint64          month;
+	gint64          now;
+	GPtrArray      *ledgers;    /* gchar *, owned */
+	gint64          total;
+} SpendRead;
+
+static void
+spend_read_free(SpendRead *read)
+{
+	g_object_unref(read->store);
+	g_free(read->project_id);
+	g_ptr_array_unref(read->ledgers);
+	g_free(read);
+}
+
+static SpendRead *
+spend_read_new(ClawtDaemon *self, const gchar *project_id, gint64 now)
+{
+	SpendRead *read = g_new0(SpendRead, 1);
+	GPtrArray *agents = clawt_agent_manager_list(self->agents);
+	guint i;
+
+	read->store = g_object_ref(self->task_store);
+	read->project_id = g_strdup(project_id);
+	read->month = clawt_project_month_start(now);
+	read->now = now;
+	read->ledgers = g_ptr_array_new_with_free_func(g_free);
+
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		g_autofree gchar *state_dir = clawt_config_agent_state_dir(
+			self->config, clawt_agent_get_id(g_ptr_array_index(agents, i)));
+
+		if (state_dir != NULL)
+			g_ptr_array_add(read->ledgers,
+			                clawt_usage_database_path(state_dir));
+	}
+
+	return read;
+}
+
+/*
+ * The month's tasks, then what each agent's turns on them cost.  A task
+ * made late last month that ran into this one counts towards last month:
+ * a month is the work started in it.  Disk only, no daemon state: run on
+ * a worker thread, or (before the cache is primed) waited for.
+ */
+static void
+spend_read_run(SpendRead *read)
+{
+	g_autoptr(GPtrArray) tasks = NULL;
+	g_autoptr(GHashTable) ids = NULL;
+	g_autoptr(GHashTable) spend = NULL;
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	tasks = clawt_task_store_project_tasks(read->store, read->project_id,
+	                                       read->month, NULL);
+	ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	spend = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+	for (i = 0; tasks != NULL && i < tasks->len; i++)
+		g_hash_table_add(ids, g_strdup(clawt_task_get_id(
+			g_ptr_array_index(tasks, i))));
+
+	for (i = 0; g_hash_table_size(ids) > 0 && i < read->ledgers->len; i++)
+		clawt_usage_task_spend(g_ptr_array_index(read->ledgers, i), ids,
+		                       spend, NULL);
+
+	read->total = 0;
+	g_hash_table_iter_init(&iter, spend);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		read->total += (gint64)GPOINTER_TO_SIZE(value);
+}
+
+static void
+spend_read_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+	(void)source;
+	(void)cancellable;
+
+	spend_read_run(data);
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_spend_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(ClawtDaemon) self = data;
+	SpendRead *read = g_task_get_task_data(G_TASK(result));
+
+	(void)source;
+
+	if (self->project_spend_reading != NULL)
+		g_hash_table_remove(self->project_spend_reading, read->project_id);
+
+	clawt_daemon_project_remember_spend(self, read->project_id, read->total,
+	                                    read->now);
+}
+
+/* A fresh read of @project_id's month, on a worker thread. */
+static void
+refresh_spend(ClawtDaemon *self, const gchar *project_id, gint64 now)
+{
+	g_autoptr(GTask) task = NULL;
+
+	if (self->project_spend_reading == NULL)
+		self->project_spend_reading = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+
+	/* One read at a time per project: every delegation asks. */
+	if (!g_hash_table_add(self->project_spend_reading, g_strdup(project_id)))
+		return;
+
+	if (self->main_context != NULL)
+		g_main_context_push_thread_default(self->main_context);
+
+	/*
+	 * No source object: the worker drops its reference to the task, and
+	 * that must never be the daemon's last.  The daemon rides along to
+	 * the callback instead, on the main thread.
+	 */
+	task = g_task_new(NULL, NULL, on_spend_read, g_object_ref(self));
+
+	if (self->main_context != NULL)
+		g_main_context_pop_thread_default(self->main_context);
+
+	g_task_set_task_data(task, spend_read_new(self, project_id, now),
+	                     (GDestroyNotify)spend_read_free);
+	g_task_run_in_thread(task, spend_read_thread);
+}
+
+void
+clawt_daemon_project_prime_spend(
+	ClawtDaemon *self,
+	const gchar *project_id,
+	gint64       now
+){
+	SpendRead *read;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (project_id == NULL || self->task_store == NULL)
+		return;
+
+	read = spend_read_new(self, project_id, now);
+	spend_read_run(read);
+	clawt_daemon_project_remember_spend(self, project_id, read->total, now);
+	spend_read_free(read);
+}
+
 gint64
 clawt_daemon_project_spend(
 	ClawtDaemon *self,
 	const gchar *project_id,
 	gint64       now
 ){
-	g_autoptr(GPtrArray) tasks = NULL;
-	g_autoptr(GHashTable) ids = NULL;
-	g_autoptr(GHashTable) spend = NULL;
-	GHashTableIter iter;
-	gpointer value;
 	ProjectSpend *cached;
-	GPtrArray *agents;
 	gint64 month;
-	gint64 total = 0;
-	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
 
@@ -82,54 +234,29 @@ clawt_daemon_project_spend(
 
 	month = clawt_project_month_start(now);
 
-	if (self->project_spend == NULL)
-		self->project_spend = g_hash_table_new_full(g_str_hash, g_str_equal,
-		                                            g_free, g_free);
-
-	cached = g_hash_table_lookup(self->project_spend, project_id);
+	cached = (self->project_spend != NULL)
+		? g_hash_table_lookup(self->project_spend, project_id) : NULL;
 
 	if (cached != NULL && cached->month == month &&
 	    now - cached->read_at < PROJECT_SPEND_TTL_SECONDS)
 		return cached->micros;
 
 	/*
-	 * The month's tasks, then what each agent's turns on them cost.  A
-	 * task made late last month that ran into this one counts towards
-	 * last month: a month is the work started in it.
+	 * Read on a worker thread (VENTURE #242): the store and every agent's
+	 * ledger are disk, and this is asked on every delegation.  Until it
+	 * lands the last figure stands -- it was already up to a minute old.
+	 * A month just begun starts at nothing.  Only a project never read
+	 * at all (one made before priming, or a test) is read here and now.
 	 */
-	tasks = clawt_task_store_project_tasks(self->task_store, project_id,
-	                                       month, NULL);
-	ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	spend = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-
-	for (i = 0; tasks != NULL && i < tasks->len; i++)
-		g_hash_table_add(ids, g_strdup(clawt_task_get_id(
-			g_ptr_array_index(tasks, i))));
-
-	agents = clawt_agent_manager_list(self->agents);
-
-	for (i = 0; g_hash_table_size(ids) > 0 && agents != NULL &&
-	            i < agents->len; i++) {
-		const gchar *agent_id = clawt_agent_get_id(
-			g_ptr_array_index(agents, i));
-		g_autofree gchar *state_dir = clawt_config_agent_state_dir(
-			self->config, agent_id);
-		g_autofree gchar *db_path = NULL;
-
-		if (state_dir == NULL)
-			continue;
-
-		db_path = clawt_usage_database_path(state_dir);
-		clawt_usage_task_spend(db_path, ids, spend, NULL);
+	if (cached != NULL) {
+		refresh_spend(self, project_id, now);
+		return (cached->month == month) ? cached->micros : 0;
 	}
 
-	g_hash_table_iter_init(&iter, spend);
-	while (g_hash_table_iter_next(&iter, NULL, &value))
-		total += (gint64)GPOINTER_TO_SIZE(value);
+	clawt_daemon_project_prime_spend(self, project_id, now);
+	cached = g_hash_table_lookup(self->project_spend, project_id);
 
-	clawt_daemon_project_remember_spend(self, project_id, total, now);
-
-	return total;
+	return (cached != NULL) ? cached->micros : 0;
 }
 
 /*
@@ -897,6 +1024,14 @@ clawt_daemon_handle_project(
 				}
 			}
 		}
+
+		/*
+		 * A new project has spent nothing yet: known as such at once, so
+		 * the first delegation into it reads no ledger here (VENTURE #242).
+		 * The minute's refresh reads the real figure behind it.
+		 */
+		clawt_daemon_project_remember_spend(self, project_id, 0,
+		                                    g_get_real_time() / G_USEC_PER_SEC);
 
 		return saved_and_rendered(self, request, builder, project_id);
 	}

@@ -1271,8 +1271,9 @@ query_task(
 
 	/*
 	 * Pages of 100 until a short page, a cursor that does not move,
-	 * or CONDITION_TASK_CAP.  The store is also written on the main
-	 * thread; this read can race that write.
+	 * or CONDITION_TASK_CAP.  Each page waits for the store's own
+	 * thread (VENTURE #242), after every write queued before it; this
+	 * runs on a condition worker, never the main loop.
 	 */
 	while (json_array_get_length(rows) < CONDITION_TASK_CAP) {
 		ClawtTaskQuery query;

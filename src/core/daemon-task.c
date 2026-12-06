@@ -652,6 +652,34 @@ clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self)
     self->waits_bus_handler = 0;
 }
 
+gboolean
+clawt_daemon_task_history_query(
+    JsonObject     *payload,
+    ClawtTaskQuery *query,
+    gint           *state
+)
+{
+    const gchar *name = clawt_ipc_payload_string(payload, "state");
+
+    memset(query, 0, sizeof(*query));
+    query->state = -1;
+    query->assignee = clawt_ipc_payload_string(payload, "agent");
+    query->before = clawt_ipc_payload_int(payload, "before", 0);
+    query->limit = (guint)CLAMP(
+        clawt_ipc_payload_int(payload, "limit", CLAWT_TASK_STORE_PAGE),
+        1, 1000);
+    *state = -1;
+
+    if (name != NULL) {
+        if (!clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, name, state))
+            return FALSE;
+
+        query->state = *state;
+    }
+
+    return TRUE;
+}
+
 JsonNode *
 clawt_daemon_handle_task(
     ClawtDaemon  *self,
@@ -683,25 +711,13 @@ clawt_daemon_handle_task(
          */
         if (history) {
             g_autoptr(GError) error = NULL;
-            ClawtTaskQuery query = { NULL, -1, 0, 0 };
-            const gchar *state = clawt_ipc_payload_string(payload, "state");
+            ClawtTaskQuery query;
             gint value;
 
-            query.assignee = clawt_ipc_payload_string(payload, "agent");
-            query.before = clawt_ipc_payload_int(payload, "before", 0);
-            query.limit = (guint)CLAMP(
-                clawt_ipc_payload_int(payload, "limit",
-                                      CLAWT_TASK_STORE_PAGE), 1, 1000);
-
-            if (state != NULL) {
-                if (!clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, state,
-                                          &value))
-                    return clawt_ipc_error_new(
-                        request, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "state must be a task state, such as failed");
-
-                query.state = value;
-            }
+            if (!clawt_daemon_task_history_query(payload, &query, &value))
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "state must be a task state, such as failed");
 
             tasks = clawt_task_manager_list_history(self->tasks, &query,
                                                     &error);
@@ -763,17 +779,11 @@ clawt_daemon_handle_task(
      */
     if (g_strcmp0(kind, "task.venture_retry") == 0) {
         const gchar *task_id = clawt_ipc_payload_string(payload, "task");
-        g_autoptr(ClawtTask) stored = NULL;
         guint revived;
 
-        /* Kept tasks too, not only the live ones in memory. */
-        if (task_id != NULL && self->task_store != NULL &&
-            clawt_task_manager_get(self->tasks, task_id) == NULL)
-            stored = clawt_task_store_get(self->task_store, task_id);
-
+        /* Kept tasks too: read back ahead of this request (VENTURE #242). */
         if (task_id == NULL ||
-            (clawt_task_manager_get(self->tasks, task_id) == NULL &&
-             stored == NULL))
+            clawt_task_manager_get(self->tasks, task_id) == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such task");
 
@@ -1425,6 +1435,8 @@ clawt_daemon_tasks_setup(
 		return;
 	}
 
+	/* Where the store's async answers arrive (VENTURE #242). */
+	clawt_task_store_set_main_context(self->task_store, self->main_context);
 	clawt_task_manager_set_store(self->tasks, self->task_store);
 	clawt_daemon_set_wire_tasks(self->tasks);
 
@@ -1436,6 +1448,21 @@ clawt_daemon_tasks_setup(
 		          error->message);
 	else if (loaded > 0)
 		g_message("tasks: %u restored from %s", loaded, path);
+
+	/*
+	 * Each project's month, read now while nothing is served, so a
+	 * delegation never waits on the ledgers for it (VENTURE #242).
+	 */
+	{
+		g_autoptr(GPtrArray) projects = clawt_config_get_projects(
+			self->config);
+		guint p;
+
+		for (p = 0; projects != NULL && p < projects->len; p++)
+			clawt_daemon_project_prime_spend(
+				self, ((ClawtProjectSpec *)g_ptr_array_index(
+					projects, p))->id, now);
+	}
 
 	/*
 	 * A task with a room of its own (`thread: new`) points at a room the
@@ -2131,6 +2158,20 @@ handle_checkout_request(
 	}
 }
 
+static void
+on_pruned(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	guint removed = clawt_task_store_prune_finish(CLAWT_TASK_STORE(source),
+	                                              result, &error);
+
+	if (error != NULL)
+		g_warning("tasks: could not prune old tasks: %s", error->message);
+	else if (removed > 0)
+		g_message("tasks: removed %u finished more than %d days ago",
+		          removed, GPOINTER_TO_INT(data));
+}
+
 static gboolean
 on_task_prune_tick(
 	gpointer user_data
@@ -2147,18 +2188,11 @@ on_task_prune_tick(
 	days = clawt_config_get_int(self->config,
 	                            "orchestration.task_retention_days");
 
-	if (self->task_store != NULL && days > 0) {
-		g_autoptr(GError) error = NULL;
-		guint removed = clawt_task_store_prune(
-			self->task_store, now - days * 24 * 60 * 60, &error);
-
-		if (error != NULL)
-			g_warning("tasks: could not prune old tasks: %s",
-			          error->message);
-		else if (removed > 0)
-			g_message("tasks: removed %u finished more than %"
-			          G_GINT64_FORMAT " days ago", removed, days);
-	}
+	/* On the store's thread (VENTURE #242): a prune is a long delete. */
+	if (self->task_store != NULL && days > 0)
+		clawt_task_store_prune_async(self->task_store,
+		                             now - days * 24 * 60 * 60, NULL,
+		                             on_pruned, GINT_TO_POINTER((gint)days));
 
 	/*
 	 * The notification list on the same hourly tick: notices.keep and

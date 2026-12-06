@@ -212,18 +212,17 @@ remotes_of(ClawtDaemon *self, const gchar *directory)
 static GStrv
 mirror_target(ClawtVentureMirror *mirror,
               const gchar        *task_id,
+              ClawtTask          *task,
               gint64             *repo_id,
               gpointer            user_data)
 {
     ClawtDaemon *self = user_data;
-    g_autoptr(ClawtTask) task = NULL;
     g_autoptr(ClawtProjectSpec) project = NULL;
     const gchar *directory;
 
     (void)mirror;
+    (void)task_id;
     *repo_id = 0;
-
-    task = clawt_task_store_get(self->task_store, task_id);
 
     if (task == NULL)
         return NULL;
@@ -479,20 +478,48 @@ mirror_cost(ClawtVentureMirror *mirror, const gchar *task_id,
     return (gint64)GPOINTER_TO_SIZE(value);
 }
 
+/*
+ * A task for the mirror's reverse poll, from memory (VENTURE #242).  One
+ * that has left it is read back on the store's thread for the next pass.
+ */
+static ClawtTask *
+mirror_lookup(ClawtVentureMirror *mirror, const gchar *task_id,
+              gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtTask *task;
+
+    (void)mirror;
+
+    if (self->tasks == NULL || task_id == NULL)
+        return NULL;
+
+    task = clawt_task_manager_get(self->tasks, task_id);
+
+    if (task == NULL) {
+        const gchar *ids[] = { task_id, NULL };
+
+        clawt_task_manager_fetch_async(self->tasks, ids, FALSE, NULL, NULL,
+                                       NULL);
+        return NULL;
+    }
+
+    return clawt_task_copy(task);
+}
+
 /* A task's project's VENTURE milestone and goal (0.46.0). */
 static void
 mirror_context(ClawtVentureMirror *mirror, const gchar *task_id,
-               gint64 *milestone_id, gint64 *goal_id, gpointer user_data)
+               ClawtTask *task, gint64 *milestone_id, gint64 *goal_id,
+               gpointer user_data)
 {
     ClawtDaemon *self = user_data;
-    g_autoptr(ClawtTask) task = NULL;
     g_autoptr(ClawtProjectSpec) project = NULL;
 
     (void)mirror;
+    (void)task_id;
     *milestone_id = 0;
     *goal_id = 0;
-
-    task = clawt_task_store_get(self->task_store, task_id);
 
     if (task != NULL && clawt_task_get_project(task) != NULL)
         project = clawt_config_get_project(self->config,
@@ -773,6 +800,8 @@ clawt_daemon_venture_mirror_start(ClawtDaemon *self)
 
     clawt_venture_mirror_set_request_func(self->venture_mirror, mirror_send,
                                           transport, mirror_transport_free);
+    clawt_venture_mirror_set_lookup_func(self->venture_mirror, mirror_lookup,
+                                         self, NULL);
     clawt_venture_mirror_set_target_func(self->venture_mirror, mirror_target,
                                          self, NULL);
     clawt_venture_mirror_set_cost_func(self->venture_mirror, mirror_cost,
@@ -821,7 +850,9 @@ clawt_daemon_venture_mirror_describe(ClawtDaemon *self, const gchar *task_id)
     if (self->task_store == NULL || task_id == NULL)
         return NULL;
 
-    return clawt_venture_mirror_describe(self->task_store, task_id);
+    return clawt_venture_mirror_describe(
+        self->task_store, task_id,
+        clawt_daemon_read_ahead_get_outbox(self, task_id));
 }
 
 guint
@@ -829,13 +860,27 @@ clawt_daemon_venture_mirror_retry(ClawtDaemon *self, const gchar *task_id)
 {
     guint revived;
     g_autoptr(ClawtVentureRef) ref = NULL;
+    const ClawtVentureOutboxState *outbox;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
 
     if (self->task_store == NULL || task_id == NULL)
         return 0;
 
-    revived = clawt_task_store_outbox_revive(self->task_store, task_id);
+    /*
+     * The dead rows go back to queued on the store's thread (VENTURE #242);
+     * how many is what the outbox read ahead for this request counted,
+     * or, in-process, what the store answers now.
+     */
+    outbox = clawt_daemon_read_ahead_get_outbox(self, task_id);
+
+    if (outbox != NULL) {
+        revived = outbox->dead;
+        clawt_task_store_outbox_revive_async(self->task_store, task_id, NULL,
+                                             NULL, NULL);
+    } else {
+        revived = clawt_task_store_outbox_revive(self->task_store, task_id);
+    }
 
     /*
      * A task found unmatched, or whose ticket was lost, is looked at
@@ -844,8 +889,9 @@ clawt_daemon_venture_mirror_retry(ClawtDaemon *self, const gchar *task_id)
     ref = clawt_task_store_venture_ref(self->task_store, task_id);
 
     if (ref == NULL || g_strcmp0(ref->state, "synced") != 0) {
-        g_autoptr(ClawtTask) task = clawt_task_store_get(self->task_store,
-                                                         task_id);
+        /* Read back into memory ahead of the request that asked. */
+        ClawtTask *task = (self->tasks != NULL)
+            ? clawt_task_manager_get(self->tasks, task_id) : NULL;
 
         if (task != NULL && clawt_task_store_get_mirror(self->task_store) &&
             clawt_task_store_save(self->task_store, task,

@@ -7024,8 +7024,15 @@ release_components(ClawtDaemon *self)
 
     /* Before the store goes: the factory must not reach a freed daemon. */
     clawt_daemon_selinux_teardown(self);
+    /*
+     * Every queued write lands, and the store's thread lets go of all it
+     * holds, before the store is let go of here (VENTURE #242).
+     */
+    if (self->task_store != NULL)
+        clawt_task_store_flush(self->task_store);
     g_clear_object(&self->task_store);
     g_clear_pointer(&self->project_spend, g_hash_table_unref);
+    g_clear_pointer(&self->project_spend_reading, g_hash_table_unref);
     g_clear_pointer(&self->project_warned, g_hash_table_unref);
     /* by_group does not own the holds.  Free it first. */
     g_clear_pointer(&self->best_of_budget_by_group, g_hash_table_unref);
@@ -12755,6 +12762,8 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
 };
 
 static JsonNode *handle_request(ClawtDaemon *self, JsonNode *request);
+static JsonNode *handle_request_reading_ahead(ClawtDaemon *self,
+                                              JsonNode    *request);
 
 JsonNode *
 clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
@@ -12797,7 +12806,7 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
     if (connection_agent != NULL) {
         clawt_change_actor_push(connection_agent, NULL);
-        reply = handle_request(self, request);
+        reply = handle_request_reading_ahead(self, request);
         clawt_change_actor_pop();
 
         return reply;
@@ -12817,10 +12826,40 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
     clawt_change_actor_push(acting != NULL ? acting : "user",
                             acting != NULL ? "cli" : NULL);
-    reply = handle_request(self, request);
+    reply = handle_request_reading_ahead(self, request);
     clawt_change_actor_pop();
 
     return reply;
+}
+
+static JsonNode *
+redispatch(ClawtDaemon *self, JsonNode *request, gpointer data)
+{
+    (void)data;
+
+    return handle_request(self, request);
+}
+
+/*
+ * The request, once anything it names that is not in memory has been
+ * read on the task store's thread (VENTURE #242): an old task, its notes,
+ * a page of history.  The handlers themselves only ever ask memory.
+ */
+static JsonNode *
+handle_request_reading_ahead(ClawtDaemon *self, JsonNode *request)
+{
+    ClawtDaemonReadAhead *ra;
+
+    ra = (self->running && self->read_ahead == NULL)
+        ? clawt_daemon_read_ahead_plan(self,
+                                       clawt_ipc_frame_get_kind(request),
+                                       clawt_ipc_frame_get_payload(request))
+        : NULL;
+
+    if (ra == NULL)
+        return handle_request(self, request);
+
+    return clawt_daemon_read_ahead_run(ra, request, redispatch, NULL, NULL);
 }
 
 static JsonNode *

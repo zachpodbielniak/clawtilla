@@ -74,8 +74,16 @@ typedef void (*ClawtProviderUsageQuery)(ClawtDaemon  *self,
                                         const gchar  *config_dir,
                                         GCancellable *cancellable);
 
+typedef struct _ClawtDaemonReadAhead ClawtDaemonReadAhead;
+
 struct _ClawtDaemon {
     GObject parent_instance;
+
+    /*
+     * What was read on the task store's thread for the request being
+     * answered right now (VENTURE #242), or NULL: see daemon-read-ahead.c.
+     */
+    ClawtDaemonReadAhead *read_ahead;
 
     /*
      * When this daemon last started, as a Unix time.  task.list and
@@ -132,6 +140,8 @@ struct _ClawtDaemon {
     JsonNode           *change_snapshot;  /* the config before the next save, for change notes */
     /* project id -> ProjectSpend, a minute's cache of the month's spend */
     GHashTable         *project_spend;
+    /* project ids whose month is being read on a worker (VENTURE #242) */
+    GHashTable         *project_spend_reading;
     /* "<project>:<YYYY-MM>" for each budget warning already given */
     GHashTable         *project_warned;
     /*
@@ -2278,6 +2288,13 @@ void clawt_daemon_project_remember_spend(ClawtDaemon *self,
 gint64 clawt_daemon_project_spend(ClawtDaemon *self,
                                   const gchar *project_id,
                                   gint64       now);
+/*
+ * Reads @project_id's month now and keeps it, waiting for the disk: at
+ * start, before anything is served, so the cache is never empty after.
+ */
+void clawt_daemon_project_prime_spend(ClawtDaemon *self,
+                                      const gchar *project_id,
+                                      gint64       now);
 gboolean clawt_daemon_project_admit(ClawtDaemon  *self,
                                     const gchar  *project_id,
                                     GError      **error);
@@ -3915,5 +3932,63 @@ gboolean  clawt_daemon_federation_hold_settle(ClawtDaemon   *self,
 void      clawt_daemon_federation_office_visitors(ClawtDaemon *self,
                                                   JsonArray   *participants,
                                                   GHashTable  *fleets_drawn);
+
+/* ── Reading the task store ahead of a request (VENTURE #242) ────── */
+
+/*
+ * Answers @request once what it needs has been read: a handler, run as
+ * it would have been run with no reading first.
+ */
+typedef JsonNode *(*ClawtDaemonReadAheadFunc)(ClawtDaemon *self,
+                                              JsonNode    *request,
+                                              gpointer     data);
+
+ClawtDaemonReadAhead *clawt_daemon_read_ahead_new(ClawtDaemon *self);
+void clawt_daemon_read_ahead_free(ClawtDaemonReadAhead *ra);
+void clawt_daemon_read_ahead_task(ClawtDaemonReadAhead *ra,
+                                  const gchar          *task_id);
+void clawt_daemon_read_ahead_notes(ClawtDaemonReadAhead *ra,
+                                   gboolean              notes);
+void clawt_daemon_read_ahead_journal(ClawtDaemonReadAhead *ra,
+                                     const gchar          *task_id);
+void clawt_daemon_read_ahead_page_journals(ClawtDaemonReadAhead *ra,
+                                           gboolean              wanted);
+void clawt_daemon_read_ahead_page(ClawtDaemonReadAhead *ra,
+                                  const ClawtTaskQuery *query);
+void clawt_daemon_read_ahead_outbox(ClawtDaemonReadAhead *ra,
+                                    const gchar          *task_id);
+
+/*
+ * Reads what @ra names on the store's thread, then answers @request with
+ * @finish.  A request from a connection is deferred meanwhile and NULL
+ * returned; one made in-process waits for the reads and is answered now.
+ * Consumes @ra.
+ */
+JsonNode *clawt_daemon_read_ahead_run(ClawtDaemonReadAhead     *ra,
+                                      JsonNode                 *request,
+                                      ClawtDaemonReadAheadFunc  finish,
+                                      gpointer                  finish_data,
+                                      GDestroyNotify            finish_destroy);
+
+/*
+ * What a request of @kind will need from the store, or NULL when it
+ * needs nothing beyond memory: every task id it names, and for a few
+ * kinds the notes, journal, history page or outbox they answer with.
+ */
+ClawtDaemonReadAhead *clawt_daemon_read_ahead_plan(ClawtDaemon *self,
+                                                   const gchar *kind,
+                                                   JsonObject  *payload);
+
+/* The outbox state read ahead for @task_id, or NULL. */
+const ClawtVentureOutboxState *
+clawt_daemon_read_ahead_get_outbox(ClawtDaemon *self, const gchar *task_id);
+
+/*
+ * task.list's history query, from its payload, as the handler and the
+ * read-ahead both build it.  FALSE when `state` is not a task state.
+ */
+gboolean clawt_daemon_task_history_query(JsonObject     *payload,
+                                         ClawtTaskQuery *query,
+                                         gint           *state);
 
 G_END_DECLS

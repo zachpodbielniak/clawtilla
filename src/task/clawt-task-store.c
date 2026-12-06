@@ -15,7 +15,7 @@
 /*
  * The indexed columns are for finding rows; `data` is what is restored.
  * `finished_at` is 0 for a task that has not finished, which is what
- * "live" means to clawt_task_store_load_live() and why pruning can never
+ * "live" means to db_load_live() and why pruning can never
  * reach one.
  */
 static const gchar *SCHEMA_SQL =
@@ -159,9 +159,35 @@ static const gchar *SCHEMA_SQL =
     "CREATE INDEX IF NOT EXISTS condition_log_owner "
     "  ON condition_log(owner, id);";
 
+/*
+ * The store's thread (VENTURE #242).
+ *
+ * Every statement runs on one thread of the store's own, never on the
+ * caller's: the daemon calls in from its main loop, and a write that
+ * waits on the disk there -- an fsync, a checkpoint, a lock another
+ * process holds -- stops every client, every link and every timer for as
+ * long.  One thread, so the jobs run in the order they were queued: a
+ * read queued after a write sees it, and two writes to one row land in
+ * the order they were made.
+ *
+ * What a caller needs answered at once is kept in memory instead, on the
+ * caller's thread, loaded once when the store opens: the links between
+ * tasks, held deliveries, the VENTURE mirror's refs, cursors and comment
+ * ids, the teams' SELinux levels and the conditional routines' state and
+ * recent log.  A write updates that copy first and queues the row, so
+ * the next question sees the change.  Everything else -- a task that has
+ * left memory, a history page, a journal, the notes -- is read with an
+ * _async() call that answers on the store's main context.
+ *
+ * The blocking forms of those reads remain for the two callers that may
+ * wait: opening (before the daemon serves anything) and tests and
+ * in-process callers that have no loop to come back on.  They wait for
+ * the store's thread to answer; they never touch the database from the
+ * calling thread.
+ */
 struct _ClawtTaskStore {
     GObject  parent_instance;
-    sqlite3 *db;
+    sqlite3 *db;         /* the store thread's alone once opened */
     gchar   *path;
     gboolean mirror;     /* write outbox rows (the VENTURE mirror is on) */
 
@@ -169,7 +195,30 @@ struct _ClawtTaskStore {
     ClawtTaskStoreMirrorSkipFunc mirror_skip;
     gpointer                     mirror_skip_data;
     GDestroyNotify               mirror_skip_destroy;
+
+    GThreadPool  *pool;      /* one thread, jobs in order */
+    GMainContext *context;   /* nullable: where async answers arrive */
+    GMutex        lock;      /* guards pending, the sync jobs' done */
+    GCond         changed;
+    guint         pending;   /* jobs queued and not yet finished */
+    guint         delay_ms;  /* tests: every job waits this long first */
+    guint         failures;  /* queued writes that failed */
+
+    /* The caller's copies (caller's thread only). */
+    GHashTable *open_tasks;      /* id -> TRUE: rows with finished_at 0 */
+    GHashTable *blockers;        /* blocked -> GPtrArray of blocker ids */
+    GHashTable *dependents;      /* blocker -> GPtrArray of blocked ids */
+    GHashTable *deliveries;      /* task id -> delivery JSON text */
+    GHashTable *refs;            /* task id -> ClawtVentureRef */
+    GHashTable *note_refs;       /* note id (gint64 *) -> comment id */
+    GHashTable *cursors;         /* key -> value */
+    GHashTable *selinux;         /* team -> level */
+    GHashTable *conditions;      /* owner -> JsonObject */
+    GHashTable *condition_logs;  /* owner -> GPtrArray of rows, oldest first */
+    gint64      next_note_id;
 };
+
+static void store_start_thread(ClawtTaskStore *self);
 
 /* Whether a row is queued for @task_id: the mirror is on and wants it. */
 static gboolean
@@ -344,6 +393,12 @@ clawt_task_store_new(const gchar *path, GError **error)
                  "CREATE INDEX IF NOT EXISTS tasks_project "
                  "ON tasks(project, created_at);", NULL, NULL, NULL);
 
+    /*
+     * From here on the connection is the store thread's alone, and the
+     * caller's copies are read from it once, before anything is served.
+     */
+    store_start_thread(self);
+
     return (ClawtTaskStore *)g_steal_pointer(&self);
 }
 
@@ -390,11 +445,12 @@ exec(ClawtTaskStore *self, const gchar *sql, GError **error)
     return TRUE;
 }
 
-gboolean
-clawt_task_store_save(ClawtTaskStore  *self,
-                      ClawtTask       *task,
-                      const gchar     *what,
-                      GError         **error)
+static gboolean
+db_save(ClawtTaskStore  *self,
+        ClawtTask       *task,
+        const gchar     *what,
+        gboolean         mirror,
+        GError         **error)
 {
     g_autoptr(JsonNode) node = NULL;
     g_autofree gchar *data = NULL;
@@ -480,8 +536,7 @@ clawt_task_store_save(ClawtTaskStore  *self,
 
     g_clear_pointer(&stmt, sqlite3_finalize);
 
-    if (mirrors(self, task_id) &&
-        !outbox_add(self, task_id, "sync", 0, error))
+    if (mirror && !outbox_add(self, task_id, "sync", 0, error))
         goto out;
 
     ok = TRUE;
@@ -502,8 +557,8 @@ out:
  * when it cannot be read, so one damaged row costs that task and not the
  * list it was in.
  */
-gboolean
-clawt_task_store_add_journal(ClawtTaskStore  *self,
+static gboolean
+db_add_journal(ClawtTaskStore  *self,
                              const gchar     *task_id,
                              ClawtTaskState   state,
                              const gchar     *what,
@@ -584,8 +639,8 @@ collect_tasks(sqlite3_stmt *stmt)
     return tasks;
 }
 
-ClawtTask *
-clawt_task_store_get(ClawtTaskStore *self, const gchar *task_id)
+static ClawtTask *
+db_get(ClawtTaskStore *self, const gchar *task_id)
 {
     sqlite3_stmt *stmt = NULL;
     ClawtTask *task = NULL;
@@ -609,8 +664,8 @@ clawt_task_store_get(ClawtTaskStore *self, const gchar *task_id)
     return task;
 }
 
-GPtrArray *
-clawt_task_store_load_live(ClawtTaskStore  *self,
+static GPtrArray *
+db_load_live(ClawtTaskStore  *self,
                            gint64           finished_since,
                            GError         **error)
 {
@@ -640,8 +695,8 @@ clawt_task_store_load_live(ClawtTaskStore  *self,
     return tasks;
 }
 
-GPtrArray *
-clawt_task_store_list(ClawtTaskStore        *self,
+static GPtrArray *
+db_list(ClawtTaskStore        *self,
                       const ClawtTaskQuery  *query,
                       GError               **error)
 {
@@ -686,8 +741,8 @@ clawt_task_store_list(ClawtTaskStore        *self,
     return tasks;
 }
 
-GPtrArray *
-clawt_task_store_project_tasks(ClawtTaskStore  *self,
+static GPtrArray *
+db_project_tasks(ClawtTaskStore  *self,
                                const gchar     *project,
                                gint64           since,
                                GError         **error)
@@ -715,8 +770,8 @@ clawt_task_store_project_tasks(ClawtTaskStore  *self,
     return tasks;
 }
 
-JsonNode *
-clawt_task_store_journal(ClawtTaskStore  *self,
+static JsonNode *
+db_journal(ClawtTaskStore  *self,
                          const gchar     *task_id,
                          GError         **error)
 {
@@ -763,8 +818,8 @@ clawt_task_store_journal(ClawtTaskStore  *self,
     return json_builder_get_root(builder);
 }
 
-guint
-clawt_task_store_prune(ClawtTaskStore  *self,
+static guint
+db_prune(ClawtTaskStore  *self,
                        gint64           finished_before,
                        GError         **error)
 {
@@ -840,37 +895,37 @@ fail:
     return 0;
 }
 
-gint64
-clawt_task_store_add_note(ClawtTaskStore  *self,
-                          const gchar     *task_id,
-                          const gchar     *author,
-                          const gchar     *kind,
-                          const gchar     *body,
-                          GError         **error)
+static gint64
+db_add_note(ClawtTaskStore  *self,
+            gint64           note_id,
+            gint64           at,
+            const gchar     *task_id,
+            const gchar     *author,
+            const gchar     *kind,
+            const gchar     *body,
+            gboolean         mirror,
+            GError         **error)
 {
     sqlite3_stmt *stmt = NULL;
     gint64 id = 0;
-    gboolean mirror;
 
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
-    g_return_val_if_fail(task_id != NULL, 0);
-    g_return_val_if_fail(kind != NULL, 0);
-    g_return_val_if_fail(body != NULL, 0);
-
-    mirror = mirrors(self, task_id);
-
+    /*
+     * The id was handed out on the caller's thread (VENTURE #242), so the
+     * caller has it at once and the row is written here later with it.
+     */
     if (sqlite3_prepare_v2(self->db,
-            "INSERT INTO task_notes (task_id, at, author, kind, body) "
-            "VALUES (?, ?, ?, ?, ?)", -1, &stmt, NULL) != SQLITE_OK) {
+            "INSERT INTO task_notes (id, task_id, at, author, kind, body) "
+            "VALUES (?, ?, ?, ?, ?, ?)", -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "preparing a task note");
         return 0;
     }
 
-    sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, now_seconds());
-    sqlite3_bind_text(stmt, 3, author, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, kind, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, body, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 1, note_id);
+    sqlite3_bind_text(stmt, 2, task_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, at);
+    sqlite3_bind_text(stmt, 4, author, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, kind, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, body, -1, SQLITE_TRANSIENT);
 
     /* The note and the mirror's row for it, together or not at all. */
     if (mirror && !exec(self, "BEGIN IMMEDIATE", error)) {
@@ -879,7 +934,7 @@ clawt_task_store_add_note(ClawtTaskStore  *self,
     }
 
     if (sqlite3_step(stmt) == SQLITE_DONE)
-        id = sqlite3_last_insert_rowid(self->db);
+        id = note_id;
     else
         set_sqlite_error(error, self->db, "adding a task note");
 
@@ -898,8 +953,8 @@ clawt_task_store_add_note(ClawtTaskStore  *self,
     return id;
 }
 
-JsonNode *
-clawt_task_store_notes(ClawtTaskStore  *self,
+static JsonNode *
+db_notes(ClawtTaskStore  *self,
                        const gchar     *task_id,
                        GError         **error)
 {
@@ -978,28 +1033,8 @@ run_text2(ClawtTaskStore *self, const gchar *sql, const gchar *a,
     return ok;
 }
 
-/* Every value of column 0 a one-parameter query yields. */
-static GPtrArray *
-ids_for(ClawtTaskStore *self, const gchar *sql, const gchar *value)
-{
-    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
-    sqlite3_stmt *stmt = NULL;
-
-    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK)
-        return out;
-
-    sqlite3_bind_text(stmt, 1, value, -1, SQLITE_TRANSIENT);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW)
-        g_ptr_array_add(out, g_strdup(
-            (const gchar *)sqlite3_column_text(stmt, 0)));
-
-    sqlite3_finalize(stmt);
-    return out;
-}
-
-gboolean
-clawt_task_store_add_link(ClawtTaskStore  *self,
+static gboolean
+db_add_link(ClawtTaskStore  *self,
                           const gchar     *blocker,
                           const gchar     *blocked,
                           GError         **error)
@@ -1029,8 +1064,8 @@ clawt_task_store_add_link(ClawtTaskStore  *self,
     return ok;
 }
 
-gboolean
-clawt_task_store_remove_link(ClawtTaskStore  *self,
+static gboolean
+db_remove_link(ClawtTaskStore  *self,
                              const gchar     *blocker,
                              const gchar     *blocked,
                              GError         **error)
@@ -1042,89 +1077,8 @@ clawt_task_store_remove_link(ClawtTaskStore  *self,
                      blocker, blocked, error);
 }
 
-GPtrArray *
-clawt_task_store_blockers_of(ClawtTaskStore *self, const gchar *task_id)
-{
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-
-    return ids_for(self,
-                   "SELECT blocker FROM task_links WHERE blocked = ? "
-                   "ORDER BY created_at, rowid", task_id);
-}
-
-GPtrArray *
-clawt_task_store_blocked_by(ClawtTaskStore *self, const gchar *task_id)
-{
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-
-    return ids_for(self,
-                   "SELECT blocked FROM task_links WHERE blocker = ? "
-                   "ORDER BY created_at, rowid", task_id);
-}
-
-gboolean
-clawt_task_store_hold_delivery(ClawtTaskStore  *self,
-                               const gchar     *task_id,
-                               JsonNode        *delivery,
-                               GError         **error)
-{
-    g_autofree gchar *text = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
-    g_return_val_if_fail(task_id != NULL && delivery != NULL, FALSE);
-
-    text = json_to_string(delivery, FALSE);
-
-    return run_text2(self,
-                     "INSERT OR REPLACE INTO held_deliveries (task_id, data) "
-                     "VALUES (?, ?)", task_id, text, error);
-}
-
-JsonNode *
-clawt_task_store_take_delivery(ClawtTaskStore *self, const gchar *task_id)
-{
-    sqlite3_stmt *stmt = NULL;
-    JsonNode *node = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-
-    if (task_id == NULL ||
-        sqlite3_prepare_v2(self->db,
-            "SELECT data FROM held_deliveries WHERE task_id = ?", -1, &stmt,
-            NULL) != SQLITE_OK)
-        return NULL;
-
-    sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        node = json_from_string((const gchar *)sqlite3_column_text(stmt, 0),
-                                NULL);
-
-    sqlite3_finalize(stmt);
-
-    /* Taken, not read: a delivery released twice is work done twice. */
-    if (node != NULL)
-        run_text2(self, "DELETE FROM held_deliveries WHERE task_id = ?",
-                  task_id, NULL, NULL);
-
-    return node;
-}
-
-gboolean
-clawt_task_store_has_delivery(ClawtTaskStore *self, const gchar *task_id)
-{
-    g_autoptr(GPtrArray) found = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
-
-    found = ids_for(self,
-                    "SELECT task_id FROM held_deliveries WHERE task_id = ?",
-                    task_id);
-    return found->len > 0;
-}
-
-gboolean
-clawt_task_store_save_incident(ClawtTaskStore  *self,
+static gboolean
+db_save_incident(ClawtTaskStore  *self,
                                const gchar     *incident_id,
                                gint64           opened_at,
                                JsonNode        *data,
@@ -1161,8 +1115,8 @@ clawt_task_store_save_incident(ClawtTaskStore  *self,
     return ok;
 }
 
-gboolean
-clawt_task_store_delete_incident(ClawtTaskStore  *self,
+static gboolean
+db_delete_incident(ClawtTaskStore  *self,
                                  const gchar     *incident_id,
                                  GError         **error)
 {
@@ -1188,8 +1142,8 @@ clawt_task_store_delete_incident(ClawtTaskStore  *self,
     return ok;
 }
 
-GPtrArray *
-clawt_task_store_load_incidents(ClawtTaskStore  *self,
+static GPtrArray *
+db_load_incidents(ClawtTaskStore  *self,
                                 GError         **error)
 {
     sqlite3_stmt *stmt = NULL;
@@ -1286,8 +1240,8 @@ clawt_venture_ref_free(ClawtVentureRef *ref)
     g_free(ref);
 }
 
-GPtrArray *
-clawt_task_store_outbox_due(ClawtTaskStore  *self,
+static GPtrArray *
+db_outbox_due(ClawtTaskStore  *self,
                             gint64           now,
                             guint            limit,
                             GError         **error)
@@ -1364,8 +1318,8 @@ outbox_update(ClawtTaskStore *self, const gchar *sql, gboolean with_numbers,
     return ok;
 }
 
-gboolean
-clawt_task_store_outbox_finish(ClawtTaskStore *self, gint64 id, gint64 gen)
+static gboolean
+db_outbox_finish(ClawtTaskStore *self, gint64 id, gint64 gen)
 {
     sqlite3_stmt *stmt = NULL;
     gboolean ok;
@@ -1396,8 +1350,8 @@ clawt_task_store_outbox_finish(ClawtTaskStore *self, gint64 id, gint64 gen)
     return ok;
 }
 
-gboolean
-clawt_task_store_outbox_retry(ClawtTaskStore *self, gint64 id,
+static gboolean
+db_outbox_retry(ClawtTaskStore *self, gint64 id,
                               gint attempts, gint64 next_at,
                               const gchar *why)
 {
@@ -1408,8 +1362,8 @@ clawt_task_store_outbox_retry(ClawtTaskStore *self, gint64 id,
         "WHERE id = ?", TRUE, attempts, next_at, why, id);
 }
 
-gboolean
-clawt_task_store_outbox_kill(ClawtTaskStore *self, gint64 id,
+static gboolean
+db_outbox_kill(ClawtTaskStore *self, gint64 id,
                              const gchar *why)
 {
     g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
@@ -1419,8 +1373,8 @@ clawt_task_store_outbox_kill(ClawtTaskStore *self, gint64 id,
         FALSE, 0, 0, why, id);
 }
 
-guint
-clawt_task_store_outbox_revive(ClawtTaskStore *self, const gchar *task_id)
+static guint
+db_outbox_revive(ClawtTaskStore *self, const gchar *task_id)
 {
     sqlite3_stmt *stmt = NULL;
     guint revived = 0;
@@ -1458,8 +1412,8 @@ clawt_task_store_outbox_revive(ClawtTaskStore *self, const gchar *task_id)
     return revived;
 }
 
-void
-clawt_task_store_outbox_state(ClawtTaskStore  *self,
+static void
+db_outbox_state(ClawtTaskStore  *self,
                               const gchar     *task_id,
                               guint           *queued,
                               guint           *dead,
@@ -1501,44 +1455,8 @@ clawt_task_store_outbox_state(ClawtTaskStore  *self,
     sqlite3_finalize(stmt);
 }
 
-ClawtVentureRef *
-clawt_task_store_venture_ref(ClawtTaskStore *self, const gchar *task_id)
-{
-    sqlite3_stmt *stmt = NULL;
-    ClawtVentureRef *ref = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-    g_return_val_if_fail(task_id != NULL, NULL);
-
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT instance, ticket_id, version, snapshot, state, reason, "
-            "  url, updated_at, organization_id FROM venture_refs "
-            "WHERE task_id = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return NULL;
-
-    sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        ref = g_new0(ClawtVentureRef, 1);
-        ref->task_id = g_strdup(task_id);
-        ref->instance = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
-        ref->ticket_id = sqlite3_column_int64(stmt, 1);
-        ref->version = sqlite3_column_int64(stmt, 2);
-        ref->snapshot = g_strdup((const gchar *)sqlite3_column_text(stmt, 3));
-        ref->state = g_strdup((const gchar *)sqlite3_column_text(stmt, 4));
-        ref->reason = g_strdup((const gchar *)sqlite3_column_text(stmt, 5));
-        ref->url = g_strdup((const gchar *)sqlite3_column_text(stmt, 6));
-        ref->updated_at = sqlite3_column_int64(stmt, 7);
-        ref->organization_id = sqlite3_column_int64(stmt, 8);
-    }
-
-    sqlite3_finalize(stmt);
-    return ref;
-}
-
-gboolean
-clawt_task_store_put_venture_ref(ClawtTaskStore        *self,
+static gboolean
+db_put_venture_ref(ClawtTaskStore        *self,
                                  const ClawtVentureRef *ref,
                                  GError               **error)
 {
@@ -1579,30 +1497,8 @@ clawt_task_store_put_venture_ref(ClawtTaskStore        *self,
     return ok;
 }
 
-gchar *
-clawt_task_store_venture_cursor(ClawtTaskStore *self, const gchar *key)
-{
-    sqlite3_stmt *stmt = NULL;
-    gchar *value = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT value FROM venture_cursors WHERE key = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return NULL;
-
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
-
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        value = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
-
-    sqlite3_finalize(stmt);
-    return value;
-}
-
-void
-clawt_task_store_put_venture_cursor(ClawtTaskStore *self, const gchar *key,
+static void
+db_put_venture_cursor(ClawtTaskStore *self, const gchar *key,
                                     const gchar *value)
 {
     sqlite3_stmt *stmt = NULL;
@@ -1620,55 +1516,8 @@ clawt_task_store_put_venture_cursor(ClawtTaskStore *self, const gchar *key,
     sqlite3_finalize(stmt);
 }
 
-GHashTable *
-clawt_task_store_team_selinux_levels(ClawtTaskStore *self)
-{
-    sqlite3_stmt *stmt = NULL;
-    GHashTable *levels;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-
-    levels = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT team, level FROM team_selinux_levels",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return levels;
-
-    while (sqlite3_step(stmt) == SQLITE_ROW)
-        g_hash_table_insert(
-            levels, g_strdup((const gchar *)sqlite3_column_text(stmt, 0)),
-            g_strdup((const gchar *)sqlite3_column_text(stmt, 1)));
-
-    sqlite3_finalize(stmt);
-    return levels;
-}
-
-gchar *
-clawt_task_store_team_selinux_level(ClawtTaskStore *self, const gchar *team)
-{
-    sqlite3_stmt *stmt = NULL;
-    gchar *level = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-    g_return_val_if_fail(team != NULL, NULL);
-
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT level FROM team_selinux_levels WHERE team = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return NULL;
-
-    sqlite3_bind_text(stmt, 1, team, -1, SQLITE_TRANSIENT);
-
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        level = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
-
-    sqlite3_finalize(stmt);
-    return level;
-}
-
-gboolean
-clawt_task_store_add_team_selinux_level(ClawtTaskStore  *self,
+static gboolean
+db_add_team_selinux_level(ClawtTaskStore  *self,
                                         const gchar     *team,
                                         const gchar     *level,
                                         GError         **error)
@@ -1705,57 +1554,8 @@ clawt_task_store_add_team_selinux_level(ClawtTaskStore  *self,
     return ok;
 }
 
-GHashTable *
-clawt_task_store_venture_live_tickets(ClawtTaskStore *self)
-{
-    sqlite3_stmt *stmt = NULL;
-    GHashTable *live = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                             g_free, g_free);
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), live);
-
-    /* Mirrored tasks still going: the tickets whose comments matter. */
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT r.ticket_id, r.task_id FROM venture_refs r "
-            "JOIN tasks t ON t.id = r.task_id "
-            "WHERE r.ticket_id > 0 AND r.state = 'synced' "
-            "  AND t.finished_at = 0", -1, &stmt, NULL) != SQLITE_OK)
-        return live;
-
-    while (sqlite3_step(stmt) == SQLITE_ROW)
-        g_hash_table_replace(live,
-            g_strdup_printf("%" G_GINT64_FORMAT, (gint64)sqlite3_column_int64(stmt, 0)),
-            g_strdup((const gchar *)sqlite3_column_text(stmt, 1)));
-
-    sqlite3_finalize(stmt);
-    return live;
-}
-
-gchar *
-clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
-                                         gint64          ticket_id)
-{
-    sqlite3_stmt *stmt = NULL;
-    gchar *task_id = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT task_id FROM venture_refs WHERE ticket_id = ? LIMIT 1",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return NULL;
-
-    sqlite3_bind_int64(stmt, 1, ticket_id);
-
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        task_id = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
-
-    sqlite3_finalize(stmt);
-    return task_id;
-}
-
-JsonNode *
-clawt_task_store_note(ClawtTaskStore *self, gint64 note_id)
+static JsonNode *
+db_note(ClawtTaskStore *self, gint64 note_id)
 {
     sqlite3_stmt *stmt = NULL;
     JsonNode *node = NULL;
@@ -1799,30 +1599,8 @@ clawt_task_store_note(ClawtTaskStore *self, gint64 note_id)
     return node;
 }
 
-gint64
-clawt_task_store_venture_comment(ClawtTaskStore *self, gint64 note_id)
-{
-    sqlite3_stmt *stmt = NULL;
-    gint64 comment = 0;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
-
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT comment_id FROM venture_note_refs WHERE note_id = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return 0;
-
-    sqlite3_bind_int64(stmt, 1, note_id);
-
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        comment = sqlite3_column_int64(stmt, 0);
-
-    sqlite3_finalize(stmt);
-    return comment;
-}
-
-gboolean
-clawt_task_store_put_venture_comment(ClawtTaskStore *self, gint64 note_id,
+static gboolean
+db_put_venture_comment(ClawtTaskStore *self, gint64 note_id,
                                      const gchar *task_id, gint64 comment_id)
 {
     sqlite3_stmt *stmt = NULL;
@@ -1885,64 +1663,38 @@ condition_prior_text(JsonObject *state)
     return json_to_string(node, FALSE);
 }
 
-JsonObject *
-clawt_task_store_condition_get(ClawtTaskStore *self, const gchar *owner)
+/* One check, as clawt_task_store_condition_history() hands it out. */
+static JsonObject *
+condition_row_new(gint64 at_us, const gchar *result, gboolean fired,
+                  const gchar *suppress, const gchar *detail)
 {
-    sqlite3_stmt *stmt = NULL;
-    JsonObject *out;
+    JsonObject *row = json_object_new();
+    g_autoptr(JsonNode) parsed = NULL;
 
-    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
-    g_return_val_if_fail(owner != NULL, NULL);
+    json_object_set_int_member(row, "at", at_us);
+    json_object_set_string_member(row, "result",
+                                  result != NULL ? result : "error");
+    json_object_set_boolean_member(row, "fired", fired);
 
-    out = json_object_new();
+    if (suppress != NULL)
+        json_object_set_string_member(row, "suppress", suppress);
 
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT was_true, consecutive_errors, incident_open, fires_day, "
-            "fires_count, last_fire_us, once_fired, last_check_us, leaf_json "
-            "FROM condition_state WHERE owner = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return out;
+    parsed = (detail != NULL) ? json_from_string(detail, NULL) : NULL;
 
-    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
+    if (parsed != NULL && JSON_NODE_HOLDS_OBJECT(parsed) &&
+        json_object_has_member(json_node_get_object(parsed), "leaves"))
+        json_object_set_member(
+            row, "leaves",
+            json_node_copy(json_object_get_member(
+                json_node_get_object(parsed), "leaves")));
+    else if (parsed != NULL && JSON_NODE_HOLDS_ARRAY(parsed))
+        json_object_set_member(row, "leaves", json_node_copy(parsed));
 
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        const gchar *day = (const gchar *)sqlite3_column_text(stmt, 3);
-        const gchar *leaf = (const gchar *)sqlite3_column_text(stmt, 8);
-        g_autoptr(JsonNode) prior = NULL;
-
-        json_object_set_boolean_member(out, "was_true",
-                                       sqlite3_column_int(stmt, 0) != 0);
-        json_object_set_int_member(out, "consecutive_errors",
-                                   sqlite3_column_int64(stmt, 1));
-        json_object_set_boolean_member(out, "incident_open",
-                                       sqlite3_column_int(stmt, 2) != 0);
-
-        if (day != NULL)
-            json_object_set_string_member(out, "fires_day", day);
-
-        json_object_set_int_member(out, "fires_count",
-                                   sqlite3_column_int64(stmt, 4));
-        json_object_set_int_member(out, "last_fire_us",
-                                   sqlite3_column_int64(stmt, 5));
-        json_object_set_boolean_member(out, "once_fired",
-                                       sqlite3_column_int(stmt, 6) != 0);
-        json_object_set_int_member(out, "last_check_us",
-                                   sqlite3_column_int64(stmt, 7));
-
-        prior = (leaf != NULL) ? json_from_string(leaf, NULL) : NULL;
-
-        if (prior != NULL && JSON_NODE_HOLDS_OBJECT(prior))
-            json_object_set_object_member(out, "prior",
-                                          json_object_ref(
-                                              json_node_get_object(prior)));
-    }
-
-    sqlite3_finalize(stmt);
-    return out;
+    return row;
 }
 
-gboolean
-clawt_task_store_condition_put(ClawtTaskStore *self, const gchar *owner,
+static gboolean
+db_condition_put(ClawtTaskStore *self, const gchar *owner,
                                JsonObject *state, GError **error)
 {
     sqlite3_stmt *stmt = NULL;
@@ -2007,8 +1759,8 @@ clawt_task_store_condition_put(ClawtTaskStore *self, const gchar *owner,
     return ok;
 }
 
-gboolean
-clawt_task_store_condition_log(ClawtTaskStore *self, const gchar *owner,
+static gboolean
+db_condition_log(ClawtTaskStore *self, const gchar *owner,
                                gint64 at_us, const gchar *result,
                                gboolean fired, const gchar *suppress,
                                const gchar *detail, GError **error)
@@ -2080,13 +1832,2031 @@ clawt_task_store_condition_log(ClawtTaskStore *self, const gchar *owner,
     return ok;
 }
 
+/* ── The store's thread: jobs, in order (VENTURE #242) ────────────── */
+
+/*
+ * One job: @run on the store's thread with @args, then one of three
+ * endings.  With @task, the result (or error) goes back through it, on
+ * the context the task was made on.  With @sync, the caller is waiting
+ * on `changed` for @done.  With neither, it is a write nobody waits for,
+ * and a failure is logged and counted.
+ */
+typedef gpointer (*StoreRun)(ClawtTaskStore *self, gpointer args,
+                             GError **error);
+
+typedef struct {
+    StoreRun        run;
+    gpointer        args;
+    GDestroyNotify  args_free;
+    GDestroyNotify  result_free;
+    const gchar    *what;        /* static: what a failed write was */
+    GTask          *task;        /* nullable, owned */
+    gboolean        sync;
+    gboolean        done;        /* under self->lock */
+    gpointer        result;      /* sync: handed to the waiter */
+    GError         *error;       /* sync: handed to the waiter */
+} StoreJob;
+
+static void
+store_job_free(StoreJob *job)
+{
+    if (job->args_free != NULL && job->args != NULL)
+        job->args_free(job->args);
+
+    g_clear_object(&job->task);
+    g_free(job);
+}
+
+static void
+store_worker(gpointer data, gpointer user_data)
+{
+    StoreJob *job = data;
+    ClawtTaskStore *self = user_data;
+    GError *error = NULL;
+    gpointer result;
+    gboolean sync;
+
+    if (self->delay_ms > 0)
+        g_usleep((gulong)self->delay_ms * 1000);
+
+    result = job->run(self, job->args, &error);
+
+    if (job->task != NULL) {
+        if (error != NULL)
+            g_task_return_error(job->task, error);
+        else
+            g_task_return_pointer(job->task, result, job->result_free);
+    } else if (!job->sync) {
+        if (error != NULL) {
+            g_warning("task store: %s failed: %s", job->what,
+                      error->message);
+            g_error_free(error);
+            g_atomic_int_inc((gint *)&self->failures);
+        }
+
+        if (result != NULL && job->result_free != NULL)
+            job->result_free(result);
+    }
+
+    /*
+     * Everything this thread holds of the job is let go before the job
+     * counts as finished, so once clawt_task_store_flush() returns no
+     * reference -- a task's, and through it the store's -- is left on
+     * this thread to be the last one dropped here.
+     */
+    sync = job->sync;
+
+    if (!sync)
+        store_job_free(job);
+
+    g_mutex_lock(&self->lock);
+
+    /* A sync job belongs to its waiter, which frees it. */
+    if (sync) {
+        job->result = result;
+        job->error = error;
+        job->done = TRUE;
+    }
+
+    self->pending--;
+    g_cond_broadcast(&self->changed);
+    g_mutex_unlock(&self->lock);
+}
+
+static void
+store_push(ClawtTaskStore *self, StoreJob *job)
+{
+    g_mutex_lock(&self->lock);
+    self->pending++;
+    g_mutex_unlock(&self->lock);
+
+    g_thread_pool_push(self->pool, job, NULL);
+}
+
+/* A write nobody waits for. */
+static void
+store_queue(ClawtTaskStore *self, const gchar *what, StoreRun run,
+            gpointer args, GDestroyNotify args_free)
+{
+    StoreJob *job = g_new0(StoreJob, 1);
+
+    job->run = run;
+    job->args = args;
+    job->args_free = args_free;
+    job->what = what;
+    store_push(self, job);
+}
+
+/*
+ * A job whose answer comes back through a #GTask, made on the store's
+ * context when it has one: a task takes the thread-default context, and
+ * dispatching a source pushes none, so without this an answer could be
+ * queued on a loop nobody runs.
+ */
+static void
+store_async(ClawtTaskStore *self, gpointer source_tag, StoreRun run,
+            gpointer args, GDestroyNotify args_free,
+            GDestroyNotify result_free, GCancellable *cancellable,
+            GAsyncReadyCallback callback, gpointer user_data)
+{
+    StoreJob *job = g_new0(StoreJob, 1);
+
+    if (self->context != NULL)
+        g_main_context_push_thread_default(self->context);
+
+    job->task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(job->task, source_tag);
+
+    if (self->context != NULL)
+        g_main_context_pop_thread_default(self->context);
+
+    job->run = run;
+    job->args = args;
+    job->args_free = args_free;
+    job->result_free = result_free;
+    store_push(self, job);
+}
+
+/* A job the caller waits for: opening, tests, in-process callers. */
+static gpointer
+store_wait(ClawtTaskStore *self, StoreRun run, gpointer args,
+           GDestroyNotify args_free, GError **error)
+{
+    StoreJob *job = g_new0(StoreJob, 1);
+    gpointer result;
+
+    job->run = run;
+    job->args = args;
+    job->args_free = args_free;
+    job->sync = TRUE;
+    store_push(self, job);
+
+    g_mutex_lock(&self->lock);
+
+    while (!job->done)
+        g_cond_wait(&self->changed, &self->lock);
+
+    g_mutex_unlock(&self->lock);
+
+    result = job->result;
+
+    if (job->error != NULL)
+        g_propagate_error(error, job->error);
+
+    store_job_free(job);
+    return result;
+}
+
+static gpointer
+store_finish(ClawtTaskStore *self, GAsyncResult *result, gpointer tag,
+             GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+    g_return_val_if_fail(g_task_get_source_tag(G_TASK(result)) == tag, NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+clawt_task_store_set_main_context(ClawtTaskStore *self, GMainContext *context)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    if (context != NULL)
+        g_main_context_ref(context);
+
+    g_clear_pointer(&self->context, g_main_context_unref);
+    self->context = context;
+}
+
+void
+clawt_task_store_flush(ClawtTaskStore *self)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    g_mutex_lock(&self->lock);
+
+    while (self->pending > 0)
+        g_cond_wait(&self->changed, &self->lock);
+
+    g_mutex_unlock(&self->lock);
+}
+
+guint
+clawt_task_store_get_pending(ClawtTaskStore *self)
+{
+    guint pending;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    g_mutex_lock(&self->lock);
+    pending = self->pending;
+    g_mutex_unlock(&self->lock);
+
+    return pending;
+}
+
+guint
+clawt_task_store_get_failures(ClawtTaskStore *self)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    return (guint)g_atomic_int_get((gint *)&self->failures);
+}
+
+void
+clawt_task_store_set_delay_for_testing(ClawtTaskStore *self, guint delay_ms)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    self->delay_ms = delay_ms;
+}
+
+/* ── Loading the caller's copies, once, at open ───────────────────── */
+
+static void
+id_list_add(GHashTable *table, const gchar *key, const gchar *id)
+{
+    GPtrArray *ids = g_hash_table_lookup(table, key);
+    guint i;
+
+    if (ids == NULL) {
+        ids = g_ptr_array_new_with_free_func(g_free);
+        g_hash_table_insert(table, g_strdup(key), ids);
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        if (g_strcmp0(g_ptr_array_index(ids, i), id) == 0)
+            return;
+    }
+
+    g_ptr_array_add(ids, g_strdup(id));
+}
+
+static void
+id_list_remove(GHashTable *table, const gchar *key, const gchar *id)
+{
+    GPtrArray *ids = g_hash_table_lookup(table, key);
+    guint i;
+
+    if (ids == NULL)
+        return;
+
+    for (i = 0; i < ids->len; i++) {
+        if (g_strcmp0(g_ptr_array_index(ids, i), id) == 0) {
+            g_ptr_array_remove_index(ids, i);
+            break;
+        }
+    }
+
+    if (ids->len == 0)
+        g_hash_table_remove(table, key);
+}
+
+static GPtrArray *
+id_list_copy(GHashTable *table, const gchar *key)
+{
+    GPtrArray *ids = (key != NULL) ? g_hash_table_lookup(table, key) : NULL;
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    guint i;
+
+    for (i = 0; ids != NULL && i < ids->len; i++)
+        g_ptr_array_add(out, g_strdup(g_ptr_array_index(ids, i)));
+
+    return out;
+}
+
+static ClawtVentureRef *
+venture_ref_copy(const ClawtVentureRef *ref)
+{
+    ClawtVentureRef *copy = g_new0(ClawtVentureRef, 1);
+
+    copy->task_id = g_strdup(ref->task_id);
+    copy->instance = g_strdup(ref->instance);
+    copy->ticket_id = ref->ticket_id;
+    copy->organization_id = ref->organization_id;
+    copy->version = ref->version;
+    copy->snapshot = g_strdup(ref->snapshot);
+    copy->state = g_strdup(ref->state);
+    copy->reason = g_strdup(ref->reason);
+    copy->url = g_strdup(ref->url);
+    copy->updated_at = ref->updated_at;
+
+    return copy;
+}
+
+/*
+ * A deep copy of @object.  json_node_copy() shares an object's members
+ * rather than copying them, and a copy the caller then changes must not
+ * be the one this store keeps.
+ */
+static JsonObject *
+json_object_deep_copy(JsonObject *object)
+{
+    g_autoptr(JsonNode) wrap = json_node_new(JSON_NODE_OBJECT);
+    g_autoptr(JsonNode) parsed = NULL;
+    g_autofree gchar *text = NULL;
+
+    json_node_set_object(wrap, object);
+    text = json_to_string(wrap, FALSE);
+    parsed = json_from_string(text, NULL);
+
+    return (parsed != NULL && JSON_NODE_HOLDS_OBJECT(parsed))
+        ? json_object_ref(json_node_get_object(parsed)) : json_object_new();
+}
+
+static gint64 *
+int64_key(gint64 value)
+{
+    gint64 *key = g_new(gint64, 1);
+
+    *key = value;
+    return key;
+}
+
+/* The caller's copies, read on the store's thread. */
+typedef struct {
+    GHashTable *open_tasks;
+    GHashTable *blockers;
+    GHashTable *dependents;
+    GHashTable *deliveries;
+    GHashTable *refs;
+    GHashTable *note_refs;
+    GHashTable *cursors;
+    GHashTable *selinux;
+    GHashTable *conditions;
+    GHashTable *condition_logs;
+    gint64      next_note_id;
+} StoreCaches;
+
+static sqlite3_stmt *
+prepare(ClawtTaskStore *self, const gchar *sql)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("task store: %s: %s", sql, sqlite3_errmsg(self->db));
+        return NULL;
+    }
+
+    return stmt;
+}
+
+#define COL_TEXT(stmt, i) ((const gchar *)sqlite3_column_text((stmt), (i)))
+
+static gpointer
+run_load_caches(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    StoreCaches *c = args;
+    sqlite3_stmt *stmt;
+
+    (void)error;
+
+    if ((stmt = prepare(self, "SELECT id FROM tasks WHERE finished_at = 0")))
+    {
+        while (sqlite3_step(stmt) == SQLITE_ROW)
+            g_hash_table_add(c->open_tasks, g_strdup(COL_TEXT(stmt, 0)));
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self, "SELECT blocker, blocked FROM task_links "
+                              "ORDER BY created_at, rowid"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            id_list_add(c->blockers, COL_TEXT(stmt, 1), COL_TEXT(stmt, 0));
+            id_list_add(c->dependents, COL_TEXT(stmt, 0), COL_TEXT(stmt, 1));
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self, "SELECT task_id, data FROM held_deliveries"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW)
+            g_hash_table_replace(c->deliveries, g_strdup(COL_TEXT(stmt, 0)),
+                                 g_strdup(COL_TEXT(stmt, 1)));
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self,
+            "SELECT task_id, instance, ticket_id, version, snapshot, state, "
+            "  reason, url, updated_at, organization_id FROM venture_refs"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            ClawtVentureRef *ref = g_new0(ClawtVentureRef, 1);
+
+            ref->task_id = g_strdup(COL_TEXT(stmt, 0));
+            ref->instance = g_strdup(COL_TEXT(stmt, 1));
+            ref->ticket_id = sqlite3_column_int64(stmt, 2);
+            ref->version = sqlite3_column_int64(stmt, 3);
+            ref->snapshot = g_strdup(COL_TEXT(stmt, 4));
+            ref->state = g_strdup(COL_TEXT(stmt, 5));
+            ref->reason = g_strdup(COL_TEXT(stmt, 6));
+            ref->url = g_strdup(COL_TEXT(stmt, 7));
+            ref->updated_at = sqlite3_column_int64(stmt, 8);
+            ref->organization_id = sqlite3_column_int64(stmt, 9);
+            g_hash_table_replace(c->refs, g_strdup(ref->task_id), ref);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self,
+            "SELECT note_id, comment_id FROM venture_note_refs"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW)
+            g_hash_table_replace(c->note_refs,
+                                 int64_key(sqlite3_column_int64(stmt, 0)),
+                                 int64_key(sqlite3_column_int64(stmt, 1)));
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self, "SELECT key, value FROM venture_cursors"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW)
+            g_hash_table_replace(c->cursors, g_strdup(COL_TEXT(stmt, 0)),
+                                 g_strdup(COL_TEXT(stmt, 1)));
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self, "SELECT team, level FROM team_selinux_levels")))
+    {
+        while (sqlite3_step(stmt) == SQLITE_ROW)
+            g_hash_table_replace(c->selinux, g_strdup(COL_TEXT(stmt, 0)),
+                                 g_strdup(COL_TEXT(stmt, 1)));
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self,
+            "SELECT owner, was_true, consecutive_errors, incident_open, "
+            "  fires_day, fires_count, last_fire_us, once_fired, "
+            "  last_check_us, leaf_json FROM condition_state"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            JsonObject *out = json_object_new();
+            const gchar *day = COL_TEXT(stmt, 4);
+            const gchar *leaf = COL_TEXT(stmt, 9);
+            g_autoptr(JsonNode) prior = NULL;
+
+            json_object_set_boolean_member(out, "was_true",
+                                           sqlite3_column_int(stmt, 1) != 0);
+            json_object_set_int_member(out, "consecutive_errors",
+                                       sqlite3_column_int64(stmt, 2));
+            json_object_set_boolean_member(out, "incident_open",
+                                           sqlite3_column_int(stmt, 3) != 0);
+
+            if (day != NULL)
+                json_object_set_string_member(out, "fires_day", day);
+
+            json_object_set_int_member(out, "fires_count",
+                                       sqlite3_column_int64(stmt, 5));
+            json_object_set_int_member(out, "last_fire_us",
+                                       sqlite3_column_int64(stmt, 6));
+            json_object_set_boolean_member(out, "once_fired",
+                                           sqlite3_column_int(stmt, 7) != 0);
+            json_object_set_int_member(out, "last_check_us",
+                                       sqlite3_column_int64(stmt, 8));
+
+            prior = (leaf != NULL) ? json_from_string(leaf, NULL) : NULL;
+
+            if (prior != NULL && JSON_NODE_HOLDS_OBJECT(prior))
+                json_object_set_object_member(out, "prior",
+                    json_object_ref(json_node_get_object(prior)));
+
+            g_hash_table_replace(c->conditions, g_strdup(COL_TEXT(stmt, 0)),
+                                 out);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    /* Oldest first; each routine's log is already pruned to its bound. */
+    if ((stmt = prepare(self,
+            "SELECT owner, at_us, result, fired, suppress, detail "
+            "FROM condition_log ORDER BY id ASC"))) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const gchar *owner = COL_TEXT(stmt, 0);
+            GPtrArray *log = g_hash_table_lookup(c->condition_logs, owner);
+
+            if (log == NULL) {
+                log = g_ptr_array_new_with_free_func(
+                    (GDestroyNotify)json_object_unref);
+                g_hash_table_insert(c->condition_logs, g_strdup(owner), log);
+            }
+
+            g_ptr_array_add(log, condition_row_new(
+                sqlite3_column_int64(stmt, 1), COL_TEXT(stmt, 2),
+                sqlite3_column_int(stmt, 3) != 0, COL_TEXT(stmt, 4),
+                COL_TEXT(stmt, 5)));
+
+            if (log->len > CLAWT_CONDITION_LOG_KEEP)
+                g_ptr_array_remove_index(log, 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    if ((stmt = prepare(self, "SELECT MAX(id) FROM task_notes"))) {
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            c->next_note_id = sqlite3_column_int64(stmt, 0) + 1;
+        sqlite3_finalize(stmt);
+    }
+
+    if (c->next_note_id < 1)
+        c->next_note_id = 1;
+
+    return NULL;
+}
+
+static void
+store_start_thread(ClawtTaskStore *self)
+{
+    StoreCaches caches = { 0 };
+
+    self->pool = g_thread_pool_new(store_worker, self, 1, TRUE, NULL);
+
+    caches.open_tasks = self->open_tasks;
+    caches.blockers = self->blockers;
+    caches.dependents = self->dependents;
+    caches.deliveries = self->deliveries;
+    caches.refs = self->refs;
+    caches.note_refs = self->note_refs;
+    caches.cursors = self->cursors;
+    caches.selinux = self->selinux;
+    caches.conditions = self->conditions;
+    caches.condition_logs = self->condition_logs;
+
+    /* Before anything is served: the caller is opening the store. */
+    store_wait(self, run_load_caches, &caches, NULL, NULL);
+    self->next_note_id = caches.next_note_id;
+}
+
+/* ── Tasks ─────────────────────────────────────────────────────────── */
+
+typedef struct {
+    ClawtTask *task;
+    gchar     *what;
+    gboolean   mirror;
+} SaveArgs;
+
+static void
+save_args_free(SaveArgs *a)
+{
+    clawt_task_free(a->task);
+    g_free(a->what);
+    g_free(a);
+}
+
+static gpointer
+run_save(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    SaveArgs *a = args;
+
+    db_save(self, a->task, a->what, a->mirror, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_save(ClawtTaskStore  *self,
+                      ClawtTask       *task,
+                      const gchar     *what,
+                      GError         **error)
+{
+    SaveArgs *a;
+    const gchar *task_id;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(task != NULL, FALSE);
+
+    (void)error;
+
+    task_id = clawt_task_get_id(task);
+
+    if (clawt_task_get_finished_at(task) == 0)
+        g_hash_table_add(self->open_tasks, g_strdup(task_id));
+    else
+        g_hash_table_remove(self->open_tasks, task_id);
+
+    /*
+     * A copy, because the task goes on changing on this thread while the
+     * row is written on the store's; and the skip test asked here, since
+     * it is the daemon's code and runs on the daemon's thread.
+     */
+    a = g_new0(SaveArgs, 1);
+    a->task = clawt_task_copy(task);
+    a->what = g_strdup(what);
+    a->mirror = mirrors(self, task_id);
+    store_queue(self, "saving a task", run_save, a,
+                (GDestroyNotify)save_args_free);
+
+    return TRUE;
+}
+
+typedef struct {
+    gchar         *task_id;
+    ClawtTaskState state;
+    gchar         *what;
+} JournalArgs;
+
+static void
+journal_args_free(JournalArgs *a)
+{
+    g_free(a->task_id);
+    g_free(a->what);
+    g_free(a);
+}
+
+static gpointer
+run_add_journal(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    JournalArgs *a = args;
+
+    db_add_journal(self, a->task_id, a->state, a->what, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_add_journal(ClawtTaskStore  *self,
+                             const gchar     *task_id,
+                             ClawtTaskState   state,
+                             const gchar     *what,
+                             GError         **error)
+{
+    JournalArgs *a;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(task_id != NULL, FALSE);
+
+    (void)error;
+
+    a = g_new0(JournalArgs, 1);
+    a->task_id = g_strdup(task_id);
+    a->state = state;
+    a->what = g_strdup(what);
+    store_queue(self, "adding a journal row", run_add_journal, a,
+                (GDestroyNotify)journal_args_free);
+
+    return TRUE;
+}
+
+/* One string argument: a task id, a project, an owner. */
+static gpointer
+run_get(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    (void)error;
+
+    return db_get(self, args);
+}
+
+void
+clawt_task_store_get_async(ClawtTaskStore      *self,
+                           const gchar         *task_id,
+                           GCancellable        *cancellable,
+                           GAsyncReadyCallback  callback,
+                           gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(task_id != NULL);
+
+    store_async(self, clawt_task_store_get_async, run_get,
+                g_strdup(task_id), g_free,
+                (GDestroyNotify)clawt_task_free, cancellable, callback,
+                user_data);
+}
+
+ClawtTask *
+clawt_task_store_get_finish(ClawtTaskStore  *self,
+                            GAsyncResult    *result,
+                            GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_get_async, error);
+}
+
+ClawtTask *
+clawt_task_store_get(ClawtTaskStore *self, const gchar *task_id)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    if (task_id == NULL)
+        return NULL;
+
+    return store_wait(self, run_get, g_strdup(task_id), g_free, NULL);
+}
+
+static gpointer
+run_load_live(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    return db_load_live(self, *(gint64 *)args, error);
+}
+
+GPtrArray *
+clawt_task_store_load_live(ClawtTaskStore  *self,
+                           gint64           finished_since,
+                           GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return store_wait(self, run_load_live, int64_key(finished_since),
+                      g_free, error);
+}
+
+/* A query, copied: the caller's strings do not outlive the call. */
+typedef struct {
+    ClawtTaskQuery query;
+    gchar         *assignee;
+} ListArgs;
+
+static void
+list_args_free(ListArgs *a)
+{
+    g_free(a->assignee);
+    g_free(a);
+}
+
+static ListArgs *
+list_args_new(const ClawtTaskQuery *query)
+{
+    ListArgs *a = g_new0(ListArgs, 1);
+
+    a->query.state = -1;
+
+    if (query != NULL) {
+        a->query = *query;
+        a->assignee = g_strdup(query->assignee);
+        a->query.assignee = a->assignee;
+    }
+
+    return a;
+}
+
+static gpointer
+run_list(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    return db_list(self, &((ListArgs *)args)->query, error);
+}
+
+GPtrArray *
+clawt_task_store_list(ClawtTaskStore        *self,
+                      const ClawtTaskQuery  *query,
+                      GError               **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return store_wait(self, run_list, list_args_new(query),
+                      (GDestroyNotify)list_args_free, error);
+}
+
+void
+clawt_task_store_list_async(ClawtTaskStore       *self,
+                            const ClawtTaskQuery *query,
+                            GCancellable         *cancellable,
+                            GAsyncReadyCallback   callback,
+                            gpointer              user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    store_async(self, clawt_task_store_list_async, run_list,
+                list_args_new(query), (GDestroyNotify)list_args_free,
+                (GDestroyNotify)g_ptr_array_unref, cancellable, callback,
+                user_data);
+}
+
+GPtrArray *
+clawt_task_store_list_finish(ClawtTaskStore  *self,
+                             GAsyncResult    *result,
+                             GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_list_async, error);
+}
+
+typedef struct {
+    gchar *project;
+    gint64 since;
+} ProjectArgs;
+
+static void
+project_args_free(ProjectArgs *a)
+{
+    g_free(a->project);
+    g_free(a);
+}
+
+static gpointer
+run_project_tasks(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    ProjectArgs *a = args;
+
+    return db_project_tasks(self, a->project, a->since, error);
+}
+
+static ProjectArgs *
+project_args_new(const gchar *project, gint64 since)
+{
+    ProjectArgs *a = g_new0(ProjectArgs, 1);
+
+    a->project = g_strdup(project);
+    a->since = since;
+    return a;
+}
+
+GPtrArray *
+clawt_task_store_project_tasks(ClawtTaskStore  *self,
+                               const gchar     *project,
+                               gint64           since,
+                               GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(project != NULL, NULL);
+
+    return store_wait(self, run_project_tasks,
+                      project_args_new(project, since),
+                      (GDestroyNotify)project_args_free, error);
+}
+
+void
+clawt_task_store_project_tasks_async(ClawtTaskStore      *self,
+                                     const gchar         *project,
+                                     gint64               since,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(project != NULL);
+
+    store_async(self, clawt_task_store_project_tasks_async,
+                run_project_tasks, project_args_new(project, since),
+                (GDestroyNotify)project_args_free,
+                (GDestroyNotify)g_ptr_array_unref, cancellable, callback,
+                user_data);
+}
+
+GPtrArray *
+clawt_task_store_project_tasks_finish(ClawtTaskStore  *self,
+                                      GAsyncResult    *result,
+                                      GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_project_tasks_async,
+                        error);
+}
+
+static gpointer
+run_journal(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    return db_journal(self, args, error);
+}
+
+JsonNode *
+clawt_task_store_journal(ClawtTaskStore  *self,
+                         const gchar     *task_id,
+                         GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(task_id != NULL, NULL);
+
+    return store_wait(self, run_journal, g_strdup(task_id), g_free, error);
+}
+
+void
+clawt_task_store_journal_async(ClawtTaskStore      *self,
+                               const gchar         *task_id,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(task_id != NULL);
+
+    store_async(self, clawt_task_store_journal_async, run_journal,
+                g_strdup(task_id), g_free, (GDestroyNotify)json_node_unref,
+                cancellable, callback, user_data);
+}
+
+JsonNode *
+clawt_task_store_journal_finish(ClawtTaskStore  *self,
+                                GAsyncResult    *result,
+                                GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_journal_async, error);
+}
+
+static gpointer
+run_prune(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    guint removed = db_prune(self, *(gint64 *)args, error);
+
+    return GUINT_TO_POINTER(removed + 1);
+}
+
+void
+clawt_task_store_prune_async(ClawtTaskStore      *self,
+                             gint64               finished_before,
+                             GCancellable        *cancellable,
+                             GAsyncReadyCallback  callback,
+                             gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    store_async(self, clawt_task_store_prune_async, run_prune,
+                int64_key(finished_before), g_free, NULL, cancellable,
+                callback, user_data);
+}
+
+guint
+clawt_task_store_prune_finish(ClawtTaskStore  *self,
+                              GAsyncResult    *result,
+                              GError         **error)
+{
+    gpointer value = store_finish(self, result, clawt_task_store_prune_async,
+                                  error);
+
+    return (value != NULL) ? GPOINTER_TO_UINT(value) - 1 : 0;
+}
+
+guint
+clawt_task_store_prune(ClawtTaskStore  *self,
+                       gint64           finished_before,
+                       GError         **error)
+{
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    value = store_wait(self, run_prune, int64_key(finished_before), g_free,
+                       error);
+
+    return (value != NULL) ? GPOINTER_TO_UINT(value) - 1 : 0;
+}
+
+/* ── Notes ─────────────────────────────────────────────────────────── */
+
+typedef struct {
+    gint64   id;
+    gint64   at;
+    gchar   *task_id;
+    gchar   *author;
+    gchar   *kind;
+    gchar   *body;
+    gboolean mirror;
+} NoteArgs;
+
+static void
+note_args_free(NoteArgs *a)
+{
+    g_free(a->task_id);
+    g_free(a->author);
+    g_free(a->kind);
+    g_free(a->body);
+    g_free(a);
+}
+
+static gpointer
+run_add_note(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    NoteArgs *a = args;
+
+    db_add_note(self, a->id, a->at, a->task_id, a->author, a->kind, a->body,
+                a->mirror, error);
+    return NULL;
+}
+
+gint64
+clawt_task_store_add_note(ClawtTaskStore  *self,
+                          const gchar     *task_id,
+                          const gchar     *author,
+                          const gchar     *kind,
+                          const gchar     *body,
+                          GError         **error)
+{
+    NoteArgs *a;
+    gint64 id;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+    g_return_val_if_fail(task_id != NULL, 0);
+    g_return_val_if_fail(kind != NULL, 0);
+    g_return_val_if_fail(body != NULL, 0);
+
+    (void)error;
+
+    a = g_new0(NoteArgs, 1);
+    a->id = self->next_note_id++;
+    a->at = now_seconds();
+    a->task_id = g_strdup(task_id);
+    a->author = g_strdup(author);
+    a->kind = g_strdup(kind);
+    a->body = g_strdup(body);
+    a->mirror = mirrors(self, task_id);
+    id = a->id;
+
+    /* The job is the store thread's once queued: not read after. */
+    store_queue(self, "adding a task note", run_add_note, a,
+                (GDestroyNotify)note_args_free);
+
+    return id;
+}
+
+static gpointer
+run_notes(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    return db_notes(self, args, error);
+}
+
+JsonNode *
+clawt_task_store_notes(ClawtTaskStore  *self,
+                       const gchar     *task_id,
+                       GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(task_id != NULL, NULL);
+
+    return store_wait(self, run_notes, g_strdup(task_id), g_free, error);
+}
+
+void
+clawt_task_store_notes_async(ClawtTaskStore      *self,
+                             const gchar         *task_id,
+                             GCancellable        *cancellable,
+                             GAsyncReadyCallback  callback,
+                             gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(task_id != NULL);
+
+    store_async(self, clawt_task_store_notes_async, run_notes,
+                g_strdup(task_id), g_free, (GDestroyNotify)json_node_unref,
+                cancellable, callback, user_data);
+}
+
+JsonNode *
+clawt_task_store_notes_finish(ClawtTaskStore  *self,
+                              GAsyncResult    *result,
+                              GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_notes_async, error);
+}
+
+static gpointer
+run_note(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    (void)error;
+
+    return db_note(self, *(gint64 *)args);
+}
+
+JsonNode *
+clawt_task_store_note(ClawtTaskStore *self, gint64 note_id)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return store_wait(self, run_note, int64_key(note_id), g_free, NULL);
+}
+
+void
+clawt_task_store_note_async(ClawtTaskStore      *self,
+                            gint64               note_id,
+                            GCancellable        *cancellable,
+                            GAsyncReadyCallback  callback,
+                            gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    store_async(self, clawt_task_store_note_async, run_note,
+                int64_key(note_id), g_free, (GDestroyNotify)json_node_unref,
+                cancellable, callback, user_data);
+}
+
+JsonNode *
+clawt_task_store_note_finish(ClawtTaskStore  *self,
+                             GAsyncResult    *result,
+                             GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_note_async, error);
+}
+
+/* ── Links and held deliveries: answered from memory ──────────────── */
+
+typedef struct {
+    gchar *a;
+    gchar *b;
+} TwoText;
+
+static void
+two_text_free(TwoText *t)
+{
+    g_free(t->a);
+    g_free(t->b);
+    g_free(t);
+}
+
+static TwoText *
+two_text_new(const gchar *a, const gchar *b)
+{
+    TwoText *t = g_new0(TwoText, 1);
+
+    t->a = g_strdup(a);
+    t->b = g_strdup(b);
+    return t;
+}
+
+static gpointer
+run_add_link(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    TwoText *t = args;
+
+    db_add_link(self, t->a, t->b, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_add_link(ClawtTaskStore  *self,
+                          const gchar     *blocker,
+                          const gchar     *blocked,
+                          GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(blocker != NULL && blocked != NULL, FALSE);
+
+    (void)error;
+
+    id_list_add(self->blockers, blocked, blocker);
+    id_list_add(self->dependents, blocker, blocked);
+    store_queue(self, "adding a task link", run_add_link,
+                two_text_new(blocker, blocked),
+                (GDestroyNotify)two_text_free);
+
+    return TRUE;
+}
+
+static gpointer
+run_remove_link(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    TwoText *t = args;
+
+    db_remove_link(self, t->a, t->b, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_remove_link(ClawtTaskStore  *self,
+                             const gchar     *blocker,
+                             const gchar     *blocked,
+                             GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(blocker != NULL && blocked != NULL, FALSE);
+
+    (void)error;
+
+    id_list_remove(self->blockers, blocked, blocker);
+    id_list_remove(self->dependents, blocker, blocked);
+    store_queue(self, "removing a task link", run_remove_link,
+                two_text_new(blocker, blocked),
+                (GDestroyNotify)two_text_free);
+
+    return TRUE;
+}
+
+GPtrArray *
+clawt_task_store_blockers_of(ClawtTaskStore *self, const gchar *task_id)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return id_list_copy(self->blockers, task_id);
+}
+
+GPtrArray *
+clawt_task_store_blocked_by(ClawtTaskStore *self, const gchar *task_id)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return id_list_copy(self->dependents, task_id);
+}
+
+static gpointer
+run_hold_delivery(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    TwoText *t = args;
+
+    run_text2(self, "INSERT OR REPLACE INTO held_deliveries (task_id, data) "
+                    "VALUES (?, ?)", t->a, t->b, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_hold_delivery(ClawtTaskStore  *self,
+                               const gchar     *task_id,
+                               JsonNode        *delivery,
+                               GError         **error)
+{
+    gchar *text;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(task_id != NULL && delivery != NULL, FALSE);
+
+    (void)error;
+
+    text = json_to_string(delivery, FALSE);
+    g_hash_table_replace(self->deliveries, g_strdup(task_id), g_strdup(text));
+    store_queue(self, "holding a delivery", run_hold_delivery,
+                two_text_new(task_id, text), (GDestroyNotify)two_text_free);
+    g_free(text);
+
+    return TRUE;
+}
+
+static gpointer
+run_drop_delivery(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    run_text2(self, "DELETE FROM held_deliveries WHERE task_id = ?", args,
+              NULL, error);
+    return NULL;
+}
+
+JsonNode *
+clawt_task_store_take_delivery(ClawtTaskStore *self, const gchar *task_id)
+{
+    const gchar *text;
+    JsonNode *node;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    text = (task_id != NULL) ? g_hash_table_lookup(self->deliveries, task_id)
+                             : NULL;
+
+    if (text == NULL)
+        return NULL;
+
+    node = json_from_string(text, NULL);
+
+    /* Taken, not read: a delivery released twice is work done twice. */
+    g_hash_table_remove(self->deliveries, task_id);
+    store_queue(self, "releasing a delivery", run_drop_delivery,
+                g_strdup(task_id), g_free);
+
+    return node;
+}
+
+gboolean
+clawt_task_store_has_delivery(ClawtTaskStore *self, const gchar *task_id)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+
+    return task_id != NULL &&
+           g_hash_table_contains(self->deliveries, task_id);
+}
+
+/* ── Incidents ─────────────────────────────────────────────────────── */
+
+typedef struct {
+    gchar *id;
+    gint64 opened_at;
+    gchar *text;
+} IncidentArgs;
+
+static void
+incident_args_free(IncidentArgs *a)
+{
+    g_free(a->id);
+    g_free(a->text);
+    g_free(a);
+}
+
+static gpointer
+run_save_incident(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    IncidentArgs *a = args;
+    g_autoptr(JsonNode) node = json_from_string(a->text, NULL);
+
+    if (node != NULL)
+        db_save_incident(self, a->id, a->opened_at, node, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_save_incident(ClawtTaskStore  *self,
+                               const gchar     *incident_id,
+                               gint64           opened_at,
+                               JsonNode        *data,
+                               GError         **error)
+{
+    IncidentArgs *a;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(incident_id != NULL, FALSE);
+    g_return_val_if_fail(data != NULL, FALSE);
+
+    (void)error;
+
+    a = g_new0(IncidentArgs, 1);
+    a->id = g_strdup(incident_id);
+    a->opened_at = opened_at;
+    a->text = json_to_string(data, FALSE);
+    store_queue(self, "saving an incident", run_save_incident, a,
+                (GDestroyNotify)incident_args_free);
+
+    return TRUE;
+}
+
+static gpointer
+run_delete_incident(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    db_delete_incident(self, args, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_delete_incident(ClawtTaskStore  *self,
+                                 const gchar     *incident_id,
+                                 GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(incident_id != NULL, FALSE);
+
+    (void)error;
+
+    store_queue(self, "deleting an incident", run_delete_incident,
+                g_strdup(incident_id), g_free);
+    return TRUE;
+}
+
+static gpointer
+run_load_incidents(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    (void)args;
+
+    return db_load_incidents(self, error);
+}
+
+GPtrArray *
+clawt_task_store_load_incidents(ClawtTaskStore  *self,
+                                GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return store_wait(self, run_load_incidents, NULL, NULL, error);
+}
+
+/* ── The VENTURE mirror's outbox ───────────────────────────────────── */
+
+typedef struct {
+    gint64 now;
+    guint  limit;
+} DueArgs;
+
+static gpointer
+run_outbox_due(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    DueArgs *a = args;
+
+    return db_outbox_due(self, a->now, a->limit, error);
+}
+
+GPtrArray *
+clawt_task_store_outbox_due(ClawtTaskStore  *self,
+                            gint64           now,
+                            guint            limit,
+                            GError         **error)
+{
+    DueArgs *a;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    a = g_new0(DueArgs, 1);
+    a->now = now;
+    a->limit = limit;
+    return store_wait(self, run_outbox_due, a, g_free, error);
+}
+
+void
+clawt_task_store_outbox_due_async(ClawtTaskStore      *self,
+                                  gint64               now,
+                                  guint                limit,
+                                  GCancellable        *cancellable,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             user_data)
+{
+    DueArgs *a;
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    a = g_new0(DueArgs, 1);
+    a->now = now;
+    a->limit = limit;
+    store_async(self, clawt_task_store_outbox_due_async, run_outbox_due, a,
+                g_free, (GDestroyNotify)g_ptr_array_unref, cancellable,
+                callback, user_data);
+}
+
+GPtrArray *
+clawt_task_store_outbox_due_finish(ClawtTaskStore  *self,
+                                   GAsyncResult    *result,
+                                   GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_outbox_due_async,
+                        error);
+}
+
+typedef struct {
+    gint64 id;
+    gint64 gen;
+    gint   attempts;
+    gint64 next_at;
+    gchar *why;
+    gint   op;        /* 0 finish, 1 retry, 2 kill */
+} OutboxArgs;
+
+static void
+outbox_args_free(OutboxArgs *a)
+{
+    g_free(a->why);
+    g_free(a);
+}
+
+static gpointer
+run_outbox(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    OutboxArgs *a = args;
+    gboolean ok;
+
+    if (a->op == 0)
+        ok = db_outbox_finish(self, a->id, a->gen);
+    else if (a->op == 1)
+        ok = db_outbox_retry(self, a->id, a->attempts, a->next_at, a->why);
+    else
+        ok = db_outbox_kill(self, a->id, a->why);
+
+    if (!ok)
+        set_sqlite_error(error, self->db, "updating an outbox row");
+    return NULL;
+}
+
+static void
+outbox_queue(ClawtTaskStore *self, gint op, gint64 id, gint64 gen,
+             gint attempts, gint64 next_at, const gchar *why)
+{
+    OutboxArgs *a = g_new0(OutboxArgs, 1);
+
+    a->op = op;
+    a->id = id;
+    a->gen = gen;
+    a->attempts = attempts;
+    a->next_at = next_at;
+    a->why = g_strdup(why);
+    store_queue(self, "updating an outbox row", run_outbox, a,
+                (GDestroyNotify)outbox_args_free);
+}
+
+gboolean
+clawt_task_store_outbox_finish(ClawtTaskStore *self, gint64 id, gint64 gen)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+
+    outbox_queue(self, 0, id, gen, 0, 0, NULL);
+    return TRUE;
+}
+
+gboolean
+clawt_task_store_outbox_retry(ClawtTaskStore *self, gint64 id,
+                              gint attempts, gint64 next_at,
+                              const gchar *why)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+
+    outbox_queue(self, 1, id, 0, attempts, next_at, why);
+    return TRUE;
+}
+
+gboolean
+clawt_task_store_outbox_kill(ClawtTaskStore *self, gint64 id,
+                             const gchar *why)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+
+    outbox_queue(self, 2, id, 0, 0, 0, why);
+    return TRUE;
+}
+
+static gpointer
+run_outbox_revive(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    (void)error;
+
+    return GUINT_TO_POINTER(db_outbox_revive(self, args) + 1);
+}
+
+guint
+clawt_task_store_outbox_revive(ClawtTaskStore *self, const gchar *task_id)
+{
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+    g_return_val_if_fail(task_id != NULL, 0);
+
+    value = store_wait(self, run_outbox_revive, g_strdup(task_id), g_free,
+                       NULL);
+    return (value != NULL) ? GPOINTER_TO_UINT(value) - 1 : 0;
+}
+
+void
+clawt_task_store_outbox_revive_async(ClawtTaskStore      *self,
+                                     const gchar         *task_id,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(task_id != NULL);
+
+    store_async(self, clawt_task_store_outbox_revive_async,
+                run_outbox_revive, g_strdup(task_id), g_free, NULL,
+                cancellable, callback, user_data);
+}
+
+guint
+clawt_task_store_outbox_revive_finish(ClawtTaskStore  *self,
+                                      GAsyncResult    *result,
+                                      GError         **error)
+{
+    gpointer value = store_finish(self, result,
+                                  clawt_task_store_outbox_revive_async,
+                                  error);
+
+    return (value != NULL) ? GPOINTER_TO_UINT(value) - 1 : 0;
+}
+
+void
+clawt_venture_outbox_state_free(ClawtVentureOutboxState *state)
+{
+    if (state == NULL)
+        return;
+
+    g_free(state->last_error);
+    g_free(state);
+}
+
+static gpointer
+run_outbox_state(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    ClawtVentureOutboxState *state = g_new0(ClawtVentureOutboxState, 1);
+
+    (void)error;
+
+    db_outbox_state(self, args, &state->queued, &state->dead,
+                    &state->last_error);
+    return state;
+}
+
+void
+clawt_task_store_outbox_state(ClawtTaskStore  *self,
+                              const gchar     *task_id,
+                              guint           *queued,
+                              guint           *dead,
+                              gchar          **last_error)
+{
+    ClawtVentureOutboxState *state;
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    state = store_wait(self, run_outbox_state, g_strdup(task_id), g_free,
+                       NULL);
+
+    if (queued != NULL)
+        *queued = state->queued;
+    if (dead != NULL)
+        *dead = state->dead;
+    if (last_error != NULL)
+        *last_error = g_steal_pointer(&state->last_error);
+
+    clawt_venture_outbox_state_free(state);
+}
+
+void
+clawt_task_store_outbox_state_async(ClawtTaskStore      *self,
+                                    const gchar         *task_id,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(task_id != NULL);
+
+    store_async(self, clawt_task_store_outbox_state_async, run_outbox_state,
+                g_strdup(task_id), g_free,
+                (GDestroyNotify)clawt_venture_outbox_state_free, cancellable,
+                callback, user_data);
+}
+
+ClawtVentureOutboxState *
+clawt_task_store_outbox_state_finish(ClawtTaskStore  *self,
+                                     GAsyncResult    *result,
+                                     GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_outbox_state_async,
+                        error);
+}
+
+/* ── The VENTURE mirror's refs, cursors and comment ids: memory ───── */
+
+ClawtVentureRef *
+clawt_task_store_venture_ref(ClawtTaskStore *self, const gchar *task_id)
+{
+    const ClawtVentureRef *ref;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(task_id != NULL, NULL);
+
+    ref = g_hash_table_lookup(self->refs, task_id);
+    return (ref != NULL) ? venture_ref_copy(ref) : NULL;
+}
+
+static gpointer
+run_put_venture_ref(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    db_put_venture_ref(self, args, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_put_venture_ref(ClawtTaskStore        *self,
+                                 const ClawtVentureRef *ref,
+                                 GError               **error)
+{
+    ClawtVentureRef *copy;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(ref != NULL && ref->task_id != NULL, FALSE);
+    g_return_val_if_fail(ref->state != NULL, FALSE);
+
+    (void)error;
+
+    copy = venture_ref_copy(ref);
+    copy->updated_at = now_seconds();
+    g_hash_table_replace(self->refs, g_strdup(copy->task_id), copy);
+    store_queue(self, "saving a VENTURE ref", run_put_venture_ref,
+                venture_ref_copy(copy),
+                (GDestroyNotify)clawt_venture_ref_free);
+
+    return TRUE;
+}
+
+gchar *
+clawt_task_store_venture_cursor(ClawtTaskStore *self, const gchar *key)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return (key != NULL) ? g_strdup(g_hash_table_lookup(self->cursors, key))
+                         : NULL;
+}
+
+static gpointer
+run_put_venture_cursor(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    TwoText *t = args;
+
+    (void)error;
+
+    db_put_venture_cursor(self, t->a, t->b);
+    return NULL;
+}
+
+void
+clawt_task_store_put_venture_cursor(ClawtTaskStore *self, const gchar *key,
+                                    const gchar *value)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(key != NULL && value != NULL);
+
+    g_hash_table_replace(self->cursors, g_strdup(key), g_strdup(value));
+    store_queue(self, "saving a VENTURE cursor", run_put_venture_cursor,
+                two_text_new(key, value), (GDestroyNotify)two_text_free);
+}
+
+GHashTable *
+clawt_task_store_venture_live_tickets(ClawtTaskStore *self)
+{
+    GHashTable *live = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), live);
+
+    /* Mirrored tasks still going: the tickets whose comments matter. */
+    g_hash_table_iter_init(&iter, self->refs);
+
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        const ClawtVentureRef *ref = value;
+
+        if (ref->ticket_id > 0 && g_strcmp0(ref->state, "synced") == 0 &&
+            g_hash_table_contains(self->open_tasks, ref->task_id))
+            g_hash_table_replace(live,
+                g_strdup_printf("%" G_GINT64_FORMAT, ref->ticket_id),
+                g_strdup(ref->task_id));
+    }
+
+    return live;
+}
+
+gchar *
+clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
+                                         gint64          ticket_id)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    g_hash_table_iter_init(&iter, self->refs);
+
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        const ClawtVentureRef *ref = value;
+
+        if (ref->ticket_id == ticket_id)
+            return g_strdup(ref->task_id);
+    }
+
+    return NULL;
+}
+
+gint64
+clawt_task_store_venture_comment(ClawtTaskStore *self, gint64 note_id)
+{
+    gint64 *comment;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    comment = g_hash_table_lookup(self->note_refs, &note_id);
+    return (comment != NULL) ? *comment : 0;
+}
+
+typedef struct {
+    gint64 note_id;
+    gchar *task_id;
+    gint64 comment_id;
+} CommentArgs;
+
+static void
+comment_args_free(CommentArgs *a)
+{
+    g_free(a->task_id);
+    g_free(a);
+}
+
+static gpointer
+run_put_venture_comment(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    CommentArgs *a = args;
+
+    if (!db_put_venture_comment(self, a->note_id, a->task_id, a->comment_id))
+        set_sqlite_error(error, self->db, "saving a VENTURE comment id");
+    return NULL;
+}
+
+gboolean
+clawt_task_store_put_venture_comment(ClawtTaskStore *self, gint64 note_id,
+                                     const gchar *task_id, gint64 comment_id)
+{
+    CommentArgs *a;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+
+    g_hash_table_replace(self->note_refs, int64_key(note_id),
+                         int64_key(comment_id));
+
+    a = g_new0(CommentArgs, 1);
+    a->note_id = note_id;
+    a->task_id = g_strdup(task_id);
+    a->comment_id = comment_id;
+    store_queue(self, "saving a VENTURE comment id", run_put_venture_comment,
+                a, (GDestroyNotify)comment_args_free);
+
+    return TRUE;
+}
+
+/* ── Teams' SELinux levels: memory ─────────────────────────────────── */
+
+GHashTable *
+clawt_task_store_team_selinux_levels(ClawtTaskStore *self)
+{
+    GHashTable *levels = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), levels);
+
+    g_hash_table_iter_init(&iter, self->selinux);
+
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        g_hash_table_insert(levels, g_strdup(key), g_strdup(value));
+
+    return levels;
+}
+
+gchar *
+clawt_task_store_team_selinux_level(ClawtTaskStore *self, const gchar *team)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(team != NULL, NULL);
+
+    return g_strdup(g_hash_table_lookup(self->selinux, team));
+}
+
+static gpointer
+run_add_team_selinux_level(ClawtTaskStore *self, gpointer args,
+                           GError **error)
+{
+    TwoText *t = args;
+
+    db_add_team_selinux_level(self, t->a, t->b, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_add_team_selinux_level(ClawtTaskStore  *self,
+                                        const gchar     *team,
+                                        const gchar     *level,
+                                        GError         **error)
+{
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(team != NULL, FALSE);
+    g_return_val_if_fail(level != NULL, FALSE);
+
+    /*
+     * The table's two rules, checked here where the answer is wanted: a
+     * team's level is never changed by allocating again, and no level is
+     * handed to two teams.  The row's own UNIQUE stays as the last word.
+     */
+    if (g_hash_table_contains(self->selinux, team)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "storing a team's SELinux level: team %s already has "
+                    "one", team);
+        return FALSE;
+    }
+
+    g_hash_table_iter_init(&iter, self->selinux);
+
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (g_strcmp0(value, level) == 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "storing a team's SELinux level: %s is team %s's",
+                        level, (const gchar *)key);
+            return FALSE;
+        }
+    }
+
+    g_hash_table_insert(self->selinux, g_strdup(team), g_strdup(level));
+    store_queue(self, "storing a team's SELinux level",
+                run_add_team_selinux_level, two_text_new(team, level),
+                (GDestroyNotify)two_text_free);
+
+    return TRUE;
+}
+
+/* ── Conditional-routine state and log: memory ─────────────────────── */
+
+JsonObject *
+clawt_task_store_condition_get(ClawtTaskStore *self, const gchar *owner)
+{
+    JsonObject *state;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+    g_return_val_if_fail(owner != NULL, NULL);
+
+    state = g_hash_table_lookup(self->conditions, owner);
+
+    /* A copy: the caller changes it and hands it back through put. */
+    return (state != NULL) ? json_object_deep_copy(state) : json_object_new();
+}
+
+typedef struct {
+    gchar *owner;
+    gchar *state;    /* the state, as JSON text */
+} ConditionArgs;
+
+static void
+condition_args_free(ConditionArgs *a)
+{
+    g_free(a->owner);
+    g_free(a->state);
+    g_free(a);
+}
+
+static gpointer
+run_condition_put(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    ConditionArgs *a = args;
+    g_autoptr(JsonNode) node = json_from_string(a->state, NULL);
+
+    if (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+        db_condition_put(self, a->owner, json_node_get_object(node), error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_condition_put(ClawtTaskStore *self, const gchar *owner,
+                               JsonObject *state, GError **error)
+{
+    ConditionArgs *a;
+    g_autoptr(JsonNode) wrap = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(owner != NULL, FALSE);
+    g_return_val_if_fail(state != NULL, FALSE);
+
+    (void)error;
+
+    wrap = json_node_new(JSON_NODE_OBJECT);
+    json_node_set_object(wrap, state);
+    g_hash_table_replace(self->conditions, g_strdup(owner),
+                         json_object_deep_copy(state));
+
+    a = g_new0(ConditionArgs, 1);
+    a->owner = g_strdup(owner);
+    a->state = json_to_string(wrap, FALSE);
+    store_queue(self, "saving condition state", run_condition_put, a,
+                (GDestroyNotify)condition_args_free);
+
+    return TRUE;
+}
+
+typedef struct {
+    gchar   *owner;
+    gint64   at_us;
+    gchar   *result;
+    gboolean fired;
+    gchar   *suppress;
+    gchar   *detail;
+} LogArgs;
+
+static void
+log_args_free(LogArgs *a)
+{
+    g_free(a->owner);
+    g_free(a->result);
+    g_free(a->suppress);
+    g_free(a->detail);
+    g_free(a);
+}
+
+static gpointer
+run_condition_log(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    LogArgs *a = args;
+
+    db_condition_log(self, a->owner, a->at_us, a->result, a->fired,
+                     a->suppress, a->detail, error);
+    return NULL;
+}
+
+gboolean
+clawt_task_store_condition_log(ClawtTaskStore *self, const gchar *owner,
+                               gint64 at_us, const gchar *result,
+                               gboolean fired, const gchar *suppress,
+                               const gchar *detail, GError **error)
+{
+    GPtrArray *log;
+    LogArgs *a;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(owner != NULL, FALSE);
+    g_return_val_if_fail(result != NULL, FALSE);
+
+    (void)error;
+
+    if (detail == NULL)
+        detail = "{}";
+
+    log = g_hash_table_lookup(self->condition_logs, owner);
+
+    if (log == NULL) {
+        log = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)json_object_unref);
+        g_hash_table_insert(self->condition_logs, g_strdup(owner), log);
+    }
+
+    g_ptr_array_add(log, condition_row_new(at_us, result, fired, suppress,
+                                           detail));
+
+    /* The newest CLAWT_CONDITION_LOG_KEEP, as the table keeps. */
+    while (log->len > CLAWT_CONDITION_LOG_KEEP)
+        g_ptr_array_remove_index(log, 0);
+
+    a = g_new0(LogArgs, 1);
+    a->owner = g_strdup(owner);
+    a->at_us = at_us;
+    a->result = g_strdup(result);
+    a->fired = fired;
+    a->suppress = g_strdup(suppress);
+    a->detail = g_strdup(detail);
+    store_queue(self, "adding a condition log row", run_condition_log, a,
+                (GDestroyNotify)log_args_free);
+
+    return TRUE;
+}
+
 GPtrArray *
 clawt_task_store_condition_history(ClawtTaskStore *self, const gchar *owner,
                                    guint limit)
 {
-    sqlite3_stmt *stmt = NULL;
-    GPtrArray *newest;
+    GPtrArray *log;
     GPtrArray *out;
+    guint start;
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
@@ -2096,56 +3866,17 @@ clawt_task_store_condition_history(ClawtTaskStore *self, const gchar *owner,
         limit = CLAWT_CONDITION_LOG_KEEP;
 
     out = g_ptr_array_new_with_free_func((GDestroyNotify)json_object_unref);
+    log = g_hash_table_lookup(self->condition_logs, owner);
 
-    if (sqlite3_prepare_v2(self->db,
-            "SELECT at_us, result, fired, suppress, detail "
-            "FROM condition_log WHERE owner = ? ORDER BY id DESC LIMIT ?",
-            -1, &stmt, NULL) != SQLITE_OK)
+    if (log == NULL)
         return out;
 
-    sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 2, (gint)limit);
+    /* The newest @limit, oldest first: the order a check is read in. */
+    start = (log->len > limit) ? log->len - limit : 0;
 
-    newest = g_ptr_array_new_with_free_func((GDestroyNotify)json_object_unref);
+    for (i = start; i < log->len; i++)
+        g_ptr_array_add(out, json_object_ref(g_ptr_array_index(log, i)));
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        JsonObject *row = json_object_new();
-        const gchar *result = (const gchar *)sqlite3_column_text(stmt, 1);
-        const gchar *suppress = (const gchar *)sqlite3_column_text(stmt, 3);
-        const gchar *detail = (const gchar *)sqlite3_column_text(stmt, 4);
-        g_autoptr(JsonNode) parsed = NULL;
-
-        json_object_set_int_member(row, "at", sqlite3_column_int64(stmt, 0));
-        json_object_set_string_member(row, "result",
-                                      result != NULL ? result : "error");
-        json_object_set_boolean_member(row, "fired",
-                                       sqlite3_column_int(stmt, 2) != 0);
-
-        if (suppress != NULL)
-            json_object_set_string_member(row, "suppress", suppress);
-
-        parsed = (detail != NULL) ? json_from_string(detail, NULL) : NULL;
-
-        if (parsed != NULL && JSON_NODE_HOLDS_OBJECT(parsed) &&
-            json_object_has_member(json_node_get_object(parsed), "leaves"))
-            json_object_set_member(
-                row, "leaves",
-                json_node_copy(json_object_get_member(
-                    json_node_get_object(parsed), "leaves")));
-        else if (parsed != NULL && JSON_NODE_HOLDS_ARRAY(parsed))
-            json_object_set_member(row, "leaves", json_node_copy(parsed));
-
-        g_ptr_array_add(newest, row);
-    }
-
-    sqlite3_finalize(stmt);
-
-    /* The query is newest first.  The caller reads a check in order. */
-    for (i = newest->len; i > 0; i--)
-        g_ptr_array_add(out, json_object_ref(
-            g_ptr_array_index(newest, i - 1)));
-
-    g_ptr_array_unref(newest);
     return out;
 }
 
@@ -2154,8 +3885,26 @@ clawt_task_store_finalize(GObject *object)
 {
     ClawtTaskStore *self = CLAWT_TASK_STORE(object);
 
+    /* Every queued write lands before the database is closed. */
+    if (self->pool != NULL)
+        g_thread_pool_free(self->pool, FALSE, TRUE);
+
     if (self->db != NULL)
         sqlite3_close_v2(self->db);
+
+    g_clear_pointer(&self->context, g_main_context_unref);
+    g_hash_table_unref(self->open_tasks);
+    g_hash_table_unref(self->blockers);
+    g_hash_table_unref(self->dependents);
+    g_hash_table_unref(self->deliveries);
+    g_hash_table_unref(self->refs);
+    g_hash_table_unref(self->note_refs);
+    g_hash_table_unref(self->cursors);
+    g_hash_table_unref(self->selinux);
+    g_hash_table_unref(self->conditions);
+    g_hash_table_unref(self->condition_logs);
+    g_mutex_clear(&self->lock);
+    g_cond_clear(&self->changed);
 
     if (self->mirror_skip_destroy != NULL)
         self->mirror_skip_destroy(self->mirror_skip_data);
@@ -2174,5 +3923,27 @@ clawt_task_store_class_init(ClawtTaskStoreClass *klass)
 static void
 clawt_task_store_init(ClawtTaskStore *self)
 {
-    (void)self;
+    g_mutex_init(&self->lock);
+    g_cond_init(&self->changed);
+
+    self->open_tasks = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, NULL);
+    self->blockers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                           (GDestroyNotify)g_ptr_array_unref);
+    self->dependents = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                             (GDestroyNotify)g_ptr_array_unref);
+    self->deliveries = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, g_free);
+    self->refs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                       (GDestroyNotify)clawt_venture_ref_free);
+    self->note_refs = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                            g_free, g_free);
+    self->cursors = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                          g_free, g_free);
+    self->selinux = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                          g_free, g_free);
+    self->conditions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                             (GDestroyNotify)json_object_unref);
+    self->condition_logs = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
 }

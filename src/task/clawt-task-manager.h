@@ -66,10 +66,11 @@ ClawtTask *clawt_task_manager_create(ClawtTaskManager  *self,
  * @self: a #ClawtTaskManager
  * @task_id: a task id
  *
- * The live set first, then any task read back from the store earlier,
- * then the store itself: a task that finished long ago is still
- * answerable (its result, its reason), without reappearing in a live
- * listing.  A borrowed pointer stays valid until the next
+ * The live set first, then any task read back from the store earlier.
+ * Nothing is read from the store here (VENTURE #242): a task that
+ * finished long ago is answerable (its result, its reason) once
+ * clawt_task_manager_fetch_async() has read it back, without reappearing
+ * in a live listing.  A borrowed pointer stays valid until the next
  * clawt_task_manager_forget_finished().
  *
  * Returns: (transfer none) (nullable): the task, or %NULL
@@ -1130,5 +1131,182 @@ gboolean clawt_task_manager_hold_delivery(ClawtTaskManager  *self,
  */
 JsonNode *clawt_task_manager_take_delivery(ClawtTaskManager *self,
                                            const gchar      *task_id);
+
+/**
+ * clawt_task_manager_has_in_memory:
+ * @self: a #ClawtTaskManager
+ * @task_id: (nullable): a task id
+ *
+ * Whether clawt_task_manager_get() can answer for @task_id now: it is
+ * live, or was read back.  clawt_task_manager_get() reads nothing from
+ * the store (VENTURE #242): an older task is fetched first.
+ *
+ * Returns: %TRUE when in memory
+ */
+gboolean clawt_task_manager_has_in_memory(ClawtTaskManager *self,
+                                          const gchar      *task_id);
+
+/**
+ * clawt_task_manager_needs_fetch:
+ * @self: a #ClawtTaskManager
+ * @task_ids: (array zero-terminated=1) (nullable): task ids
+ * @with_notes: whether their notes are wanted too
+ *
+ * Returns: %TRUE when any of them (or their notes) is not in memory and
+ *   there is a store to read it from
+ */
+gboolean clawt_task_manager_needs_fetch(ClawtTaskManager    *self,
+                                        const gchar * const *task_ids,
+                                        gboolean             with_notes);
+
+/**
+ * clawt_task_manager_fetch_async: (skip)
+ * @self: a #ClawtTaskManager
+ * @task_ids: (array zero-terminated=1) (nullable): task ids
+ * @with_notes: read their notes too, for clawt_task_manager_notes()
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called once all are read
+ * @user_data: data for @callback
+ *
+ * Reads back, on the store's thread, every one of @task_ids not in
+ * memory, into the cold set that clawt_task_manager_get() answers from.
+ * An id with no row is simply not there afterwards.
+ */
+void clawt_task_manager_fetch_async(ClawtTaskManager    *self,
+                                    const gchar * const *task_ids,
+                                    gboolean             with_notes,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_task_manager_fetch_finish: (skip)
+ * @self: a #ClawtTaskManager
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: %TRUE
+ */
+gboolean clawt_task_manager_fetch_finish(ClawtTaskManager  *self,
+                                         GAsyncResult      *result,
+                                         GError           **error);
+
+/**
+ * clawt_task_manager_fetch:
+ * @self: a #ClawtTaskManager
+ * @task_ids: (array zero-terminated=1) (nullable): task ids
+ * @with_notes: read their notes too
+ *
+ * clawt_task_manager_fetch_async(), waiting: for in-process callers and
+ * tests with no loop to come back on, never a running daemon's loop.
+ */
+void clawt_task_manager_fetch(ClawtTaskManager    *self,
+                              const gchar * const *task_ids,
+                              gboolean             with_notes);
+
+/**
+ * clawt_task_manager_list_history_async: (skip)
+ * @self: a #ClawtTaskManager
+ * @query: (nullable): the page wanted
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called with the page
+ * @user_data: data for @callback
+ */
+void clawt_task_manager_list_history_async(ClawtTaskManager     *self,
+                                           const ClawtTaskQuery *query,
+                                           GCancellable         *cancellable,
+                                           GAsyncReadyCallback   callback,
+                                           gpointer              user_data);
+
+/**
+ * clawt_task_manager_list_history_finish: (skip)
+ * @self: a #ClawtTaskManager
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (element-type ClawtTask): the page
+ */
+GPtrArray *clawt_task_manager_list_history_finish(ClawtTaskManager  *self,
+                                                  GAsyncResult      *result,
+                                                  GError           **error);
+
+/**
+ * clawt_task_manager_journal_async: (skip)
+ * @self: a #ClawtTaskManager
+ * @task_id: the task
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called with the journal
+ * @user_data: data for @callback
+ *
+ */
+void clawt_task_manager_journal_async(ClawtTaskManager    *self,
+                                      const gchar         *task_id,
+                                      GCancellable        *cancellable,
+                                      GAsyncReadyCallback  callback,
+                                      gpointer             user_data);
+
+/**
+ * clawt_task_manager_notes_async: (skip)
+ * @self: a #ClawtTaskManager
+ * @task_id: the task
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called with the notes
+ * @user_data: data for @callback
+ *
+ */
+void clawt_task_manager_notes_async(ClawtTaskManager    *self,
+                                    const gchar         *task_id,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_task_manager_journal_finish: (skip)
+ * @self: a #ClawtTaskManager
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full): the journal, an array
+ */
+JsonNode *clawt_task_manager_journal_finish(ClawtTaskManager  *self,
+                                            GAsyncResult      *result,
+                                            GError           **error);
+
+/**
+ * clawt_task_manager_notes_finish: (skip)
+ * @self: a #ClawtTaskManager
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full): the notes, an array
+ */
+JsonNode *clawt_task_manager_notes_finish(ClawtTaskManager  *self,
+                                          GAsyncResult      *result,
+                                          GError           **error);
+
+/**
+ * clawt_task_query_key:
+ * @query: (nullable): a page of task history
+ *
+ * Returns: (transfer full): a string naming @query, so a page read ahead
+ *   can be found again by the handler asking the same question
+ */
+gchar *clawt_task_query_key(const ClawtTaskQuery *query);
+
+/**
+ * clawt_task_manager_set_read_ahead: (skip)
+ * @self: a #ClawtTaskManager
+ * @journals: (nullable) (transfer none): task id -> journal (#JsonNode)
+ * @pages: (nullable) (transfer none): clawt_task_query_key() -> page
+ *   (#GPtrArray of #ClawtTask)
+ *
+ * What the daemon read on the store's thread for the request it is about
+ * to answer (VENTURE #242): clawt_task_manager_journal() and
+ * clawt_task_manager_list_history() answer from these rather than read.
+ * Borrowed, for one dispatch: the daemon clears them with %NULL after.
+ */
+void clawt_task_manager_set_read_ahead(ClawtTaskManager *self,
+                                       GHashTable       *journals,
+                                       GHashTable       *pages);
 
 G_END_DECLS

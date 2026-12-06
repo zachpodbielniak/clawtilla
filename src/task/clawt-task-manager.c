@@ -64,6 +64,21 @@ struct _ClawtTaskManager {
     GHashTable *cold;     /* task_id -> ClawtTask (owned) */
 
     /*
+     * Notes read back by clawt_task_manager_fetch_async() (VENTURE #242),
+     * kept current by every note added after, so clawt_task_manager_notes()
+     * answers from memory.  Dropped with the cold set.
+     */
+    GHashTable *notes;    /* task_id -> JsonNode array (owned) */
+
+    /*
+     * Read ahead by the daemon for the one request it is answering
+     * (VENTURE #242), borrowed for that dispatch only: journals by task
+     * id, and history pages by clawt_task_query_key().
+     */
+    GHashTable *ahead_journals;   /* task_id -> JsonNode, borrowed */
+    GHashTable *ahead_pages;      /* query key -> GPtrArray, borrowed */
+
+    /*
      * Each task's children, by parent id.  The cancel cascade and the
      * unfinished-children count walked every task for every node, which
      * was fine for a list a restart emptied and is not for one that
@@ -427,8 +442,31 @@ clawt_task_manager_forget_finished(ClawtTaskManager *self,
 
     /* Whatever was read back on demand goes too; it is all on disk. */
     g_hash_table_remove_all(self->cold);
+    g_hash_table_remove_all(self->notes);
 
     return gone->len;
+}
+
+gchar *
+clawt_task_query_key(const ClawtTaskQuery *query)
+{
+    if (query == NULL)
+        return g_strdup("|-1|0|0");
+
+    return g_strdup_printf("%s|%d|%" G_GINT64_FORMAT "|%u",
+                           query->assignee != NULL ? query->assignee : "",
+                           query->state, query->before, query->limit);
+}
+
+void
+clawt_task_manager_set_read_ahead(ClawtTaskManager *self,
+                                  GHashTable       *journals,
+                                  GHashTable       *pages)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    self->ahead_journals = journals;
+    self->ahead_pages = pages;
 }
 
 GPtrArray *
@@ -441,6 +479,23 @@ clawt_task_manager_list_history(ClawtTaskManager  *self,
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
+
+    /* A page the daemon read ahead for this request (VENTURE #242). */
+    if (self->ahead_pages != NULL) {
+        g_autofree gchar *key = clawt_task_query_key(query);
+        GPtrArray *page = g_hash_table_lookup(self->ahead_pages, key);
+
+        if (page != NULL) {
+            out = g_ptr_array_new_with_free_func(
+                (GDestroyNotify)clawt_task_free);
+
+            for (i = 0; i < page->len; i++)
+                g_ptr_array_add(out,
+                                clawt_task_copy(g_ptr_array_index(page, i)));
+
+            return out;
+        }
+    }
 
     if (self->store != NULL)
         return clawt_task_store_list(self->store, query, error);
@@ -489,6 +544,15 @@ clawt_task_manager_journal(ClawtTaskManager  *self,
                     "there is no task store, so task %s has no history "
                     "beyond its current state", task_id);
         return NULL;
+    }
+
+    /* Read ahead for this request (VENTURE #242). */
+    if (self->ahead_journals != NULL &&
+        g_hash_table_contains(self->ahead_journals, task_id)) {
+        g_autofree gchar *text = json_to_string(
+            g_hash_table_lookup(self->ahead_journals, task_id), FALSE);
+
+        return json_from_string(text, NULL);
     }
 
     return clawt_task_store_journal(self->store, task_id, error);
@@ -572,23 +636,236 @@ clawt_task_manager_get(ClawtTaskManager *self, const gchar *task_id)
     if (task != NULL)
         return task;
 
-    task = g_hash_table_lookup(self->cold, task_id);
-
-    if (task != NULL || self->store == NULL)
-        return task;
-
     /*
-     * A task that left the live set is still answerable: its result, its
-     * reason, who cancelled it.  Read back once and kept in the cold set,
-     * which is never listed, so asking about an old task does not put it
-     * back on anybody's Tasks page.
+     * Memory only (VENTURE #242).  A task that left the live set is still
+     * answerable -- its result, its reason, who cancelled it -- once
+     * clawt_task_manager_fetch_async() has read it back into the cold set,
+     * which is never listed.  Reading it here would put a database read
+     * on whatever main loop asked, so the door that names an old task
+     * (an IPC request, a tool call) fetches first and asks after.
      */
-    task = clawt_task_store_get(self->store, task_id);
+    return g_hash_table_lookup(self->cold, task_id);
+}
 
-    if (task != NULL)
-        g_hash_table_insert(self->cold, g_strdup(task_id), task);
+gboolean
+clawt_task_manager_has_in_memory(ClawtTaskManager *self, const gchar *task_id)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
 
-    return task;
+    return task_id != NULL &&
+           (g_hash_table_contains(self->tasks, task_id) ||
+            g_hash_table_contains(self->cold, task_id));
+}
+
+/* ── Reading old tasks back (VENTURE #242) ───────────────────────── */
+
+typedef struct {
+    ClawtTaskManager *self;    /* owned */
+    GTask            *task;    /* owned: the caller's answer */
+    guint             waiting; /* store reads still out */
+    guint             reads;   /* tasks asked for, to bound a parent walk */
+} FetchJob;
+
+/*
+ * How far up a fetched task's parents are read too: an ancestor walk
+ * (a chain of hops, a provenance report) then finds them in memory.
+ */
+#define CLAWT_TASK_FETCH_MAX (64)
+
+static void on_fetch_task(GObject *source, GAsyncResult *result,
+                          gpointer data);
+
+static void
+fetch_job_step(FetchJob *job)
+{
+    if (--job->waiting > 0)
+        return;
+
+    g_task_return_boolean(job->task, TRUE);
+    g_object_unref(job->task);
+    g_object_unref(job->self);
+    g_free(job);
+}
+
+/* Kept in the cold set, unless it came back to life meanwhile. */
+static void
+adopt_cold(ClawtTaskManager *self, ClawtTask *task)
+{
+    const gchar *task_id = clawt_task_get_id(task);
+
+    if (g_hash_table_contains(self->tasks, task_id) ||
+        g_hash_table_contains(self->cold, task_id)) {
+        clawt_task_free(task);
+        return;
+    }
+
+    g_hash_table_insert(self->cold, g_strdup(task_id), task);
+}
+
+static void
+on_fetch_task(GObject *source, GAsyncResult *result, gpointer data)
+{
+    FetchJob *job = data;
+    ClawtTask *task = clawt_task_store_get_finish(CLAWT_TASK_STORE(source),
+                                                  result, NULL);
+
+    if (task != NULL) {
+        const gchar *parent_id = clawt_task_get_parent_id(task);
+
+        /* Its parent too, while there is one not in memory. */
+        if (parent_id != NULL && job->reads < CLAWT_TASK_FETCH_MAX &&
+            !clawt_task_manager_has_in_memory(job->self, parent_id)) {
+            job->waiting++;
+            job->reads++;
+            clawt_task_store_get_async(CLAWT_TASK_STORE(source), parent_id,
+                                       NULL, on_fetch_task, job);
+        }
+
+        adopt_cold(job->self, task);
+    }
+
+    fetch_job_step(job);
+}
+
+typedef struct {
+    FetchJob *job;
+    gchar    *task_id;
+} NotesFetch;
+
+static void
+on_fetch_task_notes(GObject *source, GAsyncResult *result, gpointer data)
+{
+    NotesFetch *nf = data;
+    JsonNode *notes = clawt_task_store_notes_finish(CLAWT_TASK_STORE(source),
+                                                    result, NULL);
+
+    if (notes != NULL &&
+        !g_hash_table_contains(nf->job->self->notes, nf->task_id))
+        g_hash_table_insert(nf->job->self->notes, g_strdup(nf->task_id),
+                            notes);
+    else if (notes != NULL)
+        json_node_unref(notes);
+
+    fetch_job_step(nf->job);
+    g_free(nf->task_id);
+    g_free(nf);
+}
+
+void
+clawt_task_manager_fetch_async(ClawtTaskManager    *self,
+                               const gchar * const *task_ids,
+                               gboolean             with_notes,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    FetchJob *job;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    job = g_new0(FetchJob, 1);
+    job->self = g_object_ref(self);
+    job->task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(job->task, clawt_task_manager_fetch_async);
+
+    /* One extra, released below, so no read can finish the job early. */
+    job->waiting = 1;
+
+    for (i = 0; self->store != NULL && task_ids != NULL && task_ids[i]; i++) {
+        const gchar *task_id = task_ids[i];
+
+        if (!g_hash_table_contains(self->tasks, task_id) &&
+            !g_hash_table_contains(self->cold, task_id)) {
+            job->waiting++;
+            job->reads++;
+            clawt_task_store_get_async(self->store, task_id, NULL,
+                                       on_fetch_task, job);
+        }
+
+        if (with_notes && !g_hash_table_contains(self->notes, task_id)) {
+            NotesFetch *nf = g_new0(NotesFetch, 1);
+
+            nf->job = job;
+            nf->task_id = g_strdup(task_id);
+            job->waiting++;
+            clawt_task_store_notes_async(self->store, task_id, NULL,
+                                         on_fetch_task_notes, nf);
+        }
+    }
+
+    fetch_job_step(job);
+}
+
+gboolean
+clawt_task_manager_fetch_finish(ClawtTaskManager  *self,
+                                GAsyncResult      *result,
+                                GError           **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+void
+clawt_task_manager_fetch(ClawtTaskManager    *self,
+                         const gchar * const *task_ids,
+                         gboolean             with_notes)
+{
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    for (i = 0; self->store != NULL && task_ids != NULL && task_ids[i]; i++) {
+        const gchar *task_id = task_ids[i];
+
+        guint depth = 0;
+        const gchar *next = task_id;
+
+        /* The task, then its parents while they are not in memory. */
+        while (next != NULL && depth++ < CLAWT_TASK_FETCH_MAX &&
+               !g_hash_table_contains(self->tasks, next) &&
+               !g_hash_table_contains(self->cold, next)) {
+            ClawtTask *task = clawt_task_store_get(self->store, next);
+
+            if (task == NULL)
+                break;
+
+            adopt_cold(self, task);
+            task = g_hash_table_lookup(self->cold, next);
+            next = (task != NULL) ? clawt_task_get_parent_id(task) : NULL;
+        }
+
+        if (with_notes && !g_hash_table_contains(self->notes, task_id)) {
+            JsonNode *notes = clawt_task_store_notes(self->store, task_id,
+                                                     NULL);
+
+            if (notes != NULL)
+                g_hash_table_insert(self->notes, g_strdup(task_id), notes);
+        }
+    }
+}
+
+gboolean
+clawt_task_manager_needs_fetch(ClawtTaskManager    *self,
+                               const gchar * const *task_ids,
+                               gboolean             with_notes)
+{
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    if (self->store == NULL)
+        return FALSE;
+
+    for (i = 0; task_ids != NULL && task_ids[i]; i++) {
+        if (!clawt_task_manager_has_in_memory(self, task_ids[i]))
+            return TRUE;
+        if (with_notes && !g_hash_table_contains(self->notes, task_ids[i]))
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
 /*
@@ -1821,8 +2098,27 @@ clawt_task_manager_add_note(ClawtTaskManager  *self,
         return 0;
     }
 
-    return clawt_task_store_add_note(self->store, task_id, author, kind,
-                                     body, error);
+    {
+        gint64 note_id = clawt_task_store_add_note(self->store, task_id,
+                                                   author, kind, body, error);
+        JsonNode *cached = g_hash_table_lookup(self->notes, task_id);
+
+        /* A list read back earlier stays the whole list. */
+        if (note_id > 0 && cached != NULL) {
+            JsonObject *note = json_object_new();
+
+            json_object_set_int_member(note, "id", note_id);
+            json_object_set_int_member(note, "at",
+                                       g_get_real_time() / G_USEC_PER_SEC);
+            if (author != NULL)
+                json_object_set_string_member(note, "author", author);
+            json_object_set_string_member(note, "kind", kind);
+            json_object_set_string_member(note, "body", body);
+            json_array_add_object_element(json_node_get_array(cached), note);
+        }
+
+        return note_id;
+    }
 }
 
 JsonNode *
@@ -1840,7 +2136,178 @@ clawt_task_manager_notes(ClawtTaskManager  *self,
         return NULL;
     }
 
+    /*
+     * From memory when fetched (VENTURE #242); otherwise a blocking read,
+     * which only an in-process caller with no loop to come back on makes.
+     */
+    if (g_hash_table_contains(self->notes, task_id)) {
+        g_autofree gchar *text = json_to_string(
+            g_hash_table_lookup(self->notes, task_id), FALSE);
+
+        /* A copy of its own: the cached list keeps growing. */
+        return json_from_string(text, NULL);
+    }
+
     return clawt_task_store_notes(self->store, task_id, error);
+}
+
+/* ── History, journal and notes, asynchronously (VENTURE #242) ──── */
+
+static void
+on_store_list(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GTask *task = data;
+    GError *error = NULL;
+    GPtrArray *tasks = clawt_task_store_list_finish(CLAWT_TASK_STORE(source),
+                                                    result, &error);
+
+    if (tasks != NULL)
+        g_task_return_pointer(task, tasks, (GDestroyNotify)g_ptr_array_unref);
+    else
+        g_task_return_error(task, error);
+
+    g_object_unref(task);
+}
+
+void
+clawt_task_manager_list_history_async(ClawtTaskManager     *self,
+                                      const ClawtTaskQuery *query,
+                                      GCancellable         *cancellable,
+                                      GAsyncReadyCallback   callback,
+                                      gpointer              user_data)
+{
+    GTask *task;
+
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_task_manager_list_history_async);
+
+    if (self->store == NULL) {
+        GPtrArray *tasks = clawt_task_manager_list_history(self, query, NULL);
+
+        g_task_return_pointer(task, tasks, (GDestroyNotify)g_ptr_array_unref);
+        g_object_unref(task);
+        return;
+    }
+
+    clawt_task_store_list_async(self->store, query, cancellable,
+                                on_store_list, task);
+}
+
+GPtrArray *
+clawt_task_manager_list_history_finish(ClawtTaskManager  *self,
+                                       GAsyncResult      *result,
+                                       GError           **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+on_store_node(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GTask *task = data;
+    GError *error = NULL;
+    JsonNode *node;
+
+    if (g_task_get_source_tag(task) == clawt_task_manager_journal_async)
+        node = clawt_task_store_journal_finish(CLAWT_TASK_STORE(source),
+                                               result, &error);
+    else
+        node = clawt_task_store_notes_finish(CLAWT_TASK_STORE(source),
+                                             result, &error);
+
+    if (node != NULL)
+        g_task_return_pointer(task, node, (GDestroyNotify)json_node_unref);
+    else
+        g_task_return_error(task, error);
+
+    g_object_unref(task);
+}
+
+static void
+node_async(ClawtTaskManager *self, gpointer tag, const gchar *task_id,
+           GCancellable *cancellable, GAsyncReadyCallback callback,
+           gpointer user_data)
+{
+    GTask *task = g_task_new(self, cancellable, callback, user_data);
+
+    g_task_set_source_tag(task, tag);
+
+    if (self->store == NULL) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                                "there is no task store, so task %s has no "
+                                "history beyond its current state", task_id);
+        g_object_unref(task);
+        return;
+    }
+
+    /* Notes already read back answer at once. */
+    if (tag == clawt_task_manager_notes_async &&
+        g_hash_table_contains(self->notes, task_id)) {
+        g_task_return_pointer(task,
+            clawt_task_manager_notes(self, task_id, NULL),
+            (GDestroyNotify)json_node_unref);
+        g_object_unref(task);
+        return;
+    }
+
+    if (tag == clawt_task_manager_journal_async)
+        clawt_task_store_journal_async(self->store, task_id, cancellable,
+                                       on_store_node, task);
+    else
+        clawt_task_store_notes_async(self->store, task_id, cancellable,
+                                     on_store_node, task);
+}
+
+void
+clawt_task_manager_journal_async(ClawtTaskManager    *self,
+                                 const gchar         *task_id,
+                                 GCancellable        *cancellable,
+                                 GAsyncReadyCallback  callback,
+                                 gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+    g_return_if_fail(task_id != NULL);
+
+    node_async(self, clawt_task_manager_journal_async, task_id, cancellable,
+               callback, user_data);
+}
+
+void
+clawt_task_manager_notes_async(ClawtTaskManager    *self,
+                               const gchar         *task_id,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+    g_return_if_fail(task_id != NULL);
+
+    node_async(self, clawt_task_manager_notes_async, task_id, cancellable,
+               callback, user_data);
+}
+
+JsonNode *
+clawt_task_manager_journal_finish(ClawtTaskManager  *self,
+                                  GAsyncResult      *result,
+                                  GError           **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+JsonNode *
+clawt_task_manager_notes_finish(ClawtTaskManager  *self,
+                                GAsyncResult      *result,
+                                GError           **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /* ── Review ──────────────────────────────────────────────────────── */
@@ -2585,6 +3052,7 @@ clawt_task_manager_finalize(GObject *object)
     g_clear_pointer(&self->guards, g_hash_table_unref);
     g_clear_pointer(&self->children, g_hash_table_unref);
     g_clear_pointer(&self->cold, g_hash_table_unref);
+    g_clear_pointer(&self->notes, g_hash_table_unref);
     g_clear_pointer(&self->tasks, g_hash_table_unref);
     g_clear_object(&self->store);
 
@@ -2711,6 +3179,8 @@ clawt_task_manager_init(ClawtTaskManager *self)
                                          progress_guard_free);
     self->cold = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                        (GDestroyNotify)clawt_task_free);
+    self->notes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        (GDestroyNotify)json_node_unref);
     self->children = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                            (GDestroyNotify)g_ptr_array_unref);
 }

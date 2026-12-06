@@ -145,6 +145,39 @@ gboolean clawt_ipc_server_can_defer(ClawtIpcServer *self);
 void clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response);
 
 /**
+ * ClawtIpcPendingDispatch: (skip)
+ * @request: the frame being answered
+ * @user_data: data given with it
+ *
+ * Answers @request, as a #ClawtIpcHandler does.
+ *
+ * Returns: (transfer full) (nullable): the reply, or %NULL when it was
+ *   deferred once more
+ */
+typedef JsonNode *(*ClawtIpcPendingDispatch)(JsonNode *request,
+                                             gpointer  user_data);
+
+/**
+ * clawt_ipc_server_dispatch_pending: (skip)
+ * @self: a #ClawtIpcServer
+ * @pending: a reply deferred from this server
+ * @func: what answers it
+ * @user_data: data for @func
+ *
+ * Runs @func as if @pending's request were being dispatched now: its
+ * connection is the current one, so clawt_ipc_server_get_current_agent()
+ * names it and clawt_ipc_server_defer() may be called again.  For a
+ * handler that deferred only to read something first (VENTURE #242) and
+ * now answers as it would have.  @pending is not consumed.
+ *
+ * Returns: (transfer full) (nullable): what @func returned
+ */
+JsonNode *clawt_ipc_server_dispatch_pending(ClawtIpcServer          *self,
+                                            ClawtIpcPending         *pending,
+                                            ClawtIpcPendingDispatch  func,
+                                            gpointer                 user_data);
+
+/**
  * clawt_ipc_pending_get_request: (skip)
  * @self: a #ClawtIpcPending
  *

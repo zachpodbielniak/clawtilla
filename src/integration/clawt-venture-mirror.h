@@ -98,6 +98,8 @@ typedef void (*ClawtVentureMirrorRequestFunc)(ClawtVentureMirror     *mirror,
  * ClawtVentureMirrorTargetFunc:
  * @mirror: the mirror
  * @task_id: the task
+ * @task: the task itself, as the mirror read it (VENTURE #242: the
+ *   callback reads nothing from the store)
  * @repo_id: (out): a pinned VENTURE `forge_repo` id, or 0
  * @user_data: data passed to clawt_venture_mirror_set_target_func()
  *
@@ -109,8 +111,40 @@ typedef void (*ClawtVentureMirrorRequestFunc)(ClawtVentureMirror     *mirror,
  */
 typedef GStrv (*ClawtVentureMirrorTargetFunc)(ClawtVentureMirror *mirror,
                                               const gchar        *task_id,
+                                              ClawtTask          *task,
                                               gint64             *repo_id,
                                               gpointer            user_data);
+
+/**
+ * ClawtVentureMirrorLookupFunc:
+ * @mirror: the mirror
+ * @task_id: a task
+ * @user_data: data passed to clawt_venture_mirror_set_lookup_func()
+ *
+ * A task as the daemon holds it in memory (VENTURE #242), for the
+ * reverse poll, which must not read the store on the main loop.  A task
+ * not in memory answers %NULL, and the daemon reads it back meanwhile, so
+ * the next pass finds it.
+ *
+ * Returns: (transfer full) (nullable): a copy of the task
+ */
+typedef ClawtTask *(*ClawtVentureMirrorLookupFunc)(ClawtVentureMirror *mirror,
+                                                   const gchar        *task_id,
+                                                   gpointer            user_data);
+
+/**
+ * clawt_venture_mirror_set_lookup_func:
+ * @self: a #ClawtVentureMirror
+ * @func: (scope notified) (nullable): finds a task in memory
+ * @user_data: data for @func
+ * @notify: (nullable): frees @user_data
+ *
+ * Without one, the mirror asks the store and waits for it.
+ */
+void clawt_venture_mirror_set_lookup_func(ClawtVentureMirror           *self,
+                                          ClawtVentureMirrorLookupFunc  func,
+                                          gpointer                      user_data,
+                                          GDestroyNotify                notify);
 
 /**
  * ClawtVentureMirrorInbound: (skip)
@@ -210,6 +244,7 @@ void clawt_venture_mirror_set_cost_func(ClawtVentureMirror        *self,
  * ClawtVentureMirrorContextFunc:
  * @mirror: the mirror
  * @task_id: a task about to be filed
+ * @task: the task itself, as the mirror read it
  * @milestone_id: (out): its project's VENTURE milestone, or 0
  * @goal_id: (out): its project's VENTURE goal, or 0
  * @user_data: data passed to clawt_venture_mirror_set_context_func()
@@ -218,6 +253,7 @@ void clawt_venture_mirror_set_cost_func(ClawtVentureMirror        *self,
  */
 typedef void (*ClawtVentureMirrorContextFunc)(ClawtVentureMirror *mirror,
                                               const gchar        *task_id,
+                                              ClawtTask          *task,
                                               gint64             *milestone_id,
                                               gint64             *goal_id,
                                               gpointer            user_data);
@@ -496,6 +532,8 @@ const gchar *clawt_venture_mirror_ticket_status(gint state);
  * clawt_venture_mirror_describe:
  * @store: the task store
  * @task_id: a task
+ * @outbox: (nullable): the task's outbox, read ahead on the store's thread
+ *   (VENTURE #242); %NULL waits for the store to read it
  *
  * The task's mirror state for clients: an object with `state`
  * (`synced`, `queued`, `dead`, `skipped`), and as known `ticket`,
@@ -503,8 +541,9 @@ const gchar *clawt_venture_mirror_ticket_status(gint state);
  *
  * Returns: (transfer full) (nullable): the object
  */
-JsonNode *clawt_venture_mirror_describe(ClawtTaskStore *store,
-                                        const gchar    *task_id);
+JsonNode *clawt_venture_mirror_describe(ClawtTaskStore                *store,
+                                        const gchar                   *task_id,
+                                        const ClawtVentureOutboxState *outbox);
 
 /**
  * clawt_venture_record_url:

@@ -277,6 +277,72 @@ count_decisions(ClawtDaemon *self)
     return counts;
 }
 
+static JsonNode *
+board_again(ClawtDaemon *self, JsonNode *request, gpointer data)
+{
+    (void)data;
+
+    return clawt_daemon_task_board(self, request,
+                                   clawt_ipc_frame_get_payload(request));
+}
+
+/* Every task's journal a card for @agent_id may show: its own, its kids. */
+static void
+read_journals_of(ClawtDaemon *self, ClawtDaemonReadAhead *ra,
+                 const gchar *agent_id)
+{
+    g_autoptr(GPtrArray) tasks = clawt_task_manager_list(self->tasks,
+                                                         agent_id, TRUE);
+    guint i;
+    guint k;
+
+    for (i = 0; tasks != NULL && i < tasks->len; i++) {
+        ClawtTask *task = g_ptr_array_index(tasks, i);
+        g_autoptr(GPtrArray) kids = clawt_task_manager_list_children(
+            self->tasks, clawt_task_get_id(task));
+
+        clawt_daemon_read_ahead_journal(ra, clawt_task_get_id(task));
+
+        for (k = 0; kids != NULL && k < kids->len; k++)
+            clawt_daemon_read_ahead_journal(
+                ra, clawt_task_get_id(g_ptr_array_index(kids, k)));
+    }
+}
+
+static JsonNode *
+read_board_ahead(ClawtDaemon *self, JsonNode *request,
+                 const ClawtBoardRequest *board)
+{
+    ClawtDaemonReadAhead *ra = clawt_daemon_read_ahead_new(self);
+
+    if (board->done_since < board->now - 86400) {
+        ClawtTaskQuery query = { NULL, CLAWT_TASK_COMPLETED, 0,
+                                 CLAWT_BOARD_HISTORY_LIMIT };
+
+        query.assignee = board->agent;
+        clawt_daemon_read_ahead_page(ra, &query);
+    }
+
+    if (board->timeline) {
+        clawt_daemon_read_ahead_page_journals(ra, TRUE);
+        read_journals_of(self, ra, board->agent);
+
+        if (board->team != NULL) {
+            BoardSource source = { 0 };
+            g_autoptr(GPtrArray) members = NULL;
+            guint i;
+
+            source.daemon = self;
+            members = team_members(board->team, &source);
+
+            for (i = 0; members != NULL && i < members->len; i++)
+                read_journals_of(self, ra, g_ptr_array_index(members, i));
+        }
+    }
+
+    return clawt_daemon_read_ahead_run(ra, request, board_again, NULL, NULL);
+}
+
 JsonNode *
 clawt_daemon_task_board(ClawtDaemon *self,
                         JsonNode    *request,
@@ -349,6 +415,15 @@ clawt_daemon_task_board(ClawtDaemon *self,
                                  "orchestration.board_quiet_minutes");
     board.quiet_minutes = (guint)CLAMP(quiet, 0, 7 * 24 * 60);
     board.timeline = clawt_ipc_payload_boolean(payload, "timeline", TRUE);
+
+    /*
+     * First what the board will read from the store, on the store's
+     * thread (VENTURE #242): the page of completed work a long window
+     * reaches back for, and the journal behind each card's timeline.
+     * Then this same handler again, which finds them in memory.
+     */
+    if (self->task_store != NULL && self->read_ahead == NULL)
+        return read_board_ahead(self, request, &board);
 
     decisions = count_decisions(self);
     source.daemon = self;
