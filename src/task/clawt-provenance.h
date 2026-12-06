@@ -478,11 +478,13 @@ gboolean clawt_provenance_write_turn(const gchar  *checkout,
  * trailers, and -- only when it has no trailers -- the `clawtilla/<id>`
  * branches that contain it.  Blocks on git, so run it off the main loop.
  *
- * With @rev %NULL git never reads the work tree, so no filter the
- * repository defines can run: the file is read here and compared with
- * HEAD's copy of it line by line (whitespace ignored, as `-w` does), and
- * only the lines HEAD still has are blamed -- in HEAD.  The others are
- * uncommitted, as is every line of a file HEAD does not have.
+ * No git command reads a file of the work tree: once the repository is
+ * found, git runs with GIT_DIR set and an empty GIT_WORK_TREE, so no
+ * filter, .gitattributes or .mailmap of the work tree applies.  With @rev
+ * %NULL the file is read here and compared with HEAD's copy of it line
+ * by line (whitespace ignored, as `-w` does), and only the lines HEAD
+ * still has are blamed -- in HEAD.  The others are uncommitted, as is
+ * every line of a file HEAD does not have.
  *
  * Refused (%CLAWT_ERROR_INVALID_ARGUMENT) for a path outside a git
  * repository, and for one outside @repo.

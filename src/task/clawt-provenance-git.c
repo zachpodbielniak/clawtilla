@@ -122,11 +122,24 @@ clawt_provenance_set_git_timeout(guint seconds)
  * repository cannot point git's trace at a file.  Replace refs are
  * ignored (GIT_NO_REPLACE_OBJECTS): an object name means what it hashes.
  *
+ * Nor does any command after the repository is found read a file of the
+ * work tree (#149 round 3): mailmap.file and mailmap.blob do not switch
+ * off the work tree's own .mailmap, which blame and show read even of a
+ * commit -- a FIFO there held git to its deadline, and a crafted one
+ * renamed the author of any line -- and .gitattributes is read the same
+ * way.  So once rev-parse has named the repository's git directory,
+ * every later run gets it as GIT_DIR, with GIT_WORK_TREE (and its
+ * directory) an empty one the daemon made for the question (GitRead
+ * @git_dir, @work_tree): there is no work-tree file for git to open.
+ * The two discovery runs (rev-parse --show-toplevel and --git-dir) read
+ * no work-tree file.
+ *
  * And every reading run is confined where the kernel can (GitRead,
- * clawt-git-confine.h): it writes nothing, opens no TCP connection,
- * executes only git, and -- for an agent's question -- reads only beneath
- * the directories the agent may ask about and the repositories they
- * belong to.  That last is what makes the checks in
+ * clawt-git-confine.h): it writes nothing, creates no socket, executes
+ * only git and ld.so -- which runs any ELF it can read, so what holds is
+ * that whatever runs is under the same rules -- and, for an agent's
+ * question, reads only beneath the directories the agent may ask about,
+ * the repositories they belong to and the empty work tree.  That last is what makes the checks in
  * clawt_provenance_blame_confined() hold against a repository changed
  * between the check and git's read (#149 round 2, finding 2).
  */
@@ -160,11 +173,59 @@ static const gchar *const SCRUBBED_ENV[] = {
  * runs under (NULL: none, where the kernel has none and the operator is
  * asking); @isolated leaves the operator's global configuration unread,
  * for an agent's question -- it is outside what the agent's git may read.
+ *
+ * @git_dir, once the repository is found, is its git directory, and
+ * @work_tree the empty directory git is given as its work tree and runs
+ * in: from then on no run reads a file of the real work tree.  Both
+ * %NULL for the runs that find the repository.
  */
 typedef struct {
 	ClawtGitConfine *confine;
 	gboolean         isolated;
+	const gchar     *git_dir;
+	const gchar     *work_tree;
 } GitRead;
+
+/*
+ * The empty work tree of one question: a directory of the daemon's own,
+ * made private and then read-only, removed when the question is
+ * answered.  git needs nothing in it -- every command given it reads
+ * commits and blobs -- and finds nothing there.
+ */
+typedef gchar EmptyTree;
+
+static EmptyTree *
+empty_tree_new(GError **error)
+{
+	gchar *path;
+
+	path = g_dir_make_tmp("clawtilla-why-XXXXXX", error);
+
+	if (path != NULL && g_chmod(path, 0500) != 0) {
+		gint saved = errno;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "cannot make %s read-only: %s", path,
+		            g_strerror(saved));
+		(void)g_rmdir(path);
+		g_free(path);
+		return NULL;
+	}
+
+	return path;
+}
+
+static void
+empty_tree_free(EmptyTree *path)
+{
+	if (path == NULL)
+		return;
+
+	(void)g_rmdir(path);
+	g_free(path);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(EmptyTree, empty_tree_free)
 
 /*
  * An index file that cannot exist: a missing index is an empty one to
@@ -209,7 +270,10 @@ on_git_timeout(gpointer data)
 
 /*
  * One git command, run to completion or for git_timeout_seconds:
- * `git --no-pager -C <dir> <args>`, with HARDENED_CONFIG as command-line
+ * `git --no-pager -C <dir> <args>` -- or, once @read knows the git
+ * directory, `-C <empty work tree>` with GIT_DIR and GIT_WORK_TREE set,
+ * @directory then naming the repository only in messages -- with
+ * HARDENED_CONFIG as command-line
  * configuration, through GIT_CONFIG_COUNT so a key or a value may hold
  * any character.  @keep_hooks_path leaves core.hooksPath alone, for the
  * one question that is about it (installing the hook).  Nothing can
@@ -251,12 +315,16 @@ run_git_full(
 	GitRun run = { 0 };
 	GSource *timer;
 	gboolean ok = FALSE;
+	gboolean found;
 	guint i;
+
+	/* Found already: git runs in the empty work tree, at that git dir. */
+	found = read != NULL && read->git_dir != NULL && read->work_tree != NULL;
 
 	g_ptr_array_add(argv, (gpointer)"git");
 	g_ptr_array_add(argv, (gpointer)"--no-pager");
 	g_ptr_array_add(argv, (gpointer)"-C");
-	g_ptr_array_add(argv, (gpointer)directory);
+	g_ptr_array_add(argv, (gpointer)(found ? read->work_tree : directory));
 	for (i = 0; args[i] != NULL; i++)
 		g_ptr_array_add(argv, (gpointer)args[i]);
 	g_ptr_array_add(argv, NULL);
@@ -285,6 +353,17 @@ run_git_full(
 	if (read != NULL) {
 		g_subprocess_launcher_setenv(launcher, "GIT_INDEX_FILE",
 		                             NO_INDEX_FILE, TRUE);
+		/*
+		 * Set after SCRUBBED_ENV cleared both.  An explicit GIT_DIR skips
+		 * the ownership check discovery makes, so it is only ever set from
+		 * what a discovery run under that check printed.
+		 */
+		if (found) {
+			g_subprocess_launcher_setenv(launcher, "GIT_DIR", read->git_dir,
+			                             TRUE);
+			g_subprocess_launcher_setenv(launcher, "GIT_WORK_TREE",
+			                             read->work_tree, TRUE);
+		}
 		if (read->isolated)
 			g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
 			                             "/dev/null", TRUE);
@@ -1198,42 +1277,55 @@ objects_within(const gchar *objects, const gchar * const *git_roots,
 }
 
 /*
- * Whether the repository git found at @top is one an agent may read
- * (#149 round 2, finding 2): the work tree's top was checked already;
- * this is where its history comes from.  Its git directory and common
- * directory must each be under @git_roots, the top must be a root itself
- * or have a `.git` directory -- a `.git` *file* below a root points
- * anywhere -- and its objects, alternates included, must be under
- * @git_roots too.
+ * The git directory and the common directory of the repository found
+ * from @directory, both resolved, or FALSE.  A discovery run: @read has
+ * no git directory yet, so git finds the repository itself, with its
+ * ownership check.
+ */
+static gboolean
+git_dirs_of(const GitRead *read, const gchar *directory,
+            gchar **out_git_dir, gchar **out_common)
+{
+	const gchar *args[] = { "rev-parse", "--path-format=absolute",
+	                        "--absolute-git-dir", "--git-common-dir", NULL };
+	g_autofree gchar *out = NULL;
+	g_auto(GStrv) lines = NULL;
+
+	if (!run_git_read(read, directory, args, &out, NULL))
+		return FALSE;
+
+	lines = g_strsplit(g_strstrip(out), "\n", -1);
+
+	if (g_strv_length(lines) != 2 || *g_strstrip(lines[0]) == '\0' ||
+	    *g_strstrip(lines[1]) == '\0')
+		return FALSE;
+
+	*out_git_dir = resolve_path(lines[0], NULL);
+	*out_common = resolve_path(lines[1], NULL);
+
+	return TRUE;
+}
+
+/*
+ * Whether the repository git found at @top, with @git_dir and @common
+ * (git_dirs_of()), is one an agent may read (#149 round 2, finding 2):
+ * the work tree's top was checked already; this is where its history
+ * comes from.  Its git directory and common directory must each be
+ * under @git_roots, the top must be a root itself or have a `.git`
+ * directory -- a `.git` *file* below a root points anywhere -- and its
+ * objects, alternates included, must be under @git_roots too.
  *
  * These are checks made before git runs; a repository changed between
  * them and git's read is what the confinement of every reading run is
  * for (its reads are limited to the same directories).
  */
 static gboolean
-repository_within(const GitRead *read, const gchar *top,
-                  const gchar * const *roots, const gchar * const *git_roots,
-                  GError **error)
+repository_within(const gchar *top, const gchar *git_dir,
+                  const gchar *common, const gchar * const *roots,
+                  const gchar * const *git_roots, GError **error)
 {
-	const gchar *args[] = { "rev-parse", "--path-format=absolute",
-	                        "--absolute-git-dir", "--git-common-dir", NULL };
-	g_autofree gchar *out = NULL;
-	g_autofree gchar *git_dir = NULL;
-	g_autofree gchar *common = NULL;
 	g_autofree gchar *objects = NULL;
 	g_autofree gchar *real_objects = NULL;
-	g_auto(GStrv) lines = NULL;
-
-	if (!run_git_read(read, top, args, &out, NULL))
-		return refuse_not_yours(error);
-
-	lines = g_strsplit(g_strstrip(out), "\n", -1);
-
-	if (g_strv_length(lines) != 2)
-		return refuse_not_yours(error);
-
-	git_dir = resolve_path(g_strstrip(lines[0]), NULL);
-	common = resolve_path(g_strstrip(lines[1]), NULL);
 
 	if (!within_any(git_dir, git_roots) || !within_any(common, git_roots))
 		return refuse_not_yours(error);
@@ -1745,10 +1837,12 @@ clawt_provenance_set_confine(gboolean confine)
  * the operator's question: everything may be read, and a kernel with no
  * Landlock leaves it unconfined.  An agent's question is never answered
  * unconfined -- its checks hold only because git cannot read past them.
+ * @work_tree, the question's empty work tree, is readable too: git runs
+ * in it.
  */
 static ClawtGitConfine *
 confine_for(const gchar * const *roots, const gchar * const *git_roots,
-            GError **error)
+            const gchar *work_tree, GError **error)
 {
 	g_autoptr(GStrvBuilder) builder = NULL;
 	g_auto(GStrv) read_roots = NULL;
@@ -1765,6 +1859,8 @@ confine_for(const gchar * const *roots, const gchar * const *git_roots,
 			g_strv_builder_add(builder, roots[i]);
 		for (i = 0; git_roots != NULL && git_roots[i] != NULL; i++)
 			g_strv_builder_add(builder, git_roots[i]);
+		if (work_tree != NULL)
+			g_strv_builder_add(builder, work_tree);
 		read_roots = g_strv_builder_end(builder);
 	}
 
@@ -1824,13 +1920,16 @@ clawt_provenance_blame_confined(
 	GError             **error
 ){
 	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autoptr(EmptyTree) empty = NULL;
 	g_autofree gchar *absolute = NULL;
 	g_autofree gchar *top = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *common = NULL;
 	g_autofree gchar *relative = NULL;
 	g_autofree gchar *sha = NULL;
 	g_autoptr(GPtrArray) commits = NULL;
 	g_autoptr(GError) local = NULL;
-	GitRead read = { NULL, FALSE };
+	GitRead read = { NULL, FALSE, NULL, NULL };
 
 	g_return_val_if_fail(path != NULL, NULL);
 
@@ -1870,7 +1969,11 @@ clawt_provenance_blame_confined(
 		}
 	}
 
-	confine = confine_for(roots, git_roots, &local);
+	empty = empty_tree_new(error);
+	if (empty == NULL)
+		return NULL;
+
+	confine = confine_for(roots, git_roots, empty, &local);
 	if (confine == NULL && local != NULL) {
 		g_propagate_error(error, g_steal_pointer(&local));
 		return NULL;
@@ -1883,6 +1986,16 @@ clawt_provenance_blame_confined(
 	if (top == NULL)
 		return NULL;
 
+	if (!git_dirs_of(&read, top, &git_dir, &common)) {
+		if (roots != NULL)
+			(void)refuse_not_yours(error);
+		else
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "cannot find the history of the repository at %s",
+			            top);
+		return NULL;
+	}
+
 	/*
 	 * And the repository git found: core.worktree can put the top level
 	 * somewhere else, and a `.git` file -- at the top or in any
@@ -1890,7 +2003,8 @@ clawt_provenance_blame_confined(
 	 */
 	if (roots != NULL &&
 	    (!within_any(top, roots) ||
-	     !repository_within(&read, top, roots, git_roots, error))) {
+	     !repository_within(top, git_dir, common, roots, git_roots,
+	                        error))) {
 		if (error != NULL && *error == NULL)
 			(void)refuse_not_yours(error);
 		return NULL;
@@ -1907,6 +2021,10 @@ clawt_provenance_blame_confined(
 			return NULL;
 		}
 	}
+
+	/* Found: from here on git reads no file of the work tree. */
+	read.git_dir = git_dir;
+	read.work_tree = empty;
 
 	if (!g_str_has_prefix(absolute, top) ||
 	    (absolute[strlen(top)] != '/' && absolute[strlen(top)] != '\0')) {
@@ -1976,19 +2094,32 @@ clawt_provenance_is_ancestor_within(
 ){
 	const gchar *args[] = { "merge-base", "--is-ancestor", commit, of, NULL };
 	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autoptr(EmptyTree) empty = NULL;
 	g_autoptr(GError) local = NULL;
-	GitRead read = { NULL, FALSE };
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *common = NULL;
+	GitRead read = { NULL, FALSE, NULL, NULL };
 
 	g_return_val_if_fail(repo != NULL, FALSE);
 
 	if (commit == NULL || of == NULL || commit[0] == '-' || of[0] == '-')
 		return FALSE;
 
-	confine = confine_for(read_roots, NULL, &local);
+	empty = empty_tree_new(NULL);
+	if (empty == NULL)
+		return FALSE;
+
+	confine = confine_for(read_roots, NULL, empty, &local);
 	if (confine == NULL && local != NULL)
 		return FALSE;
 	read.confine = confine;
 	read.isolated = read_roots != NULL;
+
+	/* Found first, then asked with no work tree to read. */
+	if (!git_dirs_of(&read, repo, &git_dir, &common))
+		return FALSE;
+	read.git_dir = git_dir;
+	read.work_tree = empty;
 
 	/* Exit 1 is "no", anything else a failure: both read as no here. */
 	return run_git_read(&read, repo, args, NULL, NULL);
