@@ -110,10 +110,137 @@ gboolean clawt_config_file_unchanged(ClawtConfig *self, GError **error);
  * load.  A save that silently deleted somebody's notes would be worse than
  * refusing to save at all.
  *
- * Returns: %TRUE on success
+ * Once clawt_config_set_save_context() has been called (the daemon does,
+ * VENTURE #243) the file is rendered here and written on the config's
+ * own thread, in order, with the hand-edit check made there; this then
+ * returns %TRUE at once, and what became of the save is learned from a
+ * #ClawtConfigSave collected with clawt_config_capture_saves().
+ *
+ * Returns: %TRUE on success, or when queued
  */
 gboolean clawt_config_save(ClawtConfig  *self,
                            GError      **error);
+
+/**
+ * ClawtConfigSave: (skip)
+ *
+ * One queued save (VENTURE #243): reference-counted, answered on the
+ * config's save context.
+ */
+typedef struct _ClawtConfigSave ClawtConfigSave;
+
+/**
+ * ClawtConfigSaveFunc: (skip)
+ * @save: the save, now written or refused
+ * @data: the data given with it
+ */
+typedef void (*ClawtConfigSaveFunc)(ClawtConfigSave *save, gpointer data);
+
+/**
+ * clawt_config_set_save_context: (skip)
+ * @self: a #ClawtConfig
+ * @context: where a save's result is taken in
+ *
+ * From now on clawt_config_save() writes on a thread of the config's own
+ * rather than on the caller's (VENTURE #243).  Once only.
+ */
+void clawt_config_set_save_context(ClawtConfig  *self,
+                                   GMainContext *context);
+
+/**
+ * clawt_config_capture_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Starts collecting the saves queued from here on, so the request that
+ * made them can wait for them.  %FALSE when saves are not queued, or a
+ * collection is already open (the outer one gets them).
+ *
+ * Returns: %TRUE when this call opened the collection
+ */
+gboolean clawt_config_capture_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_take_captured_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Ends the collection clawt_config_capture_saves() opened.
+ *
+ * Returns: (transfer full) (nullable) (element-type ClawtConfigSave): the
+ *   saves, oldest first
+ */
+GPtrArray *clawt_config_take_captured_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_save_ref: (skip)
+ * @save: a save
+ *
+ * Returns: @save
+ */
+ClawtConfigSave *clawt_config_save_ref(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_unref: (skip)
+ * @save: (nullable): a save
+ */
+void clawt_config_save_unref(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_when_done: (skip)
+ * @save: a save
+ * @func: called on the save context once it is written or refused
+ * @data: data for @func
+ *
+ * At once when it already is.
+ */
+void clawt_config_save_when_done(ClawtConfigSave     *save,
+                                 ClawtConfigSaveFunc  func,
+                                 gpointer             data);
+
+/**
+ * clawt_config_save_wait: (skip)
+ * @save: a save
+ *
+ * Waits for the writer and takes the result in: for in-process callers
+ * and tests with no loop to come back on.
+ */
+void clawt_config_save_wait(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_apply: (skip)
+ * @save: a save that is written or refused
+ *
+ * Takes its result in on the main thread, once.  Run for you.
+ *
+ * Returns: %G_SOURCE_REMOVE
+ */
+gboolean clawt_config_save_apply(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_get_error: (skip)
+ * @save: a save that is done
+ *
+ * Returns: (transfer none) (nullable): why it was refused, or %NULL
+ */
+const GError *clawt_config_save_get_error(ClawtConfigSave *save);
+
+/**
+ * clawt_config_wait_for_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Waits until every queued save is written: before the file is read
+ * again on a reload, and at shutdown.
+ */
+void clawt_config_wait_for_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_set_save_delay_for_testing: (skip)
+ * @self: a #ClawtConfig
+ * @delay_ms: how long each queued save waits before it is written
+ */
+void clawt_config_set_save_delay_for_testing(ClawtConfig *self,
+                                             guint        delay_ms);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtConfigSave, clawt_config_save_unref)
 
 /**
  * clawt_config_to_string:

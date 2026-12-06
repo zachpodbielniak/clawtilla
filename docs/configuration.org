@@ -949,6 +949,15 @@ Now the daemon remembers a SHA-256 of the file's bytes each time it reads or wri
 - After a reload the same change saves and keeps the hand edit.
 - ~clawtilla config edit~ asks for a reload as it finishes, so the editor's own change never conflicts.
 
+** Saves are written off the main loop (since 0.83.5)
+
+Until 0.83.5 each of those writes -- the read-back, the hash and the atomic write with its fsync -- ran on the daemon's main loop, inside the request that made the change, so a slow disk held every client and timer for as long (VENTURE #243).  Now the daemon renders the file in the request and writes it on a thread of the configuration's own, one save after another in the order they were made, with the hand-edit check made on that thread against what it last wrote.
+
+- *The reply waits for the file.*  A request that changed the configuration is deferred until its saves are on disk, then answered as before: a client that hears "ok" can read the file and find the change.  A save refused because the file was edited by hand answers as the refusal, =config-conflict= and the same message, and ~agent set~'s value is put back then.  The loop keeps serving everything else meanwhile.
+- *Saves the daemon makes on its own* (an autostart flag, a change note, the custodial team) are queued the same way; a refused one is logged ("config: not saved: ...") and stays refused until a reload, as before.
+- *A reload* first waits for every save already queued, so it reads what the daemon last wrote.
+- A request made in-process (a test, an embedding host) waits for its saves instead of being deferred.
+
 ** Validation
 
 Validate a candidate file before starting or reloading the daemon:

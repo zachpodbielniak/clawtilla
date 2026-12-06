@@ -329,6 +329,24 @@ clawt_daemon_agent_resolve_cli(ClawtDaemon      *self,
     return TRUE;
 }
 
+/*
+ * agent set's change, once its save has landed (VENTURE #243): kept when
+ * written, put back when the file had been edited by hand and the save
+ * was refused.
+ */
+static void
+settle_agent_change(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    ClawtAgentConfig *config = data;
+
+    (void)self;
+
+    if (refused != NULL)
+        clawt_agent_config_rollback_change(config);
+    else
+        clawt_agent_config_commit_change(config);
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -2245,7 +2263,9 @@ clawt_daemon_handle_agent(
              * Saved before the change is committed, so a refused save --
              * the file was edited by hand since it was loaded (VENTURE
              * #228) -- puts the value back: memory and file agree, and
-             * the operator's reload loses nothing of theirs.
+             * the operator's reload loses nothing of theirs.  The save
+             * lands on the config's own thread (VENTURE #243), and the
+             * commit or the undo waits for it.
              */
             if (!clawt_config_save(self->config, &error)) {
                 clawt_agent_config_rollback_change(config);
@@ -2253,7 +2273,9 @@ clawt_daemon_handle_agent(
                                            error->message);
             }
 
-            clawt_agent_config_commit_change(config);
+            clawt_daemon_after_save(self, settle_agent_change,
+                                    clawt_agent_config_ref(config),
+                                    (GDestroyNotify)clawt_agent_config_unref);
         }
 
         /*

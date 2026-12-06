@@ -8806,6 +8806,10 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
         return FALSE;
     }
 
+    /* Saves written on the config's own thread (VENTURE #243). */
+    clawt_config_set_save_context(self->config, self->main_context != NULL
+        ? self->main_context : g_main_context_default());
+
     /*
      * Warnings, not failures.  A config clawtilla partly disagrees with
      * should start the agents it does understand and say what it skipped:
@@ -9964,12 +9968,19 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
     /*
      * Parsed before anything is replaced.  Swapping in a config and then
      * discovering it is malformed would leave the daemon running on half
-     * of each.
+     * of each.  The file is read after every save already queued has
+     * landed, so the reload is of what this daemon last wrote.
      */
+    if (self->config != NULL)
+        clawt_config_wait_for_saves(self->config);
+
     reloaded = clawt_config_load(self->config_path, error);
 
     if (reloaded == NULL)
         return FALSE;
+
+    clawt_config_set_save_context(reloaded, self->main_context != NULL
+        ? self->main_context : g_main_context_default());
 
     /*
      * Every container's SELinux level as the old config has it, so a
@@ -12832,12 +12843,224 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
     return reply;
 }
 
+/* ── A request's saves (VENTURE #243) ─────────────────────────────── */
+
+typedef struct {
+    ClawtDaemon     *daemon;     /* owned */
+    JsonNode        *request;    /* owned */
+    JsonNode        *reply;      /* owned */
+    ClawtIpcPending *pending;    /* nullable */
+    GPtrArray       *saves;      /* ClawtConfigSave *, owned */
+    GPtrArray       *outcomes;   /* SaveOutcome *, owned */
+    guint            waiting;
+} SaveWait;
+
+typedef struct {
+    ClawtDaemonSaveOutcome func;
+    gpointer               data;
+    GDestroyNotify         destroy;
+} SaveOutcome;
+
+static void
+save_outcome_free(SaveOutcome *outcome)
+{
+    if (outcome->destroy != NULL)
+        outcome->destroy(outcome->data);
+    g_free(outcome);
+}
+
+void
+clawt_daemon_after_save(ClawtDaemon            *self,
+                        ClawtDaemonSaveOutcome  func,
+                        gpointer                data,
+                        GDestroyNotify          destroy)
+{
+    SaveOutcome *outcome;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(func != NULL);
+
+    /* No request collecting saves: the save is on its way; call it good. */
+    if (self->save_outcomes == NULL) {
+        func(self, NULL, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    outcome = g_new0(SaveOutcome, 1);
+    outcome->func = func;
+    outcome->data = data;
+    outcome->destroy = destroy;
+    g_ptr_array_add(self->save_outcomes, outcome);
+}
+
+/*
+ * Every save the request made has landed: the reply it gave, or -- when
+ * the file had been edited by hand and a save was refused -- that
+ * refusal, with each handler's own undo run first.
+ */
+static JsonNode *
+saves_settled(SaveWait *wait)
+{
+    const GError *refused = NULL;
+    JsonNode *reply;
+    guint i;
+
+    for (i = 0; i < wait->saves->len && refused == NULL; i++)
+        refused = clawt_config_save_get_error(
+            g_ptr_array_index(wait->saves, i));
+
+    for (i = 0; i < wait->outcomes->len; i++) {
+        SaveOutcome *outcome = g_ptr_array_index(wait->outcomes, i);
+
+        outcome->func(wait->daemon, refused, outcome->data);
+    }
+
+    if (refused == NULL)
+        return g_steal_pointer(&wait->reply);
+
+    reply = clawt_ipc_error_new(wait->request, refused->code,
+                                refused->message);
+    g_clear_pointer(&wait->reply, json_node_unref);
+    return reply;
+}
+
+static void
+save_wait_free(SaveWait *wait)
+{
+    g_object_unref(wait->daemon);
+    json_node_unref(wait->request);
+    g_clear_pointer(&wait->reply, json_node_unref);
+    g_ptr_array_unref(wait->saves);
+    g_ptr_array_unref(wait->outcomes);
+    g_free(wait);
+}
+
+static void
+on_save_landed(ClawtConfigSave *save, gpointer data)
+{
+    SaveWait *wait = data;
+
+    (void)save;
+
+    if (--wait->waiting > 0)
+        return;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&wait->pending),
+                              saves_settled(wait));
+    save_wait_free(wait);
+}
+
+/*
+ * The request, with its reply held until the configuration it changed is
+ * on disk (VENTURE #243): written on the config's own thread meanwhile,
+ * the request deferred, and a refused save answered as the refusal.  An
+ * in-process request waits for the writer instead.
+ */
+/* A deferring handler's saves: only the undo waits for them. */
+static void
+on_save_landed_quietly(ClawtConfigSave *save, gpointer data)
+{
+    SaveWait *wait = data;
+
+    (void)save;
+
+    if (--wait->waiting > 0)
+        return;
+
+    {
+        JsonNode *refusal = saves_settled(wait);
+
+        if (refusal != NULL)
+            json_node_unref(refusal);
+    }
+
+    save_wait_free(wait);
+}
+
+static JsonNode *
+handle_request_saving(ClawtDaemon *self, JsonNode *request)
+{
+    g_autoptr(ClawtConfig) config = (self->config != NULL)
+        ? g_object_ref(self->config) : NULL;
+    GPtrArray *outer_outcomes = self->save_outcomes;
+    SaveWait *wait;
+    gboolean collecting;
+    guint i;
+
+    collecting = config != NULL && clawt_config_capture_saves(config);
+
+    if (!collecting)
+        return handle_request(self, request);
+
+    self->save_outcomes = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)save_outcome_free);
+
+    wait = g_new0(SaveWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->request = json_node_ref(request);
+    wait->reply = handle_request(self, request);
+    wait->saves = clawt_config_take_captured_saves(config);
+    wait->outcomes = g_steal_pointer(&self->save_outcomes);
+    self->save_outcomes = outer_outcomes;
+
+    if (wait->saves == NULL)
+        wait->saves = g_ptr_array_new();
+
+    /* Nothing saved: answered as it always was. */
+    if (wait->saves->len == 0) {
+        JsonNode *reply = saves_settled(wait);
+
+        save_wait_free(wait);
+        return reply;
+    }
+
+    /*
+     * A handler that deferred its own answer answers when it is ready;
+     * its undo still runs if the save is refused.
+     */
+    if (wait->reply == NULL) {
+        wait->waiting = wait->saves->len;
+        wait->pending = NULL;
+
+        for (i = 0; i < wait->saves->len; i++)
+            clawt_config_save_when_done(g_ptr_array_index(wait->saves, i),
+                                        on_save_landed_quietly, wait);
+        return NULL;
+    }
+
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server))
+        wait->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (wait->pending != NULL) {
+        wait->waiting = wait->saves->len;
+
+        for (i = 0; i < wait->saves->len; i++)
+            clawt_config_save_when_done(g_ptr_array_index(wait->saves, i),
+                                        on_save_landed, wait);
+        return NULL;
+    }
+
+    /* In-process: nobody to answer later, so the writer is waited for. */
+    for (i = 0; i < wait->saves->len; i++)
+        clawt_config_save_wait(g_ptr_array_index(wait->saves, i));
+
+    {
+        JsonNode *reply = saves_settled(wait);
+
+        save_wait_free(wait);
+        return reply;
+    }
+}
+
 static JsonNode *
 redispatch(ClawtDaemon *self, JsonNode *request, gpointer data)
 {
     (void)data;
 
-    return handle_request(self, request);
+    return handle_request_saving(self, request);
 }
 
 /*
@@ -12857,7 +13080,7 @@ handle_request_reading_ahead(ClawtDaemon *self, JsonNode *request)
         : NULL;
 
     if (ra == NULL)
-        return handle_request(self, request);
+        return handle_request_saving(self, request);
 
     return clawt_daemon_read_ahead_run(ra, request, redispatch, NULL, NULL);
 }

@@ -86,6 +86,12 @@ struct _ClawtDaemon {
     ClawtDaemonReadAhead *read_ahead;
 
     /*
+     * What to do once the saves of the request being answered land
+     * (VENTURE #243): SaveOutcome *, or NULL outside a request.
+     */
+    GPtrArray *save_outcomes;
+
+    /*
      * When this daemon last started, as a Unix time.  task.list and
      * incident.list still carry it (`since`): a daemon whose task store
      * would not open holds its lists in memory only, and then this is how
@@ -3932,6 +3938,27 @@ gboolean  clawt_daemon_federation_hold_settle(ClawtDaemon   *self,
 void      clawt_daemon_federation_office_visitors(ClawtDaemon *self,
                                                   JsonArray   *participants,
                                                   GHashTable  *fleets_drawn);
+
+/* ── A request's configuration saves (VENTURE #243) ──────────────── */
+
+/*
+ * Called once the saves of the request that registered it have landed:
+ * @refused is why one was refused (the file was edited by hand), or NULL
+ * when all were written.
+ */
+typedef void (*ClawtDaemonSaveOutcome)(ClawtDaemon  *self,
+                                       const GError *refused,
+                                       gpointer      data);
+
+/*
+ * Runs @func once the configuration saves made by the request being
+ * answered are on disk, or refused -- a handler's undo for a change that
+ * must not stand if its save does not.  Outside a request, at once.
+ */
+void clawt_daemon_after_save(ClawtDaemon            *self,
+                             ClawtDaemonSaveOutcome  func,
+                             gpointer                data,
+                             GDestroyNotify          destroy);
 
 /* ── Reading the task store ahead of a request (VENTURE #242) ────── */
 

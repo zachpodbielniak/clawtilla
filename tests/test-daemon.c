@@ -15221,6 +15221,123 @@ test_first_turn_usage_is_charged(gconstpointer data)
 	fixture_teardown(&fixture);
 }
 
+/* ── Saves off the main loop (VENTURE #243) ──────────────────────── */
+
+static gboolean
+tick_save_test(gpointer data)
+{
+    (*(guint *)data)++;
+    return G_SOURCE_CONTINUE;
+}
+
+typedef struct {
+    gboolean  done;
+    JsonNode *reply;
+    GError   *error;
+} SaveProbe;
+
+static void
+on_save_probe(GObject *source, GAsyncResult *result, gpointer data)
+{
+    SaveProbe *probe = data;
+
+    probe->reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+                                               &probe->error);
+    probe->done = TRUE;
+}
+
+/* agent.set over the daemon's own socket, counting 50 ms ticks meanwhile. */
+static void
+set_over_socket(Fixture *fixture, const gchar *value, SaveProbe *probe,
+                guint *ticks)
+{
+    g_autofree gchar *socket = g_build_filename(fixture->dir, "daemon.sock",
+                                                NULL);
+    g_autoptr(ClawtClient) client = clawt_client_new(socket);
+    GSource *timer = g_timeout_source_new(50);
+
+    g_source_set_callback(timer, tick_save_test, ticks, NULL);
+    g_source_attach(timer, fixture->context);
+
+    g_assert_true(clawt_client_connect(client, NULL));
+    clawt_client_request_async(client, "agent.set",
+        clawt_ipc_payload_new("agent", "chief", "key", "description",
+                              "value", value, NULL),
+        NULL, on_save_probe, probe);
+
+    while (!probe->done)
+        g_main_context_iteration(fixture->context, TRUE);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+}
+
+/*
+ * With every save taking 400 ms on disk, agent set over the socket is
+ * answered only once the file holds the value -- and the loop runs all
+ * the while.  A hand edit made meanwhile is still refused, from the
+ * writer's thread: the client is told, and the value is put back.
+ */
+static void
+test_a_save_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *saved = NULL;
+    g_autofree gchar *original = NULL;
+    g_autofree gchar *edited = NULL;
+    SaveProbe probe = { 0 };
+    ClawtAgentConfig *chief;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 400);
+
+    started = g_get_monotonic_time();
+    set_over_socket(&fixture, "written behind the loop", &probe, &ticks);
+    g_assert_no_error(probe.error);
+    g_assert_nonnull(probe.reply);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+
+    /* Answered once it was on disk. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "written behind the loop"));
+    json_node_unref(probe.reply);
+
+    /* A hand edit: refused on the writer's thread, and put back. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &original, NULL,
+                                      NULL));
+    edited = g_strconcat(original, "federation:\n  ping_seconds: 31\n",
+                         NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    memset(&probe, 0, sizeof(probe));
+    set_over_socket(&fixture, "set over the edit", &probe, &ticks);
+    g_assert_nonnull(probe.error);
+    g_assert_nonnull(strstr(probe.error->message, "changed on disk"));
+    g_clear_error(&probe.error);
+
+    g_clear_pointer(&saved, g_free);
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_cmpstr(saved, ==, edited);
+    chief = clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                   "chief");
+    g_assert_cmpstr(clawt_agent_config_get_string(chief, "description"), ==,
+                    "written behind the loop");
+
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -15424,6 +15541,8 @@ main(int argc, char *argv[])
                     test_a_refused_set_writes_nothing);
     g_test_add_func("/daemon/a-set-over-a-hand-edit-is-refused",
                     test_a_set_over_a_hand_edit_is_refused);
+    g_test_add_func("/daemon/a-save-does-not-hold-the-loop",
+                    test_a_save_does_not_hold_the_loop);
     g_test_add_func("/daemon/agent-set/good-set-on-a-broken-agent",
                     test_a_good_set_survives_an_agent_that_already_fails_to_render);
     g_test_add_func("/daemon/agent-set/replaced-value-reported-once",
