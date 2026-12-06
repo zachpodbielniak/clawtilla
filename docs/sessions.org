@@ -41,21 +41,36 @@ the first operator message, not a wait for the turn to return.
 
 Archive hides the session and keeps the transcript.  The libreclaw
 conversation is dropped after ~sessions.archive_drop_days~ (default 7).
-0 drops it immediately.  The sweep runs when the daemon starts and when
-a session is archived, not on every list.  A drop that does not land
-leaves ~dropped_at~ at 0 so the next sweep tries again.
+0 drops it immediately.  The sweep runs when that agent's link finishes
+hello, once an hour, and when a session is archived.  It does not run
+on every list.  A sweep during startup finds no link yet, so it does
+not send the drop; the hello and the hourly source do.  The hourly
+source is removed when the daemon is disposed.  A drop that does not
+land leaves ~dropped_at~ at 0 so the next sweep tries again.  A sweep
+does not send a second drop for a session that already has one in
+flight.
 
-Delete removes the room, the transcript and asks libreclaw to drop the
-session.  The confirmation is: Delete "<name>"? The transcript and the
+Delete removes the room and the transcript and asks libreclaw to drop
+the session.  The confirmation is: Delete "<name>"? The transcript and the
 libreclaw conversation cannot come back. Send again with confirm.
-Delete does not wait for the drop.  A session that is mid-turn may
-survive in libreclaw until something else drops it.
+Delete does not wait for the drop.  The row stays, hidden from
+~session.list~, until the drop lands, and the same sweep sends it if
+the agent was offline.  Once ~dropped_at~ is set the row is removed.
+A row whose drop already happened is removed at once.
 
 ~agents.sessions.max_open~ (default 8) is how many of one agent's
-sessions may be open.  It is enforced on ~session.new~ only.  Restore
-does not refuse.  It is not ~agents.session.max_sessions~, which is
-libreclaw's own cap, and neither new key is rendered into libreclaw's
-config.yaml.
+sessions may be open.  It is enforced on ~session.new~.  A transcript
+for an agent that is not in the config is not restored.  Transcripts
+past the cap come back archived, newest sid kept open.  A row that
+already exists is not re-capped.  0 refuses a new session and restores
+every extra transcript archived.  It is not ~agents.session.max_sessions~,
+which is libreclaw's own cap, and neither new key is rendered into
+libreclaw's config.yaml.
+
+If the agent's link is up and its hello did not list ~session_key~,
+~session.new~ is refused: this agent's libreclaw needs 0.30.18 or later
+for a separate session.  No link yet still creates the session.  The
+key is attached to later deliveries once the link can take it.
 
 * Reset
 
@@ -71,6 +86,13 @@ old.  ~absent~ is success with ~dropped~ false.  ~failed~ is an error
 carrying the ~error~ member.  ~invalid~ is: That session key is not one
 this agent can drop.
 
+The answer has to come from the same agent's link.  Another agent's
+~chat.session_dropped~ for the same envelope id is ignored, and the
+reset stays pending.  If that agent's link closes before the answer,
+the reset fails: the agent's link closed before the session drop was
+answered.  If 30 seconds pass with no answer, it fails: the session
+drop was not answered.  Neither of those marks the row dropped.
+
 * IPC
 
 ~session.list~, ~session.new~, ~session.rename~, ~session.archive~,
@@ -84,6 +106,11 @@ and ~clawtilla chat <agent> --session <sid|name>~.  ~session rm~ needs
 ~--yes~ and prints the loss when it is refused.
 
 The chat header in GTK, the web client and lrg offers New session, the
-list (name, last activity, unread), Rename and Archive.  Each client
-sends and reads history on the session room id.  Matrix and other
-channels are out of scope.
+list (name, last activity, unread), Rename and Archive.  Last activity
+is ~last_ts~, shown as a relative time on each selector row, not only
+in the CLI.  Each client sends and reads history on the session room
+id.  ~session.created~, ~session.changed~ and ~session.deleted~ for the
+agent on screen reload that list.  If the session on screen was
+deleted, the client switches to the agent's main ~dm:~ room.  GTK
+~Ctrl+Shift+S~ cycles Main and the open sessions.  ~Ctrl+Shift+N~
+opens a new one.  Matrix and other channels are out of scope.

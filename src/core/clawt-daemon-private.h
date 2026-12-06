@@ -476,6 +476,13 @@ struct _ClawtDaemon {
     gint64             sessions_clock;
 
     /*
+     * Hourly retry of a drop that could not be asked. Destroyed in
+     * sessions teardown, including dispose of a daemon that never
+     * started.
+     */
+    GSource           *sessions_sweep;
+
+    /*
      * The fleet's notification list, and the mutes (daemon-notice.c,
      * core/clawt-notice-store.h): <state_dir>/notices.db, fed from this
      * daemon's own bus.  NULL when it would not open.  `notices_lapse`
@@ -2176,6 +2183,9 @@ void clawt_daemon_sessions_setup(ClawtDaemon *self);
 void clawt_daemon_sessions_restore(ClawtDaemon *self);
 void clawt_daemon_sessions_teardown(ClawtDaemon *self);
 void clawt_daemon_sessions_sweep(ClawtDaemon *self, gint64 now);
+void clawt_daemon_sessions_link_up(ClawtDaemon *self, const gchar *agent_id);
+void clawt_daemon_sessions_link_closed(ClawtDaemon *self,
+                                       const gchar *agent_id);
 void clawt_daemon_on_session_dropped(ClawtLinkServer *server,
                                      const gchar    *agent_id,
                                      const gchar    *envelope_id,

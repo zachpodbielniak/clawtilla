@@ -1339,6 +1339,13 @@ clawt_gtk_on_session_chosen(GSimpleAction *action, GVariant *parameter,
                             gpointer user_data);
 
 void
+clawt_gtk_on_session_switch(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data);
+
+void
+clawt_gtk_on_session_event(ClawtWindow *self, ClawtEvent *event);
+
+void
 clawt_gtk_on_session_new(GSimpleAction *action, GVariant *parameter,
                          gpointer user_data);
 

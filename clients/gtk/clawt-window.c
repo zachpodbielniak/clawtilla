@@ -2642,6 +2642,16 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     }
 
     /*
+     * session.created, session.changed and session.deleted.  Another
+     * client renamed, titled or deleted a conversation, and the
+     * dropdown on this one is otherwise the list from when it was
+     * opened.  A deleted room that is the one on screen goes back to
+     * the agent's main dm.
+     */
+    if (g_str_has_prefix(kind, "session."))
+        clawt_gtk_on_session_event(self, event);
+
+    /*
      * A new frame, or a screen that changed hands. Both redraw the
      * Screen tab; neither touches anything else, so this is deliberately
      * not folded into the agent refresh above.
@@ -7046,14 +7056,17 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
 
         /*
          * Named sessions. The stateful one is which session is on
-         * screen ("" is the main room). Ctrl+Shift+S opens a new one;
-         * Ctrl+K stays the page finder.
+         * screen ("" is the main room). Ctrl+Shift+S cycles Main and
+         * the open sessions. Ctrl+Shift+N opens a new one. Ctrl+K
+         * stays the page finder.
          */
         {
             g_autoptr(GSimpleAction) session =
                 g_simple_action_new_stateful("session",
                                              G_VARIANT_TYPE_STRING,
                                              g_variant_new_string(""));
+            g_autoptr(GSimpleAction) session_switch =
+                g_simple_action_new("session-switch", NULL);
             g_autoptr(GSimpleAction) session_new =
                 g_simple_action_new("session-new", NULL);
             g_autoptr(GSimpleAction) session_rename =
@@ -7063,9 +7076,12 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
             g_autoptr(GSimpleAction) session_delete =
                 g_simple_action_new("session-delete", NULL);
             const gchar *session_accels[] = { "<Control><Shift>s", NULL };
+            const gchar *session_new_accels[] = { "<Control><Shift>n", NULL };
 
             g_signal_connect(session, "activate",
                              G_CALLBACK(clawt_gtk_on_session_chosen), self);
+            g_signal_connect(session_switch, "activate",
+                             G_CALLBACK(clawt_gtk_on_session_switch), self);
             g_signal_connect(session_new, "activate",
                              G_CALLBACK(clawt_gtk_on_session_new), self);
             g_signal_connect(session_rename, "activate",
@@ -7075,6 +7091,8 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
             g_signal_connect(session_delete, "activate",
                              G_CALLBACK(clawt_gtk_on_session_delete), self);
             g_action_map_add_action(G_ACTION_MAP(self), G_ACTION(session));
+            g_action_map_add_action(G_ACTION_MAP(self),
+                                    G_ACTION(session_switch));
             g_action_map_add_action(G_ACTION_MAP(self), G_ACTION(session_new));
             g_action_map_add_action(G_ACTION_MAP(self),
                                     G_ACTION(session_rename));
@@ -7083,10 +7101,14 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
             g_action_map_add_action(G_ACTION_MAP(self),
                                     G_ACTION(session_delete));
 
-            if (gtk_window_get_application(GTK_WINDOW(self)) != NULL)
+            if (gtk_window_get_application(GTK_WINDOW(self)) != NULL) {
                 gtk_application_set_accels_for_action(
                     gtk_window_get_application(GTK_WINDOW(self)),
-                    "win.session-new", session_accels);
+                    "win.session-switch", session_accels);
+                gtk_application_set_accels_for_action(
+                    gtk_window_get_application(GTK_WINDOW(self)),
+                    "win.session-new", session_new_accels);
+            }
         }
 
         GSimpleAction *settings_action = g_simple_action_new("settings",

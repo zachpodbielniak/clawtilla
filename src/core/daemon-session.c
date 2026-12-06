@@ -23,12 +23,36 @@
 
 #define SESSIONS_DATABASE_NAME "sessions.db"
 
+/* Hourly is enough: a drop that missed its agent is retried then. */
+#define SESSIONS_SWEEP_SECONDS 3600
+
+/* A reset must not wait forever after the drop frame has gone out. */
+#define SESSION_DROP_TIMEOUT_SECONDS 30
+
 typedef struct {
 	ClawtIpcPending *pending;
 	gchar           *agent;
 	gchar           *sid;
 	gboolean         sweep;
+	GSource         *timeout;
 } DropWait;
+
+typedef struct {
+	ClawtDaemon *daemon;
+	gchar       *envelope;
+} DropTick;
+
+static void
+drop_tick_free(gpointer data)
+{
+	DropTick *tick = data;
+
+	if (tick == NULL)
+		return;
+
+	g_free(tick->envelope);
+	g_free(tick);
+}
 
 static void
 drop_wait_free(gpointer data)
@@ -50,9 +74,72 @@ drop_wait_free(gpointer data)
 		wait->pending = NULL;
 	}
 
+	if (wait->timeout != NULL) {
+		g_source_destroy(wait->timeout);
+		g_source_unref(wait->timeout);
+		wait->timeout = NULL;
+	}
+
 	g_free(wait->agent);
 	g_free(wait->sid);
 	g_free(wait);
+}
+
+/*
+ * End one wait.  @firing is TRUE when this is the timeout callback:
+ * that source is already running, so it is unreffed and left for
+ * G_SOURCE_REMOVE rather than destroyed out from under itself.
+ */
+static void
+drop_wait_settle(ClawtDaemon *self,
+		 const gchar *envelope,
+		 const gchar *error_message,
+		 gboolean     firing)
+{
+	DropWait *wait;
+	GSource *timeout;
+	ClawtIpcPending *pending;
+
+	if (self->session_drops == NULL || envelope == NULL)
+		return;
+
+	wait = g_hash_table_lookup(self->session_drops, envelope);
+
+	if (wait == NULL)
+		return;
+
+	timeout = wait->timeout;
+	wait->timeout = NULL;
+	pending = wait->pending;
+	wait->pending = NULL;
+
+	if (pending != NULL && error_message != NULL) {
+		clawt_ipc_pending_respond(pending,
+			clawt_ipc_error_new(
+				clawt_ipc_pending_get_request(pending),
+				CLAWT_ERROR_FAILED, error_message));
+	}
+
+	g_hash_table_remove(self->session_drops, envelope);
+
+	if (timeout == NULL)
+		return;
+
+	if (!firing)
+		g_source_destroy(timeout);
+
+	g_source_unref(timeout);
+}
+
+static gboolean
+on_drop_timeout(gpointer data)
+{
+	DropTick *tick = data;
+
+	drop_wait_settle(tick->daemon, tick->envelope,
+			 "the session drop was not answered", TRUE);
+
+	return G_SOURCE_REMOVE;
 }
 
 static gchar *
@@ -236,17 +323,47 @@ send_drop(ClawtDaemon *self,
 
 	g_hash_table_insert(self->session_drops, g_strdup(envelope), wait);
 
+	{
+		DropTick *tick = g_new0(DropTick, 1);
+
+		tick->daemon = self;
+		tick->envelope = g_strdup(envelope);
+		wait->timeout = clawt_timeout_add_seconds_full(
+			SESSION_DROP_TIMEOUT_SECONDS, on_drop_timeout, tick,
+			drop_tick_free);
+	}
+
 	return TRUE;
 }
 
-void
-clawt_daemon_sessions_sweep(ClawtDaemon *self, gint64 now)
+static gboolean
+drop_outstanding(ClawtDaemon *self, const gchar *agent, const gchar *sid)
+{
+	GHashTableIter iter;
+	gpointer value;
+
+	if (self->session_drops == NULL)
+		return FALSE;
+
+	g_hash_table_iter_init(&iter, self->session_drops);
+
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		DropWait *wait = value;
+
+		if (g_strcmp0(wait->agent, agent) == 0 &&
+		    g_strcmp0(wait->sid, sid) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void
+sessions_sweep(ClawtDaemon *self, const gchar *only_agent, gint64 now)
 {
 	g_autoptr(GPtrArray) due = NULL;
 	guint i;
 	gint64 days;
-
-	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
 	if (self->sessions == NULL)
 		return;
@@ -262,7 +379,19 @@ clawt_daemon_sessions_sweep(ClawtDaemon *self, gint64 now)
 		g_autofree gchar *key = clawt_session_key_for_room(row->room);
 		g_autoptr(GError) error = NULL;
 
+		if (only_agent != NULL &&
+		    g_strcmp0(row->agent, only_agent) != 0)
+			continue;
+
 		if (key == NULL)
+			continue;
+
+		/*
+		 * A hello and the hourly sweep both ask.  A drop that
+		 * is already in flight is left alone, or the agent
+		 * would be asked twice for one session.
+		 */
+		if (drop_outstanding(self, row->agent, row->sid))
 			continue;
 
 		/*
@@ -272,6 +401,61 @@ clawt_daemon_sessions_sweep(ClawtDaemon *self, gint64 now)
 		 */
 		send_drop(self, row->agent, row->sid, key, NULL, TRUE, &error);
 	}
+}
+
+void
+clawt_daemon_sessions_sweep(ClawtDaemon *self, gint64 now)
+{
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	sessions_sweep(self, NULL, now);
+}
+
+void
+clawt_daemon_sessions_link_up(ClawtDaemon *self, const gchar *agent_id)
+{
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (agent_id == NULL || agent_id[0] == '\0')
+		return;
+
+	/*
+	 * Start sweeps before any link exists, so every drop fails.
+	 * The hello is the first moment this agent can be asked.
+	 */
+	sessions_sweep(self, agent_id, 0);
+}
+
+void
+clawt_daemon_sessions_link_closed(ClawtDaemon *self, const gchar *agent_id)
+{
+	g_autoptr(GPtrArray) ids = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->session_drops == NULL || agent_id == NULL)
+		return;
+
+	ids = g_ptr_array_new_with_free_func(g_free);
+	g_hash_table_iter_init(&iter, self->session_drops);
+
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		DropWait *wait = value;
+
+		if (g_strcmp0(wait->agent, agent_id) == 0)
+			g_ptr_array_add(ids, g_strdup(key));
+	}
+
+	for (i = 0; i < ids->len; i++)
+		drop_wait_settle(
+			self, g_ptr_array_index(ids, i),
+			"the agent's link closed before the session drop "
+			"was answered",
+			FALSE);
 }
 
 void
@@ -289,7 +473,6 @@ clawt_daemon_on_session_dropped(ClawtLinkServer *server,
 	ClawtIpcPending *pending;
 
 	(void)server;
-	(void)agent_id;
 	(void)session_key;
 
 	if (self->session_drops == NULL || envelope_id == NULL)
@@ -300,11 +483,34 @@ clawt_daemon_on_session_dropped(ClawtLinkServer *server,
 	if (wait == NULL)
 		return;
 
+	/*
+	 * The envelope id is not the agent.  Another link answering
+	 * with the same id must not finish this wait or mark this row.
+	 */
+	if (g_strcmp0(agent_id, wait->agent) != 0)
+		return;
+
 	message = clawt_session_drop_message(reason, dropped, error_text);
 
-	if (wait->sweep && message == NULL)
-		clawt_session_store_mark_dropped(self->sessions, wait->agent,
-						 wait->sid, sessions_now(self));
+	if (wait->sweep && message == NULL) {
+		g_autoptr(ClawtSessionRow) row = NULL;
+
+		row = clawt_session_store_get(self->sessions, wait->agent,
+					      wait->sid);
+
+		/*
+		 * A delete that could not drop yet kept the row.  The
+		 * answer is what removes it.  An archive only records
+		 * that the libreclaw session is gone.
+		 */
+		if (row != NULL && row->deleted)
+			clawt_session_store_remove(self->sessions, wait->agent,
+						   wait->sid);
+		else
+			clawt_session_store_mark_dropped(self->sessions,
+							 wait->agent, wait->sid,
+							 sessions_now(self));
+	}
 
 	pending = wait->pending;
 	wait->pending = NULL;
@@ -340,6 +546,8 @@ clawt_daemon_on_session_dropped(ClawtLinkServer *server,
 	g_hash_table_remove(self->session_drops, envelope_id);
 }
 
+static gboolean on_sessions_hourly(gpointer data);
+
 void
 clawt_daemon_sessions_setup(ClawtDaemon *self)
 {
@@ -363,6 +571,57 @@ clawt_daemon_sessions_setup(ClawtDaemon *self)
 	if (self->session_drops == NULL)
 		self->session_drops = g_hash_table_new_full(
 			g_str_hash, g_str_equal, g_free, drop_wait_free);
+
+	/*
+	 * On this thread's default context, which during start is the
+	 * daemon's.  A drop that missed an offline agent is asked again
+	 * from here, and when that agent next says hello.
+	 */
+	if (self->sessions_sweep == NULL)
+		self->sessions_sweep = clawt_timeout_add_seconds(
+			SESSIONS_SWEEP_SECONDS, on_sessions_hourly, self);
+}
+
+static gboolean
+on_sessions_hourly(gpointer data)
+{
+	clawt_daemon_sessions_sweep(data, 0);
+
+	return G_SOURCE_CONTINUE;
+}
+
+typedef struct {
+	gchar     *agent;
+	gchar     *sid;
+	gchar     *name;
+	ClawtRoom *room;
+} Adopt;
+
+static void
+adopt_free(gpointer data)
+{
+	Adopt *one = data;
+
+	if (one == NULL)
+		return;
+
+	g_free(one->agent);
+	g_free(one->sid);
+	g_free(one->name);
+	g_free(one);
+}
+
+/* clawt_generate_id stamps time into the id, so a newer sid sorts later. */
+static gint
+adopt_newest_first(gconstpointer a, gconstpointer b)
+{
+	const Adopt *left;
+	const Adopt *right;
+
+	left = *(const Adopt **)a;
+	right = *(const Adopt **)b;
+
+	return g_strcmp0(right->sid, left->sid);
 }
 
 void
@@ -392,27 +651,80 @@ clawt_daemon_sessions_restore(ClawtDaemon *self)
 
 	rooms = clawt_room_manager_list(self->rooms);
 
-	for (i = 0; i < rooms->len; i++) {
-		ClawtRoom *room = g_ptr_array_index(rooms, i);
-		g_autofree gchar *agent = NULL;
-		g_autofree gchar *sid = NULL;
-		g_autoptr(ClawtSessionRow) row = NULL;
-		const gchar *name;
+	{
+		g_autoptr(GPtrArray) adopt = g_ptr_array_new_with_free_func(
+			adopt_free);
 
-		if (!clawt_session_parse(clawt_room_get_id(room), &agent, &sid))
-			continue;
+		for (i = 0; i < rooms->len; i++) {
+			ClawtRoom *room = g_ptr_array_index(rooms, i);
+			g_autofree gchar *agent = NULL;
+			g_autofree gchar *sid = NULL;
+			g_autoptr(ClawtSessionRow) row = NULL;
+			Adopt *one;
+			const gchar *name;
 
-		row = clawt_session_store_get(self->sessions, agent, sid);
+			if (!clawt_session_parse(clawt_room_get_id(room),
+						 &agent, &sid))
+				continue;
 
-		if (row != NULL) {
-			watch_session_room(self, room);
-			continue;
+			row = clawt_session_store_get(self->sessions, agent,
+						     sid);
+
+			if (row != NULL) {
+				watch_session_room(self, room);
+				continue;
+			}
+
+			/*
+			 * A transcript for an agent this config does not
+			 * have is not a session.  Adopting it would make
+			 * a row nothing can open.
+			 */
+			if (self->config == NULL ||
+			    clawt_config_get_agent(self->config, agent) == NULL)
+				continue;
+
+			name = clawt_room_get_name(room);
+			one = g_new0(Adopt, 1);
+			one->agent = g_steal_pointer(&agent);
+			one->sid = g_steal_pointer(&sid);
+			one->name = g_strdup(name);
+			one->room = room;
+			g_ptr_array_add(adopt, one);
 		}
 
-		name = clawt_room_get_name(room);
-		row = clawt_session_store_add(self->sessions, agent, sid, name,
-					      0, 0, FALSE, NULL);
-		watch_session_room(self, room);
+		/*
+		 * Ids sort by time.  Newest first, so the cap keeps the
+		 * conversations the operator was in last and the rest
+		 * come back archived rather than open.
+		 */
+		g_ptr_array_sort(adopt, adopt_newest_first);
+
+		for (i = 0; i < adopt->len; i++) {
+			Adopt *one = g_ptr_array_index(adopt, i);
+			g_autoptr(ClawtSessionRow) row = NULL;
+			guint open;
+			gint64 cap;
+
+			open = clawt_session_store_count_open(self->sessions,
+							      one->agent);
+			cap = max_open_for(self, one->agent);
+			row = clawt_session_store_add(self->sessions,
+						      one->agent, one->sid,
+						      one->name, 0, 0, FALSE,
+						      NULL);
+
+			if (row == NULL)
+				continue;
+
+			if (cap <= 0 || (gint64)open >= cap)
+				clawt_session_store_archive(self->sessions,
+							    one->agent, one->sid,
+							    sessions_now(self),
+							    NULL);
+
+			watch_session_room(self, one->room);
+		}
 	}
 
 	clawt_daemon_sessions_sweep(self, 0);
@@ -422,6 +734,11 @@ void
 clawt_daemon_sessions_teardown(ClawtDaemon *self)
 {
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->sessions_sweep != NULL) {
+		g_source_destroy(self->sessions_sweep);
+		g_clear_pointer(&self->sessions_sweep, g_source_unref);
+	}
 
 	g_clear_pointer(&self->session_drops, g_hash_table_unref);
 	g_clear_object(&self->sessions);
@@ -548,6 +865,23 @@ session_new(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	if (bad != NULL)
 		return bad;
 
+	/*
+	 * An up link that cannot keep a session key would deliver this
+	 * room into the agent's main conversation.  No link yet is
+	 * allowed: the key goes on the frames once the link can take it.
+	 */
+	{
+		ClawtLink *link = self->link_server != NULL
+			? clawt_link_server_get_link(self->link_server, agent)
+			: NULL;
+
+		if (link != NULL && !clawt_link_get_can_session_key(link))
+			return clawt_ipc_error_new(
+				request, CLAWT_ERROR_NOT_SUPPORTED,
+				"this agent's libreclaw needs 0.30.18 or later "
+				"for a separate session");
+	}
+
 	sid = clawt_generate_id(NULL);
 	row = clawt_session_store_add(self->sessions, agent, sid, name, 0,
 				      max_open_for(self, agent), TRUE, &error);
@@ -597,9 +931,11 @@ load_named(ClawtDaemon *self,
 
 	*out = clawt_session_store_get(self->sessions, agent, sid);
 
-	if (*out == NULL)
+	if (*out == NULL || (*out)->deleted) {
+		g_clear_pointer(out, clawt_session_row_free);
 		return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
 					   "no such session");
+	}
 
 	return NULL;
 }
@@ -690,17 +1026,26 @@ session_delete(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	}
 
 	key = clawt_session_key_for_room(row->room);
-	clawt_session_store_remove(self->sessions, row->agent, row->sid);
 	clawt_room_manager_forget(self->rooms, row->room);
 	clawt_event_bus_emit(self->bus, "session.deleted", row->room);
 
 	/*
-	 * Best effort.  The row and the transcript are already gone; a
-	 * libreclaw that cannot drop, or is mid-turn, does not bring
-	 * them back.  The answer is not waited on.
+	 * The row stays until the drop lands.  Removing it first left
+	 * the libreclaw session behind whenever the agent was offline,
+	 * and the confirmation had already said it was gone.  A row
+	 * whose drop already happened has nothing left to ask.
 	 */
-	if (key != NULL)
-		send_drop(self, row->agent, row->sid, key, NULL, TRUE, &error);
+	if (row->dropped_at > 0) {
+		clawt_session_store_remove(self->sessions, row->agent,
+					   row->sid);
+	} else {
+		clawt_session_store_mark_deleted(self->sessions, row->agent,
+						 row->sid);
+
+		if (key != NULL)
+			send_drop(self, row->agent, row->sid, key, NULL, TRUE,
+				  &error);
+	}
 
 	return clawt_ipc_response_new(request, NULL);
 }

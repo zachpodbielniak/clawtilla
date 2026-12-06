@@ -5975,6 +5975,146 @@ clawt_gtk_on_session_chosen(GSimpleAction *action, GVariant *parameter,
     }
 }
 
+/*
+ * The menu row: the name, an unread count when there is one, and how
+ * long ago the session was touched.  last_ts is seconds; the shared
+ * label wants microseconds.
+ */
+static gchar *
+session_activity_label(const gchar *name, gint64 last_ts, gint64 unread)
+{
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *ago = NULL;
+
+    if (unread > 0)
+        base = g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread);
+    else
+        base = g_strdup(name != NULL ? name : "session");
+
+    if (last_ts <= 0)
+        return g_steal_pointer(&base);
+
+    ago = clawt_time_ago_label(last_ts * G_USEC_PER_SEC, g_get_real_time());
+
+    if (ago == NULL || ago[0] == '\0')
+        return g_steal_pointer(&base);
+
+    return g_strdup_printf("%s · %s", base, ago);
+}
+
+void
+clawt_gtk_on_session_event(ClawtWindow *self, ClawtEvent *event)
+{
+    const gchar *kind;
+    const gchar *subject;
+    g_autofree gchar *agent = NULL;
+    GAction *action;
+
+    if (self == NULL || event == NULL || self->selected_agent == NULL)
+        return;
+
+    kind = clawt_event_get_kind(event);
+    subject = clawt_event_get_subject(event);
+
+    if (!clawt_session_parse(subject, &agent, NULL))
+        return;
+
+    if (g_strcmp0(agent, self->selected_agent) != 0)
+        return;
+
+    /*
+     * Another client deleted the session on screen.  The main dm is
+     * what is left; leaving the deleted room open would keep typing
+     * into a conversation the daemon has forgotten.
+     */
+    if (g_strcmp0(kind, "session.deleted") == 0 &&
+        self->selected_session != NULL &&
+        g_strcmp0(subject, self->selected_session) == 0) {
+        action = g_action_map_lookup_action(G_ACTION_MAP(self), "session");
+
+        if (action != NULL) {
+            g_action_activate(action, g_variant_new_string(""));
+            return;
+        }
+
+        clawt_gtk_clear_session(self);
+        clawt_gtk_load_history(self);
+        clawt_gtk_fill_conversation_menu(self);
+        return;
+    }
+
+    clawt_gtk_fill_session_menu(self);
+}
+
+void
+clawt_gtk_on_session_switch(GSimpleAction *action, GVariant *parameter,
+                            gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    GAction *session_action;
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *sessions = NULL;
+    g_autofree gchar *next = NULL;
+    guint i;
+    gint found = -1;
+    guint count;
+
+    (void)action;
+    (void)parameter;
+
+    if (self->selected_agent == NULL)
+        return;
+
+    session_action = g_action_map_lookup_action(G_ACTION_MAP(self),
+                                                "session");
+
+    if (session_action == NULL)
+        return;
+
+    reply = clawt_window_request(
+        self, "session.list",
+        clawt_build_payload("agent", self->selected_agent, NULL));
+
+    if (reply != NULL)
+        sessions = json_object_get_array_member(clawt_payload_of(reply),
+                                                "sessions");
+
+    count = (sessions != NULL) ? json_array_get_length(sessions) : 0;
+
+    if (self->selected_session_sid != NULL) {
+        for (i = 0; i < count; i++) {
+            JsonObject *one = json_array_get_object_element(sessions, i);
+
+            if (g_strcmp0(clawt_json_string(one, "sid", ""),
+                          self->selected_session_sid) == 0) {
+                found = (gint)i;
+                break;
+            }
+        }
+    }
+
+    /*
+     * Main, then each open session, then Main.  Nothing open stays on
+     * Main.  The stateful session action is what a menu pick runs, so
+     * the accelerator and the menu cannot drift.
+     */
+    if (self->selected_session_sid == NULL) {
+        if (count == 0)
+            next = g_strdup("");
+        else
+            next = g_strdup(clawt_json_string(
+                json_array_get_object_element(sessions, 0), "sid", ""));
+    } else if (found < 0 || (guint)found + 1 >= count) {
+        next = g_strdup("");
+    } else {
+        next = g_strdup(clawt_json_string(
+            json_array_get_object_element(sessions, (guint)found + 1),
+            "sid", ""));
+    }
+
+    g_action_activate(session_action, g_variant_new_string(next));
+}
+
 void
 clawt_gtk_fill_session_menu(ClawtWindow *self)
 {
@@ -6022,10 +6162,15 @@ clawt_gtk_fill_session_menu(ClawtWindow *self)
         const gchar *sid = clawt_json_string(one, "sid", "");
         const gchar *name = clawt_json_string(one, "name", sid);
         gint64 unread = clawt_json_int(one, "unread", 0);
-        g_autofree gchar *label = (unread > 0)
-            ? g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread)
-            : g_strdup(name);
+        gint64 last_ts = clawt_json_int(one, "last_ts", 0);
+        g_autofree gchar *label = session_activity_label(name, last_ts,
+                                                         unread);
         g_autoptr(GMenuItem) item = g_menu_item_new(label, NULL);
+
+        if (g_strcmp0(sid, self->selected_session_sid) == 0) {
+            g_free(self->selected_session_name);
+            self->selected_session_name = g_strdup(name);
+        }
 
         g_menu_item_set_action_and_target_value(item, "win.session",
                                                 g_variant_new_string(sid));

@@ -4160,10 +4160,13 @@ agents:
 
       # How many of this agent's sessions may be open at once.
       #
-      # Enforced only when the operator asks for a new session. Restoring a
-      # session that already exists does not refuse. 0 or less refuses a new
-      # one. Distinct from agents.session.max_sessions, which is libreclaw's
-      # own cap on live runtime sessions.
+      # Enforced when the operator asks for a new session. A transcript for
+      # an agent that is not in the config is not restored. Transcripts past
+      # this cap come back archived, newest first, rather than open. A row
+      # that already exists is not re-capped. 0 or less refuses a new one and
+      # restores every extra transcript archived. Distinct from
+      # agents.session.max_sessions, which is libreclaw's own cap on live
+      # runtime sessions.
       #
       # Not rendered into libreclaw: the daemon does this.
       max_open: 8
@@ -5713,8 +5716,10 @@ sessions:
   #
   # 0 drops that conversation as soon as the session is archived. The
   # transcript stays until the session is deleted. A drop that does not
-  # land is tried again the next time a session is archived or the
-  # daemon starts.
+  # land is tried again when that agent's link finishes hello, once an
+  # hour, and the next time a session is archived. A deleted session
+  # whose drop has not landed stays as a hidden row, is dropped by the
+  # same sweep, and the row is removed once the drop lands.
   #
   # Not rendered into libreclaw: the daemon does this.
   archive_drop_days: 7

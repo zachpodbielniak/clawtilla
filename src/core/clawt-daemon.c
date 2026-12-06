@@ -333,6 +333,13 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
      * missed.
      */
     clawt_mailbox_router_drain(self->router, agent_id);
+
+    /*
+     * Hello has already advertised session_drop. A session archived
+     * while this agent was away can be dropped now, not only at the
+     * next archive.
+     */
+    clawt_daemon_sessions_link_up(self, agent_id);
 }
 
 /*
@@ -489,6 +496,11 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
         clawt_daemon_held_changed(self, agent);
     }
 
+    /*
+     * A session.reset whose drop already went out has nobody left to
+     * answer it. Fail that wait here, or the operator's client hangs.
+     */
+    clawt_daemon_sessions_link_closed(self, agent_id);
     clawt_event_bus_emit(self->bus, "agent.disconnected", agent_id);
 }
 

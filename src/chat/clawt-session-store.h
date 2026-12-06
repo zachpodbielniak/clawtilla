@@ -69,6 +69,7 @@ G_DECLARE_FINAL_TYPE(ClawtSessionStore, clawt_session_store, CLAWT,
  * @archived_at: when it was archived, or 0
  * @forked_from: always %NULL; the column is there for a later story
  * @dropped_at: when the libreclaw session was dropped after archive, or 0
+ * @deleted: hidden from session.list until the drop lands, then the row goes
  *
  * One row of sessions.db.
  *
@@ -87,6 +88,7 @@ struct _ClawtSessionRow {
 	gint64   archived_at;
 	gchar   *forked_from;
 	gint64   dropped_at;
+	gboolean deleted;
 };
 
 GType clawt_session_row_get_type(void) G_GNUC_CONST;
@@ -277,7 +279,9 @@ GPtrArray *clawt_session_store_list(ClawtSessionStore *self,
  * clawt_session_store_list_all:
  * @self: a #ClawtSessionStore
  *
- * Every row, for the restart that makes a room for each one.
+ * Every row that is still a session, for the restart that makes a
+ * room for each one. A row marked deleted is a tombstone and is left
+ * out, so the restart does not bring that room back.
  *
  * Returns: (transfer full) (element-type ClawtSessionRow): the rows
  *
@@ -290,7 +294,8 @@ GPtrArray *clawt_session_store_list_all(ClawtSessionStore *self);
  * @self: a #ClawtSessionStore
  * @agent: the agent
  *
- * Returns: how many of @agent's sessions are not archived
+ * Returns: how many of @agent's sessions are open: not archived and
+ *   not waiting on a delete drop
  *
  * Since: 0.82.0
  */
@@ -362,7 +367,8 @@ gboolean clawt_session_store_touch(ClawtSessionStore *self,
  * @when: seconds
  *
  * Records that the libreclaw session was dropped, so the archive sweep
- * does not ask again.
+ * does not ask again. A deleted row is removed by the caller instead
+ * of being marked here.
  *
  * Returns: %TRUE if the row exists
  *
@@ -372,6 +378,24 @@ gboolean clawt_session_store_mark_dropped(ClawtSessionStore *self,
 					  const gchar       *agent,
 					  const gchar       *sid,
 					  gint64             when);
+
+/**
+ * clawt_session_store_mark_deleted:
+ * @self: a #ClawtSessionStore
+ * @agent: the agent
+ * @sid: the session id
+ *
+ * Keeps the row, hidden from session.list, until the libreclaw drop
+ * lands. session.delete does this when nobody can be asked yet, so the
+ * conversation is not forgotten just because the agent was offline.
+ *
+ * Returns: %TRUE if the row exists
+ *
+ * Since: 0.82.0
+ */
+gboolean clawt_session_store_mark_deleted(ClawtSessionStore *self,
+					  const gchar       *agent,
+					  const gchar       *sid);
 
 /**
  * clawt_session_store_remove:
@@ -394,8 +418,9 @@ gboolean clawt_session_store_remove(ClawtSessionStore *self,
  *   archived
  * @now: seconds, so a test does not wait
  *
- * Archived sessions whose libreclaw conversation has not been dropped
- * and whose archived_at is at least @days old.
+ * Sessions whose libreclaw conversation has not been dropped and that
+ * are due for a drop: a deleted row is due immediately, and an archived
+ * row is due once archived_at is at least @days old.
  *
  * Returns: (transfer full) (element-type ClawtSessionRow): those rows
  *

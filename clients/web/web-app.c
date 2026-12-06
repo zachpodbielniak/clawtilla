@@ -952,6 +952,17 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                        subject != NULL ? subject : "", NULL);
 
         /*
+         * session.created and the rest have a dot, and a dot in an
+         * hx-trigger is a class selector.  The session switcher listens
+         * for the undotted name.  fleet still goes out as well: the
+         * transcript is not the switcher.
+         */
+        if (kind != NULL && g_str_has_prefix(kind, "session."))
+            htmx_sse_connection_send_event(connection, "session",
+                                           subject != NULL ? subject : "",
+                                           NULL);
+
+        /*
          * A second event under one name, so a page can listen for
          * "anything at all" without naming every kind the daemon might
          * grow later.  A client that had to enumerate them would quietly

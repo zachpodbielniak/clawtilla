@@ -25,12 +25,13 @@ static const gchar *SCHEMA_SQL =
 	"  archived_at INTEGER NOT NULL DEFAULT 0,"
 	"  forked_from TEXT,"
 	"  dropped_at INTEGER NOT NULL DEFAULT 0,"
+	"  deleted INTEGER NOT NULL DEFAULT 0,"
 	"  PRIMARY KEY (agent, sid)"
 	");";
 
 static const gchar *ROW_COLUMNS =
 	"sid, agent, name, room, created, last_ts, archived, "
-	"archived_at, forked_from, dropped_at";
+	"archived_at, forked_from, dropped_at, deleted";
 
 struct _ClawtSessionStore {
 	GObject  parent_instance;
@@ -60,6 +61,8 @@ now_seconds(void)
 	return g_get_real_time() / G_USEC_PER_SEC;
 }
 
+static gboolean session_column_exists(sqlite3 *db, const gchar *name);
+
 ClawtSessionRow *
 clawt_session_row_copy(const ClawtSessionRow *row)
 {
@@ -78,6 +81,7 @@ clawt_session_row_copy(const ClawtSessionRow *row)
 	copy->archived_at = row->archived_at;
 	copy->forked_from = g_strdup(row->forked_from);
 	copy->dropped_at = row->dropped_at;
+	copy->deleted = row->deleted;
 
 	return copy;
 }
@@ -268,7 +272,46 @@ clawt_session_store_new(const gchar *path, GError **error)
 		return NULL;
 	}
 
+	/*
+	 * CREATE TABLE IF NOT EXISTS does not add a column to a store
+	 * opened by an older daemon. A missing `deleted` is the tombstone
+	 * column, and every read below selects it.
+	 */
+	if (!session_column_exists(self->db, "deleted")) {
+		if (sqlite3_exec(self->db,
+				 "ALTER TABLE sessions ADD COLUMN "
+				 "deleted INTEGER NOT NULL DEFAULT 0",
+				 NULL, NULL, NULL) != SQLITE_OK) {
+			set_sqlite_error(error, self->db,
+					 "adding sessions.deleted");
+			return NULL;
+		}
+	}
+
 	return g_steal_pointer(&self);
+}
+
+static gboolean
+session_column_exists(sqlite3 *db, const gchar *name)
+{
+	sqlite3_stmt *stmt = NULL;
+	gboolean found = FALSE;
+
+	if (sqlite3_prepare_v2(db, "PRAGMA table_info(sessions)", -1, &stmt,
+			       NULL) != SQLITE_OK)
+		return FALSE;
+
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		const gchar *column = (const gchar *)sqlite3_column_text(stmt,
+									  1);
+
+		if (g_strcmp0(column, name) == 0)
+			found = TRUE;
+	}
+
+	sqlite3_finalize(stmt);
+
+	return found;
 }
 
 static ClawtSessionRow *
@@ -290,6 +333,7 @@ row_from_stmt(sqlite3_stmt *stmt)
 			(const gchar *)sqlite3_column_text(stmt, 8));
 
 	row->dropped_at = sqlite3_column_int64(stmt, 9);
+	row->deleted = sqlite3_column_int(stmt, 10) != 0;
 
 	return row;
 }
@@ -382,7 +426,8 @@ clawt_session_store_count_open(ClawtSessionStore *self, const gchar *agent)
 
 	if (sqlite3_prepare_v2(self->db,
 			       "SELECT COUNT(*) FROM sessions "
-			       "WHERE agent = ?1 AND archived = 0",
+			       "WHERE agent = ?1 AND archived = 0 "
+			       "AND deleted = 0",
 			       -1, &stmt, NULL) != SQLITE_OK)
 		return 0;
 
@@ -485,7 +530,7 @@ clawt_session_store_list(ClawtSessionStore *self,
 	g_return_val_if_fail(CLAWT_IS_SESSION_STORE(self), NULL);
 
 	sql = g_strdup_printf(
-		"SELECT %s FROM sessions WHERE agent = ?1 AND "
+		"SELECT %s FROM sessions WHERE agent = ?1 AND deleted = 0 AND "
 		"(?2 = 1 OR archived = 0) "
 		"ORDER BY last_ts DESC, created DESC", ROW_COLUMNS);
 	rows = rows_from_query(self, sql, agent,
@@ -503,7 +548,7 @@ clawt_session_store_list_all(ClawtSessionStore *self)
 
 	g_return_val_if_fail(CLAWT_IS_SESSION_STORE(self), NULL);
 
-	sql = g_strdup_printf("SELECT %s FROM sessions "
+	sql = g_strdup_printf("SELECT %s FROM sessions WHERE deleted = 0 "
 			      "ORDER BY agent, created", ROW_COLUMNS);
 	rows = rows_from_query(self, sql, NULL, 0, 0, 0);
 	g_free(sql);
@@ -646,6 +691,19 @@ clawt_session_store_mark_dropped(ClawtSessionStore *self,
 }
 
 gboolean
+clawt_session_store_mark_deleted(ClawtSessionStore *self,
+				 const gchar       *agent,
+				 const gchar       *sid)
+{
+	g_return_val_if_fail(CLAWT_IS_SESSION_STORE(self), FALSE);
+
+	return exec_update(self,
+			   "UPDATE sessions SET deleted = ?3 "
+			   "WHERE agent = ?1 AND sid = ?2",
+			   agent, sid, NULL, 1, NULL);
+}
+
+gboolean
 clawt_session_store_remove(ClawtSessionStore *self,
 			   const gchar       *agent,
 			   const gchar       *sid)
@@ -673,8 +731,9 @@ clawt_session_store_due(ClawtSessionStore *self, gint64 days, gint64 now)
 	span = days * (gint64)86400;
 
 	sql = g_strdup_printf(
-		"SELECT %s FROM sessions WHERE archived = 1 AND "
-		"dropped_at = 0 AND archived_at + ?1 <= ?2", ROW_COLUMNS);
+		"SELECT %s FROM sessions WHERE dropped_at = 0 AND ("
+		"deleted = 1 OR (archived = 1 AND deleted = 0 AND "
+		"archived_at + ?1 <= ?2))", ROW_COLUMNS);
 	rows = rows_from_query(self, sql, NULL, span, now, 2);
 	g_free(sql);
 

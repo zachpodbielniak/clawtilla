@@ -3695,6 +3695,32 @@ on_session_delete_action(GSimpleAction *action, GVariant *parameter,
                       confirm ? on_session_left : NULL, NULL, NULL);
 }
 
+/*
+ * Menu row: the name, an unread count when there is one, and how long
+ * ago the session was touched.  last_ts is seconds.
+ */
+static gchar *
+session_activity_label(const gchar *name, gint64 last_ts, gint64 unread)
+{
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *ago = NULL;
+
+    if (unread > 0)
+        base = g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread);
+    else
+        base = g_strdup(name != NULL ? name : "session");
+
+    if (last_ts <= 0)
+        return g_steal_pointer(&base);
+
+    ago = clawt_time_ago_label(last_ts * G_USEC_PER_SEC, g_get_real_time());
+
+    if (ago == NULL || ago[0] == '\0')
+        return g_steal_pointer(&base);
+
+    return g_strdup_printf("%s · %s", base, ago);
+}
+
 static void
 on_session_list_menu(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                      gpointer user_data)
@@ -3729,16 +3755,15 @@ on_session_list_menu(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         const gchar *sid = clawt_ipc_payload_string(one, "sid");
         const gchar *name = clawt_ipc_payload_string(one, "name");
         gint64 unread = clawt_ipc_payload_int(one, "unread", 0);
+        gint64 last_ts = clawt_ipc_payload_int(one, "last_ts", 0);
         g_autofree gchar *label = NULL;
         g_autoptr(GMenuItem) item = NULL;
 
         if (sid == NULL)
             continue;
 
-        label = (unread > 0)
-            ? g_strdup_printf("%s (%" G_GINT64_FORMAT ")",
-                              name != NULL ? name : "session", unread)
-            : g_strdup(name != NULL ? name : "session");
+        label = session_activity_label(name != NULL ? name : "session",
+                                       last_ts, unread);
         item = g_menu_item_new(label, NULL);
         g_menu_item_set_action_and_target_value(item, "chat.session",
                                                 g_variant_new_string(sid));
@@ -6273,6 +6298,76 @@ on_typing_event(ClawtLrgApp *app, ClawtEvent *event)
         fleet_marks_changed(app);
 }
 
+/*
+ * session.created, session.changed or session.deleted for the agent on
+ * screen.  The bar's cached name is not the list.  Ask for the list,
+ * and if the room on screen is no longer in it, go back to the main dm.
+ */
+static void
+on_session_listed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                  gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    JsonArray *sessions = NULL;
+    gboolean found = FALSE;
+    guint i;
+
+    (void)error;
+    (void)user_data;
+
+    if (reply == NULL || app->agent_id == NULL)
+        return;
+
+    if (root != NULL && json_object_has_member(root, "sessions"))
+        sessions = json_object_get_array_member(root, "sessions");
+
+    if (chat.session_room != NULL) {
+        for (i = 0; sessions != NULL &&
+             i < json_array_get_length(sessions); i++) {
+            JsonObject *one = json_array_get_object_element(sessions, i);
+            const gchar *room = clawt_ipc_payload_string(one, "room");
+            const gchar *name = clawt_ipc_payload_string(one, "name");
+
+            if (g_strcmp0(room, chat.session_room) != 0)
+                continue;
+
+            found = TRUE;
+
+            if (name != NULL && g_strcmp0(name, chat.session_name) != 0) {
+                g_free(chat.session_name);
+                chat.session_name = g_strdup(name);
+            }
+        }
+
+        if (!found) {
+            leave_session(app);
+            return;
+        }
+    }
+
+    fill_session_bar(app);
+}
+
+static void
+on_session_event(ClawtLrgApp *app, ClawtEvent *event)
+{
+    g_autofree gchar *agent = NULL;
+    const gchar *subject = clawt_event_get_subject(event);
+
+    if (app->agent_id == NULL)
+        return;
+
+    if (!clawt_session_parse(subject, &agent, NULL))
+        return;
+
+    if (g_strcmp0(agent, app->agent_id) != 0)
+        return;
+
+    clawt_lrg_request(app, "session.list",
+                      clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                      CLAWT_LRG_GUARDED, on_session_listed, NULL, NULL);
+}
+
 static void
 on_event(ClawtLrgApp *app, ClawtEvent *event)
 {
@@ -6411,7 +6506,7 @@ on_event(ClawtLrgApp *app, ClawtEvent *event)
         fill_conversation_bar(app);
 
     if (g_str_has_prefix(kind, "session."))
-        fill_session_bar(app);
+        on_session_event(app, event);
 }
 
 static const ClawtLrgPage page_impl = {

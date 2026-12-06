@@ -22,7 +22,9 @@ How many days an archived session keeps its libreclaw conversation.
 
 0 drops that conversation as soon as the session is archived. The
 transcript stays until the session is deleted. A drop that does not
-land is tried again the next time a session is archived or the
-daemon starts.
+land is tried again when that agent's link finishes hello, once an
+hour, and the next time a session is archived. A deleted session
+whose drop has not landed stays as a hidden row, is dropped by the
+same sweep, and the row is removed once the drop lands.
 
 Not rendered into libreclaw: the daemon does this.

@@ -3279,15 +3279,27 @@ array of objects with ~agent~, ~sid~, ~name~, ~room~, ~last_ts~,
 ~unread~, ~archived~ and ~forked_from~.  ~forked_from~ is JSON null.
 
 ~session.new~ (~agent~, optional ~name~) answers ~sid~, ~room~, ~name~,
-~agent~.  At ~agents.sessions.max_open~ it is ~loop_limit~.
+~agent~.  At ~agents.sessions.max_open~ it is ~loop_limit~.  If that
+agent's link is up and its hello did not list ~session_key~, it is
+~not_supported~: this agent's libreclaw needs 0.30.18 or later for a
+separate session.  No link yet still creates the session.
 
 ~session.rename~ (~agent~, ~sid~, ~name~).  ~session.archive~ (~agent~,
 ~sid~) hides it and keeps the transcript.  ~session.delete~ (~agent~,
 ~sid~, ~confirm~) without ~confirm: true~ answers the loss sentence and
-deletes nothing.  ~session.reset~ (~agent~, ~sid~) is one
-~chat.session_drop~ for ~clawtilla:session:<agent>:<sid>:user~ and waits
-for ~chat.session_dropped~.  It does not call the wipe behind
-~agent.reset~.
+deletes nothing.  With confirm, the room and the transcript go at once.
+The row stays, hidden from ~session.list~, until ~chat.session_drop~
+lands, and is then removed.  A row already dropped is removed at once.
+~session.reset~ (~agent~, ~sid~) is one ~chat.session_drop~ for
+~clawtilla:session:<agent>:<sid>:user~ and waits for
+~chat.session_dropped~ from that same agent.  Another agent's answer
+for the same envelope id is ignored.  The link closing first fails the
+reset (the agent's link closed before the session drop was answered),
+and 30 seconds with no answer fails it (the session drop was not
+answered).  It does not call the wipe behind ~agent.reset~.
 
 Events, with the room id as the subject: ~session.created~,
-~session.changed~, ~session.deleted~.
+~session.changed~, ~session.deleted~.  GTK, the web client and lrg
+reload the session list for the agent on screen on any of the three,
+and a deleted room that is the one on screen goes back to that agent's
+main ~dm:~ room.

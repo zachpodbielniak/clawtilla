@@ -4535,10 +4535,13 @@ static const ClawtSchemaEntry schema[] = {
   "8", NULL,
   "How many of this agent's sessions may be open at once.\n"
   "\n"
-  "Enforced only when the operator asks for a new session. Restoring a\n"
-  "session that already exists does not refuse. 0 or less refuses a new\n"
-  "one. Distinct from agents.session.max_sessions, which is libreclaw's\n"
-  "own cap on live runtime sessions.\n"
+  "Enforced when the operator asks for a new session. A transcript for\n"
+  "an agent that is not in the config is not restored. Transcripts past\n"
+  "this cap come back archived, newest first, rather than open. A row\n"
+  "that already exists is not re-capped. 0 or less refuses a new one and\n"
+  "restores every extra transcript archived. Distinct from\n"
+  "agents.session.max_sessions, which is libreclaw's own cap on live\n"
+  "runtime sessions.\n"
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
 
@@ -6241,8 +6244,10 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "0 drops that conversation as soon as the session is archived. The\n"
   "transcript stays until the session is deleted. A drop that does not\n"
-  "land is tried again the next time a session is archived or the\n"
-  "daemon starts.\n"
+  "land is tried again when that agent's link finishes hello, once an\n"
+  "hour, and the next time a session is archived. A deleted session\n"
+  "whose drop has not landed stays as a hidden row, is dropped by the\n"
+  "same sweep, and the row is removed once the drop lands.\n"
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" }
 };

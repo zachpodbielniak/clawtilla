@@ -1932,6 +1932,32 @@ clawt_web_room_body(ClawtWebApp *app, const gchar *room_id)
  * sentence on that control is the whole of what a new session does and
  * does not keep to itself.
  */
+/*
+ * Tab text: the name, an unread count when there is one, and how long
+ * ago the session was touched.  last_ts is seconds.
+ */
+static gchar *
+session_activity_label(const gchar *name, gint64 last_ts, gint64 unread)
+{
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *ago = NULL;
+
+    if (unread > 0)
+        base = g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread);
+    else
+        base = g_strdup(name != NULL ? name : "session");
+
+    if (last_ts <= 0)
+        return g_steal_pointer(&base);
+
+    ago = clawt_time_ago_label(last_ts * G_USEC_PER_SEC, g_get_real_time());
+
+    if (ago == NULL || ago[0] == '\0')
+        return g_steal_pointer(&base);
+
+    return g_strdup_printf("%s · %s", base, ago);
+}
+
 static HtmxElement *
 session_switcher(ClawtWebApp *app, const gchar *agent_id,
                  const gchar *session_room)
@@ -1952,6 +1978,31 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
 
     htmx_element_add_class(HTMX_ELEMENT(bar), "tabs");
     htmx_element_add_class(HTMX_ELEMENT(bar), "session-switcher");
+    htmx_element_set_id(HTMX_ELEMENT(bar), "session-switcher");
+
+    {
+        g_autofree gchar *url = NULL;
+
+        if (session_room != NULL && session_room[0] != '\0') {
+            g_autofree gchar *quoted = g_uri_escape_string(session_room,
+                                                           NULL, FALSE);
+
+            url = g_strdup_printf("/f/a/%s/sessions?session=%s", escaped,
+                                  quoted);
+        } else {
+            url = g_strdup_printf("/f/a/%s/sessions", escaped);
+        }
+
+        /*
+         * sse:session, not sse:session.created: the dot would be a
+         * class selector and the trigger would never fire.  outerHTML
+         * so the replacement carries the same trigger.
+         */
+        htmx_element_set_attribute(HTMX_ELEMENT(bar), "hx-get", url);
+        htmx_element_set_attribute(HTMX_ELEMENT(bar), "hx-trigger",
+                                   "sse:session");
+        htmx_element_set_attribute(HTMX_ELEMENT(bar), "hx-swap", "outerHTML");
+    }
 
     {
         g_autoptr(HtmxA) link = htmx_a_new_with_href(own);
@@ -1971,9 +2022,9 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         const gchar *room = clawt_web_member(one, "room", "");
         const gchar *name = clawt_web_member(one, "name", "session");
         gint64 unread = clawt_web_member_int(one, "unread", 0);
-        g_autofree gchar *label = (unread > 0)
-            ? g_strdup_printf("%s (%" G_GINT64_FORMAT ")", name, unread)
-            : g_strdup(name);
+        gint64 last_ts = clawt_web_member_int(one, "last_ts", 0);
+        g_autofree gchar *label = session_activity_label(name, last_ts,
+                                                         unread);
         g_autofree gchar *quoted = g_uri_escape_string(room, NULL, FALSE);
         g_autofree gchar *href = g_strdup_printf("/a/%s/chat?session=%s",
                                                  escaped, quoted);
@@ -4145,6 +4196,65 @@ on_session(HtmxRequest *request, GHashTable *params, gpointer user_data)
                         g_strcmp0(op, "rename") == 0 ? session : NULL);
 }
 
+/*
+ * The session switcher, on its own, for sse:session.
+ *
+ * The transcript listens for fleet and does not contain this bar, so a
+ * rename or a delete from another client would leave the tabs as they
+ * were.  A session query that session.list no longer has was deleted:
+ * HX-Redirect navigates to the agent's main dm instead of swapping a
+ * page into the bar.
+ */
+static HtmxResponse *
+on_session_fragment(HtmxRequest *request, GHashTable *params,
+                    gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *agent_id = clawt_web_param(params, "id");
+    const gchar *session = htmx_request_get_query_param(request, "session");
+    g_autoptr(ClawtWebPayload) payload = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *sessions;
+    gboolean found = FALSE;
+    guint i;
+
+    if (session != NULL && session[0] == '\0')
+        session = NULL;
+
+    if (session != NULL) {
+        payload = clawt_web_payload_new();
+        clawt_web_payload_set(payload, "agent", agent_id);
+        reply = clawt_web_app_call(
+            app, "session.list",
+            clawt_web_payload_take(g_steal_pointer(&payload)));
+        sessions = clawt_web_member_array(clawt_web_root(reply), "sessions");
+
+        for (i = 0; sessions != NULL &&
+             i < json_array_get_length(sessions); i++) {
+            JsonObject *one = json_array_get_object_element(sessions, i);
+
+            if (g_strcmp0(clawt_web_member(one, "room", ""), session) == 0)
+                found = TRUE;
+        }
+
+        if (!found) {
+            g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL,
+                                                           FALSE);
+            g_autofree gchar *location = g_strdup_printf("/a/%s/chat",
+                                                         escaped);
+
+            return clawt_web_redirect(request, location);
+        }
+    }
+
+    {
+        g_autoptr(HtmxElement) fragment = session_switcher(app, agent_id,
+                                                          session);
+
+        return clawt_web_fragment_response(fragment);
+    }
+}
+
 void
 clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
 {
@@ -4155,6 +4265,7 @@ clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/a/:id/draft", on_draft, app);
     htmx_router_post(router, "/a/:id/interrupt", on_interrupt, app);
     htmx_router_get(router, "/f/a/:id/transcript", on_transcript_fragment, app);
+    htmx_router_get(router, "/f/a/:id/sessions", on_session_fragment, app);
     htmx_router_get(router, "/f/a/:id/steps", on_steps_fragment, app);
     htmx_router_get(router, "/f/attachment/:id", on_attachment, app);
     htmx_router_get(router, "/f/attachment/:id/thumb", on_attachment_thumb,
