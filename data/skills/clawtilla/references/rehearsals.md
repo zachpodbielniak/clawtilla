@@ -54,8 +54,10 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
   `clawtilla_message_user`, `clawtilla_computer_exec` on the host, desktop
   input, external tools, and a connector tool whose name is not a read
   verb (`get_`, `list_`, `search_`...) or has a writing word after one
-  (`get_or_create_user`, `find_and_replace`). `query`, `export`,
-  `download` and `check` are not read verbs.
+  (`get_or_create_user`, `find_and_replace`, `fetch_and_store`,
+  `read_reply`), or a joint (`or`, `and`, `then`, `with`, `plus`).
+  A bare verb (`search`, `fetch`, `get`) is a write. `query`, `export`,
+  `download`, `check`, `preview` and `status` are not read verbs.
 - An unknown connector tool is stubbed. Every connector call in the report
   is marked `judged: "by name"`.
 - Which clawtilla tools *run* is an allowlist; every other registered
@@ -66,20 +68,34 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
   contained -- no review. A live delegation cannot name a copy as
   reviewer, and a reviewer set any other way is contained when the
   review is asked for.
+- **Waits stay inside.** `clawtilla_task_progress` with `waiting_on` an
+  agent on the other side of the rehearsal is refused (and recorded as
+  contained), both ways: the daemon would ask that agent from the copy,
+  and its answer would resume the copy's task.
+- **The daemon's own sends stay inside.** Every message goes through the
+  router's fence: a live agent is never handed a copy's message or one
+  about a rehearsal's task, and a copy never gets a live agent's. The
+  incident desk raises nothing for a copy, so no failure report reaches
+  the live lead or the chief. Cross-talk summaries skip a rehearsal's
+  events.
 - A stub is told from a real answer by `result._meta["clawtilla/rehearsal-stub"]`,
   which only the relay sets; never by the answer's text.
 
 ## What a copy is
 
-- It keeps the agent's runtime, model, roles, team and skills.
+- It keeps the agent's runtime, model, roles, team and skills, so a
+  lead's copy delegates under the same rule. No walk of the live teams
+  counts it: it is never a second lead, and `clawtilla_list_teams`
+  leaves it out.
 - Its workspace is cloned (reflink, never a hard link; `tasks/` and
   `.mcp.json` are left out), and its memories are copied.
 - It gets no integrations, channels, notifiers, broker server, browser
   or federation reach.
 - It always runs under `runtime.confine: bwrap` and `runtime.network:
   gated`, and its egress reaches **only its model provider**.
-- Its mounts are rebound read-only. It gets no exchange directory and no
-  fleet default mounts.
+- Its mounts are rebound read-only, except one that holds the CLI's
+  login (the home directory, `~/.claude` or below), which is left out. It
+  gets no exchange directory and no fleet default mounts.
 - Its connectors are shims: a relay the daemon runs outside the box stubs
   their writes, and no credential enters the box. At most four relays
   run per copy and connector; a new session stops the oldest idle one.
@@ -92,6 +108,8 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
   plugin, automation, linked fleet or Grok bot sees them. Its tasks
   never reach the VENTURE mirror. A live agent cannot put a copy in a
   room, and a live room a copy was in is kept at teardown.
+- Its `memories.scope` is always `agent`: it never writes into a team's
+  or the fleet's shared memories. It has no `crosstalk_summary`.
 - Computers: `none`/`host` become a confined host computer; `container`
   becomes a fresh container (made on first use, where `computer_exec`
   is contained, because it cannot be taken off the network yet).
