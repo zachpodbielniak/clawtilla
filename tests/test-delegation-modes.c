@@ -1527,6 +1527,116 @@ test_daemon_a_note_reaches_the_task(void)
 }
 
 /*
+ * VENTURE #224: a delegation is filed under the calling turn's task only
+ * when the turn has one, or when asked.  The chief runs a task turn in
+ * room-a and a plain conversation in room-b at once:
+ *
+ *  - the agent-wide fold no longer says "task T" when a live turn has no
+ *    task, so a call naming no room files nothing under T;
+ *  - from room-a the implicit parent is T, and parent: "this" says so;
+ *  - from room-b, parent: "this" is refused, there being no task there;
+ *  - parent naming a task the chief has nothing to do with is refused.
+ */
+static ClawtTask *
+delegated_from(Daemon *fixture, const gchar *room, const gchar *arguments,
+               gboolean *is_error)
+{
+	ClawtMcpTools *tools = clawt_daemon_get_mcp_tools(fixture->daemon);
+	g_autoptr(JsonNode) response = call_tool_in(tools, "chief", room,
+		"clawtilla_delegate", arguments);
+	const gchar *text = response_text(response, is_error);
+	g_autoptr(GPtrArray) all = NULL;
+	guint i;
+
+	if (*is_error)
+		return NULL;
+	/* The task this call made: the one whose id the reply names. */
+	all = clawt_task_manager_list(clawt_daemon_get_tasks(fixture->daemon),
+	                              NULL, TRUE);
+	for (i = 0; i < all->len; i++) {
+		ClawtTask *task = g_ptr_array_index(all, i);
+
+		if (strstr(text, clawt_task_get_id(task)) != NULL &&
+		    g_strcmp0(clawt_task_get_origin(task), "chief") == 0)
+			return task;
+	}
+	g_error("no task named in: %s", text);
+	return NULL;
+}
+
+static void
+test_daemon_delegation_parent_follows_the_turn(void)
+{
+	Daemon fixture = { 0 };
+	ClawtAgent *chief;
+	ClawtTaskManager *tasks;
+	ClawtTask *job;
+	ClawtTask *unrelated;
+	ClawtTask *made;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+	chief = daemon_agent(&fixture, "chief");
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	job = clawt_task_manager_create(tasks, "user", "chief", "the big job",
+	                                NULL, NULL);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(job)));
+	unrelated = clawt_task_manager_create(tasks, "gamma", "beta", "theirs",
+	                                      NULL, NULL);
+
+	clawt_agent_deliver_turn(chief, "room-a", 0, TRUE, "user",
+	                         clawt_task_get_id(job));
+	clawt_agent_deliver_turn(chief, "room-b", 0, TRUE, "user", NULL);
+	clawt_agent_note_typing(chief, "room-a", TRUE);
+	clawt_agent_note_typing(chief, "room-b", TRUE);
+
+	/* Two live turns, one with no task: the fold names none. */
+	g_assert_null(clawt_agent_get_turn_task_id(chief));
+	made = delegated_from(&fixture, NULL,
+		"{\"agent_id\":\"beta\",\"task\":\"unrelated chores\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+
+	/* From the task's own turn: under it, implicitly or asked. */
+	made = delegated_from(&fixture, "room-a",
+		"{\"agent_id\":\"beta\",\"task\":\"part one\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(clawt_task_get_parent_id(made), ==,
+	                clawt_task_get_id(job));
+	made = delegated_from(&fixture, "room-a",
+		"{\"agent_id\":\"beta\",\"task\":\"part two\",\"parent\":\"this\"}",
+		&is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(clawt_task_get_parent_id(made), ==,
+	                clawt_task_get_id(job));
+	made = delegated_from(&fixture, "room-a",
+		"{\"agent_id\":\"beta\",\"task\":\"side work\",\"parent\":\"none\"}",
+		&is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+
+	/* From the plain conversation, "this" has nothing to name. */
+	is_error = FALSE;
+	made = delegated_from(&fixture, "room-b",
+		"{\"agent_id\":\"beta\",\"task\":\"part three\",\"parent\":\"this\"}",
+		&is_error);
+	g_assert_true(is_error);
+
+	/* And somebody else's task is not a parent the chief may name. */
+	{
+		g_autofree gchar *arguments = g_strdup_printf(
+			"{\"agent_id\":\"beta\",\"task\":\"x\",\"parent\":\"%s\"}",
+			clawt_task_get_id(unrelated));
+
+		is_error = FALSE;
+		made = delegated_from(&fixture, "room-b", arguments, &is_error);
+		g_assert_true(is_error);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * A consultation's answer is marked in the room for the clients, and
  * the asker's own delivery of it is not a consultation.
  */
@@ -1954,6 +2064,8 @@ main(int argc, char **argv)
 		test_daemon_thread_and_consult_delegation);
 	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-task",
 	                test_daemon_a_note_reaches_the_task);
+	g_test_add_func("/delegation-modes/daemon/parent-follows-the-turn",
+	                test_daemon_delegation_parent_follows_the_turn);
 	g_test_add_func("/delegation-modes/daemon-consult-answer-marked",
 		test_daemon_consult_answer_is_marked);
 	g_test_add_func("/delegation-modes/daemon-decision-routed",

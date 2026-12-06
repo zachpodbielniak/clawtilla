@@ -276,6 +276,14 @@ static const ClawtParamInfo delegate_params[] = {
     { "agent_id", "string", "Who should do the work. With n, every attempt "
                             "is this agent. Leave it out when candidates "
                             "names who tries.", FALSE },
+    /* VENTURE #224: which task, if any, this work belongs under. */
+    { "parent",   "string", "Which task this work is part of: \"this\" for "
+                            "the task your turn is working on, a task id you "
+                            "delegated or were given, or \"none\" for work "
+                            "of its own. Left out, it goes under the task "
+                            "your turn is working on when there is one, and "
+                            "is its own work from a plain conversation. The "
+                            "parent's budget and project are shared.", FALSE },
     { "task",     "string", "What they should do. Be specific: they cannot "
                             "see this conversation.", TRUE },
     { "reason",   "string", "Why this agent. Recorded for the audit trail.",
@@ -3479,6 +3487,57 @@ delegating_from_task(ClawtMcpTools *self, const gchar *agent_id,
         return NULL;
 
     return task_id;
+}
+
+/*
+ * The parent a delegation is filed under (VENTURE #224).  `parent`:
+ * "none" is work of its own; "this" is the task the calling turn works
+ * on, refused when there is none; a task id must be open and the
+ * caller's -- delegated by it or given to it.  Left out, the calling
+ * turn's task, which is none for a turn that carries no task.
+ *
+ * Returns: the parent's id or %NULL; on a refusal %NULL with
+ *   @out_refusal set
+ */
+static const gchar *
+delegate_parent(ClawtMcpTools *self, const gchar *agent_id,
+                const gchar *turn_room, JsonObject *arguments,
+                gchar **out_refusal)
+{
+    const gchar *asked = argument_string(arguments, "parent");
+    ClawtTask *task;
+
+    *out_refusal = NULL;
+
+    if (asked == NULL || *asked == '\0')
+        return delegating_from_task(self, agent_id, turn_room);
+
+    if (g_strcmp0(asked, "none") == 0)
+        return NULL;
+
+    if (g_strcmp0(asked, "this") == 0) {
+        const gchar *mine = delegating_from_task(self, agent_id, turn_room);
+
+        if (mine == NULL)
+            *out_refusal = g_strdup("parent: \"this\" names the task your "
+                                    "turn is working on, and this turn is "
+                                    "working on none. Leave parent out, or "
+                                    "name a task id. Nothing was delegated.");
+        return mine;
+    }
+
+    task = self->tasks != NULL ? clawt_task_manager_get(self->tasks, asked)
+                               : NULL;
+    if (task == NULL || clawt_task_is_finished(task) ||
+        (g_strcmp0(clawt_task_get_origin(task), agent_id) != 0 &&
+         g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)) {
+        *out_refusal = g_strdup_printf("parent: %s is not an open task you "
+                                       "delegated or were given. Nothing "
+                                       "was delegated.", asked);
+        return NULL;
+    }
+
+    return clawt_task_get_id(task);
 }
 
 /* ── Permissions ─────────────────────────────────────────────────── */
@@ -8998,8 +9057,15 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	{
 		ClawtTask *group;
 		const gchar *parent;
+		g_autofree gchar *parent_refusal = NULL;
 
-		parent = delegating_from_task(self, agent_id, turn_room);
+		parent = delegate_parent(self, agent_id, turn_room, arguments,
+		                         &parent_refusal);
+		if (parent_refusal != NULL) {
+			clawt_daemon_project_best_of_drop(self->project_data,
+			                                 budget_hold);
+			return g_steal_pointer(&parent_refusal);
+		}
 		group = clawt_task_manager_create(self->tasks, agent_id, agent_id,
 		                                  work, parent, &error);
 
@@ -9362,9 +9428,18 @@ tool_delegate(ClawtMcpTools *self,
         }
     }
 
-    task = clawt_task_manager_create(self->tasks, agent_id, assignee, work,
-                                     delegating_from_task(self, agent_id, turn_room),
-                                     &error);
+    {
+        g_autofree gchar *parent_refusal = NULL;
+        const gchar *parent = delegate_parent(self, agent_id, turn_room,
+                                              arguments, &parent_refusal);
+
+        if (parent_refusal != NULL) {
+            *is_error = TRUE;
+            return g_steal_pointer(&parent_refusal);
+        }
+        task = clawt_task_manager_create(self->tasks, agent_id, assignee,
+                                         work, parent, &error);
+    }
     if (task == NULL) {
         *is_error = TRUE;
         return g_strdup(error->message);

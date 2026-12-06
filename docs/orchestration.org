@@ -483,6 +483,19 @@ off the first turn's task.  It is checked against the task manager rather
 than trusted: a finished or forgotten id parents nothing, since a closed
 task acquiring children is a tree nobody can read.
 
+Only a turn that is itself working on a task parents what it delegates
+(since 0.83.3, VENTURE #224).  When a call names no room and the agent
+has several turns running, a live turn with no task counts as
+disagreement, so a chat turn running beside a task turn no longer files
+its delegation under that task -- where it drew on the task's budget
+and project, was cancelled with it, and was measured for depth from the
+wrong root.  And ~clawtilla_delegate~ takes ~parent~: ~"this"~ for the
+calling turn's task (refused when the turn has none), a task id the
+caller delegated or was given (an open one; anything else is refused),
+or ~"none"~ for work of its own.  Left out, it is the calling turn's
+task, as before, which is none for a plain conversation.  Tested by
+=/delegation-modes/daemon/parent-follows-the-turn=.
+
 **** A turn ending is not the work finishing
 
 An AI CLI cannot end a turn without writing something, so the daemon

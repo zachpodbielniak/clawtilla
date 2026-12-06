@@ -2189,8 +2189,13 @@ clawt_agent_get_turn_task_id(ClawtAgent *self)
 
         live++;
 
+        /*
+         * A live turn with no task is a turn that disagrees (VENTURE
+         * #224): a chat turn running beside a task turn must not file
+         * what it delegates under that task, its budget and its cancel.
+         */
         if (setup->task_id == NULL)
-            continue;
+            return NULL;
 
         if (found != NULL && g_strcmp0(found, setup->task_id) != 0)
             return NULL;
