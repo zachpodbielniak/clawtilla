@@ -56,9 +56,10 @@ G_BEGIN_DECLS
  * it as one.
  *
  * The marker on such a line becomes %CLAWT_PREAMBLE_ESCAPED and the
- * zero-width characters before it are dropped; everything else is kept
- * byte for byte.  The result is idempotent: escaping escaped text
- * returns it unchanged.
+ * zero-width characters before it are dropped, and every
+ * %CLAWT_PREAMBLE_OVERRIDE becomes %CLAWT_PREAMBLE_OVERRIDE_DEFUSED
+ * (since 0.83.2, VENTURE #180); everything else is kept byte for byte.
+ * The result is idempotent: escaping escaped text returns it unchanged.
  *
  * Applied wherever text that did not come from the daemon is placed
  * after a preamble -- at delivery for whole message bodies, and by each

@@ -199,6 +199,26 @@ void clawt_mailbox_item_set_composed(ClawtMailboxItem *self,
                                      gboolean          composed);
 
 /**
+ * clawt_mailbox_item_get_operator_typed:
+ * @self: a #ClawtMailboxItem
+ *
+ * Whether the item carries words a person typed; see
+ * clawt_message_set_operator_typed(), which is where the value comes
+ * from.  Only such an item is delivered with `$OVERRIDE(` allowed.
+ *
+ * Returns: %TRUE for the operator's own words
+ */
+gboolean clawt_mailbox_item_get_operator_typed(ClawtMailboxItem *self);
+
+/**
+ * clawt_mailbox_item_set_operator_typed:
+ * @self: a #ClawtMailboxItem
+ * @operator_typed: %TRUE when a person typed it
+ */
+void clawt_mailbox_item_set_operator_typed(ClawtMailboxItem *self,
+                                           gboolean          operator_typed);
+
+/**
  * clawt_mailbox_item_get_one_way:
  * @self: a #ClawtMailboxItem
  *

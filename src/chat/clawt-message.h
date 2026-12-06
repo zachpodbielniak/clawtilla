@@ -345,6 +345,32 @@ gboolean clawt_message_get_composed(ClawtMessage *self);
 void clawt_message_set_composed(ClawtMessage *self, gboolean composed);
 
 /**
+ * clawt_message_get_operator_typed:
+ * @self: a #ClawtMessage
+ *
+ * Whether a person typed this message into a client (~msg.send~ on the
+ * operator socket), as opposed to the daemon sending it in the
+ * operator's name for a trigger, a routine or a notice.
+ *
+ * Returns: %TRUE for the operator's own words
+ */
+gboolean clawt_message_get_operator_typed(ClawtMessage *self);
+
+/**
+ * clawt_message_set_operator_typed:
+ * @self: a #ClawtMessage
+ * @operator_typed: %TRUE when a person typed it
+ *
+ * Marks the operator's own words.  Only such a delivery may carry a
+ * `$OVERRIDE(...)` libreclaw obeys (VENTURE #180): a trigger, a routine
+ * or a notice is also sent as `user`, and quotes text an outsider wrote.
+ * Not stored in the transcript; the router carries it onto the mailbox
+ * item.
+ */
+void clawt_message_set_operator_typed(ClawtMessage *self,
+                                      gboolean      operator_typed);
+
+/**
  * clawt_message_get_one_way:
  * @self: a #ClawtMessage
  *

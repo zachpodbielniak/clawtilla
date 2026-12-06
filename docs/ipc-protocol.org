@@ -978,6 +978,11 @@ and the token must then be that agent's.
 ~msg.send~ (~target~, ~body~, ~from~) → ~queued~, the number of mailboxes
 it went into, and ~target_state~ when ~target~ names an agent.
 
+What ~msg.send~ queues is marked as words a person typed, and since
+0.83.2 only such a delivery goes to libreclaw with =$OVERRIDE(=
+allowed (VENTURE #180; docs/orchestration.org, "Only the operator's
+typed words can choose the model").
+
 ~target_state~ is the agent's state at the moment the message was
 enqueued.  A stopped agent accepts mail -- that is what makes the
 mailbox worth having -- but nothing is going to read it until the agent

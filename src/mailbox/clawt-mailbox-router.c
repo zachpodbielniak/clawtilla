@@ -661,9 +661,18 @@ room_catchup(ClawtRoom    *room,
 		 * Quoted under a [clawtilla] heading, so a member's forged
 		 * marker on any line of what it said would read as the
 		 * daemon speaking in the middle of the catch-up.  The
-		 * daemon's own notes are left as written: they are its words.
+		 * daemon's own notes are left as written: they are its words
+		 * -- except for a $OVERRIDE(, below.
 		 */
-		if (!clawt_message_is_from_system(message)) {
+		if (clawt_message_is_from_system(message)) {
+			/*
+			 * A system line can quote what somebody else wrote (a
+			 * merge note, an interrupted turn's text), and it sits in
+			 * front of the operator's own words (VENTURE #180).
+			 */
+			quoted = clawt_preamble_defuse_override(
+				clawt_message_get_body(message));
+		} else {
 			g_autofree gchar *escaped = clawt_preamble_escape(
 				clawt_message_get_body(message));
 
@@ -1313,6 +1322,8 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
             item, clawt_message_get_invites_reply(message));
 		clawt_mailbox_item_set_one_way(item,
 			clawt_message_get_one_way(message));
+		clawt_mailbox_item_set_operator_typed(item,
+			clawt_message_get_operator_typed(message));
 		/*
 		 * Only the question.  An answer is marked for the clients and
 		 * nothing else: carried onto the asker's item it would make the
@@ -1965,8 +1976,20 @@ with_ack_notes(ClawtMailboxRouter *self, const gchar *agent_id, gchar *body)
 	if (notes == NULL && brief == NULL)
 		return body;
 
-	out = g_strconcat(brief != NULL ? brief : "",
-	                  notes != NULL ? notes : "", body, NULL);
+	/*
+	 * Both go in front of the delivery and both quote other people's
+	 * words -- a task's title, an agent's answer -- so neither may
+	 * carry a $OVERRIDE( that would be found before the operator's own
+	 * (VENTURE #180).
+	 */
+	{
+		g_autofree gchar *opening = g_strconcat(brief != NULL ? brief : "",
+		                                        notes != NULL ? notes : "",
+		                                        NULL);
+		g_autofree gchar *defused = clawt_preamble_defuse_override(opening);
+
+		out = g_strconcat(defused, body, NULL);
+	}
 	g_free(body);
 
 	return out;
@@ -2683,11 +2706,15 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		body, &prefaced);
 
 	/*
-	 * A peer's text may not carry a $OVERRIDE: libreclaw honoured one
-	 * from any sender, so an agent's sentence could pick another agent's
-	 * model.  The model a routine or a delegation chose is sent on its
-	 * own, for that turn only.  Nor may a body carrying a fork's
-	 * replayed history (with_preface()), whoever sent it.
+	 * Only words a person typed may carry a $OVERRIDE (VENTURE #180):
+	 * libreclaw honours the first one anywhere in the body, and a
+	 * trigger, a routine, an incident notice, a Grok bot and a linked
+	 * fleet all deliver text an outsider wrote -- the triggers and
+	 * routines under the operator's own name.  So the default is off,
+	 * and only an item msg.send marked operator-typed turns it on.  A
+	 * peer's message never does, nor a body carrying a fork's replayed
+	 * history (with_preface()).  The model a routine or a delegation
+	 * chose is sent on its own, for that turn only.
 	 */
 	steer = steer_wanted(self, agent, link, item);
 
@@ -2703,6 +2730,7 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	                              clawt_mailbox_item_get_task_id(item),
 	                              session_peer_for(item_room, agent_id),
 	                              clawt_mailbox_item_get_model(item),
+	                              clawt_mailbox_item_get_operator_typed(item) &&
 	                              !peer && !prefaced,
 	                              clawt_mailbox_item_get_id(item),
 	                              steer,
@@ -2947,9 +2975,10 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	text = with_ack_notes(self, agent_id, g_string_free(g_steal_pointer(&body), FALSE));
 	text = with_preface(self, agent_id, room_id, text, &prefaced);
 
+	/* A merge is results and notices: never the operator's own words. */
 	if (!clawt_link_deliver_full(link, room_id, from, NULL, text, task_id,
 	                             session_peer_for(room, agent_id), NULL,
-	                             !any_peer && !prefaced, &error)) {
+	                             FALSE, &error)) {
 		/* Every part goes back, in order, and the drain stops. */
 		for (i = 0; i < parts->len; i++)
 			clawt_mailbox_nack(mailbox,

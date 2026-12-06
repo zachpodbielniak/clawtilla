@@ -445,9 +445,21 @@ clawt_daemon_handle_room(
                                           json_builder_get_root(builder));
         }
 
-        queued = clawt_mailbox_router_send_to(self->router,
-                                              from != NULL ? from : "user",
-                                              target, body, NULL, 0, &error);
+        /*
+         * What a person typed into a client: the only delivery that may
+         * carry a $OVERRIDE( libreclaw obeys (VENTURE #180).  The daemon
+         * sends triggers, routines and notices under `user` too, and
+         * those quote what somebody else wrote.  msg.send is an
+         * operator-socket verb (not in agent_verbs[]), so an agent
+         * cannot reach this.
+         */
+        {
+            g_autoptr(ClawtMessage) typed = clawt_message_new(
+                target, from != NULL ? from : "user", body);
+
+            clawt_message_set_operator_typed(typed, TRUE);
+            queued = clawt_mailbox_router_send(self->router, typed, &error);
+        }
 
         if (queued < 0)
             return clawt_ipc_error_new(request, error->code, error->message);

@@ -38,6 +38,7 @@ struct _ClawtMessage {
 	gboolean      by_hand;
 	gboolean      composed;
 	gboolean      one_way;
+	gboolean      operator_typed;
 	gboolean      acknowledged;
 	guint         merged;
 	ClawtConsultRole consult;
@@ -154,6 +155,7 @@ clawt_message_copy(ClawtMessage *self)
 	copy->by_hand = self->by_hand;
 	copy->composed = self->composed;
 	copy->one_way = self->one_way;
+	copy->operator_typed = self->operator_typed;
 	copy->acknowledged = self->acknowledged;
 	copy->merged = self->merged;
 	copy->consult = self->consult;
@@ -691,6 +693,25 @@ clawt_transcript_is_at_bottom(gdouble value, gdouble upper, gdouble page_size)
  * "this is somebody answering you", which is a lie about an FYI, and the
  * preamble has to be able to tell a notice from an answer.
  */
+gboolean
+clawt_message_get_operator_typed(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return self->operator_typed;
+}
+
+void
+clawt_message_set_operator_typed(
+	ClawtMessage *self,
+	gboolean      operator_typed
+){
+	g_return_if_fail(self != NULL);
+
+	self->operator_typed = operator_typed;
+}
+
 gboolean
 clawt_message_get_one_way(
 	ClawtMessage *self

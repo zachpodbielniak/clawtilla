@@ -252,18 +252,36 @@ escape_text(
 	return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/*
+ * Escaped, and any $OVERRIDE( in it defused (VENTURE #180): every caller
+ * is quoting text the daemon did not write into something it delivers,
+ * and libreclaw obeys the first $OVERRIDE( anywhere in a body.  Only a
+ * person's own typed words go with overrides allowed, but a quote can
+ * sit in front of those (a catch-up, a brief), so what is quoted is
+ * defused wherever it is quoted.
+ */
+static gchar *
+escape_and_defuse(
+	const gchar *text,
+	gboolean     anywhere
+){
+	g_autofree gchar *escaped = escape_text(text, anywhere);
+
+	return clawt_preamble_defuse_override(escaped);
+}
+
 gchar *
 clawt_preamble_escape(
 	const gchar *text
 ){
-	return escape_text(text, FALSE);
+	return escape_and_defuse(text, FALSE);
 }
 
 gchar *
 clawt_preamble_escape_all(
 	const gchar *text
 ){
-	return escape_text(text, TRUE);
+	return escape_and_defuse(text, TRUE);
 }
 
 gchar *

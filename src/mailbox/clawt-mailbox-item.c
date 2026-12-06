@@ -36,6 +36,7 @@ struct _ClawtMailboxItem {
     gboolean invites_reply;
 	gboolean composed;
 	gboolean one_way;
+	gboolean operator_typed;
 	gboolean consult;
 	guint    replays;
 	guint    round;
@@ -117,6 +118,7 @@ clawt_mailbox_item_copy(ClawtMailboxItem *self)
     copy->invites_reply = self->invites_reply;
 	copy->composed = self->composed;
 	copy->one_way = self->one_way;
+	copy->operator_typed = self->operator_typed;
 	copy->consult = self->consult;
 	copy->replays = self->replays;
 	copy->round = self->round;
@@ -274,6 +276,25 @@ clawt_mailbox_item_set_composed(
 ){
 	g_return_if_fail(self != NULL);
 	self->composed = composed;
+}
+
+gboolean
+clawt_mailbox_item_get_operator_typed(
+	ClawtMailboxItem *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return self->operator_typed;
+}
+
+void
+clawt_mailbox_item_set_operator_typed(
+	ClawtMailboxItem *self,
+	gboolean          operator_typed
+){
+	g_return_if_fail(self != NULL);
+
+	self->operator_typed = operator_typed;
 }
 
 gboolean

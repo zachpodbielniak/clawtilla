@@ -79,6 +79,7 @@ static const gchar *SCHEMA_SQL =
 	"  room_round INTEGER NOT NULL DEFAULT 0,"
 	"  chain TEXT,"
 	"  message_id TEXT,"
+	"  operator_typed INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL,"
     "  not_before INTEGER NOT NULL DEFAULT 0,"
     "  expires_at INTEGER NOT NULL DEFAULT 0,"
@@ -308,6 +309,21 @@ apply_schema(sqlite3 *db, GError **error)
 		return FALSE;
 	}
 
+	/*
+	 * Since 0.83.2 (VENTURE #180): whether a person typed the item,
+	 * the only kind delivered with $OVERRIDE( allowed.  Absent means
+	 * no: an item queued before the upgrade loses an override it
+	 * carried, which is the safe way round.
+	 */
+	if (!has_column(db, "items", "operator_typed") &&
+		sqlite3_exec(db,
+			"ALTER TABLE items ADD COLUMN operator_typed"
+			" INTEGER NOT NULL DEFAULT 0",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding operator_typed to the mailbox");
+		return FALSE;
+	}
+
 	/* Existing mailboxes must retain their queued work when upgraded. */
 	for (i = 0; i < G_N_ELEMENTS(context_columns); i++) {
 		g_autofree gchar *sql = NULL;
@@ -372,6 +388,8 @@ item_from_row(sqlite3_stmt *stmt)
 	clawt_mailbox_item_set_replays(item,
 		(guint)MAX(sqlite3_column_int(stmt, 27), 0));
 	clawt_mailbox_item_set_message_id(item, column_text(stmt, 28));
+	clawt_mailbox_item_set_operator_typed(item,
+		sqlite3_column_int(stmt, 29) != 0);
 
     return item;
 }
@@ -381,7 +399,7 @@ item_from_row(sqlite3_stmt *stmt)
     "idempotency_key, last_error, priority, state, depth, attempts, " \
     "created_at, not_before, expires_at, invites_reply, " \
 	"request_room, request_origin, request_task, model, composed, one_way, " \
-	"consult, room_round, chain, replays, message_id"
+	"consult, room_round, chain, replays, message_id, operator_typed"
 
 /* ── Depth ───────────────────────────────────────────────────────── */
 
@@ -713,8 +731,9 @@ clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
             " reply_to, subject, idempotency_key, priority, state, depth,"
             " attempts, created_at, not_before, expires_at, invites_reply,"
 			" request_room, request_origin, request_task, model, composed,"
-			" one_way, consult, room_round, chain, message_id)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			" one_way, consult, room_round, chain, message_id,"
+			" operator_typed)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "queueing a message");
         return NULL;
@@ -762,6 +781,8 @@ clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
 		SQLITE_TRANSIENT);
 	sqlite3_bind_text(stmt, 27, clawt_mailbox_item_get_message_id(item), -1,
 		SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt, 28,
+		clawt_mailbox_item_get_operator_typed(item) ? 1 : 0);
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
