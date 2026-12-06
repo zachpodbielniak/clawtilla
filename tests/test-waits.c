@@ -2777,7 +2777,9 @@ test_a_wait_in_a_task_room_hands_back(void)
 /*
  * The same wake, but the turn sets the next wait and says so with
  * clawtilla_task_progress: the task stays open, as any other turn of it
- * would, and nothing settles.
+ * would, and nothing settles.  Its closing text is not lost either: a
+ * held turn of the task posts it in the task's room, as the assignment's
+ * own turns do, where the delegator and every client follow the work.
  */
 static void
 test_a_wait_in_a_task_room_can_stay_open(void)
@@ -2803,6 +2805,25 @@ test_a_wait_in_a_task_room_can_stay_open(void)
 	g_assert_null(clawt_task_get_result(task));
 	g_assert_false(mailbox_mentions(&fixture, "chief", "has finished"));
 	g_assert_false(mailbox_mentions(&fixture, "chief", "completed"));
+
+	/* Said in the task's room, by kudu, like any held turn of the task. */
+	{
+		g_autoptr(GPtrArray) history = clawt_room_get_history(
+			clawt_room_manager_get(clawt_daemon_get_rooms(fixture.daemon),
+			                       room), 0);
+		gboolean said = FALSE;
+		guint i;
+
+		for (i = 0; i < history->len; i++) {
+			ClawtMessage *message = g_ptr_array_index(history, i);
+
+			if (g_strcmp0(clawt_message_get_sender_id(message), "kudu") == 0 &&
+			    g_strcmp0(clawt_message_get_body(message),
+			              "Gate 2 is running.") == 0)
+				said = TRUE;
+		}
+		g_assert_true(said);
+	}
 
 	daemon_teardown(&fixture);
 }
