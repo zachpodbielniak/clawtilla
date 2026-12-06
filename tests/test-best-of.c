@@ -2836,6 +2836,78 @@ test_r2_handoff_rank_backstop_falls_to_card(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * VENTURE #195: a candidate's first charge does not release its whole
+ * share.  An n=2 group against a $10 hard stop at a $5 task budget holds
+ * $10; each candidate is charged a cent; a second n=2 group is still
+ * refused, because the hold went down by two cents, not by both slots.
+ * Once both candidates settle the hold is gone and a group is admitted.
+ */
+static void
+test_r2_budget_a_charge_keeps_the_rest_held(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *third = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autoptr(GPtrArray) kids = NULL;
+	gboolean is_error = TRUE;
+	guint i;
+
+	daemon_open(&fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: beta\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n"
+		"projects:\n"
+		"  - id: cap10\n"
+		"    monthly_budget_usd: 10\n"
+		"    budget_hard_stop: true\n",
+		fixture.dir);
+	daemon_load(&fixture, body);
+
+	first = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"first wave\",\"n\":2,\"agent_id\":\"beta\","
+		"\"project\":\"cap10\"}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(first);
+
+	/* Each attempt's first turn costs a cent. */
+	kids = children_of(&fixture, group_id);
+	g_assert_cmpuint(kids->len, ==, 2);
+	for (i = 0; i < kids->len; i++)
+		clawt_daemon_tree_charge(fixture.daemon,
+			clawt_task_get_id(g_ptr_array_index(kids, i)), 0.01);
+
+	is_error = FALSE;
+	second = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"second wave\",\"n\":2,\"agent_id\":\"beta\","
+		"\"project\":\"cap10\"}",
+		&is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(second, "holds"));
+
+	finish_children(&fixture, group_id, "done");
+
+	is_error = TRUE;
+	third = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"after settle\",\"n\":2,\"agent_id\":\"beta\","
+		"\"project\":\"cap10\"}",
+		&is_error);
+	g_assert_false(is_error);
+
+	daemon_teardown(&fixture);
+}
+
 /* Two n=2 groups against a $10 hard stop.  The second is refused while
  * the first is still held.  Settling the first's candidates releases
  * the hold and a third group is admitted. */
@@ -3044,6 +3116,8 @@ main(int argc, char *argv[])
 	                test_r2_handoff_candidate_and_group_refused);
 	g_test_add_func("/best-of/r2-handoff/rank-backstop-falls-to-card",
 	                test_r2_handoff_rank_backstop_falls_to_card);
+	g_test_add_func("/best-of/r2-budget/a-charge-keeps-the-rest-held",
+	                test_r2_budget_a_charge_keeps_the_rest_held);
 	g_test_add_func("/best-of/r2-budget/reservation-two-groups",
 	                test_r2_budget_reservation_two_groups);
 	g_test_add_func("/best-of/r2-review/assignee-is-reviewer-goes-to-operator",

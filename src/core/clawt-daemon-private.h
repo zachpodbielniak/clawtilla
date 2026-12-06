@@ -2309,7 +2309,16 @@ void clawt_daemon_project_best_of_bind(ClawtDaemon *self,
 /* Drop a hold that never became a group.  NULL token is a no-op. */
 void clawt_daemon_project_best_of_drop(ClawtDaemon *self,
                                        const gchar *token);
-/* Release one candidate's share.  Once per candidate id. */
+/*
+ * A candidate's charge lowers its share of the hold by what it spent,
+ * capped at its slot (VENTURE #195); the rest stays held until it
+ * settles.
+ */
+void clawt_daemon_project_best_of_charge_candidate(ClawtDaemon *self,
+                                                   const gchar *group_id,
+                                                   const gchar *candidate_id,
+                                                   gint64       micros);
+/* Release what is left of one candidate's share, on settle.  Once per id. */
 void clawt_daemon_project_best_of_release_candidate(ClawtDaemon *self,
                                                     const gchar *group_id,
                                                     const gchar *candidate_id);

@@ -229,6 +229,7 @@ typedef struct {
 	gint        slots_left;
 	gint64      slot_micros;
 	GHashTable *released;
+	GHashTable *charged;    /* candidate id -> gint64*: what it has spent */
 } BestOfBudgetHold;
 
 static void
@@ -245,6 +246,8 @@ best_of_hold_free(gpointer data)
 
 	if (hold->released != NULL)
 		g_hash_table_unref(hold->released);
+	if (hold->charged != NULL)
+		g_hash_table_unref(hold->charged);
 
 	g_free(hold);
 }
@@ -328,6 +331,8 @@ best_of_hold_record(
 	hold->slot_micros = (count > 0) ? estimate / count : estimate;
 	hold->released = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                       g_free, NULL);
+	hold->charged = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                      g_free, g_free);
 	g_hash_table_insert(self->best_of_budget_holds, g_strdup(token), hold);
 
 	return token;
@@ -641,6 +646,57 @@ clawt_daemon_project_best_of_drop(
 	best_of_hold_drop(self, hold);
 }
 
+/* What @candidate_id has been charged so far against its slot. */
+static gint64
+candidate_charged(BestOfBudgetHold *hold, const gchar *candidate_id)
+{
+	gint64 *spent = g_hash_table_lookup(hold->charged, candidate_id);
+
+	return spent != NULL ? *spent : 0;
+}
+
+/*
+ * A charge of a candidate's (VENTURE #195): its share of the hold goes
+ * down by what it spent, never past its slot, because that spend is now
+ * on the ledger and admission counts it there.  Before, the candidate's
+ * first charge -- a cent, say -- released its whole slot, so a second
+ * group was admitted while the first's attempts could still spend up to
+ * a task budget each.  What is left of the slot is released only when the
+ * candidate settles or is cancelled (..._release_candidate()).
+ */
+void
+clawt_daemon_project_best_of_charge_candidate(
+	ClawtDaemon *self,
+	const gchar *group_id,
+	const gchar *candidate_id,
+	gint64       micros
+){
+	BestOfBudgetHold *hold;
+	gint64 before;
+	gint64 counted;
+	gint64 *spent;
+
+	if (self == NULL || group_id == NULL || candidate_id == NULL ||
+	    micros <= 0 || self->best_of_budget_by_group == NULL)
+		return;
+
+	hold = g_hash_table_lookup(self->best_of_budget_by_group, group_id);
+
+	if (hold == NULL || g_hash_table_contains(hold->released, candidate_id))
+		return;
+
+	before = candidate_charged(hold, candidate_id);
+	counted = MIN(micros, MAX(hold->slot_micros - before, 0));
+
+	spent = g_new(gint64, 1);
+	*spent = before + micros;
+	g_hash_table_replace(hold->charged, g_strdup(candidate_id), spent);
+
+	hold->remaining_micros -= counted;
+	if (hold->remaining_micros < 0)
+		hold->remaining_micros = 0;
+}
+
 void
 clawt_daemon_project_best_of_release_candidate(
 	ClawtDaemon *self,
@@ -648,6 +704,7 @@ clawt_daemon_project_best_of_release_candidate(
 	const gchar *candidate_id
 ){
 	BestOfBudgetHold *hold;
+	gint64 left;
 
 	if (self == NULL || group_id == NULL || candidate_id == NULL ||
 	    self->best_of_budget_by_group == NULL)
@@ -663,11 +720,14 @@ clawt_daemon_project_best_of_release_candidate(
 
 	g_hash_table_add(hold->released, g_strdup(candidate_id));
 
+	/* What its charges have not already taken off the hold. */
+	left = MAX(hold->slot_micros - candidate_charged(hold, candidate_id), 0);
+
 	if (hold->slots_left <= 1) {
 		hold->remaining_micros = 0;
 		hold->slots_left = 0;
 	} else {
-		hold->remaining_micros -= hold->slot_micros;
+		hold->remaining_micros -= left;
 
 		if (hold->remaining_micros < 0)
 			hold->remaining_micros = 0;
