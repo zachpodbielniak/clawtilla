@@ -55,6 +55,8 @@ struct _ClawtMailboxRouter {
 	gpointer fresh_data;
 	ClawtMailboxRouterTaskFunc scheduled_func;  /* a routine/trigger run? */
 	gpointer scheduled_data;
+	ClawtMailboxRouterFenceFunc fence_func;     /* a rehearsal's edge */
+	gpointer fence_data;
 	gint64 born_at;
 	GHashTable *fresh_seen;     /* agent -> set of task ids */
 	GHashTable *fresh_last;     /* agent -> gint64 *, when it last had one */
@@ -972,6 +974,7 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
     GPtrArray *members;  /* unowned: the room keeps its member list */
     g_autoptr(GPtrArray) recipients = NULL;  /* unowned ClawtAgent* */
     g_autoptr(GPtrArray) withheld = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *fenced = NULL;  /* the last fence refusal */
     ClawtRoom *room;
     const gchar *sender;
     const gchar *chain;
@@ -1033,6 +1036,29 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
             continue;
 
         /*
+         * The fence (a rehearsal's edge, VENTURE #148), before anything
+         * is recorded or charged: a copy's message never reaches a live
+         * agent, nor a live agent's a copy, whichever door of the daemon
+         * composed it -- a waiting_on question, a notice, an answer
+         * handed back.  A member kept out is skipped; the rest of the
+         * room still hears it.
+         */
+        if (self->fence_func != NULL) {
+            gchar *why = self->fence_func(self, sender, member,
+                                          clawt_message_get_task_id(message),
+                                          self->fence_data);
+
+            if (why != NULL) {
+                g_debug("router: %s's message in %s is not for %s: %s",
+                        sender != NULL ? sender : "(nobody)",
+                        clawt_room_get_id(room), member, why);
+                g_free(fenced);
+                fenced = why;
+                continue;
+            }
+        }
+
+        /*
          * Once per thread, and a thread only so long.  Decided here, with
          * the recipients, so a withheld mention is neither charged
          * against the rate limit nor delivered -- and recorded, because
@@ -1066,6 +1092,20 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
         g_info("router: %s's message in %s was not delivered to %s: %s",
                sender, clawt_room_get_id(room), list, reason);
     }
+
+	/*
+	 * Everybody the fence kept out, and nobody left: refused whole, so
+	 * the caller sees that it did not go -- a task is not left blocked
+	 * on a question nobody was asked.
+	 */
+	if (fenced != NULL && recipients->len == 0) {
+		g_debug("router: %s's message in %s was refused: %s",
+		        sender != NULL ? sender : "(nobody)",
+		        clawt_room_get_id(room), fenced);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		            "%s", fenced);
+		return -1;
+	}
 
 	/* Refuse the complete recipient set before recording or queueing any part. */
 	for (i = 0; i < recipients->len; i++) {
@@ -3155,6 +3195,18 @@ clawt_mailbox_router_set_scheduled_task_func(
 
 	self->scheduled_func = func;
 	self->scheduled_data = user_data;
+}
+
+void
+clawt_mailbox_router_set_fence_func(
+	ClawtMailboxRouter          *self,
+	ClawtMailboxRouterFenceFunc  func,
+	gpointer                     user_data)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->fence_func = func;
+	self->fence_data = user_data;
 }
 
 guint

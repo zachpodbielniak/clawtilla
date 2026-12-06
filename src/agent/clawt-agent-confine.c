@@ -11,6 +11,7 @@
 #include "agent/clawt-agent-confine.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <libreclaw.h>
 #include <ai-glib.h>
@@ -747,6 +748,72 @@ clawt_agent_confine_prepare_connector_secrets(ClawtAgentConfig  *config,
 
 /* ── The box ─────────────────────────────────────────────────────── */
 
+/* A path as the host has it: symlinks resolved where it exists. */
+static gchar *
+confine_canonical(const gchar *path)
+{
+    g_autofree gchar *expanded = NULL;
+    char *real;
+
+    if (path == NULL)
+        return NULL;
+
+    expanded = (path[0] == '~')
+        ? g_build_filename(g_get_home_dir(), path + 1, NULL)
+        : g_strdup(path);
+
+    real = realpath(expanded, NULL);
+    if (real != NULL) {
+        gchar *out = g_strdup(real);
+
+        free(real);
+        return out;
+    }
+
+    return clawt_normalize_path_lexically(expanded);
+}
+
+gboolean
+clawt_agent_confine_mount_covers_login(ClawtAgentConfig *config,
+                                       const gchar      *source)
+{
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    return clawt_agent_config_get_rehearsal_id(config) != NULL &&
+           clawt_agent_confine_path_holds_login(config, source);
+}
+
+gboolean
+clawt_agent_confine_path_holds_login(ClawtAgentConfig *config,
+                                     const gchar      *source)
+{
+    g_auto(GStrv) logins = NULL;
+    g_autofree gchar *mine = NULL;
+    guint i;
+
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    if (source == NULL)
+        return FALSE;
+
+    mine = confine_canonical(source);
+    logins = clawt_agent_confine_login_paths(config);
+
+    for (i = 0; mine != NULL && logins != NULL && logins[i] != NULL; i++) {
+        g_autofree gchar *login = confine_canonical(logins[i]);
+
+        if (login == NULL)
+            continue;
+
+        /* Above it (the home directory) or inside it (its history). */
+        if (clawt_path_is_within(login, mine) ||
+            clawt_path_is_within(mine, login))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 ClawtSandbox *
 clawt_agent_confine_build(ClawtAgentConfig     *config,
                           const gchar          *state_dir,
@@ -818,6 +885,23 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
          */
         if (type == CLAWT_MOUNT_VOLUME || type == CLAWT_MOUNT_TMPFS)
             continue;
+
+        /*
+         * A copy's mount over the CLI's login (fix-check of #148): the
+         * home directory, or anything holding or held by a login path.
+         * Mounts are bound after the private login, so one of these put
+         * the live login, history and credential back in front of the
+         * copy -- read-only, but a read of the live credential is the
+         * thing the private login is for.  Left out, and said once.
+         */
+        if (clawt_agent_confine_mount_covers_login(config,
+                clawt_mount_get_source(mount))) {
+            g_message("rehearsal copy %s: the mount of %s is left out, "
+                      "because it holds the CLI's login",
+                      clawt_agent_config_get_id(config),
+                      clawt_mount_get_source(mount));
+            continue;
+        }
 
         if (!grant(sandbox, config, clawt_mount_get_source(mount),
                    clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW,

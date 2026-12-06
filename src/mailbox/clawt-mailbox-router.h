@@ -188,6 +188,50 @@ void clawt_mailbox_router_set_scheduled_task_func(
 	gpointer                    user_data);
 
 /**
+ * ClawtMailboxRouterFenceFunc:
+ * @router: the router
+ * @sender: (nullable): who sends: an agent id, `user`, the daemon's
+ *   own sender, or %NULL
+ * @recipient: the agent the message would be queued for
+ * @task_id: (nullable): the task the message is about, if it names one
+ * @user_data: what was passed with the function
+ *
+ * Whether @recipient may be handed a message from @sender about
+ * @task_id.  The daemon's answer for a rehearsal's edge (VENTURE #148):
+ * a copy's message never reaches a live agent, and a live agent's never
+ * reaches a copy.
+ *
+ * Returns: (transfer full) (nullable): why it may not, or %NULL when
+ *   it may
+ */
+typedef gchar *(*ClawtMailboxRouterFenceFunc)(ClawtMailboxRouter *router,
+                                              const gchar        *sender,
+                                              const gchar        *recipient,
+                                              const gchar        *task_id,
+                                              gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_fence_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the fence, or %NULL for none
+ * @user_data: passed to @func
+ *
+ * One test every recipient of every message passes before anything of
+ * it is written.  A recipient @func refuses is skipped and the rest of
+ * the room still hears it; when that leaves nobody, the whole send is
+ * refused with %CLAWT_ERROR_PERMISSION_DENIED and nothing is recorded or
+ * queued.
+ * Every message an agent receives goes through clawt_mailbox_router_send(),
+ * so this is the one door a send the daemon makes on somebody's behalf
+ * -- a question for the party a task waits on, a notice, an answer --
+ * cannot go round.
+ */
+void clawt_mailbox_router_set_fence_func(
+	ClawtMailboxRouter          *self,
+	ClawtMailboxRouterFenceFunc  func,
+	gpointer                     user_data);
+
+/**
  * clawt_mailbox_router_get_seen_task_count:
  * @self: a #ClawtMailboxRouter
  * @agent_id: an agent

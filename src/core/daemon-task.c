@@ -371,6 +371,20 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
     if (clawt_agent_manager_get(self->agents, party) == NULL)
         return g_strdup_printf("there is no agent %s in this fleet", party);
 
+    /*
+     * Never across a rehearsal's edge (fix-check of #148): the question
+     * goes from the assignee and the answer resumes its task, so a copy
+     * waiting on a live agent would talk to the live fleet both ways.
+     * waiting_on is refused at the tool already; this is the daemon's
+     * own word on it, for any other door that sets a wait, and the
+     * router's fence stands behind both.
+     */
+    if (g_strcmp0(clawt_daemon_rehearsal_of(self, assignee),
+                  clawt_daemon_rehearsal_of(self, party)) != 0)
+        return g_strdup_printf("%s and %s are on two sides of a rehearsal "
+                               "and never wait on each other", assignee,
+                               party);
+
     if (self->router == NULL || self->rooms == NULL)
         return g_strdup("the daemon is not routing messages yet");
 

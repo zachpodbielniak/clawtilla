@@ -174,7 +174,13 @@ clawt_team_validate_fleet(ClawtConfig *config, GStrv *warnings)
         guint j;
         gboolean known = FALSE;
 
-        if (team == NULL)
+        /*
+         * A rehearsal's copy keeps the live agent's team and role
+         * (VENTURE #148), so its delegations are judged as the live
+         * agent's would be.  It is not a second member, nor a second
+         * lead to warn about.
+         */
+        if (team == NULL || clawt_agent_config_get_rehearsal_id(agent) != NULL)
             continue;
 
         for (j = 0; j < teams->len; j++) {

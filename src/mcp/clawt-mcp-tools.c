@@ -3443,10 +3443,23 @@ clawt_mcp_tools_action_class(const gchar *tool, ClawtActionClass *out_action)
  * or write a file, and `check_in` is a write.  And a reading verb is
  * not enough when a later word of the name writes: `get_or_create_user`,
  * `find_and_replace`, `search_and_delete`, `readAndUpdate`.
+ *
+ * Three more from the fix-check of #148.  `preview` and `status` are not
+ * reading verbs (`preview_purchase`, `status_notify`).  A reading verb
+ * alone is not a read: bare `search`, `fetch` or `get` names nothing it
+ * reads, and a server that calls its one tool that is as free to write
+ * with it as `query`.  And the name fails closed on a joint: `or`,
+ * `and`, `then` or `with` after the verb means a second action
+ * (`get_or_set`, `list_and_run`, `fetch_and_store`), whatever its word,
+ * so a write word nobody listed cannot hide behind one.  A noun list --
+ * a read only when every later word is a known noun -- was the other
+ * way; it was not taken, because a connector's nouns are its own and a
+ * list of them is never finished, where the write words a tool name
+ * spells its effect with are few.
  */
 static const gchar *const READ_VERBS[] = {
 	"get", "list", "search", "read", "fetch", "find", "describe", "show",
-	"view", "count", "lookup", "inspect", "browse", "preview", "status",
+	"view", "count", "lookup", "inspect", "browse",
 	NULL
 };
 
@@ -3457,6 +3470,18 @@ static const gchar *const WRITE_WORDS[] = {
 	"modify", "drop", "truncate", "approve", "assign", "invite", "upload",
 	"import", "push", "commit", "cancel", "submit", "save", "reset",
 	"purge", "restore", "transfer", "pay", "charge", "refund", "mark",
+	/* The fix-check of #148. */
+	"store", "set", "run", "start", "stop", "trigger", "invoke", "call",
+	"reply", "sync", "refresh", "rotate", "notify", "purchase", "payment",
+	"comment", "enable", "disable", "grant", "revoke", "lock", "unlock",
+	"share", "subscribe", "unsubscribe", "deploy", "kill", "open", "close",
+	"buy",
+	NULL
+};
+
+/* Words that join a second action onto the first. */
+static const gchar *const JOINT_WORDS[] = {
+	"or", "and", "then", "with", "plus",
 	NULL
 };
 
@@ -3505,13 +3530,14 @@ tool_name_reads(const gchar *tool)
 	 * first word is not a verb.
 	 */
 	words = tool_name_words(name);
-	if (words->len == 0 ||
+	if (words->len < 2 ||
 	    !g_strv_contains(READ_VERBS, g_ptr_array_index(words, 0)))
 		return FALSE;
 
-	/* And no later word that writes. */
+	/* And no later word that writes, nor a second action joined on. */
 	for (i = 1; i < words->len; i++)
-		if (g_strv_contains(WRITE_WORDS, g_ptr_array_index(words, i)))
+		if (g_strv_contains(WRITE_WORDS, g_ptr_array_index(words, i)) ||
+		    g_strv_contains(JOINT_WORDS, g_ptr_array_index(words, i)))
 			return FALSE;
 
 	return TRUE;
@@ -7143,9 +7169,11 @@ tool_list_teams(ClawtMcpTools *self, const gchar *agent_id)
             ClawtAgent *agent = g_ptr_array_index(agents, j);
             ClawtAgentConfig *agent_config = clawt_agent_get_config(agent);
 
+            /* A rehearsal's copy is nobody's team-mate (#148). */
             if (g_strcmp0(clawt_agent_config_get_string(agent_config,
                                                         "team"),
-                          team->id) != 0)
+                          team->id) != 0 ||
+                clawt_agent_config_get_rehearsal_id(agent_config) != NULL)
                 continue;
 
             total++;
@@ -9116,6 +9144,33 @@ waiting_on_refusal(ClawtMcpTools *self, const gchar *agent_id,
         return g_strdup_printf("There is no agent '%s'. waiting_on is an "
                                "agent id, \"operator\", or "
                                "\"external:NAME\".", waiting_on);
+
+    /*
+     * Never across a rehearsal's edge (fix-check of #148).  The party is
+     * asked by the daemon, from the assignee, in their direct room, and
+     * its answer resumes the task: a copy waiting on a live agent was a
+     * two-way channel to the live fleet that no tool call of the copy's
+     * own reached.  Contained, and recorded in the report; the live
+     * side is refused the same way.
+     */
+    if (g_strcmp0(clawt_mcp_tools_rehearsal_of(self, agent_id),
+                  clawt_mcp_tools_rehearsal_of(self, waiting_on)) != 0) {
+        if (clawt_mcp_tools_rehearsal_of(self, agent_id) != NULL &&
+            self->rehearsal.record != NULL) {
+            g_autofree gchar *label = g_strdup_printf(
+                "waited on %s, outside the rehearsal", waiting_on);
+
+            self->rehearsal.record(agent_id, NULL,
+                                   "clawtilla_task_progress",
+                                   CLAWT_REHEARSAL_CONTAINED, label, NULL,
+                                   self->rehearsal_data);
+        }
+
+        return g_strdup_printf("%s is on the other side of a rehearsal: a "
+                               "rehearsal's copy and an agent of the live "
+                               "fleet never wait on each other. Wait on "
+                               "\"operator\" instead.", waiting_on);
+    }
 
     return NULL;
 }

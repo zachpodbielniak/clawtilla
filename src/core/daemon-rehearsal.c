@@ -3036,6 +3036,64 @@ hook_mirror_skips(const gchar *task_id, gpointer user_data)
 	                                                      task_id));
 }
 
+/*
+ * The router's fence (fix-check of #148): every message any door of the
+ * daemon sends goes through clawt_mailbox_router_send(), and this is
+ * asked there for each recipient.  The doors that compose a message on
+ * an agent's behalf -- the question to the party a task waits on, an
+ * answer handed back up a chain, a settle notice, a review notice --
+ * each named their recipient from the task or the room, and a copy that
+ * named a live agent reached it.  One test here holds for all of them,
+ * and for any door added later:
+ *
+ *  - a live agent is never handed a copy's message, nor one about a
+ *    rehearsal's task, whoever composed it;
+ *  - a copy is never handed a live agent's message, nor another
+ *    rehearsal's copy's.
+ *
+ * The operator, the daemon's own sender and the rehearsal itself may
+ * still write to a copy: that is how its work is handed over and how
+ * it is told its task settled.
+ */
+static gchar *
+hook_fence(ClawtMailboxRouter *router, const gchar *sender,
+           const gchar *recipient, const gchar *task_id, gpointer user_data)
+{
+	ClawtDaemon *self = user_data;
+	const gchar *theirs = clawt_daemon_rehearsal_of(self, sender);
+	const gchar *ours = clawt_daemon_rehearsal_of(self, recipient);
+	ClawtTask *task = (task_id != NULL && self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	(void)router;
+
+	if (ours == NULL) {
+		if (theirs != NULL)
+			return g_strdup_printf(
+				"%s is a rehearsal's throwaway copy; nothing it sends "
+				"reaches %s, an agent of the live fleet.", sender,
+				recipient);
+
+		if (task_is_rehearsal(self, task))
+			return g_strdup_printf(
+				"task %s is a rehearsal's; %s, an agent of the live "
+				"fleet, is told nothing about it.", task_id, recipient);
+
+		return NULL;
+	}
+
+	if (theirs != NULL && g_strcmp0(theirs, ours) != 0)
+		return g_strdup_printf("%s is another rehearsal's copy.", sender);
+
+	if (theirs == NULL && sender != NULL && self->agents != NULL &&
+	    clawt_agent_manager_get(self->agents, sender) != NULL)
+		return g_strdup_printf(
+			"%s is a rehearsal's throwaway copy; %s, an agent of the live "
+			"fleet, cannot write to it.", recipient, sender);
+
+	return NULL;
+}
+
 static void
 stamp_event(ClawtEvent *event, gpointer user_data)
 {
@@ -3071,6 +3129,9 @@ clawt_daemon_rehearsal_setup(ClawtDaemon *self)
 	if (self->task_store != NULL)
 		clawt_task_store_set_mirror_skip_func(self->task_store,
 		                                      hook_mirror_skips, self, NULL);
+
+	if (self->router != NULL)
+		clawt_mailbox_router_set_fence_func(self->router, hook_fence, self);
 
 	if (self->state_dir != NULL) {
 		sweep(self);
@@ -3124,6 +3185,8 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 		if (self->task_store != NULL)
 			clawt_task_store_set_mirror_skip_func(self->task_store, NULL,
 			                                      NULL, NULL);
+		if (self->router != NULL)
+			clawt_mailbox_router_set_fence_func(self->router, NULL, NULL);
 		return;
 	}
 
@@ -3151,6 +3214,8 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 	if (self->task_store != NULL)
 		clawt_task_store_set_mirror_skip_func(self->task_store, NULL, NULL,
 		                                      NULL);
+	if (self->router != NULL)
+		clawt_mailbox_router_set_fence_func(self->router, NULL, NULL);
 }
 
 typedef struct {

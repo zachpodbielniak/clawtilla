@@ -383,6 +383,16 @@ on_bus_event(
 	if (self == NULL || what == NULL)
 		return;
 
+	/*
+	 * Nothing of a rehearsal's (fix-check of #148): a message from a
+	 * copy, into a room a copy is in, or about a rehearsal's task is
+	 * stamped by the bus, and a summary of it would be written into the
+	 * operator's chat as the live fleet's news -- the copy's words read
+	 * back as something that happened.
+	 */
+	if (clawt_event_is_rehearsal(event))
+		return;
+
 	if (g_strcmp0(what, "message") == 0) {
 		ClawtRoom *room;
 		g_auto(GStrv) members = NULL;

@@ -5884,6 +5884,11 @@ static const gchar *const REHEARSAL_DROPPED[] = {
     "id", "name", "description", "workspace", "review_by", "integrations",
     "broker_server", "libreclaw", "browser", "federation_reach",
     "federation_may_reach",
+    /*
+     * Fix-check of #148: a crosstalk summary of a copy's exchange is
+     * written into the operator's chat, as the live fleet's news.
+     */
+    "crosstalk_summary", "crosstalk_summary_to",
     NULL
 };
 
@@ -5965,6 +5970,21 @@ clawt_config_add_rehearsal_agent(ClawtConfig  *self,
     yaml_mapping_set_string_member(runtime, "network", "gated");
 
     /*
+     * Its memories are its own (fix-check of #148).  clawtilla_memory_add
+     * runs for real in a rehearsal, and an agent whose `memories.scope`
+     * is `team` or `fleet` writes to the store every live agent of that
+     * team or fleet reads back as its own conclusions: a plant that
+     * outlives the rehearsal.  The copy's own store is a copy of the
+     * live agent's, made at the start; shared memories it can still
+     * search, through the live scopes' read side.
+     */
+    {
+        YamlMapping *memories = rehearsal_section(mapping, "memories");
+
+        yaml_mapping_set_string_member(memories, "scope", "agent");
+    }
+
+    /*
      * The computer the rehearsal decided on, and nothing it could share
      * with the live fleet: no shared machine, no exchange directory, no
      * fleet defaults, and every mount the live agent had rebound
@@ -6006,8 +6026,22 @@ clawt_config_add_rehearsal_agent(ClawtConfig  *self,
 
         for (i = 0; i < mounts->len; i++) {
             ClawtMount *mount = g_ptr_array_index(mounts, i);
-            g_autoptr(YamlNode) item = yaml_node_new_mapping(NULL);
-            YamlMapping *one = yaml_node_get_mapping(item);
+            g_autoptr(YamlNode) item = NULL;
+            YamlMapping *one;
+
+            /*
+             * Not a mount that holds the CLI's login (fix-check of
+             * #148): the home directory, ~/.claude, or anything in it.
+             * The copy's box binds a private login of its own, and its
+             * computer would show the live one -- the credential, the
+             * history -- to clawtilla_computer_exec.
+             */
+            if (clawt_agent_confine_path_holds_login(from,
+                    clawt_mount_get_source(mount)))
+                continue;
+
+            item = yaml_node_new_mapping(NULL);
+            one = yaml_node_get_mapping(item);
 
             if (clawt_mount_get_source(mount) != NULL)
                 yaml_mapping_set_string_member(one, "source",
