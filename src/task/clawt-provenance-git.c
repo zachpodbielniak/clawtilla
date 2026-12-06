@@ -20,12 +20,19 @@
 
 #include "clawtilla.h"
 #include "task/clawt-provenance.h"
+#include "task/clawt-provenance-private.h"
 
 /* Where the hook and the turn file live, under the checkout's git dir. */
 #define PROVENANCE_DIR       "clawtilla"
 #define PROVENANCE_HOOKS     "hooks"
 #define PROVENANCE_TURN_FILE "provenance"
 #define PROVENANCE_ORIGINAL  "original-hooks"
+
+/*
+ * Between this file's words and git's in a failure's message: what comes
+ * after it is git's stderr (clawt_provenance_error_for_agent()).
+ */
+#define GIT_SAID_MARK ": git said: "
 
 /* The all-zero commit blame gives a line that is not committed yet. */
 #define UNCOMMITTED_SHA "0000000000000000000000000000000000000000"
@@ -34,28 +41,164 @@
 #define BLAME_MAX_LINES (2000)
 
 /*
- * One git command, run to completion: argv after `git -c
- * safe.directory=<dir> -C <dir>`.  Nothing that could prompt or page.
- * The same shape as the checkout's own runner, kept separate because
- * this one also hands back what git said on a failure that is an answer
- * rather than an error (blame on a path git does not track).
+ * How long one git command may take before it is killed.  A repository
+ * can make git wait for ever -- an `include.path` naming a FIFO, a
+ * huge history on a slow disk -- and every `why` it is asked holds a
+ * worker of the shared pool until git ends; enough of them and every
+ * other job that needs a worker waits too.
+ */
+#define GIT_TIMEOUT_SECONDS_DEFAULT (30)
+
+/* How many trailer lines of one commit are read (#149 review, finding 5). */
+#define TRAILERS_MAX (64)
+
+static guint git_timeout_seconds = GIT_TIMEOUT_SECONDS_DEFAULT;
+
+void
+clawt_provenance_set_git_timeout(guint seconds)
+{
+	git_timeout_seconds = seconds > 0 ? seconds : GIT_TIMEOUT_SECONDS_DEFAULT;
+}
+
+/*
+ * The repositories `why` reads are not the daemon's: an agent writes its
+ * own checkout's configuration (`git config --worktree` needs nothing
+ * more than the checkout), and git runs what a repository's configuration
+ * names as the user running git -- the daemon, outside every confinement
+ * the agent is under.  So every git command here runs with these, set as
+ * command-line configuration, which outranks the repository's own.  The
+ * list is the configuration that makes the commands used here (blame,
+ * show, branch --contains, merge-base, rev-parse, ls-files, config)
+ * start a program, write somewhere, or read a file and print it:
+ *
+ * - core.fsmonitor: the index refresh blame and ls-files make runs the
+ *   named hook (or starts the daemon of that name) as a program;
+ * - core.hooksPath: no hook belongs to a read; /dev/null holds none, so
+ *   post-index-change and the like can run nothing;
+ * - diff.external: a diff is never asked for, but a configured external
+ *   diff is a program, so none is left configured;
+ * - log.showSignature: `git show` would otherwise verify a signed commit
+ *   with gpg.program, a program the repository names;
+ * - core.pager: no pager is started without a terminal, and none could
+ *   be one the repository chose;
+ * - mailmap.file, mailmap.blob: blame maps authors through them, so a
+ *   repository could name any file the daemon can read as its mailmap;
+ * - protocol.allow (with GIT_NO_LAZY_FETCH): a partial clone fetches a
+ *   missing object on demand, over a transport -- ssh with core.sshCommand,
+ *   a remote helper -- the repository configures.  Nothing here fetches;
+ * - gc.auto, maintenance.auto: no read starts housekeeping.
+ *
+ * And per command: blame gets --no-textconv (a textconv driver is a
+ * program, and blame and its -M/-C copy detection run it), and
+ * --no-ignore-revs-file (blame.ignoreRevsFile names a file git reads and,
+ * on a line that is not a commit, prints in its error: a repository's
+ * configuration could make git print the first line of any file the
+ * daemon can read -- an empty value does not reset it, because the list
+ * is sorted).  Blaming the work tree runs the file through its clean
+ * filter, and a filter driver's name is the repository's to choose, so
+ * blame_work_tree_config() overrides every one the repository defines.
+ *
+ * What git reads from the environment is cleared too (SCRUBBED_ENV), so
+ * a daemon started from inside some other git command does not hand it
+ * that one's repository, and the system configuration is not read
+ * (GIT_CONFIG_NOSYSTEM): the operator's global configuration still is.
+ * trace2.* is only ever read from system and global configuration, so a
+ * repository cannot point git's trace at a file.
+ */
+static const gchar *const HARDENED_CONFIG[] = {
+	"core.fsmonitor",    "false",
+	"core.hooksPath",    "/dev/null",
+	"diff.external",     "",
+	"log.showSignature", "false",
+	"core.pager",        "cat",
+	"mailmap.file",      "",
+	"mailmap.blob",      "",
+	"protocol.allow",    "never",
+	"gc.auto",           "0",
+	"maintenance.auto",  "false",
+	NULL
+};
+
+static const gchar *const SCRUBBED_ENV[] = {
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_ATTR_SOURCE",
+	"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	"GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_SSH", "GIT_SSH_COMMAND",
+	"GIT_ASKPASS", "SSH_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
+	"GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_TRACE", "GIT_TRACE2",
+	"GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", NULL
+};
+
+/* One run: what the worker's private loop waits on. */
+typedef struct {
+	GSubprocess  *process;
+	GCancellable *cancellable;
+	gchar        *out;
+	gchar        *err;
+	GError       *error;
+	gboolean      done;
+	gboolean      timed_out;
+} GitRun;
+
+static void
+on_git_communicated(GObject *source, GAsyncResult *result, gpointer data)
+{
+	GitRun *run = data;
+
+	(void)g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
+	                                           &run->out, &run->err,
+	                                           &run->error);
+	run->done = TRUE;
+}
+
+static gboolean
+on_git_timeout(gpointer data)
+{
+	GitRun *run = data;
+
+	run->timed_out = TRUE;
+	g_subprocess_force_exit(run->process);
+	g_cancellable_cancel(run->cancellable);
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * One git command, run to completion or for git_timeout_seconds:
+ * `git --no-pager -c safe.directory=<dir> -C <dir> <args>`, with
+ * HARDENED_CONFIG and @extra_config (key, value pairs; nullable) as
+ * command-line configuration, through GIT_CONFIG_COUNT so a key or a
+ * value may hold any character.  @keep_hooks_path leaves core.hooksPath
+ * alone, for the one question that is about it (installing the hook).
+ * Nothing can prompt or page.
+ *
+ * A failure's message carries what git said on stderr, after
+ * GIT_SAID_MARK: the operator's doors show it; an agent's never does
+ * (clawt_provenance_error_for_agent()).
  */
 static gboolean
-run_git(
+run_git_full(
 	const gchar         *directory,
+	gboolean             keep_hooks_path,
+	GPtrArray           *extra_config,
 	const gchar * const *args,
 	gchar              **out_stdout,
 	GError             **error
 ){
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
-	g_autoptr(GSubprocess) process = NULL;
+	g_autoptr(GMainContext) context = NULL;
 	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_autoptr(GPtrArray) config = g_ptr_array_new();
 	g_autofree gchar *safe = g_strdup_printf("safe.directory=%s", directory);
-	g_autofree gchar *out = NULL;
-	g_autofree gchar *err = NULL;
+	g_autofree gchar *count = NULL;
+	GitRun run = { 0 };
+	GSource *timer;
+	gboolean ok = FALSE;
 	guint i;
 
 	g_ptr_array_add(argv, (gpointer)"git");
+	g_ptr_array_add(argv, (gpointer)"--no-pager");
 	g_ptr_array_add(argv, (gpointer)"-c");
 	g_ptr_array_add(argv, safe);
 	g_ptr_array_add(argv, (gpointer)"-C");
@@ -64,35 +207,130 @@ run_git(
 		g_ptr_array_add(argv, (gpointer)args[i]);
 	g_ptr_array_add(argv, NULL);
 
-	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-	                                     G_SUBPROCESS_FLAGS_STDERR_PIPE);
-	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
-	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
-	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
-
-	process = g_subprocess_launcher_spawnv(launcher,
-		(const gchar * const *)argv->pdata, error);
-
-	if (process == NULL)
-		return FALSE;
-
-	if (!g_subprocess_communicate_utf8(process, NULL, NULL, &out, &err,
-	                                   error))
-		return FALSE;
-
-	if (!g_subprocess_get_successful(process)) {
-		g_autofree gchar *said = g_strstrip(g_strdup(err != NULL ? err : ""));
-
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "git %s in %s failed: %s", args[0], directory,
-		            *said != '\0' ? said : "no reason given");
-		return FALSE;
+	for (i = 0; HARDENED_CONFIG[i] != NULL; i += 2) {
+		if (keep_hooks_path &&
+		    g_strcmp0(HARDENED_CONFIG[i], "core.hooksPath") == 0)
+			continue;
+		g_ptr_array_add(config, (gpointer)HARDENED_CONFIG[i]);
+		g_ptr_array_add(config, (gpointer)HARDENED_CONFIG[i + 1]);
+	}
+	for (i = 0; extra_config != NULL && i + 1 < extra_config->len; i += 2) {
+		g_ptr_array_add(config, g_ptr_array_index(extra_config, i));
+		g_ptr_array_add(config, g_ptr_array_index(extra_config, i + 1));
 	}
 
-	if (out_stdout != NULL)
-		*out_stdout = g_steal_pointer(&out);
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDERR_PIPE);
+	for (i = 0; SCRUBBED_ENV[i] != NULL; i++)
+		g_subprocess_launcher_unsetenv(launcher, SCRUBBED_ENV[i]);
+	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_NOSYSTEM", "1", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_NO_LAZY_FETCH", "1", TRUE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
 
-	return TRUE;
+	count = g_strdup_printf("%u", config->len / 2);
+	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_COUNT", count, TRUE);
+	for (i = 0; i < config->len; i += 2) {
+		g_autofree gchar *key = g_strdup_printf("GIT_CONFIG_KEY_%u", i / 2);
+		g_autofree gchar *value = g_strdup_printf("GIT_CONFIG_VALUE_%u",
+		                                          i / 2);
+
+		g_subprocess_launcher_setenv(launcher, key,
+		                             g_ptr_array_index(config, i), TRUE);
+		g_subprocess_launcher_setenv(launcher, value,
+		                             g_ptr_array_index(config, i + 1), TRUE);
+	}
+
+	run.process = g_subprocess_launcher_spawnv(launcher,
+		(const gchar * const *)argv->pdata, error);
+
+	if (run.process == NULL)
+		return FALSE;
+
+	/*
+	 * A loop of this call's own, so the deadline holds on a worker
+	 * thread and on the main one alike, and nothing else runs inside it.
+	 */
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+
+	run.cancellable = g_cancellable_new();
+	g_subprocess_communicate_utf8_async(run.process, "", run.cancellable,
+	                                    on_git_communicated, &run);
+
+	timer = g_timeout_source_new_seconds(git_timeout_seconds);
+	g_source_set_callback(timer, on_git_timeout, &run, NULL);
+	g_source_attach(timer, context);
+
+	while (!run.done)
+		g_main_context_iteration(context, TRUE);
+
+	g_source_destroy(timer);
+	g_source_unref(timer);
+	g_main_context_pop_thread_default(context);
+
+	if (run.timed_out) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+		            "git %s in %s took longer than %u seconds and was "
+		            "stopped", args[0], directory, git_timeout_seconds);
+	} else if (run.error != NULL) {
+		g_propagate_error(error, g_steal_pointer(&run.error));
+	} else if (!g_subprocess_get_successful(run.process)) {
+		g_autofree gchar *said = g_strstrip(g_strdup(run.err != NULL
+		                                             ? run.err : ""));
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git %s in %s failed" GIT_SAID_MARK "%s", args[0],
+		            directory, *said != '\0' ? said : "no reason given");
+	} else {
+		if (out_stdout != NULL)
+			*out_stdout = g_steal_pointer(&run.out);
+		ok = TRUE;
+	}
+
+	g_clear_error(&run.error);
+	g_free(run.out);
+	g_free(run.err);
+	g_clear_object(&run.cancellable);
+	g_clear_object(&run.process);
+
+	return ok;
+}
+
+/* The hardened run, every reading command's. */
+static gboolean
+run_git(
+	const gchar         *directory,
+	const gchar * const *args,
+	gchar              **out_stdout,
+	GError             **error
+){
+	return run_git_full(directory, FALSE, NULL, args, out_stdout, error);
+}
+
+gchar *
+clawt_provenance_error_for_agent(const GError *error)
+{
+	const gchar *mark;
+
+	if (error == NULL)
+		return g_strdup("no answer");
+
+	/*
+	 * What git printed is never an agent's to read: with a revision or
+	 * a configuration chosen to make it, git prints a line of whatever
+	 * file it was pointed at.  The part before the mark is this file's
+	 * own words.
+	 */
+	mark = strstr(error->message, GIT_SAID_MARK);
+
+	if (mark == NULL)
+		return g_strdup(error->message);
+
+	return g_strdup_printf("%.*s (what git said is in the daemon's log)",
+	                       (int)(mark - error->message), error->message);
 }
 
 gchar *
@@ -280,7 +518,8 @@ clawt_provenance_install(
 		                                            PROVENANCE_ORIGINAL,
 		                                            NULL);
 
-		if (!run_git(checkout, args, &original, error))
+		/* The one question about core.hooksPath: not overridden. */
+		if (!run_git_full(checkout, TRUE, NULL, args, &original, error))
 			return FALSE;
 		g_strstrip(original);
 
@@ -513,7 +752,21 @@ add_trailers(JsonBuilder *builder, const gchar *top, const gchar *sha,
 	if (!run_git(top, args, &out, NULL))
 		out = g_strdup("");
 
-	lines = g_strsplit(out, "\n", -1);
+	/*
+	 * The commit time, then at most TRAILERS_MAX trailer lines.  A commit
+	 * is anybody's to write, and one with a hundred thousand trailers
+	 * would otherwise be a hundred thousand values to carry and look up.
+	 */
+	lines = g_strsplit(out, "\n", TRAILERS_MAX + 2);
+	if (g_strv_length(lines) == TRAILERS_MAX + 2) {
+		/* The last piece is the rest; only something in it was cut. */
+		if (*g_strstrip(lines[TRAILERS_MAX + 1]) != '\0') {
+			json_builder_set_member_name(builder, "trailers_capped");
+			json_builder_add_int_value(builder, TRAILERS_MAX);
+		}
+		g_free(lines[TRAILERS_MAX + 1]);
+		lines[TRAILERS_MAX + 1] = NULL;
+	}
 
 	json_builder_set_member_name(builder, "committed_at");
 	json_builder_add_int_value(builder, lines[0] != NULL
@@ -639,6 +892,143 @@ toplevel_of(const gchar *path, GError **error)
 	return resolve_path(g_strstrip(out), NULL);
 }
 
+/* Whether @path (resolved) is @root or under it, @root resolved here. */
+static gboolean
+path_within(const gchar *path, const gchar *root)
+{
+	g_autofree gchar *real_root = NULL;
+	gsize length;
+
+	if (path == NULL || root == NULL || !g_path_is_absolute(root))
+		return FALSE;
+
+	real_root = resolve_path(root, NULL);
+	length = strlen(real_root);
+
+	/* "/" contains everything; any other root ends at a separator. */
+	if (length == 1 && real_root[0] == '/')
+		return TRUE;
+
+	return strncmp(path, real_root, length) == 0 &&
+	       (path[length] == '\0' || path[length] == '/');
+}
+
+static gboolean
+within_any(const gchar *path, const gchar * const *roots)
+{
+	guint i;
+
+	for (i = 0; roots != NULL && roots[i] != NULL; i++)
+		if (path_within(path, roots[i]))
+			return TRUE;
+
+	return FALSE;
+}
+
+/*
+ * The configuration that keeps blame of the work tree from running the
+ * repository's filters: an empty clean, smudge and process command, and
+ * required off, for every filter driver the repository's configuration
+ * defines.  A driver is chosen by an attribute and defined by
+ * configuration, both the repository's, so the names cannot be known
+ * ahead; `git config` only reads, and runs nothing.  An empty command is
+ * no filter at all to git.
+ */
+static GPtrArray *
+blame_work_tree_config(const gchar *top)
+{
+	const gchar *args[] = { "config", "--name-only", "--get-regexp",
+	                        "^filter\\.", NULL };
+	g_autoptr(GPtrArray) config = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+	                                                   g_str_equal, g_free,
+	                                                   NULL);
+	static const gchar *const keys[] = { "clean", "smudge", "process",
+	                                     "required", NULL };
+	g_autofree gchar *out = NULL;
+	g_auto(GStrv) names = NULL;
+	guint i;
+
+	/* Exit 1 is "none defined", which leaves nothing to override. */
+	if (!run_git(top, args, &out, NULL))
+		return g_steal_pointer(&config);
+
+	names = g_strsplit(out, "\n", -1);
+
+	for (i = 0; names[i] != NULL; i++) {
+		const gchar *name = names[i] + strlen("filter.");
+		const gchar *dot;
+		g_autofree gchar *driver = NULL;
+		guint k;
+
+		if (!g_str_has_prefix(names[i], "filter."))
+			continue;
+
+		/* filter.<driver>.<key>: the driver is up to the last dot. */
+		dot = strrchr(name, '.');
+		if (dot == NULL)
+			continue;
+
+		driver = g_strndup(name, (gsize)(dot - name));
+
+		if (g_hash_table_contains(seen, driver))
+			continue;
+
+		for (k = 0; keys[k] != NULL; k++) {
+			g_ptr_array_add(config, g_strdup_printf("filter.%s.%s", driver,
+			                                        keys[k]));
+			g_ptr_array_add(config, g_strdup(
+				g_strcmp0(keys[k], "required") == 0 ? "false" : ""));
+		}
+
+		g_hash_table_add(seen, g_steal_pointer(&driver));
+	}
+
+	return g_steal_pointer(&config);
+}
+
+/*
+ * @rev as the commit it names, or NULL.  Never handed to git where an
+ * option could be: refused when it starts with '-' or holds a space or
+ * a control character, then resolved with --end-of-options, and only the
+ * resulting object name goes on blame's command line.  Without this
+ * `--ignore-revs-file=<file>` as a revision made git print that file's
+ * first line in its error.
+ */
+static gchar *
+resolve_rev(const gchar *top, const gchar *rev, GError **error)
+{
+	g_autofree gchar *spec = NULL;
+	g_autofree gchar *out = NULL;
+	const gchar *p;
+	const gchar *args[] = { "rev-parse", "--verify", "--quiet",
+	                        "--end-of-options", NULL, NULL };
+
+	for (p = rev; *p != '\0'; p++)
+		if ((guchar)*p <= 0x20 || (guchar)*p == 0x7f)
+			break;
+
+	if (rev[0] == '-' || *p != '\0' || strlen(rev) > 255) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "rev must name a commit: a branch, a tag or an "
+		                    "object name");
+		return NULL;
+	}
+
+	spec = g_strdup_printf("%s^{commit}", rev);
+	args[4] = spec;
+
+	if (!run_git(top, args, &out, NULL) ||
+	    strspn(g_strstrip(out), "0123456789abcdef") != strlen(out) ||
+	    (strlen(out) != 40 && strlen(out) != 64)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "rev names no commit in that repository");
+		return NULL;
+	}
+
+	return g_steal_pointer(&out);
+}
+
 JsonNode *
 clawt_provenance_blame(
 	const gchar  *path,
@@ -648,12 +1038,28 @@ clawt_provenance_blame(
 	guint         last,
 	GError      **error
 ){
+	return clawt_provenance_blame_within(path, repo, rev, first, last, NULL,
+	                                     error);
+}
+
+JsonNode *
+clawt_provenance_blame_within(
+	const gchar         *path,
+	const gchar         *repo,
+	const gchar         *rev,
+	guint                first,
+	guint                last,
+	const gchar * const *roots,
+	GError             **error
+){
 	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autoptr(GPtrArray) work_tree_config = NULL;
 	g_autofree gchar *absolute = NULL;
 	g_autofree gchar *top = NULL;
 	g_autofree gchar *relative = NULL;
 	g_autofree gchar *range = NULL;
 	g_autofree gchar *out = NULL;
+	g_autofree gchar *sha = NULL;
 	g_autoptr(GPtrArray) commits = NULL;
 	g_autoptr(GPtrArray) args = g_ptr_array_new();
 	guint i;
@@ -676,10 +1082,39 @@ clawt_provenance_blame(
 	}
 
 	absolute = resolve_path(path, repo);
+
+	/*
+	 * Confined: the file, and the directory named as the repository,
+	 * must be under one of @roots before git is run anywhere -- git
+	 * reads a repository's configuration as it starts.
+	 */
+	if (roots != NULL) {
+		g_autofree gchar *repo_path = repo != NULL
+			? resolve_path(repo, NULL) : NULL;
+
+		if (!within_any(absolute, roots) ||
+		    (repo_path != NULL && !within_any(repo_path, roots))) {
+			g_set_error_literal(error, CLAWT_ERROR,
+			                    CLAWT_ERROR_PERMISSION_DENIED,
+			                    CLAWT_PROVENANCE_NOT_YOURS);
+			return NULL;
+		}
+	}
+
 	top = toplevel_of(absolute, error);
 
 	if (top == NULL)
 		return NULL;
+
+	/*
+	 * And the repository git found: core.worktree, or a `.git` file in a
+	 * subdirectory, can put the top level somewhere else.
+	 */
+	if (roots != NULL && !within_any(top, roots)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		                    CLAWT_PROVENANCE_NOT_YOURS);
+		return NULL;
+	}
 
 	/* A path named against one repository may not reach into another. */
 	if (repo != NULL) {
@@ -709,6 +1144,14 @@ clawt_provenance_blame(
 		return NULL;
 	}
 
+	if (rev != NULL && *rev != '\0') {
+		sha = resolve_rev(top, rev, error);
+		if (sha == NULL)
+			return NULL;
+	} else {
+		work_tree_config = blame_work_tree_config(top);
+	}
+
 	/*
 	 * -w ignores whitespace-only rewrites, -M and -C follow a line moved
 	 * within the file or copied from another -- including a merge that
@@ -716,19 +1159,22 @@ clawt_provenance_blame(
 	 */
 	range = g_strdup_printf("%u,%u", first, last);
 	g_ptr_array_add(args, (gpointer)"blame");
+	g_ptr_array_add(args, (gpointer)"--no-textconv");
+	g_ptr_array_add(args, (gpointer)"--no-ignore-revs-file");
 	g_ptr_array_add(args, (gpointer)"-w");
 	g_ptr_array_add(args, (gpointer)"-M");
 	g_ptr_array_add(args, (gpointer)"-C");
 	g_ptr_array_add(args, (gpointer)"--porcelain");
 	g_ptr_array_add(args, (gpointer)"-L");
 	g_ptr_array_add(args, range);
-	if (rev != NULL && *rev != '\0')
-		g_ptr_array_add(args, (gpointer)rev);
+	if (sha != NULL)
+		g_ptr_array_add(args, sha);
 	g_ptr_array_add(args, (gpointer)"--");
 	g_ptr_array_add(args, relative);
 	g_ptr_array_add(args, NULL);
 
-	if (!run_git(top, (const gchar * const *)args->pdata, &out, error)) {
+	if (!run_git_full(top, FALSE, work_tree_config,
+	                  (const gchar * const *)args->pdata, &out, error)) {
 		const gchar *tracked[] = { "ls-files", "--error-unmatch", "--",
 		                           relative, NULL };
 

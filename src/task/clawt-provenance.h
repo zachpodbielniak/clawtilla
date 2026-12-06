@@ -486,8 +486,11 @@ gboolean clawt_provenance_write_turn(const gchar  *checkout,
  * with `lines` (the line numbers it answers for), `uncommitted`, and,
  * when committed, `sha`, `short`, `summary`, `author`, `email`, `at`
  * (Unix seconds, the author date), `committed_at`, `trailers` (object
- * of arrays, keyed by the trailer names above) and `branch_tasks`
- * (array of task ids whose `clawtilla/` branch contains the commit).
+ * of arrays, keyed by the trailer names above, from at most the first 64
+ * trailer lines; `trailers_capped`, the 64, is set when there were more)
+ * and `branch_tasks` (array of task ids whose `clawtilla/` branch
+ * contains the commit).  @rev must name a commit, and never starts with
+ * '-': it is resolved before blame sees it.
  *
  * Returns: (transfer full) (nullable): the answer, or %NULL with @error
  */
@@ -497,6 +500,61 @@ JsonNode *clawt_provenance_blame(const gchar  *path,
                                  guint         first,
                                  guint         last,
                                  GError      **error);
+
+/**
+ * CLAWT_PROVENANCE_NOT_YOURS:
+ *
+ * What an agent is told when it asks `why` about a repository it may not
+ * read: the same words whether or not the path exists, so the refusal
+ * says nothing about the operator's disk.
+ */
+#define CLAWT_PROVENANCE_NOT_YOURS \
+    "you may ask why only about the checkouts of your own tasks (or a " \
+    "repository the operator lists in provenance.agent_repos)"
+
+/**
+ * clawt_provenance_blame_within:
+ * @path: the file, absolute, or relative to @repo
+ * @repo: (nullable): a directory inside the repository
+ * @rev: (nullable): the revision to blame; %NULL for the work tree
+ * @first: the first line, from 1
+ * @last: the last line
+ * @roots: (nullable) (array zero-terminated=1): directories the file and
+ *   the repository must lie in; %NULL for anywhere
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_provenance_blame(), confined.  @path, @repo and the top level git
+ * reports for them must each be one of @roots or under one, after
+ * symbolic links are resolved; the first two are checked before git runs
+ * at all.  Anything else is refused with %CLAWT_ERROR_PERMISSION_DENIED
+ * and %CLAWT_PROVENANCE_NOT_YOURS.
+ *
+ * Every git command either function runs is hardened against the
+ * repository's own configuration (docs/provenance.org, "Reading a
+ * repository nobody vouches for"): an agent writes its checkout's
+ * configuration, and git would run what it names as the daemon.
+ *
+ * Returns: (transfer full) (nullable): the answer, or %NULL with @error
+ */
+JsonNode *clawt_provenance_blame_within(const gchar         *path,
+                                        const gchar         *repo,
+                                        const gchar         *rev,
+                                        guint                first,
+                                        guint                last,
+                                        const gchar * const *roots,
+                                        GError             **error);
+
+/**
+ * clawt_provenance_error_for_agent:
+ * @error: (nullable): an error from clawt_provenance_blame()
+ *
+ * @error's message without what git printed on stderr, which is never an
+ * agent's to read: git can be made to print a line of a file it was
+ * pointed at.  The operator's doors show the whole message.
+ *
+ * Returns: (transfer full): the message to give an agent
+ */
+gchar *clawt_provenance_error_for_agent(const GError *error);
 
 /**
  * clawt_provenance_is_ancestor:

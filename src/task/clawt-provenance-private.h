@@ -27,4 +27,13 @@ G_BEGIN_DECLS
 void clawt_provenance_set_write_delay(ClawtProvenance *self,
                                       guint            milliseconds);
 
+/*
+ * clawt_provenance_set_git_timeout:
+ * @seconds: how long one git command may run; 0 for the default (30)
+ *
+ * Process-wide, for the test that proves a repository cannot hold a
+ * worker for ever.
+ */
+void clawt_provenance_set_git_timeout(guint seconds);
+
 G_END_DECLS
