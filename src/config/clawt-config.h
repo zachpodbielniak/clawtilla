@@ -395,7 +395,7 @@ gboolean clawt_config_remove_scratch_agent(ClawtConfig *self,
  *
  * Returns: (transfer none) (nullable): the copy, or %NULL with @error set
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 ClawtAgentConfig *clawt_config_add_rehearsal_agent(ClawtConfig  *self,
                                                    const gchar  *id,
@@ -415,7 +415,7 @@ ClawtAgentConfig *clawt_config_add_rehearsal_agent(ClawtConfig  *self,
  *
  * Returns: %TRUE when it was added
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 gboolean clawt_config_adopt_scratch_agent(ClawtConfig      *self,
                                           ClawtAgentConfig *agent);
@@ -427,7 +427,7 @@ gboolean clawt_config_adopt_scratch_agent(ClawtConfig      *self,
  * Returns: (transfer none) (nullable): the rehearsal @agent is a copy
  *   for, or %NULL for any other agent -- a file agent cannot be one
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 const gchar *clawt_agent_config_get_rehearsal_id(ClawtAgentConfig *agent);
 

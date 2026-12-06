@@ -21,7 +21,7 @@ max_agents.
 
 - Type: number
 - Default: `2.0`
-- Since: 0.83.0
+- Since: 0.82.0
 
 The most one rehearsal may spend, in US dollars, across every copy.
 
@@ -34,7 +34,7 @@ uses that instead.
 
 - Type: integer
 - Default: `40`
-- Since: 0.83.0
+- Since: 0.82.0
 
 The most turns one rehearsal may run, counted across every copy. The
 watchdog ends it at the next turn past this.
@@ -43,7 +43,7 @@ watchdog ends it at the next turn past this.
 
 - Type: integer
 - Default: `4`
-- Since: 0.83.0
+- Since: 0.82.0
 
 The most agents one rehearsal copies, the first included. A
 delegation to one more is not made: it is recorded as contained, and
@@ -53,7 +53,7 @@ the live agent is not reached either.
 
 - Type: integer
 - Default: `14`
-- Since: 0.83.0
+- Since: 0.82.0
 
 Days a finished rehearsal's report and transcripts are kept under
 <state_dir>/rehearsals. The copies themselves are removed as soon as

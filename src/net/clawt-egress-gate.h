@@ -311,7 +311,7 @@ clawt_egress_gate_set_dial_func(
  * reach its model provider and nothing else.  The usual checks still
  * apply to the hosts it may reach.
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 void
 clawt_egress_gate_set_only_hosts(

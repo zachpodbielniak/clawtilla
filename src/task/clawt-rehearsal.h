@@ -34,7 +34,7 @@ G_BEGIN_DECLS
  *
  * Returns: (transfer full): the line, without a newline
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 gchar *clawt_rehearsal_summary_line(JsonObject *summary);
 
@@ -49,7 +49,7 @@ gchar *clawt_rehearsal_summary_line(JsonObject *summary);
  *
  * Returns: (transfer full): the text
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 gchar *clawt_rehearsal_render_text(JsonObject *report);
 
@@ -62,7 +62,7 @@ gchar *clawt_rehearsal_render_text(JsonObject *report);
  *
  * Returns: %TRUE for a call that was not made
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 gboolean clawt_rehearsal_disposition_is_held(const gchar *disposition);
 
@@ -73,7 +73,7 @@ gboolean clawt_rehearsal_disposition_is_held(const gchar *disposition);
  * Returns: %TRUE for `preparing` and `running`: one a client may cancel,
  *   and may not remove
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 gboolean clawt_rehearsal_state_is_running(const gchar *state);
 

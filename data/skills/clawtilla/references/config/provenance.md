@@ -33,7 +33,7 @@ step of that turn. 0 keeps every row.
 
 - Type: list of strings
 - Default: unset
-- Since: 0.83.0
+- Since: 0.82.0
 
 Repositories any agent may ask `why` about besides its own tasks'
 checkouts. Absolute paths; a repository under one counts.

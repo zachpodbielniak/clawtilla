@@ -3311,9 +3311,9 @@ static const ClawtSchemaEntry schema[] = {
   "`clawtilla why` and provenance.why are not limited by this. Every\n"
   "repository is read with git hardened against its own configuration\n"
   "either way: listing one here lets agents read its history, not run\n"
-  "anything in it. See docs/provenance.org.", "0.83.0" },
+  "anything in it. See docs/provenance.org.", "0.82.0" },
 
-/* ── rehearsal (0.83.0) ──────────────────────────────────────────── */
+/* ── rehearsal (0.82.0) ──────────────────────────────────────────── */
 { "rehearsal", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Rehearsals: a piece of work run against throwaway copies of the agents\n"
   "it involves, so its consequences can be read before anything leaves\n"
@@ -3322,7 +3322,7 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "These are the defaults a rehearsal starts with; `clawtilla rehearse`\n"
   "and clawtilla_rehearse may ask for less, never for more than\n"
-  "max_agents.", "0.83.0" },
+  "max_agents.", "0.82.0" },
 
 { "rehearsal.budget_usd", CLAWT_SCHEMA_DOUBLE, CLAWT_SCHEMA_FLAG_NONE,
   "2.0", NULL,
@@ -3331,25 +3331,25 @@ static const ClawtSchemaEntry schema[] = {
   "Its spend is charged to the usage ledger as rehearsal:<id>, never to a\n"
   "real task's budget. A watchdog ends the rehearsal when it is reached,\n"
   "with the report so far. A rehearsal started with a budget of its own\n"
-  "uses that instead.", "0.83.0" },
+  "uses that instead.", "0.82.0" },
 
 { "rehearsal.max_turns", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "40", NULL,
   "The most turns one rehearsal may run, counted across every copy. The\n"
-  "watchdog ends it at the next turn past this.", "0.83.0" },
+  "watchdog ends it at the next turn past this.", "0.82.0" },
 
 { "rehearsal.max_agents", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "4", NULL,
   "The most agents one rehearsal copies, the first included. A\n"
   "delegation to one more is not made: it is recorded as contained, and\n"
-  "the live agent is not reached either.", "0.83.0" },
+  "the live agent is not reached either.", "0.82.0" },
 
 { "rehearsal.keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "14", NULL,
   "Days a finished rehearsal's report and transcripts are kept under\n"
   "<state_dir>/rehearsals. The copies themselves are removed as soon as\n"
   "it finishes. Pruned at start and then hourly; 0 keeps them all.",
-  "0.83.0" },
+  "0.82.0" },
 
 /* ── checkout (0.82.0) ───────────────────────────────────────────── */
 { "checkout", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,

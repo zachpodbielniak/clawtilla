@@ -1410,7 +1410,7 @@ The daemon's answer when the daemon itself cannot be reached is the CLI's, not t
 - ~computer.exec~ from a client's own ~computer.exec~ carries ~by~ = =user=, so it is put in no agent's turn.
 - On the agent socket, ~provenance.why~ and ~provenance.steps~ are refused: an answer quotes requests from any conversation.  An agent asks through ~clawtilla_why~, which reads only the checkouts of the agent's own tasks (and =provenance.agent_repos=) and withholds a task, a step or the text of a request from a room the agent is not in (docs/provenance.org, "What an agent may ask, and see").  A git failure's error carries what git printed on this door, and never on the agent's.
 
-*** rehearsal.* (since 0.83.0)
+*** rehearsal.* (since 0.82.0)
 
 A piece of work run against throwaway copies of the agents it involves, with every call that would leave the fleet recorded and stubbed (VENTURE #148; docs/rehearsals.org).  The report's member names below are the contract: the CLI's ~rehearsal show~, ~--json~, and the GTK, web and libregnum Rehearsals pages read exactly these.
 

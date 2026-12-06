@@ -2499,7 +2499,7 @@ const gchar *clawt_grok_job_state_label(ClawtGrokJobState state);
  * @CLAWT_PAGE_SCHEDULE: routines across a day, a week and a month, and
  *   the next runs (since 0.78.0)
  * @CLAWT_PAGE_REHEARSALS: work run against throwaway copies, and what it
- *   would have done (since 0.83.0, VENTURE #148)
+ *   would have done (since 0.82.0, VENTURE #148)
  *
  * Every page either client can show, in the order they are drawn.
  *

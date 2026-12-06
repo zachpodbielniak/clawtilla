@@ -244,7 +244,7 @@ ClawtRoom *clawt_room_manager_get_inbox(ClawtRoomManager *self,
  *
  * Returns: (transfer none): the room
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 ClawtRoom *clawt_room_manager_get_rehearsal(ClawtRoomManager *self,
                                             const gchar      *rehearsal_id,

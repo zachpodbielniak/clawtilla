@@ -40,7 +40,7 @@ ClawtEventBus *clawt_event_bus_new(guint history);
  *
  * Adds details to @event before anybody sees it.
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 typedef void (*ClawtEventStampFunc)(ClawtEvent *event, gpointer user_data);
 
@@ -56,7 +56,7 @@ typedef void (*ClawtEventStampFunc)(ClawtEvent *event, gpointer user_data);
  * which every subscriber that reaches outside the fleet skips --
  * plugins, automations, linked fleets, Grok bots.
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 void clawt_event_bus_set_stamp_func(ClawtEventBus       *self,
                                     ClawtEventStampFunc  func,
@@ -68,7 +68,7 @@ void clawt_event_bus_set_stamp_func(ClawtEventBus       *self,
  *
  * Returns: %TRUE when @event was stamped as a rehearsal's
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 gboolean clawt_event_is_rehearsal(ClawtEvent *event);
 

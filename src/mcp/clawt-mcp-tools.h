@@ -957,7 +957,7 @@ gchar *clawt_mcp_tools_relay_outward_label(const gchar      *tool,
  *
  * Returns: the disposition
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 ClawtRehearsalDisposition clawt_mcp_tools_rehearsal_disposition(
     const gchar       *tool,
@@ -969,7 +969,7 @@ ClawtRehearsalDisposition clawt_mcp_tools_rehearsal_disposition(
  *
  * Returns: how many tools clawtilla defines
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 guint clawt_mcp_tools_tool_count(void);
 
@@ -981,7 +981,7 @@ guint clawt_mcp_tools_tool_count(void);
  *
  * Returns: (transfer none) (nullable): the @n-th tool's name
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 const gchar *clawt_mcp_tools_tool_nth(guint n);
 
@@ -1001,7 +1001,7 @@ const gchar *clawt_mcp_tools_tool_nth(guint n);
  * agent is anybody's copy and clawtilla_rehearse says rehearsals are not
  * run.
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 typedef struct {
     const gchar *(*of_agent)(const gchar *agent_id,
@@ -1031,7 +1031,7 @@ typedef struct {
  * @user_data: passed to each hook
  * @destroy: frees @user_data
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 void clawt_mcp_tools_set_rehearsal_hooks(ClawtMcpTools                *self,
                                          const ClawtMcpRehearsalHooks *hooks,
@@ -1046,7 +1046,7 @@ void clawt_mcp_tools_set_rehearsal_hooks(ClawtMcpTools                *self,
  * Returns: (transfer none) (nullable): the rehearsal @agent_id is a copy
  *   for, or %NULL for a live agent
  *
- * Since: 0.83.0
+ * Since: 0.82.0
  */
 const gchar *clawt_mcp_tools_rehearsal_of(ClawtMcpTools *self,
                                           const gchar   *agent_id);

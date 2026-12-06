@@ -1,6 +1,6 @@
 # Rehearsals: run it for real, stub only what leaves
 
-A rehearsal (since 0.83.0, VENTURE #148) runs a piece of work against
+A rehearsal (since 0.82.0, VENTURE #148) runs a piece of work against
 throwaway **copies** of the agents it involves. Reads run for real. Every
 call that would reach outside the fleet is recorded and answered with a
 stub. What comes back is a report of what *would* have happened.
