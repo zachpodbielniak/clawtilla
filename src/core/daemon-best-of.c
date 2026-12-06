@@ -697,7 +697,7 @@ candidate_diffstat_cached(
 	if (group != NULL)
 		schedule_diff(self, group, child);
 
-		return g_strdup("");
+	return g_strdup("");
 }
 
 static ClawtRoom *
