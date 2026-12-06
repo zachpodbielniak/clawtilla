@@ -1594,6 +1594,63 @@ test_no_fleet_tools_without_somewhere_to_create(void)
 }
 
 /*
+ * VENTURE #227: a key on two settings lines.  A list key collects both
+ * (allow_paths=/a and allow_paths=/b is /a,/b -- the one-line comma
+ * spelling still works); any other key named twice is refused and
+ * nothing is created.
+ */
+static void
+test_repeated_settings(void)
+{
+    Fixture fixture = { 0 };
+    FleetRecord record = { 0 };
+    gboolean is_error = TRUE;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: chief\n"
+                  "    tools:\n"
+                  "      manage_fleet: true\n");
+    clawt_mcp_tools_set_create_agent_func(fixture.tools, fake_create_agent,
+                                          &record, NULL);
+
+    {
+        g_autoptr(JsonNode) response = call_tool(&fixture, "chief",
+            "clawtilla_create_agent",
+            "{\"agent_id\":\"scribe\",\"description\":\"notes\",\"settings\":"
+            "\"computer.host.allow_paths=/a\\n"
+            "computer.host.allow_paths=/b\\n"
+            "computer.host.deny_paths=/x,/y\"}");
+
+        response_text(response, &is_error);
+        g_assert_false(is_error);
+        g_assert_cmpstr(g_hash_table_lookup(record.created_settings,
+                                            "computer.host.allow_paths"),
+                        ==, "/a,/b");
+        g_assert_cmpstr(g_hash_table_lookup(record.created_settings,
+                                            "computer.host.deny_paths"),
+                        ==, "/x,/y");
+    }
+
+    g_clear_pointer(&record.created_id, g_free);
+    {
+        g_autoptr(JsonNode) response = call_tool(&fixture, "chief",
+            "clawtilla_create_agent",
+            "{\"agent_id\":\"scribe2\",\"description\":\"notes\",\"settings\":"
+            "\"model.model=opus\\nmodel.model=haiku\"}");
+        const gchar *text = response_text(response, &is_error);
+
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(text, "model.model twice"));
+        g_assert_null(record.created_id);
+    }
+
+    g_clear_pointer(&record.created_purpose, g_free);
+    g_clear_pointer(&record.created_settings, g_hash_table_unref);
+    fixture_teardown(&fixture);
+}
+
+/*
  * The named arguments and the free-form ones end in the same place, so
  * every option in the schema is reachable without a list here that would
  * drift from it the first time somebody added a key.
@@ -5298,6 +5355,8 @@ main(int argc, char *argv[])
                     test_no_fleet_tools_without_somewhere_to_create);
     g_test_add_func("/mcp/fleet/every-setting-passes-through",
                     test_creating_an_agent_passes_every_setting_through);
+    g_test_add_func("/mcp-tools/fleet/repeated-settings",
+                    test_repeated_settings);
     g_test_add_func("/mcp/fleet/refusal-says-why",
                     test_a_refused_creation_says_why);
     g_test_add_func("/mcp/fleet/id-and-description-required",

@@ -1355,7 +1355,14 @@ key straight from the schema.
 
 ~settings~ takes ~key=value~ lines using those keys, so anything in the
 schema is reachable without a list in the tool that would drift from it
-the first time somebody added an option.
+the first time somebody added an option.  A list key takes
+comma-separated values or the same key on several lines, which are
+collected (since 0.83.3, VENTURE #227: the second line used to replace
+the first in silence, so two =agents.computer.host.allow_paths= lines allowed
+only the last); any other key named twice refuses the call.  A value the
+schema refuses -- an unparseable =agents.model.fallbacks=, an argv that needs a
+shell -- refuses it too, naming the key, and leaves no agent behind; it
+used to be dropped while the call reported success.
 
 Creating goes through the same path a person's ~agent create~ does --
 one implementation, because the last time there were two, one of them

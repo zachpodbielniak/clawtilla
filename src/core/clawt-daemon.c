@@ -8211,8 +8211,20 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
              * default, so `computer.host.allow_paths` given at creation
              * reached the sandbox as an empty allowlist.
              */
-            if (value != NULL)
-                clawt_agent_config_set_from_string(created, key, value);
+            /*
+             * A value the schema refuses is refused here too (VENTURE
+             * #227): it used to be dropped while the call reported
+             * success, leaving an agent other than the one asked for.
+             */
+            if (value != NULL &&
+                !clawt_agent_config_set_from_string(created, key, value)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "%s cannot be set to '%s'; nothing was created. "
+                            "clawtilla_agent_options says what it takes.",
+                            (const gchar *)key, (const gchar *)value);
+                clawt_config_remove_agent(self->config, agent_id);
+                return NULL;
+            }
         }
     }
 

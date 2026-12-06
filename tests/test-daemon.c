@@ -1975,6 +1975,34 @@ test_creating_an_agent_records_its_provider(void)
 }
 
 /*
+ * VENTURE #227: a value the schema refuses refuses the create.  An
+ * unparseable model.fallbacks used to be dropped while create_agent
+ * reported success; now the call fails, names the key, and leaves no
+ * agent in the config.
+ */
+static void
+test_a_refused_setting_creates_nothing(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GHashTable) fields = g_hash_table_new(g_str_hash, g_str_equal);
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    g_hash_table_insert(fields, (gpointer)"model.fallbacks",
+                        (gpointer)"::: not a fallback");
+    g_assert_null(clawt_daemon_create_agent(fixture.daemon, "scribe", fields,
+                                            NULL, NULL, &error));
+    g_assert_nonnull(error);
+    g_assert_nonnull(strstr(error->message, "model.fallbacks"));
+    g_assert_null(clawt_config_get_agent(
+        clawt_daemon_get_config(fixture.daemon), "scribe"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Creating an agent must not disturb the ones already running.
  *
  * agent.create used to rebuild the whole fleet, destroying every other
@@ -15269,6 +15297,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/daemon/create-leaves-others-alone",
                     test_creating_an_agent_leaves_the_others_alone);
+    g_test_add_func("/daemon/a-refused-setting-creates-nothing",
+                    test_a_refused_setting_creates_nothing);
     g_test_add_func("/daemon/reload-reaches-the-fleet",
                     test_reload_reaches_the_fleet);
     g_test_add_func("/daemon/state-dir-cannot-be-mounted",

@@ -902,7 +902,9 @@ static const ClawtParamInfo create_agent_params[] = {
       "not there produces an agent that refuses to provision.", FALSE },
     { "settings",    "string",
       "Anything else, as key=value lines using the configuration keys "
-      "clawtilla_agent_options lists. One per line.", FALSE },
+      "clawtilla_agent_options lists. One per line. A list key takes "
+      "comma-separated values, or the same key on several lines; any "
+      "other key given twice is refused.", FALSE },
     { "start",       "boolean",
       "Start it once it exists. Defaults to true, which is what builds "
       "its container or VM -- an agent that is never started has no "
@@ -7551,7 +7553,8 @@ tool_agent_options(ClawtMcpTools *self)
     }
 
     g_string_append(out,
-        "\nKeys you may pass in `settings`, as key=value lines:\n");
+        "\nKeys you may pass in `settings`, as key=value lines (a list "
+        "key takes comma-separated values or repeated lines):\n");
 
     {
         gsize n_entries = 0;
@@ -7848,6 +7851,9 @@ tool_create_agent(ClawtMcpTools *self,
      */
     if (settings_text != NULL && *settings_text != '\0') {
         g_auto(GStrv) lines = g_strsplit(settings_text, "\n", -1);
+        g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+                                                           g_str_equal,
+                                                           g_free, NULL);
         gsize line;
 
         for (line = 0; lines[line] != NULL; line++) {
@@ -7882,6 +7888,41 @@ tool_create_agent(ClawtMcpTools *self,
                                 "agent and configure another.");
             }
 
+            /*
+             * A key on two lines (VENTURE #227).  The second used to
+             * replace the first in silence, so allow_paths=/a then
+             * allow_paths=/b made an agent allowed /b alone.  A list key
+             * collects them; any other key named twice is a mistake the
+             * caller should hear about rather than a coin toss.
+             */
+            if (g_hash_table_contains(seen, trimmed)) {
+                g_autofree gchar *schema_key = g_strconcat("agents.", trimmed,
+                                                           NULL);
+                const ClawtSchemaEntry *entry =
+                    clawt_config_schema_lookup(schema_key);
+
+                if (entry == NULL || entry->type != CLAWT_SCHEMA_STRING_LIST) {
+                    *is_error = TRUE;
+                    return g_strdup_printf(
+                        "settings name %s twice. Only a list key may repeat; "
+                        "give this one once. Nothing was created.", trimmed);
+                }
+
+                {
+                    const gchar *before = g_hash_table_lookup(settings,
+                                                              trimmed);
+                    g_autofree gchar *value = g_strdup(g_strstrip(equals + 1));
+
+                    g_hash_table_insert(settings, g_strdup(trimmed),
+                        g_strconcat(before != NULL ? before : "",
+                                    before != NULL && *before != '\0'
+                                        ? "," : "",
+                                    value, NULL));
+                }
+                continue;
+            }
+
+            g_hash_table_add(seen, g_strdup(trimmed));
             g_hash_table_insert(settings, g_strdup(trimmed),
                                 g_strdup(g_strstrip(equals + 1)));
         }
