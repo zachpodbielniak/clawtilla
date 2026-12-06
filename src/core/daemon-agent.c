@@ -271,6 +271,64 @@ renumber_fleet(ClawtDaemon  *self,
     return clawt_config_save(self->config, error);
 }
 
+/*
+ * The program a codex-cli agent runs (VENTURE #226).  ai-glib looks
+ * `codex` up on the agent's PATH, which is the daemon's, not the login
+ * shell's, so a codex in ~/.local/bin or under npm's prefix was missed
+ * and the agent failed its first turn.  A configured runtime.cli_path
+ * must be an absolute executable; an agent's env: CODEX_PATH is the
+ * operator's own answer; otherwise codex is looked up now
+ * (clawt_find_cli()) and stored, or the agent is refused, naming it.
+ */
+gboolean
+clawt_daemon_agent_resolve_cli(ClawtDaemon      *self,
+                               ClawtAgentConfig *config,
+                               GError          **error)
+{
+    const gchar *provider;
+    const gchar *configured;
+    g_autoptr(GHashTable) env = NULL;
+    g_autofree gchar *found = NULL;
+
+    (void)self;
+
+    provider = clawt_agent_config_get_string(config, "model.provider");
+    configured = clawt_agent_config_get_string(config, "runtime.cli_path");
+
+    if (configured != NULL && *configured != '\0') {
+        if (!g_path_is_absolute(configured) ||
+            !g_file_test(configured, G_FILE_TEST_IS_EXECUTABLE) ||
+            g_file_test(configured, G_FILE_TEST_IS_DIR)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "runtime.cli_path %s is not an executable file, "
+                        "given as an absolute path", configured);
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    if (g_strcmp0(provider, "codex-cli") != 0)
+        return TRUE;
+
+    env = clawt_agent_config_get_env(config);
+    if (env != NULL && g_hash_table_contains(env, "CODEX_PATH"))
+        return TRUE;
+
+    found = clawt_find_cli("codex");
+    if (found == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "a codex-cli agent runs the codex program, and codex is "
+                    "not on the daemon's PATH, in ~/.local/bin, "
+                    "~/.npm-global/bin, ~/.local/share/npm/bin or "
+                    "/usr/local/bin. Install it, or set runtime.cli_path "
+                    "to where it is");
+        return FALSE;
+    }
+
+    clawt_agent_config_set_from_string(config, "runtime.cli_path", found);
+    return TRUE;
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -2160,6 +2218,15 @@ clawt_daemon_handle_agent(
                 return clawt_ipc_error_new(request,
                                            CLAWT_ERROR_CONFIG_INVALID,
                                            render_error->message);
+            }
+
+            /* The program it would run must be there (VENTURE #226). */
+            if ((g_strcmp0(key, "model.provider") == 0 ||
+                 g_strcmp0(key, "runtime.cli_path") == 0) &&
+                !clawt_daemon_agent_resolve_cli(self, config, &error)) {
+                clawt_agent_config_rollback_change(config);
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
             }
 
             /*

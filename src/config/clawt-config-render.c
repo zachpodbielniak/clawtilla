@@ -983,8 +983,63 @@ render_webhook_channel(GString *out, ClawtIntegrationBinding *binding)
  * a long conversation drifts away from anything said once at the start.
  * This is the rule that has to hold on turn 200.
  */
+static gchar *render_computer_directive_any(ClawtAgentConfig *for_agent);
+
+/*
+ * The directive, said right for a codex-cli agent (VENTURE #226).
+ * libreclaw starts codex with --sandbox workspace-write, so its own
+ * shell and file tools write the workspace and nothing else; a directive
+ * telling it they "run on the host" promised reach it does not have, and
+ * it spent turns finding out why a write to a mount failed.  Every other
+ * provider's text is unchanged.
+ */
 static gchar *
 render_computer_directive(ClawtAgentConfig *for_agent)
+{
+    static const gchar *const rewrites[][2] = {
+        { "Your own bash, read and write tools run on the host, outside it, "
+          "which is not where your work belongs.",
+          "Your own shell and file tools run on the host inside codex's "
+          "workspace-write sandbox -- your workspace is writable, "
+          "everything else read-only -- which is not where your work "
+          "belongs." },
+        { "your own bash, read and write tools run outside that check.",
+          "your own shell and file tools run inside codex's workspace-write "
+          "sandbox instead: your workspace is writable, everything else is "
+          "read-only." },
+        { "Your own bash, read and write tools run on the machine clawtilla "
+          "is on",
+          "Your own shell and file tools run, inside codex's workspace-write "
+          "sandbox (your workspace writable, everything else read-only), on "
+          "the machine clawtilla is on" },
+    };
+    gchar *text = render_computer_directive_any(for_agent);
+    gsize i;
+
+    if (text == NULL ||
+        g_strcmp0(clawt_agent_config_get_string(for_agent, "model.provider"),
+                  "codex-cli") != 0)
+        return text;
+
+    for (i = 0; i < G_N_ELEMENTS(rewrites); i++) {
+        gchar *hit = strstr(text, rewrites[i][0]);
+
+        if (hit != NULL) {
+            g_autoptr(GString) out = g_string_new_len(text,
+                                                      (gssize)(hit - text));
+
+            g_string_append(out, rewrites[i][1]);
+            g_string_append(out, hit + strlen(rewrites[i][0]));
+            g_free(text);
+            text = g_string_free(g_steal_pointer(&out), FALSE);
+        }
+    }
+
+    return text;
+}
+
+static gchar *
+render_computer_directive_any(ClawtAgentConfig *for_agent)
 {
     ClawtComputerType type =
         (ClawtComputerType)clawt_agent_config_get_enum(for_agent,

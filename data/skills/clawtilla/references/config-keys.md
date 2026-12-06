@@ -655,6 +655,7 @@ see security.md).
 | `agents.runtime.confine_paths` | list of strings |  |  | More paths to bind read-only into a confined agent's sandbox. |
 | `agents.runtime.network` | enum | `open` |  | Where this agent's own process may connect: open, gated or none. |
 | `agents.runtime.autostart` | boolean |  |  | Start with the daemon. |
+| `agents.runtime.cli_path` | string |  |  | The AI CLI this agent runs, as an absolute path. |
 | `agents.runtime.restart` | enum |  |  | never, on-failure or always. |
 | `agents.runtime.backoff_seconds` | integer | `5` |  | Base delay before a restart, doubling on each consecutive failure. |
 | `agents.runtime.max_restarts` | integer | `10` |  | Consecutive failures before the agent is left in error rather than restarted again. |

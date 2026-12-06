@@ -312,6 +312,39 @@ gboolean clawt_check_socket_path(const gchar *path, GError **error);
 GStrv clawt_build_child_environment(GHashTable *extra);
 
 /**
+ * clawt_cli_path_variable:
+ * @provider: (nullable): an agent's `model.provider`
+ *
+ * Returns: (nullable): the environment variable the provider reads its
+ *   program's path from (CODEX_PATH for codex-cli, ...), or %NULL for a
+ *   provider that has none (VENTURE #226)
+ */
+const gchar *clawt_cli_path_variable(const gchar *provider);
+
+/**
+ * clawt_find_cli:
+ * @name: a program name, `codex`
+ *
+ * Looks @name up the way a person's shell would find a CLI they
+ * installed: the process's PATH, then ~/.local/bin, ~/.npm-global/bin,
+ * ~/.local/share/npm/bin and /usr/local/bin -- or, when set,
+ * clawt_set_cli_search_dirs()'s list instead of all of those.
+ *
+ * Returns: (transfer full) (nullable): the absolute path of an
+ *   executable, or %NULL
+ */
+gchar *clawt_find_cli(const gchar *name);
+
+/**
+ * clawt_set_cli_search_dirs:
+ * @dirs: (nullable) (array zero-terminated=1): where clawt_find_cli()
+ *   looks, replacing its default list; %NULL for the default
+ *
+ * For tests.
+ */
+void clawt_set_cli_search_dirs(const gchar * const *dirs);
+
+/**
  * clawt_set_own_bindir:
  * @bindir: (nullable): the directory clawtilla's programs are in, or
  *   %NULL to forget it

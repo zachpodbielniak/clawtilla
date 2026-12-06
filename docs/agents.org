@@ -415,7 +415,7 @@ knows exactly eight:
 | ~opencode~     | the OpenCode CLI, which routes to xAI, Google, OpenAI and others itself |
 | ~antigravity~  | Google's ~agy~ CLI in print mode; alias ~agy~, ~AGY_PATH~ overrides the binary |
 | ~cursor~       | Cursor's ~cursor-agent~ CLI in print mode; alias ~cursor-agent~, ~CURSOR_AGENT_PATH~ overrides |
-| ~codex-cli~    | OpenAI's ~codex exec~; alias ~codex~ |
+| ~codex-cli~    | OpenAI's ~codex exec~; alias ~codex~; ~CODEX_PATH~ overrides the binary |
 | ~acp~          | any Agent Client Protocol agent over stdio, started from ~model.command~; aliases ~acp-agent~, ~acp_agent~ (libreclaw 0.30.0) |
 
 Anything else *is* an error (libreclaw 0.30.0).  ~lc_provider_type_normalize()~
@@ -445,6 +445,10 @@ To reach OpenAI or Gemini from an agent, use ~opencode~, ~cursor~ or
 The HTTP providers are offered for *designing* an agent, where ai-glib
 drives them directly -- see below.
 
+
+*Where the CLI is* (since 0.83.3, VENTURE #226).  A provider finds its program on the agent's =PATH=, which is the daemon's, not your login shell's -- so a =codex= installed in =~/.local/bin= or under npm's prefix was missed and the agent failed its first turn with "CLI executable 'codex' not found in PATH".  =agents.runtime.cli_path= names the program outright and is handed to the provider in the variable it reads (=CODEX_PATH=, =CLAUDE_CODE_PATH=, =GROK_PATH=, =OPENCODE_PATH=, =AGY_PATH=, =CURSOR_AGENT_PATH=) unless the agent's ~env:~ names that variable itself; set by hand it must be an absolute path to an executable.  A =codex-cli= agent created, or switched to =codex-cli= with ~agent set~, without one has =codex= looked up then -- the daemon's =PATH=, then =~/.local/bin=, =~/.npm-global/bin=, =~/.local/share/npm/bin= and =/usr/local/bin= -- and the path stored; when it cannot be found the agent is refused, naming =codex=.
+
+*What a codex agent is told.*  libreclaw starts codex with =--sandbox workspace-write=, so codex's own shell and file tools write the agent's workspace and nothing else.  The computer directive every turn carries says that for a =codex-cli= agent -- "inside codex's workspace-write sandbox: your workspace is writable, everything else read-only" -- instead of the "your own bash, read and write tools run on the host" every other provider is told, which promised codex reach it does not have.  The clawtilla tools, =clawtilla_computer_exec= among them, are offered as to any agent.  Tested by =tests/test-cli-path.c=.
 **** Any ACP agent (~acp~)
 
 ~acp~ (libreclaw 0.30.0, over ai-glib v0.12.0's ~AiAcpClient~) makes any

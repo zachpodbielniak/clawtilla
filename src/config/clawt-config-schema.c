@@ -4830,6 +4830,21 @@ static const ClawtSchemaEntry schema[] = {
   NULL, NULL,
   "Start with the daemon. Defaults to defaults.autostart.", "0.1.0" },
 
+{ "agents.runtime.cli_path", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+  NULL, NULL,
+  "The AI CLI this agent runs, as an absolute path.\n"
+  "\n"
+  "A CLI provider finds its program on the agent's PATH, which is the\n"
+  "daemon's -- not your login shell's -- so a codex or grok installed in\n"
+  "~/.local/bin or under npm's prefix is missed and the agent fails its\n"
+  "first turn. Set, it is handed to the provider the way it reads it\n"
+  "(CODEX_PATH, CLAUDE_CODE_PATH, GROK_PATH, OPENCODE_PATH, AGY_PATH,\n"
+  "CURSOR_AGENT_PATH), unless the agent's env: names that variable\n"
+  "itself. A codex-cli agent created or switched to codex-cli without it\n"
+  "has it looked up then -- PATH, then ~/.local/bin, ~/.npm-global/bin,\n"
+  "~/.local/share/npm/bin and /usr/local/bin -- and stored, and is refused\n"
+  "when codex cannot be found.", "0.83.3" },
+
 { "agents.runtime.restart", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   NULL, clawt_restart_policy_get_type,
   "never, on-failure or always. Defaults to defaults.restart.", "0.1.0" },

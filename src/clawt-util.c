@@ -432,6 +432,87 @@ clawt_timeout_add_seconds_full(guint          interval,
     return source;
 }
 
+const gchar *
+clawt_cli_path_variable(const gchar *provider)
+{
+    static const struct {
+        const gchar *provider;
+        const gchar *variable;
+    } table[] = {
+        { "codex-cli",   "CODEX_PATH" },
+        { "claude-code", "CLAUDE_CODE_PATH" },
+        { "claude-tmux", "CLAUDE_CODE_PATH" },
+        { "grok-build",  "GROK_PATH" },
+        { "opencode",    "OPENCODE_PATH" },
+        { "antigravity", "AGY_PATH" },
+        { "cursor",      "CURSOR_AGENT_PATH" },
+    };
+    gsize i;
+
+    for (i = 0; provider != NULL && i < G_N_ELEMENTS(table); i++)
+        if (g_strcmp0(table[i].provider, provider) == 0)
+            return table[i].variable;
+
+    return NULL;
+}
+
+static GStrv cli_search_dirs = NULL;
+
+void
+clawt_set_cli_search_dirs(const gchar * const *dirs)
+{
+    g_clear_pointer(&cli_search_dirs, g_strfreev);
+    if (dirs != NULL)
+        cli_search_dirs = g_strdupv((gchar **)dirs);
+}
+
+/* @dir/@name when it is an executable file. */
+static gchar *
+cli_in(const gchar *dir, const gchar *name)
+{
+    g_autofree gchar *candidate = g_build_filename(dir, name, NULL);
+
+    if (g_file_test(candidate, G_FILE_TEST_IS_EXECUTABLE) &&
+        !g_file_test(candidate, G_FILE_TEST_IS_DIR))
+        return g_steal_pointer(&candidate);
+
+    return NULL;
+}
+
+gchar *
+clawt_find_cli(const gchar *name)
+{
+    const gchar *home = g_get_home_dir();
+    g_autofree gchar *local = g_build_filename(home, ".local", "bin", NULL);
+    g_autofree gchar *npm_global = g_build_filename(home, ".npm-global",
+                                                    "bin", NULL);
+    g_autofree gchar *npm_xdg = g_build_filename(home, ".local", "share",
+                                                 "npm", "bin", NULL);
+    const gchar *defaults[] = { local, npm_global, npm_xdg, "/usr/local/bin",
+                                NULL };
+    gchar *found;
+    guint i;
+
+    g_return_val_if_fail(name != NULL, NULL);
+
+    if (cli_search_dirs != NULL) {
+        for (i = 0; cli_search_dirs[i] != NULL; i++)
+            if ((found = cli_in(cli_search_dirs[i], name)) != NULL)
+                return found;
+        return NULL;
+    }
+
+    found = g_find_program_in_path(name);
+    if (found != NULL)
+        return found;
+
+    for (i = 0; defaults[i] != NULL; i++)
+        if ((found = cli_in(defaults[i], name)) != NULL)
+            return found;
+
+    return NULL;
+}
+
 /* This installation's bin directory, and its clawtilla (VENTURE #220). */
 static gchar *own_bindir = NULL;
 static gchar *own_cli = NULL;

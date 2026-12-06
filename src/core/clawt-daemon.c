@@ -5825,6 +5825,22 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
                                 g_strdup(clawt_agent_config_get_id(config)));
 
             /*
+             * The CLI's own path (VENTURE #226), in the variable its
+             * provider reads, unless env: names that variable itself.
+             */
+            {
+                const gchar *variable = clawt_cli_path_variable(
+                    clawt_agent_config_get_string(config, "model.provider"));
+                const gchar *cli = clawt_agent_config_get_string(
+                    config, "runtime.cli_path");
+
+                if (variable != NULL && cli != NULL && *cli != '\0' &&
+                    !g_hash_table_contains(env, variable))
+                    g_hash_table_insert(env, g_strdup(variable),
+                                        g_strdup(cli));
+            }
+
+            /*
              * The agent's resolved credentials go in alongside its own
              * `env:` block: an API key that never reaches the child is an
              * agent that cannot talk to its provider.
@@ -8218,6 +8234,12 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
                                                clawt_face_shape_name(shape));
         if (fields == NULL || !g_hash_table_contains(fields, "color"))
             clawt_agent_config_set_from_string(created, "color", color);
+    }
+
+    /* A CLI it can find, or no agent (VENTURE #226). */
+    if (!clawt_daemon_agent_resolve_cli(self, created, error)) {
+        clawt_config_remove_agent(self->config, agent_id);
+        return NULL;
     }
 
     /*

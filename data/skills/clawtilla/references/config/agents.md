@@ -832,6 +832,25 @@ at the agent's next start.
 
 Start with the daemon. Defaults to defaults.autostart.
 
+### `agents.runtime.cli_path`
+
+- Type: string
+- Default: unset
+- Since: 0.83.3
+
+The AI CLI this agent runs, as an absolute path.
+
+A CLI provider finds its program on the agent's PATH, which is the
+daemon's -- not your login shell's -- so a codex or grok installed in
+~/.local/bin or under npm's prefix is missed and the agent fails its
+first turn. Set, it is handed to the provider the way it reads it
+(CODEX_PATH, CLAUDE_CODE_PATH, GROK_PATH, OPENCODE_PATH, AGY_PATH,
+CURSOR_AGENT_PATH), unless the agent's env: names that variable
+itself. A codex-cli agent created or switched to codex-cli without it
+has it looked up then -- PATH, then ~/.local/bin, ~/.npm-global/bin,
+~/.local/share/npm/bin and /usr/local/bin -- and stored, and is refused
+when codex cannot be found.
+
 ### `agents.runtime.restart`
 
 - Type: enum

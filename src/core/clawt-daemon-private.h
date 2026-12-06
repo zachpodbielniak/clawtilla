@@ -2663,6 +2663,15 @@ void clawt_daemon_tasks_sweep_checkouts(ClawtDaemon *self, gint64 now);
 guint clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now);
 
 /*
+ * clawt_daemon_agent_resolve_cli:
+ * A codex-cli agent's program: a set runtime.cli_path checked, else
+ * looked up and stored, else refused naming codex (VENTURE #226).
+ */
+gboolean clawt_daemon_agent_resolve_cli(ClawtDaemon      *self,
+                                        ClawtAgentConfig *config,
+                                        GError          **error);
+
+/*
  * clawt_daemon_note_reply_failure:
  * Records that the turn behind @agent_id's next answer in @room_id failed
  * (a chat.message_out with `failed`, VENTURE #229); the answer, when it
