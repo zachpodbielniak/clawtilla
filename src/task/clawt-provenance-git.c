@@ -194,14 +194,104 @@ typedef struct {
  */
 typedef gchar EmptyTree;
 
+/*
+ * The daemon's state directory, for empty_tree_parent() when the session
+ * has no XDG_RUNTIME_DIR.  Set once at start-up, read from the workers
+ * that answer questions, hence the lock.
+ */
+G_LOCK_DEFINE_STATIC(empty_tree_state);
+static gchar *empty_tree_state_dir = NULL;
+
+void
+clawt_provenance_set_state_dir(const gchar *state_dir)
+{
+	G_LOCK(empty_tree_state);
+	g_free(empty_tree_state_dir);
+	empty_tree_state_dir = state_dir != NULL
+		? clawt_expand_path(state_dir) : NULL;
+	G_UNLOCK(empty_tree_state);
+}
+
+/*
+ * Where the empty work trees are made (#149 round 4): a 0700 directory of
+ * the daemon's own, never the shared temporary directory.  In /tmp any
+ * process running as the daemon's user -- an agent's tool, which may write
+ * /tmp -- could remove the tree (it is the owner; the sticky bit does not
+ * stop it) and put a symlink to a directory under the roots in its place,
+ * so git -C and GIT_WORK_TREE would follow it and read that directory's
+ * .mailmap.  Under $XDG_RUNTIME_DIR/clawtilla/why, or <state_dir>/why
+ * when the session has no runtime directory, nothing confined can write.
+ *
+ * XDG_RUNTIME_DIR is read directly rather than through
+ * g_get_user_runtime_dir(), which falls back to the cache directory when
+ * it is unset; and it is read on every call, so a test may change it.
+ */
+static gchar *
+empty_tree_parent(GError **error)
+{
+	const gchar *runtime = g_getenv("XDG_RUNTIME_DIR");
+	g_autofree gchar *dir = NULL;
+	struct stat st;
+
+	/* The session's runtime directory, then the daemon's state. */
+	if (runtime != NULL && g_path_is_absolute(runtime)) {
+		dir = g_build_filename(runtime, "clawtilla", "why", NULL);
+	} else {
+		G_LOCK(empty_tree_state);
+		if (empty_tree_state_dir != NULL)
+			dir = g_build_filename(empty_tree_state_dir, "why", NULL);
+		G_UNLOCK(empty_tree_state);
+		if (dir == NULL)
+			dir = g_build_filename(g_get_user_state_dir(), "clawtilla",
+			                       "why", NULL);
+	}
+
+	/*
+	 * Made 0700 (clawt_ensure_dir() sets the mode past the umask), then
+	 * checked to be a real directory of this user's: a symlink or
+	 * somebody else's directory is refused, not followed.
+	 */
+	if (!clawt_ensure_dir(dir, 0700, error))
+		return NULL;
+	if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != getuid() || (st.st_mode & 0077) != 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		            "%s is not a private directory of this user's, so no "
+		            "work tree is made there", dir);
+		return NULL;
+	}
+
+	return g_steal_pointer(&dir);
+}
+
+gchar *
+clawt_provenance_empty_tree_parent(GError **error)
+{
+	return empty_tree_parent(error);
+}
+
 static EmptyTree *
 empty_tree_new(GError **error)
 {
+	g_autofree gchar *parent = NULL;
 	gchar *path;
 
-	path = g_dir_make_tmp("clawtilla-why-XXXXXX", error);
+	parent = empty_tree_parent(error);
+	if (parent == NULL)
+		return NULL;
 
-	if (path != NULL && g_chmod(path, 0500) != 0) {
+	path = g_build_filename(parent, "clawtilla-why-XXXXXX", NULL);
+	if (g_mkdtemp_full(path, 0700) == NULL) {
+		gint saved = errno;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "cannot make a work tree in %s: %s", parent,
+		            g_strerror(saved));
+		g_free(path);
+		return NULL;
+	}
+
+	if (g_chmod(path, 0500) != 0) {
 		gint saved = errno;
 
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,

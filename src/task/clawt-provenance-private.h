@@ -46,6 +46,19 @@ void clawt_provenance_set_git_timeout(guint seconds);
  */
 void clawt_provenance_set_confine(gboolean confine);
 
+/*
+ * clawt_provenance_empty_tree_parent:
+ * @error: (nullable): where a directory that cannot be made, or is not a
+ *   private one of this user's, is said
+ *
+ * The directory a question's empty work tree is made in now, made 0700 if
+ * it is not there (#149 round 4), for the test that it is not the
+ * temporary directory.
+ *
+ * Returns: (transfer full) (nullable): its path
+ */
+gchar *clawt_provenance_empty_tree_parent(GError **error);
+
 /* Says the door above exists, for a test built against older trees. */
 #define CLAWT_PROVENANCE_HAS_CONFINE 1
 

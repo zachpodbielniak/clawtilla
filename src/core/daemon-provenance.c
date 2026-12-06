@@ -2030,6 +2030,9 @@ clawt_daemon_provenance_setup(ClawtDaemon *self)
     if (self->state_dir == NULL || self->provenance != NULL)
         return;
 
+    /* Where `why` makes its empty work trees without XDG_RUNTIME_DIR. */
+    clawt_provenance_set_state_dir(self->state_dir);
+
     path = g_build_filename(self->state_dir, PROVENANCE_DATABASE_NAME, NULL);
     self->provenance = clawt_provenance_new(path, &error);
 
