@@ -2326,8 +2326,13 @@ test_work_tree_not_in_tmp(void)
 	g_autofree gchar *tmp_prefix = g_strconcat(g_get_tmp_dir(),
 	                                           G_DIR_SEPARATOR_S, NULL);
 	g_autofree gchar *parent = NULL;
+	g_autofree gchar *user_why = NULL;
+	g_autofree gchar *user_clawtilla = NULL;
+	g_autofree gchar *parent_dir = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) answer = NULL;
+	gboolean had_why;
+	gboolean had_clawtilla;
 
 	/* The session's runtime directory: a blame makes its tree there. */
 	g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
@@ -2356,16 +2361,48 @@ test_work_tree_not_in_tmp(void)
 	g_assert_cmpstr(parent, ==, state_why);
 	g_clear_pointer(&parent, g_free);
 
-	/* As this process was started: still not the temporary directory. */
+	/*
+	 * Neither: the user's state directory.  Removed again if this made
+	 * it, so a test run leaves nothing behind in the home directory.
+	 */
+	clawt_provenance_set_state_dir(NULL);
+	user_why = g_build_filename(g_get_user_state_dir(), "clawtilla", "why",
+	                            NULL);
+	user_clawtilla = g_path_get_dirname(user_why);
+	had_why = g_file_test(user_why, G_FILE_TEST_EXISTS);
+	had_clawtilla = g_file_test(user_clawtilla, G_FILE_TEST_EXISTS);
+	parent = clawt_provenance_empty_tree_parent(&error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(parent, ==, user_why);
+	g_clear_pointer(&parent, g_free);
+	if (!had_why)
+		g_assert_cmpint(g_rmdir(user_why), ==, 0);
+	if (!had_clawtilla)
+		(void)g_rmdir(user_clawtilla);
+
+	/*
+	 * As this process was started: never the temporary directory itself,
+	 * where d0eda983 made each tree.  (Under `make test` HOME, and so the
+	 * state directory, is inside TMPDIR: only the runtime directory case
+	 * can say "not under it", and it does when XDG_RUNTIME_DIR is set.)
+	 */
 	if (saved != NULL)
 		g_setenv("XDG_RUNTIME_DIR", saved, TRUE);
-	clawt_provenance_set_state_dir(NULL);
 	parent = clawt_provenance_empty_tree_parent(&error);
 	g_assert_no_error(error);
 	g_assert_nonnull(parent);
 	g_test_message("work trees are made in %s", parent);
-	g_assert_false(g_str_has_prefix(parent, tmp_prefix));
 	g_assert_cmpstr(parent, !=, g_get_tmp_dir());
+	parent_dir = g_path_get_dirname(parent);
+	g_assert_cmpstr(parent_dir, !=, g_get_tmp_dir());
+	if (saved != NULL && g_path_is_absolute(saved) &&
+	    !g_str_has_prefix(saved, tmp_prefix))
+		g_assert_false(g_str_has_prefix(parent, tmp_prefix));
+	if (!had_why && g_strcmp0(parent, user_why) == 0) {
+		g_assert_cmpint(g_rmdir(user_why), ==, 0);
+		if (!had_clawtilla)
+			(void)g_rmdir(user_clawtilla);
+	}
 
 	clawt_test_remove_tree(root);
 }
