@@ -748,7 +748,14 @@ clawt_agent_confine_prepare_connector_secrets(ClawtAgentConfig  *config,
 
 /* ── The box ─────────────────────────────────────────────────────── */
 
-/* A path as the host has it: symlinks resolved where it exists. */
+/*
+ * A path as the host has it: "~", $HOME and the $XDG_* variables
+ * expanded the way a mount's source is (clawt_expand_path(), which is
+ * what clawt_mount_resolved_source() mounts), then symlinks resolved
+ * where it exists.  Expanding only a leading "~" let `source: $HOME`
+ * pass the login check as a literal relative path and be copied into a
+ * rehearsal (security review of #148, round 3).
+ */
 static gchar *
 confine_canonical(const gchar *path)
 {
@@ -758,9 +765,9 @@ confine_canonical(const gchar *path)
     if (path == NULL)
         return NULL;
 
-    expanded = (path[0] == '~')
-        ? g_build_filename(g_get_home_dir(), path + 1, NULL)
-        : g_strdup(path);
+    expanded = clawt_expand_path(path);
+    if (expanded == NULL)
+        return NULL;
 
     real = realpath(expanded, NULL);
     if (real != NULL) {

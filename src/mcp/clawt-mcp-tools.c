@@ -3476,6 +3476,20 @@ static const gchar *const WRITE_WORDS[] = {
 	"comment", "enable", "disable", "grant", "revoke", "lock", "unlock",
 	"share", "subscribe", "unsubscribe", "deploy", "kill", "open", "close",
 	"buy",
+	/*
+	 * Round 3 of the review of #148.  Words a write is spelled with
+	 * that were missing -- some are nouns as often as verbs (`order`,
+	 * `tag`, `label`, `schedule`), so `get_order` is now stubbed in a
+	 * rehearsal: a read wrongly stubbed costs the copy an answer, a
+	 * write wrongly run costs somebody a second order.  And the reads
+	 * that consume or mint: `get_next_job` takes the job off a queue,
+	 * `fetch_token` issues a credential.
+	 */
+	"ack", "book", "schedule", "order", "reserve", "forward", "resolve",
+	"reopen", "attach", "tag", "label", "follow", "vote", "accept",
+	"reject", "confirm", "clear", "flush", "install", "register",
+	"generate", "next", "token", "dequeue", "pop", "claim", "acquire",
+	"lease",
 	NULL
 };
 

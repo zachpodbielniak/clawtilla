@@ -496,7 +496,8 @@ gboolean clawt_sender_may_post_anywhere(const gchar *sender);
  * @id: (nullable): a candidate agent id
  *
  * Whether @id is a sender name the routing rules key on -- "user",
- * "clawtilla", "routine" or "trigger".  A well-formed id can still be
+ * "clawtilla", "routine", "trigger" or "rehearsal" (what a rehearsal's
+ * root task is delegated from, which every rehearsal check keys on).  A well-formed id can still be
  * one of these, and an agent that claimed one would inherit its
  * routing treatment wholesale: an agent called "clawtilla" would have
  * every message pass the loop guard unmeasured and close every

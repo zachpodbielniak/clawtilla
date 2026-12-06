@@ -898,11 +898,17 @@ clawt_agent_id_is_reserved(const gchar *id)
      * work sends as.  An agent claiming any of them would inherit that
      * treatment wholesale -- an agent called "clawtilla" whose every
      * message bypassed the loop guard is the sharpest of the four.
+     * "rehearsal" is what a rehearsal's root task is delegated from and
+     * reviewed by (daemon-rehearsal.c's REHEARSAL_SENDER): the fence,
+     * the incident desk, the mirror and the plugins all read a task
+     * whose origin is "rehearsal" as a rehearsal's, so a live agent of
+     * that name would have its work fenced and hidden (security review
+     * of #148, round 3).
      * Walked as a list here and nowhere else, so the next reserved
      * sender is added in one place.
      */
     static const gchar *reserved[] = {
-        "user", "clawtilla", "routine", "trigger", NULL
+        "user", "clawtilla", "routine", "trigger", "rehearsal", NULL
     };
     guint i;
 

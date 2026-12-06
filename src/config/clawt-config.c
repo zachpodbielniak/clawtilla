@@ -6024,10 +6024,14 @@ clawt_config_add_rehearsal_agent(ClawtConfig  *self,
     if (mounts != NULL && mounts->len > 0) {
         g_autoptr(YamlNode) list = yaml_node_new_sequence(NULL);
 
+        g_autoptr(GEnumClass) type_class = NULL;
+
         for (i = 0; i < mounts->len; i++) {
             ClawtMount *mount = g_ptr_array_index(mounts, i);
             g_autoptr(YamlNode) item = NULL;
             YamlMapping *one;
+            ClawtMountType type;
+            GEnumValue *type_value;
 
             /*
              * Not a mount that holds the CLI's login (fix-check of
@@ -6036,19 +6040,46 @@ clawt_config_add_rehearsal_agent(ClawtConfig  *self,
              * computer would show the live one -- the credential, the
              * history -- to clawtilla_computer_exec.
              */
-            if (clawt_agent_confine_path_holds_login(from,
+            type = clawt_mount_get_mount_type(mount);
+            if (type != CLAWT_MOUNT_VOLUME && type != CLAWT_MOUNT_TMPFS &&
+                clawt_agent_confine_path_holds_login(from,
                     clawt_mount_get_source(mount)))
                 continue;
 
             item = yaml_node_new_mapping(NULL);
             one = yaml_node_get_mapping(item);
 
+            /*
+             * The type, kept (security review of #148, round 3): without
+             * it a named volume read back as a bind of its name -- a
+             * relative host path -- and a tmpfs as a bind of nothing.
+             */
+            if (type == CLAWT_MOUNT_VOLUME || type == CLAWT_MOUNT_TMPFS) {
+                if (type_class == NULL)
+                    type_class = g_type_class_ref(clawt_mount_type_get_type());
+                type_value = g_enum_get_value(type_class, (gint)type);
+                if (type_value != NULL)
+                    yaml_mapping_set_string_member(one, "type",
+                                                   type_value->value_nick);
+            }
+            if (type == CLAWT_MOUNT_TMPFS &&
+                clawt_mount_get_size(mount) != NULL)
+                yaml_mapping_set_string_member(one, "size",
+                                               clawt_mount_get_size(mount));
+
             if (clawt_mount_get_source(mount) != NULL)
                 yaml_mapping_set_string_member(one, "source",
                                                clawt_mount_get_source(mount));
             yaml_mapping_set_string_member(one, "target",
                                            clawt_mount_get_target(mount));
-            yaml_mapping_set_string_member(one, "mode", "ro");
+            /*
+             * Read-only, except a tmpfs: it is the copy's own empty
+             * memory, shared with nobody, so it keeps the live mode.
+             */
+            yaml_mapping_set_string_member(one, "mode",
+                (type == CLAWT_MOUNT_TMPFS &&
+                 clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW)
+                    ? "rw" : "ro");
             yaml_sequence_add_element(yaml_node_get_sequence(list), item);
         }
 

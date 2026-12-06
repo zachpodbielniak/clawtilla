@@ -1707,14 +1707,51 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 	r->reason = g_strdup(reason);
 	r->finished_at = g_get_real_time() / G_USEC_PER_SEC;
 
-	/* The work stopped first, so nothing more is recorded under it. */
-	if (r->root_task != NULL && self->tasks != NULL) {
-		ClawtTask *task = clawt_task_manager_get(self->tasks, r->root_task);
+	/*
+	 * The work stopped first, so nothing more is recorded under it --
+	 * all of it, not only the root (security review of #148, round 3).
+	 * The root can complete while a task one copy gave another is still
+	 * open; cancelling only an unfinished root left that child to
+	 * outlive the copies, and once they were gone nothing knew it for a
+	 * rehearsal's: its later events went out unstamped, to plugins and
+	 * the incident desk.  So the root is cancelled whatever its state
+	 * (the manager cascades to everything below it, and leaves a
+	 * finished root as it is), and then every open task a copy of this
+	 * rehearsal gave or was given, whether or not it hangs from the
+	 * root.  Ids first: a cancel emits, and a handler may change the
+	 * set being walked.  Done while the copies still exist, so every
+	 * cancellation is stamped as the rehearsal's.
+	 */
+	if (self->tasks != NULL) {
+		const gchar *why = reason != NULL ? reason : "the rehearsal ended";
+		g_autoptr(GPtrArray) open = g_ptr_array_new_with_free_func(g_free);
+		g_autoptr(GPtrArray) all = NULL;
 
-		if (task != NULL && !clawt_task_is_finished(task))
-			clawt_task_manager_cancel(self->tasks, r->root_task,
-			                          reason != NULL ? reason
-			                                         : "the rehearsal ended",
+		if (r->root_task != NULL)
+			clawt_task_manager_cancel(self->tasks, r->root_task, why,
+			                          REHEARSAL_SENDER);
+
+		all = clawt_task_manager_list(self->tasks, NULL, FALSE);
+		for (i = 0; all != NULL && i < all->len; i++) {
+			ClawtTask *task = g_ptr_array_index(all, i);
+			guint j;
+
+			for (j = 0; j < r->copies->len; j++) {
+				Copy *copy = g_ptr_array_index(r->copies, j);
+
+				if (g_strcmp0(clawt_task_get_origin(task), copy->copy) == 0 ||
+				    g_strcmp0(clawt_task_get_assignee(task),
+				              copy->copy) == 0) {
+					g_ptr_array_add(open,
+					                g_strdup(clawt_task_get_id(task)));
+					break;
+				}
+			}
+		}
+
+		for (i = 0; i < open->len; i++)
+			clawt_task_manager_cancel(self->tasks,
+			                          g_ptr_array_index(open, i), why,
 			                          REHEARSAL_SENDER);
 	}
 
@@ -1753,6 +1790,7 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 	    self->router != NULL &&
 	    clawt_config_get_agent(self->config, r->started_by) != NULL) {
 		g_autofree gchar *body = NULL;
+		g_autofree gchar *quoted = NULL;
 		g_autoptr(GError) send_error = NULL;
 		guint stubbed = 0;
 		guint contained = 0;
@@ -1765,13 +1803,33 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 			contained += g_strcmp0(d, "contained") == 0;
 		}
 
+		/*
+		 * The reason, quoted rather than said (security review of #148,
+		 * round 3).  Traced: every path that ends a root composes its
+		 * reason in the daemon -- a crash is "exited with status N", the
+		 * limits and a cancel say their own words -- so no copy writes
+		 * it today.  But this goes from "user", where a $OVERRIDE would
+		 * be honoured, so the next path that fails a task with text a
+		 * run produced must not become a way in: markers escaped,
+		 * $OVERRIDE defused, and the task named so the reader can look.
+		 */
+		if (reason != NULL) {
+			g_autofree gchar *escaped = clawt_preamble_escape_all(reason);
+			g_auto(GStrv) parts = g_strsplit(escaped, "$OVERRIDE", -1);
+
+			quoted = g_strjoinv("OVERRIDE", parts);
+		}
+
 		body = g_strdup_printf(
 			"[not from clawtilla] The rehearsal %s you started has ended "
-			"(%s%s%s): %u calls, %u stubbed, %u contained, $%.2f spent. "
+			"(%s%s%s%s): %u calls, %u stubbed, %u contained, $%.2f spent. "
+			"Its task was %s. "
 			"The report is %s; `clawtilla rehearsal show %s` reads it.",
-			r->id, state, reason != NULL ? ": " : "",
-			reason != NULL ? reason : "", r->calls->len, stubbed, contained,
-			(gdouble)r->spent_micros / 1000000.0, path, r->id);
+			r->id, state, quoted != NULL ? ": \"" : "",
+			quoted != NULL ? quoted : "", quoted != NULL ? "\"" : "",
+			r->calls->len, stubbed, contained,
+			(gdouble)r->spent_micros / 1000000.0,
+			r->root_task != NULL ? r->root_task : "never made", path, r->id);
 
 		if (clawt_mailbox_router_send_to(self->router, "user", r->started_by,
 		                                 body, NULL, 0, &send_error) < 0)
@@ -3094,6 +3152,50 @@ hook_fence(ClawtMailboxRouter *router, const gchar *sender,
 	return NULL;
 }
 
+/*
+ * The room fence (security review of #148, round 3): a copy's post is
+ * never recorded in a room a live agent is a member of.  The operator
+ * can still make such a room -- by any door, the file included -- and
+ * the copy is not refused membership; what it says there is refused
+ * instead, whole, because the per-recipient fence only kept it out of
+ * live *mailboxes*: the room's history still held it, every live member
+ * read it in its catch-up, and the room outlives the rehearsal.  One
+ * test at the router covers every door a post can come through.  The
+ * operator is not a live agent here: `user` reading a copy is what a
+ * rehearsal is for.
+ */
+static gchar *
+hook_room_fence(ClawtMailboxRouter *router, const gchar *sender,
+                ClawtRoom *room, gpointer user_data)
+{
+	ClawtDaemon *self = user_data;
+	GPtrArray *members;
+	guint i;
+
+	(void)router;
+
+	if (clawt_daemon_rehearsal_of(self, sender) == NULL || room == NULL ||
+	    self->agents == NULL)
+		return NULL;
+
+	members = clawt_room_get_members(room);
+	for (i = 0; members != NULL && i < members->len; i++) {
+		const gchar *member = g_ptr_array_index(members, i);
+
+		if (g_strcmp0(member, sender) == 0 ||
+		    clawt_daemon_rehearsal_of(self, member) != NULL)
+			continue;
+
+		if (clawt_agent_manager_get(self->agents, member) != NULL)
+			return g_strdup_printf(
+				"%s is a rehearsal's throwaway copy, and %s has %s, an "
+				"agent of the live fleet, in it: nothing the copy says is "
+				"recorded there.", sender, clawt_room_get_id(room), member);
+	}
+
+	return NULL;
+}
+
 static void
 stamp_event(ClawtEvent *event, gpointer user_data)
 {
@@ -3130,8 +3232,11 @@ clawt_daemon_rehearsal_setup(ClawtDaemon *self)
 		clawt_task_store_set_mirror_skip_func(self->task_store,
 		                                      hook_mirror_skips, self, NULL);
 
-	if (self->router != NULL)
+	if (self->router != NULL) {
 		clawt_mailbox_router_set_fence_func(self->router, hook_fence, self);
+		clawt_mailbox_router_set_room_fence_func(self->router,
+		                                         hook_room_fence, self);
+	}
 
 	if (self->state_dir != NULL) {
 		sweep(self);
@@ -3185,8 +3290,11 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 		if (self->task_store != NULL)
 			clawt_task_store_set_mirror_skip_func(self->task_store, NULL,
 			                                      NULL, NULL);
-		if (self->router != NULL)
+		if (self->router != NULL) {
 			clawt_mailbox_router_set_fence_func(self->router, NULL, NULL);
+			clawt_mailbox_router_set_room_fence_func(self->router, NULL,
+			                                         NULL);
+		}
 		return;
 	}
 
@@ -3214,8 +3322,10 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 	if (self->task_store != NULL)
 		clawt_task_store_set_mirror_skip_func(self->task_store, NULL, NULL,
 		                                      NULL);
-	if (self->router != NULL)
+	if (self->router != NULL) {
 		clawt_mailbox_router_set_fence_func(self->router, NULL, NULL);
+		clawt_mailbox_router_set_room_fence_func(self->router, NULL, NULL);
+	}
 }
 
 typedef struct {

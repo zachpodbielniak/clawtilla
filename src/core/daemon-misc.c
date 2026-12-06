@@ -1255,6 +1255,7 @@ clawt_daemon_handle_misc(
         ClawtPolicyMode mode;
         g_autofree gchar *rule = NULL;
         gint parsed = 0;
+        gboolean declared = FALSE;
         ClawtIpcPending *pending;
 
         if (agent_id == NULL || tool == NULL)
@@ -1284,9 +1285,10 @@ clawt_daemon_handle_misc(
             mode = CLAWT_POLICY_ALLOW;
         } else {
             if (class_nick != NULL &&
-                clawt_enum_from_nick(CLAWT_TYPE_ACTION_CLASS, class_nick, &parsed))
+                clawt_enum_from_nick(CLAWT_TYPE_ACTION_CLASS, class_nick, &parsed)) {
                 action = (ClawtActionClass)parsed;
-            else if (!clawt_mcp_tools_action_class(tool, &action))
+                declared = TRUE;
+            } else if (!clawt_mcp_tools_action_class(tool, &action))
                 action = clawt_policy_class_for_native_tool(tool);
             mode = clawt_policy_mode_for(config, tool, action, &rule);
 
@@ -1344,8 +1346,23 @@ clawt_daemon_handle_misc(
              */
             if (mode != CLAWT_POLICY_DENY &&
                 clawt_daemon_rehearsal_of(self, agent_id) != NULL) {
+                /*
+                 * Not the class the caller declared (security review of
+                 * #148, round 3).  `class` is the asker's word, and
+                 * policy.check is an agent verb on the socket a copy's
+                 * box holds: a `read` -- or any class whose label skips
+                 * the name test -- would let anything in the box wave a
+                 * write through.  The relays only ever say `external`
+                 * or `desktop_input`, so a declared class is judged as
+                 * `external` (by the tool's name, as the relay itself
+                 * judges it) unless it is a screen; a class the daemon
+                 * worked out from its own tables stands.
+                 */
+                ClawtActionClass judged =
+                    (declared && action != CLAWT_ACTION_DESKTOP_INPUT)
+                        ? CLAWT_ACTION_EXTERNAL : action;
                 g_autofree gchar *label =
-                    clawt_mcp_tools_relay_outward_label(tool, action);
+                    clawt_mcp_tools_relay_outward_label(tool, judged);
 
                 if (label != NULL) {
                     g_free(rule);
