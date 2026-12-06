@@ -151,7 +151,9 @@ clawtilla agent restart ID
 | `clawtilla_message_user` | say something to the human operator | body*, attachments, turn_room | none | message |
 | `clawtilla_post_room` | post to a room; delivered only to @named members | room_id*, body*, reply, turn_room | peer | message |
 | `clawtilla_create_room` | create a room you are a member of | room_id*, members* (comma-separated), name | peer | fleet_admin |
-| `clawtilla_room_history` | recent messages of a room, or your DM with an agent id | room_id*, limit | none | read |
+| `clawtilla_room_history` | recent messages of a room, or your DM with an agent id; each line leads with the message's `[id]`, reactions follow (0.83.0) | room_id*, limit | none | read |
+| `clawtilla_react` | put an emoji reaction on a message; default the message that started the turn (0.83.0) | emoji*, message_id, room_id, turn_room | none | message |
+| `clawtilla_unreact` | take back a reaction you put on | emoji*, message_id, room_id, turn_room | none | message |
 | `clawtilla_list_teams` | teams, leads, members, running counts | -- | peer | read |
 | `clawtilla_federation_peers` | the linked fleets: alias, name, owner, tier, health | -- | `tools.federation` | read |
 | `clawtilla_federation_invite` | one-use invite at limited/untrusted (more trusted is the operator's) | tier, note, endpoint | `tools.federation` + `tools.manage_fleet` | fleet_admin |

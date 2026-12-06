@@ -379,6 +379,16 @@ struct _ClawtDaemon {
     GHashTable              *fed_room_seen;   /* fed: room -> unix seconds of its last word */
     GHashTable              *fed_task_seen;   /* federated task id -> last state published (+1) */
     GHashTable              *fed_post_authors; /* message id -> its author's signature block */
+    /*
+     * A shared room's message has one id in each fleet (each records its
+     * own copy), so a reaction names it by the id the receiving fleet
+     * knows.  Our id -> "alias\x1fwire id" for a message that came from
+     * another fleet, and that wire id -> our id (Since 0.83.0).  Memory
+     * only, bounded: a reaction on an old message from before a restart
+     * names an id the far end may not know, and is refused there.
+     */
+    GHashTable              *fed_wire_of;
+    GHashTable              *fed_local_of;
 
     /*
      * Who to tell when something is worth interrupting somebody for.
@@ -3666,6 +3676,62 @@ gboolean clawt_daemon_turn_steer(ClawtDaemon *self,
                                  const gchar *from,
                                  const gchar *target,
                                  const gchar *body);
+
+/*
+ * Emoji reactions (daemon-reaction.c, Since 0.83.0).
+ *
+ * clawt_daemon_react() is the one door: it normalises @emoji (an emoji
+ * or a :shortcode:), puts the reaction on or takes it back in the room's
+ * transcript, publishes `message.reaction`, copies it to a shared room's
+ * fleets except @from_peer (the alias it came from, or %NULL for a local
+ * one), tells the message's author's agent, and wakes
+ * it when the operator reacted (orchestration.reaction_wakes).  A no-op
+ * when nothing changes.  %FALSE with @error for an unknown room or
+ * message, or something that is not one emoji.
+ */
+gboolean clawt_daemon_react(ClawtDaemon  *self,
+                            const gchar  *room_id,
+                            const gchar  *message_id,
+                            const gchar  *sender_id,
+                            const gchar  *sender_name,
+                            const gchar  *emoji,
+                            gboolean      add,
+                            const gchar  *from_peer,
+                            GError      **error);
+
+/*
+ * The emoji-only rule: when @agent_id's final words in a human-facing
+ * turn in @room_id are one to three emoji, put them on the message that
+ * started the turn as reactions.  %TRUE when it did, and the caller then
+ * sends no message.  Never for a delegated task (@thread_id) or a turn
+ * another agent or the daemon started, nor with orchestration.reactions
+ * off for the agent.
+ */
+gboolean clawt_daemon_reaction_reply(ClawtDaemon *self,
+                                     const gchar *agent_id,
+                                     const gchar *room_id,
+                                     const gchar *thread_id,
+                                     const gchar *text);
+
+/* orchestration.reactions for @agent_id (per agent, default on). */
+gboolean clawt_daemon_reactions_enabled(ClawtDaemon *self,
+                                        const gchar *agent_id);
+
+/* Tells @agent_id's link what orchestration.reactions says. */
+void clawt_daemon_reactions_refresh_link(ClawtDaemon *self,
+                                         const gchar *agent_id);
+
+/*
+ * A reaction in a shared room, for its peers (daemon-federation.c).
+ * A no-op for a room that is not shared.
+ */
+void clawt_daemon_federation_share_reaction(ClawtDaemon *self,
+                                            const gchar *room_id,
+                                            const gchar *message_id,
+                                            const gchar *sender_id,
+                                            const gchar *emoji,
+                                            gboolean     add,
+                                            const gchar *except_alias);
 
 /*
  * Applies an agent's chat.steered: folds a steered delivery's turn

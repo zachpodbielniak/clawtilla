@@ -129,6 +129,15 @@ Typing frames are a level re-sent every 25 s; the daemon derives turn edges from
 Never steered, at any level: into another room's turn; anything in a group room; a held result or a daemon notice (exception: an answer handed back to an asker still mid-turn, at every level but `never`); a delivery naming another task or its own model; a consultation into an acting turn or vice versa (only the consulting agent may steer into a consultation). Engines: Claude Code, claude-tmux, codex on `ai.codex.transport: app-server`; libreclaw >= 0.30.0 advertising `steer`. Otherwise the message waits and becomes the next turn. A steered message is still a hop and passes the loop guard; it earns no separate answer. Without steering, operator messages typed mid-turn are held and delivered as one follow-up turn when the turn settles, and survive an interrupt (press stop after typing the correction).
 Set: `clawtilla agent set <id> steer peers`.
 
+## Reactions (0.83.0)
+
+- **Emoji-only answer to a person = reaction.** When the final words of a turn the operator started (sender `user`, no task) are 1-3 emoji and nothing else, they go on the message that started the turn as reactions, not a message. Grapheme clusters: a ZWJ family, skin tone, flag or keycap counts once; `:shortcode:` counts. "👍 done" is a message. Never for agent-to-agent messages, notices, or anything a task carries -- a task result is never a bare reaction.
+- **Switches** (fleet `orchestration.*`, per agent without the prefix): `reactions` (default true; off = the emoji is a message), `reaction_wakes` (default true; off = a person's reaction is only recorded).
+- **Tools**: `clawtilla_react` / `clawtilla_unreact` (emoji or `:shortcode:`; default target is the message that started the turn). `clawtilla_room_history` lines lead with `[message-id]` and list reactions.
+- **Wake**: the operator reacting to an agent's message hands it `[user reacted 👍 (thumbs up) to your message: "..."]` from `user` (not recorded in the room).
+- **Model told**: human-facing deliveries carry `reactions: true` on `chat.message_in` to a libreclaw >= 0.32.0 (hello feature `reactions`), which sends `LC_REACTION_TURN_SUFFIX` as that turn's ai-glib `turn-suffix`; TOOLS.org gets a short "Reactions" section while on.
+- **Stored** as transcript annotation lines `{"annotates": id, "reaction": {...}}`; IPC `message.react`/`message.unreact`, `room.history` `reactions`, event `message.reaction`; federated shared rooms use `room.react`.
+
 ## Consultations
 
 `clawtilla_ask_agent` `consult: true` or `clawtilla_delegate` `mode: "consult"`. The consulted turn is offered only `read`-class tools plus `clawtilla_task_complete` and `clawtilla_rank_candidates`; calls to acting tools (and the CLI's own Bash/edit via the `policy.check` hook, on claude-code/claude-tmux) are refused. Per turn, stored on the delivery, survives restart. Only the question is a consultation; the answer never makes the asker's next turn one. `consult` with `reply: none`, or an unknown `mode`, is refused. `consult` together with `candidates` or `n` is refused: a best-of is acting work.

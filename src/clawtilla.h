@@ -89,6 +89,8 @@
 #include "computer/clawt-computer-factory.h"
 
 #include "chat/clawt-message.h"
+#include "chat/clawt-reaction.h"
+#include "chat/clawt-emoji.h"
 #include "chat/clawt-mention.h"
 #include "chat/clawt-turn-step.h"
 #include "chat/clawt-activity.h"

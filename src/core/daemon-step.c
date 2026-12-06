@@ -128,7 +128,8 @@ clawt_daemon_forget_room_steps(
  * The tools a turn *stops* with, for the progress hold: a note, a
  * result, a wait or a schedule set or removed, work handed on, a message
  * sent or a question asked -- clawtilla_ask_agent is message_agent's
- * shape, its answer arriving later as a turn of its own.  A
+ * shape, its answer arriving later as a turn of its own -- or a reaction
+ * put on (or taken back), which is saying something, not work.  A
  * turn that ends on these after a progress note is the turn the hold is
  * for.  Named, not "every clawtilla tool": clawtilla_computer_exec is a
  * confined agent's whole shell, and the browser, display and web tools
@@ -150,6 +151,8 @@ static const gchar *const turn_stop_tools[] = {
     "clawtilla_message_user",
     "clawtilla_post_room",
     "clawtilla_mailbox_reply",
+    "clawtilla_react",
+    "clawtilla_unreact",
     "clawtilla_ask_decision",
     "clawtilla_grok_dispatch",
     "ToolSearch",

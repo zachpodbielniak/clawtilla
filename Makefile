@@ -209,6 +209,8 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/computer/clawt-desktop-relay.h \
 	$(SRCDIR)/computer/clawt-computer-factory.h \
 	$(SRCDIR)/chat/clawt-message.h \
+	$(SRCDIR)/chat/clawt-reaction.h \
+	$(SRCDIR)/chat/clawt-emoji.h \
 	$(SRCDIR)/chat/clawt-mention.h \
 	$(SRCDIR)/chat/clawt-turn-step.h \
 	$(SRCDIR)/chat/clawt-activity.h \
@@ -389,6 +391,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-skill-proposal.c \
 	$(SRCDIR)/core/daemon-step.c \
 	$(SRCDIR)/core/daemon-reply-parts.c \
+	$(SRCDIR)/core/daemon-reaction.c \
 	$(SRCDIR)/core/daemon-ack.c \
 	$(SRCDIR)/core/daemon-crosstalk.c \
 	$(SRCDIR)/core/daemon-change-notes.c \
@@ -523,6 +526,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/computer/clawt-desktop-relay.c \
 	$(SRCDIR)/computer/clawt-computer-factory.c \
 	$(SRCDIR)/chat/clawt-message.c \
+	$(SRCDIR)/chat/clawt-reaction.c \
+	$(SRCDIR)/chat/clawt-emoji.c \
 	$(SRCDIR)/chat/clawt-mention.c \
 	$(SRCDIR)/chat/clawt-turn-step.c \
 	$(SRCDIR)/chat/clawt-activity.c \

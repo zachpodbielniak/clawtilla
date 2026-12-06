@@ -28,6 +28,7 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
+    SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
     SIGNAL_CLOSED,
@@ -55,6 +56,8 @@ struct _ClawtLink {
     gboolean  can_session_key;  /* "session_key": an explicit libreclaw key */
     gboolean  can_session_drop; /* "session_drop": chat.session_drop */
     gboolean  can_session_fork; /* "session_fork": chat.session_fork */
+    gboolean  can_reactions;    /* "reactions": chat.reaction, `reactions` */
+    gboolean  reactions_on;     /* the daemon's orchestration.reactions */
 
     ClawtLinkMcpHandler mcp_handler;
     gpointer            mcp_data;
@@ -178,6 +181,7 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_session_key = FALSE;
     self->can_session_drop = FALSE;
     self->can_session_fork = FALSE;
+    self->can_reactions = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -227,6 +231,19 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     g_strcmp0(json_node_get_string(element),
                               "session_fork") == 0)
                     self->can_session_fork = TRUE;
+
+                /*
+                 * "reactions" (libreclaw 0.32.0): it reads `reactions` on
+                 * chat.message_in and sends and takes chat.reaction.  An
+                 * older agent is never told a reply may be a reaction --
+                 * the daemon's emoji-only rule still applies to what it
+                 * says, since that is decided here.
+                 */
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "reactions") == 0)
+                    self->can_reactions = TRUE;
             }
         }
     }
@@ -416,6 +433,36 @@ handle_steered(ClawtLink *self, JsonObject *payload)
 }
 
 /*
+ * An agent reacted (Since 0.83.0): one chat.reaction, from an agent that
+ * listed the feature.  Its own reaction, whatever `sender` says -- the
+ * link is the agent's identity, not the frame.
+ */
+static void
+handle_reaction(ClawtLink *self, JsonObject *payload)
+{
+    const gchar *room_id;
+    const gchar *message_id;
+    const gchar *key;
+
+    if (payload == NULL || self->agent_id == NULL || !self->can_reactions)
+        return;
+
+    room_id = json_object_get_string_member_with_default(payload, "room_id",
+                                                         NULL);
+    message_id = json_object_get_string_member_with_default(payload,
+                                                            "message_id",
+                                                            NULL);
+    key = json_object_get_string_member_with_default(payload, "key", NULL);
+    if (room_id == NULL || message_id == NULL || key == NULL)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_REACTION], 0, room_id, message_id,
+                  key, json_object_get_boolean_member_with_default(payload,
+                                                                   "added",
+                                                                   TRUE));
+}
+
+/*
  * The answer to one chat.session_drop.  Telemetry about a session the
  * daemon asked to forget, not a message: nothing here reaches the router.
  */
@@ -560,6 +607,10 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_STEERED:
         handle_steered(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_REACTION:
+        handle_reaction(self, frame->payload);
         break;
 
     case LC_BRIDGE_FRAME_CHAT_SESSION_DROPPED:
@@ -866,6 +917,69 @@ clawt_link_session_drop(ClawtLink    *self,
 }
 
 gboolean
+clawt_link_get_can_reactions(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_reactions;
+}
+
+void
+clawt_link_set_can_reactions(ClawtLink *self, gboolean can_reactions)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_reactions = can_reactions;
+}
+
+void
+clawt_link_set_reactions_enabled(ClawtLink *self, gboolean enabled)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->reactions_on = enabled;
+}
+
+gboolean
+clawt_link_send_reaction(ClawtLink    *self,
+                         const gchar  *room_id,
+                         const gchar  *message_id,
+                         const gchar  *key,
+                         gboolean      added,
+                         const gchar  *sender_id,
+                         const gchar  *sender_name,
+                         gboolean      own,
+                         const gchar  *excerpt,
+                         GError      **error)
+{
+    g_autoptr(JsonObject) payload = json_object_new();
+
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(message_id != NULL && key != NULL, FALSE);
+
+    /* An agent that never said it takes the frame is not sent one. */
+    if (!self->can_reactions)
+        return TRUE;
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+    json_object_set_string_member(payload, "message_id", message_id);
+    json_object_set_string_member(payload, "key", key);
+    json_object_set_boolean_member(payload, "added", added);
+    if (sender_id != NULL)
+        json_object_set_string_member(payload, "sender", sender_id);
+    if (sender_name != NULL)
+        json_object_set_string_member(payload, "sender_name", sender_name);
+    if (own)
+        json_object_set_boolean_member(payload, "own", TRUE);
+    if (excerpt != NULL)
+        json_object_set_string_member(payload, "excerpt", excerpt);
+
+    return send_frame(self, LC_BRIDGE_FRAME_CHAT_REACTION, NULL, payload,
+                      error);
+}
+
+gboolean
 clawt_link_get_can_session_fork(ClawtLink *self)
 {
     g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
@@ -1006,6 +1120,17 @@ clawt_link_deliver_steer(ClawtLink    *self,
         json_object_set_string_member(payload, "message_id", message_id);
     if (steer && message_id != NULL && self->can_steer)
         json_object_set_boolean_member(payload, "steer", TRUE);
+
+    /*
+     * Whether the reply may be a reaction (Since 0.83.0): a person's
+     * message, no delegated task, reactions on for the agent, and an
+     * agent that knows the member.  The agent then tells its model an
+     * emoji-only answer becomes a reaction; the rule itself is the
+     * daemon's (clawt_daemon_link_reply()).
+     */
+    if (self->can_reactions && self->reactions_on &&
+        clawt_reaction_turn_is_human_facing(sender_id, thread_id))
+        json_object_set_boolean_member(payload, "reactions", TRUE);
 
     /*
      * A session room is its own libreclaw conversation.  The key is the
@@ -1252,6 +1377,22 @@ clawt_link_class_init(ClawtLinkClass *klass)
                      NULL, NULL, NULL, G_TYPE_NONE, 5,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLink::reaction:
+     * @self: the link
+     * @room_id: the room
+     * @message_id: the daemon's id for the message
+     * @key: the emoji
+     * @added: %FALSE when the agent takes it back
+     *
+     * The agent reacted to a message (chat.reaction).  Since: 0.83.0
+     */
+    signals[SIGNAL_REACTION] =
+        g_signal_new("reaction", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
+                     NULL, NULL, NULL, G_TYPE_NONE, 4,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_BOOLEAN);
 
     /**
      * ClawtLink::session-dropped:

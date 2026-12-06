@@ -1090,6 +1090,30 @@ has_room(
     return clawt_room_manager_get(daemon->rooms, room) != NULL;
 }
 
+/* The newest message in @room_id whose sender or body contains @needle. */
+static ClawtMessage *
+find_said(
+    ClawtDaemon *daemon,
+    const gchar *room_id,
+    const gchar *needle
+){
+    ClawtRoom *room = clawt_room_manager_get(daemon->rooms, room_id);
+    g_autoptr(GPtrArray) history = NULL;
+    guint i;
+
+    if (room == NULL)
+        return NULL;
+    history = clawt_room_get_history(room, 0);
+    for (i = history->len; i > 0; i--) {
+        ClawtMessage *m = g_ptr_array_index(history, i - 1);
+
+        if (strstr(clawt_message_get_body(m), needle) != NULL ||
+            strstr(clawt_message_get_sender_id(m), needle) != NULL)
+            return clawt_room_get_message(room, clawt_message_get_id(m));
+    }
+    return NULL;
+}
+
 /*
  * 0.70.0.  B shares a room with A: what B says lands in A's mirror, what
  * A's operator writes there lands in B's room, and unsharing takes the
@@ -1160,6 +1184,51 @@ test_rooms_and_transcripts(
     wait_for_line(&p, p.ca, mirror, "fleet:bravo-lab:user: the design review is at three");
     send_as_operator_plain(p.ca, mirror, "we will be there");
     wait_for_line(&p, p.cb, "design", "fleet:alpha:user: we will be there");
+
+    /*
+     * Reactions cross the share (0.83.0).  Each fleet has its own copy of
+     * a message, with its own id; a reaction names it by the id the
+     * receiving fleet knows.  A's operator reacts in the mirror to B's
+     * post, and it lands on B's original; B's operator reacts to A's
+     * post, and it lands on A's.
+     */
+    {
+        ClawtMessage *in_mirror = find_said(p.a, mirror, "the design review is at three");
+        ClawtMessage *in_b = find_said(p.b, "design", "fleet:alpha:user");
+        g_autofree gchar *react_a = NULL;
+        g_autofree gchar *react_b = NULL;
+        gint64 deadline;
+
+        g_assert_nonnull(in_mirror);
+        g_assert_nonnull(in_b);
+        react_a = g_strdup_printf("{\"room\":\"%s\",\"message\":\"%s\",\"emoji\":\":+1:\"}",
+                                  mirror, clawt_message_get_id(in_mirror));
+        {
+            g_autoptr(JsonObject) r = ask(p.ca, "message.react", payload_of(react_a), &error);
+            g_assert_no_error(error);
+        }
+        react_b = g_strdup_printf("{\"room\":\"design\",\"message\":\"%s\",\"emoji\":\":tada:\"}",
+                                  clawt_message_get_id(in_b));
+        {
+            g_autoptr(JsonObject) r = ask(p.cb, "message.react", payload_of(react_b), &error);
+            g_assert_no_error(error);
+        }
+
+        deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+        for (;;) {
+            ClawtMessage *b_orig = find_said(p.b, "design", "the design review is at three");
+            ClawtMessage *a_orig = find_said(p.a, mirror, "we will be there");
+
+            if (b_orig != NULL && a_orig != NULL &&
+                clawt_message_has_reaction(b_orig, "fleet:alpha:user", "\360\237\221\215") &&
+                clawt_message_has_reaction(a_orig, "fleet:bravo-lab:user", "\360\237\216\211"))
+                break;
+            if (g_get_monotonic_time() > deadline)
+                g_error("the reactions never crossed the share");
+            g_main_context_iteration(p.context, FALSE);
+            g_usleep(20000);
+        }
+    }
     /* @a-chief@alpha in B's room wakes A's chief, in A's mirror of it (0.72.0). */
     send_as_operator_plain(p.cb, "design", "@a-chief@alpha can you take the notes?");
     wait_for_line(&p, p.ca, mirror, "can you take the notes?");

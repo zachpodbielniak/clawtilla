@@ -61,6 +61,7 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
+    SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
     SIGNAL_LINK_CONTESTED,
@@ -188,6 +189,22 @@ on_link_steered(ClawtLink   *link,
     g_signal_emit(self, signals[SIGNAL_STEERED], 0,
                   clawt_link_get_agent_id(link), room_id, message_id,
                   outcome, reason, asked);
+}
+
+/* Relays an agent's reaction, with the agent the link belongs to. */
+static void
+on_link_reaction(ClawtLink   *link,
+                 const gchar *room_id,
+                 const gchar *message_id,
+                 const gchar *key,
+                 gboolean     added,
+                 gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_REACTION], 0,
+                  clawt_link_get_agent_id(link), room_id, message_id, key,
+                  added);
 }
 
 /* Relays one chat.session_dropped, with the agent the link belongs to. */
@@ -473,6 +490,7 @@ on_incoming(GSocketService    *service,
     g_signal_connect(link, "step", G_CALLBACK(on_link_step), self);
     g_signal_connect(link, "failover", G_CALLBACK(on_link_failover), self);
     g_signal_connect(link, "steered", G_CALLBACK(on_link_steered), self);
+    g_signal_connect(link, "reaction", G_CALLBACK(on_link_reaction), self);
     g_signal_connect(link, "session-dropped",
                      G_CALLBACK(on_link_session_dropped), self);
     g_signal_connect(link, "session-forked",
@@ -905,6 +923,23 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
                      0, NULL, NULL, NULL, G_TYPE_NONE, 6,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLinkServer::reaction:
+     * @self: the server
+     * @agent_id: the agent that reacted
+     * @room_id: the room
+     * @message_id: the message
+     * @key: the emoji
+     * @added: %FALSE when taken back
+     *
+     * See #ClawtLink::reaction.  Since: 0.83.0
+     */
+    signals[SIGNAL_REACTION] =
+        g_signal_new("reaction", CLAWT_TYPE_LINK_SERVER, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 5,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING, G_TYPE_BOOLEAN);
 
     /**
      * ClawtLinkServer::session-dropped:

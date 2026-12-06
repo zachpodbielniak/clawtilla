@@ -2530,6 +2530,8 @@ clawt_daemon_federation_setup(
     load_holds(self);
     self->fed_room_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     self->fed_task_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    self->fed_wire_of = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    self->fed_local_of = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     self->fed_post_authors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                                    (GDestroyNotify)json_object_unref);
     load_shares(self);
@@ -2630,6 +2632,8 @@ clawt_daemon_federation_teardown(
     g_clear_pointer(&self->fed_room_seen, g_hash_table_unref);
     g_clear_pointer(&self->fed_task_seen, g_hash_table_unref);
     g_clear_pointer(&self->fed_post_authors, g_hash_table_unref);
+    g_clear_pointer(&self->fed_wire_of, g_hash_table_unref);
+    g_clear_pointer(&self->fed_local_of, g_hash_table_unref);
     g_clear_object(&self->fed_store);
     g_clear_pointer(&self->fed_shares, json_object_unref);
     if (self->fed_server != NULL)
@@ -4546,6 +4550,138 @@ check_post(
     return clawt_fleet_key_verify_text(key, text, obj_str(author, "sig")) ? 1 : -1;
 }
 
+/* ── Message ids across fleets, for reactions (Since 0.83.0) ───────── */
+
+/* Remembers that the post @wire from @alias is our message @local. */
+static void
+remember_post_id(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *wire,
+    const gchar *local
+){
+    if (self->fed_wire_of == NULL || wire == NULL || local == NULL)
+        return;
+    if (g_hash_table_size(self->fed_wire_of) > 4000) {
+        g_hash_table_remove_all(self->fed_wire_of);
+        g_hash_table_remove_all(self->fed_local_of);
+    }
+    g_hash_table_replace(self->fed_wire_of, g_strdup(local),
+                         g_strdup_printf("%s\x1f%s", alias, wire));
+    g_hash_table_replace(self->fed_local_of, g_strdup(wire), g_strdup(local));
+}
+
+/* Our id for the message another fleet calls @wire (itself when ours). */
+static const gchar *
+local_id_for(
+    ClawtDaemon *self,
+    const gchar *wire
+){
+    const gchar *local = self->fed_local_of != NULL
+        ? g_hash_table_lookup(self->fed_local_of, wire) : NULL;
+
+    return local != NULL ? local : wire;
+}
+
+/* The id @alias knows our message @local by: its own when it sent it. */
+static gchar *
+wire_id_for(
+    ClawtDaemon *self,
+    const gchar *local,
+    const gchar *alias
+){
+    const gchar *pair = self->fed_wire_of != NULL
+        ? g_hash_table_lookup(self->fed_wire_of, local) : NULL;
+    gsize len = strlen(alias);
+
+    if (pair != NULL && strncmp(pair, alias, len) == 0 && pair[len] == '\x1f')
+        return g_strdup(pair + len + 1);
+    return g_strdup(local);
+}
+
+/* One `room.react` for @alias. */
+static void
+send_reaction(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *wire_room,
+    const gchar *local_room,
+    const gchar *wire_id,
+    const gchar *from,
+    const gchar *emoji,
+    gboolean     add
+){
+    g_autoptr(JsonObject) o = json_object_new();
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *out_id = g_strdup_printf("react-%s-%s-%" G_GINT64_FORMAT,
+                                               wire_id, alias,
+                                               g_get_monotonic_time());
+
+    json_object_set_string_member(o, "room", wire_room);
+    json_object_set_string_member(o, "id", wire_id);
+    json_object_set_string_member(o, "from", from);
+    json_object_set_string_member(o, "emoji", emoji);
+    json_object_set_boolean_member(o, "added", add);
+    body = object_text(o);
+    enqueue(self, alias, "room.react", out_id, body, local_room);
+}
+
+void
+clawt_daemon_federation_share_reaction(
+    ClawtDaemon *self,
+    const gchar *room,
+    const gchar *message_id,
+    const gchar *sender_id,
+    const gchar *emoji,
+    gboolean     add,
+    const gchar *except_alias
+){
+    g_autofree gchar *host = NULL;
+    g_autofree gchar *host_room = NULL;
+    g_autofree gchar *sender_alias = NULL;
+    JsonArray *list;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (!fed_on(self) || room == NULL || message_id == NULL || sender_id == NULL
+        || clawt_sender_kind_of(sender_id) == CLAWT_SENDER_SYSTEM)
+        return;
+
+    /* A room we joined: the reaction goes to its host, by the host's id. */
+    if (clawt_fed_shared_room_parse(room, &host, &host_room)) {
+        g_autofree gchar *wire = NULL;
+
+        if (g_strcmp0(host, except_alias) == 0
+            || clawt_sender_kind_of(sender_id) == CLAWT_SENDER_REMOTE)
+            return;
+        wire = wire_id_for(self, message_id, host);
+        send_reaction(self, host, host_room, room, wire, sender_id, emoji, add);
+        return;
+    }
+
+    /* A room we host: every fleet it is shared with but the one it came
+     * from, the sender named as fan_out_room() names it. */
+    list = shares_of(self, room);
+    if (list == NULL)
+        return;
+    clawt_fed_sender_parse(sender_id, &sender_alias, NULL);
+    for (i = 0; i < json_array_get_length(list); i++) {
+        const gchar *alias = json_array_get_string_element(list, i);
+        g_autofree gchar *wire = NULL;
+        g_autofree gchar *who = NULL;
+        g_autofree gchar *a_alias = NULL;
+        g_autofree gchar *a_agent = NULL;
+
+        if (g_strcmp0(alias, except_alias) == 0 || g_strcmp0(alias, sender_alias) == 0)
+            continue;
+        who = clawt_fed_sender_parse(sender_id, &a_alias, &a_agent)
+            ? g_strdup_printf("%s@%s", a_agent, a_alias) : g_strdup(sender_id);
+        wire = wire_id_for(self, message_id, alias);
+        send_reaction(self, alias, room, room, wire, who, emoji, add);
+    }
+}
+
 /*
  * A word said in a room we share goes to every fleet it is shared with,
  * except the one that said it -- the host fans out, so the fleets that
@@ -4689,6 +4825,55 @@ receive_room(
             answer_set(answer, 200, g_strdup("{\"ok\":true}"));
         return;
     }
+    if (g_strcmp0(kind, "room.react") == 0) {
+        /*
+         * A reaction in a shared room (0.83.0): from the host, on our
+         * mirror of its room; from a joined fleet, on our room, and then
+         * on to the other fleets sharing it.  Named by the id this fleet
+         * gave the message when it recorded it.
+         */
+        const gchar *from = obj_str(o, "from");
+        const gchar *id = obj_str(o, "id");
+        const gchar *emoji = obj_str(o, "emoji");
+        gboolean add = json_object_get_boolean_member_with_default(o, "added", TRUE);
+        g_autofree gchar *mirror = clawt_fed_shared_room_id(peer->alias, room);
+        ClawtRoom *as_mirror = clawt_room_manager_get(self->rooms, mirror);
+        g_autofree gchar *who = NULL;
+        const gchar *target_room;
+        g_autoptr(GError) error = NULL;
+
+        if (from == NULL || id == NULL || emoji == NULL || strlen(emoji) > 64
+            || strlen(from) > 140 || !g_utf8_validate(emoji, -1, NULL)) {
+            if (answer != NULL)
+                answer_error(answer, 400, "not a reaction");
+            return;
+        }
+        if (as_mirror != NULL) {
+            who = strchr(from, '@') != NULL
+                ? g_strdup_printf("fleet:%s:%s", peer->alias, from)
+                : clawt_fed_sender_id(peer->alias, from);
+            target_room = mirror;
+        } else if (room_shared_with(self, room, peer->alias)
+                   && (g_strcmp0(from, "user") == 0 || clawt_is_valid_id(from))) {
+            who = clawt_fed_sender_id(peer->alias, from);
+            target_room = room;
+        } else {
+            if (answer != NULL)
+                answer_error(answer, 403, "that room is not shared with your fleet");
+            return;
+        }
+        if (!clawt_daemon_react(self, target_room, local_id_for(self, id), who, NULL,
+                                emoji, add, peer->alias, &error)) {
+            audit(self, "in", peer->alias, kind, "refused", error->message);
+            if (answer != NULL)
+                answer_error(answer, 404, error->message);
+            return;
+        }
+        audit(self, "in", peer->alias, kind, "ok", room);
+        if (answer != NULL)
+            answer_set(answer, 200, g_strdup("{\"ok\":true}"));
+        return;
+    }
     if (g_strcmp0(kind, "room.post") == 0) {
         const gchar *from = obj_str(o, "from");
         const gchar *text = obj_str(o, "body");
@@ -4723,6 +4908,10 @@ receive_room(
                 : clawt_fed_sender_id(peer->alias, from);
             g_autoptr(ClawtMessage) message = clawt_message_new(mirror, who, text);
             g_autoptr(GError) error = NULL;
+
+            /* the host's id for it, for a reaction later (0.83.0) */
+            remember_post_id(self, peer->alias, obj_str(o, "id"),
+                             clawt_message_get_id(message));
 
             JsonNode *mentions = json_object_get_member(o, "mentions");
             g_autoptr(GString) wake = g_string_new(NULL);
@@ -4811,6 +5000,9 @@ receive_room(
             if (!clawt_room_has_member(ours, sender))
                 clawt_room_add_member(ours, sender);
             message = clawt_message_new(room, sender, text);
+            /* the sending fleet's id for it, for a reaction later (0.83.0) */
+            remember_post_id(self, peer->alias, obj_str(o, "id"),
+                             clawt_message_get_id(message));
             clawt_message_set_delivered_body(message, delivered);
             clawt_message_set_composed(message, TRUE);
             /* kept, so fanning it out relays the author's own signature */

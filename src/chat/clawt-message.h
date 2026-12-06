@@ -467,6 +467,62 @@ void clawt_message_set_steered(ClawtMessage *self,
                                const gchar  *outcome);
 
 /**
+ * clawt_message_get_reactions:
+ * @self: a #ClawtMessage
+ *
+ * The emoji reactions on the message, oldest first: at most one per
+ * sender and emoji.  Learnt after the message was written, so they live
+ * in the transcript as annotation lines (clawt_room_react()).
+ *
+ * Returns: (transfer none) (nullable) (element-type ClawtReaction): the
+ *   reactions, or %NULL when there are none
+ *
+ * Since: 0.83.0
+ */
+GPtrArray *clawt_message_get_reactions(ClawtMessage *self);
+
+/**
+ * clawt_message_has_reaction:
+ * @self: a #ClawtMessage
+ * @sender_id: who
+ * @emoji: which reaction
+ *
+ * Returns: %TRUE when @sender_id has reacted with @emoji
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_message_has_reaction(ClawtMessage *self,
+                                    const gchar  *sender_id,
+                                    const gchar  *emoji);
+
+/**
+ * clawt_message_add_reaction:
+ * @self: a #ClawtMessage
+ * @reaction: the reaction (copied)
+ *
+ * Returns: %TRUE when it was added; %FALSE when the sender already has
+ *   that reaction on the message
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_message_add_reaction(ClawtMessage        *self,
+                                    const ClawtReaction *reaction);
+
+/**
+ * clawt_message_remove_reaction:
+ * @self: a #ClawtMessage
+ * @sender_id: who
+ * @emoji: which reaction
+ *
+ * Returns: %TRUE when it was there and is now gone
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_message_remove_reaction(ClawtMessage *self,
+                                       const gchar  *sender_id,
+                                       const gchar  *emoji);
+
+/**
  * clawt_message_get_change:
  * @self: a #ClawtMessage
  *

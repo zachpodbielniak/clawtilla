@@ -142,6 +142,13 @@ Since 0.74.0, when an agent changes another agent's configuration (or its own) -
 - Credentials and anything in `env:`/`credentials:` are never shown, only that they changed.
 - Wire: message members `change` (a `ClawtChangeKind` nick) and `change_actor`; `clawtilla room history` prints the kind's icon in the sender column.
 
+## Reactions (0.83.0)
+
+- A reaction is an emoji on a message: `clawtilla room react ROOM MESSAGE-ID 👍` (or `:+1:`; `--remove` takes it back), IPC `message.react` / `message.unreact` `{room, message, emoji}`. One per sender and emoji; stored fully qualified.
+- `clawtilla room history` prints each message's id and its reactions under it (`👍 2 (user, kudu)`). `room.history` entries carry `reactions: [{from, name?, emoji, ts}]`; the `message.reaction` event (`room`, `message`, `from`, `emoji`, `added`) is what clients redraw on.
+- Kept as transcript annotation lines, not messages: a restart keeps them and they never count as unread.
+- Rules for agents (emoji-only answers, the wake, the switches): orchestration.md "Reactions".
+
 ## Decisions and waits (overview)
 
 - **Decisions**: `clawtilla_ask_decision` files a choice with a required default and optional reversibility window (hours) and the agent keeps going. Inside delegated work it goes to the delegating agent first (`clawtilla_decision_answer`). Lapsed ones settle as *defaulted* every 15 s (`decision.settled`). Policy asks have ids `policy-...`; rebuild requests `rebuild-...`.

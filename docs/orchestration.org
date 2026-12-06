@@ -1028,7 +1028,8 @@ Served over each agent's link as an MCP endpoint.
 | ~clawtilla_task_complete~ | report your own assigned task done |
 | ~clawtilla_task_progress~ | say it is still going, so ending your turn does not close it |
 | ~clawtilla_task_retry~ | send a failed or stalled run round again; see [[*Incidents: broken runs reach the lead][Incidents]] |
-| ~clawtilla_post_room~, ~clawtilla_create_room~, ~clawtilla_room_history~ | rooms |
+| ~clawtilla_post_room~, ~clawtilla_create_room~, ~clawtilla_room_history~ | rooms; the history names each message's id and its reactions |
+| ~clawtilla_react~ / ~clawtilla_unreact~ | put an emoji reaction on a message, or take it back; see [[#reactions][Reactions]] |
 | ~clawtilla_mailbox_list~ / ~clawtilla_mailbox_read~ / ~clawtilla_mailbox_ack~ / ~clawtilla_mailbox_reply~ | your own mail |
 | ~clawtilla_computer_exec~, ~clawtilla_computer_state~ | your computer |
 | ~clawtilla_request_rebuild~ | ask the operator to rebuild your stuck computer; files a decision that says what a rebuild destroys, and never rebuilds by itself -- see ~docs/computers.org~, "An agent asking for a rebuild" |
@@ -2111,6 +2112,40 @@ A fleet that has never had the ledger -- the first start of a daemon with this f
 *** In the clients
 
 All three draw a summary apart from ordinary talk -- libclawt's badge (~clawt_crosstalk_mark_label()~) and one action per exchange (~clawt_crosstalk_flow_label()~) that opens the conversation on the Flow page: GTK selects that room in Flow's list, lrg opens it in Flow's pane, and the web client links to the room's card on its Flow digest (~clawt_crosstalk_anchor()~).  See [[file:clients.org][clients.org]].
+
+** Reactions
+:PROPERTIES:
+:CUSTOM_ID: reactions
+:END:
+
+Since 0.83.0 a conversation has emoji reactions, the way any chat does: a thumbs-up under "deploy that" instead of a message saying "👍".  Agents give them and get them; people give them from every client (see [[file:clients.org][clients.org]], "Reactions").
+
+*** An agent's emoji-only answer to you is a reaction
+
+When the final words of a turn *you* started are one to three emoji and nothing else, they go on your message as reactions instead of being posted as a message.
+
+- One emoji is one grapheme cluster as Unicode lists it: a ZWJ family, a skin-toned hand, a flag and a keycap each count once.  Whitespace between them does not matter, and a complete ~:shortcode:~ counts as its emoji.  "👍" and "👍 🎉" are reactions (two of them, one per distinct emoji); "👍 done", an empty reply and four emoji are messages.
+- The reaction goes on *the message that started the turn* -- the daemon's record of the delivery (=clawt_agent_get_turn_message_id_in()=) -- never on whatever is newest in the room, which a steered or concurrent message may have overtaken.
+- Only human-facing turns: the message that started it is the operator's (=user=) and carries no task.  A message one agent sends another, a daemon notice, an integration's delivery and anything a delegated task carries keep the rule that the last words are the message -- or the task's result, which is never a bare reaction.  An earlier stretch of a longer reply (see "Reply parts") never becomes one either.
+- ~orchestration.reactions~ (default on, per agent as ~reactions~) switches it off: the emoji is then sent as a message.
+
+The model is told: on such a turn the daemon sets ~reactions: true~ on the ~chat.message_in~ it hands the agent's libreclaw, which then sends the turn libreclaw's reaction instruction (=LC_REACTION_TURN_SUFFIX=, through ai-glib's per-turn ~turn-suffix~) instead of the default one.  Every other turn gets ai-glib's default instruction, byte for byte as before.  The agent's generated TOOLS.org region (=clawt_mcp_tools_describe_for_agent()=) has a short "Reactions" section saying the same, while reactions are on for it.  An agent whose libreclaw predates 0.32.0 is not told, but the daemon's rule still applies to what it says.
+
+*** Reacting and replying: ~clawtilla_react~
+
+~clawtilla_react~ (~emoji~, and optionally ~message_id~ and ~room_id~) puts a reaction on a message and lets the turn go on to say something too; ~clawtilla_unreact~ takes one back.  Without ~message_id~ it is the message that started the turn; without ~room_id~, the conversation being answered.  ~clawtilla_room_history~ prints each message's id in brackets so another message can be named, and the reactions on it on a line of its own.  A reaction is not work: neither tool releases a task's progress hold, and both are among the tools a turn may end on.  An agent's own libreclaw can react too (=lc_channel_react()= on the clawtilla channel, a ~chat.reaction~ frame) -- a plugin or a podomation rule -- and it goes through the same door.
+
+*** Your reaction wakes the agent
+
+When you react to one of an agent's messages, from any client, the agent is handed a message from you -- =[user reacted 👍 (thumbs up) to your message: “Deployed.”]= -- and starts a turn, so a 👎 can mean "try again".  It is not recorded in the room: the reaction already shows there.  It carries no message to react to, so an emoji answer to it is sent as words.  ~orchestration.reaction_wakes~ (default on, per agent as ~reaction_wakes~) off records the reaction and shows it and wakes nobody, like a change note.  Taking a reaction back never wakes anybody; nor does one agent reacting to another.
+
+*** Where reactions are kept
+
+A reaction is a line of its own in the room's transcript, naming the message (=clawt_room_react()=), so the transcript stays append-only, a restart keeps them, and an older daemon skips the line.  ~message.react~, ~message.unreact~, the ~reactions~ member of ~room.history~ and the ~message.reaction~ event are in [[file:ipc-protocol.org][ipc-protocol.org]]; a room shared with linked fleets carries them both ways (~room.react~, [[file:federation.org][federation.org]]).  Backups take them with the transcripts.
+
+*** What an emoji is, and where the table comes from
+
+One table for the daemon, every client and every agent's libreclaw: libreclaw's =LcEmoji=, generated from Unicode's =emoji-test.txt= (Emoji 18.0) and GitHub's gemoji shortcodes (MIT); provenance and licences are in =deps/libreclaw/data/emoji/PROVENANCE.org=.  clawtilla's wrapper is =clawt-emoji.h= (=clawt_emoji_is_reaction()=, =clawt_emoji_reaction_key()=, =clawt_emoji_prefix_at()=, =clawt_emoji_complete()=, =clawt_emoji_expand()=).
 
 ** Telling an agent's chat that it was changed
 :PROPERTIES:

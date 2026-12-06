@@ -781,6 +781,10 @@ clawt_room_append(ClawtRoom *self, ClawtMessage *message, GError **error)
  * skips it as it skips any line it cannot read, and the message reads as
  * it did before.
  */
+static gboolean write_annotation_line(ClawtRoom  *self,
+                                      JsonNode   *root,
+                                      GError    **error);
+
 static gboolean
 append_annotation(
 	ClawtRoom    *self,
@@ -790,8 +794,34 @@ append_annotation(
 	GError      **error
 ){
 	g_autoptr(JsonBuilder) builder = NULL;
-	g_autoptr(JsonGenerator) generator = NULL;
 	g_autoptr(JsonNode) root = NULL;
+
+	if (self->transcript_path == NULL)
+		return TRUE;
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "annotates");
+	json_builder_add_string_value(builder, message_id);
+	json_builder_set_member_name(builder, member);
+	json_builder_add_string_value(builder, value);
+	json_builder_end_object(builder);
+
+	root = json_builder_get_root(builder);
+	return write_annotation_line(self, root, error);
+}
+
+/*
+ * The line itself, appended to the transcript: shared by every kind of
+ * annotation, whatever its value is.
+ */
+static gboolean
+write_annotation_line(
+	ClawtRoom    *self,
+	JsonNode     *root,
+	GError      **error
+){
+	g_autoptr(JsonGenerator) generator = NULL;
 	g_autofree gchar *line = NULL;
 	g_autoptr(GFile) file = NULL;
 	g_autoptr(GFileOutputStream) stream = NULL;
@@ -804,15 +834,6 @@ append_annotation(
 	if (!clawt_ensure_dir(dir, 0700, error))
 		return FALSE;
 
-	builder = json_builder_new();
-	json_builder_begin_object(builder);
-	json_builder_set_member_name(builder, "annotates");
-	json_builder_add_string_value(builder, message_id);
-	json_builder_set_member_name(builder, member);
-	json_builder_add_string_value(builder, value);
-	json_builder_end_object(builder);
-
-	root = json_builder_get_root(builder);
 	generator = json_generator_new();
 	json_generator_set_root(generator, root);
 	line = json_generator_to_data(generator, NULL);
@@ -898,6 +919,113 @@ clawt_room_restore_annotation(
 
 	/* A kind this build does not know: left alone, as an unread line. */
 	return FALSE;
+}
+
+ClawtMessage *
+clawt_room_get_message(
+	ClawtRoom   *self,
+	const gchar *message_id
+){
+	g_return_val_if_fail(CLAWT_IS_ROOM(self), NULL);
+
+	return find_message(self, message_id);
+}
+
+gboolean
+clawt_room_react(
+	ClawtRoom           *self,
+	const gchar         *message_id,
+	const ClawtReaction *reaction,
+	gboolean             add,
+	gboolean            *changed,
+	GError             **error
+){
+	ClawtMessage *message;
+	gboolean did;
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonNode) root = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_ROOM(self), FALSE);
+	g_return_val_if_fail(reaction != NULL, FALSE);
+
+	if (changed != NULL)
+		*changed = FALSE;
+
+	message = find_message(self, message_id);
+	if (message == NULL) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+		            "no message %s in room %s", message_id ? message_id : "(none)",
+		            self->room_id);
+		return FALSE;
+	}
+
+	/* 1. The message itself, in memory. */
+	did = add ? clawt_message_add_reaction(message, reaction)
+	          : clawt_message_remove_reaction(message,
+	                clawt_reaction_get_sender_id(reaction),
+	                clawt_reaction_get_emoji(reaction));
+	if (!did)
+		return TRUE;
+	if (changed != NULL)
+		*changed = TRUE;
+
+	/* 2. The transcript: one annotation line, appended. */
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "annotates");
+	json_builder_add_string_value(builder, message_id);
+	json_builder_set_member_name(builder, "reaction");
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "from");
+	json_builder_add_string_value(builder, clawt_reaction_get_sender_id(reaction));
+	if (g_strcmp0(clawt_reaction_get_sender_name(reaction),
+	              clawt_reaction_get_sender_id(reaction)) != 0) {
+		json_builder_set_member_name(builder, "name");
+		json_builder_add_string_value(builder,
+			clawt_reaction_get_sender_name(reaction));
+	}
+	json_builder_set_member_name(builder, "emoji");
+	json_builder_add_string_value(builder, clawt_reaction_get_emoji(reaction));
+	json_builder_set_member_name(builder, "ts");
+	json_builder_add_int_value(builder, clawt_reaction_get_timestamp(reaction));
+	json_builder_set_member_name(builder, "added");
+	json_builder_add_boolean_value(builder, add);
+	json_builder_end_object(builder);
+	json_builder_end_object(builder);
+
+	root = json_builder_get_root(builder);
+	return write_annotation_line(self, root, error);
+}
+
+gboolean
+clawt_room_restore_reaction(
+	ClawtRoom   *self,
+	const gchar *message_id,
+	JsonObject  *reaction
+){
+	ClawtMessage *message;
+	const gchar *from;
+	const gchar *emoji;
+	g_autoptr(ClawtReaction) r = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_ROOM(self), FALSE);
+
+	message = find_message(self, message_id);
+	if (message == NULL || reaction == NULL)
+		return FALSE;
+
+	from = json_object_get_string_member_with_default(reaction, "from", NULL);
+	emoji = json_object_get_string_member_with_default(reaction, "emoji", NULL);
+	if (from == NULL || emoji == NULL || *emoji == '\0')
+		return FALSE;
+
+	if (!json_object_get_boolean_member_with_default(reaction, "added", TRUE))
+		return clawt_message_remove_reaction(message, from, emoji);
+
+	r = clawt_reaction_new(from,
+		json_object_get_string_member_with_default(reaction, "name", NULL),
+		emoji, json_object_get_int_member_with_default(reaction, "ts", 0));
+	return clawt_message_add_reaction(message, r);
 }
 
 guint

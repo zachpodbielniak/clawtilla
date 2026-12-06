@@ -324,6 +324,9 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
     if (link != NULL)
         clawt_link_set_mcp_handler(link, on_agent_mcp_request, self, NULL);
 
+    /* Whether its human-facing deliveries say a reply may be a reaction. */
+    clawt_daemon_reactions_refresh_link(self, agent_id);
+
     clawt_event_bus_emit(self->bus, "agent.connected", agent_id);
 
     /*
@@ -401,6 +404,51 @@ on_link_steered(ClawtLinkServer *server, const gchar *agent_id,
 
     clawt_daemon_turn_settle_steer(self, agent_id, room_id, item_id, outcome,
                                    reason, asked);
+}
+
+/* clawtilla_react / clawtilla_unreact: the agent's reaction (0.83.0). */
+static gboolean
+react_for_tools(const gchar  *agent_id,
+                const gchar  *room_id,
+                const gchar  *message_id,
+                const gchar  *emoji,
+                gboolean      add,
+                gpointer      user_data,
+                GError      **error)
+{
+    ClawtDaemon *self = user_data;
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    return clawt_daemon_react(self, room_id, message_id, agent_id,
+                              agent != NULL ? clawt_agent_get_name(agent)
+                                            : NULL,
+                              emoji, add, NULL, error);
+}
+
+/*
+ * An agent's own reaction from its libreclaw (chat.reaction): a plugin or
+ * a podomation rule reacting through lc_channel_react().  The same door
+ * as clawtilla_react (Since 0.83.0).
+ */
+static void
+on_link_reaction(ClawtLinkServer *server, const gchar *agent_id,
+                 const gchar *room_id, const gchar *message_id,
+                 const gchar *key, gboolean added, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtAgent *agent;
+    g_autoptr(GError) error = NULL;
+
+    (void)server;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+    if (agent == NULL)
+        return;
+    if (!clawt_daemon_react(self, room_id, message_id, agent_id,
+                            clawt_agent_get_name(agent), key, added, NULL,
+                            &error))
+        g_debug("reaction: %s's chat.reaction refused: %s", agent_id,
+                error->message);
 }
 
 static void
@@ -3331,6 +3379,21 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
     if (destination == NULL)
         return;
 
+    /*
+     * The emoji-only rule (Since 0.83.0).  A turn a person started,
+     * answered with one to three emoji and nothing else, is answered
+     * with reactions on the message that started it -- a thumbs-up on
+     * "deploy that" -- not with a message holding a thumbs-up.  Never
+     * an earlier stretch of a longer reply, never a delegated task, a
+     * peer's message or a notice, and never with orchestration.reactions
+     * off for the agent: clawt_daemon_reaction_reply() checks it all and
+     * leaves the reply to go on as a message otherwise.
+     */
+    if (part != CLAWT_REPLY_PART_INTERIM &&
+        clawt_daemon_reaction_reply(self, agent_id, destination, thread_id,
+                                    body))
+        return;
+
     message = clawt_message_new(destination, agent_id, body);
     clawt_message_set_task_id(message, thread_id);
 
@@ -5159,6 +5222,9 @@ clawt_daemon_render_all_agents_into(ClawtDaemon *self, GPtrArray *refusals)
 
         refresh_agent_regions(self, clawt_agent_get_id(agent),
                               config);
+
+        /* orchestration.reactions may have changed for it (0.83.0) */
+        clawt_daemon_reactions_refresh_link(self, clawt_agent_get_id(agent));
     }
 }
 
@@ -8731,6 +8797,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                           create_agent_for_tools, self, NULL);
     clawt_mcp_tools_set_create_room_func(self->mcp_tools,
                                          create_room_for_tools, self, NULL);
+    clawt_mcp_tools_set_react_func(self->mcp_tools, react_for_tools, self,
+                                   NULL);
     clawt_mcp_tools_set_routine_func(self->mcp_tools,
                                      clawt_daemon_routine_for_tools, self,
                                      NULL);
@@ -8812,6 +8880,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_link_failover), self);
     g_signal_connect(self->link_server, "steered",
                      G_CALLBACK(on_link_steered), self);
+    g_signal_connect(self->link_server, "reaction",
+                     G_CALLBACK(on_link_reaction), self);
     g_signal_connect(self->link_server, "session-dropped",
                      G_CALLBACK(clawt_daemon_on_session_dropped), self);
     g_signal_connect(self->link_server, "session-forked",

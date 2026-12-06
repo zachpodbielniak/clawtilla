@@ -360,6 +360,14 @@ clawt_alert_tier_for_event(ClawtEvent *event)
         return CLAWT_ALERT_SKIP;
 
     /*
+     * A reaction is drawn on the message it is on, in every client; a
+     * notification per thumbs-up would be noise.  The wake it may cause
+     * is an ordinary delivery, which has its own events.
+     */
+    if (g_strcmp0(kind, "message.reaction") == 0)
+        return CLAWT_ALERT_SKIP;
+
+    /*
      * The same for a delivery steered into a running turn: the room
      * draws it on the message (clawt_message_steered_label()), and a
      * notification per steered sentence would be noise about the fleet

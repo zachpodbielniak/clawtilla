@@ -1004,6 +1004,41 @@ clawt_daemon_handle_room(
      * `{all:true}` reads every room.  Each room marked publishes
      * `room.read`, which is what clears the badge in every client.
      */
+    /*
+     * An emoji reaction on a message, put on or taken back (0.83.0).
+     * The client is the operator's, so the reaction is "user"'s: the
+     * same door every other reaction goes through, clawt_daemon_react().
+     */
+    if (g_strcmp0(kind, "message.react") == 0 ||
+        g_strcmp0(kind, "message.unreact") == 0) {
+        const gchar *room_id = clawt_ipc_payload_string(payload, "room");
+        const gchar *message_id = clawt_ipc_payload_string(payload, "message");
+        const gchar *emoji = clawt_ipc_payload_string(payload, "emoji");
+        gboolean add = g_strcmp0(kind, "message.react") == 0;
+        g_autofree gchar *key = clawt_emoji_reaction_key(emoji);
+
+        if (room_id == NULL || message_id == NULL || emoji == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "room, message and emoji are required");
+
+        if (!clawt_daemon_react(self, room_id, message_id, "user", NULL,
+                                emoji, add, NULL, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "room");
+        json_builder_add_string_value(builder, room_id);
+        json_builder_set_member_name(builder, "message");
+        json_builder_add_string_value(builder, message_id);
+        json_builder_set_member_name(builder, "emoji");
+        json_builder_add_string_value(builder, key);
+        json_builder_set_member_name(builder, "added");
+        json_builder_add_boolean_value(builder, add);
+        json_builder_end_object(builder);
+
+        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+    }
+
     if (g_strcmp0(kind, "room.read") == 0) {
         const gchar *room_id = clawt_ipc_payload_string(payload, "room");
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
@@ -1234,6 +1269,17 @@ clawt_daemon_handle_room(
 				json_builder_set_member_name(builder, "steered");
 				json_builder_add_string_value(builder,
 					clawt_message_get_steered(message));
+			}
+
+			/* Emoji reactions on it, oldest first (Since 0.83.0). */
+			{
+				JsonNode *reactions = clawt_reactions_to_json(
+					clawt_message_get_reactions(message));
+
+				if (reactions != NULL) {
+					json_builder_set_member_name(builder, "reactions");
+					json_builder_add_value(builder, reactions);
+				}
 			}
 
 			/*

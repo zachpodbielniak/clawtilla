@@ -1354,10 +1354,13 @@ clawt_daemon_turn_note_tool_call(ClawtDaemon *self,
 			/*
 			 * Work, for the task progress guard -- except a progress
 			 * note, which says the task is still going and is the one
-			 * call a turn that is not moving can always make.
+			 * call a turn that is not moving can always make, and a
+			 * reaction (0.83.0), which acknowledges and does nothing.
 			 */
 			clawt_agent_note_turn_work(agent, NULL,
-				g_strcmp0(tool, "clawtilla_task_progress") != 0, NULL);
+				g_strcmp0(tool, "clawtilla_task_progress") != 0 &&
+				g_strcmp0(tool, "clawtilla_react") != 0 &&
+				g_strcmp0(tool, "clawtilla_unreact") != 0, NULL);
 		}
 	}
 

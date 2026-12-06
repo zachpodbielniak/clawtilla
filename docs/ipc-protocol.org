@@ -1034,6 +1034,34 @@ read and post into the operator's private conversation with another.
 means the direct room with that agent, the same way it does for
 ~msg.send~.  Pass ~as~ to say who is asking; it defaults to ~user~.
 
+**** Reactions: ~message.react~ / ~message.unreact~ (since 0.83.0)
+
+An emoji reaction is something somebody puts *on* a message, the way any chat shows a thumbs-up under it.  The client is the operator's, so a reaction made through IPC is ~user~'s.
+
+| Verb | Payload | Answer |
+|------+---------+--------|
+| ~message.react~ | ~room~, ~message~ (its id), ~emoji~ | ~room~, ~message~, ~emoji~ (as stored), ~added: true~ |
+| ~message.unreact~ | the same | the same, ~added: false~ |
+
+~emoji~ is one emoji or one ~:shortcode:~ (=":+1:"=, =":tada:"=, or a bare =+1=); it is stored *fully qualified*, so =👍= and =👍= with a VS16 are one reaction, and the answer says which glyph that was.  Anything that is not exactly one emoji is refused with ~CLAWT_ERROR_INVALID_ARGUMENT~; an unknown room or message with ~CLAWT_ERROR_NOT_FOUND~.  A message holds at most one reaction per sender and emoji: reacting twice, or taking back a reaction that is not there, answers success and changes nothing (and publishes nothing).
+
+~room.history~ entries carry ~reactions~ when a message has any: an array, oldest first, of
+
+#+begin_src json
+{"from": "worker", "name": "Worker", "emoji": "👍", "ts": 1765030000}
+#+end_src
+
+(~name~ only when it differs from ~from~).  =clawt_reactions_from_json()= reads it back in C.  A change publishes ~message.reaction~ on the room (~room~, ~message~, ~from~, ~emoji~, ~added~ as 0 or 1); every bundled client redraws the message's reactions on it.  It is never a notification (=CLAWT_ALERT_SKIP=).
+
+What else happens is the same for every way a reaction arrives -- this verb, an agent's ~clawtilla_react~, an agent's own libreclaw (~chat.reaction~ on the link), a linked fleet (~room.react~), and an agent's emoji-only answer to a person -- because all of them go through =clawt_daemon_react()=:
+
+- the reaction is a transcript line of its own, ~{"annotates": id, "reaction": {"from", "name", "emoji", "ts", "added"}}~, so the transcript stays append-only and survives a restart;
+- in a room shared with linked fleets it is sent to them as ~room.react~ (see [[file:federation.org][federation.org]]);
+- the message's author, when it is an agent, is told on its link (~chat.reaction~, information only);
+- when the operator reacted, the author agent is *woken* unless its ~orchestration.reaction_wakes~ is off: it is handed a message from ~user~, not recorded in the room, reading =[user reacted 👍 (thumbs up) to your message: “…”]=.
+
+The emoji-only rule and the rest of an agent's side are in [[file:orchestration.org][orchestration.org]], "Reactions".
+
 **** Read marks: ~room.read~, and ~unread~ / ~read_upto~ (since 0.52.0)
 
 The daemon holds one *read mark* per room -- the last message the operator has read in it -- in ~<state_dir>/reads.db~, and every unread count is derived from the room's history and that mark when it is asked for.  The counts every client draws come from here, so reading in one client clears the count in all of them and a restart forgets nothing.  See "Unread" in [[file:clients.org][clients.org]].
@@ -2827,7 +2855,7 @@ Every kind published, by subject:
 |---------+-------|
 | the daemon | ~daemon.started~, ~daemon.stopped~, ~daemon.reloaded~, ~config.changed~, ~hold.changed~ |
 | an agent | ~agent.created~, ~agent.removed~, ~agent.changed~, ~agent.started~, ~agent.stopped~, ~agent.interrupted~, ~agent.state~, ~agent.connected~, ~agent.disconnected~, ~agent.typing~, ~agent.identity~, ~agent.contested~ (~evictions~), ~agent.failover~ (~state~, ~provider~, ~model~, ~primary_provider~, ~primary_model~, ~reason~, ~reset_at~, ~retry_at~, ~context_lost~, ~message~) |
-| a room | ~message~, ~message.refused~, ~exchange.stalled~, ~room.created~, ~room.changed~, ~room.read~ (~room~, ~upto~, ~unread~) |
+| a room | ~message~, ~message.refused~, ~exchange.stalled~, ~room.created~, ~room.changed~, ~room.read~ (~room~, ~upto~, ~unread~), ~message.reaction~ (~room~, ~message~, ~from~, ~emoji~, ~added~; since 0.83.0) |
 | an agent's mailbox | ~mailbox.queued~, ~mailbox.delivered~, ~mailbox.fresh_session~ (~agents.session.fresh_on_task~: its session is being dropped for a new task, and its mailbox is held until the next one starts; since 0.82.0) |
 | a team | ~team.changed~ |
 | an agent | ~decision.asked~ (~decision~, ~room~), ~decision.settled~ (~decision~, ~how~: ~answered~, ~dismissed~, ~defaulted~ or ~deleted~, ~room~, ~answer~, ~via~), ~decision.deleted~ (~decision~, ~room~) |

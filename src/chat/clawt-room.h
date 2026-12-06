@@ -334,6 +334,65 @@ gboolean clawt_room_restore_annotation(ClawtRoom   *self,
                                        const gchar *member,
                                        const gchar *value);
 
+/**
+ * clawt_room_react:
+ * @self: a #ClawtRoom
+ * @message_id: the reacted-to message's id
+ * @reaction: who reacted, with what, and when
+ * @add: %TRUE to put the reaction on, %FALSE to take it back
+ * @changed: (out) (optional): whether anything changed (a reaction put on
+ *   twice, or taken back when it was not there, changes nothing)
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Puts an emoji reaction on a message in the room, or takes one back.
+ * A change is written to the transcript as a line of its own,
+ * `{"annotates": id, "reaction": {"from", "name", "emoji", "ts",
+ * "added"}}`, and read back by clawt_room_restore_reaction(), so the
+ * transcript stays append-only and an older daemon skips the line.
+ *
+ * Returns: %TRUE when the message is in the room (whether or not
+ *   anything changed); %FALSE with @error set when it is not
+ *   (%G_IO_ERROR_NOT_FOUND) or the line could not be written
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_room_react(ClawtRoom           *self,
+                          const gchar         *message_id,
+                          const ClawtReaction *reaction,
+                          gboolean             add,
+                          gboolean            *changed,
+                          GError             **error);
+
+/**
+ * clawt_room_restore_reaction:
+ * @self: a #ClawtRoom
+ * @message_id: the annotated message's id
+ * @reaction: the line's "reaction" object
+ *
+ * Applies one reaction line read back from the transcript, without
+ * writing anything.
+ *
+ * Returns: %TRUE when it applied
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_room_restore_reaction(ClawtRoom   *self,
+                                     const gchar *message_id,
+                                     JsonObject  *reaction);
+
+/**
+ * clawt_room_get_message:
+ * @self: a #ClawtRoom
+ * @message_id: (nullable): a message id
+ *
+ * Returns: (transfer none) (nullable): the message in the room with that
+ *   id, or %NULL
+ *
+ * Since: 0.83.0
+ */
+ClawtMessage *clawt_room_get_message(ClawtRoom   *self,
+                                     const gchar *message_id);
+
 gboolean clawt_room_append(ClawtRoom     *self,
                            ClawtMessage  *message,
                            GError       **error);

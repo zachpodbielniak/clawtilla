@@ -1071,6 +1071,36 @@ static const ClawtSchemaEntry schema[] = {
   "lost where it came from and comes to your chat. Set per agent as\n"
   "`crosstalk_summary_to`.", "0.33.0" },
 
+{ "orchestration.reactions", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT,
+  "true", NULL,
+  "An agent's emoji-only answer to you is a reaction, not a message.\n"
+  "\n"
+  "When an agent's final words in a turn you started are one to three\n"
+  "emoji and nothing else (a ZWJ family, a skin tone, a flag or a keycap\n"
+  "is one emoji; a complete :shortcode: counts too), they are put on the\n"
+  "message that started the turn as reactions -- a thumbs-up on \"deploy\n"
+  "that\" -- the way any chat shows them, instead of a one-glyph message.\n"
+  "\"thumbs-up, done\" is still a message. Such turns tell the model so\n"
+  "(libreclaw's reaction turn suffix), and the agent also has\n"
+  "clawtilla_react for reacting and replying in one turn.\n"
+  "\n"
+  "Only your own conversations with an agent: a message one agent sends\n"
+  "another, a daemon notice and anything a delegated task carries keep\n"
+  "the old rule, so a task's result is never a bare thumbs-up. Off: the\n"
+  "emoji is sent as an ordinary message. Set per agent as `reactions`.", "0.83.0" },
+
+{ "orchestration.reaction_wakes", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT,
+  "true", NULL,
+  "Your reaction on an agent's message wakes the agent.\n"
+  "\n"
+  "Putting a reaction on one of an agent's messages, from any client, is\n"
+  "delivered to it as a short message from you -- \"[user reacted\n"
+  "thumbs-up (thumbs up) to your message: ...]\" -- and starts a turn,\n"
+  "so a thumbs-down can mean \"try again\". Off: the reaction is only\n"
+  "recorded on the message and shown in the clients, like a change note.\n"
+  "Taking a reaction back never wakes anybody, nor does one agent\n"
+  "reacting to another. Set per agent as `reaction_wakes`.", "0.83.0" },
+
 { "orchestration.config_notes", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "agents", clawt_config_notes_get_type,
   "Say in an agent's chat when its configuration was changed: agents,\n"
@@ -6460,6 +6490,8 @@ static const ClawtSchemaAgentKey agent_keys[] = {
     { "max_waits",                 "orchestration.max_waits_per_agent" },
     { "crosstalk_summary",         "orchestration.crosstalk_summary" },
     { "crosstalk_summary_to",      "orchestration.crosstalk_summary_to" },
+    { "reactions",                 "orchestration.reactions" },
+    { "reaction_wakes",            "orchestration.reaction_wakes" },
     /*
      * Fleet policy an agent may override. The `orchestration.` section
      * is the fleet's own, so the per-agent form drops it.

@@ -218,6 +218,29 @@ typedef gboolean (*ClawtMcpCreateRoomFunc)(const gchar  *room_id,
                                            GError      **error);
 
 /**
+ * ClawtMcpReactFunc:
+ * @agent_id: the agent reacting
+ * @room_id: the room the message is in
+ * @message_id: the message
+ * @emoji: the reaction, as the agent gave it (an emoji or a :shortcode:)
+ * @add: %FALSE to take it back
+ * @user_data: what the hook was registered with
+ * @error: (out) (optional): why it was refused
+ *
+ * Puts an agent's reaction on a message, or takes it back: the daemon's
+ * clawt_daemon_react().  Since: 0.83.0
+ *
+ * Returns: %FALSE with @error when it was refused
+ */
+typedef gboolean (*ClawtMcpReactFunc)(const gchar  *agent_id,
+                                      const gchar  *room_id,
+                                      const gchar  *message_id,
+                                      const gchar  *emoji,
+                                      gboolean      add,
+                                      gpointer      user_data,
+                                      GError      **error);
+
+/**
  * ClawtMcpCreateAgentFunc:
  * @agent_id: the id for the new agent
  * @purpose: (nullable): the persona, in prose, for the new agent's
@@ -1249,6 +1272,22 @@ void clawt_mcp_tools_set_create_room_func(ClawtMcpTools          *self,
                                           ClawtMcpCreateRoomFunc  func,
                                           gpointer                user_data,
                                           GDestroyNotify          destroy);
+
+/**
+ * clawt_mcp_tools_set_react_func:
+ * @self: a #ClawtMcpTools
+ * @func: (nullable) (scope notified): the hook
+ * @user_data: passed to @func
+ * @destroy: frees @user_data
+ *
+ * Without this clawtilla_react and clawtilla_unreact refuse.
+ *
+ * Since: 0.83.0
+ */
+void clawt_mcp_tools_set_react_func(ClawtMcpTools     *self,
+                                    ClawtMcpReactFunc  func,
+                                    gpointer           user_data,
+                                    GDestroyNotify     destroy);
 
 /**
  * clawt_mcp_tools_set_image_store:

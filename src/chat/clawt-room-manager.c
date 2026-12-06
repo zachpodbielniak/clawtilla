@@ -125,6 +125,13 @@ load_room(ClawtRoomManager *self, ClawtRoom *room)
                     json_object_get_string_member_with_default(object,
                                                                "steered",
                                                                NULL));
+
+            /* A reaction put on or taken back (clawt_room_react()). */
+            if (json_object_has_member(object, "reaction") &&
+                JSON_NODE_HOLDS_OBJECT(json_object_get_member(object,
+                                                              "reaction")))
+                clawt_room_restore_reaction(room, annotated,
+                    json_object_get_object_member(object, "reaction"));
             continue;
         }
 

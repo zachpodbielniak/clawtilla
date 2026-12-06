@@ -1433,6 +1433,44 @@ chat with it. An exchange picked up again after a daemon restart has
 lost where it came from and comes to your chat. Set per agent as
 `crosstalk_summary_to`.
 
+*** =orchestration.reactions=
+
+- Type :: boolean
+- Default :: =true=
+- Since :: 0.83.0
+
+An agent's emoji-only answer to you is a reaction, not a message.
+
+When an agent's final words in a turn you started are one to three
+emoji and nothing else (a ZWJ family, a skin tone, a flag or a keycap
+is one emoji; a complete :shortcode: counts too), they are put on the
+message that started the turn as reactions -- a thumbs-up on "deploy
+that" -- the way any chat shows them, instead of a one-glyph message.
+"thumbs-up, done" is still a message. Such turns tell the model so
+(libreclaw's reaction turn suffix), and the agent also has
+clawtilla_react for reacting and replying in one turn.
+
+Only your own conversations with an agent: a message one agent sends
+another, a daemon notice and anything a delegated task carries keep
+the old rule, so a task's result is never a bare thumbs-up. Off: the
+emoji is sent as an ordinary message. Set per agent as `reactions`.
+
+*** =orchestration.reaction_wakes=
+
+- Type :: boolean
+- Default :: =true=
+- Since :: 0.83.0
+
+Your reaction on an agent's message wakes the agent.
+
+Putting a reaction on one of an agent's messages, from any client, is
+delivered to it as a short message from you -- "[user reacted
+thumbs-up (thumbs up) to your message: ...]" -- and starts a turn,
+so a thumbs-down can mean "try again". Off: the reaction is only
+recorded on the message and shown in the clients, like a change note.
+Taking a reaction back never wakes anybody, nor does one agent
+reacting to another. Set per agent as `reaction_wakes`.
+
 *** =orchestration.config_notes=
 
 - Type :: enum

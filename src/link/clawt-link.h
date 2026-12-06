@@ -336,6 +336,74 @@ gboolean clawt_link_session_drop(ClawtLink    *self,
                                  GError      **error);
 
 /**
+ * clawt_link_get_can_reactions:
+ * @self: a #ClawtLink
+ *
+ * Whether the agent's hello listed "reactions" (libreclaw 0.32.0): it
+ * reads `reactions` on chat.message_in and sends and takes chat.reaction.
+ *
+ * Returns: %TRUE when it does
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_link_get_can_reactions(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_reactions:
+ * @self: a #ClawtLink
+ * @can_reactions: what the hello said
+ *
+ * For tests.  Since: 0.83.0
+ */
+void clawt_link_set_can_reactions(ClawtLink *self, gboolean can_reactions);
+
+/**
+ * clawt_link_set_reactions_enabled:
+ * @self: a #ClawtLink
+ * @enabled: the agent's orchestration.reactions
+ *
+ * Whether a human-facing delivery tells the agent its reply may be a
+ * reaction (`reactions: true` on chat.message_in).  Set by the daemon
+ * from the agent's config when the link is added and when the config
+ * changes.  Off by default.
+ *
+ * Since: 0.83.0
+ */
+void clawt_link_set_reactions_enabled(ClawtLink *self, gboolean enabled);
+
+/**
+ * clawt_link_send_reaction:
+ * @self: a #ClawtLink
+ * @room_id: (nullable): the room
+ * @message_id: the message, by the daemon's id
+ * @key: the emoji
+ * @added: %FALSE when the reaction was taken back
+ * @sender_id: (nullable): who reacted
+ * @sender_name: (nullable): how to show them
+ * @own: the message is the agent's own
+ * @excerpt: (nullable): the start of the message
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Tells the agent about a reaction (chat.reaction).  A no-op returning
+ * %TRUE for an agent that did not list "reactions".  Information only:
+ * a wake is delivered as a message.
+ *
+ * Returns: %FALSE when the frame could not be written
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_link_send_reaction(ClawtLink    *self,
+                                  const gchar  *room_id,
+                                  const gchar  *message_id,
+                                  const gchar  *key,
+                                  gboolean      added,
+                                  const gchar  *sender_id,
+                                  const gchar  *sender_name,
+                                  gboolean      own,
+                                  const gchar  *excerpt,
+                                  GError      **error);
+
+/**
  * clawt_link_get_can_session_fork:
  * @self: a #ClawtLink
  *

@@ -215,6 +215,22 @@ static const ClawtParamInfo post_room_params[] = {
       "not where the tool acts.", FALSE }
 };
 
+static const ClawtParamInfo react_params[] = {
+    { "emoji", "string",
+      "One emoji (👍) or its :shortcode: (:+1:, :tada:, :eyes:).", TRUE },
+    { "message_id", "string",
+      "The message to react to. Leave it out to react to the message "
+      "you are answering -- the one that started this turn. Ids are "
+      "shown by clawtilla_room_history.", FALSE },
+    { "room_id", "string",
+      "The room the message is in. Leave it out for the conversation "
+      "you are answering.", FALSE },
+    { "turn_room", "string",
+      "Which of your conversations this call is part of, from the "
+      "[clawtilla] line on the message you are handling. Only "
+      "needed when you are working in more than one at once.", FALSE }
+};
+
 static const ClawtParamInfo ask_agent_params[] = {
     { "agent_id", "string", "Who to ask.", TRUE },
     { "message",  "string", "The question.", TRUE },
@@ -1639,6 +1655,24 @@ static const ToolDefinition tools[] = {
          "delivery empties it.",
          NEEDS_NOTHING, room_history_params, CLAWT_ACTION_READ),
 
+    /*
+     * Reactions (0.83.0).  Answering a person with nothing but an emoji
+     * already becomes a reaction; these are for reacting *and* saying
+     * something, or reacting to a message that is not the one being
+     * answered.
+     */
+    TOOL("clawtilla_react",
+         "Put an emoji reaction on a message, the way a chat shows a "
+         "thumbs-up under it: to acknowledge without a reply, or alongside "
+         "one. By default on the message you are answering. Your final "
+         "text is still sent as usual; if all you have to say is the "
+         "emoji, just answer with the emoji instead.",
+         NEEDS_NOTHING, react_params, CLAWT_ACTION_MESSAGE),
+
+    TOOL("clawtilla_unreact",
+         "Take back an emoji reaction you put on a message.",
+         NEEDS_NOTHING, react_params, CLAWT_ACTION_MESSAGE),
+
     TOOL("clawtilla_routine_list",
          "The routines that run on you: what each asks, when it next runs, "
          "whether it is on, and whether you may change it. Read this before "
@@ -2288,6 +2322,9 @@ struct _ClawtMcpTools {
     ClawtMcpCreateRoomFunc  create_room;
     gpointer                create_room_data;
     GDestroyNotify          create_room_destroy;
+    ClawtMcpReactFunc       react;
+    gpointer                react_data;
+    GDestroyNotify          react_destroy;
 
     ClawtMcpRoutineFunc     routine;
     gpointer                routine_data;
@@ -2881,6 +2918,22 @@ clawt_mcp_tools_set_create_room_func(ClawtMcpTools          *self,
     self->create_room = func;
     self->create_room_data = user_data;
     self->create_room_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_react_func(ClawtMcpTools     *self,
+                               ClawtMcpReactFunc  func,
+                               gpointer           user_data,
+                               GDestroyNotify     destroy)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    if (self->react_destroy != NULL && self->react_data != NULL)
+        self->react_destroy(self->react_data);
+
+    self->react = func;
+    self->react_data = user_data;
+    self->react_destroy = destroy;
 }
 
 void
@@ -5418,6 +5471,33 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
 
             g_string_append(out, "\n");
         }
+    }
+
+    /*
+     * Reactions (0.83.0), only for an agent that has them: what makes a
+     * reply one, and when to use the tool instead.  Short, because every
+     * agent carries this file inside the identity budget.
+     */
+    {
+        ClawtAgent *me = (self->agents != NULL)
+                         ? clawt_agent_manager_get(self->agents, agent_id)
+                         : NULL;
+        ClawtAgentConfig *mine = (me != NULL) ? clawt_agent_get_config(me)
+                                              : NULL;
+
+        if (mine != NULL && clawt_agent_config_get_boolean(mine, "reactions"))
+            g_string_append(out,
+                "* Reactions\n\n"
+                "When your operator writes to you and all you would say back\n"
+                "is an acknowledgement, answer with just the emoji: a final\n"
+                "reply of one to three emoji and nothing else is put on their\n"
+                "message as a reaction (a thumbs-up on \"deploy that\").\n"
+                "Anything with words in it is a message. This is only for\n"
+                "your operator: to another agent, and in a delegated task,\n"
+                "your last words are still the message or the result.\n"
+                "~clawtilla_react~ reacts and lets you reply as well; your\n"
+                "operator's reaction on one of your messages reaches you as\n"
+                "a short note and starts a turn.\n\n");
     }
 
     g_string_append(out,
@@ -11956,6 +12036,77 @@ addressable_members(ClawtMcpTools *self, ClawtRoom *room,
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/*
+ * clawtilla_react / clawtilla_unreact (0.83.0).  The room defaults to
+ * the conversation being answered and the message to the one that
+ * started the turn -- the daemon's own record of the delivery, never
+ * whatever is newest in the room, which a steered or concurrent message
+ * may have overtaken.
+ */
+static gchar *
+tool_react(ClawtMcpTools *self, const gchar *agent_id,
+           const gchar *turn_room, JsonObject *arguments, gboolean add,
+           gboolean *is_error)
+{
+    const gchar *emoji = argument_string(arguments, "emoji");
+    const gchar *room_id = argument_string(arguments, "room_id");
+    const gchar *message_id = argument_string(arguments, "message_id");
+    ClawtAgent *agent = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *key = NULL;
+
+    if (emoji == NULL) {
+        *is_error = TRUE;
+        return g_strdup("emoji is required: one emoji, or its :shortcode:.");
+    }
+    key = clawt_emoji_reaction_key(emoji);
+    if (key == NULL) {
+        *is_error = TRUE;
+        return g_strdup_printf("'%s' is not one emoji or a known :shortcode:. "
+                               "Give exactly one, like \"\360\237\221\215\" "
+                               "or \":+1:\".", emoji);
+    }
+    if (self->react == NULL) {
+        *is_error = TRUE;
+        return g_strdup("Reactions are not available here.");
+    }
+
+    if (self->agents != NULL)
+        agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    /* The conversation: the one named, else the one being answered. */
+    if (room_id == NULL)
+        room_id = turn_room;
+    if (room_id == NULL && agent != NULL)
+        room_id = clawt_agent_get_last_turn_room(agent);
+    if (room_id == NULL || room_for(self, room_id, agent_id) == NULL) {
+        *is_error = TRUE;
+        return g_strdup_printf("There is no room '%s' you are in.",
+                               room_id != NULL ? room_id : "(none)");
+    }
+
+    /* The message: the one named, else the one that started the turn. */
+    if (message_id == NULL && agent != NULL)
+        message_id = clawt_agent_get_turn_message_id_in(agent, room_id);
+    if (message_id == NULL) {
+        *is_error = TRUE;
+        return g_strdup("No message started this turn in that room, so "
+                        "there is nothing to react to by default. Pass "
+                        "message_id; clawtilla_room_history shows the ids.");
+    }
+
+    if (!self->react(agent_id, room_id, message_id, key, add,
+                     self->react_data, &error)) {
+        *is_error = TRUE;
+        return g_strdup(error->message);
+    }
+
+    return add ? g_strdup_printf("Reacted %s to %s in %s.", key, message_id,
+                                 room_id)
+               : g_strdup_printf("Took back %s on %s in %s.", key, message_id,
+                                 room_id);
+}
+
 static gchar *
 tool_post_room(ClawtMcpTools *self, const gchar *agent_id,
                const gchar *turn_room,
@@ -12192,12 +12343,22 @@ tool_room_history(ClawtMcpTools *self, const gchar *agent_id,
 
     out = g_string_new(NULL);
 
+    /*
+     * Each line leads with the message's id, in brackets, so a reaction
+     * can name it (clawtilla_react message_id), and the reactions on it
+     * follow on a line of their own (0.83.0).
+     */
     for (i = 0; i < history->len; i++) {
         ClawtMessage *message = g_ptr_array_index(history, i);
+        g_autofree gchar *reactions =
+            clawt_reaction_summary(clawt_message_get_reactions(message));
 
-        g_string_append_printf(out, "%s: %s\n",
+        g_string_append_printf(out, "[%s] %s: %s\n",
+                               clawt_message_get_id(message),
                                clawt_message_get_sender_id(message),
                                clawt_message_get_body(message));
+        if (reactions != NULL)
+            g_string_append_printf(out, "    reactions: %s\n", reactions);
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);
@@ -15205,6 +15366,10 @@ tools_call_run(ClawtMcpTools *self,
         text = tool_mailbox_reply(self, agent_id, turn_room, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_post_room") == 0)
         text = tool_post_room(self, agent_id, turn_room, arguments, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_react") == 0)
+        text = tool_react(self, agent_id, turn_room, arguments, TRUE, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_unreact") == 0)
+        text = tool_react(self, agent_id, turn_room, arguments, FALSE, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_create_room") == 0)
         text = tool_create_room(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_wait_until") == 0)

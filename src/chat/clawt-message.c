@@ -52,6 +52,10 @@ struct _ClawtMessage {
 	/* Steered into a running turn: libreclaw's outcome, or NULL. */
 	gchar        *steered;
 
+	/* Emoji reactions (ClawtReaction*), oldest first; NULL for none.
+	 * At most one per sender and emoji (Since 0.83.0). */
+	GPtrArray    *reactions;
+
 	/*
 	 * A cross-talk summary's jump targets: the Flow rooms and the first
 	 * message of each exchange, space-separated and paired by position.
@@ -157,6 +161,15 @@ clawt_message_copy(ClawtMessage *self)
 	copy->round = self->round;
 	copy->chain = g_strdup(self->chain);
 	copy->steered = g_strdup(self->steered);
+	if (self->reactions != NULL) {
+		guint ri;
+
+		copy->reactions = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)clawt_reaction_free);
+		for (ri = 0; ri < self->reactions->len; ri++)
+			g_ptr_array_add(copy->reactions, clawt_reaction_copy(
+				g_ptr_array_index(self->reactions, ri)));
+	}
 	copy->crosstalk_rooms = g_strdup(self->crosstalk_rooms);
 	copy->crosstalk_messages = g_strdup(self->crosstalk_messages);
 	copy->change = g_strdup(self->change);
@@ -195,6 +208,7 @@ clawt_message_free(ClawtMessage *self)
 	g_free(self->request_task);
 	g_free(self->chain);
 	g_free(self->steered);
+	g_clear_pointer(&self->reactions, g_ptr_array_unref);
 	g_free(self->crosstalk_rooms);
 	g_free(self->crosstalk_messages);
 	g_free(self->change);
@@ -779,6 +793,88 @@ clawt_message_set_steered(
 	g_free(self->steered);
 	self->steered = (outcome != NULL && *outcome != '\0')
 		? g_strdup(outcome) : NULL;
+}
+
+GPtrArray *
+clawt_message_get_reactions(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return self->reactions;
+}
+
+/* The index of @sender_id's @emoji in the reactions, or -1. */
+static gint
+reaction_index(
+	ClawtMessage *self,
+	const gchar  *sender_id,
+	const gchar  *emoji
+){
+	guint i;
+
+	if (self->reactions == NULL)
+		return -1;
+
+	for (i = 0; i < self->reactions->len; i++) {
+		ClawtReaction *r = g_ptr_array_index(self->reactions, i);
+
+		if (g_strcmp0(clawt_reaction_get_sender_id(r), sender_id) == 0 &&
+		    g_strcmp0(clawt_reaction_get_emoji(r), emoji) == 0)
+			return (gint)i;
+	}
+	return -1;
+}
+
+gboolean
+clawt_message_has_reaction(
+	ClawtMessage *self,
+	const gchar  *sender_id,
+	const gchar  *emoji
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return reaction_index(self, sender_id, emoji) >= 0;
+}
+
+gboolean
+clawt_message_add_reaction(
+	ClawtMessage        *self,
+	const ClawtReaction *reaction
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+	g_return_val_if_fail(reaction != NULL, FALSE);
+
+	/* One per sender and emoji: a second identical one is no change. */
+	if (reaction_index(self, clawt_reaction_get_sender_id(reaction),
+	                   clawt_reaction_get_emoji(reaction)) >= 0)
+		return FALSE;
+
+	if (self->reactions == NULL)
+		self->reactions = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)clawt_reaction_free);
+	g_ptr_array_add(self->reactions, clawt_reaction_copy(reaction));
+	return TRUE;
+}
+
+gboolean
+clawt_message_remove_reaction(
+	ClawtMessage *self,
+	const gchar  *sender_id,
+	const gchar  *emoji
+){
+	gint at;
+
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	at = reaction_index(self, sender_id, emoji);
+	if (at < 0)
+		return FALSE;
+
+	g_ptr_array_remove_index(self->reactions, (guint)at);
+	if (self->reactions->len == 0)
+		g_clear_pointer(&self->reactions, g_ptr_array_unref);
+	return TRUE;
 }
 
 const gchar *
