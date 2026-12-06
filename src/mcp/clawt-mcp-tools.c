@@ -8874,6 +8874,22 @@ tool_handoff(ClawtMcpTools *self,
                 ? clawt_task_get_origin(task) : "somebody");
     }
 
+    /*
+     * A best-of group or attempt stays with the agent who has it.
+     * Handing it to the reviewer makes them the owner of work they are
+     * about to rank.  run_one refuses the same pair again, because this
+     * check is only the call.
+     */
+    if (clawt_task_is_best_of_group(task) ||
+        clawt_task_is_best_of_candidate(task)) {
+        *is_error = TRUE;
+        return g_strdup_printf(
+            "Task %s is a best-of %s, so handing it on was refused: "
+            "cancel it and delegate again.",
+            task_id,
+            clawt_task_is_best_of_group(task) ? "group" : "candidate");
+    }
+
     if (clawt_agent_manager_get(self->agents, target) == NULL) {
         *is_error = TRUE;
         return g_strdup_printf("There is no agent called '%s'. Use "

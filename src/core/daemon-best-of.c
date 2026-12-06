@@ -1828,6 +1828,35 @@ record_ranking(
 	clawt_task_manager_save(self->tasks, group, "best-of ranking recorded");
 }
 
+/* Attempts only.  The delegator owns the group, which is a different
+ * refusal, made when the group is opened. */
+static gboolean
+reviewer_owns_attempt(
+	ClawtDaemon *self,
+	ClawtTask   *group,
+	const gchar *who
+){
+	g_autoptr(GPtrArray) kids = NULL;
+	guint i;
+
+	if (who == NULL || g_strcmp0(who, "user") == 0)
+		return FALSE;
+
+	kids = sorted_children(self, clawt_task_get_id(group));
+
+	for (i = 0; kids != NULL && i < kids->len; i++) {
+		ClawtTask *child = g_ptr_array_index(kids, i);
+
+		if (!clawt_task_is_best_of_candidate(child))
+			continue;
+
+		if (g_strcmp0(clawt_task_get_assignee(child), who) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
 gchar *
 clawt_daemon_tasks_rank(
 	ClawtDaemon  *self,
@@ -1924,6 +1953,30 @@ clawt_daemon_tasks_rank(
 			            group_id);
 			return NULL;
 		}
+	}
+
+	/*
+	 * The reviewer owns an attempt.  Applying the pick, or even
+	 * recording it as the card's recommended default, lets them
+	 * choose work they can still rewrite.  The operator's card
+	 * decides, including when auto_pick is on.  The operator may
+	 * still rank: who is "user" and this does not fire.
+	 */
+	if (!user && reviewer_owns_attempt(self, group, who)) {
+		if (post_card(self, group)) {
+			clawt_task_set_rank_sent(group, TRUE);
+			clawt_task_manager_save(self->tasks, group,
+			                        "best-of rank refused, card posted");
+		}
+
+		clawt_task_manager_best_of_set(self->tasks, group_id,
+		                               CLAWT_TASK_AWAITING_PICK, NULL,
+		                               NULL);
+
+		return g_strdup_printf(
+			"Best-of %s was not ranked: %s owns an attempt, so the "
+			"pick does not stand. The operator's card decides.",
+			group_id, who);
 	}
 
 	if (kind == BEST_OF_PICK_ACCEPT &&
