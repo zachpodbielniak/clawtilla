@@ -36,4 +36,17 @@ void clawt_provenance_set_write_delay(ClawtProvenance *self,
  */
 void clawt_provenance_set_git_timeout(guint seconds);
 
+/*
+ * clawt_provenance_set_confine:
+ * @confine: %FALSE to run every reading git command unconfined
+ *
+ * Process-wide, for the tests that prove a defence holds without the
+ * Landlock confinement behind it (#149 round 2).  An agent's question is
+ * then answered unconfined too, which nothing outside a test may do.
+ */
+void clawt_provenance_set_confine(gboolean confine);
+
+/* Says the door above exists, for a test built against older trees. */
+#define CLAWT_PROVENANCE_HAS_CONFINE 1
+
 G_END_DECLS

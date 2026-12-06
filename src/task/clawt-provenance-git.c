@@ -13,14 +13,18 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include <glib/gstdio.h>
 
 #include "clawtilla.h"
 #include "task/clawt-provenance.h"
 #include "task/clawt-provenance-private.h"
+#include "task/clawt-git-confine.h"
 
 /* Where the hook and the turn file live, under the checkout's git dir. */
 #define PROVENANCE_DIR       "clawtilla"
@@ -94,16 +98,37 @@ clawt_provenance_set_git_timeout(guint seconds)
  * on a line that is not a commit, prints in its error: a repository's
  * configuration could make git print the first line of any file the
  * daemon can read -- an empty value does not reset it, because the list
- * is sorted).  Blaming the work tree runs the file through its clean
- * filter, and a filter driver's name is the repository's to choose, so
- * blame_work_tree_config() overrides every one the repository defines.
+ * is sorted).
+ *
+ * Filters are not in that list, because no list can hold them: a filter
+ * driver's name is the repository's to choose, and a repository can
+ * serve each git process a different configuration (an include.path
+ * naming a FIFO), so names read by one process say nothing about the
+ * next (#149 round 2, finding 1).  Instead no command here ever runs a
+ * filter: git applies one only when it converts between a work-tree file
+ * and a blob (blame, diff or add of the work tree, checkout), and every
+ * command here reads commits and blobs from the object store -- blame
+ * is always given a commit, and what the work tree changed is worked out
+ * in C (work_tree_lines()).  GIT_INDEX_FILE names an index that cannot
+ * exist, so not even diff's shortcut of reading an unchanged blob from
+ * the work tree has a file to take.
  *
  * What git reads from the environment is cleared too (SCRUBBED_ENV), so
  * a daemon started from inside some other git command does not hand it
  * that one's repository, and the system configuration is not read
- * (GIT_CONFIG_NOSYSTEM): the operator's global configuration still is.
- * trace2.* is only ever read from system and global configuration, so a
- * repository cannot point git's trace at a file.
+ * (GIT_CONFIG_NOSYSTEM): the operator's global configuration still is,
+ * except for an agent's question, where it is not read either.  trace2.*
+ * is only ever read from system and global configuration, so a
+ * repository cannot point git's trace at a file.  Replace refs are
+ * ignored (GIT_NO_REPLACE_OBJECTS): an object name means what it hashes.
+ *
+ * And every reading run is confined where the kernel can (GitRead,
+ * clawt-git-confine.h): it writes nothing, opens no TCP connection,
+ * executes only git, and -- for an agent's question -- reads only beneath
+ * the directories the agent may ask about and the repositories they
+ * belong to.  That last is what makes the checks in
+ * clawt_provenance_blame_confined() hold against a repository changed
+ * between the check and git's read (#149 round 2, finding 2).
  */
 static const gchar *const HARDENED_CONFIG[] = {
 	"core.fsmonitor",    "false",
@@ -130,12 +155,31 @@ static const gchar *const SCRUBBED_ENV[] = {
 	"GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", NULL
 };
 
+/*
+ * How a reading run is made.  @confine is the Landlock ruleset its git
+ * runs under (NULL: none, where the kernel has none and the operator is
+ * asking); @isolated leaves the operator's global configuration unread,
+ * for an agent's question -- it is outside what the agent's git may read.
+ */
+typedef struct {
+	ClawtGitConfine *confine;
+	gboolean         isolated;
+} GitRead;
+
+/*
+ * An index file that cannot exist: a missing index is an empty one to
+ * git, and an empty index gives no command a way to the work tree.
+ * Nothing can create a file in /proc/self, and the lookup fails before
+ * any confinement is asked.
+ */
+#define NO_INDEX_FILE "/proc/self/clawtilla-no-index"
+
 /* One run: what the worker's private loop waits on. */
 typedef struct {
 	GSubprocess  *process;
 	GCancellable *cancellable;
-	gchar        *out;
-	gchar        *err;
+	GBytes       *out;
+	GBytes       *err;
 	GError       *error;
 	gboolean      done;
 	gboolean      timed_out;
@@ -146,9 +190,8 @@ on_git_communicated(GObject *source, GAsyncResult *result, gpointer data)
 {
 	GitRun *run = data;
 
-	(void)g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-	                                           &run->out, &run->err,
-	                                           &run->error);
+	(void)g_subprocess_communicate_finish(G_SUBPROCESS(source), result,
+	                                      &run->out, &run->err, &run->error);
 	run->done = TRUE;
 }
 
@@ -166,12 +209,24 @@ on_git_timeout(gpointer data)
 
 /*
  * One git command, run to completion or for git_timeout_seconds:
- * `git --no-pager -c safe.directory=<dir> -C <dir> <args>`, with
- * HARDENED_CONFIG and @extra_config (key, value pairs; nullable) as
- * command-line configuration, through GIT_CONFIG_COUNT so a key or a
- * value may hold any character.  @keep_hooks_path leaves core.hooksPath
- * alone, for the one question that is about it (installing the hook).
- * Nothing can prompt or page.
+ * `git --no-pager -C <dir> <args>`, with HARDENED_CONFIG as command-line
+ * configuration, through GIT_CONFIG_COUNT so a key or a value may hold
+ * any character.  @keep_hooks_path leaves core.hooksPath alone, for the
+ * one question that is about it (installing the hook).  Nothing can
+ * prompt or page.
+ *
+ * @read is a reading run's (GitRead); %NULL is the installer's, which
+ * writes the checkout's configuration and so is neither confined nor
+ * kept from the index.
+ *
+ * No `-c safe.directory`: git's ownership check stays on.  It refuses a
+ * repository another user owns, and nothing here needs one -- a task's
+ * checkout is the daemon's, made by the daemon's user -- while switching
+ * it off is what let a repository's configuration apply at all to a git
+ * that never asked for it (#149 round 2, item 3).
+ *
+ * stdout comes back as bytes, NUL-terminated, with its length in
+ * @out_length (nullable): a blob need not be text.
  *
  * A failure's message carries what git said on stderr, after
  * GIT_SAID_MARK: the operator's doors show it; an agent's never does
@@ -181,17 +236,18 @@ static gboolean
 run_git_full(
 	const gchar         *directory,
 	gboolean             keep_hooks_path,
-	GPtrArray           *extra_config,
+	const GitRead       *read,
 	const gchar * const *args,
 	gchar              **out_stdout,
+	gsize               *out_length,
 	GError             **error
 ){
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GMainContext) context = NULL;
 	g_autoptr(GPtrArray) argv = g_ptr_array_new();
 	g_autoptr(GPtrArray) config = g_ptr_array_new();
-	g_autofree gchar *safe = g_strdup_printf("safe.directory=%s", directory);
 	g_autofree gchar *count = NULL;
+	g_autoptr(GBytes) nothing = NULL;
 	GitRun run = { 0 };
 	GSource *timer;
 	gboolean ok = FALSE;
@@ -199,8 +255,6 @@ run_git_full(
 
 	g_ptr_array_add(argv, (gpointer)"git");
 	g_ptr_array_add(argv, (gpointer)"--no-pager");
-	g_ptr_array_add(argv, (gpointer)"-c");
-	g_ptr_array_add(argv, safe);
 	g_ptr_array_add(argv, (gpointer)"-C");
 	g_ptr_array_add(argv, (gpointer)directory);
 	for (i = 0; args[i] != NULL; i++)
@@ -214,10 +268,6 @@ run_git_full(
 		g_ptr_array_add(config, (gpointer)HARDENED_CONFIG[i]);
 		g_ptr_array_add(config, (gpointer)HARDENED_CONFIG[i + 1]);
 	}
-	for (i = 0; extra_config != NULL && i + 1 < extra_config->len; i += 2) {
-		g_ptr_array_add(config, g_ptr_array_index(extra_config, i));
-		g_ptr_array_add(config, g_ptr_array_index(extra_config, i + 1));
-	}
 
 	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
 	                                     G_SUBPROCESS_FLAGS_STDOUT_PIPE |
@@ -228,7 +278,20 @@ run_git_full(
 	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
 	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_NOSYSTEM", "1", TRUE);
 	g_subprocess_launcher_setenv(launcher, "GIT_NO_LAZY_FETCH", "1", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_NO_REPLACE_OBJECTS", "1",
+	                             TRUE);
 	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+
+	if (read != NULL) {
+		g_subprocess_launcher_setenv(launcher, "GIT_INDEX_FILE",
+		                             NO_INDEX_FILE, TRUE);
+		if (read->isolated)
+			g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
+			                             "/dev/null", TRUE);
+		if (read->confine != NULL &&
+		    !clawt_git_confine_attach(read->confine, launcher, error))
+			return FALSE;
+	}
 
 	count = g_strdup_printf("%u", config->len / 2);
 	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_COUNT", count, TRUE);
@@ -257,8 +320,9 @@ run_git_full(
 	g_main_context_push_thread_default(context);
 
 	run.cancellable = g_cancellable_new();
-	g_subprocess_communicate_utf8_async(run.process, "", run.cancellable,
-	                                    on_git_communicated, &run);
+	nothing = g_bytes_new_static("", 0);
+	g_subprocess_communicate_async(run.process, nothing, run.cancellable,
+	                               on_git_communicated, &run);
 
 	timer = g_timeout_source_new_seconds(git_timeout_seconds);
 	g_source_set_callback(timer, on_git_timeout, &run, NULL);
@@ -278,28 +342,69 @@ run_git_full(
 	} else if (run.error != NULL) {
 		g_propagate_error(error, g_steal_pointer(&run.error));
 	} else if (!g_subprocess_get_successful(run.process)) {
-		g_autofree gchar *said = g_strstrip(g_strdup(run.err != NULL
-		                                             ? run.err : ""));
+		gsize size = 0;
+		const gchar *raw = run.err != NULL
+			? g_bytes_get_data(run.err, &size) : NULL;
+		g_autofree gchar *said = g_utf8_make_valid(raw != NULL ? raw : "",
+		                                           (gssize)size);
 
+		g_strstrip(said);
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 		            "git %s in %s failed" GIT_SAID_MARK "%s", args[0],
 		            directory, *said != '\0' ? said : "no reason given");
 	} else {
-		if (out_stdout != NULL)
-			*out_stdout = g_steal_pointer(&run.out);
+		gsize size = 0;
+		const gchar *raw = run.out != NULL
+			? g_bytes_get_data(run.out, &size) : NULL;
+
+		if (out_stdout != NULL) {
+			gchar *copy = g_malloc(size + 1);
+
+			if (size > 0)
+				memcpy(copy, raw, size);
+			copy[size] = '\0';
+			*out_stdout = copy;
+		}
+		if (out_length != NULL)
+			*out_length = size;
 		ok = TRUE;
 	}
 
 	g_clear_error(&run.error);
-	g_free(run.out);
-	g_free(run.err);
+	g_clear_pointer(&run.out, g_bytes_unref);
+	g_clear_pointer(&run.err, g_bytes_unref);
 	g_clear_object(&run.cancellable);
 	g_clear_object(&run.process);
 
 	return ok;
 }
 
-/* The hardened run, every reading command's. */
+/*
+ * A reading run whose stdout is text: valid UTF-8 whatever git printed
+ * (an author's name is anybody's bytes), ready for JSON.
+ */
+static gboolean
+run_git_read(
+	const GitRead       *read,
+	const gchar         *directory,
+	const gchar * const *args,
+	gchar              **out_stdout,
+	GError             **error
+){
+	g_autofree gchar *raw = NULL;
+	gsize length = 0;
+
+	if (!run_git_full(directory, FALSE, read, args,
+	                  out_stdout != NULL ? &raw : NULL, &length, error))
+		return FALSE;
+
+	if (out_stdout != NULL)
+		*out_stdout = g_utf8_make_valid(raw, (gssize)length);
+
+	return TRUE;
+}
+
+/* The installer's run: hardened, but it writes, so not a reading one. */
 static gboolean
 run_git(
 	const gchar         *directory,
@@ -307,7 +412,8 @@ run_git(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	return run_git_full(directory, FALSE, NULL, args, out_stdout, error);
+	return run_git_full(directory, FALSE, NULL, args, out_stdout, NULL,
+	                    error);
 }
 
 gchar *
@@ -519,7 +625,8 @@ clawt_provenance_install(
 		                                            NULL);
 
 		/* The one question about core.hooksPath: not overridden. */
-		if (!run_git_full(checkout, TRUE, NULL, args, &original, error))
+		if (!run_git_full(checkout, TRUE, NULL, args, &original, NULL,
+		                  error))
 			return FALSE;
 		g_strstrip(original);
 
@@ -732,8 +839,8 @@ parse_porcelain(const gchar *text)
 
 /* The commit's trailers, as an object of arrays, and its commit time. */
 static void
-add_trailers(JsonBuilder *builder, const gchar *top, const gchar *sha,
-             gboolean *out_any)
+add_trailers(JsonBuilder *builder, const GitRead *read, const gchar *top,
+             const gchar *sha, gboolean *out_any)
 {
 	const gchar *args[] = { "show", "-s",
 	                        "--format=%ct%n%(trailers:only,unfold)", sha,
@@ -749,7 +856,7 @@ add_trailers(JsonBuilder *builder, const gchar *top, const gchar *sha,
 
 	*out_any = FALSE;
 
-	if (!run_git(top, args, &out, NULL))
+	if (!run_git_read(read, top, args, &out, NULL))
 		out = g_strdup("");
 
 	/*
@@ -813,7 +920,8 @@ add_trailers(JsonBuilder *builder, const gchar *top, const gchar *sha,
 
 /* Task ids whose `clawtilla/<id>` branch contains @sha. */
 static void
-add_branch_tasks(JsonBuilder *builder, const gchar *top, const gchar *sha)
+add_branch_tasks(JsonBuilder *builder, const GitRead *read, const gchar *top,
+                 const gchar *sha)
 {
 	const gchar *args[] = { "branch", "--list", "clawtilla/*", "--contains",
 	                        sha, "--format=%(refname:short)", NULL };
@@ -824,7 +932,7 @@ add_branch_tasks(JsonBuilder *builder, const gchar *top, const gchar *sha)
 	json_builder_set_member_name(builder, "branch_tasks");
 	json_builder_begin_array(builder);
 
-	if (run_git(top, args, &out, NULL)) {
+	if (run_git_read(read, top, args, &out, NULL)) {
 		lines = g_strsplit(out, "\n", -1);
 
 		for (i = 0; lines[i] != NULL; i++) {
@@ -872,7 +980,7 @@ resolve_path(const gchar *path, const gchar *repo)
 
 /* `git rev-parse --show-toplevel` from the directory holding @path. */
 static gchar *
-toplevel_of(const gchar *path, GError **error)
+toplevel_of(const GitRead *read, const gchar *path, GError **error)
 {
 	const gchar *args[] = { "rev-parse", "--show-toplevel", NULL };
 	g_autofree gchar *directory = NULL;
@@ -882,7 +990,7 @@ toplevel_of(const gchar *path, GError **error)
 		? g_strdup(path) : g_path_get_dirname(path);
 
 	if (!g_file_test(directory, G_FILE_TEST_IS_DIR) ||
-	    !run_git(directory, args, &out, NULL)) {
+	    !run_git_read(read, directory, args, &out, NULL)) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		            "%s is not inside a git repository, so there is no "
 		            "history to read", path);
@@ -925,66 +1033,223 @@ within_any(const gchar *path, const gchar * const *roots)
 	return FALSE;
 }
 
-/*
- * The configuration that keeps blame of the work tree from running the
- * repository's filters: an empty clean, smudge and process command, and
- * required off, for every filter driver the repository's configuration
- * defines.  A driver is chosen by an attribute and defined by
- * configuration, both the repository's, so the names cannot be known
- * ahead; `git config` only reads, and runs nothing.  An empty command is
- * no filter at all to git.
- */
-static GPtrArray *
-blame_work_tree_config(const gchar *top)
+/* Whether @path (resolved) is one of @roots itself. */
+static gboolean
+is_a_root(const gchar *path, const gchar * const *roots)
 {
-	const gchar *args[] = { "config", "--name-only", "--get-regexp",
-	                        "^filter\\.", NULL };
-	g_autoptr(GPtrArray) config = g_ptr_array_new_with_free_func(g_free);
-	g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
-	                                                   g_str_equal, g_free,
-	                                                   NULL);
-	static const gchar *const keys[] = { "clean", "smudge", "process",
-	                                     "required", NULL };
-	g_autofree gchar *out = NULL;
-	g_auto(GStrv) names = NULL;
 	guint i;
 
-	/* Exit 1 is "none defined", which leaves nothing to override. */
-	if (!run_git(top, args, &out, NULL))
-		return g_steal_pointer(&config);
+	for (i = 0; roots != NULL && roots[i] != NULL; i++) {
+		g_autofree gchar *real_root = NULL;
 
-	names = g_strsplit(out, "\n", -1);
-
-	for (i = 0; names[i] != NULL; i++) {
-		const gchar *name = names[i] + strlen("filter.");
-		const gchar *dot;
-		g_autofree gchar *driver = NULL;
-		guint k;
-
-		if (!g_str_has_prefix(names[i], "filter."))
+		if (!g_path_is_absolute(roots[i]))
 			continue;
-
-		/* filter.<driver>.<key>: the driver is up to the last dot. */
-		dot = strrchr(name, '.');
-		if (dot == NULL)
-			continue;
-
-		driver = g_strndup(name, (gsize)(dot - name));
-
-		if (g_hash_table_contains(seen, driver))
-			continue;
-
-		for (k = 0; keys[k] != NULL; k++) {
-			g_ptr_array_add(config, g_strdup_printf("filter.%s.%s", driver,
-			                                        keys[k]));
-			g_ptr_array_add(config, g_strdup(
-				g_strcmp0(keys[k], "required") == 0 ? "false" : ""));
-		}
-
-		g_hash_table_add(seen, g_steal_pointer(&driver));
+		real_root = resolve_path(roots[i], NULL);
+		if (g_strcmp0(path, real_root) == 0)
+			return TRUE;
 	}
 
-	return g_steal_pointer(&config);
+	return FALSE;
+}
+
+static gboolean
+refuse_not_yours(GError **error)
+{
+	g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+	                    CLAWT_PROVENANCE_NOT_YOURS);
+	return FALSE;
+}
+
+/*
+ * Up to @limit bytes of the regular file @path, never following a final
+ * symbolic link and never waiting on a FIFO (O_NONBLOCK, then refused
+ * for not being a regular file).  @roots (nullable): the file, as the
+ * kernel opened it, must be under one of them -- a directory swapped for
+ * a link after the path was checked lands somewhere else, and that is
+ * caught here.  Returns NULL and sets @error otherwise; @out_too_big
+ * says the file was bigger than @limit.
+ */
+static gchar *
+read_regular_file(const gchar *path, gsize limit, const gchar * const *roots,
+                  gsize *out_length, gboolean *out_too_big, GError **error)
+{
+	g_autofree gchar *data = NULL;
+	struct stat st;
+	gsize have = 0;
+	gint fd;
+
+	if (out_too_big != NULL)
+		*out_too_big = FALSE;
+
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_NOCTTY |
+	          O_CLOEXEC);
+
+	if (fd < 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "cannot read %s: %s", path, g_strerror(errno));
+		return NULL;
+	}
+
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is not a regular file", path);
+		return NULL;
+	}
+
+	if (roots != NULL) {
+		g_autofree gchar *link = g_strdup_printf("/proc/self/fd/%d", fd);
+		g_autofree gchar *opened = g_file_read_link(link, NULL);
+
+		if (opened == NULL || !within_any(opened, roots)) {
+			close(fd);
+			(void)refuse_not_yours(error);
+			return NULL;
+		}
+	}
+
+	if ((guint64)st.st_size > (guint64)limit) {
+		close(fd);
+		if (out_too_big != NULL)
+			*out_too_big = TRUE;
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is larger than %" G_GSIZE_FORMAT " bytes", path,
+		            limit);
+		return NULL;
+	}
+
+	data = g_malloc((gsize)st.st_size + 1);
+
+	/* It can shrink while read; it is never read past what was sized. */
+	while (have < (gsize)st.st_size) {
+		gssize got = read(fd, data + have, (gsize)st.st_size - have);
+
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		have += (gsize)got;
+	}
+
+	close(fd);
+	data[have] = '\0';
+	*out_length = have;
+
+	return g_steal_pointer(&data);
+}
+
+/*
+ * Whether the object directory @objects (resolved) and every alternate it
+ * names, to ALTERNATES_DEPTH (git's own limit), are under @git_roots.
+ * objects/info/alternates lets a repository read another's objects as
+ * its own: an agent's checkout naming the operator's private repository
+ * would answer `why` from that repository's history.  A quoted entry is
+ * refused rather than unquoted; nobody needs one.
+ */
+#define ALTERNATES_DEPTH     (5)
+#define ALTERNATES_MAX_BYTES (65536)
+
+static gboolean
+objects_within(const gchar *objects, const gchar * const *git_roots,
+               guint depth, GError **error)
+{
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) lines = NULL;
+	struct stat st;
+	gsize length = 0;
+	guint i;
+
+	if (!within_any(objects, git_roots))
+		return refuse_not_yours(error);
+
+	file = g_build_filename(objects, "info", "alternates", NULL);
+
+	if (lstat(file, &st) != 0)
+		return TRUE;
+
+	if (depth >= ALTERNATES_DEPTH || !S_ISREG(st.st_mode))
+		return refuse_not_yours(error);
+
+	text = read_regular_file(file, ALTERNATES_MAX_BYTES, NULL, &length, NULL,
+	                         NULL);
+	if (text == NULL)
+		return refuse_not_yours(error);
+
+	lines = g_strsplit(text, "\n", -1);
+
+	for (i = 0; lines[i] != NULL; i++) {
+		g_autofree gchar *real = NULL;
+		const gchar *entry = g_strstrip(lines[i]);
+
+		if (*entry == '\0' || *entry == '#')
+			continue;
+
+		if (*entry == '"')
+			return refuse_not_yours(error);
+
+		real = resolve_path(entry, objects);
+
+		if (!objects_within(real, git_roots, depth + 1, error))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * Whether the repository git found at @top is one an agent may read
+ * (#149 round 2, finding 2): the work tree's top was checked already;
+ * this is where its history comes from.  Its git directory and common
+ * directory must each be under @git_roots, the top must be a root itself
+ * or have a `.git` directory -- a `.git` *file* below a root points
+ * anywhere -- and its objects, alternates included, must be under
+ * @git_roots too.
+ *
+ * These are checks made before git runs; a repository changed between
+ * them and git's read is what the confinement of every reading run is
+ * for (its reads are limited to the same directories).
+ */
+static gboolean
+repository_within(const GitRead *read, const gchar *top,
+                  const gchar * const *roots, const gchar * const *git_roots,
+                  GError **error)
+{
+	const gchar *args[] = { "rev-parse", "--path-format=absolute",
+	                        "--absolute-git-dir", "--git-common-dir", NULL };
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *common = NULL;
+	g_autofree gchar *objects = NULL;
+	g_autofree gchar *real_objects = NULL;
+	g_auto(GStrv) lines = NULL;
+
+	if (!run_git_read(read, top, args, &out, NULL))
+		return refuse_not_yours(error);
+
+	lines = g_strsplit(g_strstrip(out), "\n", -1);
+
+	if (g_strv_length(lines) != 2)
+		return refuse_not_yours(error);
+
+	git_dir = resolve_path(g_strstrip(lines[0]), NULL);
+	common = resolve_path(g_strstrip(lines[1]), NULL);
+
+	if (!within_any(git_dir, git_roots) || !within_any(common, git_roots))
+		return refuse_not_yours(error);
+
+	if (!is_a_root(top, roots)) {
+		g_autofree gchar *dot_git = g_build_filename(top, ".git", NULL);
+		struct stat st;
+
+		if (lstat(dot_git, &st) != 0 || !S_ISDIR(st.st_mode))
+			return refuse_not_yours(error);
+	}
+
+	objects = g_build_filename(common, "objects", NULL);
+	real_objects = resolve_path(objects, NULL);
+
+	return objects_within(real_objects, git_roots, 0, error);
 }
 
 /*
@@ -996,7 +1261,8 @@ blame_work_tree_config(const gchar *top)
  * first line in its error.
  */
 static gchar *
-resolve_rev(const gchar *top, const gchar *rev, GError **error)
+resolve_rev(const GitRead *read, const gchar *top, const gchar *rev,
+            GError **error)
 {
 	g_autofree gchar *spec = NULL;
 	g_autofree gchar *out = NULL;
@@ -1018,7 +1284,7 @@ resolve_rev(const gchar *top, const gchar *rev, GError **error)
 	spec = g_strdup_printf("%s^{commit}", rev);
 	args[4] = spec;
 
-	if (!run_git(top, args, &out, NULL) ||
+	if (!run_git_read(read, top, args, &out, NULL) ||
 	    strspn(g_strstrip(out), "0123456789abcdef") != strlen(out) ||
 	    (strlen(out) != 40 && strlen(out) != 64)) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -1029,181 +1295,371 @@ resolve_rev(const gchar *top, const gchar *rev, GError **error)
 	return g_steal_pointer(&out);
 }
 
-JsonNode *
-clawt_provenance_blame(
-	const gchar  *path,
-	const gchar  *repo,
-	const gchar  *rev,
-	guint         first,
-	guint         last,
-	GError      **error
-){
-	return clawt_provenance_blame_within(path, repo, rev, first, last, NULL,
-	                                     error);
+/* ── Reading: the work tree, in C ────────────────────────────────── */
+
+/*
+ * The largest work-tree file, or blob, compared line by line.  Bigger
+ * than any source file anybody asks `why` about, and small enough that
+ * holding both in memory on a worker is nothing.
+ */
+#define WORK_TREE_MAX_BYTES (16 * 1024 * 1024)
+
+/*
+ * How many lines may change between the commit and the work tree before
+ * the comparison stops looking for the lines they still share: Myers'
+ * algorithm keeps one row per edit, so this bounds its memory (about
+ * 8 MiB at worst).  Past it, the changed middle of the file reads as
+ * uncommitted -- which most of it is.
+ */
+#define DIFF_EDIT_LIMIT (1024)
+
+/*
+ * @data's lines as ids, equal ids for lines equal once whitespace is
+ * ignored -- as `git blame -w` compares them, and so that a CRLF work
+ * tree over an LF blob still matches.  The ids come from @intern, which
+ * both sides share.  A last line with no newline is a line; an empty
+ * file has none.
+ */
+static GArray *
+line_ids(const gchar *data, gsize length, GHashTable *intern)
+{
+	GArray *ids = g_array_new(FALSE, FALSE, sizeof(guint));
+	gsize start = 0;
+	gsize i;
+
+	for (i = 0; i <= length; i++) {
+		GString *key;
+		gpointer found;
+		guint id;
+		gsize j;
+
+		if (i < length && data[i] != '\n')
+			continue;
+
+		/* The end of the data closes a line only when it has text. */
+		if (i == length && start == length)
+			break;
+
+		key = g_string_new(NULL);
+		for (j = start; j < i; j++)
+			if (!g_ascii_isspace(data[j]))
+				g_string_append_c(key, data[j]);
+
+		found = g_hash_table_lookup(intern, key->str);
+
+		if (found != NULL) {
+			id = GPOINTER_TO_UINT(found);
+			g_string_free(key, TRUE);
+		} else {
+			id = g_hash_table_size(intern) + 1;
+			g_hash_table_insert(intern, g_string_free(key, FALSE),
+			                    GUINT_TO_POINTER(id));
+		}
+
+		g_array_append_val(ids, id);
+		start = i + 1;
+	}
+
+	return ids;
 }
 
-JsonNode *
-clawt_provenance_blame_within(
-	const gchar         *path,
-	const gchar         *repo,
-	const gchar         *rev,
-	guint                first,
-	guint                last,
-	const gchar * const *roots,
-	GError             **error
-){
-	g_autoptr(JsonBuilder) builder = json_builder_new();
-	g_autoptr(GPtrArray) work_tree_config = NULL;
-	g_autofree gchar *absolute = NULL;
-	g_autofree gchar *top = NULL;
-	g_autofree gchar *relative = NULL;
-	g_autofree gchar *range = NULL;
-	g_autofree gchar *out = NULL;
-	g_autofree gchar *sha = NULL;
+/*
+ * For each line of @b, the line of @a it is (from 1), or 0 when it is
+ * new: the longest common subsequence by Myers' O(ND) algorithm, after
+ * the common head and tail are taken off.  Returns FALSE (with the
+ * middle left unmatched) when more than DIFF_EDIT_LIMIT edits separate
+ * them.
+ */
+static gboolean
+match_lines(const guint *a, gint n, const guint *b, gint m, guint *match)
+{
+	g_autoptr(GPtrArray) trace = NULL;
+	g_autofree gint *v = NULL;
+	gint head = 0;
+	gint tail = 0;
+	gint limit;
+	gint off;
+	gint d;
+	gint k;
+	gint x;
+	gint y;
+	gint an;
+	gint bm;
+	gboolean found = FALSE;
+	gint i;
+
+	for (i = 0; i < m; i++)
+		match[i] = 0;
+
+	while (head < n && head < m && a[head] == b[head]) {
+		match[head] = (guint)head + 1;
+		head++;
+	}
+
+	while (tail < n - head && tail < m - head &&
+	       a[n - 1 - tail] == b[m - 1 - tail]) {
+		match[m - 1 - tail] = (guint)(n - tail);
+		tail++;
+	}
+
+	a += head;
+	b += head;
+	an = n - head - tail;
+	bm = m - head - tail;
+
+	if (an == 0 || bm == 0)
+		return TRUE;
+
+	limit = MIN(an + bm, DIFF_EDIT_LIMIT);
+	off = limit + 1;
+	v = g_new0(gint, 2 * limit + 3);
+	trace = g_ptr_array_new_with_free_func(g_free);
+
+	/* Forward: v[k] is the furthest x on diagonal k after d edits. */
+	for (d = 0; d <= limit && !found; d++) {
+		g_ptr_array_add(trace, g_memdup2(v, sizeof(gint) *
+		                                    (gsize)(2 * limit + 3)));
+
+		for (k = -d; k <= d; k += 2) {
+			if (k == -d || (k != d && v[off + k - 1] < v[off + k + 1]))
+				x = v[off + k + 1];
+			else
+				x = v[off + k - 1] + 1;
+			y = x - k;
+
+			while (x < an && y < bm && a[x] == b[y]) {
+				x++;
+				y++;
+			}
+
+			v[off + k] = x;
+
+			if (x >= an && y >= bm) {
+				found = TRUE;
+				break;
+			}
+		}
+	}
+
+	if (!found)
+		return FALSE;
+
+	/* Back: each step's snake is a run of shared lines. */
+	x = an;
+	y = bm;
+
+	for (d = (gint)trace->len - 1; d >= 0; d--) {
+		const gint *row = g_ptr_array_index(trace, d);
+		gint prev_k;
+		gint prev_x;
+		gint prev_y;
+
+		k = x - y;
+
+		if (d == 0) {
+			prev_x = 0;
+			prev_y = 0;
+		} else {
+			if (k == -d || (k != d && row[off + k - 1] < row[off + k + 1]))
+				prev_k = k + 1;
+			else
+				prev_k = k - 1;
+			prev_x = row[off + prev_k];
+			prev_y = prev_x - prev_k;
+		}
+
+		while (x > prev_x && y > prev_y) {
+			x--;
+			y--;
+			match[head + y] = (guint)(head + x) + 1;
+		}
+
+		x = prev_x;
+		y = prev_y;
+	}
+
+	return TRUE;
+}
+
+/* Orders blame commits by the first line each holds. */
+static gint
+compare_first_line(gconstpointer left, gconstpointer right)
+{
+	const BlameCommit *a = *(BlameCommit * const *)left;
+	const BlameCommit *b = *(BlameCommit * const *)right;
+	guint first_a = a->lines->len > 0 ? g_array_index(a->lines, guint, 0) : 0;
+	guint first_b = b->lines->len > 0 ? g_array_index(b->lines, guint, 0) : 0;
+
+	return first_a < first_b ? -1 : (first_a > first_b ? 1 : 0);
+}
+
+/*
+ * Blame of the work tree without git ever reading the work tree (#149
+ * round 2, finding 1).  The file's bytes are read here; the committed
+ * file is HEAD's blob, read raw; the two are compared line by line in C,
+ * and only the lines HEAD still has are blamed -- in HEAD, through their
+ * line numbers there.  The rest are uncommitted.  Nothing converts the
+ * work tree's bytes, so no filter a repository defines ever has a reason
+ * to run.  A file HEAD lacks (or no HEAD at all) is uncommitted whole.
+ *
+ * Returns the commits in blame_commits()'s shape, in work-tree lines.
+ */
+static GPtrArray *
+work_tree_commits(const GitRead *read, const gchar *top,
+                  const gchar *absolute, const gchar *relative, guint first,
+                  guint last, const gchar * const *roots, GError **error)
+{
+	g_autoptr(GHashTable) intern = g_hash_table_new_full(g_str_hash,
+	                                                     g_str_equal, g_free,
+	                                                     NULL);
 	g_autoptr(GPtrArray) commits = NULL;
 	g_autoptr(GPtrArray) args = g_ptr_array_new();
+	g_autoptr(GPtrArray) owned = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GArray) wt = NULL;
+	g_autoptr(GArray) committed = NULL;
+	g_autofree gchar *data = NULL;
+	g_autofree gchar *blob = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree guint *match = NULL;
+	g_autofree guint *back = NULL;
+	BlameCommit *uncommitted = NULL;
+	gsize length = 0;
+	gsize blob_length = 0;
+	guint n;
 	guint i;
 
-	g_return_val_if_fail(path != NULL, NULL);
-
-	if (first == 0) {
-		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-		                    "lines are counted from 1");
+	data = read_regular_file(absolute, WORK_TREE_MAX_BYTES, roots, &length,
+	                         NULL, error);
+	if (data == NULL)
 		return NULL;
-	}
 
-	if (last < first)
-		last = first;
+	wt = line_ids(data, length, intern);
 
-	if (last - first >= BLAME_MAX_LINES) {
+	if (first > wt->len || last > wt->len) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-		            "at most %u lines at a time", (guint)BLAME_MAX_LINES);
+		            "%s has only %u lines", relative, wt->len);
 		return NULL;
 	}
 
-	absolute = resolve_path(path, repo);
+	/* HEAD's blob of the file, raw: `cat-file blob` converts nothing. */
+	head = resolve_rev(read, top, "HEAD", NULL);
 
-	/*
-	 * Confined: the file, and the directory named as the repository,
-	 * must be under one of @roots before git is run anywhere -- git
-	 * reads a repository's configuration as it starts.
-	 */
-	if (roots != NULL) {
-		g_autofree gchar *repo_path = repo != NULL
-			? resolve_path(repo, NULL) : NULL;
+	if (head != NULL) {
+		g_autofree gchar *object = g_strdup_printf("%s:%s", head, relative);
+		g_autofree gchar *size = NULL;
+		const gchar *size_args[] = { "cat-file", "-s", object, NULL };
+		const gchar *blob_args[] = { "cat-file", "blob", object, NULL };
 
-		if (!within_any(absolute, roots) ||
-		    (repo_path != NULL && !within_any(repo_path, roots))) {
-			g_set_error_literal(error, CLAWT_ERROR,
-			                    CLAWT_ERROR_PERMISSION_DENIED,
-			                    CLAWT_PROVENANCE_NOT_YOURS);
-			return NULL;
+		if (run_git_read(read, top, size_args, &size, NULL) &&
+		    g_ascii_strtoull(g_strstrip(size), NULL, 10) <=
+		        WORK_TREE_MAX_BYTES &&
+		    !run_git_full(top, FALSE, read, blob_args, &blob, &blob_length,
+		                  NULL))
+			g_clear_pointer(&blob, g_free);
+	}
+
+	committed = blob != NULL ? line_ids(blob, blob_length, intern)
+	                         : g_array_new(FALSE, FALSE, sizeof(guint));
+
+	match = g_new0(guint, wt->len + 1);
+	(void)match_lines((const guint *)committed->data, (gint)committed->len,
+	                  (const guint *)wt->data, (gint)wt->len, match);
+
+	/* The committed line each blamed one came from, and back again. */
+	back = g_new0(guint, committed->len + 1);
+	for (i = 0; i < wt->len; i++)
+		if (match[i] != 0)
+			back[match[i]] = i + 1;
+
+	/* -L for each run of lines HEAD still has, in HEAD's numbering. */
+	for (n = first; n <= last; ) {
+		guint from;
+		guint to;
+
+		if (match[n - 1] == 0) {
+			n++;
+			continue;
 		}
-	}
 
-	top = toplevel_of(absolute, error);
-
-	if (top == NULL)
-		return NULL;
-
-	/*
-	 * And the repository git found: core.worktree, or a `.git` file in a
-	 * subdirectory, can put the top level somewhere else.
-	 */
-	if (roots != NULL && !within_any(top, roots)) {
-		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-		                    CLAWT_PROVENANCE_NOT_YOURS);
-		return NULL;
-	}
-
-	/* A path named against one repository may not reach into another. */
-	if (repo != NULL) {
-		g_autofree gchar *repo_path = resolve_path(repo, NULL);
-		g_autofree gchar *repo_top = toplevel_of(repo_path, NULL);
-
-		if (repo_top == NULL || g_strcmp0(repo_top, top) != 0) {
-			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-			            "%s is not inside %s", path, repo);
-			return NULL;
+		from = to = match[n - 1];
+		n++;
+		while (n <= last && match[n - 1] == to + 1) {
+			to++;
+			n++;
 		}
+
+		g_ptr_array_add(args, (gpointer)"-L");
+		g_ptr_array_add(owned, g_strdup_printf("%u,%u", from, to));
+		g_ptr_array_add(args, g_ptr_array_index(owned, owned->len - 1));
 	}
 
-	if (!g_str_has_prefix(absolute, top) ||
-	    (absolute[strlen(top)] != '/' && absolute[strlen(top)] != '\0')) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-		            "%s is not inside the repository at %s", path, top);
-		return NULL;
-	}
+	if (args->len > 0) {
+		g_autoptr(GPtrArray) argv = g_ptr_array_new();
+		g_autofree gchar *out = NULL;
 
-	relative = g_strdup(absolute[strlen(top)] == '/'
-	                    ? absolute + strlen(top) + 1 : "");
+		g_ptr_array_add(argv, (gpointer)"blame");
+		g_ptr_array_add(argv, (gpointer)"--no-textconv");
+		g_ptr_array_add(argv, (gpointer)"--no-ignore-revs-file");
+		g_ptr_array_add(argv, (gpointer)"-w");
+		g_ptr_array_add(argv, (gpointer)"-M");
+		g_ptr_array_add(argv, (gpointer)"-C");
+		g_ptr_array_add(argv, (gpointer)"--porcelain");
+		for (i = 0; i < args->len; i++)
+			g_ptr_array_add(argv, g_ptr_array_index(args, i));
+		g_ptr_array_add(argv, head);
+		g_ptr_array_add(argv, (gpointer)"--");
+		g_ptr_array_add(argv, (gpointer)relative);
+		g_ptr_array_add(argv, NULL);
 
-	if (*relative == '\0') {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-		            "%s is the repository itself, not a file in it", path);
-		return NULL;
-	}
-
-	if (rev != NULL && *rev != '\0') {
-		sha = resolve_rev(top, rev, error);
-		if (sha == NULL)
+		if (!run_git_read(read, top, (const gchar * const *)argv->pdata,
+		                  &out, error))
 			return NULL;
+
+		commits = parse_porcelain(out);
+
+		/* HEAD's line numbers become the work tree's. */
+		for (i = 0; i < commits->len; i++) {
+			BlameCommit *commit = g_ptr_array_index(commits, i);
+			guint j;
+
+			for (j = 0; j < commit->lines->len; j++) {
+				guint *line = &g_array_index(commit->lines, guint, j);
+
+				*line = *line <= committed->len ? back[*line] : 0;
+			}
+		}
 	} else {
-		work_tree_config = blame_work_tree_config(top);
+		commits = g_ptr_array_new_with_free_func(blame_commit_free);
 	}
 
-	/*
-	 * -w ignores whitespace-only rewrites, -M and -C follow a line moved
-	 * within the file or copied from another -- including a merge that
-	 * rewrote it, which would otherwise take the credit for it.
-	 */
-	range = g_strdup_printf("%u,%u", first, last);
-	g_ptr_array_add(args, (gpointer)"blame");
-	g_ptr_array_add(args, (gpointer)"--no-textconv");
-	g_ptr_array_add(args, (gpointer)"--no-ignore-revs-file");
-	g_ptr_array_add(args, (gpointer)"-w");
-	g_ptr_array_add(args, (gpointer)"-M");
-	g_ptr_array_add(args, (gpointer)"-C");
-	g_ptr_array_add(args, (gpointer)"--porcelain");
-	g_ptr_array_add(args, (gpointer)"-L");
-	g_ptr_array_add(args, range);
-	if (sha != NULL)
-		g_ptr_array_add(args, sha);
-	g_ptr_array_add(args, (gpointer)"--");
-	g_ptr_array_add(args, relative);
-	g_ptr_array_add(args, NULL);
+	for (n = first; n <= last; n++) {
+		if (match[n - 1] != 0)
+			continue;
 
-	if (!run_git_full(top, FALSE, work_tree_config,
-	                  (const gchar * const *)args->pdata, &out, error)) {
-		const gchar *tracked[] = { "ls-files", "--error-unmatch", "--",
-		                           relative, NULL };
-
-		/*
-		 * A file git does not track yet has no history at all: every
-		 * line is uncommitted, which is an answer, not an error.  Only
-		 * for the work tree; a revision that lacks the file is refused.
-		 */
-		if ((rev != NULL && *rev != '\0') ||
-		    !g_file_test(absolute, G_FILE_TEST_IS_REGULAR) ||
-		    run_git(top, tracked, NULL, NULL))
-			return NULL;
-
-		g_clear_error(error);
-
-		{
-			GString *fake = g_string_new(NULL);
-			guint n;
-
-			for (n = first; n <= last; n++)
-				g_string_append_printf(fake, "%s %u %u 1\n\t\n",
-				                       UNCOMMITTED_SHA, n, n);
-
-			g_free(out);
-			out = g_string_free(fake, FALSE);
+		if (uncommitted == NULL) {
+			uncommitted = g_new0(BlameCommit, 1);
+			uncommitted->sha = g_strdup(UNCOMMITTED_SHA);
+			uncommitted->lines = g_array_new(FALSE, FALSE, sizeof(guint));
+			g_ptr_array_add(commits, uncommitted);
 		}
+
+		g_array_append_val(uncommitted->lines, n);
 	}
 
-	commits = parse_porcelain(out);
+	g_ptr_array_sort(commits, compare_first_line);
+
+	return g_steal_pointer(&commits);
+}
+
+/* ── Reading: the answer ─────────────────────────────────────────── */
+
+/* The answer, from the blamed commits (BlameCommit) in file lines. */
+static JsonNode *
+blame_answer(const GitRead *read, const gchar *top, const gchar *relative,
+             guint first, guint last, const gchar *rev, GPtrArray *commits)
+{
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	guint i;
 
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "repo");
@@ -1259,11 +1715,11 @@ clawt_provenance_blame_within(
 			json_builder_set_member_name(builder, "at");
 			json_builder_add_int_value(builder, commit->at);
 
-			add_trailers(builder, top, commit->sha, &any);
+			add_trailers(builder, read, top, commit->sha, &any);
 
 			/* The branch is the fallback, and only when there is no trailer. */
 			if (!any)
-				add_branch_tasks(builder, top, commit->sha);
+				add_branch_tasks(builder, read, top, commit->sha);
 		}
 
 		json_builder_end_object(builder);
@@ -1275,21 +1731,267 @@ clawt_provenance_blame_within(
 	return json_builder_get_root(builder);
 }
 
+/* Whether reading runs are confined; the test door turns it off. */
+static gboolean confine_reads = TRUE;
+
+void
+clawt_provenance_set_confine(gboolean confine)
+{
+	confine_reads = confine;
+}
+
+/*
+ * The confinement of one question's reading runs.  @read_roots NULL is
+ * the operator's question: everything may be read, and a kernel with no
+ * Landlock leaves it unconfined.  An agent's question is never answered
+ * unconfined -- its checks hold only because git cannot read past them.
+ */
+static ClawtGitConfine *
+confine_for(const gchar * const *roots, const gchar * const *git_roots,
+            GError **error)
+{
+	g_autoptr(GStrvBuilder) builder = NULL;
+	g_auto(GStrv) read_roots = NULL;
+	g_autoptr(GError) local = NULL;
+	ClawtGitConfine *confine;
+	guint i;
+
+	if (!confine_reads)
+		return NULL;
+
+	if (roots != NULL) {
+		builder = g_strv_builder_new();
+		for (i = 0; roots[i] != NULL; i++)
+			g_strv_builder_add(builder, roots[i]);
+		for (i = 0; git_roots != NULL && git_roots[i] != NULL; i++)
+			g_strv_builder_add(builder, git_roots[i]);
+		read_roots = g_strv_builder_end(builder);
+	}
+
+	confine = clawt_git_confine_new((const gchar * const *)read_roots, NULL,
+	                                &local);
+
+	if (confine == NULL && roots != NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+		            "an agent's why is only answered with git confined, "
+		            "and here it cannot be: %s", local->message);
+		return NULL;
+	}
+
+	if (confine == NULL)
+		g_debug("provenance: git runs unconfined for the operator: %s",
+		        local->message);
+
+	return confine;
+}
+
+JsonNode *
+clawt_provenance_blame(
+	const gchar  *path,
+	const gchar  *repo,
+	const gchar  *rev,
+	guint         first,
+	guint         last,
+	GError      **error
+){
+	return clawt_provenance_blame_confined(path, repo, rev, first, last,
+	                                       NULL, NULL, error);
+}
+
+JsonNode *
+clawt_provenance_blame_within(
+	const gchar         *path,
+	const gchar         *repo,
+	const gchar         *rev,
+	guint                first,
+	guint                last,
+	const gchar * const *roots,
+	GError             **error
+){
+	return clawt_provenance_blame_confined(path, repo, rev, first, last,
+	                                       roots, roots, error);
+}
+
+JsonNode *
+clawt_provenance_blame_confined(
+	const gchar         *path,
+	const gchar         *repo,
+	const gchar         *rev,
+	guint                first,
+	guint                last,
+	const gchar * const *roots,
+	const gchar * const *git_roots,
+	GError             **error
+){
+	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autofree gchar *absolute = NULL;
+	g_autofree gchar *top = NULL;
+	g_autofree gchar *relative = NULL;
+	g_autofree gchar *sha = NULL;
+	g_autoptr(GPtrArray) commits = NULL;
+	g_autoptr(GError) local = NULL;
+	GitRead read = { NULL, FALSE };
+
+	g_return_val_if_fail(path != NULL, NULL);
+
+	if (first == 0) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "lines are counted from 1");
+		return NULL;
+	}
+
+	if (last < first)
+		last = first;
+
+	if (last - first >= BLAME_MAX_LINES) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "at most %u lines at a time", (guint)BLAME_MAX_LINES);
+		return NULL;
+	}
+
+	if (roots != NULL && git_roots == NULL)
+		git_roots = roots;
+
+	absolute = resolve_path(path, repo);
+
+	/*
+	 * Confined: the file, and the directory named as the repository,
+	 * must be under one of @roots before git is run anywhere -- git
+	 * reads a repository's configuration as it starts.
+	 */
+	if (roots != NULL) {
+		g_autofree gchar *repo_path = repo != NULL
+			? resolve_path(repo, NULL) : NULL;
+
+		if (!within_any(absolute, roots) ||
+		    (repo_path != NULL && !within_any(repo_path, roots))) {
+			(void)refuse_not_yours(error);
+			return NULL;
+		}
+	}
+
+	confine = confine_for(roots, git_roots, &local);
+	if (confine == NULL && local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+	read.confine = confine;
+	read.isolated = roots != NULL;
+
+	top = toplevel_of(&read, absolute, error);
+
+	if (top == NULL)
+		return NULL;
+
+	/*
+	 * And the repository git found: core.worktree can put the top level
+	 * somewhere else, and a `.git` file -- at the top or in any
+	 * directory below it -- can put the history somewhere else.
+	 */
+	if (roots != NULL &&
+	    (!within_any(top, roots) ||
+	     !repository_within(&read, top, roots, git_roots, error))) {
+		if (error != NULL && *error == NULL)
+			(void)refuse_not_yours(error);
+		return NULL;
+	}
+
+	/* A path named against one repository may not reach into another. */
+	if (repo != NULL) {
+		g_autofree gchar *repo_path = resolve_path(repo, NULL);
+		g_autofree gchar *repo_top = toplevel_of(&read, repo_path, NULL);
+
+		if (repo_top == NULL || g_strcmp0(repo_top, top) != 0) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is not inside %s", path, repo);
+			return NULL;
+		}
+	}
+
+	if (!g_str_has_prefix(absolute, top) ||
+	    (absolute[strlen(top)] != '/' && absolute[strlen(top)] != '\0')) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is not inside the repository at %s", path, top);
+		return NULL;
+	}
+
+	relative = g_strdup(absolute[strlen(top)] == '/'
+	                    ? absolute + strlen(top) + 1 : "");
+
+	if (*relative == '\0') {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is the repository itself, not a file in it", path);
+		return NULL;
+	}
+
+	if (rev != NULL && *rev != '\0') {
+		g_autofree gchar *range = g_strdup_printf("%u,%u", first, last);
+		g_autofree gchar *out = NULL;
+
+		sha = resolve_rev(&read, top, rev, error);
+		if (sha == NULL)
+			return NULL;
+
+		/*
+		 * -w ignores whitespace-only rewrites, -M and -C follow a line
+		 * moved within the file or copied from another -- including a
+		 * merge that rewrote it, which would otherwise take the credit.
+		 */
+		{
+			const gchar *args[] = { "blame", "--no-textconv",
+			                        "--no-ignore-revs-file", "-w", "-M",
+			                        "-C", "--porcelain", "-L", range, sha,
+			                        "--", relative, NULL };
+
+			if (!run_git_read(&read, top, args, &out, error))
+				return NULL;
+		}
+
+		commits = parse_porcelain(out);
+	} else {
+		commits = work_tree_commits(&read, top, absolute, relative, first,
+		                            last, roots, error);
+		if (commits == NULL)
+			return NULL;
+	}
+
+	return blame_answer(&read, top, relative, first, last, rev, commits);
+}
+
 gboolean
 clawt_provenance_is_ancestor(
 	const gchar *repo,
 	const gchar *commit,
 	const gchar *of
 ){
+	return clawt_provenance_is_ancestor_within(repo, commit, of, NULL);
+}
+
+gboolean
+clawt_provenance_is_ancestor_within(
+	const gchar         *repo,
+	const gchar         *commit,
+	const gchar         *of,
+	const gchar * const *read_roots
+){
 	const gchar *args[] = { "merge-base", "--is-ancestor", commit, of, NULL };
+	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autoptr(GError) local = NULL;
+	GitRead read = { NULL, FALSE };
 
 	g_return_val_if_fail(repo != NULL, FALSE);
 
-	if (commit == NULL || of == NULL)
+	if (commit == NULL || of == NULL || commit[0] == '-' || of[0] == '-')
 		return FALSE;
 
+	confine = confine_for(read_roots, NULL, &local);
+	if (confine == NULL && local != NULL)
+		return FALSE;
+	read.confine = confine;
+	read.isolated = read_roots != NULL;
+
 	/* Exit 1 is "no", anything else a failure: both read as no here. */
-	return run_git(repo, args, NULL, NULL);
+	return run_git_read(&read, repo, args, NULL, NULL);
 }
 
 /* ── Reading: a line of a diff ───────────────────────────────────── */

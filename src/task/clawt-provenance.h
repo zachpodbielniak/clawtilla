@@ -478,6 +478,12 @@ gboolean clawt_provenance_write_turn(const gchar  *checkout,
  * trailers, and -- only when it has no trailers -- the `clawtilla/<id>`
  * branches that contain it.  Blocks on git, so run it off the main loop.
  *
+ * With @rev %NULL git never reads the work tree, so no filter the
+ * repository defines can run: the file is read here and compared with
+ * HEAD's copy of it line by line (whitespace ignored, as `-w` does), and
+ * only the lines HEAD still has are blamed -- in HEAD.  The others are
+ * uncommitted, as is every line of a file HEAD does not have.
+ *
  * Refused (%CLAWT_ERROR_INVALID_ARGUMENT) for a path outside a git
  * repository, and for one outside @repo.
  *
@@ -545,6 +551,40 @@ JsonNode *clawt_provenance_blame_within(const gchar         *path,
                                         GError             **error);
 
 /**
+ * clawt_provenance_blame_confined:
+ * @path: the file, absolute, or relative to @repo
+ * @repo: (nullable): a directory inside the repository
+ * @rev: (nullable): the revision to blame; %NULL for the work tree
+ * @first: the first line, from 1
+ * @last: the last line
+ * @roots: (nullable) (array zero-terminated=1): directories the file, the
+ *   repository and its work tree's top must lie in; %NULL for anywhere
+ * @git_roots: (nullable) (array zero-terminated=1): directories the
+ *   repository's git directory, common directory and object stores
+ *   (alternates included) must lie in; %NULL for @roots
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_provenance_blame_within(), with the repository's history held to
+ * @git_roots as well: a worktree's git directory lives in the repository
+ * it was added from, outside the checkout.  A work tree whose top is
+ * below a root must have a `.git` directory, never a `.git` file.  With
+ * @roots set, every git command runs confined to @roots and @git_roots
+ * (Landlock); a kernel that cannot confine it refuses the question with
+ * %CLAWT_ERROR_NOT_SUPPORTED.  A refusal is
+ * %CLAWT_ERROR_PERMISSION_DENIED with %CLAWT_PROVENANCE_NOT_YOURS.
+ *
+ * Returns: (transfer full) (nullable): the answer, or %NULL with @error
+ */
+JsonNode *clawt_provenance_blame_confined(const gchar         *path,
+                                          const gchar         *repo,
+                                          const gchar         *rev,
+                                          guint                first,
+                                          guint                last,
+                                          const gchar * const *roots,
+                                          const gchar * const *git_roots,
+                                          GError             **error);
+
+/**
  * clawt_provenance_error_for_agent:
  * @error: (nullable): an error from clawt_provenance_blame()
  *
@@ -572,6 +612,25 @@ gchar *clawt_provenance_error_for_agent(const GError *error);
 gboolean clawt_provenance_is_ancestor(const gchar *repo,
                                       const gchar *commit,
                                       const gchar *of);
+
+/**
+ * clawt_provenance_is_ancestor_within:
+ * @repo: a directory inside the repository
+ * @commit: a commit
+ * @of: another commit
+ * @read_roots: (nullable) (array zero-terminated=1): the only directories
+ *   git may read beneath (with the system's); %NULL for anywhere
+ *
+ * clawt_provenance_is_ancestor(), for an agent's question: git runs
+ * confined to @read_roots, and a kernel that cannot confine it answers
+ * no.
+ *
+ * Returns: %TRUE when it is; %FALSE when it is not or git could not say
+ */
+gboolean clawt_provenance_is_ancestor_within(const gchar         *repo,
+                                             const gchar         *commit,
+                                             const gchar         *of,
+                                             const gchar * const *read_roots);
 
 /**
  * clawt_provenance_diff_locate:
