@@ -624,6 +624,16 @@ credentials:
   not inside a word: "sk-" and twenty characters is also the tail of
   every task id (=task-01m7…=), and before that rule each daemon notice
   naming a task reached its agent as "Task ta[REDACTED] failed"
+- since 0.83.2 (VENTURE #178) it also takes the password out of the
+  command-line shapes a shell step carries it in: a URL's
+  ~user:password@~, curl's ~-u~ / ~--user user:password~ (the user
+  stays), a password glued to a MySQL or MariaDB client's ~-p~ (only
+  after the client's name: ~mkdir -p~, ~ssh -p 2222~ and ~git add -p~
+  are left alone), and assignments to names that say what they hold
+  without one of the words above -- ~SMTP_PASS=~, ~DB_PW=~,
+  ~STRIPE_KEY=~ (anchored, so "bypass" and "keyboard" are not keys).
+  =tests/test-redaction.c= asserts both the catches and the lines left
+  untouched
 - a credential the integration's own type table declares --- a Matrix
   ~access_token~, an email ~password~ --- is *required* at the point the
   credential file would be written, whether the integration is an inline

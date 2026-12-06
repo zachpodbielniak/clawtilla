@@ -550,6 +550,46 @@ test_ledger_redacts_urls_and_cut_keys(void)
 }
 
 /*
+ * VENTURE #178: the command-line password shapes the redactor learned --
+ * curl -u, a MySQL client's -p, an environment name that says PASS or
+ * KEY -- leave no byte of the password in the database or its log.
+ */
+#define CMDLINE_PASSWORD "s3cr3tCmdPass"
+
+static void
+test_ledger_redacts_command_line_passwords(void)
+{
+	static const gchar *const commands[] = {
+		"curl -u bob:" CMDLINE_PASSWORD " https://example.org/api",
+		"mysql -uroot -p" CMDLINE_PASSWORD " shop < dump.sql",
+		"SMTP_PASS=" CMDLINE_PASSWORD " ./send-mail",
+		NULL
+	};
+	Ledger fixture = { 0 };
+	guint i;
+
+	ledger_open(&fixture);
+
+	for (i = 0; commands[i] != NULL; i++) {
+		g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(
+			CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Bash", commands[i],
+			FALSE);
+		g_autoptr(ClawtProvenanceStep) row =
+			clawt_provenance_step_from_turn(step, "turn-c", "task-c");
+
+		g_assert_nonnull(row);
+		g_assert_null(strstr(row->detail, CMDLINE_PASSWORD));
+		clawt_provenance_record(fixture.ledger, row);
+	}
+
+	clawt_provenance_flush(fixture.ledger);
+	g_assert_false(ledger_files_contain(fixture.path, CMDLINE_PASSWORD));
+	g_assert_true(ledger_files_contain(fixture.path, "https://example.org/api"));
+
+	ledger_close(&fixture);
+}
+
+/*
  * R6: a clawtilla_browser_fill_secret call records its name and no
  * value -- not the reference it was called with, not anything else.
  */
@@ -2493,6 +2533,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/git/blame", test_blame);
 	g_test_add_func("/provenance/ledger/redacts-urls-and-cut-keys",
 	                test_ledger_redacts_urls_and_cut_keys);
+	g_test_add_func("/provenance/ledger/redacts-command-line-passwords",
+	                test_ledger_redacts_command_line_passwords);
 	g_test_add_func("/provenance/git/hostile-config-runs-nothing",
 	                test_hostile_config_runs_nothing);
 	g_test_add_func("/provenance/git/rev-is-never-an-option",

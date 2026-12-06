@@ -209,6 +209,60 @@ test_a_task_id_is_not_a_key(void)
                     "ghp_0123456789abcdefghijABCD");
 }
 
+/*
+ * VENTURE #178: shapes a command line carries a password in that are not
+ * "key = value": curl's -u/--user (the user stays, the password goes),
+ * a password glued to a MySQL client's -p, and environment names that
+ * say password or key without being one of the assignment keys.
+ */
+static void
+test_command_line_passwords(void)
+{
+    assert_redacted("curl -u bob:hunter2pass https://example.org",
+                    "hunter2pass");
+    assert_redacted("curl --user bob:hunter2pass https://example.org",
+                    "hunter2pass");
+    assert_redacted("curl --user=bob:hunter2pass https://example.org",
+                    "hunter2pass");
+    assert_redacted("mysql -uroot -phunter2pass shop", "hunter2pass");
+    assert_redacted("mysqldump -h db -phunter2pass shop", "hunter2pass");
+    assert_redacted("DB_PW=hunter2pass ./run", "hunter2pass");
+    assert_redacted("export STRIPE_KEY=hunter2pass", "hunter2pass");
+    assert_redacted("SMTP_PASS=hunter2pass sendmail", "hunter2pass");
+
+    /* What is around the password is still there to read. */
+    {
+        g_autofree gchar *out = clawt_redact_secrets(
+            "curl -u bob:hunter2pass https://example.org/x");
+
+        g_assert_nonnull(strstr(out, "-u bob:"));
+        g_assert_nonnull(strstr(out, "https://example.org/x"));
+    }
+}
+
+/* ...and the -p and -u that are not passwords are left alone. */
+static void
+test_command_line_flags_untouched(void)
+{
+    static const gchar *const lines[] = {
+        "mkdir -p /tmp/x",
+        "ssh -p 2222 host",
+        "git add -p",
+        "cp -pr a b",
+        "sort -u names.txt",
+        "curl -u bob https://example.org",
+        "PATH=/usr/bin:/bin make",
+        NULL
+    };
+    guint i;
+
+    for (i = 0; lines[i] != NULL; i++) {
+        g_autofree gchar *out = clawt_redact_secrets(lines[i]);
+
+        g_assert_cmpstr(out, ==, lines[i]);
+    }
+}
+
 static void
 test_null_survives(void)
 {
@@ -237,6 +291,10 @@ main(int argc, char *argv[])
                     test_a_task_id_is_not_a_key);
     g_test_add_func("/redaction/generated-task-id-is-not-a-key",
                     test_a_generated_task_id_is_not_a_key);
+    g_test_add_func("/redaction/command-line-passwords",
+                    test_command_line_passwords);
+    g_test_add_func("/redaction/command-line-flags-untouched",
+                    test_command_line_flags_untouched);
     g_test_add_func("/redaction/null", test_null_survives);
 
     return g_test_run();

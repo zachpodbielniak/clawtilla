@@ -693,9 +693,17 @@ clawt_redact_secrets(const gchar *text)
      * the name and the value have nothing between them an assignment
      * would recognise.
      */
+    /*
+     * The last three are environment names that say what they hold
+     * without being one of the words above (VENTURE #178): SMTP_PASS,
+     * DB_PW, STRIPE_KEY.  Each is anchored so that a word merely
+     * containing it is not a key -- "bypass", "compass", "keyboard".
+     */
     static const gchar *assignment_keys[] = {
         "api[_-]?key", "secret", "token", "password", "passwd",
         "auth", "credential", "bearer", "access[_-]?key", "private[_-]?key",
+        "(?<![a-z])pass(?:phrase)?(?![a-z])", "(?<![a-z])pw(?![a-z])",
+        "(?<=[_-])key(?![a-z])",
         NULL
     };
     /*
@@ -742,6 +750,21 @@ clawt_redact_secrets(const gchar *text)
          * host stay; only what is between the colon and the @ goes.
          */
         "((?i:[a-z][a-z0-9+.-]*)://[^\\s/?#@:]*:)([^\\s/?#@]+)(?=@)",
+        /*
+         * curl's -u / --user user:password (VENTURE #178): the user
+         * stays, the password goes.  Without a colon there is no
+         * password on the line (curl asks for it), so nothing matches.
+         */
+        "((?:^|\\s)(?:-u\\s*|--user(?:\\s+|=))[\"']?[^\\s:\"'/]+:)"
+        "([^\\s\"']+)",
+        /*
+         * A password glued to a MySQL or MariaDB client's -p, which is
+         * the only way to give it there on the command line.  Only after
+         * the client's name, because -p means "parents", "port" or
+         * "preserve" to everything else.
+         */
+        "((?:^|[\\s;&|(])(?:mysql|mariadb|mysqldump|mysqladmin|"
+        "mariadb-dump|mariadb-admin)\\b[^\\n;&|]*?\\s-p)([^\\s\"']+)",
         NULL
     };
     gchar *work;
