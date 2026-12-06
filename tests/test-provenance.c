@@ -20,6 +20,8 @@
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -462,6 +464,81 @@ test_ledger_redacts(void)
 	g_assert_false(ledger_files_contain(fixture.path, TOKEN_IN_A_COMMAND));
 	/* the rest of the command is still there to read */
 	g_assert_true(ledger_files_contain(fixture.path, "gh pr list"));
+
+	ledger_close(&fixture);
+}
+
+/*
+ * #149 review, finding 4: a URL's password, and a key a preview's cut
+ * goes through -- in a clawtilla tool's argument (clipped here) and in a
+ * runtime step (clipped before it arrives).  Neither leaves a byte of
+ * the secret in the database or its log; the rest of each line does.
+ */
+#define URL_PASSWORD "hunter2pass"
+#define CUT_KEY_TOOL "sk-ant-api03-QZXWvutsrqponmlkjihgfedcba0123456789ABCD"
+#define CUT_KEY_STEP "sk-ant-api03-YKJP"
+
+static void
+test_ledger_redacts_urls_and_cut_keys(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GString) query = g_string_new(NULL);
+	g_autoptr(GString) clipped = g_string_new(NULL);
+	g_autoptr(ClawtProvenanceStep) url_row = NULL;
+	g_autoptr(ClawtProvenanceStep) tool_row = NULL;
+	g_autoptr(ClawtProvenanceStep) step_row = NULL;
+	g_autoptr(ClawtTurnStep) url_step = NULL;
+	g_autoptr(ClawtTurnStep) cut_step = NULL;
+	g_autofree gchar *wire = NULL;
+	g_autofree gchar *detail = NULL;
+
+	ledger_open(&fixture);
+
+	/* A shell step that clones with a password in the URL. */
+	url_step = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL, "Bash",
+		"git clone https://bob:" URL_PASSWORD "@example.org/r.git", FALSE);
+	url_row = clawt_provenance_step_from_turn(url_step, "turn-u", "task-u");
+	g_assert_null(strstr(url_row->detail, URL_PASSWORD));
+	g_assert_nonnull(strstr(url_row->detail, "https://bob:"));
+	g_assert_nonnull(strstr(url_row->detail, "@example.org/r.git"));
+	clawt_provenance_record(fixture.ledger, url_row);
+
+	/*
+	 * A tool argument whose 160-character cut lands 17 characters into
+	 * a key: what is left of the key is too short for its shape.
+	 */
+	g_string_append_printf(query, "%0142d " CUT_KEY_TOOL " and more", 7);
+	wire = g_strdup_printf("{\"query\":\"%s\"}", query->str);
+	g_assert_true(json_parser_load_from_data(parser, wire, -1, NULL));
+	detail = clawt_provenance_tool_detail(
+		"clawtilla_memory_search",
+		json_node_get_object(json_parser_get_root(parser)));
+	g_assert_nonnull(detail);
+	g_assert_null(strstr(detail, "QZXW"));
+	g_assert_null(strstr(detail, "sk-ant-api03-"));
+	g_assert_true(g_str_has_suffix(detail, "..."));
+	tool_row = clawt_provenance_step_new(CLAWT_PROVENANCE_CLASS_CLAWTILLA);
+	tool_row->turn = g_strdup("turn-u");
+	tool_row->tool = g_strdup("clawtilla_memory_search");
+	tool_row->detail = g_steal_pointer(&detail);
+	clawt_provenance_record(fixture.ledger, tool_row);
+
+	/* A runtime preview, clipped (and "..."-ended) through a key. */
+	g_string_append_printf(clipped, "%0142d " CUT_KEY_STEP "...", 7);
+	g_assert_cmpuint(g_utf8_strlen(clipped->str, -1), >=, 160);
+	cut_step = clawt_turn_step_new(CLAWT_STEP_TOOL, "kudu", "dm:a:b", NULL,
+	                               "Bash", clipped->str, FALSE);
+	step_row = clawt_provenance_step_from_turn(cut_step, "turn-u", "task-u");
+	g_assert_null(strstr(step_row->detail, "YKJP"));
+	clawt_provenance_record(fixture.ledger, step_row);
+
+	clawt_provenance_flush(fixture.ledger);
+	g_assert_false(ledger_files_contain(fixture.path, URL_PASSWORD));
+	g_assert_false(ledger_files_contain(fixture.path, "QZXW"));
+	g_assert_false(ledger_files_contain(fixture.path, "YKJP"));
+	g_assert_true(ledger_files_contain(fixture.path, "@example.org/r.git"));
 
 	ledger_close(&fixture);
 }
@@ -1028,6 +1105,333 @@ test_blame(void)
 	clawt_test_remove_tree(root);
 }
 
+/* ── A repository nobody vouches for (#149 review) ───────────────── */
+
+/*
+ * A script that leaves a marker named @name in @markers when run, then
+ * passes its input through -- what a filter, a textconv or a hook does.
+ */
+static void
+write_marker_script(const gchar *root, const gchar *markers,
+                    const gchar *name)
+{
+	g_autofree gchar *path = g_strdup_printf("%s/%s.sh", root, name);
+	g_autofree gchar *text = g_strdup_printf(
+		"#!/bin/sh\ntouch '%s/%s'\ncat\n", markers, name);
+
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+	g_assert_cmpint(g_chmod(path, 0755), ==, 0);
+}
+
+static guint
+count_markers(const gchar *markers)
+{
+	g_autoptr(GDir) dir = g_dir_open(markers, 0, NULL);
+	guint n = 0;
+
+	while (dir != NULL && g_dir_read_name(dir) != NULL)
+		n++;
+
+	return n;
+}
+
+/*
+ * A repository whose own configuration names a program for everything
+ * the commands `why` runs could be made to start: an fsmonitor hook, a
+ * textconv and a diff command, a clean/smudge filter and a long-running
+ * filter process, an external diff, and gpg for a signature check.
+ * (@secret is for the caller's blame.ignoreRevsFile.)  One commit, and a
+ * change to it
+ * in the work tree, so blame reads the work tree as well as history.
+ */
+static gchar *
+make_hostile_repo(const gchar *root, const gchar *markers,
+                  const gchar *secret)
+{
+	g_autofree gchar *repo = g_build_filename(root, "hostile", NULL);
+	static const gchar *const names[] = { "fsmonitor", "textconv", "diffcmd",
+	                                      "clean", "smudge", "process",
+	                                      "external", "gpg", NULL };
+	guint i;
+
+	g_assert_cmpint(g_mkdir_with_parents(markers, 0755), ==, 0);
+	for (i = 0; names[i] != NULL; i++)
+		write_marker_script(root, markers, names[i]);
+
+	g_assert_cmpint(g_mkdir_with_parents(repo, 0755), ==, 0);
+	GIT(repo, "init", "-q", "-b", "master");
+	GIT(repo, "config", "user.name", "Agent");
+	GIT(repo, "config", "user.email", "agent@example.org");
+	write_file(repo, "f.txt", "a\nb\n");
+	write_file(repo, ".gitattributes", "*.txt diff=evil filter=evil\n");
+	write_file(repo, ".git/info/attributes", "*.txt filter=evil\n");
+	GIT(repo, "add", "-A");
+	GIT(repo, "commit", "-q", "-m", "one");
+	write_file(repo, "f.txt", "a\nB\nc\n");
+
+#define HOSTILE(key, name) \
+	{ \
+		g_autofree gchar *program = g_strdup_printf("%s/%s.sh", root, name); \
+		GIT(repo, "config", key, program); \
+	}
+	HOSTILE("core.fsmonitor", "fsmonitor");
+	HOSTILE("diff.evil.textconv", "textconv");
+	HOSTILE("diff.evil.command", "diffcmd");
+	HOSTILE("filter.evil.clean", "clean");
+	HOSTILE("filter.evil.smudge", "smudge");
+	HOSTILE("filter.evil.process", "process");
+	HOSTILE("diff.external", "external");
+	HOSTILE("gpg.program", "gpg");
+#undef HOSTILE
+	GIT(repo, "config", "log.showSignature", "true");
+	(void)secret;
+
+	return g_steal_pointer(&repo);
+}
+
+/*
+ * Finding 1 (b): reading a hostile repository runs none of its programs
+ * -- blame of the work tree and of a revision, the trailer and branch
+ * reads blame makes for each commit, and the ancestry check -- and the
+ * file blame.ignoreRevsFile names is never read out.
+ */
+static void
+test_hostile_config_runs_nothing(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-hostile-XXXXXX",
+	                                        NULL);
+	g_autofree gchar *markers = g_build_filename(root, "markers", NULL);
+	g_autofree gchar *secret = g_build_filename(root, "secret.txt", NULL);
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+
+	g_assert_true(g_file_set_contents(secret, "hunter2\n", -1, NULL));
+	repo = make_hostile_repo(root, markers, secret);
+	file = g_build_filename(repo, "f.txt", NULL);
+
+	/* The work tree (uncommitted line 3) and history together. */
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 3, &error);
+	g_assert_cmpuint(count_markers(markers), ==, 0);
+	g_assert_no_error(error);
+	g_clear_pointer(&answer, json_node_unref);
+	g_clear_pointer(&text, g_free);
+
+	/* A revision. */
+	answer = clawt_provenance_blame("f.txt", repo, "HEAD", 1, 2, &error);
+	g_assert_cmpuint(count_markers(markers), ==, 0);
+	g_assert_no_error(error);
+
+	/* The ancestry check of the branch fallback. */
+	(void)clawt_provenance_is_ancestor(repo, "HEAD", "HEAD");
+	g_assert_cmpuint(count_markers(markers), ==, 0);
+	g_clear_pointer(&answer, json_node_unref);
+	g_clear_pointer(&text, g_free);
+
+	/*
+	 * blame.ignoreRevsFile naming a file: git would read it, and print
+	 * its first line as an object name it cannot find.
+	 */
+	GIT(repo, "config", "blame.ignoreRevsFile", secret);
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 3, &error);
+	if (answer == NULL)
+		text = g_strdup(error->message);
+	else
+		text = json_to_string(answer, FALSE);
+	g_assert_null(strstr(text, "hunter2"));
+	g_assert_no_error(error);
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * Finding 2: a revision is never an option to git.  The injection is
+ * refused with words of this file's own, and the secret is nowhere in
+ * the error -- nor in what an agent would be told.
+ */
+static void
+test_rev_is_never_an_option(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-rev-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *secret = g_build_filename(root, "secret.txt", NULL);
+	g_autofree gchar *rev = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+
+	g_assert_true(g_file_set_contents(secret, "hunter2\n", -1, NULL));
+	rev = g_strdup_printf("--ignore-revs-file=%s", secret);
+
+	answer = clawt_provenance_blame("src/foo.c", repo, rev, 1, 1, &error);
+	g_assert_null(answer);
+	g_assert_nonnull(error);
+	g_assert_null(strstr(error->message, "hunter2"));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	/* A revision that names no commit: refused, git's words kept out. */
+	answer = clawt_provenance_blame("src/foo.c", repo, "no-such-branch", 1,
+	                                1, &error);
+	g_assert_null(answer);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	/* A real one still answers. */
+	answer = clawt_provenance_blame("src/foo.c", repo, "master", 1, 1, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(answer);
+
+#ifdef CLAWT_PROVENANCE_NOT_YOURS
+	/* What an agent is told of a git failure stops before git's words. */
+	{
+		g_autoptr(GError) git = g_error_new(
+			CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			"git blame in /r failed: git said: fatal: hunter2");
+		g_autofree gchar *said = clawt_provenance_error_for_agent(git);
+
+		g_assert_null(strstr(said, "hunter2"));
+		g_assert_true(g_str_has_prefix(said, "git blame in /r failed"));
+	}
+#endif
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * Finding 5: a commit with a hundred thousand trailers is read as its
+ * first 64, and says it was cut.
+ */
+static void
+test_trailers_are_capped(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-cap-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *message = g_build_filename(root, "message", NULL);
+	g_autoptr(GString) text = g_string_new("many trailers\n\n");
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	JsonObject *commit;
+	JsonObject *trailers;
+	guint i;
+
+	for (i = 0; i < 100000; i++)
+		g_string_append_printf(text, "Clawtilla-Turn: turn-%06u\n", i);
+	g_assert_true(g_file_set_contents(message, text->str, -1, NULL));
+	write_file(repo, "src/foo.c", "one\ntwo\nTHREE\n");
+	GIT(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-a", "-F",
+	    message);
+
+	answer = clawt_provenance_blame("src/foo.c", repo, NULL, 3, 3, &error);
+	g_assert_no_error(error);
+	commit = json_array_get_object_element(json_object_get_array_member(
+		json_node_get_object(answer), "commits"), 0);
+	trailers = json_object_get_object_member(commit, "trailers");
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+		trailers, CLAWT_PROVENANCE_TRAILER_TURN)), <=, 64);
+	g_assert_true(json_object_has_member(commit, "trailers_capped"));
+
+	clawt_test_remove_tree(root);
+}
+
+#ifdef CLAWT_PROVENANCE_NOT_YOURS
+/*
+ * Finding 1 (a), the library's half: a confined blame refuses a file or
+ * a repository outside its roots before git runs, and a repository whose
+ * configuration moves its work tree out of them after.
+ */
+static void
+test_blame_confined(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-conf-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *mine = g_build_filename(root, "mine", NULL);
+	g_autofree gchar *elsewhere = g_build_filename(root, "elsewhere", NULL);
+	g_autofree gchar *file = g_build_filename(repo, "src", "foo.c", NULL);
+	g_autofree gchar *link = g_build_filename(mine, "link", NULL);
+	const gchar *roots[] = { mine, NULL };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(mine, 0755), ==, 0);
+
+	/* Outside: refused, with the same words whether it exists or not. */
+	answer = clawt_provenance_blame_within(file, NULL, NULL, 1, 1, roots,
+	                                       &error);
+	g_assert_null(answer);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_cmpstr(error->message, ==, CLAWT_PROVENANCE_NOT_YOURS);
+	g_clear_error(&error);
+
+	/* Through a symbolic link inside the root: still outside. */
+	g_assert_cmpint(symlink(repo, link), ==, 0);
+	answer = clawt_provenance_blame_within("src/foo.c", link, NULL, 1, 1,
+	                                       roots, &error);
+	g_assert_null(answer);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_clear_error(&error);
+
+	/* A repository in the root whose work tree is put elsewhere. */
+	{
+		g_autofree gchar *inner = g_build_filename(mine, "repo", NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(elsewhere, 0755), ==, 0);
+		write_file(elsewhere, "f.txt", "x\n");
+		g_assert_cmpint(g_mkdir_with_parents(inner, 0755), ==, 0);
+		GIT(inner, "init", "-q", "-b", "master");
+		GIT(inner, "config", "core.worktree", elsewhere);
+		write_file(inner, "f.txt", "y\n");
+		answer = clawt_provenance_blame_within("f.txt", inner, NULL, 1, 1,
+		                                       roots, &error);
+		g_assert_null(answer);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+		g_clear_error(&error);
+	}
+
+	/* Inside: answered. */
+	{
+		const gchar *wide[] = { root, NULL };
+
+		answer = clawt_provenance_blame_within(file, NULL, NULL, 1, 1, wide,
+		                                       &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(answer);
+	}
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * A repository cannot hold a worker for ever: a configuration that
+ * includes a FIFO makes git wait on it, and the run is stopped.
+ */
+static void
+test_git_is_given_a_deadline(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-fifo-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *fifo = g_build_filename(root, "fifo", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	gint64 started;
+
+	g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+	GIT(repo, "config", "include.path", fifo);
+	clawt_provenance_set_git_timeout(2);
+
+	started = g_get_monotonic_time();
+	answer = clawt_provenance_blame("src/foo.c", repo, NULL, 1, 1, &error);
+	g_assert_null(answer);
+	g_assert_nonnull(error);
+	g_assert_cmpint(g_get_monotonic_time() - started, <,
+	                15 * G_TIME_SPAN_SECOND);
+
+	clawt_provenance_set_git_timeout(0);
+	clawt_test_remove_tree(root);
+}
+#endif
+
 /* ── Clients' helpers ────────────────────────────────────────────── */
 
 static void
@@ -1131,6 +1535,19 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/git/turn-file-only-where-installed",
 	                test_turn_file_only_where_installed);
 	g_test_add_func("/provenance/git/blame", test_blame);
+	g_test_add_func("/provenance/ledger/redacts-urls-and-cut-keys",
+	                test_ledger_redacts_urls_and_cut_keys);
+	g_test_add_func("/provenance/git/hostile-config-runs-nothing",
+	                test_hostile_config_runs_nothing);
+	g_test_add_func("/provenance/git/rev-is-never-an-option",
+	                test_rev_is_never_an_option);
+	g_test_add_func("/provenance/git/trailers-are-capped",
+	                test_trailers_are_capped);
+#ifdef CLAWT_PROVENANCE_NOT_YOURS
+	g_test_add_func("/provenance/git/blame-confined", test_blame_confined);
+	g_test_add_func("/provenance/git/git-is-given-a-deadline",
+	                test_git_is_given_a_deadline);
+#endif
 	g_test_add_func("/provenance/diff-locate", test_diff_locate);
 	g_test_add_func("/provenance/render-text", test_render_text);
 
