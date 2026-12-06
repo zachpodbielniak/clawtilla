@@ -47,6 +47,14 @@
 #define WHY_LEDGER_LOOKUPS_MAX (256)
 #define WHY_TURNS_PER_COMMIT   (64)
 
+/*
+ * How many `why` questions one agent may have running at once (#149
+ * round 2).  Each runs git on a worker of the shared pool, for up to the
+ * git deadline (30 s) per command, so an agent asking in a loop could
+ * otherwise hold every worker the daemon has.
+ */
+#define WHY_PER_AGENT_MAX (2)
+
 /* ── Feeding the ledger ──────────────────────────────────────────── */
 
 /* The agent's turn and task for a room, or the one running turn's. */
@@ -1212,6 +1220,9 @@ typedef struct {
     guint            last;
     gchar           *viewer;    /* the asking agent, or NULL */
     GStrv            roots;     /* where the viewer may read; NULL: anywhere */
+    GStrv            git_roots; /* where its history may be; NULL: roots */
+    GStrv            read_roots; /* roots and git_roots: what git may read */
+    gboolean         counted;   /* in daemon->why_running */
     JsonNode        *blame;     /* given by the client, or made */
 
     ClawtIpcPending *pending;   /* the IPC door */
@@ -1260,12 +1271,27 @@ branch_check_free(gpointer data)
 static void
 why_job_free(WhyJob *job)
 {
-    g_clear_object(&job->daemon);
+    /* The question is answered: the agent may ask another. */
+    if (job->counted && job->daemon != NULL &&
+        job->daemon->why_running != NULL && job->viewer != NULL) {
+        guint running = GPOINTER_TO_UINT(g_hash_table_lookup(
+            job->daemon->why_running, job->viewer));
+
+        if (running <= 1)
+            g_hash_table_remove(job->daemon->why_running, job->viewer);
+        else
+            g_hash_table_replace(job->daemon->why_running,
+                                 g_strdup(job->viewer),
+                                 GUINT_TO_POINTER(running - 1));
+    }
+
     g_free(job->path);
     g_free(job->repo);
     g_free(job->rev);
     g_free(job->viewer);
     g_strfreev(job->roots);
+    g_strfreev(job->git_roots);
+    g_strfreev(job->read_roots);
     g_clear_pointer(&job->blame, json_node_unref);
     g_clear_pointer(&job->branch_checks, g_ptr_array_unref);
     g_clear_object(&job->provenance);
@@ -1273,6 +1299,7 @@ why_job_free(WhyJob *job)
     g_clear_pointer(&job->want_tasks, g_ptr_array_unref);
     g_clear_pointer(&job->ledger.turns, g_hash_table_unref);
     g_clear_pointer(&job->ledger.tasks, g_hash_table_unref);
+    g_clear_object(&job->daemon);
     g_free(job);
 }
 
@@ -1289,10 +1316,10 @@ why_blame_thread(GTask        *task,
     (void)source;
     (void)cancellable;
 
-    blame = clawt_provenance_blame_within(job->path, job->repo, job->rev,
-                                          job->first, job->last,
-                                          (const gchar * const *)job->roots,
-                                          &error);
+    blame = clawt_provenance_blame_confined(
+        job->path, job->repo, job->rev, job->first, job->last,
+        (const gchar * const *)job->roots,
+        (const gchar * const *)job->git_roots, &error);
 
     if (blame == NULL)
         g_task_return_error(task, error);
@@ -1392,8 +1419,9 @@ why_prepare_thread(GTask        *task,
         BranchCheck *check = g_ptr_array_index(job->branch_checks, i);
 
         check->drop = check->base != NULL && repo != NULL &&
-                      clawt_provenance_is_ancestor(repo, check->sha,
-                                                   check->base);
+                      clawt_provenance_is_ancestor_within(
+                          repo, check->sha, check->base,
+                          (const gchar * const *)job->read_roots);
     }
 
     /* The ledger has a reading lock of its own; this thread may read. */
@@ -1617,16 +1645,41 @@ why_start(WhyJob *job)
 }
 
 /*
+ * Where the history of @task's checkout lives, besides the checkout: a
+ * worktree's git directory is under the repository it was added from
+ * (<repo>/.git/worktrees/<name>, sharing <repo>/.git).  NULL for a
+ * clone, whose history is inside the checkout.  The repository path is
+ * the daemon's record, never the checkout's `.git` file, which the
+ * agent can rewrite.
+ */
+static gchar *
+task_git_root(ClawtTask *task)
+{
+    const gchar *repo = clawt_task_get_checkout_repo(task);
+
+    if (clawt_task_get_checkout_mode(task) != CLAWT_CHECKOUT_WORKTREE ||
+        repo == NULL || !g_path_is_absolute(repo))
+        return NULL;
+
+    return clawt_provenance_git_dir(repo);
+}
+
+/*
  * The directories @viewer may ask `why` about (#149 review): the
  * checkouts of the tasks it owns (viewer_owns_task()) that the task
  * manager holds, and every repository the operator lists in
  * provenance.agent_repos.  Never NULL for an agent -- an empty list
  * refuses everything.
+ *
+ * @out_git_roots: where those repositories' histories may be (#149
+ * round 2): the same directories, and the git directory of the
+ * repository each worktree checkout was added from.
  */
 static GStrv
-agent_roots(ClawtDaemon *self, const gchar *viewer)
+agent_roots(ClawtDaemon *self, const gchar *viewer, GStrv *out_git_roots)
 {
     g_autoptr(GStrvBuilder) builder = g_strv_builder_new();
+    g_autoptr(GStrvBuilder) git = g_strv_builder_new();
     g_auto(GStrv) allowed = NULL;
     guint i;
 
@@ -1637,6 +1690,7 @@ agent_roots(ClawtDaemon *self, const gchar *viewer)
         for (i = 0; i < tasks->len; i++) {
             ClawtTask *task = g_ptr_array_index(tasks, i);
             const gchar *checkout = clawt_task_get_checkout_path(task);
+            g_autofree gchar *history = NULL;
 
             if (clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE ||
                 checkout == NULL || !g_path_is_absolute(checkout) ||
@@ -1644,6 +1698,11 @@ agent_roots(ClawtDaemon *self, const gchar *viewer)
                 continue;
 
             g_strv_builder_add(builder, checkout);
+            g_strv_builder_add(git, checkout);
+
+            history = task_git_root(task);
+            if (history != NULL)
+                g_strv_builder_add(git, history);
         }
     }
 
@@ -1651,9 +1710,33 @@ agent_roots(ClawtDaemon *self, const gchar *viewer)
         ? clawt_config_get_string_list(self->config, "provenance.agent_repos")
         : NULL;
 
-    for (i = 0; allowed != NULL && allowed[i] != NULL; i++)
-        if (g_path_is_absolute(allowed[i]))
+    for (i = 0; allowed != NULL && allowed[i] != NULL; i++) {
+        if (g_path_is_absolute(allowed[i])) {
             g_strv_builder_add(builder, allowed[i]);
+            g_strv_builder_add(git, allowed[i]);
+        }
+    }
+
+    *out_git_roots = g_strv_builder_end(git);
+
+    return g_strv_builder_end(builder);
+}
+
+/* @a and @b together, for what git may read; NULL when @a is. */
+static GStrv
+strv_union(const gchar * const *a, const gchar * const *b)
+{
+    g_autoptr(GStrvBuilder) builder = NULL;
+    guint i;
+
+    if (a == NULL)
+        return NULL;
+
+    builder = g_strv_builder_new();
+    for (i = 0; a[i] != NULL; i++)
+        g_strv_builder_add(builder, a[i]);
+    for (i = 0; b != NULL && b[i] != NULL; i++)
+        g_strv_builder_add(builder, b[i]);
 
     return g_strv_builder_end(builder);
 }
@@ -1732,14 +1815,28 @@ why_resolve(ClawtDaemon *self, WhyJob *job, JsonObject *arguments,
             job->rev = g_strdup(clawt_task_get_checkout_branch(task));
         }
 
-        /* An owned task's checkout, or its repository once removed. */
+        /*
+         * An owned task's checkout, or -- once the checkout is removed --
+         * its repository, read at the task's branch (docs/provenance.org,
+         * "When the checkout is gone").  A worktree's history is in the
+         * repository it was added from.
+         */
         if (viewer != NULL && job->repo != NULL) {
+            g_autofree gchar *history = g_strcmp0(job->repo, checkout) == 0
+                ? task_git_root(task) : NULL;
+
             job->roots = g_new0(gchar *, 2);
             job->roots[0] = g_strdup(job->repo);
+            job->git_roots = g_new0(gchar *, 3);
+            job->git_roots[0] = g_strdup(job->repo);
+            job->git_roots[1] = g_steal_pointer(&history);
         }
     } else if (viewer != NULL) {
-        job->roots = agent_roots(self, viewer);
+        job->roots = agent_roots(self, viewer, &job->git_roots);
     }
+
+    job->read_roots = strv_union((const gchar * const *)job->roots,
+                                 (const gchar * const *)job->git_roots);
 
     /* An agent with nothing it may read is refused before any git. */
     if (viewer != NULL && (job->roots == NULL || job->roots[0] == NULL)) {
@@ -1790,6 +1887,33 @@ on_tool_why(const gchar       *agent_id,
               reply_data);
         why_job_free(job);
         return;
+    }
+
+    /* At most WHY_PER_AGENT_MAX at once; why_job_free() gives it back. */
+    {
+        guint running;
+
+        if (self->why_running == NULL)
+            self->why_running = g_hash_table_new_full(g_str_hash,
+                                                      g_str_equal, g_free,
+                                                      NULL);
+
+        running = GPOINTER_TO_UINT(g_hash_table_lookup(self->why_running,
+                                                       job->viewer));
+
+        if (running >= WHY_PER_AGENT_MAX) {
+            g_autofree gchar *busy = g_strdup_printf(
+                "you already have %u why questions running; ask again when "
+                "one has answered", (guint)WHY_PER_AGENT_MAX);
+
+            reply(busy, TRUE, reply_data);
+            why_job_free(job);
+            return;
+        }
+
+        g_hash_table_replace(self->why_running, g_strdup(job->viewer),
+                             GUINT_TO_POINTER(running + 1));
+        job->counted = TRUE;
     }
 
     why_start(job);
@@ -1968,4 +2092,7 @@ clawt_daemon_provenance_teardown(ClawtDaemon *self)
 
     /* Disposing it drains the queue to disk before the thread ends. */
     g_clear_object(&self->provenance);
+
+    /* A question still running finds no table and gives nothing back. */
+    g_clear_pointer(&self->why_running, g_hash_table_unref);
 }

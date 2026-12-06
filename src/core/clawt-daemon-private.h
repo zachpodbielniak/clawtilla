@@ -486,6 +486,14 @@ struct _ClawtDaemon {
     gulong             provenance_bus_handler;
 
     /*
+     * How many `why` questions each agent has running (agent id ->
+     * GUINT_TO_POINTER(count)), for the cap in daemon-provenance.c: each
+     * holds a worker of the shared pool for as long as its git runs.
+     * Main loop only.  NULL until the first question.
+     */
+    GHashTable        *why_running;
+
+    /*
      * Where clawt_daemon_notify() sends a notification instead of the
      * notifiers: a test's recorder, since a hermetic suite has nobody to
      * buzz.  NULL is the operator's path.
