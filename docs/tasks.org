@@ -108,9 +108,20 @@ Tested by =/daemon/a-stop-requeues-its-tasks=, =/daemon/a-removed-agent-fails-it
 - Named: the call's ~task_id~ is an open task the caller gave the target.  Anything else is refused.
 - Inferred: no ~task_id~, and the caller has exactly one open (pending or running) task with the target.
 - Several open and none named: the message goes to the direct conversation as before, and the reply lists the open task ids and says to send again with ~task_id~ or to comment on the task.
-- A message from anybody but the delegator is routed as before.
+- A message from anybody but the delegator is routed as before -- to the direct conversation -- but not while the assignee is working in a checkout: see below.
 
 Tested by =/delegation-modes/daemon/a-note-reaches-the-task=.
+
+** A turn in a checkout is not run twice
+
+A worker's direct conversations are sessions of their own (~sender-room~, [[file:orchestration.org][orchestration.org]]), so a third agent's message used to start a second turn of the assignee beside the one doing its task -- two turns editing one checkout.  While an agent is busy and has a running task with a checkout, the router holds back every mailbox item that carries no task id and is for a room the agent's turn is not in.  It stays in the durable mailbox, and the drain at the end of the turn hands it over, most urgent first, as for an agent in ~agent~ mode.
+
+- An item carrying a task id goes on: a delegator's note brought into the task's room, a task comment, or another task's assignment, which gets a checkout of its own.
+- A message for the room the turn is in goes on, to be steered into the turn.
+- A task without a checkout holds nothing back: the worker's conversations run side by side as before.
+- The other direction is not held: a task's own item reaches its room while a turn in another room runs.
+
+Tested by =/peer-reply/a-third-party-waits-for-a-checkout-turn= and =/peer-reply/a-third-party-goes-on-beside-a-task-without-a-checkout=.
 
 ** Incidents are kept with them
 

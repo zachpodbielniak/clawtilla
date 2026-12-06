@@ -349,7 +349,9 @@ contradicting itself is sibling contexts that have never met.
   beyond the priority bands -- so it stays in the durable mailbox, and
   the drain at the end of the turn hands over the most urgent first.
   Under the other modes another room is another session, and is handed
-  over at once as before.  The cost is concurrency -- one session runs one
+  over at once as before -- except while the agent works a task in a
+  checkout, when an item that is not about a task waits the same way
+  ([[file:tasks.org][tasks.org]], "A turn in a checkout is not run twice").  The cost is concurrency -- one session runs one
   turn at a time, so three busy rooms take turns instead of running in
   parallel -- and libreclaw serialises the queue, so nothing is lost,
   only later.
