@@ -573,6 +573,18 @@ before.  Tested by =/daemon/a-failed-turn-fails-its-task= and
 =/lc/session/failed-turn-is-marked= and
 =/clawtilla-channel/failed-reply-is-marked=.
 
+A Claude Code agent whose =Stop= hook blocks keeps its answer (since
+0.83.2, VENTURE #231).  A blocking hook does not end the turn: Claude
+Code goes on with it, and what the model says next -- typically "ok" --
+was the whole of the reply, so a person in Matrix saw "ok" and a task
+settled on it.  ai-glib 0.18.2 sets aside what the turn had said when the
+hook's feedback arrives and replies with that, a blank line, then the
+acknowledgement, as *one* message, so the turn's last reply -- the one a
+task settles on -- is the answer.  A turn no hook blocked replies as
+before.  The stream shape is recorded in ai-glib's
+=tests/fixtures/claude-code-stop-hook-block.jsonl= and documented in its
+=docs/providers/claude-code.org=, "A turn a Stop hook blocked".
+
 ~clawtilla_task_complete~ is the assignee's verb and nobody else's --
 the same whose-turn rule, applied to the explicit tool.  A delegator
 that no longer wants the work has ~clawtilla_task_cancel~, which is also
