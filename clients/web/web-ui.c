@@ -4301,11 +4301,9 @@ react_form(const gchar *room, const gchar *message_id)
     htmx_element_set_attribute(HTMX_ELEMENT(form), "method", "post");
     htmx_element_set_hx_post(HTMX_ELEMENT(form), "/react");
     htmx_element_set_attribute(HTMX_ELEMENT(form), "hx-swap", "none");
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("room", room)));
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("message_id",
-                                                        message_id)));
+    clawt_web_add(form, htmx_input_new_hidden("room", room));
+    clawt_web_add(form, htmx_input_new_hidden("message_id",
+                                                        message_id));
     return (HtmxForm *)g_steal_pointer(&form);
 }
 
@@ -4378,12 +4376,10 @@ clawt_web_reactions(JsonObject *message, const gchar *room)
         htmx_element_add_class(HTMX_ELEMENT(chip), "react-chip");
         if (mine)
             htmx_element_add_class(HTMX_ELEMENT(chip), "mine");
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_hidden("emoji", emoji)));
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_hidden("op",
-                                mine ? "remove" : "add")));
-        htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(g_steal_pointer(&chip)));
+        clawt_web_add(form, htmx_input_new_hidden("emoji", emoji));
+        clawt_web_add(form, htmx_input_new_hidden("op",
+                                mine ? "remove" : "add"));
+        clawt_web_add(form, g_steal_pointer(&chip));
         clawt_web_add(bar, g_steal_pointer(&form));
     }
 
@@ -4397,9 +4393,8 @@ clawt_web_reactions(JsonObject *message, const gchar *room)
         htmx_element_add_class(details, "react-picker");
         htmx_node_set_text_content(HTMX_NODE(summary), "+\360\237\231\202");
         htmx_element_set_attribute(summary, "title", "Add a reaction");
-        htmx_node_add_child(HTMX_NODE(details), HTMX_NODE(g_steal_pointer(&summary)));
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_hidden("op", "add")));
+        clawt_web_add(details, g_steal_pointer(&summary));
+        clawt_web_add(form, htmx_input_new_hidden("op", "add"));
 
         for (i = 0; i < G_N_ELEMENTS(quick_reactions); i++) {
             g_autoptr(HtmxButton) quick = clawt_web_button(quick_reactions[i], NULL);
@@ -4411,15 +4406,15 @@ clawt_web_reactions(JsonObject *message, const gchar *room)
                                        quick_reactions[i]);
             if (names != NULL)
                 htmx_element_set_attribute(HTMX_ELEMENT(quick), "title", names);
-            htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(g_steal_pointer(&quick)));
+            clawt_web_add(form, g_steal_pointer(&quick));
         }
 
         htmx_element_set_attribute(HTMX_ELEMENT(field), "placeholder", ":shortcode:");
         htmx_element_set_attribute(HTMX_ELEMENT(field), "aria-label",
                                    "React with an emoji or a :shortcode:");
         htmx_element_add_class(HTMX_ELEMENT(field), "emoji-field");
-        htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(g_steal_pointer(&field)));
-        htmx_node_add_child(HTMX_NODE(details), HTMX_NODE(g_steal_pointer(&form)));
+        clawt_web_add(form, g_steal_pointer(&field));
+        clawt_web_add(details, g_steal_pointer(&form));
         clawt_web_add(bar, g_steal_pointer(&details));
     }
 
@@ -4447,7 +4442,7 @@ clawt_web_emoji_rows(const gchar *query)
         htmx_element_set_attribute(HTMX_ELEMENT(item), "type", "button");
         htmx_element_set_attribute(HTMX_ELEMENT(item), "data-emoji",
                                    lc_emoji_info_get_glyph(info));
-        htmx_node_add_child(HTMX_NODE(rows), HTMX_NODE(g_steal_pointer(&item)));
+        clawt_web_add(rows, g_steal_pointer(&item));
     }
     return HTMX_ELEMENT(g_steal_pointer(&rows));
 }
