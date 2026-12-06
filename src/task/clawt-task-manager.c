@@ -692,6 +692,16 @@ clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
     if (task == NULL)
         return FALSE;
 
+    /*
+     * A best-of group is finished by ranking, or by every candidate
+     * failing.  complete() is the assignee's verb, and the assignee of
+     * a group is the delegator: accepting it here let them file a
+     * result, review it, and close the group over attempts still
+     * running.  The tool and a turn ending both come through here.
+     */
+    if (clawt_task_is_best_of_group(task))
+        return FALSE;
+
     /* Its assignee finishing work it was waiting on: the wait is over. */
     if (is_waiting(task))
         end_wait(task);
@@ -931,6 +941,13 @@ clawt_task_manager_note_progress_in_phase(ClawtTaskManager *self,
     if (task == NULL)
         return FALSE;
 
+    /*
+     * A best-of group has no progress of its own.  A note here used to
+     * hold the group's turn open and read as the fan-out still going.
+     */
+    if (clawt_task_is_best_of_group(task))
+        return FALSE;
+
     /* Reporting on work it was waiting for is the wait being over. */
     if (is_waiting(task))
         end_wait(task);
@@ -1128,6 +1145,20 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
         return FALSE;
     }
 
+    /*
+     * Before the child veto, which would otherwise store the turn's
+     * text as the group's progress note and return.  Ranking is what
+     * finishes a group; the delegator's turn ending is not.
+     */
+    if (clawt_task_is_best_of_group(task)) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup(
+                "a best-of group is finished by ranking, not by its "
+                "assignee's turn ending");
+
+        return FALSE;
+    }
+
     if (clawt_task_take_completion_hold(task)) {
         if (held_reason != NULL)
             *held_reason = g_strdup("its assignee reported progress rather "
@@ -1259,6 +1290,14 @@ clawt_task_manager_fail(ClawtTaskManager *self,
     ClawtTask *task = clawt_task_manager_get(self, task_id);
 
     if (task == NULL || clawt_task_is_finished(task))
+        return FALSE;
+
+    /*
+     * fail_none_completed() moves a group with best_of_set().  fail()
+     * is the delegator's, and a group that took it would leave its
+     * candidates running.
+     */
+    if (clawt_task_is_best_of_group(task))
         return FALSE;
 
     clawt_task_set_reason(task, reason);
@@ -1603,8 +1642,20 @@ clawt_task_manager_review(ClawtTaskManager  *self,
     }
 
     /*
-     * The reviewer's verdict, or the operator's, who may always step in.
-     * Never the assignee's: reviewing your own work is not a review.
+     * The assignee does not review their own result.  That includes the
+     * operator, when the task is theirs: the shortcut below is for
+     * somebody else's work, and it used to win.
+     */
+    if (g_strcmp0(who, clawt_task_get_assignee(task)) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "task %s is %s's work, and the assignee does not "
+                    "review it", task_id, who);
+        return CLAWT_TASK_REVIEW_REFUSED;
+    }
+
+    /*
+     * The reviewer's verdict, or the operator's, who may step in on
+     * work that is not theirs.
      */
     if (g_strcmp0(who, clawt_task_get_reviewer(task)) != 0 &&
         g_strcmp0(who, "user") != 0) {

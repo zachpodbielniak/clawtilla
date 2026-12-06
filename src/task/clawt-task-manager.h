@@ -203,7 +203,10 @@ gboolean clawt_task_manager_best_of_set(ClawtTaskManager *self,
  * agent-delegated task otherwise reads `pending` for its whole life, and
  * a delegator taking that at face value delegates it a second time.
  *
- * Returns: %TRUE if the task existed and had not ended
+ * A best-of group is refused: progress belongs on an attempt.
+ *
+ * Returns: %TRUE if the task existed, had not ended, and was not a
+ *   best-of group
  */
 gboolean clawt_task_manager_note_progress(ClawtTaskManager *self,
                                           const gchar      *task_id,
@@ -318,6 +321,9 @@ gboolean clawt_task_manager_note_turn_work(ClawtTaskManager *self,
  * leaves the task as it was, with @held_reason naming whose could end
  * it -- and it is checked before the hold below, which is consumed by
  * being checked: another agent's turn must not spend it.
+ *
+ * A best-of group is vetoed before either of those, and nothing is
+ * written onto it: ranking finishes a group, not the delegator's turn.
  *
  * Two things then veto it for the assignee itself, here rather than at
  * the call site so there is one answer: it said so through
@@ -443,21 +449,18 @@ gboolean clawt_task_manager_complete(ClawtTaskManager *self,
  * (since 0.78.0), recorded before the state moves so the timeline shows
  * the phase the work ended in.
  *
- * Returns: %TRUE if the task existed and was running
+ * A best-of group is refused.  Ranking, or every candidate failing, is
+ * what finishes a group; this is the assignee's verb and the group's
+ * assignee is the delegator.
+ *
+ * Returns: %TRUE if the task existed, was running, and was not a
+ *   best-of group
  */
 gboolean clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
                                               const gchar      *task_id,
                                               const gchar      *result,
                                               ClawtTaskPhase    phase);
 
-/**
- * clawt_task_manager_fail:
- * @self: a #ClawtTaskManager
- * @task_id: a task id
- * @reason: what went wrong
- *
- * Returns: %TRUE if the task existed and had not already ended
- */
 /**
  * clawt_task_manager_retry:
  * @self: a #ClawtTaskManager
@@ -495,6 +498,19 @@ gboolean clawt_task_manager_stall(ClawtTaskManager *self,
                                   const gchar      *task_id,
                                   const gchar      *reason);
 
+/**
+ * clawt_task_manager_fail:
+ * @self: a #ClawtTaskManager
+ * @task_id: a task id
+ * @reason: what went wrong
+ *
+ * Ends the task as failed.  A best-of group is refused: ranking, or
+ * every candidate failing, finishes a group, and this would leave the
+ * attempts running.
+ *
+ * Returns: %TRUE if the task existed, had not already ended, and was
+ *   not a best-of group
+ */
 gboolean clawt_task_manager_fail(ClawtTaskManager *self,
                                  const gchar      *task_id,
                                  const gchar      *reason);
@@ -759,7 +775,9 @@ typedef enum {
  * clawt_task_manager_review:
  * @self: a #ClawtTaskManager
  * @task_id: a task in review
- * @who: the reviewer, or `user` -- the operator may always decide
+ * @who: the reviewer, or `user`.  The operator may decide work that is
+ *   not theirs.  The assignee never may, including when the assignee
+ *   is the operator.
  * @accept: %TRUE to accept the result, %FALSE to ask for changes
  * @notes: (nullable): what to change (required when asking for changes)
  * @max_rounds: how many times changes may be asked for before the

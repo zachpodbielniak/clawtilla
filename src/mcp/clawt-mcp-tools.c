@@ -8002,11 +8002,15 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	 * Budget and reviewer before any task exists.  A refusal here
 	 * leaves no cancelled group behind.  review omitted consults the
 	 * project's review_by, then each attempt's, and only then the
-	 * delegator.  auto_pick with nobody but the delegator to rank it
-	 * is refused: they would be ranking their own fan-out.
+	 * delegator.  A review_by that names a candidate, including a
+	 * lead already resolved to one, is discarded.  auto_pick then
+	 * falls through to the operator rather than the delegator, and
+	 * auto_pick with nobody but the delegator is refused: they would
+	 * be ranking their own fan-out.
 	 */
 	{
 		g_autofree gchar *from_project = NULL;
+		gboolean project_named_candidate = FALSE;
 
 		if (self->project_data != NULL &&
 			!clawt_daemon_project_would_admit_best_of(
@@ -8016,6 +8020,18 @@ tool_delegate_best_of(ClawtMcpTools *self,
 				spec != NULL ? NULL : &from_project, &error))
 			return g_strdup_printf("Not delegated: %s.",
 			                       error->message);
+
+		/*
+		 * would_admit resolves "lead" into an agent id before this
+		 * sees it, so one names check covers a project review_by
+		 * and a lead that is one of the attempts.  An explicit
+		 * review is checked inside best_of_pick_reviewer.
+		 */
+		if (from_project != NULL &&
+		    best_of_names(attempts, from_project)) {
+			project_named_candidate = TRUE;
+			g_clear_pointer(&from_project, g_free);
+		}
 
 		if (spec != NULL) {
 			reviewer = best_of_pick_reviewer(self, agent_id, spec,
@@ -8032,12 +8048,28 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			reviewer = best_of_reviewer_from_agents(self, agent_id,
 			                                       attempts);
 
-			if (reviewer != NULL)
+			/*
+			 * An attempt's review_by that is the delegator is not
+			 * a fall-through when auto_pick is set: they would
+			 * rank their own fan-out.  A project reviewer that
+			 * was a candidate then lands on the operator.
+			 */
+			if (reviewer != NULL &&
+			    !(auto_pick && g_strcmp0(reviewer, agent_id) == 0))
 				reviewer_note = "an attempt's review_by ranks it";
-			else
-				reviewer = best_of_pick_reviewer(self, agent_id, NULL,
-				                                 attempts, &reviewer_note,
-				                                 &error);
+			else {
+				g_clear_pointer(&reviewer, g_free);
+
+				if (project_named_candidate && auto_pick) {
+					reviewer = g_strdup("user");
+					reviewer_note =
+						"the project's review_by is one of the "
+						"candidates, so the operator ranks it";
+				} else
+					reviewer = best_of_pick_reviewer(
+						self, agent_id, NULL, attempts,
+						&reviewer_note, &error);
+			}
 		}
 	}
 
@@ -13965,6 +13997,17 @@ tools_call_run(ClawtMcpTools *self,
                                    "again with one of those, or without "
                                    "phase.", phase_error->message);
         } else if (task != NULL &&
+                   clawt_task_is_best_of_group(task)) {
+            /*
+             * The group's assignee is the delegator, so the check below
+             * would let them through.  Ranking finishes a group.
+             */
+            is_error = TRUE;
+            text = g_strdup_printf(
+                "Task %s is a best-of group. It is finished by ranking, "
+                "not by clawtilla_task_complete.",
+                task_id);
+        } else if (task != NULL &&
                    g_strcmp0(clawt_task_get_assignee(task),
                              agent_id) != 0) {
             /*
@@ -14041,6 +14084,17 @@ tools_call_run(ClawtMcpTools *self,
             text = g_strdup_printf("%s. Nothing was recorded; call it "
                                    "again with one of those, or without "
                                    "phase.", phase_error->message);
+        } else if (self->tasks != NULL &&
+                   clawt_task_is_best_of_group(
+                       clawt_task_manager_get(self->tasks, task_id))) {
+            /*
+             * A note on the group used to hold the fan-out's turn open.
+             * Progress belongs on an attempt.
+             */
+            is_error = TRUE;
+            text = g_strdup(
+                "A best-of group is not where progress is reported. "
+                "Report it on an attempt.");
         } else if (refusal != NULL) {
             is_error = TRUE;
             text = g_steal_pointer(&refusal);

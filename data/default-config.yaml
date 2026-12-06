@@ -755,8 +755,10 @@ orchestration:
   #
   # Answers are not counted and never refused, and neither is the
   # follow-up turn a delegator is owed when its work settles. The count
-  # starts again whenever any task in the tree settles, because a
-  # settlement is progress and chatter is not.
+  # starts again when a task in the tree settles, because a settlement
+  # is progress and chatter is not. A best-of candidate finishing does
+  # not: that is one attempt, and renewing on it gave a best-of about as
+  # many budgets as attempts. The group's own finish renews once.
   #
   # At the limit the messaging tools are withheld from that tree's turns,
   # exactly as max_hops withholds them, and one alert names the tree.
@@ -768,7 +770,8 @@ orchestration:
   # Every other limit here can be started again by the agents
   # themselves. The hop count begins at zero on a notice of the daemon's
   # (a task settling, a wait ending), and the tree budget renews when a
-  # task settles -- so two agents trading one job at a time, or asking
+  # task settles (a best-of when its group finishes, not when one
+  # attempt does) -- so two agents trading one job at a time, or asking
   # each other something after every notice, could do it for as long as
   # both were willing and nothing was ever refused. This is the count
   # nothing an agent does renews.

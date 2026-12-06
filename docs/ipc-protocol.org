@@ -1543,7 +1543,8 @@ detail ~state~), which is ephemeral like ~turn.step~.  Re-read without
 
 ~task.tree_budget~ (since 0.18.0) is published once when a task tree
 uses =orchestration.tree_message_budget=, and not again until a task in
-it settles.  Subject the root task's id; details ~tree~ (what to call
+it settles.  A best-of attempt settling does not renew the tree; the
+group's finish does.  Subject the root task's id; details ~tree~ (what to call
 it: the root's brief, its id and its assignee), ~count~ and ~limit~
 (integers), ~agent~ (the root's assignee, for a pod's scope) and
 ~message~, the sentence ~clawt_loop_guard_tree_alert_text()~ writes.

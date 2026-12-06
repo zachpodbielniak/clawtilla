@@ -3069,7 +3069,9 @@ JsonNode *clawt_daemon_handle_memory_review(ClawtDaemon  *self,
  * Setup gives the loop guard its tree resolver and turns the guard's
  * `tree-exhausted` signal into the `task.tree_budget` alert; settled
  * renews the tree a finished task belongs to, and is called before the
- * settle notice is sent.  The label is what the alert calls a tree.
+ * settle notice is sent.  A best-of candidate is the exception: its
+ * finish does not renew, and the group's own finish does.  The label
+ * is what the alert calls a tree.
  */
 void   clawt_daemon_tree_setup(ClawtDaemon *self);
 void   clawt_daemon_tree_teardown(ClawtDaemon *self);

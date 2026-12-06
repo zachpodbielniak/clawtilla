@@ -215,12 +215,41 @@ response_text(JsonNode *response, gboolean *out_is_error)
 }
 
 static gchar *
+delegate_best_as(Daemon *fixture, const gchar *who, const gchar *room,
+                 const gchar *arguments, gboolean *is_error)
+{
+	g_autoptr(JsonNode) response = call_tool_in(
+		clawt_daemon_get_mcp_tools(fixture->daemon), who, room,
+		"clawtilla_delegate", arguments);
+
+	return response_text(response, is_error);
+}
+
+static gchar *
 delegate_best(Daemon *fixture, const gchar *room, const gchar *arguments,
               gboolean *is_error)
 {
+	return delegate_best_as(fixture, "chief", room, arguments, is_error);
+}
+
+/*
+ * Placing a candidate who is also the project's review_by warns and
+ * then clears that reviewer.  The suite treats a warning as fatal, and
+ * the warning is the child's, not the group's.
+ */
+static GLogLevelFlags
+let_warnings_live(void)
+{
+	return g_log_set_always_fatal(G_LOG_FATAL_MASK);
+}
+
+static gchar *
+tool_as(Daemon *fixture, const gchar *who, const gchar *name,
+        const gchar *arguments, gboolean *is_error)
+{
 	g_autoptr(JsonNode) response = call_tool_in(
-		clawt_daemon_get_mcp_tools(fixture->daemon), "chief", room,
-		"clawtilla_delegate", arguments);
+		clawt_daemon_get_mcp_tools(fixture->daemon), who, NULL,
+		name, arguments);
 
 	return response_text(response, is_error);
 }
@@ -2030,6 +2059,566 @@ test_n_cap(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * The delegator is the group's assignee and must not finish it.
+ * clawtilla_task_complete, a turn ending, fail and progress are all
+ * refused.  Ranking and "nobody completed" are the finishes.
+ */
+static void
+test_assignee_cannot_settle_group(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTaskManager *tasks;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *done = NULL;
+	g_autofree gchar *noted = NULL;
+	g_autofree gchar *held = NULL;
+	gboolean is_error = TRUE;
+	ClawtTask *group;
+	ClawtTask *child;
+
+	daemon_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"probe\",\"n\":2,\"agent_id\":\"beta\"}", &is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_RUNNING);
+
+	args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"result\":\"FABRICATED\"}", group_id);
+	done = tool_as(&fixture, "chief", "clawtilla_task_complete", args,
+	               &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(done, "best-of"));
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpstr(clawt_task_get_result(group), !=, "FABRICATED");
+	g_assert_cmpint(clawt_task_get_state(child_at(&fixture, group_id, 0)),
+	                ==, CLAWT_TASK_PENDING);
+
+	g_assert_false(clawt_task_manager_complete_on_turn_end(
+		tasks, group_id, "chief", "FABRICATED", &held));
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_progress_note(group));
+
+	g_assert_false(clawt_task_manager_fail(tasks, group_id, "give up"));
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_RUNNING);
+
+	g_free(args);
+	args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"still going\"}", group_id);
+	noted = tool_as(&fixture, "chief", "clawtilla_task_progress", args,
+	                &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(noted, "best-of"));
+	g_assert_null(clawt_task_get_progress_note(group));
+
+	g_assert_cmpuint(clawt_task_manager_cancel(
+		tasks, group_id, "stop the fan-out", "user"), >=, 1);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_CANCELLED);
+	child = child_at(&fixture, group_id, 0);
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_CANCELLED);
+	child = child_at(&fixture, group_id, 1);
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_CANCELLED);
+
+	daemon_teardown(&fixture);
+}
+
+/* review none used to let complete() finish the group by itself. */
+static void
+test_assignee_cannot_settle_group_none(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *done = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"probe\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"none\"}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"result\":\"FABRICATED\"}", group_id);
+	done = tool_as(&fixture, "chief", "clawtilla_task_complete", args,
+	               &is_error);
+	g_assert_true(is_error);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpstr(clawt_task_get_result(group_of(&fixture, group_id)),
+	                !=, "FABRICATED");
+	g_assert_cmpint(clawt_task_get_state(child_at(&fixture, group_id, 0)),
+	                ==, CLAWT_TASK_PENDING);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The assignee does not review their own result, including when they
+ * are the named reviewer and when that person is the operator.
+ */
+static void
+test_assignee_cannot_review_own_result(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTaskManager *tasks;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	task = clawt_task_manager_create(tasks, "chief", "chief",
+	                                 "review my own", NULL, NULL);
+	id = clawt_task_get_id(task);
+	clawt_task_set_reviewer(task, "chief");
+	g_assert_true(clawt_task_manager_complete(tasks, id, "done"));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpint(clawt_task_manager_review(tasks, id, "chief", TRUE,
+	                                          NULL, 3, &error), ==,
+	                CLAWT_TASK_REVIEW_REFUSED);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_clear_error(&error);
+
+	task = clawt_task_manager_create(tasks, "chief", "user",
+	                                 "operator's own", NULL, NULL);
+	id = clawt_task_get_id(task);
+	clawt_task_set_reviewer(task, "user");
+	g_assert_true(clawt_task_manager_complete(tasks, id, "done"));
+	g_assert_cmpint(clawt_task_manager_review(tasks, id, "user", TRUE,
+	                                          NULL, 3, &error), ==,
+	                CLAWT_TASK_REVIEW_REFUSED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+
+	/* The operator still accepts somebody else's result. */
+	g_clear_error(&error);
+	task = clawt_task_manager_create(tasks, "user", "beta",
+	                                 "somebody else's", NULL, NULL);
+	id = clawt_task_get_id(task);
+	clawt_task_set_reviewer(task, "user");
+	g_assert_true(clawt_task_manager_complete(tasks, id, "done"));
+	g_assert_cmpint(clawt_task_manager_review(tasks, id, "user", TRUE,
+	                                          NULL, 3, &error), ==,
+	                CLAWT_TASK_REVIEW_ACCEPTED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A project's review_by, including one resolved from lead, is run
+ * through the candidate list.  A candidate falls through to an
+ * attempt's non-candidate review_by, else the operator when auto_pick
+ * is set.  It does not rank its own attempt.
+ */
+static void
+test_project_reviewer_is_not_a_candidate(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *ranked = NULL;
+	gboolean is_error = TRUE;
+	ClawtTask *mine;
+
+	daemon_open(&fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: beta\n    review_by: delta\n"
+		"  - id: gamma\n    team: build\n    team_role: lead\n"
+		"  - id: delta\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n"
+		"projects:\n"
+		"  - id: shop\n"
+		"    directory: \"%s\"\n"
+		"    review_by: gamma\n"
+		"    monthly_budget_usd: 100\n"
+		"    budget_hard_stop: false\n"
+		"  - id: led\n"
+		"    directory: \"%s/led\"\n"
+		"    review_by: lead\n"
+		"    monthly_budget_usd: 100\n"
+		"    budget_hard_stop: false\n",
+		fixture.dir, fixture.dir, fixture.dir);
+	daemon_load(&fixture, body);
+	{
+		GLogLevelFlags fatal = let_warnings_live();
+
+		text = delegate_best(
+			&fixture, NULL,
+			"{\"task\":\"p\",\"candidates\":[{\"agent_id\":\"gamma\"},"
+			"{\"agent_id\":\"beta\"}],\"project\":\"shop\","
+			"\"auto_pick\":true}",
+			&is_error);
+		g_log_set_always_fatal(fatal);
+	}
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	g_assert_cmpstr(clawt_task_get_reviewer(group_of(&fixture, group_id)),
+	                ==, "delta");
+	finish_children(&fixture, group_id, "x");
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	mine = child_at(&fixture, group_id, 0);
+	ranked = rank_as(&fixture, "gamma", group_id,
+	                 clawt_task_get_id(mine), &is_error);
+	g_assert_true(is_error);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                !=, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(mine), !=, CLAWT_TASK_CHOSEN);
+
+	daemon_teardown(&fixture);
+}
+
+/* No other agent can rank it: the operator does, not the delegator. */
+static void
+test_project_reviewer_falls_to_operator(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_open(&fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n    team: build\n"
+		"  - id: beta\n    team: build\n"
+		"  - id: gamma\n    team: build\n    team_role: lead\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n"
+		"projects:\n"
+		"  - id: shop\n"
+		"    directory: \"%s\"\n"
+		"    review_by: gamma\n"
+		"    monthly_budget_usd: 100\n"
+		"    budget_hard_stop: false\n"
+		"  - id: led\n"
+		"    directory: \"%s/led\"\n"
+		"    review_by: lead\n"
+		"    monthly_budget_usd: 100\n"
+		"    budget_hard_stop: false\n",
+		fixture.dir, fixture.dir, fixture.dir);
+	daemon_load(&fixture, body);
+	{
+		GLogLevelFlags fatal = let_warnings_live();
+
+		text = delegate_best(
+			&fixture, NULL,
+			"{\"task\":\"p\",\"candidates\":[{\"agent_id\":\"gamma\"},"
+			"{\"agent_id\":\"beta\"}],\"project\":\"shop\","
+			"\"auto_pick\":true}",
+			&is_error);
+		g_log_set_always_fatal(fatal);
+	}
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	g_assert_cmpstr(clawt_task_get_reviewer(group_of(&fixture, group_id)),
+	                ==, "user");
+
+	g_free(text);
+	g_free(group_id);
+	/*
+	 * Chief is on the team, so review_by lead resolves to gamma, who
+	 * is a candidate.  A member cannot open the fan-out.
+	 */
+	{
+		GLogLevelFlags fatal = let_warnings_live();
+
+		text = delegate_best(
+			&fixture, NULL,
+			"{\"task\":\"lead\",\"candidates\":[{\"agent_id\":\"gamma\"},"
+			"{\"agent_id\":\"beta\"}],\"project\":\"led\","
+			"\"auto_pick\":true}",
+			&is_error);
+		g_log_set_always_fatal(fatal);
+	}
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	g_assert_cmpstr(clawt_task_get_reviewer(group_of(&fixture, group_id)),
+	                ==, "user");
+
+	daemon_teardown(&fixture);
+}
+
+/* A candidate settling must not renew the group's message budget. */
+static void
+test_candidate_settle_does_not_renew_tree(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) ranked = NULL;
+	ClawtTask *first;
+	guint before;
+	guint after_send;
+	gboolean is_error = TRUE;
+
+	daemon_open(&fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: beta\n"
+		"  - id: gamma\n    team: build\n    team_role: lead\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n"
+		"  tree_message_budget: 8\n",
+		fixture.dir);
+	daemon_load(&fixture, body);
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"budget\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"none\"}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	first = child_at(&fixture, group_id, 0);
+	before = clawt_loop_guard_get_tree_count(fixture.daemon->guard,
+	                                         group_id);
+	message = clawt_message_new("gamma", "beta", "can you check?");
+	clawt_message_set_task_id(message, clawt_task_get_id(first));
+	g_assert_cmpint(clawt_mailbox_router_send(
+		clawt_daemon_get_router(fixture.daemon), message, &error), >, 0);
+	g_assert_no_error(error);
+	after_send = clawt_loop_guard_get_tree_count(fixture.daemon->guard,
+	                                             group_id);
+	g_assert_cmpuint(after_send, ==, before + 1);
+
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture.daemon),
+		clawt_task_get_id(first), "one"));
+	g_assert_cmpuint(clawt_loop_guard_get_tree_count(fixture.daemon->guard,
+	                                                 group_id), ==,
+	                 after_send);
+
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture.daemon),
+		clawt_task_get_id(child_at(&fixture, group_id, 1)), "two"));
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_AWAITING_PICK);
+	g_assert_cmpuint(clawt_loop_guard_get_tree_count(fixture.daemon->guard,
+	                                                 group_id), ==,
+	                 after_send);
+
+	ranked = frame(&fixture, "task.rank",
+	               clawt_ipc_payload_new("task", group_id,
+	                                     "pick", "reject", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(ranked));
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_FAILED);
+	g_assert_cmpuint(clawt_loop_guard_get_tree_count(fixture.daemon->guard,
+	                                                 group_id), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/* A spilled diff is the same fenced body the consult would have sent. */
+static void
+test_spilled_diff_is_fenced(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *blob = NULL;
+	g_autofree gchar *hold_id = NULL;
+	g_autofree gchar *query_args = NULL;
+	g_autofree gchar *queried = NULL;
+	gboolean fired = FALSE;
+	gboolean is_error = TRUE;
+	GSource *source;
+	const gchar *at;
+	const gchar *end;
+
+	daemon_open(&fixture);
+	{
+		g_autofree gchar *yaml = g_strdup_printf(
+			"teams:\n  - id: build\n"
+			"agents:\n"
+			"  - id: chief\n    chief_of_staff: true\n"
+			"  - id: beta\n"
+			"  - id: gamma\n    team: build\n    team_role: lead\n"
+			"defaults:\n  workspace_root: \"%s/agents\"\n"
+			"orchestration:\n  task_budget_usd: 5\n"
+			"integrations:\n"
+			"  - name: books\n"
+			"    type: connector\n"
+			"    provider: bearer\n"
+			"    url: https://mcp.example.com/books\n"
+			"    scope: selected\n"
+			"    agents: [gamma]\n",
+			fixture.dir);
+
+		daemon_load(&fixture, yaml);
+	}
+	repo = g_build_filename(fixture.dir, "repo", NULL);
+	seed_repo(repo);
+	arguments = g_strdup_printf(
+		"{\"task\":\"BRIEFTK the parser\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"gamma\",\"repo\":\"%s\"}",
+		repo);
+	text = delegate_best(&fixture, NULL, arguments, &is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	blob = g_strnfill(600 * 1024, 'x');
+	{
+		ClawtTask *child = child_at(&fixture, group_id, 0);
+		g_autofree gchar *readme = g_build_filename(
+			clawt_task_get_checkout_path(child), "README", NULL);
+
+		g_assert_true(g_file_set_contents(readme, blob, -1, NULL));
+	}
+	finish_children(&fixture, group_id, "parser a");
+	source = g_timeout_source_new_seconds(15);
+	g_source_set_callback(source, watchdog_flag, &fired, NULL);
+	g_source_attach(source, fixture.context);
+
+	while (body == NULL && !fired) {
+		body = consult_for(&fixture, "gamma", group_id);
+
+		if (body == NULL)
+			g_main_context_iteration(fixture.context, TRUE);
+	}
+
+	g_source_destroy(source);
+	g_source_unref(source);
+	g_assert_nonnull(body);
+	at = strstr(body, "result r");
+	g_assert_nonnull(at);
+	at += strlen("result ");
+	end = at;
+
+	while (*end != '\0' && *end != '.' && *end != '\n' && *end != ' ')
+		end++;
+
+	hold_id = g_strndup(at, (gsize)(end - at));
+	query_args = g_strdup_printf(
+		"{\"result_id\":\"%s\",\"search\":\"untrusted\"}", hold_id);
+	queried = tool_as(&fixture, "gamma", "clawtilla_mcp_result_query",
+	                  query_args, &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(queried, "untrusted"));
+	g_assert_null(strstr(queried, "No matches."));
+
+	g_free(query_args);
+	g_free(queried);
+	query_args = g_strdup_printf(
+		"{\"result_id\":\"%s\",\"search\":\"~~~~~\"}", hold_id);
+	queried = tool_as(&fixture, "gamma", "clawtilla_mcp_result_query",
+	                  query_args, &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(queried, "~~~~~"));
+
+	g_free(query_args);
+	g_free(queried);
+	query_args = g_strdup_printf(
+		"{\"result_id\":\"%s\",\"search\":\"Candidates, by id\"}",
+		hold_id);
+	queried = tool_as(&fixture, "gamma", "clawtilla_mcp_result_query",
+	                  query_args, &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(queried, "Candidates, by id"));
+	g_assert_nonnull(strstr(queried, clawt_task_get_id(
+		child_at(&fixture, group_id, 0))));
+
+	daemon_teardown(&fixture);
+}
+
+static gboolean
+history_has(ClawtRoom *room, const gchar *needle)
+{
+	g_autoptr(GPtrArray) history = NULL;
+	guint i;
+
+	if (room == NULL)
+		return FALSE;
+
+	history = clawt_room_get_history(room, 0);
+
+	for (i = 0; history != NULL && i < history->len; i++) {
+		ClawtMessage *message = g_ptr_array_index(history, i);
+		const gchar *text = clawt_message_get_body(message);
+
+		if (text != NULL && strstr(text, needle) != NULL)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * The ranking consult is not posted into a room the reviewer does not
+ * have to themselves.  Other members would read every diff and note.
+ */
+static void
+test_consult_stays_out_of_shared_room(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *decision_id = NULL;
+	ClawtRoom *crew;
+	gboolean is_error = TRUE;
+
+	daemon_open(&fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: beta\n"
+		"  - id: gamma\n    team: build\n    team_role: lead\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n"
+		"rooms:\n  - id: crew\n    members: [beta, gamma]\n",
+		fixture.dir);
+	daemon_load(&fixture, body);
+	text = delegate_best(
+		&fixture, "crew",
+		"{\"task\":\"shared room\",\"n\":2,\"agent_id\":\"beta\"}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	g_assert_cmpstr(clawt_task_get_reviewer(group_of(&fixture, group_id)),
+	                ==, "chief");
+	finish_children(&fixture, group_id, "SECRETRESULT");
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	crew = clawt_room_manager_get(clawt_daemon_get_rooms(fixture.daemon),
+	                              "crew");
+	g_assert_nonnull(crew);
+	g_assert_false(history_has(crew, "SECRETRESULT"));
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_AWAITING_PICK);
+	decision_id = g_strconcat("best-of-", group_id, NULL);
+	g_assert_nonnull(clawt_decision_store_get(
+		clawt_daemon_get_decisions(fixture.daemon), decision_id));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2079,6 +2668,22 @@ main(int argc, char *argv[])
 	g_test_add_func("/best-of/d5/brief-and-tests", test_d5_brief_and_tests);
 	g_test_add_func("/best-of/models-cycle", test_models_cycle);
 	g_test_add_func("/best-of/n-cap", test_n_cap);
+	g_test_add_func("/best-of/assignee-cannot-settle",
+	                test_assignee_cannot_settle_group);
+	g_test_add_func("/best-of/assignee-cannot-settle-none",
+	                test_assignee_cannot_settle_group_none);
+	g_test_add_func("/best-of/assignee-cannot-review-own",
+	                test_assignee_cannot_review_own_result);
+	g_test_add_func("/best-of/project-reviewer-not-candidate",
+	                test_project_reviewer_is_not_a_candidate);
+	g_test_add_func("/best-of/project-reviewer-falls-to-operator",
+	                test_project_reviewer_falls_to_operator);
+	g_test_add_func("/best-of/candidate-settle-does-not-renew",
+	                test_candidate_settle_does_not_renew_tree);
+	g_test_add_func("/best-of/spilled-diff-is-fenced",
+	                test_spilled_diff_is_fenced);
+	g_test_add_func("/best-of/consult-stays-out-of-shared-room",
+	                test_consult_stays_out_of_shared_room);
 
 	return g_test_run();
 }
