@@ -173,6 +173,18 @@ on_exec_probed(
 
 	if (outcome == NULL) {
 		verdict = clawt_wait_decide_exec(probe->wait, FALSE, -1);
+		/*
+		 * A refusal is not a hiccup (VENTURE #214): the confinement
+		 * that refused this look will refuse every one after it, so the
+		 * wait ends now, failed, with the reason -- not backed off and
+		 * retried until its deadline.  A timeout or a computer that is
+		 * not up yet is still unanswered and looked at again.
+		 */
+		if (error != NULL &&
+		    (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT) ||
+		     g_error_matches(error, CLAWT_ERROR,
+		                     CLAWT_ERROR_PERMISSION_DENIED)))
+			verdict = CLAWT_WAIT_IMPOSSIBLE;
 		seen = g_strdup_printf("the computer did not run it: %s",
 		                       error != NULL ? error->message : "no reason");
 		report(probe->daemon, probe->wait, verdict, seen, NULL);

@@ -2253,6 +2253,8 @@ Each look reports one of four things, and two of them are kept apart on purpose:
 
 A command or computer wait is ~clawtilla_computer_exec~ repeated by the daemon, so it is offered on the same terms: an agent with no computer, or one denied that tool, is refused.  A command is checked for shell syntax before it is parsed, exactly as ~clawtilla_computer_exec~ checks it.
 
+And against the computer's confinement (since 0.83.2, VENTURE #214): a command the agent's sandbox would refuse at every look -- one naming a path outside the workspace, say =test -f /home/.../gate= -- is refused when the wait is set, with the sandbox's reason and a pointer to ~kind: file~ (a path relative to the workspace) or a condition of file leaves for "these files exist".  The check runs the same argument check the poll reaches through the computer, on the parsed argv, and runs nothing.  A wait that is refused anyway when it looks -- set before this check, or whose confinement changed -- is *impossible*, not unanswered: it ends at that look, failed, and its notice carries the refusal, instead of backing off and retrying until its deadline while the agent sat idle.  Any other failure to run it (a timeout, a computer not up yet) is still unanswered and retried.
+
 *** URL probes fetch as nobody, from nowhere private
 
 The daemon fetches from its own network position -- the operator's LAN, the tailnet, a cloud instance's metadata service -- none of which the agent was given.  So a URL wait:

@@ -1326,6 +1326,88 @@ test_a_satisfied_wait_is_a_mailbox_delivery(void)
 }
 
 /*
+ * VENTURE #214: a command wait the computer's confinement refuses.  At
+ * creation it is refused with the reason and pointed at kind: file, and
+ * nothing is stored.  One that is in the manager anyway -- set before
+ * this check existed, or whose confinement changed -- ends at its first
+ * look, failed, with the refusal in its notice, rather than being looked
+ * at again until its deadline.
+ */
+static void
+test_a_refused_command_wait(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	ClawtWait *wait;
+	ClawtAgent *kudu;
+	gboolean is_error = FALSE;
+	gint64 now = g_get_real_time();
+	gint64 deadline;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *body = NULL;
+
+	/*
+	 * The daemon starts no agent, so kudu has no computer yet: give it a
+	 * host computer confined to its workspace, as an agent start would.
+	 */
+	daemon_setup(&fixture);
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "kudu");
+	{
+		g_autofree gchar *workspace = workspace_of(&fixture, "kudu");
+		g_autoptr(ClawtSandbox) sandbox = clawt_sandbox_new(
+			CLAWT_CONFINE_WORKSPACE, workspace);
+		g_autoptr(ClawtComputer) computer = clawt_host_computer_new("kudu",
+		                                                            sandbox);
+
+		g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+		g_assert_true(clawt_computer_start(computer, NULL));
+		clawt_agent_set_computer(kudu, computer);
+	}
+
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the gate files\",\"kind\":\"command\","
+		"\"command\":\"test -f /etc/shadow\"}", &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply, "would be refused"));
+	g_assert_nonnull(strstr(reply, "kind: file"));
+	g_assert_cmpuint(clawt_wait_manager_count(fixture.daemon->waits, "kudu"),
+	                 ==, 0);
+	g_clear_pointer(&reply, g_free);
+
+	/* One that got in anyway is ended by its first look. */
+	wait = clawt_wait_new(CLAWT_WAIT_COMMAND);
+	wait->agent_id = g_strdup("kudu");
+	wait->room_id = g_strdup(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "kudu", "user")));
+	wait->label = g_strdup("the gate files");
+	wait->command = g_strdup("test -f /etc/shadow");
+	g_assert_true(clawt_wait_manager_add(fixture.daemon->waits, wait, 0, 0,
+	                                     now, &error));
+	g_assert_no_error(error);
+	id = g_strdup(wait->id);
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        wait->next_check_at + SECOND);
+	clawt_wait_unref(wait);
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (clawt_wait_manager_get(fixture.daemon->waits, id) != NULL &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, FALSE);
+	g_assert_null(clawt_wait_manager_get(fixture.daemon->waits, id));
+
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(kudu), NULL);
+	g_assert_cmpuint(items->len, ==, 1);
+	body = clawt_mailbox_item_dup_delivered_body(
+		g_ptr_array_index(items, 0));
+	g_assert_nonnull(strstr(body, "/etc/shadow"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * A wait naming a room its agent is not in (VENTURE #87): the notice
  * goes to the operator's conversation with the agent.
  */
@@ -3028,6 +3110,8 @@ main(int argc, char *argv[])
 	                test_a_met_wait_composes_an_escaped_notice);
 	g_test_add_func("/waits/daemon/notice-membership",
 	                test_a_wait_notice_stays_out_of_a_strangers_room);
+	g_test_add_func("/waits/daemon/refused-command-wait",
+	                test_a_refused_command_wait);
 	g_test_add_func("/waits/daemon/mailbox-delivery",
 	                test_a_satisfied_wait_is_a_mailbox_delivery);
 	g_test_add_func("/waits/daemon/restart",

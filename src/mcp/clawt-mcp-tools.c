@@ -12688,6 +12688,40 @@ wait_condition(
 			return g_strdup_printf("That command could not be parsed: %s",
 			                       error->message);
 
+		/*
+		 * And refused now if the computer's confinement will refuse it
+		 * at every poll (VENTURE #214).  Before, a command naming a
+		 * path outside the workspace was accepted, every look came back
+		 * "the computer did not run it", and the wait sat until its
+		 * deadline with nobody told.  The same check the poll reaches
+		 * through the computer's exec, run on the parsed argv without
+		 * running anything.
+		 */
+		{
+			ClawtComputer *computer = agent != NULL
+				? clawt_agent_get_computer(agent) : NULL;
+			ClawtSandbox *sandbox = NULL;
+			g_autoptr(GError) refused = NULL;
+
+			if (computer != NULL && CLAWT_IS_HOST_COMPUTER(computer))
+				sandbox = clawt_host_computer_get_sandbox(
+					CLAWT_HOST_COMPUTER(computer));
+			else if (computer != NULL && CLAWT_IS_SSH_COMPUTER(computer))
+				sandbox = clawt_ssh_computer_get_sandbox(
+					CLAWT_SSH_COMPUTER(computer));
+
+			if (sandbox != NULL &&
+			    !clawt_sandbox_check_argv(sandbox,
+			                              (const gchar * const *)argv,
+			                              &refused))
+				return g_strdup_printf(
+					"That command would be refused each time the wait "
+					"looked: %s. To wait for files to exist, use kind: "
+					"file with a path relative to your workspace, or a "
+					"condition whose leaves are file leaves.",
+					refused->message);
+		}
+
 		wait->command = g_strdup(command);
 		wait->exit_status = (gint)argument_int(arguments, "exit_status", 0);
 		return NULL;
