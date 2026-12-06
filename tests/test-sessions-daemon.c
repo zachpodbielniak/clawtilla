@@ -24,6 +24,14 @@
  *   /sessions/restore-skips-unknown-and-archives-past-cap
  *     a transcript for an agent not in the config is not a row, and
  *     a restore past max_open is archived
+ *   /sessions/deleted-row-removed-when-agent-leaves
+ *     a deleted row whose agent is gone from the config is removed
+ *     by the sweep, and no drop is sent
+ *   /sessions/deleted-row-removed-on-invalid
+ *     a deleted row is removed when the agent answers invalid
+ *   /sessions/deleted-row-stays-on-busy
+ *     a deleted row stays when the agent answers busy, and the next
+ *     sweep asks again
  */
 
 #include <clawtilla.h>
@@ -476,8 +484,15 @@ test_drop_answer_ignores_other_agent(void)
 		   "\"session_key\",\"session_drop\"");
 	agent_open(&fixture, &beta, "beta",
 		   "\"session_key\",\"session_drop\"");
-	g_assert_nonnull(read_kind(&fixture, &alpha, "control.welcome"));
-	g_assert_nonnull(read_kind(&fixture, &beta, "control.welcome"));
+	{
+		g_autoptr(JsonObject) welcome_alpha = read_kind(
+			&fixture, &alpha, "control.welcome");
+		g_autoptr(JsonObject) welcome_beta = read_kind(
+			&fixture, &beta, "control.welcome");
+
+		g_assert_nonnull(welcome_alpha);
+		g_assert_nonnull(welcome_beta);
+	}
 
 	sid = session_new_sid(&fixture, "alpha");
 	payload = g_strdup_printf(
@@ -546,7 +561,12 @@ test_reset_fails_when_link_closes(void)
 	sid = session_new_sid(&fixture, "alpha");
 	agent_open(&fixture, &link, "alpha",
 		   "\"session_key\",\"session_drop\"");
-	g_assert_nonnull(read_kind(&fixture, &link, "control.welcome"));
+	{
+		g_autoptr(JsonObject) welcome = read_kind(
+			&fixture, &link, "control.welcome");
+
+		g_assert_nonnull(welcome);
+	}
 
 	socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
 	address = g_unix_socket_address_new(socket_path);
@@ -641,7 +661,12 @@ test_new_refuses_without_session_key(void)
 	g_assert_false(clawt_ipc_frame_is_error(first));
 
 	agent_open(&fixture, &link, "alpha", NULL);
-	g_assert_nonnull(read_kind(&fixture, &link, "control.welcome"));
+	{
+		g_autoptr(JsonObject) welcome = read_kind(
+			&fixture, &link, "control.welcome");
+
+		g_assert_nonnull(welcome);
+	}
 
 	refused = request(&fixture, "session.new", "{\"agent\":\"alpha\"}");
 	g_assert_true(clawt_ipc_frame_is_error(refused));
@@ -762,6 +787,167 @@ test_restore_skips_unknown_and_archives_past_cap(void)
 	fixture_teardown(&fixture);
 }
 
+static void
+delete_alpha(Fixture *fixture, const gchar *sid)
+{
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"agent\":\"alpha\",\"sid\":\"%s\",\"confirm\":true}", sid);
+	g_autoptr(JsonNode) deleted = request(fixture, "session.delete",
+					      payload);
+
+	g_assert_false(clawt_ipc_frame_is_error(deleted));
+}
+
+static void
+answer_drop(Fixture *fixture, AgentLink *link, JsonObject *drop,
+	    gboolean dropped, const gchar *reason)
+{
+	JsonObject *body;
+	const gchar *envelope;
+	const gchar *session_key;
+	g_autofree gchar *answer = NULL;
+
+	envelope = json_object_get_string_member(drop, "id");
+	body = json_object_get_object_member(drop, "payload");
+	session_key = json_object_get_string_member(body, "session_key");
+	g_assert_nonnull(envelope);
+	g_assert_nonnull(session_key);
+
+	answer = g_strdup_printf(
+		"{\"v\":1,\"kind\":\"chat.session_dropped\",\"id\":\"%s\","
+		"\"payload\":{\"session_key\":\"%s\",\"dropped\":%s,"
+		"\"reason\":\"%s\"}}\n",
+		envelope, session_key,
+		dropped ? "true" : "false", reason);
+	agent_write(link, answer);
+	pump(fixture, 200);
+}
+
+/*
+ * The agent is gone from the config, so the sweep has nobody to ask.
+ * The deleted row is removed and nothing is sent.  A live link is not
+ * opened: reload frees the config node the agent manager still holds,
+ * and stopping that link reads it.  On d571809b the row stays.
+ */
+static void
+test_deleted_row_removed_when_agent_leaves(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *sid = NULL;
+	g_autoptr(ClawtSessionRow) row = NULL;
+
+	fixture_setup(&fixture, "agents:\n  - id: alpha\n");
+	sid = session_new_sid(&fixture, "alpha");
+	delete_alpha(&fixture, sid);
+
+	row = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_nonnull(row);
+	g_assert_true(row->deleted);
+	g_clear_pointer(&row, clawt_session_row_free);
+
+	g_assert_true(clawt_config_remove_agent(
+		clawt_daemon_get_config(fixture.daemon), "alpha"));
+
+	clawt_daemon_sessions_sweep(fixture.daemon, 0);
+
+	row = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_null(row);
+
+	if (fixture.daemon->session_drops != NULL)
+		g_assert_cmpuint(
+			g_hash_table_size(fixture.daemon->session_drops),
+			==, 0);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * invalid is a refusal that will not change on the next ask.  The
+ * deleted row goes.  On d571809b the row stays and the next sweep
+ * asks again.
+ */
+static void
+test_deleted_row_removed_on_invalid(void)
+{
+	Fixture fixture = { 0 };
+	AgentLink link = { 0 };
+	g_autofree gchar *sid = NULL;
+	g_autoptr(JsonObject) drop = NULL;
+	g_autoptr(ClawtSessionRow) row = NULL;
+
+	fixture_setup(&fixture, "agents:\n  - id: alpha\n");
+	sid = session_new_sid(&fixture, "alpha");
+	agent_open(&fixture, &link, "alpha",
+		   "\"session_key\",\"session_drop\"");
+	{
+		g_autoptr(JsonObject) welcome = read_kind(
+			&fixture, &link, "control.welcome");
+
+		g_assert_nonnull(welcome);
+	}
+
+	delete_alpha(&fixture, sid);
+	drop = read_kind(&fixture, &link, "chat.session_drop");
+	g_assert_nonnull(drop);
+	answer_drop(&fixture, &link, drop, FALSE, "invalid");
+
+	row = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_null(row);
+
+	agent_close(&link);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * busy means the turn is still going.  The row stays deleted, and the
+ * next sweep asks again.  On d571809b the row also stays; the second
+ * sweep's drop is answered invalid here so this test still fails
+ * there, where a refusal does not remove the row.
+ */
+static void
+test_deleted_row_stays_on_busy(void)
+{
+	Fixture fixture = { 0 };
+	AgentLink link = { 0 };
+	g_autofree gchar *sid = NULL;
+	g_autoptr(JsonObject) drop = NULL;
+	g_autoptr(JsonObject) again = NULL;
+	g_autoptr(ClawtSessionRow) row = NULL;
+
+	fixture_setup(&fixture, "agents:\n  - id: alpha\n");
+	sid = session_new_sid(&fixture, "alpha");
+	agent_open(&fixture, &link, "alpha",
+		   "\"session_key\",\"session_drop\"");
+	{
+		g_autoptr(JsonObject) welcome = read_kind(
+			&fixture, &link, "control.welcome");
+
+		g_assert_nonnull(welcome);
+	}
+
+	delete_alpha(&fixture, sid);
+	drop = read_kind(&fixture, &link, "chat.session_drop");
+	g_assert_nonnull(drop);
+	answer_drop(&fixture, &link, drop, FALSE, "busy");
+
+	row = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_nonnull(row);
+	g_assert_true(row->deleted);
+	g_assert_cmpint(row->dropped_at, ==, 0);
+	g_clear_pointer(&row, clawt_session_row_free);
+
+	clawt_daemon_sessions_sweep(fixture.daemon, 0);
+	again = read_kind(&fixture, &link, "chat.session_drop");
+	g_assert_nonnull(again);
+	answer_drop(&fixture, &link, again, FALSE, "invalid");
+
+	row = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_null(row);
+
+	agent_close(&link);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -779,6 +965,12 @@ main(int argc, char *argv[])
 	g_test_add_func(
 		"/sessions/restore-skips-unknown-and-archives-past-cap",
 		test_restore_skips_unknown_and_archives_past_cap);
+	g_test_add_func("/sessions/deleted-row-removed-when-agent-leaves",
+			test_deleted_row_removed_when_agent_leaves);
+	g_test_add_func("/sessions/deleted-row-removed-on-invalid",
+			test_deleted_row_removed_on_invalid);
+	g_test_add_func("/sessions/deleted-row-stays-on-busy",
+			test_deleted_row_stays_on_busy);
 
 	return g_test_run();
 }

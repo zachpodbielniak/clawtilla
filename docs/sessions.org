@@ -53,10 +53,17 @@ flight.
 Delete removes the room and the transcript and asks libreclaw to drop
 the session.  The confirmation is: Delete "<name>"? The transcript and the
 libreclaw conversation cannot come back. Send again with confirm.
-Delete does not wait for the drop.  The row stays, hidden from
-~session.list~, until the drop lands, and the same sweep sends it if
-the agent was offline.  Once ~dropped_at~ is set the row is removed.
-A row whose drop already happened is removed at once.
+Delete does not wait for the drop.  A row whose drop already happened
+is removed at once.  Otherwise the row stays, hidden from
+~session.list~, and it is not given ~dropped_at~.  That column is only
+the archive sweep's record that a libreclaw conversation is gone.  The
+sweep sends the drop when the link is up and can drop.  The row stays,
+and the next sweep asks again, only while the link is down or after
+the agent answers ~busy~.  The row is removed without a drop, and the
+daemon logs that at ~g_message~, when the answer is a definitive
+refusal (~invalid~, ~unsupported~, ~absent~ or ~failed~), when the room
+has no session key, when the agent is no longer in the config, or when
+the link is up and its libreclaw has no ~session_drop~.
 
 ~agents.sessions.max_open~ (default 8) is how many of one agent's
 sessions may be open.  It is enforced on ~session.new~.  A transcript
@@ -111,6 +118,8 @@ is ~last_ts~, shown as a relative time on each selector row, not only
 in the CLI.  Each client sends and reads history on the session room
 id.  ~session.created~, ~session.changed~ and ~session.deleted~ for the
 agent on screen reload that list.  If the session on screen was
-deleted, the client switches to the agent's main ~dm:~ room.  GTK
+deleted, the client switches to the agent's main ~dm:~ room.  A web
+~session.list~ that fails, or does not answer, leaves the switcher
+where it is and does not send that page to the main room.  GTK
 ~Ctrl+Shift+S~ cycles Main and the open sessions.  ~Ctrl+Shift+N~
 opens a new one.  Matrix and other channels are out of scope.

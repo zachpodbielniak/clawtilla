@@ -358,6 +358,30 @@ drop_outstanding(ClawtDaemon *self, const gchar *agent, const gchar *sid)
 	return FALSE;
 }
 
+static gboolean
+agent_configured(ClawtDaemon *self, const gchar *agent)
+{
+	if (self->config == NULL || agent == NULL)
+		return FALSE;
+
+	return clawt_config_get_agent(self->config, agent) != NULL;
+}
+
+/*
+ * A deleted row that will never be dropped.  dropped_at stays 0: that
+ * column is the archive sweep's record, and a deleted row is removed
+ * instead of being marked.
+ */
+static void
+remove_deleted_without_drop(ClawtDaemon    *self,
+			    ClawtSessionRow *row,
+			    const gchar     *why)
+{
+	g_message("sessions: removed deleted row %s/%s without a drop: %s",
+		  row->agent, row->sid, why);
+	clawt_session_store_remove(self->sessions, row->agent, row->sid);
+}
+
 static void
 sessions_sweep(ClawtDaemon *self, const gchar *only_agent, gint64 now)
 {
@@ -378,10 +402,25 @@ sessions_sweep(ClawtDaemon *self, const gchar *only_agent, gint64 now)
 		ClawtSessionRow *row = g_ptr_array_index(due, i);
 		g_autofree gchar *key = clawt_session_key_for_room(row->room);
 		g_autoptr(GError) error = NULL;
+		ClawtLink *link;
 
 		if (only_agent != NULL &&
 		    g_strcmp0(row->agent, only_agent) != 0)
 			continue;
+
+		/*
+		 * Nothing will ever answer a drop for this row.  Leaving
+		 * it would ask again on every hello and every hour.
+		 */
+		if (row->deleted &&
+		    (key == NULL || !agent_configured(self, row->agent))) {
+			remove_deleted_without_drop(
+				self, row,
+				key == NULL
+					? "the room has no session key"
+					: "the agent is not in the config");
+			continue;
+		}
 
 		if (key == NULL)
 			continue;
@@ -394,10 +433,33 @@ sessions_sweep(ClawtDaemon *self, const gchar *only_agent, gint64 now)
 		if (drop_outstanding(self, row->agent, row->sid))
 			continue;
 
+		link = self->link_server != NULL
+			? clawt_link_server_get_link(self->link_server,
+						     row->agent)
+			: NULL;
+
 		/*
-		 * A failure here leaves dropped_at at 0, so the next
-		 * sweep asks again.  An agent that is mid-turn answers
-		 * busy and is asked after the turn, the same way.
+		 * The link is up and its libreclaw cannot drop.  That
+		 * answer will not change on the next sweep.  A link that
+		 * is down is the other case: the row stays, and hello
+		 * asks when the agent is back.
+		 */
+		if (row->deleted && link != NULL &&
+		    !clawt_link_get_can_session_drop(link)) {
+			remove_deleted_without_drop(
+				self, row,
+				"the agent's libreclaw has no session_drop");
+			continue;
+		}
+
+		if (row->deleted && link == NULL)
+			continue;
+
+		/*
+		 * A failure here leaves an archived row's dropped_at at
+		 * 0, so the next sweep asks again.  A deleted row is
+		 * asked again only while the link is down, or after the
+		 * agent answers busy.
 		 */
 		send_drop(self, row->agent, row->sid, key, NULL, TRUE, &error);
 	}
@@ -492,24 +554,36 @@ clawt_daemon_on_session_dropped(ClawtLinkServer *server,
 
 	message = clawt_session_drop_message(reason, dropped, error_text);
 
-	if (wait->sweep && message == NULL) {
+	if (wait->sweep) {
 		g_autoptr(ClawtSessionRow) row = NULL;
 
 		row = clawt_session_store_get(self->sessions, wait->agent,
 					      wait->sid);
 
 		/*
-		 * A delete that could not drop yet kept the row.  The
-		 * answer is what removes it.  An archive only records
-		 * that the libreclaw session is gone.
+		 * A deleted row is removed when the drop landed, and
+		 * when the answer is a refusal that will not change
+		 * (invalid, unsupported, absent, failed).  busy leaves
+		 * it: the session is mid-turn, and the next sweep asks
+		 * again.  An archived row only records a drop that
+		 * happened, or a session that was already absent.
 		 */
-		if (row != NULL && row->deleted)
-			clawt_session_store_remove(self->sessions, wait->agent,
-						   wait->sid);
-		else
+		if (row != NULL && row->deleted) {
+			if (dropped)
+				clawt_session_store_remove(self->sessions,
+							   wait->agent,
+							   wait->sid);
+			else if (g_strcmp0(reason, "busy") != 0)
+				remove_deleted_without_drop(
+					self, row,
+					reason != NULL
+						? reason
+						: "the agent gave no reason");
+		} else if (message == NULL) {
 			clawt_session_store_mark_dropped(self->sessions,
 							 wait->agent, wait->sid,
 							 sessions_now(self));
+		}
 	}
 
 	pending = wait->pending;
@@ -694,9 +768,9 @@ clawt_daemon_sessions_restore(ClawtDaemon *self)
 		}
 
 		/*
-		 * Ids sort by time.  Newest first, so the cap keeps the
-		 * conversations the operator was in last and the rest
-		 * come back archived rather than open.
+		 * Ids sort by creation time.  Newest sid first, so the
+		 * cap keeps the newest sessions open and the rest come
+		 * back archived.
 		 */
 		g_ptr_array_sort(adopt, adopt_newest_first);
 
@@ -1030,10 +1104,12 @@ session_delete(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	clawt_event_bus_emit(self->bus, "session.deleted", row->room);
 
 	/*
-	 * The row stays until the drop lands.  Removing it first left
-	 * the libreclaw session behind whenever the agent was offline,
-	 * and the confirmation had already said it was gone.  A row
-	 * whose drop already happened has nothing left to ask.
+	 * The row stays until the drop lands, or until it is clear
+	 * nothing will drop it.  Removing it first left the libreclaw
+	 * session behind whenever the agent was offline, and the
+	 * confirmation had already said it was gone.  A row whose drop
+	 * already happened has nothing left to ask.  A deleted row is
+	 * not given a dropped_at.
 	 */
 	if (row->dropped_at > 0) {
 		clawt_session_store_remove(self->sessions, row->agent,

@@ -6246,8 +6246,12 @@ static const ClawtSchemaEntry schema[] = {
   "transcript stays until the session is deleted. A drop that does not\n"
   "land is tried again when that agent's link finishes hello, once an\n"
   "hour, and the next time a session is archived. A deleted session\n"
-  "whose drop has not landed stays as a hidden row, is dropped by the\n"
-  "same sweep, and the row is removed once the drop lands.\n"
+  "stays as a hidden row and is not given dropped_at. The sweep asks\n"
+  "again while the link is down, and again after a busy answer. The\n"
+  "row is removed when the drop lands. It is removed without a drop\n"
+  "on a definitive refusal (invalid, unsupported, absent or failed),\n"
+  "when the room has no session key, when the agent is gone from the\n"
+  "config, or when the link is up and cannot drop.\n"
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" }
 };

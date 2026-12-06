@@ -69,7 +69,8 @@ G_DECLARE_FINAL_TYPE(ClawtSessionStore, clawt_session_store, CLAWT,
  * @archived_at: when it was archived, or 0
  * @forked_from: always %NULL; the column is there for a later story
  * @dropped_at: when the libreclaw session was dropped after archive, or 0
- * @deleted: hidden from session.list until the drop lands, then the row goes
+ * @deleted: hidden from session.list until the drop lands, or the row
+ *   is discarded because nothing will drop it
  *
  * One row of sessions.db.
  *
@@ -252,7 +253,12 @@ ClawtSessionRow *clawt_session_store_add(ClawtSessionStore *self,
  * @agent: the agent
  * @sid: the session id
  *
- * Returns: (transfer full) (nullable): the row, or %NULL
+ * Gives back the row, including one session.delete has hidden.  A caller
+ * that wants a session the operator can still open checks the row's
+ * deleted field.
+ *
+ * Returns: (transfer full) (nullable): the row, or %NULL when there is
+ *   no row for @agent and @sid
  *
  * Since: 0.82.0
  */
@@ -385,9 +391,9 @@ gboolean clawt_session_store_mark_dropped(ClawtSessionStore *self,
  * @agent: the agent
  * @sid: the session id
  *
- * Keeps the row, hidden from session.list, until the libreclaw drop
- * lands. session.delete does this when nobody can be asked yet, so the
- * conversation is not forgotten just because the agent was offline.
+ * Keeps the row, hidden from session.list, until the drop is settled.
+ * Every session.delete of a row that has not already been dropped calls
+ * this, whether or not the agent can be asked yet.
  *
  * Returns: %TRUE if the row exists
  *

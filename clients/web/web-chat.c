@@ -1925,14 +1925,6 @@ clawt_web_room_body(ClawtWebApp *app, const gchar *room_id)
 }
 
 /*
- * Named sessions for this agent.
- *
- * Always drawn when an agent is selected, including one with none yet:
- * New session has to be reachable before the first one exists. The
- * sentence on that control is the whole of what a new session does and
- * does not keep to itself.
- */
-/*
  * Tab text: the name, an unread count when there is one, and how long
  * ago the session was touched.  last_ts is seconds.
  */
@@ -1958,6 +1950,14 @@ session_activity_label(const gchar *name, gint64 last_ts, gint64 unread)
     return g_strdup_printf("%s · %s", base, ago);
 }
 
+/*
+ * Named sessions for this agent.
+ *
+ * Always drawn when an agent is selected, including one with none yet:
+ * New session has to be reachable before the first one exists. The
+ * sentence on that control is the whole of what a new session does and
+ * does not keep to itself.
+ */
 static HtmxElement *
 session_switcher(ClawtWebApp *app, const gchar *agent_id,
                  const gchar *session_room)
@@ -4203,7 +4203,9 @@ on_session(HtmxRequest *request, GHashTable *params, gpointer user_data)
  * rename or a delete from another client would leave the tabs as they
  * were.  A session query that session.list no longer has was deleted:
  * HX-Redirect navigates to the agent's main dm instead of swapping a
- * page into the bar.
+ * page into the bar.  A list that failed, or never answered, is not
+ * that: found would stay false and every open session page would be
+ * sent to the main room.  The switcher is returned as it is.
  */
 static HtmxResponse *
 on_session_fragment(HtmxRequest *request, GHashTable *params,
@@ -4227,23 +4229,32 @@ on_session_fragment(HtmxRequest *request, GHashTable *params,
         reply = clawt_web_app_call(
             app, "session.list",
             clawt_web_payload_take(g_steal_pointer(&payload)));
-        sessions = clawt_web_member_array(clawt_web_root(reply), "sessions");
 
-        for (i = 0; sessions != NULL &&
-             i < json_array_get_length(sessions); i++) {
-            JsonObject *one = json_array_get_object_element(sessions, i);
+        /*
+         * NULL is no reply.  An error frame is the daemon refusing the
+         * list.  Neither one means the session on screen was deleted.
+         */
+        if (reply != NULL && !clawt_ipc_frame_is_error(reply)) {
+            sessions = clawt_web_member_array(clawt_web_root(reply),
+                                             "sessions");
 
-            if (g_strcmp0(clawt_web_member(one, "room", ""), session) == 0)
-                found = TRUE;
-        }
+            for (i = 0; sessions != NULL &&
+                 i < json_array_get_length(sessions); i++) {
+                JsonObject *one = json_array_get_object_element(sessions, i);
 
-        if (!found) {
-            g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL,
-                                                           FALSE);
-            g_autofree gchar *location = g_strdup_printf("/a/%s/chat",
-                                                         escaped);
+                if (g_strcmp0(clawt_web_member(one, "room", ""),
+                              session) == 0)
+                    found = TRUE;
+            }
 
-            return clawt_web_redirect(request, location);
+            if (!found) {
+                g_autofree gchar *escaped = g_uri_escape_string(agent_id,
+                                                               NULL, FALSE);
+                g_autofree gchar *location = g_strdup_printf("/a/%s/chat",
+                                                             escaped);
+
+                return clawt_web_redirect(request, location);
+            }
         }
     }
 

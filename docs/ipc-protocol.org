@@ -3288,8 +3288,13 @@ separate session.  No link yet still creates the session.
 ~sid~) hides it and keeps the transcript.  ~session.delete~ (~agent~,
 ~sid~, ~confirm~) without ~confirm: true~ answers the loss sentence and
 deletes nothing.  With confirm, the room and the transcript go at once.
-The row stays, hidden from ~session.list~, until ~chat.session_drop~
-lands, and is then removed.  A row already dropped is removed at once.
+The row stays, hidden from ~session.list~, until the drop lands, and
+is then removed.  It is not given ~dropped_at~.  A ~busy~ answer, or a
+link that is down, leaves the row and the sweep asks again.  A
+definitive refusal (~invalid~, ~unsupported~, ~absent~, ~failed~), a
+room with no session key, an agent gone from the config, or a link
+whose libreclaw has no ~session_drop~, removes the row without a drop.
+A row already dropped is removed at once.
 ~session.reset~ (~agent~, ~sid~) is one ~chat.session_drop~ for
 ~clawtilla:session:<agent>:<sid>:user~ and waits for
 ~chat.session_dropped~ from that same agent.  Another agent's answer
