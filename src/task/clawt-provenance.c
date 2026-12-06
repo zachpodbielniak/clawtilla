@@ -211,6 +211,35 @@ clawt_provenance_classify_tool(const gchar *tool)
 }
 
 /*
+ * The token a cut went through, dropped: everything after the last space
+ * or separator before the "..." a clipped preview ends in.  Redaction
+ * matches a key by its whole shape, so a key cut short -- "sk-ant-api03-
+ * ABCDEF..." -- is too short to be recognised and would be kept as a
+ * prefix of the real one.  A fragment of anything else says little, so
+ * the fragment of whatever was cut goes, whatever it was.
+ */
+static gchar *
+drop_cut_token(gchar *clipped)
+{
+    gsize length;
+    gchar *end;
+
+    if (clipped == NULL || !g_str_has_suffix(clipped, "..."))
+        return clipped;
+
+    length = strlen(clipped) - 3;
+    end = clipped + length;
+
+    while (end > clipped && strchr(" \t\"'=:,;()[]{}<>", end[-1]) == NULL)
+        end--;
+
+    /* Nothing before the cut but the one token: keep the "..." alone. */
+    memmove(end, "...", 4);
+
+    return clipped;
+}
+
+/*
  * Whether a preview is the runtime's clipped form: it cuts an argument at
  * 160 characters and appends "...", and a path cut there names some
  * other file.
@@ -233,6 +262,7 @@ clawt_provenance_step_from_turn(ClawtTurnStep *step,
     const gchar *tool;
     const gchar *detail;
     gboolean failed;
+    gboolean clipped;
 
     g_return_val_if_fail(step != NULL, NULL);
 
@@ -270,7 +300,15 @@ clawt_provenance_step_from_turn(ClawtTurnStep *step,
     if (clawt_turn_step_get_timestamp(step) > 0)
         row->at = clawt_turn_step_get_timestamp(step);
 
+    /*
+     * The runtime clipped its preview before it got here, so a key it cut
+     * through cannot be recognised now: its cut token goes too.  Asked of
+     * the preview as it came, since redacting can shorten it.
+     */
+    clipped = preview_was_clipped(detail);
     row->detail = clawt_redact_secrets(detail);
+    if (clipped)
+        row->detail = drop_cut_token(row->detail);
 
     /*
      * The path is the detail, because the runtime previews `file_path`
@@ -280,8 +318,7 @@ clawt_provenance_step_from_turn(ClawtTurnStep *step,
      * names a notebook.
      */
     if (g_strcmp0(step_class, CLAWT_PROVENANCE_CLASS_FILE) == 0 &&
-        row->detail != NULL && *row->detail != '\0' &&
-        !preview_was_clipped(row->detail)) {
+        row->detail != NULL && *row->detail != '\0' && !clipped) {
         if (g_ascii_strcasecmp(bare_tool_name(tool), "NotebookEdit") != 0 ||
             g_str_has_suffix(row->detail, ".ipynb"))
             row->path = g_strdup(row->detail);
@@ -323,12 +360,17 @@ names_a_secret(const gchar *name)
     return FALSE;
 }
 
-/* One line, at most PROVENANCE_PREVIEW_CHARS, redacted. */
+/*
+ * One line, redacted, then at most PROVENANCE_PREVIEW_CHARS.  Redacted
+ * before it is clipped, so a key the cut would go through is replaced
+ * whole first; and the token the cut goes through is dropped anyway, for
+ * the credential redaction has no shape for.
+ */
 static gchar *
 preview_of(const gchar *raw)
 {
     g_autofree gchar *line = NULL;
-    g_autofree gchar *clipped = NULL;
+    g_autofree gchar *redacted = NULL;
     gchar *newline;
 
     if (raw == NULL || *raw == '\0')
@@ -342,16 +384,18 @@ preview_of(const gchar *raw)
     if (!g_utf8_validate(line, -1, NULL))
         return NULL;
 
-    if (g_utf8_strlen(line, -1) > PROVENANCE_PREVIEW_CHARS) {
-        const gchar *end = g_utf8_offset_to_pointer(line,
+    redacted = clawt_redact_secrets(line);
+
+    if (g_utf8_strlen(redacted, -1) > PROVENANCE_PREVIEW_CHARS) {
+        const gchar *end = g_utf8_offset_to_pointer(redacted,
                                                     PROVENANCE_PREVIEW_CHARS);
 
-        clipped = g_strdup_printf("%.*s...", (int)(end - line), line);
-    } else {
-        clipped = g_steal_pointer(&line);
+        return drop_cut_token(g_strdup_printf("%.*s...",
+                                              (int)(end - redacted),
+                                              redacted));
     }
 
-    return clawt_redact_secrets(clipped);
+    return g_steal_pointer(&redacted);
 }
 
 gchar *
@@ -730,8 +774,8 @@ clawt_provenance_record(ClawtProvenance           *self,
             const gchar *end = g_utf8_offset_to_pointer(
                 redacted, CLAWT_PROVENANCE_DETAIL_MAX);
 
-            row->detail = g_strdup_printf("%.*s...", (int)(end - redacted),
-                                          redacted);
+            row->detail = drop_cut_token(g_strdup_printf(
+                "%.*s...", (int)(end - redacted), redacted));
         } else {
             row->detail = g_steal_pointer(&redacted);
         }

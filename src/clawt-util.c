@@ -736,6 +736,12 @@ clawt_redact_secrets(const gchar *text)
         "((?i:(?:proxy-)?authorization)\\s*:\\s*"
         "(?i:bearer|basic|token|digest)?\\s*)([^\\s\"',;)}]{8,})",
         "((?i:bearer)\\s+)([^\\s\"',;)}]{8,})",
+        /*
+         * A URL's password: `https://user:pass@host`, which a clone or a
+         * fetch command carries whole.  The scheme, the user and the
+         * host stay; only what is between the colon and the @ goes.
+         */
+        "((?i:[a-z][a-z0-9+.-]*)://[^\\s/?#@:]*:)([^\\s/?#@]+)(?=@)",
         NULL
     };
     gchar *work;
