@@ -149,6 +149,16 @@ static const ClawtParamInfo message_agent_params[] = {
     { "agent_id", "string", "Who to message.", TRUE },
     { "body",     "string", "What to say.", TRUE },
     /*
+     * VENTURE #217: a note to an agent about work you gave it reaches the
+     * session doing that work.  Inferred when there is exactly one.
+     */
+    { "task_id",  "string",
+      "A task you delegated to them that this message is about -- a "
+      "correction, a change of scope, a stop. It goes to the session "
+      "working on that task. Left out, and you have exactly one open task "
+      "with them, it goes there anyway; with several, name the one.",
+      FALSE },
+    /*
      * In the parameter as well as the tool description, because this is
      * what an agent reads at the moment it decides -- and an FYI sent as
      * `answer` costs the *sender* a turn to read "noted".
@@ -7922,6 +7932,36 @@ reply_mode_from_arguments(
 	return FALSE;
 }
 
+/*
+ * The open tasks @origin gave @assignee, oldest first: the in-memory
+ * task list, no store (VENTURE #217).
+ */
+static GPtrArray *
+open_tasks_between(ClawtMcpTools *self, const gchar *origin,
+                   const gchar *assignee)
+{
+    g_autoptr(GPtrArray) involving = NULL;
+    GPtrArray *open;
+    guint i;
+
+    if (self->tasks == NULL || origin == NULL || assignee == NULL)
+        return NULL;
+
+    involving = clawt_task_manager_list_involving(self->tasks, assignee,
+                                                  FALSE);
+    open = g_ptr_array_new();
+    for (i = 0; involving != NULL && i < involving->len; i++) {
+        ClawtTask *task = g_ptr_array_index(involving, i);
+
+        if (clawt_task_state_is_active(clawt_task_get_state(task)) &&
+            g_strcmp0(clawt_task_get_origin(task), origin) == 0 &&
+            g_strcmp0(clawt_task_get_assignee(task), assignee) == 0)
+            g_ptr_array_add(open, task);
+    }
+
+    return open;
+}
+
 static gchar *
 tool_message_agent(ClawtMcpTools *self,
                    const gchar   *agent_id,
@@ -7929,6 +7969,8 @@ tool_message_agent(ClawtMcpTools *self,
                    JsonObject    *arguments,
                    gboolean      *is_error)
 {
+    ClawtTask *about = NULL;
+    g_autofree gchar *unrouted = NULL;
     const gchar *target = argument_string(arguments, "agent_id");
     const gchar *body = argument_string(arguments, "body");
     ClawtPriority priority = CLAWT_PRIORITY_NORMAL;
@@ -8018,6 +8060,76 @@ tool_message_agent(ClawtMcpTools *self,
                                target);
     }
 
+    /*
+     * A note about work the caller gave the target (VENTURE #217).  The
+     * assignee may be running that task in a session of its own -- its
+     * task room, or a task-keyed session -- and a plain message lands in
+     * the pair's direct conversation, which is a different session: the
+     * correction never reaches the work.  So a message from a task's
+     * delegator to its assignee goes where a task comment goes (the
+     * task's room when it has one, carrying the task id), when the task
+     * is named or is the only open one between them.  With several and
+     * none named it goes as before, and the reply says so.
+     */
+    {
+        const gchar *named = argument_string(arguments, "task_id");
+        g_autoptr(GPtrArray) open = open_tasks_between(self, agent_id, target);
+
+        if (named != NULL) {
+            ClawtTask *task = self->tasks != NULL
+                ? clawt_task_manager_get(self->tasks, named) : NULL;
+
+            if (task == NULL || clawt_task_is_finished(task) ||
+                g_strcmp0(clawt_task_get_origin(task), agent_id) != 0 ||
+                g_strcmp0(clawt_task_get_assignee(task), target) != 0) {
+                *is_error = TRUE;
+                return g_strdup_printf("%s is not an open task you gave %s. "
+                                       "clawtilla_task_list shows yours.",
+                                       named, target);
+            }
+            about = task;
+        } else if (open != NULL && open->len == 1) {
+            about = g_ptr_array_index(open, 0);
+        } else if (open != NULL && open->len > 1) {
+            g_autoptr(GString) ids = g_string_new(NULL);
+            guint k;
+
+            for (k = 0; k < open->len; k++)
+                g_string_append_printf(ids, "%s%s", k > 0 ? ", " : "",
+                    clawt_task_get_id(g_ptr_array_index(open, k)));
+            unrouted = g_strdup_printf(
+                " It went to your direct conversation with %s, not to a "
+                "task's session: you have %u open tasks with them (%s). To "
+                "reach the session doing one, send again with task_id, or "
+                "comment on the task.", target, open->len, ids->str);
+        }
+    }
+
+    if (about != NULL) {
+        const gchar *thread = clawt_task_get_thread_room(about);
+        const gchar *where = (thread != NULL && self->room_manager != NULL &&
+                              clawt_room_manager_get(self->room_manager,
+                                                     thread) != NULL)
+                             ? thread : target;
+
+        if (!dispatch_delivery(self, agent_id, where, body,
+                           clawt_task_get_id(about),
+                           outbound_depth(self, agent_id, turn_room),
+                           priority, turn_room,
+                           (one_way ? CLAWT_MCP_DELIVER_ONE_WAY : 0) |
+                           (consult ? CLAWT_MCP_DELIVER_CONSULT : 0),
+                           &error)) {
+            *is_error = TRUE;
+            return g_strdup(error->message);
+        }
+
+        return g_strdup_printf("Queued for %s, to the session working on "
+                               "task %s.%s", target, clawt_task_get_id(about),
+                               one_way ? " No answer will come back: you "
+                                         "asked for none."
+                                       : ANSWER_COMES_TO_YOU);
+    }
+
     if (!dispatch_delivery(self, agent_id, target, body, NULL,
                        outbound_depth(self, agent_id, turn_room), priority,
                        turn_room,
@@ -8060,13 +8172,14 @@ tool_message_agent(ClawtMcpTools *self,
                                        : ANSWER_COMES_TO_YOU);
 
     return g_strdup_printf("Queued for %s. They will see it when they are "
-                           "next running.%s%s", target,
+                           "next running.%s%s%s", target,
                            one_way ? " No answer will come back: you asked "
                                      "for none."
                            : consult ? " It is a consultation: they can "
                                        "answer and do nothing else."
                            : "",
-                           one_way ? "" : ANSWER_COMES_TO_YOU);
+                           one_way ? "" : ANSWER_COMES_TO_YOU,
+                           unrouted != NULL ? unrouted : "");
 }
 
 /*

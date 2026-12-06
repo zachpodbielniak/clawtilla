@@ -100,6 +100,17 @@ Removing an agent fails its tasks at once ("the agent handling this was removed"
 
 Tested by =/daemon/a-stop-requeues-its-tasks=, =/daemon/a-removed-agent-fails-its-tasks= and =/daemon/a-long-stop-fails-its-tasks-after-the-limit=.
 
+** A note to an assignee reaches the work (since 0.83.2)
+
+~clawtilla_message_agent~ from a task's delegator to its assignee goes to the session doing the task (VENTURE #217): into the task's own room when it has one (=thread: new=), carrying the task id, as a task comment does.  Before, it went to the pair's direct conversation -- a different session from the one running the task -- so a correction, a change of scope or a stop never reached the work, and the idle session could only answer "wrong session".
+
+- Named: the call's ~task_id~ is an open task the caller gave the target.  Anything else is refused.
+- Inferred: no ~task_id~, and the caller has exactly one open (pending or running) task with the target.
+- Several open and none named: the message goes to the direct conversation as before, and the reply lists the open task ids and says to send again with ~task_id~ or to comment on the task.
+- A message from anybody but the delegator is routed as before.
+
+Tested by =/delegation-modes/daemon/a-note-reaches-the-task=.
+
 ** Incidents are kept with them
 
 Incidents are written to the same file as they change, and restored as they were left: open or resolved, reported or still queued, with the log lines captured when the run broke. Nothing is published or flushed on restore, so a restart never reports an incident a second time, and a new failure of the same run counts up on the restored incident instead of opening another. The desk's bound (=INCIDENT_KEEP=) applies to the file too.

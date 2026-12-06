@@ -1414,6 +1414,119 @@ test_daemon_thread_and_consult_delegation(void)
 }
 
 /*
+ * VENTURE #217: a delegator's note to its assignee reaches the session
+ * doing the work.  With one open task between them the note goes into
+ * the task's room carrying its id; with two and none named it goes to
+ * their direct conversation and the reply lists both; naming one sends
+ * it there; and a third agent's message is routed as before.
+ */
+static ClawtMailboxItem *
+newest_for(Daemon *fixture, const gchar *agent_id)
+{
+	g_autoptr(GPtrArray) items = waiting_for(fixture, agent_id);
+	ClawtMailboxItem *newest = NULL;
+	guint i;
+
+	for (i = 0; items != NULL && i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (newest == NULL || clawt_mailbox_item_get_created_at(item) >=
+		    clawt_mailbox_item_get_created_at(newest))
+			newest = item;
+	}
+
+	return newest != NULL ? clawt_mailbox_item_copy(newest) : NULL;
+}
+
+static gchar *
+message_as(Daemon *fixture, const gchar *from, const gchar *arguments,
+           gboolean *is_error)
+{
+	ClawtMcpTools *tools = clawt_daemon_get_mcp_tools(fixture->daemon);
+	g_autoptr(JsonNode) response = call_tool_in(tools, from, NULL,
+		"clawtilla_message_agent", arguments);
+
+	return g_strdup(response_text(response, is_error));
+}
+
+static void
+test_daemon_a_note_reaches_the_task(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *first;
+	ClawtTask *second;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtMailboxItem) note = NULL;
+	g_autoptr(ClawtMailboxItem) plain = NULL;
+	g_autoptr(ClawtMailboxItem) named = NULL;
+	g_autoptr(ClawtMailboxItem) other = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *shared = clawt_room_manager_direct_id("beta", "chief");
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+
+	first = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	taken = beta_takes_its_work(&fixture);
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_RUNNING);
+
+	/* One open task: the note goes to the session working on it. */
+	reply = message_as(&fixture, "chief",
+		"{\"agent_id\":\"beta\",\"body\":\"stop: the window moved\"}",
+		&is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(reply, "session working on task"));
+	note = newest_for(&fixture, "beta");
+	g_assert_nonnull(note);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(note), ==,
+		clawt_task_get_thread_room(first));
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(note), ==,
+		clawt_task_get_id(first));
+	g_clear_pointer(&reply, g_free);
+
+	/* Two open tasks and none named: the direct room, and the reply says. */
+	second = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"check the backups\"}");
+	g_assert_nonnull(second);
+	reply = message_as(&fixture, "chief",
+		"{\"agent_id\":\"beta\",\"body\":\"which first?\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(reply, clawt_task_get_id(first)));
+	g_assert_nonnull(strstr(reply, clawt_task_get_id(second)));
+	g_assert_nonnull(strstr(reply, "task_id"));
+	plain = newest_for(&fixture, "beta");
+	g_assert_cmpstr(clawt_mailbox_item_get_room(plain), ==, shared);
+	g_assert_null(clawt_mailbox_item_get_task_id(plain));
+	g_clear_pointer(&reply, g_free);
+
+	/* Naming one sends it there. */
+	{
+		g_autofree gchar *arguments = g_strdup_printf(
+			"{\"agent_id\":\"beta\",\"body\":\"this one\","
+			"\"task_id\":\"%s\"}", clawt_task_get_id(first));
+
+		reply = message_as(&fixture, "chief", arguments, &is_error);
+		g_assert_false(is_error);
+	}
+	named = newest_for(&fixture, "beta");
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(named), ==,
+		clawt_task_get_id(first));
+	g_clear_pointer(&reply, g_free);
+
+	/* Somebody else's message to beta is routed as before. */
+	reply = message_as(&fixture, "gamma",
+		"{\"agent_id\":\"beta\",\"body\":\"lunch?\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(strstr(reply, "session working on task"));
+	other = newest_for(&fixture, "beta");
+	g_assert_null(clawt_mailbox_item_get_task_id(other));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * A consultation's answer is marked in the room for the clients, and
  * the asker's own delivery of it is not a consultation.
  */
@@ -1839,6 +1952,8 @@ main(int argc, char **argv)
 	g_test_add_func("/delegation-modes/turn-evidence", test_turn_evidence);
 	g_test_add_func("/delegation-modes/daemon-thread-and-consult",
 		test_daemon_thread_and_consult_delegation);
+	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-task",
+	                test_daemon_a_note_reaches_the_task);
 	g_test_add_func("/delegation-modes/daemon-consult-answer-marked",
 		test_daemon_consult_answer_is_marked);
 	g_test_add_func("/delegation-modes/daemon-decision-routed",
