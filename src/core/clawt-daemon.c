@@ -2267,6 +2267,7 @@ on_task_changed(ClawtTaskManager *manager,
     ClawtAgentConfig *config;
     g_autoptr(ClawtNotification) notification = NULL;
     g_autofree gchar *summary = NULL;
+    ClawtRoutineNotify notify = CLAWT_ROUTINE_NOTIFY_FULL;
 
     (void)manager;
 
@@ -2352,6 +2353,32 @@ on_task_changed(ClawtTaskManager *manager,
     config = clawt_config_get_agent(self->config,
                                     clawt_task_get_assignee(task));
 
+    /*
+     * A routine's run says how much of its result is sent
+     * (`notify_result`, VENTURE #246): all of it, the gist, or nothing.
+     */
+    {
+        const ClawtUsageOrigin *origin = (self->task_sources != NULL)
+            ? clawt_task_sources_lookup(self->task_sources,
+                                        clawt_task_get_id(task))
+            : NULL;
+        ClawtRoutine *routine = (origin != NULL &&
+                                 origin->kind == CLAWT_USAGE_ORIGIN_ROUTINE)
+            ? routine_by_id(self, origin->id) : NULL;
+        gint value = CLAWT_ROUTINE_NOTIFY_FULL;
+
+        if (routine != NULL)
+            clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY,
+                                 clawt_routine_get_string(routine,
+                                                          "notify_result"),
+                                 &value);
+
+        if (value == CLAWT_ROUTINE_NOTIFY_NONE)
+            return;
+
+        notify = (ClawtRoutineNotify)value;
+    }
+
     summary = clawt_notify_summarize(clawt_task_get_result(task), 0);
 
     /*
@@ -2364,7 +2391,8 @@ on_task_changed(ClawtTaskManager *manager,
         CLAWT_NOTIFY_EVENTS_DONE, clawt_task_get_assignee(task),
         config != NULL ? clawt_agent_config_get_string(config, "name") : NULL,
         summary != NULL && *summary != '\0' ? summary : "finished a task",
-        clawt_task_get_result(task));
+        notify == CLAWT_ROUTINE_NOTIFY_SUMMARY ? NULL
+                                               : clawt_task_get_result(task));
 
     clawt_daemon_notify(self, notification);
 }

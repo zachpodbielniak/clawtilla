@@ -5493,6 +5493,21 @@ validate_conditional_routines(ClawtConfig *self, GError **error)
             return FALSE;
         }
 
+        /* What its result is notified with (VENTURE #246). */
+        {
+            const gchar *notify = clawt_routine_get_string(routine,
+                                                           "notify_result");
+            gint value;
+
+            if (!clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY, notify,
+                                      &value)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "routine %s: notify_result: must be full, "
+                            "summary or none", id);
+                return FALSE;
+            }
+        }
+
         if (g_strcmp0(fire, "on_change") != 0 &&
             g_strcmp0(fire, "while_true") != 0) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,

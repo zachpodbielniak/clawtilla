@@ -981,7 +981,11 @@ static const ClawtParamInfo routine_add_params[] = {
       FALSE },
     { "error_limit", "integer", "Consecutive ERRORs before an incident "
       "is raised and the agent is not woken. 0 never raises. Defaults "
-      "to 3.", FALSE }
+      "to 3.", FALSE },
+    { "notify_result", "string", "What the operator's notify integrations "
+      "get when a run finishes: full (the default: the gist as the title, "
+      "the whole result as the body), summary (the gist only) or none.",
+      FALSE }
 };
 
 static const ClawtParamInfo routine_update_params[] = {
@@ -1009,6 +1013,8 @@ static const ClawtParamInfo routine_update_params[] = {
     { "max_runs_per_day", "integer", "At most this many wakes per day.",
       FALSE },
     { "once", "boolean", "Switch it off after one wake.", FALSE },
+    { "notify_result", "string", "full, summary or none: what a finished "
+      "run notifies with.", FALSE },
     { "expires", "string", "Last local day it may wake, YYYY-MM-DD.",
       FALSE },
     { "error_limit", "integer", "Consecutive ERRORs before an incident.",

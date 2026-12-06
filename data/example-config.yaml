@@ -3563,6 +3563,18 @@ routines:
     # client or the config can set or clear this; an agent cannot.
     locked: false
 
+    # What the notify integrations are sent when a run finishes.
+    #
+    # full sends the gist (its first 140 characters, flattened) as the
+    # title and the whole result as the body, which every backend keeps.
+    # summary sends the gist alone, for a routine whose report is read in
+    # the client and only needs a nudge on the phone. none sends nothing:
+    # the run is still in the task list and the routine's history, and a
+    # routine that wants to tell somebody can say so in its instructions
+    # (clawtilla_message_user). A failed run is not affected.
+    # Values: full, summary, none
+    notify_result: "full"
+
     # Whether the schedule wakes the agent, or only checks a condition.
     #
     # simple is every routine that existed before this key: the schedule

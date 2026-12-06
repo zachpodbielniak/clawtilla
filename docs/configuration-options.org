@@ -5419,6 +5419,23 @@ that are yours to decide: it can still read a locked routine, and it
 is told why a change was refused rather than left guessing. Only a
 client or the config can set or clear this; an agent cannot.
 
+*** =routines.notify_result=
+
+- Type :: enum
+- Values :: full, summary, none
+- Default :: =full=
+- Since :: 0.83.6
+
+What the notify integrations are sent when a run finishes.
+
+full sends the gist (its first 140 characters, flattened) as the
+title and the whole result as the body, which every backend keeps.
+summary sends the gist alone, for a routine whose report is read in
+the client and only needs a nudge on the phone. none sends nothing:
+the run is still in the task list and the routine's history, and a
+routine that wants to tell somebody can say so in its instructions
+(clawtilla_message_user). A failed run is not affected.
+
 *** =routines.kind=
 
 - Type :: enum

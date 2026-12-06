@@ -263,6 +263,42 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
 
     entries = clawt_config_schema_get(&n_entries);
 
+    /*
+     * A value that must be one of a fixed set is refused before anything
+     * is set, naming the set, rather than saved and found wrong on the
+     * next load (VENTURE #246).
+     */
+    for (i = 0; i < n_entries; i++) {
+        const gchar *leaf;
+        const gchar *value;
+        gint parsed;
+
+        if (!g_str_has_prefix(entries[i].key, "routines.") ||
+            entries[i].type != CLAWT_SCHEMA_ENUM ||
+            entries[i].enum_type == NULL)
+            continue;
+
+        leaf = entries[i].key + strlen("routines.");
+        value = clawt_ipc_payload_string(payload, leaf);
+
+        if (strchr(leaf, '.') != NULL || value == NULL ||
+            clawt_enum_from_nick(entries[i].enum_type(), value, &parsed))
+            continue;
+
+        {
+            g_autofree gchar *allowed = clawt_enum_nick_list(
+                entries[i].enum_type());
+
+            if (adding)
+                clawt_config_remove_routine(self->config, id);
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "routine %s: %s must be one of %s", id, leaf,
+                        allowed);
+            return FALSE;
+        }
+    }
+
     for (i = 0; i < n_entries; i++) {
         const gchar *leaf;
 
