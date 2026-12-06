@@ -1174,6 +1174,9 @@ clawt_task_manager_note_turn_work(ClawtTaskManager *self,
         g_strcmp0(clawt_task_get_assignee(task), who) != 0)
         return FALSE;
 
+    if (clawt_task_resume_kept_open(task, when))
+        persist(self, task, NULL);
+
     return clawt_task_release_completion_hold(task, when);
 }
 
@@ -1252,6 +1255,8 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     }
 
     if (clawt_task_take_completion_hold(task)) {
+        clawt_task_keep_open(task);
+
         if (held_reason != NULL)
             *held_reason = g_strdup("its assignee reported progress rather "
                                     "than a result");

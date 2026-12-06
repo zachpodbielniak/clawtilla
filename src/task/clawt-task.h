@@ -502,6 +502,40 @@ gboolean clawt_task_take_completion_hold(ClawtTask *self);
 gboolean clawt_task_release_completion_hold(ClawtTask *self, gint64 when);
 
 /**
+ * clawt_task_keep_open:
+ * @self: a #ClawtTask
+ *
+ * Records that a turn of @self ended by spending its completion hold:
+ * the assignee stopped with the work open, as clawtilla_task_progress
+ * promises it may, and nothing of it is running.  Stored, so a restart
+ * can tell this task from one nothing is carrying.
+ */
+void clawt_task_keep_open(ClawtTask *self);
+
+/**
+ * clawt_task_resume_kept_open:
+ * @self: a #ClawtTask
+ * @when: when the work was done, in g_get_real_time() microseconds
+ *
+ * Clears what clawt_task_keep_open() recorded, because a turn of @self
+ * is doing work again.  Work stamped before the turn that kept it open
+ * ended does not count: a step can reach the daemon after its turn's end.
+ *
+ * Returns: %TRUE if @self was kept open and no longer is
+ */
+gboolean clawt_task_resume_kept_open(ClawtTask *self, gint64 when);
+
+/**
+ * clawt_task_get_kept_open_at:
+ * @self: a #ClawtTask
+ *
+ * Returns: when a turn last ended keeping @self open, in
+ *   g_get_real_time() microseconds, or 0 if it was never kept open or a
+ *   turn has worked on it since
+ */
+gint64 clawt_task_get_kept_open_at(ClawtTask *self);
+
+/**
  * clawt_task_get_holds_completion:
  * @self: a #ClawtTask
  *

@@ -1495,6 +1495,9 @@ clawt_daemon_tasks_restore_incidents(
  * each is something that will move it without anybody's help:
  *
  *   - its assignee armed a completion hold (it said it is not done);
+ *   - its assignee's turn ended by spending that hold, and no turn of
+ *     it has worked since: the assignee stopped with the work open, as
+ *     clawtilla_task_progress says it may, and comes back to it;
  *   - a task it handed on has not finished (the child's settle notice
  *     wakes it);
  *   - its assignee's mailbox holds a pending or leased item for it,
@@ -1516,7 +1519,8 @@ task_is_carried(
 	ClawtAgent *agent;
 	ClawtMailbox *mailbox;
 
-	if (clawt_task_get_holds_completion(task))
+	if (clawt_task_get_holds_completion(task) ||
+	    clawt_task_get_kept_open_at(task) != 0)
 		return TRUE;
 
 	/*

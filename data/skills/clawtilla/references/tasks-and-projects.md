@@ -46,7 +46,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 - Journal per task: `clawtilla task show <id> --journal`. Thread (notes: progress, result, comments, review verdicts) emits `task.noted`, never `task.changed`.
 - Live set = unfinished + finished in the last day (`task.list`, clients). Older: `clawtilla task list --history [--state S] [--agent A] [--before UNIX] [--limit N]`. Still answerable by id.
 - Retention `orchestration.task_retention_days` (180; 0 keeps all). Unfinished tasks are never pruned.
-- Restart: tasks restored silently (no notices, no incidents). An unfinished task with nothing carrying it (no progress hold, no unfinished child, no mailbox item, no wait, no queued handoff) is `failed` with "the daemon restarted while this ran ... Retry it". Retry with `clawtilla task retry <id>`.
+- Restart: tasks restored silently (no notices, no incidents). An unfinished task with nothing carrying it (no progress hold, no turn ended on one with no turn working since, no unfinished child, no mailbox item, no wait, no queued handoff) is `failed` with "the daemon restarted while this ran ... Retry it". Retry with `clawtilla task retry <id>`.
 - Task spend is reseeded from usage ledgers so `task_budget_usd` keeps counting.
 - If `tasks.db` will not open the daemon runs in memory and lists say "held in memory" (`clawt_task_list_caption()`).
 

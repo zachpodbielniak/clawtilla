@@ -288,6 +288,9 @@ gboolean clawt_task_manager_note_activity(ClawtTaskManager *self,
  * sitting in the room.  A note followed by work was not the turn
  * stopping, so it does not hold the turn's end.
  *
+ * Work in a later turn of the task also ends what an earlier turn
+ * recorded by stopping with it open (clawt_task_keep_open()).
+ *
  * Returns: %TRUE if a hold was released
  */
 gboolean clawt_task_manager_note_turn_work(ClawtTaskManager *self,

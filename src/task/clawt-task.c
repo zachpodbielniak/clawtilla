@@ -183,6 +183,7 @@ struct _ClawtTask {
      * it did not survive the restart.
      */
     gint64 hold_armed_at;
+    gint64 kept_open_at;
     gboolean result_inferred;
 
     ClawtTaskState state;
@@ -324,6 +325,7 @@ clawt_task_copy(ClawtTask *self)
 
     copy->holds_completion = self->holds_completion;
     copy->hold_armed_at = self->hold_armed_at;
+    copy->kept_open_at = self->kept_open_at;
     copy->result_inferred = self->result_inferred;
     copy->group_id = g_strdup(self->group_id);
     copy->candidate_index = self->candidate_index;
@@ -457,6 +459,7 @@ clawt_task_reopen(ClawtTask *self, const gchar *who)
     g_clear_pointer(&self->cancelled_by, g_free);
     self->holds_completion = FALSE;
     self->hold_armed_at = 0;
+    self->kept_open_at = 0;
     self->result_inferred = FALSE;
     self->finished_at = 0;
 
@@ -554,6 +557,35 @@ clawt_task_release_completion_hold(ClawtTask *self, gint64 when)
     self->hold_armed_at = 0;
 
     return TRUE;
+}
+
+void
+clawt_task_keep_open(ClawtTask *self)
+{
+    g_return_if_fail(self != NULL);
+
+    self->kept_open_at = g_get_real_time();
+}
+
+gboolean
+clawt_task_resume_kept_open(ClawtTask *self, gint64 when)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (self->kept_open_at == 0 || when < self->kept_open_at)
+        return FALSE;
+
+    self->kept_open_at = 0;
+
+    return TRUE;
+}
+
+gint64
+clawt_task_get_kept_open_at(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+
+    return self->kept_open_at;
 }
 
 gboolean
@@ -1309,6 +1341,7 @@ clawt_task_to_json(ClawtTask *self)
     add_int(builder, "finished_at", self->finished_at);
     add_int(builder, "state_at", self->state_at);
     add_int(builder, "progress_at", self->progress_at);
+    add_int(builder, "kept_open_at", self->kept_open_at);
 
     /* By nickname, so the file survives the enum being reordered. */
     json_builder_set_member_name(builder, "state");
@@ -1498,6 +1531,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->started_at = int_member(object, "started_at");
     self->finished_at = int_member(object, "finished_at");
     self->progress_at = int_member(object, "progress_at");
+    self->kept_open_at = int_member(object, "kept_open_at");
 
     /*
      * When the state last moved.  A task saved before 0.78.0 has none:

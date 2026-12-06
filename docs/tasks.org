@@ -77,6 +77,7 @@ They are restored silently: before anything listens to ~task-changed~, so a rest
 Then, after turn recovery has turned every turn the restart cut short into either a queued item or an interrupted notice, each unfinished task is checked once for something still carrying it forward. A task is carried when any of these holds:
 
 - its assignee armed a completion hold (~clawtilla_task_progress~: "not done yet");
+- its assignee's turn ended by spending that hold, and no turn of it has done work since: the assignee stopped with the work open, as ~clawtilla_task_progress~ says it may, and comes back to it (=clawt_task_get_kept_open_at()=, stored as ~kept_open_at~). A later turn doing work on it clears this, and from then on a restart cutting that turn is decided as any other cut turn;
 - a task it handed on has not finished, so the child's settle notice will wake it;
 - its assignee's mailbox holds a pending or leased item for it, which includes a cut-short turn handed back;
 - its assignee has a wait pending;

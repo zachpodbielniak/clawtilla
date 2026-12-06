@@ -968,6 +968,75 @@ test_a_restart_keeps_carried_tasks_and_fails_the_rest(void)
 	daemon_teardown(&fixture);
 }
 
+static gchar *
+kept_open_task(ClawtTaskManager *tasks)
+{
+	ClawtTask *task;
+	g_autofree gchar *held = NULL;
+	gchar *id;
+
+	task = clawt_task_manager_create(tasks, "user", "watcher",
+	                                 "wait for the gate", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_note_progress(tasks, id, "gate running"));
+	g_assert_false(clawt_task_manager_complete_on_turn_end(tasks, id, "watcher",
+	                                                      "back soon", &held));
+	g_assert_nonnull(held);
+
+	return id;
+}
+
+/*
+ * A task its assignee kept open with clawtilla_task_progress survives a
+ * restart, though the turn that reported it ended and spent the hold.
+ */
+static void
+test_a_restart_keeps_a_task_its_assignee_kept_open(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	id = kept_open_task(fixture.daemon->tasks);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "gate running");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Once a later turn of it works, the turn record decides what a restart
+ * cut, as for any task: kept open is not a pass for ever.
+ */
+static void
+test_a_restart_decides_a_resumed_task_by_its_turn(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	id = kept_open_task(fixture.daemon->tasks);
+	clawt_task_manager_note_turn_work(fixture.daemon->tasks, id, "watcher",
+	                                  g_get_real_time() + 1);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+
+	daemon_teardown(&fixture);
+}
+
 /*
  * task.list says the list is kept, and how long; history pages through
  * the store; task.show carries the journal when asked.
@@ -3523,6 +3592,10 @@ main(
 
 	g_test_add_func("/task-store/daemon/restart",
 	                test_a_restart_keeps_carried_tasks_and_fails_the_rest);
+	g_test_add_func("/task-store/daemon/restart-kept-open",
+	                test_a_restart_keeps_a_task_its_assignee_kept_open);
+	g_test_add_func("/task-store/daemon/restart-resumed-turn",
+	                test_a_restart_decides_a_resumed_task_by_its_turn);
 	g_test_add_func("/task-store/daemon/ipc", test_the_ipc_surface);
 	g_test_add_func("/task-store/daemon/incidents",
 	                test_incidents_are_restored_without_a_second_report);
