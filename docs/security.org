@@ -1696,7 +1696,12 @@ When a pid namespace would be created, SUPERVISOR first probes, in a
 fork that runs before ~unshare(CLONE_NEWPID)~, that it can unshare a
 mount namespace and mount a fresh proc on ~/proc~, the way
 ~unshare -Urpf --mount-proc~ does.  The probe runs in the same privilege
-context as the unshare that would follow it.  If that mount cannot be
+context as the unshare that would follow it.  On the user-namespace
+path the probe also unshares a pid namespace and mounts from its first
+child, that namespace's pid 1: a user namespace may mount proc only for
+a pid namespace it owns, so a mount tried before that is always refused
+(EPERM), which used to send every rootless run to the subreaper path.
+If that mount cannot be
 done, SUPERVISOR does not enter a pid namespace and takes the subreaper
 and cgroup path instead, so the leaf sees a ~/proc~ that names its own
 pid.  With the mount, the leaf sees only its own namespace.
