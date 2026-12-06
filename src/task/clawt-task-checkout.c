@@ -15,6 +15,7 @@
 
 #include "clawtilla.h"
 #include "task/clawt-task-checkout.h"
+#include "task/clawt-git-confine.h"
 
 gchar *
 clawt_task_checkout_branch_for(
@@ -29,14 +30,322 @@ clawt_task_checkout_branch_for(
 }
 
 /*
- * One git command, run to completion: argv after `git -c
- * safe.directory=<dir> -C <dir>`.  Nothing that could prompt or page,
- * and the user's own hooks and templates stay out of a checkout made for
- * an agent.  Fails with what git said.
+ * The git run in a checkout an agent can write (VENTURE #176).
+ *
+ * A clone's .git/config and .gitattributes are the agent's to write, and
+ * git runs what they name as the user running git -- the daemon, outside
+ * every sandbox the agent is under.  `git status` starts core.fsmonitor;
+ * `git diff` of the work tree runs a textconv driver and a filter's clean
+ * command.  So every command that reads the agent's work tree
+ * (CHECKOUT_READ: status, diff, ls-files) gets, as command-line
+ * configuration (GIT_CONFIG_COUNT, which outranks the repository's own):
+ *
+ * - core.fsmonitor false, core.hooksPath /dev/null, diff.external empty,
+ *   core.pager cat, gc.auto 0, maintenance.auto false;
+ * - an empty clean, smudge and process for every filter the checkout's
+ *   own configuration names (an empty command is no filter), and the
+ *   diffs are asked with --no-textconv;
+ * - and, where the kernel has Landlock, that command confined
+ *   (clawt-git-confine.h): it reads only beneath the checkout and its git
+ *   directory, writes nothing and executes only git.  The names of the
+ *   filters are read by one git process and the diff is another, and a
+ *   repository can serve two processes different configuration (an
+ *   include.path naming a FIFO); the confinement is what holds then.
+ *   Without Landlock the overrides are the only line.
+ *
+ * What git reads from the environment is cleared (SCRUBBED_ENV) for
+ * every command, and a reading one does not read the system
+ * configuration either.
+ *
+ * The rest (CHECKOUT_PLAIN) run in the operator's repository -- finding
+ * it, `worktree add`, the fetch back, removal -- or in a clone before the
+ * agent has touched it, and keep the operator's configuration and hooks:
+ * a post-checkout hook runs for a task's worktree as it would for the
+ * operator's own (docs/security.org, "Task checkouts").
+ */
+static const gchar *const HARDENED_CONFIG[] = {
+	"core.fsmonitor",    "false",
+	"core.hooksPath",    "/dev/null",
+	"diff.external",     "",
+	"core.pager",        "cat",
+	"gc.auto",           "0",
+	"maintenance.auto",  "false",
+	NULL
+};
+
+static const gchar *const SCRUBBED_ENV[] = {
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_ATTR_SOURCE",
+	"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	"GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_SSH", "GIT_SSH_COMMAND",
+	"GIT_ASKPASS", "SSH_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
+	"GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_TRACE", "GIT_TRACE2",
+	"GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", NULL
+};
+
+/* How a command is run: one that reads the agent's work tree, or not. */
+typedef enum {
+	CHECKOUT_PLAIN = 0,
+	CHECKOUT_READ  = 1
+} CheckoutRun;
+
+/* The launcher every git here starts from, without the per-run parts. */
+static GSubprocessLauncher *
+base_launcher(
+	GSubprocessFlags flags,
+	gboolean         hardened
+){
+	GSubprocessLauncher *launcher;
+	guint i;
+
+	launcher = g_subprocess_launcher_new(flags);
+	for (i = 0; SCRUBBED_ENV[i] != NULL; i++)
+		g_subprocess_launcher_unsetenv(launcher, SCRUBBED_ENV[i]);
+	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
+	if (hardened)
+		g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_NOSYSTEM", "1",
+		                             TRUE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+
+	return launcher;
+}
+
+/* Sets @config (key, value pairs) as git's command-line configuration. */
+static void
+set_config(
+	GSubprocessLauncher *launcher,
+	GPtrArray           *config
+){
+	g_autofree gchar *count = g_strdup_printf("%u", config->len / 2);
+	guint i;
+
+	g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_COUNT", count, TRUE);
+	for (i = 0; i < config->len; i += 2) {
+		g_autofree gchar *key = g_strdup_printf("GIT_CONFIG_KEY_%u", i / 2);
+		g_autofree gchar *value = g_strdup_printf("GIT_CONFIG_VALUE_%u",
+		                                          i / 2);
+
+		g_subprocess_launcher_setenv(launcher, key,
+		                             g_ptr_array_index(config, i), TRUE);
+		g_subprocess_launcher_setenv(launcher, value,
+		                             g_ptr_array_index(config, i + 1), TRUE);
+	}
+}
+
+/*
+ * A small hardened git, run to completion with no confinement and no
+ * filter overrides: for the two questions asked before a reading run
+ * (which filters, which git directory), neither of which reads the work
+ * tree or starts a driver.  %NULL on failure.
+ */
+static gchar *
+ask_git(
+	const gchar         *directory,
+	const gchar * const *args
+){
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GSubprocess) process = NULL;
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_autoptr(GPtrArray) config = g_ptr_array_new();
+	g_autofree gchar *out = NULL;
+	guint i;
+
+	g_ptr_array_add(argv, (gpointer)"git");
+	g_ptr_array_add(argv, (gpointer)"-C");
+	g_ptr_array_add(argv, (gpointer)directory);
+	for (i = 0; args[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)args[i]);
+	g_ptr_array_add(argv, NULL);
+
+	for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
+		g_ptr_array_add(config, (gpointer)HARDENED_CONFIG[i]);
+
+	launcher = base_launcher(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                         G_SUBPROCESS_FLAGS_STDERR_SILENCE, TRUE);
+	set_config(launcher, config);
+	process = g_subprocess_launcher_spawnv(launcher,
+		(const gchar * const *)argv->pdata, NULL);
+
+	if (process == NULL ||
+	    !g_subprocess_communicate_utf8(process, NULL, NULL, &out, NULL,
+	                                   NULL))
+		return NULL;
+
+	return g_steal_pointer(&out);
+}
+
+/*
+ * Every filter name the checkout's configuration defines, outside the
+ * operator's own global configuration: `git config --show-scope`.  A
+ * name that appears in any scope but global is overridden, so a clone
+ * cannot redefine the operator's lfs either.
+ */
+static GPtrArray *
+checkout_filters(
+	const gchar *directory
+){
+	const gchar *args[] = { "config", "--show-scope", "--name-only",
+	                        "--get-regexp", "^filter\\.", NULL };
+	g_autofree gchar *out = ask_git(directory, args);
+	g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+	g_auto(GStrv) lines = NULL;
+	guint i;
+
+	if (out == NULL)
+		return g_steal_pointer(&names);
+
+	lines = g_strsplit(out, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		const gchar *tab = strchr(lines[i], '\t');
+		const gchar *name;
+		const gchar *dot;
+		gchar *driver;
+		guint j;
+		gboolean seen;
+
+		if (tab == NULL || g_str_has_prefix(lines[i], "global\t"))
+			continue;
+		name = tab + 1 + strlen("filter.");
+		dot = strrchr(name, '.');
+		if (!g_str_has_prefix(tab + 1, "filter.") || dot == NULL ||
+		    dot == name)
+			continue;
+		driver = g_strndup(name, (gsize)(dot - name));
+		seen = FALSE;
+		for (j = 0; j < names->len; j++)
+			seen = seen || g_strcmp0(g_ptr_array_index(names, j),
+			                         driver) == 0;
+		if (seen)
+			g_free(driver);
+		else
+			g_ptr_array_add(names, driver);
+	}
+
+	return g_steal_pointer(&names);
+}
+
+/*
+ * The Landlock ruleset for a reading run in @directory: read beneath it
+ * and beneath its git common directory (a worktree's lives in the
+ * operator's repository), write nowhere.  %NULL where the kernel cannot
+ * confine, which is logged once and leaves the overrides as the guard.
+ */
+static ClawtGitConfine *
+checkout_confine(
+	const gchar *directory
+){
+	const gchar *args[] = { "rev-parse", "--path-format=absolute",
+	                        "--git-dir", "--git-common-dir", NULL };
+	static gsize warned = 0;
+	g_autofree gchar *out = ask_git(directory, args);
+	g_autoptr(GStrvBuilder) builder = g_strv_builder_new();
+	g_auto(GStrv) roots = NULL;
+	g_auto(GStrv) lines = NULL;
+	g_autoptr(GError) local = NULL;
+	ClawtGitConfine *confine;
+	guint i;
+
+	g_strv_builder_add(builder, directory);
+	if (out != NULL) {
+		lines = g_strsplit(g_strstrip(out), "\n", -1);
+		for (i = 0; lines[i] != NULL; i++) {
+			if (*lines[i] == '/')
+				g_strv_builder_add(builder, lines[i]);
+		}
+	}
+	roots = g_strv_builder_end(builder);
+
+	confine = clawt_git_confine_new((const gchar * const *)roots, NULL,
+	                                &local);
+	if (confine == NULL && g_once_init_enter(&warned)) {
+		g_message("task checkout: git in an agent's checkout runs "
+		          "unconfined here (%s); its drivers are overridden by "
+		          "name only", local->message);
+		g_once_init_leave(&warned, 1);
+	}
+
+	return confine;
+}
+
+/*
+ * The argv and launcher for one git command in @directory.  A
+ * CHECKOUT_READ run is hardened as above: the configuration, the filter
+ * overrides and, where possible, the confinement; @out_confine keeps that ruleset alive until
+ * the process has been spawned.
+ */
+static GSubprocessLauncher *
+prepare_git(
+	const gchar          *directory,
+	CheckoutRun           how,
+	const gchar * const  *args,
+	GSubprocessFlags      flags,
+	GPtrArray            *argv,
+	ClawtGitConfine     **out_confine,
+	GError              **error
+){
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GPtrArray) config = g_ptr_array_new_with_free_func(g_free);
+	guint i;
+
+	*out_confine = NULL;
+	g_ptr_array_add(argv, (gpointer)"git");
+	g_ptr_array_add(argv, (gpointer)"-C");
+	g_ptr_array_add(argv, (gpointer)directory);
+	for (i = 0; args[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)args[i]);
+	g_ptr_array_add(argv, NULL);
+
+	launcher = base_launcher(flags, how == CHECKOUT_READ);
+
+	if (how == CHECKOUT_READ) {
+		for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
+			g_ptr_array_add(config, g_strdup(HARDENED_CONFIG[i]));
+	}
+
+	if (how == CHECKOUT_READ) {
+		g_autoptr(GPtrArray) filters = checkout_filters(directory);
+		static const gchar *const parts[] = { "clean", "smudge",
+		                                      "process", NULL };
+
+		for (i = 0; i < filters->len; i++) {
+			guint j;
+
+			for (j = 0; parts[j] != NULL; j++) {
+				g_ptr_array_add(config, g_strdup_printf("filter.%s.%s",
+					(const gchar *)g_ptr_array_index(filters, i),
+					parts[j]));
+				g_ptr_array_add(config, g_strdup(""));
+			}
+		}
+
+		*out_confine = checkout_confine(directory);
+		if (*out_confine != NULL) {
+			/* The operator's global configuration is outside the box. */
+			g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
+			                             "/dev/null", TRUE);
+			if (!clawt_git_confine_attach(*out_confine, launcher,
+			                              error)) {
+				g_clear_pointer(out_confine, clawt_git_confine_free);
+				return NULL;
+			}
+		}
+	}
+
+	set_config(launcher, config);
+
+	return g_steal_pointer(&launcher);
+}
+
+/*
+ * One git command, run to completion; a CHECKOUT_READ one hardened as
+ * above.  Nothing that could prompt or page.  Fails with what git said.
  */
 static gboolean
-run_git(
+run_git_how(
 	const gchar         *directory,
+	CheckoutRun          how,
 	const gchar * const *args,
 	gchar              **out_stdout,
 	GError             **error
@@ -44,25 +353,16 @@ run_git(
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSubprocess) process = NULL;
 	g_autoptr(GPtrArray) argv = g_ptr_array_new();
-	g_autofree gchar *safe = g_strdup_printf("safe.directory=%s", directory);
+	g_autoptr(ClawtGitConfine) confine = NULL;
 	g_autofree gchar *out = NULL;
 	g_autofree gchar *err = NULL;
-	guint i;
 
-	g_ptr_array_add(argv, (gpointer)"git");
-	g_ptr_array_add(argv, (gpointer)"-c");
-	g_ptr_array_add(argv, safe);
-	g_ptr_array_add(argv, (gpointer)"-C");
-	g_ptr_array_add(argv, (gpointer)directory);
-	for (i = 0; args[i] != NULL; i++)
-		g_ptr_array_add(argv, (gpointer)args[i]);
-	g_ptr_array_add(argv, NULL);
-
-	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-	                                     G_SUBPROCESS_FLAGS_STDERR_PIPE);
-	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
-	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
-	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+	launcher = prepare_git(directory, how, args,
+	                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
+	                       argv, &confine, error);
+	if (launcher == NULL)
+		return FALSE;
 
 	process = g_subprocess_launcher_spawnv(launcher,
 		(const gchar * const *)argv->pdata, error);
@@ -87,6 +387,28 @@ run_git(
 		*out_stdout = g_steal_pointer(&out);
 
 	return TRUE;
+}
+
+/* A command that does not read the agent's work tree. */
+static gboolean
+run_git(
+	const gchar         *directory,
+	const gchar * const *args,
+	gchar              **out_stdout,
+	GError             **error
+){
+	return run_git_how(directory, CHECKOUT_PLAIN, args, out_stdout, error);
+}
+
+/* A command that reads the agent's work tree (status, diff, ls-files). */
+static gboolean
+read_git(
+	const gchar         *directory,
+	const gchar * const *args,
+	gchar              **out_stdout,
+	GError             **error
+){
+	return run_git_how(directory, CHECKOUT_READ, args, out_stdout, error);
 }
 
 static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
@@ -144,7 +466,7 @@ run_git_stream(
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSubprocess) process = NULL;
 	g_autoptr(GPtrArray) argv = g_ptr_array_new();
-	g_autofree gchar *safe = g_strdup_printf("safe.directory=%s", directory);
+	g_autoptr(ClawtGitConfine) confine = NULL;
 	g_autoptr(GByteArray) all = NULL;
 	g_autoptr(GByteArray) err_bytes = NULL;
 	GInputStream *stdout_pipe;
@@ -153,7 +475,6 @@ run_git_stream(
 	gboolean out_done;
 	gboolean err_done;
 	gboolean hit_hard;
-	guint i;
 	gchar *text;
 	gsize length;
 	gint out_fd;
@@ -171,21 +492,12 @@ run_git_stream(
 	if (hard_bytes < keep_bytes)
 		hard_bytes = keep_bytes;
 
-	g_ptr_array_add(argv, (gpointer)"git");
-	g_ptr_array_add(argv, (gpointer)"-c");
-	g_ptr_array_add(argv, safe);
-	g_ptr_array_add(argv, (gpointer)"-C");
-	g_ptr_array_add(argv, (gpointer)directory);
-
-	for (i = 0; args[i] != NULL; i++)
-		g_ptr_array_add(argv, (gpointer)args[i]);
-
-	g_ptr_array_add(argv, NULL);
-	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-	                                     G_SUBPROCESS_FLAGS_STDERR_PIPE);
-	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
-	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
-	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+	launcher = prepare_git(directory, CHECKOUT_READ, args,
+	                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
+	                       argv, &confine, error);
+	if (launcher == NULL)
+		return FALSE;
 	process = g_subprocess_launcher_spawnv(launcher,
 		(const gchar * const *)argv->pdata, error);
 
@@ -491,7 +803,7 @@ clawt_task_checkout_is_dirty(
 	const gchar *args[] = { "status", "--porcelain", NULL };
 	g_autofree gchar *out = NULL;
 
-	if (!run_git(destination, args, &out, NULL))
+	if (!read_git(destination, args, &out, NULL))
 		return TRUE;
 
 	return *g_strstrip(out) != '\0';
@@ -550,9 +862,11 @@ diff_in_thread(
 	DiffJob *job = task_data;
 	DiffResult *result = g_new0(DiffResult, 1);
 	const gchar *diff_args[] = { "diff", "--no-color", "--no-ext-diff",
-	                             job->base, job->head, NULL };
+	                             "--no-textconv", job->base, job->head,
+	                             NULL };
 	const gchar *stat_args[] = { "diff", "--stat", "--no-color",
-	                             "--no-ext-diff", job->base, job->head, NULL };
+	                             "--no-ext-diff", "--no-textconv",
+	                             job->base, job->head, NULL };
 	const gchar *new_args[] = { "ls-files", "--others", "--exclude-standard",
 	                            NULL };
 	g_autofree gchar *untracked = NULL;
@@ -574,11 +888,11 @@ diff_in_thread(
 		return;
 	}
 
-	run_git(job->destination, stat_args, &result->diffstat, NULL);
+	read_git(job->destination, stat_args, &result->diffstat, NULL);
 
 	/* Untracked files exist only in a working checkout, not on a branch. */
 	if (job->head == NULL &&
-	    run_git(job->destination, new_args, &untracked, NULL)) {
+	    read_git(job->destination, new_args, &untracked, NULL)) {
 		g_auto(GStrv) lines = g_strsplit(g_strstrip(untracked), "\n", -1);
 		g_autoptr(GStrvBuilder) names = g_strv_builder_new();
 		guint i;
@@ -720,7 +1034,7 @@ untracked_lines(
 	g_autoptr(GString) block = NULL;
 	guint i;
 
-	if (!run_git(directory, args, &out, NULL) || out == NULL)
+	if (!read_git(directory, args, &out, NULL) || out == NULL)
 		return g_strdup("");
 
 	g_strstrip(out);
@@ -744,16 +1058,17 @@ clawt_task_checkout_diffstat_sync(
 	GError      **error
 ){
 	const gchar *args[] = {
-		"diff", "--stat", "--no-color", "--no-ext-diff", NULL, NULL
+		"diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv",
+		NULL, NULL
 	};
 	gchar *out = NULL;
 
 	g_return_val_if_fail(destination != NULL, NULL);
 	g_return_val_if_fail(base != NULL, NULL);
 
-	args[4] = base;
+	args[5] = base;
 
-	if (!run_git(destination, args, &out, error))
+	if (!read_git(destination, args, &out, error))
 		return NULL;
 
 	{
@@ -779,14 +1094,14 @@ clawt_task_checkout_diff_sync(
 	GError      **error
 ){
 	const gchar *args[] = {
-		"diff", "--no-color", "--no-ext-diff", NULL, NULL
+		"diff", "--no-color", "--no-ext-diff", "--no-textconv", NULL, NULL
 	};
 	gchar *out = NULL;
 
 	g_return_val_if_fail(destination != NULL, NULL);
 	g_return_val_if_fail(base != NULL, NULL);
 
-	args[3] = base;
+	args[4] = base;
 
 	if (!run_git_stream(destination, args, max_bytes,
 	                    (gsize)(64 * 1024 * 1024), &out, NULL,

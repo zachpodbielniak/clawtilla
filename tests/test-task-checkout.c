@@ -357,6 +357,121 @@ test_worktree(void)
 		check_shape(CLAWT_CHECKOUT_WORKTREE);
 }
 
+/*
+ * VENTURE #176: a clone is the agent's to configure, and the daemon reads
+ * it as the operator.  A checkout whose .git/config sets core.fsmonitor,
+ * a textconv driver and a filter -- named from .gitattributes and from
+ * .git/info/attributes -- has none of them run when the daemon asks
+ * whether it is dirty or what it changed; the change still shows.
+ */
+static gboolean
+marker_made(
+	const gchar *root
+){
+	static const gchar *const names[] = { "fsmonitor", "textconv",
+	                                      "clean", "process", NULL };
+	guint i;
+	gboolean any = FALSE;
+
+	for (i = 0; names[i] != NULL; i++) {
+		g_autofree gchar *path = g_build_filename(root, names[i], NULL);
+
+		if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+			g_test_message("the checkout's %s ran", names[i]);
+			any = TRUE;
+		}
+	}
+
+	return any;
+}
+
+static void
+test_hostile_clone_runs_nothing(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *readme = NULL;
+	g_autofree gchar *attributes = NULL;
+	g_autofree gchar *info = NULL;
+	g_autofree gchar *stat = NULL;
+	g_autofree gchar *sync_diff = NULL;
+	g_autofree gchar *base = NULL;
+	g_autoptr(GError) error = NULL;
+	DiffWait wait = { 0 };
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-hostile-XXXXXX", NULL);
+	repo = scratch_repository(root);
+	dest = g_build_filename(root, "ws", "tasks", "01bad", NULL);
+	readme = g_build_filename(dest, "README", NULL);
+	attributes = g_build_filename(dest, ".gitattributes", NULL);
+	info = g_build_filename(dest, ".git", "info", "attributes", NULL);
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01bad",
+	                                         CLAWT_CHECKOUT_CLONE, &base,
+	                                         &error));
+	g_assert_no_error(error);
+
+	/* What a confined agent may write in its own clone. */
+	{
+		g_autofree gchar *fsmon = g_strdup_printf(
+			"config core.fsmonitor 'touch %s/fsmonitor; false'", root);
+		g_autofree gchar *textconv = g_strdup_printf(
+			"config diff.evil.textconv 'touch %s/textconv; cat'", root);
+		g_autofree gchar *clean = g_strdup_printf(
+			"config filter.evil.clean 'touch %s/clean; cat'", root);
+		g_autofree gchar *process = g_strdup_printf(
+			"config filter.other.process 'touch %s/process'", root);
+
+		git_in(dest, fsmon);
+		git_in(dest, textconv);
+		git_in(dest, clean);
+		git_in(dest, process);
+	}
+	{
+		g_autofree gchar *info_dir = g_path_get_dirname(info);
+
+		g_assert_cmpint(g_mkdir_with_parents(info_dir, 0700), ==, 0);
+	}
+	g_assert_true(g_file_set_contents(info,
+		"README diff=evil filter=evil\n", -1, NULL));
+	g_assert_true(g_file_set_contents(attributes,
+		"* filter=other\nREADME diff=evil filter=evil\n", -1, NULL));
+
+	/* An old mtime makes git read the file rather than trust its stat. */
+	g_assert_true(g_file_set_contents(readme, "one\nchanged\n", -1, NULL));
+	{
+		g_autofree gchar *touch = g_strdup_printf(
+			"touch -d 2000-01-01 '%s'", readme);
+
+		g_assert_true(g_spawn_command_line_sync(touch, NULL, NULL, NULL,
+		                                        NULL));
+	}
+
+	g_assert_true(clawt_task_checkout_is_dirty(dest));
+
+	diff_of(dest, base, NULL, 1 << 20, &wait);
+	g_assert_nonnull(strstr(wait.diff, "+changed"));
+
+	stat = clawt_task_checkout_diffstat_sync(dest, base, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(stat, "README"));
+
+	sync_diff = clawt_task_checkout_diff_sync(dest, base, 1 << 20, NULL,
+	                                          &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(sync_diff, "+changed"));
+
+	g_assert_false(marker_made(root));
+
+	diff_wait_clear(&wait);
+	clawt_test_remove_tree(root);
+}
+
 static void
 test_clone(void)
 {
@@ -525,6 +640,8 @@ main(
 	g_test_add_func("/task-checkout/mode-for-agent", test_mode_for_agent);
 	g_test_add_func("/task-checkout/worktree", test_worktree);
 	g_test_add_func("/task-checkout/clone", test_clone);
+	g_test_add_func("/task-checkout/hostile-clone-runs-nothing",
+	                test_hostile_clone_runs_nothing);
 	g_test_add_func("/task-checkout/base-ref", test_base_ref);
 	g_test_add_func("/task-checkout/task", test_task_fields_and_guidance);
 	g_test_add_func("/task-checkout/sync-untracked", test_sync_untracked);
