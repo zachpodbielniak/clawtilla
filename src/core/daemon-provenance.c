@@ -763,18 +763,43 @@ add_chain_hops(ClawtDaemon *self, JsonBuilder *builder, ClawtTask *task,
         g_autofree gchar *text = NULL;
         const gchar *origin = clawt_task_get_origin(current);
         const gchar *room = clawt_task_get_room(current);
+        gboolean sees_parent;
+
+        /*
+         * VENTURE #177: a hop names what the viewer may see.  The room a
+         * task was asked in is named only to a viewer who may see that
+         * task, and the parent's title only to one who may see the
+         * parent; otherwise the hop says it is withheld, as the request
+         * itself is.  (The ids stay: they name, they do not quote.)
+         */
+        if (!viewer_sees_task(self, viewer, current))
+            room = NULL;
+        sees_parent = parent != NULL && viewer_sees_task(self, viewer, parent);
 
         if (parent != NULL)
-            text = g_strdup_printf("%s in %s -> parent %s \"%s\"",
+            text = g_strdup_printf("%s in %s -> parent %s %s%s%s",
                                    origin != NULL ? origin : "?",
-                                   room != NULL ? room : "a room not recorded",
+                                   room != NULL ? room
+                                                : (viewer_sees_task(self,
+                                                       viewer, current)
+                                                   ? "a room not recorded"
+                                                   : "a room withheld"),
                                    clawt_task_get_id(parent),
-                                   clawt_task_get_title(parent) != NULL
-                                       ? clawt_task_get_title(parent) : "");
+                                   sees_parent ? "\"" : "(",
+                                   sees_parent
+                                       ? (clawt_task_get_title(parent) != NULL
+                                          ? clawt_task_get_title(parent) : "")
+                                       : "title withheld: a task you are "
+                                         "not part of",
+                                   sees_parent ? "\"" : ")");
         else
             text = g_strdup_printf("%s in %s%s",
                                    origin != NULL ? origin : "?",
-                                   room != NULL ? room : "a room not recorded",
+                                   room != NULL ? room
+                                                : (viewer_sees_task(self,
+                                                       viewer, current)
+                                                   ? "a room not recorded"
+                                                   : "a room withheld"),
                                    clawt_task_get_parent_id(current) != NULL
                                        ? " (its parent task is no longer "
                                          "known)"

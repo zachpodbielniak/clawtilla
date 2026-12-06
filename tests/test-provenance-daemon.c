@@ -80,7 +80,7 @@ write_file(const gchar *directory, const gchar *name, const gchar *text)
 }
 
 static void
-fixture_setup(Fixture *fixture)
+fixture_setup_with(Fixture *fixture, const gchar *agents_yaml)
 {
 	g_autofree gchar *yaml = NULL;
 	g_autoptr(GError) error = NULL;
@@ -108,12 +108,10 @@ fixture_setup(Fixture *fixture)
 		"  socket: \"%s/daemon.sock\"\n"
 		"  automation_dir: \"%s/pods\"\n"
 		"skills:\n  dir: \"%s/skills\"\n"
-		"agents:\n"
-		"  - id: chief\n    chief_of_staff: true\n"
-		"  - id: worker\n  - id: other\n"
+		"%s"
 		"defaults:\n  workspace_root: \"%s/agents\"\n",
 		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-		fixture->dir);
+		agents_yaml, fixture->dir);
 	g_file_set_contents(fixture->config_path, yaml, -1, &error);
 	g_assert_no_error(error);
 
@@ -125,6 +123,16 @@ fixture_setup(Fixture *fixture)
 	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
 	g_assert_no_error(error);
 	g_assert_nonnull(fixture->daemon->provenance);
+}
+
+/* The usual fleet: the chief and two agents it may delegate to. */
+static void
+fixture_setup(Fixture *fixture)
+{
+	fixture_setup_with(fixture,
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n  - id: other\n");
 }
 
 /* Stops the daemon, so its ledger is drained to disk. */
@@ -810,8 +818,8 @@ work_clear(Work *work)
  * and @agent's turn begins on it.
  */
 static void
-delegate_work(Fixture *fixture, const gchar *chat, const gchar *agent,
-              const gchar *title, Work *work)
+delegate_work_from(Fixture *fixture, const gchar *from, const gchar *chat,
+                   const gchar *agent, const gchar *title, Work *work)
 {
 	g_autoptr(ClawtMailboxItem) handed = NULL;
 	g_autoptr(GPtrArray) tasks = NULL;
@@ -825,8 +833,10 @@ delegate_work(Fixture *fixture, const gchar *chat, const gchar *agent,
 	payload = g_strdup_printf("{\"agent_id\":\"%s\",\"task\":\"%s\","
 	                          "\"repo\":\"%s\"}", agent, title,
 	                          fixture->repo);
-	text = call_tool(fixture, "chief", chat, "clawtilla_delegate", payload,
+	text = call_tool(fixture, from, chat, "clawtilla_delegate", payload,
 	                 &is_error);
+	if (is_error)
+		g_test_message("%s could not delegate: %s", from, text);
 	g_assert_false(is_error);
 
 	tasks = clawt_task_manager_list_involving(fixture->daemon->tasks, agent,
@@ -846,6 +856,14 @@ delegate_work(Fixture *fixture, const gchar *chat, const gchar *agent,
 	typing(fixture, agent, work->room, TRUE);
 	work->turn = g_strdup(clawt_agent_get_turn_id_in(assignee, work->room));
 	g_assert_nonnull(work->turn);
+}
+
+/* The chief, on its turn in @chat, delegates @title to @agent. */
+static void
+delegate_work(Fixture *fixture, const gchar *chat, const gchar *agent,
+              const gchar *title, Work *work)
+{
+	delegate_work_from(fixture, "chief", chat, agent, title, work);
 }
 
 /* A step of @agent's, as the link server streams it. */
@@ -1281,6 +1299,65 @@ test_steps_follow_room_membership(void)
 }
 
 /*
+ * VENTURE #177: the delegation chain above an agent's own task names
+ * what it may not see without quoting it.  The worker delegates part of
+ * its task to another agent; that agent, asking why about its own line,
+ * learns there is a parent task but not its title or the room it was
+ * asked in, and the chief's request is withheld.  The operator sees all.
+ */
+static void
+test_chain_withholds_what_viewer_cannot_see(void)
+{
+	Fixture fixture = { 0 };
+	Work mine = { 0 };
+	Work theirs = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *payload = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *operator_text = NULL;
+	const gchar *chat;
+
+	/* The worker leads a team the other agent is on, so may delegate. */
+	fixture_setup_with(&fixture,
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n    team: build\n    team_role: lead\n"
+		"  - id: other\n    team: build\n");
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, "other");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Secret parent title", &mine);
+	delegate_work_from(&fixture, "worker", mine.room, "other",
+	                   "Tune the pool", &theirs);
+
+	write_file(theirs.checkout, "src/foo.c", "one\ntwo\nTHREE\n");
+	GIT(theirs.checkout, "-c", "core.hooksPath=/dev/null", "commit", "-q",
+	    "-am", "perf(pool): tune");
+
+	payload = g_strdup_printf("{\"task\":\"%s\",\"path\":\"src/foo.c\","
+	                          "\"line\":3}", clawt_task_get_id(theirs.task));
+
+	/* The operator is told the whole chain. */
+	reply = ask_why(&fixture, payload);
+	operator_text = json_to_string(reply, FALSE);
+	g_assert_nonnull(strstr(operator_text, "Secret parent title"));
+
+	/* The assignee of the subtask is told it has a parent, no more. */
+	text = ask_why_tool(&fixture, "other", payload);
+	g_test_message("%s", text);
+	g_assert_null(strstr(text, "Secret parent title"));
+	g_assert_null(strstr(text, OPERATOR_WORDS));
+	g_assert_nonnull(strstr(text, "withheld"));
+	g_assert_nonnull(strstr(text, clawt_task_get_id(mine.task)));
+
+	work_clear(&mine);
+	work_clear(&theirs);
+	fixture_teardown(&fixture);
+}
+
+/*
  * Finding 4, through the daemon: a URL's password, and keys a preview's
  * cut goes through, leave no byte in provenance.db or its WAL.
  */
@@ -1498,6 +1575,8 @@ main(int argc, char *argv[])
 	                test_git_runs_nothing_a_repo_names);
 	g_test_add_func("/provenance/daemon/rev-cannot-reach-a-file",
 	                test_rev_cannot_reach_a_file);
+	g_test_add_func("/provenance/daemon/chain-withholds-what-viewer-cannot-see",
+	                test_chain_withholds_what_viewer_cannot_see);
 	g_test_add_func("/provenance/daemon/steps-follow-room-membership",
 	                test_steps_follow_room_membership);
 	g_test_add_func("/provenance/daemon/ledger-keeps-no-cut-secrets",
