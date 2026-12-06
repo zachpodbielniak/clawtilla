@@ -2346,7 +2346,7 @@ on_task_changed(ClawtTaskManager *manager,
 
     summarise_finished_work(self, task);
 
-    if (self->notifier == NULL)
+    if (self->notifier == NULL && self->notify_sink == NULL)
         return;
 
     config = clawt_config_get_agent(self->config,
@@ -2354,10 +2354,17 @@ on_task_changed(ClawtTaskManager *manager,
 
     summary = clawt_notify_summarize(clawt_task_get_result(task), 0);
 
+    /*
+     * The gist as the title, the whole result as the body (VENTURE
+     * #223).  The 140-character summary used to be the body, so a
+     * routine's report reached a phone cut wherever 140 fell, with the
+     * rest nowhere; every backend keeps a body.
+     */
     notification = clawt_notification_new(
         CLAWT_NOTIFY_EVENTS_DONE, clawt_task_get_assignee(task),
         config != NULL ? clawt_agent_config_get_string(config, "name") : NULL,
-        "finished a task", summary);
+        summary != NULL && *summary != '\0' ? summary : "finished a task",
+        clawt_task_get_result(task));
 
     clawt_daemon_notify(self, notification);
 }
@@ -2401,16 +2408,17 @@ notify_user_message(ClawtDaemon *self, const gchar *from, const gchar *body,
     g_autoptr(ClawtNotification) notification = NULL;
     g_autofree gchar *summary = NULL;
 
-    if (self->notifier == NULL || from == NULL)
+    if ((self->notifier == NULL && self->notify_sink == NULL) || from == NULL)
         return;
 
     config = clawt_config_get_agent(self->config, from);
     summary = clawt_notify_summarize(body, 0);
 
+    /* The gist as the title, and the message whole (VENTURE #223). */
     notification = clawt_notification_new(
         CLAWT_NOTIFY_EVENTS_QUESTION, from,
         config != NULL ? clawt_agent_config_get_string(config, "name") : NULL,
-        summary, NULL);
+        summary, body);
 
     notification->room_id = g_strdup(room_id);
 

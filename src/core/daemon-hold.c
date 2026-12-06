@@ -323,7 +323,15 @@ clawt_daemon_handle_hold(
                 "the whole fleet is held, so releasing one agent would "
                 "change nothing; use `resume` with no agent");
 
-        clawt_hold_release(self->hold, agent_id);
+        /*
+         * `all: true` takes every hold off; with no agent, only the
+         * fleet's -- an agent paused by name stays paused (VENTURE #223).
+         */
+        if (agent_id == NULL &&
+            clawt_ipc_payload_boolean(payload, "all", FALSE))
+            clawt_hold_release_all(self->hold);
+        else
+            clawt_hold_release(self->hold, agent_id);
         clawt_daemon_hold_reapply(self);
 
         if (!clawt_hold_save(self->hold, &error))

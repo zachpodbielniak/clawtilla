@@ -293,16 +293,36 @@ clawt_hold_release(ClawtHold *self, const gchar *agent_id)
 
     g_return_val_if_fail(CLAWT_IS_HOLD(self), FALSE);
 
+    /*
+     * The fleet's hold, and only that (VENTURE #223): an agent somebody
+     * paused by name stays paused through a fleet resume, for the same
+     * reason clawt_hold_apply(NULL) leaves the names alone.
+     * clawt_hold_release_all() takes every hold off.
+     */
     if (agent_id == NULL) {
-        changed = self->fleet || g_hash_table_size(self->agents) > 0;
+        changed = self->fleet;
         self->fleet = FALSE;
-        g_hash_table_remove_all(self->agents);
     } else {
         changed = g_hash_table_remove(self->agents, agent_id);
     }
 
     if (!clawt_hold_is_any(self))
         self->since = 0;
+
+    return changed;
+}
+
+gboolean
+clawt_hold_release_all(ClawtHold *self)
+{
+    gboolean changed;
+
+    g_return_val_if_fail(CLAWT_IS_HOLD(self), FALSE);
+
+    changed = self->fleet || g_hash_table_size(self->agents) > 0;
+    self->fleet = FALSE;
+    g_hash_table_remove_all(self->agents);
+    self->since = 0;
 
     return changed;
 }

@@ -15701,15 +15701,27 @@ cmd_hold(int argc, char *argv[])
     g_autoptr(JsonNode) reply = NULL;
     gboolean pausing = g_strcmp0(argv[1], "pause") == 0;
     const gchar *agent = (argc > 2) ? argv[2] : NULL;
+    gboolean all = FALSE;
     JsonObject *hold;
     gint64 draining;
+
+    /*
+     * `resume --all` takes every hold off, the agents paused by name
+     * too; a plain `resume` releases only the fleet's (VENTURE #223).
+     */
+    if (!pausing && g_strcmp0(agent, "--all") == 0) {
+        all = TRUE;
+        agent = NULL;
+    }
 
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
 
     reply = call(client, pausing ? "control.pause" : "control.resume",
-                 agent != NULL ? build_payload("agent", agent, NULL) : NULL);
+                 all ? build_payload("all", "true", NULL)
+                 : agent != NULL ? build_payload("agent", agent, NULL)
+                 : NULL);
 
     if (reply == NULL)
         return EXIT_FAILURE;
@@ -16517,7 +16529,7 @@ static const ClawtVerb verbs[] = {
       cmd_status },
     { "pause",   "[agent]",  "Hold the fleet: stop delivery, let turns finish",
       cmd_hold },
-    { "resume",  "[agent]",  "Take the hold off and deliver what queued up",
+    { "resume",  "[agent|--all]",  "Take the hold off and deliver what queued up (--all: named holds too)",
       cmd_hold },
     { "agent",   "<verb>",   "Manage agents (list, show, create, ...)",
       cmd_agent },

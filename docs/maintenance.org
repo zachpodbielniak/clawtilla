@@ -372,6 +372,13 @@ running are written to =<state_dir>/hold.yaml=, so the restart brings
 back exactly what was running -- and ~clawtilla resume~ is the only
 thing left to do, once you are ready.
 
+~clawtilla resume~ with no agent takes the *fleet's* hold off and
+leaves an agent you paused by name paused (since 0.83.2, VENTURE #223):
+before, it emptied the named holds too, and an agent held for a reason
+of its own drained its queue the moment the fleet came back.
+~clawtilla resume <agent>~ releases that one; ~clawtilla resume --all~
+(~control.resume~ with ~all: true~) takes every hold off.
+
 *** Pause is not stop
 
 This is the whole feature and it is worth being blunt about, because

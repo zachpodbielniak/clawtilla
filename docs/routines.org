@@ -1257,7 +1257,13 @@ from the instructions alone that nobody will answer.
 
 If it does use ~clawtilla_message_user~, a =notify= integration turns
 that into something that reaches you -- see
-[[file:integrations.org][integrations.org]].
+[[file:integrations.org][integrations.org]].  So does the run itself
+finishing (the =done= event): since 0.83.2 (VENTURE #223) that
+notification's title is the first 140 characters of the result,
+flattened, and its *body is the whole result* -- before, the 140
+characters were the body and the rest of a routine's report never left
+the daemon.  A message to you through ~clawtilla_message_user~ is the
+same: the gist as the title, the message whole as the body.
 
 One thing to check before relying on that for anything overnight: a
 notify integration has its own =quiet_hours=, and they wrap midnight, so

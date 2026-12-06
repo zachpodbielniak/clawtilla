@@ -122,12 +122,17 @@ test_releasing_the_fleet_keeps_a_named_hold(void)
     clawt_hold_release(fixture.hold, NULL);
 
     /*
-     * Everything goes, including the named one: releasing with no agent
-     * is "take every hold off", which is what an operator resuming after
-     * a restart means. The named-hold survival case is the *fleet flag*
-     * being cleared while a name stays, which is what apply(NULL) must
-     * not disturb -- asserted above, before the release.
+     * The fleet's hold goes and the named one stays (VENTURE #223): a
+     * fleet resume is a statement about the fleet's pause, not about why
+     * somebody paused scribe.  Before, it emptied the named set too, and
+     * scribe's queue drained at once.
      */
+    g_assert_true(clawt_hold_covers(fixture.hold, "scribe"));
+    g_assert_false(clawt_hold_covers(fixture.hold, "kudu"));
+    g_assert_true(clawt_hold_is_any(fixture.hold));
+
+    /* "Take every hold off" is its own call. */
+    g_assert_true(clawt_hold_release_all(fixture.hold));
     g_assert_false(clawt_hold_is_any(fixture.hold));
     g_assert_false(clawt_hold_covers(fixture.hold, "scribe"));
 

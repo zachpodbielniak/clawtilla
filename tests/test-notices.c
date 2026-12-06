@@ -940,6 +940,106 @@ test_notify_skips_a_muted_agent(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #223, part B: a finished task's notification has the gist as
+ * its title and the whole result as its body.  The 140-character
+ * summary used to be the body, so a routine's report reached a phone cut
+ * at 140 characters and the rest went nowhere.
+ */
+typedef struct {
+    gchar *title;
+    gchar *body;
+} Notified;
+
+static void
+on_notified_text(ClawtDaemon *daemon, ClawtNotification *notification,
+                 gpointer user_data)
+{
+    Notified *seen = user_data;
+
+    (void)daemon;
+
+    g_free(seen->title);
+    g_free(seen->body);
+    seen->title = g_strdup(notification->title);
+    seen->body = g_strdup(notification->body);
+}
+
+static void
+test_a_long_result_is_notified_whole(void)
+{
+    Fixture fixture = { 0 };
+    Notified seen = { NULL, NULL };
+    g_autoptr(GString) result = g_string_new("Digest: ");
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    guint i;
+
+    fixture_setup(&fixture);
+    fixture.daemon->notify_sink = on_notified_text;
+    fixture.daemon->notify_sink_data = &seen;
+
+    for (i = 0; i < 40; i++)
+        g_string_append_printf(result, "item %u is fine. ", i);
+    g_string_append(result, "THE END");
+    g_assert_cmpuint(g_utf8_strlen(result->str, -1), >, 140);
+
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    task = clawt_task_manager_create(tasks, "user", "alpha", "the digest",
+                                     NULL, NULL);
+    g_assert_true(clawt_task_manager_complete(tasks, clawt_task_get_id(task),
+                                              result->str));
+
+    g_assert_nonnull(seen.title);
+    g_assert_cmpuint(g_utf8_strlen(seen.title, -1), <=, 141);
+    g_assert_true(g_str_has_prefix(seen.title, "Digest: item 0"));
+    g_assert_cmpstr(seen.body, ==, result->str);
+    g_assert_nonnull(strstr(seen.body, "THE END"));
+
+    g_free(seen.title);
+    g_free(seen.body);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * VENTURE #223, part A: a fleet resume leaves an agent paused by name
+ * paused; `all: true` takes every hold off.
+ */
+static void
+test_a_fleet_resume_keeps_a_named_pause(void)
+{
+    Fixture fixture = { 0 };
+    const gchar *steps[][2] = {
+        { "control.pause",  "{\"agent\":\"alpha\"}" },
+        { "control.pause",  NULL },
+        { "control.resume", NULL },
+    };
+    guint i;
+
+    fixture_setup(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(steps); i++) {
+        g_autoptr(JsonNode) reply = request(&fixture, steps[i][0],
+                                            steps[i][1]);
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        if (i == 1)
+            g_assert_true(clawt_hold_covers(fixture.daemon->hold, "zed"));
+    }
+    g_assert_true(clawt_hold_covers(fixture.daemon->hold, "alpha"));
+    g_assert_false(clawt_hold_covers(fixture.daemon->hold, "zed"));
+
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "control.resume",
+                                            "{\"all\":true}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_assert_false(clawt_hold_covers(fixture.daemon->hold, "alpha"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -967,6 +1067,10 @@ main(int argc, char *argv[])
                     test_sources_leave_a_muted_agent_out);
     g_test_add_func("/notices/daemon/notify-skips-muted",
                     test_notify_skips_a_muted_agent);
+    g_test_add_func("/notices/daemon/long-result-notified-whole",
+                    test_a_long_result_is_notified_whole);
+    g_test_add_func("/notices/daemon/fleet-resume-keeps-named-pause",
+                    test_a_fleet_resume_keeps_a_named_pause);
 
     return g_test_run();
 }
