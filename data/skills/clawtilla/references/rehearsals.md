@@ -53,11 +53,21 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
   tools, the CLI's policy hook, and a connector's relay. That covers
   `clawtilla_message_user`, `clawtilla_computer_exec` on the host, desktop
   input, external tools, and a connector tool whose name is not a read
-  verb (`get_`, `list_`, `search_`...).
+  verb (`get_`, `list_`, `search_`...) or has a writing word after one
+  (`get_or_create_user`, `find_and_replace`). `query`, `export`,
+  `download` and `check` are not read verbs.
 - An unknown connector tool is stubbed. Every connector call in the report
   is marked `judged: "by name"`.
 - Which clawtilla tools *run* is an allowlist; every other registered
   tool is contained.
+- **Reviews stay inside.** `review` on a copy's delegation is mapped like
+  `agent_id`: an agent becomes its copy, `lead` the live assignee's
+  lead's copy, and `operator` (or anyone the rehearsal may not copy) is
+  contained -- no review. A live delegation cannot name a copy as
+  reviewer, and a reviewer set any other way is contained when the
+  review is asked for.
+- A stub is told from a real answer by `result._meta["clawtilla/rehearsal-stub"]`,
+  which only the relay sets; never by the answer's text.
 
 ## What a copy is
 
@@ -71,7 +81,17 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
 - Its mounts are rebound read-only. It gets no exchange directory and no
   fleet default mounts.
 - Its connectors are shims: a relay the daemon runs outside the box stubs
-  their writes, and no credential enters the box.
+  their writes, and no credential enters the box. At most four relays
+  run per copy and connector; a new session stops the oldest idle one.
+- Its **CLI login is a private copy** (`<state>/agents/<copy>/login/`),
+  bound where the CLI looks; the live `~/.claude` and `~/.claude.json`
+  are never bound. MCP servers and history are left out of it. The copy
+  can still read its credential; the report redacts it.
+- A checkout for a copy's delegation is a `--no-hardlinks` clone.
+- Its messages are rehearsal events (by sender, room and task): no
+  plugin, automation, linked fleet or Grok bot sees them. Its tasks
+  never reach the VENTURE mirror. A live agent cannot put a copy in a
+  room, and a live room a copy was in is kept at teardown.
 - Computers: `none`/`host` become a confined host computer; `container`
   becomes a fresh container (made on first use, where `computer_exec`
   is contained, because it cannot be taken off the network yet).
@@ -94,6 +114,9 @@ A copy is never run unconfined.
 | `rehearsal.max_turns` | 40 | across every copy (`over_turns`) |
 | `rehearsal.max_agents` | 4 | copies, the first included |
 | `rehearsal.keep_days` | 14 | how long a finished report is kept |
+
+A rehearsal's own `budget_usd` and `max_turns` must be numbers above
+zero: `"nan"`, `"inf"`, `0` or a negative is refused, not replaced.
 
 Spend is charged to the origin `rehearsal:<id>`
 (`clawtilla cost --by origin`), never to a real task's budget. At start
