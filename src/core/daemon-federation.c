@@ -104,6 +104,8 @@ static ClawtFedPeer *peer_from_payload(ClawtDaemon *self, JsonObject *payload, J
                                        JsonNode **error_reply);
 static void on_fed_task_changed(ClawtTaskManager *manager, const gchar *task_id, gint state,
                                 gpointer user_data);
+static void on_fed_task_amended(ClawtTaskManager *manager, const gchar *task_id,
+                                const gchar *who, gpointer user_data);
 static gchar *hook_send(const gchar *agent_id, const gchar *ref, const gchar *body,
                         gboolean *is_error, gpointer user_data);
 static gchar *hook_list(const gchar *agent_id, gpointer user_data);
@@ -2677,8 +2679,10 @@ clawt_daemon_federation_setup(
     if (self->bus != NULL)
         self->fed_bus_handler = g_signal_connect(self->bus, "event",
                                                  G_CALLBACK(on_local_event), self);
-    if (self->tasks != NULL)
+    if (self->tasks != NULL) {
         g_signal_connect(self->tasks, "task-changed", G_CALLBACK(on_fed_task_changed), self);
+        g_signal_connect(self->tasks, "task-amended", G_CALLBACK(on_fed_task_amended), self);
+    }
     self->fed_tick = clawt_timeout_add_seconds(1, on_tick, self);
     g_message("federation: this is fleet %s (%s)", self->fed_fleet_id, fleet_name(self));
 }
@@ -2695,8 +2699,10 @@ clawt_daemon_federation_teardown(
         clawt_ipc_server_set_federation_handler(self->ipc_server, NULL, NULL);
     if (self->mcp_tools != NULL)
         clawt_mcp_tools_set_federation_hooks(self->mcp_tools, NULL, NULL, NULL);
-    if (self->tasks != NULL)
+    if (self->tasks != NULL) {
         g_signal_handlers_disconnect_by_func(self->tasks, on_fed_task_changed, self);
+        g_signal_handlers_disconnect_by_func(self->tasks, on_fed_task_amended, self);
+    }
     if (self->bus != NULL && self->fed_bus_handler != 0)
         g_signal_handler_disconnect(self->bus, self->fed_bus_handler);
     self->fed_bus_handler = 0;
@@ -4085,6 +4091,30 @@ receive_task_state(
         apply_task_answer(self, peer->alias, proxy_id, o, NULL);
         return;
     }
+    /*
+     * An amendment (VENTURE #194, carried across by #234): the doing
+     * fleet's assignee reported on a task its turn had already closed, so
+     * the result it sent first was the turn's last words.  It replaces the
+     * proxy's, under the same rules as locally -- an inferred result,
+     * inside orchestration.task_amend_minutes -- and the delegator is told.
+     */
+    if (g_strcmp0(state, "amended") == 0) {
+        const gchar *result = obj_str(o, "result");
+        g_autofree gchar *bounded = result != NULL && g_utf8_validate(result, -1, NULL)
+            ? g_utf8_substring(result, 0, MIN(g_utf8_strlen(result, -1), FED_MESSAGE_MAX / 4))
+            : NULL;
+        g_autoptr(GError) amend_error = NULL;
+
+        audit(self, "in", peer->alias, "task.state", state, NULL);
+        if (bounded == NULL || clawt_task_get_assignee(proxy) == NULL)
+            return;
+        if (!clawt_task_manager_amend_result(self->tasks, proxy_id,
+                                             clawt_task_get_assignee(proxy), bounded,
+                                             CLAWT_TASK_PHASE_NONE, &amend_error))
+            g_info("federation: %s's amended result for %s not taken: %s",
+                   peer->alias, proxy_id, amend_error->message);
+        return;
+    }
     if (clawt_task_state_is_finished(clawt_task_get_state(proxy)))
         return;
     audit(self, "in", peer->alias, "task.state", state, NULL);
@@ -4109,8 +4139,24 @@ receive_task_state(
             ? g_utf8_substring(result, 0, MIN(g_utf8_strlen(result, -1), FED_MESSAGE_MAX / 4))
             : g_strdup("(no result given)");
 
+        JsonNode *inferred_node = json_object_get_member(o, "result_inferred");
+        gboolean inferred = FALSE;
+
+        /*
+         * The doing fleet's word on how the result came to be (VENTURE
+         * #234), read only as a JSON boolean: anything else is ignored,
+         * which leaves the proxy's result a report, as before.  Set
+         * before the completion, so the notice it sends says "not
+         * written as a report" when that is what happened there.
+         */
+        if (inferred_node != NULL && JSON_NODE_HOLDS_VALUE(inferred_node) &&
+            json_node_get_value_type(inferred_node) == G_TYPE_BOOLEAN)
+            inferred = json_node_get_boolean(inferred_node);
+
         clawt_task_manager_start(self->tasks, proxy_id);
-        clawt_task_manager_complete(self->tasks, proxy_id, bounded_result);
+        clawt_task_set_result_inferred(proxy, inferred);
+        if (!clawt_task_manager_complete(self->tasks, proxy_id, bounded_result))
+            clawt_task_set_result_inferred(proxy, FALSE);
     } else if (g_strcmp0(state, "failed") == 0) {
         clawt_task_manager_fail(self->tasks, proxy_id, detail != NULL ? detail : "it failed there");
     } else if (g_strcmp0(state, "stalled") == 0) {
@@ -4119,6 +4165,22 @@ receive_task_state(
         clawt_task_manager_cancel(self->tasks, proxy_id,
                                   detail != NULL ? detail : "cancelled by the fleet doing it", who);
     }
+}
+
+void
+clawt_daemon_federation_receive_task_state(
+    ClawtDaemon *self,
+    const gchar *alias,
+    JsonObject  *o
+){
+    ClawtFedPeer *peer;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    peer = alias != NULL && self->fed_registry != NULL
+        ? clawt_fed_registry_get(self->fed_registry, alias) : NULL;
+    if (peer != NULL)
+        receive_task_state(self, peer, o);
 }
 
 /* The delegating fleet called its work off: so do we, and everything under it. */
@@ -4173,6 +4235,14 @@ on_fed_task_changed(
         json_object_set_string_member(o, "state", nick);
         if (state == CLAWT_TASK_COMPLETED && clawt_task_get_result(task) != NULL)
             json_object_set_string_member(o, "result", clawt_task_get_result(task));
+        /*
+         * Whether the result is a report or a turn's last words (VENTURE
+         * #234): the asking fleet's proxy and its delegator's notice say
+         * which, as they would here.
+         */
+        if (state == CLAWT_TASK_COMPLETED)
+            json_object_set_boolean_member(o, "result_inferred",
+                                           clawt_task_get_result_inferred(task));
         if (clawt_task_get_reason(task) != NULL && state != CLAWT_TASK_COMPLETED)
             json_object_set_string_member(o, "detail", clawt_task_get_reason(task));
         /* What it cost here, so the fleet that asked can estimate the next one. */
@@ -4197,6 +4267,43 @@ on_fed_task_changed(
         body = object_text(o);
         enqueue(self, alias, "task.cancel", out_id, body, NULL);
     }
+}
+
+/*
+ * A task this fleet is doing for another had its inferred result amended
+ * by its assignee (VENTURE #194): the asking fleet's proxy is amended too
+ * (VENTURE #234).
+ */
+static void
+on_fed_task_amended(
+    ClawtTaskManager *manager,
+    const gchar      *task_id,
+    const gchar      *who,
+    gpointer          user_data
+){
+    ClawtDaemon *self = user_data;
+    ClawtTask *task = clawt_task_manager_get(manager, task_id);
+    const gchar *alias = task != NULL ? clawt_task_get_remote_peer(task) : NULL;
+    ClawtFedPeer *peer = alias != NULL && fed_on(self)
+        ? clawt_fed_registry_get(self->fed_registry, alias) : NULL;
+    g_autoptr(JsonObject) o = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *out_id = NULL;
+
+    (void)who;
+
+    if (peer == NULL || g_strcmp0(peer->status, "active") != 0 ||
+        clawt_sender_kind_of(clawt_task_get_origin(task)) != CLAWT_SENDER_REMOTE ||
+        clawt_task_get_result(task) == NULL)
+        return;
+
+    o = json_object_new();
+    json_object_set_string_member(o, "task", clawt_task_get_remote_task(task));
+    json_object_set_string_member(o, "state", "amended");
+    json_object_set_string_member(o, "result", clawt_task_get_result(task));
+    body = object_text(o);
+    out_id = g_strdup_printf("state-%s-amended", clawt_task_get_remote_task(task));
+    enqueue(self, alias, "task.state", out_id, body, NULL);
 }
 
 gchar *

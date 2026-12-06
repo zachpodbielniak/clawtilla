@@ -3847,6 +3847,16 @@ JsonNode *clawt_daemon_handle_federation(ClawtDaemon *self, const gchar *kind,
                                          gboolean *handled);
 void clawt_daemon_federation_setup(ClawtDaemon *self);
 void clawt_daemon_federation_teardown(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_federation_receive_task_state:
+ * A task.state body from linked fleet @alias, as the receiver applies it
+ * to the proxy it names -- the envelope's signature and seal already
+ * checked.  For tests that need a body a real peer would not send.
+ */
+void clawt_daemon_federation_receive_task_state(ClawtDaemon *self,
+                                                const gchar *alias,
+                                                JsonObject  *o);
 void clawt_daemon_federation_refresh_links(ClawtDaemon *self);
 const gchar *clawt_daemon_federation_fleet_id(ClawtDaemon *self);
 JsonNode *clawt_daemon_federation_fleets(ClawtDaemon *self);

@@ -916,6 +916,148 @@ task_id_in(
 }
 
 /*
+ * VENTURE #234: how a task ended on the doing fleet reaches the asking
+ * fleet's proxy as it was.  Delegation is opened (delegate: allow), and
+ * three tasks cross:
+ *
+ *  - the first completes by inference there (a turn's last words): the
+ *    proxy is completed with result_inferred, and the delegator's notice
+ *    says it was not written as a report; then the assignee amends it, and
+ *    the proxy's result is replaced and no longer inferred;
+ *  - the second fails there because its turn ended in an error (#229):
+ *    the proxy fails with that error as its reason;
+ *  - the third completes by an explicit report: not inferred.
+ *
+ * And a result_inferred that is not a JSON boolean is ignored.
+ */
+static ClawtTask *
+cross_one(Pair *p, const gchar *what, gchar **out_proxy)
+{
+    gboolean is_error = FALSE;
+    g_autofree gchar *args = g_strdup_printf(
+        "{\"agent_id\":\"b-chief@bravo-lab\",\"task\":\"%s\"}", what);
+    g_autofree gchar *said = call_tool(p->a, "a-chief", "clawtilla_delegate", args,
+                                       &is_error);
+    ClawtTask *real;
+
+    g_assert_false(is_error);
+    *out_proxy = task_id_in(said);
+    real = wait_for_doer_task(p, *out_proxy);
+    g_assert_true(clawt_task_manager_start(clawt_daemon_get_tasks(p->b),
+                                           clawt_task_get_id(real)));
+    wait_for_state(p, p->a, *out_proxy, CLAWT_TASK_RUNNING);
+    return real;
+}
+
+static void
+wait_for_result(Pair *p, const gchar *proxy_id, const gchar *want)
+{
+    gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+
+    for (;;) {
+        ClawtTask *task = clawt_task_manager_get(clawt_daemon_get_tasks(p->a), proxy_id);
+
+        if (task != NULL && g_strcmp0(clawt_task_get_result(task), want) == 0)
+            return;
+        if (g_get_monotonic_time() > deadline)
+            g_error("proxy %s never got the result '%s'", proxy_id, want);
+        g_main_context_iteration(p->context, FALSE);
+        g_usleep(20000);
+    }
+}
+
+static void
+test_outcomes_cross(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *inferred_proxy = NULL;
+    g_autofree gchar *failed_proxy = NULL;
+    g_autofree gchar *explicit_proxy = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtTaskManager *b_tasks;
+    ClawtTask *real;
+    ClawtTask *proxy;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    wait_for_refs(&p, p.ca, "b-chief@bravo-lab");
+    {
+        g_autoptr(JsonObject) set = ask(p.cb, "federation.peer.set",
+            payload_of("{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}"), &error);
+        g_assert_no_error(error);
+    }
+    b_tasks = clawt_daemon_get_tasks(p.b);
+
+    /* Completed by inference there, then amended. */
+    real = cross_one(&p, "read the lab notes", &inferred_proxy);
+    clawt_task_set_result_inferred(real, TRUE);
+    g_assert_true(clawt_task_manager_complete(b_tasks, clawt_task_get_id(real),
+                                              "I'll read both notes next"));
+    wait_for_state(&p, p.a, inferred_proxy, CLAWT_TASK_COMPLETED);
+    proxy = clawt_task_manager_get(clawt_daemon_get_tasks(p.a), inferred_proxy);
+    g_assert_true(clawt_task_get_result_inferred(proxy));
+    {
+        ClawtAgent *chief = clawt_agent_manager_get(clawt_daemon_get_agents(p.a), "a-chief");
+        g_autoptr(GPtrArray) items = clawt_mailbox_list(clawt_agent_get_mailbox(chief), NULL);
+        gboolean said = FALSE;
+        guint i;
+
+        for (i = 0; i < items->len; i++)
+            if (strstr(clawt_mailbox_item_get_body(g_ptr_array_index(items, i)),
+                       "not written as a report") != NULL)
+                said = TRUE;
+        g_assert_true(said);
+    }
+    g_assert_true(clawt_task_manager_amend_result(b_tasks, clawt_task_get_id(real), "b-chief",
+                                                  "both notes read: no blockers",
+                                                  CLAWT_TASK_PHASE_NONE, &error));
+    g_assert_no_error(error);
+    wait_for_result(&p, inferred_proxy, "both notes read: no blockers");
+    g_assert_false(clawt_task_get_result_inferred(
+        clawt_task_manager_get(clawt_daemon_get_tasks(p.a), inferred_proxy)));
+
+    /* Failed there: a turn that ended in a CLI error (#229). */
+    real = cross_one(&p, "summarise the build", &failed_proxy);
+    g_assert_true(clawt_task_manager_fail(b_tasks, clawt_task_get_id(real),
+        "b-chief's turn ended in an error, not an answer: Invalid API key"));
+    wait_for_state(&p, p.a, failed_proxy, CLAWT_TASK_FAILED);
+    g_assert_nonnull(strstr(clawt_task_get_reason(clawt_task_manager_get(
+        clawt_daemon_get_tasks(p.a), failed_proxy)), "Invalid API key"));
+
+    /* Reported explicitly: a report, not inferred. */
+    real = cross_one(&p, "check the nightly", &explicit_proxy);
+    g_assert_true(clawt_task_manager_complete(b_tasks, clawt_task_get_id(real),
+                                              "nightly is green"));
+    wait_for_state(&p, p.a, explicit_proxy, CLAWT_TASK_COMPLETED);
+    g_assert_false(clawt_task_get_result_inferred(
+        clawt_task_manager_get(clawt_daemon_get_tasks(p.a), explicit_proxy)));
+
+    /* A peer's result_inferred that is not a boolean is ignored. */
+    {
+        g_autofree gchar *odd_proxy = NULL;
+        g_autofree gchar *body = NULL;
+        g_autoptr(JsonParser) parser = json_parser_new();
+
+        real = cross_one(&p, "tidy the wiki", &odd_proxy);
+        body = g_strdup_printf("{\"task\":\"%s\",\"state\":\"completed\","
+                               "\"result\":\"tidied\",\"result_inferred\":\"yes\"}",
+                               odd_proxy);
+        g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
+        clawt_daemon_federation_receive_task_state(p.a, alias,
+            json_node_get_object(json_parser_get_root(parser)));
+        proxy = clawt_task_manager_get(clawt_daemon_get_tasks(p.a), odd_proxy);
+        g_assert_cmpint(clawt_task_get_state(proxy), ==, CLAWT_TASK_COMPLETED);
+        g_assert_false(clawt_task_get_result_inferred(proxy));
+    }
+
+    pair_down(&p);
+}
+
+/*
  * Delegation between fleets (0.69.0).  B's grant to A asks first, so the
  * first piece of work is held and B's operator lets it through; B's
  * task finishing completes A's proxy with B's result.  With the grant
@@ -1739,6 +1881,11 @@ main(int argc, char *argv[])
             g_autofree gchar *dpath = g_strdup_printf("/fed-link/%s/delegation",
                                                       transports[i].name);
             g_test_add_data_func(dpath, &transports[i], test_delegation);
+        }
+        {
+            g_autofree gchar *opath = g_strdup_printf("/fed-link/%s/outcomes-cross",
+                                                      transports[i].name);
+            g_test_add_data_func(opath, &transports[i], test_outcomes_cross);
         }
         {
             g_autofree gchar *rpath2 = g_strdup_printf("/fed-link/%s/rooms-and-transcripts",
