@@ -1418,6 +1418,26 @@ resume_one(
 	state = clawt_task_get_state(group);
 	now = g_get_real_time() / G_USEC_PER_SEC;
 
+	/*
+	 * A crash mid-cascade leaves a finished group with attempts
+	 * still running.  The live path cancels those attempts when the
+	 * group finishes; this is that path for a group the crash
+	 * finished before the attempts heard about it.  Listing only
+	 * unfinished groups never sees it.
+	 */
+	if (clawt_task_state_is_finished(state)) {
+		cancel_stragglers(
+			self, group,
+			"the best-of group had already finished and this "
+			"attempt was still running");
+
+		if (state == CLAWT_TASK_FAILED ||
+		    state == CLAWT_TASK_CANCELLED)
+			delete_decision(self, group);
+
+		return;
+	}
+
 	if (state == CLAWT_TASK_RUNNING) {
 		if (children_settled(self, group, &live)) {
 			clawt_task_manager_best_of_set(
@@ -1466,9 +1486,6 @@ resume_one(
 
 	if (state == CLAWT_TASK_AWAITING_PICK)
 		post_card(self, group);
-
-	if (state == CLAWT_TASK_FAILED || state == CLAWT_TASK_CANCELLED)
-		delete_decision(self, group);
 }
 
 void
@@ -1481,7 +1498,8 @@ clawt_daemon_best_of_resume(
 	if (self == NULL || self->tasks == NULL)
 		return;
 
-	tasks = clawt_task_manager_list(self->tasks, NULL, FALSE);
+	/* Finished groups too: a crash can leave attempts under one. */
+	tasks = clawt_task_manager_list(self->tasks, NULL, TRUE);
 
 	for (i = 0; tasks != NULL && i < tasks->len; i++) {
 		ClawtTask *task;
