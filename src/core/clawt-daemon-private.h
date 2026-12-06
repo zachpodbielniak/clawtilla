@@ -698,13 +698,16 @@ struct _ClawtDaemon {
     /*
      * Rehearsals (VENTURE #148, daemon-rehearsal.c): id -> rehearsal,
      * those this daemon ran.  Finished ones on disk are read from there.
-     * The two flags are test doors: register copies without starting a
-     * process, and answer "is bwrap here" without looking.
+     * The flags are test doors: register copies without starting a
+     * process, answer "is bwrap here" without looking, and run this
+     * command (not owned) as a copy's connector relay instead of
+     * `clawtilla connector relay`.
      */
     GHashTable *rehearsals;
     guint       rehearsal_prune_id;
     gboolean    rehearsal_no_start;
     gboolean  (*rehearsal_bwrap_probe)(void);
+    gchar     **rehearsal_relay_argv;
 
     gchar   *libreclaw_binary;
     gchar   *state_dir;
@@ -2045,7 +2048,9 @@ void clawt_daemon_skill_tests_sweep(ClawtDaemon *self);
  * and tests do; settled(), turn_began() and charge() are the daemon's
  * hooks for the root task's end, the turn limit and the budget;
  * quarantines() says an event is a rehearsal's, which no plugin,
- * automation, linked fleet, Grok bot or trigger is shown.
+ * automation, linked fleet, Grok bot or trigger is shown;
+ * contain_review() keeps a review from crossing a rehearsal's edge,
+ * whichever door set the reviewer.
  */
 const gchar *clawt_daemon_rehearsal_of(ClawtDaemon *self,
                                        const gchar *agent_id);
@@ -2072,6 +2077,8 @@ gboolean clawt_daemon_rehearsal_charge(ClawtDaemon *self,
                                        gint64       cost_micros);
 gboolean clawt_daemon_rehearsal_quarantines(ClawtDaemon *self,
                                             ClawtEvent  *event);
+gboolean clawt_daemon_rehearsal_contain_review(ClawtDaemon *self,
+                                               ClawtTask   *task);
 void clawt_daemon_rehearsal_setup(ClawtDaemon *self);
 void clawt_daemon_rehearsal_readd(ClawtDaemon *self, ClawtConfig *previous);
 void clawt_daemon_rehearsal_teardown(ClawtDaemon *self);

@@ -3433,17 +3433,63 @@ clawt_mcp_tools_action_class(const gchar *tool, ClawtActionClass *out_action)
  * reading verb is a read, and everything else -- `create_issue`,
  * `send_message`, `merge`, a name nobody has seen -- counts as a write.
  * A read wrongly counted as a write costs a restart its rerun; a write
- * counted as a read is rerun and done twice.  The CLI names a server's
- * tool `mcp__<server>__<tool>`, so the verb is after the last `__`.
+ * counted as a read is rerun and done twice -- and in a rehearsal it
+ * runs for real, on the live credential.  The CLI names a server's tool
+ * `mcp__<server>__<tool>`, so the verb is after the last `__`.
+ *
+ * Two narrowings from the security review of #148.  `query`, `export`,
+ * `download` and `check` are not reading verbs: a SQL connector's
+ * query("DELETE ...") writes, an export or a download can start a job
+ * or write a file, and `check_in` is a write.  And a reading verb is
+ * not enough when a later word of the name writes: `get_or_create_user`,
+ * `find_and_replace`, `search_and_delete`, `readAndUpdate`.
  */
+static const gchar *const READ_VERBS[] = {
+	"get", "list", "search", "read", "fetch", "find", "describe", "show",
+	"view", "count", "lookup", "inspect", "browse", "preview", "status",
+	NULL
+};
+
+static const gchar *const WRITE_WORDS[] = {
+	"create", "update", "delete", "remove", "replace", "send", "write",
+	"post", "put", "patch", "insert", "upsert", "merge", "move", "rename",
+	"archive", "publish", "execute", "exec", "apply", "add", "edit",
+	"modify", "drop", "truncate", "approve", "assign", "invite", "upload",
+	"import", "push", "commit", "cancel", "submit", "save", "reset",
+	"purge", "restore", "transfer", "pay", "charge", "refund", "mark",
+	NULL
+};
+
+/* The words of a tool name: split at `_`, `-`, `.` and a capital. */
+static GPtrArray *
+tool_name_words(const gchar *name)
+{
+	GPtrArray *words = g_ptr_array_new_with_free_func(g_free);
+	GString *word = g_string_new(NULL);
+	const gchar *p;
+
+	for (p = name; *p != '\0'; p++) {
+		gboolean cut = (*p == '_' || *p == '-' || *p == '.');
+
+		if ((cut || g_ascii_isupper(*p)) && word->len > 0) {
+			g_ptr_array_add(words, g_strdup(word->str));
+			g_string_truncate(word, 0);
+		}
+		if (!cut)
+			g_string_append_c(word, g_ascii_tolower(*p));
+	}
+
+	if (word->len > 0)
+		g_ptr_array_add(words, g_strdup(word->str));
+	g_string_free(word, TRUE);
+
+	return words;
+}
+
 static gboolean
 tool_name_reads(const gchar *tool)
 {
-	static const gchar *const verbs[] = {
-		"get", "list", "search", "read", "fetch", "find", "query",
-		"describe", "show", "view", "count", "lookup", "check", "inspect",
-		"browse", "download", "export", "preview", "status"
-	};
+	g_autoptr(GPtrArray) words = NULL;
 	const gchar *name = tool;
 	const gchar *cut;
 	guint i;
@@ -3454,21 +3500,21 @@ tool_name_reads(const gchar *tool)
 	while ((cut = strstr(name, "__")) != NULL)
 		name = cut + 2;
 
-	for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
-		gsize length = strlen(verbs[i]);
-		gchar next;
+	/*
+	 * `get_file`, `get-file`, `getFile` and `get`; not `getaway`, whose
+	 * first word is not a verb.
+	 */
+	words = tool_name_words(name);
+	if (words->len == 0 ||
+	    !g_strv_contains(READ_VERBS, g_ptr_array_index(words, 0)))
+		return FALSE;
 
-		if (g_ascii_strncasecmp(name, verbs[i], length) != 0)
-			continue;
+	/* And no later word that writes. */
+	for (i = 1; i < words->len; i++)
+		if (g_strv_contains(WRITE_WORDS, g_ptr_array_index(words, i)))
+			return FALSE;
 
-		/* `get_file`, `get-file`, `getFile` and `get`; not `getaway`. */
-		next = name[length];
-		if (next == '\0' || next == '_' || next == '-' || next == '.' ||
-			g_ascii_isupper(next))
-			return TRUE;
-	}
-
-	return FALSE;
+	return TRUE;
 }
 
 gchar *
@@ -3790,6 +3836,73 @@ rehearsal_answer_text(const gchar               *tool,
 }
 
 /*
+ * The reviewer a copy's delegation names, mapped the way its assignee
+ * was (security review of #148), in @rewritten.  A reviewer is reached
+ * too -- the operator gets a decision, an agent a notice with the
+ * result -- so it is never anybody outside the rehearsal:
+ *
+ *  - `operator`/`user`: contained, the work is reviewed by nobody;
+ *  - `lead`: the live assignee's lead, as the incident desk finds it
+ *    (never the copy's own team fields), then mapped as an agent is;
+ *  - an agent: its copy, made the first time it is named, or contained
+ *    when it may not have one;
+ *  - `delegator`, `none` and nothing at all: as written -- the
+ *    delegator is the copy itself.
+ *
+ * Returns: (transfer full) (nullable): what was contained, for the
+ *   report, or %NULL when nothing was
+ */
+static gchar *
+rehearsal_review(ClawtMcpTools *self,
+                 const gchar   *agent_id,
+                 const gchar   *target,
+                 JsonObject    *rewritten)
+{
+    const gchar *spec = argument_string(rewritten, "review");
+    const gchar *named = spec;
+    g_autofree gchar *why = NULL;
+    g_autofree gchar *copy = NULL;
+
+    if (spec == NULL || *spec == '\0' || g_strcmp0(spec, "none") == 0 ||
+        g_strcmp0(spec, "delegator") == 0)
+        return NULL;
+
+    if (g_strcmp0(spec, "operator") == 0 || g_strcmp0(spec, "user") == 0) {
+        json_object_set_string_member(rewritten, "review", "none");
+        return g_strdup("its review by the operator is contained");
+    }
+
+    if (g_strcmp0(spec, "lead") == 0) {
+        ClawtConfig *fleet = (self->agents != NULL)
+            ? clawt_agent_manager_get_config(self->agents) : NULL;
+
+        named = (fleet != NULL && target != NULL)
+            ? clawt_incident_resolve_recipient(fleet, target,
+                                               CLAWT_INCIDENT_TO_LEAD, NULL)
+            : NULL;
+
+        /* No lead, or the assignee is its own: no review, as live. */
+        if (named == NULL || g_strcmp0(named, target) == 0) {
+            json_object_set_string_member(rewritten, "review", "none");
+            return NULL;
+        }
+    }
+
+    if (self->rehearsal.resolve != NULL)
+        copy = self->rehearsal.resolve(agent_id, named, &why,
+                                       self->rehearsal_data);
+
+    if (copy != NULL) {
+        json_object_set_string_member(rewritten, "review", copy);
+        return NULL;
+    }
+
+    json_object_set_string_member(rewritten, "review", "none");
+    return g_strdup_printf("its review by %s is contained (%s)", named,
+                           why != NULL ? why : "outside the rehearsal");
+}
+
+/*
  * A rehearsal's judgement of one call, after the action rules (VENTURE
  * #148, docs/rehearsals.org).
  *
@@ -3838,6 +3951,33 @@ rehearsal_intercept(ClawtMcpTools    *self,
             return make_response(request_id, refusal, TRUE);
         }
 
+        /*
+         * Nor a room with one in it (security review of #148): a live
+         * room would hand the copy live conversation, and its own
+         * history would be the rehearsal's to clear away.
+         */
+        if (g_strcmp0(tool, "clawtilla_create_room") == 0) {
+            const gchar *members = argument_string(arguments, "members");
+            g_auto(GStrv) parts = (members != NULL)
+                ? g_strsplit(members, ",", -1) : NULL;
+            guint i;
+
+            for (i = 0; parts != NULL && parts[i] != NULL; i++) {
+                const gchar *member = g_strstrip(parts[i]);
+
+                if (*member != '\0' &&
+                    self->rehearsal.of_agent(member,
+                                             self->rehearsal_data) != NULL) {
+                    g_autofree gchar *refusal = g_strdup_printf(
+                        "%s is a rehearsal's throwaway copy, not an agent of "
+                        "the fleet; it cannot be in a room outside its "
+                        "rehearsal.", member);
+
+                    return make_response(request_id, refusal, TRUE);
+                }
+            }
+        }
+
         return NULL;
     }
 
@@ -3879,6 +4019,7 @@ rehearsal_intercept(ClawtMcpTools    *self,
         if (copy != NULL) {
             g_autofree gchar *note = g_strdup_printf("%s is reached as %s",
                                                      target, copy);
+            g_autofree gchar *review = NULL;
 
             *rewritten = json_object_new();
             {
@@ -3892,6 +4033,17 @@ rehearsal_intercept(ClawtMcpTools    *self,
                 g_list_free(members);
             }
             json_object_set_string_member(*rewritten, "agent_id", copy);
+
+            /* Its reviewer is reached the same way. */
+            if (g_strcmp0(tool, "clawtilla_delegate") == 0)
+                review = rehearsal_review(self, agent_id, target, *rewritten);
+
+            if (review != NULL) {
+                gchar *both = g_strdup_printf("%s; %s", note, review);
+
+                g_free(note);
+                note = both;
+            }
 
             if (self->rehearsal.record != NULL)
                 self->rehearsal.record(agent_id, room_id, tool,

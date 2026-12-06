@@ -759,6 +759,11 @@ void clawt_task_set_review_round(ClawtTask *self, guint round);
  * work: `lead` or `delegator` landing on the assignee means no review,
  * and naming the assignee outright is an error, as is an unknown id.
  *
+ * A rehearsal's copy (VENTURE #148) and the live fleet never review
+ * each other's work: a copy named for work outside its rehearsal is
+ * refused, and a copy's work is reviewed by nobody when the reviewer
+ * would be the operator or anybody outside its rehearsal.
+ *
  * Returns: (transfer full) (nullable): the reviewer, or %NULL (with
  *   @error set only when @spec was refused)
  */

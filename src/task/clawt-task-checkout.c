@@ -113,6 +113,22 @@ clawt_task_checkout_create(
 	gchar             **out_base,
 	GError            **error
 ){
+	return clawt_task_checkout_create_full(repository, base, destination,
+	                                       branch, mode, TRUE, out_base,
+	                                       error);
+}
+
+gboolean
+clawt_task_checkout_create_full(
+	const gchar        *repository,
+	const gchar        *base,
+	const gchar        *destination,
+	const gchar        *branch,
+	ClawtCheckoutMode   mode,
+	gboolean            share_objects,
+	gchar             **out_base,
+	GError            **error
+){
 	g_autofree gchar *commit = NULL;
 	g_autofree gchar *top = NULL;
 	g_autofree gchar *parent = NULL;
@@ -166,13 +182,24 @@ clawt_task_checkout_create(
 
 	case CLAWT_CHECKOUT_CLONE: {
 		/*
-		 * A self-contained repository: --local hard-links the objects,
-		 * --no-hardlinks is not wanted (the source is read-only to us
-		 * anyway), and the new branch is made in the clone, from the
-		 * pinned commit, not from whatever the clone checked out.
+		 * A self-contained repository, and the new branch made in the
+		 * clone, from the pinned commit, not from whatever the clone
+		 * checked out.  --local hard-links the objects, which costs
+		 * nothing when the assignee could write the repository anyway;
+		 * for one that must not (a rehearsal's copy, whose box can
+		 * write its clone), --no-hardlinks copies them, so a rewrite in
+		 * place cannot reach the live repository.
 		 */
 		const gchar *clone[] = { "clone", "--quiet", "--local",
-		                         "--no-checkout", top, destination, NULL };
+		                         "--no-checkout", top, destination, NULL,
+		                         NULL };
+
+		if (!share_objects) {
+			clone[3] = "--no-hardlinks";
+			clone[4] = "--no-checkout";
+			clone[5] = top;
+			clone[6] = destination;
+		}
 		const gchar *checkout[] = { "checkout", "--quiet", "-b", branch,
 		                            commit, NULL };
 
@@ -576,8 +603,11 @@ clawt_task_checkout_open(
 	branch = clawt_task_checkout_branch_for(clawt_task_get_id(task));
 	destination = g_build_filename(root, short_id, NULL);
 
-	if (!clawt_task_checkout_create(expanded, base, destination, branch,
-	                                mode, &commit, error))
+	/* A rehearsal's copy shares no file with the live repository. */
+	if (!clawt_task_checkout_create_full(
+	        expanded, base, destination, branch, mode,
+	        clawt_agent_config_get_rehearsal_id(assignee) == NULL, &commit,
+	        error))
 		return FALSE;
 
 	guest = guest_path_for(assignee, short_id);

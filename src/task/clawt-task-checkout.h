@@ -71,6 +71,34 @@ gboolean clawt_task_checkout_create(const gchar        *repository,
                                     GError            **error);
 
 /**
+ * clawt_task_checkout_create_full:
+ * @repository: a host path inside the repository to check out
+ * @base: (nullable): the ref to start from; %NULL for the repository's
+ *   `HEAD`
+ * @destination: where the checkout goes; must not exist yet
+ * @branch: the branch to make
+ * @mode: %CLAWT_CHECKOUT_WORKTREE or %CLAWT_CHECKOUT_CLONE
+ * @share_objects: for a clone, whether it may hard-link the repository's
+ *   objects; %FALSE copies them, so nothing written in the clone can
+ *   reach the repository (a rehearsal's copy, VENTURE #148)
+ * @out_base: (out) (transfer full) (optional): the commit @base named
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_task_checkout_create(), saying whether a clone shares the
+ * repository's object files.
+ *
+ * Returns: %TRUE when the checkout exists on @branch
+ */
+gboolean clawt_task_checkout_create_full(const gchar        *repository,
+                                         const gchar        *base,
+                                         const gchar        *destination,
+                                         const gchar        *branch,
+                                         ClawtCheckoutMode   mode,
+                                         gboolean            share_objects,
+                                         gchar             **out_base,
+                                         GError            **error);
+
+/**
  * clawt_task_checkout_remove:
  * @repository: the repository it was made from
  * @root: the directory @destination must be inside (the workspace's

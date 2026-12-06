@@ -170,6 +170,17 @@ gchar *clawt_mcp_relay_build_refusal(const gchar *line,
                                      const gchar *message);
 
 /**
+ * CLAWT_MCP_RELAY_STUB_MARK:
+ *
+ * The key a rehearsal's stub carries in its result's `_meta`, set to
+ * true (security review of VENTURE #148).  Only the relay sets it: a
+ * rehearsal's relay removes it from every answer the server sends, so a
+ * server cannot make a real answer read as a stub, and the daemon tells
+ * a stub from a call that ran by this key and not by the answer's text.
+ */
+#define CLAWT_MCP_RELAY_STUB_MARK "clawtilla/rehearsal-stub"
+
+/**
  * clawt_mcp_relay_build_stub:
  * @line: a `tools/call` request
  * @tool: the tool it calls, as the server names it
@@ -179,7 +190,8 @@ gchar *clawt_mcp_relay_build_refusal(const gchar *line,
  * A rehearsal's answer to a call it does not make (VENTURE #148): a
  * successful `tools/call` result whose text is the call as it would have
  * been sent, marked `"rehearsal": true`, and a sentence telling the
- * model to carry on as if it had succeeded.
+ * model to carry on as if it had succeeded.  Its `_meta` carries
+ * %CLAWT_MCP_RELAY_STUB_MARK.
  *
  * Returns: (transfer full) (nullable): the response, or %NULL for a
  *   notification, which takes none

@@ -1543,6 +1543,17 @@ clawt_task_set_review_round(ClawtTask *self, guint round)
     self->review_round = round;
 }
 
+/* The rehearsal @agent_id is a copy in, or %NULL for anybody else. */
+static const gchar *
+rehearsal_of(ClawtConfig *config, const gchar *agent_id)
+{
+    ClawtAgentConfig *agent = (config != NULL && agent_id != NULL)
+        ? clawt_config_get_agent(config, agent_id) : NULL;
+
+    return (agent != NULL) ? clawt_agent_config_get_rehearsal_id(agent)
+                           : NULL;
+}
+
 gchar *
 clawt_task_resolve_reviewer(ClawtConfig  *config,
                             const gchar  *spec,
@@ -1551,12 +1562,18 @@ clawt_task_resolve_reviewer(ClawtConfig  *config,
                             GError      **error)
 {
     const gchar *who = NULL;
+    const gchar *ours = rehearsal_of(config, assignee);
 
     if (spec == NULL || *spec == '\0' || g_strcmp0(spec, "none") == 0)
         return NULL;
 
+    /*
+     * A rehearsal's copy is reviewed inside its rehearsal or not at all
+     * (security review of #148): the operator's decision and a live
+     * reviewer's notice would each carry its result out of it.
+     */
     if (g_strcmp0(spec, "operator") == 0 || g_strcmp0(spec, "user") == 0)
-        return g_strdup("user");
+        return (ours == NULL) ? g_strdup("user") : NULL;
 
     if (g_strcmp0(spec, "delegator") == 0) {
         who = origin;
@@ -1574,6 +1591,23 @@ clawt_task_resolve_reviewer(ClawtConfig  *config,
         }
 
         who = spec;
+    }
+
+    /*
+     * Never across a rehearsal's edge.  A copy named outright for live
+     * work is refused, as a delegation to one is; one reached by
+     * `lead` or `delegator` cannot be (a copy has no live work), and
+     * so is the live reviewer of a copy's work -- contained, no review.
+     */
+    if (who != NULL && g_strcmp0(rehearsal_of(config, who), ours) != 0) {
+        if (rehearsal_of(config, who) != NULL && g_strcmp0(who, spec) == 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                        "%s is a rehearsal's throwaway copy; it reviews "
+                        "nothing from outside its rehearsal", who);
+            return NULL;
+        }
+
+        return NULL;
     }
 
     /*

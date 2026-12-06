@@ -44,6 +44,16 @@ struct _ClawtSandbox {
     GPtrArray        *symlinks;
 
     /*
+     * Binds of one path at another (bwrap only): parallel arrays, the
+     * host source, where it appears inside, and whether it is writable.
+     * A rehearsal copy's private login is bound where the CLI looks for
+     * its login (security review of VENTURE #148).
+     */
+    GPtrArray        *bind_sources;
+    GPtrArray        *bind_dests;
+    GArray           *bind_writable;
+
+    /*
      * ClawtSandboxMutation flags, always 0 outside
      * tests/test-sandbox-probe.c: see clawt-sandbox-private.h.
      */
@@ -180,6 +190,26 @@ clawt_sandbox_add_mount_path(ClawtSandbox *self, const gchar *path,
 
     g_ptr_array_add(self->mount_paths, sandbox_normalize(self, path));
     g_array_append_val(self->mount_writable, writable);
+}
+
+void
+clawt_sandbox_add_bind(ClawtSandbox *self,
+                       const gchar  *source,
+                       const gchar  *dest,
+                       gboolean      writable)
+{
+    g_return_if_fail(CLAWT_IS_SANDBOX(self));
+    g_return_if_fail(source != NULL && dest != NULL);
+
+    /*
+     * The source is the daemon's own path, normalised like every other;
+     * the destination is kept as written, because it is where a program
+     * inside looks -- $HOME/.claude, not wherever a symlink on the host
+     * points it.
+     */
+    g_ptr_array_add(self->bind_sources, sandbox_normalize(self, source));
+    g_ptr_array_add(self->bind_dests, g_strdup(dest));
+    g_array_append_val(self->bind_writable, writable);
 }
 
 void
@@ -1116,6 +1146,21 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
     }
 
     /*
+     * Each path bound somewhere else, before the mounts: a mount of a
+     * path beneath one of these (the CLI's own program, installed under
+     * its login directory) is then bound over it rather than hidden by
+     * it.
+     */
+    for (i = 0; i < self->bind_sources->len; i++) {
+        gboolean writable = g_array_index(self->bind_writable, gboolean, i);
+
+        g_ptr_array_add(out, g_strdup(writable ? "--bind" : "--ro-bind"));
+        g_ptr_array_add(out, g_strdup(g_ptr_array_index(self->bind_sources,
+                                                        i)));
+        g_ptr_array_add(out, g_strdup(g_ptr_array_index(self->bind_dests, i)));
+    }
+
+    /*
      * And the mounts, which used to be bound nowhere.
      *
      * clawt_sandbox_path_is_allowed() honours a mount in every mode --
@@ -1375,6 +1420,9 @@ clawt_sandbox_finalize(GObject *object)
     g_clear_pointer(&self->deny_paths, g_ptr_array_unref);
     g_clear_pointer(&self->private_home, g_free);
     g_clear_pointer(&self->symlinks, g_ptr_array_unref);
+    g_clear_pointer(&self->bind_sources, g_ptr_array_unref);
+    g_clear_pointer(&self->bind_dests, g_ptr_array_unref);
+    g_clear_pointer(&self->bind_writable, g_array_unref);
 
     G_OBJECT_CLASS(clawt_sandbox_parent_class)->finalize(object);
 }
@@ -1393,6 +1441,9 @@ clawt_sandbox_init(ClawtSandbox *self)
     self->mount_writable = g_array_new(FALSE, FALSE, sizeof(gboolean));
     self->deny_paths = g_ptr_array_new_with_free_func(g_free);
     self->symlinks = g_ptr_array_new_with_free_func(g_free);
+    self->bind_sources = g_ptr_array_new_with_free_func(g_free);
+    self->bind_dests = g_ptr_array_new_with_free_func(g_free);
+    self->bind_writable = g_array_new(FALSE, FALSE, sizeof(gboolean));
     self->allow_network = TRUE;
     self->allow_sudo = FALSE;
 }

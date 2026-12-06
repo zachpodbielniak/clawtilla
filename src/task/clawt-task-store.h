@@ -516,6 +516,37 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtVentureRef, clawt_venture_ref_free)
 void clawt_task_store_set_mirror(ClawtTaskStore *self, gboolean mirror);
 
 /**
+ * ClawtTaskStoreMirrorSkipFunc:
+ * @task_id: the task a row would be queued for
+ * @user_data: what was given with the function
+ *
+ * Whether a task stays out of the VENTURE mirror whatever its accounts
+ * say: a rehearsal's work (VENTURE #148), which no ticket may show.
+ *
+ * Returns: %TRUE to queue nothing for @task_id
+ */
+typedef gboolean (*ClawtTaskStoreMirrorSkipFunc)(const gchar *task_id,
+                                                 gpointer     user_data);
+
+/**
+ * clawt_task_store_set_mirror_skip_func:
+ * @self: a #ClawtTaskStore
+ * @func: (nullable) (scope notified) (closure user_data): asked before
+ *   every outbox row, or %NULL to queue for every task
+ * @user_data: passed to @func
+ * @destroy: (nullable): frees @user_data when @func is replaced
+ *
+ * The tasks the mirror never hears of.  Asked when a row would be
+ * queued, in the save or note's own transaction, so a task it skips
+ * never has a row -- not one dropped later when the copy that would
+ * have told the mirror what it was is gone.
+ */
+void clawt_task_store_set_mirror_skip_func(ClawtTaskStore               *self,
+                                           ClawtTaskStoreMirrorSkipFunc  func,
+                                           gpointer                      user_data,
+                                           GDestroyNotify                destroy);
+
+/**
  * clawt_task_store_get_mirror:
  * @self: a #ClawtTaskStore
  *

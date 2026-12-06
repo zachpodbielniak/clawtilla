@@ -2332,6 +2332,14 @@ clawt_daemon_tasks_review_requested(
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
+	/*
+	 * Never across a rehearsal's edge, whichever door set the reviewer
+	 * -- a project's rule, the escalation after too many rounds
+	 * (security review of #148).  Read after, since it can change it.
+	 */
+	if (clawt_daemon_rehearsal_contain_review(self, task))
+		return;
+
 	reviewer = clawt_task_get_reviewer(task);
 
 	if (reviewer == NULL)

@@ -395,9 +395,49 @@ clawt_mcp_relay_build_stub(const gchar *line,
     json_array_add_object_element(contents, content);
     json_object_set_array_member(result, "content", contents);
     json_object_set_boolean_member(result, "isError", FALSE);
+    {
+        JsonObject *meta = json_object_new();
+
+        /* What the daemon reads: see CLAWT_MCP_RELAY_STUB_MARK. */
+        json_object_set_boolean_member(meta, CLAWT_MCP_RELAY_STUB_MARK, TRUE);
+        json_object_set_object_member(result, "_meta", meta);
+    }
     json_object_set_object_member(reply, "result", result);
 
     return render(reply);
+}
+
+/*
+ * @line with CLAWT_MCP_RELAY_STUB_MARK taken out of its result's
+ * `_meta`, or %NULL when it has none: a server's answer never carries
+ * the relay's own mark on to the daemon.
+ */
+static gchar *
+strip_stub_mark(const gchar *line)
+{
+    g_autoptr(JsonObject) object = NULL;
+    JsonObject *result;
+    JsonObject *meta;
+
+    parse_object(line, &object, NULL);
+
+    if (object == NULL || !json_object_has_member(object, "result") ||
+        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "result")))
+        return NULL;
+
+    result = json_object_get_object_member(object, "result");
+
+    if (!json_object_has_member(result, "_meta") ||
+        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(result, "_meta")))
+        return NULL;
+
+    meta = json_object_get_object_member(result, "_meta");
+
+    if (!json_object_has_member(meta, CLAWT_MCP_RELAY_STUB_MARK))
+        return NULL;
+
+    json_object_remove_member(meta, CLAWT_MCP_RELAY_STUB_MARK);
+    return render(object);
 }
 
 gboolean
@@ -706,12 +746,25 @@ clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
     g_autofree gchar *budgeted = NULL;
     g_autofree gchar *app_read = NULL;
     g_autofree gchar *directory_next = NULL;
+    g_autofree gchar *unmarked = NULL;
     const gchar *effective = line;
 
     *to_client = NULL;
     *to_server = NULL;
 
     g_return_if_fail(policy != NULL);
+
+    /*
+     * A rehearsal's relay: the stub mark is the relay's alone, so a
+     * server's answer that carries it loses it here, before anything
+     * else reads the line.
+     */
+    if (policy->rehearsal_id != NULL) {
+        unmarked = strip_stub_mark(effective);
+
+        if (unmarked != NULL)
+            effective = unmarked;
+    }
 
     /*
      * Apps first: a view is handed the whole result, before any budget

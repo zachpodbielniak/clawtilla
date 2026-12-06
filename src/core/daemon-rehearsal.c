@@ -37,6 +37,7 @@
 
 #include "clawtilla.h"
 
+#include <math.h>
 #include <string.h>
 #include <sqlite3.h>
 #include <glib/gstdio.h>
@@ -53,6 +54,14 @@
 #define REHEARSAL_DIFF_MAX    (256 * 1024)
 #define REHEARSAL_FILES_MAX   (400)
 
+/*
+ * The connector relays one copy keeps running for one connector, at
+ * most.  Each CLI process the copy runs is a session of its own (a turn
+ * can be a new process), so the oldest idle relay is stopped to make
+ * room for a new session rather than the new one refused.
+ */
+#define REHEARSAL_RELAYS_PER_CONNECTOR (4)
+
 /* How often old reports are pruned, after the sweep at start. */
 #define REHEARSAL_PRUNE_SECONDS (3600)
 
@@ -65,6 +74,7 @@ typedef struct {
 	gchar      *live_workspace;
 	gchar      *computer;    /* host or container */
 	GHashTable *manifest;    /* relative path -> "size:mtime" at clone */
+	GStrv       logins;      /* the live CLI login it was given a copy of */
 } Copy;
 
 static void
@@ -76,6 +86,7 @@ copy_free(Copy *copy)
 	g_free(copy->live_workspace);
 	g_free(copy->computer);
 	g_clear_pointer(&copy->manifest, g_hash_table_unref);
+	g_strfreev(copy->logins);
 	g_free(copy);
 }
 
@@ -113,6 +124,7 @@ typedef struct {
 	GCancellable      *cancellable;
 	GPtrArray         *waiting;      /* PipeWait */
 	gboolean           reading;
+	gint64             used_at;      /* monotonic, its last request */
 } Pipe;
 
 static void
@@ -875,6 +887,175 @@ provider_hosts(ClawtAgentConfig *config)
 	return g_strv_builder_end(hosts);
 }
 
+/* ── A copy's own CLI login (security review of #148) ─────────────── */
+
+/* The most a copy's login may take on disk, all files together. */
+#define REHEARSAL_LOGIN_MAX (64 * 1024 * 1024)
+
+/* How deep a login is copied: a symlink loop ends here. */
+#define REHEARSAL_LOGIN_DEPTH (12)
+
+/*
+ * What a login directory holds that is the CLI's history, not its
+ * login: the session transcripts of every live agent, their todos,
+ * shell snapshots and caches.  Left out of a copy's login, which starts
+ * with none -- and `local`, where a CLI may be installed, which is the
+ * program and is bound into the box as one (read-only) on its own.
+ */
+static const gchar *const LOGIN_LEFT_OUT[] = {
+	"projects", "file-history", "debug", "shell-snapshots", "todos",
+	"statsig", "telemetry", "paste-cache", "session-env", "sessions",
+	"history.jsonl", "cache", "backups", "plans", "state",
+	"stats-cache.json", "ide", "local", "logs",
+	NULL
+};
+
+/*
+ * A Claude Code account file with every MCP server taken out: the live
+ * user's own (`mcpServers`) and each project's.  A copy reaches only
+ * what its rehearsal gives it, and a server named here would run in its
+ * box on the live user's say-so.  Unreadable: an empty object.
+ */
+static gchar *
+login_json_without_servers(const gchar *text, gsize length)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(JsonGenerator) generator = json_generator_new();
+	JsonObject *root;
+
+	if (!json_parser_load_from_data(parser, text, (gssize)length, NULL) ||
+	    !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
+		return g_strdup("{}\n");
+
+	root = json_node_get_object(json_parser_get_root(parser));
+	if (json_object_has_member(root, "mcpServers"))
+		json_object_remove_member(root, "mcpServers");
+
+	if (json_object_has_member(root, "projects") &&
+	    JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "projects"))) {
+		JsonObject *projects = json_object_get_object_member(root,
+		                                                     "projects");
+		g_autoptr(GList) names = json_object_get_members(projects);
+		GList *l;
+
+		for (l = names; l != NULL; l = l->next) {
+			JsonNode *one = json_object_get_member(projects, l->data);
+
+			if (JSON_NODE_HOLDS_OBJECT(one) &&
+			    json_object_has_member(json_node_get_object(one),
+			                           "mcpServers"))
+				json_object_remove_member(json_node_get_object(one),
+				                          "mcpServers");
+		}
+	}
+
+	json_generator_set_root(generator, json_parser_get_root(parser));
+	return json_generator_to_data(generator, NULL);
+}
+
+/*
+ * @from copied to @to, 0600 files in 0700 directories, symlinks
+ * followed.  Returns FALSE only when nothing could be made at all.
+ */
+static gboolean
+login_copy(const gchar *from, const gchar *to, guint depth, gsize *budget,
+           gboolean *clipped)
+{
+	if (depth > REHEARSAL_LOGIN_DEPTH)
+		return FALSE;
+
+	if (g_file_test(from, G_FILE_TEST_IS_DIR)) {
+		g_autoptr(GDir) dir = g_dir_open(from, 0, NULL);
+		const gchar *name;
+
+		if (dir == NULL || g_mkdir_with_parents(to, 0700) != 0)
+			return FALSE;
+
+		while ((name = g_dir_read_name(dir)) != NULL) {
+			g_autofree gchar *a = NULL;
+			g_autofree gchar *b = NULL;
+
+			if (depth == 0 && g_strv_contains(LOGIN_LEFT_OUT, name))
+				continue;
+
+			a = g_build_filename(from, name, NULL);
+			b = g_build_filename(to, name, NULL);
+			login_copy(a, b, depth + 1, budget, clipped);
+		}
+
+		return TRUE;
+	}
+
+	if (g_file_test(from, G_FILE_TEST_IS_REGULAR)) {
+		g_autofree gchar *text = NULL;
+		g_autofree gchar *base = g_path_get_basename(from);
+		gsize length = 0;
+
+		if (!g_file_get_contents(from, &text, &length, NULL))
+			return FALSE;
+
+		if (length > *budget) {
+			*clipped = TRUE;
+			return FALSE;
+		}
+		*budget -= length;
+
+		if (g_strcmp0(base, ".claude.json") == 0) {
+			g_autofree gchar *clean = login_json_without_servers(text,
+			                                                     length);
+
+			return g_file_set_contents_full(to, clean, -1,
+			                                G_FILE_SET_CONTENTS_CONSISTENT,
+			                                0600, NULL);
+		}
+
+		return g_file_set_contents_full(to, text, (gssize)length,
+		                                G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+		                                NULL);
+	}
+
+	/* A socket, a device, a dangling link: not a login's. */
+	return FALSE;
+}
+
+/*
+ * The copy's own CLI login, seeded from the live one into its state
+ * directory, for its box to bind where the CLI looks
+ * (clawt_agent_confine_private_login_path()).  The credential comes
+ * with it, so the copy can sign in; what the copy writes there -- a
+ * refreshed token, a hook, a server -- stays there and goes with it.
+ */
+static void
+copy_login(Rehearsal *r, Copy *copy, ClawtAgentConfig *live_config,
+           const gchar *copy_state)
+{
+	gsize budget = REHEARSAL_LOGIN_MAX;
+	gboolean clipped = FALSE;
+	guint i;
+
+	copy->logins = clawt_agent_confine_login_paths(live_config);
+
+	for (i = 0; copy->logins != NULL && copy->logins[i] != NULL; i++) {
+		g_autofree gchar *mine = clawt_agent_confine_private_login_path(
+			copy_state, copy->logins[i]);
+		g_autofree gchar *parent = g_path_get_dirname(mine);
+
+		if (!g_file_test(copy->logins[i], G_FILE_TEST_EXISTS))
+			continue;
+
+		if (g_mkdir_with_parents(parent, 0700) != 0 ||
+		    !login_copy(copy->logins[i], mine, 0, &budget, &clipped))
+			g_ptr_array_add(r->notes, g_strdup_printf(
+				"%s's login %s could not be copied for its copy, which "
+				"starts without it", copy->live, copy->logins[i]));
+	}
+
+	if (clipped)
+		g_ptr_array_add(r->notes, g_strdup_printf(
+			"%s's login is larger than a copy's may be; its copy has the "
+			"files that fit", copy->live));
+}
+
 static void copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy);
 
 /*
@@ -932,6 +1113,10 @@ copy_make(ClawtDaemon  *self,
 	if (copy_state != NULL && clawt_ensure_dir(copy_state, 0700, NULL) &&
 	    live_state != NULL)
 		copy_memories(r, live_state, copy_state);
+
+	/* And its own login, never the live one (security review of #148). */
+	if (copy_state != NULL)
+		copy_login(r, copy, live_config, copy_state);
 
 	if (g_strcmp0(copy->computer, "container") == 0)
 		g_ptr_array_add(r->notes, g_strdup_printf(
@@ -1107,9 +1292,103 @@ hook_record(const gchar               *agent_id,
 
 /* ── Finishing ────────────────────────────────────────────────────── */
 
-/* Each task a copy was given, with what it concluded. */
+/* ── Secrets kept out of the report (security review of #148) ─────── */
+
+/* Every string of 16 bytes or more in @node: a token's shape. */
+static void
+secrets_walk(JsonNode *node, GPtrArray *out)
+{
+	if (node == NULL)
+		return;
+
+	if (JSON_NODE_HOLDS_OBJECT(node)) {
+		JsonObject *object = json_node_get_object(node);
+		g_autoptr(GList) members = json_object_get_members(object);
+		GList *l;
+
+		for (l = members; l != NULL; l = l->next)
+			secrets_walk(json_object_get_member(object, l->data), out);
+	} else if (JSON_NODE_HOLDS_ARRAY(node)) {
+		JsonArray *array = json_node_get_array(node);
+		guint i;
+
+		for (i = 0; i < json_array_get_length(array); i++)
+			secrets_walk(json_array_get_element(array, i), out);
+	} else if (JSON_NODE_HOLDS_VALUE(node) &&
+	           json_node_get_value_type(node) == G_TYPE_STRING &&
+	           strlen(json_node_get_string(node)) >= 16) {
+		g_ptr_array_add(out, g_strdup(json_node_get_string(node)));
+	}
+}
+
+/*
+ * The live credentials a copy's box could read: every token in the
+ * credential file of each login it was given a copy of.  Read when the
+ * report is written, so a token refreshed since the clone is the one
+ * looked for.
+ */
+static GPtrArray *
+rehearsal_secrets(Rehearsal *r)
+{
+	GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+	guint i;
+
+	for (i = 0; i < r->copies->len; i++) {
+		Copy *copy = g_ptr_array_index(r->copies, i);
+		guint j;
+
+		for (j = 0; copy->logins != NULL && copy->logins[j] != NULL; j++) {
+			g_autofree gchar *base = g_path_get_basename(copy->logins[j]);
+			g_autofree gchar *file = g_file_test(copy->logins[j],
+			                                     G_FILE_TEST_IS_DIR)
+				? g_build_filename(copy->logins[j], ".credentials.json",
+				                   NULL)
+				: (g_str_has_suffix(base, ".json") &&
+				   strstr(base, "credentials") != NULL)
+					? g_strdup(copy->logins[j]) : NULL;
+			g_autoptr(JsonParser) parser = json_parser_new();
+
+			if (file != NULL &&
+			    json_parser_load_from_file(parser, file, NULL))
+				secrets_walk(json_parser_get_root(parser), out);
+		}
+	}
+
+	return out;
+}
+
+/*
+ * @text with every one of @secrets taken out, and then whatever
+ * clawt_redact_secrets() recognises by shape: a copy can read its
+ * login's credential, and anything it writes into a file, a message or
+ * a result would otherwise be in the report every client shows.
+ */
+static gchar *
+redact(const gchar *text, GPtrArray *secrets)
+{
+	g_autofree gchar *work = g_strdup(text);
+	guint i;
+
+	if (text == NULL)
+		return NULL;
+
+	for (i = 0; secrets != NULL && i < secrets->len; i++) {
+		const gchar *secret = g_ptr_array_index(secrets, i);
+
+		if (strstr(work, secret) != NULL) {
+			g_auto(GStrv) parts = g_strsplit(work, secret, -1);
+
+			g_free(work);
+			work = g_strjoinv("[REDACTED]", parts);
+		}
+	}
+
+	return clawt_redact_secrets(work);
+}
+
+/* Each task a copy was given, with what it concluded, redacted. */
 static JsonArray *
-collect_conclusions(ClawtDaemon *self, Rehearsal *r)
+collect_conclusions(ClawtDaemon *self, Rehearsal *r, GPtrArray *secrets)
 {
 	JsonArray *out = json_array_new();
 	guint i;
@@ -1132,12 +1411,18 @@ collect_conclusions(ClawtDaemon *self, Rehearsal *r)
 				                              clawt_task_get_parent_id(task));
 			json_object_set_string_member(one, "state", clawt_enum_to_nick(
 				CLAWT_TYPE_TASK_STATE, clawt_task_get_state(task)));
-			if (clawt_task_get_prompt(task) != NULL)
-				json_object_set_string_member(one, "prompt",
-				                              clawt_task_get_prompt(task));
-			if (clawt_task_get_result(task) != NULL)
-				json_object_set_string_member(one, "result",
-				                              clawt_task_get_result(task));
+			if (clawt_task_get_prompt(task) != NULL) {
+				g_autofree gchar *clean = redact(clawt_task_get_prompt(task),
+				                                 secrets);
+
+				json_object_set_string_member(one, "prompt", clean);
+			}
+			if (clawt_task_get_result(task) != NULL) {
+				g_autofree gchar *clean = redact(clawt_task_get_result(task),
+				                                 secrets);
+
+				json_object_set_string_member(one, "result", clean);
+			}
 			json_array_add_object_element(out, one);
 		}
 	}
@@ -1172,10 +1457,11 @@ collect_steps(ClawtDaemon *self, Rehearsal *r)
 /*
  * What changed in each copy's workspace: the files whose size or time
  * moved since the clone, new ones and removed ones, with a diff of each
- * against the live file (read-only, through git diff --no-index).
+ * against the live file (read-only, through git diff --no-index),
+ * redacted before it is clipped to the budget.
  */
 static JsonArray *
-collect_diffs(Rehearsal *r)
+collect_diffs(Rehearsal *r, GPtrArray *secrets)
 {
 	JsonArray *out = json_array_new();
 	gsize budget = REHEARSAL_DIFF_MAX;
@@ -1221,12 +1507,14 @@ collect_diffs(Rehearsal *r)
 					G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
 					"git", "diff", "--no-index", "--no-color", "--",
 					theirs, mine, NULL);
+				g_autofree gchar *raw = NULL;
 				g_autofree gchar *text = NULL;
 
 				if (diff != NULL &&
-				    g_subprocess_communicate_utf8(diff, NULL, NULL, &text,
+				    g_subprocess_communicate_utf8(diff, NULL, NULL, &raw,
 				                                  NULL, NULL) &&
-				    text != NULL) {
+				    raw != NULL) {
+					text = redact(raw, secrets);
 					if (strlen(text) > budget)
 						text[budget] = '\0';
 					budget -= strlen(text);
@@ -1263,11 +1551,37 @@ collect_diffs(Rehearsal *r)
 }
 
 /*
+ * Whether @room is the rehearsal's own: nobody in it is a live agent.
+ * Its copies, the rehearsal's sender, the operator -- a room of only
+ * those exists because of the rehearsal and goes with it.  A room with
+ * a live agent in it is the fleet's (security review of #148).
+ */
+static gboolean
+room_is_rehearsals(ClawtDaemon *self, ClawtRoom *room)
+{
+	GPtrArray *members = clawt_room_get_members(room);
+	guint i;
+
+	for (i = 0; members != NULL && i < members->len; i++) {
+		const gchar *member = g_ptr_array_index(members, i);
+
+		if (clawt_config_get_agent(self->config, member) != NULL &&
+		    clawt_daemon_rehearsal_of(self, member) == NULL)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
  * A transcript per room a copy was in, into the rehearsal's directory,
- * and the rooms taken out of the fleet's list.
+ * redacted.  The rehearsal's own rooms are then taken out of the
+ * fleet's list, their transcripts with them.  A live room a copy was in
+ * anyway -- the operator can put one in any room -- keeps its history
+ * and stays; only the copies leave it.
  */
 static JsonArray *
-collect_transcripts(ClawtDaemon *self, Rehearsal *r)
+collect_transcripts(ClawtDaemon *self, Rehearsal *r, GPtrArray *secrets)
 {
 	JsonArray *out = json_array_new();
 	g_autoptr(GPtrArray) rooms = NULL;
@@ -1290,6 +1604,7 @@ collect_transcripts(ClawtDaemon *self, Rehearsal *r)
 		g_autofree gchar *to = NULL;
 		g_autofree gchar *text = NULL;
 		gboolean mine = FALSE;
+		gboolean own;
 		guint j;
 
 		for (j = 0; j < r->copies->len && !mine; j++)
@@ -1299,20 +1614,34 @@ collect_transcripts(ClawtDaemon *self, Rehearsal *r)
 		if (!mine)
 			continue;
 
+		own = room_is_rehearsals(self, room);
 		name = g_strdup_printf("%s.ndjson", room_id);
 		g_strdelimit(name, "/\\", '_');
 		from = g_build_filename(from_dir, name, NULL);
 		to = g_build_filename(into, name, NULL);
 
 		if (g_file_get_contents(from, &text, NULL, NULL)) {
-			g_file_set_contents_full(to, text, -1,
+			g_autofree gchar *clean = redact(text, secrets);
+
+			g_file_set_contents_full(to, clean, -1,
 			                         G_FILE_SET_CONTENTS_CONSISTENT, 0600,
 			                         NULL);
-			g_unlink(from);
+			if (own)
+				g_unlink(from);
 		}
 
 		json_array_add_string_element(out, name);
-		g_ptr_array_add(gone, g_strdup(room_id));
+
+		if (own) {
+			g_ptr_array_add(gone, g_strdup(room_id));
+		} else {
+			for (j = 0; j < r->copies->len; j++)
+				clawt_room_remove_member(room,
+					((Copy *)g_ptr_array_index(r->copies, j))->copy);
+			g_ptr_array_add(r->notes, g_strdup_printf(
+				"%s has live agents in it: its history stays with the "
+				"fleet, and the report has a copy", room_id));
+		}
 	}
 
 	for (i = 0; i < gone->len; i++)
@@ -1359,6 +1688,7 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 {
 	g_autoptr(JsonNode) report = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) secrets = NULL;
 	g_autofree gchar *path = NULL;
 	JsonArray *conclusions;
 	JsonArray *steps;
@@ -1401,10 +1731,11 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 		r->save_source = 0;
 	}
 
-	conclusions = collect_conclusions(self, r);
+	secrets = rehearsal_secrets(r);
+	conclusions = collect_conclusions(self, r, secrets);
 	steps = collect_steps(self, r);
-	diffs = collect_diffs(r);
-	transcripts = collect_transcripts(self, r);
+	diffs = collect_diffs(r, secrets);
+	transcripts = collect_transcripts(self, r, secrets);
 
 	report = report_build(r, conclusions, steps, diffs, transcripts);
 	path = g_build_filename(r->dir, REHEARSAL_REPORT, NULL);
@@ -1703,24 +2034,60 @@ new_id(ClawtDaemon *self)
 	}
 }
 
-static gdouble
-spec_double(JsonObject *spec, const gchar *key, gdouble fallback)
+/*
+ * A limit the spec asked for: a number, or a string that is all of one,
+ * finite, above zero and at most @ceiling.  Absent is @fallback.
+ *
+ * Refused rather than mended (security review of #148): g_ascii_strtod()
+ * reads "nan" and "inf", a NaN passes every comparison the clamps below
+ * make, and a budget of NaN is a watchdog that never fires.  A value
+ * that does not parse, or a zero, used to fall back to the fleet's
+ * limit, which hid a typo as a different rehearsal than the one asked
+ * for.
+ */
+static gboolean
+spec_limit(JsonObject   *spec,
+           const gchar  *key,
+           gdouble       fallback,
+           gdouble       ceiling,
+           gdouble      *out,
+           GError      **error)
 {
 	JsonNode *node;
+	gdouble value = 0;
+	gboolean read = FALSE;
+
+	*out = fallback;
 
 	if (spec == NULL || !json_object_has_member(spec, key))
-		return fallback;
+		return TRUE;
 
 	node = json_object_get_member(spec, key);
 	if (JSON_NODE_HOLDS_VALUE(node) &&
 	    (json_node_get_value_type(node) == G_TYPE_DOUBLE ||
-	     json_node_get_value_type(node) == G_TYPE_INT64))
-		return json_node_get_double(node);
-	if (JSON_NODE_HOLDS_VALUE(node) &&
-	    json_node_get_value_type(node) == G_TYPE_STRING)
-		return g_ascii_strtod(json_node_get_string(node), NULL);
+	     json_node_get_value_type(node) == G_TYPE_INT64)) {
+		value = json_node_get_double(node);
+		read = TRUE;
+	} else if (JSON_NODE_HOLDS_VALUE(node) &&
+	           json_node_get_value_type(node) == G_TYPE_STRING) {
+		const gchar *text = json_node_get_string(node);
+		gchar *end = NULL;
 
-	return fallback;
+		value = g_ascii_strtod(text, &end);
+		read = (end != NULL && end != text && *end == '\0');
+	}
+
+	if (!read || !isfinite(value) || value <= 0 || value > ceiling) {
+		g_autofree gchar *said = JSON_NODE_HOLDS_VALUE(node)
+			? json_to_string(node, FALSE) : g_strdup("that");
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s must be a number above zero, not %s", key, said);
+		return FALSE;
+	}
+
+	*out = value;
+	return TRUE;
 }
 
 static Rehearsal *
@@ -1768,8 +2135,21 @@ rehearsal_start(ClawtDaemon  *self,
 	                                       "rehearsal.budget_usd");
 	fleet_turns = clawt_config_get_int(self->config, "rehearsal.max_turns");
 	fleet_agents = clawt_config_get_int(self->config, "rehearsal.max_agents");
-	r->budget_usd = spec_double(spec, "budget_usd", fleet_budget);
-	r->max_turns = (gint64)spec_double(spec, "max_turns", (gdouble)fleet_turns);
+	{
+		gdouble budget = 0;
+		gdouble turns = 0;
+
+		if (!spec_limit(spec, "budget_usd", fleet_budget, G_MAXDOUBLE,
+		                &budget, error) ||
+		    !spec_limit(spec, "max_turns", (gdouble)fleet_turns,
+		                (gdouble)G_MAXINT32, &turns, error)) {
+			rehearsal_free(r);
+			return NULL;
+		}
+
+		r->budget_usd = budget;
+		r->max_turns = (gint64)turns;
+	}
 	r->max_agents = fleet_agents;
 	if (r->budget_usd <= 0 || (fleet_budget > 0 && r->budget_usd > fleet_budget))
 		r->budget_usd = fleet_budget;
@@ -1927,6 +2307,32 @@ pipe_take_wait(Pipe *pipe, const gchar *id)
 	return NULL;
 }
 
+/*
+ * Whether a relay's answer is a stub it made: by the mark only the relay
+ * sets (CLAWT_MCP_RELAY_STUB_MARK), never by the answer's text, which a
+ * real answer can contain.
+ */
+static gboolean
+answer_is_stub(JsonObject *message)
+{
+	JsonObject *result;
+	JsonObject *meta;
+
+	if (!json_object_has_member(message, "result") ||
+	    !JSON_NODE_HOLDS_OBJECT(json_object_get_member(message, "result")))
+		return FALSE;
+
+	result = json_object_get_object_member(message, "result");
+	if (!json_object_has_member(result, "_meta") ||
+	    !JSON_NODE_HOLDS_OBJECT(json_object_get_member(result, "_meta")))
+		return FALSE;
+
+	meta = json_object_get_object_member(result, "_meta");
+
+	return json_object_get_boolean_member_with_default(
+		meta, CLAWT_MCP_RELAY_STUB_MARK, FALSE);
+}
+
 static void
 on_pipe_line(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -1970,11 +2376,11 @@ on_pipe_line(GObject *source, GAsyncResult *result, gpointer data)
 
 			/*
 			 * A tools/call is in the report, as the relay judged it:
-			 * an answer it made itself carries "rehearsal": true.
+			 * an answer it made itself carries its mark, which the
+			 * relay takes off anything the server sends.
 			 */
 			if (wait->tool != NULL) {
-				gboolean stubbed = strstr(line, "\\\"rehearsal\\\": true") != NULL ||
-				                   strstr(line, "\\\"rehearsal\\\":true") != NULL;
+				gboolean stubbed = answer_is_stub(message);
 				g_autofree gchar *full = g_strdup_printf("mcp__clawtilla-%s__%s",
 				                                         pipe->connector,
 				                                         wait->tool);
@@ -2043,17 +2449,65 @@ pipe_for(ClawtDaemon  *self,
 	Pipe *pipe = g_hash_table_lookup(r->pipes, key);
 	guint i;
 
-	if (pipe != NULL)
+	if (pipe != NULL) {
+		pipe->used_at = g_get_monotonic_time();
 		return pipe;
+	}
 
-	socket = clawt_config_get_path_value(self->config, "daemon.socket");
-	argv = clawt_workspace_connector_relay_argv(self->config, connector, copy,
-	                                            socket, FALSE);
+	/*
+	 * A new session: within the cap (security review of #148).  The
+	 * session is the copy's to name, so without one a loop from its
+	 * Bash could start relay after relay, each holding the live
+	 * credential.  The oldest relay with nothing waiting on it goes;
+	 * when every one is busy, the new session is refused.
+	 */
+	{
+		GHashTableIter iter;
+		gpointer value;
+		Pipe *oldest = NULL;
+		guint count = 0;
+
+		g_hash_table_iter_init(&iter, r->pipes);
+		while (g_hash_table_iter_next(&iter, NULL, &value)) {
+			Pipe *other = value;
+
+			if (g_strcmp0(other->copy, copy) != 0 ||
+			    g_strcmp0(other->connector, connector) != 0)
+				continue;
+
+			count++;
+			if (other->waiting->len == 0 &&
+			    (oldest == NULL || other->used_at < oldest->used_at))
+				oldest = other;
+		}
+
+		if (count >= REHEARSAL_RELAYS_PER_CONNECTOR) {
+			if (oldest == NULL) {
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				            "%s already has %u relays for %s, each with a "
+				            "call in flight; try again when one answers",
+				            copy, count, connector);
+				return NULL;
+			}
+
+			g_hash_table_remove(r->pipes, oldest->key);
+		}
+	}
+
 	full = g_ptr_array_new();
-	for (i = 0; argv[i] != NULL; i++)
-		g_ptr_array_add(full, argv[i]);
-	g_ptr_array_add(full, (gpointer)"--rehearsal");
-	g_ptr_array_add(full, r->id);
+	if (self->rehearsal_relay_argv != NULL) {
+		/* A test's stand-in for the relay. */
+		for (i = 0; self->rehearsal_relay_argv[i] != NULL; i++)
+			g_ptr_array_add(full, self->rehearsal_relay_argv[i]);
+	} else {
+		socket = clawt_config_get_path_value(self->config, "daemon.socket");
+		argv = clawt_workspace_connector_relay_argv(self->config, connector,
+		                                            copy, socket, FALSE);
+		for (i = 0; argv[i] != NULL; i++)
+			g_ptr_array_add(full, argv[i]);
+		g_ptr_array_add(full, (gpointer)"--rehearsal");
+		g_ptr_array_add(full, r->id);
+	}
 	g_ptr_array_add(full, NULL);
 
 	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
@@ -2068,6 +2522,7 @@ pipe_for(ClawtDaemon  *self,
 	pipe->waiting = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)pipe_wait_free);
 	pipe->cancellable = g_cancellable_new();
+	pipe->used_at = g_get_monotonic_time();
 	pipe->process = g_subprocess_launcher_spawnv(
 		launcher, (const gchar * const *)full->pdata, error);
 
@@ -2552,6 +3007,35 @@ sweep(ClawtDaemon *self)
 	}
 }
 
+/* Whether @task belongs to a rehearsal: from one, or to or from a copy. */
+static gboolean
+task_is_rehearsal(ClawtDaemon *self, ClawtTask *task)
+{
+	return task != NULL &&
+	       (g_strcmp0(clawt_task_get_origin(task), REHEARSAL_SENDER) == 0 ||
+	        clawt_daemon_rehearsal_of(self,
+	                                  clawt_task_get_origin(task)) != NULL ||
+	        clawt_daemon_rehearsal_of(self,
+	                                  clawt_task_get_assignee(task)) != NULL);
+}
+
+/*
+ * The VENTURE mirror's question (security review of #148): a rehearsal's
+ * task queues nothing.  Neither its copy nor REHEARSAL_SENDER has a
+ * VENTURE account, so the mirror would have filed it as the operator's
+ * service account -- a live ticket for work that never happened.  Asked
+ * while the copies exist, at the save that would queue the row.
+ */
+static gboolean
+hook_mirror_skips(const gchar *task_id, gpointer user_data)
+{
+	ClawtDaemon *self = user_data;
+
+	return self->tasks != NULL &&
+	       task_is_rehearsal(self, clawt_task_manager_get(self->tasks,
+	                                                      task_id));
+}
+
 static void
 stamp_event(ClawtEvent *event, gpointer user_data)
 {
@@ -2583,6 +3067,10 @@ clawt_daemon_rehearsal_setup(ClawtDaemon *self)
 
 	if (self->bus != NULL)
 		clawt_event_bus_set_stamp_func(self->bus, stamp_event, self);
+
+	if (self->task_store != NULL)
+		clawt_task_store_set_mirror_skip_func(self->task_store,
+		                                      hook_mirror_skips, self, NULL);
 
 	if (self->state_dir != NULL) {
 		sweep(self);
@@ -2633,6 +3121,9 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 	if (self->rehearsals == NULL) {
 		if (self->bus != NULL)
 			clawt_event_bus_set_stamp_func(self->bus, NULL, NULL);
+		if (self->task_store != NULL)
+			clawt_task_store_set_mirror_skip_func(self->task_store, NULL,
+			                                      NULL, NULL);
 		return;
 	}
 
@@ -2654,8 +3145,106 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 
 	g_clear_pointer(&self->rehearsals, g_hash_table_unref);
 
+	/* After the endings above, whose saves must still be skipped. */
 	if (self->bus != NULL)
 		clawt_event_bus_set_stamp_func(self->bus, NULL, NULL);
+	if (self->task_store != NULL)
+		clawt_task_store_set_mirror_skip_func(self->task_store, NULL, NULL,
+		                                      NULL);
+}
+
+typedef struct {
+	ClawtDaemon *daemon;
+	gchar       *task_id;
+} ReviewAccept;
+
+/* A contained review, accepted once the signal that asked has returned. */
+static gboolean
+review_accept_idle(gpointer data)
+{
+	ReviewAccept *accept = data;
+	ClawtTask *task = (accept->daemon->tasks != NULL)
+		? clawt_task_manager_get(accept->daemon->tasks, accept->task_id)
+		: NULL;
+
+	if (task != NULL && clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+	    g_strcmp0(clawt_task_get_reviewer(task), REHEARSAL_SENDER) == 0) {
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *said = clawt_daemon_tasks_review(
+			accept->daemon, REHEARSAL_SENDER, accept->task_id, TRUE,
+			"accepted inside the rehearsal: its reviewer was outside it",
+			&error);
+
+		if (said == NULL)
+			g_message("rehearsal: task %s could not be accepted: %s",
+			          accept->task_id,
+			          error != NULL ? error->message : "?");
+	}
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+review_accept_free(gpointer data)
+{
+	ReviewAccept *accept = data;
+
+	g_object_unref(accept->daemon);
+	g_free(accept->task_id);
+	g_free(accept);
+}
+
+gboolean
+clawt_daemon_rehearsal_contain_review(ClawtDaemon *self, ClawtTask *task)
+{
+	const gchar *ours;
+	const gchar *theirs;
+	const gchar *reviewer;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	if (task == NULL || clawt_task_get_reviewer(task) == NULL)
+		return FALSE;
+
+	reviewer = clawt_task_get_reviewer(task);
+	ours = clawt_daemon_rehearsal_of(self, clawt_task_get_assignee(task));
+	theirs = clawt_daemon_rehearsal_of(self, reviewer);
+
+	if (g_strcmp0(ours, theirs) == 0 ||
+	    g_strcmp0(reviewer, REHEARSAL_SENDER) == 0)
+		return FALSE;
+
+	if (ours != NULL) {
+		ReviewAccept *accept = g_new0(ReviewAccept, 1);
+		g_autofree gchar *label = g_strdup_printf(
+			"asked %s to review task %s, outside the rehearsal",
+			g_strcmp0(reviewer, "user") == 0 ? "the operator" : reviewer,
+			clawt_task_get_id(task));
+
+		/*
+		 * A copy's work, a reviewer outside: contained, recorded, and
+		 * accepted by the rehearsal itself so the work still settles.
+		 */
+		clawt_daemon_rehearsal_note_call(self, clawt_task_get_assignee(task),
+		                                 clawt_task_get_room(task), "review",
+		                                 CLAWT_REHEARSAL_CONTAINED, label,
+		                                 NULL);
+		clawt_task_set_reviewer(task, REHEARSAL_SENDER);
+
+		accept->daemon = g_object_ref(self);
+		accept->task_id = g_strdup(clawt_task_get_id(task));
+		attach_on(self, g_idle_source_new(), review_accept_idle, accept,
+		          review_accept_free);
+		return TRUE;
+	}
+
+	/*
+	 * Live work, a copy as its reviewer: refused where it is set, so
+	 * this is a reviewer that outlived its check.  The operator reviews
+	 * it instead, never the copy.
+	 */
+	clawt_task_set_reviewer(task, "user");
+	return FALSE;
 }
 
 gboolean
@@ -2680,10 +3269,38 @@ clawt_daemon_rehearsal_quarantines(ClawtDaemon *self, ClawtEvent *event)
 	                              clawt_event_get_detail(event, "agent")) != NULL)
 		return TRUE;
 
+	/*
+	 * A message (security review of #148): its subject is the room and
+	 * its sender is `from`, so neither test above sees a copy in it.
+	 * From a copy or from the rehearsal itself, into a room a copy is
+	 * in, or about a rehearsal's task: the body is the rehearsal's, and
+	 * no plugin, automation, linked fleet or Grok bot reads it.
+	 */
+	if (clawt_daemon_rehearsal_of(self,
+	                              clawt_event_get_detail(event, "from")) != NULL ||
+	    g_strcmp0(clawt_event_get_detail(event, "from"),
+	              REHEARSAL_SENDER) == 0)
+		return TRUE;
+
+	if (subject != NULL && self->rooms != NULL) {
+		ClawtRoom *room = clawt_room_manager_get(self->rooms, subject);
+		GPtrArray *members = (room != NULL) ? clawt_room_get_members(room)
+		                                    : NULL;
+		guint i;
+
+		for (i = 0; members != NULL && i < members->len; i++)
+			if (clawt_daemon_rehearsal_of(self,
+			                              g_ptr_array_index(members, i)) != NULL)
+				return TRUE;
+	}
+
+	if (self->tasks != NULL && clawt_event_get_detail(event, "task") != NULL &&
+	    task_is_rehearsal(self, clawt_task_manager_get(
+	        self->tasks, clawt_event_get_detail(event, "task"))))
+		return TRUE;
+
 	task = (subject != NULL && self->tasks != NULL)
 		? clawt_task_manager_get(self->tasks, subject) : NULL;
 
-	return task != NULL &&
-	       (clawt_daemon_rehearsal_of(self, clawt_task_get_assignee(task)) != NULL ||
-	        g_strcmp0(clawt_task_get_origin(task), REHEARSAL_SENDER) == 0);
+	return task_is_rehearsal(self, task);
 }
