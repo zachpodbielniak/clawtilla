@@ -390,6 +390,8 @@ add_summary(JsonBuilder *builder, Rehearsal *r)
 /*
  * The whole report.  @final adds what is only read once it is over: the
  * tasks' conclusions, the ledger's steps and each workspace's diff.
+ * The four arrays are taken (transfer full): set_array's extra reference
+ * leaked each of them once per finished rehearsal.
  */
 static JsonNode *
 report_build(Rehearsal *r, JsonArray *conclusions, JsonArray *steps,
@@ -448,7 +450,7 @@ report_build(Rehearsal *r, JsonArray *conclusions, JsonArray *steps,
 #define ADD_ARRAY(name_, array_) \
 	if ((array_) != NULL) { \
 		JsonNode *node_ = json_node_new(JSON_NODE_ARRAY); \
-		json_node_set_array(node_, (array_)); \
+		json_node_take_array(node_, (array_)); \
 		json_builder_set_member_name(builder, (name_)); \
 		json_builder_add_value(builder, node_); \
 	}
