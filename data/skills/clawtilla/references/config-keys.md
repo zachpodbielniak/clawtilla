@@ -460,6 +460,7 @@ see security.md).
 |---|---|---|---|---|
 | `provenance` | section |  |  | The provenance ledger: what `clawtilla why` reads to go from a line of code to the step, turn, task and request that wrote it. |
 | `provenance.keep_days` | integer | `365` |  | Days a ledger row is kept. |
+| `provenance.agent_repos` | list of strings |  |  | Repositories any agent may ask `why` about besides its own tasks' checkouts. |
 
 ## `rehearsal` ([config/rehearsal.md](config/rehearsal.md))
 

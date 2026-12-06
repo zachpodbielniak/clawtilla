@@ -29,8 +29,52 @@ The chain is four records joined:
 - *CLI*: =clawtilla why <file>[:<line>[-<line>]] [--json] [--tree]=.  git runs in the CLI on the file as this machine has it (the fast path for a local repository, and the only one when the daemon is on another machine that cannot see it) and the blame goes to the daemon with ~provenance.why~, which joins it.  With the daemon unreachable it prints what the commit itself says and says that is all.  =--json= is the reply; =--tree= prints every task in the delegation chain, not only who asked directly and the root's request.  With no line, the whole file (at most 2000 lines).
 - *IPC*: ~provenance.why~ and ~provenance.steps~ (docs/ipc-protocol.org, "provenance.*"), the member names every client reads.
 - *Clients*: a *Why?* view on a task's diff in GTK, the web client and the libregnum client: pick a line of the diff, and the chain is shown with each hop linking to its task, the room at that message, and the agent.
-- *Agent tool*: =clawtilla_why= (READ), for a reviewer or an agent chasing a regression.  It withholds the *text* of a request made in a room the asking agent is not a member of, naming the room and the time instead; the agent socket refuses =provenance.*= outright, because an answer quotes requests from any conversation.
+- *Agent tool*: =clawtilla_why= (READ), for a reviewer or an agent chasing a regression.  It reads only what the asking agent may (see "What an agent may ask, and see"), and the agent socket refuses =provenance.*= outright, because an answer quotes requests from any conversation.
 - *cmacs*: an =M-x clawtilla-why= that runs the CLI with =--json= on the line at point and renders the chain in an org buffer belongs in the cmacs repository, not here.  It is not written yet.
+
+* What an agent may ask, and see
+
+The operator's doors (the CLI, ~provenance.why~, the clients) may name any repository on the machine.  An agent's door, =clawtilla_why=, may not: it runs git as the daemon, outside the agent's confinement, and the answer joins records from every conversation.
+
+*Which repositories.*  An agent may name:
+
+- =task= -- a task it *owns*: it is the assignee, or it delegated the task or a task above it in the chain (whoever handed work out reviews what came back).  Any other task is refused, with the same words as a path outside.
+- =path= and =repo= -- under the checkout of a task it owns that the task manager still holds (a live task, or one finished within the last day), or under a repository the operator lists in =provenance.agent_repos=.  Anything else -- its own workspace, the exchange directory, another agent's checkout, the operator's dotfiles -- is refused with "you may ask why only about the checkouts of your own tasks (...)", whether the path exists or not.
+
+The check is made twice: on the named path and repository after symbolic links are resolved, *before* git runs anywhere (git reads a repository's configuration as it starts); and on the top level git reports, after, because ~core.worktree~ or a =.git= file in a subdirectory can put the repository somewhere else.  A link swapped between the two checks reaches only another repository's history, which the hardening below keeps to reading.
+
+*What the answer shows.*  The rule the request hop always had -- what was said in a room is quoted only to a member of it -- is applied to every hop, because a commit's trailers are anybody's to write and an agent can list task ids:
+
+- *The task* the commit names is described (title, state, reviewer, room, assignee's model, delegation chain, request, cost) only when the asker owns it or is in the room it was asked in or worked in.  Otherwise the task hop names the id and says "withheld: a task you are not part of", and the chain and the cost are left out.
+- *A ledger step* is described (tool, path, command, room) only when it is the asker's own or was taken in a room it is in.  The steps it may not see are not counted into "step N of M" and are not compared with the trailers; one =checks= line says steps were withheld.
+- *Errors* never carry what git printed: with a revision or a configuration chosen to make it, git prints a line of whatever file it was pointed at.  The agent is told what failed, and the whole message goes to the daemon's log at debug.  The operator's doors show it.
+
+* Reading a repository nobody vouches for
+
+Every git command =why= runs -- in the daemon for either door, and in the CLI's own fast path -- treats the repository's configuration as hostile.  An agent writes its checkout's configuration (=git config --worktree= needs nothing else), and git runs what a repository's configuration names as whoever runs git.  So each command runs with this configuration given as command-line configuration (through =GIT_CONFIG_COUNT=, so a key or value may hold any character), which outranks the repository's own:
+
+| Setting | Why |
+|---------+-----|
+| ~core.fsmonitor=false~ | the index refresh blame and =ls-files= make runs the named hook |
+| =core.hooksPath=/dev/null= | no hook belongs to a read (=post-index-change= and the like) |
+| ~diff.external=~ | an external diff is a program; none is asked for, none is left set |
+| =log.showSignature=false= | =git show= would verify a signed commit with ~gpg.program~ |
+| ~core.pager=cat~ | no pager without a terminal, and never one the repository chose |
+| ~mailmap.file=~, ~mailmap.blob=~ | blame maps authors through them: any file the daemon can read |
+| ~protocol.allow=never~ | a partial clone fetches a missing object over a transport the repository configures (=core.sshCommand=, a remote helper); =GIT_NO_LAZY_FETCH=1= as well |
+| ~gc.auto=0~, ~maintenance.auto=false~ | no read starts housekeeping |
+
+And per command:
+
+- =git blame= gets =--no-textconv= (a textconv driver is a program; blame and its =-M=/=-C= copy detection run it) and =--no-ignore-revs-file= (=blame.ignoreRevsFile= makes git read a file and print its first line in an error; an empty value does not reset it, because git sorts the list and reads the empty entry first).
+- Blaming the *work tree* runs the file through its clean filter, and a filter driver's name is the repository's to choose.  So before it, =git config --get-regexp '^filter\.'= lists every driver the configuration defines, and each gets an empty =clean=, =smudge= and =process= and =required=false=: an empty command is no filter to git.  A revision is never filtered.
+- A *revision* is never an option: one that starts with =-= or holds a space or control character is refused; the rest is resolved with =rev-parse --verify --end-of-options <rev>^{commit}=, and only the object name that comes back goes on blame's command line.
+
+The environment git would read is cleared (=GIT_DIR=, =GIT_WORK_TREE=, =GIT_INDEX_FILE=, the object directories, =GIT_CONFIG_PARAMETERS=, =GIT_EXTERNAL_DIFF=, =GIT_SSH_COMMAND=, =GIT_ASKPASS=, the editors, =GIT_EXEC_PATH=, the trace variables and the rest of =SCRUBBED_ENV=), the system configuration is not read (=GIT_CONFIG_NOSYSTEM=1=), stdin is empty and =GIT_TERMINAL_PROMPT=0=.  The operator's global configuration is still read: it is theirs.  =trace2.*= is only ever read from system and global configuration, so a repository cannot point git's trace at a file.
+
+*A deadline.*  Each git command is stopped after 30 seconds: a configuration that includes a FIFO makes git wait for ever, and every =why= that waits holds a worker of the shared pool.
+
+Proved by =/provenance/git/hostile-config-runs-nothing= (a repository whose configuration names an fsmonitor hook, a textconv and diff command, a clean, smudge and process filter, an external diff and gpg, each leaving a marker: none is left) and =/provenance/daemon/git-runs-nothing-a-repo-names= (the same planted in the agent's own checkout and in a repository the operator asks about, from both doors).
 
 * Writing it: the checkout
 
@@ -61,7 +105,7 @@ Reading, searching and thinking change nothing and are not kept.
 
 *Off the agent's path.*  =clawt_provenance_record()= copies the row into a queue and returns; a thread of the ledger's own writes queued rows in one transaction per batch (every 2 seconds, or at 256 rows) on a connection of its own, in WAL so reads are never blocked.  A read sees queued rows as well as written ones.  A slow disk therefore never stretches a turn: =/provenance/ledger/never-blocks-the-loop= makes the disk take 400 ms a batch and proves an unrelated 10 ms timer on the recording loop keeps firing.
 
-*No secret reaches it.*  Every detail passes through =clawt_redact_secrets()= when it is recorded -- before the queue, so not even memory holds a raw one -- and is clipped to 512 characters.  A tool whose name names a secret (=clawtilla_browser_fill_secret=, =clawtilla_secret_ref=) records its name and *no* detail: what it carries is a one-shot reference or worse.  An argument whose name says password, token, secret, credential or passphrase is never chosen as a detail.  Redaction is best effort (an opaque token on its own has no shape to recognise), which is why the shell's preview is one line of 160 characters and nothing more.
+*No secret reaches it.*  Every detail passes through =clawt_redact_secrets()= when it is recorded -- before the queue, so not even memory holds a raw one -- and is clipped to 512 characters.  Redaction covers a URL's password (=https://user:pass@host= keeps the user and the host).  It runs *before* every clip, so a key a cut would go through is replaced whole; and a clipped detail drops the token the cut went through, because a key cut short is too short for its shape to be recognised -- which matters for a shell preview, clipped by the runtime before it arrives.  A tool whose name names a secret (=clawtilla_browser_fill_secret=, =clawtilla_secret_ref=) records its name and *no* detail: what it carries is a one-shot reference or worse.  An argument whose name says password, token, secret, credential or passphrase is never chosen as a detail.  Redaction is best effort (an opaque token on its own has no shape to recognise), which is why the shell's preview is one line of 160 characters and nothing more.
 
 *Retention*: =provenance.keep_days= (default 365), pruned at start and hourly on the writer thread.
 
@@ -88,10 +132,13 @@ The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the 
 - *Bash.*  A shell can change any file and the ledger records its command, not what it touched.  When no file step of the turn names the file but the turn ran a shell, the step hop says "changed in a turn that ran a shell" and quotes the last command before the commit, rather than naming a step.
 - *The ledger's own gaps*: a turn with no rows (older than =provenance.keep_days=, or before 0.82.0) is a =checks= entry, and so is a turn with rows none of which edits the file.
 - *Cost* is what the loop guard has seen spent since the daemon started; it is not stored, so a daemon restart forgets it.
+- *A commit with very many trailers* is read as its first 64 trailer lines, and at most 64 of its =Clawtilla-Turn= values are followed; one answer reads at most 256 turns and tasks from the ledger.  Each cut is a =checks= entry.  A commit is anybody's to write, and one with a hundred thousand turn trailers stalled the daemon for over 30 seconds before the cap.
+
+*Where the work runs.*  Blame, and each commit's trailer and branch reads, run on a worker; the candidates' tasks are looked up on the main loop; the ancestry checks of the branch fallback and every ledger read run on a worker again; only the join -- the task manager and the rooms -- runs on the main loop.
 
 * Turn ids
 
-A turn's id (=turn-<sortable>=) is minted by =clawt_agent_begin_turn()= and lives on the turn's record (=clawt_agent_get_turn_id_in()=).  It is written on the task journal entry that moves the task to =running= (=running in turn <id>=), or a =turn <id>= row for a later turn of a task already running; on ~turn.cost~; on every ledger row; and in the commit's =Clawtilla-Turn=.  The mailbox's own turn records are deleted when a turn closes; the turn id is what outlives them.
+A turn's id (=turn-<sortable>=) is minted by =clawt_agent_begin_turn()= and lives on the turn's record (=clawt_agent_get_turn_id_in()=).  It is written on the task journal entry that moves the task to =running= (=running in turn <id>=), or a =turn <id>= row for a later turn of a task already running -- a journal row alone, which queues no VENTURE mirror sync, since nothing the ticket shows has changed; on ~turn.cost~; on every ledger row; and in the commit's =Clawtilla-Turn=.  The mailbox's own turn records are deleted when a turn closes; the turn id is what outlives them.
 
 * The request message
 

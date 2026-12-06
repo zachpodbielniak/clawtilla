@@ -28,3 +28,19 @@ Days a ledger row is kept.
 Pruned at start and then hourly. A commit older than this still names
 its task and turn in its trailers; `why` then says the ledger has no
 step of that turn. 0 keeps every row.
+
+### `provenance.agent_repos`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.83.0
+
+Repositories any agent may ask `why` about besides its own tasks'
+checkouts. Absolute paths; a repository under one counts.
+
+An agent may otherwise name only the checkout of a task it is
+assigned or delegated (or sits above in the chain). The operator's
+`clawtilla why` and provenance.why are not limited by this. Every
+repository is read with git hardened against its own configuration
+either way: listing one here lets agents read its history, not run
+anything in it. See docs/provenance.org.
