@@ -100,7 +100,7 @@ Removing an agent fails its tasks at once ("the agent handling this was removed"
 
 Tested by =/daemon/a-stop-requeues-its-tasks=, =/daemon/a-removed-agent-fails-its-tasks= and =/daemon/a-long-stop-fails-its-tasks-after-the-limit=.
 
-** A note to an assignee reaches the work (since 0.83.2)
+** A note to an assignee reaches the work (since 0.83.3)
 
 ~clawtilla_message_agent~ from a task's delegator to its assignee goes to the session doing the task (VENTURE #217): into the task's own room when it has one (=thread: new=), carrying the task id, as a task comment does.  Before, it went to the pair's direct conversation -- a different session from the one running the task -- so a correction, a change of scope or a stop never reached the work, and the idle session could only answer "wrong session".
 

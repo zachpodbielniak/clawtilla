@@ -373,7 +373,7 @@ back exactly what was running -- and ~clawtilla resume~ is the only
 thing left to do, once you are ready.
 
 ~clawtilla resume~ with no agent takes the *fleet's* hold off and
-leaves an agent you paused by name paused (since 0.83.2, VENTURE #223):
+leaves an agent you paused by name paused (since 0.83.3, VENTURE #223):
 before, it emptied the named holds too, and an agent held for a reason
 of its own drained its queue the moment the fleet came back.
 ~clawtilla resume <agent>~ releases that one; ~clawtilla resume --all~

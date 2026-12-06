@@ -105,7 +105,7 @@ gboolean clawt_hold_release(ClawtHold *self, const gchar *agent_id);
  *
  * Takes every hold off: the fleet's and every agent's held by name.
  * clawt_hold_release() with no agent releases only the fleet's
- * (since 0.83.2, VENTURE #223).
+ * (since 0.83.3, VENTURE #223).
  *
  * Returns: %TRUE if anything was held
  */

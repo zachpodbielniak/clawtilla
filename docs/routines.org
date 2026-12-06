@@ -1136,7 +1136,7 @@ routines:
 
 *=worktree= is machinery (since 0.39.0).*  With it, =directory= must be a git repository on the *host*, and each run gets a checkout of its own: clawtilla makes it before the run is delivered, in the agent's workspace at =tasks/<task>= on the branch =clawtilla/<task>= -- a =git worktree= for an agent whose tools run on the host unconfined, a hard-linked local clone for one confined by bwrap or working in a container, VM or distrobox -- and appends a genuine =[clawtilla]= paragraph saying where it is and how to work in it.  A run whose checkout cannot be made fails, with the reason: running in place is exactly what the routine said not to do.  An agent on an ssh host or a remote podman connection cannot use one.
 
-*Running =clawtilla= from a routine* works however the daemon was started (since 0.83.2, VENTURE #220): the daemon's bin directory is first on every agent's =PATH= and =CLAWTILLA_BIN= names its =clawtilla=, so instructions such as "run =clawtilla routine test digest=" or a condition's =clawtilla ...= command reach this installation's CLI.  See [[file:agents.org][agents.org]] for what a confined box can see.
+*Running =clawtilla= from a routine* works however the daemon was started (since 0.83.3, VENTURE #220): the daemon's bin directory is first on every agent's =PATH= and =CLAWTILLA_BIN= names its =clawtilla=, so instructions such as "run =clawtilla routine test digest=" or a condition's =clawtilla ...= command reach this installation's CLI.  See [[file:agents.org][agents.org]] for what a confined box can see.
 
 Worth turning on for a routine that changes files: it keeps a scheduled run from landing on top of whatever you had checked out at the time.  The run's Changes (every client's task Details, ~clawtilla task diff~) show what it did.  The checkout is removed ~orchestration.checkout_keep_days~ after the run finished, with its branch kept in the repository -- and never while it holds uncommitted work.  See [[file:tasks.org][tasks.org]], "Work in a checkout of its own".
 
@@ -1258,7 +1258,7 @@ from the instructions alone that nobody will answer.
 If it does use ~clawtilla_message_user~, a =notify= integration turns
 that into something that reaches you -- see
 [[file:integrations.org][integrations.org]].  So does the run itself
-finishing (the =done= event): since 0.83.2 (VENTURE #223) that
+finishing (the =done= event): since 0.83.3 (VENTURE #223) that
 notification's title is the first 140 characters of the result,
 flattened, and its *body is the whole result* -- before, the 140
 characters were the body and the rest of a routine's report never left
