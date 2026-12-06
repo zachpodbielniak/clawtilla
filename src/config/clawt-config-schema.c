@@ -3267,6 +3267,18 @@ static const ClawtSchemaEntry schema[] = {
   "its task and turn in its trailers; `why` then says the ledger has no\n"
   "step of that turn. 0 keeps every row.", "0.82.0" },
 
+{ "provenance.agent_repos", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "Repositories any agent may ask `why` about besides its own tasks'\n"
+  "checkouts. Absolute paths; a repository under one counts.\n"
+  "\n"
+  "An agent may otherwise name only the checkout of a task it is\n"
+  "assigned or delegated (or sits above in the chain). The operator's\n"
+  "`clawtilla why` and provenance.why are not limited by this. Every\n"
+  "repository is read with git hardened against its own configuration\n"
+  "either way: listing one here lets agents read its history, not run\n"
+  "anything in it. See docs/provenance.org.", "0.83.0" },
+
 /* ── rehearsal (0.83.0) ──────────────────────────────────────────── */
 { "rehearsal", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Rehearsals: a piece of work run against throwaway copies of the agents\n"

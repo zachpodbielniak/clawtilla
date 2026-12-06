@@ -1683,8 +1683,9 @@ static const ToolDefinition tools[] = {
          "against what was asked. It says plainly when a line was not "
          "written by an agent, when the commit's trailers and the ledger "
          "disagree, and when a turn changed files only through a shell, "
-         "rather than guessing. Text of a request made in a conversation "
-         "you are not in is withheld.",
+         "rather than guessing. Only the checkouts of your own tasks (or "
+         "a repository the operator allows); a task, a step or the text "
+         "of a request from a conversation you are not in is withheld.",
          NEEDS_NOTHING, why_params, CLAWT_ACTION_READ),
 
     /*

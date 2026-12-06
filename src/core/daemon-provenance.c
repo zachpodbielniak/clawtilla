@@ -38,6 +38,15 @@
 /* How much of the request message an answer quotes. */
 #define WHY_REQUEST_CHARS (600)
 
+/*
+ * How many turns and tasks one answer looks up in the ledger, and how
+ * many Clawtilla-Turn trailers of one commit it follows.  A commit is
+ * anybody's to write; without a bound one with a hundred thousand turn
+ * trailers was a hundred thousand ledger queries (#149 review).
+ */
+#define WHY_LEDGER_LOOKUPS_MAX (256)
+#define WHY_TURNS_PER_COMMIT   (64)
+
 /* ── Feeding the ledger ──────────────────────────────────────────── */
 
 /* The agent's turn and task for a room, or the one running turn's. */
@@ -361,6 +370,120 @@ begin_hop(JsonBuilder *builder, const gchar *kind, const gchar *label,
     add_string(builder, "text", text != NULL ? text : "");
 }
 
+/* Whether @viewer may read what was said in @room_id. */
+static gboolean
+viewer_may_read(ClawtDaemon *self, const gchar *viewer, const gchar *room_id)
+{
+    ClawtRoom *room;
+
+    if (viewer == NULL)
+        return TRUE;
+
+    room = (self->rooms != NULL && room_id != NULL)
+        ? clawt_room_manager_get(self->rooms, room_id) : NULL;
+
+    return room != NULL && clawt_room_has_member(room, viewer);
+}
+
+/*
+ * Whether @viewer may use @task's checkout: it is the task's assignee, or
+ * it delegated the task or one above it in the chain -- whoever handed
+ * work out reviews what came back.  %NULL, the operator, may use any.
+ */
+static gboolean
+viewer_owns_task(ClawtDaemon *self, const gchar *viewer, ClawtTask *task)
+{
+    g_autoptr(ClawtTask) current = NULL;
+    guint depth;
+
+    if (viewer == NULL)
+        return TRUE;
+
+    if (task == NULL)
+        return FALSE;
+
+    if (g_strcmp0(clawt_task_get_assignee(task), viewer) == 0)
+        return TRUE;
+
+    current = task_ref(task);
+
+    for (depth = 0; depth < WHY_CHAIN_LIMIT && current != NULL; depth++) {
+        ClawtTask *parent;
+
+        if (g_strcmp0(clawt_task_get_origin(current), viewer) == 0)
+            return TRUE;
+
+        parent = lookup_task(self, clawt_task_get_parent_id(current));
+        g_clear_pointer(&current, clawt_task_free);
+        current = parent;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether @viewer may see @task's details -- its title, state, room,
+ * chain and cost -- in an answer: the same rule the request hop applies
+ * to what was said, extended to the task.  It may when it owns the task,
+ * or is in the room the task was asked in or worked in.  A commit's
+ * trailers are its author's to write, so a task named in one is not by
+ * that alone the asker's to read about.
+ */
+static gboolean
+viewer_sees_task(ClawtDaemon *self, const gchar *viewer, ClawtTask *task)
+{
+    if (viewer == NULL)
+        return TRUE;
+
+    if (task == NULL)
+        return FALSE;
+
+    return viewer_owns_task(self, viewer, task) ||
+           (clawt_task_get_room(task) != NULL &&
+            viewer_may_read(self, viewer, clawt_task_get_room(task))) ||
+           (clawt_task_get_thread_room(task) != NULL &&
+            viewer_may_read(self, viewer, clawt_task_get_thread_room(task)));
+}
+
+/*
+ * Whether @viewer may see a ledger row: its own step, or one taken in a
+ * room it is in.  A step says what another agent ran and where; a turn
+ * id in a commit is anybody's to write.
+ */
+static gboolean
+viewer_sees_step(ClawtDaemon *self, const gchar *viewer,
+                 const ClawtProvenanceStep *row)
+{
+    if (viewer == NULL)
+        return TRUE;
+
+    if (g_strcmp0(row->agent, viewer) == 0)
+        return TRUE;
+
+    return row->room != NULL && viewer_may_read(self, viewer, row->room);
+}
+
+/*
+ * The ledger rows an answer needs, read on a worker before the join:
+ * turn id -> rows, task id -> rows (GPtrArray of ClawtProvenanceStep).
+ * A key missing from both was over WHY_LEDGER_LOOKUPS_MAX and not read.
+ */
+typedef struct {
+    GHashTable *turns;
+    GHashTable *tasks;
+} WhyLedger;
+
+static GPtrArray *
+ledger_rows(GHashTable *table, const gchar *key, gboolean *looked_up)
+{
+    gpointer rows = NULL;
+
+    *looked_up = table != NULL && key != NULL &&
+                 g_hash_table_lookup_extended(table, key, NULL, &rows);
+
+    return rows;
+}
+
 /* Whether a ledger row's path names @relative, the file blamed. */
 static gboolean
 row_names_file(const ClawtProvenanceStep *row, const gchar *relative)
@@ -390,9 +513,10 @@ row_names_file(const ClawtProvenanceStep *row, const gchar *relative)
  * checks.
  */
 static void
-add_step_hop(ClawtDaemon *self, JsonBuilder *builder, JsonObject *trailers,
-             const gchar *task_id, const gchar *agent_id,
-             const gchar *relative, gint64 committed_at, GPtrArray *checks)
+add_step_hop(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
+             const gchar *viewer, JsonObject *trailers, const gchar *task_id,
+             const gchar *agent_id, const gchar *relative,
+             gint64 committed_at, GPtrArray *checks)
 {
     g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_provenance_step_free);
@@ -404,17 +528,39 @@ add_step_hop(ClawtDaemon *self, JsonBuilder *builder, JsonObject *trailers,
     const ClawtProvenanceStep *chosen = NULL;
     const ClawtProvenanceStep *shell = NULL;
     gint64 deadline = (committed_at + 1) * G_USEC_PER_SEC;
+    guint withheld = 0;
     guint index = 0;
     guint count = 0;
+    guint n_turns;
     guint i;
 
-    /* The rows: every turn the commit names, or the task's. */
-    if (turns != NULL && json_array_get_length(turns) > 0) {
-        for (i = 0; i < json_array_get_length(turns); i++) {
+    n_turns = turns != NULL ? MIN(json_array_get_length(turns),
+                                  WHY_TURNS_PER_COMMIT) : 0;
+
+    /*
+     * The rows: every turn the commit names, or the task's -- as read on
+     * the worker, and only those the asker may see.  A step it may not
+     * see is counted and never described, and neither is what the ledger
+     * says about its turn.
+     */
+    if (n_turns > 0) {
+        for (i = 0; i < n_turns; i++) {
             const gchar *turn = json_array_get_string_element(turns, i);
-            g_autoptr(GPtrArray) some = clawt_provenance_steps_for_turn(
-                self->provenance, turn, NULL);
+            gboolean looked_up = FALSE;
+            GPtrArray *some = ledger_rows(ledger->turns, turn, &looked_up);
+            gboolean first = TRUE;
             guint j;
+
+            if (turn == NULL)
+                continue;
+
+            if (!looked_up) {
+                g_ptr_array_add(checks, g_strdup_printf(
+                    "Turn %s was not looked up in the ledger: this answer "
+                    "reads at most %u turns and tasks.", turn,
+                    (guint)WHY_LEDGER_LOOKUPS_MAX));
+                continue;
+            }
 
             if (some == NULL || some->len == 0) {
                 g_ptr_array_add(checks, g_strdup_printf(
@@ -427,30 +573,53 @@ add_step_hop(ClawtDaemon *self, JsonBuilder *builder, JsonObject *trailers,
             for (j = 0; j < some->len; j++) {
                 ClawtProvenanceStep *row = g_ptr_array_index(some, j);
 
+                if (!viewer_sees_step(self, viewer, row)) {
+                    withheld++;
+                    continue;
+                }
+
                 /* A trailer is never trusted alone. */
-                if (j == 0 && task_id != NULL && row->task != NULL &&
+                if (first && task_id != NULL && row->task != NULL &&
                     g_strcmp0(row->task, task_id) != 0)
                     g_ptr_array_add(checks, g_strdup_printf(
                         "The commit says turn %s worked on %s; the ledger "
                         "says that turn worked on %s.", turn, task_id,
                         row->task));
-                if (j == 0 && agent_id != NULL && row->agent != NULL &&
+                if (first && agent_id != NULL && row->agent != NULL &&
                     g_strcmp0(row->agent, agent_id) != 0)
                     g_ptr_array_add(checks, g_strdup_printf(
                         "The commit says %s made turn %s; the ledger "
                         "says %s did.", agent_id, turn, row->agent));
+                first = FALSE;
 
                 g_ptr_array_add(rows, clawt_provenance_step_copy(row));
             }
         }
-    } else if (task_id != NULL) {
-        g_autoptr(GPtrArray) some = clawt_provenance_steps_for_task(
-            self->provenance, task_id, NULL);
 
-        for (i = 0; some != NULL && i < some->len; i++)
-            g_ptr_array_add(rows, clawt_provenance_step_copy(
-                g_ptr_array_index(some, i)));
+        if (turns != NULL && json_array_get_length(turns) > n_turns)
+            g_ptr_array_add(checks, g_strdup_printf(
+                "The commit names %u turns; only the first %u were read.",
+                json_array_get_length(turns), n_turns));
+    } else if (task_id != NULL) {
+        gboolean looked_up = FALSE;
+        GPtrArray *some = ledger_rows(ledger->tasks, task_id, &looked_up);
+
+        for (i = 0; some != NULL && i < some->len; i++) {
+            ClawtProvenanceStep *row = g_ptr_array_index(some, i);
+
+            if (!viewer_sees_step(self, viewer, row)) {
+                withheld++;
+                continue;
+            }
+
+            g_ptr_array_add(rows, clawt_provenance_step_copy(row));
+        }
     }
+
+    if (withheld > 0)
+        g_ptr_array_add(checks, g_strdup(
+            "Steps of that work were taken in conversations you are not "
+            "part of, so they are not described."));
 
     /* The nearest file step on this file at or before the commit. */
     for (i = 0; i < rows->len; i++) {
@@ -564,21 +733,6 @@ find_message(ClawtDaemon *self, const gchar *room_id, const gchar *message_id)
         return NULL;
 
     return clawt_message_copy(g_ptr_array_index(history, index));
-}
-
-/* Whether @viewer may read what was said in @room_id. */
-static gboolean
-viewer_may_read(ClawtDaemon *self, const gchar *viewer, const gchar *room_id)
-{
-    ClawtRoom *room;
-
-    if (viewer == NULL)
-        return TRUE;
-
-    room = (self->rooms != NULL && room_id != NULL)
-        ? clawt_room_manager_get(self->rooms, room_id) : NULL;
-
-    return room != NULL && clawt_room_has_member(room, viewer);
 }
 
 /*
@@ -718,8 +872,8 @@ root_of(ClawtDaemon *self, ClawtTask *task)
  * named.
  */
 static void
-add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
-           const gchar *relative, const gchar *viewer)
+add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
+           JsonObject *commit, const gchar *relative, const gchar *viewer)
 {
     g_autoptr(GPtrArray) checks = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(ClawtTask) task = NULL;
@@ -733,6 +887,7 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
     const gchar *task_id;
     const gchar *agent_id;
     const gchar *turn_id;
+    gboolean sees_task;
     guint n_tasks = 0;
     guint i;
 
@@ -813,6 +968,18 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
 
     task = lookup_task(self, task_id);
 
+    /*
+     * Whether the asker may see the task the commit names (#149 review):
+     * a trailer is anybody's to write, so naming a task in one must not
+     * be a way to read about it.
+     */
+    sees_task = task != NULL && viewer_sees_task(self, viewer, task);
+
+    if (json_object_has_member(commit, "trailers_capped"))
+        g_ptr_array_add(checks, g_strdup_printf(
+            "The commit has more trailers than the %" G_GINT64_FORMAT
+            " read.", obj_int(commit, "trailers_capped")));
+
     if (task_id == NULL) {
         const gchar *email = obj_string(commit, "email");
         g_autofree gchar *suffix = clawt_task_checkout_author_suffix(
@@ -863,7 +1030,16 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
     json_builder_begin_array(builder);
 
     /* task */
-    if (task != NULL) {
+    if (task != NULL && !sees_task) {
+        g_autofree gchar *text = g_strdup_printf(
+            "%s (withheld: a task you are not part of)", task_id);
+
+        begin_hop(builder, "task", "task", text);
+        add_string(builder, "task", task_id);
+        json_builder_set_member_name(builder, "withheld");
+        json_builder_add_boolean_value(builder, TRUE);
+        json_builder_end_object(builder);
+    } else if (task != NULL) {
         g_autofree gchar *text = NULL;
         const gchar *state = clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
                                                 clawt_task_get_state(task));
@@ -904,15 +1080,16 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
     /* agent */
     if (task_id != NULL || agent_id != NULL) {
         const gchar *who = agent_id != NULL ? agent_id
-            : (task != NULL ? clawt_task_get_assignee(task) : NULL);
+            : (sees_task ? clawt_task_get_assignee(task) : NULL);
         ClawtAgentConfig *config = (who != NULL && self->config != NULL)
             ? clawt_config_get_agent(self->config, who) : NULL;
-        const gchar *model = task != NULL ? clawt_task_get_model(task) : NULL;
+        const gchar *model = sees_task ? clawt_task_get_model(task) : NULL;
         const gchar *model_from = "task";
         g_autofree gchar *when = format_time(obj_int(commit, "at"));
         g_autofree gchar *text = NULL;
 
-        if (model == NULL && config != NULL) {
+        /* Not for a task the asker may not see: its agent's model is its. */
+        if (model == NULL && config != NULL && (task == NULL || sees_task)) {
             model = clawt_agent_config_get_string(config, "model.model");
             model_from = "configured now";
         }
@@ -935,16 +1112,17 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
     }
 
     /* step */
-    if (task_id != NULL && self->provenance != NULL)
-        add_step_hop(self, builder, trailers, task_id, agent_id, relative,
-                     obj_int(commit, "committed_at"), checks);
+    if (task_id != NULL && ledger != NULL)
+        add_step_hop(self, builder, ledger, viewer, trailers, task_id,
+                     agent_id, relative, obj_int(commit, "committed_at"),
+                     checks);
 
     /* asked by ..., request */
-    if (task != NULL)
+    if (sees_task)
         add_chain_hops(self, builder, task, viewer, checks);
 
     /* cost: what the guard has seen spent, since the daemon started */
-    if (task != NULL && self->guard != NULL) {
+    if (sees_task && self->guard != NULL) {
         g_autoptr(ClawtTask) root = root_of(self, task);
         gdouble own = clawt_loop_guard_get_task_spend(self->guard,
                                                       clawt_task_get_id(task));
@@ -980,7 +1158,8 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, JsonObject *commit,
  * file and lines, and an answer per commit.
  */
 static JsonNode *
-build_answer(ClawtDaemon *self, JsonObject *blame, const gchar *viewer)
+build_answer(ClawtDaemon *self, JsonObject *blame, const WhyLedger *ledger,
+             const gchar *viewer)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
     JsonArray *commits = json_object_has_member(blame, "commits")
@@ -1005,7 +1184,8 @@ build_answer(ClawtDaemon *self, JsonObject *blame, const gchar *viewer)
             json_node_get_object(node) == NULL)
             continue;
 
-        add_answer(self, builder, json_node_get_object(node), relative, viewer);
+        add_answer(self, builder, ledger, json_node_get_object(node),
+                   relative, viewer);
     }
 
     json_builder_end_array(builder);
@@ -1018,7 +1198,10 @@ build_answer(ClawtDaemon *self, JsonObject *blame, const gchar *viewer)
 
 /*
  * One `why`, from either door.  What git needs is copied out on the main
- * loop; blame runs on a worker; the join runs back here.
+ * loop; blame runs on a worker; the branch candidates' tasks are looked
+ * up here; the ancestry checks and every ledger read run on a worker
+ * again; only the join -- task manager and rooms, main-thread objects --
+ * runs back here.
  */
 typedef struct {
     ClawtDaemon     *daemon;    /* ref */
@@ -1028,6 +1211,7 @@ typedef struct {
     guint            first;
     guint            last;
     gchar           *viewer;    /* the asking agent, or NULL */
+    GStrv            roots;     /* where the viewer may read; NULL: anywhere */
     JsonNode        *blame;     /* given by the client, or made */
 
     ClawtIpcPending *pending;   /* the IPC door */
@@ -1042,6 +1226,16 @@ typedef struct {
      * would otherwise be pinned on whichever task branched after it.
      */
     GPtrArray       *branch_checks;  /* BranchCheck */
+
+    /*
+     * The ledger, and the turns and tasks to read from it on the worker:
+     * one query each, never on the main loop.  At most
+     * WHY_LEDGER_LOOKUPS_MAX of them together.
+     */
+    ClawtProvenance *provenance;     /* ref, or NULL */
+    GPtrArray       *want_turns;     /* gchar* */
+    GPtrArray       *want_tasks;     /* gchar* */
+    WhyLedger        ledger;
 } WhyJob;
 
 typedef struct {
@@ -1071,8 +1265,14 @@ why_job_free(WhyJob *job)
     g_free(job->repo);
     g_free(job->rev);
     g_free(job->viewer);
+    g_strfreev(job->roots);
     g_clear_pointer(&job->blame, json_node_unref);
     g_clear_pointer(&job->branch_checks, g_ptr_array_unref);
+    g_clear_object(&job->provenance);
+    g_clear_pointer(&job->want_turns, g_ptr_array_unref);
+    g_clear_pointer(&job->want_tasks, g_ptr_array_unref);
+    g_clear_pointer(&job->ledger.turns, g_hash_table_unref);
+    g_clear_pointer(&job->ledger.tasks, g_hash_table_unref);
     g_free(job);
 }
 
@@ -1089,8 +1289,10 @@ why_blame_thread(GTask        *task,
     (void)source;
     (void)cancellable;
 
-    blame = clawt_provenance_blame(job->path, job->repo, job->rev,
-                                   job->first, job->last, &error);
+    blame = clawt_provenance_blame_within(job->path, job->repo, job->rev,
+                                          job->first, job->last,
+                                          (const gchar * const *)job->roots,
+                                          &error);
 
     if (blame == NULL)
         g_task_return_error(task, error);
@@ -1122,8 +1324,17 @@ why_finish(WhyJob *job, JsonNode *answer, const GError *error)
 
             job->reply(text, FALSE, job->reply_data);
         } else {
-            job->reply(error != NULL ? error->message : "no answer", TRUE,
-                       job->reply_data);
+            /*
+             * Never what git printed: a revision or a configuration can
+             * make git print a line of any file the daemon can read.
+             * The whole message goes to the log, at debug.
+             */
+            g_autofree gchar *said = clawt_provenance_error_for_agent(error);
+
+            if (error != NULL)
+                g_debug("provenance: why for %s: %s", job->viewer,
+                        error->message);
+            job->reply(said, TRUE, job->reply_data);
         }
         job->reply = NULL;
     }
@@ -1134,17 +1345,41 @@ static void
 why_join(WhyJob *job)
 {
     g_autoptr(JsonNode) answer = build_answer(
-        job->daemon, json_node_get_object(job->blame), job->viewer);
+        job->daemon, json_node_get_object(job->blame),
+        job->provenance != NULL ? &job->ledger : NULL, job->viewer);
 
     why_finish(job, answer, NULL);
     why_job_free(job);
 }
 
+/* The rows for each of @keys, by @read, into a new table. */
+static GHashTable *
+read_ledger(ClawtProvenance *provenance, GPtrArray *keys,
+            GPtrArray *(*read)(ClawtProvenance *, const gchar *, GError **))
+{
+    GHashTable *table = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
+    guint i;
+
+    for (i = 0; keys != NULL && i < keys->len; i++) {
+        const gchar *key = g_ptr_array_index(keys, i);
+        GPtrArray *rows = read(provenance, key, NULL);
+
+        if (rows == NULL)
+            rows = g_ptr_array_new_with_free_func(
+                (GDestroyNotify)clawt_provenance_step_free);
+
+        g_hash_table_replace(table, g_strdup(key), rows);
+    }
+
+    return table;
+}
+
 static void
-why_branch_thread(GTask        *task,
-                  gpointer      source,
-                  gpointer      data,
-                  GCancellable *cancellable)
+why_prepare_thread(GTask        *task,
+                   gpointer      source,
+                   gpointer      data,
+                   GCancellable *cancellable)
 {
     WhyJob *job = data;
     const gchar *repo = obj_string(json_node_get_object(job->blame), "repo");
@@ -1161,12 +1396,20 @@ why_branch_thread(GTask        *task,
                                                    check->base);
     }
 
+    /* The ledger has a reading lock of its own; this thread may read. */
+    if (job->provenance != NULL) {
+        job->ledger.turns = read_ledger(job->provenance, job->want_turns,
+                                        clawt_provenance_steps_for_turn);
+        job->ledger.tasks = read_ledger(job->provenance, job->want_tasks,
+                                        clawt_provenance_steps_for_task);
+    }
+
     g_task_return_boolean(task, TRUE);
 }
 
 /* Rewrites each checked commit's branch_tasks without the dropped ones. */
 static void
-on_why_checked(GObject *source, GAsyncResult *result, gpointer user_data)
+on_why_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     WhyJob *job = user_data;
     guint i;
@@ -1180,8 +1423,10 @@ on_why_checked(GObject *source, GAsyncResult *result, gpointer user_data)
         JsonArray *was;
         guint j;
 
-        if (!json_object_has_member(check->commit, "branch_tasks"))
+        if (!json_object_has_member(check->commit, "branch_tasks")) {
+            json_array_unref(kept);
             continue;
+        }
 
         was = json_object_get_array_member(check->commit, "branch_tasks");
 
@@ -1208,10 +1453,23 @@ on_why_checked(GObject *source, GAsyncResult *result, gpointer user_data)
     why_join(job);
 }
 
+/* Adds @key to @want once, while there is room for it. */
+static void
+want(GPtrArray *want, GHashTable *seen, const gchar *key)
+{
+    if (key == NULL || *key == '\0' || g_hash_table_contains(seen, key) ||
+        g_hash_table_size(seen) >= WHY_LEDGER_LOOKUPS_MAX)
+        return;
+
+    g_hash_table_add(seen, g_strdup(key));
+    g_ptr_array_add(want, g_strdup(key));
+}
+
 /*
  * After blame, on the main loop: the branch fallback's candidates are
- * looked up (their bases are the task store's) and checked on a worker
- * before the join; with none, the join runs at once.
+ * looked up (their bases are the task store's), and the turns and tasks
+ * the answer will ask the ledger about are listed; then the checks and
+ * the ledger reads run on a worker before the join.
  */
 static void
 why_after_blame(WhyJob *job)
@@ -1219,17 +1477,56 @@ why_after_blame(WhyJob *job)
     JsonObject *blame = json_node_get_object(job->blame);
     JsonArray *commits = json_object_has_member(blame, "commits")
         ? json_object_get_array_member(blame, "commits") : NULL;
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+                                                       g_str_equal, g_free,
+                                                       NULL);
     GTask *task;
     guint i;
 
     job->branch_checks = g_ptr_array_new_with_free_func(branch_check_free);
+    job->want_turns = g_ptr_array_new_with_free_func(g_free);
+    job->want_tasks = g_ptr_array_new_with_free_func(g_free);
+
+    if (job->daemon->provenance != NULL)
+        job->provenance = g_object_ref(job->daemon->provenance);
 
     for (i = 0; commits != NULL && i < json_array_get_length(commits); i++) {
-        JsonObject *commit = json_array_get_object_element(commits, i);
+        JsonNode *node = json_array_get_element(commits, i);
+        JsonObject *commit = (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+            ? json_node_get_object(node) : NULL;
+        JsonObject *trailers;
         JsonArray *tasks;
         guint j;
 
-        if (commit == NULL || !json_object_has_member(commit, "branch_tasks"))
+        if (commit == NULL)
+            continue;
+
+        /* The ledger keys: the commit's turns, else its task(s). */
+        trailers = json_object_has_member(commit, "trailers")
+            ? json_object_get_object_member(commit, "trailers") : NULL;
+
+        if (trailers != NULL) {
+            JsonArray *turns = json_object_has_member(
+                trailers, CLAWT_PROVENANCE_TRAILER_TURN)
+                ? json_object_get_array_member(
+                    trailers, CLAWT_PROVENANCE_TRAILER_TURN) : NULL;
+            JsonArray *named = json_object_has_member(
+                trailers, CLAWT_PROVENANCE_TRAILER_TASK)
+                ? json_object_get_array_member(
+                    trailers, CLAWT_PROVENANCE_TRAILER_TASK) : NULL;
+            guint n_turns = turns != NULL ? json_array_get_length(turns) : 0;
+
+            for (j = 0; j < MIN(n_turns, WHY_TURNS_PER_COMMIT); j++)
+                want(job->want_turns, seen,
+                     json_array_get_string_element(turns, j));
+
+            if (n_turns == 0 && named != NULL &&
+                json_array_get_length(named) > 0)
+                want(job->want_tasks, seen, json_array_get_string_element(
+                    named, json_array_get_length(named) - 1));
+        }
+
+        if (!json_object_has_member(commit, "branch_tasks"))
             continue;
 
         tasks = json_object_get_array_member(commit, "branch_tasks");
@@ -1245,10 +1542,12 @@ why_after_blame(WhyJob *job)
             check->base = known != NULL
                 ? g_strdup(clawt_task_get_checkout_base(known)) : NULL;
             g_ptr_array_add(job->branch_checks, check);
+
+            want(job->want_tasks, seen, id);
         }
     }
 
-    if (job->branch_checks->len == 0) {
+    if (job->branch_checks->len == 0 && job->provenance == NULL) {
         why_join(job);
         return;
     }
@@ -1256,9 +1555,9 @@ why_after_blame(WhyJob *job)
     if (job->daemon->main_context != NULL)
         g_main_context_push_thread_default(job->daemon->main_context);
 
-    task = g_task_new(NULL, NULL, on_why_checked, job);
+    task = g_task_new(NULL, NULL, on_why_prepared, job);
     g_task_set_task_data(task, job, NULL);
-    g_task_run_in_thread(task, why_branch_thread);
+    g_task_run_in_thread(task, why_prepare_thread);
     g_object_unref(task);
 
     if (job->daemon->main_context != NULL)
@@ -1318,13 +1617,60 @@ why_start(WhyJob *job)
 }
 
 /*
+ * The directories @viewer may ask `why` about (#149 review): the
+ * checkouts of the tasks it owns (viewer_owns_task()) that the task
+ * manager holds, and every repository the operator lists in
+ * provenance.agent_repos.  Never NULL for an agent -- an empty list
+ * refuses everything.
+ */
+static GStrv
+agent_roots(ClawtDaemon *self, const gchar *viewer)
+{
+    g_autoptr(GStrvBuilder) builder = g_strv_builder_new();
+    g_auto(GStrv) allowed = NULL;
+    guint i;
+
+    if (self->tasks != NULL) {
+        g_autoptr(GPtrArray) tasks = clawt_task_manager_list(self->tasks, NULL,
+                                                             TRUE);
+
+        for (i = 0; i < tasks->len; i++) {
+            ClawtTask *task = g_ptr_array_index(tasks, i);
+            const gchar *checkout = clawt_task_get_checkout_path(task);
+
+            if (clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE ||
+                checkout == NULL || !g_path_is_absolute(checkout) ||
+                !viewer_owns_task(self, viewer, task))
+                continue;
+
+            g_strv_builder_add(builder, checkout);
+        }
+    }
+
+    allowed = self->config != NULL
+        ? clawt_config_get_string_list(self->config, "provenance.agent_repos")
+        : NULL;
+
+    for (i = 0; allowed != NULL && allowed[i] != NULL; i++)
+        if (g_path_is_absolute(allowed[i]))
+            g_strv_builder_add(builder, allowed[i]);
+
+    return g_strv_builder_end(builder);
+}
+
+/*
  * Fills @job's repository from what was asked: `task` resolves to its
  * checkout as it stands, or once removed to its branch in the repository.
  * Refuses a request that names neither a path nor a usable task.
+ *
+ * @viewer, an agent, may name only a task it owns, and a path or repo
+ * only under agent_roots(); what it may read is kept in job->roots and
+ * checked again on the worker, before and after git finds the top
+ * level.  The operator (%NULL) may name anything.
  */
 static gboolean
 why_resolve(ClawtDaemon *self, WhyJob *job, JsonObject *arguments,
-            GError **error)
+            const gchar *viewer, GError **error)
 {
     const gchar *task_id = obj_string(arguments, "task");
     const gchar *path = obj_string(arguments, "path");
@@ -1349,6 +1695,14 @@ why_resolve(ClawtDaemon *self, WhyJob *job, JsonObject *arguments,
     job->repo = g_strdup(obj_string(arguments, "repo"));
     job->rev = g_strdup(obj_string(arguments, "rev"));
 
+    /* Refused here as well as in git's layer: never an option to git. */
+    if (job->rev != NULL && job->rev[0] == '-') {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "rev must name a commit: a branch, a tag or an "
+                            "object name");
+        return FALSE;
+    }
+
     if (task_id != NULL) {
         g_autoptr(ClawtTask) task = lookup_task(self, task_id);
         const gchar *checkout;
@@ -1357,6 +1711,13 @@ why_resolve(ClawtDaemon *self, WhyJob *job, JsonObject *arguments,
             clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                         "%s has no checkout to read", task_id);
+            return FALSE;
+        }
+
+        if (!viewer_owns_task(self, viewer, task)) {
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_PERMISSION_DENIED,
+                                CLAWT_PROVENANCE_NOT_YOURS);
             return FALSE;
         }
 
@@ -1370,6 +1731,21 @@ why_resolve(ClawtDaemon *self, WhyJob *job, JsonObject *arguments,
             g_free(job->rev);
             job->rev = g_strdup(clawt_task_get_checkout_branch(task));
         }
+
+        /* An owned task's checkout, or its repository once removed. */
+        if (viewer != NULL && job->repo != NULL) {
+            job->roots = g_new0(gchar *, 2);
+            job->roots[0] = g_strdup(job->repo);
+        }
+    } else if (viewer != NULL) {
+        job->roots = agent_roots(self, viewer);
+    }
+
+    /* An agent with nothing it may read is refused before any git. */
+    if (viewer != NULL && (job->roots == NULL || job->roots[0] == NULL)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                            CLAWT_PROVENANCE_NOT_YOURS);
+        return FALSE;
     }
 
     if (!g_path_is_absolute(job->path) && job->repo == NULL) {
@@ -1398,13 +1774,20 @@ on_tool_why(const gchar       *agent_id,
     (void)room;
 
     job->daemon = g_object_ref(self);
-    job->viewer = g_strdup(agent_id);
+    job->viewer = g_strdup(agent_id != NULL ? agent_id : "");
     job->reply = reply;
     job->reply_data = reply_data;
 
-    if (arguments == NULL || !why_resolve(self, job, arguments, &error)) {
-        reply(error != NULL ? error->message : "path and line are required",
-              TRUE, reply_data);
+    /*
+     * The tool is an agent's door whoever it says it is: no agent id is
+     * still not the operator, so it is an agent that owns nothing.
+     */
+    if (arguments == NULL ||
+        !why_resolve(self, job, arguments, job->viewer, &error)) {
+        g_autofree gchar *said = clawt_provenance_error_for_agent(error);
+
+        reply(error != NULL ? said : "path and line are required", TRUE,
+              reply_data);
         why_job_free(job);
         return;
     }
@@ -1430,7 +1813,8 @@ clawt_daemon_handle_provenance(
 
         job->daemon = g_object_ref(self);
 
-        if (payload == NULL || !why_resolve(self, job, payload, &error)) {
+        if (payload == NULL ||
+            !why_resolve(self, job, payload, NULL, &error)) {
             why_job_free(job);
             return clawt_ipc_error_new(request,
                                        error != NULL ? error->code
