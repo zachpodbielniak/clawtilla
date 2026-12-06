@@ -26,6 +26,8 @@
 #include "clawt-test-util.h"
 
 #include "core/clawt-daemon-private.h"
+#include "task/clawt-provenance-private.h"
+#include <sys/stat.h>
 
 #define OPERATOR_WORDS \
 	"the frame cap is checked after the read -- fix it where the buffer grows"
@@ -939,6 +941,108 @@ make_foreign_repo(Fixture *fixture, const gchar *markers)
 }
 
 /*
+ * Starts clawtilla_why as @agent and returns without waiting; the
+ * request is the caller's to free once @probe is done.
+ */
+static JsonNode *
+start_why_tool(Fixture *fixture, const gchar *agent, const gchar *arguments,
+               Probe *probe)
+{
+	g_autofree gchar *wire = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"clawtilla_why\",\"arguments\":%s}}",
+		arguments);
+	JsonNode *request = parse_json(wire);
+
+	clawt_mcp_tools_call_async(fixture->daemon->mcp_tools, agent, NULL,
+	                           request, on_tool_answer, probe);
+
+	return request;
+}
+
+/* A started clawtilla_why's text, and whether it was a refusal. */
+static gchar *
+finish_why_tool(Fixture *fixture, Probe *probe, gboolean *is_error)
+{
+	JsonObject *result;
+	gchar *text;
+
+	wait_for(fixture, probe);
+	g_assert_no_error(probe->error);
+	result = json_object_get_object_member(json_node_get_object(probe->reply),
+	                                       "result");
+	*is_error = json_object_get_boolean_member(result, "isError");
+	text = g_strdup(json_object_get_string_member(
+		json_array_get_object_element(
+			json_object_get_array_member(result, "content"), 0), "text"));
+	g_clear_pointer(&probe->reply, json_node_unref);
+
+	return text;
+}
+
+/*
+ * #149 round 2: an agent has at most two `why` questions running.  Two
+ * are held in git by a FIFO the checkout's configuration includes (until
+ * the deadline stops them); a third is refused at once; once they have
+ * answered, the agent may ask again.
+ */
+static void
+test_why_is_capped_per_agent(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autofree gchar *fifo = NULL;
+	g_autofree gchar *payload = NULL;
+	g_autofree gchar *text = NULL;
+	JsonNode *held[2] = { NULL, NULL };
+	Probe probes[2] = { { 0 }, { 0 } };
+	const gchar *chat;
+	gboolean is_error = FALSE;
+	guint i;
+
+	fixture_setup(&fixture);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+	fifo = g_build_filename(work.checkout, "stall", NULL);
+	g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+	GIT(work.checkout, "config", "--worktree", "include.path", fifo);
+	clawt_provenance_set_git_timeout(3);
+
+	payload = g_strdup_printf("{\"task\":\"%s\",\"path\":\"src/foo.c\","
+	                          "\"line\":1}", clawt_task_get_id(work.task));
+
+	for (i = 0; i < 2; i++)
+		held[i] = start_why_tool(&fixture, "worker", payload, &probes[i]);
+
+	/* The third, while both are held: refused without running git. */
+	text = ask_why_tool_full(&fixture, "worker", payload, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "already have 2 why questions running"));
+	g_clear_pointer(&text, g_free);
+	g_assert_false(probes[0].done && probes[1].done);
+
+	for (i = 0; i < 2; i++) {
+		text = finish_why_tool(&fixture, &probes[i], &is_error);
+		g_assert_true(is_error);
+		g_clear_pointer(&text, g_free);
+		json_node_unref(held[i]);
+	}
+
+	/* Answered: the agent may ask again, and is answered. */
+	g_assert_cmpint(g_unlink(fifo), ==, 0);
+	clawt_provenance_set_git_timeout(0);
+	text = ask_why_tool_full(&fixture, "worker", payload, &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(text, "feat"));
+
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
+/*
  * Finding 1 (a): an agent may ask only about its own tasks' checkouts.
  * A repository it can write but owns no task in is refused, by path and
  * by repo, before git runs in it.
@@ -1386,6 +1490,8 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/provenance/daemon/from-the-line-to-the-request",
 	                test_from_the_line_to_the_request);
+	g_test_add_func("/provenance/daemon/why-is-capped-per-agent",
+	                test_why_is_capped_per_agent);
 	g_test_add_func("/provenance/daemon/agent-may-ask-only-about-its-own",
 	                test_agent_may_ask_only_about_its_own);
 	g_test_add_func("/provenance/daemon/git-runs-nothing-a-repo-names",

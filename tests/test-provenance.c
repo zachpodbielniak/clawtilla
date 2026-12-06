@@ -20,6 +20,8 @@
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1432,6 +1434,524 @@ test_git_is_given_a_deadline(void)
 }
 #endif
 
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+#include "task/clawt-git-confine.h"
+#endif
+
+/*
+ * #149 round 2, finding 1: a FIFO a repository includes in its
+ * configuration, served by a writer that tells git processes apart, so
+ * each sees a different configuration.  It serves the filter only to a
+ * process whose command line holds "blame"; every other open gets an
+ * empty file.  The listing of filter names that 7171a014 made before
+ * blaming the work tree sees no filter, and the blame then runs one.
+ */
+typedef struct {
+	gchar    *fifo;
+	gchar    *evil;
+	gint      stop;
+	guint     served_evil;
+	GThread  *thread;
+} FifoServer;
+
+/* Whether a process other than this one has @fifo open, and is blame. */
+static gboolean
+fifo_reader_is_blame(const gchar *fifo, gboolean *out_found)
+{
+	g_autoptr(GDir) proc = g_dir_open("/proc", 0, NULL);
+	const gchar *pid;
+
+	*out_found = FALSE;
+
+	while (proc != NULL && (pid = g_dir_read_name(proc)) != NULL) {
+		g_autofree gchar *fds = NULL;
+		g_autoptr(GDir) dir = NULL;
+		const gchar *fd;
+
+		if (!g_ascii_isdigit(pid[0]) ||
+		    (pid_t)g_ascii_strtoll(pid, NULL, 10) == getpid())
+			continue;
+
+		fds = g_build_filename("/proc", pid, "fd", NULL);
+		dir = g_dir_open(fds, 0, NULL);
+
+		while (dir != NULL && (fd = g_dir_read_name(dir)) != NULL) {
+			g_autofree gchar *link = g_build_filename(fds, fd, NULL);
+			g_autofree gchar *target = g_file_read_link(link, NULL);
+			g_autofree gchar *cmdline_path = NULL;
+			g_autofree gchar *cmdline = NULL;
+			gsize length = 0;
+			gsize i;
+
+			if (g_strcmp0(target, fifo) != 0)
+				continue;
+
+			*out_found = TRUE;
+			cmdline_path = g_build_filename("/proc", pid, "cmdline", NULL);
+			if (!g_file_get_contents(cmdline_path, &cmdline, &length,
+			                         NULL))
+				return FALSE;
+
+			for (i = 0; i < length; i += strlen(cmdline + i) + 1)
+				if (g_strcmp0(cmdline + i, "blame") == 0)
+					return TRUE;
+
+			return FALSE;
+		}
+	}
+
+	return FALSE;
+}
+
+static gpointer
+fifo_serve(gpointer data)
+{
+	FifoServer *server = data;
+
+	while (!g_atomic_int_get(&server->stop)) {
+		gboolean blame = FALSE;
+		gboolean found = FALSE;
+		guint tries;
+		gint fd;
+
+		/* Blocks until a reader opens the other end. */
+		fd = open(server->fifo, O_WRONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+
+		if (g_atomic_int_get(&server->stop)) {
+			close(fd);
+			break;
+		}
+
+		/* The reader's fd shows in /proc a moment after the rendezvous. */
+		for (tries = 0; tries < 200 && !found; tries++) {
+			blame = fifo_reader_is_blame(server->fifo, &found);
+			if (!found)
+				g_usleep(5000);
+		}
+
+		if (blame) {
+			if (write(fd, server->evil, strlen(server->evil)) > 0)
+				g_atomic_int_inc((gint *)&server->served_evil);
+		}
+
+		close(fd);
+	}
+
+	return NULL;
+}
+
+static void
+fifo_server_start(FifoServer *server, const gchar *fifo, const gchar *evil)
+{
+	g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+	server->fifo = g_strdup(fifo);
+	server->evil = g_strdup(evil);
+	server->thread = g_thread_new("fifo-server", fifo_serve, server);
+}
+
+static void
+fifo_server_stop(FifoServer *server)
+{
+	gint fd;
+
+	g_atomic_int_set(&server->stop, 1);
+
+	/* Unblocks a writer waiting for a reader. */
+	fd = open(server->fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	g_thread_join(server->thread);
+	if (fd >= 0)
+		close(fd);
+
+	g_free(server->fifo);
+	g_free(server->evil);
+}
+
+/* The line numbers @commits gives as uncommitted, as "3,5". */
+static gchar *
+uncommitted_lines(JsonNode *answer)
+{
+	JsonArray *commits = json_object_get_array_member(
+		json_node_get_object(answer), "commits");
+	g_autoptr(GString) out = g_string_new(NULL);
+	guint i;
+	guint j;
+
+	for (i = 0; i < json_array_get_length(commits); i++) {
+		JsonObject *commit = json_array_get_object_element(commits, i);
+		JsonArray *lines = json_object_get_array_member(commit, "lines");
+
+		if (!json_object_get_boolean_member(commit, "uncommitted"))
+			continue;
+
+		for (j = 0; j < json_array_get_length(lines); j++)
+			g_string_append_printf(out, "%s%" G_GINT64_FORMAT,
+			                       out->len > 0 ? "," : "",
+			                       json_array_get_int_element(lines, j));
+	}
+
+	return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static void
+test_filter_race_runs_nothing(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-race-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *markers = g_build_filename(root, "markers", NULL);
+	g_autofree gchar *marker = g_build_filename(markers, "ran", NULL);
+	g_autofree gchar *fifo = g_build_filename(repo, "inc", NULL);
+	g_autofree gchar *evil = NULL;
+	g_autofree gchar *file = g_build_filename(repo, "src", "foo.c", NULL);
+	g_autofree gchar *lines = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	FifoServer server = { 0 };
+	guint round;
+
+	g_assert_cmpint(g_mkdir_with_parents(markers, 0755), ==, 0);
+
+	/* The filter is chosen by attributes everywhere git looks for them. */
+	write_file(repo, ".gitattributes", "*.c filter=evil\n");
+	GIT(repo, "-c", "core.hooksPath=/dev/null", "add", ".gitattributes");
+	GIT(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m",
+	    "attributes");
+	write_file(repo, ".git/info/attributes", "* filter=evil\n");
+	write_file(repo, "src/foo.c", "one\ntwo\nthree\nfour\n");
+
+	evil = g_strdup_printf("[filter \"evil\"]\n"
+	                       "\tclean = touch %s; cat\n"
+	                       "\tsmudge = touch %s; cat\n"
+	                       "\tprocess = touch %s\n", marker, marker,
+	                       marker);
+	GIT(repo, "config", "include.path", fifo);
+	fifo_server_start(&server, fifo, evil);
+
+	/*
+	 * Twice: unconfined, which proves blame of the work tree never runs
+	 * a filter at all; then confined, as the daemon runs it.
+	 */
+	for (round = 0; round < 2; round++) {
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+		clawt_provenance_set_confine(round == 1);
+#endif
+		answer = clawt_provenance_blame(file, NULL, NULL, 1, 4, &error);
+		g_assert_no_error(error);
+		g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+
+		/* And still the right answer: line 4 is the only new one. */
+		lines = uncommitted_lines(answer);
+		g_assert_cmpstr(lines, ==, "4");
+		g_clear_pointer(&lines, g_free);
+		g_clear_pointer(&answer, json_node_unref);
+	}
+
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+	clawt_provenance_set_confine(TRUE);
+#endif
+	fifo_server_stop(&server);
+
+	/* The writer did serve the filter: the test raced git for real. */
+	g_assert_cmpuint(server.served_evil, >, 0);
+	g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * The work tree's lines against HEAD's, worked out in C: an inserted
+ * line, a deleted one, a changed one, and a CRLF rewrite that changes
+ * nothing but line ends (-w), each where git's blame would put it.
+ */
+static void
+test_work_tree_lines_match_head(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-lines-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *lines = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	JsonArray *commits;
+
+	write_file(repo, "src/bar.c", "a\nb\nc\nd\ne\n");
+	GIT(repo, "-c", "core.hooksPath=/dev/null", "add", "src/bar.c");
+	GIT(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m",
+	    "feat: bar");
+
+	/* a b X c E: X inserted, d deleted, e changed. */
+	write_file(repo, "src/bar.c", "a\nb\nX\nc\nE\n");
+	answer = clawt_provenance_blame("src/bar.c", repo, NULL, 1, 5, &error);
+	g_assert_no_error(error);
+	lines = uncommitted_lines(answer);
+	g_assert_cmpstr(lines, ==, "3,5");
+	commits = json_object_get_array_member(json_node_get_object(answer),
+	                                       "commits");
+	/* The committed lines answer in the work tree's numbering. */
+	g_assert_cmpint(json_array_get_int_element(json_object_get_array_member(
+		json_array_get_object_element(commits, 0), "lines"), 2), ==, 4);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_array_get_object_element(commits, 0), "summary"), ==,
+		"feat: bar");
+	g_clear_pointer(&lines, g_free);
+	g_clear_pointer(&answer, json_node_unref);
+
+	/* CRLF and indentation only: every line still HEAD's. */
+	write_file(repo, "src/bar.c", "a\r\n  b\r\nc\r\nd\r\ne\r\n");
+	answer = clawt_provenance_blame("src/bar.c", repo, NULL, 1, 5, &error);
+	g_assert_no_error(error);
+	lines = uncommitted_lines(answer);
+	g_assert_cmpstr(lines, ==, "");
+	g_clear_pointer(&lines, g_free);
+	g_clear_pointer(&answer, json_node_unref);
+
+	/* Past the end of the file: refused, as git refuses it. */
+	answer = clawt_provenance_blame("src/bar.c", repo, NULL, 6, 6, &error);
+	g_assert_null(answer);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+
+	clawt_test_remove_tree(root);
+}
+
+#ifdef CLAWT_PROVENANCE_NOT_YOURS
+/* Whether @text holds @needle; NULL text holds nothing. */
+static gboolean
+holds(JsonNode *answer, const gchar *needle)
+{
+	g_autofree gchar *text = answer != NULL ? json_to_string(answer, FALSE)
+	                                        : NULL;
+
+	return text != NULL && strstr(text, needle) != NULL;
+}
+
+/*
+ * #149 round 2, finding 2: a checkout whose history comes from another
+ * repository -- a `.git` file in a subdirectory, the checkout's own
+ * `.git` rewritten, and objects/info/alternates with a ref to the other
+ * repository's commit -- is refused, and nothing of the other history
+ * comes back.  Unconfined first, which proves the checks; then
+ * confined.
+ */
+/*
+ * Unconfined (round 0), the checks refuse it in their own words.
+ * Confined, git may fail first -- it cannot read the other repository at
+ * all -- and says there is no repository: refused either way.
+ */
+static void
+assert_refused(const GError *error, guint round)
+{
+	g_assert_nonnull(error);
+	g_test_message("round %u refused: %s", round, error->message);
+	g_assert_true(error->domain == CLAWT_ERROR);
+	if (round == 0)
+		g_assert_cmpint(error->code, ==, CLAWT_ERROR_PERMISSION_DENIED);
+	else
+		g_assert_true(error->code == CLAWT_ERROR_PERMISSION_DENIED ||
+		              error->code == CLAWT_ERROR_INVALID_ARGUMENT);
+}
+
+static void
+test_foreign_history_refused(gconstpointer data)
+{
+	gboolean alternates_only = GPOINTER_TO_UINT(data) == 1;
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-gitdir-XXXXXX", NULL);
+	g_autofree gchar *other = g_build_filename(root, "other", NULL);
+	g_autofree gchar *other_git = g_build_filename(other, ".git", NULL);
+	g_autofree gchar *mine = g_build_filename(root, "mine", NULL);
+	g_autofree gchar *mine2 = g_build_filename(root, "mine2", NULL);
+	g_autofree gchar *mine3 = g_build_filename(root, "mine3", NULL);
+	g_autofree gchar *secret_sha = NULL;
+	g_autofree gchar *planted = NULL;
+	g_autofree gchar *pointer = NULL;
+	g_autofree gchar *alternates = NULL;
+	const gchar *roots[] = { mine, mine2, mine3, NULL };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	guint round;
+
+	/* The operator's private repository. */
+	g_assert_cmpint(g_mkdir_with_parents(other, 0755), ==, 0);
+	GIT(other, "init", "-q", "-b", "master");
+	GIT(other, "config", "user.name", "Operator");
+	GIT(other, "config", "user.email", "op@example.org");
+	write_file(other, "secret/plan.c", "the plan\n");
+	GIT(other, "add", "-A");
+	GIT(other, "commit", "-q", "-m", "hunter2 secret plan");
+	secret_sha = git_out(other, (const gchar *const[]){ "rev-parse", "HEAD",
+	                                                     NULL });
+
+	/* mine: its own repository, with sub/.git pointing at the other. */
+	g_assert_cmpint(g_mkdir_with_parents(mine, 0755), ==, 0);
+	GIT(mine, "init", "-q", "-b", "master");
+	write_file(mine, "sub/secret/plan.c", "the plan\n");
+	pointer = g_strdup_printf("gitdir: %s\n", other_git);
+	write_file(mine, "sub/.git", pointer);
+	planted = g_build_filename(mine, "sub", "secret", "plan.c", NULL);
+
+	/* mine2: the checkout's own .git is the pointer. */
+	write_file(mine2, ".git", pointer);
+	write_file(mine2, "secret/plan.c", "the plan\n");
+
+	/* mine3: a repository of its own borrowing the other's objects. */
+	g_assert_cmpint(g_mkdir_with_parents(mine3, 0755), ==, 0);
+	GIT(mine3, "init", "-q", "-b", "master");
+	alternates = g_strdup_printf("%s/objects\n", other_git);
+	write_file(mine3, ".git/objects/info/alternates", alternates);
+	g_free(pointer);
+	pointer = g_strdup_printf("%s\n", secret_sha);
+	write_file(mine3, ".git/refs/heads/stolen", pointer);
+	write_file(mine3, "secret/plan.c", "the plan\n");
+
+	for (round = 0; round < 2; round++) {
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+		clawt_provenance_set_confine(round == 1);
+#endif
+		if (!alternates_only) {
+			/* As mongoose asked it: an absolute path, no repo named. */
+			answer = clawt_provenance_blame_within(planted, NULL, "HEAD", 1,
+			                                       1, roots, &error);
+			g_assert_false(holds(answer, "hunter2"));
+			g_assert_null(answer);
+			assert_refused(error, round);
+			g_clear_error(&error);
+
+			answer = clawt_provenance_blame_within("secret/plan.c", mine2,
+			                                       "HEAD", 1, 1, roots,
+			                                       &error);
+			g_assert_false(holds(answer, "hunter2"));
+			g_assert_null(answer);
+			assert_refused(error, round);
+			g_clear_error(&error);
+			continue;
+		}
+
+		answer = clawt_provenance_blame_within("secret/plan.c", mine3,
+		                                       "stolen", 1, 1, roots,
+		                                       &error);
+		g_assert_false(holds(answer, "hunter2"));
+		g_assert_null(answer);
+		assert_refused(error, round);
+		g_clear_error(&error);
+	}
+
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+	clawt_provenance_set_confine(TRUE);
+#endif
+
+	/* The operator, unconfined by roots, may still read any of them. */
+	answer = clawt_provenance_blame("secret/plan.c", mine3, "stolen", 1, 1,
+	                                &error);
+	g_assert_no_error(error);
+	g_assert_true(holds(answer, "hunter2"));
+
+	clawt_test_remove_tree(root);
+}
+#endif
+
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+/*
+ * The runner #149 and #176 share: a confined git reads only beneath what
+ * it is given, so an alternate that was swapped in after every check
+ * still reads nothing; it writes nothing; and it starts no shell.
+ */
+static void
+test_confined_git(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-ll-XXXXXX", NULL);
+	g_autofree gchar *other = g_build_filename(root, "other", NULL);
+	g_autofree gchar *mine = g_build_filename(root, "mine", NULL);
+	g_autofree gchar *sha = NULL;
+	g_autofree gchar *alternates = NULL;
+	const gchar *reads[] = { mine, NULL };
+	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+	struct {
+		const gchar *argv[8];
+		gboolean     succeeds;
+	} runs[] = {
+		/* git itself, reading its own repository: allowed */
+		{ { "git", "-C", NULL, "rev-parse", "HEAD", NULL }, TRUE },
+		/* the other repository's commit through the alternate: no */
+		{ { "git", "-C", NULL, "cat-file", "-p", NULL, NULL }, FALSE },
+		/* a shell: never started */
+		{ { "/bin/sh", "-c", "exit 0", NULL }, FALSE },
+		/* a write: refused */
+		{ { "git", "-C", NULL, "config", "x.y", "z", NULL }, FALSE },
+	};
+
+	if (clawt_git_confine_abi() < 1) {
+		g_test_skip("no Landlock on this kernel");
+		clawt_test_remove_tree(root);
+		return;
+	}
+
+	g_assert_cmpint(g_mkdir_with_parents(other, 0755), ==, 0);
+	GIT(other, "init", "-q", "-b", "master");
+	write_file(other, "s", "secret\n");
+	GIT(other, "add", "-A");
+	GIT(other, "-c", "user.name=o", "-c", "user.email=o@x", "commit", "-q",
+	    "-m", "hunter2");
+	sha = git_out(other, (const gchar *const[]){ "rev-parse", "HEAD",
+	                                              NULL });
+
+	g_assert_cmpint(g_mkdir_with_parents(mine, 0755), ==, 0);
+	GIT(mine, "init", "-q", "-b", "master");
+	write_file(mine, "f", "mine\n");
+	GIT(mine, "add", "-A");
+	GIT(mine, "-c", "user.name=m", "-c", "user.email=m@x", "commit", "-q",
+	    "-m", "mine");
+	alternates = g_strdup_printf("%s/.git/objects\n", other);
+	write_file(mine, ".git/objects/info/alternates", alternates);
+
+	/* Unconfined, the alternate works: the check below is not vacuous. */
+	g_free(git_out(mine, (const gchar *const[]){ "cat-file", "-e", sha,
+	                                              NULL }));
+
+	confine = clawt_git_confine_new(reads, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(confine);
+
+	runs[0].argv[2] = mine;
+	runs[1].argv[2] = mine;
+	runs[1].argv[5] = sha;
+	runs[3].argv[2] = mine;
+
+	for (i = 0; i < G_N_ELEMENTS(runs); i++) {
+		g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
+			G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+		g_autoptr(GSubprocess) process = NULL;
+		g_autofree gchar *out = NULL;
+
+		g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
+		                             "/dev/null", TRUE);
+		g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_NOSYSTEM", "1",
+		                             TRUE);
+		g_assert_true(clawt_git_confine_attach(confine, launcher, &error));
+		process = g_subprocess_launcher_spawnv(launcher, runs[i].argv,
+		                                       &error);
+
+		/* A program Landlock will not execute fails to spawn at all. */
+		if (process == NULL) {
+			g_assert_false(runs[i].succeeds);
+			g_clear_error(&error);
+			continue;
+		}
+
+		g_assert_true(g_subprocess_communicate_utf8(process, NULL, NULL,
+		                                            &out, NULL, &error));
+		g_assert_no_error(error);
+
+		if (runs[i].succeeds != g_subprocess_get_successful(process))
+			g_error("run %u: expected %s", i,
+			        runs[i].succeeds ? "success" : "failure");
+		g_assert_null(strstr(out != NULL ? out : "", "hunter2"));
+	}
+
+	clawt_test_remove_tree(root);
+}
+#endif
+
 /* ── Clients' helpers ────────────────────────────────────────────── */
 
 static void
@@ -1547,6 +2067,19 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/git/blame-confined", test_blame_confined);
 	g_test_add_func("/provenance/git/git-is-given-a-deadline",
 	                test_git_is_given_a_deadline);
+#endif
+	g_test_add_func("/provenance/git/filter-race-runs-nothing",
+	                test_filter_race_runs_nothing);
+	g_test_add_func("/provenance/git/work-tree-lines-match-head",
+	                test_work_tree_lines_match_head);
+#ifdef CLAWT_PROVENANCE_NOT_YOURS
+	g_test_add_data_func("/provenance/git/foreign-gitdir-refused",
+	                     GUINT_TO_POINTER(0), test_foreign_history_refused);
+	g_test_add_data_func("/provenance/git/foreign-alternates-refused",
+	                     GUINT_TO_POINTER(1), test_foreign_history_refused);
+#endif
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+	g_test_add_func("/provenance/git/confined-git", test_confined_git);
 #endif
 	g_test_add_func("/provenance/diff-locate", test_diff_locate);
 	g_test_add_func("/provenance/render-text", test_render_text);
