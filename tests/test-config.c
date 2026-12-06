@@ -513,7 +513,7 @@ static void
 test_reserved_sender_names_are_not_agent_ids(void)
 {
     static const gchar *reserved[] = {
-        "user", "clawtilla", "routine", "trigger", NULL
+        "user", "clawtilla", "routine", "trigger", "rehearsal", NULL
     };
     g_autoptr(ClawtConfig) config = clawt_config_new();
     gsize i;

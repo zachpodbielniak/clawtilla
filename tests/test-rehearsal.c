@@ -2416,6 +2416,350 @@ test_sec2_login_mount(void)
 }
 
 /*
+ * Round 3, item 7: names that read as reads and write, and the class a
+ * caller declares.  `get_next_job` takes a job off a queue, `fetch_token`
+ * mints a credential, and a name spelled with a write word the list
+ * lacked writes.  And policy.check's `class` is the asker's word: a copy
+ * that says `read` about a connector's write is judged by the name, as
+ * the relay judges it.
+ */
+static void
+test_sec3_read_verbs(void)
+{
+	static const gchar *const writes[] = {
+		"get_next_job", "fetch_token", "get_and_ack", "list_then_book",
+		"get_schedule", "find_order", "read_reserve", "fetch_forward",
+		"get_resolve", "list_reopen", "get_attach", "search_tag",
+		"get_label", "find_follow", "get_vote", "list_accept",
+		"get_reject", "fetch_confirm", "get_clear", "list_flush",
+		"get_install", "find_register", "get_generate", "getNextJob",
+		NULL
+	};
+	static const gchar *const reads[] = {
+		"get_issue", "list_repos", "search_code", "read_file",
+		"fetch_page", "list_labels", "get_orders_summary",
+		NULL
+	};
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *payload = NULL;
+	g_autoptr(JsonNode) check = NULL;
+	guint i;
+
+	for (i = 0; writes[i] != NULL; i++) {
+		g_autofree gchar *label = clawt_mcp_tools_relay_outward_label(
+			writes[i], CLAWT_ACTION_EXTERNAL);
+
+		if (label == NULL)
+			g_error("%s is counted as a read", writes[i]);
+	}
+
+	for (i = 0; reads[i] != NULL; i++) {
+		g_autofree gchar *label = clawt_mcp_tools_relay_outward_label(
+			reads[i], CLAWT_ACTION_EXTERNAL);
+
+		if (label != NULL)
+			g_error("%s is counted as a write: %s", reads[i], label);
+	}
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "chief", NULL, NULL);
+	connect_agent(&fixture, copy);
+
+	payload = g_strdup_printf(
+		"{\"agent\":\"%s\",\"tool\":\"mcp__venture__venture_create\","
+		"\"class\":\"read\",\"summary\":\"create a ticket\"}", copy);
+	check = ask_daemon(&fixture, "policy.check", payload);
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(check), "allowed"));
+	g_assert_true(json_object_get_boolean_member_with_default(
+		json_node_get_object(check), "stub", FALSE));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Round 3, item 6: a room the operator made with a copy and a live agent
+ * in it.  The per-recipient fence kept the copy's post out of the live
+ * agent's mailbox, but the room recorded it: the live agent read it in
+ * its catch-up, and the room outlives the rehearsal.  A copy's post into
+ * such a room is refused whole and recorded nowhere -- addressed to the
+ * live agent or to nobody (a room that requires a mention asked the
+ * fence about nobody at all).  Once the live agent has left, the copy
+ * may talk there again.
+ */
+static void
+test_sec3_mixed_room(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *transcript = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtRoom *room;
+	ClawtRoom *quiet;
+	guint worker_items;
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "chief", NULL, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, copy);
+
+	room = clawt_room_manager_create(fixture.daemon->rooms, "ops", "Ops",
+	                                 &error);
+	g_assert_no_error(error);
+	clawt_room_add_member(room, "chief");
+	clawt_room_add_member(room, "worker");
+	clawt_room_add_member(room, copy);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             "chief", "ops",
+	                                             "live history", NULL, 0,
+	                                             &error), >=, 0);
+	g_assert_no_error(error);
+	drain(&fixture);
+	worker_items = mailbox_items(&fixture, "worker");
+
+	/* Addressed to the room: refused, and not in its history. */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             copy, "ops",
+	                                             "COPY-SAID-THIS", NULL, 0,
+	                                             &error), <, 0);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(error->message, "rehearsal"));
+	g_clear_error(&error);
+	drain(&fixture);
+
+	/* A room that wants a mention, and a post that names nobody. */
+	quiet = clawt_room_manager_create(fixture.daemon->rooms, "quiet",
+	                                  "Quiet", &error);
+	g_assert_no_error(error);
+	clawt_room_add_member(quiet, "worker");
+	clawt_room_add_member(quiet, copy);
+	clawt_room_set_require_mention(quiet, TRUE);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             copy, "quiet",
+	                                             "COPY-THINKS-ALOUD", NULL, 0,
+	                                             &error), <, 0);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_clear_error(&error);
+	drain(&fixture);
+
+	g_assert_cmpuint(mailbox_items(&fixture, "worker"), ==, worker_items);
+	transcript = g_build_filename(fixture.dir, "state", "transcripts",
+	                              "ops.ndjson", NULL);
+	g_assert_true(g_file_get_contents(transcript, &text, NULL, NULL));
+	g_assert_nonnull(strstr(text, "live history"));
+	g_assert_null(strstr(text, "COPY-SAID-THIS"));
+	g_clear_pointer(&text, g_free);
+	g_clear_pointer(&transcript, g_free);
+	transcript = g_build_filename(fixture.dir, "state", "transcripts",
+	                              "quiet.ndjson", NULL);
+	if (g_file_get_contents(transcript, &text, NULL, NULL))
+		g_assert_null(strstr(text, "COPY-THINKS-ALOUD"));
+
+	/* With nobody live left in it, the copy talks there as before. */
+	clawt_room_remove_member(quiet, "worker");
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             copy, "quiet",
+	                                             "now it is ours", NULL, 0,
+	                                             &error), >=, 0);
+	g_assert_no_error(error);
+	drain(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
+/* Round 3, item 4: every event about one task, and how many were stamped. */
+typedef struct {
+	const gchar *task_ids[3];
+	guint        seen;
+	guint        stamped;
+} TaskEvents;
+
+static void
+on_task_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+	TaskEvents *watch = user_data;
+	const gchar *subject = clawt_event_get_subject(event);
+	const gchar *task = clawt_event_get_detail(event, "task");
+	guint i;
+
+	(void)bus;
+	for (i = 0; i < G_N_ELEMENTS(watch->task_ids); i++) {
+		if (watch->task_ids[i] == NULL)
+			continue;
+		if (g_strcmp0(subject, watch->task_ids[i]) == 0 ||
+		    g_strcmp0(task, watch->task_ids[i]) == 0) {
+			watch->seen++;
+			if (clawt_event_get_detail(event, "rehearsal") != NULL)
+				watch->stamped++;
+			return;
+		}
+	}
+}
+
+/*
+ * Round 3, item 4: the root completes while a task one copy gave another
+ * is still open -- one hung from the root, one given with no parent.
+ * rehearsal_finish cancelled only an unfinished root, so both outlived
+ * the copies; once the copies were gone nothing knew them for the
+ * rehearsal's, and failing one raised an incident and sent its events
+ * out unstamped.  Teardown cancels every open task of the rehearsal,
+ * while the copies still exist, so each ending is stamped and a later
+ * failure has nothing to end.
+ */
+static void
+test_sec3_teardown_children(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *under_id = NULL;
+	g_autofree gchar *loose_id = NULL;
+	g_autoptr(GPtrArray) incidents = NULL;
+	g_autoptr(GError) error = NULL;
+	TaskEvents watch = { { NULL, NULL, NULL }, 0, 0 };
+	ClawtTask *root;
+	ClawtTask *task;
+	const gchar *rid = NULL;
+	gulong handler;
+
+	fixture_setup(&fixture);
+	g_assert_nonnull(fixture.daemon->incidents);
+	g_assert_true(clawt_incident_desk_is_enabled(fixture.daemon->incidents));
+
+	copy = begin(&fixture, "worker", NULL, &rid);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, copy);
+	root = root_of(&fixture, rid);
+	drain(&fixture);
+
+	/* Copy to copy: one below the root, one standing alone. */
+	task = clawt_task_manager_create(fixture.daemon->tasks, copy, copy,
+	                                 "a piece of the plan",
+	                                 clawt_task_get_id(root), &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(task);
+	under_id = g_strdup(clawt_task_get_id(task));
+	clawt_task_manager_start(fixture.daemon->tasks, under_id);
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, copy, copy,
+	                                 "another piece", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(task);
+	loose_id = g_strdup(clawt_task_get_id(task));
+	clawt_task_manager_start(fixture.daemon->tasks, loose_id);
+	drain(&fixture);
+
+	watch.task_ids[0] = under_id;
+	watch.task_ids[1] = loose_id;
+	handler = g_signal_connect(fixture.daemon->bus, "event",
+	                           G_CALLBACK(on_task_event), &watch);
+
+	/* The root ends with both still open; the rehearsal tears down. */
+	g_assert_true(clawt_task_manager_complete(fixture.daemon->tasks,
+	                                          clawt_task_get_id(root),
+	                                          "done"));
+	drain(&fixture);
+	g_assert_null(clawt_daemon_rehearsal_of(fixture.daemon, copy));
+
+	/* Both ended with it, and said so as the rehearsal's. */
+	task = clawt_task_manager_get(fixture.daemon->tasks, under_id);
+	g_assert_nonnull(task);
+	g_assert_true(clawt_task_is_finished(task));
+	task = clawt_task_manager_get(fixture.daemon->tasks, loose_id);
+	g_assert_nonnull(task);
+	g_assert_true(clawt_task_is_finished(task));
+	g_assert_cmpuint(watch.seen, >, 0);
+	g_assert_cmpuint(watch.stamped, ==, watch.seen);
+
+	/* A failure afterwards has nothing left to end. */
+	clawt_task_manager_fail(fixture.daemon->tasks, under_id,
+	                        "the copy's run failed");
+	clawt_task_manager_fail(fixture.daemon->tasks, loose_id,
+	                        "the copy's run failed");
+	drain(&fixture);
+	g_assert_cmpuint(watch.stamped, ==, watch.seen);
+
+	incidents = clawt_incident_desk_list(fixture.daemon->incidents);
+	g_assert_cmpuint(incidents->len, ==, 0);
+	g_assert_cmpuint(mailbox_items(&fixture, "chief"), ==, 0);
+	g_assert_cmpuint(fixture.notified->len, ==, 0);
+
+	g_signal_handler_disconnect(fixture.daemon->bus, handler);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Round 3, item 3: the login check expanded only a leading "~", so a live
+ * mount spelled `$HOME/.claude` (or `$XDG_...`) read as a relative path,
+ * passed, and was copied.  It is expanded as a mount's source is.  And a
+ * copied mount kept its source and target but lost its type, so a named
+ * volume came back as a bind of its name; the type is kept.
+ */
+static void
+test_sec3_mount_expansion(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *home = g_get_home_dir();
+	g_autofree gchar *login = g_build_filename(home, ".claude", NULL);
+	g_autofree gchar *copy = NULL;
+	g_autoptr(GPtrArray) mounts = NULL;
+	ClawtAgentConfig *config;
+	gboolean volume = FALSE;
+	guint i;
+
+	write_file(login, "settings.json", "{\"model\":\"live\"}\n");
+
+	fixture_chief_extra = (gchar *)
+		"    computer:\n      mounts:\n"
+		"        - source: \"$HOME/.claude\"\n          target: /live-login\n"
+		"        - source: chiefdata\n          target: /data\n"
+		"          type: volume\n";
+	fixture_setup(&fixture);
+	fixture_chief_extra = NULL;
+
+	mounts = clawt_agent_config_get_mounts(
+		clawt_config_get_agent(fixture.daemon->config, "chief"));
+	g_assert_nonnull(mounts);
+	g_assert_cmpuint(mounts->len, ==, 2);
+	g_clear_pointer(&mounts, g_ptr_array_unref);
+
+	copy = begin(&fixture, "chief", NULL, NULL);
+	config = clawt_config_get_agent(fixture.daemon->config, copy);
+	g_assert_nonnull(config);
+
+	/* The predicate expands the variables a mount's source may use. */
+	g_assert_true(clawt_agent_confine_mount_covers_login(config, "$HOME"));
+	g_assert_true(clawt_agent_confine_mount_covers_login(config,
+	                                                     "$HOME/.claude"));
+	g_assert_true(clawt_agent_confine_mount_covers_login(config,
+	                                                     "~/.claude"));
+
+	mounts = clawt_agent_config_get_mounts(config);
+	for (i = 0; mounts != NULL && i < mounts->len; i++) {
+		ClawtMount *mount = g_ptr_array_index(mounts, i);
+		const gchar *source = clawt_mount_get_source(mount);
+
+		if (g_strcmp0(clawt_mount_get_target(mount), "/live-login") == 0)
+			g_error("the copy mounts %s at /live-login", source);
+		if (g_strcmp0(clawt_mount_get_target(mount), "/data") == 0) {
+			g_assert_cmpstr(source, ==, "chiefdata");
+			g_assert_cmpint(clawt_mount_get_mount_type(mount), ==,
+			                CLAWT_MOUNT_VOLUME);
+			g_assert_cmpint(clawt_mount_get_mode(mount), ==,
+			                CLAWT_MOUNT_MODE_RO);
+			volume = TRUE;
+		}
+	}
+	g_assert_true(volume);
+
+	fixture_teardown(&fixture);
+	clawt_test_remove_tree(login);
+}
+
+/*
  * Found in the audit: memories.scope.  clawtilla_memory_add runs for
  * real in a rehearsal, and a copy of an agent whose memories are
  * `fleet` wrote into the store every live agent reads back as its own
@@ -2604,6 +2948,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/rehearsal/sec2/2-incident", test_sec2_incident);
 	g_test_add_func("/rehearsal/sec2/3-read-verbs", test_sec2_read_verbs);
 	g_test_add_func("/rehearsal/sec2/4-login-mount", test_sec2_login_mount);
+	g_test_add_func("/rehearsal/sec3/3-mount-expansion",
+	                test_sec3_mount_expansion);
+	g_test_add_func("/rehearsal/sec3/4-teardown-children",
+	                test_sec3_teardown_children);
+	g_test_add_func("/rehearsal/sec3/6-mixed-room", test_sec3_mixed_room);
+	g_test_add_func("/rehearsal/sec3/7-read-verbs", test_sec3_read_verbs);
 	g_test_add_data_func("/rehearsal/sec2/5-crosstalk-agent",
 	                     GINT_TO_POINTER(FALSE), test_sec2_crosstalk);
 	g_test_add_data_func("/rehearsal/sec2/5-crosstalk-fleet",
