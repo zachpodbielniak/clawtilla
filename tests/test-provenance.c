@@ -24,6 +24,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <elf.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -1850,9 +1854,184 @@ test_foreign_history_refused(gconstpointer data)
 
 #ifdef CLAWT_PROVENANCE_HAS_CONFINE
 /*
+ * The ELF interpreter this test binary asks for (PT_INTERP) -- the same
+ * file as git's, on any system where both come from the same libc.  Only
+ * 64-bit ELF: the confinement exists only on x86_64 and aarch64.
+ */
+static gchar *
+self_interpreter(void)
+{
+	g_autofree gchar *contents = NULL;
+	gsize length = 0;
+	const Elf64_Ehdr *ehdr;
+	guint i;
+
+	if (!g_file_get_contents("/proc/self/exe", &contents, &length, NULL) ||
+	    length < sizeof(Elf64_Ehdr))
+		return NULL;
+
+	ehdr = (const Elf64_Ehdr *)contents;
+	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+	    ehdr->e_ident[EI_CLASS] != ELFCLASS64)
+		return NULL;
+
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		gsize at = (gsize)ehdr->e_phoff + (gsize)i * ehdr->e_phentsize;
+		const Elf64_Phdr *phdr;
+
+		if (at + sizeof(Elf64_Phdr) > length)
+			return NULL;
+		phdr = (const Elf64_Phdr *)(contents + at);
+		if (phdr->p_type == PT_INTERP && phdr->p_offset < length &&
+		    phdr->p_filesz <= length - phdr->p_offset)
+			return g_strndup(contents + phdr->p_offset,
+			                 (gsize)phdr->p_filesz);
+	}
+
+	return NULL;
+}
+
+/*
+ * The probe a confined child runs (#149 round 3): this very binary,
+ * started through ld.so -- the one program besides git the confinement
+ * executes, and a general launcher -- asked to make a socket of a family,
+ * or to connect the AF_UNIX socket it inherited on fd 4 to a pathname
+ * socket.  Exits 0 when it could, 3 when it could not.
+ */
+#define PROBE_ARG       "--confine-probe"
+#define PROBE_SOCKET_FD (4)
+#define PROBE_REFUSED   (3)
+
+static gint
+confine_probe(const gchar *what, const gchar *path)
+{
+	gint fd = -1;
+
+	if (g_strcmp0(what, "unix") == 0)
+		fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	else if (g_strcmp0(what, "inet") == 0)
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+	else if (g_strcmp0(what, "inet6") == 0)
+		fd = socket(AF_INET6, SOCK_STREAM, 0);
+	else if (g_strcmp0(what, "connect") == 0 && path != NULL) {
+		struct sockaddr_un address;
+
+		memset(&address, 0, sizeof(address));
+		address.sun_family = AF_UNIX;
+		g_strlcpy(address.sun_path, path, sizeof(address.sun_path));
+		return connect(PROBE_SOCKET_FD, (struct sockaddr *)&address,
+		               sizeof(address)) == 0 ? 0 : PROBE_REFUSED;
+	}
+
+	return fd >= 0 ? 0 : PROBE_REFUSED;
+}
+
+/*
+ * Runs the probe through ld.so, under @confine or (NULL) not, handing it
+ * @inherit on fd 4 when not -1.  Returns its exit status.
+ */
+static gint
+run_probe(ClawtGitConfine *confine, const gchar *interpreter,
+          const gchar *self, const gchar *what, const gchar *path,
+          gint inherit)
+{
+	g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
+		G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	g_autoptr(GSubprocess) process = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = { interpreter, self, PROBE_ARG, what, path, NULL };
+
+	if (inherit >= 0)
+		g_subprocess_launcher_take_fd(launcher, dup(inherit),
+		                              PROBE_SOCKET_FD);
+	if (confine != NULL)
+		g_assert_true(clawt_git_confine_attach(confine, launcher, &error));
+	g_assert_no_error(error);
+
+	process = g_subprocess_launcher_spawnv(launcher, argv, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_subprocess_wait(process, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_subprocess_get_if_exited(process));
+
+	return g_subprocess_get_exit_status(process);
+}
+
+/*
+ * #149 round 3, item 1: what runs through ld.so under the confinement
+ * creates no socket of any family, and -- where Landlock can say so (ABI
+ * 9) -- cannot connect even a socket it inherited to a pathname socket.
+ * Each probe is run unconfined first, so a refusal is the confinement's.
+ */
+static void
+confined_probes(const gchar *root, const gchar *mine)
+{
+	g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+	g_autofree gchar *self_dir = NULL;
+	g_autofree gchar *listening = g_build_filename(root, "listening.sock",
+	                                               NULL);
+	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *interpreter = self_interpreter();
+	struct sockaddr_un address;
+	const gchar *families[] = { "unix", "inet", "inet6" };
+	const gchar *reads[] = { mine, NULL, NULL };
+	gint server;
+	gint client;
+	guint i;
+
+	g_assert_nonnull(interpreter);
+	g_assert_nonnull(self);
+
+	/* The probe is this binary: it must be readable to be loaded. */
+	self_dir = g_path_get_dirname(self);
+	reads[1] = self_dir;
+	confine = clawt_git_confine_new(reads, NULL, &error);
+	g_assert_no_error(error);
+
+	/* A pathname socket somewhere the child may not even read. */
+	server = socket(AF_UNIX, SOCK_STREAM, 0);
+	g_assert_cmpint(server, >=, 0);
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	g_strlcpy(address.sun_path, listening, sizeof(address.sun_path));
+	g_assert_cmpint(bind(server, (struct sockaddr *)&address,
+	                     sizeof(address)), ==, 0);
+	g_assert_cmpint(listen(server, 8), ==, 0);
+
+	for (i = 0; i < G_N_ELEMENTS(families); i++) {
+		g_assert_cmpint(run_probe(NULL, interpreter, self, families[i], NULL,
+		                          -1), ==, 0);
+		g_assert_cmpint(run_probe(confine, interpreter, self, families[i],
+		                          NULL, -1), ==, PROBE_REFUSED);
+	}
+
+	client = socket(AF_UNIX, SOCK_STREAM, 0);
+	g_assert_cmpint(client, >=, 0);
+	g_assert_cmpint(run_probe(NULL, interpreter, self, "connect", listening,
+	                          client), ==, 0);
+	close(client);
+
+	if (clawt_git_confine_abi() >= 9) {
+		client = socket(AF_UNIX, SOCK_STREAM, 0);
+		g_assert_cmpint(client, >=, 0);
+		g_assert_cmpint(run_probe(confine, interpreter, self, "connect",
+		                          listening, client), ==, PROBE_REFUSED);
+		close(client);
+	} else {
+		g_test_message("Landlock ABI %d < 9: pathname sockets are kept "
+		               "out by the socket filter alone",
+		               clawt_git_confine_abi());
+	}
+
+	close(server);
+}
+
+/*
  * The runner #149 and #176 share: a confined git reads only beneath what
  * it is given, so an alternate that was swapped in after every check
- * still reads nothing; it writes nothing; and it starts no shell.
+ * still reads nothing; it writes nothing; it starts no shell; and what
+ * ld.so starts has no socket (confined_probes()).
  */
 static void
 test_confined_git(void)
@@ -1948,9 +2127,69 @@ test_confined_git(void)
 		g_assert_null(strstr(out != NULL ? out : "", "hunter2"));
 	}
 
+	confined_probes(root, mine);
+
 	clawt_test_remove_tree(root);
 }
 #endif
+
+/*
+ * #149 round 3, item 2: the work tree's .mailmap is never read.  An
+ * untracked one that renames the operator changes no answer, with a rev
+ * or without; and one that is a FIFO holds no run up to its deadline.
+ */
+static void
+test_work_tree_mailmap_unread(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-mm-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *mailmap = g_build_filename(repo, ".mailmap", NULL);
+	g_autofree gchar *mapped = NULL;
+	const gchar *revs[] = { NULL, "HEAD" };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	JsonObject *commit;
+	gint64 started;
+	guint i;
+
+	/* Without the fix this is what blame would print as the author. */
+	write_file(repo, ".mailmap",
+	           "Mallory <mallory@evil.example> <op@example.org>\n");
+	mapped = GIT_OUT(repo, "log", "-1", "--use-mailmap", "--format=%aN");
+	g_assert_cmpstr(mapped, ==, "Mallory");
+
+	for (i = 0; i < G_N_ELEMENTS(revs); i++) {
+		answer = clawt_provenance_blame("src/foo.c", repo, revs[i], 1, 1,
+		                                &error);
+		g_assert_no_error(error);
+		commit = json_array_get_object_element(json_object_get_array_member(
+			json_node_get_object(answer), "commits"), 0);
+		g_assert_cmpstr(json_object_get_string_member(commit, "author"), ==,
+		                "Operator");
+		g_assert_cmpstr(json_object_get_string_member(commit, "email"), ==,
+		                "op@example.org");
+		g_clear_pointer(&answer, json_node_unref);
+	}
+
+	/* A FIFO: nobody writes it, so a git that opened it would wait. */
+	g_assert_cmpint(g_unlink(mailmap), ==, 0);
+	g_assert_cmpint(mkfifo(mailmap, 0600), ==, 0);
+	clawt_provenance_set_git_timeout(10);
+
+	for (i = 0; i < G_N_ELEMENTS(revs); i++) {
+		started = g_get_monotonic_time();
+		answer = clawt_provenance_blame("src/foo.c", repo, revs[i], 1, 1,
+		                                &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(answer);
+		g_assert_cmpint(g_get_monotonic_time() - started, <,
+		                5 * G_TIME_SPAN_SECOND);
+		g_clear_pointer(&answer, json_node_unref);
+	}
+
+	clawt_provenance_set_git_timeout(0);
+	clawt_test_remove_tree(root);
+}
 
 /* ── Clients' helpers ────────────────────────────────────────────── */
 
@@ -2037,6 +2276,12 @@ test_render_text(void)
 int
 main(int argc, char *argv[])
 {
+#ifdef CLAWT_PROVENANCE_HAS_CONFINE
+	/* A confined child's probe, not a test run (confined_probes()). */
+	if (argc >= 3 && g_strcmp0(argv[1], PROBE_ARG) == 0)
+		return confine_probe(argv[2], argc >= 4 ? argv[3] : NULL);
+#endif
+
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/provenance/classify", test_classify);
@@ -2072,6 +2317,8 @@ main(int argc, char *argv[])
 	                test_filter_race_runs_nothing);
 	g_test_add_func("/provenance/git/work-tree-lines-match-head",
 	                test_work_tree_lines_match_head);
+	g_test_add_func("/provenance/git/work-tree-mailmap-unread",
+	                test_work_tree_mailmap_unread);
 #ifdef CLAWT_PROVENANCE_NOT_YOURS
 	g_test_add_data_func("/provenance/git/foreign-gitdir-refused",
 	                     GUINT_TO_POINTER(0), test_foreign_history_refused);
