@@ -29,7 +29,13 @@
 #include <raylib.h>
 #include <string.h>
 
-#define N_PAGES (16)
+/*
+ * One slot per ClawtPage.  From the enumeration's last value rather than
+ * a number: the Rehearsals page made seventeen, the arrays below kept
+ * sixteen, and its tab was read from past the end (a page added after
+ * REHEARSALS must move this too; building the page tabs asserts it).
+ */
+#define N_PAGES (CLAWT_PAGE_REHEARSALS + 1)
 
 /*
  * How long fleet events are gathered before the lists they invalidate
@@ -1290,6 +1296,9 @@ clawt_lrg_window_build(ClawtLrgApp *app)
     lrg_container_set_padding(LRG_CONTAINER(shell.page_bar), 4.0f);
     lrg_widget_set_halign(shell.page_bar, LRG_ALIGN_FILL);
     lrg_widget_set_visible(shell.page_bar, FALSE);
+
+    /* every page has a slot: a page added past N_PAGES must grow it */
+    g_assert(n <= N_PAGES);
 
     for (i = 0; i < n && i < N_PAGES; i++) {
         LrgWidget *tab = clawt_lrg_button(clawt_page_label((ClawtPage)i),
