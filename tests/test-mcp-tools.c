@@ -815,18 +815,29 @@ test_delegate_to_unknown_agent_suggests_listing(void)
 }
 
 /*
- * A task whose message could not be delivered is failed, not left pending.
- * A task nobody was told about would sit in the list for ever looking like
- * work in progress.
+ * A delegation whose message was refused leaves no task behind that can
+ * come back to life, and says which task it made.
+ *
+ * It used to fail the task.  A failed task is retryable, and the caller
+ * had already been told no: on 2026-12-05 a rate-limited delegate made a
+ * failed task, somebody retried it a minute later, the delegator sent
+ * the work again as it had been told to -- and the assignee had two
+ * copies of one job.  The settle notice for that failure then reached
+ * the delegator after the retry, saying "failed" about a task that was
+ * running.  Cancelled by the delegator is neither retryable nor
+ * announced back to the agent that cancelled it.
  */
 static void
-test_undeliverable_delegation_fails_its_task(void)
+test_undeliverable_delegation_leaves_no_retryable_task(void)
 {
     Fixture fixture = { 0 };
     g_autoptr(JsonNode) response = NULL;
     g_autoptr(GPtrArray) live = NULL;
     g_autoptr(GPtrArray) all = NULL;
+    g_autoptr(GError) error = NULL;
     gboolean is_error = FALSE;
+    const gchar *text;
+    ClawtTask *task;
 
     fixture_setup(&fixture,
         "agents:\n  - id: chief\n    chief_of_staff: true\n"
@@ -837,16 +848,27 @@ test_undeliverable_delegation_fails_its_task(void)
     response = call_tool(&fixture, "chief", "clawtilla_delegate",
                          "{\"agent_id\":\"researcher\","
                          "\"task\":\"something\"}");
-    response_text(response, &is_error);
+    text = response_text(response, &is_error);
     g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, "refused by the loop guard"));
 
     live = clawt_task_manager_list(fixture.tasks, NULL, FALSE);
     all = clawt_task_manager_list(fixture.tasks, NULL, TRUE);
 
     g_assert_cmpuint(live->len, ==, 0);
     g_assert_cmpuint(all->len, ==, 1);
-    g_assert_cmpint(clawt_task_get_state(g_ptr_array_index(all, 0)), ==,
-                    CLAWT_TASK_FAILED);
+
+    task = g_ptr_array_index(all, 0);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_CANCELLED);
+    g_assert_cmpstr(clawt_task_get_cancelled_by(task), ==, "chief");
+
+    /* The refusal names the task, so nobody has to go looking for it. */
+    g_assert_nonnull(strstr(text, clawt_task_get_id(task)));
+
+    g_assert_false(clawt_task_manager_retry(fixture.tasks,
+                                            clawt_task_get_id(task),
+                                            "user", &error));
+    g_assert_nonnull(error);
 
     fixture_teardown(&fixture);
 }
@@ -5335,7 +5357,7 @@ main(int argc, char *argv[])
         "/mcp-tools/a-delegation-with-no-conversation-reads-as-before",
         test_a_delegation_with_no_conversation_reads_as_before);
     g_test_add_func("/mcp/undeliverable-delegation",
-                    test_undeliverable_delegation_fails_its_task);
+                    test_undeliverable_delegation_leaves_no_retryable_task);
 
     g_test_add_func("/mcp/task-status-result", test_task_status_and_result);
     g_test_add_func("/mcp/task-list/both-directions",

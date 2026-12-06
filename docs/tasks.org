@@ -39,6 +39,10 @@ Code asks the library instead of comparing states: =clawt_task_state_is_finished
                      any unfinished state ──► cancelled        running ──► failed / stalled (retry: back to pending)
 #+end_example
 
+* A delegation that is refused leaves no work behind
+
+~clawtilla_delegate~ makes its task first, because everything after it -- the reviewer, the checkout, the project, the room, the wait, the send -- is about that task.  When any of those refuses (an unknown reviewer, a repository git will not check out, a project over its budget, ~thread: new~ with no room, an ~after~ link, the router's hop, rate, budget or cycle limits at the send), the task is *cancelled by the delegator* and the error names it: "Not delegated: REASON.  Task ID, made for it, is cancelled and will not run".  Cancelled, not failed, because the delegator has already been told no: a failed task can be retried, and a retry after the delegator has sent the work again gives the assignee two copies of one job.  A cancel also sends the delegator no settle notice, so it does not hear "failed" a second time, late, about a task that may by then have been retried.
+
 * Waiting on somebody
 
 An assignee that cannot go on until somebody else acts says so with ~clawtilla_task_progress~: ~waiting_on~ is an agent id, =operator=, or =external:NAME= for a service (=external:venture=, =external:forge=), and ~question~ is the one line it needs answered (required for an agent or the operator).  The task goes to ~blocked~ with "waiting on NAME: QUESTION" as the reason; that reason is noted on the task, so a mirrored VENTURE ticket shows =blocked= with it as a comment.  The ~task.changed~ event carries ~waiting_on~ and ~question~, so a pod can tell the party (=on_task_changed=).
