@@ -255,7 +255,7 @@ reconfigure.
 
 **** Setting it up
 
-The trigger's secret is clawtilla's; VENTURE's webhook takes it as its signing secret when it is created (the =secret= field is "generated when left blank", so give it one).  Webhooks are owner-only in VENTURE.
+The trigger's secret is clawtilla's, and VENTURE's webhook has to sign with it.  VENTURE does *not* take it on the create: =secret= is a sensitive field, and the generic create drops every sensitive member it is given -- answers 201 and leaves the webhook unsigned, so every delivery has no =X-Venture-Signature= and the trigger refuses it with a 401 (VENTURE #218).  The signing secret is set through its own route, =POST /api/v1/webhooks/<id>/secret=, which takes the secret in its body (left out, VENTURE generates a random one -- which the trigger does not know, so =venturectl webhook secret <id>=, which sends no body, is not the way here).  Webhooks are owner-only in VENTURE, so both calls need an owner's token.
 
 #+begin_src bash
 $ clawtilla trigger add ticket-watch bookkeeper provider=venture \
@@ -266,12 +266,27 @@ $ clawtilla trigger add ticket-watch bookkeeper provider=venture \
 Endpoint: 4f1a9c7e2b8d05a3...
 Secret:   8c2e0b17d94f6a03...
 
+# 1. The webhook, without a secret.  Note the id it prints.
 $ venturectl create webhook name=clawtilla \
       url=http://<daemon host>:8788/hooks/4f1a9c7e2b8d05a3 \
-      events='ticket.*' secret=8c2e0b17d94f6a03...
+      events='ticket.*'
+
+# 2. The trigger's secret as its signing secret.  Read from the terminal
+#    and written with shell builtins, so it is in no argv; the reply
+#    echoes the secret once, so it goes to a file, not the screen.
+$ read -rs TRIGGER_SECRET            # paste the Secret: line's value
+$ curl -sS -X POST \
+      -H @<(printf 'Authorization: Bearer %s\n' "$VENTURE_TOKEN") \
+      -H 'Content-Type: application/json' \
+      --data @<(printf '{"secret":"%s"}' "$TRIGGER_SECRET") \
+      "$VENTURE_SERVER/api/v1/webhooks/<id>/secret" > webhook-secret.json
+$ unset TRIGGER_SECRET; rm webhook-secret.json
+
+# 3. Check it took, before the handshake: "signed": true.
+$ venturectl webhooks
 #+end_src
 
-Then the handshake as for any trigger: the first signed delivery is captured, read it with ~clawtilla trigger capture ticket-watch~, and switch it on.  A VENTURE webhook *without* a secret sends no signature at all and is refused with a 401 -- the trigger never accepts an unsigned VENTURE delivery.
+Then the handshake as for any trigger: the first signed delivery is captured, read it with ~clawtilla trigger capture ticket-watch~, and switch it on.  A VENTURE webhook *without* a secret sends no signature at all and is refused with a 401 -- the trigger never accepts an unsigned VENTURE delivery, so a trigger that answers 401 to every VENTURE delivery means: check =signed= in =venturectl webhooks= first.
 
 **** What the placeholders hold
 

@@ -941,6 +941,10 @@ clawtilla agent set ...        # then make the change again
 
 If the reload refuses the file, the hand edit is what is wrong: ~clawtilla config validate~ says where.  docs/configuration.org, "A hand edit is never written over", has the detail.
 
+** A VENTURE trigger answers 401 to every delivery
+
+Check =signed= first: =venturectl webhooks= shows each webhook's =signed=.  =false= means the webhook has no signing secret, so its deliveries carry no =X-Venture-Signature= and the =provider: venture= trigger refuses them all.  The usual cause is a webhook created with =secret= on the create, which VENTURE drops without saying so; set it with =POST /api/v1/webhooks/<id>/secret= and the trigger's secret in the body, as [[file:triggers.org::*Setting it up][triggers.org]] shows (VENTURE #218).  =signed: true= and still 401 means the secret is not the trigger's.  The trigger's secret is printed only when it is made, so make a new one with =clawtilla trigger rotate <name>= (which retires the old one and its address) and set that as the webhook's signing secret, with its new endpoint as the URL.
+
 ** The daemon answers nothing and will not stop
 
 #+begin_example

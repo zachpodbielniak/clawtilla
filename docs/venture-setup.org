@@ -139,13 +139,27 @@ It prints an *Endpoint* and a *Secret*.  =ignore_actors= names the VENTURE actor
 
 ** On VENTURE: the webhook
 
-Webhooks are owner-only in VENTURE.  The secret is required: an unsigned VENTURE delivery is refused with a 401.
+Webhooks are owner-only in VENTURE.  The secret is required: an unsigned VENTURE delivery is refused with a 401.  It is set in a step of its own: VENTURE drops a =secret= given on the create (a sensitive field) and still answers 201, leaving the webhook unsigned (VENTURE #218), and =venturectl webhook secret <id>= sends no body, so VENTURE would generate a secret the trigger does not know.  So:
 
 #+begin_src bash
+# 1. Create it without a secret; note the id.
 venturectl create webhook name=clawtilla-bookkeeper \
     url=http://<daemon host>:8788/hooks/<endpoint> \
-    events='ticket.*' secret=<secret>
-venturectl webhooks                  # its id
+    events='ticket.*'
+
+# 2. Set the trigger's Secret as its signing secret, with an owner token.
+#    Shell builtins only, so the secret is in no argv; the reply echoes it
+#    once, so it goes to a file that is then removed.
+read -rs TRIGGER_SECRET
+curl -sS -X POST \
+    -H @<(printf 'Authorization: Bearer %s\n' "$VENTURE_TOKEN") \
+    -H 'Content-Type: application/json' \
+    --data @<(printf '{"secret":"%s"}' "$TRIGGER_SECRET") \
+    "$VENTURE_SERVER/api/v1/webhooks/<id>/secret" > webhook-secret.json
+unset TRIGGER_SECRET; rm webhook-secret.json
+
+# 3. Before the handshake: "signed": true.
+venturectl webhooks
 venturectl webhook test <id>
 #+end_src
 
