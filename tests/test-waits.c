@@ -705,10 +705,64 @@ wait_file_text(ManagerFixture *fixture, ClawtWait *wait)
 	g_autoptr(GError) error = NULL;
 	gchar *text = NULL;
 
+	/* Writes after a wait exists are queued (VENTURE #212). */
+	clawt_wait_manager_flush(fixture->manager);
 	g_assert_true(g_file_get_contents(path, &text, NULL, &error));
 	g_assert_no_error(error);
 
 	return text;
+}
+
+/*
+ * VENTURE #212: a look's write does not hold the caller.  With the
+ * writer made slow (300 ms a write, a loaded disk), ten looks that each
+ * changed what was seen return at once; the record lands afterwards,
+ * coalesced to the last look, and a wait that then ends is removed
+ * after its writes, not before them.
+ */
+static void
+test_a_look_is_written_off_the_loop(void)
+{
+	ManagerFixture fixture = { 0 };
+	g_autoptr(ClawtWait) wait = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *path = NULL;
+	gint64 now = 1300 * HOUR;
+	gint64 started;
+	guint i;
+
+	manager_setup(&fixture);
+	wait = add_file_wait(&fixture, "kudu", 2, 0, now, &error);
+	g_assert_no_error(error);
+	clawt_wait_manager_set_write_delay(fixture.manager, 300);
+
+	fixture.answer = CLAWT_WAIT_NOT_YET;
+	started = g_get_monotonic_time();
+	for (i = 0; i < 10; i++) {
+		g_autofree gchar *seen = g_strdup_printf("look %u", i);
+
+		fixture.seen = seen;
+		clawt_wait_manager_tick(fixture.manager, wait->next_check_at);
+	}
+	fixture.seen = NULL;
+	g_assert_cmpint(g_get_monotonic_time() - started, <, 300 * 1000);
+
+	text = wait_file_text(&fixture, wait);
+	g_assert_nonnull(strstr(text, "\"look 9\""));
+
+	/* Ended: the removal is ordered after every write. */
+	path = g_strdup_printf("%s/%s.json", fixture.dir, wait->id);
+	fixture.seen = "look 10";
+	clawt_wait_manager_tick(fixture.manager, wait->next_check_at);
+	g_assert_true(clawt_wait_manager_cancel(fixture.manager, wait->id,
+	                                        NULL, now, &error));
+	g_assert_no_error(error);
+	clawt_wait_manager_flush(fixture.manager);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+
+	clawt_wait_manager_set_write_delay(fixture.manager, 0);
+	manager_teardown(&fixture);
 }
 
 /*
@@ -870,6 +924,7 @@ test_cancel(void)
 	g_assert_cmpuint(fixture.ended->len, ==, 0);
 
 	path = g_strdup_printf("%s/%s.json", fixture.dir, mine->id);
+	clawt_wait_manager_flush(fixture.manager);
 	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
 
 	g_assert_true(clawt_wait_manager_cancel(fixture.manager, theirs->id,
@@ -2958,6 +3013,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/waits/symlink-swap",
 	                test_a_swapped_symlink_is_not_followed);
 	g_test_add_func("/waits/manager/restart", test_a_wait_survives_a_restart);
+	g_test_add_func("/waits/manager/look-written-off-the-loop",
+	                test_a_look_is_written_off_the_loop);
 	g_test_add_func("/waits/manager/quiet-look",
 	                test_a_quiet_look_is_not_written);
 	g_test_add_func("/waits/manager/limit",

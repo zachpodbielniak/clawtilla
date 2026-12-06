@@ -226,6 +226,44 @@ gboolean clawt_usage_ledger_record(const gchar            *ledger_path,
 				   const ClawtUsageOrigin *origin,
 				   GError                **error);
 
+/**
+ * clawt_usage_ledger_record_queued:
+ * @ledger_path: the agent's ledger file
+ * @usage_id: the `token_usage` row id the tag describes
+ * @recorded_at: that row's unix seconds
+ * @room: (nullable): the room the turn ran in
+ * @origin: what started it; copied
+ *
+ * Queues one tag for the ledger's writer thread and returns at once
+ * (VENTURE #212).  The tag is charged from the daemon's main loop on
+ * every link message, and a sqlite commit there -- an open, a schema
+ * check and an fdatasync per row -- held the whole fleet for as long as
+ * the disk took (once more than sixty seconds).  One thread writes
+ * every tag, in the order they were queued, over a connection it keeps
+ * per file; a failed write is logged and dropped, as before.
+ */
+void clawt_usage_ledger_record_queued(const gchar            *ledger_path,
+                                      gint64                  usage_id,
+                                      gint64                  recorded_at,
+                                      const gchar            *room,
+                                      const ClawtUsageOrigin *origin);
+
+/**
+ * clawt_usage_ledger_flush:
+ *
+ * Waits until every tag queued so far is written.  The readers of the
+ * ledger call it first, so a report never misses a tag still queued.
+ */
+void clawt_usage_ledger_flush(void);
+
+/**
+ * clawt_usage_ledger_set_write_delay:
+ * @milliseconds: a pause before each queued write; 0 for none
+ *
+ * For tests only: makes the writer thread slow, as a loaded disk is.
+ */
+void clawt_usage_ledger_set_write_delay(guint milliseconds);
+
 /* ── Grouping ────────────────────────────────────────────────────── */
 
 /**

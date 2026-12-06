@@ -109,6 +109,9 @@ struct _ClawtDaemon {
      */
     ClawtTaskStore     *task_store;
     GSource            *task_prune;
+    /* The hourly checkout sweep is on a worker (VENTURE #212). */
+    gboolean            checkout_sweep_running;
+    gboolean            exchange_sweep_running;
     /* group id -> GSource, one-shot best-of deadlines.  The value's
      * unref is the hash's; the callback must not unref the running
      * source out from under the context. */
@@ -364,6 +367,8 @@ struct _ClawtDaemon {
     GQueue                  *fed_audit;       /* JsonObject*, newest last */
     gulong                   fed_bus_handler; /* local changes -> roster pushes */
     GSource                 *fed_push_soon;   /* the debounce for those pushes */
+    guint                    fed_roster_epoch;  /* moves when a roster would (#212) */
+    guint                    fed_roster_builds; /* how many were built: for tests */
     /*
      * Messages between fleets (0.68.0).  The outbox and the holds are
      * written through to <state_dir>/federation/, so a restart neither
@@ -2625,7 +2630,18 @@ gboolean clawt_daemon_tasks_remove_checkout(ClawtDaemon  *self,
                                             gboolean      force,
                                             const gchar  *who,
                                             GError      **error);
+/*
+ * clawt_daemon_tasks_sweep_checkouts:
+ * Starts the sweep of old, clean checkouts and returns at once: which
+ * checkouts qualify is read here, on the loop; git's dirty check and the
+ * removals run on a worker thread, and their history lines are written
+ * back on the loop (VENTURE #212).  A sweep already running is not
+ * started twice.
+ */
 void clawt_daemon_tasks_sweep_checkouts(ClawtDaemon *self, gint64 now);
+
+/* Whether a checkout sweep is still running on its worker. */
+gboolean clawt_daemon_tasks_sweep_running(ClawtDaemon *self);
 void clawt_daemon_tasks_on_review_requested(ClawtTaskManager *manager,
                                             const gchar      *task_id,
                                             gpointer          user_data);

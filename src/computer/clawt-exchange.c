@@ -290,6 +290,15 @@ file_entry_free(gpointer data)
     g_free(entry);
 }
 
+/* For tests only: a pause per entry the walk reads (VENTURE #212). */
+static gint collect_delay_us = 0;
+
+void
+clawt_exchange_set_walk_delay(guint microseconds)
+{
+    g_atomic_int_set(&collect_delay_us, (gint)microseconds);
+}
+
 static void
 collect(const gchar *dir_path, GPtrArray *out)
 {
@@ -302,6 +311,10 @@ collect(const gchar *dir_path, GPtrArray *out)
     while ((name = g_dir_read_name(dir)) != NULL) {
         g_autofree gchar *child = g_build_filename(dir_path, name, NULL);
         GStatBuf info;
+        gint delay = g_atomic_int_get(&collect_delay_us);
+
+        if (delay > 0)
+            g_usleep((gulong)delay);
 
         if (g_lstat(child, &info) != 0)
             continue;
@@ -359,8 +372,13 @@ by_mtime(gconstpointer a, gconstpointer b)
     return 0;
 }
 
-guint
-clawt_exchange_sweep(ClawtExchange *self, gint max_age_days)
+/*
+ * The walk and the removals, from a root and a cap: no member of the
+ * object is read, so it runs on a worker as well as on the caller's
+ * thread.
+ */
+static guint
+sweep_root(const gchar *root, gint64 max_bytes, gint max_age_days)
 {
     g_autoptr(GPtrArray) files = NULL;
     gint64 now;
@@ -368,10 +386,8 @@ clawt_exchange_sweep(ClawtExchange *self, gint max_age_days)
     guint removed = 0;
     guint i;
 
-    g_return_val_if_fail(CLAWT_IS_EXCHANGE(self), 0);
-
     files = g_ptr_array_new_with_free_func(file_entry_free);
-    collect(self->root, files);
+    collect(root, files);
 
     now = g_get_real_time() / G_USEC_PER_SEC;
 
@@ -385,7 +401,7 @@ clawt_exchange_sweep(ClawtExchange *self, gint max_age_days)
         gboolean too_old = (max_age_days > 0) &&
                            (now - entry->mtime >
                             (gint64)max_age_days * 24 * 60 * 60);
-        gboolean over_cap = (self->max_bytes > 0) && (total > self->max_bytes);
+        gboolean over_cap = (max_bytes > 0) && (total > max_bytes);
 
         if (!too_old && !over_cap)
             continue;
@@ -398,6 +414,79 @@ clawt_exchange_sweep(ClawtExchange *self, gint max_age_days)
     }
 
     return removed;
+}
+
+guint
+clawt_exchange_sweep(ClawtExchange *self, gint max_age_days)
+{
+    g_return_val_if_fail(CLAWT_IS_EXCHANGE(self), 0);
+
+    return sweep_root(self->root, self->max_bytes, max_age_days);
+}
+
+typedef struct {
+    gchar  *root;
+    gint64  max_bytes;
+    gint    max_age_days;
+} SweepJob;
+
+static void
+sweep_job_free(gpointer data)
+{
+    SweepJob *job = data;
+
+    g_free(job->root);
+    g_free(job);
+}
+
+static void
+sweep_in_thread(GTask *task, gpointer source, gpointer task_data,
+                GCancellable *cancellable)
+{
+    SweepJob *job = task_data;
+
+    (void)source;
+    (void)cancellable;
+
+    g_task_return_int(task, (gssize)sweep_root(job->root, job->max_bytes,
+                                               job->max_age_days));
+}
+
+void
+clawt_exchange_sweep_async(ClawtExchange       *self,
+                           gint                 max_age_days,
+                           GCancellable        *cancellable,
+                           GAsyncReadyCallback  callback,
+                           gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    SweepJob *job;
+
+    g_return_if_fail(CLAWT_IS_EXCHANGE(self));
+
+    job = g_new0(SweepJob, 1);
+    job->root = g_strdup(self->root);
+    job->max_bytes = self->max_bytes;
+    job->max_age_days = max_age_days;
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_exchange_sweep_async);
+    g_task_set_task_data(task, job, sweep_job_free);
+    g_task_run_in_thread(task, sweep_in_thread);
+}
+
+guint
+clawt_exchange_sweep_finish(ClawtExchange  *self,
+                            GAsyncResult   *result,
+                            GError        **error)
+{
+    gssize removed;
+
+    g_return_val_if_fail(g_task_is_valid(result, self), 0);
+
+    removed = g_task_propagate_int(G_TASK(result), error);
+
+    return removed > 0 ? (guint)removed : 0;
 }
 
 static void

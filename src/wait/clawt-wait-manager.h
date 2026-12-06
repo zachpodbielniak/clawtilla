@@ -291,6 +291,28 @@ clawt_wait_manager_start(
 );
 
 /**
+ * clawt_wait_manager_flush:
+ * @self: a #ClawtWaitManager
+ *
+ * Waits until every record write and removal queued so far has been
+ * made.  Records written after a wait exists -- a look that changed
+ * something, an ended wait's removal -- go to a writer thread of the
+ * manager's own, in order, rather than being fsync'd on the daemon's
+ * main loop (VENTURE #212); finalizing the manager flushes too.
+ */
+void clawt_wait_manager_flush(ClawtWaitManager *self);
+
+/**
+ * clawt_wait_manager_set_write_delay:
+ * @self: a #ClawtWaitManager
+ * @milliseconds: a pause before each queued write; 0 for none
+ *
+ * For tests only: makes the writer slow, as a loaded disk is.
+ */
+void clawt_wait_manager_set_write_delay(ClawtWaitManager *self,
+                                        guint             milliseconds);
+
+/**
  * clawt_wait_manager_stop:
  * @self: a #ClawtWaitManager
  *

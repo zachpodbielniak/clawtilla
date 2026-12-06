@@ -343,32 +343,18 @@ bind_text_or_null(
 		sqlite3_bind_null(stmt, index);
 }
 
-gboolean
-clawt_usage_ledger_record(
-	const gchar            *ledger_path,
+/* One INSERT OR REPLACE on an open connection. */
+static gboolean
+write_tag(
+	sqlite3                *db,
 	gint64                  usage_id,
 	gint64                  recorded_at,
 	const gchar            *room,
 	const ClawtUsageOrigin *origin,
 	GError                **error
 ){
-	sqlite3 *db = NULL;
 	sqlite3_stmt *stmt = NULL;
 	gboolean ok = FALSE;
-
-	g_return_val_if_fail(ledger_path != NULL, FALSE);
-	g_return_val_if_fail(origin != NULL, FALSE);
-
-	if (sqlite3_open(ledger_path, &db) != SQLITE_OK) {
-		set_sqlite_error(error, db, "opening");
-		goto out;
-	}
-
-	/* the agent's own sqlite connection writes beside this one */
-	sqlite3_busy_timeout(db, 2000);
-
-	if (!apply_schema(db, error))
-		goto out;
 
 	if (sqlite3_prepare_v2(db,
 			       "INSERT OR REPLACE INTO turn_origin"
@@ -401,9 +387,253 @@ clawt_usage_ledger_record(
 out:
 	if (stmt != NULL)
 		sqlite3_finalize(stmt);
+	return ok;
+}
+
+gboolean
+clawt_usage_ledger_record(
+	const gchar            *ledger_path,
+	gint64                  usage_id,
+	gint64                  recorded_at,
+	const gchar            *room,
+	const ClawtUsageOrigin *origin,
+	GError                **error
+){
+	sqlite3 *db = NULL;
+	gboolean ok = FALSE;
+
+	g_return_val_if_fail(ledger_path != NULL, FALSE);
+	g_return_val_if_fail(origin != NULL, FALSE);
+
+	if (sqlite3_open(ledger_path, &db) != SQLITE_OK) {
+		set_sqlite_error(error, db, "opening");
+		goto out;
+	}
+
+	/* the agent's own sqlite connection writes beside this one */
+	sqlite3_busy_timeout(db, 2000);
+
+	if (!apply_schema(db, error))
+		goto out;
+
+	ok = write_tag(db, usage_id, recorded_at, room, origin, error);
+
+out:
 	if (db != NULL)
 		sqlite3_close(db);
 	return ok;
+}
+
+/* ── The writer thread (VENTURE #212) ──────────────────────────────── */
+
+typedef struct {
+	gchar            *ledger_path;
+	gint64            usage_id;
+	gint64            recorded_at;
+	gchar            *room;
+	ClawtUsageOrigin *origin;
+} QueuedTag;
+
+/* A connection the writer keeps, and which file it was opened on. */
+typedef struct {
+	sqlite3 *db;
+	dev_t    dev;
+	ino_t    ino;
+} WriterDb;
+
+static GThreadPool *ledger_writer = NULL;
+static GMutex       ledger_lock;
+static GCond        ledger_idle;
+static guint        ledger_pending = 0;
+static guint        ledger_delay_ms = 0;
+static GHashTable  *ledger_dbs = NULL;   /* writer thread only */
+
+static void
+writer_db_free(
+	gpointer data
+){
+	WriterDb *entry = data;
+
+	if (entry->db != NULL)
+		sqlite3_close(entry->db);
+	g_free(entry);
+}
+
+/*
+ * The writer's connection to @path, opened once and kept -- unless the
+ * file is no longer the one it was opened on: /reset moves the sessions
+ * directory aside, and a connection kept to the old inode would write
+ * the new database's tags into the old one.
+ */
+static sqlite3 *
+writer_db_for(
+	const gchar  *path,
+	GError      **error
+){
+	WriterDb *entry;
+	GStatBuf st;
+	gboolean exists;
+
+	if (ledger_dbs == NULL)
+		ledger_dbs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		                                   writer_db_free);
+
+	exists = g_stat(path, &st) == 0;
+	entry = g_hash_table_lookup(ledger_dbs, path);
+
+	if (entry != NULL &&
+	    (!exists || entry->dev != st.st_dev || entry->ino != st.st_ino)) {
+		g_hash_table_remove(ledger_dbs, path);
+		entry = NULL;
+	}
+
+	if (entry != NULL)
+		return entry->db;
+
+	entry = g_new0(WriterDb, 1);
+	if (sqlite3_open(path, &entry->db) != SQLITE_OK) {
+		set_sqlite_error(error, entry->db, "opening");
+		writer_db_free(entry);
+		return NULL;
+	}
+
+	/* the agent's own sqlite connection writes beside this one */
+	sqlite3_busy_timeout(entry->db, 2000);
+
+	/*
+	 * NORMAL rather than FULL: the tags are a report, rebuilt by
+	 * nothing, and a lost last commit on a power cut costs a label.
+	 */
+	sqlite3_exec(entry->db, "PRAGMA synchronous=NORMAL", NULL, NULL, NULL);
+
+	if (!apply_schema(entry->db, error)) {
+		writer_db_free(entry);
+		return NULL;
+	}
+
+	if (g_stat(path, &st) == 0) {
+		entry->dev = st.st_dev;
+		entry->ino = st.st_ino;
+	}
+
+	g_hash_table_replace(ledger_dbs, g_strdup(path), entry);
+
+	return entry->db;
+}
+
+static gboolean
+write_tag(
+	sqlite3                *db,
+	gint64                  usage_id,
+	gint64                  recorded_at,
+	const gchar            *room,
+	const ClawtUsageOrigin *origin,
+	GError                **error
+);
+
+static void
+queued_tag_free(
+	QueuedTag *tag
+){
+	g_free(tag->ledger_path);
+	g_free(tag->room);
+	clawt_usage_origin_free(tag->origin);
+	g_free(tag);
+}
+
+/* On the writer thread: one tag, in the order it was queued. */
+static void
+write_queued(
+	gpointer data,
+	gpointer user_data
+){
+	QueuedTag *tag = data;
+	g_autoptr(GError) error = NULL;
+	sqlite3 *db;
+	guint delay;
+
+	(void)user_data;
+
+	g_mutex_lock(&ledger_lock);
+	delay = ledger_delay_ms;
+	g_mutex_unlock(&ledger_lock);
+
+	if (delay > 0)
+		g_usleep((gulong)delay * 1000);
+
+	db = writer_db_for(tag->ledger_path, &error);
+	if (db == NULL ||
+	    !write_tag(db, tag->usage_id, tag->recorded_at, tag->room,
+	               tag->origin, &error))
+		g_warning("usage: turn %" G_GINT64_FORMAT " is untagged in %s: %s",
+		          tag->usage_id, tag->ledger_path,
+		          error != NULL ? error->message : "unknown error");
+
+	queued_tag_free(tag);
+
+	g_mutex_lock(&ledger_lock);
+	ledger_pending--;
+	if (ledger_pending == 0)
+		g_cond_broadcast(&ledger_idle);
+	g_mutex_unlock(&ledger_lock);
+}
+
+static gpointer
+make_writer(
+	gpointer data
+){
+	(void)data;
+
+	/* One thread, exclusive: the queue's order is the write order. */
+	return g_thread_pool_new(write_queued, NULL, 1, TRUE, NULL);
+}
+
+void
+clawt_usage_ledger_record_queued(
+	const gchar            *ledger_path,
+	gint64                  usage_id,
+	gint64                  recorded_at,
+	const gchar            *room,
+	const ClawtUsageOrigin *origin
+){
+	static GOnce once = G_ONCE_INIT;
+	QueuedTag *tag;
+
+	g_return_if_fail(ledger_path != NULL);
+	g_return_if_fail(origin != NULL);
+
+	ledger_writer = g_once(&once, make_writer, NULL);
+
+	tag = g_new0(QueuedTag, 1);
+	tag->ledger_path = g_strdup(ledger_path);
+	tag->usage_id = usage_id;
+	tag->recorded_at = recorded_at;
+	tag->room = g_strdup(room);
+	tag->origin = clawt_usage_origin_copy(origin);
+
+	g_mutex_lock(&ledger_lock);
+	ledger_pending++;
+	g_mutex_unlock(&ledger_lock);
+
+	g_thread_pool_push(ledger_writer, tag, NULL);
+}
+
+void
+clawt_usage_ledger_flush(void)
+{
+	g_mutex_lock(&ledger_lock);
+	while (ledger_pending > 0)
+		g_cond_wait(&ledger_idle, &ledger_lock);
+	g_mutex_unlock(&ledger_lock);
+}
+
+void
+clawt_usage_ledger_set_write_delay(
+	guint milliseconds
+){
+	g_mutex_lock(&ledger_lock);
+	ledger_delay_ms = milliseconds;
+	g_mutex_unlock(&ledger_lock);
 }
 
 /* One row's tag, as the reader needs it. */
@@ -443,6 +673,9 @@ read_tags(
 	gint rc;
 
 	tags = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, tag_free);
+
+	/* What is still queued for the writer belongs in the answer. */
+	clawt_usage_ledger_flush();
 
 	if (!g_file_test(ledger_path, G_FILE_TEST_EXISTS))
 		return (GHashTable *)g_steal_pointer(&tags);

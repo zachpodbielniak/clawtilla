@@ -2780,6 +2780,10 @@ test_the_sweep_applies_the_exchange_cap(void)
 
     clawt_daemon_sweep(fixture.daemon);
 
+    /* The walk runs on a worker (VENTURE #212): wait for it to report. */
+    while (fixture.daemon->exchange_sweep_running)
+        g_main_context_iteration(NULL, TRUE);
+
     g_assert_false(g_file_test(older, G_FILE_TEST_EXISTS));
     g_assert_true(g_file_test(newer, G_FILE_TEST_EXISTS));
 

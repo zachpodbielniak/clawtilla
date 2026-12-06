@@ -468,6 +468,23 @@ The token holds a reference to the client, which is already refcounted
 for exactly this reason, so a connection that closes mid-flight is still
 there to be answered into and simply drops it.
 
+*** No disk, git or walk on the loop either (VENTURE #212)
+
+The network rule above has a twin for the machine's own slow things.  Stack captures over 33 hours on a loaded btrfs host found the daemon's loop held for seconds to minutes -- long enough for ~daemon.sock~'s backlog to fill and every client to get =EAGAIN= -- by work that never left the machine: git, an fsync, a sqlite commit, a directory walk.  Each now runs somewhere else and reports back:
+
+| What | Where it ran | Where it runs now |
+|------+--------------+-------------------|
+| The hourly checkout sweep: ~git status~ per old checkout, then ~worktree remove~ or a fetch back | the loop, one checkout at a time | a ~GTask~ thread; which checkouts qualify is read on the loop, the history lines are written back on it (=clawt_daemon_tasks_sweep_checkouts()=, =clawt_daemon_tasks_sweep_running()=) |
+| A turn's usage tag, on every link message | the loop: a sqlite open, a schema check and an =fdatasync= per row | one writer thread for every ledger file, over a connection kept per file with ~synchronous=NORMAL~, in queue order (=clawt_usage_ledger_record_queued()=); readers flush first (=clawt_usage_ledger_flush()=) |
+| The exchange's periodic size sweep | the loop: a recursive walk of the whole exchange | a ~GTask~ thread (=clawt_exchange_sweep_async()=) |
+| A wait's record after a look that changed it, and its removal when it ends | the loop: a write, an fsync and a rename | one writer thread per wait manager; a write superseded before it ran is skipped, and a removal is ordered after the writes before it (=clawt_wait_manager_flush()=) |
+| A linked fleet's view of our roster, on every ping and hello | the loop: a walk of every agent's configuration per peer per ping | built once per peer and kept until an ~agent.*~, ~team.*~ or ~config.*~ event, a configuration reload, or a change to that peer's grant, tier or status |
+| ~clawt_config_schema_lookup()~ | a scan of the whole schema per lookup | a hash index built once |
+
+What still runs on the loop, and why it is allowed to: creating a checkout (once per task, and the agent waits on it anyway), ~task.checkout_remove~ asked by the operator, the exchange cap applied when an agent starts or a file is put, and the reads behind usage reports.  Each is one request a person asked for, not something the daemon does on a timer for the whole fleet.  New code follows the rule: a file, an fsync, a subprocess, git, a database or a directory walk goes to a worker (~g_task_run_in_thread()~, a ~GThreadPool~), and its result comes back on the loop.
+
+The tests assert on the loop, not on the work: =/task-store/checkouts/sweep-does-not-block-the-loop= (a git that sleeps a second per command, a 50 ms timer that keeps firing, a request answered at once), =/usage-ledger/queued-tags-do-not-block=, =/exchange/sweep-walks-on-a-worker= (ten thousand files, a slowed walk), =/waits/manager/look-written-off-the-loop=, the idle-ping count in =/fed-link/*/rosters-follow-grants=, and =/schema/lookup-is-indexed-and-exact=.
+
 *** The one thing the daemon does on another thread
 
 Starting an agent's *computer*.  Everything else -- the agent manager,

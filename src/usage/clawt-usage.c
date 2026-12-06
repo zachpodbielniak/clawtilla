@@ -680,7 +680,6 @@ tag_rows(
 	for (i = 0; i < rows->len; i++) {
 		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
 		g_autoptr(ClawtUsageOrigin) origin = NULL;
-		g_autoptr(GError) error = NULL;
 
 		if (row->id <= min_id)
 			continue;
@@ -689,10 +688,14 @@ tag_rows(
 		if (origin == NULL)
 			continue;
 
-		if (!clawt_usage_ledger_record(ledger_path, row->id, row->recorded_at,
-					       row->room, origin, &error))
-			g_warning("usage: turn %" G_GINT64_FORMAT " of %s is untagged: %s",
-				  row->id, agent_id, error->message);
+		/*
+		 * Queued for the ledger's writer thread, not written here:
+		 * this runs on the daemon's main loop on every link message
+		 * (VENTURE #212).
+		 */
+		clawt_usage_ledger_record_queued(ledger_path, row->id,
+						 row->recorded_at, row->room,
+						 origin);
 	}
 }
 
@@ -830,6 +833,9 @@ clawt_usage_task_spend(const gchar  *db_path,
         return TRUE;
 
     ledger_path = clawt_usage_ledger_path_beside(db_path);
+
+    /* Tags still queued for the writer count (VENTURE #212). */
+    clawt_usage_ledger_flush();
 
     if (!g_file_test(ledger_path, G_FILE_TEST_EXISTS) ||
         !g_file_test(db_path, G_FILE_TEST_EXISTS))

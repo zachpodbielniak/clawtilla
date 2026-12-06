@@ -33,7 +33,30 @@ struct _ClawtWaitManager {
 	GDestroyNotify      end_notify;
 
 	GSource            *tick;
+
+	/*
+	 * The record writes after a wait exists, on one thread of their own
+	 * (VENTURE #212): each is an fsync'd write and a rename, and they
+	 * were made on the daemon's main loop.  One thread, so a wait's
+	 * writes and its removal happen in the order they were asked for;
+	 * @queued maps a wait id to the generation of its latest write, so
+	 * a write superseded before it ran is skipped (coalesced).
+	 */
+	GThreadPool        *writer;
+	GMutex              writer_lock;
+	GHashTable         *queued;
+	guint64             generation;
+	guint               write_delay_ms;
 };
+
+/* One write (or removal) of a wait's record, for the writer thread. */
+typedef struct {
+	ClawtWaitManager *self;
+	gchar            *id;
+	gchar            *path;
+	gchar            *text;       /* NULL: remove the file */
+	guint64           generation;
+} RecordJob;
 
 G_DEFINE_FINAL_TYPE(ClawtWaitManager, clawt_wait_manager, G_TYPE_OBJECT)
 
@@ -78,18 +101,87 @@ save(
 	                                error);
 }
 
+/* On the writer thread: one record written, or removed, in order. */
+static void
+write_record(
+	gpointer data,
+	gpointer user_data
+){
+	RecordJob *job = data;
+	ClawtWaitManager *self = job->self;
+	gboolean latest;
+	guint delay;
+
+	(void)user_data;
+
+	g_mutex_lock(&self->writer_lock);
+	latest = GPOINTER_TO_SIZE(g_hash_table_lookup(self->queued, job->id)) ==
+	         (gsize)job->generation;
+	if (latest)
+		g_hash_table_remove(self->queued, job->id);
+	delay = self->write_delay_ms;
+	g_mutex_unlock(&self->writer_lock);
+
+	/* A later write of the same wait is queued: this one is stale. */
+	if (!latest)
+		goto out;
+
+	if (delay > 0)
+		g_usleep((gulong)delay * 1000);
+
+	if (job->text != NULL) {
+		g_autoptr(GError) error = NULL;
+
+		if (!g_file_set_contents_full(job->path, job->text, -1,
+		                              G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+		                              &error))
+			g_warning("wait %s: could not write its record, so a restart "
+			          "would forget its last look: %s", job->id,
+			          error->message);
+	} else if (g_unlink(job->path) != 0 && errno != ENOENT) {
+		g_warning("wait %s: could not remove %s: %s", job->id, job->path,
+		          g_strerror(errno));
+	}
+
+out:
+	g_free(job->id);
+	g_free(job->path);
+	g_free(job->text);
+	g_free(job);
+}
+
+/* Queues @text (or, %NULL, the removal) of wait @id's record. */
+static void
+queue_record(
+	ClawtWaitManager *self,
+	const gchar      *id,
+	gchar            *text
+){
+	RecordJob *job = g_new0(RecordJob, 1);
+
+	job->self = self;
+	job->id = g_strdup(id);
+	job->path = path_for(self, id);
+	job->text = text;
+
+	g_mutex_lock(&self->writer_lock);
+	job->generation = ++self->generation;
+	g_hash_table_replace(self->queued, g_strdup(id),
+	                     GSIZE_TO_POINTER((gsize)job->generation));
+	g_mutex_unlock(&self->writer_lock);
+
+	g_thread_pool_push(self->writer, job, NULL);
+}
+
 /* A failed write after the wait exists is a warning, not a lost wait. */
 static void
 save_or_warn(
 	ClawtWaitManager *self,
 	ClawtWait        *wait
 ){
-	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = clawt_wait_to_json(wait);
 
-	if (!save(self, wait, &error))
-		g_warning("wait %s: could not write its record, so a restart "
-		          "would forget its last look: %s", wait->id,
-		          error->message);
+	queue_record(self, wait->id, json_to_string(node, TRUE));
 }
 
 static void
@@ -97,11 +189,30 @@ forget_file(
 	ClawtWaitManager *self,
 	const gchar      *id
 ){
-	g_autofree gchar *path = path_for(self, id);
+	queue_record(self, id, NULL);
+}
 
-	if (g_unlink(path) != 0 && errno != ENOENT)
-		g_warning("wait %s: could not remove %s: %s", id, path,
-		          g_strerror(errno));
+void
+clawt_wait_manager_flush(
+	ClawtWaitManager *self
+){
+	g_return_if_fail(CLAWT_IS_WAIT_MANAGER(self));
+
+	/* Free and wait, then a fresh pool: the queue is empty after. */
+	g_thread_pool_free(self->writer, FALSE, TRUE);
+	self->writer = g_thread_pool_new(write_record, NULL, 1, TRUE, NULL);
+}
+
+void
+clawt_wait_manager_set_write_delay(
+	ClawtWaitManager *self,
+	guint             milliseconds
+){
+	g_return_if_fail(CLAWT_IS_WAIT_MANAGER(self));
+
+	g_mutex_lock(&self->writer_lock);
+	self->write_delay_ms = milliseconds;
+	g_mutex_unlock(&self->writer_lock);
 }
 
 static void
@@ -657,6 +768,12 @@ clawt_wait_manager_finalize(
 	ClawtWaitManager *self = CLAWT_WAIT_MANAGER(object);
 
 	clawt_wait_manager_stop(self);
+	/* Every queued write lands before the manager goes. */
+	if (self->writer != NULL)
+		g_thread_pool_free(self->writer, FALSE, TRUE);
+	self->writer = NULL;
+	g_clear_pointer(&self->queued, g_hash_table_unref);
+	g_mutex_clear(&self->writer_lock);
 	clawt_wait_manager_set_probe_func(self, NULL, NULL, NULL);
 	clawt_wait_manager_set_end_func(self, NULL, NULL, NULL);
 	g_clear_pointer(&self->waits, g_hash_table_unref);
@@ -692,4 +809,8 @@ clawt_wait_manager_init(
 ){
 	self->waits = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                    (GDestroyNotify)clawt_wait_unref);
+	g_mutex_init(&self->writer_lock);
+	self->queued = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                     NULL);
+	self->writer = g_thread_pool_new(write_record, NULL, 1, TRUE, NULL);
 }

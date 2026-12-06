@@ -68,6 +68,14 @@ typedef struct {
     guint            volume[WEATHER_SLOTS];
     gint64           volume_bucket; /* now / WEATHER_BUCKET of volume[0] */
     JsonObject      *their_budget;  /* what its hello says of our work there */
+    /*
+     * Our roster as this peer may see it, as last built (VENTURE #212):
+     * built again only when the fleet's roster epoch or the peer's own
+     * standing moved, not on every ping.
+     */
+    JsonObject      *roster_out;
+    guint            roster_out_epoch;
+    gchar           *roster_out_key;
 } PeerState;
 
 /* One envelope waiting to go to another fleet (0.68.0). */
@@ -152,6 +160,9 @@ peer_state_free(
     if (ps->their_budget != NULL)
         json_object_unref(ps->their_budget);
     g_free(ps->roster_digest);
+    if (ps->roster_out != NULL)
+        json_object_unref(ps->roster_out);
+    g_free(ps->roster_out_key);
     g_free(ps->alias);
     g_free(ps->error);
     g_free(ps);
@@ -708,7 +719,7 @@ set_health(
  * change between two.
  */
 static JsonObject *
-roster_for(
+roster_build(
     ClawtDaemon  *self,
     ClawtFedPeer *peer
 ){
@@ -767,6 +778,76 @@ roster_for(
     json_object_set_array_member(roster, "teams", team_list);
     json_object_set_int_member(roster, "time", now_s());
     return roster;
+}
+
+/*
+ * Our roster as @peer may see it, from the cache when nothing it is made
+ * of has moved (VENTURE #212).  It was built on every ping and hello,
+ * for every peer -- a walk of every agent and its configuration on the
+ * main loop each time -- while what it is made of changes only with an
+ * agent.* or team.* event (which bumps fed_roster_epoch and pushes the
+ * roster anyway), a configuration change, or the peer's own standing.
+ * The state and busy flags it carries are those events too.  "time" is
+ * when it is sent.
+ *
+ * Returns: (transfer full): a copy the caller may hand on
+ */
+static JsonObject *
+roster_for(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer
+){
+    PeerState *ps = state_of(self, peer->alias);
+    g_autoptr(ClawtFedGrant) grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
+    g_autoptr(JsonObject) grant_json = clawt_fed_grant_to_json(grant);
+    g_autofree gchar *grant_text = object_text(grant_json);
+    g_autofree gchar *key = g_strdup_printf("%p|%s|%s|%s|%s", (gpointer)self->config,
+                                            peer->fleet_id != NULL ? peer->fleet_id : "",
+                                            clawt_fed_tier_nick(peer->tier),
+                                            peer->status != NULL ? peer->status : "",
+                                            grant_text);
+    g_autoptr(JsonNode) wrap = NULL;
+    g_autoptr(JsonNode) copy = NULL;
+    JsonObject *out;
+
+    if (ps == NULL) {
+        self->fed_roster_builds++;
+        return roster_build(self, peer);
+    }
+
+    if (ps->roster_out == NULL || ps->roster_out_epoch != self->fed_roster_epoch ||
+        g_strcmp0(ps->roster_out_key, key) != 0) {
+        if (ps->roster_out != NULL)
+            json_object_unref(ps->roster_out);
+        ps->roster_out = roster_build(self, peer);
+        ps->roster_out_epoch = self->fed_roster_epoch;
+        g_free(ps->roster_out_key);
+        ps->roster_out_key = g_steal_pointer(&key);
+        self->fed_roster_builds++;
+    }
+
+    wrap = json_node_new(JSON_NODE_OBJECT);
+    json_node_set_object(wrap, ps->roster_out);
+    copy = json_node_copy(wrap);
+    out = json_node_dup_object(copy);
+    json_object_set_int_member(out, "time", now_s());
+    return out;
+}
+
+/*
+ * Whether the next roster has to be built again: anything about agents
+ * or teams, or the configuration.  Not the federation's own events --
+ * every ping publishes one -- because what of the peer the roster
+ * depends on (its grant, tier and status) is in the cache key.
+ */
+static void
+roster_maybe_changed(
+    ClawtDaemon *self,
+    const gchar *kind
+){
+    if (g_str_has_prefix(kind, "agent.") || g_str_has_prefix(kind, "team.") ||
+        g_str_has_prefix(kind, "config."))
+        self->fed_roster_epoch++;
 }
 
 /* A plain id, as this fleet would accept for one of its own. */
@@ -1085,6 +1166,7 @@ on_local_event(
             fan_out_room(self, event);
         return;
     }
+    roster_maybe_changed(self, kind);
     if (self->fed_push_soon != NULL)
         return;
     if (!(g_str_has_prefix(kind, "agent.") || g_str_has_prefix(kind, "team.")))

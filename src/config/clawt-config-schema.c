@@ -6597,18 +6597,48 @@ clawt_config_schema_fleet_key_for(const gchar *agent_key)
     return NULL;
 }
 
+/*
+ * The schema indexed by key, built once (VENTURE #212).  Every config
+ * read and every agent object an IPC reply describes looks rows up by
+ * key, on the daemon's main loop, and a scan of the whole table -- some
+ * thousands of rows -- per lookup added up to whole seconds of a busy
+ * loop.  The first row with a key wins, as the scan's did.
+ */
+static gpointer
+build_schema_index(gpointer data)
+{
+    GHashTable *index = g_hash_table_new(g_str_hash, g_str_equal);
+    gsize i;
+
+    (void)data;
+
+    for (i = 0; i < G_N_ELEMENTS(schema); i++)
+        if (schema[i].key != NULL &&
+            !g_hash_table_contains(index, schema[i].key))
+            g_hash_table_insert(index, (gpointer)schema[i].key,
+                                (gpointer)&schema[i]);
+
+    return index;
+}
+
+static GHashTable *
+schema_index(void)
+{
+    static GOnce once = G_ONCE_INIT;
+
+    return g_once(&once, build_schema_index, NULL);
+}
+
 const ClawtSchemaEntry *
 clawt_config_schema_lookup(const gchar *key)
 {
-    gsize i;
+    const ClawtSchemaEntry *found;
 
     g_return_val_if_fail(key != NULL, NULL);
 
-    for (i = 0; i < G_N_ELEMENTS(schema); i++)
-    {
-        if (g_strcmp0(schema[i].key, key) == 0)
-            return &schema[i];
-    }
+    found = g_hash_table_lookup(schema_index(), key);
+    if (found != NULL)
+        return found;
 
     /*
      * A shared computer takes the keys of an agent's computer block, so
@@ -6621,9 +6651,7 @@ clawt_config_schema_lookup(const gchar *key)
         g_autofree gchar *agent_key =
             g_strconcat("agents.computer.", key + strlen("computers."), NULL);
 
-        for (i = 0; i < G_N_ELEMENTS(schema); i++)
-            if (g_strcmp0(schema[i].key, agent_key) == 0)
-                return &schema[i];
+        return g_hash_table_lookup(schema_index(), agent_key);
     }
 
     return NULL;

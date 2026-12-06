@@ -132,4 +132,42 @@ gint64 clawt_exchange_get_size(ClawtExchange *self);
  */
 guint clawt_exchange_sweep(ClawtExchange *self, gint max_age_days);
 
+/**
+ * clawt_exchange_sweep_async:
+ * @self: a #ClawtExchange
+ * @max_age_days: as for clawt_exchange_sweep()
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called on the caller's context when the sweep is done
+ * @user_data: data for @callback
+ *
+ * clawt_exchange_sweep() on a worker thread (VENTURE #212): the walk
+ * reads every directory of the exchange, which on a large tree or a slow
+ * disk is not work for the daemon's main loop.
+ */
+void clawt_exchange_sweep_async(ClawtExchange       *self,
+                                gint                 max_age_days,
+                                GCancellable        *cancellable,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data);
+
+/**
+ * clawt_exchange_sweep_finish:
+ * @self: a #ClawtExchange
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: how many files were removed
+ */
+guint clawt_exchange_sweep_finish(ClawtExchange  *self,
+                                  GAsyncResult   *result,
+                                  GError        **error);
+
+/**
+ * clawt_exchange_set_walk_delay:
+ * @microseconds: a pause per entry read; 0 for none
+ *
+ * For tests only: makes the walk slow, as a loaded disk does.
+ */
+void clawt_exchange_set_walk_delay(guint microseconds);
+
 G_END_DECLS

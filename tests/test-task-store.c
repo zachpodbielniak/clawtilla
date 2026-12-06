@@ -2139,6 +2139,37 @@ checkout_repository(
 	return repo;
 }
 
+/*
+ * Starts the checkout sweep and runs the loop until its worker is done
+ * (VENTURE #212: the sweep returns at once).  The number of 50 ms ticks
+ * the loop fired meanwhile goes to @out_ticks, when given.
+ */
+static gboolean
+count_tick(
+	gpointer data
+){
+	(*(guint *)data)++;
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+sweep_and_wait(
+	DaemonFixture *fixture,
+	gint64         now,
+	guint         *out_ticks
+){
+	guint ticks = 0;
+	guint source = g_timeout_add(50, count_tick, &ticks);
+
+	clawt_daemon_tasks_sweep_checkouts(fixture->daemon, now);
+	while (clawt_daemon_tasks_sweep_running(fixture->daemon))
+		g_main_context_iteration(NULL, TRUE);
+	g_source_remove(source);
+
+	if (out_ticks != NULL)
+		*out_ticks = ticks;
+}
+
 /* The text of @agent's queued item for @task_id, or NULL. */
 static gchar *
 queued_body(
@@ -2295,22 +2326,136 @@ test_operator_checkouts(void)
 		clawt_task_manager_complete(fixture.daemon->tasks, later, "tidied");
 
 		/* not old enough */
-		clawt_daemon_tasks_sweep_checkouts(fixture.daemon,
-		                                   g_get_real_time() / G_USEC_PER_SEC);
+		sweep_and_wait(&fixture, g_get_real_time() / G_USEC_PER_SEC, NULL);
 		g_assert_true(g_file_test(kept, G_FILE_TEST_IS_DIR));
 
 		/* old, but dirty */
 		dirty_file = g_build_filename(kept, "SCRATCH", NULL);
 		g_assert_true(g_file_set_contents(dirty_file, "x\n", -1, NULL));
-		clawt_daemon_tasks_sweep_checkouts(fixture.daemon,
-			g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60);
+		sweep_and_wait(&fixture,
+			g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60, NULL);
 		g_assert_true(g_file_test(kept, G_FILE_TEST_IS_DIR));
 
 		/* old and clean */
 		g_assert_cmpint(g_remove(dirty_file), ==, 0);
-		clawt_daemon_tasks_sweep_checkouts(fixture.daemon,
-			g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60);
+		sweep_and_wait(&fixture,
+			g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60, NULL);
 		g_assert_false(g_file_test(kept, G_FILE_TEST_EXISTS));
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #212: the hourly sweep does not hold the loop.  git on PATH is
+ * a wrapper that sleeps a second before every command, as git on a
+ * loaded disk does; while the sweep runs the loop keeps firing a 50 ms
+ * timer and an IPC request is answered at once.  A sweep with git itself
+ * then removes the checkout, and its history says so.
+ */
+static void
+test_the_sweep_does_not_block_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *bin = NULL;
+	g_autofree gchar *wrapper = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *old_path = g_strdup(g_getenv("PATH"));
+	g_autofree gchar *new_path = NULL;
+	g_autofree gchar *checkout = NULL;
+	gint64 started;
+	gint64 answered;
+	guint ticks = 0;
+	guint source;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	daemon_setup(&fixture);
+	repo = checkout_repository(fixture.dir);
+	{
+		g_autoptr(JsonNode) made = ask(&fixture, "task.create",
+			clawt_ipc_payload_new("prompt", "Tidy", "agent", "watcher",
+			                      "repo", repo, NULL));
+		ClawtTask *task;
+
+		g_assert_false(clawt_ipc_frame_is_error(made));
+		id = g_strdup(json_object_get_string_member(
+			json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+			                              "task"), "id"));
+		task = clawt_task_manager_get(fixture.daemon->tasks, id);
+		checkout = g_strdup(clawt_task_get_checkout_path(task));
+		clawt_task_manager_complete(fixture.daemon->tasks, id, "tidied");
+	}
+
+	/* A git that takes a second over everything. */
+	bin = g_build_filename(fixture.dir, "slow-bin", NULL);
+	wrapper = g_build_filename(bin, "git", NULL);
+	script = g_strdup_printf("#!/bin/sh\nsleep 1\nexec '%s' \"$@\"\n", git);
+	g_assert_cmpint(g_mkdir_with_parents(bin, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(wrapper, script, -1, NULL));
+	g_assert_cmpint(g_chmod(wrapper, 0755), ==, 0);
+	new_path = g_strdup_printf("%s:%s", bin, old_path);
+	g_setenv("PATH", new_path, TRUE);
+
+	source = g_timeout_add(50, count_tick, &ticks);
+	started = g_get_monotonic_time();
+	clawt_daemon_tasks_sweep_checkouts(fixture.daemon,
+		g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60);
+	g_assert_true(clawt_daemon_tasks_sweep_running(fixture.daemon));
+
+	/* The request is answered while git sleeps. */
+	{
+		g_autoptr(JsonNode) status = ask(&fixture, "task.show",
+			clawt_ipc_payload_new("task", id, NULL));
+
+		answered = g_get_monotonic_time();
+		g_assert_false(clawt_ipc_frame_is_error(status));
+		g_assert_cmpint(answered - started, <, G_USEC_PER_SEC);
+	}
+
+	while (clawt_daemon_tasks_sweep_running(fixture.daemon))
+		g_main_context_iteration(NULL, TRUE);
+	g_source_remove(source);
+	g_setenv("PATH", old_path, TRUE);
+
+	/* The sweep took seconds, and the loop ran all through them. */
+	g_test_message("sweep: %" G_GINT64_FORMAT " ms, %u ticks",
+	               (g_get_monotonic_time() - started) / 1000, ticks);
+	g_assert_cmpint(g_get_monotonic_time() - started, >=, G_USEC_PER_SEC);
+	g_assert_cmpuint(ticks, >=, 10);
+
+	/*
+	 * The wrapper is a script, which the confinement of a dirty check
+	 * (VENTURE #176) does not let run, so that check failed and the
+	 * checkout was kept -- the safe answer.  With git itself back, the
+	 * same asynchronous sweep removes it, and its result is applied.
+	 */
+	g_assert_true(g_file_test(checkout, G_FILE_TEST_IS_DIR));
+	sweep_and_wait(&fixture,
+		g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60, NULL);
+	g_assert_false(g_file_test(checkout, G_FILE_TEST_EXISTS));
+	{
+		g_autoptr(JsonNode) journal = clawt_task_manager_journal(
+			fixture.daemon->tasks, id, NULL);
+		JsonArray *rows = json_node_get_array(journal);
+		gboolean said = FALSE;
+		guint i;
+
+		for (i = 0; i < json_array_get_length(rows); i++) {
+			JsonObject *row = json_array_get_object_element(rows, i);
+
+			if (json_object_has_member(row, "what") &&
+			    strstr(json_object_get_string_member(row, "what"),
+			           "checkout removed by clawtilla") != NULL)
+				said = TRUE;
+		}
+		g_assert_true(said);
 	}
 
 	daemon_teardown(&fixture);
@@ -3407,6 +3552,8 @@ main(
 	                test_the_reviewer_can_read_what_it_reviews);
 	g_test_add_func("/task-store/checkouts/operator",
 	                test_operator_checkouts);
+	g_test_add_func("/task-store/checkouts/sweep-does-not-block-the-loop",
+	                test_the_sweep_does_not_block_the_loop);
 	g_test_add_func("/task-store/checkouts/delegated",
 	                test_delegated_checkout);
 	g_test_add_func("/task-store/projects/migration",

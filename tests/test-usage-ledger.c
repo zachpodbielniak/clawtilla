@@ -661,6 +661,67 @@ test_drain_tags_new_turns_only(void)
 	scratch_teardown(&scratch);
 }
 
+/*
+ * VENTURE #212: a tag is queued, not written, on the caller's thread.
+ * With the writer made slow (50 ms a row, a loaded disk) queueing forty
+ * tags returns at once; flushing lands every one, and in the order they
+ * were queued -- the second tag for the same row is the one kept.
+ */
+static void
+test_queued_tags_do_not_block_and_keep_order(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *path = NULL;
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	gint64 started;
+	gint64 queued;
+	guint i;
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	path = clawt_usage_ledger_path(state_dir);
+
+	clawt_usage_ledger_set_write_delay(50);
+	started = g_get_monotonic_time();
+	for (i = 1; i <= 40; i++) {
+		g_autoptr(ClawtUsageOrigin) origin = clawt_usage_origin_new(
+			CLAWT_USAGE_ORIGIN_OPERATOR, NULL);
+		g_autofree gchar *room = g_strdup_printf("room-%u", i);
+
+		clawt_usage_ledger_record_queued(path, i, 1000 + i, room, origin);
+	}
+	/* The same row again: written after the first, so it wins. */
+	{
+		g_autoptr(ClawtUsageOrigin) origin = clawt_usage_origin_new(
+			CLAWT_USAGE_ORIGIN_OPERATOR, NULL);
+
+		clawt_usage_ledger_record_queued(path, 7, 1007, "room-7-again",
+		                                 origin);
+	}
+	queued = g_get_monotonic_time() - started;
+	g_test_message("queued 41 tags in %" G_GINT64_FORMAT " us", queued);
+	g_assert_cmpint(queued, <, 500 * 1000);
+
+	clawt_usage_ledger_flush();
+	clawt_usage_ledger_set_write_delay(0);
+	g_assert_cmpint(g_get_monotonic_time() - started, >=, 40 * 50 * 1000);
+
+	g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_prepare_v2(db,
+		"SELECT COUNT(*), (SELECT room FROM turn_origin WHERE usage_id = 7)"
+		" FROM turn_origin", -1, &stmt, NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+	g_assert_cmpint(sqlite3_column_int(stmt, 0), ==, 40);
+	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 1), ==,
+	                "room-7-again");
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+
+	scratch_teardown(&scratch);
+}
+
 /* ── CSV ─────────────────────────────────────────────────────────── */
 
 static void
@@ -1107,6 +1168,8 @@ main(
 	g_test_add_func("/usage-ledger/join", test_add_agent_joins_tags_to_rows);
 	g_test_add_func("/usage-ledger/migrate", test_ledger_migrates_additively);
 	g_test_add_func("/usage-ledger/drain-tags", test_drain_tags_new_turns_only);
+	g_test_add_func("/usage-ledger/queued-tags-do-not-block",
+	                test_queued_tags_do_not_block_and_keep_order);
 	g_test_add_func("/usage-ledger/csv-cells",
 			test_csv_cells_are_quoted_and_neutralised);
 	g_test_add_func("/usage-ledger/csv-document", test_csv_document);

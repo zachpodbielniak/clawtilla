@@ -6751,6 +6751,29 @@ clawt_daemon_on_registry_refresh_requested(GObject *source, GAsyncResult *result
     g_free(job);
 }
 
+/* The exchange's periodic sweep is back from its worker. */
+static void
+on_exchange_swept(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    guint removed = clawt_exchange_sweep_finish(CLAWT_EXCHANGE(source),
+                                                result, NULL);
+
+    self->exchange_sweep_running = FALSE;
+
+    /*
+     * Said out loud, as clawt_exchange_prepare() already does on its
+     * own path. Files disappearing from a shared directory on a timer
+     * nobody triggered is how a cap gets reported as data loss.
+     */
+    if (removed > 0)
+        g_message("exchange: removed %u file%s on the periodic sweep to "
+                  "stay under defaults.exchange_max_bytes",
+                  removed, (removed == 1) ? "" : "s");
+
+    g_object_unref(self);
+}
+
 void
 clawt_daemon_sweep(ClawtDaemon *self)
 {
@@ -6797,19 +6820,15 @@ clawt_daemon_sweep(ClawtDaemon *self)
      * the limit" should mean the daemon stops looking, not that it looks
      * and always answers no.
      */
-    if (self->exchange != NULL &&
+    /*
+     * On a worker (VENTURE #212): the walk reads every directory of the
+     * exchange, which on a loaded disk held the loop.  One at a time.
+     */
+    if (self->exchange != NULL && !self->exchange_sweep_running &&
         clawt_config_get_int(self->config, "defaults.exchange_max_bytes") > 0) {
-        guint removed = clawt_exchange_sweep(self->exchange, 0);
-
-        /*
-         * Said out loud, as clawt_exchange_prepare() already does on its
-         * own path. Files disappearing from a shared directory on a timer
-         * nobody triggered is how a cap gets reported as data loss.
-         */
-        if (removed > 0)
-            g_message("exchange: removed %u file%s on the periodic sweep to "
-                      "stay under defaults.exchange_max_bytes",
-                      removed, (removed == 1) ? "" : "s");
+        self->exchange_sweep_running = TRUE;
+        clawt_exchange_sweep_async(self->exchange, 0, NULL,
+                                   on_exchange_swept, g_object_ref(self));
     }
 }
 

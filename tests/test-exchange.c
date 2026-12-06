@@ -308,11 +308,74 @@ test_an_explicit_type_is_not_rewritten(void)
         ==, CLAWT_MOUNT_VIRTIOFS);
 }
 
+/*
+ * VENTURE #212: the periodic sweep walks on a worker.  Over ten thousand
+ * files, a walk slowed to 20 us an entry, and a cap that has the sweep
+ * remove half of them: the loop keeps firing a 10 ms timer the whole
+ * time, and the count that comes back is right.
+ */
+static gboolean
+tick(gpointer data)
+{
+    (*(guint *)data)++;
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+on_swept(GObject *source, GAsyncResult *result, gpointer data)
+{
+    guint *removed = data;
+
+    *removed = clawt_exchange_sweep_finish(CLAWT_EXCHANGE(source), result,
+                                           NULL);
+    removed[1] = 1;
+}
+
+static void
+test_the_sweep_walks_on_a_worker(void)
+{
+    g_autofree gchar *root = g_dir_make_tmp("clawt-exchange-big-XXXXXX",
+                                            NULL);
+    g_autoptr(ClawtExchange) exchange = NULL;
+    guint result[2] = { 0, 0 };
+    guint ticks = 0;
+    guint source;
+    guint i;
+
+    for (i = 0; i < 10001; i++) {
+        g_autofree gchar *dir = g_strdup_printf("%s/d%03u", root, i % 100);
+        g_autofree gchar *file = g_strdup_printf("%s/f%05u", dir, i);
+
+        if (i < 100)
+            g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(file, "x", 1, NULL));
+    }
+
+    /* 10001 one-byte files, a 5000-byte cap: 5001 go. */
+    exchange = clawt_exchange_new(root, 5000);
+    clawt_exchange_set_walk_delay(20);
+    source = g_timeout_add(10, tick, &ticks);
+    clawt_exchange_sweep_async(exchange, 0, NULL, on_swept, result);
+    while (result[1] == 0)
+        g_main_context_iteration(NULL, TRUE);
+    g_source_remove(source);
+    clawt_exchange_set_walk_delay(0);
+
+    g_test_message("removed %u, %u ticks", result[0], ticks);
+    g_assert_cmpuint(result[0], ==, 5001);
+    g_assert_cmpuint(ticks, >=, 5);
+    g_assert_cmpint(clawt_exchange_get_size(exchange), ==, 5000);
+
+    clawt_test_remove_tree(root);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/exchange/sweep-walks-on-a-worker",
+                    test_the_sweep_walks_on_a_worker);
     g_test_add_func("/exchange/preparing-applies-the-cap",
                     test_preparing_applies_the_cap);
     g_test_add_func("/exchange/zero-cap-removes-nothing",

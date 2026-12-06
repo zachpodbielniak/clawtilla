@@ -824,6 +824,46 @@ test_a_documented_inheritance_has_a_relation(void)
     g_assert_cmpuint(checked, >, 0);
 }
 
+/*
+ * VENTURE #212: the lookup is an index built once, and answers exactly
+ * as the scan it replaced did -- every key the table has, the first row
+ * with that key, a computers.* key through its agents.computer.* row,
+ * and nothing for a key the table lacks.  A hundred thousand lookups
+ * take well under a second.
+ */
+static void
+test_lookup_is_indexed_and_exact(void)
+{
+    gsize n = 0;
+    const ClawtSchemaEntry *all = clawt_config_schema_get(&n);
+    gint64 started;
+    gsize i;
+
+    g_assert_cmpuint(n, >, 0);
+
+    for (i = 0; i < n; i++) {
+        const ClawtSchemaEntry *found;
+        gsize first;
+
+        if (all[i].key == NULL)
+            continue;
+        for (first = 0; g_strcmp0(all[first].key, all[i].key) != 0; first++)
+            ;
+        found = clawt_config_schema_lookup(all[i].key);
+        g_assert_true(found == &all[first]);
+    }
+
+    g_assert_null(clawt_config_schema_lookup("no.such.key.anywhere"));
+    if (clawt_config_schema_lookup("agents.computer.type") != NULL)
+        g_assert_true(clawt_config_schema_lookup("computers.type") ==
+                      clawt_config_schema_lookup("agents.computer.type"));
+
+    started = g_get_monotonic_time();
+    for (i = 0; i < 100000; i++)
+        g_assert_nonnull(clawt_config_schema_lookup(all[(i * 7) % n].key));
+    g_assert_cmpint(g_get_monotonic_time() - started, <, G_USEC_PER_SEC);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -863,6 +903,8 @@ main(int argc, char *argv[])
     g_test_add_func("/schema/the-fleet-value-comes-next",
                     test_the_fleet_value_comes_next);
 
+    g_test_add_func("/schema/lookup-is-indexed-and-exact",
+                    test_lookup_is_indexed_and_exact);
     g_test_add_func("/schema/dangerous-flagged",
                     test_dangerous_options_are_flagged_in_output);
     g_test_add_func("/schema/inert-options-admit-it",

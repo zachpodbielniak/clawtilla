@@ -491,6 +491,27 @@ test_rosters_follow_grants(
     wait_for_refs(&p, p.ca, "b-chief@bravo-lab");
     wait_for_refs(&p, p.cb, "a-chief@alpha a-worker@alpha");
 
+    /*
+     * VENTURE #212: a ping does not rebuild the roster when nothing it is
+     * made of changed.  Pings run every second here; over three and a
+     * half seconds of them, neither side builds one again.
+     */
+    {
+        guint a_before = p.a->fed_roster_builds;
+        guint b_before = p.b->fed_roster_builds;
+        gint64 until = g_get_monotonic_time() + 3500 * 1000;
+
+        while (g_get_monotonic_time() < until) {
+            g_main_context_iteration(p.context, FALSE);
+            g_usleep(10000);
+        }
+        g_test_message("roster builds over idle pings: a %u -> %u, b %u -> %u",
+                       a_before, p.a->fed_roster_builds, b_before,
+                       p.b->fed_roster_builds);
+        g_assert_cmpuint(p.a->fed_roster_builds, ==, a_before);
+        g_assert_cmpuint(p.b->fed_roster_builds, ==, b_before);
+    }
+
     /* B widens what A may see; A's mirror follows. */
     {
         g_autofree gchar *req = g_strdup_printf("{\"alias\":\"alpha\",\"grant\":{\"reach\":\"all\"}}");

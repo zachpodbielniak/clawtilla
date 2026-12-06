@@ -1809,28 +1809,149 @@ clawt_daemon_tasks_remove_checkout(
 	return TRUE;
 }
 
+/* One checkout the sweep may remove, copied off the task for a worker. */
+typedef struct {
+	gchar             *task_id;
+	gchar             *path;
+	gchar             *repo;
+	gchar             *root;
+	gchar             *branch;
+	ClawtCheckoutMode  mode;
+	gboolean           removed;
+	gchar             *kept_because;
+} SweepItem;
+
+static void
+sweep_item_free(
+	gpointer data
+){
+	SweepItem *item = data;
+
+	g_free(item->task_id);
+	g_free(item->path);
+	g_free(item->repo);
+	g_free(item->root);
+	g_free(item->branch);
+	g_free(item->kept_because);
+	g_free(item);
+}
+
+/*
+ * On a worker: the dirty check and the removal, git subprocesses each.
+ * Nothing of the daemon is touched here -- every item is a copy -- so a
+ * slow disk or a slow git holds only this thread (VENTURE #212).
+ */
+static void
+sweep_in_thread(
+	GTask        *task,
+	gpointer      source,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	GPtrArray *items = task_data;
+	guint i;
+
+	(void)source;
+	(void)cancellable;
+
+	for (i = 0; i < items->len; i++) {
+		SweepItem *item = g_ptr_array_index(items, i);
+		g_autoptr(GError) error = NULL;
+
+		if (g_file_test(item->path, G_FILE_TEST_IS_DIR) &&
+		    clawt_task_checkout_is_dirty(item->path)) {
+			item->kept_because = g_strdup(
+				"it has uncommitted changes, which removing it would "
+				"lose; remove it with force to do so anyway");
+			continue;
+		}
+
+		if (clawt_task_checkout_remove(item->repo, item->root, item->path,
+		                               item->branch, item->mode, &error))
+			item->removed = TRUE;
+		else
+			item->kept_because = g_strdup(error->message);
+	}
+
+	g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the loop: the history lines, and the sweep is free again. */
+static void
+on_sweep_done(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	ClawtDaemon *self = CLAWT_DAEMON(source);
+	GPtrArray *items = g_task_get_task_data(G_TASK(result));
+	guint i;
+
+	(void)user_data;
+
+	for (i = 0; i < items->len; i++) {
+		SweepItem *item = g_ptr_array_index(items, i);
+
+		if (item->removed) {
+			g_autofree gchar *what = g_strdup_printf(
+				"checkout removed by clawtilla; branch %s kept in %s",
+				item->branch, item->repo);
+
+			if (self->tasks != NULL &&
+			    clawt_task_manager_get(self->tasks, item->task_id) != NULL)
+				clawt_task_manager_record(self->tasks, item->task_id, what);
+		} else {
+			g_message("tasks: kept the checkout of %s: %s", item->task_id,
+			          item->kept_because != NULL ? item->kept_because
+			                                     : "no reason given");
+		}
+	}
+
+	self->checkout_sweep_running = FALSE;
+}
+
+gboolean
+clawt_daemon_tasks_sweep_running(
+	ClawtDaemon *self
+){
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	return self->checkout_sweep_running;
+}
+
 /*
  * The hourly sweep: every agent's tasks/ directory, each checkout whose
  * task finished more than checkout_keep_days ago, removed if clean.  A
  * directory whose task is unknown -- pruned, or never one of ours -- is
  * left alone: there is no record of which repository to give its branch
  * back to.
+ *
+ * Which checkouts qualify is decided here, on the loop, from the task
+ * records; git runs on a worker (sweep_in_thread()).  Before VENTURE #212
+ * the dirty check and the removal ran here one checkout at a time, and
+ * on a loaded disk the hourly sweep held every IPC request, link message
+ * and tool call of the fleet for as long as git took.
  */
 void
 clawt_daemon_tasks_sweep_checkouts(
 	ClawtDaemon *self,
 	gint64       now
 ){
+	g_autoptr(GPtrArray) items = NULL;
+	g_autoptr(GTask) task = NULL;
 	GPtrArray *agents;
 	gint64 days;
 	guint i;
 
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
 	days = clawt_config_get_int(self->config,
 	                            "orchestration.checkout_keep_days");
 
-	if (days <= 0 || self->tasks == NULL)
+	if (days <= 0 || self->tasks == NULL || self->checkout_sweep_running)
 		return;
 
+	items = g_ptr_array_new_with_free_func(sweep_item_free);
 	agents = clawt_config_get_agents(self->config);
 
 	for (i = 0; agents != NULL && i < agents->len; i++) {
@@ -1845,21 +1966,50 @@ clawt_daemon_tasks_sweep_checkouts(
 
 		while ((name = g_dir_read_name(dir)) != NULL) {
 			g_autofree gchar *id = g_strconcat("task-", name, NULL);
-			g_autoptr(GError) error = NULL;
-			ClawtTask *task = clawt_task_manager_get(self->tasks, id);
+			ClawtTask *found = clawt_task_manager_get(self->tasks, id);
+			ClawtAgentConfig *assignee;
+			SweepItem *item;
 
-			if (task == NULL ||
-			    clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE ||
-			    !clawt_task_is_finished(task) ||
-			    clawt_task_get_finished_at(task) > now - days * 24 * 60 * 60)
+			if (found == NULL ||
+			    clawt_task_get_checkout_mode(found) == CLAWT_CHECKOUT_NONE ||
+			    clawt_task_get_checkout_path(found) == NULL ||
+			    !clawt_task_is_finished(found) ||
+			    clawt_task_get_finished_at(found) > now - days * 24 * 60 * 60)
 				continue;
 
-			if (!clawt_daemon_tasks_remove_checkout(self, task, FALSE,
-			                                        "clawtilla", &error))
-				g_message("tasks: kept the checkout of %s: %s", id,
-				          error->message);
+			/* The root removal is confined to: the assignee's. */
+			assignee = clawt_config_get_agent(self->config,
+			                                  clawt_task_get_assignee(found));
+			if (assignee == NULL)
+				continue;
+
+			item = g_new0(SweepItem, 1);
+			item->task_id = g_strdup(id);
+			item->path = g_strdup(clawt_task_get_checkout_path(found));
+			item->repo = g_strdup(clawt_task_get_checkout_repo(found));
+			item->root = clawt_task_checkout_root_for(assignee);
+			item->branch = g_strdup(clawt_task_get_checkout_branch(found));
+			item->mode = clawt_task_get_checkout_mode(found);
+
+			if (item->root == NULL || item->repo == NULL ||
+			    item->branch == NULL) {
+				sweep_item_free(item);
+				continue;
+			}
+
+			g_ptr_array_add(items, item);
 		}
 	}
+
+	if (items->len == 0)
+		return;
+
+	self->checkout_sweep_running = TRUE;
+	task = g_task_new(self, NULL, on_sweep_done, NULL);
+	g_task_set_source_tag(task, clawt_daemon_tasks_sweep_checkouts);
+	g_task_set_task_data(task, g_steal_pointer(&items),
+	                     (GDestroyNotify)g_ptr_array_unref);
+	g_task_run_in_thread(task, sweep_in_thread);
 }
 
 typedef struct {
