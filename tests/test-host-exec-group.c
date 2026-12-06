@@ -360,6 +360,15 @@ test_display_timeout_kills_background(void)
 	g_autofree gchar *marker = NULL;
 	g_autofree gchar *script = NULL;
 
+	g_autofree gchar *xvfb = g_find_program_in_path("Xvfb");
+
+	/* The screen is a real X server; without one there is nothing to
+	 * start, and the group kill is covered by the host tests above. */
+	if (xvfb == NULL) {
+		g_test_skip("Xvfb is not installed");
+		return;
+	}
+
 	marker = g_strdup_printf("clawt81-disp-%u", g_random_int());
 	script = g_strdup_printf("exec -a %s sleep 60 &", marker);
 
