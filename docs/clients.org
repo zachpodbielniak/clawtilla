@@ -1967,6 +1967,14 @@ An emoji reaction is something somebody puts *on* a message -- a thumbs-up under
 
 A change redraws the room on screen in every client within one event: each reloads the conversation's history on ~message.reaction~ for the room it shows.  Colour: GTK and the web client draw emoji with the system's colour emoji face (the web stack ends in Noto Color Emoji / Apple Color Emoji / Segoe UI Emoji); lrg and Office draw them through libregnum, which renders colour emoji since 0.14.1 when cairo, HarfBuzz and a colour face (=google-noto-color-emoji-fonts=) are installed, monochrome otherwise.  ~make parity~ holds all three chat clients to the same set: the ~message.react~ and ~message.unreact~ kinds, and the "reaction chips" and "reaction picker" affordances.
 
+*** Typing emoji: ~:shortcode:~ (since 0.83.0)
+
+Typing =:= and two or more characters in the composer -- =:jo= -- opens the same completion list as =/= commands and =@= names, with the matching emoji: the glyph, its shortcode and its name (=😂  :joy:  face with tears of joy=).  Choosing one (click, Tab, or the arrows then Return) replaces the =:jo= with the emoji.  Shortcodes first (an exact one at the top), then emoji with a word of their name starting with what was typed, at most twelve.  The colon must start a word -- the start of the line, or after a space or an opening bracket -- so a time (=12:30=), a URL or =key:value= never opens the list.
+
+A complete =:shortcode:= typed and sent without choosing from the list becomes its emoji on send (=nice :tada:= sends =nice 🎉=); an unknown =:word:= is left as typed, and so is anything inside a code span or fence.
+
+One rule and one table for all three: =clawt_emoji_prefix_at()= decides when the list opens, =clawt_emoji_complete()= what it offers, =clawt_emoji_insert()= what choosing does and =clawt_emoji_expand()= the send -- over libreclaw's emoji table (Unicode 18.0 and gemoji's shortcodes; =deps/libreclaw/data/emoji/PROVENANCE.org=).  GTK and lrg read it in-process; the web composer fetches its rows from =GET /f/emoji?q==.  ~make parity~ checks all three have the "shortcode completion" and "shortcodes on send" affordances.  The reaction pickers take a =:shortcode:= too (the web picker's field; ~clawtilla room react~ in the CLI).
+
 *** Unread
 
 A filled pill at the trailing edge of the row, and the fleet-wide total on the *Chat* tab.  It counts messages an agent sent *to you* that you have not read -- in this client, in any other client, or before the last restart.

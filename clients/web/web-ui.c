@@ -2605,6 +2605,37 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "if(shown){p.classList.add('on');}"
         "else{p.classList.remove('on');}});"
         /*
+         * The `:shortcode` completions (0.83.0).  The prefix rule is
+         * clawt_emoji_prefix_at()'s, so every client opens on the same
+         * keystrokes: a colon starting a word (nothing, a space or an
+         * opening bracket before it) and two or more shortcode
+         * characters after it -- never "12:30" or "http://".  The rows
+         * come from /f/emoji; a reply to an older keystroke is dropped.
+         */
+        "function emojis(){"
+        "return document.getElementById('emoji-popover');}"
+        "function colon_prefix(a){"
+        "var v=a.value,i=a.selectionStart,j=i;"
+        "if(a.selectionEnd!==i){return null;}"
+        "while(j>0&&/[A-Za-z0-9_+-]/.test(v.charAt(j-1))){j--;}"
+        "if(j===0||v.charAt(j-1)!==':'){return null;}"
+        "if(i-j<2){return null;}"
+        "if(j>1&&!/[\\s(\\[{\"']/.test(v.charAt(j-2))){return null;}"
+        "return v.slice(j,i);}"
+        "var cmp_emoji_seq=0;"
+        "document.addEventListener('input',function(e){"
+        "var a=e.target;if(!a||a.id!=='composer-body'){return;}"
+        "var p=emojis();if(!p){return;}"
+        "var q=colon_prefix(a);"
+        "if(q===null){p.classList.remove('on');p.textContent='';return;}"
+        "var n=++cmp_emoji_seq;"
+        "fetch('/f/emoji?q='+encodeURIComponent(q)).then(function(r){"
+        "return r.text();}).then(function(h){"
+        "if(n!==cmp_emoji_seq){return;}"
+        "p.innerHTML=h;"
+        "if(p.querySelector('.emoji-item')){p.classList.add('on');}"
+        "else{p.classList.remove('on');}});});"
+        /*
          * Every name here carries a `cmp_` prefix, because this whole
          * script is one IIFE and its scope is shared.  A plain
          * `function mark()` was silently replaced by the transcript's
@@ -2630,6 +2661,14 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "a.value=it.dataset.command+' ';a.focus();"
         "var s=slash();if(s){s.classList.remove('on');}"
         "return true;}"
+        "if(it.dataset.emoji){"
+        "var q=colon_prefix(a);if(q===null){return false;}"
+        "var i=a.selectionStart,g=it.dataset.emoji;"
+        "a.value=a.value.slice(0,i-q.length-1)+g+a.value.slice(i);"
+        "a.focus();"
+        "a.selectionStart=a.selectionEnd=i-q.length-1+g.length;"
+        "var ep=emojis();if(ep){ep.classList.remove('on');}"
+        "return true;}"
         "if(!it.dataset.mention){return false;}"
         "var q=at_prefix(a);if(q===null){return false;}"
         "var i=a.selectionStart,name=it.dataset.mention+' ';"
@@ -2640,7 +2679,7 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "return true;}"
         "document.addEventListener('click',function(e){"
         "var it=e.target.closest?"
-        "e.target.closest('.slash-item,.mention-item'):null;"
+        "e.target.closest('.slash-item,.mention-item,.emoji-item'):null;"
         "if(!it){return;}"
         "e.preventDefault();cmp_choose(it);});"
         /*
@@ -2655,12 +2694,12 @@ open_document(HtmxBuilder *builder, const gchar *title,
          * names that are not on screen.
          */
         "function cmp_open(){"
-        "var l=[slash(),mentions()];"
+        "var l=[slash(),mentions(),emojis()];"
         "for(var i=0;i<l.length;i++){"
         "if(l[i]&&l[i].classList.contains('on')){return l[i];}}"
         "return null;}"
         "function cmp_shown(p){"
-        "var all=p.querySelectorAll('.slash-item,.mention-item'),out=[];"
+        "var all=p.querySelectorAll('.slash-item,.mention-item,.emoji-item'),out=[];"
         "for(var i=0;i<all.length;i++){"
         "if(all[i].style.display!=='none'){out.push(all[i]);}}"
         "return out;}"
@@ -2751,7 +2790,7 @@ open_document(HtmxBuilder *builder, const gchar *title,
          */
         "document.addEventListener('input',function(e){"
         "var a=e.target;if(!a||a.id!=='composer-body'){return;}"
-        "var l=[slash(),mentions()];"
+        "var l=[slash(),mentions(),emojis()];"
         "for(var i=0;i<l.length;i++){"
         "if(!l[i]){continue;}"
         "var act=l[i].querySelector('.completion-active');"
@@ -4387,3 +4426,28 @@ clawt_web_reactions(JsonObject *message, const gchar *room)
     return HTMX_ELEMENT(g_steal_pointer(&bar));
 }
 
+HtmxElement *
+clawt_web_emoji_rows(const gchar *query)
+{
+    g_autoptr(HtmxDiv) rows = htmx_div_new();
+    g_autoptr(GPtrArray) choices = NULL;
+    guint i;
+
+    if (query == NULL || strlen(query) < CLAWT_EMOJI_COMPLETE_MIN)
+        return HTMX_ELEMENT(g_steal_pointer(&rows));
+
+    choices = clawt_emoji_complete(query, 0);
+    for (i = 0; i < choices->len; i++) {
+        const LcEmojiInfo *info = g_ptr_array_index(choices, i);
+        g_autofree gchar *label = clawt_emoji_choice_label(info);
+        g_autoptr(HtmxButton) item = htmx_button_new_with_label(label);
+
+        htmx_element_add_class(HTMX_ELEMENT(item), "slash-item");
+        htmx_element_add_class(HTMX_ELEMENT(item), "emoji-item");
+        htmx_element_set_attribute(HTMX_ELEMENT(item), "type", "button");
+        htmx_element_set_attribute(HTMX_ELEMENT(item), "data-emoji",
+                                   lc_emoji_info_get_glyph(info));
+        htmx_node_add_child(HTMX_NODE(rows), HTMX_NODE(g_steal_pointer(&item)));
+    }
+    return HTMX_ELEMENT(g_steal_pointer(&rows));
+}

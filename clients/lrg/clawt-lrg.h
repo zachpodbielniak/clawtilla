@@ -399,6 +399,12 @@ guint clawt_lrg_chat_debug_type(ClawtLrgApp *app, const gchar *text, JsonNode *s
  */
 guint clawt_lrg_chat_debug_reactions(ClawtLrgApp *app, JsonNode *reactions,
                                      gchar **caption);
+
+/*
+ * For tests (lrg-chat.c, 0.83.0): chooses completion row @index, as a
+ * click would, and answers what the composer then holds (g_free()).
+ */
+gchar *clawt_lrg_chat_debug_pick(ClawtLrgApp *app, guint index);
 const ClawtLrgPage *clawt_lrg_agent_page(void);      /* lrg-inspector.c */
 const ClawtLrgPage *clawt_lrg_mailbox_page(void);    /* lrg-mailbox.c */
 const ClawtLrgPage *clawt_lrg_computer_page(void);   /* lrg-computer.c */

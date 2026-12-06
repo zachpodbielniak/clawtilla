@@ -74,6 +74,12 @@ New routine asks Simple or Conditional. Simple is the existing editor. Condition
 
 lrg leaves out live agent and connector pickers (plain entries) and GTK's form/YAML stack (two convert buttons). GTK uses a monospace `GtkTextView`, not GtkSourceView. lrg uses `clawt_lrg_editor()`.
 
+## Reactions and emoji entry (0.83.0)
+
+- Every chat client draws reactions as chips under a message (gtk tooltip / web title / lrg caption name who) and redraws on `message.reaction`; add with gtk *Add reaction...* (GtkEmojiChooser), the web hover picker (`POST /react`), lrg's *React* menu; click your own chip to take it back. Office shows the reacting agent's emoji in a bubble. CLI: `room react`, `room history --ids`.
+- Composers: `:` plus 2+ characters (`:jo`) completes emoji (shortcode, then name words); a complete `:code:` is expanded on send, unknown ones left alone. Rule and table shared: `clawt_emoji_prefix_at()`, `clawt_emoji_complete()`, `clawt_emoji_expand()`. Web rows come from `GET /f/emoji?q=`.
+- Colour: gtk/web use the system colour emoji face; lrg/Office draw it through libregnum >= 0.14.1 (cairo + HarfBuzz + `google-noto-color-emoji-fonts` at run time).
+
 ## Parity rule
 
 A capability added to one graphical client must exist in all three (gtk, web, lrg). `make parity` (also run by `make docs-check` and `make test`) compares five layers: IPC frame kinds sent, slash commands answered, library enumerations walked, library vocabulary spelled out, and declared affordances (a marker per client). It cannot see a frame kind built with `g_strconcat()` (write kinds as literals) nor a feature nobody declared. Deliberate exceptions live in the map in `tools/clawt-client-parity.sh`, each with a reason. Rules both clients apply belong in libclawt (e.g. `clawt_unread_should_count()`, `clawt_ipc_reply_refusal_text()`), not in a client.

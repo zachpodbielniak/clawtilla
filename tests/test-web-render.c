@@ -3414,6 +3414,45 @@ test_reaction_picker_alone(void)
     g_assert_nonnull(strstr(html, "react-picker"));
 }
 
+/*
+ * The `:shortcode` completion rows (0.83.0): one button per match, the
+ * glyph in data-emoji and the shortcode and name in the label; nothing
+ * for a query too short to complete.
+ */
+static void
+test_emoji_completion_rows(void)
+{
+    g_autoptr(HtmxElement) rows = clawt_web_emoji_rows("joy");
+    g_autoptr(HtmxElement) short_rows = clawt_web_emoji_rows("j");
+    g_autoptr(HtmxElement) none = clawt_web_emoji_rows(NULL);
+    g_autofree gchar *html = htmx_element_render(rows);
+    g_autofree gchar *short_html = htmx_element_render(short_rows);
+    g_autofree gchar *none_html = htmx_element_render(none);
+
+    g_assert_nonnull(strstr(html, "emoji-item"));
+    g_assert_nonnull(strstr(html, "data-emoji=\"\360\237\230\202\""));
+    g_assert_nonnull(strstr(html, ":joy:"));
+    g_assert_null(strstr(short_html, "emoji-item"));
+    g_assert_null(strstr(none_html, "emoji-item"));
+}
+
+/*
+ * The page script opens the `:` completion on clawt_emoji_prefix_at()'s
+ * rule, fetches its rows, and lets the keyboard and a click choose one.
+ */
+static void
+test_the_page_script_completes_emoji(void)
+{
+    g_autoptr(HtmxDiv) body = htmx_div_new();
+    g_autofree gchar *html = clawt_web_page(NULL, "alpha", CLAWT_PAGE_CHAT,
+                                            HTMX_ELEMENT(body), NULL);
+
+    g_assert_nonnull(strstr(html, "function colon_prefix(a)"));
+    g_assert_nonnull(strstr(html, "fetch('/f/emoji?q='"));
+    g_assert_nonnull(strstr(html, "it.dataset.emoji"));
+    g_assert_nonnull(strstr(html, "'.slash-item,.mention-item,.emoji-item'"));
+}
+
 /* Colour emoji faces close the font stack, so emoji draw in colour. */
 static void
 test_font_stack_has_colour_emoji(void)
@@ -3432,6 +3471,8 @@ main(int argc, char *argv[])
                     test_reaction_chips_and_picker);
     g_test_add_func("/web/reactions/picker-alone", test_reaction_picker_alone);
     g_test_add_func("/web/reactions/font-stack", test_font_stack_has_colour_emoji);
+    g_test_add_func("/web/emoji/completion-rows", test_emoji_completion_rows);
+    g_test_add_func("/web/emoji/page-script", test_the_page_script_completes_emoji);
     g_test_add_func("/web/container-limits-block", test_container_limits_block);
     g_test_add_func("/web/row-menu-read-and-mute",
                     test_the_row_menu_offers_read_and_mute);

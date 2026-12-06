@@ -514,6 +514,9 @@ The completion list shows at most twelve rows -- built-in commands first, then t
 - *@ completion* (rooms only): the room's members from ~room.list~ (=clawt_mention_prefix_at()=, =clawt_mention_candidates()=), with =@all= last when it fits the prefix and no member is called that. Choosing one replaces only the half-typed name.
 - */ completion*: every built-in whose name starts with the line, then the agent's own skill commands (~skill.commands~, asked once while the line stays a command and forgotten when it stops being one or a =skill.*= event arrives).
 
+*** ~:shortcode:~ completion (since 0.83.0)
+A third kind of completion row beside =COMPLETION_COMMAND= and =COMPLETION_MENTION=: =COMPLETION_EMOJI=, filled by =emoji_rows_fill()= when =clawt_emoji_prefix_at()= finds a =:jo= before the caret, and inserted by =insert_emoji()=, which types the glyph over the =:partial=.  A complete =:code:= is expanded on send (=clawt_emoji_expand()=).  =clawt_lrg_chat_debug_type()= (which now leaves the caret at the end, as typing does) and =clawt_lrg_chat_debug_pick()= drive it in tests.  See [[file:clients.org][clients.org]], "Typing emoji".
+
 *** Slash commands
 The same set, order and words as GTK (=clawt_lrg_slash_commands()=); =/help= prints them.
 

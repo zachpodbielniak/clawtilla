@@ -56,7 +56,8 @@
 
 typedef enum {
     COMPLETION_COMMAND,
-    COMPLETION_MENTION
+    COMPLETION_MENTION,
+    COMPLETION_EMOJI     /* a :shortcode: being typed (0.83.0) */
 } CompletionKind;
 
 typedef struct {
@@ -4927,6 +4928,34 @@ insert_mention(ClawtLrgApp *app, const gchar *member)
     lrg_canvas_set_focused_widget(app->canvas, chat.editor);
 }
 
+/*
+ * The `:partial` before the cursor becomes @glyph (0.83.0): the same
+ * span clawt_emoji_prefix_at() found, selected and typed over.
+ */
+static void
+insert_emoji(ClawtLrgApp *app, const gchar *glyph)
+{
+    LrgTextEditor *editor = LRG_TEXT_EDITOR(chat.editor);
+    g_autofree gchar *to_cursor = editor_text_to_cursor();
+    g_autofree gchar *prefix = NULL;
+    gsize start = 0;
+    guint line = 0;
+    guint column = 0;
+    guint length;
+
+    prefix = clawt_emoji_prefix_at(to_cursor, strlen(to_cursor), &start);
+    if (prefix == NULL)
+        return;
+
+    /* the colon and what follows it, in characters */
+    length = (guint)g_utf8_strlen(to_cursor + start, -1);
+    lrg_text_editor_get_cursor(editor, &line, &column);
+    lrg_text_editor_select_range(editor, line, column - MIN(column, length),
+                                 line, column);
+    lrg_text_editor_insert_text(editor, glyph);
+    lrg_canvas_set_focused_widget(app->canvas, chat.editor);
+}
+
 static void
 completion_apply(ClawtLrgApp *app, guint index)
 {
@@ -4946,6 +4975,11 @@ completion_apply(ClawtLrgApp *app, guint index)
 
     if (kind == COMPLETION_MENTION) {
         insert_mention(app, value);
+        return;
+    }
+
+    if (kind == COMPLETION_EMOJI) {
+        insert_emoji(app, value);
         return;
     }
 
@@ -5050,6 +5084,36 @@ completion_reveal(ClawtLrgApp *app)
 
     lrg_widget_set_visible(chat.completion_card, any);
     clawt_lrg_app_wake(app);
+}
+
+/*
+ * `:jo` before the cursor offers the matching emoji (0.83.0), the same
+ * rule every client keeps (clawt_emoji_prefix_at(), clawt_emoji_complete()).
+ */
+static gboolean
+emoji_rows_fill(ClawtLrgApp *app)
+{
+    g_autofree gchar *to_cursor = editor_text_to_cursor();
+    g_autofree gchar *prefix = clawt_emoji_prefix_at(to_cursor,
+                                                     strlen(to_cursor), NULL);
+    g_autoptr(GPtrArray) choices = NULL;
+    guint i;
+
+    if (prefix == NULL)
+        return FALSE;
+    choices = clawt_emoji_complete(prefix, COMPLETION_MAX_ROWS);
+    if (choices->len == 0)
+        return FALSE;
+
+    completion_begin();
+    for (i = 0; i < choices->len; i++) {
+        const LcEmojiInfo *info = g_ptr_array_index(choices, i);
+        g_autofree gchar *label = clawt_emoji_choice_label(info);
+
+        completion_add(app, COMPLETION_EMOJI, lc_emoji_info_get_glyph(info),
+                       label, NULL, FALSE);
+    }
+    return TRUE;
 }
 
 /*
@@ -5177,7 +5241,7 @@ entry_changed(ClawtLrgApp *app)
     text = editor_text();
 
     if (!clawt_lrg_slash_completing(text)) {
-        if (!mention_rows_fill(app))
+        if (!mention_rows_fill(app) && !emoji_rows_fill(app))
             completion_begin();
 
         completion_reveal(app);
@@ -5267,8 +5331,21 @@ clawt_lrg_chat_debug_type(ClawtLrgApp *app, const gchar *text, JsonNode *skills)
     chat.skill_generation = app->generation;
 
     lrg_text_editor_set_text(LRG_TEXT_EDITOR(chat.editor), text);
+    /* the caret where typing leaves it: after the last character */
+    lrg_text_editor_set_cursor(LRG_TEXT_EDITOR(chat.editor),
+        lrg_text_editor_get_line_count(LRG_TEXT_EDITOR(chat.editor)) - 1,
+        G_MAXUINT);
     entry_changed(app);
     return chat.rows->len;
+}
+
+gchar *
+clawt_lrg_chat_debug_pick(ClawtLrgApp *app, guint index)
+{
+    if (chat.editor == NULL)
+        return NULL;
+    completion_apply(app, index);
+    return editor_text();
 }
 
 static void
@@ -5878,8 +5955,10 @@ on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 static void
 send_now(ClawtLrgApp *app, SendJob *job)
 {
-    g_autofree gchar *full = clawt_lrg_body_with_attachments(job->body,
-                                                             job->files);
+    /* a complete :shortcode: typed and never picked is its emoji (0.83.0) */
+    g_autofree gchar *expanded = clawt_emoji_expand(job->body);
+    g_autofree gchar *full = clawt_lrg_body_with_attachments(
+        expanded != NULL ? expanded : job->body, job->files);
 
     /*
      * The room when one is selected, the agent otherwise: msg.send

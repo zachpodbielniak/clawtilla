@@ -104,6 +104,19 @@ HtmxElement *clawt_web_reactions(JsonObject  *message,
                                  const gchar *room);
 
 /**
+ * clawt_web_emoji_rows:
+ * @query: (nullable): what was typed after the `:`
+ *
+ * The composer's `:shortcode` completion rows (0.83.0), served at
+ * =/f/emoji?q==: one =.slash-item.emoji-item= button per match from
+ * clawt_emoji_complete(), its =data-emoji= the glyph and its label
+ * clawt_emoji_choice_label().  Empty for a query too short to complete.
+ *
+ * Returns: (transfer full): a fragment (a =div= of buttons)
+ */
+HtmxElement *clawt_web_emoji_rows(const gchar *query);
+
+/**
  * clawt_web_redirect:
  * @request: the request being answered
  * @location: where to send the browser

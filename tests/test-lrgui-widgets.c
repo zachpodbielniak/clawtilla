@@ -1053,6 +1053,30 @@ test_a_message_mark_wraps_inside_the_transcript(void)
 }
 
 /*
+ * `:jo` in the composer offers emoji (0.83.0); choosing one replaces the
+ * `:partial`; a time or a lone colon offers nothing.
+ */
+static void
+test_shortcode_completion(Fixture *fixture, gconstpointer data)
+{
+    ClawtLrgApp *app = fixture->app;
+    g_autofree gchar *picked = NULL;
+
+    (void)data;
+    clawt_lrg_show_page(app, CLAWT_PAGE_CHAT);
+    drain(app);
+
+    g_assert_cmpuint(clawt_lrg_chat_debug_type(app, "at 12:30", NULL), ==, 0);
+    g_assert_cmpuint(clawt_lrg_chat_debug_type(app, "nice :j", NULL), ==, 0);
+    g_assert_cmpuint(clawt_lrg_chat_debug_type(app, "nice :joy", NULL), >, 0);
+
+    picked = clawt_lrg_chat_debug_pick(app, 0);
+    g_assert_cmpstr(picked, ==, "nice \360\237\230\202");
+
+    clawt_lrg_chat_debug_type(app, "", NULL);
+}
+
+/*
  * Reactions under a message (0.83.0): one chip per emoji, and a caption
  * naming who, since lrg has no tooltips; none at all without reactions.
  */
@@ -1098,6 +1122,8 @@ main(int argc, char *argv[])
                test_every_page_builds_and_lays_out, fixture_tear_down);
     g_test_add("/lrgui/widgets/reactions-row", Fixture, NULL, fixture_set_up,
                test_reactions_row, fixture_tear_down);
+    g_test_add("/lrgui/widgets/shortcode-completion", Fixture, NULL,
+               fixture_set_up, test_shortcode_completion, fixture_tear_down);
     g_test_add("/lrgui/widgets/every-page-fits", Fixture, NULL, fixture_set_up,
                test_every_page_fits_the_window, fixture_tear_down);
     g_test_add("/lrgui/widgets/sidebar-toggle", Fixture, NULL, fixture_set_up,

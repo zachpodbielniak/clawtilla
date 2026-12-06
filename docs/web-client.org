@@ -273,6 +273,7 @@ answers with the page it did it on.
 | =/a/:id/:view=                | the seven agent views                   |
 | =/a/:id/...=                  | everything done to one agent: send, start, stop, restart, reset, set, face, team, reorder, read, mute, unmute, remove, exec, rebuild, attach/remove, mount, mailbox, memories, file, files, compose, export, copy |
 | =/read-all=                   | *Mark all as read* at the head of the agent list (~room.read~ with ~all: true~) |
+| =/f/emoji=                    | the =:shortcode= completion rows for the composer (=?q==; since 0.83.0) |
 | =/react=                      | an emoji reaction put on or taken back (~message.react~ / ~message.unreact~; 204 for htmx, since 0.83.0) |
 | =/f/...=                      | fragments htmx swaps in: the sidebar, a transcript, an attachment, a PDF attachment's first page (=/f/attachment/:id/thumb=), an inline decision answered (=/f/decision/answer=) |
 | =/a/:id/attachments=, =/r/:id/attachments= | a conversation's Files page; ahead of =/a/:id/:view=, registered with the chat routes |
@@ -344,6 +345,10 @@ A Grok job's *Remove* posts to the Grok page's own =/grok/jobs/<id>/remove=, con
 *** Reactions (since 0.83.0)
 
 Under each message of a conversation: a chip per emoji with its count (who, and the emoji's name, in the title; the operator's own outlined), and the =+🙂= picker, shown when the message is pointed at: eight quick reactions and a =:shortcode:= field.  Every chip and button is a form posting to =POST /react= (=room=, =message_id=, =op= =add= or =remove=, and =emoji= or =emoji_text=) with ~hx-swap="none"~: the daemon's ~message.reaction~ comes back on the stream and the transcript is re-fetched with everything else (=sse:fleet=), so the page and every other open one change together.  Without JavaScript the post comes back to the page (=back=).  Built by =clawt_web_reactions()= (=clients/web/web-ui.c=).  The font stack (=--sans=) ends in the colour emoji faces, so emoji are drawn in colour.
+
+*** ~:shortcode:~ completion (since 0.83.0)
+
+The composer has a third popover, =#emoji-popover=, beside the =/= and =@= ones and painted by the same =.slash-item= rules.  It is empty in the page: on each keystroke the script finds a =:jo= before the caret with =colon_prefix()= (the rule of =clawt_emoji_prefix_at()=), fetches =GET /f/emoji?q=jo= (=clawt_web_emoji_rows()=: one =.emoji-item= button per match, the glyph in =data-emoji=), and drops a reply that an older keystroke asked for.  The arrows, Tab, Return and a click choose a row as in the other lists; choosing replaces the =:jo=.  The send paths (=/a/:id/send=, =/r/:id/send=) expand a complete =:code:= with =clawt_emoji_expand()=.  See [[file:clients.org][clients.org]], "Typing emoji".
 
 *** Slash commands
 

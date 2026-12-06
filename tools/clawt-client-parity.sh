@@ -148,6 +148,13 @@ declare -A AFFORDANCES=(
     #
     ["reaction chips"]="reactions_bar_new|clawt_web_reactions|reactions_row_new"
     ["reaction picker"]="gtk_emoji_chooser_new|react-picker|add_react_section"
+    #
+    # `:shortcode:` entry (0.83.0): the `:` completion, on the rule in
+    # clawt_emoji_prefix_at(), and a typed :code: turned into its emoji
+    # on send.
+    #
+    ["shortcode completion"]="fill_emoji_list|colon_prefix|emoji_rows_fill"
+    ["shortcodes on send"]="clawt_emoji_expand|clawt_emoji_expand|clawt_emoji_expand"
     ["session lineage"]="clawt_session_lineage_label|clawt_session_lineage_label|clawt_session_lineage_label"
     ["best-of rank"]="\"task.rank\"|\"task.rank\"|\"task.rank\""
     ["best-of pick"]="Accept the pick|Accept the pick|Accept the pick"

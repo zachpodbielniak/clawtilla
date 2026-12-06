@@ -4531,6 +4531,77 @@ fill_mention_list(ClawtWindow *self)
 }
 
 /*
+ * Offers emoji as the person types `:jo` (0.83.0), in the same list as
+ * the commands and the members, by the rule every client keeps
+ * (clawt_emoji_prefix_at(), clawt_emoji_complete()).  Each row is the
+ * glyph, its shortcode and its name.
+ */
+static gboolean
+fill_emoji_list(ClawtWindow *self)
+{
+    g_autofree gchar *to_cursor = entry_text_to_cursor(self);
+    g_autofree gchar *prefix = NULL;
+    g_autoptr(GPtrArray) choices = NULL;
+    guint i;
+
+    prefix = clawt_emoji_prefix_at(to_cursor,
+                                   to_cursor != NULL ? strlen(to_cursor) : 0,
+                                   NULL);
+    if (prefix == NULL)
+        return FALSE;
+    choices = clawt_emoji_complete(prefix, 0);
+    if (choices->len == 0)
+        return FALSE;
+
+    clawt_gtk_clear_list(self->command_list);
+    self->completion_highlight = -1;
+
+    for (i = 0; i < choices->len; i++) {
+        const LcEmojiInfo *info = g_ptr_array_index(choices, i);
+        g_autofree gchar *label = clawt_emoji_choice_label(info);
+        GtkWidget *row = adw_action_row_new();
+
+        clawt_gtk_set_row_text(row, label, NULL);
+        g_object_set_data_full(G_OBJECT(row), "emoji",
+                               g_strdup(lc_emoji_info_get_glyph(info)), g_free);
+        gtk_list_box_append(self->command_list, row);
+    }
+    return TRUE;
+}
+
+/*
+ * The half-typed `:partial` at the cursor becomes the chosen emoji.  The
+ * glyph is copied first: deleting refills the list, which frees the row
+ * that holds it (see insert_mention()).
+ */
+static void
+insert_emoji(ClawtWindow *self, const gchar *glyph)
+{
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(self->entry);
+    g_autofree gchar *to_cursor = entry_text_to_cursor(self);
+    g_autofree gchar *chosen = g_strdup(glyph);
+    g_autofree gchar *prefix = NULL;
+    GtkTextIter cursor;
+    GtkTextIter start;
+    gsize at = 0;
+
+    prefix = clawt_emoji_prefix_at(to_cursor,
+                                   to_cursor != NULL ? strlen(to_cursor) : 0,
+                                   &at);
+    if (prefix == NULL)
+        return;
+
+    gtk_text_buffer_get_iter_at_mark(buffer, &cursor,
+                                     gtk_text_buffer_get_insert(buffer));
+    start = cursor;
+    /* the colon too */
+    gtk_text_iter_backward_chars(&start,
+                                 (gint)g_utf8_strlen(to_cursor + at, -1));
+    gtk_text_buffer_delete(buffer, &start, &cursor);
+    gtk_text_buffer_insert_at_cursor(buffer, chosen, -1);
+}
+
+/*
  * Replaces the half-typed `@name` at the cursor with the chosen one.
  *
  * Only the prefix is deleted, so the `@` somebody already typed stays
@@ -5100,6 +5171,16 @@ completion_apply(ClawtWindow *self, GtkListBoxRow *row)
      * rather than after, because a mention row carries no "command"
      * and would otherwise fall out of the early return in silence.
      */
+    name = g_object_get_data(G_OBJECT(row), "emoji");
+
+    if (name != NULL) {
+        gtk_revealer_set_reveal_child(GTK_REVEALER(self->command_revealer),
+                                      FALSE);
+        insert_emoji(self, name);
+        gtk_widget_grab_focus(GTK_WIDGET(self->entry));
+        return;
+    }
+
     name = g_object_get_data(G_OBJECT(row), "mention");
 
     if (name != NULL) {
@@ -5332,7 +5413,8 @@ on_entry_changed(GtkTextBuffer *buffer, gpointer user_data)
 
     if (text == NULL || text[0] != '/' || strchr(text, ' ') != NULL) {
         gtk_revealer_set_reveal_child(GTK_REVEALER(self->command_revealer),
-                                      fill_mention_list(self));
+                                      fill_mention_list(self) ||
+                                      fill_emoji_list(self));
 
         /*
          * Whatever was highlighted described rows that no longer exist.
@@ -5844,6 +5926,16 @@ on_send(GtkWidget *widget, gpointer user_data)
 
             g_free(body);
             body = g_steal_pointer(&expanded);
+        }
+    }
+
+    /* A complete :shortcode: typed and never picked is its emoji (0.83.0). */
+    {
+        g_autofree gchar *emoji = clawt_emoji_expand(body);
+
+        if (emoji != NULL) {
+            g_free(body);
+            body = g_steal_pointer(&emoji);
         }
     }
 

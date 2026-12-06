@@ -1748,6 +1748,20 @@ composer_for(ClawtWebApp *app, const gchar *base, const gchar *target,
         htmx_node_add_child(HTMX_NODE(pop_inner), HTMX_NODE(popover));
     }
 
+    /*
+     * The `:shortcode` completions (0.83.0): empty here and filled from
+     * /f/emoji as somebody types -- the table is thousands of rows, too
+     * many to put in every page the way the members are.
+     */
+    {
+        g_autoptr(HtmxDiv) popover = htmx_div_new();
+
+        htmx_element_add_class(HTMX_ELEMENT(popover), "slash-popover");
+        htmx_element_add_class(HTMX_ELEMENT(popover), "emoji-popover");
+        htmx_element_set_id(HTMX_ELEMENT(popover), "emoji-popover");
+        htmx_node_add_child(HTMX_NODE(pop_inner), HTMX_NODE(popover));
+    }
+
     if (busy)
         clawt_web_add(inner, stop_turn_button(agent_id));
 
@@ -3329,7 +3343,12 @@ clawt_web_send_message(ClawtWebApp *app, HtmxRequest *request,
         clawt_web_payload_set(payload, "target",
                               sid != NULL ? session : agent_id);
     }
-    clawt_web_payload_set(payload, "body", body);
+    /* a complete :shortcode: typed and never picked is its emoji (0.83.0) */
+    {
+        g_autofree gchar *emoji = clawt_emoji_expand(body);
+
+        clawt_web_payload_set(payload, "body", emoji != NULL ? emoji : body);
+    }
     clawt_web_payload_set(payload, "from", "user");
 
     reply = clawt_web_app_call(app, "msg.send",
@@ -3523,7 +3542,11 @@ on_room_send(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     payload = clawt_web_payload_new();
     clawt_web_payload_set(payload, "target", room_id);
-    clawt_web_payload_set(payload, "body", trimmed);
+    {
+        g_autofree gchar *emoji = clawt_emoji_expand(trimmed);
+
+        clawt_web_payload_set(payload, "body", emoji != NULL ? emoji : trimmed);
+    }
     clawt_web_payload_set(payload, "from", "user");
 
     reply = clawt_web_app_call(app, "msg.send",
@@ -4382,6 +4405,21 @@ on_session_fragment(HtmxRequest *request, GHashTable *params,
     }
 }
 
+/* GET /f/emoji?q=jo (0.83.0): the composer's `:` completion rows. */
+static HtmxResponse *
+on_emoji_fragment(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    const gchar *q = htmx_request_get_query_param(request, "q");
+    g_autoptr(HtmxElement) rows = clawt_web_emoji_rows(q);
+    g_autofree gchar *html = htmx_element_render(rows);
+    HtmxResponse *response = htmx_response_new();
+
+    (void)params;
+    (void)user_data;
+    htmx_response_set_content(response, html);
+    return response;
+}
+
 /*
  * POST /react (0.83.0): room, message_id, op (add or remove) and either
  * emoji (a chip or a quick button) or emoji_text (the :shortcode: field).
@@ -4440,6 +4478,7 @@ clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/a/:id/draft", on_draft, app);
     htmx_router_post(router, "/a/:id/interrupt", on_interrupt, app);
     htmx_router_post(router, "/react", on_react, app);
+    htmx_router_get(router, "/f/emoji", on_emoji_fragment, app);
     htmx_router_get(router, "/f/a/:id/transcript", on_transcript_fragment, app);
     htmx_router_get(router, "/f/a/:id/sessions", on_session_fragment, app);
     htmx_router_get(router, "/f/a/:id/steps", on_steps_fragment, app);
