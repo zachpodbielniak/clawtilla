@@ -278,8 +278,10 @@ agent_matches(
 	config = (agent_id != NULL)
 		? clawt_config_get_agent(self->config, agent_id) : NULL;
 
+	/* A rehearsal's copy keeps the team but is not on it (#148). */
 	return config != NULL &&
-	       g_strcmp0(clawt_agent_config_get_string(config, "team"), team) == 0;
+	       g_strcmp0(clawt_agent_config_get_string(config, "team"), team) == 0 &&
+	       clawt_agent_config_get_rehearsal_id(config) == NULL;
 }
 
 /* What a card says: the routine's description, or its id. */

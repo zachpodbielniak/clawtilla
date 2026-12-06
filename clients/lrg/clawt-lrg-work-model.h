@@ -840,4 +840,93 @@ GArray *clawt_lrg_nav_filter(GPtrArray *targets, const gchar *query);
  */
 guint clawt_lrg_nav_move(guint cursor, gint delta, guint n);
 
+/* ── Rehearsals (VENTURE #148) ────────────────────────────────────── */
+
+/**
+ * ClawtLrgRehearsalRow:
+ * @id: (transfer full): the rehearsal's id
+ * @state: (transfer full) (nullable): its `state`
+ * @line: (transfer full): clawt_rehearsal_summary_line()'s line for it
+ * @running: clawt_rehearsal_state_is_running() of @state: one that may
+ *   be cancelled and may not be removed
+ *
+ * One row of the Rehearsals page.  A snapshot that owns copies, so a
+ * later rehearsal.list can replace the reply while a button still
+ * carries the row's id.
+ */
+typedef struct {
+    gchar    *id;
+    gchar    *state;
+    gchar    *line;
+    gboolean  running;
+} ClawtLrgRehearsalRow;
+
+/**
+ * clawt_lrg_rehearsal_row_free:
+ * @row: (nullable) (transfer full): a row
+ */
+void clawt_lrg_rehearsal_row_free(ClawtLrgRehearsalRow *row);
+
+/**
+ * clawt_lrg_rehearsal_rows:
+ * @reply: (nullable): a `rehearsal.list` reply
+ *
+ * The rehearsals in the daemon's order (newest first), each with the
+ * library's one-line summary.  An entry with no `id` is skipped: there
+ * is nothing a button on it could name.
+ *
+ * Returns: (transfer full) (element-type ClawtLrgRehearsalRow): the rows,
+ *   empty (never %NULL) for no reply
+ */
+GPtrArray *clawt_lrg_rehearsal_rows(JsonNode *reply);
+
+/**
+ * clawt_lrg_rehearsal_line_is_held:
+ * @line: (nullable): one line of clawt_rehearsal_render_text()
+ *
+ * Whether the line's first word, after its indentation, is a
+ * disposition clawt_rehearsal_disposition_is_held() calls held (`stub`
+ * or `contained`): a call that was answered without being made, which
+ * is what the page draws in the highlight colour.
+ *
+ * Returns: %TRUE for a held call's line
+ */
+gboolean clawt_lrg_rehearsal_line_is_held(const gchar *line);
+
+/**
+ * clawt_lrg_rehearsal_start_payload:
+ * @agent_id: (nullable): whose copy is given the brief
+ * @brief: (nullable): the work, as a delegation would hand it over
+ * @budget: (nullable): the budget in dollars as typed, or empty
+ * @refusal: (out) (transfer full) (optional): why nothing can be sent
+ *
+ * The `rehearsal.start` request for the Rehearse form: `agent_id`,
+ * `brief` and, only when something was typed, `budget_usd` as a number.
+ * An empty budget is left out rather than sent as zero, so the daemon
+ * applies `rehearsal.budget_usd`.
+ *
+ * Returns: (transfer full) (nullable): the payload, or %NULL with
+ *   @refusal set for no agent, no brief, or a budget that is not a
+ *   positive number
+ */
+JsonNode *clawt_lrg_rehearsal_start_payload(const gchar  *agent_id,
+                                            const gchar  *brief,
+                                            const gchar  *budget,
+                                            gchar       **refusal);
+
+/**
+ * clawt_lrg_rehearsal_source_payload:
+ * @key: `routine_id`, `trigger_id` or `task_id`
+ * @id: the routine's, trigger's or task's id
+ *
+ * The `rehearsal.start` request for a Rehearse action on a routine, a
+ * trigger or a task.  A trigger is given an empty sample body, `{}`, as
+ * its `payload`: the daemon needs one, and the person can rehearse a
+ * real body from the CLI.
+ *
+ * Returns: (transfer full): the payload
+ */
+JsonNode *clawt_lrg_rehearsal_source_payload(const gchar *key,
+                                             const gchar *id);
+
 G_END_DECLS

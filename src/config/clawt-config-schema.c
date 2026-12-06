@@ -3282,6 +3282,95 @@ static const ClawtSchemaEntry schema[] = {
   "Pruned at start and then hourly, whichever of this and notices.keep\n"
   "drops a notice first. 0 keeps them until notices.keep.", "0.52.0" },
 
+/* ── provenance (0.82.0) ─────────────────────────────────────────── */
+{ "provenance", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The provenance ledger: what `clawtilla why` reads to go from a line of\n"
+  "code to the step, turn, task and request that wrote it.\n"
+  "\n"
+  "<state_dir>/provenance.db keeps one row per step that can change\n"
+  "something: a file tool's edit with its path, a shell command, a command\n"
+  "on a computer, a clawtilla tool call. Rows are written by a thread of\n"
+  "the ledger's own, in batches, never on a turn's path. See\n"
+  "docs/provenance.org.", "0.82.0" },
+
+{ "provenance.keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "365", NULL,
+  "Days a ledger row is kept.\n"
+  "\n"
+  "Pruned at start and then hourly. A commit older than this still names\n"
+  "its task and turn in its trailers; `why` then says the ledger has no\n"
+  "step of that turn. 0 keeps every row.", "0.82.0" },
+
+{ "provenance.agent_repos", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "Repositories any agent may ask `why` about besides its own tasks'\n"
+  "checkouts. Absolute paths; a repository under one counts.\n"
+  "\n"
+  "An agent may otherwise name only the checkout of a task it is\n"
+  "assigned or delegated (or sits above in the chain). The operator's\n"
+  "`clawtilla why` and provenance.why are not limited by this. Every\n"
+  "repository is read with git hardened against its own configuration\n"
+  "either way: listing one here lets agents read its history, not run\n"
+  "anything in it. See docs/provenance.org.", "0.83.0" },
+
+/* ── rehearsal (0.83.0) ──────────────────────────────────────────── */
+{ "rehearsal", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Rehearsals: a piece of work run against throwaway copies of the agents\n"
+  "it involves, so its consequences can be read before anything leaves\n"
+  "the machine. Reads run for real; every call that would reach outside\n"
+  "the fleet is recorded and answered with a stub. See docs/rehearsals.org.\n"
+  "\n"
+  "These are the defaults a rehearsal starts with; `clawtilla rehearse`\n"
+  "and clawtilla_rehearse may ask for less, never for more than\n"
+  "max_agents.", "0.83.0" },
+
+{ "rehearsal.budget_usd", CLAWT_SCHEMA_DOUBLE, CLAWT_SCHEMA_FLAG_NONE,
+  "2.0", NULL,
+  "The most one rehearsal may spend, in US dollars, across every copy.\n"
+  "\n"
+  "Its spend is charged to the usage ledger as rehearsal:<id>, never to a\n"
+  "real task's budget. A watchdog ends the rehearsal when it is reached,\n"
+  "with the report so far. A rehearsal started with a budget of its own\n"
+  "uses that instead.", "0.83.0" },
+
+{ "rehearsal.max_turns", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "40", NULL,
+  "The most turns one rehearsal may run, counted across every copy. The\n"
+  "watchdog ends it at the next turn past this.", "0.83.0" },
+
+{ "rehearsal.max_agents", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "4", NULL,
+  "The most agents one rehearsal copies, the first included. A\n"
+  "delegation to one more is not made: it is recorded as contained, and\n"
+  "the live agent is not reached either.", "0.83.0" },
+
+{ "rehearsal.keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "14", NULL,
+  "Days a finished rehearsal's report and transcripts are kept under\n"
+  "<state_dir>/rehearsals. The copies themselves are removed as soon as\n"
+  "it finishes. Pruned at start and then hourly; 0 keeps them all.",
+  "0.83.0" },
+
+/* ── checkout (0.82.0) ───────────────────────────────────────────── */
+{ "checkout", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "How a task's own checkout records who wrote what.\n"
+  "\n"
+  "A task that names a repository gets a checkout of its own. Its commits\n"
+  "are made under the assignee's identity and carry Clawtilla-Task,\n"
+  "-Agent, -Turn and -Request trailers, both set in the checkout's own\n"
+  "configuration and never the repository's. See docs/tasks.org,\n"
+  "\"Provenance in a checkout\".", "0.82.0" },
+
+{ "checkout.author_email", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "{agent}@clawtilla.invalid", NULL,
+  "The e-mail address a checkout commits as. `{agent}` is replaced by the\n"
+  "assignee's id; the name is always the id.\n"
+  "\n"
+  "The default's .invalid domain can never be anybody's real address, and\n"
+  "`why` reads an author ending in what follows `{agent}` here as an\n"
+  "agent's even when the commit's trailers and branch are gone. Applies to\n"
+  "checkouts made after the change.", "0.82.0" },
+
 /* ── office (0.56.0) ─────────────────────────────────────────────── */
 { "office", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "The office: the fleet drawn as people in a building.\n"

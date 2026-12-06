@@ -128,6 +128,37 @@ const gchar   *clawt_task_get_thread_room(ClawtTask *self);
 void           clawt_task_set_thread_room(ClawtTask *self, const gchar *room);
 
 /**
+ * clawt_task_get_request_message:
+ * @self: a #ClawtTask
+ *
+ * The id of the room message that asked for this work: the message that
+ * started the delegator's turn when it called clawtilla_delegate, or the
+ * operator's own message for a task made from a client.  Its room is
+ * clawt_task_get_room().  `clawtilla why` reads it to say who asked and
+ * in what words.
+ *
+ * Returns: (transfer none) (nullable): the message id, or %NULL when the
+ *   turn was started by nothing the daemon delivered (a routine, a
+ *   trigger, a channel of the agent's own)
+ *
+ * Since: 0.82.0
+ */
+const gchar   *clawt_task_get_request_message(ClawtTask *self);
+
+/**
+ * clawt_task_set_request_message:
+ * @self: a #ClawtTask
+ * @message_id: (nullable): the message's id, or %NULL
+ *
+ * Recorded where the task is made.  Stored through clawt_task_to_json()
+ * like every other field.
+ *
+ * Since: 0.82.0
+ */
+void           clawt_task_set_request_message(ClawtTask   *self,
+                                              const gchar *message_id);
+
+/**
  * clawt_task_get_remote_peer:
  * @self: a #ClawtTask
  *
@@ -1006,6 +1037,11 @@ void clawt_task_set_review_round(ClawtTask *self, guint round);
  * for the operator, or %NULL for no review.  Nobody reviews their own
  * work: `lead` or `delegator` landing on the assignee means no review,
  * and naming the assignee outright is an error, as is an unknown id.
+ *
+ * A rehearsal's copy (VENTURE #148) and the live fleet never review
+ * each other's work: a copy named for work outside its rehearsal is
+ * refused, and a copy's work is reviewed by nobody when the reviewer
+ * would be the operator or anybody outside its rehearsal.
  *
  * Returns: (transfer full) (nullable): the reviewer, or %NULL (with
  *   @error set only when @spec was refused)

@@ -395,6 +395,13 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
     (void)bus;
 
+    /*
+     * A rehearsal's event is shown to no plugin: a plugin is somebody
+     * else's code, free to reach anywhere (VENTURE #148).
+     */
+    if (clawt_event_is_rehearsal(event))
+        return;
+
     plugins = clawt_plugin_manager_list(self);
 
     for (i = 0; i < plugins->len; i++) {

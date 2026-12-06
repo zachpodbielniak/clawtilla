@@ -220,6 +220,13 @@ is_town_hall(ClawtDaemon *self, GPtrArray *members, const gchar *from)
 
         if (config == NULL || clawt_team_role_of(config) != CLAWT_TEAM_LEAD)
             continue;
+        /*
+         * A lead's rehearsal copy keeps the role (VENTURE #148) but is
+         * not a lead the meeting must hold: counting it would fail the
+         * all-leads check for as long as the copy exists.
+         */
+        if (clawt_agent_config_get_rehearsal_id(config) != NULL)
+            continue;
         any_lead = TRUE;
         if (!g_ptr_array_find_with_equal_func(members, clawt_agent_get_id(agent),
                                               g_str_equal, NULL))

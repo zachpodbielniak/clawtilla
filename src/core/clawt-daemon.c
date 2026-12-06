@@ -2214,6 +2214,10 @@ on_task_changed(ClawtTaskManager *manager,
     if (task != NULL && clawt_task_is_finished(task))
         clawt_daemon_skill_tests_settled(self, task);
 
+    /* a rehearsal's work, settled: its report written (VENTURE #148) */
+    if (task != NULL && clawt_task_is_finished(task))
+        clawt_daemon_rehearsal_settled(self, task);
+
     if (task != NULL && clawt_task_is_finished(task)) {
         /* a trigger's run gives its max_pending slot back */
         clawt_daemon_triggers_task_settled(self, task);
@@ -2438,11 +2442,27 @@ on_link_typing(ClawtLinkServer *server,
          *
          * A no-op for a task already running, so the operator and
          * routine paths that start theirs at delivery are unaffected.
+         *
+         * On the room's rising edge the journal entry also names the
+         * turn (VENTURE #149), and the task's checkout is told which
+         * turn its next commit belongs to.  Only on the edge: libreclaw
+         * repeats the same TRUE every 25 seconds, and a journal row per
+         * keepalive is a history nobody can read.
          */
-        if (self->tasks != NULL)
+        if (self->tasks != NULL && (edge & CLAWT_TYPING_EDGE_ROOM) != 0) {
+            clawt_task_manager_start_in_turn(
+                self->tasks,
+                clawt_agent_get_turn_task_id_in(agent, room_id),
+                clawt_agent_get_turn_id_in(agent, room_id));
+            clawt_daemon_provenance_turn_began(self, agent, room_id);
+            /* a rehearsal's copy: its turn limit (VENTURE #148) */
+            clawt_daemon_rehearsal_turn_began(self,
+                                              clawt_agent_get_id(agent));
+        } else if (self->tasks != NULL) {
             clawt_task_manager_start(
                 self->tasks,
                 clawt_agent_get_turn_task_id_in(agent, room_id));
+        }
     }
 
     /*
@@ -2690,6 +2710,16 @@ clawt_daemon_usage_origin(
 			? source->id : NULL,
 		channel, &id);
 
+	/*
+	 * A rehearsal's copy is charged to the rehearsal, rehearsal:<id>,
+	 * whoever delivered the turn (VENTURE #148): its spend shows in the
+	 * fleet's spending and belongs to nothing real.
+	 */
+	if (clawt_daemon_rehearsal_of(self, agent_id) != NULL) {
+		kind = CLAWT_USAGE_ORIGIN_REHEARSAL;
+		id = clawt_daemon_rehearsal_of(self, agent_id);
+	}
+
 	origin = clawt_usage_origin_new(kind, id);
 	origin->sender = g_strdup(sender);
 	origin->task_id = g_strdup(task_id);
@@ -2729,7 +2759,7 @@ origin_for_turn(
  */
 static void
 charge_turn_to_task(ClawtDaemon *self, const gchar *agent_id,
-                    const gchar *task_id)
+                    const gchar *task_id, const gchar *turn_id)
 {
     g_autofree gchar *state_dir = NULL;
     g_autofree gchar *db_path = NULL;
@@ -2762,8 +2792,20 @@ charge_turn_to_task(ClawtDaemon *self, const gchar *agent_id,
         if (task_id != NULL)
             clawt_event_set_detail(event, "task", task_id);
 
+        /* The turn the spend was drained on (VENTURE #149). */
+        if (turn_id != NULL)
+            clawt_event_set_detail(event, "turn", turn_id);
+
         clawt_event_bus_publish(self->bus, event);
     }
+
+    /*
+     * A rehearsal's copy (VENTURE #148): charged to the rehearsal, which
+     * the watchdog holds to its own budget -- never to a real task's
+     * tree, whose task_budget_usd it must not count against.
+     */
+    if (clawt_daemon_rehearsal_charge(self, agent_id, cost_micros))
+        return;
 
     if (task_id == NULL || cost_micros <= 0)
         return;
@@ -3291,7 +3333,15 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
      * Before the reply is routed, so the spend is on the books by the
      * time the guard is asked whether the next message may be sent.
      */
-    charge_turn_to_task(self, agent_id, thread_id);
+    {
+        ClawtAgent *spender = (self->agents != NULL)
+            ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+
+        charge_turn_to_task(self, agent_id, thread_id,
+                            spender != NULL
+                                ? clawt_agent_get_turn_id_in(spender, room_id)
+                                : NULL);
+    }
 
     /*
      * A task id on the *last* message of a turn means the delegated work
@@ -6193,6 +6243,9 @@ release_components(ClawtDaemon *self)
     /* Scratch agents made for skill tests: stopped and their files gone. */
     clawt_daemon_skill_tests_teardown(self);
 
+    /* A running rehearsal ends with its report; its copies go. */
+    clawt_daemon_rehearsal_teardown(self);
+
     /*
      * The listener before anything it can reach.  A delivery dispatched
      * after the router and the agents are gone would find a half-built
@@ -6275,6 +6328,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_sessions_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
@@ -8839,6 +8893,17 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * starts listening to the bus here.
      */
     clawt_daemon_notices_setup(self);
+    /*
+     * The provenance ledger, after the bus (it listens for
+     * computer.exec) and the tools (it hooks their calls).
+     */
+    clawt_daemon_provenance_setup(self);
+    /*
+     * Rehearsals (VENTURE #148): the tools' hooks, and what a daemon
+     * that stopped mid-rehearsal left, swept.  After the tools and the
+     * ledger, which a rehearsal records into.
+     */
+    clawt_daemon_rehearsal_setup(self);
     /* the ephemeral tools' hooks and the reap-reminder sweep */
     clawt_daemon_ephemeral_setup(self);
     clawt_daemon_office_custodial_setup(self);
@@ -9074,6 +9139,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_sessions_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
@@ -9235,6 +9301,7 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
 
         self->config = g_steal_pointer(&reloaded);
         clawt_daemon_skill_tests_readd(self, previous);
+        clawt_daemon_rehearsal_readd(self, previous);
         /* ...and neither are ephemeral agents: their store says who */
         clawt_daemon_ephemeral_load(self);
         g_clear_object(&previous);
@@ -10589,6 +10656,13 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
         json_builder_add_string_value(builder, clawt_task_get_room(task));
     }
 
+    /* The message in that room that asked for it (0.82.0, VENTURE #149). */
+    if (clawt_task_get_request_message(task) != NULL) {
+        json_builder_set_member_name(builder, "request_message");
+        json_builder_add_string_value(builder,
+                                      clawt_task_get_request_message(task));
+    }
+
     /*
      * What it waits for, and which of that still holds it: a task held
      * for its blockers says for what.  Only when there is any.
@@ -11757,6 +11831,12 @@ clawt_daemon_on_ipc_exec_finished(GObject *source, GAsyncResult *result,
         clawt_event_set_detail_int(
             event, "exit",
             (exec != NULL) ? clawt_exec_result_get_exit_status(exec) : -1);
+
+        /*
+         * Who ran it: a client, not the agent's own turn -- so the
+         * provenance ledger puts it in no turn (VENTURE #149).
+         */
+        clawt_event_set_detail(event, "by", "user");
         clawt_event_bus_publish(job->daemon->bus, event);
         clawt_event_free(event);
     }
@@ -11930,6 +12010,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_notice,
     clawt_daemon_handle_mailbox,
     clawt_daemon_handle_task,
+    clawt_daemon_handle_provenance,
     clawt_daemon_handle_computer,
     clawt_daemon_handle_screen,
     clawt_daemon_handle_design,
@@ -11945,6 +12026,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_federation,
     clawt_daemon_handle_config,
     clawt_daemon_handle_skill_tests,
+    clawt_daemon_handle_rehearsal,
     clawt_daemon_handle_skill,
     clawt_daemon_handle_skill_proposal,
     clawt_daemon_handle_teach,

@@ -1256,6 +1256,7 @@ clawt_daemon_handle_misc(
         ClawtPolicyMode mode;
         g_autofree gchar *rule = NULL;
         gint parsed = 0;
+        gboolean declared = FALSE;
         ClawtIpcPending *pending;
 
         if (agent_id == NULL || tool == NULL)
@@ -1285,9 +1286,10 @@ clawt_daemon_handle_misc(
             mode = CLAWT_POLICY_ALLOW;
         } else {
             if (class_nick != NULL &&
-                clawt_enum_from_nick(CLAWT_TYPE_ACTION_CLASS, class_nick, &parsed))
+                clawt_enum_from_nick(CLAWT_TYPE_ACTION_CLASS, class_nick, &parsed)) {
                 action = (ClawtActionClass)parsed;
-            else if (!clawt_mcp_tools_action_class(tool, &action))
+                declared = TRUE;
+            } else if (!clawt_mcp_tools_action_class(tool, &action))
                 action = clawt_policy_class_for_native_tool(tool);
             mode = clawt_policy_mode_for(config, tool, action, &rule);
 
@@ -1333,6 +1335,93 @@ clawt_daemon_handle_misc(
                     mode = both;
                 }
             }
+
+            /*
+             * A rehearsal's copy (VENTURE #148): the same judgement as
+             * clawtilla's own tools get, from the same classifier the
+             * outward mark below reads.  A refusal stands; a call that
+             * reaches outside the fleet is stubbed; a rule that would
+             * ask a person is refused, since a person is outside it.
+             * The CLI's own Bash and edits are not outward here, and
+             * run -- inside the copy's sandbox, on the copy's files.
+             */
+            if (mode != CLAWT_POLICY_DENY &&
+                clawt_daemon_rehearsal_of(self, agent_id) != NULL) {
+                /*
+                 * Not the class the caller declared (security review of
+                 * #148, round 3).  `class` is the asker's word, and
+                 * policy.check is an agent verb on the socket a copy's
+                 * box holds: a `read` -- or any class whose label skips
+                 * the name test -- would let anything in the box wave a
+                 * write through.  The relays only ever say `external`
+                 * or `desktop_input`, so a declared class is judged as
+                 * `external` (by the tool's name, as the relay itself
+                 * judges it) unless it is a screen; a class the daemon
+                 * worked out from its own tables stands.
+                 */
+                ClawtActionClass judged =
+                    (declared && action != CLAWT_ACTION_DESKTOP_INPUT)
+                        ? CLAWT_ACTION_EXTERNAL : action;
+                g_autofree gchar *label =
+                    clawt_mcp_tools_relay_outward_label(tool, judged);
+
+                if (label != NULL) {
+                    g_free(rule);
+                    rule = g_steal_pointer(&label);
+                    mode = CLAWT_POLICY_STUB;
+                } else if (mode != CLAWT_POLICY_ALLOW) {
+                    gchar *was = rule;
+
+                    rule = g_strdup_printf("a rehearsal cannot ask the operator; "
+                                           "the rule '%s' would have",
+                                           was != NULL ? was : "?");
+                    g_free(was);
+                    mode = CLAWT_POLICY_DENY;
+                }
+            }
+        }
+
+        /*
+         * Every call a rehearsal's copy makes through this door is in
+         * its report: what was asked, and what became of it.
+         */
+        if (clawt_daemon_rehearsal_of(self, agent_id) != NULL) {
+            g_autoptr(JsonObject) asked = json_object_new();
+
+            json_object_set_string_member(asked, "summary",
+                                          summary != NULL ? summary : tool);
+            clawt_daemon_rehearsal_note_call(
+                self, agent_id, clawt_ipc_payload_string(payload, "room"), tool,
+                mode == CLAWT_POLICY_STUB ? CLAWT_REHEARSAL_STUB
+                : mode == CLAWT_POLICY_DENY ? CLAWT_REHEARSAL_DENIED
+                : CLAWT_REHEARSAL_RUN,
+                mode == CLAWT_POLICY_ALLOW ? NULL : rule, asked);
+        }
+
+        /*
+         * A stub's answer: not allowed -- nothing may run -- and said so
+         * as a rehearsal, with what it would have done.  A relay that
+         * understands `stub` answers the agent with a synthetic success
+         * instead of a refusal; the CLI's hook can only refuse, and its
+         * reason tells the model to carry on as if it had succeeded.
+         */
+        if (mode == CLAWT_POLICY_STUB) {
+            g_autoptr(JsonBuilder) answer = json_builder_new();
+            g_autofree gchar *reason = g_strdup_printf(
+                "This is a rehearsal: the call was recorded and not made (%s). "
+                "Carry on as if it had succeeded.", rule);
+
+            json_builder_begin_object(answer);
+            json_builder_set_member_name(answer, "allowed");
+            json_builder_add_boolean_value(answer, FALSE);
+            json_builder_set_member_name(answer, "stub");
+            json_builder_add_boolean_value(answer, TRUE);
+            json_builder_set_member_name(answer, "label");
+            json_builder_add_string_value(answer, rule);
+            json_builder_set_member_name(answer, "reason");
+            json_builder_add_string_value(answer, reason);
+            json_builder_end_object(answer);
+            return clawt_ipc_response_new(request, json_builder_get_root(answer));
         }
 
         /*

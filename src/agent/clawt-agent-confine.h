@@ -91,6 +91,37 @@ gboolean clawt_agent_confine_check(ClawtAgentConfig  *config,
 GStrv clawt_agent_confine_default_login_paths(const gchar *provider);
 
 /**
+ * clawt_agent_confine_login_paths:
+ * @config: an agent's configuration
+ *
+ * The CLI login @config's box binds: its `accounts:` entry's directory
+ * when `model.account` names one, else
+ * clawt_agent_confine_default_login_paths() for its provider.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the paths,
+ *   possibly none
+ */
+GStrv clawt_agent_confine_login_paths(ClawtAgentConfig *config);
+
+/**
+ * clawt_agent_confine_private_login_path:
+ * @state_dir: a rehearsal copy's state directory
+ * @login: one of clawt_agent_confine_login_paths() of the live agent
+ *
+ * Where a rehearsal copy keeps its own copy of @login (security review
+ * of VENTURE #148): under its state directory, removed with it.  The
+ * daemon seeds it when it makes the copy, and the copy's box binds it
+ * at @login -- the live login is never bound for a copy, so nothing the
+ * copy writes there (a hook, an MCP server, a skill) reaches the live
+ * fleet, and a copy whose private login could not be made starts signed
+ * out rather than on the live one.
+ *
+ * Returns: (transfer full): the path
+ */
+gchar *clawt_agent_confine_private_login_path(const gchar *state_dir,
+                                              const gchar *login);
+
+/**
  * clawt_agent_confine_connector_paths:
  * @config: an agent's configuration
  *
@@ -221,5 +252,34 @@ const gchar *clawt_agent_confine_explanation(void);
 const gchar *clawt_agent_confine_notice(const gchar *mode,
                                         const gchar *runtime_type,
                                         gboolean     available);
+
+/**
+ * clawt_agent_confine_mount_covers_login:
+ * @config: an agent's configuration
+ * @source: (nullable): a mount's host path
+ *
+ * Whether @config is a rehearsal's copy (VENTURE #148) and a mount of
+ * @source would hold the CLI's login: @source is a login path, beneath
+ * one, or above one, as the home directory is.  Such a mount is left
+ * out of the copy's box, because it would show the copy the live login
+ * over the private one it was given.  Always %FALSE for a live agent.
+ *
+ * Returns: %TRUE when the mount must be left out
+ */
+gboolean clawt_agent_confine_mount_covers_login(ClawtAgentConfig *config,
+                                                const gchar      *source);
+
+/**
+ * clawt_agent_confine_path_holds_login:
+ * @config: an agent's configuration
+ * @source: (nullable): a host path
+ *
+ * Whether @source is one of @config's CLI login paths, beneath one, or
+ * above one.  Paths are compared with symlinks resolved.
+ *
+ * Returns: %TRUE when a mount of @source would show the login
+ */
+gboolean clawt_agent_confine_path_holds_login(ClawtAgentConfig *config,
+                                              const gchar      *source);
 
 G_END_DECLS

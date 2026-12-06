@@ -141,6 +141,15 @@ typedef struct {
     ClawtMailboxItem *input; /* The exact delivery, including return context. */
 
 	/*
+	 * The turn's durable id (0.82.0, VENTURE #149), minted when the turn
+	 * begins and never reused: the ledger's rows, the task journal and
+	 * a commit's Clawtilla-Turn trailer all name it, and they outlive
+	 * the mailbox's turn records, which are deleted at close.  NULL
+	 * until clawt_agent_begin_turn() takes the entry.
+	 */
+	gchar    *turn_id;
+
+	/*
 	 * What the turn did besides write, counted from its streamed tool
 	 * steps and its clawtilla tool calls.  Per turn, so it starts at
 	 * zero on the rising edge and is still there after the falling one,
@@ -205,6 +214,7 @@ turn_setup_free(gpointer data)
     g_free(setup->room);
     g_free(setup->origin);
     g_free(setup->task_id);
+	g_free(setup->turn_id);
 	g_free(setup->last_error);
 	g_free(setup->asked);
 	g_clear_pointer(&setup->input, clawt_mailbox_item_free);
@@ -2216,6 +2226,81 @@ clawt_agent_get_turn_task_id_in(ClawtAgent *self, const gchar *room_id)
                            : clawt_agent_get_turn_task_id(self);
 }
 
+/*
+ * The one running turn, when exactly one is: what a caller that cannot
+ * name a room is asking about.  Two or more is no answer -- a step put
+ * in the wrong turn is worse than a step in none.
+ */
+static TurnSetup *
+only_running_turn(ClawtAgent *self)
+{
+    GHashTableIter iter;
+    gpointer key;
+
+    if (g_hash_table_size(self->typing_rooms) != 1)
+        return NULL;
+
+    g_hash_table_iter_init(&iter, self->typing_rooms);
+
+    if (!g_hash_table_iter_next(&iter, &key, NULL))
+        return NULL;
+
+    return g_hash_table_lookup(self->turns, key);
+}
+
+const gchar *
+clawt_agent_get_turn_id_in(ClawtAgent *self, const gchar *room_id)
+{
+    TurnSetup *setup;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+    setup = (room_id != NULL) ? turn_in(self, room_id)
+                              : only_running_turn(self);
+
+    return (setup != NULL) ? setup->turn_id : NULL;
+}
+
+const gchar *
+clawt_agent_get_turn_message_id_in(ClawtAgent *self, const gchar *room_id)
+{
+    TurnSetup *setup;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+    setup = (room_id != NULL) ? turn_in(self, room_id)
+                              : only_running_turn(self);
+
+    if (setup == NULL || setup->input == NULL)
+        return NULL;
+
+    return clawt_mailbox_item_get_message_id(setup->input);
+}
+
+const gchar *
+clawt_agent_get_turn_room_of(ClawtAgent *self, const gchar *turn_id)
+{
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+    if (turn_id == NULL)
+        return NULL;
+
+    g_hash_table_iter_init(&iter, self->turns);
+
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        TurnSetup *setup = value;
+
+        if (g_strcmp0(setup->turn_id, turn_id) == 0)
+            return g_strcmp0(key, CLAWT_AGENT_UNNAMED_ROOM) == 0 ? NULL : key;
+    }
+
+    return NULL;
+}
+
 const gchar *
 clawt_agent_get_turn_origin_in(ClawtAgent *self, const gchar *room_id)
 {
@@ -2456,6 +2541,10 @@ clawt_agent_begin_turn(ClawtAgent *self, const gchar *room_id)
 
     g_free(setup->room);
     setup->room = g_strdup(key);
+
+    /* A new id for every turn, even one taking a steered entry. */
+    g_free(setup->turn_id);
+    setup->turn_id = clawt_generate_id("turn");
 
     g_hash_table_replace(self->turns, g_strdup(key), setup);
     trim_turn_history(self);

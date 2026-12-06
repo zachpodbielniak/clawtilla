@@ -49,6 +49,8 @@ clawt_usage_origin_kind_nick(
 		return "channel";
 	case CLAWT_USAGE_ORIGIN_OTHER:
 		return "other";
+	case CLAWT_USAGE_ORIGIN_REHEARSAL:
+		return "rehearsal";
 	}
 	return "untagged";
 }
@@ -64,7 +66,7 @@ clawt_usage_origin_kind_from_nick(
 
 	/* walked from the nick function, so the two cannot disagree */
 	for (kind = (gint)CLAWT_USAGE_ORIGIN_UNKNOWN;
-	     kind <= (gint)CLAWT_USAGE_ORIGIN_OTHER; kind++) {
+	     kind <= (gint)CLAWT_USAGE_ORIGIN_REHEARSAL; kind++) {
 		if (g_strcmp0(nick, clawt_usage_origin_kind_nick(
 				(ClawtUsageOriginKind)kind)) == 0)
 			return (ClawtUsageOriginKind)kind;

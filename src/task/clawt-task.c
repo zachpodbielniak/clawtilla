@@ -80,6 +80,16 @@ struct _ClawtTask {
      * notice goes back to.
      */
     gchar *thread_room;
+
+    /*
+     * The message that started the turn this task was made in (0.82.0,
+     * VENTURE #149): the room message id of what the delegator was
+     * answering, or the operator's own message for a task made from a
+     * client.  What `clawtilla why` walks back to.  NULL when nothing
+     * delivered that turn -- a routine, a trigger, a turn on one of the
+     * agent's own channels.
+     */
+    gchar *request_message;
     gchar *remote_peer;   /* the linked fleet on the other end, 0.69.0 */
     gchar *remote_task;   /* the delegating side's proxy id, on both sides */
 
@@ -266,6 +276,7 @@ clawt_task_copy(ClawtTask *self)
     copy->reason = g_strdup(self->reason);
     copy->model = g_strdup(self->model);
     copy->thread_room = g_strdup(self->thread_room);
+    copy->request_message = g_strdup(self->request_message);
     copy->remote_peer = g_strdup(self->remote_peer);
     copy->remote_task = g_strdup(self->remote_task);
     copy->consult = self->consult;
@@ -365,6 +376,7 @@ clawt_task_free(ClawtTask *self)
     g_free(self->project);
     g_free(self->project_brief);
     g_free(self->thread_room);
+    g_free(self->request_message);
     g_free(self->remote_peer);
     g_free(self->remote_task);
     g_free(self->progress_note);
@@ -402,6 +414,7 @@ GETTER(reason, reason)
 GETTER(model, model)
 GETTER(session_key, session_key)
 GETTER(thread_room, thread_room)
+GETTER(request_message, request_message)
 GETTER(remote_peer, remote_peer)
 GETTER(remote_task, remote_task)
 GETTER(progress_note, progress_note)
@@ -1017,6 +1030,16 @@ clawt_task_set_thread_room(ClawtTask *self, const gchar *room)
 }
 
 void
+clawt_task_set_request_message(ClawtTask *self, const gchar *message_id)
+{
+    g_return_if_fail(self != NULL);
+
+    g_free(self->request_message);
+    self->request_message = (message_id != NULL && *message_id != '\0')
+        ? g_strdup(message_id) : NULL;
+}
+
+void
 clawt_task_set_remote(ClawtTask *self, const gchar *peer, const gchar *task_id)
 {
     g_return_if_fail(self != NULL);
@@ -1257,6 +1280,7 @@ clawt_task_to_json(ClawtTask *self)
                                       self->checkout_mode));
     }
     add_string(builder, "thread_room", self->thread_room);
+    add_string(builder, "request_message", self->request_message);
     add_string(builder, "remote_peer", self->remote_peer);
     add_string(builder, "remote_task", self->remote_task);
     add_string(builder, "progress_note", self->progress_note);
@@ -1446,6 +1470,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     }
     self->review_round = (guint)MAX(int_member(object, "review_round"), 0);
     self->thread_room = dup_member(object, "thread_room");
+    self->request_message = dup_member(object, "request_message");
     self->remote_peer = dup_member(object, "remote_peer");
     self->remote_task = dup_member(object, "remote_task");
     self->progress_note = dup_member(object, "progress_note");
@@ -1817,6 +1842,17 @@ clawt_task_set_review_round(ClawtTask *self, guint round)
     self->review_round = round;
 }
 
+/* The rehearsal @agent_id is a copy in, or %NULL for anybody else. */
+static const gchar *
+rehearsal_of(ClawtConfig *config, const gchar *agent_id)
+{
+    ClawtAgentConfig *agent = (config != NULL && agent_id != NULL)
+        ? clawt_config_get_agent(config, agent_id) : NULL;
+
+    return (agent != NULL) ? clawt_agent_config_get_rehearsal_id(agent)
+                           : NULL;
+}
+
 gchar *
 clawt_task_resolve_reviewer(ClawtConfig  *config,
                             const gchar  *spec,
@@ -1825,12 +1861,18 @@ clawt_task_resolve_reviewer(ClawtConfig  *config,
                             GError      **error)
 {
     const gchar *who = NULL;
+    const gchar *ours = rehearsal_of(config, assignee);
 
     if (spec == NULL || *spec == '\0' || g_strcmp0(spec, "none") == 0)
         return NULL;
 
+    /*
+     * A rehearsal's copy is reviewed inside its rehearsal or not at all
+     * (security review of #148): the operator's decision and a live
+     * reviewer's notice would each carry its result out of it.
+     */
     if (g_strcmp0(spec, "operator") == 0 || g_strcmp0(spec, "user") == 0)
-        return g_strdup("user");
+        return (ours == NULL) ? g_strdup("user") : NULL;
 
     if (g_strcmp0(spec, "delegator") == 0) {
         who = origin;
@@ -1848,6 +1890,23 @@ clawt_task_resolve_reviewer(ClawtConfig  *config,
         }
 
         who = spec;
+    }
+
+    /*
+     * Never across a rehearsal's edge.  A copy named outright for live
+     * work is refused, as a delegation to one is; one reached by
+     * `lead` or `delegator` cannot be (a copy has no live work), and
+     * so is the live reviewer of a copy's work -- contained, no review.
+     */
+    if (who != NULL && g_strcmp0(rehearsal_of(config, who), ours) != 0) {
+        if (rehearsal_of(config, who) != NULL && g_strcmp0(who, spec) == 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                        "%s is a rehearsal's throwaway copy; it reviews "
+                        "nothing from outside its rehearsal", who);
+            return NULL;
+        }
+
+        return NULL;
     }
 
     /*

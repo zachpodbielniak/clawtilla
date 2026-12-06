@@ -291,6 +291,14 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
     detail = clawt_redact_secrets(clawt_turn_step_get_detail(step));
 
     /*
+     * Into the provenance ledger when it can change a file (VENTURE
+     * #149).  Queued, never written here: the ledger's own thread
+     * writes it, so a slow disk does not stretch this turn.  The ledger
+     * redacts the detail itself.
+     */
+    clawt_daemon_provenance_note_step(self, step);
+
+    /*
      * Kept for the room.  A copy, because the caller owns the step for
      * the duration of its signal emission only -- and the copy carries
      * the redacted text, so nothing unredacted is retained anywhere.

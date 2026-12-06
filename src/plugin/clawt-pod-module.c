@@ -419,6 +419,10 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
     if (!self->running)
         return;
 
+    /* Nor to an automation, which acts on what it is shown (#148). */
+    if (clawt_event_is_rehearsal(event))
+        return;
+
     for (i = 0; i < G_N_ELEMENTS(events); i++) {
         if (g_strcmp0(events[i].bus_kind, kind) == 0) {
             known = TRUE;

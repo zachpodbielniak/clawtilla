@@ -226,6 +226,89 @@ void clawt_mailbox_router_set_scheduled_task_func(
 	gpointer                    user_data);
 
 /**
+ * ClawtMailboxRouterFenceFunc:
+ * @router: the router
+ * @sender: (nullable): who sends: an agent id, `user`, the daemon's
+ *   own sender, or %NULL
+ * @recipient: the agent the message would be queued for
+ * @task_id: (nullable): the task the message is about, if it names one
+ * @user_data: what was passed with the function
+ *
+ * Whether @recipient may be handed a message from @sender about
+ * @task_id.  The daemon's answer for a rehearsal's edge (VENTURE #148):
+ * a copy's message never reaches a live agent, and a live agent's never
+ * reaches a copy.
+ *
+ * Returns: (transfer full) (nullable): why it may not, or %NULL when
+ *   it may
+ */
+typedef gchar *(*ClawtMailboxRouterFenceFunc)(ClawtMailboxRouter *router,
+                                              const gchar        *sender,
+                                              const gchar        *recipient,
+                                              const gchar        *task_id,
+                                              gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_fence_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the fence, or %NULL for none
+ * @user_data: passed to @func
+ *
+ * One test every recipient of every message passes before anything of
+ * it is written.  A recipient @func refuses is skipped and the rest of
+ * the room still hears it; when that leaves nobody, the whole send is
+ * refused with %CLAWT_ERROR_PERMISSION_DENIED and nothing is recorded or
+ * queued.
+ * Every message an agent receives goes through clawt_mailbox_router_send(),
+ * so this is the one door a send the daemon makes on somebody's behalf
+ * -- a question for the party a task waits on, a notice, an answer --
+ * cannot go round.
+ */
+void clawt_mailbox_router_set_fence_func(
+	ClawtMailboxRouter          *self,
+	ClawtMailboxRouterFenceFunc  func,
+	gpointer                     user_data);
+
+/**
+ * ClawtMailboxRouterRoomFenceFunc:
+ * @router: the router
+ * @sender: (nullable): who sends: an agent id, `user`, the daemon's
+ *   own sender, or %NULL
+ * @room: the room the message resolved to
+ * @user_data: what was passed with the function
+ *
+ * Whether a message from @sender may be recorded in @room at all.  The
+ * per-recipient fence keeps a message from being *queued* for somebody;
+ * a room's history is read by every member in its catch-up whether a
+ * message was queued for them or not, and outlives whatever sent it.
+ * The daemon's answer for a rehearsal (VENTURE #148, round 3): a copy's
+ * post is never recorded in a room a live agent is a member of.
+ *
+ * Returns: (transfer full) (nullable): why it may not, or %NULL when
+ *   it may
+ */
+typedef gchar *(*ClawtMailboxRouterRoomFenceFunc)(ClawtMailboxRouter *router,
+                                                  const gchar        *sender,
+                                                  ClawtRoom          *room,
+                                                  gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_room_fence_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the room fence, or %NULL for none
+ * @user_data: passed to @func
+ *
+ * Asked once per message, after the per-recipient fence and before
+ * anything is recorded, charged or queued.  A refusal refuses the whole
+ * send with %CLAWT_ERROR_PERMISSION_DENIED: nothing is written to the
+ * room, whoever it would have reached.
+ */
+void clawt_mailbox_router_set_room_fence_func(
+	ClawtMailboxRouter              *self,
+	ClawtMailboxRouterRoomFenceFunc  func,
+	gpointer                         user_data);
+
+/**
  * clawt_mailbox_router_get_seen_task_count:
  * @self: a #ClawtMailboxRouter
  * @agent_id: an agent

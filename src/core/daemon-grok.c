@@ -1178,7 +1178,8 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
     (void)bus;
 
-    if (g_strcmp0(clawt_event_get_kind(event), "message") != 0)
+    if (g_strcmp0(clawt_event_get_kind(event), "message") != 0 ||
+        clawt_event_is_rehearsal(event))
         return;
 
     clawt_daemon_grok_take_agent_reply(user_data,

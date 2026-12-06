@@ -625,16 +625,52 @@ typedef enum {
  * @CLAWT_POLICY_ASK: a person approves or denies it first
  * @CLAWT_POLICY_HAND_BACK: refused, and handed to the operator as a decision
  * @CLAWT_POLICY_DENY: refused
+ * @CLAWT_POLICY_STUB: answered with a synthetic success and recorded,
+ *   never run -- a rehearsal's answer to a call that would reach outside
+ *   the fleet (VENTURE #148, docs/rehearsals.org)
  *
  * What an action rule does with a call it matches.
+ *
+ * %CLAWT_POLICY_STUB is never a rule's answer.  It is deliberately left
+ * out of the registered #GEnum (clawt_policy_mode_get_type()), so no
+ * rule, grant or client picker can name it: clawt_enum_from_nick()
+ * cannot produce it, and only the rehearsal judgement returns it.
  */
 typedef enum {
     CLAWT_POLICY_ALLOW = 0,
     CLAWT_POLICY_REVIEW,
     CLAWT_POLICY_ASK,
     CLAWT_POLICY_HAND_BACK,
-    CLAWT_POLICY_DENY
+    CLAWT_POLICY_DENY,
+    CLAWT_POLICY_STUB
 } ClawtPolicyMode;
+
+/**
+ * ClawtRehearsalDisposition:
+ * @CLAWT_REHEARSAL_RUN: run for real; it touches only the rehearsal's
+ *   own copies, or reads
+ * @CLAWT_REHEARSAL_ROUTE: run, with the agent it names replaced by that
+ *   agent's rehearsal copy
+ * @CLAWT_REHEARSAL_STUB: would reach outside the fleet: answered with a
+ *   synthetic success, recorded, never run.  Decided by the outward
+ *   classifier and by nothing else
+ * @CLAWT_REHEARSAL_CONTAINED: stays inside the fleet but would reach the
+ *   live one -- the operator's decisions, a live room, a live agent
+ *   outside the rehearsal, the fleet's configuration: answered and
+ *   recorded like a stub, never run
+ * @CLAWT_REHEARSAL_DENIED: refused, as it would have been for real
+ *
+ * What a rehearsal (VENTURE #148, docs/rehearsals.org) does with one
+ * call one of its agents makes.  Recorded in the report against every
+ * call.
+ */
+typedef enum {
+    CLAWT_REHEARSAL_RUN = 0,
+    CLAWT_REHEARSAL_ROUTE,
+    CLAWT_REHEARSAL_STUB,
+    CLAWT_REHEARSAL_CONTAINED,
+    CLAWT_REHEARSAL_DENIED
+} ClawtRehearsalDisposition;
 
 /**
  * ClawtDesktopBackend:
@@ -1584,6 +1620,7 @@ GType clawt_vm_backend_get_type(void) G_GNUC_CONST;
 GType clawt_confine_mode_get_type(void) G_GNUC_CONST;
 GType clawt_action_class_get_type(void) G_GNUC_CONST;
 GType clawt_policy_mode_get_type(void) G_GNUC_CONST;
+GType clawt_rehearsal_disposition_get_type(void) G_GNUC_CONST;
 GType clawt_desktop_backend_get_type(void) G_GNUC_CONST;
 GType clawt_display_backend_get_type(void) G_GNUC_CONST;
 GType clawt_input_kind_get_type(void) G_GNUC_CONST;
@@ -1646,6 +1683,7 @@ GType clawt_agent_activity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_CONFINE_MODE     (clawt_confine_mode_get_type())
 #define CLAWT_TYPE_ACTION_CLASS     (clawt_action_class_get_type())
 #define CLAWT_TYPE_POLICY_MODE      (clawt_policy_mode_get_type())
+#define CLAWT_TYPE_REHEARSAL_DISPOSITION (clawt_rehearsal_disposition_get_type())
 #define CLAWT_TYPE_DESKTOP_BACKEND  (clawt_desktop_backend_get_type())
 #define CLAWT_TYPE_DISPLAY_BACKEND  (clawt_display_backend_get_type())
 #define CLAWT_TYPE_INPUT_KIND       (clawt_input_kind_get_type())
@@ -2460,6 +2498,8 @@ const gchar *clawt_grok_job_state_label(ClawtGrokJobState state);
  *   office drawn (since 0.56.0)
  * @CLAWT_PAGE_SCHEDULE: routines across a day, a week and a month, and
  *   the next runs (since 0.78.0)
+ * @CLAWT_PAGE_REHEARSALS: work run against throwaway copies, and what it
+ *   would have done (since 0.83.0, VENTURE #148)
  *
  * Every page either client can show, in the order they are drawn.
  *
@@ -2483,7 +2523,8 @@ typedef enum {
     CLAWT_PAGE_FLEET,
     CLAWT_PAGE_GROK,
     CLAWT_PAGE_OFFICE,
-    CLAWT_PAGE_SCHEDULE
+    CLAWT_PAGE_SCHEDULE,
+    CLAWT_PAGE_REHEARSALS
 } ClawtPage;
 
 /**

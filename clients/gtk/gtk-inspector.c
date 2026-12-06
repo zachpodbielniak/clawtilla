@@ -159,6 +159,15 @@ action_button(ClawtWindow *self, const gchar *label, const gchar *kind,
     return button;
 }
 
+/* The Rehearse form on the agent this Overview was drawn for (#148). */
+static void
+on_rehearse_agent(GtkButton *button, gpointer user_data)
+{
+    const gchar *agent_id = g_object_get_data(G_OBJECT(button), "agent-id");
+
+    clawt_gtk_open_rehearse_form(user_data, agent_id);
+}
+
 /*
  * Sends one setting, and reports it if the daemon refuses.
  *
@@ -4399,6 +4408,28 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
                    action_button(self, "Restart", "agent.restart",
                                  !is_shadow,
                                  "this agent cannot start"));
+
+    /*
+     * Rehearse opens a form rather than sending a verb, so it is not an
+     * action_button(): the agent id rides on the button, read when it
+     * is clicked, since a refresh may have chosen another agent since.
+     */
+    {
+        GtkWidget *rehearse = gtk_button_new_with_label("Rehearse\342\200\246");
+
+        g_object_set_data_full(G_OBJECT(rehearse), "agent-id",
+                               g_strdup(clawt_json_string(agent, "id", "")),
+                               g_free);
+        g_signal_connect(rehearse, "clicked", G_CALLBACK(on_rehearse_agent),
+                         self);
+        gtk_widget_set_sensitive(rehearse, !is_shadow);
+        gtk_widget_set_tooltip_text(rehearse,
+                                    is_shadow
+                                        ? "this agent cannot start"
+                                        : "Run a brief against a throwaway "
+                                          "copy of this agent");
+        gtk_box_append(GTK_BOX(actions), rehearse);
+    }
 
     gtk_box_append(self->inspector, actions);
 

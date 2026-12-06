@@ -34,6 +34,45 @@ G_DECLARE_FINAL_TYPE(ClawtEventBus, clawt_event_bus, CLAWT, EVENT_BUS,
 ClawtEventBus *clawt_event_bus_new(guint history);
 
 /**
+ * ClawtEventStampFunc:
+ * @event: an event about to be published
+ * @user_data: what was given to clawt_event_bus_set_stamp_func()
+ *
+ * Adds details to @event before anybody sees it.
+ *
+ * Since: 0.83.0
+ */
+typedef void (*ClawtEventStampFunc)(ClawtEvent *event, gpointer user_data);
+
+/**
+ * clawt_event_bus_set_stamp_func:
+ * @self: a #ClawtEventBus
+ * @func: (nullable) (scope notified): called on every event as it is
+ *   published, before it is kept or emitted
+ * @user_data: passed to @func
+ *
+ * The daemon marks a rehearsal's events with it (VENTURE #148): every
+ * event a rehearsal's copy or task causes carries a `rehearsal` detail,
+ * which every subscriber that reaches outside the fleet skips --
+ * plugins, automations, linked fleets, Grok bots.
+ *
+ * Since: 0.83.0
+ */
+void clawt_event_bus_set_stamp_func(ClawtEventBus       *self,
+                                    ClawtEventStampFunc  func,
+                                    gpointer             user_data);
+
+/**
+ * clawt_event_is_rehearsal:
+ * @event: an event
+ *
+ * Returns: %TRUE when @event was stamped as a rehearsal's
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_event_is_rehearsal(ClawtEvent *event);
+
+/**
  * clawt_event_bus_publish:
  * @self: a #ClawtEventBus
  * @event: (transfer none): the event

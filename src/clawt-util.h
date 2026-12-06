@@ -157,8 +157,8 @@ gint64 clawt_id_get_time_ms(const gchar *id);
  * display time would leave the original on disk forever.
  *
  * Best effort, and deliberately so: it matches assignments, well-known
- * token shapes, and the value after an `Authorization:` header or a bare
- * `Bearer`.  An opaque OAuth access token pasted on its own has no shape
+ * token shapes, the value after an `Authorization:` header or a bare
+ * `Bearer`, and the password in a URL (`https://user:pass@host`).  An opaque OAuth access token pasted on its own has no shape
  * to recognise and will not be caught, so this is a net over the places
  * a credential is written by accident -- never a boundary a secret is
  * allowed to be on the wrong side of.
@@ -496,7 +496,8 @@ gboolean clawt_sender_may_post_anywhere(const gchar *sender);
  * @id: (nullable): a candidate agent id
  *
  * Whether @id is a sender name the routing rules key on -- "user",
- * "clawtilla", "routine" or "trigger".  A well-formed id can still be
+ * "clawtilla", "routine", "trigger" or "rehearsal" (what a rehearsal's
+ * root task is delegated from, which every rehearsal check keys on).  A well-formed id can still be
  * one of these, and an agent that claimed one would inherit its
  * routing treatment wholesale: an agent called "clawtilla" would have
  * every message pass the loop guard unmeasured and close every

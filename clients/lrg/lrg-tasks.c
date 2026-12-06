@@ -578,7 +578,188 @@ on_comment_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 static LrgWidget *task_button(const gchar *label, const gchar *task_id,
                               GCallback callback);
 
-/* The diff arrives: shown in the read-only, copyable text dialog. */
+/* ── Why? (VENTURE #149) ─────────────────────────────────────────── */
+
+/* What a Changes dialog needs to ask why: the task, its diff, the view. */
+typedef struct {
+    gchar     *task_id;
+    gchar     *diff;
+    LrgWidget *view;   /* ref */
+} DiffWhy;
+
+static void
+diff_why_free(gpointer data)
+{
+    DiffWhy *why = data;
+
+    g_free(why->task_id);
+    g_free(why->diff);
+    g_clear_object(&why->view);
+    g_free(why);
+}
+
+/*
+ * A hop's link.  Copied off the button first: following it redraws the
+ * page the button is on.
+ */
+static void
+on_why_link_clicked(LrgButton *button, gpointer user_data)
+{
+    g_autofree gchar *what = g_strdup(g_object_get_data(G_OBJECT(button),
+                                                        "what"));
+    g_autofree gchar *target = g_strdup(g_object_get_data(G_OBJECT(button),
+                                                          "target"));
+
+    (void)user_data;
+
+    if (g_strcmp0(what, "task") == 0)
+        clawt_lrg_tasks_show(tasks.app, target);
+    else if (g_strcmp0(what, "room") == 0)
+        clawt_lrg_select_room(tasks.app, target);
+    else
+        clawt_lrg_select_agent(tasks.app, target);
+}
+
+static void
+add_why_link(LrgWidget *row, const gchar *what, const gchar *target,
+             const gchar *label)
+{
+    LrgWidget *button;
+
+    if (target == NULL)
+        return;
+
+    button = clawt_lrg_button(label, "flat", G_CALLBACK(on_why_link_clicked),
+                              NULL);
+    g_object_set_data_full(G_OBJECT(button), "what", g_strdup(what), g_free);
+    g_object_set_data_full(G_OBJECT(button), "target", g_strdup(target),
+                           g_free);
+    clawt_lrg_row_add_suffix(row, button);
+}
+
+static gboolean
+on_why_closed(ClawtLrgApp *app, LrgDialog *dialog, gint response,
+              gpointer user_data)
+{
+    (void)app;
+    (void)dialog;
+    (void)response;
+    (void)user_data;
+
+    return TRUE;
+}
+
+/*
+ * provenance.why's answer: a heading per commit, a row per hop -- its
+ * label and text, from the member names docs/ipc-protocol.org documents
+ * -- with a button to each place the hop names, then the notes.  A room
+ * opens at its latest messages: the client has no way to scroll to one.
+ */
+static void
+on_why_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+             gpointer user_data)
+{
+    const gchar *where = user_data;
+    LrgWidget *box;
+    JsonObject *root;
+    JsonArray *answers;
+    guint i;
+
+    (void)error;
+
+    if (reply == NULL)
+        return;
+
+    root = json_node_get_object(reply);
+    answers = json_object_has_member(root, "answers")
+        ? json_object_get_array_member(root, "answers") : NULL;
+    box = clawt_lrg_vbox(6.0f);
+
+    for (i = 0; answers != NULL && i < json_array_get_length(answers); i++) {
+        JsonObject *answer = json_array_get_object_element(answers, i);
+        JsonObject *commit = json_object_has_member(answer, "commit")
+            ? json_object_get_object_member(answer, "commit") : NULL;
+        JsonArray *hops = json_object_has_member(answer, "hops")
+            ? json_object_get_array_member(answer, "hops") : NULL;
+        JsonArray *checks = json_object_has_member(answer, "checks")
+            ? json_object_get_array_member(answer, "checks") : NULL;
+        g_autofree gchar *heading = NULL;
+        guint j;
+
+        heading = commit != NULL
+            ? g_strdup_printf("%s  \"%s\"",
+                              clawt_ipc_payload_string(commit, "short"),
+                              clawt_ipc_payload_string(commit, "summary"))
+            : g_strdup("Not committed");
+        clawt_lrg_take(box, clawt_lrg_label(heading, "heading"));
+
+        if (clawt_ipc_payload_string(answer, "said") != NULL)
+            clawt_lrg_take(box, clawt_lrg_paragraph(
+                clawt_ipc_payload_string(answer, "said"), "caption"));
+
+        for (j = 0; hops != NULL && j < json_array_get_length(hops); j++) {
+            JsonObject *hop = json_array_get_object_element(hops, j);
+            LrgWidget *row = clawt_lrg_row(
+                clawt_ipc_payload_string(hop, "label"),
+                clawt_ipc_payload_string(hop, "text"));
+
+            add_why_link(row, "task", clawt_ipc_payload_string(hop, "task"),
+                         "Task");
+            add_why_link(row, "room", clawt_ipc_payload_string(hop, "room"),
+                         "Room");
+            add_why_link(row, "agent", clawt_ipc_payload_string(hop, "agent"),
+                         "Agent");
+            clawt_lrg_take(box, row);
+        }
+
+        for (j = 0; checks != NULL && j < json_array_get_length(checks); j++)
+            clawt_lrg_take(box, clawt_lrg_paragraph(
+                json_array_get_string_element(checks, j), "caption"));
+    }
+
+    g_object_unref(clawt_lrg_dialog(app, "Why?", where, box, "Close", FALSE,
+                                    on_why_closed, NULL, NULL));
+    g_object_unref(box);
+}
+
+/*
+ * The Changes dialog's Why?: the line the caret is on, when it is a line
+ * of a file.  The dialog stays up, so another line can be asked about.
+ */
+static gboolean
+on_diff_why(ClawtLrgApp *app, LrgDialog *dialog, gint response,
+            gpointer user_data)
+{
+    DiffWhy *why = user_data;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *line_text = NULL;
+    guint caret = 0;
+    guint line = 0;
+
+    (void)dialog;
+    (void)response;
+
+    lrg_text_editor_get_cursor(LRG_TEXT_EDITOR(why->view), &caret, NULL);
+
+    if (!clawt_provenance_diff_locate(why->diff, caret, &path, &line)) {
+        clawt_lrg_toast(app, "Put the caret on a line of a file, then Why?");
+        return FALSE;
+    }
+
+    line_text = g_strdup_printf("%u", line);
+    clawt_lrg_request(app, "provenance.why",
+                      clawt_ipc_payload_new("task", why->task_id,
+                                            "path", path,
+                                            "line", line_text, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_why_reply,
+                      g_strdup_printf("%s:%u", path, line), g_free);
+    return FALSE;
+}
+
+/*
+ * The diff arrives: shown read-only, with Why? for the line the caret is
+ * on (select it, then copy, as in any editor).
+ */
 static void
 on_diff_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
               gpointer user_data)
@@ -586,10 +767,10 @@ on_diff_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     g_autoptr(GString) text = g_string_new(NULL);
     JsonObject *object;
     JsonArray *untracked;
+    DiffWhy *why;
     guint i;
 
     (void)error;
-    (void)user_data;
 
     if (reply == NULL)
         return;
@@ -607,11 +788,24 @@ on_diff_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     if (text->len == 0)
         g_string_append(text, "No changes yet.\n");
 
-    clawt_lrg_show_text(app, "Changes",
+    why = g_new0(DiffWhy, 1);
+    why->task_id = g_strdup(user_data);
+    why->diff = g_strdup(clawt_ipc_payload_string(object, "diff") != NULL
+                             ? clawt_ipc_payload_string(object, "diff") : "");
+    why->view = clawt_lrg_editor(text->str, NULL);
+    lrg_text_editor_set_read_only(LRG_TEXT_EDITOR(why->view), TRUE);
+    lrg_widget_add_class(why->view, "clawt-terminal");
+    lrg_widget_set_min_size(why->view, 520.0f, 160.0f);
+
+    g_object_unref(clawt_lrg_dialog(app, "Changes",
         json_object_get_boolean_member_with_default(object, "truncated",
                                                     FALSE)
-            ? "Cut short: read the rest in the checkout."
-            : "What the task's checkout changed.", text->str);
+            ? "Cut short: read the rest in the checkout. Put the caret on a "
+              "line of a file and press Why? to see who wrote it."
+            : "What the task's checkout changed. Put the caret on a line of "
+              "a file and press Why? to see who wrote it.",
+        why->view, "Why?", FALSE, on_diff_why, why,
+        diff_why_free));
 }
 
 static void
@@ -623,7 +817,26 @@ on_changes_clicked(LrgButton *button, gpointer user_data)
 
     clawt_lrg_request(tasks.app, "task.diff",
                       clawt_ipc_payload_new("task", task_id, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_diff_reply, NULL, NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_diff_reply,
+                      g_strdup(task_id), g_free);
+}
+
+/*
+ * Rehearse (VENTURE #148): the task's prompt and the words that asked
+ * for it, given again to a throwaway copy of its assignee, with
+ * everything that would leave the fleet stubbed.  The id is copied off
+ * the button: the toast's redraw can free it.
+ */
+static void
+on_rehearse_clicked(LrgButton *button, gpointer user_data)
+{
+    g_autofree gchar *task_id = g_strdup(
+        g_object_get_data(G_OBJECT(button), "task-id"));
+
+    (void)user_data;
+
+    if (task_id != NULL)
+        clawt_lrg_rehearse(tasks.app, "task_id", task_id);
 }
 
 static void
@@ -1230,6 +1443,23 @@ on_task_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             clawt_lrg_take(line, changes);
             clawt_lrg_take(content, line);
         }
+    }
+
+    /*
+     * What it would do again, run against copies: a past task replayed
+     * from tasks.db, never from a mailbox item that may be pruned.
+     */
+    {
+        LrgWidget *line = clawt_lrg_hbox(8.0f);
+
+        clawt_lrg_take(content, clawt_lrg_label("Rehearse", "heading"));
+        clawt_lrg_take(content, clawt_lrg_paragraph(
+            "Runs it again on a throwaway copy of its assignee. Reads are "
+            "real; anything that would leave the fleet is recorded and "
+            "never sent. The report is in Rehearsals.", "muted"));
+        clawt_lrg_take(line, task_button("Rehearse", form->task_id,
+                                         G_CALLBACK(on_rehearse_clicked)));
+        clawt_lrg_take(content, line);
     }
 
     clawt_lrg_take(content, clawt_lrg_label("History", "heading"));

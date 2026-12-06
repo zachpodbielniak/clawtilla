@@ -96,6 +96,27 @@ gboolean clawt_sandbox_is_remote(ClawtSandbox *self);
 void clawt_sandbox_add_allow_path(ClawtSandbox *self, const gchar *path);
 
 /**
+ * clawt_sandbox_add_bind:
+ * @self: a #ClawtSandbox
+ * @source: the host path to bind
+ * @dest: where it appears inside the box
+ * @writable: whether the box may write it
+ *
+ * Binds @source at another path, @dest, under `confine: bwrap` (no
+ * other mode can).  Emitted before the mounts, so a mount of a path
+ * beneath @dest is bound over it.  Not a grant: clawt_sandbox_path_is_allowed()
+ * does not answer for @dest.
+ *
+ * What a rehearsal copy's private login uses (security review of
+ * VENTURE #148): its own copy of the CLI login, where the CLI looks for
+ * the live one, which is never bound.
+ */
+void clawt_sandbox_add_bind(ClawtSandbox *self,
+                            const gchar  *source,
+                            const gchar  *dest,
+                            gboolean      writable);
+
+/**
  * clawt_sandbox_add_mount_path:
  * @self: a #ClawtSandbox
  * @path: a directory the agent's configuration mounts

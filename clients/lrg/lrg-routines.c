@@ -339,6 +339,22 @@ on_run_clicked(LrgButton *button, gpointer user_data)
     run_routine(editor->app, editor->id);
 }
 
+/*
+ * Rehearse (VENTURE #148): the routine's instructions given to a
+ * throwaway copy of its agent, with everything that would leave the
+ * fleet stubbed.  Saved first is not required: the daemon rehearses the
+ * routine as it is configured, which is what Run now runs too.
+ */
+static void
+on_rehearse_clicked(LrgButton *button, gpointer user_data)
+{
+    RoutineEditor *editor = user_data;
+
+    (void)button;
+
+    clawt_lrg_rehearse(editor->app, "routine_id", editor->id);
+}
+
 static void
 on_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
            gpointer user_data)
@@ -684,6 +700,9 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
                                                  G_CALLBACK(on_run_clicked),
                                                  editor));
         clawt_lrg_take(actions, clawt_lrg_button(
+                                    "Rehearse", NULL,
+                                    G_CALLBACK(on_rehearse_clicked), editor));
+        clawt_lrg_take(actions, clawt_lrg_button(
                                     "Remove", "danger",
                                     G_CALLBACK(on_remove_clicked), editor));
         clawt_lrg_take(content, actions);
@@ -902,6 +921,18 @@ on_row_run_clicked(LrgButton *button, gpointer user_data)
         run_routine(routines.app, id);
 }
 
+/* A row's Rehearse, beside its Run now: the same run, against copies. */
+static void
+on_row_rehearse_clicked(LrgButton *button, gpointer user_data)
+{
+    const gchar *id = g_object_get_data(G_OBJECT(button), "routine-id");
+
+    (void)user_data;
+
+    if (id != NULL)
+        clawt_lrg_rehearse(routines.app, "routine_id", id);
+}
+
 typedef struct {
     guint      seq;
     LrgWidget *line;
@@ -955,6 +986,7 @@ routine_card(ClawtLrgApp *app, JsonObject *routine, gint64 now_us, guint seq)
                                    subtitle);
     LrgWidget *edit;
     LrgWidget *run;
+    LrgWidget *rehearse;
 
     if (clawt_ipc_payload_string(routine, "problem") != NULL)
         clawt_lrg_row_add_prefix(row, clawt_lrg_badge("broken", "bad"));
@@ -980,6 +1012,13 @@ routine_card(ClawtLrgApp *app, JsonObject *routine, gint64 now_us, guint seq)
                            g_strdup(clawt_ipc_payload_string(routine, "id")),
                            g_free);
     clawt_lrg_row_add_suffix(row, run);
+
+    rehearse = clawt_lrg_button("Rehearse", "flat",
+                                G_CALLBACK(on_row_rehearse_clicked), NULL);
+    g_object_set_data_full(G_OBJECT(rehearse), "routine-id",
+                           g_strdup(clawt_ipc_payload_string(routine, "id")),
+                           g_free);
+    clawt_lrg_row_add_suffix(row, rehearse);
 
     edit = clawt_lrg_button("Edit…", NULL, G_CALLBACK(on_edit_clicked), NULL);
     g_object_set_data_full(G_OBJECT(edit), "routine",

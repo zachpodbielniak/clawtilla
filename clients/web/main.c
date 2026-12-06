@@ -484,6 +484,7 @@ main(int argc, char *argv[])
     clawt_web_register_office(router, app);
     clawt_web_register_triggers(router, app);
     clawt_web_register_schedule(router, app);
+    clawt_web_register_rehearsals(router, app);
     clawt_web_register_board(router, app);
     clawt_web_register_skills(router, app);
     clawt_web_register_settings(router, app);

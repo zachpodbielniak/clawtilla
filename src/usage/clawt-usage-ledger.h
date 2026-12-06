@@ -35,6 +35,8 @@ G_BEGIN_DECLS
  *   channels (Matrix, email...), which clawtilla never routed
  * @CLAWT_USAGE_ORIGIN_OTHER: a sender clawtilla knows by name only, such
  *   as a Grok bot
+ * @CLAWT_USAGE_ORIGIN_REHEARSAL: a rehearsal's copy (VENTURE #148), by
+ *   the rehearsal's id, whoever delivered the turn; never a real task
  *
  * What a turn's cost is charged to when the ledger is read by origin.
  *
@@ -50,7 +52,8 @@ typedef enum {
 	CLAWT_USAGE_ORIGIN_TRIGGER,
 	CLAWT_USAGE_ORIGIN_TASK,
 	CLAWT_USAGE_ORIGIN_CHANNEL,
-	CLAWT_USAGE_ORIGIN_OTHER
+	CLAWT_USAGE_ORIGIN_OTHER,
+	CLAWT_USAGE_ORIGIN_REHEARSAL
 } ClawtUsageOriginKind;
 
 /**
@@ -58,7 +61,7 @@ typedef enum {
  * @kind: a #ClawtUsageOriginKind
  *
  * Returns: (transfer none): "untagged", "operator", "agent", "routine",
- *   "trigger", "task", "channel" or "other"
+ *   "trigger", "task", "channel", "other" or "rehearsal"
  */
 const gchar *clawt_usage_origin_kind_nick(ClawtUsageOriginKind kind);
 

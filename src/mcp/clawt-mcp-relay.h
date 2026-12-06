@@ -170,6 +170,39 @@ gchar *clawt_mcp_relay_build_refusal(const gchar *line,
                                      const gchar *message);
 
 /**
+ * CLAWT_MCP_RELAY_STUB_MARK:
+ *
+ * The key a rehearsal's stub carries in its result's `_meta`, set to
+ * true (security review of VENTURE #148).  Only the relay sets it: a
+ * rehearsal's relay removes it from every answer the server sends, so a
+ * server cannot make a real answer read as a stub, and the daemon tells
+ * a stub from a call that ran by this key and not by the answer's text.
+ */
+#define CLAWT_MCP_RELAY_STUB_MARK "clawtilla/rehearsal-stub"
+
+/**
+ * clawt_mcp_relay_build_stub:
+ * @line: a `tools/call` request
+ * @tool: the tool it calls, as the server names it
+ * @label: what the call would have done
+ * @rehearsal_id: (nullable): the rehearsal it was made in
+ *
+ * A rehearsal's answer to a call it does not make (VENTURE #148): a
+ * successful `tools/call` result whose text is the call as it would have
+ * been sent, marked `"rehearsal": true`, and a sentence telling the
+ * model to carry on as if it had succeeded.  Its `_meta` carries
+ * %CLAWT_MCP_RELAY_STUB_MARK.
+ *
+ * Returns: (transfer full) (nullable): the response, or %NULL for a
+ *   notification, which takes none
+ */
+gchar *clawt_mcp_relay_build_stub(const gchar *line,
+                                  const gchar *tool,
+                                  const gchar *label,
+                                  const gchar *rehearsal_id);
+
+
+/**
  * clawt_mcp_relay_run_unfiltered:
  * @argv: (array zero-terminated=1): the server to run
  * @envp: (array zero-terminated=1) (nullable): `NAME=value` pairs added to
@@ -248,6 +281,11 @@ gchar *clawt_mcp_relay_filter_inbound(const gchar *line,
  * @results: (nullable): the result budget -- a tool call's answer past
  *   it is trimmed and kept whole for clawtilla_mcp_result_query
  * @apps: (nullable): MCP apps, when the connector shows them in chat
+ * @rehearsal_id: (nullable): the rehearsal this relay serves (VENTURE
+ *   #148).  Set, every tool call clawt_mcp_tools_relay_outward_label()
+ *   calls outward is answered here with a synthetic success and never
+ *   reaches the server -- judged in this process, with nobody to ask,
+ *   so it cannot fail open the way @gate must
  *
  * Everything the relay decides about a message, in one place, so the
  * stdio relay and the HTTP bridge decide it the same way.
@@ -270,6 +308,7 @@ typedef struct {
     const gchar       *account_conflict;
     ClawtMcpResults   *results;
     ClawtMcpApps      *apps;
+    const gchar       *rehearsal_id;
 } ClawtMcpRelayPolicy;
 
 /**

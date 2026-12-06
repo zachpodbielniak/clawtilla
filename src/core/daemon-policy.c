@@ -280,6 +280,15 @@ clawt_daemon_policy_request(ClawtDaemon          *self,
     case CLAWT_POLICY_ALLOW:
         reply(TRUE, NULL, reply_data);
         return;
+    case CLAWT_POLICY_STUB:
+        /*
+         * A rehearsal answers its stubs where it decides them and never
+         * asks here.  Refused if one ever arrives: STUB means "do not
+         * run", and the answer that cannot run anything is no.
+         */
+        reply(FALSE, "This call was recorded by a rehearsal and not run.",
+              reply_data);
+        return;
     case CLAWT_POLICY_DENY:
         {
             g_autofree gchar *message = g_strdup_printf(

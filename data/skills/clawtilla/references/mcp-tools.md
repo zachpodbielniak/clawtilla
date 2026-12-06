@@ -178,6 +178,8 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla_task_list` | every task you delegated or hold, and their subtrees | agent_id, include_finished | none | read |
 | `clawtilla_task_status` | how one delegated task is going | task_id* | none | read |
 | `clawtilla_task_result` | result of a finished task | task_id* | none | read |
+| `clawtilla_why` | who wrote a line and why: commit, task, turn, agent, edit step, delegation chain, request (only your own tasks' checkouts or `provenance.agent_repos`; tasks, steps and request text from rooms you are not in are withheld) | path*, line*, line_end, repo, task | none | read |
+| `clawtilla_rehearse` | run work against throwaway copies: reads real, outward calls stubbed, delegation reaches copies; returns the id, the report arrives as a message ([rehearsals.md](rehearsals.md)) | agent_id, brief, routine_id, trigger_id, payload, task_id, agents, budget_usd, max_turns | fleet admin | fleet_admin, **asks by default** |
 | `clawtilla_task_cancel` | cancel a task you delegated and all it spawned | task_id* | none | delete |
 | `clawtilla_task_complete` | report your assigned task done, with its result. Refused on a best-of group: ranking finishes it | task_id*, result* | none | message |
 | `clawtilla_task_progress` | keep your task open one more turn, with a note. Refused on a best-of group; report it on an attempt | task_id*, note* | none | message |

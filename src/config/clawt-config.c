@@ -5867,6 +5867,268 @@ clawt_config_add_scratch_agent(ClawtConfig  *self,
     return clawt_config_get_agent(self, id);
 }
 
+/* ── Rehearsal copies (VENTURE #148) ─────────────────────────────── */
+
+/*
+ * What a rehearsal's copy does not take from the live agent.  Its
+ * identity and where it works, as any scratch agent; and every way it
+ * could reach somebody: its integrations (a Matrix or email channel
+ * would answer real people), the integration broker's server, the
+ * libreclaw escape hatch (which can configure a channel of its own),
+ * its browser profile, its reach into linked fleets, and the reviewer
+ * of its work, who is a live agent.  Its roles, team and skills stay:
+ * a chief's copy must still be able to delegate, and the rehearsal is
+ * of the agent as it is.
+ */
+static const gchar *const REHEARSAL_DROPPED[] = {
+    "id", "name", "description", "workspace", "review_by", "integrations",
+    "broker_server", "libreclaw", "browser", "federation_reach",
+    "federation_may_reach",
+    /*
+     * Fix-check of #148: a crosstalk summary of a copy's exchange is
+     * written into the operator's chat, as the live fleet's news.
+     */
+    "crosstalk_summary", "crosstalk_summary_to",
+    NULL
+};
+
+/* `member` of @mapping, a mapping made empty first when absent. */
+static YamlMapping *
+rehearsal_section(YamlMapping *mapping, const gchar *member)
+{
+    return ensure_member_mapping(mapping, member);
+}
+
+ClawtAgentConfig *
+clawt_config_add_rehearsal_agent(ClawtConfig  *self,
+                                 const gchar  *id,
+                                 const gchar  *from_id,
+                                 const gchar  *rehearsal_id,
+                                 const gchar  *workspace,
+                                 const gchar  *computer,
+                                 GError      **error)
+{
+    ClawtAgentConfig *from;
+    g_autoptr(YamlNode) entry = NULL;
+    g_autoptr(GPtrArray) mounts = NULL;
+    YamlMapping *mapping;
+    YamlMapping *runtime;
+    YamlMapping *machine;
+    gchar *name;
+    gsize i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(id != NULL && from_id != NULL, NULL);
+    g_return_val_if_fail(rehearsal_id != NULL && workspace != NULL, NULL);
+    g_return_val_if_fail(computer != NULL, NULL);
+
+    if (!clawt_is_valid_id(id) || clawt_config_get_agent(self, id) != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "'%s' cannot be a rehearsal's copy: the id is taken or "
+                    "not usable", id);
+        return NULL;
+    }
+
+    from = clawt_config_get_agent(self, from_id);
+    if (from == NULL || from->node == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "no agent '%s' to rehearse", from_id);
+        return NULL;
+    }
+
+    /* The mounts as the live agent has them, read before the copy. */
+    mounts = clawt_agent_config_get_mounts(from);
+
+    entry = yaml_node_copy(from->node);
+    mapping = yaml_node_get_mapping(entry);
+    for (i = 0; REHEARSAL_DROPPED[i] != NULL; i++)
+        if (yaml_mapping_has_member(mapping, REHEARSAL_DROPPED[i]))
+            yaml_mapping_remove_member(mapping, REHEARSAL_DROPPED[i]);
+    copy_never_autostarts(mapping);
+
+    yaml_mapping_set_string_member(mapping, "id", id);
+    name = g_strdup_printf("Rehearsal copy of %s (%s)", from_id,
+                           rehearsal_id);
+    yaml_mapping_set_string_member(mapping, "name", name);
+    g_free(name);
+    yaml_mapping_set_string_member(mapping, "workspace", workspace);
+
+    /* What it is, so a reload and every judgement can tell. */
+    yaml_mapping_set_string_member(mapping, "scratch_from", from_id);
+    yaml_mapping_set_string_member(mapping, "rehearsal_id", rehearsal_id);
+    yaml_mapping_set_string_member(mapping, "rehearsal_of", from_id);
+
+    /*
+     * Confined, always: its own Bash and edits run for real, so they run
+     * in a bubblewrap box on the cloned workspace, on a network that
+     * reaches nothing but its model provider (the egress gate is told
+     * so when the copy starts).  Asked for here and checked again at
+     * start; a copy is never run unconfined instead.
+     */
+    runtime = rehearsal_section(mapping, "runtime");
+    yaml_mapping_set_string_member(runtime, "confine", "bwrap");
+    yaml_mapping_set_string_member(runtime, "network", "gated");
+
+    /*
+     * Its memories are its own (fix-check of #148).  clawtilla_memory_add
+     * runs for real in a rehearsal, and an agent whose `memories.scope`
+     * is `team` or `fleet` writes to the store every live agent of that
+     * team or fleet reads back as its own conclusions: a plant that
+     * outlives the rehearsal.  The copy's own store is a copy of the
+     * live agent's, made at the start; shared memories it can still
+     * search, through the live scopes' read side.
+     */
+    {
+        YamlMapping *memories = rehearsal_section(mapping, "memories");
+
+        yaml_mapping_set_string_member(memories, "scope", "agent");
+    }
+
+    /*
+     * The computer the rehearsal decided on, and nothing it could share
+     * with the live fleet: no shared machine, no exchange directory, no
+     * fleet defaults, and every mount the live agent had rebound
+     * read-only onto the same source -- the originals can be read and
+     * never written.
+     */
+    machine = rehearsal_section(mapping, "computer");
+    if (yaml_mapping_has_member(machine, "use"))
+        yaml_mapping_remove_member(machine, "use");
+    yaml_mapping_set_string_member(machine, "type", computer);
+    yaml_mapping_set_string_member(machine, "exchange", "false");
+    yaml_mapping_set_string_member(machine, "default_mounts", "false");
+    if (yaml_mapping_has_member(machine, "desktop"))
+        yaml_mapping_remove_member(machine, "desktop");
+    if (yaml_mapping_has_member(machine, "mounts"))
+        yaml_mapping_remove_member(machine, "mounts");
+
+    /*
+     * A container copy gets a fresh container, never the live one: the
+     * live agent's `container.name` would make the copy adopt the live
+     * agent's container -- and stopping the copy would stop it, or with
+     * keep off remove it.  Without a name, the container is named for
+     * the copy's own id; it is made only on first use, and removed when
+     * the copy stops.
+     */
+    if (g_strcmp0(computer, "container") == 0) {
+        YamlMapping *box = rehearsal_section(machine, "container");
+
+        if (yaml_mapping_has_member(box, "name"))
+            yaml_mapping_remove_member(box, "name");
+        yaml_mapping_set_string_member(box, "keep", "false");
+        yaml_mapping_set_string_member(machine, "start", "on_first_use");
+    } else if (yaml_mapping_has_member(machine, "container")) {
+        yaml_mapping_remove_member(machine, "container");
+    }
+
+    if (mounts != NULL && mounts->len > 0) {
+        g_autoptr(YamlNode) list = yaml_node_new_sequence(NULL);
+
+        g_autoptr(GEnumClass) type_class = NULL;
+
+        for (i = 0; i < mounts->len; i++) {
+            ClawtMount *mount = g_ptr_array_index(mounts, i);
+            g_autoptr(YamlNode) item = NULL;
+            YamlMapping *one;
+            ClawtMountType type;
+            GEnumValue *type_value;
+
+            /*
+             * Not a mount that holds the CLI's login (fix-check of
+             * #148): the home directory, ~/.claude, or anything in it.
+             * The copy's box binds a private login of its own, and its
+             * computer would show the live one -- the credential, the
+             * history -- to clawtilla_computer_exec.
+             */
+            type = clawt_mount_get_mount_type(mount);
+            if (type != CLAWT_MOUNT_VOLUME && type != CLAWT_MOUNT_TMPFS &&
+                clawt_agent_confine_path_holds_login(from,
+                    clawt_mount_get_source(mount)))
+                continue;
+
+            item = yaml_node_new_mapping(NULL);
+            one = yaml_node_get_mapping(item);
+
+            /*
+             * The type, kept (security review of #148, round 3): without
+             * it a named volume read back as a bind of its name -- a
+             * relative host path -- and a tmpfs as a bind of nothing.
+             */
+            if (type == CLAWT_MOUNT_VOLUME || type == CLAWT_MOUNT_TMPFS) {
+                if (type_class == NULL)
+                    type_class = g_type_class_ref(clawt_mount_type_get_type());
+                type_value = g_enum_get_value(type_class, (gint)type);
+                if (type_value != NULL)
+                    yaml_mapping_set_string_member(one, "type",
+                                                   type_value->value_nick);
+            }
+            if (type == CLAWT_MOUNT_TMPFS &&
+                clawt_mount_get_size(mount) != NULL)
+                yaml_mapping_set_string_member(one, "size",
+                                               clawt_mount_get_size(mount));
+
+            if (clawt_mount_get_source(mount) != NULL)
+                yaml_mapping_set_string_member(one, "source",
+                                               clawt_mount_get_source(mount));
+            yaml_mapping_set_string_member(one, "target",
+                                           clawt_mount_get_target(mount));
+            /*
+             * Read-only, except a tmpfs: it is the copy's own empty
+             * memory, shared with nobody, so it keeps the live mode.
+             */
+            yaml_mapping_set_string_member(one, "mode",
+                (type == CLAWT_MOUNT_TMPFS &&
+                 clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW)
+                    ? "rw" : "ro");
+            yaml_sequence_add_element(yaml_node_get_sequence(list), item);
+        }
+
+        yaml_mapping_set_member(machine, "mounts", list);
+    }
+
+    if (self->scratch == NULL)
+        self->scratch = yaml_node_new_sequence(NULL);
+    yaml_sequence_add_element(yaml_node_get_sequence(self->scratch), entry);
+
+    reload_agents(self);
+
+    return clawt_config_get_agent(self, id);
+}
+
+gboolean
+clawt_config_adopt_scratch_agent(ClawtConfig      *self,
+                                 ClawtAgentConfig *agent)
+{
+    g_autoptr(YamlNode) entry = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(agent != NULL, FALSE);
+
+    if (agent->node == NULL ||
+        clawt_config_get_agent(self, clawt_agent_config_get_id(agent)) != NULL)
+        return FALSE;
+
+    entry = yaml_node_copy(agent->node);
+    if (self->scratch == NULL)
+        self->scratch = yaml_node_new_sequence(NULL);
+    yaml_sequence_add_element(yaml_node_get_sequence(self->scratch), entry);
+    reload_agents(self);
+
+    return TRUE;
+}
+
+const gchar *
+clawt_agent_config_get_rehearsal_id(ClawtAgentConfig *agent)
+{
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    /* Only a scratch agent can be one: a file agent cannot claim it. */
+    if (!clawt_agent_config_is_scratch(agent))
+        return NULL;
+
+    return member_string(yaml_node_get_mapping(agent->node), "rehearsal_id");
+}
+
 gboolean
 clawt_config_remove_scratch_agent(ClawtConfig *self, const gchar *id)
 {

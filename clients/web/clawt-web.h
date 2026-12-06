@@ -500,6 +500,18 @@ JsonArray *clawt_web_member_array(JsonObject  *object,
                                   const gchar *key);
 
 /**
+ * clawt_web_message_anchor:
+ * @message_id: (nullable): a room message's id
+ *
+ * The element id a transcript gives a message, so a link can land on it
+ * (`/r/<room>#msg-<id>`), e.g. from a Why? hop.
+ *
+ * Returns: (transfer full) (nullable): `msg-<id>`, or %NULL for an id
+ *   with characters an id is not made of
+ */
+gchar *clawt_web_message_anchor(const gchar *message_id);
+
+/**
  * clawt_web_member_object:
  * @object: (nullable): a #JsonObject
  * @key: a member name

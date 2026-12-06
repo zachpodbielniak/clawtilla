@@ -2012,6 +2012,84 @@ notices:
   # drops a notice first. 0 keeps them until notices.keep.
   keep_days: 30
 
+# The provenance ledger: what `clawtilla why` reads to go from a line of
+# code to the step, turn, task and request that wrote it.
+#
+# <state_dir>/provenance.db keeps one row per step that can change
+# something: a file tool's edit with its path, a shell command, a command
+# on a computer, a clawtilla tool call. Rows are written by a thread of
+# the ledger's own, in batches, never on a turn's path. See
+# docs/provenance.org.
+provenance:
+
+  # Days a ledger row is kept.
+  #
+  # Pruned at start and then hourly. A commit older than this still names
+  # its task and turn in its trailers; `why` then says the ledger has no
+  # step of that turn. 0 keeps every row.
+  keep_days: 365
+
+  # Repositories any agent may ask `why` about besides its own tasks'
+  # checkouts. Absolute paths; a repository under one counts.
+  #
+  # An agent may otherwise name only the checkout of a task it is
+  # assigned or delegated (or sits above in the chain). The operator's
+  # `clawtilla why` and provenance.why are not limited by this. Every
+  # repository is read with git hardened against its own configuration
+  # either way: listing one here lets agents read its history, not run
+  # anything in it. See docs/provenance.org.
+  agent_repos: []
+
+# Rehearsals: a piece of work run against throwaway copies of the agents
+# it involves, so its consequences can be read before anything leaves
+# the machine. Reads run for real; every call that would reach outside
+# the fleet is recorded and answered with a stub. See docs/rehearsals.org.
+#
+# These are the defaults a rehearsal starts with; `clawtilla rehearse`
+# and clawtilla_rehearse may ask for less, never for more than
+# max_agents.
+rehearsal:
+
+  # The most one rehearsal may spend, in US dollars, across every copy.
+  #
+  # Its spend is charged to the usage ledger as rehearsal:<id>, never to a
+  # real task's budget. A watchdog ends the rehearsal when it is reached,
+  # with the report so far. A rehearsal started with a budget of its own
+  # uses that instead.
+  budget_usd: 2.0
+
+  # The most turns one rehearsal may run, counted across every copy. The
+  # watchdog ends it at the next turn past this.
+  max_turns: 40
+
+  # The most agents one rehearsal copies, the first included. A
+  # delegation to one more is not made: it is recorded as contained, and
+  # the live agent is not reached either.
+  max_agents: 4
+
+  # Days a finished rehearsal's report and transcripts are kept under
+  # <state_dir>/rehearsals. The copies themselves are removed as soon as
+  # it finishes. Pruned at start and then hourly; 0 keeps them all.
+  keep_days: 14
+
+# How a task's own checkout records who wrote what.
+#
+# A task that names a repository gets a checkout of its own. Its commits
+# are made under the assignee's identity and carry Clawtilla-Task,
+# -Agent, -Turn and -Request trailers, both set in the checkout's own
+# configuration and never the repository's. See docs/tasks.org,
+# "Provenance in a checkout".
+checkout:
+
+  # The e-mail address a checkout commits as. `{agent}` is replaced by the
+  # assignee's id; the name is always the id.
+  #
+  # The default's .invalid domain can never be anybody's real address, and
+  # `why` reads an author ending in what follows `{agent}` here as an
+  # agent's even when the commit's trailers and branch are gone. Applies to
+  # checkouts made after the change.
+  author_email: "{agent}@clawtilla.invalid"
+
 # The office: the fleet drawn as people in a building.
 #
 # The daemon folds what it sees -- turn edges, tool steps, messages,

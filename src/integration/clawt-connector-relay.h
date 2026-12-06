@@ -133,6 +133,9 @@ typedef struct {
     ClawtMcpResults           *results;
     ClawtMcpApps              *apps;
     gchar   *gateway;
+
+    /* the rehearsal this relay serves (VENTURE #148), or %NULL */
+    gchar   *rehearsal_id;
 } ClawtConnectorPlan;
 
 /**

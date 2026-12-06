@@ -316,6 +316,22 @@ clawt_task_checkout_create(
 	gchar             **out_base,
 	GError            **error
 ){
+	return clawt_task_checkout_create_full(repository, base, destination,
+	                                       branch, mode, TRUE, out_base,
+	                                       error);
+}
+
+gboolean
+clawt_task_checkout_create_full(
+	const gchar        *repository,
+	const gchar        *base,
+	const gchar        *destination,
+	const gchar        *branch,
+	ClawtCheckoutMode   mode,
+	gboolean            share_objects,
+	gchar             **out_base,
+	GError            **error
+){
 	g_autofree gchar *commit = NULL;
 	g_autofree gchar *top = NULL;
 	g_autofree gchar *parent = NULL;
@@ -369,13 +385,24 @@ clawt_task_checkout_create(
 
 	case CLAWT_CHECKOUT_CLONE: {
 		/*
-		 * A self-contained repository: --local hard-links the objects,
-		 * --no-hardlinks is not wanted (the source is read-only to us
-		 * anyway), and the new branch is made in the clone, from the
-		 * pinned commit, not from whatever the clone checked out.
+		 * A self-contained repository, and the new branch made in the
+		 * clone, from the pinned commit, not from whatever the clone
+		 * checked out.  --local hard-links the objects, which costs
+		 * nothing when the assignee could write the repository anyway;
+		 * for one that must not (a rehearsal's copy, whose box can
+		 * write its clone), --no-hardlinks copies them, so a rewrite in
+		 * place cannot reach the live repository.
 		 */
 		const gchar *clone[] = { "clone", "--quiet", "--local",
-		                         "--no-checkout", top, destination, NULL };
+		                         "--no-checkout", top, destination, NULL,
+		                         NULL };
+
+		if (!share_objects) {
+			clone[3] = "--no-hardlinks";
+			clone[4] = "--no-checkout";
+			clone[5] = top;
+			clone[6] = destination;
+		}
 		const gchar *checkout[] = { "checkout", "--quiet", "-b", branch,
 		                            commit, NULL };
 
@@ -939,17 +966,86 @@ clawt_task_checkout_open(
 	branch = clawt_task_checkout_branch_for(clawt_task_get_id(task));
 	destination = g_build_filename(root, short_id, NULL);
 
-	if (!clawt_task_checkout_create(expanded, base, destination, branch,
-	                                mode, &commit, error))
+	/* A rehearsal's copy shares no file with the live repository. */
+	if (!clawt_task_checkout_create_full(
+	        expanded, base, destination, branch, mode,
+	        clawt_agent_config_get_rehearsal_id(assignee) == NULL, &commit,
+	        error))
 		return FALSE;
 
 	guest = guest_path_for(assignee, short_id);
+
+	/*
+	 * Provenance (VENTURE #149): the checkout's own hook and identity.
+	 * A failure here costs the commits their trailers, not the work its
+	 * checkout, so it is said and the checkout kept -- `why` then reports
+	 * the commits as carrying no trailers rather than guessing.
+	 */
+	{
+		g_autoptr(GError) provenance_error = NULL;
+		g_autofree gchar *email = clawt_task_checkout_author_email(
+			assignee);
+
+		if (!clawt_provenance_install(destination,
+		                              mode == CLAWT_CHECKOUT_WORKTREE,
+		                              clawt_agent_config_get_id(assignee),
+		                              email, &provenance_error))
+			g_warning("checkout %s: its commits will carry no provenance: %s",
+			          destination, provenance_error->message);
+	}
 
 	clawt_task_set_checkout(task, expanded, destination, branch, commit,
 	                        mode);
 	clawt_task_set_checkout_guest(task, guest);
 
 	return TRUE;
+}
+
+gchar *
+clawt_task_checkout_author_email(
+	ClawtAgentConfig *assignee
+){
+	ClawtConfig *fleet;
+	const gchar *template = NULL;
+	const gchar *id;
+	g_auto(GStrv) parts = NULL;
+
+	g_return_val_if_fail(assignee != NULL, NULL);
+
+	id = clawt_agent_config_get_id(assignee);
+	fleet = clawt_agent_config_get_config(assignee);
+
+	if (fleet != NULL)
+		template = clawt_config_get_string(fleet, "checkout.author_email");
+
+	if (template == NULL || *template == '\0')
+		template = CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL;
+
+	/* Every {agent}, by splitting on it: an id has no braces in it. */
+	parts = g_strsplit(template, "{agent}", -1);
+
+	return g_strjoinv(id, parts);
+}
+
+gchar *
+clawt_task_checkout_author_suffix(
+	ClawtConfig *config
+){
+	const gchar *template = (config != NULL)
+		? clawt_config_get_string(config, "checkout.author_email") : NULL;
+	const gchar *placeholder;
+
+	if (template == NULL || *template == '\0')
+		template = CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL;
+
+	placeholder = strstr(template, "{agent}");
+
+	/* Only a template that ends in a fixed part names a recognisable one. */
+	if (placeholder == NULL || placeholder[strlen("{agent}")] == '\0' ||
+	    strstr(placeholder + strlen("{agent}"), "{agent}") != NULL)
+		return NULL;
+
+	return g_strdup(placeholder + strlen("{agent}"));
 }
 
 gchar *

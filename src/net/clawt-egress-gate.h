@@ -299,6 +299,28 @@ clawt_egress_gate_set_dial_func(
 );
 
 /**
+ * clawt_egress_gate_set_only_hosts:
+ * @self: a #ClawtEgressGate
+ * @agent_id: an agent
+ * @hosts: (array zero-terminated=1) (nullable): the host names it alone
+ *   may reach, or %NULL to lift the restriction
+ *
+ * Narrows @agent_id to @hosts, by the name a request asks for, before
+ * anything is resolved: every other host is refused, whatever
+ * `egress.allow` says.  For a rehearsal's copy (VENTURE #148), which may
+ * reach its model provider and nothing else.  The usual checks still
+ * apply to the hosts it may reach.
+ *
+ * Since: 0.83.0
+ */
+void
+clawt_egress_gate_set_only_hosts(
+	ClawtEgressGate     *self,
+	const gchar         *agent_id,
+	const gchar * const *hosts
+);
+
+/**
  * clawt_egress_gate_open:
  * @self: a #ClawtEgressGate
  * @agent_id: the agent whose sandbox the socket is bound into

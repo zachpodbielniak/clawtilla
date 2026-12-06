@@ -11,6 +11,7 @@
 #include "agent/clawt-agent-confine.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <libreclaw.h>
 #include <ai-glib.h>
@@ -120,6 +121,50 @@ clawt_agent_confine_default_login_paths(const gchar *provider)
     g_ptr_array_add(out, NULL);
 
     return (GStrv)g_ptr_array_free(g_steal_pointer(&out), FALSE);
+}
+
+GStrv
+clawt_agent_confine_login_paths(ClawtAgentConfig *config)
+{
+    ClawtConfig *fleet;
+    const gchar *account_id;
+    g_autoptr(ClawtAccountSpec) account = NULL;
+
+    g_return_val_if_fail(config != NULL, NULL);
+
+    fleet = clawt_agent_config_get_config(config);
+    account_id = clawt_agent_config_get_string(config, "model.account");
+
+    if (fleet != NULL && account_id != NULL && *account_id != '\0')
+        account = clawt_config_get_account(fleet, account_id);
+
+    if (account != NULL && account->config_dir != NULL) {
+        gchar **one = g_new0(gchar *, 2);
+
+        one[0] = g_strdup(account->config_dir);
+        return one;
+    }
+
+    return clawt_agent_confine_default_login_paths(
+        clawt_agent_config_get_string(config, "model.provider"));
+}
+
+gchar *
+clawt_agent_confine_private_login_path(const gchar *state_dir,
+                                       const gchar *login)
+{
+    g_autofree gchar *base = NULL;
+
+    g_return_val_if_fail(state_dir != NULL, NULL);
+    g_return_val_if_fail(login != NULL, NULL);
+
+    /*
+     * By the login's own name: `.claude`, `.claude.json`, an account's
+     * directory.  Two logins of one agent never share a name.
+     */
+    base = g_path_get_basename(login);
+
+    return g_build_filename(state_dir, "login", base, NULL);
 }
 
 /* ── Programs and what they need ─────────────────────────────────── */
@@ -703,6 +748,79 @@ clawt_agent_confine_prepare_connector_secrets(ClawtAgentConfig  *config,
 
 /* ── The box ─────────────────────────────────────────────────────── */
 
+/*
+ * A path as the host has it: "~", $HOME and the $XDG_* variables
+ * expanded the way a mount's source is (clawt_expand_path(), which is
+ * what clawt_mount_resolved_source() mounts), then symlinks resolved
+ * where it exists.  Expanding only a leading "~" let `source: $HOME`
+ * pass the login check as a literal relative path and be copied into a
+ * rehearsal (security review of #148, round 3).
+ */
+static gchar *
+confine_canonical(const gchar *path)
+{
+    g_autofree gchar *expanded = NULL;
+    char *real;
+
+    if (path == NULL)
+        return NULL;
+
+    expanded = clawt_expand_path(path);
+    if (expanded == NULL)
+        return NULL;
+
+    real = realpath(expanded, NULL);
+    if (real != NULL) {
+        gchar *out = g_strdup(real);
+
+        free(real);
+        return out;
+    }
+
+    return clawt_normalize_path_lexically(expanded);
+}
+
+gboolean
+clawt_agent_confine_mount_covers_login(ClawtAgentConfig *config,
+                                       const gchar      *source)
+{
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    return clawt_agent_config_get_rehearsal_id(config) != NULL &&
+           clawt_agent_confine_path_holds_login(config, source);
+}
+
+gboolean
+clawt_agent_confine_path_holds_login(ClawtAgentConfig *config,
+                                     const gchar      *source)
+{
+    g_auto(GStrv) logins = NULL;
+    g_autofree gchar *mine = NULL;
+    guint i;
+
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    if (source == NULL)
+        return FALSE;
+
+    mine = confine_canonical(source);
+    logins = clawt_agent_confine_login_paths(config);
+
+    for (i = 0; mine != NULL && logins != NULL && logins[i] != NULL; i++) {
+        g_autofree gchar *login = confine_canonical(logins[i]);
+
+        if (login == NULL)
+            continue;
+
+        /* Above it (the home directory) or inside it (its history). */
+        if (clawt_path_is_within(login, mine) ||
+            clawt_path_is_within(mine, login))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 ClawtSandbox *
 clawt_agent_confine_build(ClawtAgentConfig     *config,
                           const gchar          *state_dir,
@@ -775,6 +893,23 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
         if (type == CLAWT_MOUNT_VOLUME || type == CLAWT_MOUNT_TMPFS)
             continue;
 
+        /*
+         * A copy's mount over the CLI's login (fix-check of #148): the
+         * home directory, or anything holding or held by a login path.
+         * Mounts are bound after the private login, so one of these put
+         * the live login, history and credential back in front of the
+         * copy -- read-only, but a read of the live credential is the
+         * thing the private login is for.  Left out, and said once.
+         */
+        if (clawt_agent_confine_mount_covers_login(config,
+                clawt_mount_get_source(mount))) {
+            g_message("rehearsal copy %s: the mount of %s is left out, "
+                      "because it holds the CLI's login",
+                      clawt_agent_config_get_id(config),
+                      clawt_mount_get_source(mount));
+            continue;
+        }
+
         if (!grant(sandbox, config, clawt_mount_get_source(mount),
                    clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW,
                    error))
@@ -786,27 +921,33 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
      * a CLI that cannot write it back signs out an hour into its first
      * session.  An `accounts:` entry names its directory; otherwise the
      * CLI's own default.
+     *
+     * A rehearsal's copy never gets the live login (security review of
+     * VENTURE #148): writable, it could plant a hook, an MCP server or a
+     * skill that every live agent and the operator's own sessions load.
+     * It gets its own copy, seeded by the daemon under its state
+     * directory, bound where the CLI looks.  One that is not there is
+     * not replaced by the live login: the copy starts signed out.
      */
     {
-        ClawtConfig *fleet = clawt_agent_config_get_config(config);
-        const gchar *account_id =
-            clawt_agent_config_get_string(config, "model.account");
-        g_autoptr(ClawtAccountSpec) account = NULL;
+        g_auto(GStrv) logins = clawt_agent_confine_login_paths(config);
+        gboolean copy = clawt_agent_config_get_rehearsal_id(config) != NULL;
 
-        if (fleet != NULL && account_id != NULL && *account_id != '\0')
-            account = clawt_config_get_account(fleet, account_id);
+        for (i = 0; logins != NULL && logins[i] != NULL; i++) {
+            g_autofree gchar *mine = NULL;
 
-        if (account != NULL && account->config_dir != NULL) {
-            if (!grant(sandbox, config, account->config_dir, TRUE, error))
-                return NULL;
-        } else {
-            g_auto(GStrv) logins = clawt_agent_confine_default_login_paths(
-                clawt_agent_config_get_string(config, "model.provider"));
-
-            for (i = 0; logins[i] != NULL; i++) {
+            if (!copy) {
                 if (!grant(sandbox, config, logins[i], TRUE, error))
                     return NULL;
+                continue;
             }
+
+            mine = (state_dir != NULL)
+                ? clawt_agent_confine_private_login_path(state_dir, logins[i])
+                : NULL;
+
+            if (mine != NULL && g_file_test(mine, G_FILE_TEST_EXISTS))
+                clawt_sandbox_add_bind(sandbox, mine, logins[i], TRUE);
         }
     }
 

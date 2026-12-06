@@ -286,7 +286,13 @@ find_lead(
 	for (i = 0; agents != NULL && i < agents->len; i++) {
 		ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
 
+		/*
+		 * Never a rehearsal's copy (fix-check of #148): a copy keeps
+		 * the live agent's team and role, so rehearsing a lead made
+		 * two leads, and the live team's failures went to the chief.
+		 */
 		if (clawt_agent_config_is_shadow(agent) ||
+		    clawt_agent_config_get_rehearsal_id(agent) != NULL ||
 		    g_strcmp0(team_of(agent), team) != 0 ||
 		    clawt_team_role_of(agent) != CLAWT_TEAM_LEAD)
 			continue;
@@ -1097,6 +1103,55 @@ clawt_incident_desk_quiet_end(
 	self->quiet--;
 }
 
+/*
+ * Whether @agent_id is a rehearsal's throwaway copy (VENTURE #148), from
+ * the configuration, where only a scratch agent can claim it.
+ */
+static gboolean
+is_copy(
+	ClawtIncidentDesk *self,
+	const gchar       *agent_id
+){
+	ClawtAgentConfig *agent;
+
+	if (agent_id == NULL || self->config == NULL)
+		return FALSE;
+
+	agent = clawt_config_get_agent(self->config, agent_id);
+
+	return agent != NULL &&
+	       clawt_agent_config_get_rehearsal_id(agent) != NULL;
+}
+
+/*
+ * Whether a breakage is a rehearsal's (fix-check of #148): its agent is
+ * a copy, or its task was handed out by a rehearsal or to or by a copy.
+ *
+ * Such a breakage is the rehearsal's to report, in its report.  Filed
+ * here, it went to the live team lead or the chief -- a copy keeps the
+ * live agent's settings -- as clawtilla's own message, with the failing
+ * run's reason and last log lines and the instruction to retry it or to
+ * tell the operator: the live fleet acting on a run that never happened,
+ * and a copy's output read by a live agent, with no tool call of the
+ * copy's own.
+ */
+static gboolean
+is_rehearsals(
+	ClawtIncidentDesk *self,
+	const gchar       *agent_id,
+	ClawtTask         *task
+){
+	if (is_copy(self, agent_id))
+		return TRUE;
+
+	if (task == NULL)
+		return FALSE;
+
+	return g_strcmp0(clawt_task_get_origin(task), "rehearsal") == 0 ||
+	       is_copy(self, clawt_task_get_origin(task)) ||
+	       is_copy(self, clawt_task_get_assignee(task));
+}
+
 ClawtIncident *
 clawt_incident_desk_raise(
 	ClawtIncidentDesk *self,
@@ -1119,6 +1174,9 @@ clawt_incident_desk_raise(
 		return NULL;
 
 	task = clawt_task_manager_get(self->tasks, task_id);
+
+	if (is_rehearsals(self, agent_id, task))
+		return NULL;
 
 	/*
 	 * One incident per run that broke.  A routine is one run however
@@ -1212,7 +1270,9 @@ clawt_incident_desk_note_unstartable(
 
 	g_return_val_if_fail(CLAWT_IS_INCIDENT_DESK(self), 0);
 
-	if (agent_id == NULL || !clawt_incident_desk_is_enabled(self))
+	/* A copy that will not start is its rehearsal's to report. */
+	if (agent_id == NULL || !clawt_incident_desk_is_enabled(self) ||
+	    is_copy(self, agent_id))
 		return 0;
 
 	waiting = clawt_task_manager_list(self->tasks, agent_id, FALSE);

@@ -164,7 +164,23 @@ struct _ClawtTaskStore {
     sqlite3 *db;
     gchar   *path;
     gboolean mirror;     /* write outbox rows (the VENTURE mirror is on) */
+
+    /* nullable: the tasks that never get a row (rehearsals, #148) */
+    ClawtTaskStoreMirrorSkipFunc mirror_skip;
+    gpointer                     mirror_skip_data;
+    GDestroyNotify               mirror_skip_destroy;
 };
+
+/* Whether a row is queued for @task_id: the mirror is on and wants it. */
+static gboolean
+mirrors(ClawtTaskStore *self, const gchar *task_id)
+{
+    if (!self->mirror)
+        return FALSE;
+
+    return self->mirror_skip == NULL ||
+           !self->mirror_skip(task_id, self->mirror_skip_data);
+}
 
 /*
  * One outbox row for @task_id: a coalesced `sync` (@note_id 0) or one
@@ -464,7 +480,8 @@ clawt_task_store_save(ClawtTaskStore  *self,
 
     g_clear_pointer(&stmt, sqlite3_finalize);
 
-    if (self->mirror && !outbox_add(self, task_id, "sync", 0, error))
+    if (mirrors(self, task_id) &&
+        !outbox_add(self, task_id, "sync", 0, error))
         goto out;
 
     ok = TRUE;
@@ -485,6 +502,44 @@ out:
  * when it cannot be read, so one damaged row costs that task and not the
  * list it was in.
  */
+gboolean
+clawt_task_store_add_journal(ClawtTaskStore  *self,
+                             const gchar     *task_id,
+                             ClawtTaskState   state,
+                             const gchar     *what,
+                             GError         **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(task_id != NULL, FALSE);
+
+    /*
+     * The journal row alone: no task row is rewritten and no mirror
+     * outbox row queued, because nothing a mirror shows has changed.
+     * One statement, so it needs no transaction of its own.
+     */
+    if (sqlite3_prepare_v2(self->db,
+            "INSERT INTO task_journal (task_id, at, state, what) "
+            "VALUES (?, ?, ?, ?)", -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "preparing a journal row");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now_seconds());
+    sqlite3_bind_int(stmt, 3, (gint)state);
+    sqlite3_bind_text(stmt, 4, what, -1, SQLITE_TRANSIENT);
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (!ok)
+        set_sqlite_error(error, self->db, "adding a journal row");
+
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 static ClawtTask *
 task_from_text(const gchar *task_id, const gchar *data)
 {
@@ -795,11 +850,14 @@ clawt_task_store_add_note(ClawtTaskStore  *self,
 {
     sqlite3_stmt *stmt = NULL;
     gint64 id = 0;
+    gboolean mirror;
 
     g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
     g_return_val_if_fail(task_id != NULL, 0);
     g_return_val_if_fail(kind != NULL, 0);
     g_return_val_if_fail(body != NULL, 0);
+
+    mirror = mirrors(self, task_id);
 
     if (sqlite3_prepare_v2(self->db,
             "INSERT INTO task_notes (task_id, at, author, kind, body) "
@@ -815,7 +873,7 @@ clawt_task_store_add_note(ClawtTaskStore  *self,
     sqlite3_bind_text(stmt, 5, body, -1, SQLITE_TRANSIENT);
 
     /* The note and the mirror's row for it, together or not at all. */
-    if (self->mirror && !exec(self, "BEGIN IMMEDIATE", error)) {
+    if (mirror && !exec(self, "BEGIN IMMEDIATE", error)) {
         sqlite3_finalize(stmt);
         return 0;
     }
@@ -827,7 +885,7 @@ clawt_task_store_add_note(ClawtTaskStore  *self,
 
     sqlite3_finalize(stmt);
 
-    if (self->mirror) {
+    if (mirror) {
         if (id > 0 && outbox_add(self, task_id, "note", id, error)) {
             if (!exec(self, "COMMIT", error))
                 id = 0;
@@ -1176,6 +1234,22 @@ clawt_task_store_set_mirror(ClawtTaskStore *self, gboolean mirror)
     g_return_if_fail(CLAWT_IS_TASK_STORE(self));
 
     self->mirror = mirror;
+}
+
+void
+clawt_task_store_set_mirror_skip_func(ClawtTaskStore               *self,
+                                      ClawtTaskStoreMirrorSkipFunc  func,
+                                      gpointer                      user_data,
+                                      GDestroyNotify                destroy)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    if (self->mirror_skip_destroy != NULL)
+        self->mirror_skip_destroy(self->mirror_skip_data);
+
+    self->mirror_skip = func;
+    self->mirror_skip_data = user_data;
+    self->mirror_skip_destroy = destroy;
 }
 
 gboolean
@@ -2082,6 +2156,9 @@ clawt_task_store_finalize(GObject *object)
 
     if (self->db != NULL)
         sqlite3_close_v2(self->db);
+
+    if (self->mirror_skip_destroy != NULL)
+        self->mirror_skip_destroy(self->mirror_skip_data);
 
     g_free(self->path);
 

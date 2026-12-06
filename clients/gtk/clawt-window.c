@@ -2237,6 +2237,15 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                         clawt_event_get_subject(event)))))
         clawt_gtk_refresh_schedule(self);
 
+    /*
+     * Rehearsals, while the page is up: started, a call recorded,
+     * finished, deleted.  One prefix rather than four kinds, so a kind
+     * the daemon adds to the family later moves the page too.
+     */
+    if (clawt_gtk_current_page(self) == CLAWT_PAGE_REHEARSALS &&
+        kind != NULL && g_str_has_prefix(kind, "rehearsal."))
+        clawt_gtk_refresh_rehearsals(self);
+
     /* somebody moved in the office: the daemon's edge, never a repeat */
     if (clawt_gtk_current_page(self) == CLAWT_PAGE_OFFICE &&
         (g_strcmp0(kind, "office.presence") == 0 ||
@@ -6480,6 +6489,10 @@ on_page_shown(ClawtWindow *self)
         clawt_gtk_refresh_schedule(self);
         return;
     }
+    if (clawt_gtk_current_page(self) == CLAWT_PAGE_REHEARSALS) {
+        clawt_gtk_refresh_rehearsals(self);
+        return;
+    }
     if (clawt_gtk_current_page(self) != CLAWT_PAGE_MEMORY)
         return;
 
@@ -6691,6 +6704,7 @@ build_page(ClawtWindow *self, ClawtPage page)
     case CLAWT_PAGE_COMPUTER:  return clawt_gtk_build_computer_page(self);
     case CLAWT_PAGE_ROUTINES:  return clawt_gtk_build_routine_page(self);
     case CLAWT_PAGE_SCHEDULE:  return clawt_gtk_build_schedule_page(self);
+    case CLAWT_PAGE_REHEARSALS: return clawt_gtk_build_rehearsals_page(self);
     case CLAWT_PAGE_TRIGGERS:  return clawt_gtk_build_trigger_page(self);
     case CLAWT_PAGE_TASKS:     return clawt_gtk_build_task_page(self);
     case CLAWT_PAGE_DECISIONS: return clawt_gtk_build_decision_page(self);

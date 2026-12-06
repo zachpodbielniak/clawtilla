@@ -84,6 +84,16 @@ clawt_web_schedule_body(ClawtWebApp *app, const gchar *agent_id,
 }
 
 HtmxElement *
+clawt_web_rehearsals_body(ClawtWebApp *app, const gchar *agent_id,
+                          HtmxRequest *request)
+{
+	(void)app;
+	(void)agent_id;
+	(void)request;
+	return NULL;
+}
+
+HtmxElement *
 clawt_web_tasks_page(ClawtWebApp *app, const gchar *agent_id,
                      HtmxRequest *request)
 {

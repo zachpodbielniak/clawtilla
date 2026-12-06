@@ -511,6 +511,23 @@ struct _ClawtDaemon {
     gint64             notices_clock;
 
     /*
+     * The provenance ledger (daemon-provenance.c, VENTURE #149):
+     * <state_dir>/provenance.db, fed from turn steps, the bus's
+     * computer.exec and the tools' tool.rpc calls.  NULL when it would
+     * not open.  Pruned on the hourly task tick.
+     */
+    ClawtProvenance   *provenance;
+    gulong             provenance_bus_handler;
+
+    /*
+     * How many `why` questions each agent has running (agent id ->
+     * GUINT_TO_POINTER(count)), for the cap in daemon-provenance.c: each
+     * holds a worker of the shared pool for as long as its git runs.
+     * Main loop only.  NULL until the first question.
+     */
+    GHashTable        *why_running;
+
+    /*
      * Where clawt_daemon_notify() sends a notification instead of the
      * notifiers: a test's recorder, since a hermetic suite has nobody to
      * buzz.  NULL is the operator's path.
@@ -719,6 +736,20 @@ struct _ClawtDaemon {
     GHashTable *teach_drafts;     /* id -> ClawtSkillSynthesizer */
     /* a skill test's run task id -> the scratch agent's id (0.50.0) */
     GHashTable *scratch_agents;
+
+    /*
+     * Rehearsals (VENTURE #148, daemon-rehearsal.c): id -> rehearsal,
+     * those this daemon ran.  Finished ones on disk are read from there.
+     * The flags are test doors: register copies without starting a
+     * process, answer "is bwrap here" without looking, and run this
+     * command (not owned) as a copy's connector relay instead of
+     * `clawtilla connector relay`.
+     */
+    GHashTable *rehearsals;
+    guint       rehearsal_prune_id;
+    gboolean    rehearsal_no_start;
+    gboolean  (*rehearsal_bwrap_probe)(void);
+    gchar     **rehearsal_relay_argv;
 
     gchar   *libreclaw_binary;
     gchar   *state_dir;
@@ -2049,6 +2080,55 @@ void clawt_daemon_skill_tests_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_skill_tests_readd(ClawtDaemon *self, ClawtConfig *previous);
 void clawt_daemon_skill_tests_teardown(ClawtDaemon *self);
 void clawt_daemon_skill_tests_sweep(ClawtDaemon *self);
+
+/*
+ * daemon-rehearsal.c (VENTURE #148).  rehearsal_of() names the rehearsal
+ * an agent is a copy for, from the configuration only a scratch agent
+ * can claim it in; note_call() records one call a copy made; can_copy()
+ * is the refusal (VM, shared machine, unhookable CLI, no bwrap), with
+ * the computer type a copy would get; begin() starts one, as the CLI
+ * and tests do; settled(), turn_began() and charge() are the daemon's
+ * hooks for the root task's end, the turn limit and the budget;
+ * quarantines() says an event is a rehearsal's, which no plugin,
+ * automation, linked fleet, Grok bot or trigger is shown;
+ * contain_review() keeps a review from crossing a rehearsal's edge,
+ * whichever door set the reviewer.
+ */
+const gchar *clawt_daemon_rehearsal_of(ClawtDaemon *self,
+                                       const gchar *agent_id);
+void clawt_daemon_rehearsal_note_call(ClawtDaemon               *self,
+                                      const gchar               *agent_id,
+                                      const gchar               *room,
+                                      const gchar               *tool,
+                                      ClawtRehearsalDisposition  disposition,
+                                      const gchar               *label,
+                                      JsonObject                *arguments);
+gboolean clawt_daemon_rehearsal_can_copy(ClawtDaemon  *self,
+                                         const gchar  *agent_id,
+                                         gchar       **out_computer,
+                                         GError      **error);
+const gchar *clawt_daemon_rehearsal_begin(ClawtDaemon  *self,
+                                          JsonObject   *spec,
+                                          const gchar  *started_by,
+                                          GError      **error);
+void clawt_daemon_rehearsal_settled(ClawtDaemon *self, ClawtTask *task);
+void clawt_daemon_rehearsal_turn_began(ClawtDaemon *self,
+                                       const gchar *agent_id);
+gboolean clawt_daemon_rehearsal_charge(ClawtDaemon *self,
+                                       const gchar *agent_id,
+                                       gint64       cost_micros);
+gboolean clawt_daemon_rehearsal_quarantines(ClawtDaemon *self,
+                                            ClawtEvent  *event);
+gboolean clawt_daemon_rehearsal_contain_review(ClawtDaemon *self,
+                                               ClawtTask   *task);
+void clawt_daemon_rehearsal_setup(ClawtDaemon *self);
+void clawt_daemon_rehearsal_readd(ClawtDaemon *self, ClawtConfig *previous);
+void clawt_daemon_rehearsal_teardown(ClawtDaemon *self);
+JsonNode *clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
+                                        const gchar  *kind,
+                                        JsonNode     *request,
+                                        JsonObject   *payload,
+                                        gboolean     *handled);
 gchar *clawt_daemon_skill_test_verdict(const gchar         *result,
                                        const gchar * const *expect,
                                        const gchar * const *reject);
@@ -2311,6 +2391,42 @@ clawt_daemon_handle_notice(
  */
 void clawt_daemon_notices_setup(ClawtDaemon *self);
 void clawt_daemon_notices_teardown(ClawtDaemon *self);
+
+/*
+ * daemon-provenance.c (VENTURE #149): opens provenance.db, prunes it,
+ * listens to the bus and hooks the tools; and the reverse.  Both are
+ * safe to repeat.
+ */
+void clawt_daemon_provenance_setup(ClawtDaemon *self);
+void clawt_daemon_provenance_teardown(ClawtDaemon *self);
+
+/* provenance.keep_days, queued for the ledger's own thread. */
+void clawt_daemon_provenance_prune(ClawtDaemon *self);
+
+/*
+ * A turn began in @room_id: the task's checkout learns which turn its
+ * next commit belongs to.
+ */
+void clawt_daemon_provenance_turn_began(ClawtDaemon *self,
+                                        ClawtAgent  *agent,
+                                        const gchar *room_id);
+
+/*
+ * One streamed step, unredacted as it arrived: kept in the ledger when
+ * it can change a file (clawt_provenance_step_from_turn() decides).
+ */
+void clawt_daemon_provenance_note_step(ClawtDaemon   *self,
+                                       ClawtTurnStep *step);
+
+/* provenance.why, provenance.steps */
+JsonNode *
+clawt_daemon_handle_provenance(
+    ClawtDaemon  *self,
+    const gchar  *kind,
+    JsonNode     *request,
+    JsonObject   *payload,
+    gboolean     *handled
+);
 
 /*
  * clawt_daemon_notices_now:

@@ -396,6 +396,17 @@ const ClawtLrgPage *clawt_lrg_computer_page(void);   /* lrg-computer.c */
 const ClawtLrgPage *clawt_lrg_routines_page(void);   /* lrg-routines.c */
 void clawt_lrg_routines_edit(ClawtLrgApp *app, const gchar *id);
 const ClawtLrgPage *clawt_lrg_schedule_page(void);   /* lrg-schedule.c */
+const ClawtLrgPage *clawt_lrg_rehearsals_page(void); /* lrg-rehearsals.c */
+/*
+ * lrg-rehearsals.c (VENTURE #148): the Rehearse actions.  clawt_lrg_rehearse()
+ * sends rehearsal.start for a routine, a trigger or a past task -- @key is
+ * "routine_id", "trigger_id" (rehearsed against an empty sample body) or
+ * "task_id" -- and toasts the new rehearsal's id.  clawt_lrg_rehearse_form()
+ * opens the Rehearse form (agent, brief, optional budget) with @agent_id
+ * chosen, or the selected agent when %NULL.
+ */
+void clawt_lrg_rehearse(ClawtLrgApp *app, const gchar *key, const gchar *id);
+void clawt_lrg_rehearse_form(ClawtLrgApp *app, const gchar *agent_id);
 const ClawtLrgPage *clawt_lrg_triggers_page(void);   /* lrg-triggers.c */
 const ClawtLrgPage *clawt_lrg_tasks_page(void);      /* lrg-tasks.c */
 void clawt_lrg_tasks_show(ClawtLrgApp *app, const gchar *task_id);

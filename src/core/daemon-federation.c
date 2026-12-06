@@ -1074,7 +1074,8 @@ on_local_event(
     const gchar *kind = clawt_event_get_kind(event);
 
     (void)bus;
-    if (kind == NULL || !fed_on(self))
+    /* Nothing a rehearsal does reaches a linked fleet (VENTURE #148). */
+    if (kind == NULL || !fed_on(self) || clawt_event_is_rehearsal(event))
         return;
     /* Something said in a conversation with another fleet goes to it. */
     if (g_strcmp0(kind, "message") == 0) {
@@ -3225,6 +3226,8 @@ receive_message(
         return;
     }
     case CLAWT_POLICY_DENY:
+    case CLAWT_POLICY_STUB:
+        /* A grant cannot hold STUB, which no nick names; refused if it did. */
         settle_inbound(self, peer, answer, id, "declined", "this fleet does not take messages from yours");
         return;
     case CLAWT_POLICY_REVIEW:
@@ -3807,6 +3810,8 @@ receive_task(
         return;
     }
     case CLAWT_POLICY_DENY:
+    case CLAWT_POLICY_STUB:
+        /* A grant cannot hold STUB, which no nick names; refused if it did. */
         settle_task(self, peer, answer, id, "declined", "this fleet does not take work from yours");
         return;
     case CLAWT_POLICY_REVIEW:

@@ -979,6 +979,88 @@ test_nav_filter_and_move(void)
     g_assert_cmpuint(clawt_lrg_nav_move(3, 1, 0), ==, 0);
 }
 
+/* ── Rehearsals (VENTURE #148) ────────────────────────────────────── */
+
+/*
+ * rehearsal.list's summaries become rows that carry the library's line
+ * and whether the rehearsal may be cancelled; a call line is held when
+ * its first word is `stub` or `contained`; and the Rehearse form leaves
+ * an empty budget out rather than sending zero.
+ */
+static void
+test_rehearsal_rows_lines_and_payloads(void)
+{
+    g_autoptr(JsonNode) reply = parse(
+        "{\"rehearsals\":["
+        "{\"id\":\"rh1\",\"state\":\"running\","
+        "\"source\":{\"kind\":\"brief\",\"agent\":\"chief\"},"
+        "\"spent_usd\":0.25,\"budget_usd\":2.0,\"calls\":3,"
+        "\"stubbed\":1,\"contained\":0},"
+        "{\"state\":\"finished\"},"
+        "{\"id\":\"rh0\",\"state\":\"finished\"}]}");
+    g_autoptr(GPtrArray) rows = clawt_lrg_rehearsal_rows(reply);
+    g_autoptr(GPtrArray) none = clawt_lrg_rehearsal_rows(NULL);
+    ClawtLrgRehearsalRow *first;
+    ClawtLrgRehearsalRow *second;
+    g_autoptr(JsonNode) plain = NULL;
+    g_autoptr(JsonNode) budgeted = NULL;
+    g_autoptr(JsonNode) trigger = NULL;
+    g_autofree gchar *refusal = NULL;
+    JsonNode *refused;
+
+    /* the entry with no id is skipped: no button could name it */
+    g_assert_cmpuint(rows->len, ==, 2);
+    g_assert_cmpuint(none->len, ==, 0);
+    first = g_ptr_array_index(rows, 0);
+    second = g_ptr_array_index(rows, 1);
+    g_assert_cmpstr(first->id, ==, "rh1");
+    g_assert_true(first->running);
+    g_assert_nonnull(strstr(first->line, "rh1"));
+    g_assert_nonnull(strstr(first->line, "chief"));
+    g_assert_false(second->running);
+
+    g_assert_true(clawt_lrg_rehearsal_line_is_held(
+        "  stub      clawtilla_message_user -- would have sent"));
+    g_assert_true(clawt_lrg_rehearsal_line_is_held("contained ask"));
+    g_assert_false(clawt_lrg_rehearsal_line_is_held("  run       recall"));
+    g_assert_false(clawt_lrg_rehearsal_line_is_held("  stubborn"));
+    g_assert_false(clawt_lrg_rehearsal_line_is_held("   "));
+    g_assert_false(clawt_lrg_rehearsal_line_is_held(NULL));
+
+    plain = clawt_lrg_rehearsal_start_payload("chief", " Plan next week ",
+                                              "  ", NULL);
+    g_assert_nonnull(plain);
+    g_assert_cmpstr(clawt_ipc_payload_string(object_of(plain), "agent_id"),
+                    ==, "chief");
+    g_assert_cmpstr(clawt_ipc_payload_string(object_of(plain), "brief"),
+                    ==, "Plan next week");
+    g_assert_false(json_object_has_member(object_of(plain), "budget_usd"));
+
+    budgeted = clawt_lrg_rehearsal_start_payload("chief", "x", "1.50", NULL);
+    g_assert_cmpfloat(json_object_get_double_member(object_of(budgeted),
+                                                    "budget_usd"),
+                      ==, 1.5);
+
+    refused = clawt_lrg_rehearsal_start_payload("chief", "x", "2 dollars",
+                                                &refusal);
+    g_assert_null(refused);
+    g_assert_nonnull(refusal);
+    g_clear_pointer(&refusal, g_free);
+    g_assert_null(clawt_lrg_rehearsal_start_payload("chief", "  ", NULL,
+                                                    &refusal));
+    g_assert_nonnull(refusal);
+    g_clear_pointer(&refusal, g_free);
+    g_assert_null(clawt_lrg_rehearsal_start_payload(NULL, "x", NULL,
+                                                    &refusal));
+    g_assert_nonnull(refusal);
+
+    trigger = clawt_lrg_rehearsal_source_payload("trigger_id", "push");
+    g_assert_cmpstr(clawt_ipc_payload_string(object_of(trigger),
+                                             "trigger_id"), ==, "push");
+    g_assert_cmpstr(clawt_ipc_payload_string(object_of(trigger), "payload"),
+                    ==, "{}");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1042,6 +1124,8 @@ main(int argc, char *argv[])
     g_test_add_func("/lrg-work/trigger/match-report", test_match_report);
     g_test_add_func("/lrg-work/nav/targets", test_nav_targets);
     g_test_add_func("/lrg-work/nav/filter-move", test_nav_filter_and_move);
+    g_test_add_func("/lrg-work/rehearsal/rows-lines-payloads",
+                    test_rehearsal_rows_lines_and_payloads);
 
     return g_test_run();
 }

@@ -312,6 +312,25 @@ clawt_daemon_notify(ClawtDaemon *self, ClawtNotification *notification)
         return;
 
     /*
+     * A rehearsal's copy buzzes nobody (VENTURE #148): a notification
+     * is a message to a person, which no rehearsal may send.  Recorded
+     * instead, as a call it would have made, before any sink or
+     * notifier can see it.
+     */
+    if (clawt_daemon_rehearsal_of(self, notification->agent_id) != NULL) {
+        g_autoptr(JsonObject) said = json_object_new();
+
+        if (notification->title != NULL)
+            json_object_set_string_member(said, "title", notification->title);
+        if (notification->body != NULL)
+            json_object_set_string_member(said, "body", notification->body);
+        clawt_daemon_rehearsal_note_call(self, notification->agent_id, NULL,
+                                         "notify", CLAWT_REHEARSAL_CONTAINED,
+                                         "notified the operator", said);
+        return;
+    }
+
+    /*
      * A muted agent buzzes nobody.  The mute is the operator saying "not
      * this one, not now", and a phone going off for it would make the
      * clients' quiet a lie.

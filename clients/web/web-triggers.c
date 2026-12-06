@@ -521,6 +521,8 @@ add_trigger_form(ClawtWebApp *app, HtmxElement *parent, JsonObject *existing)
         if (id != NULL) {
             g_autofree gchar *test = g_strdup_printf("/triggers/%s/test",
                                                      escaped);
+            g_autofree gchar *rehearse =
+                g_strdup_printf("/triggers/%s/rehearse", escaped);
             g_autofree gchar *capture =
                 g_strdup_printf("/triggers/%s/capture", escaped);
             g_autofree gchar *replay =
@@ -533,6 +535,13 @@ add_trigger_form(ClawtWebApp *app, HtmxElement *parent, JsonObject *existing)
                                                        escaped);
 
             clawt_web_add(row, clawt_web_post_button("Preview prompt", test,
+                                                     "default", NULL));
+            /*
+             * Beside Preview prompt, which shows what the agent would be
+             * asked: Rehearse runs it, against a throwaway copy, with an
+             * empty object as the sample payload (VENTURE #148).
+             */
+            clawt_web_add(row, clawt_web_post_button("Rehearse", rehearse,
                                                      "default", NULL));
             clawt_web_add(row, clawt_web_post_button("First delivery",
                                                      capture, "default",

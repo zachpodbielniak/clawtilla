@@ -1410,6 +1410,8 @@ clawt_web_agent_body(ClawtWebApp *app, const gchar *agent_id)
                     clawt_web_member_object(root, "egress"));
     add_waits_card(app, HTMX_ELEMENT(pad), agent_id);
     add_board_card(HTMX_ELEMENT(pad), agent_id);
+    /* The Rehearse form, this agent preselected (VENTURE #148). */
+    clawt_web_add(pad, clawt_web_rehearse_card(app, agent_id));
     clawt_web_add_memory_review_card(app, HTMX_ELEMENT(pad), agent_id);
     clawt_web_add_memory_proposals_card(app, HTMX_ELEMENT(pad), agent_id);
     add_avatar_card(HTMX_ELEMENT(pad), agent, agent_id);

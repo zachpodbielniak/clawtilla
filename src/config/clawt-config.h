@@ -374,6 +374,64 @@ gboolean clawt_config_remove_scratch_agent(ClawtConfig *self,
                                            const gchar *id);
 
 /**
+ * clawt_config_add_rehearsal_agent:
+ * @self: a #ClawtConfig
+ * @id: the copy's id
+ * @from_id: the live agent it stands in for
+ * @rehearsal_id: the rehearsal it belongs to
+ * @workspace: its cloned workspace, a directory of the rehearsal's own
+ * @computer: the computer type nick it runs on: `host` or `container`
+ *
+ * Adds a rehearsal's copy of @from_id (VENTURE #148), on the scratch
+ * agent machinery: never saved, never in a fleet export, gone from a
+ * configuration loaded afresh.  Unlike a skill test's scratch agent it
+ * keeps the agent's roles, team and skills -- it is the agent as it
+ * is -- and drops everything that could reach somebody: integrations,
+ * the broker's server, the libreclaw escape hatch, the browser, its
+ * federation reach and its reviewer.  It is confined (`runtime.confine:
+ * bwrap`, `runtime.network: gated`), sees no exchange directory and no
+ * fleet default mounts, and every mount of the live agent is rebound
+ * read-only onto the same source.
+ *
+ * Returns: (transfer none) (nullable): the copy, or %NULL with @error set
+ *
+ * Since: 0.83.0
+ */
+ClawtAgentConfig *clawt_config_add_rehearsal_agent(ClawtConfig  *self,
+                                                   const gchar  *id,
+                                                   const gchar  *from_id,
+                                                   const gchar  *rehearsal_id,
+                                                   const gchar  *workspace,
+                                                   const gchar  *computer,
+                                                   GError      **error);
+
+/**
+ * clawt_config_adopt_scratch_agent:
+ * @self: a #ClawtConfig
+ * @agent: a scratch agent of another configuration
+ *
+ * Copies @agent's entry, as it stands, into @self's scratch agents: how
+ * a reload carries a running rehearsal's copies across.
+ *
+ * Returns: %TRUE when it was added
+ *
+ * Since: 0.83.0
+ */
+gboolean clawt_config_adopt_scratch_agent(ClawtConfig      *self,
+                                          ClawtAgentConfig *agent);
+
+/**
+ * clawt_agent_config_get_rehearsal_id:
+ * @agent: an agent's configuration
+ *
+ * Returns: (transfer none) (nullable): the rehearsal @agent is a copy
+ *   for, or %NULL for any other agent -- a file agent cannot be one
+ *
+ * Since: 0.83.0
+ */
+const gchar *clawt_agent_config_get_rehearsal_id(ClawtAgentConfig *agent);
+
+/**
  * clawt_agent_config_is_scratch:
  * @agent: an agent's configuration
  *

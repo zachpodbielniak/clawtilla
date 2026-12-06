@@ -47,6 +47,8 @@ clawtilla is a C/GLib daemon (`clawtillad`) that owns a fleet of AI agents -- ea
 | Mailboxes, rooms, named sessions, sending, notices, attachments | [mailboxes-and-rooms.md](references/mailboxes-and-rooms.md) |
 | Chief of staff, delegation, hop and message budgets, rounds, decisions, handoffs, incidents | [orchestration.md](references/orchestration.md) |
 | Tasks, review, checkouts, projects, history, fleet packs | [tasks-and-projects.md](references/tasks-and-projects.md) |
+| `clawtilla why`: commit trailers, the provenance ledger, who asked for a line, and the limits | [provenance.md](references/provenance.md) |
+| Rehearsals: run a brief, routine, trigger or past task against throwaway copies, stub what leaves, read the report | [rehearsals.md](references/rehearsals.md) |
 | Teams, team tags, ephemeral agents | [teams-and-ephemeral.md](references/teams-and-ephemeral.md) |
 | Spend, budgets, cost, provider plan limits | [spending-and-usage.md](references/spending-and-usage.md) |
 | Integrations (Matrix, mail, MCP, libresearch, notifiers), the broker | [integrations.md](references/integrations.md) |

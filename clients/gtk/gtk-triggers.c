@@ -784,6 +784,30 @@ on_trigger_test(GtkButton *button, gpointer user_data)
     adw_dialog_present(window, GTK_WIDGET(dialog->window));
 }
 
+/*
+ * Runs the trigger against throwaway copies (VENTURE #148) as though a
+ * delivery had arrived.  The sample body is an empty object: the
+ * placeholders it does not fill stay as the template wrote them, which
+ * the report shows, and a person wanting a real body has Explain latest
+ * delivery for the prompt.  The editor closes on a start, since the
+ * Rehearsals page it opens is under it.
+ */
+static void
+on_trigger_rehearse(GtkButton *button, gpointer user_data)
+{
+    TriggerDialog *dialog = user_data;
+    AdwDialog *window = dialog->dialog;
+
+    (void)button;
+
+    if (clawt_gtk_rehearsal_start(dialog->window,
+                                  clawt_build_payload("trigger_id",
+                                                      dialog->id,
+                                                      "payload", "{}",
+                                                      NULL)))
+        adw_dialog_close(window);
+}
+
 static void
 open_trigger_editor(ClawtWindow *self, JsonObject *existing)
 {
@@ -1260,6 +1284,7 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
         GtkWidget *preview = gtk_button_new_with_label("Preview prompt");
         GtkWidget *replay = gtk_button_new_with_label("Explain latest delivery");
         GtkWidget *capture = gtk_button_new_with_label("First delivery");
+        GtkWidget *rehearse = gtk_button_new_with_label("Rehearse");
         GtkWidget *rotate = gtk_button_new_with_label("Rotate secret");
         GtkWidget *remove = gtk_button_new_with_label("Remove");
 
@@ -1276,6 +1301,14 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
         g_signal_connect(capture, "clicked", G_CALLBACK(on_trigger_capture),
                          dialog);
         gtk_box_append(GTK_BOX(inspection), capture);
+
+        gtk_widget_set_hexpand(rehearse, TRUE);
+        gtk_widget_set_tooltip_text(rehearse, "Run it against throwaway "
+                                              "copies and report what would "
+                                              "have left the fleet");
+        g_signal_connect(rehearse, "clicked", G_CALLBACK(on_trigger_rehearse),
+                         dialog);
+        gtk_box_append(GTK_BOX(inspection), rehearse);
         /* Inspection actions get their own row so six labels cannot
          * force the 620-pixel editor wider than a small laptop window. */
         gtk_widget_set_margin_top(inspection, 12);

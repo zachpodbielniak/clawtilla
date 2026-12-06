@@ -1181,6 +1181,56 @@ const gchar *clawt_agent_get_turn_origin_in(ClawtAgent  *self,
 gboolean clawt_agent_is_typing_in(ClawtAgent *self, const gchar *room_id);
 
 /**
+ * clawt_agent_get_turn_id_in:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): the room being asked about; %NULL for the one
+ *   turn running, when exactly one is
+ *
+ * The durable id of the turn in @room_id, minted by
+ * clawt_agent_begin_turn().  It names the turn in the provenance ledger,
+ * the task journal, `turn.cost` and a commit's `Clawtilla-Turn` trailer.
+ * The latest turn in the room, running or just finished.
+ *
+ * Returns: (transfer none) (nullable): the id, or %NULL when no turn is
+ *   known there (or, for %NULL, when none or several are running)
+ *
+ * Since: 0.82.0
+ */
+const gchar *clawt_agent_get_turn_id_in(ClawtAgent  *self,
+                                        const gchar *room_id);
+
+/**
+ * clawt_agent_get_turn_message_id_in:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): as for clawt_agent_get_turn_id_in()
+ *
+ * The room message the turn in @room_id was delivered to answer: what a
+ * task delegated from that turn records as its request.
+ *
+ * Returns: (transfer none) (nullable): the message id, or %NULL for a
+ *   turn nothing the daemon delivered started
+ *
+ * Since: 0.82.0
+ */
+const gchar *clawt_agent_get_turn_message_id_in(ClawtAgent  *self,
+                                                const gchar *room_id);
+
+/**
+ * clawt_agent_get_turn_room_of:
+ * @self: a #ClawtAgent
+ * @turn_id: (nullable): a turn id
+ *
+ * The room of a turn this agent still remembers -- the latest in each
+ * room is kept.
+ *
+ * Returns: (transfer none) (nullable): the room, or %NULL
+ *
+ * Since: 0.82.0
+ */
+const gchar *clawt_agent_get_turn_room_of(ClawtAgent  *self,
+                                          const gchar *turn_id);
+
+/**
  * clawt_agent_get_turn_task_id_in:
  * @self: a #ClawtAgent
  * @room_id: (nullable): the room being asked about

@@ -458,6 +458,31 @@ see security.md).
 | `notices.keep` | integer | `500` |  | How many notices are kept, newest first. |
 | `notices.keep_days` | integer | `30` |  | Days a notice is kept. |
 
+## `provenance` ([config/provenance.md](config/provenance.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `provenance` | section |  |  | The provenance ledger: what `clawtilla why` reads to go from a line of code to the step, turn, task and request that wrote it. |
+| `provenance.keep_days` | integer | `365` |  | Days a ledger row is kept. |
+| `provenance.agent_repos` | list of strings |  |  | Repositories any agent may ask `why` about besides its own tasks' checkouts. |
+
+## `rehearsal` ([config/rehearsal.md](config/rehearsal.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `rehearsal` | section |  |  | Rehearsals: a piece of work run against throwaway copies of the agents it involves, so its consequences can be read before anything leaves the machine. |
+| `rehearsal.budget_usd` | number | `2.0` |  | The most one rehearsal may spend, in US dollars, across every copy. |
+| `rehearsal.max_turns` | integer | `40` |  | The most turns one rehearsal may run, counted across every copy. |
+| `rehearsal.max_agents` | integer | `4` |  | The most agents one rehearsal copies, the first included. |
+| `rehearsal.keep_days` | integer | `14` |  | Days a finished rehearsal's report and transcripts are kept under <state_dir>/rehearsals. |
+
+## `checkout` ([config/checkout.md](config/checkout.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `checkout` | section |  |  | How a task's own checkout records who wrote what. |
+| `checkout.author_email` | string | `{agent}@clawtilla.invalid` |  | The e-mail address a checkout commits as. |
+
 ## `office` ([config/office.md](config/office.md))
 
 | Key | Type | Default | Agent | Summary |

@@ -169,6 +169,7 @@ main () {
     expect_get "/a/${AGENT}/computer" 'Computer'          'the computer panel'
     expect_get "/a/${AGENT}/routines" 'Routines'          'the routines'
     expect_get "/a/${AGENT}/tasks"    'Tasks'             'the task board'
+    expect_get "/a/${AGENT}/rehearsals" 'Rehearsals'      'the rehearsals'
     expect_get "/a/${AGENT}/flow"     'Flow'              'the flow view'
     echo
 

@@ -43,6 +43,7 @@
 static gchar    *opt_socket = NULL;
 static gchar    *opt_agent = NULL;
 static gchar    *opt_token_file = NULL;
+static gchar    *opt_connector = NULL;
 
 /*
  * The longest any tool call may take.  computer_exec's own ceiling is an
@@ -67,6 +68,9 @@ static const GOptionEntry entries[] = {
       "which agent these tools act as", "ID" },
     { "token-file", 't', 0, G_OPTION_ARG_FILENAME, &opt_token_file,
       "file holding that agent's link token", "PATH" },
+    { "connector", 0, 0, G_OPTION_ARG_STRING, &opt_connector,
+      "a rehearsal's copy only: be this connector, through the daemon",
+      "NAME" },
     { "version", 0, 0, G_OPTION_ARG_NONE, &opt_version,
       "print the version and exit", NULL },
     { "license", 0, 0, G_OPTION_ARG_NONE, &opt_license,
@@ -89,7 +93,13 @@ static const gchar usage_text[] =
 "\n"
 "  # Check the tools an agent is offered, by hand\n"
 "  echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' \\\n"
-"      | clawtilla-mcp-server --agent researcher\n";
+"      | clawtilla-mcp-server --agent researcher\n"
+"\n"
+"  # A rehearsal's copy reaching its live agent's connector (VENTURE\n"
+"  # #148): every line goes to the daemon, which runs the real relay\n"
+"  # outside the copy's sandbox and stubs every write\n"
+"  clawtilla-mcp-server --agent rh1a2b3c4d-chief --connector github \\\n"
+"      --token-file ~/.clawtilla/agents/rh1a2b3c4d-chief/token\n";
 
 /* ── Writing a reply ─────────────────────────────────────────────── */
 
@@ -212,7 +222,68 @@ typedef struct {
     const gchar *room;   /* which conversation, from the environment */
     const gchar *channel; /* which of the agent's channels it is on */
     const gchar *peer;    /* and who it is with */
+    const gchar *connector; /* --connector: a rehearsal's connector shim */
+    gchar       *session;   /* this process's own relay, in the daemon */
 } Bridge;
+
+/*
+ * A rehearsal's connector shim (VENTURE #148): one MCP message, sent
+ * whole to the daemon, which hands it to a relay of its own running
+ * outside this sandbox.  Everything is forwarded, the handshake
+ * included, so the server the copy talks to is the real one; the relay
+ * stubs every write before the server can see it.  A notification has
+ * no answer and the daemon sends none.
+ */
+static JsonNode *
+forward_connector(Bridge *bridge, JsonNode *message, JsonNode *id)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonObject *result;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agent");
+    json_builder_add_string_value(builder, bridge->agent);
+    json_builder_set_member_name(builder, "connector");
+    json_builder_add_string_value(builder, bridge->connector);
+    json_builder_set_member_name(builder, "session");
+    json_builder_add_string_value(builder, bridge->session);
+    if (bridge->room != NULL) {
+        json_builder_set_member_name(builder, "room");
+        json_builder_add_string_value(builder, bridge->room);
+    }
+    if (bridge->token != NULL) {
+        json_builder_set_member_name(builder, "token");
+        json_builder_add_string_value(builder, bridge->token);
+    }
+    json_builder_set_member_name(builder, "message");
+    json_builder_add_value(builder, json_node_ref(message));
+    json_builder_end_object(builder);
+
+    reply = clawt_client_request_full(bridge->client, "rehearsal.connector",
+                                      json_builder_get_root(builder),
+                                      TOOL_RPC_TIMEOUT_SECONDS, &error);
+
+    if (id == NULL)
+        return NULL;
+
+    if (reply == NULL)
+        return make_error(id, -32000,
+                          error != NULL ? error->message
+                                        : "the daemon did not answer");
+
+    if (!JSON_NODE_HOLDS_OBJECT(reply))
+        return make_error(id, -32000, "the daemon sent a malformed reply");
+
+    result = json_node_get_object(reply);
+
+    if (!json_object_has_member(result, "response") ||
+        JSON_NODE_HOLDS_NULL(json_object_get_member(result, "response")))
+        return make_error(id, -32000, "the connector sent no response");
+
+    return json_node_ref(json_object_get_member(result, "response"));
+}
 
 /*
  * Forwards one request and returns the daemon's answer.
@@ -347,6 +418,14 @@ handle_line(Bridge *bridge, GOutputStream *out, const gchar *line)
 
     if (json_object_has_member(request, "id"))
         id = json_object_get_member(request, "id");
+
+    /* A rehearsal's connector shim: everything goes to the daemon. */
+    if (bridge->connector != NULL) {
+        response = forward_connector(bridge, root, id);
+        if (response != NULL)
+            write_line(out, response);
+        return;
+    }
 
     method = json_object_has_member(request, "method")
              ? json_object_get_string_member(request, "method") : NULL;
@@ -492,6 +571,8 @@ main(int argc, char *argv[])
 
     bridge.client = client;
     bridge.agent = opt_agent;
+    bridge.connector = opt_connector;
+    bridge.session = g_uuid_string_random();
 
     /*
      * Read once, not per call: this process serves one CLI, that CLI is
@@ -545,6 +626,7 @@ main(int argc, char *argv[])
     }
 
     g_free(bridge.token);
+    g_free(bridge.session);
 
     return status;
 }

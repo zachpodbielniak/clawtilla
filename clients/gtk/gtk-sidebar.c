@@ -2598,6 +2598,15 @@ on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
         return;
     }
 
+    /*
+     * The Rehearse form on this agent (VENTURE #148).  It does not open
+     * the agent: the form names it, and the copy is what does the work.
+     */
+    if (g_strcmp0(name, "rehearse") == 0) {
+        clawt_gtk_open_rehearse_form(self, self->menu_agent);
+        return;
+    }
+
     /* Silenced, or let through again, for every client. */
     if (g_strcmp0(name, "mute") == 0) {
         clawt_gtk_set_agent_muted(self, self->menu_agent,
@@ -2673,6 +2682,8 @@ set_agent_action_states(ClawtWindow *self, const gchar *state)
     enable_agent_action(self, "stop",
                         !shadow && g_strcmp0(state, "stopped") != 0);
     enable_agent_action(self, "restart", !shadow);
+    /* a copy of an agent that cannot start cannot start either */
+    enable_agent_action(self, "rehearse", !shadow);
     enable_agent_action(self, "delete", TRUE);
 }
 
@@ -3142,7 +3153,7 @@ void
 clawt_gtk_build_agent_menu(ClawtWindow *self)
 {
     static const gchar *const names[] = { "start", "stop", "restart",
-                                          "delete", "mark-read",
+                                          "rehearse", "delete", "mark-read",
                                           "mark-all-read", "mute" };
     g_autoptr(GMenu) menu = g_menu_new();
     g_autoptr(GMenu) lifecycle = g_menu_new();
@@ -3218,6 +3229,7 @@ clawt_gtk_build_agent_menu(ClawtWindow *self)
     g_menu_append(lifecycle, "Start", "agent.start");
     g_menu_append(lifecycle, "Stop", "agent.stop");
     g_menu_append(lifecycle, "Restart", "agent.restart");
+    g_menu_append(lifecycle, "Rehearse\342\200\246", "agent.rehearse");
     g_menu_append_section(menu, NULL, G_MENU_MODEL(lifecycle));
 
     /*

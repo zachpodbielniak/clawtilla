@@ -673,6 +673,52 @@ clawt_task_manager_best_of_set(ClawtTaskManager *self,
 }
 
 gboolean
+clawt_task_manager_start_in_turn(ClawtTaskManager *self,
+                                 const gchar      *task_id,
+                                 const gchar      *turn_id)
+{
+    ClawtTask *task;
+    g_autofree gchar *what = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    if (turn_id == NULL)
+        return clawt_task_manager_start(self, task_id);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL || !clawt_task_state_is_active(clawt_task_get_state(task)))
+        return FALSE;
+
+    if (clawt_task_get_state(task) == CLAWT_TASK_PENDING) {
+        what = g_strdup_printf("running in turn %s", turn_id);
+        clawt_task_set_state(task, CLAWT_TASK_RUNNING);
+        emit_changed(self, task, what);
+        return TRUE;
+    }
+
+    /*
+     * Already running: a journal row and no signal.  Nothing about the
+     * task a client draws has changed, and a ::task-changed per turn
+     * would redraw every task list for each.  The journal row alone, not
+     * a save: a save queues a VENTURE mirror sync, and one per turn is
+     * noise on the ticket (#149 review).
+     */
+    what = g_strdup_printf("turn %s", turn_id);
+    if (self->store != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_task_store_add_journal(self->store, task_id,
+                                          clawt_task_get_state(task), what,
+                                          &error))
+            g_warning("task %s: could not journal its turn: %s", task_id,
+                      error->message);
+    }
+
+    return FALSE;
+}
+
+gboolean
 clawt_task_manager_complete(ClawtTaskManager *self,
                             const gchar      *task_id,
                             const gchar      *result)
