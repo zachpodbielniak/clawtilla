@@ -46,7 +46,8 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 | a peer's `clawtilla_message_agent` / `ask_agent` | delivered once, closes the exchange (unless the turn already messaged them: that message *was* the answer) |
 | a message sent with `reply: none` | sent nowhere |
 | `clawtilla_delegate` | the assignee's text becomes the task result |
-| another agent's answer, a settle notice, a wait/decision notice | sent nowhere; act with tools |
+| a notice about an open task to its assignee (a wait ending in the task's `task:` room, a resume, a delegator's decision answer) | becomes the task result, unless `clawtilla_task_progress` was called in that turn |
+| another agent's answer, a settle notice, any other wait/decision notice | sent nowhere; act with tools |
 
 - `invites_reply` rides the stored mailbox item, so it survives a restart. Anything past one answer must be a new deliberate tool call (counted by `max_hops` and the budgets).
 - The first message an agent sends the asker from the turn their request started IS the answer; its closing text is then dropped. Sending more afterwards is a new request.
@@ -166,7 +167,7 @@ One brief, N attempts, one reasoned pick. `clawtilla_delegate` takes `candidates
 | `command` | `command` on its computer exits `exit_status` (no shell syntax) | 60 s |
 | `condition` | `when` is a condition tree, the same one a conditional routine stores; or `kind` is a leaf name and the other arguments are that leaf's fields | 60 s |
 
-`label` in the operator's words, `hours` default 24, max 168, optional `note`. A pending wait costs nothing; the agent is woken once with a closed-exchange notice into the room it set it from. Limit `orchestration.max_waits_per_agent` (10; per agent `max_waits`). Files: `<state_dir>/waits/<id>.json`. Operator: `clawtilla wait list [agent]`, `clawtilla wait cancel <id>`. Prefer a wait over a routine that polls.
+`label` in the operator's words, `hours` default 24, max 168, optional `note`. A pending wait costs nothing; the agent is woken once with a closed-exchange notice into the room it set it from -- except in the `task:` room of an open task it is assigned, where the woken turn is a turn of the task: its closing text is the result unless it calls `clawtilla_task_progress`. Limit `orchestration.max_waits_per_agent` (10; per agent `max_waits`). Files: `<state_dir>/waits/<id>.json`. Operator: `clawtilla wait list [agent]`, `clawtilla wait cancel <id>`. Prefer a wait over a routine that polls.
 
 ## Handoffs (`clawtilla_handoff`)
 
