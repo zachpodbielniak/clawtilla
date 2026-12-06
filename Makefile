@@ -565,6 +565,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/task/clawt-board.c \
 	$(SRCDIR)/task/clawt-provenance.c \
 	$(SRCDIR)/task/clawt-provenance-git.c \
+	$(SRCDIR)/task/clawt-git-confine.c \
 	$(SRCDIR)/task/clawt-rehearsal.c \
 	$(SRCDIR)/task/clawt-stuck-watch.c \
 	$(SRCDIR)/task/clawt-handoff.c \
