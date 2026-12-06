@@ -41,7 +41,17 @@ The operator's doors (the CLI, ~provenance.why~, the clients) may name any repos
 - =task= -- a task it *owns*: it is the assignee, or it delegated the task or a task above it in the chain (whoever handed work out reviews what came back).  Any other task is refused, with the same words as a path outside.
 - =path= and =repo= -- under the checkout of a task it owns that the task manager still holds (a live task, or one finished within the last day), or under a repository the operator lists in =provenance.agent_repos=.  Anything else -- its own workspace, the exchange directory, another agent's checkout, the operator's dotfiles -- is refused with "you may ask why only about the checkouts of your own tasks (...)", whether the path exists or not.
 
-The check is made twice: on the named path and repository after symbolic links are resolved, *before* git runs anywhere (git reads a repository's configuration as it starts); and on the top level git reports, after, because ~core.worktree~ or a =.git= file in a subdirectory can put the repository somewhere else.  A link swapped between the two checks reaches only another repository's history, which the hardening below keeps to reading.
+The check is made in three places (#149 round 2, finding 2):
+
+1. On the named path and repository after symbolic links are resolved, *before* git runs anywhere (git reads a repository's configuration as it starts).
+2. On the top level git reports, after, because ~core.worktree~ can put the work tree somewhere else.
+3. On where the *history* comes from, because a =.git= file can point anywhere and the agent writes every one in its checkout: =rev-parse --absolute-git-dir= and =--git-common-dir= must each be under the agent's roots or the git directory of the repository a worktree checkout was added from (the daemon's record of that repository, never the checkout's own =.git= file); a top level below a root must have a =.git= *directory* -- a =.git= file anywhere below the checkout's root is refused, which refuses a submodule too; and the object directory, and every entry of =objects/info/alternates= (five deep, as git follows them), must be under the same directories.  An alternate is the quiet way to the same place: a checkout of its own whose =alternates= names the operator's private repository, with a ref holding one of its commits, answers from that repository's history.
+
+Those are checks made before git reads anything, and the agent can change its checkout between a check and git's read -- swap a directory for a link, rewrite =alternates= the moment the check closes it.  So for an agent's question every git command also runs *confined* (see "Confinement" below): it can read only beneath the agent's roots, those git directories, =/usr= and =/etc=, so a swap after the checks finds nothing git may open.  A kernel without Landlock cannot confine it, and there an agent's =why= is refused (=CLAWT_ERROR_NOT_SUPPORTED=) rather than answered on the checks alone.  The work-tree file itself is read by the daemon, never by git (see below), and is checked as the kernel opened it (=/proc/self/fd=), not as it was named.
+
+*At most two at once.*  An agent may have two =why= questions running; a third is refused at once ("you already have 2 why questions running; ask again when one has answered") and runs no git.  Each holds a worker of the shared pool for as long as its git runs, up to the 30-second deadline per command, so an agent asking in a loop could otherwise hold every worker the daemon has.  The operator's doors are not capped.
+
+*When the checkout is gone.*  =task= names a task's checkout as it stands.  Once the checkout has been removed -- the task finished and its checkout was cleaned up -- =why= answers from the task's *repository* instead, at the task's branch (=clawtilla/<id>=): the commits survive in the repository after the checkout does, and the branch is where they are.  The agent may then read that repository at any revision, because the repository is now its root for the question; it is the repository its own work was branched from, so this shows it nothing its checkout did not.
 
 *What the answer shows.*  The rule the request hop always had -- what was said in a room is quoted only to a member of it -- is applied to every hop, because a commit's trailers are anybody's to write and an agent can list task ids:
 
@@ -67,14 +77,49 @@ Every git command =why= runs -- in the daemon for either door, and in the CLI's 
 And per command:
 
 - =git blame= gets =--no-textconv= (a textconv driver is a program; blame and its =-M=/=-C= copy detection run it) and =--no-ignore-revs-file= (=blame.ignoreRevsFile= makes git read a file and print its first line in an error; an empty value does not reset it, because git sorts the list and reads the empty entry first).
-- Blaming the *work tree* runs the file through its clean filter, and a filter driver's name is the repository's to choose.  So before it, =git config --get-regexp '^filter\.'= lists every driver the configuration defines, and each gets an empty =clean=, =smudge= and =process= and =required=false=: an empty command is no filter to git.  A revision is never filtered.
+- *No filter ever runs, because git never reads the work tree* (#149 round 2, finding 1).  See "The work tree, without git" below.
 - A *revision* is never an option: one that starts with =-= or holds a space or control character is refused; the rest is resolved with =rev-parse --verify --end-of-options <rev>^{commit}=, and only the object name that comes back goes on blame's command line.
 
-The environment git would read is cleared (=GIT_DIR=, =GIT_WORK_TREE=, =GIT_INDEX_FILE=, the object directories, =GIT_CONFIG_PARAMETERS=, =GIT_EXTERNAL_DIFF=, =GIT_SSH_COMMAND=, =GIT_ASKPASS=, the editors, =GIT_EXEC_PATH=, the trace variables and the rest of =SCRUBBED_ENV=), the system configuration is not read (=GIT_CONFIG_NOSYSTEM=1=), stdin is empty and =GIT_TERMINAL_PROMPT=0=.  The operator's global configuration is still read: it is theirs.  =trace2.*= is only ever read from system and global configuration, so a repository cannot point git's trace at a file.
+The environment git would read is cleared (=GIT_DIR=, =GIT_WORK_TREE=, the object directories, =GIT_CONFIG_PARAMETERS=, =GIT_EXTERNAL_DIFF=, =GIT_SSH_COMMAND=, =GIT_ASKPASS=, the editors, =GIT_EXEC_PATH=, the trace variables and the rest of =SCRUBBED_ENV=), the system configuration is not read (=GIT_CONFIG_NOSYSTEM=1=), replace refs are ignored (=GIT_NO_REPLACE_OBJECTS=1=: an object name means what it hashes), stdin is empty and =GIT_TERMINAL_PROMPT=0=.  =GIT_INDEX_FILE= names an index that cannot exist (=/proc/self/clawtilla-no-index=; a missing index is an empty one), so no command has a way from the index to a work-tree file.  The operator's global configuration is read for the operator's questions -- it is theirs -- and not for an agent's (=GIT_CONFIG_GLOBAL=/dev/null=), where it is outside what the confined git may read.  =trace2.*= is only ever read from system and global configuration, so a repository cannot point git's trace at a file.
+
+*No ~safe.directory~.*  Earlier rounds passed ~-c safe.directory=<dir>~ on every run, which switches off git's check that the repository belongs to the user running git.  Nothing here needs it: a task's checkout is made by the daemon's user, and so is the repository it came from.  It was kept off for no reader's benefit and only widened what a repository's configuration could reach, so it is gone: a repository another user owns is refused by git itself ("dubious ownership"), and the operator who wants =why= on one adds it to their own ~safe.directory~.
+
+** The work tree, without git
+
+The round-1 defence listed the filter drivers a repository defines (=git config --get-regexp '^filter\.'=) and overrode each in the blame that followed.  That is two git processes, each reading the configuration again, and a repository can serve them different configurations: an ~include.path~ naming a FIFO, whose writer serves no filter to the first process and =[filter "evil"] clean = <payload>= to the second, ran the payload as the daemon (mongoose, #149 fix-check).  No list read in one process can bind the next, so the design was replaced, not patched.
+
+Chosen: *blame a commit only, and work out the uncommitted lines in C* (option (a) of the fix request), for every caller -- the operator's doors and the CLI's fast path too, since an agent can write the checkout the operator asks about.  git applies a filter only when it converts between a work-tree file and a blob -- blame, diff or add of the work tree, checkout -- and none of the commands =why= runs does that:
+
+1. The file's bytes are read by the daemon (=open= with =O_NOFOLLOW=, =O_NONBLOCK= so a FIFO cannot hold it, refused unless a regular file, at most 16 MiB).
+2. HEAD's copy is read raw with =git cat-file blob HEAD:<path>= (=cat-file= converts nothing without =--filters=).
+3. The two are compared line by line with Myers' algorithm, whitespace ignored as =blame -w= does (so a CRLF work tree over an LF blob still matches).
+4. Only the lines HEAD still has are blamed -- =git blame ... <HEAD> -- <path>= with one =-L= per run of them, in HEAD's line numbers -- and the answer is renumbered back to the work tree's.  The rest are uncommitted, as is every line of a file HEAD does not have (or a repository with no commit yet).
+
+Why not the others: confining git so that no program but git can start (option (b)) cannot be done with Landlock alone -- git needs its ELF interpreter, and the interpreter will load and run any program it can read (=ld.so /bin/sh=) -- and bwrap needs user namespaces the daemon cannot count on.  Option (a) depends on nothing but git's own rule about when filters run.  Confinement is kept as the second line (below), not the first.
+
+Differences from =git blame= of the work tree: a line moved in from another uncommitted file is uncommitted rather than traced (=-C= runs only between commits); past 1024 edits between HEAD and the work tree the comparison stops looking for shared lines in the changed middle, which then reads as uncommitted; a blob larger than 16 MiB reads as wholly uncommitted.
+
+** Confinement
+
+Every reading git command runs under a Landlock ruleset (=src/task/clawt-git-confine.c=), made in the parent and applied in the child between fork and exec; a child that cannot be confined exits 126 instead of running git:
+
+- *Reads* only beneath =/usr=, =/etc= and =/dev/null=, and -- for an agent's question -- the agent's roots and the git directories of their repositories.  For the operator's question everything may be read.
+- *Writes* nothing (=/dev/null= aside).  A reading git has nothing to write.
+- *Executes* only the git on =PATH= and its ELF interpreter.  Not a guarantee -- the interpreter runs whatever it is handed -- so it is never the defence a finding rests on.
+- *No TCP* (Landlock ABI 4) and, where the kernel has ABI 6, no abstract unix socket and no signal outside itself.
+
+For the operator a kernel without Landlock leaves git unconfined (the hardening above still holds); for an agent it refuses the question.
 
 *A deadline.*  Each git command is stopped after 30 seconds: a configuration that includes a FIFO makes git wait for ever, and every =why= that waits holds a worker of the shared pool.
 
-Proved by =/provenance/git/hostile-config-runs-nothing= (a repository whose configuration names an fsmonitor hook, a textconv and diff command, a clean, smudge and process filter, an external diff and gpg, each leaving a marker: none is left) and =/provenance/daemon/git-runs-nothing-a-repo-names= (the same planted in the agent's own checkout and in a repository the operator asks about, from both doors).
+Proved by:
+
+- =/provenance/git/hostile-config-runs-nothing= (a repository whose configuration names an fsmonitor hook, a textconv and diff command, a clean, smudge and process filter, an external diff and gpg, each leaving a marker: none is left) and =/provenance/daemon/git-runs-nothing-a-repo-names= (the same planted in the agent's own checkout and in a repository the operator asks about, from both doors).
+- =/provenance/git/filter-race-runs-nothing=: mongoose's race, deterministic -- an ~include.path~ FIFO whose writer thread serves the evil filter only to a git process whose command line holds =blame= (found through =/proc=), the filter selected by =.gitattributes= and =info/attributes=, a change in the work tree; run unconfined (which proves the design, not the confinement) and confined.  No marker, the right uncommitted line, and the writer did serve the filter.  It fails on 7171a014.
+- =/provenance/git/work-tree-lines-match-head=: an inserted, a deleted and a changed line, and a CRLF rewrite, each where blame would put it.
+- =/provenance/git/foreign-gitdir-refused= and =/provenance/git/foreign-alternates-refused=: =sub/.git= pointing at another repository (asked as mongoose asked it: an absolute path, no repo), the checkout's own =.git= rewritten to point there, and =objects/info/alternates= plus a ref to its commit -- each refused unconfined and confined, with none of its history in the answer.  Both fail on 7171a014 with the other repository's commit in the answer.
+- =/provenance/git/confined-git=: the runner itself -- a confined git cannot read another repository's objects through an alternate, cannot write its own configuration, and cannot start =/bin/sh=.
+- =/provenance/daemon/why-is-capped-per-agent=: two questions held in git by a FIFO, the third refused, a fourth answered once they have.
 
 * Writing it: the checkout
 
