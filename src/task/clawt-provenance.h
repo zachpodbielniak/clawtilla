@@ -635,6 +635,20 @@ gboolean clawt_provenance_is_ancestor_within(const gchar         *repo,
                                              const gchar * const *read_roots);
 
 /**
+ * clawt_provenance_set_state_dir:
+ * @state_dir: (nullable): the daemon's state directory; %NULL to forget it
+ *
+ * Process-wide: where a `why` question's empty work tree is made when the
+ * session has no `XDG_RUNTIME_DIR` -- `<state_dir>/why`, a 0700 directory.
+ * With `XDG_RUNTIME_DIR` it is `$XDG_RUNTIME_DIR/clawtilla/why`; with
+ * neither, the user's state directory's `clawtilla/why`.  Never the
+ * temporary directory, where a process of the daemon's user could swap
+ * the tree for a symlink (#149 round 4).  The daemon calls it as it opens
+ * the ledger.
+ */
+void clawt_provenance_set_state_dir(const gchar *state_dir);
+
+/**
  * clawt_provenance_diff_locate:
  * @diff: a unified diff (`git diff` output)
  * @index: a line of @diff, from 0

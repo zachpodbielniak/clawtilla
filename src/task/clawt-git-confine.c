@@ -96,7 +96,7 @@
 #endif
 
 #if defined(CONFINE_AUDIT_ARCH) && defined(__NR_socket) && \
-    defined(SECCOMP_RET_KILL_PROCESS)
+    defined(__NR_socketpair) && defined(SECCOMP_RET_KILL_PROCESS)
 #define CONFINE_HAS_SECCOMP (1)
 
 /*
@@ -105,7 +105,15 @@
  * only way out of the confinement Landlock leaves on older kernels -- and
  * io_uring, which can make and connect a socket without socket(), is not
  * there (ENOSYS).  Everything else is allowed: the rest is Landlock's.
- * socketpair() stays: a pair is connected only to itself.
+ *
+ * socketpair() is refused the same way (#149 round 4).  A stream pair is
+ * connected only to itself, but a datagram one is not: sendto() with a
+ * sockaddr_un, or connect() to a new address, reaches any pathname
+ * datagram socket where Landlock cannot resolve-check unix sockets (ABI
+ * < 9), and any abstract one where it cannot scope them (ABI < 6).  No
+ * reading git command makes a pair -- strace over every command
+ * provenance runs found no socket(), socketpair() or connect() -- so
+ * every type is refused rather than only the datagram ones.
  */
 #ifdef __X32_SYSCALL_BIT
 #define CONFINE_X32_CHECK \
@@ -128,6 +136,7 @@ static struct sock_filter confine_filter[] = {
 	BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
 	CONFINE_X32_CHECK
 	CONFINE_DENY(__NR_socket, EACCES)
+	CONFINE_DENY(__NR_socketpair, EACCES)
 #ifdef __NR_io_uring_setup
 	CONFINE_DENY(__NR_io_uring_setup, ENOSYS)
 #endif

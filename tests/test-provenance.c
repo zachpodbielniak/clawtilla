@@ -1895,7 +1895,7 @@ self_interpreter(void)
  * The probe a confined child runs (#149 round 3): this very binary,
  * started through ld.so -- the one program besides git the confinement
  * executes, and a general launcher -- asked to make a socket of a family,
- * or to connect the AF_UNIX socket it inherited on fd 4 to a pathname
+ * an AF_UNIX socketpair of a type (round 4), or to connect the AF_UNIX socket it inherited on fd 4 to a pathname
  * socket.  Exits 0 when it could, 3 when it could not.
  */
 #define PROBE_ARG       "--confine-probe"
@@ -1913,7 +1913,19 @@ confine_probe(const gchar *what, const gchar *path)
 		fd = socket(AF_INET, SOCK_STREAM, 0);
 	else if (g_strcmp0(what, "inet6") == 0)
 		fd = socket(AF_INET6, SOCK_STREAM, 0);
-	else if (g_strcmp0(what, "connect") == 0 && path != NULL) {
+	else if (g_str_has_prefix(what, "pair-")) {
+		/*
+		 * A socketpair of each type (#149 round 4): a datagram pair can
+		 * sendto() any datagram socket by address, so no type is let
+		 * through.
+		 */
+		gint pair[2];
+		gint type = g_strcmp0(what, "pair-dgram") == 0 ? SOCK_DGRAM
+			: g_strcmp0(what, "pair-seqpacket") == 0 ? SOCK_SEQPACKET
+			: SOCK_STREAM;
+
+		return socketpair(AF_UNIX, type, 0, pair) == 0 ? 0 : PROBE_REFUSED;
+	} else if (g_strcmp0(what, "connect") == 0 && path != NULL) {
 		struct sockaddr_un address;
 
 		memset(&address, 0, sizeof(address));
@@ -1974,7 +1986,8 @@ confined_probes(const gchar *root, const gchar *mine)
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *interpreter = self_interpreter();
 	struct sockaddr_un address;
-	const gchar *families[] = { "unix", "inet", "inet6" };
+	const gchar *families[] = { "unix", "inet", "inet6", "pair-dgram",
+	                            "pair-seqpacket", "pair-stream" };
 	const gchar *reads[] = { mine, NULL, NULL };
 	gint server;
 	gint client;
@@ -2273,6 +2286,90 @@ test_render_text(void)
 	g_assert_nonnull(strstr(flat, "  note     a note\n"));
 }
 
+/*
+ * Asserts @dir is a 0700 directory with nothing in it: the parent a run
+ * made its empty work tree in, and removed it from.
+ */
+static void
+assert_private_and_empty(const gchar *dir)
+{
+	g_autoptr(GDir) listing = NULL;
+	struct stat st;
+
+	g_assert_cmpint(lstat(dir, &st), ==, 0);
+	g_assert_true(S_ISDIR(st.st_mode));
+	g_assert_cmpint(st.st_mode & 0777, ==, 0700);
+	listing = g_dir_open(dir, 0, NULL);
+	g_assert_nonnull(listing);
+	g_assert_null(g_dir_read_name(listing));
+}
+
+/*
+ * #149 round 4, item 2: a question's empty work tree is not made in the
+ * temporary directory, where a process of the daemon's user could swap
+ * it for a symlink to a directory with a .mailmap.  It is made under
+ * $XDG_RUNTIME_DIR/clawtilla/why, or <state_dir>/why without one -- and a
+ * real blame makes it there (the directory appears) and removes it.
+ */
+static void
+test_work_tree_not_in_tmp(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-wt-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *file = g_build_filename(repo, "src", "foo.c", NULL);
+	g_autofree gchar *runtime = g_build_filename(root, "run", NULL);
+	g_autofree gchar *state = g_build_filename(root, "state", NULL);
+	g_autofree gchar *runtime_why = g_build_filename(runtime, "clawtilla",
+	                                                 "why", NULL);
+	g_autofree gchar *state_why = g_build_filename(state, "why", NULL);
+	g_autofree gchar *saved = g_strdup(g_getenv("XDG_RUNTIME_DIR"));
+	g_autofree gchar *tmp_prefix = g_strconcat(g_get_tmp_dir(),
+	                                           G_DIR_SEPARATOR_S, NULL);
+	g_autofree gchar *parent = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+
+	/* The session's runtime directory: a blame makes its tree there. */
+	g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+	g_setenv("XDG_RUNTIME_DIR", runtime, TRUE);
+	g_assert_false(g_file_test(runtime_why, G_FILE_TEST_EXISTS));
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 1, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(answer);
+	assert_private_and_empty(runtime_why);
+	parent = clawt_provenance_empty_tree_parent(&error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(parent, ==, runtime_why);
+	g_clear_pointer(&parent, g_free);
+	g_clear_pointer(&answer, json_node_unref);
+
+	/* None: the daemon's state directory. */
+	g_unsetenv("XDG_RUNTIME_DIR");
+	clawt_provenance_set_state_dir(state);
+	g_assert_false(g_file_test(state_why, G_FILE_TEST_EXISTS));
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 1, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(answer);
+	assert_private_and_empty(state_why);
+	parent = clawt_provenance_empty_tree_parent(&error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(parent, ==, state_why);
+	g_clear_pointer(&parent, g_free);
+
+	/* As this process was started: still not the temporary directory. */
+	if (saved != NULL)
+		g_setenv("XDG_RUNTIME_DIR", saved, TRUE);
+	clawt_provenance_set_state_dir(NULL);
+	parent = clawt_provenance_empty_tree_parent(&error);
+	g_assert_no_error(error);
+	g_assert_nonnull(parent);
+	g_test_message("work trees are made in %s", parent);
+	g_assert_false(g_str_has_prefix(parent, tmp_prefix));
+	g_assert_cmpstr(parent, !=, g_get_tmp_dir());
+
+	clawt_test_remove_tree(root);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2319,6 +2416,8 @@ main(int argc, char *argv[])
 	                test_work_tree_lines_match_head);
 	g_test_add_func("/provenance/git/work-tree-mailmap-unread",
 	                test_work_tree_mailmap_unread);
+	g_test_add_func("/provenance/git/work-tree-not-in-tmp",
+	                test_work_tree_not_in_tmp);
 #ifdef CLAWT_PROVENANCE_NOT_YOURS
 	g_test_add_data_func("/provenance/git/foreign-gitdir-refused",
 	                     GUINT_TO_POINTER(0), test_foreign_history_refused);
