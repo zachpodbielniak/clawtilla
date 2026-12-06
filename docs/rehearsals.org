@@ -161,7 +161,7 @@ The cross-talk observer skips every event the bus stamped as a rehearsal's (=on_
 | A settle notice to the delegator (=send_settle_notice()=) | the delegator of a copy's task is =rehearsal= or a copy; the fence refuses a live one |
 | An answer handed back (=hand_answer_back()=, =clawt_daemon_route_answer()=) | the fence: a copy's answer never reaches a live agent |
 | A review notice (=notice_about_task()=) | the reviewer is contained when the review is asked for; the fence behind it |
-| A blocker that ended (=tell_blocker_ended()=), a task released (=clawt_daemon_tasks_release_ready()=), a task resumed (=on_task_resumed()=) | a link to a rehearsal's task is refused at =task.link=; the fence refuses a copy's sender and a rehearsal's task to a live agent |
+| A blocker that ended (=tell_blocker_ended()=), a task released (=clawt_daemon_tasks_release_ready()=), a task resumed (=on_task_resumed()=) | a link to a rehearsal's task is refused at ~task.link~; the fence refuses a copy's sender and a rehearsal's task to a live agent |
 | A decision's answer (=route_decision_to_delegator()=) | a copy's decision is contained; nothing to answer |
 | Notifications (=clawt_daemon_notify()=) | contained |
 | Cross-talk summaries | the observer skips a rehearsal's events, and a copy has no =crosstalk_summary= |
