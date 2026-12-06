@@ -780,7 +780,20 @@ clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
      * its reviewer with the result, and only an accept completes it.
      */
     if (clawt_task_get_reviewer(task) != NULL) {
-        g_autofree gchar *what = g_strdup_printf(
+        g_autofree gchar *what = NULL;
+
+        /*
+         * review() refuses a reviewer who is the assignee, and the
+         * operator is never told.  Ownership can move onto the
+         * reviewer after the task was made (resolve_reviewer already
+         * rejects that pair at delegate time).  The operator reviews
+         * it, and the signal below is what posts their card.
+         */
+        if (g_strcmp0(clawt_task_get_reviewer(task),
+                      clawt_task_get_assignee(task)) == 0)
+            clawt_task_set_reviewer(task, "user");
+
+        what = g_strdup_printf(
             "finished by %s; with %s for review",
             clawt_task_get_assignee(task) != NULL
                 ? clawt_task_get_assignee(task) : "its assignee",

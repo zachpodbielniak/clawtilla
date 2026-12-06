@@ -1324,6 +1324,16 @@ on_group_state(
 		delete_decision(self, group);
 
 	/*
+	 * The in-memory best-of hold is not a ledger row.  A finished
+	 * group no longer has attempts that can be charged against it,
+	 * so whatever share is still reserved comes back now.  Cancel
+	 * included: the cascade emits this before it finishes the attempts.
+	 */
+	if (clawt_task_state_is_finished(state))
+		clawt_daemon_project_best_of_release_group(
+			self, clawt_task_get_id(group));
+
+	/*
 	 * Any finished state except cancel.  complete() and fail() no
 	 * longer reach a group; a deadline, a stall and a ranking that
 	 * closes it still can, and a candidate left running would outlive
@@ -1379,6 +1389,17 @@ clawt_daemon_best_of_on_changed(
 	if (group == NULL || !clawt_task_is_best_of_group(group))
 		return;
 
+	/*
+	 * One candidate's share of the in-memory hold, on settle or
+	 * cancel.  The group is often still ranking when the last
+	 * attempt finishes, so this cannot wait for the group to finish.
+	 * A later charge of the same candidate is a no-op.
+	 */
+	if (clawt_task_is_finished(task))
+		clawt_daemon_project_best_of_release_candidate(
+			self, clawt_task_get_parent_id(task),
+			clawt_task_get_id(task));
+
 	if (clawt_task_get_state(group) != CLAWT_TASK_RUNNING)
 		return;
 
@@ -1396,6 +1417,26 @@ resume_one(
 
 	state = clawt_task_get_state(group);
 	now = g_get_real_time() / G_USEC_PER_SEC;
+
+	/*
+	 * A crash mid-cascade leaves a finished group with attempts
+	 * still running.  The live path cancels those attempts when the
+	 * group finishes; this is that path for a group the crash
+	 * finished before the attempts heard about it.  Listing only
+	 * unfinished groups never sees it.
+	 */
+	if (clawt_task_state_is_finished(state)) {
+		cancel_stragglers(
+			self, group,
+			"the best-of group had already finished and this "
+			"attempt was still running");
+
+		if (state == CLAWT_TASK_FAILED ||
+		    state == CLAWT_TASK_CANCELLED)
+			delete_decision(self, group);
+
+		return;
+	}
 
 	if (state == CLAWT_TASK_RUNNING) {
 		if (children_settled(self, group, &live)) {
@@ -1445,9 +1486,6 @@ resume_one(
 
 	if (state == CLAWT_TASK_AWAITING_PICK)
 		post_card(self, group);
-
-	if (state == CLAWT_TASK_FAILED || state == CLAWT_TASK_CANCELLED)
-		delete_decision(self, group);
 }
 
 void
@@ -1460,7 +1498,8 @@ clawt_daemon_best_of_resume(
 	if (self == NULL || self->tasks == NULL)
 		return;
 
-	tasks = clawt_task_manager_list(self->tasks, NULL, FALSE);
+	/* Finished groups too: a crash can leave attempts under one. */
+	tasks = clawt_task_manager_list(self->tasks, NULL, TRUE);
 
 	for (i = 0; tasks != NULL && i < tasks->len; i++) {
 		ClawtTask *task;
@@ -1807,6 +1846,35 @@ record_ranking(
 	clawt_task_manager_save(self->tasks, group, "best-of ranking recorded");
 }
 
+/* Attempts only.  The delegator owns the group, which is a different
+ * refusal, made when the group is opened. */
+static gboolean
+reviewer_owns_attempt(
+	ClawtDaemon *self,
+	ClawtTask   *group,
+	const gchar *who
+){
+	g_autoptr(GPtrArray) kids = NULL;
+	guint i;
+
+	if (who == NULL || g_strcmp0(who, "user") == 0)
+		return FALSE;
+
+	kids = sorted_children(self, clawt_task_get_id(group));
+
+	for (i = 0; kids != NULL && i < kids->len; i++) {
+		ClawtTask *child = g_ptr_array_index(kids, i);
+
+		if (!clawt_task_is_best_of_candidate(child))
+			continue;
+
+		if (g_strcmp0(clawt_task_get_assignee(child), who) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
 gchar *
 clawt_daemon_tasks_rank(
 	ClawtDaemon  *self,
@@ -1903,6 +1971,30 @@ clawt_daemon_tasks_rank(
 			            group_id);
 			return NULL;
 		}
+	}
+
+	/*
+	 * The reviewer owns an attempt.  Applying the pick, or even
+	 * recording it as the card's recommended default, lets them
+	 * choose work they can still rewrite.  The operator's card
+	 * decides, including when auto_pick is on.  The operator may
+	 * still rank: who is "user" and this does not fire.
+	 */
+	if (!user && reviewer_owns_attempt(self, group, who)) {
+		if (post_card(self, group)) {
+			clawt_task_set_rank_sent(group, TRUE);
+			clawt_task_manager_save(self->tasks, group,
+			                        "best-of rank refused, card posted");
+		}
+
+		clawt_task_manager_best_of_set(self->tasks, group_id,
+		                               CLAWT_TASK_AWAITING_PICK, NULL,
+		                               NULL);
+
+		return g_strdup_printf(
+			"Best-of %s was not ranked: %s owns an attempt, so the "
+			"pick does not stand. The operator's card decides.",
+			group_id, who);
 	}
 
 	if (kind == BEST_OF_PICK_ACCEPT &&

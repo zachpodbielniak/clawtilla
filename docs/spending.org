@@ -212,15 +212,19 @@ shared.  Opening the group is admitted up front as N times
 =orchestration.task_budget_usd= against a project's hard stop
 (=orchestration.best_of_max= caps N, default 4), including a project
 inferred from the checkout repository rather than named on the call.
-That check does not charge; it refuses before any task exists when the
+That check does not charge.  It refuses before any task exists when the
 product would pass the stop, and the refusal names N, the unit, the
-product, what the project has spent and the cap.  It does not reserve
-that product either.  The first wave of candidate turns is dispatched
-before any cost is charged, so a best-of overshoots a dollar cap by N
-in-flight turns where a plain delegation overshoots by one.  There is
-no one-turn estimate to book, and writing a guess onto the task would
-corrupt the hard-stop month figure and the spend a restart reseeds
-from the ledgers.  The first wave stays unmetered.
+product, what the project has spent and the cap.  It also holds that
+product in memory: N times =orchestration.task_budget_usd=, the same
+unit admission already uses, subtracted from the room under the cap
+and recorded only when the group is admitted.  The hold is not written
+to the usage ledger and not onto the task.  Each candidate's share is
+released on its first real charge, or when that candidate settles or
+is cancelled.  Whatever is still held is released when the group
+finishes.  A restart starts the holds at zero, so a crash can admit
+another wave until the ledgers catch up.  Writing the guess onto the
+task is still refused: that would corrupt the hard-stop month figure
+and the spend a restart reseeds from the ledgers.
 
 When a task reaches its cap -- the test is spend *>=* budget, so it fires
 *at* the figure and not past it -- further messages belonging to it are

@@ -252,6 +252,25 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
         return TRUE;
     }
 
+    /*
+     * A best-of group or attempt is not a task to move.  The reviewer
+     * who received it would rank work they now own, and the delegator
+     * can do the same with a candidate.  Checked again here because the
+     * tool's refusal is one call site: a row already queued, or queued
+     * by anything other than the tool, would still move the checkout.
+     */
+    if (clawt_task_is_best_of_group(task) ||
+        clawt_task_is_best_of_candidate(task)) {
+        g_autofree gchar *verdict = g_strdup_printf(
+            "Handing task %s to %s was refused: it is a best-of %s. "
+            "cancel it and delegate again.",
+            task_id, to,
+            clawt_task_is_best_of_group(task) ? "group" : "candidate");
+
+        settle(self, handoff, CLAWT_HANDOFF_DENIED, verdict);
+        return TRUE;
+    }
+
     taker = (self->agents != NULL)
         ? clawt_agent_manager_get(self->agents, to) : NULL;
 

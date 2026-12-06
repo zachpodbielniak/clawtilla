@@ -15,6 +15,9 @@
  * - The budget: a warning to the operator once a month at
  *   budget_warn_percent, and -- with budget_hard_stop -- new work refused
  *   past it, as the spending caps refuse (CLAWT_ERROR_LOOP_LIMIT).
+ * - A best-of hold: N times task_budget_usd, in memory only.  It is
+ *   subtracted by would_admit and never written to the ledger.  A
+ *   restart starts the table at zero.
  * - project.list / project.create / project.set / project.remove.
  */
 
@@ -212,8 +215,127 @@ clawt_daemon_project_admit(
 	return TRUE;
 }
 
+/*
+ * One best-of admission, held until each candidate is charged or
+ * settles and until the group finishes.  Not persisted.  The hash key
+ * is a separate copy of token: GLib does not promise to free the key
+ * before the value.
+ */
+typedef struct {
+	gchar      *token;
+	gchar      *project_id;
+	gchar      *group_id;
+	gint64      remaining_micros;
+	gint        slots_left;
+	gint64      slot_micros;
+	GHashTable *released;
+} BestOfBudgetHold;
+
+static void
+best_of_hold_free(gpointer data)
+{
+	BestOfBudgetHold *hold = data;
+
+	if (hold == NULL)
+		return;
+
+	g_free(hold->token);
+	g_free(hold->project_id);
+	g_free(hold->group_id);
+
+	if (hold->released != NULL)
+		g_hash_table_unref(hold->released);
+
+	g_free(hold);
+}
+
+static void
+best_of_holds_ensure(ClawtDaemon *self)
+{
+	if (self->best_of_budget_holds == NULL)
+		self->best_of_budget_holds = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, best_of_hold_free);
+
+	if (self->best_of_budget_by_group == NULL)
+		self->best_of_budget_by_group = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+}
+
+/* Copy the keys first.  Removing the hold frees it. */
+static void
+best_of_hold_drop(ClawtDaemon *self, BestOfBudgetHold *hold)
+{
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *group_id = NULL;
+
+	if (self == NULL || hold == NULL)
+		return;
+
+	token = g_strdup(hold->token);
+	group_id = g_strdup(hold->group_id);
+
+	if (group_id != NULL && self->best_of_budget_by_group != NULL)
+		g_hash_table_remove(self->best_of_budget_by_group, group_id);
+
+	if (token != NULL && self->best_of_budget_holds != NULL)
+		g_hash_table_remove(self->best_of_budget_holds, token);
+}
+
+static gint64
+best_of_reserved(ClawtDaemon *self, const gchar *project_id)
+{
+	GHashTableIter iter;
+	gpointer value;
+	gint64 total = 0;
+
+	if (self == NULL || project_id == NULL ||
+	    self->best_of_budget_holds == NULL)
+		return 0;
+
+	g_hash_table_iter_init(&iter, self->best_of_budget_holds);
+
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		BestOfBudgetHold *hold = value;
+
+		if (g_strcmp0(hold->project_id, project_id) == 0)
+			total += hold->remaining_micros;
+	}
+
+	return total;
+}
+
+/* Returns: (transfer full): the token the caller binds or drops. */
+static gchar *
+best_of_hold_record(
+	ClawtDaemon *self,
+	const gchar *project_id,
+	gint         count,
+	gint64       estimate
+){
+	BestOfBudgetHold *hold;
+	gchar *token;
+
+	best_of_holds_ensure(self);
+	self->best_of_hold_seq++;
+	token = g_strdup_printf("boh-%" G_GUINT64_FORMAT,
+	                        self->best_of_hold_seq);
+
+	hold = g_new0(BestOfBudgetHold, 1);
+	hold->token = g_strdup(token);
+	hold->project_id = g_strdup(project_id);
+	hold->remaining_micros = estimate;
+	hold->slots_left = count;
+	hold->slot_micros = (count > 0) ? estimate / count : estimate;
+	hold->released = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                       g_free, NULL);
+	g_hash_table_insert(self->best_of_budget_holds, g_strdup(token), hold);
+
+	return token;
+}
+
 static gboolean best_of_product_fits(ClawtDaemon *self, ClawtProjectSpec *spec,
-                                    gint count, GError **error);
+                                    gint count, gint64 reserved,
+                                    gint64 *out_estimate, GError **error);
 
 gboolean
 clawt_daemon_project_place(
@@ -255,12 +377,14 @@ clawt_daemon_project_place(
 	 * A best-of group is N attempts, each allowed its own
 	 * task_budget_usd.  Admit only notices a budget that is already
 	 * spent; this is the check that the product would pass a hard stop
-	 * before any candidate is made.  It does not charge.
+	 * before any candidate is made.  It does not charge.  reserved is
+	 * 0 here on purpose: would_admit already recorded this group's
+	 * hold, and counting it again would refuse the group just admitted.
 	 */
 	if (clawt_task_get_best_of(task) &&
 	    !best_of_product_fits(self, spec, clawt_task_get_best_of_count(task),
-	                          error))
-				return FALSE;
+	                          0, NULL, error))
+		return FALSE;
 
 	brief = clawt_project_spec_brief(spec);
 
@@ -315,6 +439,8 @@ best_of_product_fits(
 	ClawtDaemon      *self,
 	ClawtProjectSpec *spec,
 	gint              count,
+	gint64            reserved,
+	gint64           *out_estimate,
 	GError          **error
 ){
 	gdouble unit;
@@ -324,6 +450,10 @@ best_of_product_fits(
 	gdouble product;
 	gint64 estimate;
 	g_autofree gchar *spent = NULL;
+	g_autofree gchar *held = NULL;
+
+	if (out_estimate != NULL)
+		*out_estimate = 0;
 
 	if (spec == NULL || !spec->budget_hard_stop ||
 	    spec->monthly_budget_usd <= 0.0)
@@ -343,10 +473,31 @@ best_of_product_fits(
 	product = (gdouble)count * unit;
 	estimate = (gint64)(product * 1000000.0);
 
-	if (micros + estimate <= cap)
+	if (out_estimate != NULL)
+		*out_estimate = estimate;
+
+	if (micros + reserved + estimate <= cap)
 		return TRUE;
 
 	spent = clawt_usage_format_cost(micros);
+
+	/*
+	 * reserved == 0 keeps the sentence the hard-stop test matches.
+	 * A hold already on the books is a different refusal: the ledger
+	 * alone would still have admitted this group.
+	 */
+	if (reserved > 0) {
+		held = clawt_usage_format_cost(reserved);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+		            "best-of of %d attempts at $%.2f each is "
+		            "$%.2f, and project %s already holds %s for "
+		            "best-of groups still open on top of %s spent "
+		            "of its $%.2f budget; that would pass the hard stop",
+		            count, unit, product, spec->id, held, spent,
+		            spec->monthly_budget_usd);
+		return FALSE;
+	}
+
 	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
 	            "best-of of %d attempts at $%.2f each is "
 	            "$%.2f, and project %s has spent %s of its "
@@ -379,14 +530,20 @@ clawt_daemon_project_would_admit_best_of(
 	gboolean      review_given,
 	const gchar  *origin,
 	gchar       **out_reviewer,
+	gchar       **out_hold,
 	GError      **error
 ){
 	g_autoptr(ClawtProjectSpec) spec = NULL;
+	gint64 reserved = 0;
+	gint64 estimate = 0;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
 	if (out_reviewer != NULL)
 		*out_reviewer = NULL;
+
+	if (out_hold != NULL)
+		*out_hold = NULL;
 
 	spec = clawt_project_resolve(self->config, named, NULL, repository,
 	                             error);
@@ -397,8 +554,28 @@ clawt_daemon_project_would_admit_best_of(
 	if (!clawt_daemon_project_admit(self, spec->id, error))
 		return FALSE;
 
-	if (!best_of_product_fits(self, spec, count, error))
+	reserved = best_of_reserved(self, spec->id);
+
+	if (!best_of_product_fits(self, spec, count, reserved, &estimate,
+	                          error))
 		return FALSE;
+
+	/*
+	 * Early TRUE (no hard stop, no unit) leaves estimate at 0 and
+	 * records nothing.  A refusal above did not record either.
+	 * out_hold NULL still records: the caller then has no token,
+	 * which is only safe when it binds by some other means.  The
+	 * tool always passes the out parameter.
+	 */
+	if (estimate > 0) {
+		gchar *token = best_of_hold_record(self, spec->id, count,
+		                                   estimate);
+
+		if (out_hold != NULL)
+			*out_hold = token;
+		else
+			g_free(token);
+	}
 
 	if (!review_given && out_reviewer != NULL && spec->review_by != NULL) {
 		g_autoptr(GError) review_error = NULL;
@@ -409,6 +586,116 @@ clawt_daemon_project_would_admit_best_of(
 	}
 
 	return TRUE;
+}
+
+void
+clawt_daemon_project_best_of_bind(
+	ClawtDaemon *self,
+	const gchar *token,
+	const gchar *group_id
+){
+	BestOfBudgetHold *hold;
+
+	if (self == NULL || token == NULL || group_id == NULL ||
+	    self->best_of_budget_holds == NULL)
+		return;
+
+	hold = g_hash_table_lookup(self->best_of_budget_holds, token);
+
+	if (hold == NULL)
+		return;
+
+	if (hold->group_id != NULL) {
+		if (g_strcmp0(hold->group_id, group_id) == 0)
+			return;
+
+		if (self->best_of_budget_by_group != NULL)
+			g_hash_table_remove(self->best_of_budget_by_group,
+			                    hold->group_id);
+
+		g_clear_pointer(&hold->group_id, g_free);
+	}
+
+	best_of_holds_ensure(self);
+	hold->group_id = g_strdup(group_id);
+	g_hash_table_insert(self->best_of_budget_by_group, g_strdup(group_id),
+	                    hold);
+}
+
+void
+clawt_daemon_project_best_of_drop(
+	ClawtDaemon *self,
+	const gchar *token
+){
+	BestOfBudgetHold *hold;
+
+	if (self == NULL || token == NULL ||
+	    self->best_of_budget_holds == NULL)
+		return;
+
+	hold = g_hash_table_lookup(self->best_of_budget_holds, token);
+
+	if (hold == NULL)
+		return;
+
+	best_of_hold_drop(self, hold);
+}
+
+void
+clawt_daemon_project_best_of_release_candidate(
+	ClawtDaemon *self,
+	const gchar *group_id,
+	const gchar *candidate_id
+){
+	BestOfBudgetHold *hold;
+
+	if (self == NULL || group_id == NULL || candidate_id == NULL ||
+	    self->best_of_budget_by_group == NULL)
+		return;
+
+	hold = g_hash_table_lookup(self->best_of_budget_by_group, group_id);
+
+	if (hold == NULL)
+		return;
+
+	if (g_hash_table_contains(hold->released, candidate_id))
+		return;
+
+	g_hash_table_add(hold->released, g_strdup(candidate_id));
+
+	if (hold->slots_left <= 1) {
+		hold->remaining_micros = 0;
+		hold->slots_left = 0;
+	} else {
+		hold->remaining_micros -= hold->slot_micros;
+
+		if (hold->remaining_micros < 0)
+			hold->remaining_micros = 0;
+
+		hold->slots_left--;
+	}
+
+	if (hold->remaining_micros <= 0 || hold->slots_left <= 0)
+		best_of_hold_drop(self, hold);
+}
+
+void
+clawt_daemon_project_best_of_release_group(
+	ClawtDaemon *self,
+	const gchar *group_id
+){
+	BestOfBudgetHold *hold;
+
+	if (self == NULL || group_id == NULL ||
+	    self->best_of_budget_by_group == NULL)
+		return;
+
+	hold = g_hash_table_lookup(self->best_of_budget_by_group, group_id);
+
+	if (hold == NULL)
+		return;
+
+	best_of_hold_drop(self, hold);
 }
 
 /* ── IPC ─────────────────────────────────────────────────────────── */

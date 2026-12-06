@@ -6384,6 +6384,9 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->task_store);
     g_clear_pointer(&self->project_spend, g_hash_table_unref);
     g_clear_pointer(&self->project_warned, g_hash_table_unref);
+    /* by_group does not own the holds.  Free it first. */
+    g_clear_pointer(&self->best_of_budget_by_group, g_hash_table_unref);
+    g_clear_pointer(&self->best_of_budget_holds, g_hash_table_unref);
     g_clear_object(&self->rooms);
     g_clear_object(&self->agents);
     clawt_daemon_egress_release(self);
