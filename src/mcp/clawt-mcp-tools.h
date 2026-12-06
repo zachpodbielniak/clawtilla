@@ -1271,6 +1271,41 @@ void clawt_mcp_tools_set_review_func(ClawtMcpTools      *self,
                                      gpointer            user_data);
 
 /**
+ * ClawtMcpRankFunc:
+ * @who: the reviewer, or "user" for the operator
+ * @group_id: the best-of group
+ * @pick: a candidate id, "accept" or "reject"
+ * @ranking: (nullable): candidate ids, best first
+ * @reasons: (nullable): why, as text or a JSON object
+ * @merge_suggestion: (nullable): what to keep from the others
+ * @user_data: what the setter was given
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The one verdict for a best-of, whichever door it came through.
+ *
+ * Returns: (transfer full) (nullable): what to tell @who, or %NULL
+ *   with @error set when refused
+ */
+typedef gchar *(*ClawtMcpRankFunc)(const gchar  *who,
+                                   const gchar  *group_id,
+                                   const gchar  *pick,
+                                   const gchar  *ranking,
+                                   const gchar  *reasons,
+                                   const gchar  *merge_suggestion,
+                                   gpointer      user_data,
+                                   GError      **error);
+
+/**
+ * clawt_mcp_tools_set_rank_func:
+ * @self: a #ClawtMcpTools
+ * @func: (nullable) (scope notified): what clawtilla_rank_candidates calls
+ * @user_data: passed to @func
+ */
+void clawt_mcp_tools_set_rank_func(ClawtMcpTools    *self,
+                                   ClawtMcpRankFunc  func,
+                                   gpointer          user_data);
+
+/**
  * clawt_mcp_tools_deliver_held:
  * @self: a #ClawtMcpTools
  * @from_agent: who delegated it

@@ -11,7 +11,10 @@
  * agents, each of which asks two more, is three hops deep and can talk
  * all night.  `orchestration.tree_message_budget` counts the requests a
  * task tree sends -- one per call, however many teammates it reaches --
- * and renews whenever any task in the tree settles.
+ * and renews when a task in the tree settles.  A best-of candidate
+ * finishing does not: that is one attempt, and renewing on it gave a
+ * best-of about as many budgets as attempts.  The group's own finish
+ * renews once.
  *
  * The counting is the loop guard's (clawt-loop-guard.c), because that is
  * the one function every message passes through.  What it cannot know is
@@ -97,6 +100,12 @@ clawt_daemon_tree_charge(
 	 * root_of(), so a task's figure is what its whole subtree cost and
 	 * orchestration.task_budget_usd bounds a fan-out in money, not only
 	 * one assignee's turns.
+	 *
+	 * A best-of candidate is not an exception.  Its own id still holds
+	 * what that attempt spent, and the same dollars are booked on the
+	 * group and on the root, so N attempts cannot each spend a full
+	 * task budget.  Siblings are not on this walk: only parents are.
+	 * The message budget walks the tree the same way.
 	 */
 	task = self->tasks != NULL ? clawt_task_manager_get(self->tasks, task_id) : NULL;
 
@@ -279,6 +288,15 @@ clawt_daemon_tree_settled(
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
 	if (task == NULL || self->guard == NULL)
+		return;
+
+	/*
+	 * A candidate finishing is one attempt, not the tree.  Renewing
+	 * here gave a best-of about as many budgets as it had attempts,
+	 * and a retry of a failed candidate renewed again.  The group's
+	 * own finish is the settlement that starts the count again.
+	 */
+	if (clawt_task_is_best_of_candidate(task))
 		return;
 
 	/*

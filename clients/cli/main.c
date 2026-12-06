@@ -170,6 +170,8 @@ static const gchar *usage_tail =
     "  clawtilla task review task-01m0k6 changes \"add a test\"\n"
     "  clawtilla task create --agent builder --repo . \"fix the build\"\n"
     "  clawtilla task diff task-01m0k6                    # what it changed\n"
+    "  clawtilla task candidates task-01m0k7             # one brief, N attempts\n"
+    "  clawtilla task pick task-01m0k7 task-01m0k8       # choose, or accept, or reject\n"
     "  clawtilla task venture-retry task-01m0k6           # send it to VENTURE again\n"
     "  clawtilla task incidents            # broken runs, and who was told\n"
     "  clawtilla task retry task-01m0k5    # send a failed run round again\n"
@@ -7861,6 +7863,61 @@ cmd_activity(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+/* The best-of group on a task.show reply, when this task is one. */
+static void
+print_best_of(JsonObject *root)
+{
+    JsonObject *group;
+    JsonArray *candidates;
+    JsonArray *ranking;
+    guint i;
+
+    if (root == NULL || !json_object_has_member(root, "group"))
+        return;
+
+    group = json_object_get_object_member(root, "group");
+    candidates = json_object_has_member(group, "candidates")
+        ? json_object_get_array_member(group, "candidates") : NULL;
+    ranking = json_object_has_member(group, "ranking")
+        ? json_object_get_array_member(group, "ranking") : NULL;
+
+    g_print("best-of candidates: %s  auto_pick=%s  spend=$%.2f  pick=%s\n",
+            member_or(group, "state", "?"),
+            json_object_get_boolean_member_with_default(group, "auto_pick",
+                                                        FALSE)
+                ? "yes" : "no",
+            json_object_get_double_member_with_default(group, "spend_usd", 0),
+            member_or(group, "pick", ""));
+
+    if (ranking != NULL && json_array_get_length(ranking) > 0) {
+        g_print("ranking:  ");
+
+        for (i = 0; i < json_array_get_length(ranking); i++)
+            g_print("%s%s", i > 0 ? ", " : "",
+                    json_array_get_string_element(ranking, i));
+
+        g_print("\n");
+    }
+
+    if (*member_or(group, "merge_suggestion", "") != '\0')
+        g_print("merge:    %s\n", member_or(group, "merge_suggestion", ""));
+
+    for (i = 0; candidates != NULL && i < json_array_get_length(candidates);
+         i++) {
+        JsonObject *cand = json_array_get_object_element(candidates, i);
+
+        g_print("  %" G_GINT64_FORMAT "  %s  %s  %s  %s  $%.2f  %s\n",
+                json_object_get_int_member_with_default(cand, "index", 0),
+                member_or(cand, "id", "?"),
+                member_or(cand, "assignee", "?"),
+                member_or(cand, "model", ""),
+                member_or(cand, "state", "?"),
+                json_object_get_double_member_with_default(cand, "spend_usd",
+                                                           0),
+                member_or(cand, "diffstat", ""));
+    }
+}
+
 static gint
 cmd_task(int argc, char *argv[])
 {
@@ -8161,6 +8218,8 @@ cmd_task(int argc, char *argv[])
                                 ? "  (clawtilla task venture-retry)" : "");
             }
         }
+
+        print_best_of(json_node_get_object(reply));
 
         /* What was said about it, oldest first. */
         {
@@ -8570,6 +8629,59 @@ cmd_task(int argc, char *argv[])
                         incident, "queued", FALSE) ? " (waiting)" : "");
         }
 
+        return EXIT_SUCCESS;
+    }
+
+    /*
+     * One brief run N times. task.show carries the group; this prints
+     * only that, for the group id or for any one of its attempts.
+     */
+    if (g_strcmp0(verb, "candidates") == 0) {
+        g_autoptr(JsonBuilder) builder = NULL;
+
+        if (argc < 4) {
+            g_printerr("Usage: clawtilla task candidates <group-id>\n");
+            return EXIT_FAILURE;
+        }
+
+        builder = json_builder_new();
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "task");
+        json_builder_add_string_value(builder, argv[3]);
+        json_builder_end_object(builder);
+        reply = call(client, "task.show", json_builder_get_root(builder));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        if (!json_object_has_member(json_node_get_object(reply), "group")) {
+            g_printerr("%s is not a best-of group or one of its attempts.\n",
+                       argv[3]);
+            return EXIT_FAILURE;
+        }
+
+        print_best_of(json_node_get_object(reply));
+        return EXIT_SUCCESS;
+    }
+
+    /* The operator's pick. <candidate> is an attempt id, accept, or reject. */
+    if (g_strcmp0(verb, "pick") == 0) {
+        JsonObject *root;
+
+        if (argc < 5) {
+            g_printerr("Usage: clawtilla task pick <group-id> "
+                       "<candidate-id|accept|reject>\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "task.rank",
+                     build_payload("task", argv[3], "pick", argv[4], NULL));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        root = json_node_get_object(reply);
+        g_print("%s\n", member_or(root, "said", "Done."));
         return EXIT_SUCCESS;
     }
 

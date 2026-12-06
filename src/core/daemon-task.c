@@ -798,10 +798,15 @@ clawt_daemon_handle_task(
             }
         }
 
+        clawt_daemon_best_of_add_group(self, builder, task);
+
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
+
+    if (g_strcmp0(kind, "task.rank") == 0)
+        return clawt_daemon_best_of_rank_frame(self, request, payload);
 
     /*
      * The operator's own tasks.  "user" throughout, because the clients
@@ -1984,6 +1989,8 @@ clawt_daemon_tasks_stop(
 		g_source_destroy(self->task_prune);
 		g_clear_pointer(&self->task_prune, g_source_unref);
 	}
+
+	clawt_daemon_best_of_stop(self);
 }
 
 /* ── Blockers ────────────────────────────────────────────────────── */
@@ -2185,7 +2192,7 @@ clawt_daemon_tasks_blocker_settled(
 
 	dependents = clawt_task_manager_dependents(self->tasks,
 	                                           clawt_task_get_id(task));
-	completed = clawt_task_get_state(task) == CLAWT_TASK_COMPLETED;
+	completed = clawt_task_state_is_success(clawt_task_get_state(task));
 
 	for (i = 0; i < dependents->len; i++) {
 		const gchar *id = g_ptr_array_index(dependents, i);

@@ -829,11 +829,42 @@ static const ClawtSchemaEntry schema[] = {
   "above it, so a task's figure is what its whole subtree cost.  A\n"
   "message on any task is refused once that task, or the root of its\n"
   "tree, has spent the cap -- one budget for a whole fan-out, not one\n"
-  "per subtask (per subtask until 0.65.2).  So the default bounds\n"
-  "everything a chief's assignment grows into; raise it for fleets that\n"
-  "do large delegated work.  orchestration.tree_message_budget bounds the\n"
-  "same tree in messages, a project's monthly_budget_usd its month.\n"
-  "0 disables the cap.", "0.1.0" },
+  "per subtask (per subtask until 0.65.2).  A best-of candidate is\n"
+  "capped on its own id and its dollars also climb to the group and the\n"
+  "root, so N attempts share one tree budget rather than N of them.\n"
+  "The message budget stays shared across the tree.  So the default\n"
+  "bounds everything a chief's assignment grows into; raise it for\n"
+  "fleets that do large delegated work.\n"
+  "orchestration.tree_message_budget bounds the same tree in messages, a\n"
+  "project's monthly_budget_usd its month.  0 disables the cap.", "0.1.0" },
+
+{ "orchestration.best_of_max", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "4", NULL,
+  "How many candidates one best-of delegation may open.  A call that\n"
+  "asks for more is refused by name, and nothing is created.", "0.82.0" },
+
+{ "orchestration.best_of_auto_pick", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Whether a best-of reviewer's pick stands on its own.  Off, the\n"
+  "operator confirms it on a decision card.  A call's auto_pick argument\n"
+  "wins over this when the call sets one.  Refused when the only\n"
+  "reviewer left is the delegator: they would be ranking their own\n"
+  "fan-out.", "0.82.0" },
+
+{ "orchestration.best_of_deadline_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "0", NULL,
+  "How long a best-of group waits for every candidate before the ones\n"
+  "still going are cancelled and the ranking begins.  0 waits with no\n"
+  "deadline.  A call's deadline_seconds argument wins over this when the\n"
+  "call sets one.", "0.82.0" },
+
+{ "orchestration.best_of_rank_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "600", NULL,
+  "How long a best-of group waits, after every candidate has finished,\n"
+  "for the reviewer to call clawtilla_rank_candidates.  When it passes,\n"
+  "or the consult cannot be sent, the operator's card is posted and the\n"
+  "group goes to awaiting-pick.  Values below 1 are read as 600.",
+  "0.82.0" },
 
 { "orchestration.idle_hours", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "72", NULL,
@@ -912,8 +943,10 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Answers are not counted and never refused, and neither is the\n"
   "follow-up turn a delegator is owed when its work settles. The count\n"
-  "starts again whenever any task in the tree settles, because a\n"
-  "settlement is progress and chatter is not.\n"
+  "starts again when a task in the tree settles, because a settlement\n"
+  "is progress and chatter is not. A best-of candidate finishing does\n"
+  "not: that is one attempt, and renewing on it gave a best-of about as\n"
+  "many budgets as attempts. The group's own finish renews once.\n"
   "\n"
   "At the limit the messaging tools are withheld from that tree's turns,\n"
   "exactly as max_hops withholds them, and one alert names the tree.", "0.20.0" },
@@ -926,7 +959,8 @@ static const ClawtSchemaEntry schema[] = {
   "Every other limit here can be started again by the agents\n"
   "themselves. The hop count begins at zero on a notice of the daemon's\n"
   "(a task settling, a wait ending), and the tree budget renews when a\n"
-  "task settles -- so two agents trading one job at a time, or asking\n"
+  "task settles (a best-of when its group finishes, not when one\n"
+  "attempt does) -- so two agents trading one job at a time, or asking\n"
   "each other something after every notice, could do it for as long as\n"
   "both were willing and nothing was ever refused. This is the count\n"
   "nothing an agent does renews.\n"

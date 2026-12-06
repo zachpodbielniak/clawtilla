@@ -348,8 +348,12 @@ clawt_board_classify(const ClawtBoardFacts *facts,
         return CLAWT_BOARD_HIDDEN;
 
     case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_CHOSEN:
         return clawt_task_get_finished_at(task) >= facts->done_since
             ? CLAWT_BOARD_DONE : CLAWT_BOARD_HIDDEN;
+
+    case CLAWT_TASK_NOT_CHOSEN:
+        return CLAWT_BOARD_HIDDEN;
 
     case CLAWT_TASK_FAILED:
     case CLAWT_TASK_STALLED:
@@ -365,6 +369,8 @@ clawt_board_classify(const ClawtBoardFacts *facts,
     case CLAWT_TASK_RUNNING:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
         break;
     }
 
@@ -422,8 +428,9 @@ clawt_board_classify(const ClawtBoardFacts *facts,
     if (state == CLAWT_TASK_PENDING || state == CLAWT_TASK_BLOCKED)
         return CLAWT_BOARD_BACKLOG;
 
-    /* 5. Its own result, waiting for its reviewer. */
-    if (state == CLAWT_TASK_REVIEW)
+    /* 5. Its own result, waiting for its reviewer or a best-of pick. */
+    if (state == CLAWT_TASK_REVIEW || state == CLAWT_TASK_RANKING ||
+        state == CLAWT_TASK_AWAITING_PICK)
         return CLAWT_BOARD_REVIEW;
 
     /* 6. Running, and its assignee said where it is. */
@@ -1526,9 +1533,13 @@ add_lanes(JsonBuilder *builder, const Build *b, GPtrArray *cards)
                 running++;
                 break;
             case CLAWT_TASK_REVIEW:
+            case CLAWT_TASK_RANKING:
+            case CLAWT_TASK_AWAITING_PICK:
                 review++;
                 break;
             case CLAWT_TASK_COMPLETED:
+            case CLAWT_TASK_CHOSEN:
+            case CLAWT_TASK_NOT_CHOSEN:
             case CLAWT_TASK_FAILED:
             case CLAWT_TASK_CANCELLED:
             case CLAWT_TASK_STALLED:

@@ -134,6 +134,66 @@ gchar *clawt_task_checkout_diff_finish(GAsyncResult   *result,
                                        GError        **error);
 
 /**
+ * clawt_task_checkout_diff_finish_full:
+ * @result: the #GAsyncResult
+ * @out_truncated: (out) (optional): whether the diff was cut at max_bytes
+ * @out_untracked: (out) (transfer full) (optional) (array zero-terminated=1):
+ *   new files git does not track yet
+ * @out_diffstat: (out) (transfer full) (optional): `git diff --stat`
+ * @out_full: (out) (transfer full) (optional): the diff past the message
+ *   cap, up to 64 MiB, or %NULL when nothing was cut
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_task_checkout_diff_finish() plus the stat and the held copy.
+ * The worker stops reading and kills git once 64 MiB has been read.
+ *
+ * Returns: (transfer full) (nullable): the diff, possibly empty
+ * Since: 0.82.0
+ */
+gchar *clawt_task_checkout_diff_finish_full(GAsyncResult   *result,
+                                            gboolean       *out_truncated,
+                                            gchar        ***out_untracked,
+                                            gchar         **out_diffstat,
+                                            gchar         **out_full,
+                                            GError        **error);
+
+/**
+ * clawt_task_checkout_diffstat_sync:
+ * @destination: the checkout
+ * @base: the commit it started from
+ * @error: (out) (optional): return location for a #GError
+ *
+ * `git diff --stat <base>` on the calling thread, with the names of
+ * untracked files appended.  Callers that are already off the main loop.
+ * A best-of ranking uses the async job and a cache instead.
+ *
+ * Returns: (transfer full) (nullable): the stat, or %NULL on failure
+ */
+gchar *clawt_task_checkout_diffstat_sync(const gchar  *destination,
+                                         const gchar  *base,
+                                         GError      **error);
+
+/**
+ * clawt_task_checkout_diff_sync:
+ * @destination: the checkout
+ * @base: the commit it started from
+ * @max_bytes: how much diff to return at most; cut on a newline
+ * @out_truncated: (out) (optional): whether the diff was cut
+ * @error: (out) (optional): return location for a #GError
+ *
+ * `git diff <base>` on the calling thread.  Reading stops and git is
+ * killed once 64 MiB has been read; the returned text is cut at
+ * @max_bytes and then the names of untracked files are appended.
+ *
+ * Returns: (transfer full) (nullable): the diff, or %NULL on failure
+ */
+gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
+                                     const gchar  *base,
+                                     gsize         max_bytes,
+                                     gboolean     *out_truncated,
+                                     GError      **error);
+
+/**
  * clawt_task_checkout_is_dirty:
  * @destination: the checkout
  *

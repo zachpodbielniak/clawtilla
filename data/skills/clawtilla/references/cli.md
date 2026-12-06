@@ -156,6 +156,8 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task link <task> <waits-for>` / `unlink <task> <waits-for>` | dependencies |
 | `clawtilla task review <task> accept` / `review <task> changes "<what>"` | verdict |
 | `clawtilla task diff <task>` | what its checkout changed |
+| `clawtilla task candidates <group>` | the best-of group on `task.show`: attempts, state, model, spend, diffstat |
+| `clawtilla task pick <group> <candidate\|accept\|reject>` | operator verdict (`task.rank`) |
 | `clawtilla task checkout-remove <task> [--force]` | remove its checkout (keeps the branch) |
 | `clawtilla task venture-retry <task>` | resend to VENTURE |
 | `clawtilla task cancel <task>` | cancel it and what it spawned |

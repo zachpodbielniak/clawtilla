@@ -1815,6 +1815,8 @@ on_task_changed(
 
 	case CLAWT_TASK_COMPLETED:
 	case CLAWT_TASK_CANCELLED:
+	case CLAWT_TASK_CHOSEN:
+	case CLAWT_TASK_NOT_CHOSEN:
 		resolve_for_task(self, task, (ClawtTaskState)state);
 		break;
 
@@ -1823,6 +1825,8 @@ on_task_changed(
 	case CLAWT_TASK_UNASSIGNED:
 	case CLAWT_TASK_BLOCKED:
 	case CLAWT_TASK_REVIEW:
+	case CLAWT_TASK_RANKING:
+	case CLAWT_TASK_AWAITING_PICK:
 		break;
 	}
 }

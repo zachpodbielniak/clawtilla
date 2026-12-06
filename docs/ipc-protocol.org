@@ -1237,6 +1237,8 @@ With the VENTURE mirror on (since 0.44.0), ~task.show~ also answers ~venture~ on
 
 ~task.review~ (since 0.38.0) takes ~task~, ~verdict~ (~accept~ or ~changes~) and ~notes~ (required for ~changes~): the operator's verdict on a task in ~review~, whoever its reviewer is.  It answers ~said~ (what happened, in a sentence) and ~task~.  A task not in review is =INVALID_ARGUMENT=.  A task object carries ~reviewer~ and ~review_round~ when it has a reviewer.
 
+~task.rank~ (since 0.82.0) is the operator's pick on a best-of group.  It takes ~task~ (the group id) and ~pick~ (~accept~, ~reject~, or a candidate id), and optionally ~ranking~ (comma-separated candidate ids), ~reasons~ and ~merge_suggestion~.  It answers ~said~ and ~task~, the same shape as ~task.review~.  There is no ~task.get~: ~task.show~ grows a sibling ~group~ object when the task is a best-of group or one of its candidates.  ~group~ carries ~best_of~, ~state~, ~auto_pick~, ~ranking~ (an array), ~pick~, ~reasons~ (only when the stored text is a JSON object), ~merge_suggestion~, ~spend_usd~ (the group's own guard figure, the same sum as the attempts) and ~candidates~ (each ~id~, ~index~, ~assignee~, ~model~, ~state~, ~spend_usd~, ~result_inferred~, ~diffstat~, ~branch~).  ~accept~ without a recommended pick, a pick that is not a completed candidate, and a group that is not ~ranking~ or ~awaiting-pick~ are =INVALID_ARGUMENT=; the group stays where it was, and a bad answer on the =best-of-<group>= card posts that card again.  An unknown group is =NOT_FOUND=.  A cancelled group says it was cancelled; a group that already failed for another reason says so.  The same verdict is what ~clawtilla_rank_candidates~, ~clawtilla task pick~ and the card call.  A reviewer who does not answer within =orchestration.best_of_rank_seconds= (default 600) is handed that card.  The card stays reversible for a day, and its default then settles the group.
+
 ~task.link~ and ~task.unlink~ (since 0.37.0) take ~task~ and ~after~ (one task id).  Linking holds a task on the backlog or adds to what a held task waits for; any other state is =INVALID_ARGUMENT=, as are a self-link and a link that would close a cycle.  Unlinking the last blocker releases the task.  Both answer ~task~.  A task object carries ~after~ and ~waiting_on~ (arrays of task ids) when it waits for anything.
 
 ~task.comment~ (since 0.36.0) takes ~task~ and ~text~ and adds an operator comment to the task's thread.  It answers ~note~ (the note's id) and ~delivered~ (a JSON boolean: whether the assignee was sent it -- true only for a ~pending~ or ~running~ task).  It publishes ~task.noted~ (subject the task id, details ~author~ and ~agent~), not ~task.changed~.
@@ -1541,7 +1543,8 @@ detail ~state~), which is ephemeral like ~turn.step~.  Re-read without
 
 ~task.tree_budget~ (since 0.18.0) is published once when a task tree
 uses =orchestration.tree_message_budget=, and not again until a task in
-it settles.  Subject the root task's id; details ~tree~ (what to call
+it settles.  A best-of attempt settling does not renew the tree; the
+group's finish does.  Subject the root task's id; details ~tree~ (what to call
 it: the root's brief, its id and its assignee), ~count~ and ~limit~
 (integers), ~agent~ (the root's assignee, for a pod's scope) and
 ~message~, the sentence ~clawt_loop_guard_tree_alert_text()~ writes.

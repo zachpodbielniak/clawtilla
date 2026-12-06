@@ -745,6 +745,278 @@ dated_line(const gchar *title, gint64 at, const gchar *body)
     return box;
 }
 
+typedef struct {
+    gchar *other_id;
+    gchar *first_text;
+    gboolean handed_on;
+} BestOfPair;
+
+static void
+best_of_pair_free(gpointer data)
+{
+    BestOfPair *pair = data;
+
+    if (pair == NULL)
+        return;
+
+    g_free(pair->other_id);
+    g_free(pair->first_text);
+    g_free(pair);
+}
+
+/* The first request's destroy.  Once the callback has handed the pair
+ * to the second request, that request's destroy is the one that frees. */
+static void
+best_of_pair_free_unless_handed(gpointer data)
+{
+    BestOfPair *pair = data;
+
+    if (pair == NULL || pair->handed_on)
+        return;
+
+    best_of_pair_free(pair);
+}
+
+static gchar *
+best_of_diff_body(JsonNode *reply)
+{
+    g_autoptr(GString) text = g_string_new(NULL);
+    JsonObject *object;
+    JsonArray *untracked;
+    guint i;
+
+    if (reply == NULL)
+        return g_strdup("No diff.\n");
+
+    object = json_node_get_object(reply);
+    g_string_append(text, clawt_ipc_payload_string(object, "diff") != NULL
+                              ? clawt_ipc_payload_string(object, "diff") : "");
+    untracked = json_object_has_member(object, "untracked")
+        ? json_object_get_array_member(object, "untracked") : NULL;
+
+    for (i = 0; untracked != NULL && i < json_array_get_length(untracked); i++)
+        g_string_append_printf(text, "new, not yet added: %s\n",
+                               json_array_get_string_element(untracked, i));
+
+    if (text->len == 0)
+        g_string_append(text, "No changes yet.\n");
+
+    if (json_object_get_boolean_member_with_default(object, "truncated",
+                                                    FALSE))
+        g_string_append(text,
+                        "\n(cut short: read the rest in the checkout)\n");
+
+    return g_string_free(g_steal_pointer(&text), FALSE);
+}
+
+static void
+on_best_of_second(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                  gpointer user_data)
+{
+    BestOfPair *pair = user_data;
+    g_autofree gchar *second = best_of_diff_body(reply);
+    g_autofree gchar *both = NULL;
+
+    (void)error;
+
+    both = g_strdup_printf("----- left -----\n%s\n----- %s -----\n%s",
+                           pair->first_text != NULL ? pair->first_text : "",
+                           pair->other_id != NULL ? pair->other_id : "right",
+                           second != NULL ? second : "");
+    clawt_lrg_show_text(app, "best-of candidates",
+                        "The two attempts, side by side.", both);
+}
+
+static void
+on_best_of_first(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                 gpointer user_data)
+{
+    BestOfPair *pair = user_data;
+
+    (void)error;
+
+    pair->first_text = best_of_diff_body(reply);
+    pair->handed_on = TRUE;
+    clawt_lrg_request(app, "task.diff",
+                      clawt_ipc_payload_new("task", pair->other_id, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_best_of_second, pair,
+                      best_of_pair_free);
+}
+
+static void
+on_best_of_compare(LrgButton *button, gpointer user_data)
+{
+    LrgWidget *left = g_object_get_data(G_OBJECT(button), "left");
+    LrgWidget *right = g_object_get_data(G_OBJECT(button), "right");
+    const gchar *left_id = clawt_lrg_combo_id(left);
+    const gchar *right_id = clawt_lrg_combo_id(right);
+    BestOfPair *pair;
+
+    (void)user_data;
+
+    if (left_id == NULL || right_id == NULL)
+        return;
+
+    pair = g_new0(BestOfPair, 1);
+    pair->other_id = g_strdup(right_id);
+    clawt_lrg_request(tasks.app, "task.diff",
+                      clawt_ipc_payload_new("task", left_id, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_best_of_first, pair,
+                      best_of_pair_free_unless_handed);
+}
+
+static void
+on_best_of_pick(LrgButton *button, gpointer user_data)
+{
+    const gchar *group_id = g_object_get_data(G_OBJECT(button), "group-id");
+    const gchar *pick = g_object_get_data(G_OBJECT(button), "pick");
+
+    (void)user_data;
+
+    clawt_lrg_request(tasks.app, "task.rank",
+                      clawt_ipc_payload_new("task", group_id, "pick", pick,
+                                            NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_task_done,
+                      (gpointer)"Ranked", NULL);
+}
+
+static void
+add_best_of_lrg(LrgWidget *content, JsonObject *root, JsonObject *task,
+                const gchar *page_id)
+{
+    JsonObject *group;
+    JsonArray *cands;
+    g_autofree gchar *group_id = NULL;
+    g_autofree gchar *blurb = NULL;
+    g_autoptr(GPtrArray) ids = NULL;
+    g_autoptr(GPtrArray) labels = NULL;
+    const gchar *stored;
+    guint c;
+
+    if (root == NULL || !json_object_has_member(root, "group") ||
+        task == NULL)
+        return;
+
+    group = json_object_get_object_member(root, "group");
+    cands = json_object_has_member(group, "candidates")
+        ? json_object_get_array_member(group, "candidates") : NULL;
+    group_id = g_strdup(
+        json_object_get_boolean_member_with_default(task, "best_of", FALSE)
+            ? page_id
+            : (clawt_ipc_payload_string(task, "group_id") != NULL
+                   ? clawt_ipc_payload_string(task, "group_id") : page_id));
+    stored = clawt_ipc_payload_string(group, "pick");
+    blurb = g_strdup_printf(
+        "%s. $%.2f across the attempts.%s%s",
+        clawt_ipc_payload_string(group, "state") != NULL
+            ? clawt_ipc_payload_string(group, "state") : "?",
+        json_object_get_double_member_with_default(group, "spend_usd", 0),
+        (stored != NULL && *stored != '\0') ? " Recommended " : "",
+        (stored != NULL) ? stored : "");
+
+    clawt_lrg_take(content, clawt_lrg_label("best-of candidates", "heading"));
+    clawt_lrg_take(content, clawt_lrg_paragraph(blurb, "muted"));
+
+    if (clawt_ipc_payload_string(group, "merge_suggestion") != NULL)
+        clawt_lrg_take(content, clawt_lrg_paragraph(
+            clawt_ipc_payload_string(group, "merge_suggestion"), NULL));
+
+    ids = g_ptr_array_new();
+    labels = g_ptr_array_new_with_free_func(g_free);
+
+    for (c = 0; cands != NULL && c < json_array_get_length(cands); c++) {
+        JsonObject *cand = json_array_get_object_element(cands, c);
+        const gchar *cid = clawt_ipc_payload_string(cand, "id");
+        LrgWidget *row;
+        LrgWidget *choose;
+        g_autofree gchar *line = NULL;
+
+        if (cid == NULL)
+            continue;
+
+        line = g_strdup_printf(
+            "#%" G_GINT64_FORMAT " %s · %s · %s · $%.2f",
+            json_object_get_int_member_with_default(cand, "index", 0),
+            clawt_ipc_payload_string(cand, "assignee") != NULL
+                ? clawt_ipc_payload_string(cand, "assignee") : "?",
+            clawt_ipc_payload_string(cand, "model") != NULL
+                ? clawt_ipc_payload_string(cand, "model") : "",
+            clawt_ipc_payload_string(cand, "state") != NULL
+                ? clawt_ipc_payload_string(cand, "state") : "?",
+            json_object_get_double_member_with_default(cand, "spend_usd", 0));
+        row = clawt_lrg_row(cid, line);
+        choose = task_button("Choose", page_id, G_CALLBACK(on_best_of_pick));
+        g_object_set_data_full(G_OBJECT(choose), "pick", g_strdup(cid),
+                               g_free);
+        g_object_set_data_full(G_OBJECT(choose), "group-id",
+                               g_strdup(group_id), g_free);
+        clawt_lrg_row_add_suffix(row, choose);
+        clawt_lrg_take(content, row);
+
+        if (clawt_ipc_payload_string(cand, "diffstat") != NULL)
+            clawt_lrg_take(content, clawt_lrg_paragraph(
+                clawt_ipc_payload_string(cand, "diffstat"), "caption"));
+
+        g_ptr_array_add(ids, (gpointer)cid);
+        g_ptr_array_add(labels, g_strdup(line));
+    }
+
+    g_ptr_array_add(ids, NULL);
+    g_ptr_array_add(labels, NULL);
+
+    if (ids->len > 2) {
+        LrgWidget *line = clawt_lrg_hbox(8.0f);
+        LrgWidget *left = clawt_lrg_combo(
+            (const gchar *const *)ids->pdata,
+            (const gchar *const *)labels->pdata, NULL);
+        const gchar *second = (cands != NULL &&
+                               json_array_get_length(cands) > 1)
+            ? clawt_ipc_payload_string(
+                  json_array_get_object_element(cands, 1), "id")
+            : NULL;
+        LrgWidget *right = clawt_lrg_combo(
+            (const gchar *const *)ids->pdata,
+            (const gchar *const *)labels->pdata, second);
+        LrgWidget *compare = task_button("Compare", page_id,
+                                         G_CALLBACK(on_best_of_compare));
+
+        g_object_set_data(G_OBJECT(compare), "left", left);
+        g_object_set_data(G_OBJECT(compare), "right", right);
+        clawt_lrg_take(line, left);
+        clawt_lrg_take(line, right);
+        clawt_lrg_take(line, compare);
+        clawt_lrg_take(content, line);
+    }
+
+    {
+        LrgWidget *picks = clawt_lrg_hbox(8.0f);
+
+        if (stored != NULL && *stored != '\0') {
+            LrgWidget *accept = task_button("Accept the pick", page_id,
+                                            G_CALLBACK(on_best_of_pick));
+
+            g_object_set_data_full(G_OBJECT(accept), "pick",
+                                   g_strdup("accept"), g_free);
+            g_object_set_data_full(G_OBJECT(accept), "group-id",
+                                   g_strdup(group_id), g_free);
+            clawt_lrg_take(picks, accept);
+        }
+
+        {
+            LrgWidget *reject = task_button("Reject all", page_id,
+                                            G_CALLBACK(on_best_of_pick));
+
+            g_object_set_data_full(G_OBJECT(reject), "pick",
+                                   g_strdup("reject"), g_free);
+            g_object_set_data_full(G_OBJECT(reject), "group-id",
+                                   g_strdup(group_id), g_free);
+            clawt_lrg_take(picks, reject);
+        }
+
+        clawt_lrg_take(content, picks);
+    }
+}
+
 /*
  * Everything known about one task -- what was asked, its thread, its
  * history -- and a box to comment in, the dialog's primary action.
@@ -781,6 +1053,8 @@ on_task_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         clawt_lrg_take(content, dated_line(
             "Result", clawt_ipc_payload_int(task, "finished_at", 0),
             clawt_ipc_payload_string(task, "result")));
+
+    add_best_of_lrg(content, root, task, form->task_id);
 
     clawt_lrg_take(content, clawt_lrg_label("Thread", "heading"));
     rows = json_object_has_member(root, "notes")

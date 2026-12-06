@@ -1147,6 +1147,11 @@ clawt_task_state_get_type(void)
             { CLAWT_TASK_UNASSIGNED, "CLAWT_TASK_UNASSIGNED", "unassigned" },
             { CLAWT_TASK_BLOCKED, "CLAWT_TASK_BLOCKED", "blocked" },
             { CLAWT_TASK_REVIEW, "CLAWT_TASK_REVIEW", "review" },
+            { CLAWT_TASK_RANKING, "CLAWT_TASK_RANKING", "ranking" },
+            { CLAWT_TASK_AWAITING_PICK, "CLAWT_TASK_AWAITING_PICK",
+              "awaiting-pick" },
+            { CLAWT_TASK_CHOSEN, "CLAWT_TASK_CHOSEN", "chosen" },
+            { CLAWT_TASK_NOT_CHOSEN, "CLAWT_TASK_NOT_CHOSEN", "not-chosen" },
             { 0, NULL, NULL }
         };
         GType g_define_type_id = g_enum_register_static("ClawtTaskState", values);

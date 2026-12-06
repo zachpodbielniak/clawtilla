@@ -144,6 +144,27 @@ struct _ClawtTask {
     gboolean holds_completion;
 
     /*
+     * Best-of delegation.  A group has best_of set and candidate_index
+     * -1.  A candidate has candidate_index >= 0 and group_id naming the
+     * group.  -1, not 0: g_new0 would make 0, and 0 is a real index.
+     * The rank fields live on the group.  Omitted from the store when
+     * unset, so a task saved before best-of existed reads as neither.
+     */
+    gchar   *group_id;
+    gint     candidate_index;
+    gboolean best_of;
+    gint     best_of_count;
+    gboolean auto_pick;
+    gint64   deadline_at;
+    gint     deadline_seconds;
+    gchar   *rank_order;
+    gchar   *rank_pick;
+    gchar   *rank_reasons;
+    gchar   *rank_merge;
+    gchar   *pinned_base;
+    gboolean rank_sent;
+
+    /*
      * When the hold was armed, in g_get_real_time() microseconds, so that
      * work the turn did *after* the note can be told from work before it:
      * see clawt_task_release_completion_hold().  Memory only, like the
@@ -188,6 +209,7 @@ clawt_task_new(const gchar *origin_agent,
     self->assignee = g_strdup(assignee);
     self->prompt = g_strdup(prompt);
     self->state = CLAWT_TASK_PENDING;
+    self->candidate_index = -1;
     self->created_at = g_get_real_time() / G_USEC_PER_SEC;
     self->state_at = self->created_at;
     self->phases = g_array_new(FALSE, TRUE, sizeof(PhaseMark));
@@ -292,6 +314,19 @@ clawt_task_copy(ClawtTask *self)
     copy->holds_completion = self->holds_completion;
     copy->hold_armed_at = self->hold_armed_at;
     copy->result_inferred = self->result_inferred;
+    copy->group_id = g_strdup(self->group_id);
+    copy->candidate_index = self->candidate_index;
+    copy->best_of = self->best_of;
+    copy->best_of_count = self->best_of_count;
+    copy->auto_pick = self->auto_pick;
+    copy->deadline_at = self->deadline_at;
+    copy->deadline_seconds = self->deadline_seconds;
+    copy->rank_order = g_strdup(self->rank_order);
+    copy->rank_pick = g_strdup(self->rank_pick);
+    copy->rank_reasons = g_strdup(self->rank_reasons);
+    copy->rank_merge = g_strdup(self->rank_merge);
+    copy->pinned_base = g_strdup(self->pinned_base);
+    copy->rank_sent = self->rank_sent;
     copy->state = self->state;
     copy->depth = self->depth;
     copy->created_at = self->created_at;
@@ -337,6 +372,12 @@ clawt_task_free(ClawtTask *self)
     g_free(self->question);
     g_free(self->cancelled_by);
     g_free(self->retried_by);
+    g_free(self->group_id);
+    g_free(self->rank_order);
+    g_free(self->rank_pick);
+    g_free(self->rank_reasons);
+    g_free(self->rank_merge);
+    g_free(self->pinned_base);
     g_clear_pointer(&self->phases, g_array_unref);
     g_clear_pointer(&self->owners, g_ptr_array_unref);
     g_free(self);
@@ -368,6 +409,12 @@ GETTER(waiting_on, waiting_on)
 GETTER(question, question)
 GETTER(cancelled_by, cancelled_by)
 GETTER(retried_by, retried_by)
+GETTER(group_id, group_id)
+GETTER(rank_order, rank_order)
+GETTER(rank_pick, rank_pick)
+GETTER(rank_reasons, rank_reasons)
+GETTER(rank_merge, rank_merge)
+GETTER(pinned_base, pinned_base)
 
 #undef GETTER
 
@@ -937,14 +984,20 @@ clawt_task_state_tone(ClawtTaskState state)
 
     case CLAWT_TASK_RUNNING:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_NOT_CHOSEN:
         return "info";
 
     case CLAWT_TASK_BLOCKED:
+    case CLAWT_TASK_AWAITING_PICK:
         return "warn";
 
     case CLAWT_TASK_PENDING:
     case CLAWT_TASK_UNASSIGNED:
         return "neutral";
+
+    case CLAWT_TASK_CHOSEN:
+        return "good";
     }
 
     /*
@@ -1022,6 +1075,10 @@ clawt_task_state_is_retryable(ClawtTaskState state)
     case CLAWT_TASK_UNASSIGNED:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
         return FALSE;
     }
 
@@ -1037,6 +1094,8 @@ clawt_task_state_is_finished(ClawtTaskState state)
     case CLAWT_TASK_FAILED:
     case CLAWT_TASK_CANCELLED:
     case CLAWT_TASK_STALLED:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
         return TRUE;
 
     case CLAWT_TASK_PENDING:
@@ -1044,10 +1103,38 @@ clawt_task_state_is_finished(ClawtTaskState state)
     case CLAWT_TASK_UNASSIGNED:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
         return FALSE;
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_task_state_is_success(ClawtTaskState state)
+{
+    /* Every state named, no default: -Wswitch catches the next one. */
+    switch (state) {
+    case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_CHOSEN:
+        return TRUE;
+
+    case CLAWT_TASK_FAILED:
+    case CLAWT_TASK_CANCELLED:
+    case CLAWT_TASK_STALLED:
+    case CLAWT_TASK_NOT_CHOSEN:
+    case CLAWT_TASK_PENDING:
+    case CLAWT_TASK_RUNNING:
+    case CLAWT_TASK_UNASSIGNED:
+    case CLAWT_TASK_BLOCKED:
+    case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+        return FALSE;
+    }
+
+    return FALSE;
 }
 
 gboolean
@@ -1072,6 +1159,10 @@ clawt_task_state_is_active(ClawtTaskState state)
     case CLAWT_TASK_UNASSIGNED:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
         return FALSE;
     }
 
@@ -1225,6 +1316,33 @@ clawt_task_to_json(ClawtTask *self)
                                       g_ptr_array_index(self->owners, i));
 
     json_builder_end_array(builder);
+
+    /*
+     * Best-of, only when set.  A task that is neither a group nor a
+     * candidate writes nothing here, so a row from before this existed
+     * round-trips as the same row.
+     */
+    if (self->best_of)
+        add_bool(builder, "best_of", TRUE);
+    if (self->candidate_index >= 0)
+        add_int(builder, "candidate_index", self->candidate_index);
+    add_string(builder, "group_id", self->group_id);
+    if (self->best_of_count > 0)
+        add_int(builder, "best_of_count", self->best_of_count);
+    if (self->auto_pick)
+        add_bool(builder, "auto_pick", TRUE);
+    if (self->deadline_at != 0)
+        add_int(builder, "deadline_at", self->deadline_at);
+    if (self->deadline_seconds > 0)
+        add_int(builder, "deadline_seconds", self->deadline_seconds);
+    add_string(builder, "rank_order", self->rank_order);
+    add_string(builder, "rank_pick", self->rank_pick);
+    add_string(builder, "rank_reasons", self->rank_reasons);
+    add_string(builder, "rank_merge", self->rank_merge);
+    add_string(builder, "pinned_base", self->pinned_base);
+    if (self->rank_sent)
+        add_bool(builder, "rank_sent", TRUE);
+
     json_builder_end_object(builder);
 
     return json_builder_get_root(builder);
@@ -1428,6 +1546,28 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
             g_ptr_array_add(self->owners, g_strdup(owner));
     }
 
+    /*
+     * Absent means "not a candidate".  0 is a real index, so the zero
+     * g_new0 left here is wrong until the member is read, or confirmed
+     * missing.
+     */
+    self->candidate_index = -1;
+    if (json_object_has_member(object, "candidate_index"))
+        self->candidate_index = (gint)int_member(object, "candidate_index");
+    self->group_id = dup_member(object, "group_id");
+    self->best_of = bool_member(object, "best_of");
+    self->best_of_count = (gint)MAX(int_member(object, "best_of_count"), 0);
+    self->auto_pick = bool_member(object, "auto_pick");
+    self->deadline_at = int_member(object, "deadline_at");
+    self->deadline_seconds = (gint)MAX(int_member(object, "deadline_seconds"),
+                                       0);
+    self->rank_order = dup_member(object, "rank_order");
+    self->rank_pick = dup_member(object, "rank_pick");
+    self->rank_reasons = dup_member(object, "rank_reasons");
+    self->rank_merge = dup_member(object, "rank_merge");
+    self->pinned_base = dup_member(object, "pinned_base");
+    self->rank_sent = bool_member(object, "rank_sent");
+
     /* The history's last entry is the assignee, by the type's own rule. */
     if (self->assignee != NULL &&
         (self->owners->len == 0 ||
@@ -1502,6 +1642,165 @@ clawt_task_set_reviewer(ClawtTask *self, const gchar *reviewer)
     g_free(self->reviewer);
     self->reviewer = (reviewer != NULL && *reviewer != '\0')
         ? g_strdup(reviewer) : NULL;
+}
+
+static void
+set_owned_string(gchar **slot, const gchar *value)
+{
+    g_free(*slot);
+    *slot = (value != NULL && *value != '\0') ? g_strdup(value) : NULL;
+}
+
+void
+clawt_task_set_group_id(ClawtTask *self, const gchar *group_id)
+{
+    g_return_if_fail(self != NULL);
+    set_owned_string(&self->group_id, group_id);
+}
+
+gint
+clawt_task_get_candidate_index(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, -1);
+    return self->candidate_index;
+}
+
+void
+clawt_task_set_candidate_index(ClawtTask *self, gint index)
+{
+    g_return_if_fail(self != NULL);
+    self->candidate_index = index;
+}
+
+gboolean
+clawt_task_get_best_of(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    return self->best_of;
+}
+
+void
+clawt_task_set_best_of(ClawtTask *self, gboolean best_of)
+{
+    g_return_if_fail(self != NULL);
+    self->best_of = best_of;
+}
+
+gint
+clawt_task_get_best_of_count(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->best_of_count;
+}
+
+void
+clawt_task_set_best_of_count(ClawtTask *self, gint count)
+{
+    g_return_if_fail(self != NULL);
+    self->best_of_count = count;
+}
+
+gboolean
+clawt_task_get_auto_pick(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    return self->auto_pick;
+}
+
+void
+clawt_task_set_auto_pick(ClawtTask *self, gboolean auto_pick)
+{
+    g_return_if_fail(self != NULL);
+    self->auto_pick = auto_pick;
+}
+
+gint64
+clawt_task_get_deadline_at(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->deadline_at;
+}
+
+void
+clawt_task_set_deadline_at(ClawtTask *self, gint64 deadline_at)
+{
+    g_return_if_fail(self != NULL);
+    self->deadline_at = deadline_at;
+}
+
+gint
+clawt_task_get_deadline_seconds(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->deadline_seconds;
+}
+
+void
+clawt_task_set_deadline_seconds(ClawtTask *self, gint seconds)
+{
+    g_return_if_fail(self != NULL);
+    self->deadline_seconds = seconds;
+}
+
+void
+clawt_task_set_rank_order(ClawtTask *self, const gchar *order)
+{
+    g_return_if_fail(self != NULL);
+    set_owned_string(&self->rank_order, order);
+}
+
+void
+clawt_task_set_rank_pick(ClawtTask *self, const gchar *pick)
+{
+    g_return_if_fail(self != NULL);
+    set_owned_string(&self->rank_pick, pick);
+}
+
+void
+clawt_task_set_rank_reasons(ClawtTask *self, const gchar *reasons)
+{
+    g_return_if_fail(self != NULL);
+    set_owned_string(&self->rank_reasons, reasons);
+}
+
+void
+clawt_task_set_rank_merge(ClawtTask *self, const gchar *merge)
+{
+    g_return_if_fail(self != NULL);
+    set_owned_string(&self->rank_merge, merge);
+}
+
+void
+clawt_task_set_pinned_base(ClawtTask *self, const gchar *base)
+{
+    g_return_if_fail(self != NULL);
+    set_owned_string(&self->pinned_base, base);
+}
+
+gboolean
+clawt_task_get_rank_sent(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    return self->rank_sent;
+}
+
+void
+clawt_task_set_rank_sent(ClawtTask *self, gboolean sent)
+{
+    g_return_if_fail(self != NULL);
+    self->rank_sent = sent;
+}
+
+gboolean
+clawt_task_is_best_of_group(ClawtTask *self)
+{
+    return self != NULL && self->best_of && self->candidate_index < 0;
+}
+
+gboolean
+clawt_task_is_best_of_candidate(ClawtTask *self)
+{
+    return self != NULL && self->candidate_index >= 0;
 }
 
 guint

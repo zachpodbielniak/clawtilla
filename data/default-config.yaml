@@ -651,12 +651,38 @@ orchestration:
   # above it, so a task's figure is what its whole subtree cost.  A
   # message on any task is refused once that task, or the root of its
   # tree, has spent the cap -- one budget for a whole fan-out, not one
-  # per subtask (per subtask until 0.65.2).  So the default bounds
-  # everything a chief's assignment grows into; raise it for fleets that
-  # do large delegated work.  orchestration.tree_message_budget bounds the
-  # same tree in messages, a project's monthly_budget_usd its month.
-  # 0 disables the cap.
+  # per subtask (per subtask until 0.65.2).  A best-of candidate is
+  # capped on its own id and its dollars also climb to the group and the
+  # root, so N attempts share one tree budget rather than N of them.
+  # The message budget stays shared across the tree.  So the default
+  # bounds everything a chief's assignment grows into; raise it for
+  # fleets that do large delegated work.
+  # orchestration.tree_message_budget bounds the same tree in messages, a
+  # project's monthly_budget_usd its month.  0 disables the cap.
   task_budget_usd: 5.0
+
+  # How many candidates one best-of delegation may open.  A call that
+  # asks for more is refused by name, and nothing is created.
+  best_of_max: 4
+
+  # Whether a best-of reviewer's pick stands on its own.  Off, the
+  # operator confirms it on a decision card.  A call's auto_pick argument
+  # wins over this when the call sets one.  Refused when the only
+  # reviewer left is the delegator: they would be ranking their own
+  # fan-out.
+  best_of_auto_pick: false
+
+  # How long a best-of group waits for every candidate before the ones
+  # still going are cancelled and the ranking begins.  0 waits with no
+  # deadline.  A call's deadline_seconds argument wins over this when the
+  # call sets one.
+  best_of_deadline_seconds: 0
+
+  # How long a best-of group waits, after every candidate has finished,
+  # for the reviewer to call clawtilla_rank_candidates.  When it passes,
+  # or the consult cannot be sent, the operator's card is posted and the
+  # group goes to awaiting-pick.  Values below 1 are read as 600.
+  best_of_rank_seconds: 600
 
   # How long without a turn before the Fleet page calls an agent idle.
   #
@@ -729,8 +755,10 @@ orchestration:
   #
   # Answers are not counted and never refused, and neither is the
   # follow-up turn a delegator is owed when its work settles. The count
-  # starts again whenever any task in the tree settles, because a
-  # settlement is progress and chatter is not.
+  # starts again when a task in the tree settles, because a settlement
+  # is progress and chatter is not. A best-of candidate finishing does
+  # not: that is one attempt, and renewing on it gave a best-of about as
+  # many budgets as attempts. The group's own finish renews once.
   #
   # At the limit the messaging tools are withheld from that tree's turns,
   # exactly as max_hops withholds them, and one alert names the tree.
@@ -742,7 +770,8 @@ orchestration:
   # Every other limit here can be started again by the agents
   # themselves. The hop count begins at zero on a notice of the daemon's
   # (a task settling, a wait ending), and the tree budget renews when a
-  # task settles -- so two agents trading one job at a time, or asking
+  # task settles (a best-of when its group finishes, not when one
+  # attempt does) -- so two agents trading one job at a time, or asking
   # each other something after every notice, could do it for as long as
   # both were willing and nothing was ever refused. This is the count
   # nothing an agent does renews.

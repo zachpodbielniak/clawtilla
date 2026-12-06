@@ -342,7 +342,13 @@ status_from_task(
 
 	switch (state) {
 	case CLAWT_TASK_COMPLETED:
+	case CLAWT_TASK_CHOSEN:
 		occurrence->status = CLAWT_OCCURRENCE_OK;
+		break;
+
+	case CLAWT_TASK_NOT_CHOSEN:
+		occurrence->status = CLAWT_OCCURRENCE_SKIPPED;
+		occurrence->reason = "not chosen";
 		break;
 
 	case CLAWT_TASK_FAILED:
@@ -382,6 +388,8 @@ status_from_task(
 	case CLAWT_TASK_UNASSIGNED:
 	case CLAWT_TASK_BLOCKED:
 	case CLAWT_TASK_REVIEW:
+	case CLAWT_TASK_RANKING:
+	case CLAWT_TASK_AWAITING_PICK:
 	default:
 		occurrence->status = CLAWT_OCCURRENCE_RUNNING;
 		break;

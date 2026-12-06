@@ -561,6 +561,7 @@ clawt_daemon_handle_misc(
             !clawt_daemon_office_generate_settle(self, settled, "answered") &&
             !clawt_daemon_policy_settle(self, settled, "answered") &&
             !clawt_daemon_review_settle(self, settled, "answered") &&
+            !clawt_daemon_best_of_settle(self, settled, "answered") &&
             !clawt_daemon_federation_hold_settle(self, settled, "answered"))
             clawt_daemon_deliver_decision_answer(self, settled);
 

@@ -934,14 +934,24 @@ typedef enum {
  *   handed to its assignee (since 0.36.0)
  * @CLAWT_TASK_REVIEW: its assignee finished it and somebody is checking
  *   the result (since 0.36.0)
+ * @CLAWT_TASK_RANKING: a best-of group's candidates have all finished
+ *   and a reviewer is comparing them.  Not terminal.
+ * @CLAWT_TASK_AWAITING_PICK: that comparison is in, and the operator
+ *   has not confirmed a winner.  Not terminal.
+ * @CLAWT_TASK_CHOSEN: a best-of candidate that was picked.  Terminal.
+ * @CLAWT_TASK_NOT_CHOSEN: a best-of candidate that finished and was not
+ *   picked.  Terminal.
  *
  * State of a delegated #ClawtTask.
  *
- * The last three were appended rather than placed beside the states
- * they resemble, so a stored or wire value means what it always did.
- * None of them is terminal: an unassigned task waits for an owner, a
- * blocked one for its blockers, and one in review for a verdict.  Ask
- * the predicates -- clawt_task_state_is_active(),
+ * The last three of the original set, and the four best-of states after
+ * them, were appended rather than placed beside the states they
+ * resemble, so a stored or wire value means what it always did.
+ * Unassigned, blocked and review are not terminal: an unassigned task
+ * waits for an owner, a blocked one for its blockers, and one in review
+ * for a verdict.  Ranking and awaiting-pick are the same kind of wait
+ * for a best-of group.  Chosen and not-chosen are terminal, like
+ * completed.  Ask the predicates -- clawt_task_state_is_active(),
  * clawt_task_state_is_cancellable() -- rather than comparing states, so
  * a state added later is classified in one place.
  *
@@ -960,7 +970,11 @@ typedef enum {
     CLAWT_TASK_STALLED,
     CLAWT_TASK_UNASSIGNED,
     CLAWT_TASK_BLOCKED,
-    CLAWT_TASK_REVIEW
+    CLAWT_TASK_REVIEW,
+    CLAWT_TASK_RANKING,
+    CLAWT_TASK_AWAITING_PICK,
+    CLAWT_TASK_CHOSEN,
+    CLAWT_TASK_NOT_CHOSEN
 } ClawtTaskState;
 
 /**

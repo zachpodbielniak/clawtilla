@@ -109,6 +109,14 @@ struct _ClawtDaemon {
      */
     ClawtTaskStore     *task_store;
     GSource            *task_prune;
+    /* group id -> GSource, one-shot best-of deadlines.  The value's
+     * unref is the hash's; the callback must not unref the running
+     * source out from under the context. */
+    GHashTable         *best_of_deadlines;
+    GSource            *best_of_firing;
+    /* task id -> cached diff text.  Memory only: a restart refills it
+     * before the ranking consult is sent again. */
+    GHashTable         *best_of_diffs;
     /* every version of the config, the persona files and the skills */
     ClawtRevisions     *revisions;
     /* who and why for the save being made now (a restore), else NULL */
@@ -2168,6 +2176,14 @@ gboolean clawt_daemon_project_place_for_tools(ClawtTask    *task,
                                               gboolean      review_given,
                                               gpointer      user_data,
                                               GError      **error);
+gboolean clawt_daemon_project_would_admit_best_of(ClawtDaemon  *self,
+                                                  const gchar  *named,
+                                                  const gchar  *repository,
+                                                  gint          count,
+                                                  gboolean      review_given,
+                                                  const gchar  *origin,
+                                                  gchar       **out_reviewer,
+                                                  GError      **error);
 
 JsonNode *
 clawt_daemon_handle_team(
@@ -2472,6 +2488,41 @@ gchar *clawt_daemon_review_for_tools(const gchar  *reviewer,
 void clawt_daemon_tasks_on_blockers_changed(ClawtTaskManager *manager,
                                             const gchar      *task_id,
                                             gpointer          user_data);
+
+/* ── Defined in daemon-best-of.c ─────────────────────────────────── */
+
+void clawt_daemon_best_of_on_changed(ClawtDaemon *self, ClawtTask *task);
+void clawt_daemon_best_of_resume(ClawtDaemon *self);
+void clawt_daemon_best_of_stop(ClawtDaemon *self);
+gboolean clawt_daemon_best_of_describe_settle(ClawtDaemon *self,
+                                              ClawtTask   *task,
+                                              gint         state,
+                                              GString     *body);
+gboolean clawt_daemon_best_of_settle(ClawtDaemon   *self,
+                                     ClawtDecision *decision,
+                                     const gchar   *how);
+void clawt_daemon_best_of_add_group(ClawtDaemon *self,
+                                    JsonBuilder *builder,
+                                    ClawtTask   *task);
+JsonNode *clawt_daemon_best_of_rank_frame(ClawtDaemon *self,
+                                          JsonNode    *request,
+                                          JsonObject  *payload);
+gchar *clawt_daemon_tasks_rank(ClawtDaemon  *self,
+                               const gchar  *who,
+                               const gchar  *group_id,
+                               const gchar  *pick,
+                               const gchar  *ranking,
+                               const gchar  *reasons,
+                               const gchar  *merge_suggestion,
+                               GError      **error);
+gchar *clawt_daemon_rank_for_tools(const gchar  *who,
+                                   const gchar  *group_id,
+                                   const gchar  *pick,
+                                   const gchar  *ranking,
+                                   const gchar  *reasons,
+                                   const gchar  *merge_suggestion,
+                                   gpointer      user_data,
+                                   GError      **error);
 
 JsonNode *
 clawt_daemon_handle_computer(
@@ -3133,7 +3184,9 @@ JsonNode *clawt_daemon_handle_memory_review(ClawtDaemon  *self,
  * Setup gives the loop guard its tree resolver and turns the guard's
  * `tree-exhausted` signal into the `task.tree_budget` alert; settled
  * renews the tree a finished task belongs to, and is called before the
- * settle notice is sent.  The label is what the alert calls a tree.
+ * settle notice is sent.  A best-of candidate is the exception: its
+ * finish does not renew, and the group's own finish does.  The label
+ * is what the alert calls a tree.
  */
 void   clawt_daemon_tree_setup(ClawtDaemon *self);
 void   clawt_daemon_tree_teardown(ClawtDaemon *self);

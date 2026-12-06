@@ -473,6 +473,46 @@ test_task_fields_and_guidance(void)
 	                CLAWT_CHECKOUT_NONE);
 }
 
+/* M3. A sync diff names an untracked file in the same sentence both
+ * shapes use.  Absent on a build that only listed tracked changes. */
+static void
+test_sync_untracked(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *stat = NULL;
+	g_autofree gchar *diff = NULL;
+	g_autofree gchar *neu = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-co-XXXXXX", NULL);
+	g_assert_nonnull(root);
+	repo = scratch_repository(root);
+	dest = g_build_filename(root, "wt", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, "HEAD", dest,
+	                                         "clawtilla/sync-untracked",
+	                                         CLAWT_CHECKOUT_WORKTREE,
+	                                         &base, &error));
+	g_assert_no_error(error);
+	neu = g_build_filename(dest, "NEW", NULL);
+	g_assert_true(g_file_set_contents(neu, "fresh\n", -1, NULL));
+	stat = clawt_task_checkout_diffstat_sync(dest, base, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(stat);
+	g_assert_nonnull(strstr(stat, "new, not yet added: NEW"));
+	diff = clawt_task_checkout_diff_sync(dest, base, 1024 * 1024, NULL,
+	                                     &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(diff);
+	g_assert_nonnull(strstr(diff, "new, not yet added: NEW"));
+	clawt_test_remove_tree(root);
+}
+
 int
 main(
 	int    argc,
@@ -487,6 +527,7 @@ main(
 	g_test_add_func("/task-checkout/clone", test_clone);
 	g_test_add_func("/task-checkout/base-ref", test_base_ref);
 	g_test_add_func("/task-checkout/task", test_task_fields_and_guidance);
+	g_test_add_func("/task-checkout/sync-untracked", test_sync_untracked);
 
 	return g_test_run();
 }

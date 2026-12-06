@@ -577,6 +577,20 @@ gboolean clawt_task_state_is_retryable(ClawtTaskState state);
 gboolean clawt_task_state_is_finished(ClawtTaskState state);
 
 /**
+ * clawt_task_state_is_success:
+ * @state: a #ClawtTaskState
+ *
+ * Whether the work this task was for has succeeded.  `completed` is the
+ * ordinary end.  `chosen` is the same for a best-of attempt: the pick
+ * stood, and anything waiting `after` that attempt is released.  Every
+ * other state, including `not-chosen`, is not a success.
+ *
+ * Returns: %TRUE for completed and chosen
+ * Since: 0.82.0
+ */
+gboolean clawt_task_state_is_success(ClawtTaskState state);
+
+/**
  * clawt_task_state_is_active:
  * @state: a #ClawtTaskState
  *
@@ -698,6 +712,271 @@ const gchar *clawt_task_get_reviewer(ClawtTask *self);
  * @reviewer: (nullable): an agent id, `user`, or %NULL / empty for none
  */
 void clawt_task_set_reviewer(ClawtTask *self, const gchar *reviewer);
+
+/**
+ * clawt_task_get_group_id:
+ * @self: a #ClawtTask
+ *
+ * The best-of group this candidate belongs to.
+ *
+ * Returns: (transfer none) (nullable): the group id, or %NULL
+ */
+const gchar *clawt_task_get_group_id(ClawtTask *self);
+
+/**
+ * clawt_task_set_group_id:
+ * @self: a #ClawtTask
+ * @group_id: (nullable): the group, or %NULL to clear it
+ */
+void clawt_task_set_group_id(ClawtTask *self, const gchar *group_id);
+
+/**
+ * clawt_task_get_candidate_index:
+ * @self: a #ClawtTask
+ *
+ * Which attempt this is inside its group, from 0.  -1 when it is not
+ * a candidate: 0 is a real index.
+ *
+ * Returns: the index, or -1
+ */
+gint clawt_task_get_candidate_index(ClawtTask *self);
+
+/**
+ * clawt_task_set_candidate_index:
+ * @self: a #ClawtTask
+ * @index: the index, or -1 for none
+ */
+void clawt_task_set_candidate_index(ClawtTask *self, gint index);
+
+/**
+ * clawt_task_get_best_of:
+ * @self: a #ClawtTask
+ *
+ * Whether this task is a best-of group.
+ *
+ * Returns: %TRUE for a group
+ */
+gboolean clawt_task_get_best_of(ClawtTask *self);
+
+/**
+ * clawt_task_set_best_of:
+ * @self: a #ClawtTask
+ * @best_of: whether it is a group
+ */
+void clawt_task_set_best_of(ClawtTask *self, gboolean best_of);
+
+/**
+ * clawt_task_get_best_of_count:
+ * @self: a #ClawtTask
+ *
+ * Returns: how many candidates the group was opened with, or 0
+ */
+gint clawt_task_get_best_of_count(ClawtTask *self);
+
+/**
+ * clawt_task_set_best_of_count:
+ * @self: a #ClawtTask
+ * @count: how many candidates the group was opened with
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_best_of_count(ClawtTask *self, gint count);
+
+/**
+ * clawt_task_get_auto_pick:
+ * @self: a #ClawtTask
+ *
+ * Returns: whether the reviewer's pick stands without an operator
+ */
+gboolean clawt_task_get_auto_pick(ClawtTask *self);
+
+/**
+ * clawt_task_set_auto_pick:
+ * @self: a #ClawtTask
+ * @auto_pick: whether the reviewer's pick stands on its own
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_auto_pick(ClawtTask *self, gboolean auto_pick);
+
+/**
+ * clawt_task_get_deadline_at:
+ * @self: a #ClawtTask
+ *
+ * When the candidate deadline fires, in seconds since the epoch.  0
+ * when none has been armed.
+ *
+ * Returns: the deadline, or 0
+ * Since: 0.82.0
+ */
+gint64 clawt_task_get_deadline_at(ClawtTask *self);
+
+/**
+ * clawt_task_set_deadline_at:
+ * @self: a #ClawtTask
+ * @deadline_at: seconds since the epoch, or 0 for none
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_deadline_at(ClawtTask *self, gint64 deadline_at);
+
+/**
+ * clawt_task_get_deadline_seconds:
+ * @self: a #ClawtTask
+ *
+ * How long the group waits for candidates, in seconds.  0 waits with
+ * no deadline.
+ *
+ * Returns: the span, or 0
+ * Since: 0.82.0
+ */
+gint clawt_task_get_deadline_seconds(ClawtTask *self);
+
+/**
+ * clawt_task_set_deadline_seconds:
+ * @self: a #ClawtTask
+ * @seconds: the span, or 0 for none
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_deadline_seconds(ClawtTask *self, gint seconds);
+
+/**
+ * clawt_task_get_rank_order:
+ * @self: a #ClawtTask
+ *
+ * The reviewer's order of candidate ids, comma-separated.
+ *
+ * Returns: (nullable): the order, or %NULL
+ * Since: 0.82.0
+ */
+const gchar *clawt_task_get_rank_order(ClawtTask *self);
+
+/**
+ * clawt_task_set_rank_order:
+ * @self: a #ClawtTask
+ * @order: (nullable): the comma-separated order
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_rank_order(ClawtTask *self, const gchar *order);
+
+/**
+ * clawt_task_get_rank_pick:
+ * @self: a #ClawtTask
+ *
+ * The candidate the reviewer recommended, or the one that was chosen.
+ *
+ * Returns: (nullable): a task id, or %NULL
+ * Since: 0.82.0
+ */
+const gchar *clawt_task_get_rank_pick(ClawtTask *self);
+
+/**
+ * clawt_task_set_rank_pick:
+ * @self: a #ClawtTask
+ * @pick: (nullable): a candidate id
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_rank_pick(ClawtTask *self, const gchar *pick);
+
+/**
+ * clawt_task_get_rank_reasons:
+ * @self: a #ClawtTask
+ *
+ * The reviewer's reasons, as JSON.
+ *
+ * Returns: (nullable): the JSON text, or %NULL
+ * Since: 0.82.0
+ */
+const gchar *clawt_task_get_rank_reasons(ClawtTask *self);
+
+/**
+ * clawt_task_set_rank_reasons:
+ * @self: a #ClawtTask
+ * @reasons: (nullable): the JSON text
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_rank_reasons(ClawtTask *self, const gchar *reasons);
+
+/**
+ * clawt_task_get_rank_merge:
+ * @self: a #ClawtTask
+ *
+ * The reviewer's suggestion for combining the attempts.
+ *
+ * Returns: (nullable): the suggestion, or %NULL
+ * Since: 0.82.0
+ */
+const gchar *clawt_task_get_rank_merge(ClawtTask *self);
+
+/**
+ * clawt_task_set_rank_merge:
+ * @self: a #ClawtTask
+ * @merge: (nullable): the suggestion
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_rank_merge(ClawtTask *self, const gchar *merge);
+
+/**
+ * clawt_task_get_pinned_base:
+ * @self: a #ClawtTask
+ *
+ * The commit every candidate of this group was branched from.
+ *
+ * Returns: (nullable): the commit, or %NULL
+ * Since: 0.82.0
+ */
+const gchar *clawt_task_get_pinned_base(ClawtTask *self);
+
+/**
+ * clawt_task_set_pinned_base:
+ * @self: a #ClawtTask
+ * @base: (nullable): the commit
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_pinned_base(ClawtTask *self, const gchar *base);
+
+/**
+ * clawt_task_get_rank_sent:
+ * @self: a #ClawtTask
+ *
+ * Whether the ranking consult, or the operator's card, has been sent
+ * for this group.
+ *
+ * Returns: %TRUE once it has
+ * Since: 0.82.0
+ */
+gboolean clawt_task_get_rank_sent(ClawtTask *self);
+
+/**
+ * clawt_task_set_rank_sent:
+ * @self: a #ClawtTask
+ * @sent: whether it has been sent
+ *
+ * Since: 0.82.0
+ */
+void clawt_task_set_rank_sent(ClawtTask *self, gboolean sent);
+
+/**
+ * clawt_task_is_best_of_group:
+ * @self: (nullable): a #ClawtTask
+ *
+ * Returns: %TRUE when it is the group, not one of its candidates
+ */
+gboolean clawt_task_is_best_of_group(ClawtTask *self);
+
+/**
+ * clawt_task_is_best_of_candidate:
+ * @self: (nullable): a #ClawtTask
+ *
+ * Returns: %TRUE when it is one attempt inside a group
+ */
+gboolean clawt_task_is_best_of_candidate(ClawtTask *self);
 
 /**
  * clawt_task_get_review_round:

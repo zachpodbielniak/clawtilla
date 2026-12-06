@@ -8,7 +8,10 @@
  */
 
 #include <errno.h>
+#include <poll.h>
 #include <string.h>
+
+#include <gio/gunixinputstream.h>
 
 #include "clawtilla.h"
 #include "task/clawt-task-checkout.h"
@@ -82,6 +85,206 @@ run_git(
 
 	if (out_stdout != NULL)
 		*out_stdout = g_steal_pointer(&out);
+
+	return TRUE;
+}
+
+static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
+
+/* One non-blocking read.  0 is "nothing ready" or, with @done, EOF. */
+static gssize
+read_ready(
+	GInputStream *stream,
+	guint8       *buf,
+	gsize         len,
+	gboolean     *done,
+	GError      **error
+){
+	gssize n;
+	GError *local = NULL;
+
+	n = g_pollable_input_stream_read_nonblocking(
+		G_POLLABLE_INPUT_STREAM(stream), buf, len, NULL, &local);
+
+	if (n == 0) {
+		*done = TRUE;
+		return 0;
+	}
+
+	if (n > 0)
+		return n;
+
+	if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)) {
+		g_error_free(local);
+		return 0;
+	}
+
+	g_propagate_error(error, local);
+
+	return -1;
+}
+
+/*
+ * git's stdout, read until @hard_bytes and then killed, so a huge diff
+ * cannot sit in the pipe until the process exits.  @out_kept is the
+ * first @keep_bytes, cut on a newline.  When more than that was read,
+ * @out_full is everything that was kept (up to @hard_bytes).
+ */
+static gboolean
+run_git_stream(
+	const gchar         *directory,
+	const gchar * const *args,
+	gsize                keep_bytes,
+	gsize                hard_bytes,
+	gchar              **out_kept,
+	gchar              **out_full,
+	gboolean            *out_truncated,
+	GError             **error
+){
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GSubprocess) process = NULL;
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_autofree gchar *safe = g_strdup_printf("safe.directory=%s", directory);
+	g_autoptr(GByteArray) all = NULL;
+	g_autoptr(GByteArray) err_bytes = NULL;
+	GInputStream *stdout_pipe;
+	GInputStream *stderr_pipe;
+	guint8 buf[8192];
+	gboolean out_done;
+	gboolean err_done;
+	gboolean hit_hard;
+	guint i;
+	gchar *text;
+	gsize length;
+	gint out_fd;
+	gint err_fd;
+
+	if (out_truncated != NULL)
+		*out_truncated = FALSE;
+
+	if (out_full != NULL)
+		*out_full = NULL;
+
+	if (keep_bytes < 1024)
+		keep_bytes = 1024;
+
+	if (hard_bytes < keep_bytes)
+		hard_bytes = keep_bytes;
+
+	g_ptr_array_add(argv, (gpointer)"git");
+	g_ptr_array_add(argv, (gpointer)"-c");
+	g_ptr_array_add(argv, safe);
+	g_ptr_array_add(argv, (gpointer)"-C");
+	g_ptr_array_add(argv, (gpointer)directory);
+
+	for (i = 0; args[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)args[i]);
+
+	g_ptr_array_add(argv, NULL);
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDERR_PIPE);
+	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
+	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C", TRUE);
+	process = g_subprocess_launcher_spawnv(launcher,
+		(const gchar * const *)argv->pdata, error);
+
+	if (process == NULL)
+		return FALSE;
+
+	stdout_pipe = g_subprocess_get_stdout_pipe(process);
+	stderr_pipe = g_subprocess_get_stderr_pipe(process);
+	out_fd = g_unix_input_stream_get_fd(G_UNIX_INPUT_STREAM(stdout_pipe));
+	err_fd = g_unix_input_stream_get_fd(G_UNIX_INPUT_STREAM(stderr_pipe));
+	all = g_byte_array_new();
+	err_bytes = g_byte_array_new();
+	out_done = FALSE;
+	err_done = FALSE;
+	hit_hard = FALSE;
+
+	while (!out_done && !hit_hard) {
+		gssize n;
+		struct pollfd fds[2];
+		gint ready;
+
+		n = read_ready(stdout_pipe, buf, sizeof buf, &out_done, error);
+
+		if (n < 0) {
+			g_subprocess_force_exit(process);
+			g_subprocess_wait(process, NULL, NULL);
+			return FALSE;
+		}
+
+		if (n > 0) {
+			gsize take = (gsize)n;
+
+			if (all->len + take >= hard_bytes) {
+				take = hard_bytes - all->len;
+				hit_hard = TRUE;
+			}
+
+			if (take > 0)
+				g_byte_array_append(all, buf, (guint)take);
+		}
+
+		if (err_bytes->len < 65536) {
+			gssize e = read_ready(stderr_pipe, buf,
+			                      MIN(sizeof buf,
+			                          (gsize)(65536 - err_bytes->len)),
+			                      &err_done, NULL);
+
+			if (e > 0)
+				g_byte_array_append(err_bytes, buf, (guint)e);
+		}
+
+		if (hit_hard || out_done)
+			break;
+
+		fds[0].fd = out_fd;
+		fds[0].events = POLLIN;
+		fds[1].fd = err_fd;
+		fds[1].events = POLLIN;
+		ready = poll(fds, 2, 1000);
+		(void)ready;
+	}
+
+	if (hit_hard)
+		g_subprocess_force_exit(process);
+
+	g_subprocess_wait(process, NULL, NULL);
+
+	if (!hit_hard && !g_subprocess_get_successful(process)) {
+		g_autofree gchar *said = NULL;
+
+		g_byte_array_append(err_bytes, (const guint8 *)"", 1);
+		said = g_strstrip(g_strdup((gchar *)err_bytes->data));
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git %s in %s failed: %s", args[0], directory,
+		            said != NULL && *said != '\0' ? said
+		                                          : "no reason given");
+		return FALSE;
+	}
+
+	g_byte_array_append(all, (const guint8 *)"", 1);
+	text = (gchar *)all->data;
+	length = all->len - 1;
+
+	if (length > keep_bytes || hit_hard) {
+		if (out_full != NULL)
+			*out_full = g_strdup(text);
+
+		if (out_truncated != NULL)
+			*out_truncated = TRUE;
+
+		text = cap_diff_text(g_strdup(text), keep_bytes, NULL);
+	} else {
+		text = g_strdup(text);
+	}
+
+	if (out_kept != NULL)
+		*out_kept = text;
+	else
+		g_free(text);
 
 	return TRUE;
 }
@@ -278,6 +481,8 @@ typedef struct {
 
 typedef struct {
 	gchar    *diff;
+	gchar    *full;
+	gchar    *diffstat;
 	gboolean  truncated;
 	gchar   **untracked;
 } DiffResult;
@@ -297,6 +502,8 @@ diff_result_free(
 	DiffResult *result
 ){
 	g_free(result->diff);
+	g_free(result->full);
+	g_free(result->diffstat);
 	g_strfreev(result->untracked);
 	g_free(result);
 }
@@ -317,6 +524,8 @@ diff_in_thread(
 	DiffResult *result = g_new0(DiffResult, 1);
 	const gchar *diff_args[] = { "diff", "--no-color", "--no-ext-diff",
 	                             job->base, job->head, NULL };
+	const gchar *stat_args[] = { "diff", "--stat", "--no-color",
+	                             "--no-ext-diff", job->base, job->head, NULL };
 	const gchar *new_args[] = { "ls-files", "--others", "--exclude-standard",
 	                            NULL };
 	g_autofree gchar *untracked = NULL;
@@ -325,23 +534,20 @@ diff_in_thread(
 	(void)source;
 	(void)cancellable;
 
-	if (!run_git(job->destination, diff_args, &result->diff, &error)) {
+	/*
+	 * The message keeps job->max_bytes.  The held copy stops at 64 MiB,
+	 * which is what a reviewer can still read back, and git is killed
+	 * there rather than being allowed to fill memory.
+	 */
+	if (!run_git_stream(job->destination, diff_args, job->max_bytes,
+	                    (gsize)(64 * 1024 * 1024), &result->diff,
+	                    &result->full, &result->truncated, &error)) {
 		diff_result_free(result);
 		g_task_return_error(task, error);
 		return;
 	}
 
-	/* Cut on a line boundary, so the last line shown is whole. */
-	if (strlen(result->diff) > job->max_bytes) {
-		gchar *cut = g_strrstr_len(result->diff, (gssize)job->max_bytes,
-		                           "\n");
-
-		if (cut != NULL)
-			cut[1] = '\0';
-		else
-			result->diff[job->max_bytes] = '\0';
-		result->truncated = TRUE;
-	}
+	run_git(job->destination, stat_args, &result->diffstat, NULL);
 
 	/* Untracked files exist only in a working checkout, not on a branch. */
 	if (job->head == NULL &&
@@ -390,10 +596,12 @@ clawt_task_checkout_diff_async(
 }
 
 gchar *
-clawt_task_checkout_diff_finish(
+clawt_task_checkout_diff_finish_full(
 	GAsyncResult   *result,
 	gboolean       *out_truncated,
 	gchar        ***out_untracked,
+	gchar         **out_diffstat,
+	gchar         **out_full,
 	GError        **error
 ){
 	DiffResult *diff;
@@ -410,11 +618,166 @@ clawt_task_checkout_diff_finish(
 		*out_truncated = diff->truncated;
 	if (out_untracked != NULL)
 		*out_untracked = g_steal_pointer(&diff->untracked);
+	if (out_diffstat != NULL)
+		*out_diffstat = g_steal_pointer(&diff->diffstat);
+	if (out_full != NULL)
+		*out_full = g_steal_pointer(&diff->full);
 
 	text = g_steal_pointer(&diff->diff);
 	diff_result_free(diff);
 
 	return text;
+}
+
+gchar *
+clawt_task_checkout_diff_finish(
+	GAsyncResult   *result,
+	gboolean       *out_truncated,
+	gchar        ***out_untracked,
+	GError        **error
+){
+	g_autofree gchar *diffstat = NULL;
+	g_autofree gchar *full = NULL;
+
+	return clawt_task_checkout_diff_finish_full(result, out_truncated,
+	                                            out_untracked, &diffstat,
+	                                            &full, error);
+}
+
+/*
+ * Cuts @text on a newline at @max_bytes.  The last line shown stays
+ * whole, matching diff_in_thread(), so a ranking prompt never ends
+ * mid-line.  @text is modified and returned.
+ */
+static gchar *
+cap_diff_text(
+	gchar    *text,
+	gsize     max_bytes,
+	gboolean *out_truncated
+){
+	gchar *cut;
+
+	if (out_truncated != NULL)
+		*out_truncated = FALSE;
+
+	if (text == NULL)
+		return NULL;
+
+	if (max_bytes < 1024)
+		max_bytes = 1024;
+
+	if (strlen(text) <= max_bytes)
+		return text;
+
+	cut = g_strrstr_len(text, (gssize)max_bytes, "\n");
+
+	if (cut != NULL)
+		cut[1] = '\0';
+	else
+		text[max_bytes] = '\0';
+
+	if (out_truncated != NULL)
+		*out_truncated = TRUE;
+
+	return text;
+}
+
+/* Names of files git is not tracking yet, one "new, not yet added" line each. */
+static gchar *
+untracked_lines(
+	const gchar *directory
+){
+	const gchar *args[] = { "ls-files", "--others", "--exclude-standard", NULL };
+	g_autofree gchar *out = NULL;
+	g_auto(GStrv) lines = NULL;
+	g_autoptr(GString) block = NULL;
+	guint i;
+
+	if (!run_git(directory, args, &out, NULL) || out == NULL)
+		return g_strdup("");
+
+	g_strstrip(out);
+	lines = g_strsplit(out, "\n", -1);
+	block = g_string_new("");
+
+	for (i = 0; lines != NULL && lines[i] != NULL; i++) {
+		if (*lines[i] == '\0')
+			continue;
+
+		g_string_append_printf(block, "new, not yet added: %s\n", lines[i]);
+	}
+
+	return g_string_free(g_steal_pointer(&block), FALSE);
+}
+
+gchar *
+clawt_task_checkout_diffstat_sync(
+	const gchar  *destination,
+	const gchar  *base,
+	GError      **error
+){
+	const gchar *args[] = {
+		"diff", "--stat", "--no-color", "--no-ext-diff", NULL, NULL
+	};
+	gchar *out = NULL;
+
+	g_return_val_if_fail(destination != NULL, NULL);
+	g_return_val_if_fail(base != NULL, NULL);
+
+	args[4] = base;
+
+	if (!run_git(destination, args, &out, error))
+		return NULL;
+
+	{
+		g_autofree gchar *extra = untracked_lines(destination);
+
+		if (extra != NULL && *extra != '\0') {
+			gchar *joined = g_strconcat(out != NULL ? out : "", extra, NULL);
+
+			g_free(out);
+			out = joined;
+		}
+	}
+
+	return out;
+}
+
+gchar *
+clawt_task_checkout_diff_sync(
+	const gchar  *destination,
+	const gchar  *base,
+	gsize         max_bytes,
+	gboolean     *out_truncated,
+	GError      **error
+){
+	const gchar *args[] = {
+		"diff", "--no-color", "--no-ext-diff", NULL, NULL
+	};
+	gchar *out = NULL;
+
+	g_return_val_if_fail(destination != NULL, NULL);
+	g_return_val_if_fail(base != NULL, NULL);
+
+	args[3] = base;
+
+	if (!run_git_stream(destination, args, max_bytes,
+	                    (gsize)(64 * 1024 * 1024), &out, NULL,
+	                    out_truncated, error))
+		return NULL;
+
+	{
+		g_autofree gchar *extra = untracked_lines(destination);
+
+		if (extra != NULL && *extra != '\0') {
+			gchar *joined = g_strconcat(out != NULL ? out : "", extra, NULL);
+
+			g_free(out);
+			out = joined;
+		}
+	}
+
+	return out;
 }
 
 /* ── For a task and its assignee ─────────────────────────────────── */

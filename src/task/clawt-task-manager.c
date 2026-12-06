@@ -636,6 +636,43 @@ clawt_task_manager_start(ClawtTaskManager *self, const gchar *task_id)
 }
 
 gboolean
+clawt_task_manager_best_of_set(ClawtTaskManager *self,
+                               const gchar      *task_id,
+                               ClawtTaskState    state,
+                               const gchar      *result,
+                               const gchar      *reason)
+{
+    ClawtTask *task;
+    g_autofree gchar *what = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL)
+        return FALSE;
+
+    /*
+     * Not clawt_task_manager_complete(): that refuses a task that is
+     * not with its assignee, and a reviewer on the group would bounce
+     * the settle into an ordinary review.  A best-of group is finished
+     * by the ranking, not by the delegator it is assigned to.
+     */
+    if (result != NULL)
+        clawt_task_set_result(task, result);
+
+    if (reason != NULL)
+        clawt_task_set_reason(task, reason);
+
+    clawt_task_set_state(task, state);
+    what = g_strdup_printf("best-of -> %s",
+                           clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE, state));
+    emit_changed(self, task, what);
+
+    return TRUE;
+}
+
+gboolean
 clawt_task_manager_complete(ClawtTaskManager *self,
                             const gchar      *task_id,
                             const gchar      *result)
@@ -653,6 +690,16 @@ clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
     ClawtTask *task = clawt_task_manager_get(self, task_id);
 
     if (task == NULL)
+        return FALSE;
+
+    /*
+     * A best-of group is finished by ranking, or by every candidate
+     * failing.  complete() is the assignee's verb, and the assignee of
+     * a group is the delegator: accepting it here let them file a
+     * result, review it, and close the group over attempts still
+     * running.  The tool and a turn ending both come through here.
+     */
+    if (clawt_task_is_best_of_group(task))
         return FALSE;
 
     /* Its assignee finishing work it was waiting on: the wait is over. */
@@ -894,6 +941,13 @@ clawt_task_manager_note_progress_in_phase(ClawtTaskManager *self,
     if (task == NULL)
         return FALSE;
 
+    /*
+     * A best-of group has no progress of its own.  A note here used to
+     * hold the group's turn open and read as the fan-out still going.
+     */
+    if (clawt_task_is_best_of_group(task))
+        return FALSE;
+
     /* Reporting on work it was waiting for is the wait being over. */
     if (is_waiting(task))
         end_wait(task);
@@ -1091,6 +1145,20 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
         return FALSE;
     }
 
+    /*
+     * Before the child veto, which would otherwise store the turn's
+     * text as the group's progress note and return.  Ranking is what
+     * finishes a group; the delegator's turn ending is not.
+     */
+    if (clawt_task_is_best_of_group(task)) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup(
+                "a best-of group is finished by ranking, not by its "
+                "assignee's turn ending");
+
+        return FALSE;
+    }
+
     if (clawt_task_take_completion_hold(task)) {
         if (held_reason != NULL)
             *held_reason = g_strdup("its assignee reported progress rather "
@@ -1224,6 +1292,14 @@ clawt_task_manager_fail(ClawtTaskManager *self,
     if (task == NULL || clawt_task_is_finished(task))
         return FALSE;
 
+    /*
+     * fail_none_completed() moves a group with best_of_set().  fail()
+     * is the delegator's, and a group that took it would leave its
+     * candidates running.
+     */
+    if (clawt_task_is_best_of_group(task))
+        return FALSE;
+
     clawt_task_set_reason(task, reason);
     clawt_task_set_state(task, CLAWT_TASK_FAILED);
     emit_changed(self, task, reason);
@@ -1268,6 +1344,8 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
     case CLAWT_TASK_UNASSIGNED:
     case CLAWT_TASK_BLOCKED:
     case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "task %s is %s, not failed or stalled: it has not "
                     "ended -- %s has it, or it is waiting on somebody -- so "
@@ -1278,6 +1356,8 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
         return FALSE;
 
     case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "task %s already completed; retrying it would redo "
                     "finished work. Delegate anything further as new work.",
@@ -1293,6 +1373,26 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
                     clawt_task_get_cancelled_by(task) != NULL
                         ? clawt_task_get_cancelled_by(task) : "");
         return FALSE;
+    }
+
+    /*
+     * A best-of attempt whose group has left running is not work that
+     * can be sent round again: the ranking, the card or the settle
+     * already accounts for the state it finished in.  Reopening it
+     * would orphan a turn nobody is still waiting on.
+     */
+    if (clawt_task_is_best_of_candidate(task)) {
+        ClawtTask *group = clawt_task_manager_get(
+            self, clawt_task_get_parent_id(task));
+
+        if (group == NULL ||
+            clawt_task_get_state(group) != CLAWT_TASK_RUNNING) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "task %s is a candidate of a best-of that is no "
+                        "longer running; retrying it would orphan the work",
+                        task_id);
+            return FALSE;
+        }
     }
 
     clawt_task_reopen(task, who);
@@ -1542,8 +1642,20 @@ clawt_task_manager_review(ClawtTaskManager  *self,
     }
 
     /*
-     * The reviewer's verdict, or the operator's, who may always step in.
-     * Never the assignee's: reviewing your own work is not a review.
+     * The assignee does not review their own result.  That includes the
+     * operator, when the task is theirs: the shortcut below is for
+     * somebody else's work, and it used to win.
+     */
+    if (g_strcmp0(who, clawt_task_get_assignee(task)) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "task %s is %s's work, and the assignee does not "
+                    "review it", task_id, who);
+        return CLAWT_TASK_REVIEW_REFUSED;
+    }
+
+    /*
+     * The reviewer's verdict, or the operator's, who may step in on
+     * work that is not theirs.
      */
     if (g_strcmp0(who, clawt_task_get_reviewer(task)) != 0 &&
         g_strcmp0(who, "user") != 0) {
@@ -1777,17 +1889,18 @@ clawt_task_manager_waiting_on(ClawtTaskManager *self, const gchar *task_id)
     blockers = clawt_task_manager_blockers(self, task_id);
 
     /*
-     * Only `completed` releases.  A blocker that failed or was cancelled
-     * still holds the task: its work was meant to come first, and it did
-     * not happen.  One that is gone altogether -- pruned long after it
-     * finished -- holds nothing.
+     * A successful finish releases: completed, or chosen.  A blocker
+     * that failed, was cancelled, or was not chosen still holds the
+     * task: its work was meant to come first, and it did not happen.
+     * One that is gone altogether -- pruned long after it finished --
+     * holds nothing.
      */
     for (i = 0; i < blockers->len; i++) {
         const gchar *id = g_ptr_array_index(blockers, i);
         ClawtTask *blocker = clawt_task_manager_get(self, id);
 
         if (blocker != NULL &&
-            clawt_task_get_state(blocker) != CLAWT_TASK_COMPLETED)
+            !clawt_task_state_is_success(clawt_task_get_state(blocker)))
             g_ptr_array_add(open, g_strdup(id));
     }
 

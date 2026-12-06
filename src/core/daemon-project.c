@@ -212,6 +212,9 @@ clawt_daemon_project_admit(
 	return TRUE;
 }
 
+static gboolean best_of_product_fits(ClawtDaemon *self, ClawtProjectSpec *spec,
+                                    gint count, GError **error);
+
 gboolean
 clawt_daemon_project_place(
 	ClawtDaemon  *self,
@@ -247,6 +250,17 @@ clawt_daemon_project_place(
 
 	if (!clawt_daemon_project_admit(self, spec->id, error))
 		return FALSE;
+
+	/*
+	 * A best-of group is N attempts, each allowed its own
+	 * task_budget_usd.  Admit only notices a budget that is already
+	 * spent; this is the check that the product would pass a hard stop
+	 * before any candidate is made.  It does not charge.
+	 */
+	if (clawt_task_get_best_of(task) &&
+	    !best_of_product_fits(self, spec, clawt_task_get_best_of_count(task),
+	                          error))
+				return FALSE;
 
 	brief = clawt_project_spec_brief(spec);
 
@@ -291,6 +305,58 @@ clawt_daemon_project_place(
 	return TRUE;
 }
 
+/*
+ * The N x task_budget_usd estimate.  Shared by place() and the check
+ * that runs before the group exists, so a refusal leaves nothing to
+ * cancel.
+ */
+static gboolean
+best_of_product_fits(
+	ClawtDaemon      *self,
+	ClawtProjectSpec *spec,
+	gint              count,
+	GError          **error
+){
+	gdouble unit;
+	gint64 now_us;
+	gint64 micros;
+	gint64 cap;
+	gdouble product;
+	gint64 estimate;
+	g_autofree gchar *spent = NULL;
+
+	if (spec == NULL || !spec->budget_hard_stop ||
+	    spec->monthly_budget_usd <= 0.0)
+		return TRUE;
+
+	unit = (self->config != NULL)
+		? clawt_config_get_double(self->config,
+		                          "orchestration.task_budget_usd")
+		: 0.0;
+
+	if (count <= 0 || unit <= 0.0)
+		return TRUE;
+
+	now_us = g_get_real_time() / G_USEC_PER_SEC;
+	micros = clawt_daemon_project_spend(self, spec->id, now_us);
+	cap = (gint64)(spec->monthly_budget_usd * 1000000.0);
+	product = (gdouble)count * unit;
+	estimate = (gint64)(product * 1000000.0);
+
+	if (micros + estimate <= cap)
+		return TRUE;
+
+	spent = clawt_usage_format_cost(micros);
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+	            "best-of of %d attempts at $%.2f each is "
+	            "$%.2f, and project %s has spent %s of its "
+	            "$%.2f budget; that would pass the hard stop",
+	            count, unit, product, spec->id, spent,
+	            spec->monthly_budget_usd);
+
+	return FALSE;
+}
+
 /* clawtilla_delegate's hook. */
 gboolean
 clawt_daemon_project_place_for_tools(
@@ -302,6 +368,47 @@ clawt_daemon_project_place_for_tools(
 ){
 	return clawt_daemon_project_place(user_data, task, named, NULL,
 	                                  review_given, error);
+}
+
+gboolean
+clawt_daemon_project_would_admit_best_of(
+	ClawtDaemon  *self,
+	const gchar  *named,
+	const gchar  *repository,
+	gint          count,
+	gboolean      review_given,
+	const gchar  *origin,
+	gchar       **out_reviewer,
+	GError      **error
+){
+	g_autoptr(ClawtProjectSpec) spec = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	if (out_reviewer != NULL)
+		*out_reviewer = NULL;
+
+	spec = clawt_project_resolve(self->config, named, NULL, repository,
+	                             error);
+
+	if (spec == NULL)
+		return (error == NULL || *error == NULL);
+
+	if (!clawt_daemon_project_admit(self, spec->id, error))
+		return FALSE;
+
+	if (!best_of_product_fits(self, spec, count, error))
+		return FALSE;
+
+	if (!review_given && out_reviewer != NULL && spec->review_by != NULL) {
+		g_autoptr(GError) review_error = NULL;
+
+		*out_reviewer = clawt_task_resolve_reviewer(
+			self->config, spec->review_by, origin, origin,
+			&review_error);
+	}
+
+	return TRUE;
 }
 
 /* ── IPC ─────────────────────────────────────────────────────────── */

@@ -447,7 +447,8 @@ on_default_tick(gpointer user_data)
         if (settled == NULL)
             continue;
 
-        if (!clawt_daemon_policy_settle(self, settled, "defaulted"))
+        if (!clawt_daemon_policy_settle(self, settled, "defaulted") &&
+            !clawt_daemon_best_of_settle(self, settled, "defaulted"))
             clawt_daemon_turn_release(self, clawt_decision_get_agent(settled));
         clawt_daemon_publish_decision_settled(self, settled, "defaulted");
     }

@@ -203,6 +203,24 @@ of them, not $5.00 each (that was the behaviour until 0.65.2).  The same
 tree is bounded in messages by =orchestration.tree_message_budget=, and
 a project's work by its =monthly_budget_usd= per month
 ([[file:tasks.org][tasks.org]]).  It defaults to =$5.00=; =0= disables it.
+A best-of candidate is not an exception to the shared dollar cap (0.82.0).
+Its spend is booked on that candidate and on the group, so N attempts
+share one =orchestration.task_budget_usd= and one attempt can spend what
+its siblings had left.  The group's own guard figure is that sum, and
+~spend_usd~ on ~task.show~ is the same sum.  The message budget stays
+shared.  Opening the group is admitted up front as N times
+=orchestration.task_budget_usd= against a project's hard stop
+(=orchestration.best_of_max= caps N, default 4), including a project
+inferred from the checkout repository rather than named on the call.
+That check does not charge; it refuses before any task exists when the
+product would pass the stop, and the refusal names N, the unit, the
+product, what the project has spent and the cap.  It does not reserve
+that product either.  The first wave of candidate turns is dispatched
+before any cost is charged, so a best-of overshoots a dollar cap by N
+in-flight turns where a plain delegation overshoots by one.  There is
+no one-turn estimate to book, and writing a guess onto the task would
+corrupt the hard-stop month figure and the spend a restart reseeds
+from the ledgers.  The first wave stays unmetered.
 
 When a task reaches its cap -- the test is spend *>=* budget, so it fires
 *at* the figure and not past it -- further messages belonging to it are
