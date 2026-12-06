@@ -9,6 +9,16 @@
  * A Landlock ruleset is made in the parent, once, and only applied in the
  * child: between fork and exec nothing but async-signal-safe calls may
  * run, and landlock_restrict_self() on a ready ruleset is one syscall.
+ * A seccomp filter goes on beside it, the same way: it is a static
+ * program, installed with one prctl().
+ *
+ * What the two leave a confined process: reading what the caller names
+ * and what git needs of the system, no writing, executing only git and
+ * the ELF interpreter (ld.so) -- and ld.so is itself a launcher, so any
+ * readable ELF can still run inside the confinement -- and no socket of
+ * any kind (#149 round 3): Landlock alone leaves pathname UNIX sockets
+ * reachable on kernels before ABI 9, so code run through ld.so could
+ * reach the session bus or the daemon's own sockets.
  */
 
 /* O_PATH. */
@@ -17,11 +27,15 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 
 #include "clawtilla.h"
 #include "task/clawt-git-confine.h"
@@ -52,6 +66,7 @@
 #define LL_FS_REFER       (1ULL << 13)   /* ABI 2 */
 #define LL_FS_TRUNCATE    (1ULL << 14)   /* ABI 3 */
 #define LL_FS_IOCTL_DEV   (1ULL << 15)   /* ABI 5 */
+#define LL_FS_RESOLVE_UNIX (1ULL << 16)  /* ABI 9 */
 
 #define LL_NET_BIND_TCP    (1ULL << 0)   /* ABI 4 */
 #define LL_NET_CONNECT_TCP (1ULL << 1)   /* ABI 4 */
@@ -67,6 +82,83 @@
 
 /* Status of a child that could not be confined: it never runs git. */
 #define CONFINE_FAILED_STATUS (126)
+
+/*
+ * The seccomp filter's architecture: a syscall made under any other
+ * (int 0x80 from 64-bit code, x32) kills the process, so the numbers
+ * checked below are the only ones that can be asked for.  A build for an
+ * architecture not named here has no filter, and git is not confined.
+ */
+#if defined(__x86_64__) && defined(AUDIT_ARCH_X86_64)
+#define CONFINE_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__) && defined(AUDIT_ARCH_AARCH64)
+#define CONFINE_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#endif
+
+#if defined(CONFINE_AUDIT_ARCH) && defined(__NR_socket) && \
+    defined(SECCOMP_RET_KILL_PROCESS)
+#define CONFINE_HAS_SECCOMP (1)
+
+/*
+ * The filter (#149 round 3).  socket() of every family is refused with
+ * EACCES -- no reading git command opens a socket, and a socket is the
+ * only way out of the confinement Landlock leaves on older kernels -- and
+ * io_uring, which can make and connect a socket without socket(), is not
+ * there (ENOSYS).  Everything else is allowed: the rest is Landlock's.
+ * socketpair() stays: a pair is connected only to itself.
+ */
+#ifdef __X32_SYSCALL_BIT
+#define CONFINE_X32_CHECK \
+	BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, __X32_SYSCALL_BIT, 0, 1), \
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+#else
+#define CONFINE_X32_CHECK
+#endif
+
+#define CONFINE_DENY(nr, err) \
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((err) & SECCOMP_RET_DATA)),
+
+static struct sock_filter confine_filter[] = {
+	/* The architecture first: a foreign one is killed. */
+	BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, CONFINE_AUDIT_ARCH, 1, 0),
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+
+	BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+	CONFINE_X32_CHECK
+	CONFINE_DENY(__NR_socket, EACCES)
+#ifdef __NR_io_uring_setup
+	CONFINE_DENY(__NR_io_uring_setup, ENOSYS)
+#endif
+#ifdef __NR_io_uring_enter
+	CONFINE_DENY(__NR_io_uring_enter, ENOSYS)
+#endif
+#ifdef __NR_io_uring_register
+	CONFINE_DENY(__NR_io_uring_register, ENOSYS)
+#endif
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+};
+
+static struct sock_fprog confine_program = {
+	(unsigned short)G_N_ELEMENTS(confine_filter),
+	confine_filter,
+};
+#endif
+
+/*
+ * What a confined git may read of /etc, each only where it exists: the
+ * loader's cache and preload list, the time zone, git's system-wide
+ * attributes (blame reads them even with GIT_CONFIG_NOSYSTEM), and what a
+ * user lookup needs when HOME is unset.  Found with strace over every
+ * reading command provenance runs (#149 round 3); the rest of /etc,
+ * including what an agent's own configuration could name, stays shut.
+ */
+static const gchar *const CONFINE_ETC_FILES[] = {
+	"/etc/ld.so.cache", "/etc/ld.so.preload", "/etc/localtime",
+	"/etc/gitattributes", "/etc/passwd", "/etc/group",
+	"/etc/nsswitch.conf", NULL
+};
 
 typedef struct {
 	guint64 handled_access_fs;
@@ -267,6 +359,13 @@ clawt_git_confine_new(
 		return NULL;
 	}
 
+#ifndef CONFINE_HAS_SECCOMP
+	g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+	                    "built for an architecture with no socket filter, "
+	                    "so git cannot be confined");
+	return NULL;
+#endif
+
 	git = g_find_program_in_path("git");
 
 	if (git == NULL) {
@@ -280,7 +379,9 @@ clawt_git_confine_new(
 	/*
 	 * Every right this kernel knows is handled -- so denied unless a
 	 * rule below grants it.  Network and scopes only where the ABI has
-	 * them; the struct is cut to the size the ABI knows.
+	 * them; the struct is cut to the size the ABI knows.  Reaching a
+	 * pathname UNIX socket (ABI 9) is handled and granted nowhere; on an
+	 * older kernel the seccomp filter is what keeps sockets out.
 	 */
 	memset(&attr, 0, sizeof(attr));
 	attr.handled_access_fs = LL_FS_ABI1;
@@ -290,6 +391,8 @@ clawt_git_confine_new(
 		attr.handled_access_fs |= LL_FS_TRUNCATE;
 	if (abi >= 5)
 		attr.handled_access_fs |= LL_FS_IOCTL_DEV;
+	if (abi >= 9)
+		attr.handled_access_fs |= LL_FS_RESOLVE_UNIX;
 	attr_size = sizeof(guint64);
 	if (abi >= 4) {
 		attr.handled_access_net = LL_NET_BIND_TCP | LL_NET_CONNECT_TCP;
@@ -314,16 +417,26 @@ clawt_git_confine_new(
 	self->ruleset = ruleset;
 
 	write_rights = attr.handled_access_fs &
-	               ~(LL_FS_EXECUTE | LL_FS_READ_FILE | LL_FS_READ_DIR);
+	               ~(LL_FS_EXECUTE | LL_FS_READ_FILE | LL_FS_READ_DIR |
+	                 LL_FS_RESOLVE_UNIX);
 
 	/*
-	 * Reading: the system (git, its libraries, its locale, ld.so.cache,
-	 * /etc/passwd), /dev/null, and what the caller names -- or all of it.
-	 * Executing: git and the interpreter that loads it, nothing else.
+	 * Reading: the system (git, its libraries, its locale under /usr,
+	 * the few /etc files of CONFINE_ETC_FILES), /dev/null, and what the
+	 * caller names -- or all of it.  Executing: git and the interpreter
+	 * that loads it.  The interpreter runs any ELF it can read, so
+	 * "executes only git" is not a promise this makes: what holds is
+	 * that whatever runs is under the same rules and has no socket.
 	 */
+	for (i = 0; CONFINE_ETC_FILES[i] != NULL; i++) {
+		if (!add_rule(ruleset, CONFINE_ETC_FILES[i], LL_FS_READ_FILE,
+		              attr.handled_access_fs, error)) {
+			clawt_git_confine_free(self);
+			return NULL;
+		}
+	}
+
 	if (!add_rule(ruleset, "/usr", LL_FS_READ, attr.handled_access_fs,
-	              error) ||
-	    !add_rule(ruleset, "/etc", LL_FS_READ, attr.handled_access_fs,
 	              error) ||
 	    !add_rule(ruleset, "/dev/null", LL_FS_READ_FILE | LL_FS_WRITE_FILE,
 	              attr.handled_access_fs, error) ||
@@ -377,16 +490,19 @@ clawt_git_confine_new(
 /*
  * Between fork and exec: async-signal-safe calls only.  no_new_privs is
  * what lets an unprivileged process restrict itself.  A child that
- * cannot be confined ends here rather than run git unconfined.
+ * cannot be confined -- the Landlock ruleset or the seccomp filter
+ * refused -- ends here rather than run git unconfined.
  */
 static void
 confine_child_setup(gpointer data)
 {
 	(void)data;
 
-#if defined(SYS_landlock_restrict_self)
+#if defined(SYS_landlock_restrict_self) && defined(CONFINE_HAS_SECCOMP)
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
-	    syscall(SYS_landlock_restrict_self, CONFINE_CHILD_FD, 0) != 0)
+	    syscall(SYS_landlock_restrict_self, CONFINE_CHILD_FD, 0) != 0 ||
+	    prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &confine_program, 0, 0) !=
+	        0)
 		_exit(CONFINE_FAILED_STATUS);
 
 	close(CONFINE_CHILD_FD);

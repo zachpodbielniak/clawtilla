@@ -8,13 +8,16 @@
  *
  * Not installed and not in <clawtilla.h>: the daemon's own plumbing for
  * the git it runs on repositories an agent can write (`why`, VENTURE
- * #149; the task checkout, VENTURE #176).  A Landlock ruleset applied
- * to the git process between fork and exec: it reads only beneath the
- * directories it is given, writes only beneath the ones it is given,
- * executes only git and git's ELF interpreter, opens no TCP connection
- * and, where the kernel can, reaches no abstract socket and signals no
- * process outside itself.  docs/provenance.org says what that does and
- * does not promise.
+ * #149; the task checkout, VENTURE #176).  A Landlock ruleset and a
+ * seccomp filter applied to the git process between fork and exec: it
+ * reads only beneath the directories it is given (and /usr and a few
+ * named /etc files), writes only beneath the ones it is given, executes
+ * only git and git's ELF interpreter -- which itself runs any ELF it can
+ * read, so the rules hold for whatever runs, not only for git -- creates
+ * no socket of any kind, reaches no pathname UNIX socket where the kernel
+ * can say so (Landlock ABI 9), and, where the kernel can, reaches no
+ * abstract socket and signals no process outside itself.
+ * docs/provenance.org says what that does and does not promise.
  */
 
 #pragma once
@@ -43,7 +46,8 @@ gint clawt_git_confine_abi(void);
 /*
  * clawt_git_confine_new:
  * @read_beneath: (nullable) (array zero-terminated=1): the directories
- *   git may read beneath, besides /usr and /etc; %NULL for everywhere
+ *   git may read beneath, besides /usr and the /etc files git needs;
+ *   %NULL for everywhere
  * @write_beneath: (nullable) (array zero-terminated=1): the directories
  *   git may write beneath; %NULL for nowhere (/dev/null aside)
  * @error: (out) (optional): return location for a #GError
@@ -53,11 +57,13 @@ gint clawt_git_confine_abi(void);
  * for the git found on PATH and its ELF interpreter only: a filter, a
  * hook, an ssh or an editor a repository names cannot start -- unless it
  * is started through the interpreter, which can load any program it can
- * read, so this is a second line and never the only one.
+ * read, so this is a second line and never the only one.  What does run
+ * creates no socket: socket() is refused and io_uring is absent.
  *
  * Returns: (transfer full) (nullable): the ruleset, or %NULL with
- *   %CLAWT_ERROR_NOT_SUPPORTED when this kernel has no Landlock, or
- *   another code when git or a directory could not be opened
+ *   %CLAWT_ERROR_NOT_SUPPORTED when this kernel has no Landlock or the
+ *   build has no socket filter for its architecture, or another code when
+ *   git or a directory could not be opened
  */
 ClawtGitConfine *clawt_git_confine_new(const gchar * const *read_beneath,
                                        const gchar * const *write_beneath,
