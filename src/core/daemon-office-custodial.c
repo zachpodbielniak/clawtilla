@@ -232,8 +232,10 @@ team_lead(ClawtDaemon *self, const gchar *team_id)
     for (i = 0; agents != NULL && i < agents->len; i++) {
         ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
 
+        /* A lead's rehearsal copy is not the lead (VENTURE #148). */
         if (g_strcmp0(clawt_agent_config_get_string(agent, "team"), team_id) == 0 &&
-            g_strcmp0(clawt_agent_config_get_string(agent, "team_role"), "lead") == 0)
+            g_strcmp0(clawt_agent_config_get_string(agent, "team_role"), "lead") == 0 &&
+            clawt_agent_config_get_rehearsal_id(agent) == NULL)
             return g_strdup(clawt_agent_config_get_id(agent));
     }
     return NULL;
@@ -447,6 +449,14 @@ stage_reference(ClawtDaemon *self, const gchar *maker, ClawtAgentConfig *agent,
 
         if (g_strcmp0(to_id, maker) != 0 &&
             (team == NULL || g_strcmp0(clawt_agent_config_get_string(to, "team"), team) != 0))
+            continue;
+        /*
+         * A rehearsal's copy keeps the team (VENTURE #148), but staging
+         * into its workspace would hand the live team's material to a
+         * copy, and the copy is gone when the rehearsal ends.
+         */
+        if (g_strcmp0(to_id, maker) != 0 &&
+            clawt_agent_config_get_rehearsal_id(to) != NULL)
             continue;
         workspace = clawt_agent_config_get_workspace(to);
         if (workspace == NULL)

@@ -202,10 +202,13 @@ team_members(const gchar *team_id, gpointer data)
 
     for (i = 0; agents != NULL && i < agents->len; i++) {
         ClawtAgent *agent = g_ptr_array_index(agents, i);
+        ClawtAgentConfig *config = clawt_agent_get_config(agent);
 
-        if (g_strcmp0(clawt_agent_config_get_string(
-                          clawt_agent_get_config(agent), "team"),
-                      team_id) == 0)
+        /* A rehearsal's copy keeps the team but is not on it (#148). */
+        if (config != NULL &&
+            g_strcmp0(clawt_agent_config_get_string(config, "team"),
+                      team_id) == 0 &&
+            clawt_agent_config_get_rehearsal_id(config) == NULL)
             g_ptr_array_add(out, g_strdup(clawt_agent_get_id(agent)));
     }
 
@@ -228,9 +231,12 @@ team_lead(ClawtDaemon *self, const gchar *team_id)
         ClawtAgent *agent = g_ptr_array_index(agents, i);
         ClawtAgentConfig *config = clawt_agent_get_config(agent);
 
-        if (g_strcmp0(clawt_agent_config_get_string(config, "team"),
+        /* Nor is a lead's copy a second lead (#148). */
+        if (config != NULL &&
+            g_strcmp0(clawt_agent_config_get_string(config, "team"),
                       team_id) == 0 &&
-            clawt_team_role_of(config) == CLAWT_TEAM_LEAD)
+            clawt_team_role_of(config) == CLAWT_TEAM_LEAD &&
+            clawt_agent_config_get_rehearsal_id(config) == NULL)
             return clawt_agent_get_id(agent);
     }
 

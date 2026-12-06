@@ -105,6 +105,15 @@ clawt_daemon_handle_team(
                               team->id) != 0)
                     continue;
 
+                /*
+                 * A rehearsal's copy keeps the live agent's team and
+                 * role (VENTURE #148) but is not a member: listing it
+                 * would count it, and a lead's copy could be named as
+                 * the team's lead in the live agent's place.
+                 */
+                if (clawt_agent_config_get_rehearsal_id(config) != NULL)
+                    continue;
+
                 json_builder_add_string_value(builder,
                                               clawt_agent_get_id(agent));
                 total++;
