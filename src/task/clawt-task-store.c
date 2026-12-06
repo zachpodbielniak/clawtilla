@@ -485,6 +485,44 @@ out:
  * when it cannot be read, so one damaged row costs that task and not the
  * list it was in.
  */
+gboolean
+clawt_task_store_add_journal(ClawtTaskStore  *self,
+                             const gchar     *task_id,
+                             ClawtTaskState   state,
+                             const gchar     *what,
+                             GError         **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), FALSE);
+    g_return_val_if_fail(task_id != NULL, FALSE);
+
+    /*
+     * The journal row alone: no task row is rewritten and no mirror
+     * outbox row queued, because nothing a mirror shows has changed.
+     * One statement, so it needs no transaction of its own.
+     */
+    if (sqlite3_prepare_v2(self->db,
+            "INSERT INTO task_journal (task_id, at, state, what) "
+            "VALUES (?, ?, ?, ?)", -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "preparing a journal row");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now_seconds());
+    sqlite3_bind_int(stmt, 3, (gint)state);
+    sqlite3_bind_text(stmt, 4, what, -1, SQLITE_TRANSIENT);
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (!ok)
+        set_sqlite_error(error, self->db, "adding a journal row");
+
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 static ClawtTask *
 task_from_text(const gchar *task_id, const gchar *data)
 {

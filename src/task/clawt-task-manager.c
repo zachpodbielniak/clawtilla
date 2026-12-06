@@ -663,10 +663,20 @@ clawt_task_manager_start_in_turn(ClawtTaskManager *self,
     /*
      * Already running: a journal row and no signal.  Nothing about the
      * task a client draws has changed, and a ::task-changed per turn
-     * would redraw every task list for each.
+     * would redraw every task list for each.  The journal row alone, not
+     * a save: a save queues a VENTURE mirror sync, and one per turn is
+     * noise on the ticket (#149 review).
      */
     what = g_strdup_printf("turn %s", turn_id);
-    persist(self, task, what);
+    if (self->store != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_task_store_add_journal(self->store, task_id,
+                                          clawt_task_get_state(task), what,
+                                          &error))
+            g_warning("task %s: could not journal its turn: %s", task_id,
+                      error->message);
+    }
 
     return FALSE;
 }

@@ -109,6 +109,27 @@ gboolean clawt_task_store_save(ClawtTaskStore  *self,
                                GError         **error);
 
 /**
+ * clawt_task_store_add_journal:
+ * @self: a #ClawtTaskStore
+ * @task_id: which task
+ * @state: the state it is in
+ * @what: (nullable): what happened to it
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Adds a journal row and nothing else: the task's row is not rewritten,
+ * and no VENTURE mirror sync is queued.  For an event in a task's history
+ * that changes nothing a client or the mirror shows -- a later turn of a
+ * running task (VENTURE #149).
+ *
+ * Returns: %TRUE when written
+ */
+gboolean clawt_task_store_add_journal(ClawtTaskStore  *self,
+                                      const gchar     *task_id,
+                                      ClawtTaskState   state,
+                                      const gchar     *what,
+                                      GError         **error);
+
+/**
  * clawt_task_store_get:
  * @self: a #ClawtTaskStore
  * @task_id: which task
