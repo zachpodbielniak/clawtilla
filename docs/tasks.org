@@ -84,6 +84,22 @@ Then, after turn recovery has turned every turn the restart cut short into eithe
 
 A task with none of these is failed with "the daemon restarted while this ran, and nothing was left to carry it on ... Retry it to run it again." Failed, not stalled: nothing stopped it on a limit, the daemon went away under it, which is the answer an agent crash gets too, and a failed task is retryable. Its delegator gets the usual settle notice (a delegator with several gets them folded into one turn by the router). The incident desk is kept quiet for this pass, as it is when an agent's tasks are orphaned: one restart is not a dozen problem reports.
 
+** What a stop does with an agent's tasks (since 0.83.2)
+
+Stopping an agent does not fail its work (VENTURE #219).  `clawtilla agent stop` is as often a pause -- to change an account, a model, the configuration -- as an ending, and an idle stop (=agents.runtime.idle_stop_hours=) or a computer rebuild happens with nobody deciding anything about the tasks.  Before 0.83.2 every one of them failed each active task with "the agent handling this stopped before finishing", and the delegator had to notice and delegate again from nothing.
+
+Now each pending or running task assigned to the agent:
+
+- goes back to ~pending~ and keeps its assignee; its history says =re-queued: <agent> was stopped while working on it; handed back when it starts=;
+- is handed back through the agent's mailbox, which keeps it while the agent is stopped: the work, its contract, and a line saying a stop interrupted it, so the agent checks what its earlier turn already did before carrying on.  An assignment still in the mailbox undelivered is not sent twice.  The same mailbox item is what carries the task across a daemon restart (see above);
+- has its delegator told it was *re-queued, not failed*, one way, in the room a settle notice would use.
+
+A task whose agent is still stopped after =orchestration.stopped_assignee_hours= (24 by default; 0 waits for ever) fails then, with a reason naming the key, and the delegator gets the usual failed settle notice.  The periodic sweep checks once a minute; a task this daemon inherited across a restart is timed from the first sweep that sees its agent stopped.
+
+Removing an agent fails its tasks at once ("the agent handling this was removed"), as does reaping a helper agent, and tearing down a skill test's scratch agent or a rehearsal's copies: =clawt_daemon_stop_agent_for_good()=.  A session change (=clawtilla_new_session=) still does not stop the agent at all.
+
+Tested by =/daemon/a-stop-requeues-its-tasks=, =/daemon/a-removed-agent-fails-its-tasks= and =/daemon/a-long-stop-fails-its-tasks-after-the-limit=.
+
 ** Incidents are kept with them
 
 Incidents are written to the same file as they change, and restored as they were left: open or resolved, reported or still queued, with the log lines captured when the run broke. Nothing is published or flushed on restore, so a restart never reports an incident a second time, and a new failure of the same run counts up on the restored incident instead of opening another. The desk's bound (=INCIDENT_KEEP=) applies to the file too.

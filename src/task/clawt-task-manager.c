@@ -2398,6 +2398,58 @@ clawt_task_manager_take_delivery(ClawtTaskManager *self, const gchar *task_id)
     return clawt_task_store_take_delivery(self->store, task_id);
 }
 
+gboolean
+clawt_task_manager_requeue_stopped(ClawtTaskManager *self,
+                                   const gchar      *task_id,
+                                   const gchar      *what)
+{
+    ClawtTask *task;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL ||
+        !clawt_task_state_is_active(clawt_task_get_state(task)))
+        return FALSE;
+
+    /* Back to waiting for its assignee's first turn on it. */
+    if (clawt_task_get_state(task) == CLAWT_TASK_RUNNING)
+        clawt_task_set_state(task, CLAWT_TASK_PENDING);
+
+    emit_changed(self, task, what);
+
+    return TRUE;
+}
+
+guint
+clawt_task_manager_fail_agent_tasks(ClawtTaskManager *self,
+                                    const gchar      *agent_id,
+                                    const gchar      *reason)
+{
+    guint failed = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), 0);
+    g_return_val_if_fail(agent_id != NULL, 0);
+    g_return_val_if_fail(reason != NULL, 0);
+
+    for (i = 0; i < self->order->len; i++) {
+        const gchar *task_id = g_ptr_array_index(self->order, i);
+        ClawtTask *task = g_hash_table_lookup(self->tasks, task_id);
+
+        if (task == NULL ||
+            !clawt_task_state_is_active(clawt_task_get_state(task)) ||
+            g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
+            continue;
+
+        if (clawt_task_manager_fail(self, task_id, reason))
+            failed++;
+    }
+
+    return failed;
+}
+
 guint
 clawt_task_manager_orphan_agent_tasks(ClawtTaskManager *self,
                                       const gchar      *agent_id)

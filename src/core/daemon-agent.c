@@ -1519,7 +1519,8 @@ clawt_daemon_handle_agent(
             }
         }
 
-        clawt_daemon_stop_agent(self, agent_id, FALSE);
+        clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
+            "the agent handling this was removed");
 
         /*
          * The files, before the config entry goes: every path is

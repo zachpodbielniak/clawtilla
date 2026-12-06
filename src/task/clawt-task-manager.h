@@ -596,6 +596,38 @@ gboolean clawt_task_manager_start(ClawtTaskManager *self,
                                   const gchar      *task_id);
 
 /**
+ * clawt_task_manager_requeue_stopped:
+ * @self: a #ClawtTaskManager
+ * @task_id: an active task
+ * @what: the history line, saying a stop interrupted it
+ *
+ * Puts an active task back to pending, keeping its assignee, for an
+ * agent that was stopped (VENTURE #219): the work is handed back when
+ * the agent next starts rather than failed.
+ *
+ * Returns: %TRUE when the task was active and is now pending
+ */
+gboolean clawt_task_manager_requeue_stopped(ClawtTaskManager *self,
+                                            const gchar      *task_id,
+                                            const gchar      *what);
+
+/**
+ * clawt_task_manager_fail_agent_tasks:
+ * @self: a #ClawtTaskManager
+ * @agent_id: the assignee
+ * @reason: why they fail
+ *
+ * Fails every active task @agent_id is assigned, with @reason: for an
+ * agent that was removed, or stayed stopped past
+ * orchestration.stopped_assignee_hours.
+ *
+ * Returns: how many were failed
+ */
+guint clawt_task_manager_fail_agent_tasks(ClawtTaskManager *self,
+                                          const gchar      *agent_id,
+                                          const gchar      *reason);
+
+/**
  * clawt_task_manager_orphan_agent_tasks:
  * @self: a #ClawtTaskManager
  * @agent_id: an agent that has gone away

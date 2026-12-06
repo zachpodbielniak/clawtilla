@@ -414,7 +414,9 @@ clawt_daemon_ephemeral_reap(ClawtDaemon  *self,
         return FALSE;
     }
 
-    clawt_daemon_stop_agent(self, agent_id, TRUE);
+    clawt_daemon_stop_agent_for_good(self, agent_id, TRUE,
+                                     "the helper agent handling this was "
+                                     "reaped");
     if (!clawt_daemon_purge_agent_files(self, agent, NULL, &purge_error))
         g_warning("ephemeral agent %s: files not removed: %s", agent_id,
                   purge_error != NULL ? purge_error->message : "?");

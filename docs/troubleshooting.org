@@ -2214,8 +2214,9 @@ few times over an afternoon is never fenced for it.
 
 ** An agent reads stopped and its process is running
 
-~agent list~ says ~stopped -- exited with status 0~, delegated work fails
-with "the agent handling this stopped before finishing", and ~ps~ shows
+~agent list~ says ~stopped -- exited with status 0~, delegated work is
+re-queued for its next start (before 0.83.2: failed with "the agent
+handling this stopped before finishing"), and ~ps~ shows
 the agent's libreclaw perfectly healthy.
 
 One runtime object serves an agent for its whole life and replaces its

@@ -12869,6 +12869,203 @@ test_stopping_an_agent_ends_its_turn(void)
 }
 
 /*
+ * VENTURE #219: stopping an agent re-queues its work instead of failing
+ * it.  A running task of a running agent's: after the stop it is pending
+ * again, still the agent's, its history says a stop interrupted it, the
+ * agent's mailbox holds it again with a line saying so, and the
+ * delegator is told "re-queued" -- not "failed".  Starting the agent
+ * again hands the task over.
+ */
+static gchar *
+fake_worker_config(void)
+{
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+
+    return g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: chief\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+        "    runtime:\n"
+        "      restart: never\n"
+        "    computer:\n"
+        "      type: none\n",
+        binary);
+}
+
+/* The newest body in @agent's mailbox carrying @needle, or NULL. */
+static gboolean
+mailbox_says(Fixture *fixture, const gchar *agent_id, const gchar *needle,
+             const gchar *task_id, gboolean undelivered_only)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture->daemon), agent_id);
+    g_autoptr(GPtrArray) items = clawt_mailbox_list(
+        clawt_agent_get_mailbox(agent), NULL);
+    guint i;
+
+    for (i = 0; items != NULL && i < items->len; i++) {
+        ClawtMailboxItem *item = g_ptr_array_index(items, i);
+        ClawtMailboxState state = clawt_mailbox_item_get_state(item);
+
+        if (undelivered_only && state != CLAWT_MAILBOX_PENDING)
+            continue;
+        if (task_id != NULL &&
+            g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) != 0)
+            continue;
+        if (strstr(clawt_mailbox_item_get_body(item), needle) != NULL)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static void
+test_a_stop_requeues_its_tasks(void)
+{
+    Fixture fixture;
+    g_autofree gchar *extra = fake_worker_config();
+    g_autoptr(GError) error = NULL;
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    const gchar *id;
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "worker", &error));
+    g_assert_no_error(error);
+
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    task = clawt_task_manager_create(tasks, "chief", "worker",
+                                     "migrate the guests", NULL, NULL);
+    id = clawt_task_get_id(task);
+    g_assert_true(clawt_task_manager_start(tasks, id));
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+    g_assert_true(clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE));
+
+    /* Not failed: back to pending, still the worker's. */
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+    g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+    {
+        g_autoptr(JsonNode) journal = clawt_task_manager_journal(tasks, id,
+                                                                 NULL);
+        g_autofree gchar *text = json_to_string(journal, FALSE);
+
+        g_assert_nonnull(strstr(text, "re-queued: worker was stopped"));
+    }
+
+    /* Handed back, waiting in the stopped agent's mailbox... */
+    g_assert_true(mailbox_says(&fixture, "worker",
+                               "You were stopped while you were working on "
+                               "task", id, TRUE));
+    g_assert_true(mailbox_says(&fixture, "worker", "migrate the guests", id,
+                               TRUE));
+
+    /* ...and the delegator hears "re-queued", not "failed". */
+    g_assert_true(mailbox_says(&fixture, "chief", "was re-queued, not failed",
+                               id, FALSE));
+    g_assert_false(mailbox_says(&fixture, "chief", "failed. You delegated",
+                                id, FALSE));
+
+    /*
+     * The agent's next start hands it over: the fake child opens no link,
+     * so one is attached here, as libreclaw's would be, and the router
+     * drains the agent's mailbox into it.
+     */
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "worker", &error));
+    g_assert_no_error(error);
+    {
+        g_autoptr(GSocket) far_end = request_context_link(
+            clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker"));
+
+        clawt_mailbox_router_drain(clawt_daemon_get_router(fixture.daemon),
+                                   "worker");
+        g_assert_false(mailbox_says(&fixture, "worker", "You were stopped",
+                                    id, TRUE));
+    }
+    g_assert_false(clawt_task_is_finished(task));
+
+    fixture_teardown(&fixture);
+}
+
+/* ...an agent removed fails its work, with a reason that says so... */
+static void
+test_a_removed_agent_fails_its_tasks(void)
+{
+    Fixture fixture;
+    g_autofree gchar *extra = fake_worker_config();
+    g_autoptr(GError) error = NULL;
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "worker", &error));
+    g_assert_no_error(error);
+
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    task = clawt_task_manager_create(tasks, "chief", "worker",
+                                     "migrate the guests", NULL, NULL);
+    g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+
+    clawt_daemon_stop_agent_for_good(fixture.daemon, "worker", FALSE,
+                                     "the agent handling this was removed");
+
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+    g_assert_cmpstr(clawt_task_get_reason(task), ==,
+                    "the agent handling this was removed");
+    g_assert_true(mailbox_says(&fixture, "chief", "failed",
+                               clawt_task_get_id(task), FALSE));
+    g_assert_false(mailbox_says(&fixture, "chief", "re-queued",
+                                clawt_task_get_id(task), FALSE));
+
+    fixture_teardown(&fixture);
+}
+
+/* ...and one stopped past orchestration.stopped_assignee_hours fails. */
+static void
+test_a_long_stop_fails_its_tasks_after_the_limit(void)
+{
+    Fixture fixture;
+    g_autofree gchar *extra = fake_worker_config();
+    g_autoptr(GError) error = NULL;
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "worker", &error));
+    g_assert_no_error(error);
+
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    task = clawt_task_manager_create(tasks, "chief", "worker",
+                                     "migrate the guests", NULL, NULL);
+    g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+    g_assert_true(clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE));
+
+    /* The default is 24 hours: at 23 it still waits. */
+    g_assert_cmpuint(clawt_daemon_stopped_tasks_expire(fixture.daemon,
+                                                       now + 23 * 3600), ==, 0);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+
+    g_assert_cmpuint(clawt_daemon_stopped_tasks_expire(fixture.daemon,
+                                                       now + 25 * 3600), ==, 1);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+    g_assert_nonnull(strstr(clawt_task_get_reason(task),
+                            "orchestration.stopped_assignee_hours"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * An agent whose process dies mid-turn is not left working either.
  *
  * This is the case a graceful-stop test cannot reach, and it is the one
@@ -15030,6 +15227,12 @@ main(int argc, char *argv[])
                     test_agent_show_carries_the_identity_size);
     g_test_add_func("/daemon/stopping-an-agent-ends-its-turn",
                     test_stopping_an_agent_ends_its_turn);
+    g_test_add_func("/daemon/a-stop-requeues-its-tasks",
+                    test_a_stop_requeues_its_tasks);
+    g_test_add_func("/daemon/a-removed-agent-fails-its-tasks",
+                    test_a_removed_agent_fails_its_tasks);
+    g_test_add_func("/daemon/a-long-stop-fails-its-tasks-after-the-limit",
+                    test_a_long_stop_fails_its_tasks_after_the_limit);
     g_test_add_func("/daemon/a-dead-agent-is-not-working",
                     test_an_agent_that_dies_mid_turn_is_not_left_working);
     g_test_add_func("/daemon/restart-policy-reaches-the-runtime",

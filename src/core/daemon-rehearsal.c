@@ -1173,7 +1173,8 @@ copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy)
 
 	if (self->agents != NULL &&
 	    clawt_agent_manager_get(self->agents, copy->copy) != NULL)
-		clawt_daemon_stop_agent(self, copy->copy, FALSE);
+		clawt_daemon_stop_agent_for_good(self, copy->copy, FALSE,
+		                                 "the rehearsal's copy was removed");
 
 	if (self->egress_gate != NULL) {
 		clawt_egress_gate_set_only_hosts(self->egress_gate, copy->copy, NULL);
@@ -1762,7 +1763,8 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 
 		if (self->agents != NULL &&
 		    clawt_agent_manager_get(self->agents, copy->copy) != NULL)
-			clawt_daemon_stop_agent(self, copy->copy, FALSE);
+			clawt_daemon_stop_agent_for_good(self, copy->copy, FALSE,
+			                                 "the rehearsal ended");
 	}
 
 	if (r->save_source != 0) {

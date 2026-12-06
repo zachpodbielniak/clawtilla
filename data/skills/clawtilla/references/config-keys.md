@@ -172,6 +172,7 @@ see security.md).
 | `orchestration.board_quiet_minutes` | integer | `20` |  | How long a running card on the agent board may go without a sign of life before it is flagged quiet, in minutes. |
 | `orchestration.board_window` | string | `today` |  | How far back the agent board's done column reaches, when task.board does not say. |
 | `orchestration.checkout_keep_days` | integer | `14` |  | How long a finished task's checkout is kept, in days. |
+| `orchestration.stopped_assignee_hours` | integer | `24` |  | How long a task waits for an agent that was stopped, in hours. |
 | `orchestration.task_retention_days` | integer | `180` |  | How long a finished task is kept, in days. |
 | `orchestration.task_amend_minutes` | integer | `60` |  | How long after a task was closed by its assignee's turn ending the assignee may still replace the result, in minutes. |
 | `orchestration.turn_reply_settle_ms` | integer | `1500` |  | How long the daemon waits for more of a turn's reply, when it cannot tell whether the part it has is the last, in milliseconds. |

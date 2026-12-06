@@ -1340,6 +1340,19 @@ static const ClawtSchemaEntry schema[] = {
   "never removed this way -- that is the operator's call, from the\n"
   "task's Changes. 0 keeps every checkout.", "0.39.0" },
 
+{ "orchestration.stopped_assignee_hours", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "24", NULL,
+  "How long a task waits for an agent that was stopped, in hours.\n"
+  "\n"
+  "Stopping an agent -- `clawtilla agent stop`, an idle stop, a computer\n"
+  "rebuild -- does not fail the tasks it was working on. They stay\n"
+  "assigned to it, go back to pending, and are handed back to it when it\n"
+  "starts again, told that a stop interrupted them; whoever delegated\n"
+  "each is told it was re-queued. A task whose agent is still stopped\n"
+  "after this many hours fails then, so nothing waits for ever on an\n"
+  "agent that is not coming back. Removing an agent fails its tasks at\n"
+  "once. 0 waits for ever.", "0.83.2" },
+
 { "orchestration.task_retention_days", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "180", NULL,
   "How long a finished task is kept, in days.\n"

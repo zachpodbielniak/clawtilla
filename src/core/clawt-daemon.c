@@ -6274,9 +6274,316 @@ clawt_daemon_interrupt_agent(ClawtDaemon  *self,
     return TRUE;
 }
 
-gboolean
-clawt_daemon_stop_agent(ClawtDaemon *self, const gchar *agent_id,
-                        gboolean stop_machine)
+/* ── A stopped agent's tasks wait for it (VENTURE #219) ──────────── */
+
+/*
+ * The sender a re-handed task comes from: its delegator when that is an
+ * agent the fleet still has -- the conversation the work was asked in is
+ * theirs -- or the operator.
+ */
+static const gchar *
+requeue_sender(ClawtDaemon *self, ClawtTask *task)
+{
+    const gchar *origin = clawt_task_get_origin(task);
+
+    if (origin != NULL &&
+        g_strcmp0(origin, clawt_task_get_assignee(task)) != 0 &&
+        clawt_agent_manager_get(self->agents, origin) != NULL)
+        return origin;
+
+    return "user";
+}
+
+/* Whether @agent_id's mailbox still holds an undelivered item for @task_id. */
+static gboolean
+task_still_queued(ClawtDaemon *self, const gchar *agent_id,
+                  const gchar *task_id)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+    ClawtMailbox *mailbox = agent != NULL ? clawt_agent_get_mailbox(agent)
+                                          : NULL;
+    ClawtMailboxFilter filter = { -1, 0, TRUE };
+    g_autoptr(GPtrArray) items = NULL;
+    guint i;
+
+    if (mailbox == NULL)
+        return FALSE;
+
+    items = clawt_mailbox_list(mailbox, &filter);
+    for (i = 0; items != NULL && i < items->len; i++) {
+        ClawtMailboxItem *item = g_ptr_array_index(items, i);
+        ClawtMailboxState state = clawt_mailbox_item_get_state(item);
+
+        if ((state == CLAWT_MAILBOX_PENDING ||
+             state == CLAWT_MAILBOX_LEASED) &&
+            g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Hands @task back to its stopped assignee's mailbox, which keeps it
+ * until the agent starts: the work, its contract, and a line saying a
+ * stop interrupted it, so the agent checks what it had already done.
+ * Composed the way a retry is (clawt-incident.c): a delegator's words
+ * escaped, the operator's as written, into the task's own thread when
+ * it has one.
+ */
+static gboolean
+rehand_task(ClawtDaemon *self, ClawtTask *task, GError **error)
+{
+    const gchar *assignee = clawt_task_get_assignee(task);
+    const gchar *sender = requeue_sender(self, task);
+    const gchar *thread = clawt_task_get_thread_room(task);
+    const gchar *target = assignee;
+    g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
+    g_autoptr(GString) body = NULL;
+    g_autoptr(ClawtMessage) message = NULL;
+
+    if (g_strcmp0(sender, "user") != 0) {
+        g_autofree gchar *work = clawt_preamble_escape(
+            clawt_task_get_prompt(task));
+
+        body = g_string_new(work);
+    } else {
+        body = g_string_new(clawt_task_get_prompt(task));
+    }
+
+    g_string_append(body, guidance);
+    g_string_append_printf(body,
+        "\n\n[clawtilla] You were stopped while you were working on task "
+        "%s, and it is still yours: it was not failed, and it is handed "
+        "back to you now that you are running again. Your earlier turn may "
+        "have done part of it -- check what is already there (its checkout, "
+        "its notes, what you said) before you carry on, then finish it with "
+        "clawtilla_task_complete.", clawt_task_get_id(task));
+
+    if (thread != NULL && g_strcmp0(sender, clawt_task_get_origin(task)) == 0 &&
+        clawt_room_manager_get(self->rooms, thread) != NULL)
+        target = thread;
+
+    message = clawt_message_new(target, sender, body->str);
+    clawt_message_set_composed(message, TRUE);
+    clawt_message_set_task_id(message, clawt_task_get_id(task));
+    clawt_message_set_model(message, clawt_task_get_model(task));
+    clawt_message_set_depth(message, 0);
+
+    if (clawt_task_get_consult(task))
+        clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
+
+    return clawt_mailbox_router_send(self->router, message, error) >= 0;
+}
+
+/*
+ * Tells @task's delegator it was re-queued, not failed: the same room
+ * and audience a settle notice would use, one way.
+ */
+static void
+send_requeue_notice(ClawtDaemon *self, ClawtTask *task, gint64 hours)
+{
+    ClawtAgent *target = settle_notice_target(self, task, CLAWT_TASK_PENDING);
+    const gchar *assignee = clawt_task_get_assignee(task);
+    ClawtRoom *room = NULL;
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(GString) body = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *prompt = NULL;
+    g_autofree gchar *clipped = NULL;
+
+    if (target == NULL || self->router == NULL || self->rooms == NULL)
+        return;
+
+    if (clawt_task_get_room(task) != NULL)
+        room = clawt_room_manager_get(self->rooms, clawt_task_get_room(task));
+    if (room != NULL && !clawt_room_has_member(room, clawt_task_get_origin(task)))
+        room = NULL;
+    if (room == NULL)
+        room = clawt_room_manager_get_direct(self->rooms,
+                                             clawt_task_get_origin(task),
+                                             assignee);
+    if (room == NULL)
+        return;
+
+    prompt = clawt_utf8_truncate(clawt_task_get_prompt(task), 200, FALSE);
+    clipped = clawt_preamble_escape(prompt);
+    body = g_string_new(NULL);
+    g_string_append_printf(body,
+        "[clawtilla] Task %s was re-queued, not failed: '%s', who you "
+        "delegated it to, was stopped while working on it (\"%s\"). It "
+        "stays with '%s' and is handed back when '%s' starts again",
+        clawt_task_get_id(task), assignee, clipped != NULL ? clipped : "",
+        assignee, assignee);
+    if (hours > 0)
+        g_string_append_printf(body,
+            "; if '%s' is still stopped %" G_GINT64_FORMAT " hour%s from now "
+            "it fails then and you will be told", assignee, hours,
+            hours == 1 ? "" : "s");
+    g_string_append(body,
+        ". Nothing to do unless you would rather re-delegate it. This "
+        "notice closes the exchange.");
+
+    message = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
+                                body->str);
+    clawt_message_set_task_id(message, clawt_task_get_id(task));
+    clawt_message_set_depth(message, 0);
+    clawt_message_set_one_way(message, TRUE);
+    clawt_message_set_only_for(message, clawt_task_get_origin(task));
+
+    if (clawt_mailbox_router_send(self->router, message, &error) < 0)
+        g_warning("daemon: task %s was re-queued and its delegator %s could "
+                  "not be told: %s", clawt_task_get_id(task),
+                  clawt_task_get_origin(task), error->message);
+}
+
+static GHashTable *
+stop_requeued(ClawtDaemon *self)
+{
+    if (self->stop_requeued == NULL)
+        self->stop_requeued = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, g_free);
+    return self->stop_requeued;
+}
+
+/* Every active task of @agent_id's, back to pending and handed back. */
+static guint
+requeue_for_stop(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autoptr(GPtrArray) tasks = NULL;
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    gint64 hours;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    guint requeued = 0;
+    guint i;
+
+    if (self->tasks == NULL)
+        return 0;
+
+    hours = clawt_config_get_int(self->config,
+                                 "orchestration.stopped_assignee_hours");
+    tasks = clawt_task_manager_list_involving(self->tasks, agent_id, FALSE);
+
+    /* Collected first: requeueing changes what the walk would see. */
+    for (i = 0; tasks != NULL && i < tasks->len; i++) {
+        ClawtTask *task = g_ptr_array_index(tasks, i);
+
+        if (clawt_task_state_is_active(clawt_task_get_state(task)) &&
+            g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0)
+            g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        const gchar *id = g_ptr_array_index(ids, i);
+        ClawtTask *task = clawt_task_manager_get(self->tasks, id);
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *what = NULL;
+        gint64 *stamp;
+
+        if (task == NULL)
+            continue;
+
+        /*
+         * Handed back only when nothing already will be: an assignment
+         * still in the mailbox reaches the agent when it starts anyway.
+         */
+        if (!task_still_queued(self, agent_id, id) &&
+            !rehand_task(self, task, &error)) {
+            g_autofree gchar *why = g_strdup_printf(
+                "%s was stopped and the task could not be handed back to it: "
+                "%s", agent_id, error != NULL ? error->message : "no reason");
+
+            clawt_task_manager_fail(self->tasks, id, why);
+            continue;
+        }
+
+        what = g_strdup_printf("re-queued: %s was stopped while working on "
+                               "it; handed back when it starts", agent_id);
+        if (!clawt_task_manager_requeue_stopped(self->tasks, id, what))
+            continue;
+
+        stamp = g_new(gint64, 1);
+        *stamp = now;
+        g_hash_table_replace(stop_requeued(self), g_strdup(id), stamp);
+        send_requeue_notice(self, task, hours);
+        requeued++;
+    }
+
+    if (requeued > 0)
+        g_message("tasks: %u of %s's re-queued for its next start", requeued,
+                  agent_id);
+
+    return requeued;
+}
+
+guint
+clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now)
+{
+    g_autoptr(GPtrArray) live = NULL;
+    g_autoptr(GPtrArray) expired = g_ptr_array_new_with_free_func(g_free);
+    gint64 hours;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
+
+    if (self->tasks == NULL || self->agents == NULL)
+        return 0;
+
+    hours = clawt_config_get_int(self->config,
+                                 "orchestration.stopped_assignee_hours");
+    live = clawt_task_manager_list(self->tasks, NULL, FALSE);
+
+    for (i = 0; live != NULL && i < live->len; i++) {
+        ClawtTask *task = g_ptr_array_index(live, i);
+        const gchar *id = clawt_task_get_id(task);
+        ClawtAgent *agent = clawt_agent_manager_get(
+            self->agents, clawt_task_get_assignee(task));
+        gint64 *since;
+
+        if (!clawt_task_state_is_active(clawt_task_get_state(task)) ||
+            agent == NULL ||
+            clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED) {
+            if (self->stop_requeued != NULL)
+                g_hash_table_remove(self->stop_requeued, id);
+            continue;
+        }
+
+        /*
+         * A stopped assignee's task the table does not know -- one this
+         * daemon inherited across a restart -- is timed from now.
+         */
+        since = g_hash_table_lookup(stop_requeued(self), id);
+        if (since == NULL) {
+            since = g_new(gint64, 1);
+            *since = now;
+            g_hash_table_replace(self->stop_requeued, g_strdup(id), since);
+        }
+
+        if (hours > 0 && now - *since >= hours * 60 * 60)
+            g_ptr_array_add(expired, g_strdup(id));
+    }
+
+    for (i = 0; i < expired->len; i++) {
+        const gchar *id = g_ptr_array_index(expired, i);
+        ClawtTask *task = clawt_task_manager_get(self->tasks, id);
+        g_autofree gchar *why = g_strdup_printf(
+            "%s was stopped while working on this and has not been started "
+            "again in %" G_GINT64_FORMAT " hour%s "
+            "(orchestration.stopped_assignee_hours); it was re-queued, and is "
+            "failed now so nobody waits on it for ever",
+            task != NULL ? clawt_task_get_assignee(task) : "its agent",
+            hours, hours == 1 ? "" : "s");
+
+        clawt_task_manager_fail(self->tasks, id, why);
+        g_hash_table_remove(self->stop_requeued, id);
+    }
+
+    return expired->len;
+}
+
+static gboolean
+stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
+                    gboolean stop_machine, gboolean requeue)
 {
     ClawtAgent *agent;
     ClawtComputer *computer;
@@ -6342,12 +6649,50 @@ clawt_daemon_stop_agent(ClawtDaemon *self, const gchar *agent_id,
     clawt_event_bus_emit(self->bus, "agent.stopped", agent_id);
 
     /*
-     * Its tasks are orphaned rather than left assigned.  A task whose
-     * assignee is gone would sit in the list looking like work in
-     * progress for ever.
+     * Its tasks wait for it rather than failing (VENTURE #219): `agent
+     * stop` is as often a pause to change an account or a model as an
+     * ending, and an idle stop happens with nobody deciding anything.
+     * Each active task goes back to pending, keeps its assignee, and is
+     * handed back when the agent starts; its delegator is told it was
+     * re-queued.  orchestration.stopped_assignee_hours fails it if the
+     * agent stays stopped (clawt_daemon_stopped_tasks_expire()), and
+     * clawt_daemon_stop_agent_for_good() fails it at once.
      */
+    if (requeue)
+        requeue_for_stop(self, agent_id);
+
+    return TRUE;
+}
+
+gboolean
+clawt_daemon_stop_agent(ClawtDaemon *self, const gchar *agent_id,
+                        gboolean stop_machine)
+{
+    return stop_agent_internal(self, agent_id, stop_machine, TRUE);
+}
+
+gboolean
+clawt_daemon_stop_agent_for_good(ClawtDaemon *self, const gchar *agent_id,
+                                 gboolean stop_machine, const gchar *why)
+{
+    gboolean was_running;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(why != NULL, FALSE);
+
+    was_running = stop_agent_internal(self, agent_id, stop_machine, FALSE);
+    if (self->stop_requeued != NULL && self->tasks != NULL) {
+        g_autoptr(GPtrArray) tasks = clawt_task_manager_list_involving(
+            self->tasks, agent_id, FALSE);
+        guint i;
+
+        for (i = 0; tasks != NULL && i < tasks->len; i++)
+            g_hash_table_remove(self->stop_requeued,
+                clawt_task_get_id(g_ptr_array_index(tasks, i)));
+    }
+
     /*
-     * Quietly, as far as incidents go: somebody stopped this agent, and
+     * Quietly, as far as incidents go: somebody removed this agent, and
      * a report telling its lead the work stopped is telling them about
      * that person's own decision.  The delegators are still told, by
      * the settle notice, because they are waiting on the work.
@@ -6355,12 +6700,12 @@ clawt_daemon_stop_agent(ClawtDaemon *self, const gchar *agent_id,
     if (self->incidents != NULL)
         clawt_incident_desk_quiet_begin(self->incidents);
 
-    clawt_task_manager_orphan_agent_tasks(self->tasks, agent_id);
+    clawt_task_manager_fail_agent_tasks(self->tasks, agent_id, why);
 
     if (self->incidents != NULL)
         clawt_incident_desk_quiet_end(self->incidents);
 
-    return TRUE;
+    return was_running;
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────── */
@@ -6778,6 +7123,9 @@ void
 clawt_daemon_sweep(ClawtDaemon *self)
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    /* Tasks whose agent stayed stopped too long fail (VENTURE #219). */
+    clawt_daemon_stopped_tasks_expire(self, g_get_real_time() / G_USEC_PER_SEC);
 
     /*
      * Ahead of the router check: a paired device's idle window has
@@ -8168,10 +8516,10 @@ autostart_schedule(ClawtDaemon *self)
  * held its mailbox meanwhile, and opens it again with a session brief
  * once clawt_mailbox_router_fresh_session_done() is called.
  *
- * Not clawt_daemon_stop_agent(), on purpose.  That one fails every task
- * the agent was working on ("the agent handling this stopped before
- * finishing"), and the task that asked for this session is one of
- * them; it also announces agent.stopped, which closes the agent's
+ * Not clawt_daemon_stop_agent(), on purpose.  That one puts every task
+ * the agent was working on back in its queue to be handed over again
+ * at its next start (VENTURE #219) -- the task that asked for this
+ * session among them; it also announces agent.stopped, which closes the agent's
  * browser and runs every plugin hook on a stop.  The agent is not
  * stopping: it is changing sessions, between turns, with its tasks and
  * its machine kept.  The usage database is kept too, so the spend
@@ -12450,6 +12798,7 @@ clawt_daemon_finalize(GObject *object)
     ClawtDaemon *self = CLAWT_DAEMON(object);
 
     g_clear_pointer(&self->drafts, g_hash_table_unref);
+    g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
     /*
      * Stop freed these, but agents and links that end during dispose
      * still signal the daemon, and both tables are made on first use, so

@@ -111,6 +111,8 @@ struct _ClawtDaemon {
     GSource            *task_prune;
     /* The hourly checkout sweep is on a worker (VENTURE #212). */
     gboolean            checkout_sweep_running;
+    /* task id -> gint64*: when its stopped assignee left it (#219) */
+    GHashTable         *stop_requeued;
     gboolean            exchange_sweep_running;
     /* group id -> GSource, one-shot best-of deadlines.  The value's
      * unref is the hash's; the callback must not unref the running
@@ -2639,6 +2641,15 @@ gboolean clawt_daemon_tasks_remove_checkout(ClawtDaemon  *self,
  * started twice.
  */
 void clawt_daemon_tasks_sweep_checkouts(ClawtDaemon *self, gint64 now);
+
+/*
+ * clawt_daemon_stopped_tasks_expire:
+ * Fails each active task whose assignee has been stopped longer than
+ * orchestration.stopped_assignee_hours, timing from the stop (or, for a
+ * task inherited across a restart, from the first sweep that saw it).
+ * Run from the periodic sweep.  Returns: how many failed.
+ */
+guint clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now);
 
 /* Whether a checkout sweep is still running on its worker. */
 gboolean clawt_daemon_tasks_sweep_running(ClawtDaemon *self);

@@ -360,6 +360,26 @@ gboolean clawt_daemon_stop_agent(ClawtDaemon *self,
                                  gboolean     stop_machine);
 
 /**
+ * clawt_daemon_stop_agent_for_good:
+ * @self: a #ClawtDaemon
+ * @agent_id: which agent
+ * @stop_machine: as for clawt_daemon_stop_agent()
+ * @why: the reason its active tasks fail with
+ *
+ * Stops an agent that is not coming back -- removed, reaped, a scratch
+ * or rehearsal copy torn down -- and fails its active tasks with @why.
+ * A plain clawt_daemon_stop_agent() re-queues them instead (VENTURE
+ * #219): it is what `agent stop`, an idle stop and a rebuild use, and
+ * the agent is expected back.
+ *
+ * Returns: %TRUE if it was running
+ */
+gboolean clawt_daemon_stop_agent_for_good(ClawtDaemon *self,
+                                          const gchar *agent_id,
+                                          gboolean     stop_machine,
+                                          const gchar *why);
+
+/**
  * clawt_daemon_interrupt_agent:
  * @self: a #ClawtDaemon
  * @agent_id: which agent

@@ -749,6 +749,23 @@ fetched back into it first. A checkout with uncommitted changes is
 never removed this way -- that is the operator's call, from the
 task's Changes. 0 keeps every checkout.
 
+### `orchestration.stopped_assignee_hours`
+
+- Type: integer
+- Default: `24`
+- Since: 0.83.2
+
+How long a task waits for an agent that was stopped, in hours.
+
+Stopping an agent -- `clawtilla agent stop`, an idle stop, a computer
+rebuild -- does not fail the tasks it was working on. They stay
+assigned to it, go back to pending, and are handed back to it when it
+starts again, told that a stop interrupted them; whoever delegated
+each is told it was re-queued. A task whose agent is still stopped
+after this many hours fails then, so nothing waits for ever on an
+agent that is not coming back. Removing an agent fails its tasks at
+once. 0 waits for ever.
+
 ### `orchestration.task_retention_days`
 
 - Type: integer

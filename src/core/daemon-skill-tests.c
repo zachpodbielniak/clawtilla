@@ -261,7 +261,9 @@ scratch_remove(
 	g_autoptr(GError) error = NULL;
 
 	if (clawt_agent_manager_get(self->agents, agent_id) != NULL)
-		clawt_daemon_stop_agent(self, agent_id, FALSE);
+		clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
+		                                 "the skill test's scratch agent "
+		                                 "was removed");
 
 	if (!clawt_remove_tree(workspace, root, &error)) {
 		g_message("skill test: scratch agent %s's workspace was not "

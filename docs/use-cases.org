@@ -186,9 +186,11 @@ task-01m100f78eeahka8scn2  user         researcher   running    Summarise this w
 States are ~pending~ → ~running~ → ~completed~ / ~failed~ / ~cancelled~
 / ~orphaned~.  ~clawtilla task show <id>~ has the same fields one per
 line; ~clawtilla task cancel <id>~ cancels everything that task spawned
-as well as the task itself.  Stopping an agent /orphans/ its tasks
-rather than leaving them assigned --- a task whose assignee is gone
-would sit in the list looking like work in progress for ever.
+as well as the task itself.  Stopping an agent puts its tasks back in
+its queue, still assigned to it, and hands them back when it starts
+again; one stopped longer than ~orchestration.stopped_assignee_hours~,
+or removed, fails them (docs/tasks.org, "What a stop does with an
+agent's tasks").
 
 An agent that reaches a genuine fork --- one where the branches produce
 materially different work, or the choice is not cheaply reversible ---
