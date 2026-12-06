@@ -455,6 +455,85 @@ test_bad_token_is_refused(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #229: a chat.message_out carrying `failed` (libreclaw 0.32.1)
+ * says why while ::message is emitted, and only then; an ordinary one
+ * says nothing.
+ */
+typedef struct {
+    ClawtLinkServer *server;
+    gchar           *failure;
+    gchar           *body;
+    gboolean         seen;
+} FailureCapture;
+
+static void
+on_failure_message(ClawtLinkServer *server, const gchar *agent_id,
+                   const gchar *room_id, const gchar *body,
+                   const gchar *thread_id, gpointer data)
+{
+    FailureCapture *capture = data;
+    ClawtLink *link = clawt_link_server_get_link(server, agent_id);
+
+    g_free(capture->failure);
+    g_free(capture->body);
+    capture->failure = g_strdup(link != NULL
+                                ? clawt_link_get_reply_failure(link) : NULL);
+    capture->body = g_strdup(body);
+    capture->seen = TRUE;
+}
+
+static gboolean
+have_failure_message(gpointer data)
+{
+    return ((FailureCapture *)data)->seen;
+}
+
+static void
+test_a_failed_reply_says_why(void)
+{
+    Fixture fixture = { 0 };
+    FailureCapture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    ClawtLink *link;
+
+    fixture_setup(&fixture);
+    g_signal_connect(fixture.server, "message",
+                     G_CALLBACK(on_failure_message), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+
+    g_assert_true(client_connect(&client, fixture.socket_path));
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{\"agent_id\":\"chief\"}}");
+    welcome = client_read(&client, NULL);
+
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"chat.message_out\",\"payload\":"
+        "{\"room_id\":\"task:1\",\"body\":\"Invalid API key\","
+        "\"failed\":true,\"failure\":\"Invalid API key\"}}");
+    g_assert_true(pump_until(have_failure_message, &capture, 2000));
+    g_assert_cmpstr(capture.failure, ==, "Invalid API key");
+
+    /* Outside the emission it is gone. */
+    link = clawt_link_server_get_link(fixture.server, "chief");
+    g_assert_null(clawt_link_get_reply_failure(link));
+
+    capture.seen = FALSE;
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"chat.message_out\",\"payload\":"
+        "{\"room_id\":\"task:1\",\"body\":\"all done\"}}");
+    g_assert_true(pump_until(have_failure_message, &capture, 2000));
+    g_assert_null(capture.failure);
+    g_assert_cmpstr(capture.body, ==, "all done");
+
+    g_free(capture.failure);
+    g_free(capture.body);
+    client_close(&client);
+    fixture_teardown(&fixture);
+}
+
 /* Chat before identifying has nowhere to be routed and nobody to be from. */
 static void
 test_message_before_hello_is_refused(void)
@@ -1362,6 +1441,7 @@ main(int argc, char *argv[])
     g_test_add_func("/link/handshake", test_handshake_registers_the_agent);
     g_test_add_func("/link/bad-token", test_bad_token_is_refused);
     g_test_add_func("/link/message-before-hello", test_message_before_hello_is_refused);
+    g_test_add_func("/link/a-failed-reply-says-why", test_a_failed_reply_says_why);
     g_test_add_func("/link/reconnect-replaces", test_reconnect_replaces_the_previous_link);
     g_test_add_func("/link/second-hello", test_second_hello_is_refused);
     g_test_add_func("/link/contested-id-is-fenced",

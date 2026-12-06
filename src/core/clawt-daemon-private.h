@@ -113,6 +113,8 @@ struct _ClawtDaemon {
     gboolean            checkout_sweep_running;
     /* task id -> gint64*: when its stopped assignee left it (#219) */
     GHashTable         *stop_requeued;
+    /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
+    GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
     /* group id -> GSource, one-shot best-of deadlines.  The value's
      * unref is the hash's; the callback must not unref the running
@@ -2650,6 +2652,16 @@ void clawt_daemon_tasks_sweep_checkouts(ClawtDaemon *self, gint64 now);
  * Run from the periodic sweep.  Returns: how many failed.
  */
 guint clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now);
+
+/*
+ * clawt_daemon_note_reply_failure:
+ * Records that the turn behind @agent_id's next answer in @room_id failed
+ * (a chat.message_out with `failed`, VENTURE #229); the answer, when it
+ * is settled, fails its task with @failure instead of completing it.
+ */
+void clawt_daemon_note_reply_failure(ClawtDaemon *self, const gchar *agent_id,
+                                     const gchar *room_id,
+                                     const gchar *failure);
 
 /* Whether a checkout sweep is still running on its worker. */
 gboolean clawt_daemon_tasks_sweep_running(ClawtDaemon *self);

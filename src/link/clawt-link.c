@@ -48,6 +48,9 @@ struct _ClawtLink {
     gchar    *agent_id;
     gchar    *agent_name;
 
+    /* The `failure` of the chat.message_out being emitted, if it failed. */
+    gchar    *reply_failure;
+
     gboolean  open;
     gboolean  reading;
     gint64    last_seen;
@@ -286,7 +289,27 @@ handle_chat_out(ClawtLink *self, JsonObject *payload)
     if (body == NULL)
         return;
 
+    /*
+     * A failed turn's reply (libreclaw 0.32.1, VENTURE #229): readable
+     * through clawt_link_get_reply_failure() while ::message is emitted,
+     * and only then.  A `failed` with no reason still counts.
+     */
+    g_clear_pointer(&self->reply_failure, g_free);
+    if (json_object_has_member(payload, "failed") &&
+        JSON_NODE_HOLDS_VALUE(json_object_get_member(payload, "failed")) &&
+        json_object_get_boolean_member(payload, "failed")) {
+        const gchar *failure = NULL;
+
+        if (json_object_has_member(payload, "failure") &&
+            JSON_NODE_HOLDS_VALUE(json_object_get_member(payload, "failure")))
+            failure = json_object_get_string_member(payload, "failure");
+        self->reply_failure = g_strdup(failure != NULL && *failure != '\0'
+                                       ? failure
+                                       : "the turn ended in an error");
+    }
+
     g_signal_emit(self, signals[SIGNAL_MESSAGE], 0, room_id, body, thread_id);
+    g_clear_pointer(&self->reply_failure, g_free);
 }
 
 static void
@@ -785,6 +808,13 @@ clawt_link_get_agent_id(ClawtLink *self)
 }
 
 const gchar *
+clawt_link_get_reply_failure(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), NULL);
+    return self->reply_failure;
+}
+
+const gchar *
 clawt_link_get_agent_name(ClawtLink *self)
 {
     g_return_val_if_fail(CLAWT_IS_LINK(self), NULL);
@@ -1272,6 +1302,7 @@ clawt_link_finalize(GObject *object)
 
     g_clear_pointer(&self->agent_id, g_free);
     g_clear_pointer(&self->agent_name, g_free);
+    g_clear_pointer(&self->reply_failure, g_free);
 
     G_OBJECT_CLASS(clawt_link_parent_class)->finalize(object);
 }

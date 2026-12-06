@@ -3286,10 +3286,69 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
                 const gchar *room_id, const gchar *body,
                 const gchar *thread_id, gpointer user_data)
 {
+    ClawtDaemon *self = user_data;
+    ClawtAgent *agent;
+    ClawtLink *link;
+
     (void)server;
 
-    clawt_daemon_link_reply(user_data, agent_id, room_id, body, thread_id,
+    /*
+     * A reply from a turn that failed (VENTURE #229): kept against the
+     * agent and room until the turn's final reply is settled, because a
+     * reply part may be held back first (clawt_daemon_reply_parts_
+     * consider()) and come back through clawt_daemon_link_reply() later.
+     */
+    agent = (agent_id != NULL && self->agents != NULL)
+            ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    link = agent != NULL ? clawt_agent_get_link(agent) : NULL;
+    if (link != NULL && clawt_link_get_reply_failure(link) != NULL)
+        clawt_daemon_note_reply_failure(self, agent_id, room_id,
+                                        clawt_link_get_reply_failure(link));
+
+    clawt_daemon_link_reply(self, agent_id, room_id, body, thread_id,
                             CLAWT_REPLY_PART_LIVE);
+}
+
+static gchar *
+reply_failure_key(const gchar *agent_id, const gchar *room_id)
+{
+    return g_strconcat(agent_id, "\x1f", room_id != NULL ? room_id : "",
+                       NULL);
+}
+
+void
+clawt_daemon_note_reply_failure(ClawtDaemon *self, const gchar *agent_id,
+                                const gchar *room_id, const gchar *failure)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(agent_id != NULL && failure != NULL);
+
+    if (self->reply_failures == NULL)
+        self->reply_failures = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                     g_free, g_free);
+    g_hash_table_replace(self->reply_failures,
+                         reply_failure_key(agent_id, room_id),
+                         g_strdup(failure));
+}
+
+/* Takes the failure noted for @agent_id's reply in @room_id, if any. */
+static gchar *
+take_reply_failure(ClawtDaemon *self, const gchar *agent_id,
+                   const gchar *room_id)
+{
+    g_autofree gchar *key = NULL;
+    gpointer stolen_key = NULL;
+    gpointer failure = NULL;
+
+    if (self->reply_failures == NULL || agent_id == NULL)
+        return NULL;
+
+    key = reply_failure_key(agent_id, room_id);
+    if (!g_hash_table_steal_extended(self->reply_failures, key, &stolen_key,
+                                     &failure))
+        return NULL;
+    g_free(stolen_key);
+    return failure;
 }
 
 void
@@ -3302,6 +3361,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
 {
     g_autoptr(ClawtMessage) message = NULL;
     g_autoptr(GError) error = NULL;
+    g_autofree gchar *failure = NULL;
     const gchar *destination = room_id;
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
@@ -3335,6 +3395,13 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
         if (part == CLAWT_REPLY_PART_HELD)
             return;
     }
+
+    /*
+     * The turn's answer takes the failure noted for it, if its turn
+     * failed (VENTURE #229); an earlier part leaves it for the last.
+     */
+    if (part != CLAWT_REPLY_PART_INTERIM)
+        failure = take_reply_failure(self, agent_id, room_id);
 
     /*
      * An agent that replies without naming a room is answering whoever
@@ -3609,6 +3676,35 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
              * running -- so they live where the task does, and there is
              * one rule instead of one per caller who noticed.
              */
+            ClawtTask *failing = failure != NULL
+                ? clawt_task_manager_get(self->tasks, thread_id) : NULL;
+
+            /*
+             * A turn that ended in a CLI error -- an expired login, an
+             * API or rate-limit error, a crash -- is not the task's
+             * answer, and settling it as completed with the error text as
+             * the result told the delegator the work was done (VENTURE
+             * #229).  The task fails with the error as its reason, so the
+             * settle notice says "failed" and names it; the reply stays
+             * on the record of the room.
+             */
+            if (failing != NULL && !clawt_task_is_finished(failing) &&
+                g_strcmp0(clawt_task_get_assignee(failing), agent_id) == 0) {
+                g_autofree gchar *why = g_strdup_printf(
+                    "%s's turn ended in an error, not an answer: %s",
+                    agent_id, failure);
+                g_autoptr(GError) record_error = NULL;
+
+                if (!clawt_mailbox_router_record(self->router, message,
+                                                 &record_error))
+                    g_warning("daemon: %s's failed reply was not recorded: "
+                              "%s", agent_id, record_error->message);
+                clawt_task_manager_fail(self->tasks, thread_id, why);
+                if (replier != NULL)
+                    clawt_agent_close_turn_exchange(replier, room_id);
+                return;
+            }
+
             if (clawt_task_manager_complete_on_turn_end(self->tasks,
                                                         thread_id,
                                                         agent_id, body,
@@ -12799,6 +12895,7 @@ clawt_daemon_finalize(GObject *object)
 
     g_clear_pointer(&self->drafts, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
+    g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     /*
      * Stop freed these, but agents and links that end during dispose
      * still signal the daemon, and both tables are made on first use, so

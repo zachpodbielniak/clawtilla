@@ -92,6 +92,18 @@ void clawt_link_close(ClawtLink   *self,
 const gchar *clawt_link_get_agent_id(ClawtLink *self);
 
 /**
+ * clawt_link_get_reply_failure:
+ * @self: a #ClawtLink
+ *
+ * While #ClawtLink::message is emitted for a reply whose turn failed --
+ * a chat.message_out carrying `failed: true` (libreclaw 0.32.1) -- why
+ * it failed; %NULL for an ordinary reply and outside the emission.
+ *
+ * Returns: (transfer none) (nullable): the failure, or %NULL
+ */
+const gchar *clawt_link_get_reply_failure(ClawtLink *self);
+
+/**
  * clawt_link_get_agent_name:
  * @self: a #ClawtLink
  *

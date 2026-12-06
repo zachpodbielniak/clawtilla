@@ -6737,6 +6737,88 @@ test_a_delegators_threaded_sign_off_goes_nowhere(void)
 }
 
 /*
+ * VENTURE #229: a turn that ended in a CLI error fails its task.  The
+ * assignee's login expired, so its turn's only reply is Claude Code's
+ * error text, marked failed by libreclaw (chat.message_out `failed`).
+ * The task is failed with that error as the reason -- not completed with
+ * it as the result -- and the delegator's notice says "failed" and
+ * names it.  The same reply without the mark still completes, inferred.
+ */
+static void
+settle_on_reply(const gchar *failure, ClawtTask **out_task,
+                gchar **out_notice)
+{
+    Fixture fixture = { 0 };
+    ClawtLinkServer *links;
+    ClawtAgentManager *agents;
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    ClawtAgent *alpha;
+    ClawtAgent *beta;
+    g_autoptr(GPtrArray) items = NULL;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n"
+                  "  max_hops: 0\n"
+                  "agents:\n  - id: alpha\n  - id: beta\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    links = clawt_daemon_get_link_server(fixture.daemon);
+    agents = clawt_daemon_get_agents(fixture.daemon);
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    alpha = clawt_agent_manager_get(agents, "alpha");
+    beta = clawt_agent_manager_get(agents, "beta");
+
+    task = clawt_task_manager_create(tasks, "alpha", "beta",
+                                     "verify the guests", NULL, NULL);
+    clawt_agent_deliver_turn(beta, "alpha", 2, TRUE, "alpha",
+                             clawt_task_get_id(task));
+    g_signal_emit_by_name(links, "typing", "beta", "alpha", TRUE);
+    g_signal_emit_by_name(links, "typing", "beta", "alpha", FALSE);
+    if (failure != NULL)
+        clawt_daemon_note_reply_failure(fixture.daemon, "beta", "alpha",
+                                        failure);
+    g_signal_emit_by_name(links, "message", "beta", "alpha",
+                          "Invalid API key · Please run /login",
+                          clawt_task_get_id(task));
+
+    *out_task = clawt_task_copy(task);
+    items = clawt_mailbox_list(clawt_agent_get_mailbox(alpha), NULL);
+    *out_notice = items->len > 0
+        ? g_strdup(clawt_mailbox_item_get_body(g_ptr_array_index(items, 0)))
+        : NULL;
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_a_failed_turn_fails_its_task(void)
+{
+    g_autoptr(ClawtTask) failed = NULL;
+    g_autoptr(ClawtTask) completed = NULL;
+    g_autofree gchar *failed_notice = NULL;
+    g_autofree gchar *completed_notice = NULL;
+
+    settle_on_reply("Invalid API key · Please run /login", &failed,
+                    &failed_notice);
+    g_assert_cmpint(clawt_task_get_state(failed), ==, CLAWT_TASK_FAILED);
+    g_assert_false(clawt_task_get_result_inferred(failed));
+    g_assert_null(clawt_task_get_result(failed));
+    g_assert_nonnull(strstr(clawt_task_get_reason(failed),
+                            "Please run /login"));
+    g_assert_nonnull(failed_notice);
+    g_assert_nonnull(strstr(failed_notice, "failed. You delegated it"));
+    g_assert_nonnull(strstr(failed_notice, "Please run /login"));
+    g_assert_null(strstr(failed_notice, "is finished"));
+
+    /* No mark: the reply is the answer, as before. */
+    settle_on_reply(NULL, &completed, &completed_notice);
+    g_assert_cmpint(clawt_task_get_state(completed), ==,
+                    CLAWT_TASK_COMPLETED);
+    g_assert_true(clawt_task_get_result_inferred(completed));
+}
+
+/*
  * And the assignee's report crosses a closed exchange, because it is
  * what the thread exists to carry.
  *
@@ -15409,6 +15491,8 @@ main(int argc, char *argv[])
                     test_a_delegators_threaded_sign_off_goes_nowhere);
     g_test_add_func("/daemon/task/a-report-crosses-a-closed-exchange",
                     test_an_assignees_report_crosses_a_closed_exchange);
+    g_test_add_func("/daemon/a-failed-turn-fails-its-task",
+                    test_a_failed_turn_fails_its_task);
     g_test_add_func("/daemon/task/parallel-room-completion",
                     test_parallel_room_completion);
     g_test_add_func("/daemon/task/report-after-mid-turn-progress-completes",

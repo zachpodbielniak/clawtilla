@@ -552,6 +552,27 @@ wrote before the turn ended".  "They said it was done" and "they stopped
 talking" are different facts, and a delegator that cannot tell them apart
 either waits on finished work or does it again.
 
+A turn that ended in a CLI error is not a turn's end at all (since
+0.83.2, VENTURE #229).  An expired login, an API or rate-limit error, a
+turn cut off or a crash ends Claude Code's run with ~"is_error": true~
+and the failure as its text, and that text used to be settled as the
+task's *completed* result -- so every agent on an account whose login
+had lapsed turned each delegated task into a false "done".  libreclaw
+0.32.1 marks the reply: ~chat.message_out~ carries ~failed: true~ and a
+short ~failure~ (the first line of the error, or the processing error),
+on the last part of a reply in parts.  The daemon reads it
+(=clawt_link_get_reply_failure()=, kept per agent and room until the
+turn's final reply is settled, since a part may be held first) and,
+where that reply would have closed a task, fails it instead: the reason
+is "<agent>'s turn ended in an error, not an answer: <failure>",
+~result_inferred~ is not set, the reply stays on the room's record, and
+the delegator's notice is the *failed* one ("This needs diagnosing or
+re-delegating") naming the error.  A reply without the mark settles as
+before.  Tested by =/daemon/a-failed-turn-fails-its-task= and
+=/link/a-failed-reply-says-why=, and in libreclaw by
+=/lc/session/failed-turn-is-marked= and
+=/clawtilla-channel/failed-reply-is-marked=.
+
 ~clawtilla_task_complete~ is the assignee's verb and nobody else's --
 the same whose-turn rule, applied to the explicit tool.  A delegator
 that no longer wants the work has ~clawtilla_task_cancel~, which is also
