@@ -2003,6 +2003,90 @@ test_a_refused_setting_creates_nothing(void)
 }
 
 /*
+ * VENTURE #215: agent.reset counts the session rows it clears.  The
+ * sessions directory is moved aside first, and the rows were then looked
+ * for where the database no longer was, so the reset always said it had
+ * cleared none.  Three rows written through libreclaw's own database:
+ * the reply says 3, names the aside directory, and the moved database
+ * holds none.  An agent with no sessions at all: 0, and no error.
+ */
+static void
+test_a_reset_counts_what_it_clears(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *sessions = NULL;
+    g_autofree gchar *moved_db = NULL;
+    g_autofree gchar *base = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonNode) empty = NULL;
+    JsonObject *answer;
+    const gchar *moved;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n  - id: quiet\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    state_dir = clawt_config_agent_state_dir(
+        clawt_daemon_get_config(fixture.daemon), "chief");
+    db_path = clawt_usage_database_path(state_dir);
+    sessions = g_path_get_dirname(db_path);
+    g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+    {
+        g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+
+        g_assert_true(lc_database_open(db, db_path, &error));
+        g_assert_no_error(error);
+        for (i = 0; i < 3; i++) {
+            g_autofree gchar *key = g_strdup_printf("clawtilla:room-%u:user",
+                                                    i);
+
+            g_assert_true(lc_database_save_session(db, key, "cli-session",
+                                                   "user", "clawtilla",
+                                                   "room", "hello", 1, &error));
+            g_assert_no_error(error);
+        }
+        lc_database_close(db);
+    }
+
+    reply = request(&fixture, "agent.reset", "{\"agent\":\"chief\"}");
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    answer = json_node_get_object(reply);
+    if (json_object_has_member(answer, "payload"))
+        answer = json_object_get_object_member(answer, "payload");
+    g_assert_cmpint(json_object_get_int_member(answer, "sessions_cleared"),
+                    ==, 3);
+    moved = json_object_get_string_member(answer, "moved");
+    g_assert_true(moved != NULL && *moved != '\0');
+    g_assert_false(g_file_test(sessions, G_FILE_TEST_IS_DIR));
+
+    base = g_path_get_basename(db_path);
+    moved_db = g_build_filename(moved, base, NULL);
+    {
+        g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+        g_autoptr(GPtrArray) rows = NULL;
+
+        g_assert_true(lc_database_open(db, moved_db, &error));
+        rows = lc_database_load_sessions(db, NULL);
+        g_assert_true(rows == NULL || rows->len == 0);
+        lc_database_close(db);
+    }
+
+    /* Nothing to clear: 0, not an error. */
+    empty = request(&fixture, "agent.reset", "{\"agent\":\"quiet\"}");
+    g_assert_false(clawt_ipc_frame_is_error(empty));
+    answer = json_node_get_object(empty);
+    if (json_object_has_member(answer, "payload"))
+        answer = json_object_get_object_member(answer, "payload");
+    g_assert_cmpint(json_object_get_int_member(answer, "sessions_cleared"),
+                    ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Creating an agent must not disturb the ones already running.
  *
  * agent.create used to rebuild the whole fleet, destroying every other
@@ -15299,6 +15383,8 @@ main(int argc, char *argv[])
                     test_creating_an_agent_leaves_the_others_alone);
     g_test_add_func("/daemon/a-refused-setting-creates-nothing",
                     test_a_refused_setting_creates_nothing);
+    g_test_add_func("/daemon/a-reset-counts-what-it-clears",
+                    test_a_reset_counts_what_it_clears);
     g_test_add_func("/daemon/reload-reaches-the-fleet",
                     test_reload_reaches_the_fleet);
     g_test_add_func("/daemon/state-dir-cannot-be-mounted",

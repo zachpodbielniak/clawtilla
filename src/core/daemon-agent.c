@@ -996,10 +996,22 @@ clawt_daemon_handle_agent(
          * sessions directory aside takes the database with it, which is
          * luck rather than the two-places-to-clear this was written for.
          */
+        /*
+         * Where the database is now (VENTURE #215).  The rename above has
+         * just taken it into the aside directory, so asking at db_path
+         * found no file and reported 0 cleared every time -- 93 session
+         * rows sat in one moved-aside database while the reset said it
+         * had done nothing.  The rows are cleared, and counted, where
+         * they went; the agent's next database is a new one anyway.
+         */
         {
             g_autoptr(GError) db_error = NULL;
+            g_autofree gchar *base = g_path_get_basename(db_path);
+            g_autofree gchar *moved_db = aside != NULL
+                ? g_build_filename(aside, base, NULL) : NULL;
 
-            cleared = clawt_session_clear_rows(db_path, &db_error);
+            cleared = clawt_session_clear_rows(
+                moved_db != NULL ? moved_db : db_path, &db_error);
 
             if (db_error != NULL)
                 g_warning("agent %s: could not clear its session rows: %s",

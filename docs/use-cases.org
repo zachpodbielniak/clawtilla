@@ -1285,6 +1285,13 @@ directory is moved aside as ~sessions.reset-<timestamp>~, so the rows
 are still there to read by hand --- but ~clawtilla cost~ starts again
 from zero.
 
+The reset says how many CLI sessions it ended (=cleared N session(s)=,
+~sessions_cleared~ in the reply).  Since 0.83.4 that is counted in the
+moved-aside database, where the rows went; before, it was asked of the
+original path after the move, so it said 0 however many there were
+(VENTURE #215).  The usage rows in the aside database are kept; only
+the session rows that would let the CLI resume are cleared.
+
 More in [[file:spending.org][spending.org]].
 
 ** 13. Driving the workstation's fleet from a laptop
