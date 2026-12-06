@@ -105,6 +105,7 @@ typedef struct {
     gchar        *etag;
     gint          size;
     guint8        center[4];
+    gchar        *reacted;   /* "agent emoji" from the reaction func */
 } FeedFixture;
 
 static void
@@ -209,6 +210,15 @@ wait_looks(FeedFixture *fixture, gint want, gint timeout_ms)
 }
 
 static void
+on_reaction(const gchar *agent, const gchar *emoji, gpointer user_data)
+{
+    FeedFixture *fixture = user_data;
+
+    g_free(fixture->reacted);
+    fixture->reacted = g_strdup_printf("%s %s", agent, emoji);
+}
+
+static void
 fixture_setup(FeedFixture *fixture)
 {
     g_autofree gchar *config_path = NULL;
@@ -260,6 +270,7 @@ fixture_setup(FeedFixture *fixture)
     memset(&funcs, 0, sizeof(funcs));
     funcs.look = on_look;
     funcs.portrait = on_portrait;
+    funcs.reaction = on_reaction;
     fixture->feed = clawt_office_feed_new(fixture->client, fixture->context, NULL, &funcs,
                                           fixture);
     g_signal_connect(fixture->client, "event", G_CALLBACK(on_event), fixture->feed);
@@ -281,6 +292,7 @@ fixture_teardown(FeedFixture *fixture)
     g_clear_pointer(&fixture->dir, g_free);
     g_clear_pointer(&fixture->socket_path, g_free);
     g_clear_pointer(&fixture->etag, g_free);
+    g_clear_pointer(&fixture->reacted, g_free);
 }
 
 static void
@@ -593,12 +605,41 @@ test_free_during_decode(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * message.reaction (0.83.0): one put on is handed to the host, for a
+ * bubble over the agent; one taken back is not.
+ */
+static void
+test_reaction_reaches_the_host(void)
+{
+    FeedFixture fixture = { 0 };
+    g_autoptr(ClawtEvent) added = clawt_event_new("message.reaction", "dm:ada:user");
+    g_autoptr(ClawtEvent) removed = clawt_event_new("message.reaction", "dm:ada:user");
+
+    fixture_setup(&fixture);
+
+    clawt_event_set_detail(removed, "from", "bea");
+    clawt_event_set_detail(removed, "emoji", "\360\237\216\211");
+    clawt_event_set_detail_int(removed, "added", 0);
+    clawt_office_feed_event(fixture.feed, removed);
+    g_assert_null(fixture.reacted);
+
+    clawt_event_set_detail(added, "from", "ada");
+    clawt_event_set_detail(added, "emoji", "\360\237\221\215");
+    clawt_event_set_detail_int(added, "added", 1);
+    clawt_office_feed_event(fixture.feed, added);
+    g_assert_cmpstr(fixture.reacted, ==, "ada \360\237\221\215");
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/office-feed/change-flips-has-avatar", test_change_flips_has_avatar);
+    g_test_add_func("/office-feed/reaction-reaches-the-host", test_reaction_reaches_the_host);
     g_test_add_func("/office-feed/change-refreshes-picture", test_change_refreshes_picture);
     g_test_add_func("/office-feed/stale-list-keeps-picture", test_stale_list_keeps_picture);
     g_test_add_func("/office-feed/free-during-avatar", test_free_during_avatar);

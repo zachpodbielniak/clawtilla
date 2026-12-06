@@ -111,7 +111,8 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | `clawtilla room list` | rooms and members |
 | `clawtilla room create <room> [--members a,b]` | make a group room |
 | `clawtilla room add <room> <agent>` | add a member |
-| `clawtilla room history <room>` | its transcript |
+| `clawtilla room history <room> [--ids]` | its transcript, reactions under each message; `--ids` prefixes message ids |
+| `clawtilla room react <room> <message-id> <emoji\|:shortcode:> [--remove]` | put an emoji reaction on a message, or take it back (0.83.0) |
 | `clawtilla room share <room> <fleet-alias>` / `unshare` | share a declared room with a linked fleet (both grants need `join_rooms`); it appears there as `fedroom:HOST:ROOM` |
 | `clawtilla room read <agent\|room>` / `room read --all` | mark read |
 | `clawtilla notices [--agent A] [--all]` | what wants you, and alerts |

@@ -88,6 +88,22 @@ HtmxResponse *clawt_web_html_response(const gchar *html);
 HtmxResponse *clawt_web_fragment_response(HtmxElement *element);
 
 /**
+ * clawt_web_reactions:
+ * @message: a `room.history` message, with its `id` and `reactions`
+ * @room: the room it is in
+ *
+ * Under a message (0.83.0): a chip per emoji -- the emoji and its count,
+ * who in the title, the operator's own marked `mine` (clicking it takes
+ * it back) -- and the picker: a few quick emoji and a `:shortcode:`
+ * field.  Each is a form posting to `/react` with htmx swapping nothing;
+ * the transcript is redrawn from the `message.reaction` event.
+ *
+ * Returns: (transfer full): the element
+ */
+HtmxElement *clawt_web_reactions(JsonObject  *message,
+                                 const gchar *room);
+
+/**
  * clawt_web_redirect:
  * @request: the request being answered
  * @location: where to send the browser

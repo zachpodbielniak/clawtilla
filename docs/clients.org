@@ -1953,6 +1953,20 @@ In the GTK client the panel is a second ~AdwOverlaySplitView~ *inside* the exist
 
 It carries libadwaita's ~.isolated~ class, and that is the whole reason the two edges of the window are the same colour.  libadwaita styles panes by where they sit in the widget tree: a ~.sidebar-pane~ inside a ~.content-pane~ is a *nested* sidebar and is painted from ~--secondary-sidebar-bg-color~, a deliberately different shade.  Nesting here is a layout decision --- it is what keeps the agent list on screen --- and not a statement of hierarchy, but libadwaita cannot tell those apart.  Measured before the class was added: the agent sidebar ~#181825~ and the alerts panel ~#28282c~ under Catppuccin, and ~#2e2e32~ against ~#28282c~ on stock GNOME dark, so the mismatch was there under every scheme rather than only under a palette.
 
+*** Reactions (since 0.83.0)
+
+An emoji reaction is something somebody puts *on* a message -- a thumbs-up under "deploy that" -- and every client draws and makes them the same way, from the same daemon state (~room.history~'s ~reactions~, the ~message.reaction~ event, ~message.react~ / ~message.unreact~; see [[file:ipc-protocol.org][ipc-protocol.org]]).  What an agent does with them is in [[file:orchestration.org::#reactions][orchestration.org]].
+
+| Client | Shows them | Adds one | Takes yours back |
+|--------+------------+----------+------------------|
+| GTK | chips under the message: the emoji and how many, who (and the emoji's name) in the tooltip; yours raised | right-click the message, *Add reaction...* (GTK's emoji chooser); or click somebody else's chip to join it | click your chip |
+| web | the same chips, yours outlined, who in the title | the =+🙂= picker under the message (it shows on hover): eight quick ones, and a =:shortcode:= field that completes like the composer; or click a chip | click your chip |
+| lrg | chips, yours as a primary button, and a caption naming who (lrg has no tooltips) | right-click the message, the *React* section (eight quick ones and *More reactions*); or click a chip | click your chip |
+| Office | the reacting agent's emoji in a speech bubble over it for four seconds | -- | -- |
+| CLI | a line under the message in ~clawtilla room history~ (=👍 2 (user, kudu)=) | ~clawtilla room react ROOM MESSAGE-ID EMOJI~ (=👍= or =:+1:=); ~room history ROOM --ids~ shows the ids | the same with ~--remove~ |
+
+A change redraws the room on screen in every client within one event: each reloads the conversation's history on ~message.reaction~ for the room it shows.  Colour: GTK and the web client draw emoji with the system's colour emoji face (the web stack ends in Noto Color Emoji / Apple Color Emoji / Segoe UI Emoji); lrg and Office draw them through libregnum, which renders colour emoji since 0.14.1 when cairo, HarfBuzz and a colour face (=google-noto-color-emoji-fonts=) are installed, monochrome otherwise.  ~make parity~ holds all three chat clients to the same set: the ~message.react~ and ~message.unreact~ kinds, and the "reaction chips" and "reaction picker" affordances.
+
 *** Unread
 
 A filled pill at the trailing edge of the row, and the fleet-wide total on the *Chat* tab.  It counts messages an agent sent *to you* that you have not read -- in this client, in any other client, or before the last restart.

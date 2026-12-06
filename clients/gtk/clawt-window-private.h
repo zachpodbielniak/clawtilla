@@ -906,6 +906,14 @@ struct _ClawtWindow {
      * hanging off the list scrolls it when it takes the focus.
      */
     const gchar       *appending_message_id;
+    /*
+     * The same, for reactions (0.83.0): the `reactions` member of the
+     * message being drawn, borrowed for one append, and the one emoji
+     * chooser, parented to the transcript's scroller like the fork
+     * popover and for the same reason.
+     */
+    JsonNode          *appending_reactions;
+    GtkWidget         *react_chooser;
     GtkWidget         *fork_popover;
     gchar             *selected_session_sid;
     gchar             *selected_session_name;

@@ -4237,3 +4237,153 @@ clawt_web_review_by_field(const gchar *name, const gchar *const *agents,
                                   (const gchar *const *)labels->pdata,
                                   current != NULL ? current : "");
 }
+
+/* ── Reactions (0.83.0) ───────────────────────────────────────────── */
+
+/* The ones the picker offers at a click; anything else by :shortcode:. */
+static const gchar *const quick_reactions[] = {
+    "\360\237\221\215", "\342\235\244\357\270\217", "\360\237\216\211",
+    "\360\237\230\202", "\360\237\221\200", "\342\234\205",
+    "\360\237\231\217", "\360\237\221\216"
+};
+
+/*
+ * A form posting one reaction to /react.  htmx posts it and swaps
+ * nothing: `message.reaction` comes back on the stream and the
+ * transcript is re-fetched with the rest.  Without JavaScript it is a
+ * plain post that comes back to the page.
+ */
+static HtmxForm *
+react_form(const gchar *room, const gchar *message_id)
+{
+    g_autoptr(HtmxForm) form = htmx_form_new();
+
+    htmx_element_set_attribute(HTMX_ELEMENT(form), "action", "/react");
+    htmx_element_set_attribute(HTMX_ELEMENT(form), "method", "post");
+    htmx_element_set_hx_post(HTMX_ELEMENT(form), "/react");
+    htmx_element_set_attribute(HTMX_ELEMENT(form), "hx-swap", "none");
+    htmx_node_add_child(HTMX_NODE(form),
+                        HTMX_NODE(htmx_input_new_hidden("room", room)));
+    htmx_node_add_child(HTMX_NODE(form),
+                        HTMX_NODE(htmx_input_new_hidden("message_id",
+                                                        message_id)));
+    return (HtmxForm *)g_steal_pointer(&form);
+}
+
+/*
+ * Under a message: a chip per emoji (its count, who in the title; the
+ * operator's own outlined, and clicking it takes it back), then the
+ * picker -- the quick ones and a :shortcode: field, which the composer's
+ * `:` completion also serves (#204).
+ */
+HtmxElement *
+clawt_web_reactions(JsonObject *message, const gchar *room)
+{
+    const gchar *message_id =
+        json_object_get_string_member_with_default(message, "id", NULL);
+    g_autoptr(GPtrArray) reactions = clawt_reactions_from_json(
+        json_object_get_member(message, "reactions"));
+    g_autoptr(GPtrArray) order = g_ptr_array_new();
+    g_autoptr(HtmxDiv) bar = htmx_div_new();
+    guint i;
+
+    htmx_element_add_class(HTMX_ELEMENT(bar), "msg-reactions");
+
+    /* 1. The chips, in the order each emoji was first put on. */
+    for (i = 0; i < reactions->len; i++) {
+        const gchar *emoji = clawt_reaction_get_emoji(
+            g_ptr_array_index(reactions, i));
+        guint j;
+        gboolean seen = FALSE;
+
+        for (j = 0; j < order->len; j++)
+            if (g_strcmp0(g_ptr_array_index(order, j), emoji) == 0)
+                seen = TRUE;
+        if (!seen)
+            g_ptr_array_add(order, (gpointer)emoji);
+    }
+
+    for (i = 0; i < order->len; i++) {
+        const gchar *emoji = g_ptr_array_index(order, i);
+        g_autoptr(HtmxForm) form = react_form(room, message_id);
+        g_autoptr(HtmxButton) chip = NULL;
+        g_autoptr(GString) who = g_string_new(NULL);
+        g_autofree gchar *label = NULL;
+        g_autofree gchar *names = clawt_emoji_describe(emoji);
+        g_autofree gchar *title = NULL;
+        gboolean mine = FALSE;
+        guint count = 0;
+        guint j;
+
+        for (j = 0; j < reactions->len; j++) {
+            ClawtReaction *r = g_ptr_array_index(reactions, j);
+
+            if (g_strcmp0(clawt_reaction_get_emoji(r), emoji) != 0)
+                continue;
+            if (who->len > 0)
+                g_string_append(who, ", ");
+            g_string_append(who, clawt_reaction_get_sender_name(r));
+            mine = mine || g_strcmp0(clawt_reaction_get_sender_id(r), "user") == 0;
+            count++;
+        }
+
+        label = g_strdup_printf("%s %u", emoji, count);
+        title = g_strdup_printf("%s%s%s. %s", who->str,
+                                names != NULL ? " \342\200\224 " : "",
+                                names != NULL ? names : "",
+                                mine ? "Click to take yours back."
+                                     : "Click to add yours.");
+        chip = clawt_web_button(label, NULL);
+        htmx_element_set_attribute(HTMX_ELEMENT(chip), "type", "submit");
+        htmx_element_set_attribute(HTMX_ELEMENT(chip), "title", title);
+        htmx_element_add_class(HTMX_ELEMENT(chip), "react-chip");
+        if (mine)
+            htmx_element_add_class(HTMX_ELEMENT(chip), "mine");
+        htmx_node_add_child(HTMX_NODE(form),
+                            HTMX_NODE(htmx_input_new_hidden("emoji", emoji)));
+        htmx_node_add_child(HTMX_NODE(form),
+                            HTMX_NODE(htmx_input_new_hidden("op",
+                                mine ? "remove" : "add")));
+        htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(g_steal_pointer(&chip)));
+        clawt_web_add(bar, g_steal_pointer(&form));
+    }
+
+    /* 2. The picker: quick emoji, and any one by :shortcode:. */
+    {
+        g_autoptr(HtmxElement) details = HTMX_ELEMENT(htmx_details_new());
+        g_autoptr(HtmxElement) summary = HTMX_ELEMENT(htmx_summary_new());
+        g_autoptr(HtmxForm) form = react_form(room, message_id);
+        g_autoptr(HtmxInput) field = htmx_input_new_text("emoji_text");
+
+        htmx_element_add_class(details, "react-picker");
+        htmx_node_set_text_content(HTMX_NODE(summary), "+\360\237\231\202");
+        htmx_element_set_attribute(summary, "title", "Add a reaction");
+        htmx_node_add_child(HTMX_NODE(details), HTMX_NODE(g_steal_pointer(&summary)));
+        htmx_node_add_child(HTMX_NODE(form),
+                            HTMX_NODE(htmx_input_new_hidden("op", "add")));
+
+        for (i = 0; i < G_N_ELEMENTS(quick_reactions); i++) {
+            g_autoptr(HtmxButton) quick = clawt_web_button(quick_reactions[i], NULL);
+            g_autofree gchar *names = clawt_emoji_describe(quick_reactions[i]);
+
+            htmx_element_set_attribute(HTMX_ELEMENT(quick), "type", "submit");
+            htmx_element_set_attribute(HTMX_ELEMENT(quick), "name", "emoji");
+            htmx_element_set_attribute(HTMX_ELEMENT(quick), "value",
+                                       quick_reactions[i]);
+            if (names != NULL)
+                htmx_element_set_attribute(HTMX_ELEMENT(quick), "title", names);
+            htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(g_steal_pointer(&quick)));
+        }
+
+        htmx_element_set_attribute(HTMX_ELEMENT(field), "placeholder", ":shortcode:");
+        htmx_element_set_attribute(HTMX_ELEMENT(field), "aria-label",
+                                   "React with an emoji or a :shortcode:");
+        htmx_element_add_class(HTMX_ELEMENT(field), "emoji-field");
+        htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(g_steal_pointer(&field)));
+        htmx_node_add_child(HTMX_NODE(details), HTMX_NODE(g_steal_pointer(&form)));
+        clawt_web_add(bar, g_steal_pointer(&details));
+    }
+
+    return HTMX_ELEMENT(g_steal_pointer(&bar));
+}
+

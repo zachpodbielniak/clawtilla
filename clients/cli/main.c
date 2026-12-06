@@ -5284,7 +5284,7 @@ cmd_room(int argc, char *argv[])
 
     if (verb == NULL) {
         g_printerr("Usage: clawtilla room "
-                   "<list|create|add|history|read|share|unshare> [ARGS...]\n");
+                   "<list|create|add|history|react|read|share|unshare> [ARGS...]\n");
         return EXIT_FAILURE;
     }
 
@@ -5385,12 +5385,38 @@ cmd_room(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /*
+     * An emoji reaction on a message (0.83.0): the operator's, as every
+     * client's is.  The id comes from `room history --ids`.
+     */
+    if (g_strcmp0(verb, "react") == 0) {
+        gboolean remove = (argc == 7 && g_strcmp0(argv[6], "--remove") == 0);
+        JsonObject *answer;
+
+        if (argc < 6 || (argc == 7 && !remove) || argc > 7) {
+            g_printerr("Usage: clawtilla room react <room> <message-id> <emoji|:shortcode:> "
+                       "[--remove]\n"
+                       "  e.g. clawtilla room react dm:kudu:user 1765030000-ab12 :+1:\n");
+            return EXIT_FAILURE;
+        }
+        reply = call(client, remove ? "message.unreact" : "message.react",
+                     build_payload("room", argv[3], "message", argv[4],
+                                   "emoji", argv[5], NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+        answer = json_node_get_object(reply);
+        g_print(remove ? "Took back %s on %s.\n" : "Reacted %s to %s.\n",
+                member_or(answer, "emoji", argv[5]), argv[4]);
+        return EXIT_SUCCESS;
+    }
+
     if (g_strcmp0(verb, "history") == 0) {
         JsonArray *messages;
+        gboolean with_ids = (argc == 5 && g_strcmp0(argv[4], "--ids") == 0);
         guint i;
 
-        if (argc < 4) {
-            g_printerr("Usage: clawtilla room history <room>\n");
+        if (argc < 4 || (argc == 5 && !with_ids) || argc > 5) {
+            g_printerr("Usage: clawtilla room history <room> [--ids]\n");
             return EXIT_FAILURE;
         }
 
@@ -5421,8 +5447,20 @@ cmd_room(int argc, char *argv[])
                 continue;
             }
 
+            if (with_ids)
+                g_print("[%s] ", member_or(message, "id", "?"));
             g_print("%-16s %s\n", member_or(message, "sender", "?"),
                     member_or(message, "body", ""));
+
+            /* Its reactions, one line under it (0.83.0). */
+            {
+                g_autoptr(GPtrArray) reactions = clawt_reactions_from_json(
+                    json_object_get_member(message, "reactions"));
+                g_autofree gchar *line = clawt_reaction_summary(reactions);
+
+                if (line != NULL)
+                    g_print("%-16s %s\n", "", line);
+            }
         }
 
         return EXIT_SUCCESS;

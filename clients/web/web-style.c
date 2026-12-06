@@ -48,7 +48,9 @@ clawt_web_stylesheet(void)
       "--bad-bg:#FDEBEC;--bad-fg:#9F2F2D;"
       "--info-bg:#E1F3FE;--info-fg:#1F6C9F;"
       "--neutral-bg:#F1F1EF;--neutral-fg:#5F5E5B;"
-      "--sans:system-ui,-apple-system,'Segoe UI','Helvetica Neue',Arial,sans-serif;"
+      /* colour emoji faces last, so an emoji is drawn in colour (0.83.0) */
+      "--sans:system-ui,-apple-system,'Segoe UI','Helvetica Neue',Arial,sans-serif,"
+      "'Noto Color Emoji','Apple Color Emoji','Segoe UI Emoji',emoji;"
       "--serif:ui-serif,'Iowan Old Style','Palatino Linotype',Palatino,Georgia,serif;"
       "--mono:ui-monospace,'SF Mono','JetBrains Mono','DejaVu Sans Mono',monospace;"
       "--radius:8px;--radius-sm:5px;"
@@ -1115,6 +1117,24 @@ clawt_web_stylesheet(void)
       "transition:opacity .1s}"
     ".msg:hover .msg-fork,.msg-fork:focus-within{opacity:1}"
     ".msg-fork button{font-size:.8em;padding:2px 8px}"
+    /*
+     * Reactions (0.83.0): chips under the message, one per emoji, the
+     * operator's own outlined; the picker hides like Fork until pointed at.
+     */
+    ".msg-reactions{display:flex;flex-wrap:wrap;gap:4px;"
+      "margin:4px 0 0 var(--chat-gutter);align-items:center}"
+    ".msg-reactions form{display:inline;margin:0}"
+    ".react-chip{font-size:.85em;padding:1px 8px;border-radius:999px;"
+      "background:var(--neutral-bg);border:1px solid transparent}"
+    ".react-chip.mine{border-color:var(--info-fg);background:var(--info-bg)}"
+    ".react-picker{display:inline-block;opacity:0;transition:opacity .1s}"
+    ".msg:hover .react-picker,.react-picker:focus-within,"
+      ".react-picker[open]{opacity:1}"
+    ".react-picker summary{cursor:pointer;list-style:none;font-size:.85em;"
+      "padding:1px 6px}"
+    ".react-picker form{display:flex;gap:2px;flex-wrap:wrap;margin-top:4px}"
+    ".react-picker button{font-size:1em;padding:1px 4px}"
+    ".react-picker input{width:9em;font-size:.85em}"
     ".session-lineage{display:block;font-size:.75em;opacity:.75}"
     /*
      * A cross-talk summary: the daemon's note about a conversation

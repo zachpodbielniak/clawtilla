@@ -543,7 +543,10 @@ A command about one agent typed in a room says it is about one agent; an unknown
 
 *** Menus
 - *Right-click the conversation* (anywhere in the transcript but a message): copy as text / markdown / org, open in =$EDITOR= as text / markdown / org, save as text / markdown / org. The export is read back from the daemon (~room.history~, limit 5000), not scraped from the screen, and converted with =clawt_export_convert()=.
-- *Right-click a message*: Copy, Copy as text, Copy as org -- of what was said, not what the label rendered.
+- *Right-click a message*: Copy, Copy as text, Copy as org -- of what was said, not what the label rendered -- and, for a message with an id, a *React* section (since 0.83.0): eight quick reactions and a *More reactions* submenu.
+
+*** Reactions (since 0.83.0)
+Under a message with reactions: one chip per emoji (=👍 2=), the operator's own as a primary button, and -- lrg has no tooltips -- a caption under them naming who reacted with what (=clawt_reaction_summary()=).  Clicking your own chip takes it back; clicking anybody else's adds yours.  The emoji are drawn in colour by libregnum's paint text (0.14.1, cairo + HarfBuzz at run time, with =google-noto-color-emoji-fonts=), monochrome without.  =clawt_lrg_chat_debug_reactions()= builds the row for tests.
 
 *** Events handled
 - =message=: drawn when it is for the room on screen and not already shown (deduplicated by message id, so a replay after connecting draws nothing twice); otherwise, when it is for the selected agent's own conversation while the transcript is on a different room, the history is reloaded. Every message is offered to =clawt_lrg_unread_note()= (=clawt_unread_should_count()=: not the operator's own, not the room on screen, not a replay from before this client connected, only rooms the sidebar draws).  A message drawn in the operator's conversation on screen (not a peer conversation) sends ~room.read~ up to it, so the daemon's count does not climb for a conversation being watched.
@@ -551,6 +554,7 @@ A command about one agent typed in a room says it is about one agent; an unknown
 *The "New messages" rule on opening* (since 0.52.0): =draw_history()= reads =read_upto= from ~room.history~ and draws the rule above the message =clawt_unread_rule_index()= picks -- the first one after the read mark from somebody else -- then sends ~room.read~ up to the last message drawn.  The rule is the same ~chat.unread_rule~ the live arrivals use, so reaching the bottom clears either.
 - ~agent.typing~: folded into =app->typing= as a set of rooms per agent (=clawt_lrg_typing_note()=); only the set's edge redraws the sidebar. For the selected agent it drives the activity line and Stop, and a frame lowering the turn in the room on screen seals its steps.
 - ~turn.step~: the live block, for the room on screen only.
+- ~message.reaction~ (0.83.0): the history is reloaded when it is the room on screen, so the chips are the daemon's.
 - ~message.refused~: shown in the transcript when it is about the room on screen, toasted otherwise.
 - ~agent.state~: a stopped agent's typing set is cleared (all of it).
 - =skill.*=: the cached skill commands are dropped. =room.*=: the conversation picker is refilled.

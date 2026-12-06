@@ -1052,6 +1052,31 @@ test_a_message_mark_wraps_inside_the_transcript(void)
     }
 }
 
+/*
+ * Reactions under a message (0.83.0): one chip per emoji, and a caption
+ * naming who, since lrg has no tooltips; none at all without reactions.
+ */
+static void
+test_reactions_row(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *caption = NULL;
+    g_autofree gchar *none = NULL;
+
+    (void)data;
+    g_assert_true(json_parser_load_from_data(parser,
+        "[{\"from\":\"user\",\"emoji\":\"\360\237\221\215\",\"ts\":1},"
+        "{\"from\":\"kudu\",\"emoji\":\"\360\237\221\215\",\"ts\":2},"
+        "{\"from\":\"kudu\",\"emoji\":\"\360\237\216\211\",\"ts\":3}]", -1, NULL));
+
+    g_assert_cmpuint(clawt_lrg_chat_debug_reactions(fixture->app,
+        json_parser_get_root(parser), &caption), ==, 2);
+    g_assert_cmpstr(caption, ==, "\360\237\221\215 2 (user, kudu)  \360\237\216\211 1 (kudu)");
+
+    g_assert_cmpuint(clawt_lrg_chat_debug_reactions(fixture->app, NULL, &none), ==, 0);
+    g_assert_null(none);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1071,6 +1096,8 @@ main(int argc, char *argv[])
                fixture_set_up, test_ordinary_toast_default, fixture_tear_down);
     g_test_add("/lrgui/widgets/every-page", Fixture, NULL, fixture_set_up,
                test_every_page_builds_and_lays_out, fixture_tear_down);
+    g_test_add("/lrgui/widgets/reactions-row", Fixture, NULL, fixture_set_up,
+               test_reactions_row, fixture_tear_down);
     g_test_add("/lrgui/widgets/every-page-fits", Fixture, NULL, fixture_set_up,
                test_every_page_fits_the_window, fixture_tear_down);
     g_test_add("/lrgui/widgets/sidebar-toggle", Fixture, NULL, fixture_set_up,

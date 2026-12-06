@@ -2528,6 +2528,18 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
      * the room is redrawn so it carries the mark, and does not read as
      * a message still waiting for a turn of its own.
      */
+    /*
+     * A reaction put on or taken back (0.83.0): the room on screen is
+     * redrawn, so the chips under its messages are the daemon's.
+     */
+    if (g_strcmp0(kind, "message.reaction") == 0) {
+        if (self->selected_room != NULL &&
+            g_strcmp0(clawt_event_get_detail(event, "room"),
+                      self->selected_room) == 0)
+            clawt_gtk_load_history(self);
+        return;
+    }
+
     if (g_strcmp0(kind, "turn.steered") == 0) {
         if (self->selected_room != NULL &&
             g_strcmp0(clawt_event_get_detail(event, "room"),

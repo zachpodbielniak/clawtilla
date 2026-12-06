@@ -105,6 +105,19 @@ const gchar *clawt_office_scene_get_adapter_name(ClawtOfficeScene *self);
 void clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout);
 
 /**
+ * clawt_office_scene_react:
+ * @self: the scene
+ * @id: the agent that reacted
+ * @emoji: the reaction
+ *
+ * Shows @emoji in a bubble over @id for a few seconds (0.83.0), then
+ * the bubble goes back to whatever the agent's state says.  Nothing for
+ * somebody not in the room.
+ */
+void clawt_office_scene_react(ClawtOfficeScene *self, const gchar *id,
+                              const gchar *emoji);
+
+/**
  * clawt_office_scene_set_color:
  * @self: a scene
  * @id: a participant's id

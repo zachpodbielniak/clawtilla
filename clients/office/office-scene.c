@@ -83,6 +83,7 @@ typedef struct {
     LrgSpeechBubble *bubble;
     LrgEmote        *mark;
     gchar           *bubble_text;
+    gfloat           reaction_left; /* seconds a reaction bubble still shows */
 } Actor;
 
 static void
@@ -951,7 +952,10 @@ clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout)
         if (g_strcmp0(say, a->bubble_text) != 0) {
             g_free(a->bubble_text);
             a->bubble_text = g_steal_pointer(&say);
-            if (a->bubble_text != NULL) {
+            /* a reaction showing keeps the bubble until it is done */
+            if (a->reaction_left > 0.0f) {
+                ;
+            } else if (a->bubble_text != NULL) {
                 lrg_speech_bubble_set_text(a->bubble, a->bubble_text);
                 lrg_world_widget_show(LRG_WORLD_WIDGET(a->bubble), 0.2f);
             } else {
@@ -1168,6 +1172,28 @@ clawt_office_scene_get_usage_open(ClawtOfficeScene *self)
     /* hovered open: the board, or the panel it opened, under the pointer */
     return !self->hover_quiet &&
            (self->board_hovered || (self->panel_hovered && self->panel_layout != NULL));
+}
+
+/* How long a reaction stays over the agent that made it. */
+#define REACTION_BUBBLE_SECONDS (4.0f)
+
+void
+clawt_office_scene_react(ClawtOfficeScene *self, const gchar *id,
+                         const gchar *emoji)
+{
+    Actor *a;
+
+    g_return_if_fail(self != NULL);
+
+    if (id == NULL || emoji == NULL)
+        return;
+    a = g_hash_table_lookup(self->actors, id);
+    if (a == NULL || a->bubble == NULL)
+        return;
+
+    lrg_speech_bubble_set_text(a->bubble, emoji);
+    lrg_world_widget_show(LRG_WORLD_WIDGET(a->bubble), 0.15f);
+    a->reaction_left = REACTION_BUBBLE_SECONDS;
 }
 
 void
@@ -1876,6 +1902,18 @@ clawt_office_scene_update(ClawtOfficeScene *self, gfloat delta)
             }
         }
         lrg_world_widget_update(LRG_WORLD_WIDGET(a->plate), delta);
+        /* a reaction's bubble runs out, and the state's own comes back */
+        if (a->reaction_left > 0.0f) {
+            a->reaction_left -= delta;
+            moving = TRUE;
+            if (a->reaction_left <= 0.0f) {
+                a->reaction_left = 0.0f;
+                if (a->bubble_text != NULL)
+                    lrg_speech_bubble_set_text(a->bubble, a->bubble_text);
+                else
+                    lrg_world_widget_hide(LRG_WORLD_WIDGET(a->bubble), 0.3f);
+            }
+        }
         lrg_world_widget_update(LRG_WORLD_WIDGET(a->bubble), delta);
         lrg_world_widget_update(LRG_WORLD_WIDGET(a->mark), delta);
         if (lrg_world_widget_is_shown(LRG_WORLD_WIDGET(a->mark)))

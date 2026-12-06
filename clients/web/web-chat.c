@@ -281,7 +281,8 @@ clawt_web_message_anchor(const gchar *message_id)
 static HtmxElement *
 message_element(JsonObject *message, const gchar *agent_id,
                 gboolean has_avatar, gboolean run_start, const gchar *color,
-                const gchar *fold_viewer, const gchar *fork_room)
+                const gchar *fold_viewer, const gchar *fork_room,
+                const gchar *react_room)
 {
     const gchar *sender = clawt_web_member(message, "sender", "?");
     const gchar *body = clawt_web_member(message, "body", "");
@@ -699,6 +700,10 @@ message_element(JsonObject *message, const gchar *agent_id,
         htmx_node_set_text_content(HTMX_NODE(waiting), note);
         htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(waiting));
     }
+
+    /* Its reactions, and the picker to add one (0.83.0). */
+    if (react_room != NULL && clawt_web_member(message, "id", NULL) != NULL)
+        clawt_web_add(row, clawt_web_reactions(message, react_room));
 
     /* Fork from here, in a conversation with one agent. */
     if (fork_room != NULL && clawt_web_member(message, "id", NULL) != NULL)
@@ -1310,7 +1315,9 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
                                            */
                                           peer != NULL ? agent_id
                                                        : NULL,
-                                          fork_room));
+                                          fork_room,
+                                          clawt_web_member(clawt_web_root(reply),
+                                                           "room", NULL)));
             /* A message's tick in a conversation with another fleet (0.73.0). */
             {
                 const gchar *tick = clawt_fed_delivery_label(
@@ -4375,6 +4382,54 @@ on_session_fragment(HtmxRequest *request, GHashTable *params,
     }
 }
 
+/*
+ * POST /react (0.83.0): room, message_id, op (add or remove) and either
+ * emoji (a chip or a quick button) or emoji_text (the :shortcode: field).
+ * htmx gets 204 -- the stream redraws the transcript; a plain post goes
+ * back where it came from.
+ */
+static HtmxResponse *
+on_react(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    const gchar *room = clawt_web_form_value(request, "room");
+    const gchar *message_id = clawt_web_form_value(request, "message_id");
+    const gchar *emoji = clawt_web_form_value(request, "emoji");
+    const gchar *typed = clawt_web_form_value(request, "emoji_text");
+    gboolean remove = g_strcmp0(clawt_web_form_value(request, "op"),
+                                "remove") == 0;
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    HtmxResponse *response;
+
+    (void)params;
+
+    if (typed != NULL && *typed != '\0')
+        emoji = typed;
+
+    if (room != NULL && message_id != NULL && emoji != NULL && *emoji != '\0') {
+        clawt_web_payload_set(payload, "room", room);
+        clawt_web_payload_set(payload, "message", message_id);
+        clawt_web_payload_set(payload, "emoji", emoji);
+        reply = clawt_web_app_call(app, remove ? "message.unreact"
+                                               : "message.react",
+                                   clawt_web_payload_take(g_steal_pointer(&payload)));
+        if (reply == NULL)
+            g_message("web: reaction refused: %s", clawt_web_app_last_error(app));
+    }
+
+    if (!htmx_request_is_htmx(request)) {
+        const gchar *back = clawt_web_form_value(request, "back");
+
+        return clawt_web_redirect(request, back != NULL && back[0] == '/'
+                                               ? back : "/");
+    }
+
+    response = htmx_response_new();
+    htmx_response_set_status(response, 204);
+    return response;
+}
+
 void
 clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
 {
@@ -4384,6 +4439,7 @@ clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/r/:id/draft", on_room_draft, app);
     htmx_router_post(router, "/a/:id/draft", on_draft, app);
     htmx_router_post(router, "/a/:id/interrupt", on_interrupt, app);
+    htmx_router_post(router, "/react", on_react, app);
     htmx_router_get(router, "/f/a/:id/transcript", on_transcript_fragment, app);
     htmx_router_get(router, "/f/a/:id/sessions", on_session_fragment, app);
     htmx_router_get(router, "/f/a/:id/steps", on_steps_fragment, app);

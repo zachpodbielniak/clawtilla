@@ -3351,11 +3351,87 @@ test_container_limits_block(void)
     g_assert_null(strstr(html, "<script"));
 }
 
+/*
+ * Reactions under a message (0.83.0): a chip per emoji with its count,
+ * who reacted in the title, the operator's own marked and posting a
+ * removal, anybody else's posting an addition; then the picker, whose
+ * quick buttons and :shortcode: field post to /react swapping nothing.
+ */
+static void
+test_reaction_chips_and_picker(void)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(HtmxElement) bar = NULL;
+    g_autofree gchar *html = NULL;
+    JsonObject *message;
+
+    g_assert_true(json_parser_load_from_data(parser,
+        "{\"id\":\"m-1\",\"sender\":\"kudu\",\"body\":\"Deployed.\","
+        "\"reactions\":["
+        "{\"from\":\"user\",\"emoji\":\"\360\237\221\215\",\"ts\":1},"
+        "{\"from\":\"chief\",\"name\":\"Chief\",\"emoji\":\"\360\237\221\215\",\"ts\":2},"
+        "{\"from\":\"chief\",\"name\":\"Chief\",\"emoji\":\"\360\237\216\211\",\"ts\":3}]}",
+        -1, NULL));
+    message = json_node_get_object(json_parser_get_root(parser));
+
+    bar = clawt_web_reactions(message, "dm:kudu:user");
+    html = htmx_element_render(bar);
+
+    /* Two chips, in first-seen order, with counts. */
+    g_assert_nonnull(strstr(html, "\360\237\221\215 2"));
+    g_assert_nonnull(strstr(html, "\360\237\216\211 1"));
+    g_assert_true(strstr(html, "\360\237\221\215 2") < strstr(html, "\360\237\216\211 1"));
+    g_assert_nonnull(strstr(html, "user, Chief"));
+    /* The operator's own is marked and posts a removal. */
+    g_assert_nonnull(strstr(html, "react-chip mine"));
+    g_assert_nonnull(strstr(html, "value=\"remove\""));
+    g_assert_nonnull(strstr(html, "value=\"add\""));
+    /* Every form posts to /react for this room and message, no swap. */
+    g_assert_nonnull(strstr(html, "hx-post=\"/react\""));
+    g_assert_nonnull(strstr(html, "hx-swap=\"none\""));
+    g_assert_nonnull(strstr(html, "value=\"dm:kudu:user\""));
+    g_assert_nonnull(strstr(html, "value=\"m-1\""));
+    /* The picker: quick emoji and the :shortcode: field. */
+    g_assert_nonnull(strstr(html, "react-picker"));
+    g_assert_nonnull(strstr(html, "name=\"emoji_text\""));
+    g_assert_nonnull(strstr(html, "placeholder=\":shortcode:\""));
+}
+
+/* No reactions: no chips, but the picker is there. */
+static void
+test_reaction_picker_alone(void)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(HtmxElement) bar = NULL;
+    g_autofree gchar *html = NULL;
+
+    g_assert_true(json_parser_load_from_data(parser,
+        "{\"id\":\"m-2\",\"sender\":\"user\",\"body\":\"hi\"}", -1, NULL));
+    bar = clawt_web_reactions(json_node_get_object(json_parser_get_root(parser)),
+                              "room-a");
+    html = htmx_element_render(bar);
+    g_assert_null(strstr(html, "react-chip"));
+    g_assert_nonnull(strstr(html, "react-picker"));
+}
+
+/* Colour emoji faces close the font stack, so emoji draw in colour. */
+static void
+test_font_stack_has_colour_emoji(void)
+{
+    const gchar *css = clawt_web_stylesheet();
+
+    g_assert_nonnull(strstr(css, "'Noto Color Emoji'"));
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/web/navigation-result", test_navigation_result);
+    g_test_add_func("/web/reactions/chips-and-picker",
+                    test_reaction_chips_and_picker);
+    g_test_add_func("/web/reactions/picker-alone", test_reaction_picker_alone);
+    g_test_add_func("/web/reactions/font-stack", test_font_stack_has_colour_emoji);
     g_test_add_func("/web/container-limits-block", test_container_limits_block);
     g_test_add_func("/web/row-menu-read-and-mute",
                     test_the_row_menu_offers_read_and_mute);

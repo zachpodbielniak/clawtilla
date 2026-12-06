@@ -390,6 +390,15 @@ const ClawtLrgPage *clawt_lrg_chat_page(void);       /* lrg-chat.c */
  * put a list of realistic size in front of the composer.
  */
 guint clawt_lrg_chat_debug_type(ClawtLrgApp *app, const gchar *text, JsonNode *skills);
+
+/*
+ * For tests (lrg-chat.c, 0.83.0): builds the reactions row a message
+ * with @reactions (the `room.history` wire form) gets, and answers how
+ * many chips it has; @caption gets the line naming who reacted, or NULL
+ * when there is no row.
+ */
+guint clawt_lrg_chat_debug_reactions(ClawtLrgApp *app, JsonNode *reactions,
+                                     gchar **caption);
 const ClawtLrgPage *clawt_lrg_agent_page(void);      /* lrg-inspector.c */
 const ClawtLrgPage *clawt_lrg_mailbox_page(void);    /* lrg-mailbox.c */
 const ClawtLrgPage *clawt_lrg_computer_page(void);   /* lrg-computer.c */

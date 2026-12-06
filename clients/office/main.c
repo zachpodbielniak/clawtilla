@@ -313,9 +313,16 @@ on_body(const gchar *id, const gchar *dir, JsonObject *body, gpointer user_data)
     clawt_office_scene_set_body(((Office *)user_data)->scene, id, dir, body);
 }
 
+/* An agent reacted: its emoji over it for a moment (0.83.0). */
+static void
+on_reaction(const gchar *agent, const gchar *emoji, gpointer user_data)
+{
+    clawt_office_scene_react(((Office *)user_data)->scene, agent, emoji);
+}
+
 static const ClawtOfficeFeedFuncs feed_funcs = {
     on_world, on_layout, on_color, on_status, on_character, on_usage,
-    on_look, on_portrait, on_body
+    on_look, on_portrait, on_body, on_reaction
 };
 
 /* The world, loaded once a GL context exists; the pack's own words on failure. */

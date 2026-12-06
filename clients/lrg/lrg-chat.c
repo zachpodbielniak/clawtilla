@@ -107,6 +107,7 @@ typedef struct {
     gchar       *session_sid;
     gchar       *session_name;
     const gchar *appending_id;   /* the message being drawn, borrowed (#152) */
+    JsonNode    *appending_reactions; /* ...and its reactions, borrowed (0.83.0) */
     gchar       *open_peer;      /* --open's peer, for the next settle */
     guint        history_generation;
     guint        history_inflight;
@@ -717,6 +718,200 @@ on_message_fork(GSimpleAction *action, GVariant *parameter,
  * Right-clicking a message copies what was actually said, not what the
  * label renders: the body travels with the row's actions.
  */
+/* ── Reactions (0.83.0) ───────────────────────────────────────────── */
+
+/* The menu's quick reactions; the "More reactions" submenu has the rest. */
+static const gchar *const quick_reactions[] = {
+    "\360\237\221\215", "\342\235\244\357\270\217", "\360\237\216\211",
+    "\360\237\230\202", "\360\237\221\200", "\342\234\205",
+    "\360\237\231\217", "\360\237\221\216"
+};
+
+static const gchar *const more_reactions[] = {
+    "\360\237\224\245", "\360\237\232\200", "\360\237\244\224", "\360\237\230\256",
+    "\360\237\230\242", "\360\237\230\215", "\360\237\221\217", "\360\237\222\257",
+    "\342\235\214", "\342\232\240\357\270\217", "\360\237\217\201", "\360\237\247\240",
+    "\360\237\221\213", "\360\237\244\235", "\360\237\231\214", "\360\237\222\252"
+};
+
+/*
+ * The operator's reaction on a message, put on or taken back.  Fire and
+ * forget: `message.reaction` comes back and the history is redrawn.
+ */
+static void
+send_reaction(const gchar *kind, const gchar *room, const gchar *message_id,
+              const gchar *emoji)
+{
+    if (chat.app == NULL || room == NULL || message_id == NULL || emoji == NULL)
+        return;
+
+    clawt_lrg_request(chat.app, kind,
+                      clawt_ipc_payload_new("room", room,
+                                            "message", message_id,
+                                            "emoji", emoji, NULL),
+                      CLAWT_LRG_REQUEST_NONE, NULL, NULL, NULL);
+}
+
+/* "room\nmessage-id\nemoji", kept on a menu action or a chip. */
+static void
+react_target(const gchar *target, const gchar *kind)
+{
+    g_auto(GStrv) parts = g_strsplit(target, "\n", 3);
+
+    if (g_strv_length(parts) == 3)
+        send_reaction(kind, parts[0], parts[1], parts[2]);
+}
+
+static void
+on_message_react(GSimpleAction *action, GVariant *parameter,
+                 gpointer user_data)
+{
+    (void)action;
+    (void)parameter;
+
+    react_target(user_data, "message.react");
+}
+
+/* A chip: data "clawt-react" is the target, "clawt-react-mine" whether
+ * the operator's own is among it (then clicking takes it back). */
+static void
+on_reaction_chip(LrgButton *button, gpointer user_data)
+{
+    gboolean mine = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button),
+                                                      "clawt-react-mine"));
+
+    (void)user_data;
+
+    react_target(g_object_get_data(G_OBJECT(button), "clawt-react"),
+                 mine ? "message.unreact" : "message.react");
+}
+
+/*
+ * Under a message: a chip per emoji with its count (the operator's own
+ * as a primary button, which takes it back), and -- lrg has no tooltips
+ * -- a caption naming who reacted with what.  NULL with no reactions.
+ */
+static LrgWidget *
+reactions_row_new(ClawtLrgApp *app, const gchar *room, const gchar *message_id,
+                  JsonNode *reactions_node, gboolean from_user)
+{
+    g_autoptr(GPtrArray) reactions = clawt_reactions_from_json(reactions_node);
+    g_autoptr(GPtrArray) order = g_ptr_array_new();
+    g_autofree gchar *summary = NULL;
+    LrgWidget *column;
+    LrgWidget *chips;
+    guint i;
+
+    if (reactions->len == 0)
+        return NULL;
+
+    for (i = 0; i < reactions->len; i++) {
+        const gchar *emoji = clawt_reaction_get_emoji(g_ptr_array_index(reactions, i));
+        guint j;
+        gboolean seen = FALSE;
+
+        for (j = 0; j < order->len; j++)
+            if (g_strcmp0(g_ptr_array_index(order, j), emoji) == 0)
+                seen = TRUE;
+        if (!seen)
+            g_ptr_array_add(order, (gpointer)emoji);
+    }
+
+    column = clawt_lrg_vbox(px(app, 2.0f));
+    chips = clawt_lrg_hbox(px(app, 4.0f));
+    lrg_widget_set_halign(column, from_user ? LRG_ALIGN_END : LRG_ALIGN_START);
+
+    for (i = 0; i < order->len; i++) {
+        const gchar *emoji = g_ptr_array_index(order, i);
+        g_autofree gchar *label = NULL;
+        guint count = 0;
+        gboolean mine = FALSE;
+        LrgWidget *chip;
+        guint j;
+
+        for (j = 0; j < reactions->len; j++) {
+            ClawtReaction *r = g_ptr_array_index(reactions, j);
+
+            if (g_strcmp0(clawt_reaction_get_emoji(r), emoji) != 0)
+                continue;
+            count++;
+            mine = mine || g_strcmp0(clawt_reaction_get_sender_id(r), "user") == 0;
+        }
+
+        label = g_strdup_printf("%s %u", emoji, count);
+        chip = clawt_lrg_button(label, mine ? "primary" : "flat",
+                                G_CALLBACK(on_reaction_chip), NULL);
+        lrg_widget_add_class(chip, "clawt-reaction");
+        g_object_set_data_full(G_OBJECT(chip), "clawt-react",
+                               g_strdup_printf("%s\n%s\n%s", room, message_id,
+                                               emoji), g_free);
+        g_object_set_data(G_OBJECT(chip), "clawt-react-mine",
+                          GINT_TO_POINTER(mine));
+        clawt_lrg_take(chips, chip);
+    }
+
+    summary = clawt_reaction_summary(reactions);
+    g_object_set_data(G_OBJECT(column), "clawt-chips", GUINT_TO_POINTER(order->len));
+    g_object_set_data_full(G_OBJECT(column), "clawt-caption", g_strdup(summary),
+                           g_free);
+    clawt_lrg_take(column, chips);
+    clawt_lrg_take(column, clawt_lrg_label(summary, "caption"));
+    return column;
+}
+
+guint
+clawt_lrg_chat_debug_reactions(ClawtLrgApp *app, JsonNode *reactions,
+                               gchar **caption)
+{
+    g_autoptr(LrgWidget) row = NULL;
+    guint chips;
+
+    *caption = NULL;
+    row = reactions_row_new(app, "room", "m-1", reactions, FALSE);
+    if (row == NULL)
+        return 0;
+    chips = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(row), "clawt-chips"));
+    *caption = g_strdup(g_object_get_data(G_OBJECT(row), "clawt-caption"));
+    return chips;
+}
+
+/*
+ * The menu's "React" section: the quick ones, and a submenu of more.
+ * Each action is msg.react-N with its target on the closure.
+ */
+static void
+add_react_section(GSimpleActionGroup *group, GMenu *menu, const gchar *room,
+                  const gchar *message_id)
+{
+    g_autoptr(GMenu) section = g_menu_new();
+    g_autoptr(GMenu) more = g_menu_new();
+    guint n = 0;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(quick_reactions) + G_N_ELEMENTS(more_reactions); i++) {
+        const gchar *emoji = i < G_N_ELEMENTS(quick_reactions)
+            ? quick_reactions[i]
+            : more_reactions[i - G_N_ELEMENTS(quick_reactions)];
+        g_autofree gchar *name = g_strdup_printf("react-%u", n++);
+        g_autofree gchar *detailed = g_strdup_printf("msg.%s", name);
+        g_autofree gchar *names = clawt_emoji_describe(emoji);
+        g_autofree gchar *label = g_strdup_printf("%s  %s", emoji,
+                                                  names != NULL ? names : "");
+        g_autoptr(GSimpleAction) action = g_simple_action_new(name, NULL);
+
+        g_signal_connect_data(action, "activate", G_CALLBACK(on_message_react),
+                              g_strdup_printf("%s\n%s\n%s", room, message_id,
+                                              emoji),
+                              (GClosureNotify)(void (*)(void))g_free, 0);
+        g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
+        g_menu_append(i < G_N_ELEMENTS(quick_reactions) ? section : more,
+                      label, detailed);
+    }
+
+    g_menu_append_submenu(section, "More reactions", G_MENU_MODEL(more));
+    g_menu_append_section(menu, "React", G_MENU_MODEL(section));
+}
+
 static void
 attach_message_menu(LrgWidget *row, const gchar *body)
 {
@@ -743,6 +938,10 @@ attach_message_menu(LrgWidget *row, const gchar *body)
     g_menu_append(menu, "Copy", "msg.copy-markdown");
     g_menu_append(menu, "Copy as text", "msg.copy-text");
     g_menu_append(menu, "Copy as org", "msg.copy-org");
+
+    /* A message with an id in a known room can take a reaction. */
+    if (chat.appending_id != NULL && chat.room != NULL)
+        add_react_section(group, menu, chat.room, chat.appending_id);
 
     /* A message with an id, in a conversation with one agent: forkable. */
     if (room != NULL) {
@@ -2290,6 +2489,17 @@ append_message(ClawtLrgApp *app, const gchar *sender, const gchar *body,
             clawt_message_steered_tooltip(steered), from_user,
             px(app, CHAT_GUTTER)));
 
+    /* Its reactions (0.83.0). */
+    if (chat.appending_id != NULL && chat.room != NULL) {
+        LrgWidget *reactions = reactions_row_new(app, chat.room,
+                                                 chat.appending_id,
+                                                 chat.appending_reactions,
+                                                 from_user);
+
+        if (reactions != NULL)
+            clawt_lrg_take(row, reactions);
+    }
+
     attachment_previews_append(app, row, body, from_user);
     attach_message_menu(row, body);
 
@@ -3231,6 +3441,7 @@ draw_history(ClawtLrgApp *app, JsonNode *history, GPtrArray *steps,
         append_round_marks(app, clawt_ipc_payload_int(message, "round", 0),
                            NULL, NULL, TRUE);
         chat.appending_id = clawt_ipc_payload_string(message, "id");
+        chat.appending_reactions = json_object_get_member(message, "reactions");
         append_message(app, sender != NULL ? sender : "?",
                        clawt_ipc_payload_string(message, "body") != NULL
                            ? clawt_ipc_payload_string(message, "body") : "",
@@ -3243,6 +3454,7 @@ draw_history(ClawtLrgApp *app, JsonNode *history, GPtrArray *steps,
                        clawt_ipc_payload_int(message, "interrupted", 0) != 0,
                        clawt_ipc_payload_string(message, "steered"));
         chat.appending_id = NULL;
+        chat.appending_reactions = NULL;
         append_crosstalk_marks(app,
                                clawt_ipc_payload_string(message,
                                                         "crosstalk_room"),
@@ -6549,6 +6761,14 @@ on_event(ClawtLrgApp *app, ClawtEvent *event)
      * A message in the room on screen was steered into the turn already
      * running: redrawn, so it carries the mark.
      */
+    /* A reaction put on or taken back in the room on screen (0.83.0). */
+    if (g_strcmp0(kind, "message.reaction") == 0) {
+        if (chat.room != NULL &&
+            g_strcmp0(clawt_event_get_detail(event, "room"), chat.room) == 0)
+            load_history(app);
+        return;
+    }
+
     if (g_strcmp0(kind, "turn.steered") == 0) {
         if (chat.room != NULL &&
             g_strcmp0(clawt_event_get_detail(event, "room"), chat.room) == 0)

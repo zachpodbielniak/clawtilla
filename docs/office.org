@@ -549,3 +549,6 @@ Not built here: anything that acts across fleets -- messages, delegation, handin
 - *Open office opened a window on the wrong daemon.*  It cannot: the line names the client's connection outright.  Check the client's log -- /opened clawtilla-office (pid N) in 2D on .../ -- and the window's own first line on stderr.
 - *The drawing is blank but nothing is reported.*  The child is running but has sent no frame yet; =G_MESSAGES_DEBUG=Clawtilla clawtilla-gtk= shows its stderr.
 - *Somebody is "at the lounge instead".*  The pack has no zone with the tag the choreography asked for; ~office.layout~ names the fallback.  Add the zone, or override the rule.
+
+** Reactions (since 0.83.0)
+When an agent puts an emoji reaction on a message (~message.reaction~), its emoji shows in a speech bubble over it for four seconds, then the bubble goes back to whatever the agent's state says (=clawt_office_scene_react()=, the feed's =reaction= callback).  The emoji is drawn in colour by libregnum 0.14.1 when a colour emoji face is installed.  A person's reaction has no figure in the room to show it over.

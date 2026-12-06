@@ -43,9 +43,11 @@ typedef struct _ClawtOfficeFeed ClawtOfficeFeed;
  * @body: a default body's files are cached under @dir at the paths @body
  *   names (`office.characters`' `bodies`, fetched with `body: true`);
  *   @id is the body's id.  May be %NULL
+ * @reaction: @agent put a reaction (@emoji) on a message, for a short
+ *   bubble over them (`message.reaction`, 0.83.0).  May be %NULL
  *
  * What the feed tells its host.  Called on the host's main context.
- * @look, @portrait and @body were added at the end so a host that still
+ * @look, @portrait, @body and @reaction were added at the end so a host that still
  * initialises the struct by position keeps them %NULL.
  */
 typedef struct {
@@ -61,6 +63,7 @@ typedef struct {
     void (*portrait)(const gchar *id, const guint8 *rgba, gint size,
                      const gchar *etag, gpointer user_data);
     void (*body)(const gchar *id, const gchar *dir, JsonObject *body, gpointer user_data);
+    void (*reaction)(const gchar *agent, const gchar *emoji, gpointer user_data);
 } ClawtOfficeFeedFuncs;
 
 /**

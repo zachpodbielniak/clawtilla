@@ -1082,6 +1082,16 @@ clawt_office_feed_event(ClawtOfficeFeed *self, ClawtEvent *event)
 {
     const gchar *kind = clawt_event_get_kind(event);
 
+    /* An agent reacted: a short bubble over it (0.83.0). */
+    if (g_strcmp0(kind, "message.reaction") == 0) {
+        if (self->funcs.reaction != NULL &&
+            clawt_event_get_detail_int(event, "added") != 0)
+            self->funcs.reaction(clawt_event_get_detail(event, "from"),
+                                  clawt_event_get_detail(event, "emoji"),
+                                  self->user_data);
+        return;
+    }
+
     if (g_strcmp0(kind, "office.presence") == 0)
         request_layout(self);
     else if (g_strcmp0(kind, "office.changed") == 0)

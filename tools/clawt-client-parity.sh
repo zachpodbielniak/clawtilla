@@ -141,6 +141,13 @@ declare -A AFFORDANCES=(
     ["session events"]="clawt_gtk_on_session_event|on_session_fragment|on_session_event"
     ["session last activity"]="session_activity_label|session_activity_label|session_activity_label"
     ["fork from here"]="clawt_gtk_fork_popup|fork_form|on_message_fork"
+    #
+    # Emoji reactions (0.83.0): chips under a message, drawn from the
+    # shared wire form, and a way to add one (layer 1 compares
+    # message.react / message.unreact).
+    #
+    ["reaction chips"]="reactions_bar_new|clawt_web_reactions|reactions_row_new"
+    ["reaction picker"]="gtk_emoji_chooser_new|react-picker|add_react_section"
     ["session lineage"]="clawt_session_lineage_label|clawt_session_lineage_label|clawt_session_lineage_label"
     ["best-of rank"]="\"task.rank\"|\"task.rank\"|\"task.rank\""
     ["best-of pick"]="Accept the pick|Accept the pick|Accept the pick"

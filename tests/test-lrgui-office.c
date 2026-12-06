@@ -125,6 +125,37 @@ test_layout_in_and_out(void)
 }
 
 /*
+ * A reaction (0.83.0) shows over the agent for a few seconds -- the room
+ * animates while it does -- and then the room settles again.  Somebody
+ * not in the room is ignored.
+ */
+static void
+test_reaction_bubble(void)
+{
+    ClawtOfficeScene *scene = clawt_office_scene_new();
+    g_autofree gchar *one = g_strdup_printf(
+        "{\"placements\":[{\"id\":\"chief\",\"activity\":\"idle\",\"x\":100,\"y\":100}],%s}",
+        people_json);
+    g_autoptr(JsonObject) layout = parse(one);
+    guint frames;
+
+    clawt_office_scene_set_layout(scene, layout);
+    for (frames = 0; frames < 240; frames++)
+        clawt_office_scene_update(scene, 1.0f / 30.0f);
+    g_assert_false(clawt_office_scene_update(scene, 1.0f / 30.0f));
+
+    clawt_office_scene_react(scene, "nobody", "\360\237\221\215");
+    g_assert_false(clawt_office_scene_update(scene, 1.0f / 30.0f));
+
+    clawt_office_scene_react(scene, "chief", "\360\237\221\215");
+    g_assert_true(clawt_office_scene_update(scene, 1.0f / 30.0f));
+    for (frames = 0; frames < 30 * 6; frames++)
+        clawt_office_scene_update(scene, 1.0f / 30.0f);
+    g_assert_false(clawt_office_scene_update(scene, 1.0f / 30.0f));
+    clawt_office_scene_free(scene);
+}
+
+/*
  * A pack can name a world adapter.  The built-in `tiled` one is
  * libregnum's LrgTiledWorld (walls, path-finding); it walks people to the
  * director's seats while the scene keeps the overlays.  An adapter that
@@ -230,6 +261,7 @@ main(gint argc, gchar *argv[])
 #ifdef CLAWT_HAVE_OFFICE
     g_test_add_func("/lrgui/office/simulate-uses-the-world", test_simulate_uses_the_world);
     g_test_add_func("/lrgui/office/layout-in-and-out", test_layout_in_and_out);
+    g_test_add_func("/lrgui/office/reaction-bubble", test_reaction_bubble);
     g_test_add_func("/lrgui/office/world-adapters", test_world_adapters);
     g_test_add_func("/lrgui/office/face-kind", test_face_kind);
     g_test_add_func("/lrgui/office/units-ratio", test_units_ratio);

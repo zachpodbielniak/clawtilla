@@ -135,9 +135,18 @@ on_body(const gchar *id, const gchar *dir, JsonObject *body, gpointer user_data)
     clawt_lrg_app_wake(user_data);
 }
 
+/* An agent reacted: its emoji over it for a moment (0.83.0). */
+static void
+on_reaction(const gchar *agent, const gchar *emoji, gpointer user_data)
+{
+    (void)user_data;
+    if (view.scene != NULL)
+        clawt_office_scene_react(view.scene, agent, emoji);
+}
+
 static const ClawtOfficeFeedFuncs feed_funcs = {
     on_world, on_layout, on_color, on_status, on_character, on_usage,
-    on_look, on_portrait, on_body
+    on_look, on_portrait, on_body, on_reaction
 };
 
 /* Keys move the camera only while the viewport itself has them. */

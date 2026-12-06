@@ -1011,6 +1011,197 @@ on_conversation_action(ClawtWindow *self, const gchar *action, gpointer target)
         save_document(self, converted, selected_label(self), format);
 }
 
+/* ── Reactions (0.83.0) ───────────────────────────────────────────── */
+
+/*
+ * Puts the operator's reaction on a message, or takes it back.  Fire and
+ * forget: `message.reaction` comes back to every client, this one too,
+ * and the transcript is redrawn from it.
+ */
+static void
+send_reaction(ClawtWindow *self, const gchar *kind, const gchar *room,
+              const gchar *message_id, const gchar *emoji)
+{
+    if (self->client == NULL || room == NULL || message_id == NULL ||
+        emoji == NULL)
+        return;
+
+    clawt_client_request_async(self->client, kind,
+                               clawt_ipc_payload_new("room", room,
+                                                     "message", message_id,
+                                                     "emoji", emoji, NULL),
+                               NULL, NULL, NULL);
+}
+
+/* A chip: the operator's own reaction comes off, anybody else's is joined. */
+static void
+on_reaction_chip_clicked(GtkButton *button, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    gboolean mine = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button),
+                                                      "react-mine"));
+
+    send_reaction(self, mine ? "message.unreact" : "message.react",
+                  g_object_get_data(G_OBJECT(button), "react-room"),
+                  g_object_get_data(G_OBJECT(button), "react-message"),
+                  g_object_get_data(G_OBJECT(button), "react-emoji"));
+}
+
+/*
+ * The chips under a message: one per emoji, in the order each was first
+ * put on, labelled with the emoji and its count, the tooltip naming who.
+ * The operator's own is drawn raised (not flat) and clicking it takes it
+ * back.  NULL when the message has no reactions.
+ */
+static GtkWidget *
+reactions_bar_new(ClawtWindow *self, const gchar *room,
+                  const gchar *message_id, JsonNode *reactions_node,
+                  gboolean from_user)
+{
+    g_autoptr(GPtrArray) reactions = clawt_reactions_from_json(reactions_node);
+    g_autoptr(GPtrArray) order = g_ptr_array_new();
+    GtkWidget *bar;
+    guint i;
+
+    if (reactions->len == 0)
+        return NULL;
+
+    for (i = 0; i < reactions->len; i++) {
+        const gchar *emoji = clawt_reaction_get_emoji(
+            g_ptr_array_index(reactions, i));
+        guint j;
+        gboolean seen = FALSE;
+
+        for (j = 0; j < order->len; j++)
+            if (g_strcmp0(g_ptr_array_index(order, j), emoji) == 0)
+                seen = TRUE;
+        if (!seen)
+            g_ptr_array_add(order, (gpointer)emoji);
+    }
+
+    bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_add_css_class(bar, "clawt-reactions");
+    gtk_widget_set_halign(bar, from_user ? GTK_ALIGN_END : GTK_ALIGN_START);
+
+    for (i = 0; i < order->len; i++) {
+        const gchar *emoji = g_ptr_array_index(order, i);
+        g_autoptr(GString) who = g_string_new(NULL);
+        g_autofree gchar *label = NULL;
+        g_autofree gchar *names = clawt_emoji_describe(emoji);
+        g_autofree gchar *tip = NULL;
+        guint count = 0;
+        gboolean mine = FALSE;
+        GtkWidget *chip;
+        guint j;
+
+        for (j = 0; j < reactions->len; j++) {
+            ClawtReaction *r = g_ptr_array_index(reactions, j);
+
+            if (g_strcmp0(clawt_reaction_get_emoji(r), emoji) != 0)
+                continue;
+            if (who->len > 0)
+                g_string_append(who, ", ");
+            g_string_append(who, clawt_reaction_get_sender_name(r));
+            mine = mine || g_strcmp0(clawt_reaction_get_sender_id(r), "user") == 0;
+            count++;
+        }
+
+        label = g_strdup_printf("%s %u", emoji, count);
+        tip = g_strdup_printf("%s%s%s\n%s", who->str,
+                              names != NULL ? " \xe2\x80\x94 " : "",
+                              names != NULL ? names : "",
+                              mine ? "Click to take yours back."
+                                   : "Click to add yours.");
+        chip = gtk_button_new_with_label(label);
+        gtk_widget_add_css_class(chip, "clawt-reaction");
+        if (!mine)
+            gtk_widget_add_css_class(chip, "flat");
+        else
+            gtk_widget_add_css_class(chip, "clawt-reaction-mine");
+        gtk_widget_set_tooltip_text(chip, tip);
+        g_object_set_data_full(G_OBJECT(chip), "react-room", g_strdup(room),
+                               g_free);
+        g_object_set_data_full(G_OBJECT(chip), "react-message",
+                               g_strdup(message_id), g_free);
+        g_object_set_data_full(G_OBJECT(chip), "react-emoji", g_strdup(emoji),
+                               g_free);
+        g_object_set_data(G_OBJECT(chip), "react-mine", GINT_TO_POINTER(mine));
+        g_signal_connect(chip, "clicked", G_CALLBACK(on_reaction_chip_clicked),
+                         self);
+        gtk_box_append(GTK_BOX(bar), chip);
+    }
+
+    return bar;
+}
+
+/* GtkEmojiChooser picked one: react with it to the row's message. */
+static void
+on_emoji_picked(GtkEmojiChooser *chooser, const gchar *text,
+                gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    send_reaction(self, "message.react",
+                  g_object_get_data(G_OBJECT(chooser), "react-room"),
+                  g_object_get_data(G_OBJECT(chooser), "react-message"),
+                  text);
+}
+
+/* The chooser's parent is going: unparent it so it is freed with it. */
+static void
+on_react_owner_destroyed(GtkWidget *widget, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    (void)widget;
+
+    if (self->react_chooser != NULL &&
+        gtk_widget_get_parent(self->react_chooser) != NULL)
+        gtk_widget_unparent(self->react_chooser);
+
+    self->react_chooser = NULL;
+}
+
+/*
+ * "Add reaction…": GTK's own emoji chooser, pointing at the row.  One
+ * chooser, parented to the transcript's scroller (as the fork popover
+ * is), retargeted each time.
+ */
+static void
+react_popup(ClawtWindow *self, GtkWidget *row)
+{
+    GtkWidget *anchor = gtk_widget_get_ancestor(GTK_WIDGET(self->transcript),
+                                                GTK_TYPE_SCROLLED_WINDOW);
+    graphene_point_t at;
+    GdkRectangle rect = { 0, 0, 1, 1 };
+
+    if (anchor == NULL)
+        anchor = GTK_WIDGET(self->transcript);
+
+    if (self->react_chooser == NULL) {
+        self->react_chooser = gtk_emoji_chooser_new();
+        gtk_widget_set_parent(self->react_chooser, anchor);
+        g_signal_connect(self->react_chooser, "emoji-picked",
+                         G_CALLBACK(on_emoji_picked), self);
+        g_signal_connect(anchor, "destroy",
+                         G_CALLBACK(on_react_owner_destroyed), self);
+    }
+
+    g_object_set_data_full(G_OBJECT(self->react_chooser), "react-room",
+                           g_strdup(g_object_get_data(G_OBJECT(row),
+                                                      "react-room")), g_free);
+    g_object_set_data_full(G_OBJECT(self->react_chooser), "react-message",
+                           g_strdup(g_object_get_data(G_OBJECT(row),
+                                                      "react-message")), g_free);
+
+    if (gtk_widget_compute_point(row, anchor, &GRAPHENE_POINT_INIT(0, 0), &at)) {
+        rect.x = (gint)at.x;
+        rect.y = (gint)at.y;
+    }
+    gtk_popover_set_pointing_to(GTK_POPOVER(self->react_chooser), &rect);
+    gtk_popover_popup(GTK_POPOVER(self->react_chooser));
+}
+
 static void
 on_message_action(ClawtWindow *self, const gchar *action, gpointer target)
 {
@@ -1019,6 +1210,11 @@ on_message_action(ClawtWindow *self, const gchar *action, gpointer target)
 
     if (g_strcmp0(action, "fork") == 0) {
         clawt_gtk_fork_popup(self, row);
+        return;
+    }
+
+    if (g_strcmp0(action, "react") == 0) {
+        react_popup(self, row);
         return;
     }
 
@@ -2829,12 +3025,21 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
         { "Copy as text",     "copy-text" },
         { "Copy as org",      "copy-org" }
     };
+    /* A message with an id, which can take a reaction (0.83.0). */
+    static const MenuEntry message_menu_react[] = {
+        { "Copy",             "copy-markdown" },
+        { "Copy as text",     "copy-text" },
+        { "Copy as org",      "copy-org" },
+        { NULL, NULL },
+        { "Add reaction\xe2\x80\xa6", "react" }
+    };
     /* The same, in a conversation that can be forked (#152). */
     static const MenuEntry message_menu_fork[] = {
         { "Copy",             "copy-markdown" },
         { "Copy as text",     "copy-text" },
         { "Copy as org",      "copy-org" },
         { NULL, NULL },
+        { "Add reaction\xe2\x80\xa6", "react" },
         { "Fork from here\xe2\x80\xa6", "fork" }
     };
     g_autofree gchar *fork_room = NULL;
@@ -3213,6 +3418,26 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
     if (steered != NULL)
         gtk_box_append(GTK_BOX(row), steered_chip_new(steered, from_user));
 
+    /*
+     * Its reactions (0.83.0): one chip per emoji under the message, and
+     * the row remembers which message it is so "Add reaction" and a chip
+     * click know what to react to.
+     */
+    if (view->into == self->transcript && self->appending_message_id != NULL &&
+        self->selected_room != NULL) {
+        GtkWidget *bar = reactions_bar_new(self, self->selected_room,
+                                           self->appending_message_id,
+                                           self->appending_reactions,
+                                           from_user);
+
+        g_object_set_data_full(G_OBJECT(row), "react-message",
+                               g_strdup(self->appending_message_id), g_free);
+        g_object_set_data_full(G_OBJECT(row), "react-room",
+                               g_strdup(self->selected_room), g_free);
+        if (bar != NULL)
+            gtk_box_append(GTK_BOX(row), bar);
+    }
+
     append_attachment_previews(self, row, body, from_user);
 
     /*
@@ -3235,6 +3460,10 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                                g_steal_pointer(&fork_room), g_free);
         add_context_menu(self, row, message_menu_fork,
                          G_N_ELEMENTS(message_menu_fork), on_message_action,
+                         row);
+    } else if (g_object_get_data(G_OBJECT(row), "react-message") != NULL) {
+        add_context_menu(self, row, message_menu_react,
+                         G_N_ELEMENTS(message_menu_react), on_message_action,
                          row);
     } else {
         add_context_menu(self, row, message_menu, G_N_ELEMENTS(message_menu),
@@ -5504,6 +5733,8 @@ clawt_gtk_load_history(ClawtWindow *self)
                                      clawt_json_int(message, "round", 0),
                                      NULL, NULL, TRUE);
             self->appending_message_id = id;
+            self->appending_reactions = json_object_get_member(message,
+                                                               "reactions");
             clawt_gtk_append_message_marked(self, sender,
                                      clawt_json_string(message, "body", ""),
                                      g_strcmp0(sender, "user") == 0, ts,
@@ -5513,6 +5744,7 @@ clawt_gtk_load_history(ClawtWindow *self)
                                      clawt_json_int(message, "interrupted", 0) != 0,
                                      clawt_json_string(message, "steered", NULL));
             self->appending_message_id = NULL;
+            self->appending_reactions = NULL;
             clawt_gtk_mark_crosstalk(self,
                                      clawt_json_string(message, "crosstalk_room", NULL),
                                      clawt_json_string(message, "answer_from", NULL));
