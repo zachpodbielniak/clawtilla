@@ -344,6 +344,32 @@ gboolean clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
                                                  gchar            **held_reason);
 
 /**
+ * clawt_task_manager_get_open_in_room:
+ * @self: a #ClawtTaskManager
+ * @room_id: (nullable): the room a turn is in
+ * @agent_id: (nullable): whose turn it is
+ *
+ * The task a turn of @agent_id's in @room_id is a turn *of*: the open
+ * task whose own room (`task:<id>`, clawt_task_get_thread_room()) is
+ * @room_id and whose assignee is @agent_id.  Open means a turn can be
+ * working on it (clawt_task_state_is_active()), the same states
+ * clawt_task_manager_complete_on_turn_end() will settle.
+ *
+ * This is how a notice of the daemon's own -- a wait ending above all --
+ * that lands in a task's room knows it is about that task: the turn it
+ * starts is the assignee's turn on the task like any other, so what the
+ * turn ends with is the result unless clawtilla_task_progress held it
+ * (VENTURE #193).  A notice that carries no task id would otherwise
+ * start a turn whose closing text went nowhere.
+ *
+ * Returns: (transfer none) (nullable): the task, or %NULL when @room_id
+ *   is not an open task's room or @agent_id is not its assignee
+ */
+ClawtTask *clawt_task_manager_get_open_in_room(ClawtTaskManager *self,
+                                               const gchar      *room_id,
+                                               const gchar      *agent_id);
+
+/**
  * clawt_task_manager_note_continuation:
  * @self: a #ClawtTaskManager
  * @task_id: the task the turn was on

@@ -9758,6 +9758,14 @@ clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
         if (room == NULL)
             room = clawt_room_manager_get_direct(self->rooms, by, agent);
 
+        /*
+         * The notice carries the task's id, so while the task is open and
+         * the asker is its assignee the turn it starts is a turn of the
+         * task, and what it ends with is the result -- the rule a wait's
+         * notice in the task's room follows too (VENTURE #193).  It used
+         * to say the exchange was closed, which was true only once the
+         * task had settled.
+         */
         body = g_strdup_printf(
             "[clawtilla] Your decision was answered by '%s', who delegated "
             "this work to you.\n\n"
@@ -9765,11 +9773,19 @@ clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
             "The answer is: %s\n\n"
             "This replaces the default you said you would take (%s). If you "
             "have already acted on that default, say so rather than silently "
-            "redoing the work. This notice closes the exchange; act on it "
-            "with your tools.",
+            "redoing the work. %s",
             by, question != NULL ? question : "",
             answer != NULL ? answer : "",
-            fallback != NULL ? fallback : "none stated");
+            fallback != NULL ? fallback : "none stated",
+            (task != NULL &&
+             clawt_task_state_is_active(clawt_task_get_state(task)) &&
+             g_strcmp0(clawt_task_get_assignee(task), agent) == 0)
+                ? "This turn is a turn of that task: your final message "
+                  "becomes its result and the delegator is notified, "
+                  "unless you call clawtilla_task_progress to keep it "
+                  "open."
+                : "This notice closes the exchange; act on it with your "
+                  "tools.");
 
         message = clawt_message_new(clawt_room_get_id(room),
                                     CLAWT_SYSTEM_SENDER, body);

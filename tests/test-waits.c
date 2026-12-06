@@ -1050,7 +1050,19 @@ daemon_stop(DaemonFixture *fixture)
 }
 
 static void
+daemon_setup_agents(DaemonFixture *fixture, const gchar *extra_yaml,
+                    const gchar *agents_yaml);
+
+static void
 daemon_setup_with(DaemonFixture *fixture, const gchar *extra_yaml)
+{
+	daemon_setup_agents(fixture, extra_yaml, ONE_AGENT);
+}
+
+/* The same, with the fleet given rather than kudu and ibis. */
+static void
+daemon_setup_agents(DaemonFixture *fixture, const gchar *extra_yaml,
+                    const gchar *agents_yaml)
 {
 	g_autofree gchar *yaml = NULL;
 	g_autoptr(GError) error = NULL;
@@ -1067,9 +1079,9 @@ daemon_setup_with(DaemonFixture *fixture, const gchar *extra_yaml)
 		"  automation_dir: \"%s/pods\"\n"
 		"defaults:\n  workspace_root: \"%s/agents\"\n"
 		"%s"
-		ONE_AGENT,
+		"%s",
 		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-		extra_yaml != NULL ? extra_yaml : "");
+		extra_yaml != NULL ? extra_yaml : "", agents_yaml);
 
 	g_file_set_contents(fixture->config_path, yaml, -1, &error);
 	g_assert_no_error(error);
@@ -2555,6 +2567,353 @@ test_a_matrix_wait_for_a_room_no_longer_listened_in_says_so(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── A wait in a task's room (VENTURE #193) ─────────────────────── */
+
+/* chief delegates; kudu works.  No teams, so the chief may delegate. */
+#define TASK_AGENTS \
+	"agents:\n" \
+	"  - id: chief\n" \
+	"    chief_of_staff: true\n" \
+	"  - id: kudu\n"
+
+/* The footer a notice in a task's room ends with, and the old one. */
+#define TASK_RULE_LINE "your final message becomes the result"
+#define NOWHERE_LINE \
+	"nothing you write at the end of this turn is sent anywhere"
+
+static ClawtAgent *
+fixture_agent(DaemonFixture *fixture, const gchar *id)
+{
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), id);
+
+	g_assert_nonnull(agent);
+	return agent;
+}
+
+/* Calls a tool as kudu from its turn in @room_id; refused is a failure. */
+static void
+kudu_calls(DaemonFixture *fixture, const gchar *room_id,
+           const gchar *tool_name, const gchar *arguments_json)
+{
+	g_autofree gchar *reply = NULL;
+	gboolean is_error = TRUE;
+
+	reply = call_tool_in(fixture, "kudu", room_id, tool_name, arguments_json,
+	                     &is_error);
+	if (is_error)
+		g_error("%s refused: %s", tool_name, reply);
+}
+
+/*
+ * kudu ends a turn in @room_id with @text: the typing edge falls and the
+ * closing text arrives under @thread_id, which is what libreclaw echoes
+ * from the delivery that started the turn -- the delivery's task id.
+ */
+static void
+kudu_ends_its_turn(DaemonFixture *fixture, const gchar *room_id,
+                   const gchar *text, const gchar *thread_id)
+{
+	ClawtLinkServer *server = clawt_daemon_get_link_server(fixture->daemon);
+
+	g_signal_emit_by_name(server, "typing", "kudu", room_id, FALSE);
+	g_signal_emit_by_name(server, "message", "kudu", room_id, text,
+	                      thread_id);
+}
+
+/* kudu is handed the next item in its mailbox, and its turn begins. */
+static ClawtMailboxItem *
+kudu_takes_the_next(DaemonFixture *fixture, gboolean replies)
+{
+	ClawtLinkServer *server = clawt_daemon_get_link_server(fixture->daemon);
+	ClawtAgent *kudu = fixture_agent(fixture, "kudu");
+	ClawtMailboxItem *item = clawt_mailbox_lease(clawt_agent_get_mailbox(kudu),
+	                                             0);
+
+	g_assert_nonnull(item);
+	clawt_agent_deliver_item(kudu, item, replies);
+	clawt_mailbox_ack(clawt_agent_get_mailbox(kudu),
+	                  clawt_mailbox_item_get_id(item), NULL);
+	g_signal_emit_by_name(server, "typing", "kudu",
+	                      clawt_mailbox_item_get_room(item), TRUE);
+	return item;
+}
+
+/*
+ * What happened to bufferlo on 2026-12-06, up to the wake: chief
+ * delegates into a task room, kudu starts the gate, sets a wait on its
+ * done-file, says so with clawtilla_task_progress and ends its turn.
+ * The gate finishes and the wait's notice is the item kudu is handed.
+ *
+ * Returns: (transfer full): the notice, its turn begun; @out_task the
+ *   task, which the daemon owns
+ */
+static ClawtMailboxItem *
+gate_finishes_while_kudu_waits(DaemonFixture *fixture, ClawtTask **out_task)
+{
+	g_autoptr(ClawtMailboxItem) assignment = NULL;
+	g_autoptr(GPtrArray) tasks = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *done = NULL;
+	g_autofree gchar *progress = NULL;
+	g_autofree gchar *wait_id = NULL;
+	ClawtTask *task;
+	ClawtWait *wait;
+	const gchar *room;
+	gboolean is_error = TRUE;
+
+	reply = call_tool_in(fixture, "chief", NULL, "clawtilla_delegate",
+		"{\"agent_id\":\"kudu\",\"task\":\"run the gate\","
+		"\"thread\":\"new\"}", &is_error);
+	g_assert_false(is_error);
+
+	tasks = clawt_task_manager_list(clawt_daemon_get_tasks(fixture->daemon),
+	                                NULL, TRUE);
+	g_assert_cmpuint(tasks->len, ==, 1);
+	task = g_ptr_array_index(tasks, 0);
+	room = clawt_task_get_thread_room(task);
+	g_assert_nonnull(room);
+
+	/* The assignment, and the turn on it. */
+	assignment = kudu_takes_the_next(fixture, TRUE);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(assignment), ==, room);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(assignment), ==,
+	                clawt_task_get_id(task));
+
+	/* The gate is started and waited on; the turn stops, held open. */
+	workspace = workspace_of(fixture, "kudu");
+	g_free(reply);
+	reply = call_tool_in(fixture, "kudu", room, "clawtilla_wait_until",
+		"{\"label\":\"the gate\",\"kind\":\"file\","
+		"\"path\":\"gate.done\"}", &is_error);
+	g_assert_false(is_error);
+	wait_id = id_from_reply(reply);
+
+	progress = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"The gate is running.\"}",
+		clawt_task_get_id(task));
+	kudu_calls(fixture, room, "clawtilla_task_progress", progress);
+	kudu_ends_its_turn(fixture, room, "The gate is running.",
+	                   clawt_mailbox_item_get_task_id(assignment));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	/* The gate finishes, and the wait's next look sees it. */
+	done = g_build_filename(workspace, "gate.done", NULL);
+	g_assert_true(g_file_set_contents(done, "EXIT=0", -1, NULL));
+	wait = clawt_wait_manager_get(fixture->daemon->waits, wait_id);
+	g_assert_nonnull(wait);
+	g_assert_cmpstr(wait->room_id, ==, room);
+	clawt_wait_manager_tick(fixture->daemon->waits,
+	                        wait->next_check_at + SECOND);
+	g_assert_null(clawt_wait_manager_get(fixture->daemon->waits, wait_id));
+
+	*out_task = task;
+
+	/* A notice is the system's: its turn never invites a reply. */
+	return kudu_takes_the_next(fixture, FALSE);
+}
+
+/* Is there an item for @agent_id whose body holds @needle? */
+static gboolean
+mailbox_mentions(DaemonFixture *fixture, const gchar *agent_id,
+                 const gchar *needle)
+{
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(
+		clawt_agent_get_mailbox(fixture_agent(fixture, agent_id)), NULL);
+	guint i;
+
+	for (i = 0; i < items->len; i++)
+		if (strstr(clawt_mailbox_item_get_body(g_ptr_array_index(items, i)),
+		           needle) != NULL)
+			return TRUE;
+
+	return FALSE;
+}
+
+/*
+ * The wait's notice lands in the task's room, so the turn it starts is
+ * a turn of the task: it ends with the hand-back and no progress note,
+ * so the task completes with that text and the delegator is told.  The
+ * notice says so rather than saying the text goes nowhere.
+ */
+static void
+test_a_wait_in_a_task_room_hands_back(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(ClawtMailboxItem) notice = NULL;
+	g_autofree gchar *body = NULL;
+	ClawtTask *task = NULL;
+	const gchar *hand_back = "Gate green: 42/42, zero warnings. Commit 0d44.";
+
+	daemon_setup_agents(&fixture, NULL, TASK_AGENTS);
+	notice = gate_finishes_while_kudu_waits(&fixture, &task);
+
+	g_assert_cmpstr(clawt_mailbox_item_get_from(notice), ==,
+	                CLAWT_SYSTEM_SENDER);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(notice), ==,
+	                clawt_task_get_thread_room(task));
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(notice), ==,
+	                clawt_task_get_id(task));
+
+	/* The footer is the task's rule, not "goes nowhere". */
+	body = clawt_mailbox_item_dup_delivered_body(notice);
+	g_assert_nonnull(strstr(body, "The wait you set is over: the gate"));
+	g_assert_nonnull(strstr(body, TASK_RULE_LINE));
+	g_assert_nonnull(strstr(body, "clawtilla_task_progress"));
+	g_assert_nonnull(strstr(body, clawt_task_get_id(task)));
+	g_assert_null(strstr(body, NOWHERE_LINE));
+
+	kudu_ends_its_turn(&fixture, clawt_task_get_thread_room(task), hand_back,
+	                   clawt_mailbox_item_get_task_id(notice));
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, hand_back);
+	g_assert_true(mailbox_mentions(&fixture, "chief", hand_back));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The same wake, but the turn sets the next wait and says so with
+ * clawtilla_task_progress: the task stays open, as any other turn of it
+ * would, and nothing settles.
+ */
+static void
+test_a_wait_in_a_task_room_can_stay_open(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(ClawtMailboxItem) notice = NULL;
+	g_autofree gchar *progress = NULL;
+	ClawtTask *task = NULL;
+	const gchar *room;
+
+	daemon_setup_agents(&fixture, NULL, TASK_AGENTS);
+	notice = gate_finishes_while_kudu_waits(&fixture, &task);
+	room = clawt_task_get_thread_room(task);
+
+	progress = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"Gate 2 is running.\"}",
+		clawt_task_get_id(task));
+	kudu_calls(&fixture, room, "clawtilla_task_progress", progress);
+	kudu_ends_its_turn(&fixture, room, "Gate 2 is running.",
+	                   clawt_mailbox_item_get_task_id(notice));
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+	g_assert_false(mailbox_mentions(&fixture, "chief", "has finished"));
+	g_assert_false(mailbox_mentions(&fixture, "chief", "completed"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Outside a task's room nothing changes: a wait set from the agent's
+ * conversation with its operator ends in a notice that names no task
+ * and says its closing text goes nowhere.  So does one set from the
+ * task's room by somebody who is not the assignee.
+ */
+static void
+test_a_wait_outside_a_task_room_keeps_its_footer(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) items = NULL;
+	g_autoptr(GPtrArray) tasks = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *chief_id = NULL;
+	ClawtMailboxItem *item;
+	ClawtTask *task;
+	ClawtWait *wait;
+	gboolean is_error = TRUE;
+	guint i;
+
+	daemon_setup_agents(&fixture, NULL, TASK_AGENTS);
+	workspace = workspace_of(&fixture, "kudu");
+
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the report\",\"kind\":\"file\","
+		"\"path\":\"report.txt\"}", &is_error);
+	g_assert_false(is_error);
+	id = id_from_reply(reply);
+	wait = clawt_wait_manager_get(fixture.daemon->waits, id);
+	g_assert_nonnull(wait);
+
+	file = g_build_filename(workspace, "report.txt", NULL);
+	g_assert_true(g_file_set_contents(file, "done", -1, NULL));
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        wait->next_check_at + SECOND);
+
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		fixture_agent(&fixture, "kudu")), NULL);
+	g_assert_cmpuint(items->len, ==, 1);
+	item = g_ptr_array_index(items, 0);
+	g_assert_null(clawt_mailbox_item_get_task_id(item));
+	body = clawt_mailbox_item_dup_delivered_body(item);
+	g_assert_nonnull(strstr(body, NOWHERE_LINE));
+	g_assert_null(strstr(body, TASK_RULE_LINE));
+
+	/* The delegator's own wait in the task's room is not the task's. */
+	g_free(reply);
+	reply = call_tool_in(&fixture, "chief", NULL, "clawtilla_delegate",
+		"{\"agent_id\":\"kudu\",\"task\":\"run the gate\","
+		"\"thread\":\"new\"}", &is_error);
+	g_assert_false(is_error);
+	tasks = clawt_task_manager_list(clawt_daemon_get_tasks(fixture.daemon),
+	                                NULL, TRUE);
+	g_assert_cmpuint(tasks->len, ==, 1);
+	task = g_ptr_array_index(tasks, 0);
+
+	g_free(reply);
+	reply = call_tool_in(&fixture, "chief", clawt_task_get_thread_room(task),
+		"clawtilla_wait_until",
+		"{\"label\":\"kudu's gate\",\"kind\":\"file\","
+		"\"path\":\"seen.txt\"}", &is_error);
+	g_assert_false(is_error);
+	chief_id = id_from_reply(reply);
+	wait = clawt_wait_manager_get(fixture.daemon->waits, chief_id);
+	g_assert_nonnull(wait);
+	g_assert_cmpstr(wait->room_id, ==, clawt_task_get_thread_room(task));
+
+	{
+		g_autofree gchar *chief_space = workspace_of(&fixture, "chief");
+		g_autofree gchar *seen = g_build_filename(chief_space, "seen.txt",
+		                                          NULL);
+
+		g_assert_true(g_file_set_contents(seen, "yes", -1, NULL));
+	}
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        wait->next_check_at + SECOND);
+	g_assert_null(clawt_wait_manager_get(fixture.daemon->waits, chief_id));
+
+	g_clear_pointer(&items, g_ptr_array_unref);
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		fixture_agent(&fixture, "chief")), NULL);
+	item = NULL;
+	for (i = 0; i < items->len; i++) {
+		ClawtMailboxItem *candidate = g_ptr_array_index(items, i);
+
+		if (g_strcmp0(clawt_mailbox_item_get_from(candidate),
+		              CLAWT_SYSTEM_SENDER) == 0 &&
+		    strstr(clawt_mailbox_item_get_body(candidate),
+		           "The wait you set is over") != NULL)
+			item = candidate;
+	}
+	g_assert_nonnull(item);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(item), ==,
+	                clawt_task_get_thread_room(task));
+	g_assert_null(clawt_mailbox_item_get_task_id(item));
+	g_free(body);
+	body = clawt_mailbox_item_dup_delivered_body(item);
+	g_assert_nonnull(strstr(body, NOWHERE_LINE));
+	g_assert_null(strstr(body, TASK_RULE_LINE));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2611,6 +2970,12 @@ main(int argc, char *argv[])
 	                test_the_tool_refuses_with_sentences);
 	g_test_add_func("/waits/daemon/file-content",
 	                test_a_file_content_wait_uses_the_condition_engine);
+	g_test_add_func("/waits/daemon/task-room/hands-back",
+	                test_a_wait_in_a_task_room_hands_back);
+	g_test_add_func("/waits/daemon/task-room/progress-keeps-open",
+	                test_a_wait_in_a_task_room_can_stay_open);
+	g_test_add_func("/waits/daemon/task-room/footer-elsewhere",
+	                test_a_wait_outside_a_task_room_keeps_its_footer);
 	g_test_add_func("/waits/schedule-label", test_the_schedule_label);
 	g_test_add_func("/waits/summary", test_the_summary);
 	g_test_add_func("/waits/daemon/agent-row-follows-waits",

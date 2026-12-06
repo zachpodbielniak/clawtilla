@@ -10,6 +10,8 @@
 #include "clawtilla.h"
 #include "task/clawt-task-manager.h"
 
+#include <string.h>
+
 enum {
     SIGNAL_TASK_CHANGED,
     SIGNAL_BLOCKERS_CHANGED,
@@ -1269,6 +1271,38 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     }
 
     return TRUE;
+}
+
+/*
+ * The open task whose own room is @room_id, when @agent_id is its
+ * assignee.  See the header.
+ *
+ * Read from the room's name and checked against the task: `task:<id>`
+ * names the task, and the task's recorded thread room has to be that
+ * very room, so a room that merely looks like one is not believed.
+ */
+ClawtTask *
+clawt_task_manager_get_open_in_room(ClawtTaskManager *self,
+                                    const gchar      *room_id,
+                                    const gchar      *agent_id)
+{
+    ClawtTask *task;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
+
+    if (room_id == NULL || agent_id == NULL ||
+        !g_str_has_prefix(room_id, "task:"))
+        return NULL;
+
+    task = clawt_task_manager_get(self, room_id + strlen("task:"));
+
+    if (task == NULL ||
+        g_strcmp0(clawt_task_get_thread_room(task), room_id) != 0 ||
+        g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0 ||
+        !clawt_task_state_is_active(clawt_task_get_state(task)))
+        return NULL;
+
+    return task;
 }
 
 /*

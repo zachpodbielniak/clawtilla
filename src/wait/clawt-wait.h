@@ -639,6 +639,31 @@ clawt_wait_compose_notice(
 );
 
 /**
+ * clawt_wait_compose_task_notice:
+ * @self: a wait that has ended
+ * @task_id: the open task whose room the notice lands in, which the
+ *   agent the wait belongs to is the assignee of
+ * @now: the current time, in µs
+ *
+ * The same notice, for a wait that ends in the room of a task its agent
+ * is working on.  Only the closing line differs: the turn the notice
+ * starts is a turn of that task, so what the agent writes at the end of
+ * it becomes the task's result -- unless it calls
+ * clawtilla_task_progress -- and the notice says so instead of saying
+ * the text goes nowhere (VENTURE #193).
+ *
+ * Returns: (transfer full): the notice
+ *
+ * Since: 0.82.1
+ */
+gchar *
+clawt_wait_compose_task_notice(
+	ClawtWait   *self,
+	const gchar *task_id,
+	gint64       now
+);
+
+/**
  * clawt_wait_compose_channel_notice:
  * @self: a wait that has ended
  * @channel_label: the channel the conversation is on, as a person names

@@ -841,6 +841,7 @@ static gchar *
 compose_notice(
 	ClawtWait   *self,
 	const gchar *channel_label,
+	const gchar *task_id,
 	gint64       now
 ){
 	g_autoptr(GString) body = NULL;
@@ -931,9 +932,24 @@ compose_notice(
 	 * Where the closing text goes is the one thing that differs.  In a
 	 * clawtilla room nobody reads it; in a conversation on the agent's
 	 * own channel it is posted to the person the agent was talking to,
-	 * who is very likely the one waiting to hear.
+	 * who is very likely the one waiting to hear.  And in the room of a
+	 * task the agent is working on, the turn is a turn of that task
+	 * (VENTURE #193): what it ends with is the task's result, exactly
+	 * as the assignment said, unless clawtilla_task_progress keeps it
+	 * open.  Telling it the text goes nowhere there was how a finished
+	 * gate's hand-back was written and lost.
 	 */
-	if (channel_label != NULL)
+	if (task_id != NULL)
+		g_string_append_printf(body,
+			"\n[clawtilla] This was wait %s, set while you were working on "
+			"task %s, and this turn is a turn of that task. When the work "
+			"is done, just finish your turn -- your final message becomes "
+			"the result and the delegator is notified automatically -- or "
+			"call clawtilla_task_complete. If you are stopping with work "
+			"still open (another wait, a gate still running), call "
+			"clawtilla_task_progress before you end the turn, or what you "
+			"write is taken as the result.", self->id, task_id);
+	else if (channel_label != NULL)
 		g_string_append_printf(body,
 			"\n[clawtilla] This was wait %s. You are back in the %s "
 			"conversation you set it from: what you write at the end of "
@@ -957,7 +973,19 @@ clawt_wait_compose_notice(
 ){
 	g_return_val_if_fail(self != NULL, NULL);
 
-	return compose_notice(self, NULL, now);
+	return compose_notice(self, NULL, NULL, now);
+}
+
+gchar *
+clawt_wait_compose_task_notice(
+	ClawtWait   *self,
+	const gchar *task_id,
+	gint64       now
+){
+	g_return_val_if_fail(self != NULL, NULL);
+	g_return_val_if_fail(task_id != NULL, NULL);
+
+	return compose_notice(self, NULL, task_id, now);
 }
 
 gchar *
@@ -969,7 +997,7 @@ clawt_wait_compose_channel_notice(
 	g_return_val_if_fail(self != NULL, NULL);
 	g_return_val_if_fail(channel_label != NULL, NULL);
 
-	return compose_notice(self, channel_label, now);
+	return compose_notice(self, channel_label, NULL, now);
 }
 
 /* ── The stored form ─────────────────────────────────────────────── */
