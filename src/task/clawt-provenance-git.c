@@ -1055,7 +1055,8 @@ add_trailers(JsonBuilder *builder, const GitRead *read, const gchar *top,
 		gsize key_length = strlen(keys[k]);
 		gboolean opened = FALSE;
 
-		for (i = 1; lines[i] != NULL; i++) {
+		/* No line at all when git printed nothing (or failed). */
+		for (i = 1; lines[0] != NULL && lines[i] != NULL; i++) {
 			const gchar *value;
 
 			/* Trailer keys compare without case, as git's do. */
@@ -1676,13 +1677,58 @@ compare_first_line(gconstpointer left, gconstpointer right)
 }
 
 /*
+ * The object @spec names, or NULL in *@out_name when there is none: an
+ * unborn HEAD, a path HEAD lacks.  `rev-parse --verify --quiet` says
+ * "none" by exiting 1 with nothing on stderr; anything else -- a
+ * timeout, a configuration git could not read, an error it printed --
+ * is a failure and comes back as one.  Before this, a failed read and a
+ * missing file were the same NULL, so a git that timed out or broke
+ * made every line of the file look uncommitted.
+ */
+static gboolean
+git_object_or_none(const GitRead *read, const gchar *top, const gchar *spec,
+                   gchar **out_name, GError **error)
+{
+	const gchar *args[] = { "rev-parse", "--verify", "--quiet",
+	                        "--end-of-options", NULL, NULL };
+	g_autoptr(GError) local = NULL;
+	g_autofree gchar *out = NULL;
+
+	*out_name = NULL;
+	args[4] = spec;
+
+	if (!run_git_read(read, top, args, &out, &local)) {
+		if (g_error_matches(local, CLAWT_ERROR, CLAWT_ERROR_FAILED) &&
+		    g_str_has_suffix(local->message,
+		                     GIT_SAID_MARK "no reason given"))
+			return TRUE;
+
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	g_strstrip(out);
+	if (strspn(out, "0123456789abcdef") != strlen(out) ||
+	    (strlen(out) != 40 && strlen(out) != 64)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git rev-parse in %s gave no object name for %s", top,
+		            spec);
+		return FALSE;
+	}
+
+	*out_name = g_steal_pointer(&out);
+	return TRUE;
+}
+
+/*
  * Blame of the work tree without git ever reading the work tree (#149
  * round 2, finding 1).  The file's bytes are read here; the committed
  * file is HEAD's blob, read raw; the two are compared line by line in C,
  * and only the lines HEAD still has are blamed -- in HEAD, through their
  * line numbers there.  The rest are uncommitted.  Nothing converts the
  * work tree's bytes, so no filter a repository defines ever has a reason
- * to run.  A file HEAD lacks (or no HEAD at all) is uncommitted whole.
+ * to run.  A file HEAD lacks (or no HEAD at all) is uncommitted whole;
+ * a git that fails while reading HEAD is an error, never that.
  *
  * Returns the commits in blame_commits()'s shape, in work-tree lines.
  */
@@ -1723,21 +1769,36 @@ work_tree_commits(const GitRead *read, const gchar *top,
 		return NULL;
 	}
 
-	/* HEAD's blob of the file, raw: `cat-file blob` converts nothing. */
-	head = resolve_rev(read, top, "HEAD", NULL);
+	/*
+	 * HEAD's blob of the file, raw: `cat-file blob` converts nothing.
+	 * No HEAD, or no such file in it, is a file uncommitted whole; a
+	 * git that fails on the way is an error, never that.
+	 */
+	if (!git_object_or_none(read, top, "HEAD^{commit}", &head, error))
+		return NULL;
 
 	if (head != NULL) {
 		g_autofree gchar *object = g_strdup_printf("%s:%s", head, relative);
+		g_autofree gchar *name = NULL;
 		g_autofree gchar *size = NULL;
-		const gchar *size_args[] = { "cat-file", "-s", object, NULL };
-		const gchar *blob_args[] = { "cat-file", "blob", object, NULL };
 
-		if (run_git_read(read, top, size_args, &size, NULL) &&
-		    g_ascii_strtoull(g_strstrip(size), NULL, 10) <=
-		        WORK_TREE_MAX_BYTES &&
-		    !run_git_full(top, FALSE, read, blob_args, &blob, &blob_length,
-		                  NULL))
-			g_clear_pointer(&blob, g_free);
+		if (!git_object_or_none(read, top, object, &name, error))
+			return NULL;
+
+		if (name != NULL) {
+			const gchar *size_args[] = { "cat-file", "-s", name, NULL };
+			const gchar *blob_args[] = { "cat-file", "blob", name, NULL };
+
+			if (!run_git_read(read, top, size_args, &size, error))
+				return NULL;
+
+			/* Bigger than any work-tree file compared: nothing matches. */
+			if (g_ascii_strtoull(g_strstrip(size), NULL, 10) <=
+			        WORK_TREE_MAX_BYTES &&
+			    !run_git_full(top, FALSE, read, blob_args, &blob,
+			                  &blob_length, error))
+				return NULL;
+		}
 	}
 
 	committed = blob != NULL ? line_ids(blob, blob_length, intern)

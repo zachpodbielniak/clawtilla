@@ -1541,6 +1541,20 @@ fifo_serve(gpointer data)
 		}
 
 		close(fd);
+
+		/*
+		 * Let that reader go before opening again.  An open while it
+		 * still holds the read end succeeds at once and is a writer
+		 * again, so the reader never sees the end of the file: git sat
+		 * on its configuration until its deadline, and the test failed
+		 * by its own livelock whenever this thread won the race.
+		 */
+		for (tries = 0; tries < 400; tries++) {
+			(void)fifo_reader_is_blame(server->fifo, &found);
+			if (!found)
+				break;
+			g_usleep(5000);
+		}
 	}
 
 	return NULL;
@@ -1659,6 +1673,44 @@ test_filter_race_runs_nothing(void)
 	/* The writer did serve the filter: the test raced git for real. */
 	g_assert_cmpuint(server.served_evil, >, 0);
 	g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * A file HEAD lacks, and a repository with no HEAD at all, are
+ * uncommitted whole -- an answer, not an error.  Only a git that fails
+ * while reading HEAD is an error (it used to be "every line is new").
+ */
+static void
+test_file_head_lacks_is_uncommitted(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-new-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *unborn = g_build_filename(root, "unborn", NULL);
+	g_autofree gchar *unborn_file = NULL;
+	g_autofree gchar *lines = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+
+	write_file(repo, "src/new.c", "alpha\nbeta\n");
+	file = g_build_filename(repo, "src", "new.c", NULL);
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 2, &error);
+	g_assert_no_error(error);
+	lines = uncommitted_lines(answer);
+	g_assert_cmpstr(lines, ==, "1,2");
+	g_clear_pointer(&lines, g_free);
+	g_clear_pointer(&answer, json_node_unref);
+
+	g_assert_cmpint(g_mkdir_with_parents(unborn, 0755), ==, 0);
+	GIT(unborn, "init", "-q", "-b", "master");
+	write_file(unborn, "a.c", "x\ny\nz\n");
+	unborn_file = g_build_filename(unborn, "a.c", NULL);
+	answer = clawt_provenance_blame(unborn_file, NULL, NULL, 1, 3, &error);
+	g_assert_no_error(error);
+	lines = uncommitted_lines(answer);
+	g_assert_cmpstr(lines, ==, "1,2,3");
 
 	clawt_test_remove_tree(root);
 }
@@ -2411,9 +2463,14 @@ int
 main(int argc, char *argv[])
 {
 #ifdef CLAWT_PROVENANCE_HAS_CONFINE
-	/* A confined child's probe, not a test run (confined_probes()). */
+	/*
+	 * A confined child's probe, not a test run (confined_probes()).
+	 * _exit, not return: an ASan build's leak check runs at exit and
+	 * reads /proc, which the confinement refuses, and its fatal error
+	 * (exit 1) would stand in for the probe's own status.
+	 */
 	if (argc >= 3 && g_strcmp0(argv[1], PROBE_ARG) == 0)
-		return confine_probe(argv[2], argc >= 4 ? argv[3] : NULL);
+		_exit(confine_probe(argv[2], argc >= 4 ? argv[3] : NULL));
 #endif
 
 	g_test_init(&argc, &argv, NULL);
@@ -2447,6 +2504,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/git/git-is-given-a-deadline",
 	                test_git_is_given_a_deadline);
 #endif
+	g_test_add_func("/provenance/git/file-head-lacks-is-uncommitted",
+	                test_file_head_lacks_is_uncommitted);
 	g_test_add_func("/provenance/git/filter-race-runs-nothing",
 	                test_filter_race_runs_nothing);
 	g_test_add_func("/provenance/git/work-tree-lines-match-head",
