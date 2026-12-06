@@ -45,7 +45,7 @@ A copy is a scratch agent (=clawt_config_add_rehearsal_agent()=, built on the sk
 
 What it keeps from the live agent:
 
-- its runtime, model, limits, roles (=chief_of_staff=, =team=, =team_role=) and skills: it is the agent as it is, so a chief's or a lead's copy can still delegate, judged by the same team rule. The roles are kept for that and for nothing else: no walk of the live fleet's teams counts a copy. The incident desk's lead lookup, the team checks (=clawt_team_validate_fleet()=) and =clawtilla_list_teams= skip it, so rehearsing a lead never gives the live team a second lead;
+- its runtime, model, limits, roles (=chief_of_staff=, =team=, =team_role=) and skills: it is the agent as it is, so a chief's or a lead's copy can still delegate, judged by the same team rule. The roles are kept for that and for nothing else: no walk of the live fleet's teams counts a copy as a member or a lead. The incident desk's lead lookup, the team checks (=clawt_team_validate_fleet()=), =clawtilla_list_teams= and ~team.list~ (members, =running= and =lead=), the board's team columns and lead (=daemon-board.c=), the office's all-leads meeting check, the custodians' lead and the files they stage into a team's workspaces (=daemon-office-custodial.c=), and the routine calendar's team filter all skip it, so rehearsing a lead never gives the live team a second lead. What the fleet configures *for* a team -- its broker, its skills, its limits -- does reach the copy: that is configuration the live agent has, not a count of the team;
 - its workspace, cloned into =<state_dir>/rehearsals/<id>/<agent>/= with =cp -a --reflink=auto=. The clone shares blocks where the filesystem can and copies where it cannot. It is never a hard link, which would let an edit made in place in the copy change the live file. =tasks/= (task checkouts) and =.mcp.json= are left out;
 - its memories: ~memory.db~ is copied with SQLite's =VACUUM INTO= through a read-only connection, into the copy's own state directory. Its =memories.scope= is always =agent=: =clawtilla_memory_add= runs for real, and a copy of an agent whose scope is =team= or =fleet= would write into the store every live agent of that team or fleet reads back as its own conclusions. Shared memories it can still search;
 - its CLI login, as a *private copy* (see "Its login" below), never the live one.
@@ -56,7 +56,7 @@ What it does not keep:
 
 - its *integrations*, of every kind and from every scope. =clawt_integration_resolve_for_agent()= returns nothing for a copy. A Matrix or email channel would answer real people, a notifier would buzz a phone, and a mirror would write tickets;
 - =broker_server=, the =libreclaw= escape hatch (which can configure a channel), its =browser=, its =federation_reach= and =federation_may_reach=, =review_by=, whose reviewer is a live agent, and =crosstalk_summary= and =crosstalk_summary_to=, which would write a summary of the copy's exchanges into the operator's chat;
-- any mount that holds the CLI's login: the home directory, =~/.claude=, or anything in it (=clawt_agent_confine_path_holds_login()=). Mounts are bound after the private login, so such a mount would show the copy the live login, credential and history through it -- in its box and on its computer. The box checks again when it is built (=clawt_agent_confine_mount_covers_login()=);
+- any mount that holds the CLI's login: the home directory, =~/.claude=, or anything in it (=clawt_agent_confine_path_holds_login()=). Mounts are bound after the private login, so such a mount would show the copy the live login, credential and history through it -- in its box and on its computer. The box checks again when it is built (=clawt_agent_confine_mount_covers_login()=). The source is expanded the way a mount's source is (=clawt_expand_path()=: =~=, =$HOME= and the =$XDG_*= variables), so =source: $HOME/.claude= is the login however it is spelled. A mount the copy keeps keeps its =type= too: a named volume stays a volume (read-only), never a bind of its name;
 - its sessions, mailbox and usage database: those are its own, new and empty, under =<state_dir>/agents/<copy>/=.
 
 ** Its login
@@ -108,7 +108,7 @@ A call is stubbed *exactly* when the outward mark would mark it. Stubbing is a p
 | Door | Calls through it | Judged by |
 |------+------------------+-----------|
 | =policy_mode()= (=clawt-mcp-tools.c=) | clawtilla's own tools (~tool.rpc~) | =clawt_mcp_tools_outward_label()= |
-| ~policy.check~ (=daemon-misc.c=) | the CLI's PreToolUse hook (Bash, Write, a connector's tool) | =clawt_mcp_tools_relay_outward_label()= |
+| ~policy.check~ (=daemon-misc.c=) | the CLI's PreToolUse hook (Bash, Write, a connector's tool) | =clawt_mcp_tools_relay_outward_label()=; for a copy, a =class= the caller declared counts as =external= (judged by name) unless it is =desktop_input= |
 | =clawt_mcp_relay_policy_outbound()= (=clawt-mcp-relay.c=) | a connector's =tools/call= | =clawt_mcp_tools_relay_outward_label()= |
 
 These are the same two functions that set a live turn's outward mark (docs/mailboxes.org, "A turn a restart cut short"). "Outward" and "stubbed" cannot drift apart. =/rehearsal/r2/stub-equals-outward= walks every registered tool and asserts it.
@@ -223,12 +223,12 @@ The watchdog ends a rehearsal, with its report so far:
 
 A rehearsal ends when its root task settles (=finished= or =failed=), when it is cancelled (=cancelled=), or when the watchdog stops it. Then:
 
-1. its root task is cancelled if still open, and every copy is stopped;
+1. every open task of the rehearsal is cancelled -- the root and everything below it, and any task a copy gave or was given, whether or not it hangs from the root -- and every copy is stopped. The root can complete while a task one copy gave another is still open; that task is ended here, while the copies still exist, so its ending is stamped as the rehearsal's. Left open, it would outlive the copies, and nothing would know it for a rehearsal's once they were gone;
 2. the report is written, with what only an ending can read: each copy's tasks and their results, the provenance ledger's steps for the rehearsal (~steps.rehearsal_id~, VENTURE #149), each workspace's diff, and a transcript per room. Each of those is *redacted*: every token in the live login's credential file, by value, and whatever =clawt_redact_secrets()= recognises by shape. A copy can read its login's credential, and could copy it into a file, a result or a message;
-3. ~rehearsal.finished~ is published, and an agent that started it is sent a message saying so;
+3. ~rehearsal.finished~ is published, and an agent that started it is sent a message saying so, naming the root task. The ending's reason is quoted in it, escaped (=clawt_preamble_escape_all()=) and with =$OVERRIDE= defused, because the message is from =user=. Every path that ends a root composes its reason in the daemon today, so no copy writes it; the quoting is for the next path that does not;
 4. the copies are removed: stopped, taken out of the configuration, and their workspaces and state directories deleted through =clawt_remove_tree()= rooted where each lives.
 
-The rooms a copy was in: a room with no live agent in it is the rehearsal's, and goes, its transcript moved into the report. A room with a live agent in it is the fleet's: its transcript is copied into the report, the room and its history stay, and only the copies leave it. A live agent cannot put a copy in a room (=clawtilla_create_room= is refused); the operator can, and that room is kept.
+The rooms a copy was in: a room with no live agent in it is the rehearsal's, and goes, its transcript moved into the report. A room with a live agent in it is the fleet's: its transcript is copied into the report, the room and its history stay, and only the copies leave it. A live agent cannot put a copy in a room (=clawtilla_create_room= is refused); the operator can, and that room is kept. In such a room the copy can listen but not speak: a copy's post into a room with a live agent in it is refused whole, before anything is recorded (=clawt_mailbox_router_set_room_fence_func()=, =hook_room_fence()=). The fence per recipient only kept a copy's post out of live *mailboxes*; the room's history still held it, every live member read it in its catch-up, and the room outlives the rehearsal. The test is made at the router, so it covers every door a post comes through -- the tools, the IPC verbs, a room written into the file.
 
 ** The report
 
@@ -278,11 +278,13 @@ This is the list a security review should check, door by door:
 | Reviews | =review= is mapped like =agent_id=; the operator and live agents are contained; a live delegation cannot name a copy; a reviewer set by any other door is contained when the review is asked for |
 | The VENTURE mirror | a rehearsal's task -- from =rehearsal=, or to or from a copy -- queues no outbox row (=clawt_task_store_set_mirror_skip_func()=), so the operator's service account never files it |
 | The CLI login | never bound; the copy has a private copy of it. A mount that holds the login -- the home directory, =~/.claude= or below -- is left out of the copy, so nothing is bound over the private one |
-| Rooms | a live agent cannot add a copy to one; a live room a copy was in is kept at teardown |
+| Rooms | a live agent cannot add a copy to one; a copy's post into a room with a live member is refused and recorded nowhere; a live room a copy was in is kept at teardown |
 | A delegation checkout | a clone with =--no-hardlinks=: no object file is shared with the live repository |
 | Connector relays | at most four per copy and connector |
 | The exchange directory, fleet default mounts | not given; every own mount is read-only |
-| Teams | a copy keeps =team= and =team_role= so its delegations are judged as the live agent's; no walk of the live teams counts it |
+| Teams | a copy keeps =team= and =team_role= so its delegations are judged as the live agent's; no walk of the live teams counts it as a member or a lead (see "What a copy is") |
+| The name =rehearsal= | reserved (=clawt_agent_id_is_reserved()=): every check above reads a task from =rehearsal= as a rehearsal's, so a live agent of that name would have been fenced and hidden |
+| Work left open at the end | every open task of the rehearsal is cancelled at teardown, while the copies exist, so nothing of it outlives them unstamped |
 | A live container | never adopted: the copy's container is named for the copy |
 | Web research (=clawtilla_web_*=) | runs for real by design: it reads. A GET with side effects at the far end is the one read a rehearsal cannot tell from a write |
 
@@ -300,13 +302,24 @@ sandcat's fix-check found five more doors, each of them something the daemon doe
 
 Found while auditing the class: a copy kept =memories.scope=, so a copy of a =fleet= or =team= agent wrote into the live shared store (=/rehearsal/sec2/6-memory-scope=).
 
+mongoose's check of round 2 found no new high or medium finding; round 3 closes the low and informational ones it left. Each fix has a test under =/rehearsal/sec3/= (or =/config/=), proved failing on the code before it:
+
+1. The id =rehearsal= was not reserved, so a live agent of that name was treated as a rehearsal by the fence, the incident desk, the mirror and the plugins. It is reserved beside =user=, =clawtilla=, =routine= and =trigger= (=/config/agents/reserved-sender-names=).
+2. The sentence above about teams was not true: ~team.list~, the board, the office's leads check, the custodians and the routine calendar still counted a copy. Each skips it now; reviewed in code, with no test of its own.
+3. The login check expanded only a leading =~=, so =source: $HOME/.claude= passed and was copied; and a copied mount lost its =type=, so a named volume became a bind of its name (=/rehearsal/sec3/3-mount-expansion=).
+4. Teardown cancelled the root only if it was unfinished, so a task one copy gave another outlived the copies, and its later events went out unstamped (=/rehearsal/sec3/4-teardown-children=).
+5. The end-of-rehearsal notice quotes the root's reason from =user=. Traced, no copy can steer it: a crash is "exited with status N" or "killed by signal N", and every other ending says its own words. It is quoted anyway, and names the task.
+6. A room the operator made with a copy and a live agent in it recorded the copy's posts, which the live agent read in its catch-up (=/rehearsal/sec3/6-mixed-room=).
+7. More names that read but write (=get_next_job=, =fetch_token=) and missing writing words (=ack=, =book=, =schedule=, =order=, =reserve=, =forward=, =resolve=, =reopen=, =attach=, =tag=, =label=, =follow=, =vote=, =accept=, =reject=, =confirm=, =clear=, =flush=, =install=, =register=, =generate=, and =next=, =token=, =dequeue=, =pop=, =claim=, =acquire=, =lease=). And ~policy.check~'s =class= is the caller's word, sent over a socket the copy's box holds: for a copy, a declared class other than =desktop_input= is judged by name, as =external=. The relay itself never trusted it: it judges a =tools/call= by name in its own process (=/rehearsal/sec3/7-read-verbs=).
+
 What is still open, said plainly:
 
 - *The copy can read the live credential.* Its private login is a copy of the live one, token included, so it can sign in. It cannot change the live login, and the report is redacted, but anything the copy can read it can use from inside its box -- on a network that reaches only its model provider.
 - *Token refresh.* A copy refreshes its token into its private login. If the provider rotates refresh tokens, a refresh made by a copy can leave the live login holding a used one, and live agents then have to sign in again. Not verified either way; a rehearsal is short, and a refresh is rare inside one.
 - *Redaction* finds the live login's tokens by value and other secrets by shape (=clawt_redact_secrets()=). A secret of another shape, from somewhere else the copy could read, is not found.
 - *Multi-account connectors* probably do not work in a rehearsal: the relay loads the configuration from the file, where the copy does not exist. It fails closed -- the connector errors -- and is not fixed here.
-- A connector tool's name is still a judgement. A reading verb with no writing word or joint after it runs for real (=get_thing= that writes is not caught), and a read named like a write is stubbed. More reads are now stubbed than before (=list_open_issues=, =get_payment_status=, a bare =search=): a rehearsal that stubs a read is less realistic, never less safe.
+- A connector tool's name is still a judgement. A reading verb with no writing word or joint after it runs for real (=get_thing= that writes is not caught), and a read named like a write is stubbed. More reads are now stubbed than before (=list_open_issues=, =get_payment_status=, a bare =search=, and since round 3 =get_order=, =get_label=, =get_schedule=): a rehearsal that stubs a read is less realistic, never less safe.
+- A copy in a room with a live agent still *reads* what the live agent posts there in its catch-up: the room fence refuses the copy's posts, not its history. Only the operator can make such a room.
 - *Refresh-token rotation* stays open, as above.
 - *A sibling of =.claude.json=.* =mcpServers= is stripped only from the file named =.claude.json=. A sibling file the CLI also read would be copied whole; it is not known that the CLI reads one.
 

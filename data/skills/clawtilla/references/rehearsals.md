@@ -85,17 +85,19 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
 
 - It keeps the agent's runtime, model, roles, team and skills, so a
   lead's copy delegates under the same rule. No walk of the live teams
-  counts it: it is never a second lead, and `clawtilla_list_teams`
-  leaves it out.
+  counts it: it is never a second lead, and `clawtilla_list_teams`,
+  `team.list`, the board, the office and the routine calendar leave it
+  out. The agent id `rehearsal` is reserved.
 - Its workspace is cloned (reflink, never a hard link; `tasks/` and
   `.mcp.json` are left out), and its memories are copied.
 - It gets no integrations, channels, notifiers, broker server, browser
   or federation reach.
 - It always runs under `runtime.confine: bwrap` and `runtime.network:
   gated`, and its egress reaches **only its model provider**.
-- Its mounts are rebound read-only, except one that holds the CLI's
-  login (the home directory, `~/.claude` or below), which is left out. It
-  gets no exchange directory and no fleet default mounts.
+- Its mounts are rebound read-only (a volume stays a volume), except one
+  that holds the CLI's login (the home directory, `~/.claude` or below,
+  however spelled: `~`, `$HOME`, `$XDG_*`), which is left out. It gets
+  no exchange directory and no fleet default mounts.
 - Its connectors are shims: a relay the daemon runs outside the box stubs
   their writes, and no credential enters the box. At most four relays
   run per copy and connector; a new session stops the oldest idle one.
@@ -107,7 +109,10 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
 - Its messages are rehearsal events (by sender, room and task): no
   plugin, automation, linked fleet or Grok bot sees them. Its tasks
   never reach the VENTURE mirror. A live agent cannot put a copy in a
-  room, and a live room a copy was in is kept at teardown.
+  room; in a room the operator made with a live agent in it, the copy's
+  posts are refused and recorded nowhere. A live room a copy was in is
+  kept at teardown, and every open task of the rehearsal is cancelled
+  then, not only the root.
 - Its `memories.scope` is always `agent`: it never writes into a team's
   or the fleet's shared memories. It has no `crosstalk_summary`.
 - Computers: `none`/`host` become a confined host computer; `container`
