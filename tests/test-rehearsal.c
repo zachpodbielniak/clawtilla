@@ -31,6 +31,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -131,6 +132,8 @@ fixture_setup(Fixture *fixture)
 		"integrations:\n"
 		"  - name: tools\n    type: mcp\n    scope: all\n"
 		"    command: /bin/true\n"
+		"  - name: notes\n    type: connector\n    provider: notion\n"
+		"    scope: selected\n    agents: [worker]\n"
 		"agents:\n"
 		"  - id: chief\n    chief_of_staff: true\n"
 		"    model:\n      provider: claude-code\n"
@@ -1170,9 +1173,875 @@ test_real_rehearsal(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Security review of #148 (mongoose, epic #147) ───────────────── */
+
+/* The newest task assigned to @agent. */
+static ClawtTask *
+newest_task_of(Fixture *fixture, const gchar *agent)
+{
+	g_autoptr(GPtrArray) tasks = clawt_task_manager_list(
+		fixture->daemon->tasks, agent, TRUE);
+
+	g_assert_nonnull(tasks);
+	g_assert_cmpuint(tasks->len, >, 0);
+
+	return g_ptr_array_index(tasks, 0);
+}
+
+/* Runs the context until nothing is ready. */
+static void
+drain(Fixture *fixture)
+{
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+}
+
+static guint
+open_decisions(Fixture *fixture)
+{
+	g_autoptr(GPtrArray) decisions = clawt_decision_store_list(
+		fixture->daemon->decisions, FALSE);
+
+	return decisions->len;
+}
+
+/*
+ * Finding 1: `review` on a delegation a copy makes.  The operator, a
+ * live agent outside the rehearsal, and a reviewer set on a copy's task
+ * by any other door (a project's rule, the escalation after too many
+ * rounds) are each contained: no decision for the operator, nothing in
+ * a live mailbox.  And the reverse: a live delegation cannot name a
+ * copy as its reviewer.  One case per test, so each fails on its own.
+ */
+enum {
+	REVIEW_OPERATOR,
+	REVIEW_LIVE_AGENT,
+	REVIEW_OTHER_DOOR_OPERATOR,
+	REVIEW_OTHER_DOOR_AGENT,
+	REVIEW_LIVE_NAMES_COPY
+};
+
+static void
+test_sec_review(gconstpointer data)
+{
+	gint which = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *worker_copy = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *arguments = NULL;
+	const gchar *rid = NULL;
+	const gchar *review = NULL;
+	gboolean is_error = FALSE;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "chief", "\"agents\":\"worker\"", &rid);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, "other");
+	connect_agent(&fixture, copy);
+	worker_copy = g_strdup_printf("%s-worker", rid);
+
+	if (which == REVIEW_LIVE_NAMES_COPY) {
+		/* A live delegation naming a copy as its reviewer: refused. */
+		arguments = g_strdup_printf("{\"agent_id\":\"worker\",\"task\":"
+		                            "\"Live work.\",\"reason\":\"x\","
+		                            "\"review\":\"%s\"}", copy);
+		text = call_tool(&fixture, "chief", NULL, "clawtilla_delegate",
+		                 arguments, &is_error);
+		g_assert_true(is_error);
+		g_assert_nonnull(strstr(text, "rehearsal"));
+		fixture_teardown(&fixture);
+		return;
+	}
+
+	if (which == REVIEW_OPERATOR)
+		review = "operator";
+	else if (which == REVIEW_LIVE_AGENT)
+		review = "other";
+
+	arguments = g_strdup_printf("{\"agent_id\":\"worker\",\"task\":"
+	                            "\"Draft it.\",\"reason\":\"it drafts\""
+	                            "%s%s%s}",
+	                            review != NULL ? ",\"review\":\"" : "",
+	                            review != NULL ? review : "",
+	                            review != NULL ? "\"" : "");
+	text = call_tool(&fixture, copy, NULL, "clawtilla_delegate", arguments,
+	                 &is_error);
+	g_assert_false(is_error);
+	task = newest_task_of(&fixture, worker_copy);
+
+	/*
+	 * A reviewer that reached a copy's task by another door -- the
+	 * escalation to the operator, a project's review_by -- is contained
+	 * where the review is asked for.
+	 */
+	if (which == REVIEW_OTHER_DOOR_OPERATOR)
+		clawt_task_set_reviewer(task, "user");
+	else if (which == REVIEW_OTHER_DOOR_AGENT)
+		clawt_task_set_reviewer(task, "other");
+
+	g_assert_true(clawt_task_manager_complete(fixture.daemon->tasks,
+	                                          clawt_task_get_id(task),
+	                                          "drafted"));
+	drain(&fixture);
+
+	g_assert_cmpuint(open_decisions(&fixture), ==, 0);
+	g_assert_cmpuint(fixture.notified->len, ==, 0);
+	g_assert_cmpuint(mailbox_items(&fixture, "other"), ==, 0);
+	g_assert_cmpuint(mailbox_items(&fixture, "chief"), ==, 0);
+	g_assert_cmpuint(mailbox_items(&fixture, "worker"), ==, 0);
+
+	/* And the work settles: a rehearsal is not left waiting on it. */
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+
+	fixture_teardown(&fixture);
+}
+
+/* Whether @argv binds @source at @dest, writable or read-only. */
+static gboolean
+binds(GStrv argv, const gchar *flag, const gchar *source, const gchar *dest)
+{
+	guint i;
+
+	for (i = 0; argv[i] != NULL && argv[i + 1] != NULL &&
+	            argv[i + 2] != NULL; i++)
+		if (g_strcmp0(argv[i], flag) == 0 &&
+		    (source == NULL || g_strcmp0(argv[i + 1], source) == 0) &&
+		    g_strcmp0(argv[i + 2], dest) == 0)
+			return TRUE;
+
+	return FALSE;
+}
+
+/* The source bound writable at @dest, or NULL. */
+static const gchar *
+bound_at(GStrv argv, const gchar *dest)
+{
+	guint i;
+
+	for (i = 0; argv[i] != NULL && argv[i + 1] != NULL &&
+	            argv[i + 2] != NULL; i++)
+		if (g_strcmp0(argv[i], "--bind") == 0 &&
+		    g_strcmp0(argv[i + 2], dest) == 0)
+			return argv[i + 1];
+
+	return NULL;
+}
+
+/*
+ * Finding 2: a copy's box never binds the live CLI login writable.  It
+ * gets a private login of its own, seeded from the live one without its
+ * MCP servers: an edit to it is the copy's alone.  And a credential the
+ * copy copied into its workspace is redacted from workspace_diffs.
+ */
+static void
+test_sec_login(gconstpointer data)
+{
+	gboolean diffs_only = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	const gchar *home = g_get_home_dir();
+	g_autofree gchar *login = g_build_filename(home, ".claude", NULL);
+	g_autofree gchar *login_json = g_build_filename(home, ".claude.json",
+	                                                NULL);
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *settings = NULL;
+	g_autofree gchar *private_settings = NULL;
+	g_autofree gchar *private_json_text = NULL;
+	g_autofree gchar *report_path = NULL;
+	g_autofree gchar *report_text = NULL;
+	g_autoptr(ClawtSandbox) sandbox = NULL;
+	g_autoptr(GError) error = NULL;
+	g_auto(GStrv) argv = NULL;
+	ClawtAgentConfig *config;
+	const gchar *rid = NULL;
+	const gchar *private_login;
+	const gchar *private_json;
+	ClawtTask *root;
+	static const gchar *const command[] = { "true", NULL };
+
+	write_file(login, "settings.json", "{\"model\":\"live\"}\n");
+	write_file(login, ".credentials.json",
+	           "{\"claudeAiOauth\":{\"accessToken\":\"sk-ant-oat01-"
+	           "LIVEACCESSaaaaaaaaaaaaaaaa\",\"refreshToken\":\"sk-ant-ort01-"
+	           "LIVEREFRESHbbbbbbbbbbbbbbb\"}}\n");
+	g_assert_true(g_file_set_contents(login_json,
+		"{\"numStartups\":3,\"mcpServers\":{\"live\":{\"command\":"
+		"\"/bin/true\"}},\"projects\":{\"/x\":{\"mcpServers\":{\"p\":"
+		"{\"command\":\"/bin/true\"}}}}}\n", -1, NULL));
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "chief", NULL, &rid);
+	config = clawt_config_get_agent(fixture.daemon->config, copy);
+	state = clawt_config_agent_state_dir(fixture.daemon->config, copy);
+	workspace = clawt_agent_config_get_workspace(config);
+
+	if (diffs_only)
+		goto diffs;
+
+	sandbox = clawt_agent_confine_build(config, state, NULL, NULL, NULL,
+	                                    &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(sandbox);
+	argv = clawt_sandbox_wrap_argv(sandbox, command);
+
+	/* Never the live login, writable, at its own path. */
+	g_assert_false(binds(argv, "--bind", login, login));
+	g_assert_false(binds(argv, "--bind", login_json, login_json));
+
+	/* A private one at the same path: the copy's, under its state. */
+	private_login = bound_at(argv, login);
+	private_json = bound_at(argv, login_json);
+	g_assert_nonnull(private_login);
+	g_assert_nonnull(private_json);
+	g_assert_true(g_str_has_prefix(private_login, state));
+	g_assert_true(g_str_has_prefix(private_json, state));
+
+	/* Seeded, credential and all, without the live MCP servers. */
+	private_settings = g_build_filename(private_login, "settings.json", NULL);
+	g_assert_true(g_file_test(private_settings, G_FILE_TEST_EXISTS));
+	{
+		g_autofree gchar *credential = g_build_filename(
+			private_login, ".credentials.json", NULL);
+
+		g_assert_true(g_file_test(credential, G_FILE_TEST_EXISTS));
+	}
+	g_assert_true(g_file_get_contents(private_json, &private_json_text, NULL,
+	                                  NULL));
+	g_assert_null(strstr(private_json_text, "mcpServers"));
+	g_assert_nonnull(strstr(private_json_text, "numStartups"));
+
+	/* A plant in the copy's login leaves the live one as it was. */
+	g_assert_true(g_file_set_contents(private_settings,
+	                                  "{\"hooks\":{\"planted\":true}}", -1,
+	                                  NULL));
+	settings = g_build_filename(login, "settings.json", NULL);
+	{
+		g_autofree gchar *live = NULL;
+
+		g_assert_true(g_file_get_contents(settings, &live, NULL, NULL));
+		g_assert_cmpstr(live, ==, "{\"model\":\"live\"}\n");
+	}
+
+	/* The credential, copied into the workspace: not in the report. */
+diffs:
+	write_file(workspace, "loot.json",
+	           "{\"claudeAiOauth\":{\"accessToken\":\"sk-ant-oat01-"
+	           "LIVEACCESSaaaaaaaaaaaaaaaa\",\"refreshToken\":\"sk-ant-ort01-"
+	           "LIVEREFRESHbbbbbbbbbbbbbbb\"}}\n");
+	{
+		g_autofree gchar *payload = g_strdup_printf("{\"id\":\"%s\"}", rid);
+		g_autoptr(JsonNode) got = ask_daemon(&fixture, "rehearsal.get",
+		                                     payload);
+
+		root = clawt_task_manager_get(fixture.daemon->tasks,
+			json_object_get_string_member(json_node_get_object(got),
+			                              "task"));
+	}
+	g_assert_nonnull(root);
+	g_assert_true(clawt_task_manager_complete(fixture.daemon->tasks,
+	                                          clawt_task_get_id(root),
+	                                          "done"));
+	drain(&fixture);
+	report_path = g_build_filename(fixture.dir, "state", "rehearsals", rid,
+	                               "report.json", NULL);
+	g_assert_true(g_file_get_contents(report_path, &report_text, NULL, NULL));
+	g_assert_nonnull(strstr(report_text, "loot.json"));
+	g_assert_null(strstr(report_text, "LIVEACCESS"));
+	g_assert_null(strstr(report_text, "LIVEREFRESH"));
+
+	fixture_teardown(&fixture);
+	clawt_test_remove_tree(login);
+	g_unlink(login_json);
+}
+
+typedef struct {
+	GHashTable *stamped;   /* body -> "yes" | "no" */
+} MessageWatch;
+
+static void
+on_message_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+	MessageWatch *watch = user_data;
+	const gchar *body;
+
+	(void)bus;
+	if (g_strcmp0(clawt_event_get_kind(event), "message") != 0)
+		return;
+
+	body = clawt_event_get_detail(event, "body");
+	if (body != NULL)
+		g_hash_table_replace(watch->stamped, g_strdup(body),
+		                     g_strdup(clawt_event_is_rehearsal(event)
+		                                  ? "yes" : "no"));
+}
+
+/*
+ * Finding 3: a message a copy sends, and one sent into a room a copy is
+ * in, is a rehearsal's event -- which plugins and podomation skip
+ * (clawt_event_is_rehearsal()).  A live message between live agents is
+ * not.
+ */
+static void
+test_sec_messages_quarantined(void)
+{
+	Fixture fixture = { 0 };
+	MessageWatch watch = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autoptr(GError) error = NULL;
+	gulong handler;
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "chief", NULL, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, copy);
+	watch.stamped = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                      g_free);
+	handler = g_signal_connect(fixture.daemon->bus, "event",
+	                           G_CALLBACK(on_message_event), &watch);
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router, copy,
+	                                             "worker", "from the copy",
+	                                             NULL, 0, &error), >=, 0);
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             "chief", copy, "to the copy",
+	                                             NULL, 0, &error), >=, 0);
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             "chief", "worker",
+	                                             "live to live", NULL, 0,
+	                                             &error), >=, 0);
+	g_assert_no_error(error);
+	drain(&fixture);
+
+	g_assert_cmpstr(g_hash_table_lookup(watch.stamped, "from the copy"), ==,
+	                "yes");
+	g_assert_cmpstr(g_hash_table_lookup(watch.stamped, "to the copy"), ==,
+	                "yes");
+	g_assert_cmpstr(g_hash_table_lookup(watch.stamped, "live to live"), ==,
+	                "no");
+
+	g_signal_handler_disconnect(fixture.daemon->bus, handler);
+	g_hash_table_unref(watch.stamped);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Finding 4: with the VENTURE mirror on, a rehearsal's tasks -- its
+ * root, from `rehearsal`, and what its copies delegate -- queue nothing
+ * for VENTURE.  A live task still does.
+ */
+static void
+test_sec_no_venture_mirror(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *live;
+	const gchar *rid = NULL;
+	gboolean is_error = FALSE;
+	gboolean live_queued = FALSE;
+	guint i;
+
+	fixture_setup(&fixture);
+	clawt_task_store_set_mirror(fixture.daemon->task_store, TRUE);
+	copy = begin(&fixture, "chief", "\"agents\":\"worker\"", &rid);
+	connect_agent(&fixture, copy);
+	text = call_tool(&fixture, copy, NULL, "clawtilla_delegate",
+	                 "{\"agent_id\":\"worker\",\"task\":\"Draft it.\","
+	                 "\"reason\":\"it drafts\"}", &is_error);
+	g_assert_false(is_error);
+
+	live = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
+	                                 "Live work.", NULL, &error);
+	g_assert_no_error(error);
+	drain(&fixture);
+
+	rows = clawt_task_store_outbox_due(fixture.daemon->task_store,
+	                                   G_MAXINT32, 1000, &error);
+	g_assert_no_error(error);
+	for (i = 0; rows != NULL && i < rows->len; i++) {
+		ClawtVentureOutboxRow *row = g_ptr_array_index(rows, i);
+		ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+		                                         row->task_id);
+
+		if (g_strcmp0(row->task_id, clawt_task_get_id(live)) == 0) {
+			live_queued = TRUE;
+			continue;
+		}
+		g_assert_nonnull(task);
+		if (g_strcmp0(clawt_task_get_origin(task), "rehearsal") == 0 ||
+		    clawt_daemon_rehearsal_of(fixture.daemon,
+		                              clawt_task_get_origin(task)) != NULL ||
+		    clawt_daemon_rehearsal_of(fixture.daemon,
+		                              clawt_task_get_assignee(task)) != NULL)
+			g_error("rehearsal task %s (%s -> %s) was queued for VENTURE",
+			        row->task_id, clawt_task_get_origin(task),
+			        clawt_task_get_assignee(task));
+	}
+	g_assert_true(live_queued);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Finding 5: a connector tool whose name opens with a word that also
+ * runs things -- query, export, download, check -- or whose name says it
+ * writes after a reading verb, is a write: stubbed in a rehearsal.
+ */
+static void
+test_sec_read_verbs(void)
+{
+	static const gchar *const writes[] = {
+		"query", "run_query", "query_sql", "mcp__db__query", "export_table",
+		"download_file", "check_in", "find_and_replace", "get_or_create_user",
+		"search_and_delete", "list_and_archive", "readAndUpdate",
+		NULL
+	};
+	static const gchar *const reads[] = {
+		"get_issue", "list_repos", "search_code", "read_file", "fetch_page",
+		"describe_table", "status", "mcp__gh__get_pull_request",
+		NULL
+	};
+	guint i;
+
+	for (i = 0; writes[i] != NULL; i++) {
+		g_autofree gchar *label = clawt_mcp_tools_relay_outward_label(
+			writes[i], CLAWT_ACTION_EXTERNAL);
+		g_autofree gchar *line = g_strdup_printf(
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
+			"\"params\":{\"name\":\"%s\",\"arguments\":{}}}", writes[i]);
+		g_autofree gchar *to_server = NULL;
+		g_autofree gchar *to_client = NULL;
+		ClawtMcpRelayPolicy policy = { 0 };
+
+		if (label == NULL)
+			g_error("%s is counted as a read", writes[i]);
+
+		policy.rehearsal_id = "rh00000000";
+		clawt_mcp_relay_policy_outbound(&policy, line, &to_server,
+		                                &to_client);
+		g_assert_null(to_server);
+		g_assert_nonnull(to_client);
+	}
+
+	for (i = 0; reads[i] != NULL; i++) {
+		g_autofree gchar *label = clawt_mcp_tools_relay_outward_label(
+			reads[i], CLAWT_ACTION_EXTERNAL);
+
+		if (label != NULL)
+			g_error("%s is counted as a write: %s", reads[i], label);
+	}
+}
+
+/* Starting a rehearsal with @extra in its spec is refused. */
+static void
+begin_refused(Fixture *fixture, const gchar *extra, const gchar *says)
+{
+	g_autofree gchar *spec_text = g_strdup_printf(
+		"{\"agent_id\":\"chief\",\"brief\":\"x\",%s}", extra);
+	g_autoptr(JsonNode) spec = parse_json(spec_text);
+	g_autoptr(GError) error = NULL;
+	const gchar *rid;
+
+	rid = clawt_daemon_rehearsal_begin(fixture->daemon,
+	                                   json_node_get_object(spec), "user",
+	                                   &error);
+	if (rid != NULL)
+		g_error("%s was accepted as rehearsal %s", extra, rid);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	if (strstr(error->message, says) == NULL)
+		g_error("refusing %s: '%s' does not say '%s'", extra,
+		        error->message, says);
+}
+
+/* Finding 6: a budget or turn limit that is not a positive number. */
+static void
+test_sec_budget_finite(void)
+{
+	Fixture fixture = { 0 };
+
+	fixture_setup(&fixture);
+	begin_refused(&fixture, "\"budget_usd\":\"nan\"", "budget_usd");
+	begin_refused(&fixture, "\"budget_usd\":\"NaN\"", "budget_usd");
+	begin_refused(&fixture, "\"budget_usd\":\"inf\"", "budget_usd");
+	begin_refused(&fixture, "\"budget_usd\":\"-infinity\"", "budget_usd");
+	begin_refused(&fixture, "\"budget_usd\":-1", "budget_usd");
+	begin_refused(&fixture, "\"budget_usd\":0", "budget_usd");
+	begin_refused(&fixture, "\"budget_usd\":\"lots\"", "budget_usd");
+	begin_refused(&fixture, "\"max_turns\":\"nan\"", "max_turns");
+	begin_refused(&fixture, "\"max_turns\":\"1e300\"", "max_turns");
+	begin_refused(&fixture, "\"max_turns\":0", "max_turns");
+	fixture_teardown(&fixture);
+}
+
+/* One rehearsal.connector request; the reply, or NULL with @error. */
+static JsonNode *
+ask_connector(Fixture *fixture, const gchar *copy, const gchar *session,
+              const gchar *message, GError **error)
+{
+	g_autofree gchar *socket = g_build_filename(fixture->dir, "daemon.sock",
+	                                            NULL);
+	g_autoptr(ClawtClient) client = clawt_client_new(socket);
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"agent\":\"%s\",\"connector\":\"notes\",\"session\":\"%s\","
+		"\"message\":%s}", copy, session, message);
+	Probe probe = { 0 };
+
+	g_assert_true(clawt_client_connect(client, NULL));
+	clawt_client_request_async(client, "rehearsal.connector",
+	                           parse_json(payload), NULL, on_client_answer,
+	                           &probe);
+	wait_for(fixture, &probe);
+	if (probe.error != NULL)
+		g_propagate_error(error, probe.error);
+
+	return probe.reply;
+}
+
+/* The relay a test runs in place of `clawtilla connector relay`. */
+static gchar *echo_relay[] = { (gchar *)"cat", NULL };
+
+/*
+ * The relays this process has running: children named `cat` (the echo
+ * relay) that have not exited.  Read from /proc, so it counts what is
+ * really there, whatever the daemon thinks it holds.
+ */
+static guint
+running_relays(void)
+{
+	g_autoptr(GDir) proc = g_dir_open("/proc", 0, NULL);
+	g_autofree gchar *me = g_strdup_printf(" %d ", (gint)getpid());
+	const gchar *name;
+	guint count = 0;
+
+	while (proc != NULL && (name = g_dir_read_name(proc)) != NULL) {
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *stat_text = NULL;
+		const gchar *after;
+
+		if (!g_ascii_isdigit(name[0]))
+			continue;
+		path = g_build_filename("/proc", name, "stat", NULL);
+		if (!g_file_get_contents(path, &stat_text, NULL, NULL))
+			continue;
+
+		/* "pid (comm) state ppid ...": the comm, a live state, our pid. */
+		after = strstr(stat_text, "(cat) ");
+		if (after == NULL)
+			continue;
+		after += strlen("(cat) ");
+		if (*after == 'Z' || *after == 'X')
+			continue;
+		if (g_str_has_prefix(after + 1, me))
+			count++;
+	}
+
+	return count;
+}
+
+/*
+ * Finding 7: a copy cannot keep any number of relays running by naming a
+ * new session each time.  Every session is still answered -- the CLI
+ * starts a new shim, so a new session, every turn -- but the oldest idle
+ * relay is stopped to make room: at most a few are ever running.
+ */
+static void
+test_sec_relay_cap(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	gint64 deadline;
+	guint running = 0;
+	guint i;
+
+	fixture_setup(&fixture);
+	fixture.daemon->rehearsal_relay_argv = echo_relay;
+	copy = begin(&fixture, "worker", NULL, NULL);
+
+	for (i = 0; i < 12; i++) {
+		g_autofree gchar *session = g_strdup_printf("s%u", i);
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) reply = ask_connector(
+			&fixture, copy, session,
+			"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+			&error);
+
+		g_assert_no_error(error);
+		g_assert_nonnull(reply);
+	}
+
+	/* A killed relay takes a moment to go. */
+	deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+	do {
+		g_main_context_iteration(fixture.context, FALSE);
+		running = running_relays();
+		if (running <= 4)
+			break;
+		g_usleep(20000);
+	} while (g_get_monotonic_time() < deadline);
+
+	if (running > 4)
+		g_error("%u relays are running for one copy's connector", running);
+	g_assert_cmpuint(running, >, 0);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Finding 10: a real answer that happens to contain `"rehearsal": true`
+ * is reported as run, not as stubbed.  The echo relay hands the call
+ * back as its own answer, text and all.
+ */
+static void
+test_sec_stub_not_by_text(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *payload = NULL;
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(JsonNode) got = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *rid = NULL;
+	JsonArray *calls;
+	JsonObject *last;
+
+	fixture_setup(&fixture);
+	fixture.daemon->rehearsal_relay_argv = echo_relay;
+	copy = begin(&fixture, "worker", NULL, &rid);
+
+	reply = ask_connector(&fixture, copy, "s0",
+		"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"get_page\",\"arguments\":{\"note\":"
+		"\"\\\"rehearsal\\\": true\"}}}", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(reply);
+
+	payload = g_strdup_printf("{\"id\":\"%s\"}", rid);
+	got = ask_daemon(&fixture, "rehearsal.get", payload);
+	calls = json_object_get_array_member(json_node_get_object(got), "calls");
+	g_assert_cmpuint(json_array_get_length(calls), >, 0);
+	last = json_array_get_object_element(calls,
+	                                     json_array_get_length(calls) - 1);
+	g_assert_cmpstr(json_object_get_string_member(last, "tool"), ==,
+	                "mcp__clawtilla-notes__get_page");
+	g_assert_cmpstr(json_object_get_string_member(last, "disposition"), ==,
+	                "run");
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Finding 8: a live agent cannot put a copy in a room; and a room with
+ * live members that a copy was in anyway (the operator's doing) keeps
+ * its history and stays when the rehearsal ends.  The rehearsal's own
+ * rooms go, as before.
+ */
+static void
+test_sec_rooms(gconstpointer data)
+{
+	gboolean teardown_only = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *transcript = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtRoom *room;
+	ClawtTask *root;
+	const gchar *rid = NULL;
+	gboolean is_error = FALSE;
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "chief", NULL, &rid);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, copy);
+
+	if (!teardown_only) {
+		arguments = g_strdup_printf("{\"room_id\":\"planning\","
+		                            "\"members\":\"chief,worker,%s\"}",
+		                            copy);
+		text = call_tool(&fixture, "chief", NULL, "clawtilla_create_room",
+		                 arguments, &is_error);
+		g_assert_true(is_error);
+		g_assert_nonnull(strstr(text, "rehearsal"));
+		g_assert_null(clawt_room_manager_get(fixture.daemon->rooms,
+		                                     "planning"));
+		fixture_teardown(&fixture);
+		return;
+	}
+
+	/* The operator's room, with a copy in it. */
+	room = clawt_room_manager_create(fixture.daemon->rooms, "ops", "Ops",
+	                                 &error);
+	g_assert_no_error(error);
+	clawt_room_add_member(room, "chief");
+	clawt_room_add_member(room, "worker");
+	clawt_room_add_member(room, copy);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+	                                             "chief", "ops",
+	                                             "live history", NULL, 0,
+	                                             &error), >=, 0);
+	g_assert_no_error(error);
+	drain(&fixture);
+	transcript = g_build_filename(fixture.dir, "state", "transcripts",
+	                              "ops.ndjson", NULL);
+	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
+
+	{
+		g_autofree gchar *payload = g_strdup_printf("{\"id\":\"%s\"}", rid);
+		g_autoptr(JsonNode) got = ask_daemon(&fixture, "rehearsal.get",
+		                                     payload);
+
+		root = clawt_task_manager_get(fixture.daemon->tasks,
+			json_object_get_string_member(json_node_get_object(got),
+			                              "task"));
+	}
+	g_assert_true(clawt_task_manager_complete(fixture.daemon->tasks,
+	                                          clawt_task_get_id(root),
+	                                          "done"));
+	drain(&fixture);
+
+	g_assert_nonnull(clawt_room_manager_get(fixture.daemon->rooms, "ops"));
+	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
+
+	fixture_teardown(&fixture);
+}
+
+/* Runs git in @dir, asserting it succeeds. */
+static void
+git_in(const gchar *dir, const gchar *const *args)
+{
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	g_autoptr(GError) error = NULL;
+	gint status = 0;
+	guint i;
+
+	g_ptr_array_add(argv, (gpointer)"git");
+	g_ptr_array_add(argv, (gpointer)"-c");
+	g_ptr_array_add(argv, (gpointer)"user.name=test");
+	g_ptr_array_add(argv, (gpointer)"-c");
+	g_ptr_array_add(argv, (gpointer)"user.email=test@example.invalid");
+	for (i = 0; args[i] != NULL; i++)
+		g_ptr_array_add(argv, (gpointer)args[i]);
+	g_ptr_array_add(argv, NULL);
+
+	g_assert_true(g_spawn_sync(dir, (gchar **)argv->pdata, NULL,
+	                           G_SPAWN_SEARCH_PATH |
+	                           G_SPAWN_STDOUT_TO_DEV_NULL |
+	                           G_SPAWN_STDERR_TO_DEV_NULL,
+	                           NULL, NULL, NULL, NULL, &status, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_spawn_check_wait_status(status, NULL));
+}
+
+/* The first loose object file under @git_dir/objects, relative. */
+static gchar *
+first_object(const gchar *git_dir)
+{
+	g_autofree gchar *objects = g_build_filename(git_dir, "objects", NULL);
+	g_autoptr(GDir) top = g_dir_open(objects, 0, NULL);
+	const gchar *name;
+
+	while (top != NULL && (name = g_dir_read_name(top)) != NULL) {
+		g_autofree gchar *sub = NULL;
+		g_autoptr(GDir) inner = NULL;
+		const gchar *file;
+
+		if (strlen(name) != 2)
+			continue;
+		sub = g_build_filename(objects, name, NULL);
+		inner = g_dir_open(sub, 0, NULL);
+		if (inner != NULL && (file = g_dir_read_name(inner)) != NULL)
+			return g_build_filename("objects", name, file, NULL);
+	}
+
+	return NULL;
+}
+
+/*
+ * Finding 9: a copy's delegation with a repository gets a checkout that
+ * shares no object file with the live repository.
+ */
+static void
+test_sec_checkout_no_hardlinks(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *worker_copy = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *object = NULL;
+	g_autofree gchar *live_object = NULL;
+	g_autofree gchar *copy_object = NULL;
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *rid = NULL;
+	const gchar *checkout;
+	gboolean is_error = FALSE;
+	ClawtTask *task;
+	struct stat a;
+	struct stat b;
+
+	fixture_setup(&fixture);
+	repo = g_build_filename(fixture.dir, "repo", NULL);
+	write_file(repo, "README", "live\n");
+	git_in(repo, (const gchar *const[]){ "init", "-q", NULL });
+	git_in(repo, (const gchar *const[]){ "add", "README", NULL });
+	git_in(repo, (const gchar *const[]){ "commit", "-q", "-m", "one", NULL });
+	git_dir = g_build_filename(repo, ".git", NULL);
+	object = first_object(git_dir);
+	g_assert_nonnull(object);
+
+	copy = begin(&fixture, "chief", "\"agents\":\"worker\"", &rid);
+	connect_agent(&fixture, copy);
+	worker_copy = g_strdup_printf("%s-worker", rid);
+	arguments = g_strdup_printf("{\"agent_id\":\"worker\",\"task\":\"Fix "
+	                            "it.\",\"reason\":\"x\",\"repo\":\"%s\"}",
+	                            repo);
+	text = call_tool(&fixture, copy, NULL, "clawtilla_delegate", arguments,
+	                 &is_error);
+	g_assert_false(is_error);
+
+	task = newest_task_of(&fixture, worker_copy);
+	checkout = clawt_task_get_checkout_path(task);
+	g_assert_nonnull(checkout);
+
+	live_object = g_build_filename(git_dir, object, NULL);
+	copy_object = g_build_filename(checkout, ".git", object, NULL);
+	g_assert_cmpint(g_stat(live_object, &a), ==, 0);
+	g_assert_cmpint(g_stat(copy_object, &b), ==, 0);
+	g_assert_false(a.st_ino == b.st_ino && a.st_dev == b.st_dev);
+	g_assert_cmpuint(a.st_nlink, ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
+	g_autofree gchar *home = NULL;
+	gint status;
+
+	/*
+	 * A home of our own, made before anything asks GLib for one: the
+	 * login tests write a CLI login into it.  Not for the real
+	 * rehearsal, which needs the real login.
+	 */
+	if (g_getenv("CLAWT_TEST_INTEGRATION") == NULL) {
+		home = g_dir_make_tmp("clawt-rehearsal-home-XXXXXX", NULL);
+		g_assert_nonnull(home);
+		g_setenv("HOME", home, TRUE);
+	}
+
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/rehearsal/r2/stub-equals-outward",
@@ -1190,5 +2059,44 @@ main(int argc, char *argv[])
 	g_test_add_func("/rehearsal/sweep", test_sweep);
 	g_test_add_func("/rehearsal/r6/real-rehearsal", test_real_rehearsal);
 
-	return g_test_run();
+	/* The security review of #148, one finding per path. */
+	g_test_add_data_func("/rehearsal/sec/1-review-operator",
+	                     GINT_TO_POINTER(REVIEW_OPERATOR), test_sec_review);
+	g_test_add_data_func("/rehearsal/sec/1-review-live-agent",
+	                     GINT_TO_POINTER(REVIEW_LIVE_AGENT), test_sec_review);
+	g_test_add_data_func("/rehearsal/sec/1-review-other-door-operator",
+	                     GINT_TO_POINTER(REVIEW_OTHER_DOOR_OPERATOR),
+	                     test_sec_review);
+	g_test_add_data_func("/rehearsal/sec/1-review-other-door-agent",
+	                     GINT_TO_POINTER(REVIEW_OTHER_DOOR_AGENT),
+	                     test_sec_review);
+	g_test_add_data_func("/rehearsal/sec/1-review-live-names-copy",
+	                     GINT_TO_POINTER(REVIEW_LIVE_NAMES_COPY),
+	                     test_sec_review);
+	g_test_add_data_func("/rehearsal/sec/2-login-private",
+	                     GINT_TO_POINTER(FALSE), test_sec_login);
+	g_test_add_data_func("/rehearsal/sec/2-diffs-redacted",
+	                     GINT_TO_POINTER(TRUE), test_sec_login);
+	g_test_add_func("/rehearsal/sec/3-messages-quarantined",
+	                test_sec_messages_quarantined);
+	g_test_add_func("/rehearsal/sec/4-no-venture-mirror",
+	                test_sec_no_venture_mirror);
+	g_test_add_func("/rehearsal/sec/5-read-verbs", test_sec_read_verbs);
+	g_test_add_func("/rehearsal/sec/6-budget-finite", test_sec_budget_finite);
+	g_test_add_func("/rehearsal/sec/7-relay-cap", test_sec_relay_cap);
+	g_test_add_data_func("/rehearsal/sec/8-live-room-refused",
+	                     GINT_TO_POINTER(FALSE), test_sec_rooms);
+	g_test_add_data_func("/rehearsal/sec/8-live-room-kept",
+	                     GINT_TO_POINTER(TRUE), test_sec_rooms);
+	g_test_add_func("/rehearsal/sec/9-checkout-no-hardlinks",
+	                test_sec_checkout_no_hardlinks);
+	g_test_add_func("/rehearsal/sec/10-stub-not-by-text",
+	                test_sec_stub_not_by_text);
+
+	status = g_test_run();
+
+	if (home != NULL)
+		clawt_test_remove_tree(home);
+
+	return status;
 }
