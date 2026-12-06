@@ -1918,7 +1918,8 @@ settle_notice_target(ClawtDaemon *self, ClawtTask *task, gint state)
  * depth would hide the chain's own ending.
  */
 static void
-send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
+send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
+                   const gchar *amended_by)
 {
     ClawtAgent *target = settle_notice_target(self, task, state);
     ClawtAgent *assignee;
@@ -2014,9 +2015,24 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state)
         break;
 
     case CLAWT_TASK_COMPLETED:
-        g_string_append_printf(body,
-            "Task %s is finished. You delegated it to '%s': \"%s\"\n\n",
-            task_id, assignee_id, clipped != NULL ? clipped : "");
+        /*
+         * An amendment (VENTURE #194): the task was already finished and
+         * its delegator already told, with a result inferred from the end
+         * of a turn.  Said as a correction, so the earlier notice is read
+         * as superseded rather than as a second, separate settle.
+         */
+        if (amended_by != NULL)
+            g_string_append_printf(body,
+                "Task %s, which you delegated to '%s', has an amended "
+                "result: \"%s\"\n\n'%s' reported on it after the task "
+                "had been closed by the end of one of its turns. This "
+                "result replaces the one the earlier notice gave you.\n\n",
+                task_id, assignee_id, clipped != NULL ? clipped : "",
+                amended_by);
+        else
+            g_string_append_printf(body,
+                "Task %s is finished. You delegated it to '%s': \"%s\"\n\n",
+                task_id, assignee_id, clipped != NULL ? clipped : "");
 
         if (result != NULL)
             g_string_append_printf(body, "The result:\n%s\n\n", result);
@@ -2151,6 +2167,47 @@ best_of_settled:
                                         clawt_room_get_id(room));
 }
 
+/*
+ * ClawtTaskManager::task-amended: an assignee's report replaced the
+ * result a turn ending had inferred (VENTURE #194).
+ *
+ * Not a settle, so none of on_task_changed()'s settle work runs again --
+ * the tree, the blockers and the triggers were released when the task
+ * first finished, and releasing them twice is the bug that rule exists
+ * to prevent.  What a delegator needs is the correction: a notice that
+ * the result it was given has been replaced, an event for the clients
+ * and pods, and the VENTURE mirror told the task's record changed.
+ */
+static void
+on_task_amended(ClawtTaskManager *manager,
+                const gchar      *task_id,
+                const gchar      *by,
+                gpointer          user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtTask *task;
+    g_autoptr(ClawtEvent) event = NULL;
+
+    (void)manager;
+
+    task = clawt_task_manager_get(self->tasks, task_id);
+
+    if (task == NULL)
+        return;
+
+    event = clawt_event_new("task.amended", task_id);
+    clawt_event_set_detail(event, "agent", clawt_task_get_assignee(task));
+    if (by != NULL)
+        clawt_event_set_detail(event, "by", by);
+    clawt_event_bus_publish(self->bus, event);
+
+    send_settle_notice(self, task, clawt_task_get_state(task), by);
+
+    if (self->venture_mirror != NULL && self->task_store != NULL &&
+        clawt_task_store_get_mirror(self->task_store))
+        clawt_venture_mirror_kick(self->venture_mirror);
+}
+
 static void
 on_task_changed(ClawtTaskManager *manager,
                 const gchar      *task_id,
@@ -2227,7 +2284,7 @@ on_task_changed(ClawtTaskManager *manager,
          * refused.
          */
         clawt_daemon_tree_settled(self, task);
-        send_settle_notice(self, task, state);
+        send_settle_notice(self, task, state, NULL);
 
         /* What was waiting for it: released, or told why it still waits. */
         clawt_daemon_tasks_blocker_settled(self, task);
@@ -2381,6 +2438,21 @@ on_link_typing(ClawtLinkServer *server,
                   "which it is not in; ignored", agent_id, room_id);
         return;
     }
+
+    /*
+     * A turn starting in this room ends the wait for the last one's
+     * reply (VENTURE #194): a part still held from it is that turn's
+     * answer, and is settled now, against the turn it belongs to.
+     *
+     * Only on the room's edge, read before clawt_agent_note_typing()
+     * below records it: libreclaw refreshes typing=true every 25 s, and
+     * reading a refresh as a new turn forgot the steps a long turn had
+     * streamed so far, so its earlier parts matched nothing and the
+     * first of them settled the task -- the bug this is here to fix.
+     */
+    if (typing && room_id != NULL &&
+        (agent == NULL || !clawt_agent_is_typing_in(agent, room_id)))
+        clawt_daemon_reply_parts_turn_began(self, agent_id, room_id);
 
     /*
      * Which begins this room's turn if the room was not already typing,
@@ -3156,19 +3228,37 @@ clawt_daemon_route_answer(ClawtDaemon *self, ClawtMessage *message,
     return clawt_mailbox_router_send(self->router, message, error) >= 0;
 }
 
+/*
+ * The link server's ::message: a reply from an agent, as it arrives.
+ * Judged as LIVE, so a part of a turn's reply can be told apart from the
+ * turn's answer (src/core/daemon-reply-parts.c, VENTURE #194).
+ */
 static void
 on_link_message(ClawtLinkServer *server, const gchar *agent_id,
                 const gchar *room_id, const gchar *body,
                 const gchar *thread_id, gpointer user_data)
 {
-    ClawtDaemon *self = user_data;
+    (void)server;
+
+    clawt_daemon_link_reply(user_data, agent_id, room_id, body, thread_id,
+                            CLAWT_REPLY_PART_LIVE);
+}
+
+void
+clawt_daemon_link_reply(ClawtDaemon    *self,
+                        const gchar    *agent_id,
+                        const gchar    *room_id,
+                        const gchar    *body,
+                        const gchar    *thread_id,
+                        ClawtReplyPart  part)
+{
     g_autoptr(ClawtMessage) message = NULL;
     g_autoptr(GError) error = NULL;
     const gchar *destination = room_id;
 
-    (void)server;
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-    if (body == NULL)
+    if (body == NULL || agent_id == NULL)
         return;
 
     /*
@@ -3181,6 +3271,22 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
 
     /* A reply: whatever room it is for, that turn was not silent. */
     clawt_daemon_rescue_life(self, agent_id, room_id);
+
+    /*
+     * One part of a turn's reply, perhaps (VENTURE #194).  A CLI that
+     * runs its own tools has its reply sent as one message per stretch
+     * of text, and only the last is the turn's answer: the earlier ones
+     * are recorded below as the turn's words and no more, and a part
+     * that may or may not be the last is held until that is known --
+     * when it comes back through here as FINAL or INTERIM.
+     */
+    if (part == CLAWT_REPLY_PART_LIVE) {
+        part = clawt_daemon_reply_parts_consider(self, agent_id, room_id,
+                                                 body, thread_id);
+
+        if (part == CLAWT_REPLY_PART_HELD)
+            return;
+    }
 
     /*
      * An agent that replies without naming a room is answering whoever
@@ -3386,10 +3492,15 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
 		 * only completion notification. Without a room, retain the
 		 * conservative agent-wide check rather than guess at a turn.
 		 */
-        if (replier != NULL &&
-            (room_id != NULL
+        /*
+         * And an earlier part of a turn's reply is the same thing as a
+         * mid-turn note: the turn's words, not its answer (VENTURE #194).
+         */
+        if (part == CLAWT_REPLY_PART_INTERIM ||
+            (replier != NULL &&
+             (room_id != NULL
                 ? clawt_agent_is_typing_in(replier, room_id)
-                : clawt_agent_get_busy(replier))) {
+                : clawt_agent_get_busy(replier)))) {
             ClawtTask *task = clawt_task_manager_get(self->tasks, thread_id);
 
             g_info("daemon: %s is still working, so this is not the answer "
@@ -6320,6 +6431,7 @@ release_components(ClawtDaemon *self)
      * started -- a construction that failed, or a test that built one and
      * dropped it -- never reaches clawt_daemon_stop().
      */
+    clawt_daemon_reply_parts_teardown(self);
     clawt_daemon_turn_teardown(self);
     clawt_daemon_sentinel_teardown(self);
     clawt_daemon_tree_teardown(self);
@@ -7692,6 +7804,13 @@ configure_limits(ClawtDaemon *self)
         self->tasks,
         (guint)clawt_config_get_int(self->config, "orchestration.max_hops"));
 
+    /* VENTURE #194: how long an inferred result may still be amended. */
+    clawt_task_manager_set_amend_minutes(
+        self->tasks,
+        (guint)CLAMP(clawt_config_get_int(self->config,
+                                          "orchestration.task_amend_minutes"),
+                     0, 7 * 24 * 60));
+
     /* daemon.device_idle_days, so a reload reaches it. */
     clawt_daemon_devices_configure(self);
 
@@ -8453,6 +8572,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_tasks_watch_waits(self);
     g_signal_connect(self->tasks, "task-changed",
                      G_CALLBACK(on_task_changed), self);
+    g_signal_connect(self->tasks, "task-amended",
+                     G_CALLBACK(on_task_amended), self);
     g_signal_connect(self->tasks, "blockers-changed",
                      G_CALLBACK(clawt_daemon_tasks_on_blockers_changed), self);
     g_signal_connect(self->tasks, "review-requested",
@@ -8869,6 +8990,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * and nothing takes it down again.
      */
     clawt_daemon_turn_setup(self);
+    clawt_daemon_reply_parts_setup(self);
     clawt_daemon_tree_setup(self);
 
     /*
@@ -9132,8 +9254,11 @@ clawt_daemon_stop(ClawtDaemon *self)
     /*
      * Before the fleet is stopped, because a grace timer left armed past
      * this point fires into a daemon that has already dropped the agent
-     * manager it would look an agent up in.
+     * manager it would look an agent up in.  The reply parts first: a
+     * part still held is a turn's answer, settled while there is still
+     * a task manager and a router to settle it with.
      */
+    clawt_daemon_reply_parts_teardown(self);
     clawt_daemon_turn_teardown(self);
     clawt_daemon_sentinel_teardown(self);
     clawt_daemon_tree_teardown(self);

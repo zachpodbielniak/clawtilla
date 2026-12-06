@@ -728,6 +728,45 @@ that have not finished and those that finished in the last day; the
 rest are in the history (task.list with history: true, or
 `clawtilla task list --history`). 0 keeps every task.
 
+### `orchestration.task_amend_minutes`
+
+- Type: integer
+- Default: `60`
+- Since: 0.83.0
+
+How long after a task was closed by its assignee's turn ending the
+assignee may still replace the result, in minutes.
+
+A turn that ends without clawtilla_task_complete or
+clawtilla_task_progress closes its task with the turn's last words as
+the result: an inference, marked as one in the settle notice. When
+the inference was wrong -- the turn's text reached the daemon in
+pieces, or the assignee was not finished -- its clawtilla_task_complete
+made within this window replaces the result, and the delegator gets a
+notice that the result was amended. Once only: the replacement is an
+explicit report. A task completed by clawtilla_task_complete, or
+accepted by a reviewer, is never amended. 0 turns amendments off.
+
+### `orchestration.turn_reply_settle_ms`
+
+- Type: integer
+- Default: `1500`
+- Since: 0.83.0
+
+How long the daemon waits for more of a turn's reply, when it cannot
+tell whether the part it has is the last, in milliseconds.
+
+A CLI that runs tools itself (Grok CLI) writes text, calls tools,
+writes more; libreclaw sends each stretch of text as its own message
+when the turn ends. In a task's thread only the last of them is the
+turn's answer. The daemon tells the earlier ones by the progress steps
+the turn already streamed -- every stretch that a tool call followed
+-- and records them in the room. Only when the part that arrived
+matches the turn's last such stretch, or the CLI continued the turn by
+itself, can more still be coming; that part is held this long and
+settles the task if nothing follows it. 0 settles on the first part,
+as before 0.83.0.
+
 ### `orchestration.max_waits_per_agent`
 
 - Type: integer

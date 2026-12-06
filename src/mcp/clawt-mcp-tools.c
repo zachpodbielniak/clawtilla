@@ -14927,6 +14927,42 @@ tools_call_run(ClawtMcpTools *self,
                 "Task %s marked complete. The delegator has been notified "
                 "with your result -- no need to message them about it.",
                 task_id);
+        } else if (self->tasks != NULL && task != NULL &&
+                   clawt_task_is_finished(task)) {
+            g_autoptr(GError) amend_error = NULL;
+
+            /*
+             * Already closed.  When a turn ending closed it -- the
+             * daemon inferred the result from the turn's last words --
+             * this report is what the inference should have been, and
+             * within orchestration.task_amend_minutes it replaces it
+             * (VENTURE #194): a Grok turn arriving as several messages
+             * closed tasks on their opening line, and the real report
+             * was refused here and lost.  An explicit completion, an
+             * accept, or an old close is still refused, with the reason.
+             */
+            if (clawt_task_manager_amend_result(self->tasks, task_id,
+                                                agent_id, result, phase,
+                                                &amend_error)) {
+                ClawtAgent *me = (self->agents != NULL)
+                    ? clawt_agent_manager_get(self->agents, agent_id)
+                    : NULL;
+
+                /* The amended notice is the answer, as a settle is. */
+                if (me != NULL)
+                    clawt_agent_close_turn_exchange(me, turn_room);
+
+                text = g_strdup_printf(
+                    "Task %s had already been closed when an earlier turn "
+                    "of yours ended, with that turn's last words as its "
+                    "result. Your result replaces them, and the delegator "
+                    "has been told it was amended -- no need to message "
+                    "them about it.", task_id);
+            } else {
+                is_error = TRUE;
+                text = g_strdup_printf("Task %s could not be completed: "
+                                       "%s.", task_id, amend_error->message);
+            }
         } else {
             is_error = TRUE;
             text = g_strdup_printf("Task %s could not be completed; it may "

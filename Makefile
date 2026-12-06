@@ -388,6 +388,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-skill.c \
 	$(SRCDIR)/core/daemon-skill-proposal.c \
 	$(SRCDIR)/core/daemon-step.c \
+	$(SRCDIR)/core/daemon-reply-parts.c \
 	$(SRCDIR)/core/daemon-ack.c \
 	$(SRCDIR)/core/daemon-crosstalk.c \
 	$(SRCDIR)/core/daemon-change-notes.c \

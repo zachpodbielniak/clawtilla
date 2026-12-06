@@ -608,6 +608,15 @@ clawt_task_get_finished_at(ClawtTask *self)
     return self->finished_at;
 }
 
+void
+clawt_task_set_finished_at(ClawtTask *self, gint64 at)
+{
+    g_return_if_fail(self != NULL);
+
+    if (clawt_task_is_finished(self))
+        self->finished_at = at;
+}
+
 gint64
 clawt_task_get_started_at(ClawtTask *self)
 {

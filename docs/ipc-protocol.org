@@ -2855,6 +2855,7 @@ Every kind published, by subject:
 | an agent | ~egress.refused~ (the gate refused one of its connections; agent.show's ~egress~ has the detail) |
 | an agent | ~turn.step~ (~step_kind~, ~room_id~, ~text~, ~tool~, ~detail~, ~failed~) |
 | a task | ~handoff.queued~, ~handoff.settled~ |
+| a task | ~task.amended~ (~agent~, the assignee; ~by~, who reported): the assignee's ~clawtilla_task_complete~ replaced a result the daemon had inferred from the end of a turn, within ~orchestration.task_amend_minutes~.  Not a settle: the task was already ~completed~ and stays so, and the delegator gets a notice saying its earlier result was replaced (since 0.83.0, VENTURE #194) |
 
 ~decision.settled~ exists because ~decision.asked~ on its own could only
 make a client's count go *up*.  Answering published nothing, so a second

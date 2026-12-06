@@ -171,6 +171,8 @@ see security.md).
 | `orchestration.board_window` | string | `today` |  | How far back the agent board's done column reaches, when task.board does not say. |
 | `orchestration.checkout_keep_days` | integer | `14` |  | How long a finished task's checkout is kept, in days. |
 | `orchestration.task_retention_days` | integer | `180` |  | How long a finished task is kept, in days. |
+| `orchestration.task_amend_minutes` | integer | `60` |  | How long after a task was closed by its assignee's turn ending the assignee may still replace the result, in minutes. |
+| `orchestration.turn_reply_settle_ms` | integer | `1500` |  | How long the daemon waits for more of a turn's reply, when it cannot tell whether the part it has is the last, in milliseconds. |
 | `orchestration.max_waits_per_agent` | integer | `10` | `max_waits` | How many pending waits one agent may have. |
 | `orchestration.incidents` | section |  |  | Reports of runs that broke, sent to whoever leads the team. |
 | `orchestration.incidents.enabled` | boolean | `true` |  | Whether broken runs open incidents at all. |

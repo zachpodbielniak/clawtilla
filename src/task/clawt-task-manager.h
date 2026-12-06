@@ -619,6 +619,77 @@ void clawt_task_manager_set_max_depth(ClawtTaskManager *self,
                                       guint             max_depth);
 
 /**
+ * clawt_task_manager_set_amend_minutes:
+ * @self: a #ClawtTaskManager
+ * @minutes: how long after a task was closed by its assignee's turn
+ *   ending that clawt_task_manager_amend_result() still accepts a
+ *   report, in minutes; 0 refuses every amendment
+ *
+ * `orchestration.task_amend_minutes` (VENTURE #194).  Since 0.83.0.
+ */
+void clawt_task_manager_set_amend_minutes(ClawtTaskManager *self,
+                                          guint             minutes);
+
+/**
+ * clawt_task_manager_get_amend_minutes:
+ * @self: a #ClawtTaskManager
+ *
+ * Returns: the amendment window, in minutes
+ */
+guint clawt_task_manager_get_amend_minutes(ClawtTaskManager *self);
+
+/**
+ * clawt_task_manager_amend_result:
+ * @self: a #ClawtTaskManager
+ * @task_id: the task
+ * @who: the agent reporting
+ * @result: the report
+ * @phase: the phase it ended in, or %CLAWT_TASK_PHASE_NONE
+ * @error: return location for a #GError
+ *
+ * Replaces the result of a task that was closed by an *inference* --
+ * its assignee's turn ended and the turn's last words became the result
+ * -- with the report the assignee now makes through
+ * clawtilla_task_complete (VENTURE #194).
+ *
+ * An inference can be wrong in the one way an assignee cannot undo: a
+ * Grok CLI turn reached the daemon as several messages, the first
+ * closed the task, and the assignee's real report, sent later, was
+ * refused because the task "may have already finished".  The work was
+ * done and the record said it was an opening sentence.
+ *
+ * Accepted only while all of these hold, and refused with a message
+ * that names the one that does not:
+ *
+ *   - @who is the task's assignee;
+ *   - the task is `completed`, and that completion was inferred
+ *     (clawt_task_get_result_inferred()) -- an explicit
+ *     clawtilla_task_complete is the assignee's own word and is never
+ *     replaced;
+ *   - it has no reviewer: a reviewed task that reached `completed` was
+ *     accepted, and an accept is not revised behind the reviewer's
+ *     back;
+ *   - it is not part of a best-of fan-out, whose results are ranked;
+ *   - it closed no longer ago than the amendment window
+ *     (clawt_task_manager_set_amend_minutes()).
+ *
+ * The task stays `completed`.  Its result becomes @result, the flag
+ * that said it was inferred is cleared -- so a second amendment is
+ * refused, the report being explicit now -- the change is saved and
+ * journalled, and ::task-amended is emitted.  ::task-changed is not:
+ * every handler of that treats a finished task as a settle, and this
+ * is not a second one.
+ *
+ * Returns: %TRUE if the result was replaced
+ */
+gboolean clawt_task_manager_amend_result(ClawtTaskManager  *self,
+                                         const gchar       *task_id,
+                                         const gchar       *who,
+                                         const gchar       *result,
+                                         ClawtTaskPhase     phase,
+                                         GError           **error);
+
+/**
  * clawt_task_manager_set_store:
  * @self: a #ClawtTaskManager
  * @store: (nullable): where to write every change, or %NULL for memory

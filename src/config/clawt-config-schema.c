@@ -1325,6 +1325,38 @@ static const ClawtSchemaEntry schema[] = {
   "rest are in the history (task.list with history: true, or\n"
   "`clawtilla task list --history`). 0 keeps every task.", "0.35.0" },
 
+{ "orchestration.task_amend_minutes", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "60", NULL,
+  "How long after a task was closed by its assignee's turn ending the\n"
+  "assignee may still replace the result, in minutes.\n"
+  "\n"
+  "A turn that ends without clawtilla_task_complete or\n"
+  "clawtilla_task_progress closes its task with the turn's last words as\n"
+  "the result: an inference, marked as one in the settle notice. When\n"
+  "the inference was wrong -- the turn's text reached the daemon in\n"
+  "pieces, or the assignee was not finished -- its clawtilla_task_complete\n"
+  "made within this window replaces the result, and the delegator gets a\n"
+  "notice that the result was amended. Once only: the replacement is an\n"
+  "explicit report. A task completed by clawtilla_task_complete, or\n"
+  "accepted by a reviewer, is never amended. 0 turns amendments off.",
+  "0.83.0" },
+
+{ "orchestration.turn_reply_settle_ms", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "1500", NULL,
+  "How long the daemon waits for more of a turn's reply, when it cannot\n"
+  "tell whether the part it has is the last, in milliseconds.\n"
+  "\n"
+  "A CLI that runs tools itself (Grok CLI) writes text, calls tools,\n"
+  "writes more; libreclaw sends each stretch of text as its own message\n"
+  "when the turn ends. In a task's thread only the last of them is the\n"
+  "turn's answer. The daemon tells the earlier ones by the progress steps\n"
+  "the turn already streamed -- every stretch that a tool call followed\n"
+  "-- and records them in the room. Only when the part that arrived\n"
+  "matches the turn's last such stretch, or the CLI continued the turn by\n"
+  "itself, can more still be coming; that part is held this long and\n"
+  "settles the task if nothing follows it. 0 settles on the first part,\n"
+  "as before 0.83.0.", "0.83.0" },
+
 { "orchestration.max_waits_per_agent", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_PER_AGENT, "10", NULL,
   "How many pending waits one agent may have.\n"

@@ -6306,6 +6306,20 @@ test_a_late_turn_completes_the_task(void)
 
 	late_turn_reply(&lt, "Interim.\n\nFull report: two high findings.");
 
+	/*
+	 * After a continuation the turn's steps no longer account for every
+	 * part of its reply, so the daemon cannot tell this reply is the
+	 * last; it waits orchestration.turn_reply_settle_ms for another part
+	 * before taking it as the answer (VENTURE #194).
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+		while (!clawt_task_is_finished(lt.task) &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(lt.fixture.context, FALSE);
+	}
+
 	g_assert_cmpint(clawt_task_get_state(lt.task), ==, CLAWT_TASK_COMPLETED);
 	g_assert_cmpstr(clawt_task_get_result(lt.task), ==,
 		"Interim.\n\nFull report: two high findings.");

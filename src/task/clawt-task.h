@@ -299,6 +299,19 @@ gint64         clawt_task_get_created_at(ClawtTask *self);
 gint64         clawt_task_get_finished_at(ClawtTask *self);
 
 /**
+ * clawt_task_set_finished_at:
+ * @self: a #ClawtTask
+ * @at: when it finished, in seconds since the epoch
+ *
+ * Moves the finish time of a task that has finished; a no-op on one that
+ * has not, whose finish time clawt_task_set_state() owns.  For a task
+ * read back from somewhere else, and for the tests of rules that count
+ * from it -- the amendment window (VENTURE #194) -- which cannot wait an
+ * hour.  Since 0.83.0.
+ */
+void           clawt_task_set_finished_at(ClawtTask *self, gint64 at);
+
+/**
  * clawt_task_get_started_at:
  * @self: a #ClawtTask
  *

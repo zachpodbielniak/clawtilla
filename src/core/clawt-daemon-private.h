@@ -425,6 +425,14 @@ struct _ClawtDaemon {
      * that may add to such a room's steps (VENTURE #88).
      */
     GHashTable       *room_steps_opener;
+
+    /*
+     * The parts of each turn's reply (VENTURE #194): "agent\nroom" ->
+     * ReplyParts, see src/core/daemon-reply-parts.c.  What tells the
+     * parts libreclaw sends one by one at a turn's end apart from the
+     * last of them, which is the turn's answer.
+     */
+    GHashTable       *reply_parts;
     GHashTable       *turn_grace;   /* agent id -> GSource*, see arm_grace() */
     GSource          *turn_sweep;
 
@@ -3124,6 +3132,83 @@ clawt_daemon_handle_config(
     JsonObject   *payload,
     gboolean     *handled
 );
+
+/* ── A turn's reply, in parts (src/core/daemon-reply-parts.c) ────── */
+
+/**
+ * ClawtReplyPart:
+ * @CLAWT_REPLY_PART_LIVE: a reply as it arrives from the link, not yet
+ *   judged
+ * @CLAWT_REPLY_PART_INTERIM: an earlier part of a turn's reply: recorded
+ *   in its room, and never read as the turn's answer
+ * @CLAWT_REPLY_PART_FINAL: the turn's answer, or a reply that is not in
+ *   parts at all: handled as every reply always was
+ * @CLAWT_REPLY_PART_HELD: kept back for orchestration.turn_reply_settle_ms,
+ *   because more of the reply may follow it; handled later, as FINAL or
+ *   INTERIM, and nothing more is to be done with it now
+ *
+ * What a reply from an agent is, for clawt_daemon_link_reply()
+ * (VENTURE #194).
+ */
+typedef enum {
+    CLAWT_REPLY_PART_LIVE = 0,
+    CLAWT_REPLY_PART_INTERIM,
+    CLAWT_REPLY_PART_FINAL,
+    CLAWT_REPLY_PART_HELD
+} ClawtReplyPart;
+
+/*
+ * One reply from an agent's link, judged as @part (clawt-daemon.c).  The
+ * link server's ::message lands here as LIVE; the reply-parts code calls
+ * it again with what a held part turned out to be.
+ */
+void clawt_daemon_link_reply(ClawtDaemon    *self,
+                             const gchar    *agent_id,
+                             const gchar    *room_id,
+                             const gchar    *body,
+                             const gchar    *thread_id,
+                             ClawtReplyPart  part);
+
+/*
+ * Built when the daemon starts; torn down when it stops, which first
+ * settles any part still held so no answer is lost to the shutdown.
+ */
+void clawt_daemon_reply_parts_setup(ClawtDaemon *self);
+void clawt_daemon_reply_parts_teardown(ClawtDaemon *self);
+
+/*
+ * A step of a running turn, before it is redacted: a prose step is a
+ * stretch of text a tool call followed, which libreclaw will also send
+ * as a part of the reply when the turn ends.
+ */
+void clawt_daemon_reply_parts_note_step(ClawtDaemon   *self,
+                                        ClawtTurnStep *step);
+
+/*
+ * A new turn in @room_id: whatever is held from the last one there is
+ * its answer, and settles now, before the new turn changes the state it
+ * is judged against.
+ */
+void clawt_daemon_reply_parts_turn_began(ClawtDaemon *self,
+                                         const gchar *agent_id,
+                                         const gchar *room_id);
+
+/*
+ * What a reply arriving from the link is: FINAL, INTERIM or HELD.  A
+ * held earlier part that this one shows was not the last is handled as
+ * INTERIM before this returns.
+ */
+ClawtReplyPart clawt_daemon_reply_parts_consider(ClawtDaemon *self,
+                                                 const gchar *agent_id,
+                                                 const gchar *room_id,
+                                                 const gchar *body,
+                                                 const gchar *thread_id);
+
+/*
+ * Settles every held part now, as its turn's answer.  For the stop path
+ * and for tests, which would otherwise wait out the settle window.
+ */
+void clawt_daemon_reply_parts_flush(ClawtDaemon *self);
 
 /* ── Turn hygiene (src/core/daemon-turn.c) ───────────────────────── */
 

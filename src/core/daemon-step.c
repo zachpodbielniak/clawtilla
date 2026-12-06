@@ -153,29 +153,76 @@ static const gchar *const turn_stop_tools[] = {
     "clawtilla_ask_decision",
     "clawtilla_grok_dispatch",
     "ToolSearch",
+    "search_tool",
     NULL
 };
 
 /*
+ * A tool name without the CLI's MCP prefix: the part after the last
+ * "__", so mcp__clawtilla__clawtilla_wait_until (Claude Code) and
+ * clawtilla__clawtilla_wait_until (Grok CLI) both read as
+ * clawtilla_wait_until.  Borrowed from @tool.
+ */
+static const gchar *
+step_bare_tool_name(const gchar *tool)
+{
+    const gchar *name = tool;
+    const gchar *sep;
+
+    if (name == NULL)
+        return NULL;
+
+    while ((sep = strstr(name, "__")) != NULL && sep[2] != '\0')
+        name = sep + 2;
+
+    return name;
+}
+
+/*
+ * The tool a step actually ran, by its bare name.
+ *
+ * Grok CLI gives its model MCP tools only through two meta-tools
+ * (VENTURE #194): search_tool, which looks a schema up, and use_tool,
+ * which calls the tool named in its `tool_name` argument.  So every
+ * clawtilla call a Grok agent makes streams as a step named "use_tool",
+ * and the name of what it called is only in the step's detail --
+ * libreclaw's preview of the arguments, whose first string member is
+ * that `tool_name`.  Read as "use_tool", clawtilla_task_progress counted
+ * as the turn carrying on after the note it had just armed, and released
+ * the hold it was making: a Grok agent's progress note never held its
+ * task open.
+ *
+ * A use_tool step whose detail names nothing stays "use_tool", which is
+ * work -- the conservative reading, as before.
+ */
+static const gchar *
+step_tool_called(const gchar *tool, const gchar *detail)
+{
+    const gchar *name = step_bare_tool_name(tool);
+
+    if (g_strcmp0(name, "use_tool") == 0 && detail != NULL &&
+        *detail != '\0' && strchr(detail, ' ') == NULL)
+        return step_bare_tool_name(detail);
+
+    return name;
+}
+
+/*
  * Whether a tool step is the turn going on with its work, for the
- * progress hold.  Everything is, except the tools above.  Matched on the
- * name after the last "__", so a CLI's MCP prefix (mcp__clawtilla__) does
- * not matter.
+ * progress hold.  Everything is, except the tools above, matched on the
+ * tool the step called (step_tool_called()), so neither a CLI's MCP
+ * prefix nor Grok's use_tool wrapper hides which one it was.
  */
 static gboolean
-step_carries_the_turn_on(const gchar *tool)
+step_carries_the_turn_on(const gchar *tool, const gchar *detail)
 {
     const gchar *name;
-    const gchar *sep;
     guint i;
 
     if (tool == NULL)
         return TRUE;
 
-    name = tool;
-
-    while ((sep = strstr(name, "__")) != NULL && sep[2] != '\0')
-        name = sep + 2;
+    name = step_tool_called(tool, detail);
 
     for (i = 0; turn_stop_tools[i] != NULL; i++) {
         if (g_strcmp0(name, turn_stop_tools[i]) == 0)
@@ -277,6 +324,14 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
 
     if (room_id == NULL || agent_id == NULL)
         return;
+
+    /*
+     * The parts of the turn's reply, before anything is redacted
+     * (VENTURE #194): a prose step is compared with a reply part later,
+     * and the reply is not redacted, so the step must not be either.
+     * Kept in memory only, for the length of the turn.
+     */
+    clawt_daemon_reply_parts_note_step(self, step);
 
     /*
      * Redacted on the way *out*, which is the half that has been got
@@ -417,7 +472,9 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
 			 * working.  The step's own time, not now, because it can
 			 * reach here after the note that came later.
 			 */
-			if (self->tasks != NULL && step_carries_the_turn_on(tool))
+			if (self->tasks != NULL &&
+				step_carries_the_turn_on(tool,
+					clawt_turn_step_get_detail(step)))
 				clawt_task_manager_note_turn_work(self->tasks,
 					clawt_agent_get_turn_task_id_in(agent, room_id),
 					agent_id, clawt_turn_step_get_timestamp(step));
@@ -439,9 +496,12 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
 				clawt_agent_note_turn_work(agent, room_id, FALSE, clipped);
 			} else {
 				/* Observed either way; only work that is not a note counts. */
+				const gchar *called = step_tool_called(tool,
+					clawt_turn_step_get_detail(step));
+
 				clawt_agent_note_turn_work(agent, room_id,
-					tool == NULL ||
-					strstr(tool, "clawtilla_task_progress") == NULL, NULL);
+					called == NULL ||
+					strstr(called, "clawtilla_task_progress") == NULL, NULL);
 			}
 		}
 	}

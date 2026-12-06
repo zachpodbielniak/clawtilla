@@ -18,6 +18,7 @@ enum {
     SIGNAL_REVIEW_REQUESTED,
     SIGNAL_TASK_WAITING,
     SIGNAL_TASK_RESUMED,
+    SIGNAL_TASK_AMENDED,
     N_SIGNALS
 };
 
@@ -29,6 +30,13 @@ struct _ClawtTaskManager {
     GHashTable *tasks;    /* task_id -> ClawtTask (owned) */
     GPtrArray  *order;    /* task ids, oldest first, unowned */
     guint       max_depth;
+
+    /*
+     * orchestration.task_amend_minutes: how long a result inferred from
+     * a turn ending may still be replaced by its assignee's report.  See
+     * clawt_task_manager_amend_result().
+     */
+    guint       amend_minutes;
 
     /*
      * The progress guard's record per open task: see
@@ -72,6 +80,13 @@ struct _ClawtTaskManager {
  * tunes.
  */
 #define CLAWT_TASK_IDLE_CONTINUATIONS (2)
+
+/*
+ * The amendment window when nothing configured one: the schema's
+ * default for orchestration.task_amend_minutes, so a manager built
+ * without a config (the unit tests) behaves as a daemon does.
+ */
+#define CLAWT_TASK_AMEND_MINUTES_DEFAULT (60)
 #define CLAWT_TASK_SAME_ERRORS        (3)
 
 typedef struct {
@@ -103,6 +118,22 @@ clawt_task_manager_set_max_depth(ClawtTaskManager *self, guint max_depth)
     g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
 
     self->max_depth = max_depth;
+}
+
+void
+clawt_task_manager_set_amend_minutes(ClawtTaskManager *self, guint minutes)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    self->amend_minutes = minutes;
+}
+
+guint
+clawt_task_manager_get_amend_minutes(ClawtTaskManager *self)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), 0);
+
+    return self->amend_minutes;
 }
 
 /*
@@ -1306,6 +1337,120 @@ clawt_task_manager_get_open_in_room(ClawtTaskManager *self,
 }
 
 /*
+ * The assignee's report, arriving after a turn ending closed its task on
+ * an inference.  See the header for when it is accepted; the checks run
+ * in the order a reader would ask them, so the refusal names the first
+ * thing that is wrong rather than the last.
+ */
+gboolean
+clawt_task_manager_amend_result(ClawtTaskManager  *self,
+                                const gchar       *task_id,
+                                const gchar       *who,
+                                const gchar       *result,
+                                ClawtTaskPhase     phase,
+                                GError           **error)
+{
+    ClawtTask *task;
+    gint64 now;
+    gint64 closed;
+    g_autofree gchar *what = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    task = task_id != NULL ? clawt_task_manager_get(self, task_id) : NULL;
+
+    if (task == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no task %s", task_id != NULL ? task_id : "");
+        return FALSE;
+    }
+
+    if (who == NULL || result == NULL ||
+        g_strcmp0(clawt_task_get_assignee(task), who) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "task %s is %s's, and only its assignee may report on "
+                    "it", task_id,
+                    clawt_task_get_assignee(task) != NULL
+                        ? clawt_task_get_assignee(task) : "nobody");
+        return FALSE;
+    }
+
+    /* Ranked work: a result is what the ranking read, not a record. */
+    if (clawt_task_is_best_of_group(task) ||
+        clawt_task_is_best_of_candidate(task)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is part of a best-of fan-out, whose results "
+                    "are ranked and are not amended", task_id);
+        return FALSE;
+    }
+
+    if (clawt_task_get_state(task) != CLAWT_TASK_COMPLETED) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is %s, so there is no closed result to amend",
+                    task_id, clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+                                                clawt_task_get_state(task)));
+        return FALSE;
+    }
+
+    /*
+     * Its assignee's own word, or a reviewer's accept: either is a
+     * decision somebody made, and neither is what this is for.
+     */
+    if (!clawt_task_get_result_inferred(task)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s was completed by an explicit report, which is "
+                    "not replaced", task_id);
+        return FALSE;
+    }
+
+    if (clawt_task_get_reviewer(task) != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s was accepted by its reviewer %s, and an accept "
+                    "is not revised", task_id, clawt_task_get_reviewer(task));
+        return FALSE;
+    }
+
+    /*
+     * The window.  Wall-clock seconds, as finished_at is kept; a clock
+     * that went backwards reads as "just closed", which is the harmless
+     * way round.
+     */
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    closed = clawt_task_get_finished_at(task);
+
+    if (self->amend_minutes == 0 ||
+        (closed > 0 && now - closed > (gint64)self->amend_minutes * 60)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s was closed by its turn ending %" G_GINT64_FORMAT
+                    " minute(s) ago, and a result may be amended for %u "
+                    "minute(s) after that (orchestration.task_amend_minutes)",
+                    task_id, closed > 0 ? (now - closed) / 60 : 0,
+                    self->amend_minutes);
+        return FALSE;
+    }
+
+    /*
+     * Replaced in place.  The flag goes with it: what the record now
+     * holds is the assignee's report, so a second amendment is refused
+     * by the explicit-report rule above and the settle notice's
+     * "inferred" caveat no longer applies to it.
+     */
+    if (phase != CLAWT_TASK_PHASE_NONE)
+        clawt_task_set_phase(task, phase, 0);
+
+    clawt_task_set_result(task, result);
+    clawt_task_set_result_inferred(task, FALSE);
+    note(self, task, who, CLAWT_TASK_NOTE_RESULT, result);
+
+    what = g_strdup_printf("result amended by %s", who);
+    persist(self, task, what);
+
+    g_signal_emit(self, signals[SIGNAL_TASK_AMENDED], 0, task_id, who);
+
+    return TRUE;
+}
+
+/*
  * A turn boundary inside one run of the assignee's CLI.  See the header.
  */
 gboolean
@@ -2481,6 +2626,23 @@ clawt_task_manager_class_init(ClawtTaskManagerClass *klass)
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
                      G_TYPE_NONE, 3, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING);
+
+    /**
+     * ClawtTaskManager::task-amended:
+     * @self: the manager
+     * @task_id: the task whose result was replaced
+     * @by: the assignee who replaced it
+     *
+     * clawt_task_manager_amend_result() replaced the result a turn
+     * ending had inferred with the assignee's own report.  The task was
+     * already `completed` and still is, so this is not a settle and
+     * ::task-changed is deliberately not emitted: its handlers would
+     * run the settle a second time.  Since 0.83.0 (VENTURE #194).
+     */
+    signals[SIGNAL_TASK_AMENDED] =
+        g_signal_new("task-amended", CLAWT_TYPE_TASK_MANAGER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                     G_TYPE_NONE, 2, G_TYPE_STRING, G_TYPE_STRING);
 }
 
 static void
@@ -2492,6 +2654,7 @@ clawt_task_manager_init(ClawtTaskManager *self)
     /* Ids are borrowed from the tasks, which own them and outlive this. */
     self->order = g_ptr_array_new();
     self->max_depth = 8;
+    self->amend_minutes = CLAWT_TASK_AMEND_MINUTES_DEFAULT;
     self->guards = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          progress_guard_free);
     self->cold = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,

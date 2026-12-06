@@ -558,6 +558,57 @@ that no longer wants the work has ~clawtilla_task_cancel~, which is also
 scoped: a task can be cancelled by its delegator or its assignee, and by
 nobody standing outside it.
 
+**** A reply that arrives in parts (since 0.83.0)
+
+A CLI that runs its own tools writes a sentence, calls tools, writes more, and ends with its answer.  Grok CLI does, and ai-glib keeps each stretch of text as its own block (~splits_text_at_tool_use~).  Since libreclaw a839f80 the reply is sent as one ~chat.message_out~ per block, in order, and nothing on the wire says which is the last.  The daemon took the first as the turn's end: the task closed on "I'll read both review reports..." and the closed-exchange rule dropped the rest, the real report among them (VENTURE #194).  Claude Code never splits a reply, so only the Grok agents lost their results.
+
+***** There is no end-of-turn frame
+
+At the pinned libreclaw (a22eaa1) the order on the agent's socket is:
+
+| Order | Frame | Where it comes from |
+|-------+-------+---------------------|
+| 1 | ~chat.step~ for each step of the turn | drained before the answer is collected (~lc_session_process_message_finish()~ -> ~step_drain_now()~) |
+| 2 | ~chat.typing~ false | ~turn_typing_stop()~ |
+| 3 | one ~chat.message_out~ per part | the segments loop in lc-app.c |
+| 4 | nothing | usage is written to libreclaw's own database |
+
+~agent.activity~ idle and ~turn.cost~ appear after the last part in the daemon's log, but the daemon derives them itself; neither is a frame.  So there is nothing after the parts to wait for.
+
+***** What tells the parts apart, in order
+
+libreclaw streams a stretch of prose as a step only when a tool call follows it, and never streams the text that ends the turn, which no tool call follows.  So every part except the answer arrived earlier, on the same stream, as one or more prose steps of the same turn.  ~src/core/daemon-reply-parts.c~ keeps the turn's prose steps and compares each part with the next unmatched ones, ignoring whitespace (reasoning can split one block into two steps):
+
+| The part | It is |
+|----------+-------|
+| the next unmatched step(s), with more steps after them | an earlier part: recorded in the room as the turn's words, never the result |
+| none of the steps | the answer: handled at once, as every reply was before |
+| the last step(s) | ambiguous -- an answer may follow, or the turn ended on a tool call |
+
+Only for the assignee of an open task, in that task's thread, after its turn there ended.  Every other reply is handled part by part, as before.
+
+***** When it waits
+
+An ambiguous part is held for ~orchestration.turn_reply_settle_ms~ (default 1500) on a ~G_PRIORITY_LOW~ timer, so a part already on the socket is read first.  Another part arriving releases it as an earlier part; the timer or the agent's next turn in the room releases it as the answer; ~0~ turns the wait off.  The timer is the bounded fallback, not the main path.  Every part waits this way when the steps no longer account for the parts:
+
+- the CLI continued the turn by itself (~turn-continued~, see above), because libreclaw discards the prose it had buffered at that boundary;
+- libreclaw dropped steps over its queue's cap ("N steps not shown").
+
+A new turn is the room's typing *edge*, not any ~typing~ true: libreclaw refreshes the indicator every 25 seconds, and reading a refresh as a new turn would forget the steps a long turn had streamed.
+
+***** use_tool
+
+Grok CLI gives its model MCP tools only through two meta-tools: ~search_tool~ looks a schema up, ~use_tool~ calls the tool named in its ~tool_name~ argument.  A step's tool is read through the wrapper -- the name in its detail -- so ~clawtilla_task_progress~ called through ~use_tool~ arms the progress hold and is not read as work that releases it, and ~search_tool~ is a lookup, like ~ToolSearch~.
+
+***** Amending an inferred result
+
+If the daemon still closes a task on the wrong words, the assignee's ~clawtilla_task_complete~ replaces them, for ~orchestration.task_amend_minutes~ (default 60, ~0~ off) after the close.  Only a result the daemon *inferred* from a turn's end can be amended, and not on a reviewed task or a best-of fan-out.  The task stays ~completed~; the delegator gets a notice saying its earlier result was replaced, and a ~task.amended~ event is published.  A second amendment is refused, because the report is now explicit.
+
+***** Not done here
+
+- ai-glib does not carry the Grok CLI's real error text, exit status or stderr into its ~GError~, so a refused request still reads "CLI error: Unknown error".  That is an ai-glib change and is ticketed separately.
+- libreclaw could mark each ~chat.message_out~ with its segment number and count, which would make the matching unnecessary.  Also ticketed separately.
+
 **** A settled task reports itself
 
 When a task reaches a terminal state -- completed, failed, stalled or
