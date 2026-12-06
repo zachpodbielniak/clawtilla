@@ -2619,6 +2619,358 @@ test_consult_stays_out_of_shared_room(void)
 	daemon_teardown(&fixture);
 }
 
+/* gamma leads build, so a handoff to delta is allowed by the team rule.
+ * The best-of refusal has to be what fails, or the test would pass on
+ * the old commit for the wrong reason. */
+static void
+daemon_with_delta(Daemon *fixture)
+{
+	g_autofree gchar *body = NULL;
+
+	daemon_open(fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: beta\n    team: build\n"
+		"  - id: gamma\n    team: build\n    team_role: lead\n"
+		"  - id: delta\n    team: build\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n",
+		fixture->dir);
+	daemon_load(fixture, body);
+}
+
+static ClawtTask *
+attempt_assigned_to(Daemon *fixture, const gchar *group_id,
+                    const gchar *agent)
+{
+	g_autoptr(GPtrArray) kids = children_of(fixture, group_id);
+	guint i;
+
+	for (i = 0; kids != NULL && i < kids->len; i++) {
+		ClawtTask *child = g_ptr_array_index(kids, i);
+
+		if (g_strcmp0(clawt_task_get_assignee(child), agent) == 0)
+			return child;
+	}
+
+	return NULL;
+}
+
+static gchar *
+task_id_from_delegate(const gchar *text)
+{
+	const gchar *mark = " as task ";
+	const gchar *start;
+	const gchar *end;
+
+	start = strstr(text, mark);
+	g_assert_nonnull(start);
+	start += strlen(mark);
+	end = strchr(start, '.');
+	g_assert_nonnull(end);
+
+	return g_strndup(start, (gsize)(end - start));
+}
+
+static void
+assert_handoff_refused(Daemon *fixture, const gchar *who,
+                       const gchar *task_id)
+{
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	gboolean is_error = FALSE;
+
+	arguments = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"agent_id\":\"delta\","
+		"\"reason\":\"you should rank this\"}",
+		task_id);
+	text = tool_as(fixture, who, "clawtilla_handoff", arguments, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "cancel it and delegate again"));
+	queued = clawt_handoff_store_queued_from(fixture->daemon->handoffs,
+	                                         NULL);
+	g_assert_cmpuint(queued != NULL ? queued->len : 0, ==, 0);
+}
+
+static void
+queue_and_pump(Daemon *fixture, const gchar *from, const gchar *task_id)
+{
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	g_autoptr(GError) error = NULL;
+
+	handoff = clawt_handoff_new(task_id, from, "delta",
+	                            "queued past the tool");
+	g_assert_true(clawt_handoff_store_queue(fixture->daemon->handoffs,
+	                                        handoff, &error));
+	g_assert_no_error(error);
+}
+
+/* A handoff of a candidate and of the group, from the tool and from
+ * run_one.  Ownership does not move. */
+static void
+test_r2_handoff_candidate_and_group_refused(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autoptr(GPtrArray) history = NULL;
+	ClawtTask *candidate;
+	ClawtTask *group;
+	gboolean is_error = TRUE;
+	guint i;
+	guint denied = 0;
+
+	daemon_with_delta(&fixture);
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"rank these\",\"review\":\"delta\","
+		"\"auto_pick\":true,\"candidates\":["
+		"{\"agent_id\":\"gamma\",\"model\":\"b\"},"
+		"{\"agent_id\":\"beta\",\"model\":\"b\"}]}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	candidate = attempt_assigned_to(&fixture, group_id, "gamma");
+	group = group_of(&fixture, group_id);
+	g_assert_nonnull(candidate);
+	g_assert_nonnull(group);
+
+	assert_handoff_refused(&fixture, "gamma", clawt_task_get_id(candidate));
+	assert_handoff_refused(&fixture, "chief", group_id);
+	g_assert_cmpstr(clawt_task_get_assignee(candidate), ==, "gamma");
+	g_assert_cmpstr(clawt_task_get_assignee(group), ==, "chief");
+
+	queue_and_pump(&fixture, "gamma", clawt_task_get_id(candidate));
+	queue_and_pump(&fixture, "chief", group_id);
+	clawt_daemon_handoff_pump(fixture.daemon);
+
+	history = clawt_handoff_store_for_task(fixture.daemon->handoffs,
+	                                       clawt_task_get_id(candidate));
+	g_assert_nonnull(history);
+	g_assert_cmpuint(history->len, >=, 1);
+
+	for (i = 0; i < history->len; i++) {
+		ClawtHandoff *row = g_ptr_array_index(history, i);
+
+		if (clawt_handoff_get_state(row) == CLAWT_HANDOFF_DENIED) {
+			g_assert_nonnull(strstr(clawt_handoff_get_verdict(row),
+			                        "cancel it and delegate again"));
+			denied++;
+		}
+	}
+
+	g_clear_pointer(&history, g_ptr_array_unref);
+	history = clawt_handoff_store_for_task(fixture.daemon->handoffs,
+	                                       group_id);
+	g_assert_nonnull(history);
+
+	for (i = 0; i < history->len; i++) {
+		ClawtHandoff *row = g_ptr_array_index(history, i);
+
+		if (clawt_handoff_get_state(row) == CLAWT_HANDOFF_DENIED) {
+			g_assert_nonnull(strstr(clawt_handoff_get_verdict(row),
+			                        "cancel it and delegate again"));
+			denied++;
+		}
+	}
+
+	g_assert_cmpuint(denied, ==, 2);
+	g_assert_cmpstr(clawt_task_get_assignee(candidate), ==, "gamma");
+	g_assert_cmpstr(clawt_task_get_assignee(group), ==, "chief");
+
+	daemon_teardown(&fixture);
+}
+
+/* The reviewer is made the assignee without a handoff.  auto_pick does
+ * not apply the pick; the operator's card does. */
+static void
+test_r2_handoff_rank_backstop_falls_to_card(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *ranked = NULL;
+	g_autofree gchar *decision_id = NULL;
+	g_autoptr(ClawtDecision) decision = NULL;
+	ClawtTask *attempt;
+	gboolean is_error = TRUE;
+
+	daemon_with_delta(&fixture);
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"own it\",\"review\":\"delta\","
+		"\"auto_pick\":true,\"candidates\":["
+		"{\"agent_id\":\"gamma\",\"model\":\"b\"},"
+		"{\"agent_id\":\"beta\",\"model\":\"b\"}]}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	finish_children(&fixture, group_id, "parser a");
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_RANKING);
+	attempt = attempt_assigned_to(&fixture, group_id, "gamma");
+	g_assert_nonnull(attempt);
+	g_assert_true(clawt_task_transfer_owner(attempt, "delta"));
+	ranked = rank_as(&fixture, "delta", group_id,
+	                 clawt_task_get_id(attempt), &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(ranked, "owns an attempt"));
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_AWAITING_PICK);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                !=, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(attempt), ==, CLAWT_TASK_COMPLETED);
+	g_assert_null(clawt_task_get_rank_pick(group_of(&fixture, group_id)));
+	decision_id = g_strconcat("best-of-", group_id, NULL);
+	decision = clawt_decision_store_get(
+		clawt_daemon_get_decisions(fixture.daemon), decision_id);
+	g_assert_nonnull(decision);
+
+	daemon_teardown(&fixture);
+}
+
+/* Two n=2 groups against a $10 hard stop.  The second is refused while
+ * the first is still held.  Settling the first's candidates releases
+ * the hold and a third group is admitted. */
+static void
+test_r2_budget_reservation_two_groups(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *third = NULL;
+	g_autofree gchar *group_id = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_open(&fixture);
+	body = g_strdup_printf(
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: beta\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  task_budget_usd: 5\n"
+		"projects:\n"
+		"  - id: cap10\n"
+		"    monthly_budget_usd: 10\n"
+		"    budget_hard_stop: true\n",
+		fixture.dir);
+	daemon_load(&fixture, body);
+
+	first = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"first wave\",\"n\":2,\"agent_id\":\"beta\","
+		"\"project\":\"cap10\"}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(first);
+	g_assert_cmpuint(live_count(&fixture), ==, 3);
+
+	is_error = FALSE;
+	second = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"second wave\",\"n\":2,\"agent_id\":\"beta\","
+		"\"project\":\"cap10\"}",
+		&is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(second, "holds"));
+	g_assert_nonnull(strstr(second, "Not delegated"));
+	g_assert_cmpuint(live_count(&fixture), ==, 3);
+
+	finish_children(&fixture, group_id, "done");
+
+	is_error = TRUE;
+	third = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"after settle\",\"n\":2,\"agent_id\":\"beta\","
+		"\"project\":\"cap10\"}",
+		&is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(third, "Best-of "));
+
+	daemon_teardown(&fixture);
+}
+
+/* resolve_reviewer refuses naming the assignee.  The pair is made by
+ * moving the task onto its reviewer, then completing it. */
+static void
+test_r2_review_assignee_is_reviewer_goes_to_operator(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *decision_id = NULL;
+	g_autoptr(ClawtDecision) decision = NULL;
+	ClawtTask *task;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+	text = tool_as(
+		&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"beta\",\"task\":\"write it\","
+		"\"reason\":\"because\",\"review\":\"gamma\"}",
+		&is_error);
+	g_assert_false(is_error);
+	task_id = task_id_from_delegate(text);
+	task = clawt_task_manager_get(clawt_daemon_get_tasks(fixture.daemon),
+	                              task_id);
+	g_assert_nonnull(task);
+	g_assert_cmpstr(clawt_task_get_reviewer(task), ==, "gamma");
+	g_assert_true(clawt_task_transfer_owner(task, "gamma"));
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture.daemon), task_id, "the result"));
+	g_assert_cmpstr(clawt_task_get_reviewer(task), ==, "user");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	decision_id = g_strconcat("review-", task_id, NULL);
+	decision = clawt_decision_store_get(
+		clawt_daemon_get_decisions(fixture.daemon), decision_id);
+	g_assert_nonnull(decision);
+
+	daemon_teardown(&fixture);
+}
+
+/* set_state does not emit, so the live cascade does not cancel the
+ * attempts.  resume is what has to see the finished group. */
+static void
+test_r2_resume_finished_group_sweeps_live_candidates(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	ClawtTask *group;
+	ClawtTask *first;
+	ClawtTask *second;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"left running\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"none\"}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	group = group_of(&fixture, group_id);
+	first = child_at(&fixture, group_id, 0);
+	second = child_at(&fixture, group_id, 1);
+	g_assert_nonnull(group);
+	g_assert_nonnull(first);
+	g_assert_nonnull(second);
+	clawt_task_set_state(group, CLAWT_TASK_CANCELLED);
+	g_assert_false(clawt_task_is_finished(first));
+	g_assert_false(clawt_task_is_finished(second));
+	clawt_daemon_best_of_resume(fixture.daemon);
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_CANCELLED);
+	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_CANCELLED);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_CANCELLED);
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2684,6 +3036,16 @@ main(int argc, char *argv[])
 	                test_spilled_diff_is_fenced);
 	g_test_add_func("/best-of/consult-stays-out-of-shared-room",
 	                test_consult_stays_out_of_shared_room);
+	g_test_add_func("/best-of/r2-handoff/candidate-and-group-refused",
+	                test_r2_handoff_candidate_and_group_refused);
+	g_test_add_func("/best-of/r2-handoff/rank-backstop-falls-to-card",
+	                test_r2_handoff_rank_backstop_falls_to_card);
+	g_test_add_func("/best-of/r2-budget/reservation-two-groups",
+	                test_r2_budget_reservation_two_groups);
+	g_test_add_func("/best-of/r2-review/assignee-is-reviewer-goes-to-operator",
+	                test_r2_review_assignee_is_reviewer_goes_to_operator);
+	g_test_add_func("/best-of/r2-resume/finished-group-sweeps-live-candidates",
+	                test_r2_resume_finished_group_sweeps_live_candidates);
 
 	return g_test_run();
 }
