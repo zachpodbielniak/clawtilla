@@ -386,7 +386,11 @@ test_consult_withholds_exactly_the_acting_tools(void)
 	 * tools written into TOOLS.org at a start do not depend on it.
 	 */
 	clawt_agent_note_typing(chief, "consult-room", FALSE);
+	/* As the daemon does on the typing frame: no room typing, not busy. */
+	clawt_agent_set_activity(chief, FALSE, NULL);
 	clawt_agent_note_typing(chief, "work-room", FALSE);
+	/* As the daemon does on the typing frame: no room typing, not busy. */
+	clawt_agent_set_activity(chief, FALSE, NULL);
 	g_assert_false(clawt_mcp_tools_turn_is_consult(fixture.tools, "chief",
 		NULL));
 
@@ -687,6 +691,14 @@ test_results_wait_for_the_busy_room(void)
 
 	fixture_setup(&fixture);
 	chief = clawt_agent_manager_get(fixture.agents, "chief");
+	/*
+	 * Room mode, where another room is another session: what this test
+	 * is about.  A chief defaults to agent mode, where a notice for
+	 * another room waits for the turn too (VENTURE #216; tested in
+	 * test-peer-reply.c).
+	 */
+	clawt_agent_config_set_from_string(clawt_agent_get_config(chief),
+	                                   "session.routing_mode", "room");
 	operator_room = clawt_room_manager_get_direct(fixture.rooms, "chief",
 		"user");
 	other = clawt_room_manager_get_direct(fixture.rooms, "chief", "beta");
@@ -725,6 +737,8 @@ test_results_wait_for_the_busy_room(void)
 
 	/* The turn ends: one delivery, both results in it. */
 	clawt_agent_note_typing(chief, clawt_room_get_id(operator_room), FALSE);
+	/* As the daemon does on the typing frame: no room typing, not busy. */
+	clawt_agent_set_activity(chief, FALSE, NULL);
 	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "chief"), ==,
 		2);
 	second = read_all(&fixture, "chief");
@@ -785,6 +799,8 @@ test_held_results_open_one_turn_record(void)
 	g_clear_pointer(&record, clawt_turn_record_free);
 
 	clawt_agent_note_typing(chief, clawt_room_get_id(operator_room), FALSE);
+	/* As the daemon does on the typing frame: no room typing, not busy. */
+	clawt_agent_set_activity(chief, FALSE, NULL);
 	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "chief"), ==,
 		2);
 
@@ -1025,6 +1041,8 @@ test_held_results_keep_their_round(void)
 
 	/* The turn ends: one delivery, round 1, both answerers threaded. */
 	clawt_agent_note_typing(chief, "huddle", FALSE);
+	/* As the daemon does on the typing frame: no room typing, not busy. */
+	clawt_agent_set_activity(chief, FALSE, NULL);
 	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "chief"), ==,
 		2);
 	second = read_all(&fixture, "chief");

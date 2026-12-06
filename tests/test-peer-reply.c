@@ -707,6 +707,107 @@ test_only_typed_words_carry_an_override(void)
 }
 
 /*
+ * VENTURE #216: an agent whose rooms share one session (`routing_mode:
+ * agent`) is handed nothing while a turn runs -- an item for another
+ * room would only wait in libreclaw's queue, logged as delivered.  Held
+ * in the mailbox instead, and drained at the turn's end most urgent
+ * first.  In room mode another room is another session and is handed
+ * over at once, as before.
+ */
+static guint
+pending_for(ClawtAgent *agent)
+{
+    g_autoptr(GPtrArray) items = clawt_mailbox_list(
+        clawt_agent_get_mailbox(agent), NULL);
+    guint pending = 0;
+    guint i;
+
+    for (i = 0; items != NULL && i < items->len; i++)
+        if (clawt_mailbox_item_get_state(g_ptr_array_index(items, i)) ==
+            CLAWT_MAILBOX_PENDING)
+            pending++;
+    return pending;
+}
+
+static void
+test_agent_mode_holds_while_busy(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgent *alpha;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: alpha\n    session:\n      routing_mode: agent\n"
+                  "  - id: beta\n  - id: gamma\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    give_agent_a_link(&fixture, alpha);
+
+    /* alpha is in a turn in another room. */
+    clawt_agent_set_activity(alpha, TRUE, "user");
+    clawt_agent_note_typing(alpha, "room-a", TRUE);
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
+                        "alpha", "normal from beta", NULL, 0, &error), >, 0);
+    g_assert_cmpint(clawt_mailbox_router_send_to_full(fixture.router, "gamma",
+                        "alpha", "urgent from gamma", NULL, 0,
+                        CLAWT_PRIORITY_URGENT, &error), >, 0);
+    g_assert_no_error(error);
+
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    g_assert_null(read_delivered(&fixture));
+    g_assert_cmpuint(pending_for(alpha), ==, 2);
+
+    /* The turn ends: the urgent one first, and only it -- a turn again. */
+    clawt_agent_note_typing(alpha, "room-a", FALSE);
+    clawt_agent_set_activity(alpha, FALSE, "user");
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    first = read_delivered(&fixture);
+    g_assert_nonnull(first);
+    g_assert_nonnull(strstr(first, "urgent from gamma"));
+    g_assert_null(strstr(first, "normal from beta"));
+    g_assert_cmpuint(pending_for(alpha), ==, 1);
+
+    /* That turn ends too: then beta's. */
+    clawt_agent_set_activity(alpha, FALSE, "gamma");
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    second = read_delivered(&fixture);
+    g_assert_nonnull(second);
+    g_assert_nonnull(strstr(second, "normal from beta"));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_room_mode_still_delivers_another_room(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgent *alpha;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: alpha\n    session:\n      routing_mode: room\n"
+                  "  - id: beta\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    give_agent_a_link(&fixture, alpha);
+    clawt_agent_set_activity(alpha, TRUE, "user");
+    clawt_agent_note_typing(alpha, "room-a", TRUE);
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
+                        "alpha", "normal from beta", NULL, 0, &error), >, 0);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    delivered = read_delivered(&fixture);
+    g_assert_nonnull(delivered);
+    g_assert_nonnull(strstr(delivered, "normal from beta"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Every message in a burst describes its own turn.
  *
  * A peer that sends several messages while the agent is busy has them
@@ -1139,6 +1240,10 @@ main(int argc, char **argv)
                     test_frames_carry_the_model_and_refuse_a_peers_override);
     g_test_add_func("/peer-reply/only-typed-words-carry-an-override",
                     test_only_typed_words_carry_an_override);
+    g_test_add_func("/peer-reply/agent-mode-holds-while-busy",
+                    test_agent_mode_holds_while_busy);
+    g_test_add_func("/peer-reply/room-mode-still-delivers-another-room",
+                    test_room_mode_still_delivers_another_room);
     g_test_add_func("/peer-reply/a-fold-does-not-inherit-a-task",
                     test_a_fold_does_not_inherit_a_task);
 

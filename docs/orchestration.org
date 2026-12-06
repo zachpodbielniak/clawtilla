@@ -342,7 +342,14 @@ contradicting itself is sibling contexts that have never met.
   conversation, which is the shape an orchestrator's job assumes: a
   chief of staff exists to carry one operator's intent into
   conversations with subordinates, and it cannot carry what a sibling
-  context was told.  The cost is concurrency -- one session runs one
+  context was told.  While that one session runs a turn the router
+  hands the agent nothing, for any room (since 0.83.2, VENTURE #216):
+  an item for another room would only wait in libreclaw's in-memory
+  queue -- logged as delivered while it was not, lost on a restart, and
+  beyond the priority bands -- so it stays in the durable mailbox, and
+  the drain at the end of the turn hands over the most urgent first.
+  Under the other modes another room is another session, and is handed
+  over at once as before.  The cost is concurrency -- one session runs one
   turn at a time, so three busy rooms take turns instead of running in
   parallel -- and libreclaw serialises the queue, so nothing is lost,
   only later.

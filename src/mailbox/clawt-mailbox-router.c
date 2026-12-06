@@ -2312,11 +2312,31 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	gint64 window = digest_window(self, agent_id);
 	gboolean fresh_enabled = fresh_on_task(self, agent_id);
 	gint64 now = router_now(self);
+	gboolean one_session_busy;
 	guint i;
 
 	*fresh = FALSE;
 
-	if (clawt_agent_get_typing_rooms(agent) == 0 && window == 0 &&
+	/*
+	 * One session for every room (`session.routing_mode: agent`): an
+	 * item for another room is not another conversation, it is the next
+	 * message in the one that is busy (VENTURE #216).  Leased now it
+	 * would wait in libreclaw's in-memory queue behind the running turn
+	 * -- logged as delivered while it was not, lost on a restart, and
+	 * past the reach of the priority bands -- so an item for a room the
+	 * agent is not running a turn in is not leased while it has one
+	 * running.  It stays in the mailbox, and the drain at the end of the
+	 * turn hands the most urgent over first.  An item for the room the
+	 * turn is in follows the usual rules below -- a person's correction
+	 * there is still handed over, to be steered into the turn.  Room
+	 * mode is unchanged: there another room is another session.
+	 */
+	one_session_busy = digest_spans_rooms(self, agent_id) &&
+	                   (clawt_agent_get_busy(agent) ||
+	                    clawt_agent_get_typing_rooms(agent) > 0);
+
+	if (!one_session_busy &&
+	    clawt_agent_get_typing_rooms(agent) == 0 && window == 0 &&
 	    !fresh_enabled)
 		return clawt_mailbox_lease(mailbox, 0);
 
@@ -2325,6 +2345,11 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	for (i = 0; waiting != NULL && i < waiting->len; i++) {
 		ClawtMailboxItem *candidate = g_ptr_array_index(waiting, i);
 		ClawtMailboxItem *leased;
+
+		if (one_session_busy &&
+		    !clawt_agent_is_typing_in(agent,
+		        clawt_mailbox_item_get_room(candidate)))
+			continue;
 
 		if (result_is_held(self, agent, candidate))
 			continue;

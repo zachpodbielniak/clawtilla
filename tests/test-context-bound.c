@@ -348,6 +348,13 @@ test_urgent_and_people_are_not_held(void)
 		"notices for you, held"), ==, 0);
 	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 2);
 
+	/*
+	 * The urgent one's turn ends first: an agent-mode agent is handed
+	 * nothing while a turn runs (VENTURE #216), and what is under test
+	 * here is the digest, which never holds a person's message.
+	 */
+	clawt_agent_set_activity(lead, FALSE, NULL);
+
 	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
 		user_room, "what is the status?", NULL, 0, &error), ==, 1);
 	g_assert_no_error(error);
@@ -356,6 +363,9 @@ test_urgent_and_people_are_not_held(void)
 	g_assert_nonnull(strstr(delivered, "what is the status?"));
 	g_assert_null(strstr(delivered, "Task t-1"));
 	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 2);
+
+	/* And that turn ends before the window does. */
+	clawt_agent_set_activity(lead, FALSE, NULL);
 
 	fixture.offset = 600;
 	clawt_mailbox_router_sweep(fixture.router);
@@ -458,6 +468,8 @@ test_a_new_task_starts_a_fresh_session(void)
 	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
 		user_room, "an old long discussion", NULL, 0, &error), ==, 1);
 	g_assert_no_error(error);
+	/* Its turn ends before the next: agent mode holds while one runs. */
+	clawt_agent_set_activity(lead, FALSE, NULL);
 	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
 		user_room, "ship the release by friday", NULL, 0, &error), ==, 1);
 	g_assert_no_error(error);
@@ -507,6 +519,7 @@ test_a_new_task_starts_a_fresh_session(void)
 	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
 
 	/* Said once: the next delivery has no brief. */
+	end_turn(&fixture, "lead");
 	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
 		user_room, "thanks", NULL, 0, &error), ==, 1);
 	g_clear_pointer(&delivered, g_free);
@@ -543,6 +556,8 @@ test_fresh_sessions_are_rate_limited(void)
 	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
 	give_agent_a_link(&fixture, "lead");
 	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	/* Task one's turn ends (agent mode holds while one runs, #216). */
+	end_turn(&fixture, "lead");
 
 	fixture.offset = 60;
 	second = start_task(&fixture, "chief", "lead", "two");

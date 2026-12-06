@@ -827,6 +827,8 @@ test_r3_one_settle_on_a_running_turn(void)
 	}
 
 	clawt_agent_note_typing(chief, room_id, FALSE);
+	/* As the daemon does on the typing frame: no room typing, not busy. */
+	clawt_agent_set_activity(chief, FALSE, NULL);
 	g_assert_cmpuint(clawt_mailbox_router_drain(
 		clawt_daemon_get_router(fixture.daemon), "chief"), >=, 1);
 	frames = read_link(far_end);
