@@ -611,6 +611,70 @@ test_the_notifier_resolves_apprise_url(void)
     clawt_test_remove_tree(dir);
 }
 
+static gboolean
+count_notify_tick(gpointer data)
+{
+    (*(guint *)data)++;
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * VENTURE #245: a slow backend does not hold the caller's loop.  A
+ * command that takes a second to deliver: the send returns at once, and
+ * a 50 ms timer keeps firing until the command is done.
+ */
+static void
+test_a_slow_backend_does_not_hold_the_loop(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-notify-slow-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "slow-notify", NULL);
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtIntegrationBinding) binding = NULL;
+    g_autoptr(ClawtNotification) notification = NULL;
+    SendResult sent = { FALSE, FALSE, NULL };
+    gint64 started;
+    guint ticks = 0;
+    guint timer;
+
+    g_assert_true(g_file_set_contents(script, "#!/bin/sh\nsleep 1\n", -1,
+                                      NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+
+    yaml = g_strdup_printf(
+        "integrations:\n"
+        "  - name: slow\n"
+        "    type: notify\n"
+        "    scope: all\n"
+        "    backend: command\n"
+        "    command: \"%s\"\n", script);
+    config = clawt_config_load_from_string(yaml, &error);
+    g_assert_no_error(error);
+    binding = clawt_integration_binding_for_instance(
+        clawt_config_get_integration(config, "slow"),
+        clawt_integration_find("notify"), NULL);
+    notification = clawt_notification_new(CLAWT_NOTIFY_EVENTS_DONE, "alpha",
+                                          "Alpha", "done", "the long result");
+
+    timer = g_timeout_add(50, count_notify_tick, &ticks);
+    started = g_get_monotonic_time();
+    clawt_notify_send_async(binding, notification, NULL, NULL, on_sent,
+                            &sent);
+    g_assert_cmpint(g_get_monotonic_time() - started, <,
+                    200 * G_TIME_SPAN_MILLISECOND);
+
+    while (!sent.done)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_source_remove(timer);
+    g_assert_true(sent.ok);
+    g_assert_cmpuint(ticks, >=, 10);
+
+    g_free(sent.message);
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -634,6 +698,8 @@ main(int argc, char *argv[])
     g_test_add_func("/notify/summary-code", test_code_fences_go_first);
     g_test_add_func("/notify/summary-long",
                     test_a_long_answer_is_cut_and_says_so);
+    g_test_add_func("/notify/slow-backend-does-not-hold-the-loop",
+                    test_a_slow_backend_does_not_hold_the_loop);
     g_test_add_func("/notify/command-plain",
                     test_a_program_with_no_placeholders_gets_the_text);
     g_test_add_func("/notify/command-placeholders",

@@ -372,6 +372,12 @@ running are written to =<state_dir>/hold.yaml=, so the restart brings
 back exactly what was running -- and ~clawtilla resume~ is the only
 thing left to do, once you are ready.
 
+The record is written on a thread of its own (since 0.83.6, VENTURE
+#245): ~pause~ and ~resume~ answer as soon as the hold is in memory,
+and the file follows, in the order the changes were made.  Stopping the
+daemon waits for the last one.  A write that fails is logged ("hold:
+could not write the record: ...") and the hold in memory stands.
+
 ~clawtilla resume~ with no agent takes the *fleet's* hold off and
 leaves an agent you paused by name paused (since 0.83.3, VENTURE #223):
 before, it emptied the named holds too, and an agent held for a reason

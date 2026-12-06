@@ -557,6 +557,8 @@ buys a process and a PATH dependency and nothing else, and a daemon
 running as a systemd user service has a more certain session bus than it
 has a PATH.
 
+Every backend sends asynchronously: a notification is handed over and the task that raised it settles without waiting.  =desktop= finds the session bus asynchronously too (since 0.83.6, VENTURE #245; it used to connect to the bus on the daemon's main loop), and =command= and =apprise= run their program without waiting for it.
+
 =matrix= on a bridged homeserver is often the best of these -- it arrives
 wherever you already read messages, and a room with nobody else in it
 keeps the fleet's noise out of one people are talking in.
