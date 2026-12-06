@@ -1336,6 +1336,26 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
         return FALSE;
     }
 
+    /*
+     * A best-of attempt whose group has left running is not work that
+     * can be sent round again: the ranking, the card or the settle
+     * already accounts for the state it finished in.  Reopening it
+     * would orphan a turn nobody is still waiting on.
+     */
+    if (clawt_task_is_best_of_candidate(task)) {
+        ClawtTask *group = clawt_task_manager_get(
+            self, clawt_task_get_parent_id(task));
+
+        if (group == NULL ||
+            clawt_task_get_state(group) != CLAWT_TASK_RUNNING) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "task %s is a candidate of a best-of that is no "
+                        "longer running; retrying it would orphan the work",
+                        task_id);
+            return FALSE;
+        }
+    }
+
     clawt_task_reopen(task, who);
 
     {
@@ -1818,17 +1838,18 @@ clawt_task_manager_waiting_on(ClawtTaskManager *self, const gchar *task_id)
     blockers = clawt_task_manager_blockers(self, task_id);
 
     /*
-     * Only `completed` releases.  A blocker that failed or was cancelled
-     * still holds the task: its work was meant to come first, and it did
-     * not happen.  One that is gone altogether -- pruned long after it
-     * finished -- holds nothing.
+     * A successful finish releases: completed, or chosen.  A blocker
+     * that failed, was cancelled, or was not chosen still holds the
+     * task: its work was meant to come first, and it did not happen.
+     * One that is gone altogether -- pruned long after it finished --
+     * holds nothing.
      */
     for (i = 0; i < blockers->len; i++) {
         const gchar *id = g_ptr_array_index(blockers, i);
         ClawtTask *blocker = clawt_task_manager_get(self, id);
 
         if (blocker != NULL &&
-            clawt_task_get_state(blocker) != CLAWT_TASK_COMPLETED)
+            !clawt_task_state_is_success(clawt_task_get_state(blocker)))
             g_ptr_array_add(open, g_strdup(id));
     }
 

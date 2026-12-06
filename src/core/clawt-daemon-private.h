@@ -113,6 +113,9 @@ struct _ClawtDaemon {
      * source out from under the context. */
     GHashTable         *best_of_deadlines;
     GSource            *best_of_firing;
+    /* task id -> cached diff text.  Memory only: a restart refills it
+     * before the ranking consult is sent again. */
+    GHashTable         *best_of_diffs;
     /* every version of the config, the persona files and the skills */
     ClawtRevisions     *revisions;
     /* who and why for the save being made now (a restore), else NULL */
@@ -2147,6 +2150,14 @@ gboolean clawt_daemon_project_place_for_tools(ClawtTask    *task,
                                               gboolean      review_given,
                                               gpointer      user_data,
                                               GError      **error);
+gboolean clawt_daemon_project_would_admit_best_of(ClawtDaemon  *self,
+                                                  const gchar  *named,
+                                                  const gchar  *repository,
+                                                  gint          count,
+                                                  gboolean      review_given,
+                                                  const gchar  *origin,
+                                                  gchar       **out_reviewer,
+                                                  GError      **error);
 
 JsonNode *
 clawt_daemon_handle_team(

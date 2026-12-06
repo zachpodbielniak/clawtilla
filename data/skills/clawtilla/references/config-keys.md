@@ -136,6 +136,7 @@ see security.md).
 | `orchestration.best_of_max` | integer | `4` |  | How many candidates one best-of delegation may open. |
 | `orchestration.best_of_auto_pick` | boolean | `false` |  | Whether a best-of reviewer's pick stands on its own. |
 | `orchestration.best_of_deadline_seconds` | integer | `0` |  | How long a best-of group waits for every candidate before the ones still going are cancelled and the ranking begins. |
+| `orchestration.best_of_rank_seconds` | integer | `600` |  | How long a best-of group waits, after every candidate has finished, for the reviewer to call clawtilla_rank_candidates. |
 | `orchestration.idle_hours` | integer | `72` |  | How long without a turn before the Fleet page calls an agent idle. |
 | `orchestration.cycle_window` | integer | `10` |  | How many recent messages per room are remembered for loop detection. |
 | `orchestration.cycle_seconds` | integer | `300` |  | How long a repeated message counts as a loop. |

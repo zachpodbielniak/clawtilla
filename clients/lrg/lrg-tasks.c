@@ -748,7 +748,34 @@ dated_line(const gchar *title, gint64 at, const gchar *body)
 typedef struct {
     gchar *other_id;
     gchar *first_text;
+    gboolean handed_on;
 } BestOfPair;
+
+static void
+best_of_pair_free(gpointer data)
+{
+    BestOfPair *pair = data;
+
+    if (pair == NULL)
+        return;
+
+    g_free(pair->other_id);
+    g_free(pair->first_text);
+    g_free(pair);
+}
+
+/* The first request's destroy.  Once the callback has handed the pair
+ * to the second request, that request's destroy is the one that frees. */
+static void
+best_of_pair_free_unless_handed(gpointer data)
+{
+    BestOfPair *pair = data;
+
+    if (pair == NULL || pair->handed_on)
+        return;
+
+    best_of_pair_free(pair);
+}
 
 static gchar *
 best_of_diff_body(JsonNode *reply)
@@ -798,9 +825,6 @@ on_best_of_second(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                            second != NULL ? second : "");
     clawt_lrg_show_text(app, "best-of candidates",
                         "The two attempts, side by side.", both);
-    g_free(pair->other_id);
-    g_free(pair->first_text);
-    g_free(pair);
 }
 
 static void
@@ -812,9 +836,11 @@ on_best_of_first(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     (void)error;
 
     pair->first_text = best_of_diff_body(reply);
+    pair->handed_on = TRUE;
     clawt_lrg_request(app, "task.diff",
                       clawt_ipc_payload_new("task", pair->other_id, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_best_of_second, pair, NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_best_of_second, pair,
+                      best_of_pair_free);
 }
 
 static void
@@ -835,7 +861,8 @@ on_best_of_compare(LrgButton *button, gpointer user_data)
     pair->other_id = g_strdup(right_id);
     clawt_lrg_request(tasks.app, "task.diff",
                       clawt_ipc_payload_new("task", left_id, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_best_of_first, pair, NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_best_of_first, pair,
+                      best_of_pair_free_unless_handed);
 }
 
 static void

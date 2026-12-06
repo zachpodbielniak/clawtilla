@@ -1112,6 +1112,32 @@ clawt_task_state_is_finished(ClawtTaskState state)
 }
 
 gboolean
+clawt_task_state_is_success(ClawtTaskState state)
+{
+    /* Every state named, no default: -Wswitch catches the next one. */
+    switch (state) {
+    case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_CHOSEN:
+        return TRUE;
+
+    case CLAWT_TASK_FAILED:
+    case CLAWT_TASK_CANCELLED:
+    case CLAWT_TASK_STALLED:
+    case CLAWT_TASK_NOT_CHOSEN:
+    case CLAWT_TASK_PENDING:
+    case CLAWT_TASK_RUNNING:
+    case CLAWT_TASK_UNASSIGNED:
+    case CLAWT_TASK_BLOCKED:
+    case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+        return FALSE;
+    }
+
+    return FALSE;
+}
+
+gboolean
 clawt_task_state_is_active(ClawtTaskState state)
 {
     /*

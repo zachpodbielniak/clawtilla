@@ -728,12 +728,12 @@ orchestration:
   # above it, so a task's figure is what its whole subtree cost.  A
   # message on any task is refused once that task, or the root of its
   # tree, has spent the cap -- one budget for a whole fan-out, not one
-  # per subtask (per subtask until 0.65.2).  A best-of candidate is the
-  # exception: its dollars stay on that candidate, so one attempt cannot
-  # spend what its siblings are allowed, and the group's spend is the sum
-  # of them.  The message budget stays shared across the tree.  So the
-  # default bounds everything a chief's assignment grows into; raise it
-  # for fleets that do large delegated work.
+  # per subtask (per subtask until 0.65.2).  A best-of candidate is
+  # capped on its own id and its dollars also climb to the group and the
+  # root, so N attempts share one tree budget rather than N of them.
+  # The message budget stays shared across the tree.  So the default
+  # bounds everything a chief's assignment grows into; raise it for
+  # fleets that do large delegated work.
   # orchestration.tree_message_budget bounds the same tree in messages, a
   # project's monthly_budget_usd its month.  0 disables the cap.
   task_budget_usd: 5.0
@@ -744,7 +744,9 @@ orchestration:
 
   # Whether a best-of reviewer's pick stands on its own.  Off, the
   # operator confirms it on a decision card.  A call's auto_pick argument
-  # wins over this when the call sets one.
+  # wins over this when the call sets one.  Refused when the only
+  # reviewer left is the delegator: they would be ranking their own
+  # fan-out.
   best_of_auto_pick: false
 
   # How long a best-of group waits for every candidate before the ones
@@ -752,6 +754,12 @@ orchestration:
   # deadline.  A call's deadline_seconds argument wins over this when the
   # call sets one.
   best_of_deadline_seconds: 0
+
+  # How long a best-of group waits, after every candidate has finished,
+  # for the reviewer to call clawtilla_rank_candidates.  When it passes,
+  # or the consult cannot be sent, the operator's card is posted and the
+  # group goes to awaiting-pick.  Values below 1 are read as 600.
+  best_of_rank_seconds: 600
 
   # How long without a turn before the Fleet page calls an agent idle.
   #

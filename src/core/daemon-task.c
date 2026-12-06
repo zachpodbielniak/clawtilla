@@ -2192,7 +2192,7 @@ clawt_daemon_tasks_blocker_settled(
 
 	dependents = clawt_task_manager_dependents(self->tasks,
 	                                           clawt_task_get_id(task));
-	completed = clawt_task_get_state(task) == CLAWT_TASK_COMPLETED;
+	completed = clawt_task_state_is_success(clawt_task_get_state(task));
 
 	for (i = 0; i < dependents->len; i++) {
 		const gchar *id = g_ptr_array_index(dependents, i);

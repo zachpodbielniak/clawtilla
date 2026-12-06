@@ -632,10 +632,6 @@ dated_row(const gchar *title, gint64 at, const gchar *body)
     return row;
 }
 
-/*
- * Everything known about one task: what was asked, its thread (comments,
- * progress, results), its history, and a box to comment in.
- */
 /* The diff text of one attempt, for the side-by-side view. */
 static gchar *
 best_of_diff_text(ClawtWindow *window, const gchar *task_id)
@@ -777,6 +773,10 @@ best_of_pick_button(const gchar *label, const gchar *group_id,
     return button;
 }
 
+/*
+ * Everything known about one task: what was asked, its thread (comments,
+ * progress, results), its history, and a box to comment in.
+ */
 static void
 on_task_details(GtkButton *button, gpointer user_data)
 {

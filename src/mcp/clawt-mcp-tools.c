@@ -7658,6 +7658,51 @@ best_of_pick_reviewer(ClawtMcpTools  *self,
 	return g_steal_pointer(&resolved);
 }
 
+/*
+ * The first attempt whose agents.review_by names somebody who is not
+ * one of the attempts.  A spelling that names nobody is skipped, the
+ * same way placing a task warns and leaves the reviewer unset.
+ */
+static gchar *
+best_of_reviewer_from_agents(ClawtMcpTools *self,
+                             const gchar   *origin,
+                             GPtrArray     *attempts)
+{
+	ClawtConfig *fleet;
+	guint i;
+
+	fleet = clawt_agent_manager_get_config(self->agents);
+
+	for (i = 0; attempts != NULL && i < attempts->len; i++) {
+		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
+		ClawtAgent *to;
+		const gchar *spec_by;
+		g_autofree gchar *resolved = NULL;
+		g_autoptr(GError) error = NULL;
+
+		to = clawt_agent_manager_get(self->agents, attempt->agent);
+
+		if (to == NULL)
+			continue;
+
+		spec_by = clawt_agent_config_get_string(clawt_agent_get_config(to),
+		                                        "review_by");
+
+		if (spec_by == NULL || *spec_by == '\0')
+			continue;
+
+		resolved = clawt_task_resolve_reviewer(fleet, spec_by, origin,
+		                                       attempt->agent, &error);
+
+		if (resolved == NULL || best_of_names(attempts, resolved))
+			continue;
+
+		return g_steal_pointer(&resolved);
+	}
+
+	return NULL;
+}
+
 static gboolean
 best_of_add_attempt(GPtrArray *attempts, const gchar *agent, const gchar *model)
 {
@@ -7769,7 +7814,19 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			return g_strdup("n must be an integer. Nothing was "
 			                "delegated.");
 
-		n = (gint)json_node_get_int(node);
+		{
+			gint64 wide = json_node_get_int(node);
+
+			/*
+			 * A bare cast of a value past G_MAXINT truncates.
+			 * 4294967297 becomes 1 and would open a best-of of one.
+			 */
+			if (wide < 1 || wide > G_MAXINT)
+				return g_strdup("n is out of range. Nothing was "
+				                "delegated.");
+
+			n = (gint)wide;
+		}
 
 		if (n < 1)
 			return g_strdup("n must be at least 1. Nothing was "
@@ -7898,14 +7955,6 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			                ? refusal : "that is not yours to assign");
 	}
 
-	reviewer = best_of_pick_reviewer(self, agent_id, spec, attempts,
-	                                 &reviewer_note, &error);
-
-	if (error != NULL) {
-		return g_strdup_printf("Not delegated: %s. Nothing was "
-		                       "delegated.", error->message);
-	}
-
 	if (json_object_has_member(arguments, "deadline_seconds")) {
 		JsonNode *node = json_object_get_member(arguments,
 		                                        "deadline_seconds");
@@ -7915,7 +7964,15 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			return g_strdup("deadline_seconds must be an integer. "
 			                "Nothing was delegated.");
 
-		deadline = (gint)json_node_get_int(node);
+		{
+			gint64 wide = json_node_get_int(node);
+
+			if (wide < 0 || wide > G_MAXINT)
+				return g_strdup("deadline_seconds is out of range. "
+				                "Nothing was delegated.");
+
+			deadline = (gint)wide;
+		}
 
 		if (deadline < 0)
 			return g_strdup("deadline_seconds cannot be negative. "
@@ -7941,6 +7998,55 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	if (repo != NULL && *repo == '\0')
 		repo = NULL;
 
+	/*
+	 * Budget and reviewer before any task exists.  A refusal here
+	 * leaves no cancelled group behind.  review omitted consults the
+	 * project's review_by, then each attempt's, and only then the
+	 * delegator.  auto_pick with nobody but the delegator to rank it
+	 * is refused: they would be ranking their own fan-out.
+	 */
+	{
+		g_autofree gchar *from_project = NULL;
+
+		if (self->project_data != NULL &&
+			!clawt_daemon_project_would_admit_best_of(
+				self->project_data,
+				argument_string(arguments, "project"),
+				repo, (gint)attempts->len, spec != NULL, agent_id,
+				spec != NULL ? NULL : &from_project, &error))
+			return g_strdup_printf("Not delegated: %s.",
+			                       error->message);
+
+		if (spec != NULL) {
+			reviewer = best_of_pick_reviewer(self, agent_id, spec,
+			                                 attempts, &reviewer_note,
+			                                 &error);
+
+			if (error != NULL)
+				return g_strdup_printf("Not delegated: %s. Nothing "
+				                       "was delegated.", error->message);
+		} else if (from_project != NULL) {
+			reviewer = g_steal_pointer(&from_project);
+			reviewer_note = "the project's review_by ranks it";
+		} else {
+			reviewer = best_of_reviewer_from_agents(self, agent_id,
+			                                       attempts);
+
+			if (reviewer != NULL)
+				reviewer_note = "an attempt's review_by ranks it";
+			else
+				reviewer = best_of_pick_reviewer(self, agent_id, NULL,
+				                                 attempts, &reviewer_note,
+				                                 &error);
+		}
+	}
+
+	if (auto_pick && reviewer != NULL &&
+		g_strcmp0(reviewer, agent_id) == 0)
+		return g_strdup("auto_pick would let the delegator rank its "
+		                "own fan-out, and nobody else can. Nothing was "
+		                "delegated.");
+
 	{
 		ClawtTask *group;
 		const gchar *parent;
@@ -7955,22 +8061,36 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		group_id = g_strdup(clawt_task_get_id(group));
 		clawt_task_set_best_of(group, TRUE);
 		clawt_task_set_best_of_count(group, (gint)attempts->len);
-		clawt_task_set_reviewer(group, reviewer);
 		clawt_task_set_auto_pick(group, auto_pick);
 		clawt_task_set_deadline_seconds(group, deadline);
 		clawt_task_set_room(group, turn_room);
 		clawt_task_set_reason(group, reason);
-		clawt_task_manager_save(self->tasks, group, "best-of opened");
+
+		/*
+		 * place() reads the repository off the task.  The group does
+		 * not own a checkout, so the repo is set for the lookup and
+		 * cleared again.  review_given is whether the call named a
+		 * reviewer: TRUE would skip the project's review_by.
+		 */
+		if (repo != NULL)
+			clawt_task_set_checkout(group, repo, NULL, NULL, NULL,
+			                        CLAWT_CHECKOUT_NONE);
 
 		if (self->project != NULL &&
 		    !self->project(group, argument_string(arguments, "project"),
-		                   TRUE, self->project_data, &error)) {
+		                   spec != NULL, self->project_data, &error)) {
 			g_autofree gchar *why = g_strdup(error->message);
 
 			clawt_task_manager_cancel(self->tasks, group_id, why,
 			                          agent_id);
 			return g_strdup_printf("Not delegated: %s.", why);
 		}
+
+		clawt_task_set_checkout(group, NULL, NULL, NULL, NULL,
+		                        CLAWT_CHECKOUT_NONE);
+		/* After place(), so a project review_by cannot replace this. */
+		clawt_task_set_reviewer(group, reviewer);
+		clawt_task_manager_save(self->tasks, group, "best-of opened");
 	}
 
 	for (i = 0; i < attempts->len; i++) {
@@ -8032,7 +8152,7 @@ tool_delegate_best_of(ClawtMcpTools *self,
 
 		if (self->project != NULL &&
 		    !self->project(child, argument_string(arguments, "project"),
-		                   TRUE, self->project_data, &error)) {
+		                   spec != NULL, self->project_data, &error)) {
 			g_autofree gchar *why = g_strdup(error->message);
 
 			clawt_task_manager_cancel(self->tasks, group_id, why,
@@ -8040,6 +8160,12 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			return g_strdup_printf("Not delegated: %s.", why);
 		}
 
+		/*
+		 * A candidate with a reviewer never reaches completed: the
+		 * task manager sends it to review instead, and the group
+		 * never ranks.  The group's reviewer is the one who ranks.
+		 */
+		clawt_task_set_reviewer(child, NULL);
 		clawt_task_manager_save(self->tasks, child, NULL);
 	}
 
@@ -8056,7 +8182,6 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	clawt_task_manager_start(self->tasks, group_id);
 
 	for (i = 0; i < attempts->len; i++) {
-		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
 		ClawtTask *child;
 		g_autofree gchar *guidance = NULL;
 		g_autofree gchar *delivered = NULL;
@@ -8101,8 +8226,6 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			                          agent_id);
 			return g_strdup(why);
 		}
-
-		(void)attempt;
 	}
 
 	{

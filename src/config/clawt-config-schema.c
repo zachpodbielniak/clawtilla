@@ -829,32 +829,42 @@ static const ClawtSchemaEntry schema[] = {
   "above it, so a task's figure is what its whole subtree cost.  A\n"
   "message on any task is refused once that task, or the root of its\n"
   "tree, has spent the cap -- one budget for a whole fan-out, not one\n"
-  "per subtask (per subtask until 0.65.2).  A best-of candidate is the\n"
-  "exception: its dollars stay on that candidate, so one attempt cannot\n"
-  "spend what its siblings are allowed, and the group's spend is the sum\n"
-  "of them.  The message budget stays shared across the tree.  So the\n"
-  "default bounds everything a chief's assignment grows into; raise it\n"
-  "for fleets that do large delegated work.\n"
+  "per subtask (per subtask until 0.65.2).  A best-of candidate is\n"
+  "capped on its own id and its dollars also climb to the group and the\n"
+  "root, so N attempts share one tree budget rather than N of them.\n"
+  "The message budget stays shared across the tree.  So the default\n"
+  "bounds everything a chief's assignment grows into; raise it for\n"
+  "fleets that do large delegated work.\n"
   "orchestration.tree_message_budget bounds the same tree in messages, a\n"
   "project's monthly_budget_usd its month.  0 disables the cap.", "0.1.0" },
 
 { "orchestration.best_of_max", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "4", NULL,
   "How many candidates one best-of delegation may open.  A call that\n"
-  "asks for more is refused by name, and nothing is created.", "0.81.0" },
+  "asks for more is refused by name, and nothing is created.", "0.82.0" },
 
 { "orchestration.best_of_auto_pick", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "false", NULL,
   "Whether a best-of reviewer's pick stands on its own.  Off, the\n"
   "operator confirms it on a decision card.  A call's auto_pick argument\n"
-  "wins over this when the call sets one.", "0.81.0" },
+  "wins over this when the call sets one.  Refused when the only\n"
+  "reviewer left is the delegator: they would be ranking their own\n"
+  "fan-out.", "0.82.0" },
 
 { "orchestration.best_of_deadline_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "0", NULL,
   "How long a best-of group waits for every candidate before the ones\n"
   "still going are cancelled and the ranking begins.  0 waits with no\n"
   "deadline.  A call's deadline_seconds argument wins over this when the\n"
-  "call sets one.", "0.81.0" },
+  "call sets one.", "0.82.0" },
+
+{ "orchestration.best_of_rank_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "600", NULL,
+  "How long a best-of group waits, after every candidate has finished,\n"
+  "for the reviewer to call clawtilla_rank_candidates.  When it passes,\n"
+  "or the consult cannot be sent, the operator's card is posted and the\n"
+  "group goes to awaiting-pick.  Values below 1 are read as 600.",
+  "0.82.0" },
 
 { "orchestration.idle_hours", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "72", NULL,

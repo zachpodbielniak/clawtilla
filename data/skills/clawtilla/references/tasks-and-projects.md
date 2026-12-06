@@ -20,9 +20,9 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 | `stalled` | a limit stopped it (watchdog, room budget, loop guard, progress guard) | yes | no | yes |
 | `cancelled` | somebody cancelled it | yes | no | no |
 | `ranking` | best-of group, attempts finished, reviewer has not answered | no | yes | no |
-| `awaiting_pick` | best-of group waiting on the operator's card | no | yes | no |
+| `awaiting-pick` | best-of group waiting on the operator's card | no | yes | no |
 | `chosen` | best-of attempt the pick kept | yes | no | no |
-| `not_chosen` | best-of attempt the pick passed over (tone info, not pending's neutral) | yes | no | no |
+| `not-chosen` | best-of attempt the pick passed over (tone info, not pending's neutral) | yes | no | no |
 
 - Code asks predicates, never compares states: `clawt_task_state_is_finished()`, `_is_active()` (pending, running), `_is_cancellable()`, `_is_retryable()`. Waiting states (`unassigned`, `blocked`, `review`) are not active: turn timeouts, crash handling and restart reconcile ignore them.
 - Badge colour: `clawt_task_state_tone()` (completed green, failed/cancelled red, stalled amber, running blue, pending grey).
@@ -64,7 +64,7 @@ An assigned operator task is sent as `user` with the task contract. A comment on
 ## Blockers (`after`, since 0.37.0)
 
 - `clawtilla_delegate` `after: "task-a,task-b"`; `clawtilla task create --after A,B`; `clawtilla task link|unlink <task> <blocker>`; agent `clawtilla_task_link` (`task_id`, `after`, `remove`) on a task it delegated that is still `blocked`.
-- Only `completed` releases. A failed/stalled/cancelled blocker keeps holding and the waiter is told once: retry it, cancel the waiter, or unlink. Removing the last blocker releases now. Held deliveries persist in `tasks.db` (`held_deliveries`).
+- Only `completed` releases, and so does a best-of winner in `chosen`. A failed/stalled/cancelled blocker keeps holding and the waiter is told once: retry it, cancel the waiter, or unlink. Removing the last blocker releases now. Held deliveries persist in `tasks.db` (`held_deliveries`).
 - Refused: unknown id, self-link, cycles, a task already handed over or ended, no task store.
 
 ## Review (since 0.38.0)
@@ -74,9 +74,9 @@ An assigned operator task is sent as `user` with the task contract. A comment on
 - Verdicts: agent `clawtilla_task_review` (`task_id`, `accept`, `notes` required when not accepting); operator `clawtilla task review <id> accept` or `clawtilla task review <id> changes "<what>"`. Changes send it back to `pending` and bump `review_round`. After `orchestration.review_rounds` (3; 0 = unlimited) the operator decides. Each verdict renews the tree budget.
 - Set per agent: `clawtilla agent set builder review_by lead`.
 
-## Best-of (since 0.81.0)
+## Best-of (since 0.82.0)
 
-One `clawtilla_delegate` with `candidates: [{agent_id, model?}]` or `n` plus `agent_id` (optional `models` cycled). Not both. `mode: consult` and `after` are refused. The group is the delegator's task; each attempt is a child in its own room (`thread` is forced to `new`) and is not told it is one of N. Checkouts share one pinned base commit. The group stays `running` until every attempt has finished or `deadline_seconds` (else `orchestration.best_of_deadline_seconds`, 0 = none) cancels stragglers. Reviewer is never an attempt's assignee (`review` omitted = the delegator, or the operator when the delegator is an attempt; `none` = card only). `clawtilla_rank_candidates` is the only verdict (also `task.rank` and decision `best-of-<group>`). `auto_pick` (argument or `orchestration.best_of_auto_pick`) lets the reviewer's pick stand; otherwise the card asks. One settle notice to the delegator, attempts folded. `orchestration.best_of_max` (4) caps N. Up front, N × `orchestration.task_budget_usd` is checked against a hard-stop project and refused by name; each candidate's own dollar cap is not shared, the group's spend is the sum. VENTURE links the winning branch only. `clawtilla task candidates <group>`, `clawtilla task pick <group> <id|accept|reject>`, `clawtilla task diff <candidate>`. `task.show` carries `group`. There is no `task.get` and no `clawtilla delegate` CLI.
+One `clawtilla_delegate` with `candidates: [{agent_id, model?}]` or `n` plus `agent_id` (optional `models` cycled). Not both. `mode: consult` and `after` are refused. The group is the delegator's task; each attempt is a child in its own room (`thread` is forced to `new`) and is not told it is one of N. Checkouts share one pinned base commit. The group stays `running` until every attempt has finished or `deadline_seconds` (else `orchestration.best_of_deadline_seconds`, 0 = none) cancels stragglers. Reviewer is never an attempt's assignee. `review` omitted uses the project's `review_by`, else an attempt's `agents.review_by` when that person is not an attempt, else the delegator, or the operator when the delegator is an attempt. `none` is the card only. `auto_pick` is refused before anything exists when that would leave the delegator ranking their own fan-out. `clawtilla_rank_candidates` is the only verdict (also `task.rank` and decision `best-of-<group>`). `auto_pick` (argument or `orchestration.best_of_auto_pick`) lets the reviewer's pick stand; otherwise the card asks, and a pick that is not a completed candidate is refused with the group left where it was. One settle notice to the delegator, attempts folded. If none completed, the group `failed` and the reason names each attempt. `orchestration.best_of_rank_seconds` (600) posts the card and moves the group to `awaiting-pick`; a restart asks again. The card defaults after a day. `orchestration.best_of_max` (4) caps N. Up front, N × `orchestration.task_budget_usd` is checked against a hard-stop project, including one inferred from the checkout repository, and refused by name before any task exists. A candidate's dollars walk up to the group, so the attempts share one cap and `spend_usd` is that sum. `chosen` releases `after:`. The group's checkout records the winner's repository, branch and base, not the path. Retrying an attempt after the group has left `running` is refused. The consult fences brief, result and diff as untrusted data. VENTURE links the winning branch only. `clawtilla task candidates <group>`, `clawtilla task pick <group> <id|accept|reject>`, `clawtilla task diff <candidate>`. `task.show` carries `group`. There is no `task.get` and no `clawtilla delegate` CLI.
 
 ## Checkouts (`repo`, since 0.39.0)
 

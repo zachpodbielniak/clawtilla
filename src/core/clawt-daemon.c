@@ -2195,21 +2195,21 @@ on_task_changed(ClawtTaskManager *manager,
      * by waiting -- and a settle is one-shot, so this cannot repeat:
      * every terminal setter refuses a task that is already finished.
      */
-    /*
-     * The tree renews first: see clawt_daemon_tree_settled() for why the
-     * order is what keeps a delegator's owed follow-up from being
-     * refused.
-     */
-    /* a skill test's run, checked against its expectations */
     if (task != NULL)
         clawt_daemon_best_of_on_changed(self, task);
 
+    /* a skill test's run, checked against its expectations */
     if (task != NULL && clawt_task_is_finished(task))
         clawt_daemon_skill_tests_settled(self, task);
 
     if (task != NULL && clawt_task_is_finished(task)) {
         /* a trigger's run gives its max_pending slot back */
         clawt_daemon_triggers_task_settled(self, task);
+        /*
+         * The tree renews first: see clawt_daemon_tree_settled() for why the
+         * order is what keeps a delegator's owed follow-up from being
+         * refused.
+         */
         clawt_daemon_tree_settled(self, task);
         send_settle_notice(self, task, state);
 
@@ -2217,7 +2217,7 @@ on_task_changed(ClawtTaskManager *manager,
         clawt_daemon_tasks_blocker_settled(self, task);
     }
 
-    if (state != CLAWT_TASK_COMPLETED)
+    if (!clawt_task_state_is_success(state))
         return;
 
     if (task == NULL)
