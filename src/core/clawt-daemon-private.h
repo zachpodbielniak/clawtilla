@@ -91,6 +91,9 @@ struct _ClawtDaemon {
      */
     GPtrArray *save_outcomes;
 
+    /* Tests: how long agent.reset's disk work waits first (VENTURE #244). */
+    guint reset_delay_ms;
+
     /*
      * When this daemon last started, as a Unix time.  task.list and
      * incident.list still carry it (`since`): a daemon whose task store

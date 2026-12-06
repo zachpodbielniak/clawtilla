@@ -347,6 +347,144 @@ settle_agent_change(ClawtDaemon *self, const GError *refused, gpointer data)
         clawt_agent_config_commit_change(config);
 }
 
+/* ── agent.reset's disk work, off the main loop (VENTURE #244) ───── */
+
+typedef struct {
+    ClawtDaemon     *daemon;      /* owned */
+    gchar           *agent_id;
+    gchar           *sessions;
+    gchar           *db_path;
+    gchar           *aside;       /* set by the worker */
+    guint            cleared;     /* set by the worker */
+    gboolean         was_running;
+    guint            delay_ms;    /* tests: a slow disk */
+    ClawtIpcPending *pending;     /* nullable */
+} ResetJob;
+
+static void
+reset_job_free(ResetJob *job)
+{
+    g_object_unref(job->daemon);
+    g_free(job->agent_id);
+    g_free(job->sessions);
+    g_free(job->db_path);
+    g_free(job->aside);
+    g_free(job);
+}
+
+/*
+ * The sessions moved aside and their rows cleared.  Disk only, and
+ * nothing of the daemon's: run on a worker thread, or in-process waited
+ * for.
+ */
+static void
+reset_files(ResetJob *job)
+{
+    if (job->delay_ms > 0)
+        g_usleep((gulong)job->delay_ms * 1000);
+
+    /*
+     * Moved aside rather than deleted. A reset is what you reach for
+     * when something is wedged, which is exactly when you might want
+     * to look at what it was doing.
+     */
+    if (g_file_test(job->sessions, G_FILE_TEST_IS_DIR)) {
+        job->aside = g_strdup_printf("%s.reset-%" G_GINT64_FORMAT,
+                                     job->sessions,
+                                     g_get_real_time() / G_USEC_PER_SEC);
+
+        if (g_rename(job->sessions, job->aside) != 0)
+            g_clear_pointer(&job->aside, g_free);
+    }
+
+    /*
+     * And the database rows, because libreclaw restores a session from
+     * either place -- clearing only the files leaves the agent resuming
+     * the same CLI session from sqlite and looking like the reset did
+     * nothing.  Through libreclaw's own API rather than by opening its
+     * schema: the agent is stopped, so this is the code it would run.
+     * The path is clawt_usage_database_path(), where libreclaw's sqlite
+     * backend puts it.
+     *
+     * Where the database is now (VENTURE #215).  The rename above has
+     * just taken it into the aside directory, so asking at db_path found
+     * no file and reported 0 cleared every time.  The rows are cleared,
+     * and counted, where they went; the agent's next database is a new
+     * one anyway.
+     */
+    {
+        g_autoptr(GError) db_error = NULL;
+        g_autofree gchar *base = g_path_get_basename(job->db_path);
+        g_autofree gchar *moved_db = job->aside != NULL
+            ? g_build_filename(job->aside, base, NULL) : NULL;
+
+        job->cleared = clawt_session_clear_rows(
+            moved_db != NULL ? moved_db : job->db_path, &db_error);
+
+        if (db_error != NULL)
+            g_message("agent %s: could not clear its session rows: %s",
+                      job->agent_id, db_error->message);
+    }
+}
+
+/* Back on the main thread: the agent as it was, and the answer. */
+static JsonNode *
+reset_answer(ResetJob *job, JsonNode *request)
+{
+    ClawtDaemon *self = job->daemon;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
+
+    /*
+     * The database that comes back is a new one, numbering its rows from
+     * 1 again.  A watermark from the old one would suppress every row in
+     * it, so the agent would appear to spend nothing ever again.
+     */
+    if (self->usage != NULL)
+        clawt_usage_forget(self->usage, job->agent_id);
+
+    if (job->was_running &&
+        !clawt_daemon_start_agent(self, job->agent_id, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "sessions_cleared");
+    json_builder_add_int_value(builder, job->cleared);
+    json_builder_set_member_name(builder, "moved");
+    json_builder_add_string_value(builder,
+                                  job->aside != NULL ? job->aside : "");
+    json_builder_set_member_name(builder, "restarted");
+    json_builder_add_boolean_value(builder, job->was_running);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+reset_thread(GTask *task, gpointer source, gpointer data,
+             GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    reset_files(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_reset_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ResetJob *job = data;
+    JsonNode *answer;
+
+    (void)source;
+    (void)result;
+
+    answer = reset_answer(job, clawt_ipc_pending_get_request(job->pending));
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending), answer);
+    reset_job_free(job);
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -955,11 +1093,7 @@ clawt_daemon_handle_agent(
                             ? clawt_agent_manager_get(self->agents, agent_id)
                             : NULL;
         g_autofree gchar *state_dir = NULL;
-        g_autofree gchar *sessions = NULL;
-        g_autofree gchar *aside = NULL;
-        g_autofree gchar *db_path = NULL;
         gboolean was_running;
-        guint cleared = 0;
 
         if (agent == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -977,87 +1111,50 @@ clawt_daemon_handle_agent(
             clawt_daemon_stop_agent(self, agent_id, FALSE);
 
         state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-        sessions = g_build_filename(state_dir, "sessions", NULL);
-        db_path = clawt_usage_database_path(state_dir);
 
         /*
-         * Moved aside rather than deleted. A reset is what you reach for
-         * when something is wedged, which is exactly when you might want
-         * to look at what it was doing.
-         */
-        if (g_file_test(sessions, G_FILE_TEST_IS_DIR)) {
-            aside = g_strdup_printf("%s.reset-%" G_GINT64_FORMAT, sessions,
-                                    g_get_real_time() / G_USEC_PER_SEC);
-
-            if (g_rename(sessions, aside) != 0)
-                g_clear_pointer(&aside, g_free);
-        }
-
-        /*
-         * And the database rows, because libreclaw restores a session
-         * from either place -- clearing only the files leaves the agent
-         * resuming the same CLI session from sqlite and looking like the
-         * reset did nothing.
-         *
-         * Through libreclaw's own API rather than by opening its schema:
-         * the daemon links liblc, and the agent is stopped, so this is
-         * the same code the agent itself would run.
-         *
-         * The path comes from clawt_usage_database_path() because this
-         * block spelled it itself for a long time, as
-         * `<state_dir>/libreclaw.db` -- which is not where libreclaw
-         * puts it.  Its sqlite backend builds the name from
-         * `session.persist_dir` and never reads `database.path`, so the
-         * file tested for here has never existed on any machine: the
-         * branch was skipped every time and `sessions_cleared` was
-         * always 0.  Reset appeared to work only because moving the
-         * sessions directory aside takes the database with it, which is
-         * luck rather than the two-places-to-clear this was written for.
-         */
-        /*
-         * Where the database is now (VENTURE #215).  The rename above has
-         * just taken it into the aside directory, so asking at db_path
-         * found no file and reported 0 cleared every time -- 93 session
-         * rows sat in one moved-aside database while the reset said it
-         * had done nothing.  The rows are cleared, and counted, where
-         * they went; the agent's next database is a new one anyway.
+         * The rename and the row clearing are disk work: done on a worker
+         * thread (VENTURE #244) while the request is deferred, and the
+         * agent started again, and the request answered, once they are.
+         * An in-process request has nobody to answer later and waits.
          */
         {
-            g_autoptr(GError) db_error = NULL;
-            g_autofree gchar *base = g_path_get_basename(db_path);
-            g_autofree gchar *moved_db = aside != NULL
-                ? g_build_filename(aside, base, NULL) : NULL;
+            ResetJob *job = g_new0(ResetJob, 1);
+            g_autoptr(GTask) task = NULL;
 
-            cleared = clawt_session_clear_rows(
-                moved_db != NULL ? moved_db : db_path, &db_error);
+            job->daemon = g_object_ref(self);
+            job->agent_id = g_strdup(agent_id);
+            job->sessions = g_build_filename(state_dir, "sessions", NULL);
+            job->db_path = clawt_usage_database_path(state_dir);
+            job->was_running = was_running;
+            job->delay_ms = self->reset_delay_ms;
 
-            if (db_error != NULL)
-                g_warning("agent %s: could not clear its session rows: %s",
-                          agent_id, db_error->message);
+            if (self->ipc_server != NULL &&
+                clawt_ipc_server_can_defer(self->ipc_server))
+                job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                                      request);
+
+            if (job->pending == NULL) {
+                JsonNode *answer;
+
+                reset_files(job);
+                answer = reset_answer(job, request);
+                reset_job_free(job);
+                return answer;
+            }
+
+            if (self->main_context != NULL)
+                g_main_context_push_thread_default(self->main_context);
+
+            task = g_task_new(NULL, NULL, on_reset_done, job);
+
+            if (self->main_context != NULL)
+                g_main_context_pop_thread_default(self->main_context);
+
+            g_task_set_task_data(task, job, NULL);
+            g_task_run_in_thread(task, reset_thread);
+            return NULL;
         }
-
-        /*
-         * The database that comes back is a new one, numbering its rows
-         * from 1 again.  A watermark from the old one would suppress
-         * every row in it, so the agent would appear to spend nothing
-         * ever again.
-         */
-        if (self->usage != NULL)
-            clawt_usage_forget(self->usage, agent_id);
-
-        if (was_running && !clawt_daemon_start_agent(self, agent_id, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "sessions_cleared");
-        json_builder_add_int_value(builder, cleared);
-        json_builder_set_member_name(builder, "moved");
-        json_builder_add_string_value(builder, aside != NULL ? aside : "");
-        json_builder_set_member_name(builder, "restarted");
-        json_builder_add_boolean_value(builder, was_running);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
 
     if (g_strcmp0(kind, "agent.discover") == 0) {

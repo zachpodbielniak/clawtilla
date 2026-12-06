@@ -15338,6 +15338,85 @@ test_a_save_does_not_hold_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #244: agent.reset moves the sessions aside and clears their
+ * rows on a worker thread.  With that taking 400 ms, a reset over the
+ * socket is answered after it, with the aside directory named, while a
+ * 50 ms timer fires throughout and another request is answered at once.
+ */
+static void
+test_a_reset_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *sessions = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(ClawtClient) other = NULL;
+    SaveProbe reset = { 0 };
+    SaveProbe listed = { 0 };
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+    gint64 listed_at = 0;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    fixture.daemon->reset_delay_ms = 400;
+
+    state_dir = clawt_config_agent_state_dir(
+        clawt_daemon_get_config(fixture.daemon), "chief");
+    sessions = g_build_filename(state_dir, "sessions", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    other = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+    g_assert_true(clawt_client_connect(other, NULL));
+
+    started = g_get_monotonic_time();
+    clawt_client_request_async(client, "agent.reset",
+        clawt_ipc_payload_new("agent", "chief", NULL), NULL, on_save_probe,
+        &reset);
+    clawt_client_request_async(other, "agent.list", NULL, NULL,
+                               on_save_probe, &listed);
+
+    while (!reset.done) {
+        g_main_context_iteration(fixture.context, TRUE);
+
+        if (listed.done && listed_at == 0)
+            listed_at = g_get_monotonic_time();
+    }
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+
+    g_assert_no_error(reset.error);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+
+    /* The other client was answered while the reset was still going. */
+    g_assert_true(listed.done);
+    g_assert_cmpint(listed_at - started, <, 300 * G_TIME_SPAN_MILLISECOND);
+
+    g_assert_true(g_str_has_prefix(json_object_get_string_member(
+        json_node_get_object(reset.reply), "moved"), sessions));
+    g_assert_false(g_file_test(sessions, G_FILE_TEST_IS_DIR));
+
+    json_node_unref(reset.reply);
+    if (listed.reply != NULL)
+        json_node_unref(listed.reply);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -15543,6 +15622,8 @@ main(int argc, char *argv[])
                     test_a_set_over_a_hand_edit_is_refused);
     g_test_add_func("/daemon/a-save-does-not-hold-the-loop",
                     test_a_save_does_not_hold_the_loop);
+    g_test_add_func("/daemon/a-reset-does-not-hold-the-loop",
+                    test_a_reset_does_not_hold_the_loop);
     g_test_add_func("/daemon/agent-set/good-set-on-a-broken-agent",
                     test_a_good_set_survives_an_agent_that_already_fails_to_render);
     g_test_add_func("/daemon/agent-set/replaced-value-reported-once",
