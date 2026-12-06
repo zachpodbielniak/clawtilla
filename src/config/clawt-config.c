@@ -4862,12 +4862,6 @@ clawt_config_save(ClawtConfig *self, GError **error)
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
 
-    if (self->path == NULL) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
-                            "this configuration was not loaded from a file");
-        return FALSE;
-    }
-
     text = clawt_config_to_string(self);
     if (text == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
@@ -4875,9 +4869,30 @@ clawt_config_save(ClawtConfig *self, GError **error)
         return FALSE;
     }
 
+    if (!clawt_config_save_text(self, text, error))
+        return FALSE;
+
+    if (save_observer != NULL)
+        save_observer(self, text, save_observer_data);
+
+    return TRUE;
+}
+
+gboolean
+clawt_config_save_text(ClawtConfig *self, const gchar *text, GError **error)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(text != NULL, FALSE);
+
+    if (self->path == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
+                            "this configuration was not loaded from a file");
+        return FALSE;
+    }
+
     /*
      * Not over somebody's hand edit (VENTURE #228).  The daemon writes
-     * its in-memory tree back whole, and a change made to the file since
+     * the whole file, and a change made to the file since
      * it was read -- a federation: block added in an editor, a mount
      * taken out -- would be lost without a word, with the revision
      * history recording the daemon's copy as if it were meant.  So the
@@ -4900,9 +4915,6 @@ clawt_config_save(ClawtConfig *self, GError **error)
     g_free(self->file_hash);
     self->file_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text,
                                                     -1);
-
-    if (save_observer != NULL)
-        save_observer(self, text, save_observer_data);
 
     return TRUE;
 }

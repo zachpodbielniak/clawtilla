@@ -89,7 +89,7 @@ ClawtConfig *clawt_config_load_from_string(const gchar  *yaml,
  *
  * Whether the file still holds what it held when @self last read or
  * wrote it, compared by content (VENTURE #228).  clawt_config_save()
- * asks first and refuses with %CLAWT_ERROR_CONFIG_CONFLICT when not; a
+ * and clawt_config_save_text() ask first and refuses with %CLAWT_ERROR_CONFIG_CONFLICT when not; a
  * caller about to change @self in memory may ask too, so a refused save
  * leaves nothing changed.
  *
@@ -114,6 +114,26 @@ gboolean clawt_config_file_unchanged(ClawtConfig *self, GError **error);
  */
 gboolean clawt_config_save(ClawtConfig  *self,
                            GError      **error);
+
+/**
+ * clawt_config_save_text:
+ * @self: a #ClawtConfig
+ * @text: the YAML to write
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Writes @text over the file @self was loaded from, as
+ * clawt_config_save() writes its own rendering: refused with
+ * %CLAWT_ERROR_CONFIG_CONFLICT while the file holds an edit @self has
+ * not read (clawt_config_file_unchanged()), and otherwise written
+ * atomically with mode 0600, keeping one ".bak".  @self's settings are
+ * not changed and the save observer is not told: a caller writing a
+ * configuration other than @self's reloads it to take it up.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_config_save_text(ClawtConfig  *self,
+                                const gchar  *text,
+                                GError      **error);
 
 /**
  * clawt_config_to_string:

@@ -3390,6 +3390,78 @@ test_fleet_pack_round_trip(void)
 	clawt_test_remove_tree(pack_root);
 }
 
+/*
+ * An import over a hand edit not yet reloaded is refused and leaves the
+ * file as edited; after a reload it goes in and keeps the edit.
+ */
+static void
+test_fleet_import_keeps_an_unloaded_edit(void)
+{
+	DaemonFixture from = { 0 };
+	DaemonFixture into = { 0 };
+	g_autofree gchar *pack_root = NULL;
+	g_autofree gchar *pack = NULL;
+	g_autofree gchar *loaded = NULL;
+	g_autofree gchar *edited = NULL;
+	g_autofree gchar *after = NULL;
+
+	fleet_start(&from,
+		"agents:\n"
+		"  - id: scout\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n");
+	pack_root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	pack = g_build_filename(pack_root, "pack", NULL);
+	{
+		g_autoptr(JsonNode) exported = ask(&from, "fleet.export",
+			clawt_ipc_payload_new("dir", pack, NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(exported));
+	}
+	daemon_teardown(&from);
+
+	fleet_start(&into, "projects:\n  - id: site\n    goal: as loaded\n");
+
+	g_assert_true(g_file_get_contents(into.config, &loaded, NULL, NULL));
+	{
+		gchar *at = strstr(loaded, "as loaded");
+		g_autoptr(GString) text = g_string_new(loaded);
+
+		g_assert_nonnull(at);
+		g_string_erase(text, at - loaded, strlen("as loaded"));
+		g_string_insert(text, at - loaded, "edited by hand");
+		edited = g_string_free(g_steal_pointer(&text), FALSE);
+	}
+	g_assert_true(g_file_set_contents(into.config, edited, -1, NULL));
+
+	{
+		g_autoptr(JsonNode) refused = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", pack, NULL));
+
+		g_assert_true(clawt_ipc_frame_is_error(refused));
+		g_assert_nonnull(strstr(json_object_get_string_member(
+			json_node_get_object(refused), "error"), "changed on disk"));
+		g_assert_true(g_file_get_contents(into.config, &after, NULL, NULL));
+		g_assert_cmpstr(after, ==, edited);
+		g_assert_null(clawt_config_get_agent(into.daemon->config, "scout"));
+	}
+
+	g_assert_true(clawt_daemon_reload(into.daemon, NULL));
+	g_clear_pointer(&after, g_free);
+	{
+		g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", pack, NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(taken));
+		g_assert_nonnull(clawt_config_get_agent(into.daemon->config, "scout"));
+		g_assert_true(g_file_get_contents(into.config, &after, NULL, NULL));
+		g_assert_nonnull(strstr(after, "edited by hand"));
+	}
+
+	daemon_teardown(&into);
+	clawt_test_remove_tree(pack_root);
+}
+
 /* ── Each team's SELinux level ───────────────────────────────────── */
 
 /*
@@ -3637,6 +3709,8 @@ main(
 	                test_skill_history_and_tests);
 	g_test_add_func("/task-store/fleet/round-trip",
 	                test_fleet_pack_round_trip);
+	g_test_add_func("/task-store/fleet/import-keeps-unloaded-edit",
+	                test_fleet_import_keeps_an_unloaded_edit);
 
 	return g_test_run();
 }

@@ -129,6 +129,9 @@ clawt_daemon_handle_fleet(
 		g_autofree gchar *text = NULL;
 		guint i;
 
+		if (!clawt_config_file_unchanged(self->config, &error))
+			return clawt_ipc_error_new(request, error->code, error->message);
+
 		text = clawt_fleet_pack_merge(self->config, dir, resolutions,
 		    clawt_ipc_payload_boolean(payload, "allow_dangerous", FALSE),
 		    &taken, &error);
@@ -159,8 +162,7 @@ clawt_daemon_handle_fleet(
 		 * agents arrived with autostart off.
 		 */
 		self->revision_author = "import";
-		if (!clawt_write_file_atomic(self->config_path, text, -1, 0600, TRUE,
-		                             &error) ||
+		if (!clawt_config_save_text(self->config, text, &error) ||
 		    !clawt_daemon_reload(self, &error)) {
 			self->revision_author = NULL;
 			return clawt_ipc_error_new(request, error->code, error->message);
