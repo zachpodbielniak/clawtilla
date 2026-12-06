@@ -312,6 +312,29 @@ gboolean clawt_check_socket_path(const gchar *path, GError **error);
 GStrv clawt_build_child_environment(GHashTable *extra);
 
 /**
+ * clawt_set_own_bindir:
+ * @bindir: (nullable): the directory clawtilla's programs are in, or
+ *   %NULL to forget it
+ *
+ * Tells clawt_build_child_environment() where this installation's
+ * programs are (VENTURE #220).  From then on every child's PATH starts
+ * with @bindir -- unless it is already on it -- and, when @bindir holds an
+ * executable `clawtilla`, CLAWTILLA_BIN names it.  Set once, at daemon
+ * start, from the daemon's own executable: a routine or a condition that
+ * runs `clawtilla ...` then finds the CLI however the daemon was
+ * started, a systemd user unit with PREFIX=~/.local included.  The
+ * existence check happens here, once, not per child.
+ */
+void clawt_set_own_bindir(const gchar *bindir);
+
+/**
+ * clawt_get_own_bindir:
+ *
+ * Returns: (nullable): what clawt_set_own_bindir() was given
+ */
+const gchar *clawt_get_own_bindir(void);
+
+/**
  * clawt_timeout_add_seconds:
  * @interval: seconds between calls
  * @function: (scope notified): what to call

@@ -344,6 +344,24 @@ main(int argc, char *argv[])
      */
     install_log_writer(opt_config_path);
 
+    /*
+     * This installation's bin directory, read once before the loop runs
+     * (VENTURE #220): the daemon's own executable's directory, else the
+     * one the build installs to.  Children get it on their PATH, and
+     * CLAWTILLA_BIN names its clawtilla.
+     */
+    {
+        g_autofree gchar *self_exe = g_file_read_link("/proc/self/exe", NULL);
+        g_autofree gchar *bindir = self_exe != NULL
+            ? g_path_get_dirname(self_exe) : NULL;
+
+#ifdef CLAWT_BINDIR
+        if (bindir == NULL)
+            bindir = g_strdup(CLAWT_BINDIR);
+#endif
+        clawt_set_own_bindir(bindir);
+    }
+
     daemon = clawt_daemon_new(opt_config_path, NULL);
 
     /*

@@ -432,6 +432,54 @@ clawt_timeout_add_seconds_full(guint          interval,
     return source;
 }
 
+/* This installation's bin directory, and its clawtilla (VENTURE #220). */
+static gchar *own_bindir = NULL;
+static gchar *own_cli = NULL;
+
+void
+clawt_set_own_bindir(const gchar *bindir)
+{
+    g_autofree gchar *cli = NULL;
+
+    g_clear_pointer(&own_bindir, g_free);
+    g_clear_pointer(&own_cli, g_free);
+
+    if (bindir == NULL || *bindir == '\0')
+        return;
+
+    own_bindir = g_strdup(bindir);
+    cli = g_build_filename(bindir, "clawtilla", NULL);
+    if (g_file_test(cli, G_FILE_TEST_IS_EXECUTABLE) &&
+        !g_file_test(cli, G_FILE_TEST_IS_DIR))
+        own_cli = g_steal_pointer(&cli);
+}
+
+const gchar *
+clawt_get_own_bindir(void)
+{
+    return own_bindir;
+}
+
+/* @path with own_bindir first, unless one of its entries already is it. */
+static gchar *
+path_with_own_bindir(const gchar *path)
+{
+    g_auto(GStrv) parts = NULL;
+    guint i;
+
+    if (own_bindir == NULL)
+        return g_strdup(path);
+    if (path == NULL || *path == '\0')
+        return g_strdup(own_bindir);
+
+    parts = g_strsplit(path, ":", -1);
+    for (i = 0; parts[i] != NULL; i++)
+        if (g_strcmp0(parts[i], own_bindir) == 0)
+            return g_strdup(path);
+
+    return g_strconcat(own_bindir, ":", path, NULL);
+}
+
 GStrv
 clawt_build_child_environment(GHashTable *extra)
 {
@@ -440,6 +488,7 @@ clawt_build_child_environment(GHashTable *extra)
 
     for (i = 0; passthrough_env[i] != NULL; i++) {
         const gchar *value = g_getenv(passthrough_env[i]);
+        g_autofree gchar *with_bindir = NULL;
 
         /*
          * A name in @extra replaces the allowlisted one rather than
@@ -450,6 +499,17 @@ clawt_build_child_environment(GHashTable *extra)
          */
         if (extra != NULL && g_hash_table_contains(extra, passthrough_env[i]))
             continue;
+
+        /*
+         * The daemon's own bin directory first (VENTURE #220): a child
+         * told to run `clawtilla` finds this installation's, however
+         * the daemon's own PATH was set.
+         */
+        if (g_strcmp0(passthrough_env[i], "PATH") == 0 &&
+            own_bindir != NULL) {
+            with_bindir = path_with_own_bindir(value);
+            value = with_bindir;
+        }
 
         if (value != NULL)
             g_ptr_array_add(out, g_strdup_printf("%s=%s",
@@ -463,10 +523,24 @@ clawt_build_child_environment(GHashTable *extra)
 
         g_hash_table_iter_init(&iter, extra);
 
-        while (g_hash_table_iter_next(&iter, &key, &value))
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            /* An agent's own PATH gets the directory as well. */
+            if (g_strcmp0((const gchar *)key, "PATH") == 0 &&
+                own_bindir != NULL) {
+                g_autofree gchar *with_bindir =
+                    path_with_own_bindir((const gchar *)value);
+
+                g_ptr_array_add(out, g_strdup_printf("PATH=%s", with_bindir));
+                continue;
+            }
             g_ptr_array_add(out, g_strdup_printf("%s=%s", (const gchar *)key,
                                                  (const gchar *)value));
+        }
     }
+
+    if (own_cli != NULL &&
+        (extra == NULL || !g_hash_table_contains(extra, "CLAWTILLA_BIN")))
+        g_ptr_array_add(out, g_strdup_printf("CLAWTILLA_BIN=%s", own_cli));
 
     g_ptr_array_add(out, NULL);
 
