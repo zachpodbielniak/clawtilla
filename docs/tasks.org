@@ -96,7 +96,7 @@ Now each pending or running task assigned to the agent:
 
 A task whose agent is still stopped after =orchestration.stopped_assignee_hours= (24 by default; 0 waits for ever) fails then, with a reason naming the key, and the delegator gets the usual failed settle notice.  The periodic sweep checks once a minute; a task this daemon inherited across a restart is timed from the first sweep that sees its agent stopped.
 
-Removing an agent fails its tasks at once ("the agent handling this was removed"), as does reaping a helper agent, and tearing down a skill test's scratch agent or a rehearsal's copies: =clawt_daemon_stop_agent_for_good()=.  A session change (=clawtilla_new_session=) still does not stop the agent at all.
+Removing an agent fails its tasks at once ("the agent handling this was removed"), as does reaping a helper agent, and tearing down a skill test's scratch agent or a rehearsal's copies: =clawt_daemon_stop_agent_for_good()=.  A fresh session (=agents.session.fresh_on_task=) still does not stop the agent at all.
 
 Tested by =/daemon/a-stop-requeues-its-tasks=, =/daemon/a-removed-agent-fails-its-tasks= and =/daemon/a-long-stop-fails-its-tasks-after-the-limit=.
 
