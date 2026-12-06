@@ -164,7 +164,7 @@ test_cap_and_archive_due_and_forked_from(void)
 
 	builder = json_builder_new();
 	clawt_session_add_object(builder, first, 3);
-	root = json_node_ref(json_builder_get_root(builder));
+	root = json_builder_get_root(builder);
 	object = json_node_get_object(root);
 
 	{
@@ -213,6 +213,7 @@ test_turns_and_lineage(void)
 	g_autoptr(ClawtSessionRow) row = NULL;
 	g_autoptr(ClawtSessionTurn) turn = NULL;
 	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonNode) built = NULL;
 	JsonNode *lineage;
 
 	dir = g_dir_make_tmp("clawt-sstore-XXXXXX", &error);
@@ -270,9 +271,9 @@ test_turns_and_lineage(void)
 
 	builder = json_builder_new();
 	clawt_session_add_object(builder, row, 0);
-	lineage = json_object_get_member(
-		json_node_get_object(json_builder_get_root(builder)),
-		"forked_from");
+	built = json_builder_get_root(builder);
+	lineage = json_object_get_member(json_node_get_object(built),
+	                                 "forked_from");
 	g_assert_true(JSON_NODE_HOLDS_OBJECT(lineage));
 	g_assert_cmpstr(json_object_get_string_member(
 		json_node_get_object(lineage), "message"), ==, "r1");

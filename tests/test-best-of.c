@@ -1881,6 +1881,7 @@ test_l4_default_settles(void)
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *group_id = NULL;
 	g_autofree gchar *decision_id = NULL;
+	g_autofree gchar *posted = NULL;
 	g_autoptr(ClawtDecision) card = NULL;
 	gboolean is_error = TRUE;
 
@@ -1900,8 +1901,9 @@ test_l4_default_settles(void)
 		clawt_daemon_get_decisions(fixture.daemon), decision_id);
 	g_assert_nonnull(card);
 	clawt_decision_set_reversible_until(card, 1);
-	g_assert_nonnull(clawt_decision_store_post(
-		clawt_daemon_get_decisions(fixture.daemon), card, NULL));
+	posted = clawt_decision_store_post(
+		clawt_daemon_get_decisions(fixture.daemon), card, NULL);
+	g_assert_nonnull(posted);
 	clawt_daemon_policy_tick(fixture.daemon);
 	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
 	                ==, CLAWT_TASK_FAILED);
@@ -2580,6 +2582,7 @@ test_consult_stays_out_of_shared_room(void)
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *group_id = NULL;
 	g_autofree gchar *decision_id = NULL;
+	g_autoptr(ClawtDecision) card = NULL;
 	ClawtRoom *crew;
 	gboolean is_error = TRUE;
 
@@ -2613,8 +2616,9 @@ test_consult_stays_out_of_shared_room(void)
 	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
 	                ==, CLAWT_TASK_AWAITING_PICK);
 	decision_id = g_strconcat("best-of-", group_id, NULL);
-	g_assert_nonnull(clawt_decision_store_get(
-		clawt_daemon_get_decisions(fixture.daemon), decision_id));
+	card = clawt_decision_store_get(
+		clawt_daemon_get_decisions(fixture.daemon), decision_id);
+	g_assert_nonnull(card);
 
 	daemon_teardown(&fixture);
 }
