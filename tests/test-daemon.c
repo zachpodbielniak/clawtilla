@@ -1439,6 +1439,98 @@ test_reload_reports_a_refused_render(void)
 }
 
 /*
+ * VENTURE #228: the daemon does not write over a hand edit.  A
+ * federation: block added to the file after the daemon loaded it makes
+ * the next `agent set` fail -- the file keeps the block, memory keeps the
+ * old value -- until a reload, after which the same set saves and keeps
+ * the block.  Two saves in a row are fine (each records what it wrote),
+ * and a file merely touched, its bytes the same, is not a change.
+ */
+static void
+test_a_set_over_a_hand_edit_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *original = NULL;
+    g_autofree gchar *edited = NULL;
+    g_autofree gchar *saved = NULL;
+    ClawtAgentConfig *chief;
+    struct utimbuf times;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    /* Somebody edits the file by hand. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &original, NULL,
+                                      NULL));
+    edited = g_strconcat(original, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    /* The daemon's next save is refused, and changes nothing. */
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"description\","
+            " \"value\": \"set over the edit\"}");
+
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+        g_assert_nonnull(strstr(json_object_get_string_member(
+                                    json_node_get_object(reply), "error"),
+                                "changed on disk"));
+    }
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_cmpstr(saved, ==, edited);
+    g_clear_pointer(&saved, g_free);
+    chief = clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                   "chief");
+    g_assert_cmpstr(clawt_agent_config_get_string(chief, "description"), !=,
+                    "set over the edit");
+
+    /* After a reload the same set saves, and the edit is kept. */
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"description\","
+            " \"value\": \"set after the reload\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "ping_seconds: 31"));
+    g_assert_nonnull(strstr(saved, "set after the reload"));
+    g_clear_pointer(&saved, g_free);
+
+    /* A second save straight after: what the first wrote is known. */
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"description\","
+            " \"value\": \"and again\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+
+    /* Touched, same bytes: not a change. */
+    times.actime = time(NULL) + 120;
+    times.modtime = times.actime;
+    g_assert_cmpint(g_utime(fixture.config_path, &times), ==, 0);
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"description\","
+            " \"value\": \"after a touch\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "after a touch"));
+    g_assert_nonnull(strstr(saved, "ping_seconds: 31"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A refusal and a write are alternatives, not a pair.
  *
  * `agent set` wrote the value to clawtilla.yaml, re-rendered the fleet,
@@ -15132,6 +15224,8 @@ main(int argc, char *argv[])
                     test_reload_reports_a_refused_render);
     g_test_add_func("/daemon/agent-set/refused-writes-nothing",
                     test_a_refused_set_writes_nothing);
+    g_test_add_func("/daemon/a-set-over-a-hand-edit-is-refused",
+                    test_a_set_over_a_hand_edit_is_refused);
     g_test_add_func("/daemon/agent-set/good-set-on-a-broken-agent",
                     test_a_good_set_survives_an_agent_that_already_fails_to_render);
     g_test_add_func("/daemon/agent-set/replaced-value-reported-once",

@@ -930,6 +930,17 @@ allowed to try again rather than being held indefinitely. Holding it
 down on an unknown reset is worse than one wasted turn, and the notice
 that comes back carries a time.
 
+** "changed on disk since clawtilla loaded it"
+
+A change made through the daemon -- ~agent set~, a team or mount edit, a routine -- is refused with =config-conflict= and that message.  The config file was edited by hand (or by another tool) after the daemon last read it, and writing the daemon's copy back would throw that edit away, so nothing was saved (since 0.83.2, VENTURE #228).
+
+#+begin_src bash
+clawtilla config reload        # the daemon reads your edit
+clawtilla agent set ...        # then make the change again
+#+end_src
+
+If the reload refuses the file, the hand edit is what is wrong: ~clawtilla config validate~ says where.  docs/configuration.org, "A hand edit is never written over", has the detail.
+
 ** The daemon answers nothing and will not stop
 
 #+begin_example

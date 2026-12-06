@@ -83,6 +83,21 @@ ClawtConfig *clawt_config_load_from_string(const gchar  *yaml,
                                            GError      **error);
 
 /**
+ * clawt_config_file_unchanged:
+ * @self: a #ClawtConfig
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether the file still holds what it held when @self last read or
+ * wrote it, compared by content (VENTURE #228).  clawt_config_save()
+ * asks first and refuses with %CLAWT_ERROR_CONFIG_CONFLICT when not; a
+ * caller about to change @self in memory may ask too, so a refused save
+ * leaves nothing changed.
+ *
+ * Returns: %TRUE when the file is as it was, or there is none and was none
+ */
+gboolean clawt_config_file_unchanged(ClawtConfig *self, GError **error);
+
+/**
  * clawt_config_save:
  * @self: a #ClawtConfig
  * @error: (out) (optional): return location for a #GError

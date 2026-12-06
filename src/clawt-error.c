@@ -50,6 +50,7 @@ clawt_error_code_to_string(ClawtError code)
     case CLAWT_ERROR_PLUGIN_LOAD:        return "plugin-load";
     case CLAWT_ERROR_PLUGIN_ABI:         return "plugin-abi";
     case CLAWT_ERROR_AI:                 return "ai";
+    case CLAWT_ERROR_CONFIG_CONFLICT:    return "config-conflict";
     default:                             return "failed";
     }
 }

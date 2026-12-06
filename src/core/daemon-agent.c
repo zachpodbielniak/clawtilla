@@ -2162,11 +2162,20 @@ clawt_daemon_handle_agent(
                                            render_error->message);
             }
 
+            /*
+             * Saved before the change is committed, so a refused save --
+             * the file was edited by hand since it was loaded (VENTURE
+             * #228) -- puts the value back: memory and file agree, and
+             * the operator's reload loses nothing of theirs.
+             */
+            if (!clawt_config_save(self->config, &error)) {
+                clawt_agent_config_rollback_change(config);
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+            }
+
             clawt_agent_config_commit_change(config);
         }
-
-        if (!clawt_config_save(self->config, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
 
         /*
          * The integration broker's connectors are derived from this

@@ -59,6 +59,9 @@ G_BEGIN_DECLS
  * @CLAWT_ERROR_PLUGIN_LOAD: a plugin could not be loaded
  * @CLAWT_ERROR_PLUGIN_ABI: a plugin was built against a different ABI
  * @CLAWT_ERROR_AI: the AI provider failed or returned something unusable
+ * @CLAWT_ERROR_CONFIG_CONFLICT: the config file changed on disk since it
+ *   was loaded, so writing the daemon's copy would lose the change
+ *   (since 0.83.2)
  *
  * Error codes for the %CLAWT_ERROR domain.
  */
@@ -104,7 +107,8 @@ typedef enum {
      * a plugin, a test binary, another build of the library -- reports a
      * different failure than the one that happened.
      */
-    CLAWT_ERROR_MAILBOX_BUSY
+    CLAWT_ERROR_MAILBOX_BUSY,
+    CLAWT_ERROR_CONFIG_CONFLICT
 } ClawtError;
 
 /**

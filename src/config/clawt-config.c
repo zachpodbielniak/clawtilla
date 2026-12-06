@@ -33,6 +33,14 @@ struct _ClawtConfig {
     GPtrArray   *warnings;    /* gchar* */
     YamlNode    *scratch;     /* sequence of scratch agents, never saved */
     YamlNode    *ephemeral;   /* ephemeral agents (0.55.0): the daemon's store, never in the file */
+    /*
+     * What the file held when it was last read or written (VENTURE #228):
+     * a SHA-256 of its bytes, or NULL when there was no file.  A save
+     * compares the file with it first and refuses to overwrite a change
+     * made by hand since.  The hash rather than the mtime, which a touch
+     * moves and a fast edit may not.
+     */
+    gchar       *file_hash;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtConfig, clawt_config, G_TYPE_OBJECT)
@@ -4018,6 +4026,7 @@ clawt_config_finalize(GObject *object)
     ClawtConfig *self = CLAWT_CONFIG(object);
 
     g_clear_pointer(&self->path, g_free);
+    g_clear_pointer(&self->file_hash, g_free);
     g_clear_pointer(&self->root, yaml_node_unref);
     g_clear_pointer(&self->agents, g_ptr_array_unref);
     g_clear_pointer(&self->integrations, g_ptr_array_unref);
@@ -4742,15 +4751,36 @@ clawt_config_load(const gchar *path, GError **error)
         return self;
     }
 
-    parser = yaml_parser_new();
-    yaml_parser_set_capture_comments(parser, TRUE);
+    /*
+     * Read once, and both parsed and hashed from those bytes: a hash of
+     * a second read could describe an edit made between the two.
+     */
+    {
+        g_autofree gchar *contents = NULL;
+        gsize length = 0;
+        ClawtConfig *self;
 
-    if (!yaml_parser_load_from_file(parser, resolved, error)) {
-        g_prefix_error(error, "%s: ", resolved);
-        return NULL;
+        if (!g_file_get_contents(resolved, &contents, &length, error)) {
+            g_prefix_error(error, "%s: ", resolved);
+            return NULL;
+        }
+
+        parser = yaml_parser_new();
+        yaml_parser_set_capture_comments(parser, TRUE);
+
+        if (!yaml_parser_load_from_data(parser, contents, (gssize)length,
+                                        error)) {
+            g_prefix_error(error, "%s: ", resolved);
+            return NULL;
+        }
+
+        self = config_from_parser(parser, resolved, error);
+        if (self != NULL)
+            self->file_hash = g_compute_checksum_for_data(
+                G_CHECKSUM_SHA256, (const guchar *)contents, length);
+
+        return self;
     }
-
-    return config_from_parser(parser, resolved, error);
 }
 
 ClawtConfig *
@@ -4788,6 +4818,44 @@ static ClawtConfigSaveObserver save_observer = NULL;
 static gpointer save_observer_data = NULL;
 
 gboolean
+clawt_config_file_unchanged(ClawtConfig *self, GError **error)
+{
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *now = NULL;
+    g_autoptr(GError) local = NULL;
+    gsize length = 0;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    if (self->path == NULL)
+        return TRUE;
+
+    if (!g_file_get_contents(self->path, &contents, &length, &local)) {
+        /* No file then and none now: nothing to lose. */
+        if (g_error_matches(local, G_FILE_ERROR, G_FILE_ERROR_NOENT) &&
+            self->file_hash == NULL)
+            return TRUE;
+        if (!g_error_matches(local, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            g_propagate_prefixed_error(error, g_steal_pointer(&local),
+                                       "%s could not be read back before "
+                                       "saving: ", self->path);
+            return FALSE;
+        }
+    } else {
+        now = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                          (const guchar *)contents, length);
+        if (g_strcmp0(now, self->file_hash) == 0)
+            return TRUE;
+    }
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
+                "%s changed on disk since clawtilla loaded it, and saving "
+                "would overwrite that change; nothing was saved. Run "
+                "`clawtilla config reload` and try again.", self->path);
+    return FALSE;
+}
+
+gboolean
 clawt_config_save(ClawtConfig *self, GError **error)
 {
     g_autofree gchar *text = NULL;
@@ -4808,12 +4876,30 @@ clawt_config_save(ClawtConfig *self, GError **error)
     }
 
     /*
+     * Not over somebody's hand edit (VENTURE #228).  The daemon writes
+     * its in-memory tree back whole, and a change made to the file since
+     * it was read -- a federation: block added in an editor, a mount
+     * taken out -- would be lost without a word, with the revision
+     * history recording the daemon's copy as if it were meant.  So the
+     * file is read back and compared with what it held when the daemon
+     * last read or wrote it; a change refuses the save until the
+     * operator reloads.  Same bytes with a new mtime is not a change.
+     */
+    if (!clawt_config_file_unchanged(self, error))
+        return FALSE;
+
+    /*
      * 0600, because credentials-by-reference still name files and
      * environment variables that say a good deal about the setup, and a
      * config nobody else can read costs nothing.
      */
     if (!clawt_write_file_atomic(self->path, text, -1, 0600, TRUE, error))
         return FALSE;
+
+    /* What the file holds now is what this daemon wrote. */
+    g_free(self->file_hash);
+    self->file_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text,
+                                                    -1);
 
     if (save_observer != NULL)
         save_observer(self, text, save_observer_data);
