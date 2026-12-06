@@ -126,6 +126,15 @@ struct _ClawtDaemon {
     GHashTable         *project_spend;
     /* "<project>:<YYYY-MM>" for each budget warning already given */
     GHashTable         *project_warned;
+    /*
+     * Best-of budget holds.  In memory only: a restart starts at zero,
+     * so a crash can admit another wave until the ledgers catch up.
+     * best_of_budget_holds owns the hold (token -> hold).  by_group does
+     * not: it is group id -> the same hold, dropped when the group is.
+     */
+    GHashTable         *best_of_budget_holds;
+    GHashTable         *best_of_budget_by_group;
+    guint64             best_of_hold_seq;
     ClawtMailboxRouter *router;
     ClawtLoopGuard     *guard;
     ClawtUsage         *usage;
@@ -2157,7 +2166,23 @@ gboolean clawt_daemon_project_would_admit_best_of(ClawtDaemon  *self,
                                                   gboolean      review_given,
                                                   const gchar  *origin,
                                                   gchar       **out_reviewer,
+                                                  gchar       **out_hold,
                                                   GError      **error);
+/* Bind a hold from would_admit to the group it opened.  NULL token
+ * is a no-op.  The caller keeps and frees @token. */
+void clawt_daemon_project_best_of_bind(ClawtDaemon *self,
+                                       const gchar *token,
+                                       const gchar *group_id);
+/* Drop a hold that never became a group.  NULL token is a no-op. */
+void clawt_daemon_project_best_of_drop(ClawtDaemon *self,
+                                       const gchar *token);
+/* Release one candidate's share.  Once per candidate id. */
+void clawt_daemon_project_best_of_release_candidate(ClawtDaemon *self,
+                                                    const gchar *group_id,
+                                                    const gchar *candidate_id);
+/* Release whatever of the group's hold is still outstanding. */
+void clawt_daemon_project_best_of_release_group(ClawtDaemon *self,
+                                                const gchar *group_id);
 
 JsonNode *
 clawt_daemon_handle_team(

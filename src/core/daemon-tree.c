@@ -109,6 +109,16 @@ clawt_daemon_tree_charge(
 	 */
 	task = self->tasks != NULL ? clawt_task_manager_get(self->tasks, task_id) : NULL;
 
+	/*
+	 * The first real charge of a best-of candidate releases that
+	 * candidate's in-memory share, so the ledger and the hold are
+	 * not both counted.  Later charges of the same candidate no-op.
+	 * Ancestors are the walk below; only this task is a candidate.
+	 */
+	if (task != NULL && clawt_task_is_best_of_candidate(task))
+		clawt_daemon_project_best_of_release_candidate(
+			self, clawt_task_get_parent_id(task), task_id);
+
 	for (steps = 0; task != NULL && steps < TREE_WALK_LIMIT; steps++) {
 		const gchar *parent_id = clawt_task_get_parent_id(task);
 

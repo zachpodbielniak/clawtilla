@@ -1324,6 +1324,16 @@ on_group_state(
 		delete_decision(self, group);
 
 	/*
+	 * The in-memory best-of hold is not a ledger row.  A finished
+	 * group no longer has attempts that can be charged against it,
+	 * so whatever share is still reserved comes back now.  Cancel
+	 * included: the cascade emits this before it finishes the attempts.
+	 */
+	if (clawt_task_state_is_finished(state))
+		clawt_daemon_project_best_of_release_group(
+			self, clawt_task_get_id(group));
+
+	/*
 	 * Any finished state except cancel.  complete() and fail() no
 	 * longer reach a group; a deadline, a stall and a ranking that
 	 * closes it still can, and a candidate left running would outlive
@@ -1378,6 +1388,17 @@ clawt_daemon_best_of_on_changed(
 
 	if (group == NULL || !clawt_task_is_best_of_group(group))
 		return;
+
+	/*
+	 * One candidate's share of the in-memory hold, on settle or
+	 * cancel.  The group is often still ranking when the last
+	 * attempt finishes, so this cannot wait for the group to finish.
+	 * A later charge of the same candidate is a no-op.
+	 */
+	if (clawt_task_is_finished(task))
+		clawt_daemon_project_best_of_release_candidate(
+			self, clawt_task_get_parent_id(task),
+			clawt_task_get_id(task));
 
 	if (clawt_task_get_state(group) != CLAWT_TASK_RUNNING)
 		return;

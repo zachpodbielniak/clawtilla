@@ -7749,6 +7749,7 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	g_autofree gchar *reviewer = NULL;
 	g_autofree gchar *group_id = NULL;
 	g_autofree gchar *pinned = NULL;
+	g_autofree gchar *budget_hold = NULL;
 	const gchar *reviewer_note = NULL;
 	gboolean has_n;
 	gboolean has_candidates;
@@ -8017,7 +8018,8 @@ tool_delegate_best_of(ClawtMcpTools *self,
 				self->project_data,
 				argument_string(arguments, "project"),
 				repo, (gint)attempts->len, spec != NULL, agent_id,
-				spec != NULL ? NULL : &from_project, &error))
+				spec != NULL ? NULL : &from_project, &budget_hold,
+				&error))
 			return g_strdup_printf("Not delegated: %s.",
 			                       error->message);
 
@@ -8038,9 +8040,12 @@ tool_delegate_best_of(ClawtMcpTools *self,
 			                                 attempts, &reviewer_note,
 			                                 &error);
 
-			if (error != NULL)
+			if (error != NULL) {
+				clawt_daemon_project_best_of_drop(self->project_data,
+				                                 budget_hold);
 				return g_strdup_printf("Not delegated: %s. Nothing "
 				                       "was delegated.", error->message);
+			}
 		} else if (from_project != NULL) {
 			reviewer = g_steal_pointer(&from_project);
 			reviewer_note = "the project's review_by ranks it";
@@ -8074,10 +8079,12 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	}
 
 	if (auto_pick && reviewer != NULL &&
-		g_strcmp0(reviewer, agent_id) == 0)
+		g_strcmp0(reviewer, agent_id) == 0) {
+		clawt_daemon_project_best_of_drop(self->project_data, budget_hold);
 		return g_strdup("auto_pick would let the delegator rank its "
 		                "own fan-out, and nobody else can. Nothing was "
 		                "delegated.");
+	}
 
 	{
 		ClawtTask *group;
@@ -8087,11 +8094,24 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		group = clawt_task_manager_create(self->tasks, agent_id, agent_id,
 		                                  work, parent, &error);
 
-		if (group == NULL)
+		if (group == NULL) {
+			clawt_daemon_project_best_of_drop(self->project_data,
+			                                 budget_hold);
 			return g_strdup(error->message);
+		}
 
 		group_id = g_strdup(clawt_task_get_id(group));
 		clawt_task_set_best_of(group, TRUE);
+
+		/*
+		 * Before place().  place() checks the ledger only, because
+		 * this hold is already the reservation for the group it is
+		 * about to create.  A place() failure cancels the group,
+		 * and that emit releases the hold.
+		 */
+		if (self->project_data != NULL)
+			clawt_daemon_project_best_of_bind(self->project_data,
+			                                 budget_hold, group_id);
 		clawt_task_set_best_of_count(group, (gint)attempts->len);
 		clawt_task_set_auto_pick(group, auto_pick);
 		clawt_task_set_deadline_seconds(group, deadline);
