@@ -8617,6 +8617,171 @@ test_a_changed_restart_policy_reaches_the_runtime(void)
     fixture_teardown(&fixture);
 }
 
+static gchar *
+child_env_value(GPid pid, const gchar *name)
+{
+    g_autofree gchar *path = g_strdup_printf("/proc/%d/environ", (gint)pid);
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *prefix = g_strconcat(name, "=", NULL);
+    gsize length = 0;
+    gsize at = 0;
+
+    g_assert_true(g_file_get_contents(path, &contents, &length, NULL));
+
+    while (at < length) {
+        const gchar *entry = contents + at;
+
+        if (g_str_has_prefix(entry, prefix))
+            return g_strdup(entry + strlen(prefix));
+
+        at += strlen(entry) + 1;
+    }
+
+    return NULL;
+}
+
+static gchar *
+env_fleet_yaml(const gchar *env_yaml, const gchar *computer_yaml)
+{
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+
+    return g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+        "%s"
+        "    runtime:\n"
+        "      restart: never\n"
+        "    computer:\n"
+        "%s",
+        binary, env_yaml, computer_yaml);
+}
+
+#define NO_COMPUTER "      type: none\n"
+#define HOST_COMPUTER \
+    "      type: host\n"                    \
+    "      host:\n"                         \
+    "        confirm_host_control: true\n"
+
+static ClawtAgent *
+restart_after_env_edit(Fixture *fixture, const gchar *before_env,
+                       const gchar *after_env, const gchar *computer_yaml)
+{
+    g_autofree gchar *before = env_fleet_yaml(before_env, computer_yaml);
+    g_autofree gchar *after = env_fleet_yaml(after_env, computer_yaml);
+    g_autoptr(GError) error = NULL;
+    ClawtAgent *agent;
+
+    fixture_setup(fixture, before);
+    g_assert_true(clawt_daemon_start(fixture->daemon, &error));
+    g_assert_no_error(error);
+
+    g_main_context_push_thread_default(fixture->context);
+    g_assert_true(clawt_daemon_start_agent(fixture->daemon, "worker",
+                                           &error));
+    g_assert_no_error(error);
+
+    fixture_write_config(fixture, after);
+    g_assert_true(clawt_daemon_reload(fixture->daemon, &error));
+    g_assert_no_error(error);
+
+    {
+        g_autoptr(JsonNode) reply = request(fixture, "agent.restart",
+                                            "{\"agent\": \"worker\"}");
+
+        g_assert_nonnull(reply);
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_main_context_pop_thread_default(fixture->context);
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "worker");
+    g_assert_nonnull(agent);
+
+    return agent;
+}
+
+static void
+test_agent_restart_takes_the_reloaded_env(void)
+{
+    Fixture fixture;
+    ClawtAgent *agent;
+    g_autofree gchar *value = NULL;
+    GPid pid;
+
+    agent = restart_after_env_edit(&fixture,
+                                   "      CLAWT_TEST_VALUE: \"first\"\n",
+                                   "      CLAWT_TEST_VALUE: \"second\"\n",
+                                   NO_COMPUTER);
+
+    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
+    g_assert_cmpint(pid, >, 0);
+
+    value = child_env_value(pid, "CLAWT_TEST_VALUE");
+    g_assert_cmpstr(value, ==, "second");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_restart_drops_a_removed_env_key(void)
+{
+    Fixture fixture;
+    ClawtAgent *agent;
+    g_autofree gchar *removed = NULL;
+    g_autofree gchar *id = NULL;
+    GPid pid;
+
+    agent = restart_after_env_edit(&fixture,
+                                   "      CLAWT_TEST_REMOVED: \"there\"\n",
+                                   "", NO_COMPUTER);
+
+    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
+    g_assert_cmpint(pid, >, 0);
+
+    removed = child_env_value(pid, "CLAWT_TEST_REMOVED");
+    g_assert_null(removed);
+
+    id = child_env_value(pid, "CLAWTILLA_AGENT_ID");
+    g_assert_cmpstr(id, ==, "worker");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_restart_gives_the_host_computer_the_reloaded_env(void)
+{
+    Fixture fixture;
+    ClawtAgent *agent;
+    g_autoptr(ClawtExecResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *argv[] = { "env", NULL };
+    const gchar *out;
+
+    agent = restart_after_env_edit(&fixture,
+                                   "      CLAWT_TEST_VALUE: \"first\"\n"
+                                   "      CLAWT_TEST_REMOVED: \"there\"\n",
+                                   "      CLAWT_TEST_VALUE: \"second\"\n",
+                                   HOST_COMPUTER);
+
+    g_assert_nonnull(clawt_agent_get_computer(agent));
+    result = clawt_computer_exec(clawt_agent_get_computer(agent), argv, NULL,
+                                 10, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(result);
+    g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 0);
+
+    out = clawt_exec_result_get_stdout(result);
+    g_assert_nonnull(strstr(out, "CLAWT_TEST_VALUE=second\n"));
+    g_assert_null(strstr(out, "CLAWT_TEST_REMOVED="));
+
+    fixture_teardown(&fixture);
+}
+
 
 
 /*
@@ -15529,6 +15694,12 @@ main(int argc, char *argv[])
                     test_an_agent_that_dies_mid_turn_is_not_left_working);
     g_test_add_func("/daemon/restart-policy-reaches-the-runtime",
                     test_a_changed_restart_policy_reaches_the_runtime);
+    g_test_add_func("/daemon/agent-restart/takes-the-reloaded-env",
+                    test_agent_restart_takes_the_reloaded_env);
+    g_test_add_func("/daemon/agent-restart/drops-a-removed-env-key",
+                    test_agent_restart_drops_a_removed_env_key);
+    g_test_add_func("/daemon/agent-restart/host-computer-takes-the-reloaded-env",
+                    test_agent_restart_gives_the_host_computer_the_reloaded_env);
     g_test_add_func("/daemon/second-start-reaches-the-computer",
                     test_a_second_start_reaches_the_computer);
     g_test_add_func("/daemon/task-change-reaches-the-bus",
