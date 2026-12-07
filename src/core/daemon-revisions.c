@@ -663,16 +663,19 @@ read_revisions(
 			JsonObject *half = json_node_get_object(node);
 			RevisionRead now = { 0 };
 
+			/* Copied: @node, which holds them, is replaced below. */
 			now.op = READ_DIFF_NOW;
 			now.id = read->id;
-			now.subject = (gchar *)json_object_get_string_member(half,
-			                                                     "subject");
-			now.before = (gchar *)json_object_get_string_member(half,
-			                                                    "before");
+			now.subject = g_strdup(json_object_get_string_member(half,
+			                                                     "subject"));
+			now.before = g_strdup(json_object_get_string_member(half,
+			                                                    "before"));
 			now.path = current_path(self,
 			    json_object_get_string_member(half, "kind"), now.subject);
 			g_clear_pointer(&node, json_node_unref);
 			node = run_revision_read(self->revisions, &now, &error);
+			g_free(now.subject);
+			g_free(now.before);
 			g_free(now.path);
 		}
 
