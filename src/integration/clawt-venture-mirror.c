@@ -2460,9 +2460,8 @@ drain(ClawtVentureMirror *self)
      * meanwhile, so a tick or a kick in between does not read it twice.
      */
     self->busy = TRUE;
-    clawt_task_store_outbox_due_async(self->store, now_seconds(),
-                                      CLAWT_VENTURE_MIRROR_BATCH, NULL,
-                                      on_due, g_object_ref(self));
+    clawt_task_store_outbox_due_async(self->store, CLAWT_VENTURE_MIRROR_BATCH,
+                                      NULL, on_due, g_object_ref(self));
 }
 
 static gboolean

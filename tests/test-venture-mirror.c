@@ -592,6 +592,27 @@ test_account_learned_once(Fixture *fixture, gconstpointer data)
 
 
 /*
+ * A task saved just before the mirror reads its outbox is in that read.
+ *
+ * The save is stamped due when it runs on the store's thread, which is
+ * after it was queued; a delay that pushes it past a second boundary
+ * makes the race certain rather than one run in fifty.
+ */
+static void
+test_a_row_saved_before_the_read_is_due(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = NULL;
+
+    (void)data;
+    clawt_task_store_set_delay_for_testing(fixture->store, 1100);
+    task = save_task(fixture, "lead", "scout", CLAWT_TASK_PENDING);
+    drain(fixture);
+    clawt_task_store_set_delay_for_testing(fixture->store, 0);
+
+    g_assert_nonnull(find_sent(fixture, "POST", "/api/v1/ticket"));
+}
+
+/*
  * The delegator files the ticket as its own account, assigned to the
  * assignee's VENTURE username; the assignee's account then writes only
  * what changed.
@@ -3200,6 +3221,8 @@ main(int argc, char *argv[])
 
     ADD("files-then-updates-as-each-agent",
         test_files_then_updates_as_each_agent);
+    ADD("a-row-saved-before-the-read-is-due",
+        test_a_row_saved_before_the_read_is_due);
     ADD("unmatched-is-skipped", test_unmatched_is_skipped);
     ADD("no-account-sends-nothing", test_no_account_sends_nothing);
     ADD("refused-token-is-dead-until-retried",
