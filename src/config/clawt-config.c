@@ -61,6 +61,12 @@ struct _ClawtConfig {
      * back on the main loop.  Main thread; NULL until a save lands.
      */
     gchar        *saved_text;
+
+    /* A new text queued to replace the file (VENTURE #252). */
+    gboolean      replacing;
+
+    /* Main thread, while the save observer runs: the save's note. */
+    const gchar  *saving_note;
 };
 
 struct _ClawtConfigSave {
@@ -81,6 +87,14 @@ struct _ClawtConfigSave {
      */
     gchar        *actor;
     gchar        *via;
+
+    /*
+     * A whole new text replacing the file (VENTURE #252): an import or a
+     * restore.  Written over a hand edit, as those always were, and
+     * kept in the history with @note.
+     */
+    gboolean      force;
+    gchar        *note;
 };
 
 typedef struct {
@@ -4933,6 +4947,7 @@ clawt_config_save_unref(ClawtConfigSave *save)
     g_free(save->hash);
     g_free(save->actor);
     g_free(save->via);
+    g_free(save->note);
     g_clear_error(&save->error);
     g_ptr_array_unref(save->waiters);
     g_free(save);
@@ -4973,7 +4988,7 @@ save_worker(gpointer data, gpointer user_data)
         same = g_strcmp0(now, self->known_hash) == 0;
     }
 
-    if (error == NULL && !same)
+    if (error == NULL && !same && !save->force)
         g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
                     "%s changed on disk since clawtilla loaded it, and "
                     "saving would overwrite that change; nothing was saved. "
@@ -5035,7 +5050,9 @@ clawt_config_save_apply(ClawtConfigSave *save)
         if (save_observer != NULL) {
             if (save->actor != NULL)
                 clawt_change_actor_push(save->actor, save->via);
+            save->config->saving_note = save->note;
             save_observer(save->config, save->text, save_observer_data);
+            save->config->saving_note = NULL;
             if (save->actor != NULL)
                 clawt_change_actor_pop();
         }
@@ -5054,9 +5071,12 @@ clawt_config_save_apply(ClawtConfigSave *save)
 }
 
 static gboolean
-save_queue(ClawtConfig *self, gchar *text)
+save_queue(ClawtConfig *self, gchar *text, gboolean force, const gchar *note)
 {
     ClawtConfigSave *save = g_new0(ClawtConfigSave, 1);
+
+    save->force = force;
+    save->note = g_strdup(note);
 
     save->ref = 1;
     save->config = g_object_ref(self);
@@ -5247,6 +5267,18 @@ clawt_config_save(ClawtConfig *self, GError **error)
         return FALSE;
     }
 
+    /*
+     * A new text is on its way to the file (an import, a restore), and
+     * this copy is about to be replaced by it: written now, it would land
+     * after and put the old configuration back.
+     */
+    if (self->replacing) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
+                            "the configuration is being replaced by an "
+                            "import or a restore; try again once it has been");
+        return FALSE;
+    }
+
     text = clawt_config_to_string(self);
     if (text == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
@@ -5256,7 +5288,7 @@ clawt_config_save(ClawtConfig *self, GError **error)
 
     /* On the config's own thread, once the daemon asked for that. */
     if (self->writer != NULL)
-        return save_queue(self, g_steal_pointer(&text));
+        return save_queue(self, g_steal_pointer(&text), FALSE, NULL);
 
     /*
      * Not over somebody's hand edit (VENTURE #228).  The daemon writes
@@ -5298,6 +5330,65 @@ clawt_config_set_save_observer(ClawtConfigSaveObserver func,
 {
     save_observer = func;
     save_observer_data = user_data;
+}
+
+gboolean
+clawt_config_save_text(ClawtConfig  *self,
+                       const gchar  *text,
+                       const gchar  *note,
+                       GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(text != NULL, FALSE);
+
+    if (self->path == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
+                            "this configuration was not loaded from a file");
+        return FALSE;
+    }
+
+    if (self->replacing) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
+                            "the configuration is already being replaced; "
+                            "try again once it has been");
+        return FALSE;
+    }
+
+    /*
+     * On the writer, behind every save already queued, and captured like
+     * any other; from here on this copy refuses saves of its own.
+     */
+    if (self->writer != NULL) {
+        save_queue(self, g_strdup(text), TRUE, note);
+        self->replacing = TRUE;
+        return TRUE;
+    }
+
+    if (!clawt_write_file_atomic(self->path, text, -1, 0600, TRUE, error))
+        return FALSE;
+
+    self->replacing = TRUE;
+    g_free(self->file_hash);
+    self->file_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text,
+                                                    -1);
+    g_free(self->saved_text);
+    self->saved_text = g_strdup(text);
+
+    if (save_observer != NULL) {
+        self->saving_note = note;
+        save_observer(self, text, save_observer_data);
+        self->saving_note = NULL;
+    }
+
+    return TRUE;
+}
+
+const gchar *
+clawt_config_get_saving_note(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    return self->saving_note;
 }
 
 const gchar *

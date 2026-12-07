@@ -302,6 +302,39 @@ void clawt_config_set_save_observer(ClawtConfigSaveObserver func,
                                     gpointer                user_data);
 
 /**
+ * clawt_config_save_text:
+ * @self: a #ClawtConfig
+ * @text: a whole configuration, replacing the file
+ * @note: (nullable): kept with the version in the history
+ * @error: return location for a #GError
+ *
+ * Writes @text over the file, as an import or a restore does (since
+ * 0.83.9, VENTURE #252): on the writer thread behind every save already
+ * queued, captured like clawt_config_save(), and over a hand edit, which
+ * a replacement always overwrote.  @self is replaced by @text once it
+ * lands -- clawt_config_load_as_saved() then reads @text -- and refuses
+ * saves of its own meanwhile, which would otherwise put it back.  With
+ * no writer it is written before this returns.
+ *
+ * Returns: %TRUE when queued or written
+ */
+gboolean clawt_config_save_text(ClawtConfig  *self,
+                                const gchar  *text,
+                                const gchar  *note,
+                                GError      **error);
+
+/**
+ * clawt_config_get_saving_note:
+ * @self: a #ClawtConfig
+ *
+ * While the save observer runs: the note of the save it is told of, or
+ * %NULL (since 0.83.9).
+ *
+ * Returns: (nullable) (transfer none): the note
+ */
+const gchar *clawt_config_get_saving_note(ClawtConfig *self);
+
+/**
  * clawt_config_get_path:
  * @self: a #ClawtConfig
  *

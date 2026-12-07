@@ -35,8 +35,6 @@ on_config_saved(
 ){
 	ClawtDaemon *self = user_data;
 
-	(void)config;
-
 	if (self != observed)
 		return;
 
@@ -57,7 +55,9 @@ on_config_saved(
 	                             self->revision_author != NULL
 	                                 ? self->revision_author
 	                                 : clawt_change_actor_get(),
-	                             self->revision_note);
+	                             self->revision_note != NULL
+	                                 ? self->revision_note
+	                                 : clawt_config_get_saving_note(config));
 }
 
 void
@@ -280,27 +280,25 @@ current_path(
 	return NULL;
 }
 
-/* Puts a revision's text back, through the path an edit would take. */
+/*
+ * Puts @text, revision @id of @kind @subject, back through the path an
+ * edit would take.  A config is written on the config's writer thread
+ * and taken up once it lands (VENTURE #252); a persona file or a skill
+ * is small, and written here as an edit of either is.
+ */
 static gboolean
-restore(
+restore_text(
 	ClawtDaemon  *self,
 	gint64        id,
+	const gchar  *text,
+	const gchar  *kind,
+	const gchar  *subject,
 	GError      **error
 ){
-	g_autofree gchar *kind = NULL;
-	g_autofree gchar *subject = NULL;
-	g_autofree gchar *text = clawt_revisions_get(self->revisions, id, &kind,
-	                                             &subject);
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *note = g_strdup_printf("restored from revision %"
 	                                         G_GINT64_FORMAT, id);
 	gboolean done = FALSE;
-
-	if (text == NULL) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		            "there is no revision %" G_GINT64_FORMAT, id);
-		return FALSE;
-	}
 
 	path = current_path(self, kind, subject);
 
@@ -311,24 +309,33 @@ restore(
 		return FALSE;
 	}
 
-	self->revision_author = "user";
-	self->revision_note = note;
-
 	if (g_strcmp0(kind, "config") == 0) {
 		/*
 		 * Parsed before it is written: a revision that no longer loads
 		 * (a key this build refuses) must not replace a config that does.
+		 * Then the version is kept with the restore's note and the
+		 * person's name when the save lands, and the reload after it
+		 * reads the text it wrote.
 		 */
 		g_autoptr(ClawtConfig) check = clawt_config_load_from_string(text,
 		                                                             error);
+		gboolean saved;
 
-		if (check != NULL &&
-		    clawt_write_file_atomic(path, text, -1, 0600, TRUE, error)) {
-			clawt_daemon_revisions_record_file(self, "config", "config",
-			                                   path, "user");
-			done = clawt_daemon_reload(self, error);
-		}
-	} else if (g_strcmp0(kind, "persona") == 0) {
+		if (check == NULL)
+			return FALSE;
+
+		clawt_change_actor_push("user", NULL);
+		saved = clawt_config_save_text(self->config, text, note, error);
+		clawt_change_actor_pop();
+
+		return saved && clawt_daemon_reload_after_save(self, NULL, NULL,
+		                                               NULL, error);
+	}
+
+	self->revision_author = "user";
+	self->revision_note = note;
+
+	if (g_strcmp0(kind, "persona") == 0) {
 		if (clawt_write_file_atomic(path, text, -1, 0600, FALSE, error)) {
 			clawt_daemon_revisions_record_file(self, "persona", subject,
 			                                   path, "user");
@@ -348,6 +355,32 @@ restore(
 	self->revision_note = NULL;
 
 	return done;
+}
+
+/*
+ * The same, reading the revision here: for a request with nobody to
+ * answer later, once every record queued before it has been kept.
+ */
+static gboolean
+restore(
+	ClawtDaemon  *self,
+	gint64        id,
+	GError      **error
+){
+	g_autofree gchar *kind = NULL;
+	g_autofree gchar *subject = NULL;
+	g_autofree gchar *text = NULL;
+
+	clawt_revisions_flush(self->revisions);
+	text = clawt_revisions_get(self->revisions, id, &kind, &subject);
+
+	if (text == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "there is no revision %" G_GINT64_FORMAT, id);
+		return FALSE;
+	}
+
+	return restore_text(self, id, text, kind, subject, error);
 }
 
 /* ── IPC ─────────────────────────────────────────────────────────── */
@@ -701,6 +734,81 @@ read_revisions(
 	return NULL;
 }
 
+/* A restore waiting for the version it puts back (VENTURE #252). */
+typedef struct {
+	ClawtDaemon     *daemon;   /* owned */
+	ClawtIpcPending *pending;
+	gint64           id;
+} RestoreReply;
+
+/*
+ * The version, read on the history's thread: put back here, in a save
+ * scope of its own -- this runs outside the request -- and answered once
+ * its write has landed.
+ */
+static void
+on_restore_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	RestoreReply *reply = user_data;
+	ClawtDaemon *self = reply->daemon;
+	JsonNode *request = clawt_ipc_pending_get_request(reply->pending);
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonBuilder) builder = NULL;
+	ClawtDaemonSaving *saving;
+	JsonObject *read;
+
+	(void)source;
+
+	if (self->revisions == NULL) {
+		clawt_ipc_pending_respond(reply->pending,
+			clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+			                    "the history has closed"));
+		goto done;
+	}
+
+	node = clawt_revisions_run_finish(self->revisions, result, &error);
+
+	if (node == NULL) {
+		clawt_ipc_pending_respond(reply->pending,
+			clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+			                    error != NULL ? error->message
+			                                  : "no such revision"));
+		goto done;
+	}
+
+	read = json_node_get_object(node);
+	saving = clawt_daemon_saving_begin(self);
+
+	if (!restore_text(self, reply->id,
+	        json_object_get_string_member_with_default(read, "text", ""),
+	        json_object_get_string_member_with_default(read, "kind", ""),
+	        json_object_get_string_member_with_default(read, "subject", ""),
+	        &error)) {
+		clawt_daemon_saving_end(self, saving, NULL, NULL, NULL);
+		clawt_ipc_pending_respond(reply->pending,
+			clawt_ipc_error_new(request, error->code, error->message));
+		goto done;
+	}
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "restored");
+	json_builder_add_int_value(builder, reply->id);
+	json_builder_end_object(builder);
+
+	clawt_daemon_saving_end_respond(self, saving, reply->pending,
+		clawt_ipc_response_new(request, json_builder_get_root(builder)),
+		NULL);
+
+done:
+	g_object_unref(reply->daemon);
+	g_free(reply);
+}
+
 JsonNode *
 clawt_daemon_handle_revision(
 	ClawtDaemon  *self,
@@ -731,6 +839,31 @@ clawt_daemon_handle_revision(
 
 	if (g_strcmp0(kind, "revision.restore") == 0) {
 		gint64 id = payload_id(payload, "id");
+		ClawtIpcPending *pending = NULL;
+
+		/*
+		 * The version read on the history's thread, after every record
+		 * queued before it, and put back when it arrives (VENTURE #252);
+		 * answered once the write it makes has landed.
+		 */
+		if (self->ipc_server != NULL &&
+		    clawt_ipc_server_can_defer(self->ipc_server))
+			pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+		if (pending != NULL) {
+			RevisionRead *read = g_new0(RevisionRead, 1);
+			RestoreReply *reply = g_new0(RestoreReply, 1);
+
+			read->op = READ_SHOW;
+			read->id = id;
+			reply->daemon = g_object_ref(self);
+			reply->pending = pending;
+			reply->id = id;
+			clawt_revisions_run_async(self->revisions, run_revision_read,
+			                          read, revision_read_free, NULL,
+			                          on_restore_read, reply);
+			return NULL;
+		}
 
 		if (!restore(self, id, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
