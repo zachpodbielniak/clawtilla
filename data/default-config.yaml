@@ -2196,7 +2196,7 @@ checkout:
 
   # Who a checkout commits as: agent or operator.
   #
-  # agent sets the checkout's user.name to the assignee's id and its
+  # agent sets the checkout's user.name to checkout.author_name and its
   # user.email to checkout.author_email. operator sets neither, so git
   # takes the repository's or the operator's global identity and the
   # commits read as the operator's own. A value other than these two
@@ -2212,9 +2212,16 @@ checkout:
   # the config loading. Applies to checkouts made after the change.
   trailers: true
 
+  # The name a checkout commits as when checkout.identity is agent.
+  # `{agent}` is replaced by the assignee's id.
+  #
+  # Set it to the operator's name where a commit-msg hook refuses an agent's
+  # name as the author; the Clawtilla-Agent trailer still names the agent.
+  # Applies to checkouts made after the change.
+  author_name: "{agent}"
+
   # The e-mail address a checkout commits as when checkout.identity is
-  # agent. `{agent}` is replaced by the assignee's id; the name is always
-  # the id.
+  # agent. `{agent}` is replaced by the assignee's id.
   #
   # The default's .invalid domain can never be anybody's real address, and
   # `why` reads an author ending in what follows `{agent}` here as an

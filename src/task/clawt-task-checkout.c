@@ -1304,15 +1304,15 @@ clawt_task_checkout_open(
 			CLAWT_CHECKOUT_IDENTITY_AGENT;
 		gboolean trailers = fleet == NULL ||
 			clawt_config_get_boolean(fleet, "checkout.trailers");
+		g_autofree gchar *name = as_agent
+			? clawt_task_checkout_author_name(assignee) : NULL;
 		g_autofree gchar *email = as_agent
 			? clawt_task_checkout_author_email(assignee) : NULL;
 
 		if (!clawt_provenance_install(destination,
 		                              mode == CLAWT_CHECKOUT_WORKTREE,
-		                              as_agent
-		                              ? clawt_agent_config_get_id(assignee)
-		                              : NULL,
-		                              email, trailers, &provenance_error))
+		                              name, email, trailers,
+		                              &provenance_error))
 			g_warning("checkout %s: its commits will carry no provenance: %s",
 			          destination, provenance_error->message);
 	}
@@ -1324,30 +1324,45 @@ clawt_task_checkout_open(
 	return TRUE;
 }
 
-gchar *
-clawt_task_checkout_author_email(
-	ClawtAgentConfig *assignee
+/* @key's template from @assignee's fleet, with every `{agent}` its id. */
+static gchar *
+author_template_for(
+	ClawtAgentConfig *assignee,
+	const gchar      *key,
+	const gchar      *fallback
 ){
-	ClawtConfig *fleet;
-	const gchar *template = NULL;
-	const gchar *id;
+	ClawtConfig *fleet = clawt_agent_config_get_config(assignee);
+	const gchar *template = (fleet != NULL)
+		? clawt_config_get_string(fleet, key) : NULL;
 	g_auto(GStrv) parts = NULL;
 
-	g_return_val_if_fail(assignee != NULL, NULL);
-
-	id = clawt_agent_config_get_id(assignee);
-	fleet = clawt_agent_config_get_config(assignee);
-
-	if (fleet != NULL)
-		template = clawt_config_get_string(fleet, "checkout.author_email");
-
 	if (template == NULL || *template == '\0')
-		template = CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL;
+		template = fallback;
 
 	/* Every {agent}, by splitting on it: an id has no braces in it. */
 	parts = g_strsplit(template, "{agent}", -1);
 
-	return g_strjoinv(id, parts);
+	return g_strjoinv(clawt_agent_config_get_id(assignee), parts);
+}
+
+gchar *
+clawt_task_checkout_author_name(
+	ClawtAgentConfig *assignee
+){
+	g_return_val_if_fail(assignee != NULL, NULL);
+
+	return author_template_for(assignee, "checkout.author_name",
+	                           CLAWT_CHECKOUT_DEFAULT_AUTHOR_NAME);
+}
+
+gchar *
+clawt_task_checkout_author_email(
+	ClawtAgentConfig *assignee
+){
+	g_return_val_if_fail(assignee != NULL, NULL);
+
+	return author_template_for(assignee, "checkout.author_email",
+	                           CLAWT_CHECKOUT_DEFAULT_AUTHOR_EMAIL);
 }
 
 gchar *

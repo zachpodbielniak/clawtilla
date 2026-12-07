@@ -3496,7 +3496,7 @@ static const ClawtSchemaEntry schema[] = {
   "agent", clawt_checkout_identity_get_type,
   "Who a checkout commits as: agent or operator.\n"
   "\n"
-  "agent sets the checkout's user.name to the assignee's id and its\n"
+  "agent sets the checkout's user.name to checkout.author_name and its\n"
   "user.email to checkout.author_email. operator sets neither, so git\n"
   "takes the repository's or the operator's global identity and the\n"
   "commits read as the operator's own. A value other than these two\n"
@@ -3514,11 +3514,19 @@ static const ClawtSchemaEntry schema[] = {
   "the config loading. Applies to checkouts made after the change.",
   "0.84.0" },
 
+{ "checkout.author_name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "{agent}", NULL,
+  "The name a checkout commits as when checkout.identity is agent.\n"
+  "`{agent}` is replaced by the assignee's id.\n"
+  "\n"
+  "Set it to the operator's name where a commit-msg hook refuses an agent's\n"
+  "name as the author; the Clawtilla-Agent trailer still names the agent.\n"
+  "Applies to checkouts made after the change.", "0.84.0" },
+
 { "checkout.author_email", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   "{agent}@clawtilla.invalid", NULL,
   "The e-mail address a checkout commits as when checkout.identity is\n"
-  "agent. `{agent}` is replaced by the assignee's id; the name is always\n"
-  "the id.\n"
+  "agent. `{agent}` is replaced by the assignee's id.\n"
   "\n"
   "The default's .invalid domain can never be anybody's real address, and\n"
   "`why` reads an author ending in what follows `{agent}` here as an\n"

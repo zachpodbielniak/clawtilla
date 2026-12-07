@@ -1615,6 +1615,40 @@ test_later_turn_queues_no_mirror_sync(void)
 	fixture_teardown(&fixture);
 }
 
+static void
+test_checkout_commits_as_the_configured_author(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autofree gchar *commit = NULL;
+	const gchar *chat;
+
+	fixture_setup_with(&fixture,
+		"checkout:\n"
+		"  author_name: \"Operator for {agent}\"\n"
+		"  author_email: \"op@example.org\"\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n");
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+	commit = run_in(work.checkout, (const gchar *const[]){
+		"git", "log", "-1", "--format=%an <%ae>|%(trailers:only,unfold)",
+		NULL });
+	g_assert_true(g_str_has_prefix(commit,
+		"Operator for worker <op@example.org>|"));
+	g_assert_nonnull(strstr(commit, "Clawtilla-Agent: worker"));
+	g_assert_nonnull(strstr(commit, clawt_task_get_id(work.task)));
+
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1642,6 +1676,8 @@ main(int argc, char *argv[])
 	                test_many_trailers_do_not_stall);
 	g_test_add_func("/provenance/daemon/later-turn-queues-no-mirror-sync",
 	                test_later_turn_queues_no_mirror_sync);
+	g_test_add_func("/provenance/daemon/checkout-commits-as-the-configured-author",
+	                test_checkout_commits_as_the_configured_author);
 
 	return g_test_run();
 }

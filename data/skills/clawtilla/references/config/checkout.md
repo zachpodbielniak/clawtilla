@@ -25,7 +25,7 @@ docs/tasks.org, "Provenance in a checkout".
 
 Who a checkout commits as: agent or operator.
 
-agent sets the checkout's user.name to the assignee's id and its
+agent sets the checkout's user.name to checkout.author_name and its
 user.email to checkout.author_email. operator sets neither, so git
 takes the repository's or the operator's global identity and the
 commits read as the operator's own. A value other than these two
@@ -45,6 +45,19 @@ commit's task through the clawtilla/ branch that holds it, and cannot
 once that branch is deleted. A value other than true or false stops
 the config loading. Applies to checkouts made after the change.
 
+### `checkout.author_name`
+
+- Type: string
+- Default: `{agent}`
+- Since: 0.84.0
+
+The name a checkout commits as when checkout.identity is agent.
+`{agent}` is replaced by the assignee's id.
+
+Set it to the operator's name where a commit-msg hook refuses an agent's
+name as the author; the Clawtilla-Agent trailer still names the agent.
+Applies to checkouts made after the change.
+
 ### `checkout.author_email`
 
 - Type: string
@@ -52,8 +65,7 @@ the config loading. Applies to checkouts made after the change.
 - Since: 0.82.0
 
 The e-mail address a checkout commits as when checkout.identity is
-agent. `{agent}` is replaced by the assignee's id; the name is always
-the id.
+agent. `{agent}` is replaced by the assignee's id.
 
 The default's .invalid domain can never be anybody's real address, and
 `why` reads an author ending in what follows `{agent}` here as an
