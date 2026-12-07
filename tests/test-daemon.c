@@ -1993,8 +1993,9 @@ test_a_refused_setting_creates_nothing(void)
 
     g_hash_table_insert(fields, (gpointer)"model.fallbacks",
                         (gpointer)"::: not a fallback");
-    g_assert_null(clawt_daemon_create_agent(fixture.daemon, "scribe", fields,
-                                            NULL, NULL, &error));
+    g_assert_false(clawt_daemon_create_agent(fixture.daemon, "scribe", fields,
+                                             NULL, NULL, NULL, NULL, NULL,
+                                             &error));
     g_assert_nonnull(error);
     g_assert_nonnull(strstr(error->message, "model.fallbacks"));
     g_assert_null(clawt_config_get_agent(
@@ -15940,6 +15941,140 @@ test_a_matrix_login_does_not_hold_the_loop(void)
 }
 
 /*
+ * VENTURE #251: agent.create reloads once its save has landed, from the
+ * text it wrote, and starts the agent then, instead of waiting for the
+ * writer on the main loop.  With every save taking 400 ms, it is
+ * answered after the save, with a 50 ms timer firing throughout, and the
+ * answer is the one made once the agent existed: it says whether it
+ * started.
+ */
+static void
+test_an_agent_create_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    SaveProbe probe = { 0 };
+    JsonObject *reply;
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 400);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    started = g_get_monotonic_time();
+    clawt_client_request_async(client, "agent.create",
+        clawt_ipc_payload_new("id", "researcher", "computer", "none", NULL),
+        NULL, on_save_probe, &probe);
+
+    while (!probe.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_assert_no_error(probe.error);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+
+    reply = json_node_get_object(probe.reply);
+    g_assert_cmpstr(json_object_get_string_member(reply, "id"), ==,
+                    "researcher");
+    g_assert_true(json_object_has_member(reply, "started"));
+    json_node_unref(probe.reply);
+
+    /* On disk, and an agent the reload made. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "researcher"));
+    g_assert_nonnull(clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "researcher"));
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * VENTURE #251, over an agent's link: clawtilla_create_agent is answered
+ * once the agent exists, with the text made then -- not the placeholder
+ * that held its place -- and the loop runs meanwhile.
+ */
+static void
+test_a_create_agent_tool_call_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(GString) pending = g_string_new(NULL);
+    g_autoptr(JsonObject) answer = NULL;
+    GSocket *socket;
+    GSource *timer;
+    gboolean is_error = TRUE;
+    const gchar *text;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n"
+                  "    tools:\n      manage_fleet: true\n"
+                  "    policy:\n      rules: \"*=allow\"\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    connection = link_test_connect(&fixture, "chief");
+    socket = g_socket_connection_get_socket(connection);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 400);
+
+    started = g_get_monotonic_time();
+    link_test_send(socket,
+        "{\"v\":1,\"kind\":\"mcp.request\",\"id\":\"c1\",\"payload\":"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_create_agent\","
+        "\"arguments\":{\"agent_id\":\"helper\","
+        "\"description\":\"helps\",\"computer\":\"none\"}}}}");
+
+    answer = link_test_read_frame(&fixture, socket, pending, "mcp.response",
+                                  &ticks);
+    g_assert_nonnull(answer);
+    text = link_test_result_text(answer, &is_error);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks: %s",
+                   (g_get_monotonic_time() - started) / 1000, ticks, text);
+    g_assert_false(is_error);
+    g_assert_true(g_str_has_prefix(text, "Created helper."));
+    g_assert_null(strstr(text, "being set up"));
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+    g_assert_nonnull(clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "helper"));
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #244: agent.reset moves the sessions aside and clears their
  * rows on a worker thread.  With that taking 400 ms, a reset over the
  * socket is answered after it, with the aside directory named, while a
@@ -16227,6 +16362,10 @@ main(int argc, char *argv[])
                     test_a_save_then_reload_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-matrix-login-does-not-hold-the-loop",
                     test_a_matrix_login_does_not_hold_the_loop);
+    g_test_add_func("/daemon/an-agent-create-does-not-hold-the-loop",
+                    test_an_agent_create_does_not_hold_the_loop);
+    g_test_add_func("/daemon/a-create-agent-tool-call-does-not-hold-the-loop",
+                    test_a_create_agent_tool_call_does_not_hold_the_loop);
     g_test_add_func("/daemon/the-history-does-not-hold-the-loop",
                     test_the_history_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",

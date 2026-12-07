@@ -123,8 +123,13 @@ create_codex(
 
 	g_hash_table_insert(fields, (gpointer)"model.provider",
 	                    (gpointer)"codex-cli");
-	return clawt_daemon_create_agent(fixture->daemon, "coder", fields, NULL,
-	                                 NULL, error);
+	/* Outside a request: made, and reloaded, before this returns. */
+	if (!clawt_daemon_create_agent(fixture->daemon, "coder", fields, NULL,
+	                               NULL, NULL, NULL, NULL, error))
+		return NULL;
+
+	return clawt_config_get_agent(clawt_daemon_get_config(fixture->daemon),
+	                              "coder");
 }
 
 static void

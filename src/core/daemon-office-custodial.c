@@ -241,6 +241,19 @@ team_lead(ClawtDaemon *self, const gchar *team_id)
     return NULL;
 }
 
+/* A custodian the reload has made, started as the install asked. */
+static void
+start_custodian(ClawtDaemon  *self,
+                const gchar  *agent_id,
+                const GError *error,
+                gpointer      data)
+{
+    (void)data;
+
+    if (error == NULL)
+        clawt_daemon_start_agent_background(self, agent_id);
+}
+
 gboolean
 clawt_daemon_office_custodians_install(ClawtDaemon  *self,
                                        const gchar  *team,
@@ -312,13 +325,14 @@ clawt_daemon_office_custodians_install(ClawtDaemon  *self,
             g_hash_table_insert(fields, (gpointer)"policy.rules", rule);
         }
 
-        if (clawt_daemon_create_agent(self, id, fields, custodians[i].mission, NULL,
-                                      error) == NULL)
+        /* Started once it exists: after its save lands (VENTURE #251). */
+        if (!clawt_daemon_create_agent(self, id, fields, custodians[i].mission,
+                                       NULL,
+                                       start ? start_custodian : NULL, NULL,
+                                       NULL, error))
             return FALSE;
         if (out_created != NULL)
             g_ptr_array_add(out_created, g_strdup(id));
-        if (start)
-            clawt_daemon_start_agent_background(self, id);
     }
     return TRUE;
 }

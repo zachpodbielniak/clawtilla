@@ -98,6 +98,14 @@ struct _ClawtDaemon {
      */
     GError **settle_error;
 
+    /*
+     * The answer held for the request whose saves are settling, which an
+     * outcome may replace (VENTURE #251): agent.create's, once the agent
+     * exists and has been started.  NULL outside settling, and when the
+     * request answers itself.
+     */
+    JsonNode **settle_reply;
+
     /* Tests: how long agent.reset's disk work waits first (VENTURE #244). */
     guint reset_delay_ms;
 
@@ -1162,13 +1170,33 @@ clawt_daemon_catalog(ClawtDaemon *self);
 void
 clawt_daemon_registry_refresh_landed(ClawtDaemon *self);
 
-ClawtAgentConfig *
-clawt_daemon_create_agent(ClawtDaemon  *self,
-                          const gchar  *agent_id,
-                          GHashTable   *fields,
-                          const gchar  *purpose,
-                          gboolean     *purpose_landed,
-                          GError      **error);
+/*
+ * Told once an agent clawt_daemon_create_agent() accepted exists as an
+ * object (VENTURE #251), or why it does not: its save was refused, or
+ * the reload after it failed.
+ */
+typedef void (*ClawtDaemonAgentCreated)(ClawtDaemon  *self,
+                                        const gchar  *agent_id,
+                                        const GError *error,
+                                        gpointer      data);
+
+/*
+ * Adds @agent_id with @fields, writes @purpose into its SOUL.org, and
+ * saves.  FALSE with @error set when it is refused before the save;
+ * otherwise TRUE, and @created told once the reload after the save has
+ * made the agent (or failed to).  Outside a request that is before this
+ * returns.  @destroy is called on @data in every case.
+ */
+gboolean
+clawt_daemon_create_agent(ClawtDaemon             *self,
+                          const gchar             *agent_id,
+                          GHashTable              *fields,
+                          const gchar             *purpose,
+                          gboolean                *purpose_landed,
+                          ClawtDaemonAgentCreated  created,
+                          gpointer                 data,
+                          GDestroyNotify           destroy,
+                          GError                 **error);
 
 gboolean
 clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
@@ -4004,6 +4032,31 @@ gboolean clawt_daemon_reload_after_save_emit(ClawtDaemon  *self,
 /* The reload after a save that landed, from the text it wrote. */
 gboolean clawt_daemon_reload_from_saved(ClawtDaemon  *self,
                                         GError      **error);
+
+/*
+ * clawt_daemon_reload_after_save(), with @done told how it went whatever
+ * happened (VENTURE #251): NULL once reloaded, else the refusal or the
+ * reload's failure.  Outside a request, before this returns.
+ */
+void clawt_daemon_reload_after_save_full(ClawtDaemon            *self,
+                                         ClawtDaemonSaveOutcome  done,
+                                         gpointer                data,
+                                         GDestroyNotify          destroy);
+
+/*
+ * For an outcome running as a request's saves settle: replaces the
+ * answer held for it with @reply (taken), and returns TRUE.  FALSE, with
+ * @reply left to the caller, outside settling -- the outcome ran at
+ * once, and the handler answers.
+ */
+gboolean clawt_daemon_settle_reply(ClawtDaemon *self, JsonNode *reply);
+
+/*
+ * The same for a tool call's answer: the first text of the tool result
+ * held for it becomes @text.  FALSE outside settling.
+ */
+gboolean clawt_daemon_settle_tool_text(ClawtDaemon *self,
+                                       const gchar *text);
 
 /* ── Saves made outside a request (VENTURE #250) ─────────────────── */
 

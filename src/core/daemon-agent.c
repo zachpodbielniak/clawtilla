@@ -485,6 +485,98 @@ on_reset_done(GObject *source, GAsyncResult *result, gpointer data)
     reset_job_free(job);
 }
 
+/* agent.create's answer, made once the agent exists (VENTURE #251). */
+typedef struct {
+    JsonNode *request;
+    gboolean  start;
+    JsonNode *reply;   /* made at once, outside a request */
+} AgentCreateAnswer;
+
+static void
+agent_create_answer_clear(gpointer data)
+{
+    AgentCreateAnswer *answer = data;
+
+    json_node_unref(answer->request);
+    g_clear_pointer(&answer->reply, json_node_unref);
+}
+
+static void
+agent_create_answer_release(gpointer data)
+{
+    g_rc_box_release_full(data, agent_create_answer_clear);
+}
+
+/*
+ * The agent exists: started if asked, and the answer made.  On an error
+ * the request's held answer is already the refusal or the reload's
+ * failure; only outside a request is it made here.
+ */
+static void
+on_agent_create_settled(
+    ClawtDaemon  *self,
+    const gchar  *agent_id,
+    const GError *error,
+    gpointer      data
+)
+{
+    AgentCreateAnswer *answer = data;
+    JsonNode *request = answer->request;
+    g_autoptr(JsonBuilder) builder = NULL;
+    JsonNode *reply;
+
+    if (error != NULL) {
+        if (self->settle_reply == NULL)
+            answer->reply = clawt_ipc_error_new(request, error->code,
+                                                error->message);
+        return;
+    }
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder, agent_id);
+
+    /*
+     * ...and started, because creating an agent and building the
+     * thing it works in were two steps and only one of them had a
+     * button.
+     *
+     * A computer is built at *start*, not at create: a VM agent
+     * created and left alone has a config file and no machine.
+     * `defaults.autostart` does not cover it either -- it is false
+     * by default and means "comes back with the daemon", which is a
+     * different question from whether the thing somebody just asked
+     * for exists.
+     */
+    if (answer->start) {
+        g_autoptr(GError) start_error = NULL;
+        gboolean started = clawt_daemon_start_agent(self, agent_id,
+                                                    &start_error);
+
+        json_builder_set_member_name(builder, "started");
+        json_builder_add_boolean_value(builder, started);
+
+        /*
+         * Reported, never fatal. The agent exists and its
+         * configuration is on disk; rolling that back because a
+         * hypervisor was busy would throw away everything the person
+         * had just typed.
+         */
+        if (!started && start_error != NULL) {
+            json_builder_set_member_name(builder, "start_error");
+            json_builder_add_string_value(builder, start_error->message);
+        }
+    }
+
+    json_builder_end_object(builder);
+
+    reply = clawt_ipc_response_new(request, json_builder_get_root(builder));
+
+    if (!clawt_daemon_settle_reply(self, reply))
+        answer->reply = reply;
+}
+
 /*
  * An imported agent's reload has run (VENTURE #249: once its save
  * landed): the manager builds it from the reloaded config, and it is
@@ -1498,7 +1590,8 @@ clawt_daemon_handle_agent(
     if (g_strcmp0(kind, "agent.create") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "id");
         g_autoptr(GHashTable) fields = NULL;
-        ClawtAgentConfig *created;
+        AgentCreateAnswer *answer;
+        JsonNode *reply;
 
         if (agent_id == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -1559,48 +1652,36 @@ clawt_daemon_handle_agent(
             }
         }
 
-        created = clawt_daemon_create_agent(self, agent_id, fields, NULL, NULL,
-                                            &error);
+        /*
+         * Answered once the agent exists and has been started, which is
+         * after its save has landed and the reload has made it (VENTURE
+         * #251): the answer held for the request is replaced then.  A
+         * placeholder holds its place until then; outside a request,
+         * where it all happens before create returns, the answer is
+         * already made.
+         */
+        answer = g_rc_box_new0(AgentCreateAnswer);
+        answer->request = json_node_ref(request);
+        answer->start = clawt_ipc_payload_boolean(payload, "start", TRUE);
 
-        if (created == NULL)
+        if (!clawt_daemon_create_agent(self, agent_id, fields, NULL, NULL,
+                                       on_agent_create_settled,
+                                       g_rc_box_acquire(answer),
+                                       agent_create_answer_release,
+                                       &error)) {
+            agent_create_answer_release(answer);
             return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        reply = g_steal_pointer(&answer->reply);
+        agent_create_answer_release(answer);
+
+        if (reply != NULL)
+            return reply;
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");
         json_builder_add_string_value(builder, agent_id);
-
-        /*
-         * ...and started, because creating an agent and building the
-         * thing it works in were two steps and only one of them had a
-         * button.
-         *
-         * A computer is built at *start*, not at create: a VM agent
-         * created and left alone has a config file and no machine.
-         * `defaults.autostart` does not cover it either -- it is false
-         * by default and means "comes back with the daemon", which is a
-         * different question from whether the thing somebody just asked
-         * for exists.
-         */
-        if (clawt_ipc_payload_boolean(payload, "start", TRUE)) {
-            g_autoptr(GError) start_error = NULL;
-            gboolean started = clawt_daemon_start_agent(self, agent_id,
-                                                        &start_error);
-
-            json_builder_set_member_name(builder, "started");
-            json_builder_add_boolean_value(builder, started);
-
-            /*
-             * Reported, never fatal. The agent exists and its
-             * configuration is on disk; rolling that back because a
-             * hypervisor was busy would throw away everything the person
-             * had just typed.
-             */
-            if (!started && start_error != NULL) {
-                json_builder_set_member_name(builder, "start_error");
-                json_builder_add_string_value(builder, start_error->message);
-            }
-        }
-
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));

@@ -4290,13 +4290,6 @@ clawt_daemon_compare_by_order(gconstpointer a, gconstpointer b,
     return left < right ? -1 : 1;
 }
 
-/* Defined below, beside the frame that is its other caller. */
-ClawtAgentConfig *clawt_daemon_create_agent(ClawtDaemon  *self,
-                                             const gchar  *agent_id,
-                                             GHashTable   *fields,
-                                             const gchar  *purpose,
-                                             gboolean     *purpose_landed,
-                                             GError      **error);
 
 /*
  * An agent creating an agent, through the same door a person uses.
@@ -4580,21 +4573,49 @@ create_room_for_tools(const gchar  *room_id,
                                     error) != NULL;
 }
 
-static gchar *
-create_agent_for_tools(const gchar  *agent_id,
-                       const gchar  *purpose,
-                       GHashTable   *settings,
-                       gboolean      start,
-                       gpointer      user_data,
-                       GError      **error)
-{
-    ClawtDaemon *self = user_data;
-    g_autoptr(GString) out = NULL;
-    gboolean purpose_landed = FALSE;
+/* The tool's answer, made once the agent exists (VENTURE #251). */
+typedef struct {
+    gboolean  start;
+    gboolean  purpose_given;
+    gboolean  purpose_landed;  /* written by create, before the save */
+    gchar    *text;            /* made at once, outside a request */
+    GError   *error;           /* likewise */
+} ToolCreateAnswer;
 
-    if (clawt_daemon_create_agent(self, agent_id, settings, purpose,
-                                  &purpose_landed, error) == NULL)
-        return NULL;
+static void
+tool_create_answer_clear(gpointer data)
+{
+    ToolCreateAnswer *answer = data;
+
+    g_free(answer->text);
+    g_clear_error(&answer->error);
+}
+
+static void
+tool_create_answer_release(gpointer data)
+{
+    g_rc_box_release_full(data, tool_create_answer_clear);
+}
+
+/*
+ * The agent exists: started if asked, and the tool's text made -- put
+ * into the answer held for the call, or kept for the call to return.
+ * On an error the held answer already becomes the refusal.
+ */
+static void
+on_tool_create_settled(ClawtDaemon  *self,
+                       const gchar  *agent_id,
+                       const GError *error,
+                       gpointer      data)
+{
+    ToolCreateAnswer *answer = data;
+    g_autoptr(GString) out = NULL;
+
+    if (error != NULL) {
+        if (self->settle_reply == NULL)
+            answer->error = g_error_copy(error);
+        return;
+    }
 
     out = g_string_new(NULL);
     g_string_append_printf(out, "Created %s.", agent_id);
@@ -4607,13 +4628,13 @@ create_agent_for_tools(const gchar  *agent_id,
      * purpose has to be told it is not in the file, or they go on
      * believing the agent read it.
      */
-    if (purpose != NULL && *purpose != '\0' && !purpose_landed)
+    if (answer->purpose_given && !answer->purpose_landed)
         g_string_append(out,
             " Its workspace already had a SOUL.org, so that file was left "
             "alone and the purpose is not in it -- edit SOUL.org if it "
             "should be.");
 
-    if (start) {
+    if (answer->start) {
         g_autoptr(GError) start_error = NULL;
 
         if (clawt_daemon_start_agent(self, agent_id, &start_error)) {
@@ -4634,7 +4655,52 @@ create_agent_for_tools(const gchar  *agent_id,
         }
     }
 
-    return g_string_free(g_steal_pointer(&out), FALSE);
+    if (!clawt_daemon_settle_tool_text(self, out->str))
+        answer->text = g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static gchar *
+create_agent_for_tools(const gchar  *agent_id,
+                       const gchar  *purpose,
+                       GHashTable   *settings,
+                       gboolean      start,
+                       gpointer      user_data,
+                       GError      **error)
+{
+    ClawtDaemon *self = user_data;
+    ToolCreateAnswer *answer;
+    gchar *text;
+
+    answer = g_rc_box_new0(ToolCreateAnswer);
+    answer->start = start;
+    answer->purpose_given = purpose != NULL && *purpose != '\0';
+
+    /*
+     * The agent exists, and is started, once its save has landed and the
+     * reload after it has run (VENTURE #251); the text below holds the
+     * call's answer until then and is replaced by the real one.  Outside
+     * a request it has all happened before create returns.
+     */
+    if (!clawt_daemon_create_agent(self, agent_id, settings, purpose,
+                                   &answer->purpose_landed,
+                                   on_tool_create_settled,
+                                   g_rc_box_acquire(answer),
+                                   tool_create_answer_release, error)) {
+        tool_create_answer_release(answer);
+        return NULL;
+    }
+
+    if (answer->error != NULL) {
+        g_propagate_error(error, g_steal_pointer(&answer->error));
+        tool_create_answer_release(answer);
+        return NULL;
+    }
+
+    text = (answer->text != NULL)
+        ? g_steal_pointer(&answer->text)
+        : g_strdup_printf("Created %s; it is being set up.", agent_id);
+    tool_create_answer_release(answer);
+    return text;
 }
 
 static gboolean
@@ -8174,6 +8240,41 @@ on_connector_refresh_tick(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
+/* An agent being created, until the reload after its save (VENTURE #251). */
+typedef struct {
+    gchar                   *agent_id;
+    ClawtDaemonAgentCreated  func;
+    gpointer                 data;
+    GDestroyNotify           destroy;
+} AgentCreating;
+
+static void
+agent_creating_free(gpointer data)
+{
+    AgentCreating *creating = data;
+
+    if (creating->destroy != NULL)
+        creating->destroy(creating->data);
+    g_free(creating->agent_id);
+    g_free(creating);
+}
+
+static void
+on_agent_created_reloaded(ClawtDaemon *self, const GError *error,
+                          gpointer data)
+{
+    AgentCreating *creating = data;
+
+    if (error == NULL) {
+        clawt_agent_manager_load(self->agents, NULL);
+        clawt_event_bus_emit(self->bus, "agent.created",
+                             creating->agent_id);
+    }
+
+    if (creating->func != NULL)
+        creating->func(self, creating->agent_id, error, creating->data);
+}
+
 /*
  * Creating an agent, once.
  *
@@ -8187,14 +8288,18 @@ on_connector_refresh_tick(gpointer user_data)
  * calls things, so the translation stays with the caller that has the
  * vocabulary.
  */
-ClawtAgentConfig *
-clawt_daemon_create_agent(ClawtDaemon  *self,
-                          const gchar  *agent_id,
-                          GHashTable   *fields,
-                          const gchar  *purpose,
-                          gboolean     *purpose_landed,
-                          GError      **error)
+gboolean
+clawt_daemon_create_agent(ClawtDaemon             *self,
+                          const gchar             *agent_id,
+                          GHashTable              *fields,
+                          const gchar             *purpose,
+                          gboolean                *purpose_landed,
+                          ClawtDaemonAgentCreated  created_func,
+                          gpointer                 data,
+                          GDestroyNotify           destroy,
+                          GError                 **error)
 {
+    AgentCreating *creating;
     ClawtAgentConfig *created;
     GHashTableIter iter;
     gpointer key;
@@ -8206,7 +8311,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
     created = clawt_config_add_agent(self->config, agent_id, error);
 
     if (created == NULL)
-        return NULL;
+        goto refused;
 
     if (fields != NULL) {
         g_hash_table_iter_init(&iter, fields);
@@ -8230,7 +8335,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
                             "clawtilla_agent_options says what it takes.",
                             (const gchar *)key, (const gchar *)value);
                 clawt_config_remove_agent(self->config, agent_id);
-                return NULL;
+                goto refused;
             }
         }
     }
@@ -8258,7 +8363,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
     /* A CLI it can find, or no agent (VENTURE #226). */
     if (!clawt_daemon_agent_resolve_cli(self, created, error)) {
         clawt_config_remove_agent(self->config, agent_id);
-        return NULL;
+        goto refused;
     }
 
     /*
@@ -8277,7 +8382,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
         if (!clawt_workspace_scaffold_with_mission(created, purpose,
                                                     purpose_landed, error)) {
             clawt_config_remove_agent(self->config, agent_id);
-            return NULL;
+            goto refused;
         }
     }
 
@@ -8289,27 +8394,33 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
      */
     if (!clawt_agent_config_validate_computer(created, error)) {
         clawt_config_remove_agent(self->config, agent_id);
-        return NULL;
+        goto refused;
     }
 
     if (!clawt_config_save(self->config, error))
-        return NULL;
+        goto refused;
 
     /*
      * Reloaded so the agent exists as an object rather than only as a
-     * line in a file: whoever created it is about to start it.
+     * line in a file: whoever created it is about to start it.  Once
+     * the save has landed and from the text it wrote (VENTURE #251),
+     * rather than waiting for the writer here; @created_func is told
+     * then, and a request is answered after it.
      */
-    if (!clawt_daemon_reload(self, error))
-        return NULL;
+    creating = g_new0(AgentCreating, 1);
+    creating->agent_id = g_strdup(agent_id);
+    creating->func = created_func;
+    creating->data = data;
+    creating->destroy = destroy;
+    clawt_daemon_reload_after_save_full(self, on_agent_created_reloaded,
+                                        creating, agent_creating_free);
+    return TRUE;
 
-    clawt_agent_manager_load(self->agents, NULL);
-    clawt_event_bus_emit(self->bus, "agent.created", agent_id);
-
-    /*
-     * The config object from before the reload belongs to a ClawtConfig
-     * that has just been freed.
-     */
-    return clawt_config_get_agent(self->config, agent_id);
+refused:
+    /* @data is the caller's to have freed either way. */
+    if (destroy != NULL)
+        destroy(data);
+    return FALSE;
 }
 
 
@@ -12956,9 +13067,10 @@ clawt_daemon_after_save(ClawtDaemon            *self,
 /* ── A reload after the request's saves (VENTURE #249) ─────────────── */
 
 typedef struct {
-    ClawtDaemonReloaded then;
-    gpointer            data;
-    GDestroyNotify      destroy;
+    ClawtDaemonReloaded    then;
+    ClawtDaemonSaveOutcome done;   /* or this: told the failure too */
+    gpointer               data;
+    GDestroyNotify         destroy;
 } ReloadAfter;
 
 static void
@@ -12988,6 +13100,8 @@ reload_outcome(ClawtDaemon *self, const GError *refused, gpointer data)
         if (!clawt_daemon_reload(self, &error))
             g_warning("config: reload after a refused save failed: %s",
                       error->message);
+        if (after->done != NULL)
+            after->done(self, refused, after->data);
         return;
     }
 
@@ -13000,16 +13114,126 @@ reload_outcome(ClawtDaemon *self, const GError *refused, gpointer data)
         : clawt_daemon_reload_from_saved(self, &error);
 
     if (!reloaded) {
+        if (error == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "the reload after the save failed");
+        if (after->done != NULL)
+            after->done(self, error, after->data);
         if (self->settle_error != NULL && *self->settle_error == NULL)
             *self->settle_error = g_steal_pointer(&error);
         else
             g_warning("config: reload after a save failed: %s",
-                      error != NULL ? error->message : "no reason");
+                      error->message);
         return;
     }
 
     if (after->then != NULL)
         after->then(self, after->data);
+    if (after->done != NULL)
+        after->done(self, NULL, after->data);
+}
+
+void
+clawt_daemon_reload_after_save_full(ClawtDaemon            *self,
+                                    ClawtDaemonSaveOutcome  done,
+                                    gpointer                data,
+                                    GDestroyNotify          destroy)
+{
+    ReloadAfter *after;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(done != NULL);
+
+    /* No request collecting saves: reloaded now, waiting for the writer. */
+    if (self->save_outcomes == NULL) {
+        g_autoptr(GError) error = NULL;
+
+        clawt_daemon_reload(self, &error);
+        done(self, error, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    after = g_new0(ReloadAfter, 1);
+    after->done = done;
+    after->data = data;
+    after->destroy = destroy;
+    clawt_daemon_after_save(self, reload_outcome, after, reload_after_free);
+}
+
+/* ── Changing a held answer as the saves settle (VENTURE #251) ─────── */
+
+gboolean
+clawt_daemon_settle_reply(ClawtDaemon *self, JsonNode *reply)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(reply != NULL, FALSE);
+
+    if (self->settle_reply == NULL)
+        return FALSE;
+
+    if (*self->settle_reply != NULL)
+        json_node_unref(*self->settle_reply);
+    *self->settle_reply = reply;
+    return TRUE;
+}
+
+/*
+ * The first tool result's text in @node: a bare MCP response (a link
+ * tool call), or one wrapped as an IPC reply's "response" (mcp.call).
+ */
+static gboolean
+replace_tool_text(JsonNode *node, const gchar *text)
+{
+    JsonObject *object;
+    static const gchar *const inner[] = { "result", "response", NULL };
+    guint i;
+
+    if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+        return FALSE;
+
+    object = json_node_get_object(node);
+
+    if (json_object_has_member(object, "content")) {
+        JsonNode *content = json_object_get_member(object, "content");
+        JsonArray *array;
+        guint n;
+
+        if (!JSON_NODE_HOLDS_ARRAY(content))
+            return FALSE;
+
+        array = json_node_get_array(content);
+        for (n = 0; n < json_array_get_length(array); n++) {
+            JsonObject *block = json_array_get_object_element(array, n);
+
+            if (block != NULL && json_object_has_member(block, "text")) {
+                json_object_set_string_member(block, "text", text);
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+
+    for (i = 0; inner[i] != NULL; i++)
+        if (json_object_has_member(object, inner[i]) &&
+            replace_tool_text(json_object_get_member(object, inner[i]),
+                              text))
+            return TRUE;
+
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_settle_tool_text(ClawtDaemon *self, const gchar *text)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(text != NULL, FALSE);
+
+    if (self->settle_reply == NULL)
+        return FALSE;
+
+    return replace_tool_text(*self->settle_reply, text);
 }
 
 gboolean
@@ -13099,6 +13323,7 @@ settle_outcomes(SaveWait *wait)
 {
     const GError *refused = NULL;
     GError **outer = wait->daemon->settle_error;
+    JsonNode **outer_reply = wait->daemon->settle_reply;
     guint i;
 
     for (i = 0; i < wait->saves->len && refused == NULL; i++)
@@ -13106,6 +13331,7 @@ settle_outcomes(SaveWait *wait)
             g_ptr_array_index(wait->saves, i));
 
     wait->daemon->settle_error = &wait->late_error;
+    wait->daemon->settle_reply = (wait->reply != NULL) ? &wait->reply : NULL;
 
     for (i = 0; i < wait->outcomes->len; i++) {
         SaveOutcome *outcome = g_ptr_array_index(wait->outcomes, i);
@@ -13114,6 +13340,7 @@ settle_outcomes(SaveWait *wait)
     }
 
     wait->daemon->settle_error = outer;
+    wait->daemon->settle_reply = outer_reply;
 
     return refused != NULL ? refused : wait->late_error;
 }

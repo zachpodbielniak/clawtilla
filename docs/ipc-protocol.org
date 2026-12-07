@@ -552,7 +552,10 @@ staff with a notice.  See [[file:ephemeral-agents.org][ephemeral-agents.org]].
 true) and answer with ~started~, plus ~start_error~ when it did not.  A
 computer is built at start, so an agent created and not started is a
 configuration file and no machine; a failure to start is reported and
-never undoes the creation.
+never undoes the creation.  ~agent.create~ is answered once its save has
+landed and the reload after it has made the agent (since 0.83.9, VENTURE
+#251): the start, and so ~started~, come after that.  A save refused
+because the file was edited by hand is the answer, and nothing starts.
 
 **** Faces: ~face~, ~face_configured~, ~color_resolved~ (since 0.53.0)
 
