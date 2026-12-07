@@ -864,6 +864,29 @@ test_lookup_is_indexed_and_exact(void)
     g_assert_cmpint(g_get_monotonic_time() - started, <, G_USEC_PER_SEC);
 }
 
+/*
+ * model.fallbacks is a list of mappings, and agent.set takes the
+ * one-line spelling, so the path itself is a setting.  computer.mounts
+ * has no spelling: it stays a section, and a name under a free-form
+ * mapping stays free.
+ */
+static void
+test_model_fallbacks_is_a_setting(void)
+{
+    g_assert_cmpint(clawt_config_schema_agent_path("model.fallbacks"),
+                    ==, CLAWT_SCHEMA_AGENT_PATH_SETTING);
+    g_assert_cmpint(clawt_config_schema_agent_path("computer.mounts"),
+                    ==, CLAWT_SCHEMA_AGENT_PATH_SECTION);
+    g_assert_cmpint(clawt_config_schema_agent_path("env"),
+                    ==, CLAWT_SCHEMA_AGENT_PATH_SECTION);
+    g_assert_cmpint(clawt_config_schema_agent_path("env.TOKEN"),
+                    ==, CLAWT_SCHEMA_AGENT_PATH_FREE);
+    g_assert_cmpint(clawt_config_schema_agent_path("runtime"),
+                    ==, CLAWT_SCHEMA_AGENT_PATH_SECTION);
+    g_assert_cmpint(clawt_config_schema_agent_path("runtime.autostart"),
+                    ==, CLAWT_SCHEMA_AGENT_PATH_SETTING);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -905,6 +928,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/schema/lookup-is-indexed-and-exact",
                     test_lookup_is_indexed_and_exact);
+    g_test_add_func("/schema/model-fallbacks-is-a-setting",
+                    test_model_fallbacks_is_a_setting);
     g_test_add_func("/schema/dangerous-flagged",
                     test_dangerous_options_are_flagged_in_output);
     g_test_add_func("/schema/inert-options-admit-it",

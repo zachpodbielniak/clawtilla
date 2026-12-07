@@ -6715,6 +6715,16 @@ clawt_config_schema_agent_path(const gchar *path)
                 if (strcmp(path, name) != 0)
                     return CLAWT_SCHEMA_AGENT_PATH_FREE;
 
+                /*
+                 * model.fallbacks is a list of mappings in the file,
+                 * and agent.set takes its one-line spelling
+                 * (provider:model@account).  That path is a setting.
+                 * computer.mounts has no such spelling, so it stays a
+                 * section and agent.set refuses it.
+                 */
+                if (strcmp(name, "model.fallbacks") == 0)
+                    return CLAWT_SCHEMA_AGENT_PATH_SETTING;
+
                 section = TRUE;
             }
         } else if (name != NULL && strcmp(name, path) == 0) {
