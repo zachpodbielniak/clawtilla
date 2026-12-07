@@ -1100,6 +1100,17 @@ clawt_computer_factory_refresh(ClawtAgentConfig  *agent_config,
                       clawt_agent_config_get_id(agent_config));
     }
 
+    if (type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY) {
+        g_autoptr(GHashTable) env = clawt_agent_config_get_env(agent_config);
+
+        if (type == CLAWT_COMPUTER_HOST)
+            clawt_host_computer_set_environment(CLAWT_HOST_COMPUTER(computer),
+                                                env);
+        else
+            clawt_display_computer_set_environment(
+                CLAWT_DISPLAY_COMPUTER(computer), env);
+    }
+
     if (type == CLAWT_COMPUTER_SSH) {
         g_auto(GStrv) wake = clawt_agent_config_get_string_list(
             agent_config, "computer.ssh.wake_command");
