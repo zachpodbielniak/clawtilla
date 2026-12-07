@@ -485,6 +485,20 @@ on_reset_done(GObject *source, GAsyncResult *result, gpointer data)
     reset_job_free(job);
 }
 
+/*
+ * An imported agent's reload has run (VENTURE #249: once its save
+ * landed): the manager builds it from the reloaded config, and it is
+ * announced.
+ */
+static void
+on_imported_reloaded(ClawtDaemon *self, gpointer data)
+{
+    const gchar *agent_id = data;
+
+    clawt_agent_manager_load(self->agents, NULL);
+    clawt_event_bus_emit(self->bus, "agent.created", agent_id);
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -1385,11 +1399,10 @@ clawt_daemon_handle_agent(
          * succeeded, wrote everything correctly, and then did not
          * appear in `agent list`.
          */
-        if (!clawt_daemon_reload(self, &error))
+        if (!clawt_daemon_reload_after_save(self, on_imported_reloaded,
+                                            g_strdup(agent_id), g_free,
+                                            &error))
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_agent_manager_load(self->agents, NULL);
-        clawt_event_bus_emit(self->bus, "agent.created", agent_id);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");

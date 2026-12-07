@@ -15510,9 +15510,14 @@ test_a_link_tool_call_waits_for_its_save(void)
     g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
                    (g_get_monotonic_time() - started) / 1000, ticks);
 
-    /* Answered once it was on disk. */
+    /*
+     * Answered once it was on disk -- with the loop running meanwhile:
+     * the reload after the save waits for it to land rather than for the
+     * writer on the main loop (VENTURE #249).
+     */
     g_assert_cmpint(g_get_monotonic_time() - started, >=,
                     400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
     g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
                                       NULL));
     g_assert_nonnull(strstr(saved, "enabled: false"));
@@ -15719,6 +15724,103 @@ test_the_history_does_not_hold_the_loop(void)
     }
 
     json_node_unref(listed.reply);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * VENTURE #249: a request that saves and then reloads (routine.update)
+ * reloads once the save has landed, from the text it wrote, instead of
+ * waiting for the writer on the main loop.  With every save taking
+ * 400 ms, it is answered after the save with a 50 ms timer firing
+ * throughout, and the reloaded config has the change; a save refused
+ * over a hand edit answers as the refusal, and memory is reloaded from
+ * the file so it matches the hand edit.
+ */
+static void
+test_a_save_then_reload_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autofree gchar *edited = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    SaveProbe probe = { 0 };
+    ClawtRoutine *routine;
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n"
+                  "routines:\n"
+                  "  - id: watch\n    agent: chief\n"
+                  "    instructions: look\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 400);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    started = g_get_monotonic_time();
+    clawt_client_request_async(client, "routine.update",
+        clawt_ipc_payload_new("id", "watch", "instructions", "look harder",
+                              NULL),
+        NULL, on_save_probe, &probe);
+
+    while (!probe.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_assert_no_error(probe.error);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+    json_node_unref(probe.reply);
+
+    /* On disk, and in the config the reload swapped in. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "look harder"));
+    routine = clawt_config_get_routine(
+        clawt_daemon_get_config(fixture.daemon), "watch");
+    g_assert_nonnull(routine);
+    g_assert_cmpstr(clawt_routine_get_string(routine, "instructions"), ==,
+                    "look harder");
+
+    /* A hand edit meanwhile: answered as the refusal. */
+    edited = g_strconcat(saved, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    memset(&probe, 0, sizeof(probe));
+    clawt_client_request_async(client, "routine.update",
+        clawt_ipc_payload_new("id", "watch", "instructions", "over the edit",
+                              NULL),
+        NULL, on_save_probe, &probe);
+
+    while (!probe.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_assert_nonnull(probe.error);
+    g_assert_nonnull(strstr(probe.error->message, "changed on disk"));
+    g_clear_error(&probe.error);
+
+    /* Memory follows the file again: the hand edit, not the refused change. */
+    routine = clawt_config_get_routine(
+        clawt_daemon_get_config(fixture.daemon), "watch");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "instructions"), ==,
+                    "look harder");
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
     g_main_context_pop_thread_default(fixture.context);
     fixture_teardown(&fixture);
 }
@@ -16007,6 +16109,8 @@ main(int argc, char *argv[])
                     test_a_set_over_a_hand_edit_is_refused);
     g_test_add_func("/daemon/a-save-does-not-hold-the-loop",
                     test_a_save_does_not_hold_the_loop);
+    g_test_add_func("/daemon/a-save-then-reload-does-not-hold-the-loop",
+                    test_a_save_then_reload_does_not_hold_the_loop);
     g_test_add_func("/daemon/the-history-does-not-hold-the-loop",
                     test_the_history_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",

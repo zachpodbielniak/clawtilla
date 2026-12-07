@@ -350,11 +350,9 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         return FALSE;
     }
 
-    if (!clawt_daemon_reload(self, error))
-        return FALSE;
-
-    clawt_event_bus_emit(self->bus, "routine.changed", id);
-    return TRUE;
+    /* Reloaded once the save lands (VENTURE #249), then announced. */
+    return clawt_daemon_reload_after_save_emit(self, "routine.changed", id,
+                                               error);
 }
 
 /* Removes a routine, saves and reloads; shared like the function above. */
@@ -373,11 +371,9 @@ clawt_daemon_routine_delete(ClawtDaemon *self, const gchar *id,
     if (!clawt_config_save(self->config, error))
         return FALSE;
 
-    if (!clawt_daemon_reload(self, error))
-        return FALSE;
-
-    clawt_event_bus_emit(self->bus, "routine.changed", id);
-    return TRUE;
+    /* Reloaded once the save lands (VENTURE #249), then announced. */
+    return clawt_daemon_reload_after_save_emit(self, "routine.changed", id,
+                                               error);
 }
 
 /*

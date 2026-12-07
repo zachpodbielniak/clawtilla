@@ -220,10 +220,10 @@ clawt_daemon_handle_integration(
             return clawt_ipc_error_new(request, error->code, error->message);
         }
 
-        if (!clawt_daemon_reload(self, &error))
+        /* Reloaded once the save lands (VENTURE #249), then announced. */
+        if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
+                                                 name, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_event_bus_emit(self->bus, "integration.changed", name);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "name");
@@ -248,10 +248,10 @@ clawt_daemon_handle_integration(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (!clawt_daemon_reload(self, &error))
+        /* Reloaded once the save lands (VENTURE #249), then announced. */
+        if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
+                                                 name, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_event_bus_emit(self->bus, "integration.changed", name);
 
         return clawt_ipc_response_new(request, NULL);
     }
@@ -267,16 +267,15 @@ clawt_daemon_handle_integration(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (!clawt_daemon_reload(self, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
         /*
          * The credential file it wrote is deliberately left where it is.
          * Removing an integration is a config change, and taking a token
          * off disk as a side effect of it is the kind of helpfulness that
          * is only noticed when it was wrong.
          */
-        clawt_event_bus_emit(self->bus, "integration.changed", name);
+        if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
+                                                 name, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         return clawt_ipc_response_new(request, NULL);
     }

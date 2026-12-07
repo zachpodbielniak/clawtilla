@@ -7694,7 +7694,8 @@ clawt_daemon_store_connector_token(ClawtDaemon      *self,
     if (!clawt_config_save(self->config, error))
         return FALSE;
 
-    return clawt_daemon_reload(self, error);
+    /* Reloaded once the save lands (VENTURE #249). */
+    return clawt_daemon_reload_after_save(self, NULL, NULL, NULL, error);
 }
 
 /*
@@ -7810,7 +7811,8 @@ clawt_daemon_forget_connector_token(ClawtDaemon *self, const gchar *name,
     if (!clawt_config_save(self->config, error))
         return FALSE;
 
-    return clawt_daemon_reload(self, error);
+    /* Reloaded once the save lands (VENTURE #249). */
+    return clawt_daemon_reload_after_save(self, NULL, NULL, NULL, error);
 }
 
 void
@@ -9954,9 +9956,25 @@ clawt_daemon_quit(ClawtDaemon *self)
  * the fleet was rendered from it -- so they are reported alongside
  * success rather than instead of it.
  */
+static gboolean reload_with(ClawtDaemon *self, GPtrArray *refusals,
+                            gboolean from_saved, GError **error);
+
 gboolean
 clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
                              GError **error)
+{
+    return reload_with(self, refusals, FALSE, error);
+}
+
+gboolean
+clawt_daemon_reload_from_saved(ClawtDaemon *self, GError **error)
+{
+    return reload_with(self, NULL, TRUE, error);
+}
+
+static gboolean
+reload_with(ClawtDaemon *self, GPtrArray *refusals, gboolean from_saved,
+            GError **error)
 {
     g_autoptr(ClawtConfig) reloaded = NULL;
     g_autoptr(GHashTable) levels_before = NULL;
@@ -9968,11 +9986,21 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
      * discovering it is malformed would leave the daemon running on half
      * of each.  The file is read after every save already queued has
      * landed, so the reload is of what this daemon last wrote.
+     *
+     * After a save that landed with nothing queued behind it, the text
+     * it wrote is parsed instead (VENTURE #249): the same bytes, without
+     * the wait or the read on the main loop.
      */
-    if (self->config != NULL)
-        clawt_config_wait_for_saves(self->config);
+    if (from_saved && self->config != NULL)
+        reloaded = clawt_config_load_as_saved(self->config, NULL);
 
-    reloaded = clawt_config_load(self->config_path, error);
+    if (reloaded == NULL) {
+        if (self->config != NULL)
+            clawt_config_wait_for_saves(self->config);
+
+        reloaded = clawt_config_load(self->config_path, error);
+        from_saved = FALSE;
+    }
 
     if (reloaded == NULL)
         return FALSE;
@@ -9995,7 +10023,7 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
      * thread later: a save landing in between would otherwise be kept as
      * this hand edit, and its own author's record dropped as unchanged.
      */
-    {
+    if (!from_saved) {
         g_autofree gchar *taken_up = NULL;
 
         if (g_file_get_contents(self->config_path, &taken_up, NULL, NULL))
@@ -12861,6 +12889,7 @@ typedef struct {
     gchar           *link_id;    /* the link's mcp.request id */
     GPtrArray       *saves;      /* ClawtConfigSave *, owned */
     GPtrArray       *outcomes;   /* SaveOutcome *, owned */
+    GError          *late_error; /* an outcome's failure: the answer */
     guint            waiting;
 } SaveWait;
 
@@ -12904,20 +12933,159 @@ clawt_daemon_after_save(ClawtDaemon            *self,
     g_ptr_array_add(self->save_outcomes, outcome);
 }
 
+/* ── A reload after the request's saves (VENTURE #249) ─────────────── */
+
+typedef struct {
+    ClawtDaemonReloaded then;
+    gpointer            data;
+    GDestroyNotify      destroy;
+} ReloadAfter;
+
+static void
+reload_after_free(gpointer data)
+{
+    ReloadAfter *after = data;
+
+    if (after->destroy != NULL)
+        after->destroy(after->data);
+    g_free(after);
+}
+
+static void
+reload_outcome(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    ReloadAfter *after = data;
+    g_autoptr(GError) error = NULL;
+    gboolean reloaded;
+
+    /*
+     * Refused: the file holds a hand edit and memory holds a change that
+     * was never written.  Reloaded from the file as it stands, as the
+     * reload did when it ran straight after the save, so the two agree;
+     * the request is answered as the refusal and @then is not run.
+     */
+    if (refused != NULL) {
+        if (!clawt_daemon_reload(self, &error))
+            g_warning("config: reload after a refused save failed: %s",
+                      error->message);
+        return;
+    }
+
+    /*
+     * Landed: from the text it wrote, unless a later request's save is
+     * still queued behind it -- then the file, after waiting for it.
+     */
+    reloaded = clawt_config_has_unapplied_saves(self->config)
+        ? clawt_daemon_reload(self, &error)
+        : clawt_daemon_reload_from_saved(self, &error);
+
+    if (!reloaded) {
+        if (self->settle_error != NULL && *self->settle_error == NULL)
+            *self->settle_error = g_steal_pointer(&error);
+        else
+            g_warning("config: reload after a save failed: %s",
+                      error != NULL ? error->message : "no reason");
+        return;
+    }
+
+    if (after->then != NULL)
+        after->then(self, after->data);
+}
+
+gboolean
+clawt_daemon_reload_after_save(ClawtDaemon          *self,
+                               ClawtDaemonReloaded   then,
+                               gpointer              data,
+                               GDestroyNotify        destroy,
+                               GError              **error)
+{
+    ReloadAfter *after;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* No request collecting saves: reloaded now, waiting for the writer. */
+    if (self->save_outcomes == NULL) {
+        gboolean reloaded = clawt_daemon_reload(self, error);
+
+        if (reloaded && then != NULL)
+            then(self, data);
+        if (destroy != NULL)
+            destroy(data);
+        return reloaded;
+    }
+
+    after = g_new0(ReloadAfter, 1);
+    after->then = then;
+    after->data = data;
+    after->destroy = destroy;
+    clawt_daemon_after_save(self, reload_outcome, after, reload_after_free);
+    return TRUE;
+}
+
+typedef struct {
+    gchar *kind;
+    gchar *id;
+} ReloadEvent;
+
+static void
+reload_event_free(gpointer data)
+{
+    ReloadEvent *event = data;
+
+    g_free(event->kind);
+    g_free(event->id);
+    g_free(event);
+}
+
+static void
+emit_reloaded(ClawtDaemon *self, gpointer data)
+{
+    ReloadEvent *event = data;
+
+    clawt_event_bus_emit(self->bus, event->kind, event->id);
+}
+
+gboolean
+clawt_daemon_reload_after_save_emit(ClawtDaemon  *self,
+                                    const gchar  *event_kind,
+                                    const gchar  *id,
+                                    GError      **error)
+{
+    ReloadEvent *event;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(event_kind != NULL, FALSE);
+
+    event = g_new0(ReloadEvent, 1);
+    event->kind = g_strdup(event_kind);
+    event->id = g_strdup(id);
+
+    return clawt_daemon_reload_after_save(self, emit_reloaded, event,
+                                          reload_event_free, error);
+}
+
 /*
  * Every save the request made has landed: the reply it gave, or -- when
  * the file had been edited by hand and a save was refused -- that
  * refusal, with each handler's own undo run first.
  */
+/*
+ * Runs the request's outcomes and says why it failed: a refused save
+ * first, else an outcome's own failure (a reload after the save), else
+ * %NULL.
+ */
 static const GError *
 settle_outcomes(SaveWait *wait)
 {
     const GError *refused = NULL;
+    GError **outer = wait->daemon->settle_error;
     guint i;
 
     for (i = 0; i < wait->saves->len && refused == NULL; i++)
         refused = clawt_config_save_get_error(
             g_ptr_array_index(wait->saves, i));
+
+    wait->daemon->settle_error = &wait->late_error;
 
     for (i = 0; i < wait->outcomes->len; i++) {
         SaveOutcome *outcome = g_ptr_array_index(wait->outcomes, i);
@@ -12925,7 +13093,9 @@ settle_outcomes(SaveWait *wait)
         outcome->func(wait->daemon, refused, outcome->data);
     }
 
-    return refused;
+    wait->daemon->settle_error = outer;
+
+    return refused != NULL ? refused : wait->late_error;
 }
 
 static JsonNode *
@@ -12969,6 +13139,7 @@ save_wait_free(SaveWait *wait)
     g_clear_pointer(&wait->reply, json_node_unref);
     g_clear_object(&wait->link);
     g_free(wait->link_id);
+    g_clear_error(&wait->late_error);
     g_ptr_array_unref(wait->saves);
     g_ptr_array_unref(wait->outcomes);
     g_free(wait);

@@ -224,6 +224,31 @@ gboolean clawt_config_save_apply(ClawtConfigSave *save);
 const GError *clawt_config_save_get_error(ClawtConfigSave *save);
 
 /**
+ * clawt_config_has_unapplied_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Returns: %TRUE while a save is queued or written but not yet taken in
+ *   on the main thread
+ */
+gboolean clawt_config_has_unapplied_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_load_as_saved: (skip)
+ * @self: a #ClawtConfig whose saves have all landed
+ * @error: (out) (optional): return location for a #GError
+ *
+ * A fresh config parsed from the text of the last save that landed, with
+ * @self's path and the hash of that text -- what clawt_config_load() of
+ * the file would give, without reading it (VENTURE #249).  Refused while
+ * a save is still queued, or before any has landed.
+ *
+ * Returns: (transfer full) (nullable): the config, or %NULL with @error
+ *   set
+ */
+ClawtConfig *clawt_config_load_as_saved(ClawtConfig  *self,
+                                        GError      **error);
+
+/**
  * clawt_config_wait_for_saves: (skip)
  * @self: a #ClawtConfig
  *

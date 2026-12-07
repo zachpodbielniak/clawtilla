@@ -91,6 +91,13 @@ struct _ClawtDaemon {
      */
     GPtrArray *save_outcomes;
 
+    /*
+     * Where an outcome running as a request's saves settle puts an error
+     * that should become the request's answer (VENTURE #249): a reload
+     * after the save that failed.  NULL outside settling.
+     */
+    GError **settle_error;
+
     /* Tests: how long agent.reset's disk work waits first (VENTURE #244). */
     guint reset_delay_ms;
 
@@ -3967,6 +3974,36 @@ void clawt_daemon_after_save(ClawtDaemon            *self,
                              ClawtDaemonSaveOutcome  func,
                              gpointer                data,
                              GDestroyNotify          destroy);
+
+/* What a handler does once the reload after its save has run. */
+typedef void (*ClawtDaemonReloaded)(ClawtDaemon *self, gpointer data);
+
+/*
+ * clawt_daemon_reload() after the request's saves (VENTURE #249): once
+ * they land, from the text just written rather than the file read back,
+ * then @then.  A failed reload becomes the request's answer; a refused
+ * save is answered as the refusal, and the file is reloaded as it stands
+ * so memory matches it again.  Outside a request it reloads now, waiting
+ * for the writer, and returns what the reload did.
+ */
+gboolean clawt_daemon_reload_after_save(ClawtDaemon          *self,
+                                        ClawtDaemonReloaded   then,
+                                        gpointer              data,
+                                        GDestroyNotify        destroy,
+                                        GError              **error);
+
+/*
+ * clawt_daemon_reload_after_save(), then @event_kind emitted for @id on
+ * the bus: the common ending of a handler that saves and reloads.
+ */
+gboolean clawt_daemon_reload_after_save_emit(ClawtDaemon  *self,
+                                             const gchar  *event_kind,
+                                             const gchar  *id,
+                                             GError      **error);
+
+/* The reload after a save that landed, from the text it wrote. */
+gboolean clawt_daemon_reload_from_saved(ClawtDaemon  *self,
+                                        GError      **error);
 
 /* ── Reading the task store ahead of a request (VENTURE #242) ────── */
 

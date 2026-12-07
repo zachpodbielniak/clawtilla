@@ -54,6 +54,13 @@ struct _ClawtConfig {
     guint         save_delay_ms; /* tests: a slow disk */
     GPtrArray    *capture;      /* ClawtConfigSave *, being collected */
     GPtrArray    *unapplied;    /* ClawtConfigSave *, queued, main thread */
+
+    /*
+     * The text of the last save that landed (VENTURE #249), so a reload
+     * after it can parse what was written instead of reading the file
+     * back on the main loop.  Main thread; NULL until a save lands.
+     */
+    gchar        *saved_text;
 };
 
 struct _ClawtConfigSave {
@@ -4074,6 +4081,7 @@ clawt_config_finalize(GObject *object)
     g_clear_pointer(&self->known_hash, g_free);
     g_clear_pointer(&self->capture, g_ptr_array_unref);
     g_clear_pointer(&self->unapplied, g_ptr_array_unref);
+    g_clear_pointer(&self->saved_text, g_free);
     g_clear_pointer(&self->path, g_free);
     g_clear_pointer(&self->file_hash, g_free);
     g_clear_pointer(&self->root, yaml_node_unref);
@@ -5016,6 +5024,8 @@ clawt_config_save_apply(ClawtConfigSave *save)
     if (save->error == NULL) {
         g_free(save->config->file_hash);
         save->config->file_hash = g_strdup(save->hash);
+        g_free(save->config->saved_text);
+        save->config->saved_text = g_strdup(save->text);
 
         /*
          * Told as the request that made it: the change notes and the
@@ -5155,6 +5165,52 @@ clawt_config_set_save_delay_for_testing(ClawtConfig *self, guint delay_ms)
     self->save_delay_ms = delay_ms;
 }
 
+gboolean
+clawt_config_has_unapplied_saves(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    return self->unapplied != NULL && self->unapplied->len > 0;
+}
+
+ClawtConfig *
+clawt_config_load_as_saved(ClawtConfig  *self,
+                           GError      **error)
+{
+    g_autoptr(YamlParser) parser = NULL;
+    ClawtConfig *loaded;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    /*
+     * Only when the file is known to hold that text: every save landed,
+     * the last of them written by us.  Anything else is a reload's job.
+     */
+    if (self->saved_text == NULL || self->path == NULL ||
+        clawt_config_has_unapplied_saves(self)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                            "no landed save to load from");
+        return NULL;
+    }
+
+    parser = yaml_parser_new();
+    yaml_parser_set_capture_comments(parser, TRUE);
+
+    if (!yaml_parser_load_from_data(parser, self->saved_text, -1, error)) {
+        g_prefix_error(error, "%s: ", self->path);
+        return NULL;
+    }
+
+    loaded = config_from_parser(parser, self->path, error);
+
+    if (loaded != NULL) {
+        loaded->file_hash = g_strdup(self->file_hash);
+        loaded->saved_text = g_strdup(self->saved_text);
+    }
+
+    return loaded;
+}
+
 void
 clawt_config_wait_for_saves(ClawtConfig *self)
 {
@@ -5227,6 +5283,8 @@ clawt_config_save(ClawtConfig *self, GError **error)
     g_free(self->file_hash);
     self->file_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text,
                                                     -1);
+    g_free(self->saved_text);
+    self->saved_text = g_strdup(text);
 
     if (save_observer != NULL)
         save_observer(self, text, save_observer_data);
