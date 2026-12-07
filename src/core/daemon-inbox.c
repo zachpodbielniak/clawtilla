@@ -1177,6 +1177,9 @@ provision_store(
 	g_autofree gchar *dir = g_build_filename(secrets_dir, "inbox", leaf, NULL);
 	g_autofree gchar *path = g_build_filename(dir, "key", NULL);
 	g_autofree gchar *parent = g_build_filename(secrets_dir, "inbox", NULL);
+	g_autofree gchar *prefix = NULL;
+	ClawtDaemonSaving *saving;
+	JsonNode *reply;
 
 	if (instance == NULL) {
 		g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -1223,15 +1226,25 @@ provision_store(
 		                                         (const gchar *const *)more->pdata);
 	}
 
-	if (!clawt_config_save(self->config, &error) ||
-	    !clawt_daemon_reload(self, &error)) {
-		g_prefix_error(&error, "the inbox %s was made and its key kept at %s, "
-		               "but the configuration was not saved: ", address, path);
+	/*
+	 * Saved, reloaded and answered in a save scope of its own (VENTURE
+	 * #250): this runs when the mail server answers, outside the request,
+	 * so the reload would otherwise wait for the writer on the main loop.
+	 */
+	prefix = g_strdup_printf("the inbox %s was made and its key kept at %s, "
+	                         "but the configuration was not saved: ", address,
+	                         path);
+	saving = clawt_daemon_saving_begin(self);
+
+	if (!clawt_config_save(self->config, &error)) {
+		clawt_daemon_saving_end(self, saving, NULL, NULL, NULL);
+		g_prefix_error(&error, "%s", prefix);
 		provision_fail(provision, error);
 		return;
 	}
 
-	clawt_event_bus_emit(self->bus, "integration.changed", provision->integration);
+	clawt_daemon_reload_after_save_emit(self, "integration.changed",
+	                                    provision->integration, NULL);
 
 	builder = json_builder_new();
 	json_builder_begin_object(builder);
@@ -1243,10 +1256,12 @@ provision_store(
 	json_builder_add_string_value(builder, path);
 	json_builder_end_object(builder);
 
-	clawt_ipc_pending_respond(
-		provision->pending,
-		clawt_ipc_response_new(clawt_ipc_pending_get_request(provision->pending),
-		                       json_builder_get_root(builder)));
+	reply = clawt_ipc_response_new(
+		clawt_ipc_pending_get_request(provision->pending),
+		json_builder_get_root(builder));
+	clawt_daemon_saving_end_respond(self, saving,
+	                                g_steal_pointer(&provision->pending), reply,
+	                                prefix);
 	provision_free(provision);
 }
 

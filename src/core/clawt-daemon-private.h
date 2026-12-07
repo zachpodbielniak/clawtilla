@@ -4005,6 +4005,49 @@ gboolean clawt_daemon_reload_after_save_emit(ClawtDaemon  *self,
 gboolean clawt_daemon_reload_from_saved(ClawtDaemon  *self,
                                         GError      **error);
 
+/* ── Saves made outside a request (VENTURE #250) ─────────────────── */
+
+/*
+ * A save scope for work that runs outside a request -- a callback that
+ * finishes a sign-in, a provisioning that came back from the network, a
+ * read that came back from the history's thread -- and so has no
+ * request's capture to put its configuration saves in.  Opaque.
+ */
+typedef struct _ClawtDaemonSaving ClawtDaemonSaving;
+
+/*
+ * Starts collecting the configuration saves made from here on, and what
+ * clawt_daemon_after_save() and clawt_daemon_reload_after_save() are
+ * asked to do after them, as a request does.  Inside a request that is
+ * already collecting, or with no writer thread, nothing new is started:
+ * clawt_daemon_saving_end() then hands its callback to the request, or
+ * runs it at once.
+ */
+ClawtDaemonSaving *clawt_daemon_saving_begin(ClawtDaemon *self);
+
+/*
+ * Ends @scope (and frees it): @settled, which may be NULL, runs once
+ * every save made in it has landed and what was asked to run after them
+ * has run, with why one was refused or the reload after them failed, or
+ * NULL.  With no saves it runs before this returns.
+ */
+void clawt_daemon_saving_end(ClawtDaemon            *self,
+                             ClawtDaemonSaving      *scope,
+                             ClawtDaemonSaveOutcome  settled,
+                             gpointer                data,
+                             GDestroyNotify          destroy);
+
+/*
+ * clawt_daemon_saving_end(), answering @pending (taken) with @reply
+ * (taken) once settled, or with the error, after @error_prefix when it
+ * is not NULL.
+ */
+void clawt_daemon_saving_end_respond(ClawtDaemon       *self,
+                                     ClawtDaemonSaving *scope,
+                                     ClawtIpcPending   *pending,
+                                     JsonNode          *reply,
+                                     const gchar       *error_prefix);
+
 /* ── Reading the task store ahead of a request (VENTURE #242) ────── */
 
 /*

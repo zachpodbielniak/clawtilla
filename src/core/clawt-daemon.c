@@ -12334,6 +12334,7 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
     g_autofree gchar *token_path = NULL;
     g_autofree gchar *file_name = NULL;
     ClawtIntegrationConfig *instance;
+    ClawtDaemonSaving *saving;
 
     session = clawt_matrix_login_finish(result, &error);
 
@@ -12417,7 +12418,16 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
                                         "access_token",
                                         CLAWT_SECRET_BACKEND_FILE, file_name);
 
+    /*
+     * Saved and reloaded in a scope of its own (VENTURE #250): this runs
+     * when the server answers, outside the request, so nothing else is
+     * collecting the save -- and the reload after it would otherwise wait
+     * for the writer here, on the main loop.  Answered once both landed.
+     */
+    saving = clawt_daemon_saving_begin(self);
+
     if (!clawt_config_save(self->config, &error)) {
+        clawt_daemon_saving_end(self, saving, NULL, NULL, NULL);
         clawt_ipc_pending_respond(
             login->pending,
             clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
@@ -12426,8 +12436,8 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
         return;
     }
 
-    clawt_daemon_reload(self, NULL);
-    clawt_event_bus_emit(self->bus, "integration.changed", login->name);
+    clawt_daemon_reload_after_save_emit(self, "integration.changed",
+                                        login->name, NULL);
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "user_id");
@@ -12438,10 +12448,15 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
     json_builder_add_string_value(builder, token_path);
     json_builder_end_object(builder);
 
-    clawt_ipc_pending_respond(
-        login->pending,
-        clawt_ipc_response_new(clawt_ipc_pending_get_request(login->pending),
-                               json_builder_get_root(builder)));
+    {
+        JsonNode *reply = clawt_ipc_response_new(
+            clawt_ipc_pending_get_request(login->pending),
+            json_builder_get_root(builder));
+
+        clawt_daemon_saving_end_respond(
+            self, saving, g_steal_pointer(&login->pending), reply,
+            "signed in, but the configuration was not saved: ");
+    }
 
     clawt_daemon_matrix_login_free(login);
 }
@@ -12891,6 +12906,11 @@ typedef struct {
     GPtrArray       *outcomes;   /* SaveOutcome *, owned */
     GError          *late_error; /* an outcome's failure: the answer */
     guint            waiting;
+
+    /* A save scope outside a request (VENTURE #250): told when settled. */
+    ClawtDaemonSaveOutcome settled;
+    gpointer               settled_data;
+    GDestroyNotify         settled_destroy;
 } SaveWait;
 
 typedef struct {
@@ -13134,8 +13154,10 @@ link_settled(SaveWait *wait)
 static void
 save_wait_free(SaveWait *wait)
 {
+    if (wait->settled_destroy != NULL)
+        wait->settled_destroy(wait->settled_data);
     g_object_unref(wait->daemon);
-    json_node_unref(wait->request);
+    g_clear_pointer(&wait->request, json_node_unref);
     g_clear_pointer(&wait->reply, json_node_unref);
     g_clear_object(&wait->link);
     g_free(wait->link_id);
@@ -13155,7 +13177,10 @@ on_save_landed(ClawtConfigSave *save, gpointer data)
     if (--wait->waiting > 0)
         return;
 
-    if (wait->link != NULL)
+    if (wait->settled != NULL)
+        wait->settled(wait->daemon, settle_outcomes(wait),
+                      wait->settled_data);
+    else if (wait->link != NULL)
         link_settled(wait);
     else
         clawt_ipc_pending_respond(g_steal_pointer(&wait->pending),
@@ -13209,6 +13234,204 @@ wait_for_each_save(SaveWait *wait, ClawtConfigSaveFunc func)
                                     wait);
 
     func(NULL, wait);
+}
+
+/* ── Saves made outside a request (VENTURE #250) ─────────────────── */
+
+struct _ClawtDaemonSaving {
+    ClawtConfig *config;          /* owned: collecting, else NULL */
+    GPtrArray   *outer_outcomes;  /* borrowed: put back at the end */
+};
+
+ClawtDaemonSaving *
+clawt_daemon_saving_begin(ClawtDaemon *self)
+{
+    ClawtDaemonSaving *scope;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    scope = g_new0(ClawtDaemonSaving, 1);
+    scope->outer_outcomes = self->save_outcomes;
+
+    /*
+     * Collecting only when nothing else is: inside a request the saves
+     * are already the request's, and with no writer they are written
+     * before clawt_config_save() returns.
+     */
+    if (self->config != NULL && clawt_config_capture_saves(self->config)) {
+        scope->config = g_object_ref(self->config);
+        self->save_outcomes = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)save_outcome_free);
+    }
+
+    return scope;
+}
+
+typedef struct {
+    ClawtDaemonSaveOutcome settled;
+    gpointer               data;
+    GDestroyNotify         destroy;
+} SettledInRequest;
+
+static void
+settled_in_request_free(gpointer data)
+{
+    SettledInRequest *in = data;
+
+    if (in->destroy != NULL)
+        in->destroy(in->data);
+    g_free(in);
+}
+
+/*
+ * A scope that ended inside a request: settled with the request's saves,
+ * and told of a reload that failed after them as well as of a refusal --
+ * it runs after the outcomes registered before it.
+ */
+static void
+settled_in_request(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    SettledInRequest *in = data;
+    const GError *error = refused;
+
+    if (error == NULL && self->settle_error != NULL)
+        error = *self->settle_error;
+
+    in->settled(self, error, in->data);
+}
+
+void
+clawt_daemon_saving_end(ClawtDaemon            *self,
+                        ClawtDaemonSaving      *scope,
+                        ClawtDaemonSaveOutcome  settled,
+                        gpointer                data,
+                        GDestroyNotify          destroy)
+{
+    SaveWait *wait;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(scope != NULL);
+
+    /*
+     * Not collecting.  Inside a request, the callback goes with its
+     * saves; with no writer, everything has already happened.
+     */
+    if (scope->config == NULL) {
+        g_free(scope);
+
+        if (settled == NULL) {
+            if (destroy != NULL)
+                destroy(data);
+            return;
+        }
+
+        if (self->save_outcomes != NULL) {
+            SettledInRequest *in = g_new0(SettledInRequest, 1);
+
+            in->settled = settled;
+            in->data = data;
+            in->destroy = destroy;
+            clawt_daemon_after_save(self, settled_in_request, in,
+                                    settled_in_request_free);
+            return;
+        }
+
+        settled(self, NULL, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    wait = g_new0(SaveWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->saves = clawt_config_take_captured_saves(scope->config);
+    wait->outcomes = g_steal_pointer(&self->save_outcomes);
+    wait->settled = settled;
+    wait->settled_data = data;
+    wait->settled_destroy = destroy;
+    self->save_outcomes = scope->outer_outcomes;
+    g_object_unref(scope->config);
+    g_free(scope);
+
+    if (wait->saves == NULL)
+        wait->saves = g_ptr_array_new();
+
+    /* Nothing saved: the outcomes, and @settled, now. */
+    if (wait->saves->len == 0) {
+        const GError *error = settle_outcomes(wait);
+
+        if (wait->settled != NULL)
+            wait->settled(self, error, wait->settled_data);
+        save_wait_free(wait);
+        return;
+    }
+
+    wait_for_each_save(wait, on_save_landed);
+}
+
+typedef struct {
+    ClawtIpcPending *pending;
+    JsonNode        *reply;
+    gchar           *error_prefix;
+} SettledReply;
+
+static void
+settled_reply_free(gpointer data)
+{
+    SettledReply *answer = data;
+
+    /* Never answered (the daemon went away first): said so now. */
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(answer->pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(answer->pending),
+                                CLAWT_ERROR_FAILED,
+                                "the request ended before its save did"));
+    g_clear_pointer(&answer->reply, json_node_unref);
+    g_free(answer->error_prefix);
+    g_free(answer);
+}
+
+static void
+settled_respond(ClawtDaemon *self, const GError *error, gpointer data)
+{
+    SettledReply *answer = data;
+    JsonNode *request = clawt_ipc_pending_get_request(answer->pending);
+
+    (void)self;
+
+    if (error != NULL) {
+        g_autofree gchar *message = g_strconcat(
+            answer->error_prefix != NULL ? answer->error_prefix : "",
+            error->message, NULL);
+
+        clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+                                  clawt_ipc_error_new(request, error->code,
+                                                      message));
+        return;
+    }
+
+    clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+                              g_steal_pointer(&answer->reply));
+}
+
+void
+clawt_daemon_saving_end_respond(ClawtDaemon       *self,
+                                ClawtDaemonSaving *scope,
+                                ClawtIpcPending   *pending,
+                                JsonNode          *reply,
+                                const gchar       *error_prefix)
+{
+    SettledReply *answer;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(pending != NULL);
+
+    answer = g_new0(SettledReply, 1);
+    answer->pending = pending;
+    answer->reply = reply;
+    answer->error_prefix = g_strdup(error_prefix);
+    clawt_daemon_saving_end(self, scope, settled_respond, answer,
+                            settled_reply_free);
 }
 
 static JsonNode *

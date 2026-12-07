@@ -14,6 +14,7 @@
 #include <clawtilla.h>
 
 #include <gio/gunixsocketaddress.h>
+#include <libsoup/soup.h>
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -15825,6 +15826,119 @@ test_a_save_then_reload_does_not_hold_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/* A homeserver that signs anybody in (VENTURE #250). */
+static void
+serve_matrix_login(SoupServer *server, SoupServerMessage *message,
+                   const char *path, GHashTable *query, gpointer user_data)
+{
+    static const gchar reply[] =
+        "{\"user_id\":\"@someone:example.org\","
+        "\"access_token\":\"tok-250\",\"device_id\":\"DEV250\"}";
+
+    (void)server;
+    (void)path;
+    (void)query;
+    (void)user_data;
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                      SOUP_MEMORY_STATIC, reply,
+                                      sizeof(reply) - 1);
+}
+
+/*
+ * VENTURE #250: a Matrix sign-in saves the token's reference when the
+ * homeserver answers, outside the request, and reloads.  Its save is
+ * collected in a scope of its own, so the reload runs once the save has
+ * landed instead of waiting for the writer on the main loop: with every
+ * save taking 400 ms, a 50 ms timer fires throughout, and the answer
+ * comes after the save with the sign-in in the reloaded config.
+ */
+static void
+test_a_matrix_login_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(SoupServer) server = NULL;
+    g_autoptr(GError) error = NULL;
+    SaveProbe probe = { 0 };
+    ClawtIntegrationConfig *instance;
+    GSList *uris;
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture,
+                  "integrations:\n"
+                  "  - name: house\n    type: matrix\n"
+                  "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 400);
+
+    server = soup_server_new(NULL, NULL);
+    soup_server_add_handler(server, NULL, serve_matrix_login, NULL, NULL);
+    g_assert_true(soup_server_listen_local(server, 0,
+                                           SOUP_SERVER_LISTEN_IPV4_ONLY,
+                                           &error));
+    g_assert_no_error(error);
+    uris = soup_server_get_uris(server);
+    base = g_strdup_printf("http://127.0.0.1:%d",
+                           g_uri_get_port(uris->data));
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    started = g_get_monotonic_time();
+    clawt_client_request_async(client, "integration.matrix_login",
+        clawt_ipc_payload_new("integration", "house", "agent", "chief",
+                              "homeserver", base, "user", "someone",
+                              "password", "hunter2", NULL),
+        NULL, on_save_probe, &probe);
+
+    while (!probe.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_assert_no_error(probe.error);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+    g_assert_cmpstr(json_object_get_string_member(
+        json_node_get_object(probe.reply), "user_id"), ==,
+        "@someone:example.org");
+    json_node_unref(probe.reply);
+
+    /* On disk, and in the config the reload swapped in. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "@someone:example.org"));
+    instance = clawt_config_get_integration(
+        clawt_daemon_get_config(fixture.daemon), "house");
+    g_assert_nonnull(instance);
+    g_assert_cmpstr(clawt_integration_config_get_string(instance, "chief",
+                                                        "user_id"), ==,
+                    "@someone:example.org");
+    g_assert_false(clawt_config_has_unapplied_saves(
+        clawt_daemon_get_config(fixture.daemon)));
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    soup_server_disconnect(server);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 /*
  * VENTURE #244: agent.reset moves the sessions aside and clears their
  * rows on a worker thread.  With that taking 400 ms, a reset over the
@@ -16111,6 +16225,8 @@ main(int argc, char *argv[])
                     test_a_save_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-save-then-reload-does-not-hold-the-loop",
                     test_a_save_then_reload_does_not_hold_the_loop);
+    g_test_add_func("/daemon/a-matrix-login-does-not-hold-the-loop",
+                    test_a_matrix_login_does_not_hold_the_loop);
     g_test_add_func("/daemon/the-history-does-not-hold-the-loop",
                     test_the_history_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",
