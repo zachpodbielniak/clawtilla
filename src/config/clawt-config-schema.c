@@ -3985,6 +3985,18 @@ static const ClawtSchemaEntry schema[] = {
   "is told why a change was refused rather than left guessing. Only a\n"
   "client or the config can set or clear this; an agent cannot.", "0.7.1" },
 
+{ "routines.notify_result", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "full", clawt_routine_notify_get_type,
+  "What the notify integrations are sent when a run finishes.\n"
+  "\n"
+  "full sends the gist (its first 140 characters, flattened) as the\n"
+  "title and the whole result as the body, which every backend keeps.\n"
+  "summary sends the gist alone, for a routine whose report is read in\n"
+  "the client and only needs a nudge on the phone. none sends nothing:\n"
+  "the run is still in the task list and the routine's history, and a\n"
+  "routine that wants to tell somebody can say so in its instructions\n"
+  "(clawtilla_message_user). A failed run is not affected.", "0.83.6" },
+
 { "routines.kind", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "simple", clawt_routine_kind_get_type,
   "Whether the schedule wakes the agent, or only checks a condition.\n"
@@ -6725,8 +6737,27 @@ clawt_config_schema_agent_path(const gchar *path)
             g_str_has_prefix(entry->key, "agents.")) {
             name = entry->key + strlen("agents.");
 
-            if (path_at_or_under(path, name))
-                return CLAWT_SCHEMA_AGENT_PATH_FREE;
+            if (path_at_or_under(path, name)) {
+                /*
+                 * The container itself (env, computer.mounts) is a
+                 * section.  agent.set replaces a node with a string,
+                 * which is only a member under it (env.TOKEN).
+                 */
+                if (strcmp(path, name) != 0)
+                    return CLAWT_SCHEMA_AGENT_PATH_FREE;
+
+                /*
+                 * model.fallbacks is a list of mappings in the file,
+                 * and agent.set takes its one-line spelling
+                 * (provider:model@account).  That path is a setting.
+                 * computer.mounts has no such spelling, so it stays a
+                 * section and agent.set refuses it.
+                 */
+                if (strcmp(name, "model.fallbacks") == 0)
+                    return CLAWT_SCHEMA_AGENT_PATH_SETTING;
+
+                section = TRUE;
+            }
         } else if (name != NULL && strcmp(name, path) == 0) {
             return CLAWT_SCHEMA_AGENT_PATH_SETTING;
         }

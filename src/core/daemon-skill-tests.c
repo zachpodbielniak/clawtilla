@@ -480,29 +480,127 @@ scratch_release(
 	                           scratch_release_idle, release, NULL);
 }
 
-/* A task that ended: if it is a skill test's, check it and record why. */
-void
-clawt_daemon_skill_tests_settled(
-	ClawtDaemon *self,
-	ClawtTask   *task
+/* ── The runs' records, on the history's thread (VENTURE #253) ──── */
+
+/* A finish to record: the job's data. */
+typedef struct {
+	gchar *task_id;
+	gchar *state;
+	gchar *detail;
+} TestRunMark;
+
+static void
+test_run_mark_free(gpointer data)
+{
+	TestRunMark *mark = data;
+
+	g_free(mark->task_id);
+	g_free(mark->state);
+	g_free(mark->detail);
+	g_free(mark);
+}
+
+static JsonNode *
+finish_test_run_job(
+	ClawtRevisions  *revisions,
+	gpointer         data,
+	GError         **error
 ){
-	g_autofree gchar *skill_name = NULL;
-	g_autofree gchar *test_name = NULL;
+	TestRunMark *mark = data;
+
+	(void)error;
+	clawt_revisions_finish_test_run(revisions, mark->task_id, mark->state,
+	                                mark->detail);
+	return json_node_new(JSON_NODE_NULL);
+}
+
+/* Marks the run of @task_id @state, after every record queued before. */
+static void
+finish_later(
+	ClawtDaemon *self,
+	const gchar *task_id,
+	const gchar *state,
+	const gchar *detail
+){
+	TestRunMark *mark = g_new0(TestRunMark, 1);
+
+	mark->task_id = g_strdup(task_id);
+	mark->state = g_strdup(state);
+	mark->detail = g_strdup(detail);
+	clawt_revisions_run_async(self->revisions, finish_test_run_job, mark,
+	                          test_run_mark_free, NULL, NULL, NULL);
+}
+
+/* Which test @data (a task id) is a run of: {skill, test}, or {}. */
+static JsonNode *
+find_test_run_job(
+	ClawtRevisions  *revisions,
+	gpointer         data,
+	GError         **error
+){
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autofree gchar *skill = NULL;
+	g_autofree gchar *test = NULL;
+
+	(void)error;
+	json_builder_begin_object(builder);
+
+	if (clawt_revisions_test_run_for_task(revisions, data, &skill, &test)) {
+		json_builder_set_member_name(builder, "skill");
+		json_builder_add_string_value(builder, skill);
+		json_builder_set_member_name(builder, "test");
+		json_builder_add_string_value(builder, test);
+	}
+
+	json_builder_end_object(builder);
+	return json_builder_get_root(builder);
+}
+
+/* A run that ended, waiting to learn which test it was. */
+typedef struct {
+	ClawtDaemon *daemon;  /* owned */
+	ClawtTask   *task;    /* owned */
+} SettledRun;
+
+/*
+ * The test this task ran, found on the history's thread: checked here
+ * against the test as it reads now, and the verdict recorded there.
+ */
+static void
+on_test_run_found(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	SettledRun *run = user_data;
+	ClawtDaemon *self = run->daemon;
+	ClawtTask *task = run->task;
+	g_autoptr(JsonNode) node = NULL;
 	g_autoptr(GPtrArray) problems = NULL;
 	g_autoptr(GPtrArray) tests = NULL;
+	const gchar *skill_name;
+	const gchar *test_name;
 	ClawtSkill *skill;
 	guint i;
 
-	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	(void)source;
 
-	if (task != NULL)
-		scratch_release(self, clawt_task_get_id(task));
+	if (self->revisions == NULL)
+		goto done;
 
-	if (self->revisions == NULL || task == NULL ||
-	    !clawt_revisions_test_run_for_task(self->revisions,
-	                                       clawt_task_get_id(task),
-	                                       &skill_name, &test_name))
-		return;
+	node = clawt_revisions_run_finish(self->revisions, result, NULL);
+	skill_name = (node != NULL)
+		? json_object_get_string_member_with_default(
+			json_node_get_object(node), "skill", NULL)
+		: NULL;
+	test_name = (node != NULL)
+		? json_object_get_string_member_with_default(
+			json_node_get_object(node), "test", NULL)
+		: NULL;
+
+	/* Not a run that is still open: nothing to mark. */
+	if (skill_name == NULL || test_name == NULL)
+		goto done;
 
 	if (clawt_task_get_state(task) != CLAWT_TASK_COMPLETED) {
 		g_autofree gchar *why = g_strdup_printf(
@@ -512,10 +610,8 @@ clawt_daemon_skill_tests_settled(
 			clawt_task_get_reason(task) != NULL
 				? clawt_task_get_reason(task) : "no reason given");
 
-		clawt_revisions_finish_test_run(self->revisions,
-		                                clawt_task_get_id(task), "error",
-		                                why);
-		return;
+		finish_later(self, clawt_task_get_id(task), "error", why);
+		goto done;
 	}
 
 	/* The test as it reads now: its expectations, against the answer. */
@@ -535,18 +631,85 @@ clawt_daemon_skill_tests_settled(
 			clawt_task_get_result(task),
 			(const gchar * const *)test->expect,
 			(const gchar * const *)test->reject);
-		clawt_revisions_finish_test_run(self->revisions,
-		                                clawt_task_get_id(task),
-		                                failed == NULL ? "passed" : "failed",
-		                                failed != NULL ? failed
-		                                               : "every expectation "
-		                                                 "was met");
-		return;
+		finish_later(self, clawt_task_get_id(task),
+		             failed == NULL ? "passed" : "failed",
+		             failed != NULL ? failed : "every expectation was met");
+		goto done;
 	}
 
-	clawt_revisions_finish_test_run(self->revisions, clawt_task_get_id(task),
-	                                "error",
-	                                "the test was removed while it ran");
+	finish_later(self, clawt_task_get_id(task), "error",
+	             "the test was removed while it ran");
+
+done:
+	g_boxed_free(CLAWT_TYPE_TASK, run->task);
+	g_object_unref(run->daemon);
+	g_free(run);
+}
+
+/*
+ * A task that ended: if it is a skill test's, check it and record why.
+ * Only a task the tests started (origin `skill-test`) is looked up, and
+ * on the history's thread (VENTURE #253): every task that ends passes
+ * here, and the lookup was a query on the main loop for each of them.
+ */
+void
+clawt_daemon_skill_tests_settled(
+	ClawtDaemon *self,
+	ClawtTask   *task
+){
+	SettledRun *run;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (task != NULL)
+		scratch_release(self, clawt_task_get_id(task));
+
+	if (self->revisions == NULL || task == NULL ||
+	    g_strcmp0(clawt_task_get_origin(task), "skill-test") != 0)
+		return;
+
+	run = g_new0(SettledRun, 1);
+	run->daemon = g_object_ref(self);
+	run->task = g_boxed_copy(CLAWT_TYPE_TASK, task);
+	clawt_revisions_run_async(self->revisions, find_test_run_job,
+	                          g_strdup(clawt_task_get_id(task)), g_free, NULL,
+	                          on_test_run_found, run);
+}
+
+/* A run to record as started: the job's data. */
+typedef struct {
+	gchar *skill;
+	gchar *test;
+	gchar *agent;
+	gchar *task_id;
+} TestRunStart;
+
+static void
+test_run_start_free(gpointer data)
+{
+	TestRunStart *begin = data;
+
+	g_free(begin->skill);
+	g_free(begin->test);
+	g_free(begin->agent);
+	g_free(begin->task_id);
+	g_free(begin);
+}
+
+static JsonNode *
+start_test_run_job(
+	ClawtRevisions  *revisions,
+	gpointer         data,
+	GError         **error
+){
+	TestRunStart *begin = data;
+	gint64 revision;
+
+	(void)error;
+	revision = clawt_revisions_newest_id(revisions, "skill", begin->skill);
+	clawt_revisions_start_test_run(revisions, begin->skill, begin->test,
+	                               revision, begin->agent, begin->task_id);
+	return json_node_new(JSON_NODE_NULL);
 }
 
 /* Hands one test's input to @agent_id, as a task in the test room. */
@@ -564,7 +727,6 @@ run_one(
 	ClawtRoom *room;
 	ClawtTask *task;
 	g_autofree gchar *body = NULL;
-	gint64 revision;
 
 	room = clawt_room_manager_get_skill_test(self->rooms, name, agent_id);
 	if (room_id != NULL)
@@ -583,10 +745,21 @@ run_one(
 		clawt_task_manager_save(self->tasks, task, NULL);
 	}
 
-	revision = clawt_revisions_newest_id(self->revisions, "skill", name);
-	clawt_revisions_start_test_run(self->revisions, name, test->name,
-	                               revision, as != NULL ? as : agent_id,
-	                               clawt_task_get_id(task));
+	/*
+	 * Recorded on the history's thread (VENTURE #253), against the
+	 * skill's newest revision there, before anything the run's end can
+	 * queue: the store runs its jobs in order.
+	 */
+	{
+		TestRunStart *begin = g_new0(TestRunStart, 1);
+
+		begin->skill = g_strdup(name);
+		begin->test = g_strdup(test->name);
+		begin->agent = g_strdup(as != NULL ? as : agent_id);
+		begin->task_id = g_strdup(clawt_task_get_id(task));
+		clawt_revisions_run_async(self->revisions, start_test_run_job, begin,
+		                          test_run_start_free, NULL, NULL, NULL);
+	}
 	clawt_task_manager_start(self->tasks, clawt_task_get_id(task));
 
 	/*
@@ -639,6 +812,134 @@ agent_has_skill(
 	return FALSE;
 }
 
+/* skill.tests: whose last runs to read (VENTURE #253). */
+typedef struct {
+	gchar     *skill;
+	GPtrArray *names;  /* gchar *: the tests */
+} LastRuns;
+
+static void
+last_runs_free(gpointer data)
+{
+	LastRuns *last = data;
+
+	g_free(last->skill);
+	g_ptr_array_unref(last->names);
+	g_free(last);
+}
+
+/* On the history's thread: {test name: its last run} for each that ran. */
+static JsonNode *
+last_runs_job(
+	ClawtRevisions  *revisions,
+	gpointer         data,
+	GError         **error
+){
+	LastRuns *last = data;
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	guint i;
+
+	(void)error;
+	json_builder_begin_object(builder);
+
+	for (i = 0; i < last->names->len; i++) {
+		const gchar *test = g_ptr_array_index(last->names, i);
+		JsonNode *run = clawt_revisions_last_test_run(revisions, last->skill,
+		                                              test);
+
+		if (run == NULL)
+			continue;
+
+		json_builder_set_member_name(builder, test);
+		json_builder_add_value(builder, run);
+	}
+
+	json_builder_end_object(builder);
+	return json_builder_get_root(builder);
+}
+
+/* skill.tests' answer: the tests, each with its last run from @runs. */
+static JsonNode *
+tests_reply(
+	JsonNode   *request,
+	GPtrArray  *tests,
+	GPtrArray  *problems,
+	JsonObject *runs
+){
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	guint i;
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "tests");
+	json_builder_begin_array(builder);
+
+	for (i = 0; i < tests->len; i++) {
+		SkillTest *test = g_ptr_array_index(tests, i);
+
+		json_builder_begin_object(builder);
+		clawt_daemon_add_string_member(builder, "name", test->name);
+		clawt_daemon_add_string_member(builder, "input", test->input);
+		clawt_daemon_add_string_member(builder, "agent", test->agent);
+		if (runs != NULL && json_object_has_member(runs, test->name)) {
+			json_builder_set_member_name(builder, "last");
+			json_builder_add_value(builder, json_node_copy(
+				json_object_get_member(runs, test->name)));
+		}
+		json_builder_end_object(builder);
+	}
+
+	json_builder_end_array(builder);
+	json_builder_set_member_name(builder, "problems");
+	json_builder_begin_array(builder);
+	for (i = 0; i < problems->len; i++)
+		json_builder_add_string_value(builder, g_ptr_array_index(problems, i));
+	json_builder_end_array(builder);
+	json_builder_end_object(builder);
+
+	return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/* skill.tests, deferred until the last runs have been read. */
+typedef struct {
+	ClawtDaemon     *daemon;   /* owned */
+	ClawtIpcPending *pending;
+	GPtrArray       *tests;    /* SkillTest *, owned */
+	GPtrArray       *problems; /* gchar *, owned */
+} TestsReply;
+
+static void
+on_last_runs(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	TestsReply *answer = user_data;
+	JsonNode *request = clawt_ipc_pending_get_request(answer->pending);
+	g_autoptr(JsonNode) runs = NULL;
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+
+	if (answer->daemon->revisions != NULL)
+		runs = clawt_revisions_run_finish(answer->daemon->revisions, result,
+		                                  &error);
+
+	if (runs == NULL)
+		clawt_ipc_pending_respond(answer->pending,
+			clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+			                    error != NULL ? error->message
+			                                  : "the history has closed"));
+	else
+		clawt_ipc_pending_respond(answer->pending,
+			tests_reply(request, answer->tests, answer->problems,
+			            json_node_get_object(runs)));
+
+	g_object_unref(answer->daemon);
+	g_ptr_array_unref(answer->tests);
+	g_ptr_array_unref(answer->problems);
+	g_free(answer);
+}
+
 JsonNode *
 clawt_daemon_handle_skill_tests(
 	ClawtDaemon  *self,
@@ -679,36 +980,47 @@ clawt_daemon_handle_skill_tests(
 	builder = json_builder_new();
 
 	if (g_strcmp0(kind, "skill.tests") == 0) {
-		json_builder_begin_object(builder);
-		json_builder_set_member_name(builder, "tests");
-		json_builder_begin_array(builder);
+		LastRuns *last = g_new0(LastRuns, 1);
+		ClawtIpcPending *pending = NULL;
+		JsonNode *runs;
+		JsonNode *reply;
 
-		for (i = 0; i < tests->len; i++) {
-			SkillTest *test = g_ptr_array_index(tests, i);
-			JsonNode *last = clawt_revisions_last_test_run(self->revisions,
-			                                               name, test->name);
+		last->skill = g_strdup(name);
+		last->names = g_ptr_array_new_with_free_func(g_free);
+		for (i = 0; i < tests->len; i++)
+			g_ptr_array_add(last->names, g_strdup(
+				((SkillTest *)g_ptr_array_index(tests, i))->name));
 
-			json_builder_begin_object(builder);
-			clawt_daemon_add_string_member(builder, "name", test->name);
-			clawt_daemon_add_string_member(builder, "input", test->input);
-			clawt_daemon_add_string_member(builder, "agent", test->agent);
-			if (last != NULL) {
-				json_builder_set_member_name(builder, "last");
-				json_builder_add_value(builder, last);
-			}
-			json_builder_end_object(builder);
+		/*
+		 * Each test's last run, read on the history's thread after every
+		 * record queued before (VENTURE #253) and answered with a
+		 * deferred reply; in-process, with nobody to answer later, the
+		 * queue is waited for and the same read done here.
+		 */
+		if (self->ipc_server != NULL &&
+		    clawt_ipc_server_can_defer(self->ipc_server))
+			pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+		if (pending != NULL) {
+			TestsReply *answer = g_new0(TestsReply, 1);
+
+			answer->daemon = g_object_ref(self);
+			answer->pending = pending;
+			answer->tests = g_steal_pointer(&tests);
+			answer->problems = g_steal_pointer(&problems);
+			clawt_revisions_run_async(self->revisions, last_runs_job, last,
+			                          last_runs_free, NULL, on_last_runs,
+			                          answer);
+			return NULL;
 		}
 
-		json_builder_end_array(builder);
-		json_builder_set_member_name(builder, "problems");
-		json_builder_begin_array(builder);
-		for (i = 0; i < problems->len; i++)
-			json_builder_add_string_value(builder,
-			                              g_ptr_array_index(problems, i));
-		json_builder_end_array(builder);
-		json_builder_end_object(builder);
-
-		return clawt_ipc_response_new(request, json_builder_get_root(builder));
+		clawt_revisions_flush(self->revisions);
+		runs = last_runs_job(self->revisions, last, NULL);
+		last_runs_free(last);
+		reply = tests_reply(request, tests, problems,
+		                    json_node_get_object(runs));
+		json_node_unref(runs);
+		return reply;
 	}
 
 	/* skill.test_run: one named test, or every one. */

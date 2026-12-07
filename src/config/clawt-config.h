@@ -110,30 +110,162 @@ gboolean clawt_config_file_unchanged(ClawtConfig *self, GError **error);
  * load.  A save that silently deleted somebody's notes would be worse than
  * refusing to save at all.
  *
- * Returns: %TRUE on success
+ * Once clawt_config_set_save_context() has been called (the daemon does,
+ * VENTURE #243) the file is rendered here and written on the config's
+ * own thread, in order, with the hand-edit check made there; this then
+ * returns %TRUE at once, and what became of the save is learned from a
+ * #ClawtConfigSave collected with clawt_config_capture_saves().
+ *
+ * Returns: %TRUE on success, or when queued
  */
 gboolean clawt_config_save(ClawtConfig  *self,
                            GError      **error);
 
 /**
- * clawt_config_save_text:
+ * ClawtConfigSave: (skip)
+ *
+ * One queued save (VENTURE #243): reference-counted, answered on the
+ * config's save context.
+ */
+typedef struct _ClawtConfigSave ClawtConfigSave;
+
+/**
+ * ClawtConfigSaveFunc: (skip)
+ * @save: the save, now written or refused
+ * @data: the data given with it
+ */
+typedef void (*ClawtConfigSaveFunc)(ClawtConfigSave *save, gpointer data);
+
+/**
+ * clawt_config_set_save_context: (skip)
  * @self: a #ClawtConfig
- * @text: the YAML to write
+ * @context: where a save's result is taken in
+ *
+ * From now on clawt_config_save() writes on a thread of the config's own
+ * rather than on the caller's (VENTURE #243).  Once only.
+ */
+void clawt_config_set_save_context(ClawtConfig  *self,
+                                   GMainContext *context);
+
+/**
+ * clawt_config_capture_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Starts collecting the saves queued from here on, so the request that
+ * made them can wait for them.  %FALSE when saves are not queued, or a
+ * collection is already open (the outer one gets them).
+ *
+ * Returns: %TRUE when this call opened the collection
+ */
+gboolean clawt_config_capture_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_take_captured_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Ends the collection clawt_config_capture_saves() opened.
+ *
+ * Returns: (transfer full) (nullable) (element-type ClawtConfigSave): the
+ *   saves, oldest first
+ */
+GPtrArray *clawt_config_take_captured_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_save_ref: (skip)
+ * @save: a save
+ *
+ * Returns: @save
+ */
+ClawtConfigSave *clawt_config_save_ref(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_unref: (skip)
+ * @save: (nullable): a save
+ */
+void clawt_config_save_unref(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_when_done: (skip)
+ * @save: a save
+ * @func: called on the save context once it is written or refused
+ * @data: data for @func
+ *
+ * At once when it already is.
+ */
+void clawt_config_save_when_done(ClawtConfigSave     *save,
+                                 ClawtConfigSaveFunc  func,
+                                 gpointer             data);
+
+/**
+ * clawt_config_save_wait: (skip)
+ * @save: a save
+ *
+ * Waits for the writer and takes the result in: for in-process callers
+ * and tests with no loop to come back on.
+ */
+void clawt_config_save_wait(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_apply: (skip)
+ * @save: a save that is written or refused
+ *
+ * Takes its result in on the main thread, once.  Run for you.
+ *
+ * Returns: %G_SOURCE_REMOVE
+ */
+gboolean clawt_config_save_apply(ClawtConfigSave *save);
+
+/**
+ * clawt_config_save_get_error: (skip)
+ * @save: a save that is done
+ *
+ * Returns: (transfer none) (nullable): why it was refused, or %NULL
+ */
+const GError *clawt_config_save_get_error(ClawtConfigSave *save);
+
+/**
+ * clawt_config_has_unapplied_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Returns: %TRUE while a save is queued or written but not yet taken in
+ *   on the main thread
+ */
+gboolean clawt_config_has_unapplied_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_load_as_saved: (skip)
+ * @self: a #ClawtConfig whose saves have all landed
  * @error: (out) (optional): return location for a #GError
  *
- * Writes @text over the file @self was loaded from, as
- * clawt_config_save() writes its own rendering: refused with
- * %CLAWT_ERROR_CONFIG_CONFLICT while the file holds an edit @self has
- * not read (clawt_config_file_unchanged()), and otherwise written
- * atomically with mode 0600, keeping one ".bak".  @self's settings are
- * not changed and the save observer is not told: a caller writing a
- * configuration other than @self's reloads it to take it up.
+ * A fresh config parsed from the text of the last save that landed, with
+ * @self's path and the hash of that text -- what clawt_config_load() of
+ * the file would give, without reading it (VENTURE #249).  Refused while
+ * a save is still queued, or before any has landed.
  *
- * Returns: %TRUE on success
+ * Returns: (transfer full) (nullable): the config, or %NULL with @error
+ *   set
  */
-gboolean clawt_config_save_text(ClawtConfig  *self,
-                                const gchar  *text,
-                                GError      **error);
+ClawtConfig *clawt_config_load_as_saved(ClawtConfig  *self,
+                                        GError      **error);
+
+/**
+ * clawt_config_wait_for_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Waits until every queued save is written: before the file is read
+ * again on a reload, and at shutdown.
+ */
+void clawt_config_wait_for_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_set_save_delay_for_testing: (skip)
+ * @self: a #ClawtConfig
+ * @delay_ms: how long each queued save waits before it is written
+ */
+void clawt_config_set_save_delay_for_testing(ClawtConfig *self,
+                                             guint        delay_ms);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtConfigSave, clawt_config_save_unref)
 
 /**
  * clawt_config_to_string:
@@ -168,6 +300,39 @@ typedef void (*ClawtConfigSaveObserver)(ClawtConfig *config,
  */
 void clawt_config_set_save_observer(ClawtConfigSaveObserver func,
                                     gpointer                user_data);
+
+/**
+ * clawt_config_save_text:
+ * @self: a #ClawtConfig
+ * @text: a whole configuration, replacing the file
+ * @note: (nullable): kept with the version in the history
+ * @error: return location for a #GError
+ *
+ * Writes @text over the file, as an import or a restore does (since
+ * 0.83.9, VENTURE #252): on the writer thread behind every save already
+ * queued, captured like clawt_config_save(), and over a hand edit, which
+ * a replacement always overwrote.  @self is replaced by @text once it
+ * lands -- clawt_config_load_as_saved() then reads @text -- and refuses
+ * saves of its own meanwhile, which would otherwise put it back.  With
+ * no writer it is written before this returns.
+ *
+ * Returns: %TRUE when queued or written
+ */
+gboolean clawt_config_save_text(ClawtConfig  *self,
+                                const gchar  *text,
+                                const gchar  *note,
+                                GError      **error);
+
+/**
+ * clawt_config_get_saving_note:
+ * @self: a #ClawtConfig
+ *
+ * While the save observer runs: the note of the save it is told of, or
+ * %NULL (since 0.83.9).
+ *
+ * Returns: (nullable) (transfer none): the note
+ */
+const gchar *clawt_config_get_saving_note(ClawtConfig *self);
 
 /**
  * clawt_config_get_path:

@@ -329,14 +329,284 @@ clawt_daemon_agent_resolve_cli(ClawtDaemon      *self,
     return TRUE;
 }
 
+/*
+ * agent set's change, once its save has landed (VENTURE #243): kept when
+ * written, put back when the file had been edited by hand and the save
+ * was refused.
+ */
+static void
+settle_agent_change(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    ClawtAgentConfig *config = data;
+
+    (void)self;
+
+    if (refused != NULL)
+        clawt_agent_config_rollback_change(config);
+    else
+        clawt_agent_config_commit_change(config);
+}
+
+/* ── agent.reset's disk work, off the main loop (VENTURE #244) ───── */
+
+typedef struct {
+    ClawtDaemon     *daemon;      /* owned */
+    gchar           *agent_id;
+    gchar           *sessions;
+    gchar           *db_path;
+    gchar           *aside;       /* set by the worker */
+    guint            cleared;     /* set by the worker */
+    gboolean         was_running;
+    guint            delay_ms;    /* tests: a slow disk */
+    ClawtIpcPending *pending;     /* nullable */
+} ResetJob;
+
+static void
+reset_job_free(ResetJob *job)
+{
+    g_object_unref(job->daemon);
+    g_free(job->agent_id);
+    g_free(job->sessions);
+    g_free(job->db_path);
+    g_free(job->aside);
+    g_free(job);
+}
+
+/*
+ * The sessions moved aside and their rows cleared.  Disk only, and
+ * nothing of the daemon's: run on a worker thread, or in-process waited
+ * for.
+ */
+static void
+reset_files(ResetJob *job)
+{
+    if (job->delay_ms > 0)
+        g_usleep((gulong)job->delay_ms * 1000);
+
+    /*
+     * Moved aside rather than deleted. A reset is what you reach for
+     * when something is wedged, which is exactly when you might want
+     * to look at what it was doing.
+     */
+    if (g_file_test(job->sessions, G_FILE_TEST_IS_DIR)) {
+        job->aside = g_strdup_printf("%s.reset-%" G_GINT64_FORMAT,
+                                     job->sessions,
+                                     g_get_real_time() / G_USEC_PER_SEC);
+
+        if (g_rename(job->sessions, job->aside) != 0)
+            g_clear_pointer(&job->aside, g_free);
+    }
+
+    /*
+     * And the database rows, because libreclaw restores a session from
+     * either place -- clearing only the files leaves the agent resuming
+     * the same CLI session from sqlite and looking like the reset did
+     * nothing.  Through libreclaw's own API rather than by opening its
+     * schema: the agent is stopped, so this is the code it would run.
+     * The path is clawt_usage_database_path(), where libreclaw's sqlite
+     * backend puts it.
+     *
+     * Where the database is now (VENTURE #215).  The rename above has
+     * just taken it into the aside directory, so asking at db_path found
+     * no file and reported 0 cleared every time.  The rows are cleared,
+     * and counted, where they went; the agent's next database is a new
+     * one anyway.
+     */
+    {
+        g_autoptr(GError) db_error = NULL;
+        g_autofree gchar *base = g_path_get_basename(job->db_path);
+        g_autofree gchar *moved_db = job->aside != NULL
+            ? g_build_filename(job->aside, base, NULL) : NULL;
+
+        job->cleared = clawt_session_clear_rows(
+            moved_db != NULL ? moved_db : job->db_path, &db_error);
+
+        if (db_error != NULL)
+            g_message("agent %s: could not clear its session rows: %s",
+                      job->agent_id, db_error->message);
+    }
+}
+
+/* Back on the main thread: the agent as it was, and the answer. */
+static JsonNode *
+reset_answer(ResetJob *job, JsonNode *request)
+{
+    ClawtDaemon *self = job->daemon;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
+
+    /*
+     * The database that comes back is a new one, numbering its rows from
+     * 1 again.  A watermark from the old one would suppress every row in
+     * it, so the agent would appear to spend nothing ever again.
+     */
+    if (self->usage != NULL)
+        clawt_usage_forget(self->usage, job->agent_id);
+
+    if (job->was_running &&
+        !clawt_daemon_start_agent(self, job->agent_id, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "sessions_cleared");
+    json_builder_add_int_value(builder, job->cleared);
+    json_builder_set_member_name(builder, "moved");
+    json_builder_add_string_value(builder,
+                                  job->aside != NULL ? job->aside : "");
+    json_builder_set_member_name(builder, "restarted");
+    json_builder_add_boolean_value(builder, job->was_running);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+reset_thread(GTask *task, gpointer source, gpointer data,
+             GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    reset_files(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_reset_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ResetJob *job = data;
+    JsonNode *answer;
+
+    (void)source;
+    (void)result;
+
+    answer = reset_answer(job, clawt_ipc_pending_get_request(job->pending));
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending), answer);
+    reset_job_free(job);
+}
+
+/* agent.create's answer, made once the agent exists (VENTURE #251). */
+typedef struct {
+    JsonNode *request;
+    gboolean  start;
+    JsonNode *reply;   /* made at once, outside a request */
+} AgentCreateAnswer;
+
+static void
+agent_create_answer_clear(gpointer data)
+{
+    AgentCreateAnswer *answer = data;
+
+    json_node_unref(answer->request);
+    g_clear_pointer(&answer->reply, json_node_unref);
+}
+
+static void
+agent_create_answer_release(gpointer data)
+{
+    g_rc_box_release_full(data, agent_create_answer_clear);
+}
+
+/*
+ * The agent exists: started if asked, and the answer made.  On an error
+ * the request's held answer is already the refusal or the reload's
+ * failure; only outside a request is it made here.
+ */
+static void
+on_agent_create_settled(
+    ClawtDaemon  *self,
+    const gchar  *agent_id,
+    const GError *error,
+    gpointer      data
+)
+{
+    AgentCreateAnswer *answer = data;
+    JsonNode *request = answer->request;
+    g_autoptr(JsonBuilder) builder = NULL;
+    JsonNode *reply;
+
+    if (error != NULL) {
+        if (self->settle_reply == NULL)
+            answer->reply = clawt_ipc_error_new(request, error->code,
+                                                error->message);
+        return;
+    }
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder, agent_id);
+
+    /*
+     * ...and started, because creating an agent and building the
+     * thing it works in were two steps and only one of them had a
+     * button.
+     *
+     * A computer is built at *start*, not at create: a VM agent
+     * created and left alone has a config file and no machine.
+     * `defaults.autostart` does not cover it either -- it is false
+     * by default and means "comes back with the daemon", which is a
+     * different question from whether the thing somebody just asked
+     * for exists.
+     */
+    if (answer->start) {
+        g_autoptr(GError) start_error = NULL;
+        gboolean started = clawt_daemon_start_agent(self, agent_id,
+                                                    &start_error);
+
+        json_builder_set_member_name(builder, "started");
+        json_builder_add_boolean_value(builder, started);
+
+        /*
+         * Reported, never fatal. The agent exists and its
+         * configuration is on disk; rolling that back because a
+         * hypervisor was busy would throw away everything the person
+         * had just typed.
+         */
+        if (!started && start_error != NULL) {
+            json_builder_set_member_name(builder, "start_error");
+            json_builder_add_string_value(builder, start_error->message);
+        }
+    }
+
+    json_builder_end_object(builder);
+
+    reply = clawt_ipc_response_new(request, json_builder_get_root(builder));
+
+    if (!clawt_daemon_settle_reply(self, reply))
+        answer->reply = reply;
+}
+
+/*
+ * An imported agent's reload has run (VENTURE #249: once its save
+ * landed): the manager builds it from the reloaded config, and it is
+ * announced.
+ */
+static void
+on_imported_reloaded(ClawtDaemon *self, gpointer data)
+{
+    const gchar *agent_id = data;
+
+    clawt_agent_manager_load(self->agents, NULL);
+    clawt_event_bus_emit(self->bus, "agent.created", agent_id);
+}
+
 static gchar *
 agent_setting_key(const gchar *key, GError **error)
 {
+    ClawtSchemaAgentPath kind;
     g_auto(GStrv) candidates = NULL;
     g_autofree gchar *listed = NULL;
 
-    if (clawt_config_schema_agent_path(key) !=
-        CLAWT_SCHEMA_AGENT_PATH_UNKNOWN)
+    /*
+     * A scalar, or one member of a free-form mapping (env.TOKEN).
+     * A section (runtime) and the mapping itself (env) are not values
+     * a string can replace: that would turn the whole block into one
+     * line.
+     */
+    kind = clawt_config_schema_agent_path(key);
+    if (kind == CLAWT_SCHEMA_AGENT_PATH_SETTING ||
+        kind == CLAWT_SCHEMA_AGENT_PATH_FREE)
         return g_strdup(key);
 
     candidates = clawt_config_schema_agent_path_candidates(key);
@@ -964,11 +1234,7 @@ clawt_daemon_handle_agent(
                             ? clawt_agent_manager_get(self->agents, agent_id)
                             : NULL;
         g_autofree gchar *state_dir = NULL;
-        g_autofree gchar *sessions = NULL;
-        g_autofree gchar *aside = NULL;
-        g_autofree gchar *db_path = NULL;
         gboolean was_running;
-        guint cleared = 0;
 
         if (agent == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -986,87 +1252,50 @@ clawt_daemon_handle_agent(
             clawt_daemon_stop_agent(self, agent_id, FALSE);
 
         state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-        sessions = g_build_filename(state_dir, "sessions", NULL);
-        db_path = clawt_usage_database_path(state_dir);
 
         /*
-         * Moved aside rather than deleted. A reset is what you reach for
-         * when something is wedged, which is exactly when you might want
-         * to look at what it was doing.
-         */
-        if (g_file_test(sessions, G_FILE_TEST_IS_DIR)) {
-            aside = g_strdup_printf("%s.reset-%" G_GINT64_FORMAT, sessions,
-                                    g_get_real_time() / G_USEC_PER_SEC);
-
-            if (g_rename(sessions, aside) != 0)
-                g_clear_pointer(&aside, g_free);
-        }
-
-        /*
-         * And the database rows, because libreclaw restores a session
-         * from either place -- clearing only the files leaves the agent
-         * resuming the same CLI session from sqlite and looking like the
-         * reset did nothing.
-         *
-         * Through libreclaw's own API rather than by opening its schema:
-         * the daemon links liblc, and the agent is stopped, so this is
-         * the same code the agent itself would run.
-         *
-         * The path comes from clawt_usage_database_path() because this
-         * block spelled it itself for a long time, as
-         * `<state_dir>/libreclaw.db` -- which is not where libreclaw
-         * puts it.  Its sqlite backend builds the name from
-         * `session.persist_dir` and never reads `database.path`, so the
-         * file tested for here has never existed on any machine: the
-         * branch was skipped every time and `sessions_cleared` was
-         * always 0.  Reset appeared to work only because moving the
-         * sessions directory aside takes the database with it, which is
-         * luck rather than the two-places-to-clear this was written for.
-         */
-        /*
-         * Where the database is now (VENTURE #215).  The rename above has
-         * just taken it into the aside directory, so asking at db_path
-         * found no file and reported 0 cleared every time -- 93 session
-         * rows sat in one moved-aside database while the reset said it
-         * had done nothing.  The rows are cleared, and counted, where
-         * they went; the agent's next database is a new one anyway.
+         * The rename and the row clearing are disk work: done on a worker
+         * thread (VENTURE #244) while the request is deferred, and the
+         * agent started again, and the request answered, once they are.
+         * An in-process request has nobody to answer later and waits.
          */
         {
-            g_autoptr(GError) db_error = NULL;
-            g_autofree gchar *base = g_path_get_basename(db_path);
-            g_autofree gchar *moved_db = aside != NULL
-                ? g_build_filename(aside, base, NULL) : NULL;
+            ResetJob *job = g_new0(ResetJob, 1);
+            g_autoptr(GTask) task = NULL;
 
-            cleared = clawt_session_clear_rows(
-                moved_db != NULL ? moved_db : db_path, &db_error);
+            job->daemon = g_object_ref(self);
+            job->agent_id = g_strdup(agent_id);
+            job->sessions = g_build_filename(state_dir, "sessions", NULL);
+            job->db_path = clawt_usage_database_path(state_dir);
+            job->was_running = was_running;
+            job->delay_ms = self->reset_delay_ms;
 
-            if (db_error != NULL)
-                g_warning("agent %s: could not clear its session rows: %s",
-                          agent_id, db_error->message);
+            if (self->ipc_server != NULL &&
+                clawt_ipc_server_can_defer(self->ipc_server))
+                job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                                      request);
+
+            if (job->pending == NULL) {
+                JsonNode *answer;
+
+                reset_files(job);
+                answer = reset_answer(job, request);
+                reset_job_free(job);
+                return answer;
+            }
+
+            if (self->main_context != NULL)
+                g_main_context_push_thread_default(self->main_context);
+
+            task = g_task_new(NULL, NULL, on_reset_done, job);
+
+            if (self->main_context != NULL)
+                g_main_context_pop_thread_default(self->main_context);
+
+            g_task_set_task_data(task, job, NULL);
+            g_task_run_in_thread(task, reset_thread);
+            return NULL;
         }
-
-        /*
-         * The database that comes back is a new one, numbering its rows
-         * from 1 again.  A watermark from the old one would suppress
-         * every row in it, so the agent would appear to spend nothing
-         * ever again.
-         */
-        if (self->usage != NULL)
-            clawt_usage_forget(self->usage, agent_id);
-
-        if (was_running && !clawt_daemon_start_agent(self, agent_id, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "sessions_cleared");
-        json_builder_add_int_value(builder, cleared);
-        json_builder_set_member_name(builder, "moved");
-        json_builder_add_string_value(builder, aside != NULL ? aside : "");
-        json_builder_set_member_name(builder, "restarted");
-        json_builder_add_boolean_value(builder, was_running);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
 
     if (g_strcmp0(kind, "agent.discover") == 0) {
@@ -1297,11 +1526,10 @@ clawt_daemon_handle_agent(
          * succeeded, wrote everything correctly, and then did not
          * appear in `agent list`.
          */
-        if (!clawt_daemon_reload(self, &error))
+        if (!clawt_daemon_reload_after_save(self, on_imported_reloaded,
+                                            g_strdup(agent_id), g_free,
+                                            &error))
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_agent_manager_load(self->agents, NULL);
-        clawt_event_bus_emit(self->bus, "agent.created", agent_id);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");
@@ -1397,7 +1625,8 @@ clawt_daemon_handle_agent(
     if (g_strcmp0(kind, "agent.create") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "id");
         g_autoptr(GHashTable) fields = NULL;
-        ClawtAgentConfig *created;
+        AgentCreateAnswer *answer;
+        JsonNode *reply;
 
         if (agent_id == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -1458,48 +1687,36 @@ clawt_daemon_handle_agent(
             }
         }
 
-        created = clawt_daemon_create_agent(self, agent_id, fields, NULL, NULL,
-                                            &error);
+        /*
+         * Answered once the agent exists and has been started, which is
+         * after its save has landed and the reload has made it (VENTURE
+         * #251): the answer held for the request is replaced then.  A
+         * placeholder holds its place until then; outside a request,
+         * where it all happens before create returns, the answer is
+         * already made.
+         */
+        answer = g_rc_box_new0(AgentCreateAnswer);
+        answer->request = json_node_ref(request);
+        answer->start = clawt_ipc_payload_boolean(payload, "start", TRUE);
 
-        if (created == NULL)
+        if (!clawt_daemon_create_agent(self, agent_id, fields, NULL, NULL,
+                                       on_agent_create_settled,
+                                       g_rc_box_acquire(answer),
+                                       agent_create_answer_release,
+                                       &error)) {
+            agent_create_answer_release(answer);
             return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        reply = g_steal_pointer(&answer->reply);
+        agent_create_answer_release(answer);
+
+        if (reply != NULL)
+            return reply;
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");
         json_builder_add_string_value(builder, agent_id);
-
-        /*
-         * ...and started, because creating an agent and building the
-         * thing it works in were two steps and only one of them had a
-         * button.
-         *
-         * A computer is built at *start*, not at create: a VM agent
-         * created and left alone has a config file and no machine.
-         * `defaults.autostart` does not cover it either -- it is false
-         * by default and means "comes back with the daemon", which is a
-         * different question from whether the thing somebody just asked
-         * for exists.
-         */
-        if (clawt_ipc_payload_boolean(payload, "start", TRUE)) {
-            g_autoptr(GError) start_error = NULL;
-            gboolean started = clawt_daemon_start_agent(self, agent_id,
-                                                        &start_error);
-
-            json_builder_set_member_name(builder, "started");
-            json_builder_add_boolean_value(builder, started);
-
-            /*
-             * Reported, never fatal. The agent exists and its
-             * configuration is on disk; rolling that back because a
-             * hypervisor was busy would throw away everything the person
-             * had just typed.
-             */
-            if (!started && start_error != NULL) {
-                json_builder_set_member_name(builder, "start_error");
-                json_builder_add_string_value(builder, start_error->message);
-            }
-        }
-
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
@@ -2278,7 +2495,9 @@ clawt_daemon_handle_agent(
              * Saved before the change is committed, so a refused save --
              * the file was edited by hand since it was loaded (VENTURE
              * #228) -- puts the value back: memory and file agree, and
-             * the operator's reload loses nothing of theirs.
+             * the operator's reload loses nothing of theirs.  The save
+             * lands on the config's own thread (VENTURE #243), and the
+             * commit or the undo waits for it.
              */
             if (!clawt_config_save(self->config, &error)) {
                 clawt_agent_config_rollback_change(config);
@@ -2286,7 +2505,9 @@ clawt_daemon_handle_agent(
                                            error->message);
             }
 
-            clawt_agent_config_commit_change(config);
+            clawt_daemon_after_save(self, settle_agent_change,
+                                    clawt_agent_config_ref(config),
+                                    (GDestroyNotify)clawt_agent_config_unref);
         }
 
         /*

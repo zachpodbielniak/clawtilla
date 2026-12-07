@@ -102,7 +102,8 @@ See [security.md](security.md).
 - **Conditional routines.** `clawtilla_routine_add` and `_update` take
   `kind` (`simple` or `conditional`), `every`, `when` (a condition object:
   a leaf, or `all` / `any` / `not`), `fire` (`on_change` or `while_true`),
-  `cooldown`, `max_runs_per_day`, `once`, `expires` and `error_limit`. A
+  `cooldown`, `max_runs_per_day`, `once`, `expires`, `error_limit` and
+  `notify_result` (`full`, `summary` or `none`, since 0.83.6). A
   conditional routine is checked by code and wakes you only when `when`
   holds: if you will only check something and usually find nothing, make it
   conditional, because it costs no turn until the condition holds. Passing

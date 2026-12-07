@@ -88,6 +88,25 @@ GType clawt_routine_kind_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_ROUTINE_FIRE (clawt_routine_fire_get_type())
 GType clawt_routine_fire_get_type(void) G_GNUC_CONST;
 
+/**
+ * ClawtRoutineNotify:
+ * @CLAWT_ROUTINE_NOTIFY_FULL: the gist as the title, the whole result as
+ *   the body
+ * @CLAWT_ROUTINE_NOTIFY_SUMMARY: the gist alone
+ * @CLAWT_ROUTINE_NOTIFY_NONE: no notification for its result
+ *
+ * `routines.notify_result` (since 0.83.6, VENTURE #246).  Absent means
+ * full.
+ */
+typedef enum {
+	CLAWT_ROUTINE_NOTIFY_FULL = 0,
+	CLAWT_ROUTINE_NOTIFY_SUMMARY,
+	CLAWT_ROUTINE_NOTIFY_NONE
+} ClawtRoutineNotify;
+
+#define CLAWT_TYPE_ROUTINE_NOTIFY (clawt_routine_notify_get_type())
+GType clawt_routine_notify_get_type(void) G_GNUC_CONST;
+
 #define CLAWT_TYPE_CONDITION_RESULT (clawt_condition_result_get_type())
 GType clawt_condition_result_get_type(void) G_GNUC_CONST;
 

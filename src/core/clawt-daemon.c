@@ -225,6 +225,9 @@ clawt_daemon_authenticate_agent(const gchar *agent_id, const gchar *token,
     return g_strcmp0(token, expected) == 0;
 }
 
+static JsonNode *link_call_saving(ClawtDaemon *self, ClawtLink *link,
+                                  JsonNode *request);
+
 static JsonNode *
 on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
 {
@@ -237,49 +240,16 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
      * drop a tool list handed to them -- and that one carries the room
      * from the environment libreclaw set on the CLI.  Here the tools fold
      * across the agent's running turns instead.
+     *
+     * The link answers a request later as well as now (VENTURE #248):
+     * a tool that waits (clawtilla_computer_exec, clawtilla_routine_test)
+     * runs on a worker and is answered when it finishes, and a tool that
+     * saves the configuration is answered once the save is on disk --
+     * or with the refusal, when the file had been edited by hand -- just
+     * as the same call over IPC (tool.rpc) is.  Nothing here holds the
+     * main context.
      */
-    /*
-     * A tool that waits must not be answered here.
-     *
-     * This handler runs on the daemon's main context and returns a
-     * JsonNode, so it has no way to wait -- and a deferred tool does
-     * wait: clawtilla_computer_exec on a command, for up to an hour, and
-     * clawtilla_routine_test for a leaf's whole timeout.  Answering it
-     * from here held every other agent's link, every IPC client, the
-     * event stream, the turn sweep and SIGTERM for that whole time,
-     * which is exactly
-     * the list clawt_ipc_server_defer() and clawt_mcp_tools_call_async()
-     * were built to protect.  daemon-misc.c's tool.rpc handler asks
-     * clawt_mcp_tools_call_defers() before dispatching; this one did
-     * not, and the synchronous form's own comment says "which is why the
-     * daemon's own tool.rpc path does not use it" without noticing that
-     * something else did.
-     *
-     * Refused rather than deferred because ClawtLink correlates a reply
-     * to a request synchronously -- there is nothing here to answer into
-     * later.  The refusal names the route that works, which is the MCP
-     * server in the agent's .mcp.json, and that is the production route
-     * for tool calls in any case: ai-glib's CLI clients drop a tool list
-     * handed to them directly, which is why the server exists.
-     *
-     * clawt_mcp_tools_call() itself is left alone.  It is documented as
-     * the form "for callers that have no way to wait", and a caller that
-     * can afford to block is entitled to it; the rule being enforced
-     * here is about this main context, not about that function.
-     */
-    if (clawt_mcp_tools_call_defers(self->mcp_tools,
-                                    clawt_link_get_agent_id(link),
-                                    request))
-        return clawt_mcp_tools_refusal(
-            request,
-            "This tool waits, and this connection has no way "
-            "to wait without holding the whole daemon. Call it through the "
-            "clawtilla MCP server named in your .mcp.json, which is where "
-            "the tools are served from.");
-
-    return clawt_mcp_tools_call(self->mcp_tools,
-                                clawt_link_get_agent_id(link), NULL,
-                                request);
+    return link_call_saving(self, link, request);
 }
 
 /* Snapshot historical costs before any startup hook or mailbox can run work.
@@ -2269,6 +2239,7 @@ on_task_changed(ClawtTaskManager *manager,
     ClawtAgentConfig *config;
     g_autoptr(ClawtNotification) notification = NULL;
     g_autofree gchar *summary = NULL;
+    ClawtRoutineNotify notify = CLAWT_ROUTINE_NOTIFY_FULL;
 
     (void)manager;
 
@@ -2357,6 +2328,32 @@ on_task_changed(ClawtTaskManager *manager,
     config = clawt_config_get_agent(self->config,
                                     clawt_task_get_assignee(task));
 
+    /*
+     * A routine's run says how much of its result is sent
+     * (`notify_result`, VENTURE #246): all of it, the gist, or nothing.
+     */
+    {
+        const ClawtUsageOrigin *origin = (self->task_sources != NULL)
+            ? clawt_task_sources_lookup(self->task_sources,
+                                        clawt_task_get_id(task))
+            : NULL;
+        ClawtRoutine *routine = (origin != NULL &&
+                                 origin->kind == CLAWT_USAGE_ORIGIN_ROUTINE)
+            ? routine_by_id(self, origin->id) : NULL;
+        gint value = CLAWT_ROUTINE_NOTIFY_FULL;
+
+        if (routine != NULL)
+            clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY,
+                                 clawt_routine_get_string(routine,
+                                                          "notify_result"),
+                                 &value);
+
+        if (value == CLAWT_ROUTINE_NOTIFY_NONE)
+            return;
+
+        notify = (ClawtRoutineNotify)value;
+    }
+
     summary = clawt_notify_summarize(clawt_task_get_result(task), 0);
 
     /*
@@ -2369,7 +2366,8 @@ on_task_changed(ClawtTaskManager *manager,
         CLAWT_NOTIFY_EVENTS_DONE, clawt_task_get_assignee(task),
         config != NULL ? clawt_agent_config_get_string(config, "name") : NULL,
         summary != NULL && *summary != '\0' ? summary : "finished a task",
-        clawt_task_get_result(task));
+        notify == CLAWT_ROUTINE_NOTIFY_SUMMARY ? NULL
+                                               : clawt_task_get_result(task));
 
     clawt_daemon_notify(self, notification);
 }
@@ -4306,13 +4304,6 @@ clawt_daemon_compare_by_order(gconstpointer a, gconstpointer b,
     return left < right ? -1 : 1;
 }
 
-/* Defined below, beside the frame that is its other caller. */
-ClawtAgentConfig *clawt_daemon_create_agent(ClawtDaemon  *self,
-                                             const gchar  *agent_id,
-                                             GHashTable   *fields,
-                                             const gchar  *purpose,
-                                             gboolean     *purpose_landed,
-                                             GError      **error);
 
 /*
  * An agent creating an agent, through the same door a person uses.
@@ -4596,21 +4587,49 @@ create_room_for_tools(const gchar  *room_id,
                                     error) != NULL;
 }
 
-static gchar *
-create_agent_for_tools(const gchar  *agent_id,
-                       const gchar  *purpose,
-                       GHashTable   *settings,
-                       gboolean      start,
-                       gpointer      user_data,
-                       GError      **error)
-{
-    ClawtDaemon *self = user_data;
-    g_autoptr(GString) out = NULL;
-    gboolean purpose_landed = FALSE;
+/* The tool's answer, made once the agent exists (VENTURE #251). */
+typedef struct {
+    gboolean  start;
+    gboolean  purpose_given;
+    gboolean  purpose_landed;  /* written by create, before the save */
+    gchar    *text;            /* made at once, outside a request */
+    GError   *error;           /* likewise */
+} ToolCreateAnswer;
 
-    if (clawt_daemon_create_agent(self, agent_id, settings, purpose,
-                                  &purpose_landed, error) == NULL)
-        return NULL;
+static void
+tool_create_answer_clear(gpointer data)
+{
+    ToolCreateAnswer *answer = data;
+
+    g_free(answer->text);
+    g_clear_error(&answer->error);
+}
+
+static void
+tool_create_answer_release(gpointer data)
+{
+    g_rc_box_release_full(data, tool_create_answer_clear);
+}
+
+/*
+ * The agent exists: started if asked, and the tool's text made -- put
+ * into the answer held for the call, or kept for the call to return.
+ * On an error the held answer already becomes the refusal.
+ */
+static void
+on_tool_create_settled(ClawtDaemon  *self,
+                       const gchar  *agent_id,
+                       const GError *error,
+                       gpointer      data)
+{
+    ToolCreateAnswer *answer = data;
+    g_autoptr(GString) out = NULL;
+
+    if (error != NULL) {
+        if (self->settle_reply == NULL)
+            answer->error = g_error_copy(error);
+        return;
+    }
 
     out = g_string_new(NULL);
     g_string_append_printf(out, "Created %s.", agent_id);
@@ -4623,13 +4642,13 @@ create_agent_for_tools(const gchar  *agent_id,
      * purpose has to be told it is not in the file, or they go on
      * believing the agent read it.
      */
-    if (purpose != NULL && *purpose != '\0' && !purpose_landed)
+    if (answer->purpose_given && !answer->purpose_landed)
         g_string_append(out,
             " Its workspace already had a SOUL.org, so that file was left "
             "alone and the purpose is not in it -- edit SOUL.org if it "
             "should be.");
 
-    if (start) {
+    if (answer->start) {
         g_autoptr(GError) start_error = NULL;
 
         if (clawt_daemon_start_agent(self, agent_id, &start_error)) {
@@ -4650,7 +4669,52 @@ create_agent_for_tools(const gchar  *agent_id,
         }
     }
 
-    return g_string_free(g_steal_pointer(&out), FALSE);
+    if (!clawt_daemon_settle_tool_text(self, out->str))
+        answer->text = g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static gchar *
+create_agent_for_tools(const gchar  *agent_id,
+                       const gchar  *purpose,
+                       GHashTable   *settings,
+                       gboolean      start,
+                       gpointer      user_data,
+                       GError      **error)
+{
+    ClawtDaemon *self = user_data;
+    ToolCreateAnswer *answer;
+    gchar *text;
+
+    answer = g_rc_box_new0(ToolCreateAnswer);
+    answer->start = start;
+    answer->purpose_given = purpose != NULL && *purpose != '\0';
+
+    /*
+     * The agent exists, and is started, once its save has landed and the
+     * reload after it has run (VENTURE #251); the text below holds the
+     * call's answer until then and is replaced by the real one.  Outside
+     * a request it has all happened before create returns.
+     */
+    if (!clawt_daemon_create_agent(self, agent_id, settings, purpose,
+                                   &answer->purpose_landed,
+                                   on_tool_create_settled,
+                                   g_rc_box_acquire(answer),
+                                   tool_create_answer_release, error)) {
+        tool_create_answer_release(answer);
+        return NULL;
+    }
+
+    if (answer->error != NULL) {
+        g_propagate_error(error, g_steal_pointer(&answer->error));
+        tool_create_answer_release(answer);
+        return NULL;
+    }
+
+    text = (answer->text != NULL)
+        ? g_steal_pointer(&answer->text)
+        : g_strdup_printf("Created %s; it is being set up.", agent_id);
+    tool_create_answer_release(answer);
+    return text;
 }
 
 static gboolean
@@ -7026,8 +7090,15 @@ release_components(ClawtDaemon *self)
 
     /* Before the store goes: the factory must not reach a freed daemon. */
     clawt_daemon_selinux_teardown(self);
+    /*
+     * Every queued write lands, and the store's thread lets go of all it
+     * holds, before the store is let go of here (VENTURE #242).
+     */
+    if (self->task_store != NULL)
+        clawt_task_store_flush(self->task_store);
     g_clear_object(&self->task_store);
     g_clear_pointer(&self->project_spend, g_hash_table_unref);
+    g_clear_pointer(&self->project_spend_reading, g_hash_table_unref);
     g_clear_pointer(&self->project_warned, g_hash_table_unref);
     /* by_group does not own the holds.  Free it first. */
     g_clear_pointer(&self->best_of_budget_by_group, g_hash_table_unref);
@@ -7691,7 +7762,8 @@ clawt_daemon_store_connector_token(ClawtDaemon      *self,
     if (!clawt_config_save(self->config, error))
         return FALSE;
 
-    return clawt_daemon_reload(self, error);
+    /* Reloaded once the save lands (VENTURE #249). */
+    return clawt_daemon_reload_after_save(self, NULL, NULL, NULL, error);
 }
 
 /*
@@ -7807,7 +7879,8 @@ clawt_daemon_forget_connector_token(ClawtDaemon *self, const gchar *name,
     if (!clawt_config_save(self->config, error))
         return FALSE;
 
-    return clawt_daemon_reload(self, error);
+    /* Reloaded once the save lands (VENTURE #249). */
+    return clawt_daemon_reload_after_save(self, NULL, NULL, NULL, error);
 }
 
 void
@@ -8169,6 +8242,41 @@ on_connector_refresh_tick(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
+/* An agent being created, until the reload after its save (VENTURE #251). */
+typedef struct {
+    gchar                   *agent_id;
+    ClawtDaemonAgentCreated  func;
+    gpointer                 data;
+    GDestroyNotify           destroy;
+} AgentCreating;
+
+static void
+agent_creating_free(gpointer data)
+{
+    AgentCreating *creating = data;
+
+    if (creating->destroy != NULL)
+        creating->destroy(creating->data);
+    g_free(creating->agent_id);
+    g_free(creating);
+}
+
+static void
+on_agent_created_reloaded(ClawtDaemon *self, const GError *error,
+                          gpointer data)
+{
+    AgentCreating *creating = data;
+
+    if (error == NULL) {
+        clawt_agent_manager_load(self->agents, NULL);
+        clawt_event_bus_emit(self->bus, "agent.created",
+                             creating->agent_id);
+    }
+
+    if (creating->func != NULL)
+        creating->func(self, creating->agent_id, error, creating->data);
+}
+
 /*
  * Creating an agent, once.
  *
@@ -8182,14 +8290,18 @@ on_connector_refresh_tick(gpointer user_data)
  * calls things, so the translation stays with the caller that has the
  * vocabulary.
  */
-ClawtAgentConfig *
-clawt_daemon_create_agent(ClawtDaemon  *self,
-                          const gchar  *agent_id,
-                          GHashTable   *fields,
-                          const gchar  *purpose,
-                          gboolean     *purpose_landed,
-                          GError      **error)
+gboolean
+clawt_daemon_create_agent(ClawtDaemon             *self,
+                          const gchar             *agent_id,
+                          GHashTable              *fields,
+                          const gchar             *purpose,
+                          gboolean                *purpose_landed,
+                          ClawtDaemonAgentCreated  created_func,
+                          gpointer                 data,
+                          GDestroyNotify           destroy,
+                          GError                 **error)
 {
+    AgentCreating *creating;
     ClawtAgentConfig *created;
     GHashTableIter iter;
     gpointer key;
@@ -8201,7 +8313,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
     created = clawt_config_add_agent(self->config, agent_id, error);
 
     if (created == NULL)
-        return NULL;
+        goto refused;
 
     if (fields != NULL) {
         g_hash_table_iter_init(&iter, fields);
@@ -8225,7 +8337,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
                             "clawtilla_agent_options says what it takes.",
                             (const gchar *)key, (const gchar *)value);
                 clawt_config_remove_agent(self->config, agent_id);
-                return NULL;
+                goto refused;
             }
         }
     }
@@ -8253,7 +8365,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
     /* A CLI it can find, or no agent (VENTURE #226). */
     if (!clawt_daemon_agent_resolve_cli(self, created, error)) {
         clawt_config_remove_agent(self->config, agent_id);
-        return NULL;
+        goto refused;
     }
 
     /*
@@ -8272,7 +8384,7 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
         if (!clawt_workspace_scaffold_with_mission(created, purpose,
                                                     purpose_landed, error)) {
             clawt_config_remove_agent(self->config, agent_id);
-            return NULL;
+            goto refused;
         }
     }
 
@@ -8284,27 +8396,33 @@ clawt_daemon_create_agent(ClawtDaemon  *self,
      */
     if (!clawt_agent_config_validate_computer(created, error)) {
         clawt_config_remove_agent(self->config, agent_id);
-        return NULL;
+        goto refused;
     }
 
     if (!clawt_config_save(self->config, error))
-        return NULL;
+        goto refused;
 
     /*
      * Reloaded so the agent exists as an object rather than only as a
-     * line in a file: whoever created it is about to start it.
+     * line in a file: whoever created it is about to start it.  Once
+     * the save has landed and from the text it wrote (VENTURE #251),
+     * rather than waiting for the writer here; @created_func is told
+     * then, and a request is answered after it.
      */
-    if (!clawt_daemon_reload(self, error))
-        return NULL;
+    creating = g_new0(AgentCreating, 1);
+    creating->agent_id = g_strdup(agent_id);
+    creating->func = created_func;
+    creating->data = data;
+    creating->destroy = destroy;
+    clawt_daemon_reload_after_save_full(self, on_agent_created_reloaded,
+                                        creating, agent_creating_free);
+    return TRUE;
 
-    clawt_agent_manager_load(self->agents, NULL);
-    clawt_event_bus_emit(self->bus, "agent.created", agent_id);
-
-    /*
-     * The config object from before the reload belongs to a ClawtConfig
-     * that has just been freed.
-     */
-    return clawt_config_get_agent(self->config, agent_id);
+refused:
+    /* @data is the caller's to have freed either way. */
+    if (destroy != NULL)
+        destroy(data);
+    return FALSE;
 }
 
 
@@ -8800,6 +8918,10 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
             g_main_context_pop_thread_default(self->main_context);
         return FALSE;
     }
+
+    /* Saves written on the config's own thread (VENTURE #243). */
+    clawt_config_set_save_context(self->config, self->main_context != NULL
+        ? self->main_context : g_main_context_default());
 
     /*
      * Warnings, not failures.  A config clawtilla partly disagrees with
@@ -9950,9 +10072,25 @@ clawt_daemon_quit(ClawtDaemon *self)
  * the fleet was rendered from it -- so they are reported alongside
  * success rather than instead of it.
  */
+static gboolean reload_with(ClawtDaemon *self, GPtrArray *refusals,
+                            gboolean from_saved, GError **error);
+
 gboolean
 clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
                              GError **error)
+{
+    return reload_with(self, refusals, FALSE, error);
+}
+
+gboolean
+clawt_daemon_reload_from_saved(ClawtDaemon *self, GError **error)
+{
+    return reload_with(self, NULL, TRUE, error);
+}
+
+static gboolean
+reload_with(ClawtDaemon *self, GPtrArray *refusals, gboolean from_saved,
+            GError **error)
 {
     g_autoptr(ClawtConfig) reloaded = NULL;
     g_autoptr(GHashTable) levels_before = NULL;
@@ -9962,12 +10100,29 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
     /*
      * Parsed before anything is replaced.  Swapping in a config and then
      * discovering it is malformed would leave the daemon running on half
-     * of each.
+     * of each.  The file is read after every save already queued has
+     * landed, so the reload is of what this daemon last wrote.
+     *
+     * After a save that landed with nothing queued behind it, the text
+     * it wrote is parsed instead (VENTURE #249): the same bytes, without
+     * the wait or the read on the main loop.
      */
-    reloaded = clawt_config_load(self->config_path, error);
+    if (from_saved && self->config != NULL)
+        reloaded = clawt_config_load_as_saved(self->config, NULL);
+
+    if (reloaded == NULL) {
+        if (self->config != NULL)
+            clawt_config_wait_for_saves(self->config);
+
+        reloaded = clawt_config_load(self->config_path, error);
+        from_saved = FALSE;
+    }
 
     if (reloaded == NULL)
         return FALSE;
+
+    clawt_config_set_save_context(reloaded, self->main_context != NULL
+        ? self->main_context : g_main_context_default());
 
     /*
      * Every container's SELinux level as the old config has it, so a
@@ -9979,12 +10134,21 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
 
     /*
      * The file as it is being taken up: a hand edit made outside the
-     * daemon becomes a version here, since no save of ours saw it.
+     * daemon becomes a version here, since no save of ours saw it.  The
+     * text is read here, beside the load, rather than on the revisions
+     * thread later: a save landing in between would otherwise be kept as
+     * this hand edit, and its own author's record dropped as unchanged.
      */
-    clawt_daemon_revisions_record_file(self, "config", "config",
-                                       self->config_path,
-                                       self->revision_author != NULL
-                                           ? self->revision_author : "edit");
+    if (!from_saved) {
+        g_autofree gchar *taken_up = NULL;
+
+        if (g_file_get_contents(self->config_path, &taken_up, NULL, NULL))
+            clawt_daemon_revisions_record_text(self, "config", "config",
+                                               taken_up,
+                                               self->revision_author != NULL
+                                                   ? self->revision_author
+                                                   : "edit");
+    }
 
     /*
      * And the change notes' snapshot, without a note: a hand edit has
@@ -12297,6 +12461,7 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
     g_autofree gchar *token_path = NULL;
     g_autofree gchar *file_name = NULL;
     ClawtIntegrationConfig *instance;
+    ClawtDaemonSaving *saving;
 
     session = clawt_matrix_login_finish(result, &error);
 
@@ -12380,7 +12545,16 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
                                         "access_token",
                                         CLAWT_SECRET_BACKEND_FILE, file_name);
 
+    /*
+     * Saved and reloaded in a scope of its own (VENTURE #250): this runs
+     * when the server answers, outside the request, so nothing else is
+     * collecting the save -- and the reload after it would otherwise wait
+     * for the writer here, on the main loop.  Answered once both landed.
+     */
+    saving = clawt_daemon_saving_begin(self);
+
     if (!clawt_config_save(self->config, &error)) {
+        clawt_daemon_saving_end(self, saving, NULL, NULL, NULL);
         clawt_ipc_pending_respond(
             login->pending,
             clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
@@ -12389,8 +12563,8 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
         return;
     }
 
-    clawt_daemon_reload(self, NULL);
-    clawt_event_bus_emit(self->bus, "integration.changed", login->name);
+    clawt_daemon_reload_after_save_emit(self, "integration.changed",
+                                        login->name, NULL);
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "user_id");
@@ -12401,10 +12575,15 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
     json_builder_add_string_value(builder, token_path);
     json_builder_end_object(builder);
 
-    clawt_ipc_pending_respond(
-        login->pending,
-        clawt_ipc_response_new(clawt_ipc_pending_get_request(login->pending),
-                               json_builder_get_root(builder)));
+    {
+        JsonNode *reply = clawt_ipc_response_new(
+            clawt_ipc_pending_get_request(login->pending),
+            json_builder_get_root(builder));
+
+        clawt_daemon_saving_end_respond(
+            self, saving, g_steal_pointer(&login->pending), reply,
+            "signed in, but the configuration was not saved: ");
+    }
 
     clawt_daemon_matrix_login_free(login);
 }
@@ -12771,6 +12950,8 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
 };
 
 static JsonNode *handle_request(ClawtDaemon *self, JsonNode *request);
+static JsonNode *handle_request_reading_ahead(ClawtDaemon *self,
+                                              JsonNode    *request);
 
 JsonNode *
 clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
@@ -12813,7 +12994,7 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
     if (connection_agent != NULL) {
         clawt_change_actor_push(connection_agent, NULL);
-        reply = handle_request(self, request);
+        reply = handle_request_reading_ahead(self, request);
         clawt_change_actor_pop();
 
         return reply;
@@ -12833,10 +13014,859 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
     clawt_change_actor_push(acting != NULL ? acting : "user",
                             acting != NULL ? "cli" : NULL);
-    reply = handle_request(self, request);
+    reply = handle_request_reading_ahead(self, request);
     clawt_change_actor_pop();
 
     return reply;
+}
+
+/* ── A request's saves (VENTURE #243) ─────────────────────────────── */
+
+typedef struct {
+    ClawtDaemon     *daemon;     /* owned */
+    JsonNode        *request;    /* owned */
+    JsonNode        *reply;      /* owned */
+    ClawtIpcPending *pending;    /* nullable */
+    ClawtLink       *link;       /* owned, nullable: a link tool call */
+    gchar           *link_id;    /* the link's mcp.request id */
+    GPtrArray       *saves;      /* ClawtConfigSave *, owned */
+    GPtrArray       *outcomes;   /* SaveOutcome *, owned */
+    GError          *late_error; /* an outcome's failure: the answer */
+    guint            waiting;
+
+    /* A save scope outside a request (VENTURE #250): told when settled. */
+    ClawtDaemonSaveOutcome settled;
+    gpointer               settled_data;
+    GDestroyNotify         settled_destroy;
+} SaveWait;
+
+typedef struct {
+    ClawtDaemonSaveOutcome func;
+    gpointer               data;
+    GDestroyNotify         destroy;
+} SaveOutcome;
+
+static void
+save_outcome_free(SaveOutcome *outcome)
+{
+    if (outcome->destroy != NULL)
+        outcome->destroy(outcome->data);
+    g_free(outcome);
+}
+
+void
+clawt_daemon_after_save(ClawtDaemon            *self,
+                        ClawtDaemonSaveOutcome  func,
+                        gpointer                data,
+                        GDestroyNotify          destroy)
+{
+    SaveOutcome *outcome;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(func != NULL);
+
+    /* No request collecting saves: the save is on its way; call it good. */
+    if (self->save_outcomes == NULL) {
+        func(self, NULL, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    outcome = g_new0(SaveOutcome, 1);
+    outcome->func = func;
+    outcome->data = data;
+    outcome->destroy = destroy;
+    g_ptr_array_add(self->save_outcomes, outcome);
+}
+
+/* ── A reload after the request's saves (VENTURE #249) ─────────────── */
+
+typedef struct {
+    ClawtDaemonReloaded    then;
+    ClawtDaemonSaveOutcome done;   /* or this: told the failure too */
+    gpointer               data;
+    GDestroyNotify         destroy;
+} ReloadAfter;
+
+static void
+reload_after_free(gpointer data)
+{
+    ReloadAfter *after = data;
+
+    if (after->destroy != NULL)
+        after->destroy(after->data);
+    g_free(after);
+}
+
+static void
+reload_outcome(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    ReloadAfter *after = data;
+    g_autoptr(GError) error = NULL;
+    gboolean reloaded;
+
+    /*
+     * Refused: the file holds a hand edit and memory holds a change that
+     * was never written.  Reloaded from the file as it stands, as the
+     * reload did when it ran straight after the save, so the two agree;
+     * the request is answered as the refusal and @then is not run.
+     */
+    if (refused != NULL) {
+        if (!clawt_daemon_reload(self, &error))
+            g_warning("config: reload after a refused save failed: %s",
+                      error->message);
+        if (after->done != NULL)
+            after->done(self, refused, after->data);
+        return;
+    }
+
+    /*
+     * Landed: from the text it wrote, unless a later request's save is
+     * still queued behind it -- then the file, after waiting for it.
+     */
+    reloaded = clawt_config_has_unapplied_saves(self->config)
+        ? clawt_daemon_reload(self, &error)
+        : clawt_daemon_reload_from_saved(self, &error);
+
+    if (!reloaded) {
+        if (error == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "the reload after the save failed");
+        if (after->done != NULL)
+            after->done(self, error, after->data);
+        if (self->settle_error != NULL && *self->settle_error == NULL)
+            *self->settle_error = g_steal_pointer(&error);
+        else
+            g_warning("config: reload after a save failed: %s",
+                      error->message);
+        return;
+    }
+
+    if (after->then != NULL)
+        after->then(self, after->data);
+    if (after->done != NULL)
+        after->done(self, NULL, after->data);
+}
+
+void
+clawt_daemon_reload_after_save_full(ClawtDaemon            *self,
+                                    ClawtDaemonSaveOutcome  done,
+                                    gpointer                data,
+                                    GDestroyNotify          destroy)
+{
+    ReloadAfter *after;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(done != NULL);
+
+    /* No request collecting saves: reloaded now, waiting for the writer. */
+    if (self->save_outcomes == NULL) {
+        g_autoptr(GError) error = NULL;
+
+        clawt_daemon_reload(self, &error);
+        done(self, error, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    after = g_new0(ReloadAfter, 1);
+    after->done = done;
+    after->data = data;
+    after->destroy = destroy;
+    clawt_daemon_after_save(self, reload_outcome, after, reload_after_free);
+}
+
+/* ── Changing a held answer as the saves settle (VENTURE #251) ─────── */
+
+gboolean
+clawt_daemon_settle_reply(ClawtDaemon *self, JsonNode *reply)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(reply != NULL, FALSE);
+
+    if (self->settle_reply == NULL)
+        return FALSE;
+
+    if (*self->settle_reply != NULL)
+        json_node_unref(*self->settle_reply);
+    *self->settle_reply = reply;
+    return TRUE;
+}
+
+/*
+ * The first tool result's text in @node: a bare MCP response (a link
+ * tool call), or one wrapped as an IPC reply's "response" (mcp.call).
+ */
+static gboolean
+replace_tool_text(JsonNode *node, const gchar *text)
+{
+    JsonObject *object;
+    static const gchar *const inner[] = { "result", "response", NULL };
+    guint i;
+
+    if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+        return FALSE;
+
+    object = json_node_get_object(node);
+
+    if (json_object_has_member(object, "content")) {
+        JsonNode *content = json_object_get_member(object, "content");
+        JsonArray *array;
+        guint n;
+
+        if (!JSON_NODE_HOLDS_ARRAY(content))
+            return FALSE;
+
+        array = json_node_get_array(content);
+        for (n = 0; n < json_array_get_length(array); n++) {
+            JsonObject *block = json_array_get_object_element(array, n);
+
+            if (block != NULL && json_object_has_member(block, "text")) {
+                json_object_set_string_member(block, "text", text);
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+
+    for (i = 0; inner[i] != NULL; i++)
+        if (json_object_has_member(object, inner[i]) &&
+            replace_tool_text(json_object_get_member(object, inner[i]),
+                              text))
+            return TRUE;
+
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_settle_tool_text(ClawtDaemon *self, const gchar *text)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(text != NULL, FALSE);
+
+    if (self->settle_reply == NULL)
+        return FALSE;
+
+    return replace_tool_text(*self->settle_reply, text);
+}
+
+gboolean
+clawt_daemon_reload_after_save(ClawtDaemon          *self,
+                               ClawtDaemonReloaded   then,
+                               gpointer              data,
+                               GDestroyNotify        destroy,
+                               GError              **error)
+{
+    ReloadAfter *after;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* No request collecting saves: reloaded now, waiting for the writer. */
+    if (self->save_outcomes == NULL) {
+        gboolean reloaded = clawt_daemon_reload(self, error);
+
+        if (reloaded && then != NULL)
+            then(self, data);
+        if (destroy != NULL)
+            destroy(data);
+        return reloaded;
+    }
+
+    after = g_new0(ReloadAfter, 1);
+    after->then = then;
+    after->data = data;
+    after->destroy = destroy;
+    clawt_daemon_after_save(self, reload_outcome, after, reload_after_free);
+    return TRUE;
+}
+
+typedef struct {
+    gchar *kind;
+    gchar *id;
+} ReloadEvent;
+
+static void
+reload_event_free(gpointer data)
+{
+    ReloadEvent *event = data;
+
+    g_free(event->kind);
+    g_free(event->id);
+    g_free(event);
+}
+
+static void
+emit_reloaded(ClawtDaemon *self, gpointer data)
+{
+    ReloadEvent *event = data;
+
+    clawt_event_bus_emit(self->bus, event->kind, event->id);
+}
+
+gboolean
+clawt_daemon_reload_after_save_emit(ClawtDaemon  *self,
+                                    const gchar  *event_kind,
+                                    const gchar  *id,
+                                    GError      **error)
+{
+    ReloadEvent *event;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(event_kind != NULL, FALSE);
+
+    event = g_new0(ReloadEvent, 1);
+    event->kind = g_strdup(event_kind);
+    event->id = g_strdup(id);
+
+    return clawt_daemon_reload_after_save(self, emit_reloaded, event,
+                                          reload_event_free, error);
+}
+
+/*
+ * Every save the request made has landed: the reply it gave, or -- when
+ * the file had been edited by hand and a save was refused -- that
+ * refusal, with each handler's own undo run first.
+ */
+/*
+ * Runs the request's outcomes and says why it failed: a refused save
+ * first, else an outcome's own failure (a reload after the save), else
+ * %NULL.
+ */
+static const GError *
+settle_outcomes(SaveWait *wait)
+{
+    const GError *refused = NULL;
+    GError **outer = wait->daemon->settle_error;
+    JsonNode **outer_reply = wait->daemon->settle_reply;
+    guint i;
+
+    for (i = 0; i < wait->saves->len && refused == NULL; i++)
+        refused = clawt_config_save_get_error(
+            g_ptr_array_index(wait->saves, i));
+
+    wait->daemon->settle_error = &wait->late_error;
+    wait->daemon->settle_reply = (wait->reply != NULL) ? &wait->reply : NULL;
+
+    for (i = 0; i < wait->outcomes->len; i++) {
+        SaveOutcome *outcome = g_ptr_array_index(wait->outcomes, i);
+
+        outcome->func(wait->daemon, refused, outcome->data);
+    }
+
+    wait->daemon->settle_error = outer;
+    wait->daemon->settle_reply = outer_reply;
+
+    return refused != NULL ? refused : wait->late_error;
+}
+
+static JsonNode *
+saves_settled(SaveWait *wait)
+{
+    const GError *refused = settle_outcomes(wait);
+    JsonNode *reply;
+
+    if (refused == NULL)
+        return g_steal_pointer(&wait->reply);
+
+    reply = clawt_ipc_error_new(wait->request, refused->code,
+                                refused->message);
+    g_clear_pointer(&wait->reply, json_node_unref);
+    return reply;
+}
+
+/*
+ * A link tool call's saves have landed (VENTURE #248): its answer, or a
+ * refused save as the tool's own error, sent down the link now.
+ */
+static void
+link_settled(SaveWait *wait)
+{
+    const GError *refused = settle_outcomes(wait);
+    g_autoptr(JsonNode) reply = NULL;
+
+    reply = (refused != NULL)
+        ? clawt_mcp_tools_refusal(wait->request, refused->message)
+        : g_steal_pointer(&wait->reply);
+
+    if (reply != NULL)
+        clawt_link_answer_mcp(wait->link, wait->link_id, reply);
+}
+
+static void
+save_wait_free(SaveWait *wait)
+{
+    if (wait->settled_destroy != NULL)
+        wait->settled_destroy(wait->settled_data);
+    g_object_unref(wait->daemon);
+    g_clear_pointer(&wait->request, json_node_unref);
+    g_clear_pointer(&wait->reply, json_node_unref);
+    g_clear_object(&wait->link);
+    g_free(wait->link_id);
+    g_clear_error(&wait->late_error);
+    g_ptr_array_unref(wait->saves);
+    g_ptr_array_unref(wait->outcomes);
+    g_free(wait);
+}
+
+static void
+on_save_landed(ClawtConfigSave *save, gpointer data)
+{
+    SaveWait *wait = data;
+
+    (void)save;
+
+    if (--wait->waiting > 0)
+        return;
+
+    if (wait->settled != NULL)
+        wait->settled(wait->daemon, settle_outcomes(wait),
+                      wait->settled_data);
+    else if (wait->link != NULL)
+        link_settled(wait);
+    else
+        clawt_ipc_pending_respond(g_steal_pointer(&wait->pending),
+                                  saves_settled(wait));
+    save_wait_free(wait);
+}
+
+/*
+ * The request, with its reply held until the configuration it changed is
+ * on disk (VENTURE #243): written on the config's own thread meanwhile,
+ * the request deferred, and a refused save answered as the refusal.  An
+ * in-process request waits for the writer instead.
+ */
+/* A deferring handler's saves: only the undo waits for them. */
+static void
+on_save_landed_quietly(ClawtConfigSave *save, gpointer data)
+{
+    SaveWait *wait = data;
+
+    (void)save;
+
+    if (--wait->waiting > 0)
+        return;
+
+    {
+        JsonNode *refusal = saves_settled(wait);
+
+        if (refusal != NULL)
+            json_node_unref(refusal);
+    }
+
+    save_wait_free(wait);
+}
+
+/*
+ * @func for every save @wait holds, once each has landed.  One count more
+ * than there are saves is held across the loop and given back after it:
+ * a save already applied calls back at once, and the last callback frees
+ * @wait, which the loop must not then read.
+ */
+static void
+wait_for_each_save(SaveWait *wait, ClawtConfigSaveFunc func)
+{
+    guint n = wait->saves->len;
+    guint i;
+
+    wait->waiting = n + 1;
+
+    for (i = 0; i < n; i++)
+        clawt_config_save_when_done(g_ptr_array_index(wait->saves, i), func,
+                                    wait);
+
+    func(NULL, wait);
+}
+
+/* ── Saves made outside a request (VENTURE #250) ─────────────────── */
+
+struct _ClawtDaemonSaving {
+    ClawtConfig *config;          /* owned: collecting, else NULL */
+    GPtrArray   *outer_outcomes;  /* borrowed: put back at the end */
+};
+
+ClawtDaemonSaving *
+clawt_daemon_saving_begin(ClawtDaemon *self)
+{
+    ClawtDaemonSaving *scope;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    scope = g_new0(ClawtDaemonSaving, 1);
+    scope->outer_outcomes = self->save_outcomes;
+
+    /*
+     * Collecting only when nothing else is: inside a request the saves
+     * are already the request's, and with no writer they are written
+     * before clawt_config_save() returns.
+     */
+    if (self->config != NULL && clawt_config_capture_saves(self->config)) {
+        scope->config = g_object_ref(self->config);
+        self->save_outcomes = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)save_outcome_free);
+    }
+
+    return scope;
+}
+
+typedef struct {
+    ClawtDaemonSaveOutcome settled;
+    gpointer               data;
+    GDestroyNotify         destroy;
+} SettledInRequest;
+
+static void
+settled_in_request_free(gpointer data)
+{
+    SettledInRequest *in = data;
+
+    if (in->destroy != NULL)
+        in->destroy(in->data);
+    g_free(in);
+}
+
+/*
+ * A scope that ended inside a request: settled with the request's saves,
+ * and told of a reload that failed after them as well as of a refusal --
+ * it runs after the outcomes registered before it.
+ */
+static void
+settled_in_request(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    SettledInRequest *in = data;
+    const GError *error = refused;
+
+    if (error == NULL && self->settle_error != NULL)
+        error = *self->settle_error;
+
+    in->settled(self, error, in->data);
+}
+
+void
+clawt_daemon_saving_end(ClawtDaemon            *self,
+                        ClawtDaemonSaving      *scope,
+                        ClawtDaemonSaveOutcome  settled,
+                        gpointer                data,
+                        GDestroyNotify          destroy)
+{
+    SaveWait *wait;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(scope != NULL);
+
+    /*
+     * Not collecting.  Inside a request, the callback goes with its
+     * saves; with no writer, everything has already happened.
+     */
+    if (scope->config == NULL) {
+        g_free(scope);
+
+        if (settled == NULL) {
+            if (destroy != NULL)
+                destroy(data);
+            return;
+        }
+
+        if (self->save_outcomes != NULL) {
+            SettledInRequest *in = g_new0(SettledInRequest, 1);
+
+            in->settled = settled;
+            in->data = data;
+            in->destroy = destroy;
+            clawt_daemon_after_save(self, settled_in_request, in,
+                                    settled_in_request_free);
+            return;
+        }
+
+        settled(self, NULL, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    wait = g_new0(SaveWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->saves = clawt_config_take_captured_saves(scope->config);
+    wait->outcomes = g_steal_pointer(&self->save_outcomes);
+    wait->settled = settled;
+    wait->settled_data = data;
+    wait->settled_destroy = destroy;
+    self->save_outcomes = scope->outer_outcomes;
+    g_object_unref(scope->config);
+    g_free(scope);
+
+    if (wait->saves == NULL)
+        wait->saves = g_ptr_array_new();
+
+    /* Nothing saved: the outcomes, and @settled, now. */
+    if (wait->saves->len == 0) {
+        const GError *error = settle_outcomes(wait);
+
+        if (wait->settled != NULL)
+            wait->settled(self, error, wait->settled_data);
+        save_wait_free(wait);
+        return;
+    }
+
+    wait_for_each_save(wait, on_save_landed);
+}
+
+typedef struct {
+    ClawtIpcPending *pending;
+    JsonNode        *reply;
+    gchar           *error_prefix;
+} SettledReply;
+
+static void
+settled_reply_free(gpointer data)
+{
+    SettledReply *answer = data;
+
+    /* Never answered (the daemon went away first): said so now. */
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(answer->pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(answer->pending),
+                                CLAWT_ERROR_FAILED,
+                                "the request ended before its save did"));
+    g_clear_pointer(&answer->reply, json_node_unref);
+    g_free(answer->error_prefix);
+    g_free(answer);
+}
+
+static void
+settled_respond(ClawtDaemon *self, const GError *error, gpointer data)
+{
+    SettledReply *answer = data;
+    JsonNode *request = clawt_ipc_pending_get_request(answer->pending);
+
+    (void)self;
+
+    if (error != NULL) {
+        g_autofree gchar *message = g_strconcat(
+            answer->error_prefix != NULL ? answer->error_prefix : "",
+            error->message, NULL);
+
+        clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+                                  clawt_ipc_error_new(request, error->code,
+                                                      message));
+        return;
+    }
+
+    clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+                              g_steal_pointer(&answer->reply));
+}
+
+void
+clawt_daemon_saving_end_respond(ClawtDaemon       *self,
+                                ClawtDaemonSaving *scope,
+                                ClawtIpcPending   *pending,
+                                JsonNode          *reply,
+                                const gchar       *error_prefix)
+{
+    SettledReply *answer;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(pending != NULL);
+
+    answer = g_new0(SettledReply, 1);
+    answer->pending = pending;
+    answer->reply = reply;
+    answer->error_prefix = g_strdup(error_prefix);
+    clawt_daemon_saving_end(self, scope, settled_respond, answer,
+                            settled_reply_free);
+}
+
+static JsonNode *
+handle_request_saving(ClawtDaemon *self, JsonNode *request)
+{
+    g_autoptr(ClawtConfig) config = (self->config != NULL)
+        ? g_object_ref(self->config) : NULL;
+    GPtrArray *outer_outcomes = self->save_outcomes;
+    SaveWait *wait;
+    gboolean collecting;
+    guint i;
+
+    collecting = config != NULL && clawt_config_capture_saves(config);
+
+    if (!collecting)
+        return handle_request(self, request);
+
+    self->save_outcomes = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)save_outcome_free);
+
+    wait = g_new0(SaveWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->request = json_node_ref(request);
+    wait->reply = handle_request(self, request);
+    wait->saves = clawt_config_take_captured_saves(config);
+    wait->outcomes = g_steal_pointer(&self->save_outcomes);
+    self->save_outcomes = outer_outcomes;
+
+    if (wait->saves == NULL)
+        wait->saves = g_ptr_array_new();
+
+    /* Nothing saved: answered as it always was. */
+    if (wait->saves->len == 0) {
+        JsonNode *reply = saves_settled(wait);
+
+        save_wait_free(wait);
+        return reply;
+    }
+
+    /*
+     * A handler that deferred its own answer answers when it is ready;
+     * its undo still runs if the save is refused.
+     */
+    if (wait->reply == NULL) {
+        wait->pending = NULL;
+        wait_for_each_save(wait, on_save_landed_quietly);
+        return NULL;
+    }
+
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server))
+        wait->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (wait->pending != NULL) {
+        wait_for_each_save(wait, on_save_landed);
+        return NULL;
+    }
+
+    /* In-process: nobody to answer later, so the writer is waited for. */
+    for (i = 0; i < wait->saves->len; i++)
+        clawt_config_save_wait(g_ptr_array_index(wait->saves, i));
+
+    {
+        JsonNode *reply = saves_settled(wait);
+
+        save_wait_free(wait);
+        return reply;
+    }
+}
+
+/* A waiting tool called over a link: answered when it finishes. */
+typedef struct {
+    ClawtLink *link;  /* owned */
+    gchar     *id;
+} LinkToolCall;
+
+static void
+on_link_tool_finished(GObject *source, GAsyncResult *result,
+                      gpointer user_data)
+{
+    LinkToolCall *call = user_data;
+    g_autoptr(JsonNode) response = NULL;
+
+    response = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source), result);
+
+    if (response != NULL)
+        clawt_link_answer_mcp(call->link, call->id, response);
+
+    g_object_unref(call->link);
+    g_free(call->id);
+    g_free(call);
+}
+
+/*
+ * One tool call from an agent's link, dispatched as handle_request_saving()
+ * dispatches an IPC request: its saves captured, and the answer held
+ * until they land (VENTURE #248).  %NULL when the answer is sent later
+ * with clawt_link_answer_mcp().
+ */
+static JsonNode *
+link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
+{
+    g_autoptr(ClawtConfig) config = (self->config != NULL)
+        ? g_object_ref(self->config) : NULL;
+    GPtrArray *outer_outcomes = self->save_outcomes;
+    const gchar *agent_id = clawt_link_get_agent_id(link);
+    const gchar *id = clawt_link_get_mcp_request_id(link);
+    JsonNode *reply = NULL;
+    SaveWait *wait;
+    gboolean collecting;
+
+    collecting = config != NULL && clawt_config_capture_saves(config);
+
+    if (collecting)
+        self->save_outcomes = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)save_outcome_free);
+
+    /* The call itself: on a worker when it waits, here when it does not. */
+    if (clawt_mcp_tools_call_defers(self->mcp_tools, agent_id, request)) {
+        LinkToolCall *call = g_new0(LinkToolCall, 1);
+
+        call->link = g_object_ref(link);
+        call->id = g_strdup(id);
+        clawt_mcp_tools_call_async(self->mcp_tools, agent_id, NULL, request,
+                                   on_link_tool_finished, call);
+    } else {
+        reply = clawt_mcp_tools_call(self->mcp_tools, agent_id, NULL,
+                                     request);
+    }
+
+    if (!collecting)
+        return reply;
+
+    wait = g_new0(SaveWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->request = json_node_ref(request);
+    wait->reply = reply;
+    wait->saves = clawt_config_take_captured_saves(config);
+    wait->outcomes = g_steal_pointer(&self->save_outcomes);
+    self->save_outcomes = outer_outcomes;
+
+    if (wait->saves == NULL)
+        wait->saves = g_ptr_array_new();
+
+    /* Nothing saved: answered as it always was. */
+    if (wait->saves->len == 0) {
+        settle_outcomes(wait);
+        reply = g_steal_pointer(&wait->reply);
+        save_wait_free(wait);
+        return reply;
+    }
+
+    /* A waiting tool answers itself; only its undo waits for the saves. */
+    if (wait->reply == NULL) {
+        wait_for_each_save(wait, on_save_landed_quietly);
+        return NULL;
+    }
+
+    wait->link = g_object_ref(link);
+    wait->link_id = g_strdup(id);
+    wait_for_each_save(wait, on_save_landed);
+    return NULL;
+}
+
+static JsonNode *
+redispatch(ClawtDaemon *self, JsonNode *request, gpointer data)
+{
+    (void)data;
+
+    return handle_request_saving(self, request);
+}
+
+/*
+ * The request, once anything it names that is not in memory has been
+ * read on the task store's thread (VENTURE #242): an old task, its notes,
+ * a page of history.  The handlers themselves only ever ask memory.
+ */
+static JsonNode *
+handle_request_reading_ahead(ClawtDaemon *self, JsonNode *request)
+{
+    ClawtDaemonReadAhead *ra;
+
+    ra = (self->running && self->read_ahead == NULL)
+        ? clawt_daemon_read_ahead_plan(self,
+                                       clawt_ipc_frame_get_kind(request),
+                                       clawt_ipc_frame_get_payload(request))
+        : NULL;
+
+    if (ra == NULL)
+        return handle_request_saving(self, request);
+
+    return clawt_daemon_read_ahead_run(ra, request, redispatch, NULL, NULL);
 }
 
 static JsonNode *

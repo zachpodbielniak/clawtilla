@@ -719,20 +719,35 @@ on_desktop_notified(GObject *source, GAsyncResult *result, gpointer user_data)
  * daemon may be running as a systemd user service where a program on
  * PATH is a less certain thing than the session bus it is already on.
  */
+/* What the desktop call carries, kept while the session bus is found. */
+typedef struct {
+    gchar   *priority;
+    gchar   *title;
+    gchar   *body;
+} DesktopSend;
+
 static void
-send_desktop(GTask *task, ClawtIntegrationBinding *binding,
-             ClawtNotification *notification)
+desktop_send_free(DesktopSend *send)
 {
+    g_free(send->priority);
+    g_free(send->title);
+    g_free(send->body);
+    g_free(send);
+}
+
+static void
+on_desktop_bus(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = user_data;
+    DesktopSend *send = g_task_get_task_data(task);
     g_autoptr(GDBusConnection) bus = NULL;
     g_autoptr(GError) error = NULL;
-    const gchar *priority =
-        clawt_integration_binding_get_string(binding, "priority");
     GVariantBuilder hints;
     GVariantBuilder actions;
-    g_autofree gchar *title = NULL;
-    g_autofree gchar *body = NULL;
 
-    bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    (void)source;
+
+    bus = g_bus_get_finish(result, &error);
 
     if (bus == NULL) {
         g_task_return_error(task, g_steal_pointer(&error));
@@ -744,15 +759,10 @@ send_desktop(GTask *task, ClawtIntegrationBinding *binding,
     g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&hints, "{sv}", "urgency",
                           g_variant_new_byte(
-                              clawt_notify_priority_for_desktop(priority)));
+                              clawt_notify_priority_for_desktop(
+                                  send->priority)));
     g_variant_builder_add(&hints, "{sv}", "category",
                           g_variant_new_string("im.received"));
-
-    /* Agent-written text; "s" in g_variant_new() refuses invalid UTF-8. */
-    title = g_utf8_make_valid(notification->title != NULL
-                              ? notification->title : "", -1);
-    body = g_utf8_make_valid(notification->body != NULL
-                             ? notification->body : "", -1);
 
     g_dbus_connection_call(bus,
                            "org.freedesktop.Notifications",
@@ -763,8 +773,8 @@ send_desktop(GTask *task, ClawtIntegrationBinding *binding,
                                          "clawtilla",
                                          0u,
                                          "dialog-information",
-                                         title,
-                                         body,
+                                         send->title,
+                                         send->body,
                                          &actions,
                                          &hints,
                                          -1),
@@ -773,6 +783,32 @@ send_desktop(GTask *task, ClawtIntegrationBinding *binding,
                            -1,
                            g_task_get_cancellable(task),
                            on_desktop_notified, task);
+}
+
+/*
+ * Spoken to over D-Bus rather than by running notify-send: see above.
+ * The session bus is found asynchronously (VENTURE #245) -- the first
+ * time it is a connect and a handshake, on whatever loop the settle ran
+ * on -- and the call is made once it answers.
+ */
+static void
+send_desktop(GTask *task, ClawtIntegrationBinding *binding,
+             ClawtNotification *notification)
+{
+    DesktopSend *send = g_new0(DesktopSend, 1);
+
+    send->priority = g_strdup(
+        clawt_integration_binding_get_string(binding, "priority"));
+
+    /* Agent-written text; "s" in g_variant_new() refuses invalid UTF-8. */
+    send->title = g_utf8_make_valid(notification->title != NULL
+                                    ? notification->title : "", -1);
+    send->body = g_utf8_make_valid(notification->body != NULL
+                                   ? notification->body : "", -1);
+    g_task_set_task_data(task, send, (GDestroyNotify)desktop_send_free);
+
+    g_bus_get(G_BUS_TYPE_SESSION, g_task_get_cancellable(task),
+              on_desktop_bus, task);
 }
 
 static void

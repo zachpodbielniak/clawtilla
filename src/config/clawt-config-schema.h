@@ -235,7 +235,9 @@ typedef enum {
  * clawt_config_schema_agent_path:
  * @path: a dotted key inside an agent block, such as `runtime.autostart`
  *
- * What @path names inside an agent block.
+ * What @path names inside an agent block.  `model.fallbacks` is a
+ * setting: agent.set takes its one-line spelling.  `computer.mounts`
+ * is a section: it has no such spelling.
  *
  * Returns: what @path is
  */

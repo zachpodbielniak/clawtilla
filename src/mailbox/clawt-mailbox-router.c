@@ -2316,11 +2316,22 @@ checkout_turn_running(ClawtMailboxRouter *self, ClawtAgent *agent)
 	tasks = clawt_task_manager_list(self->tasks, clawt_agent_get_id(agent),
 	                                FALSE);
 
+	/*
+	 * Only while the turn in that task's own room is the one running.
+	 * A checkout left RUNNING after its turn -- kept open, or simply
+	 * not finished -- must not hold a later chat's mail, and busy
+	 * alone does not say which room the turn is in.
+	 */
 	for (i = 0; tasks != NULL && i < tasks->len; i++) {
 		ClawtTask *task = g_ptr_array_index(tasks, i);
+		const gchar *room;
 
-		if (clawt_task_get_state(task) == CLAWT_TASK_RUNNING &&
-		    clawt_task_get_checkout_path(task) != NULL)
+		if (clawt_task_get_state(task) != CLAWT_TASK_RUNNING ||
+		    clawt_task_get_checkout_path(task) == NULL)
+			continue;
+
+		room = clawt_task_get_thread_room(task);
+		if (room != NULL && clawt_agent_is_typing_in(agent, room))
 			return TRUE;
 	}
 

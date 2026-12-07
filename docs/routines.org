@@ -1265,6 +1265,23 @@ characters were the body and the rest of a routine's report never left
 the daemon.  A message to you through ~clawtilla_message_user~ is the
 same: the gist as the title, the message whole as the body.
 
+How much of a run's result is sent is the routine's own setting,
+=notify_result= (since 0.83.6, VENTURE #246):
+
+| Value     | The notification                                              |
+|-----------+---------------------------------------------------------------|
+| =full=    | the gist as the title, the whole result as the body (default) |
+| =summary= | the gist alone, for a report read in the client               |
+| =none=    | nothing; the run is still in the task list and its history    |
+
+A failed run is not affected by it.  It is set like any other key: in
+=routines:=, with ~clawtilla routine set <id> notify_result=summary~, as
+*Notify with* in the GTK routine editor (the web and libregnum editors
+list it with the other options), or by the agent through
+=clawtilla_routine_add= and =_update=.  A value other than the three is
+refused when the routine is saved -- as is a =kind= or =fire= outside
+its set, since then too.
+
 One thing to check before relying on that for anything overnight: a
 notify integration has its own =quiet_hours=, and they wrap midnight, so
 a 23:00--07:00 window holds everything a 03:00 routine escalates until

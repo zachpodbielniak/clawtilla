@@ -129,9 +129,6 @@ clawt_daemon_handle_fleet(
 		g_autofree gchar *text = NULL;
 		guint i;
 
-		if (!clawt_config_file_unchanged(self->config, &error))
-			return clawt_ipc_error_new(request, error->code, error->message);
-
 		text = clawt_fleet_pack_merge(self->config, dir, resolutions,
 		    clawt_ipc_payload_boolean(payload, "allow_dangerous", FALSE),
 		    &taken, &error);
@@ -157,17 +154,27 @@ clawt_daemon_handle_fleet(
 		}
 
 		/*
-		 * Written, then taken up as a hand edit would be: the reload is
-		 * what records it in the history, and what starts nothing -- the
-		 * agents arrived with autostart off.
+		 * Written on the config's writer thread, behind any save already
+		 * queued, and kept in the history as the import's (VENTURE #252);
+		 * the reload after it runs once it has landed, from the text it
+		 * wrote, and starts nothing -- the agents arrived with autostart
+		 * off.  The request is answered after both.
 		 */
-		self->revision_author = "import";
-		if (!clawt_config_save_text(self->config, text, &error) ||
-		    !clawt_daemon_reload(self, &error)) {
-			self->revision_author = NULL;
-			return clawt_ipc_error_new(request, error->code, error->message);
+		{
+			g_autofree gchar *note = g_strdup_printf(
+				"imported from the fleet pack in %s", dir);
+			gboolean saved;
+
+			clawt_change_actor_push("import", NULL);
+			saved = clawt_config_save_text(self->config, text, note, &error);
+			clawt_change_actor_pop();
+
+			if (!saved ||
+			    !clawt_daemon_reload_after_save(self, NULL, NULL, NULL,
+			                                    &error))
+				return clawt_ipc_error_new(request, error->code,
+				                           error->message);
 		}
-		self->revision_author = NULL;
 
 		json_builder_begin_object(builder);
 		json_builder_set_member_name(builder, "taken");

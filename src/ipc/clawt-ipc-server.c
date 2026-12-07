@@ -837,6 +837,31 @@ clawt_ipc_server_defer(ClawtIpcServer *self, JsonNode *request)
 }
 
 JsonNode *
+clawt_ipc_server_dispatch_pending(ClawtIpcServer          *self,
+                                  ClawtIpcPending         *pending,
+                                  ClawtIpcPendingDispatch  func,
+                                  gpointer                 user_data)
+{
+    Client *saved;
+    JsonNode *reply;
+
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), NULL);
+    g_return_val_if_fail(pending != NULL && func != NULL, NULL);
+
+    /*
+     * The request's own connection is current again, so whatever the
+     * handler asks of it -- who the agent on it is, whether it may defer
+     * once more -- is answered as at the first dispatch.
+     */
+    saved = self->current;
+    self->current = pending->client;
+    reply = func(pending->request, user_data);
+    self->current = saved;
+
+    return reply;
+}
+
+JsonNode *
 clawt_ipc_pending_get_request(ClawtIpcPending *self)
 {
     g_return_val_if_fail(self != NULL, NULL);

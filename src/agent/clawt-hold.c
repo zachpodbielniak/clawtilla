@@ -42,7 +42,51 @@ struct _ClawtHold {
     GHashTable *agents;    /* agent id -> NULL, a set */
     gint64      since;     /* microseconds */
     GPtrArray  *running;   /* gchar*, what to put back */
+
+    /*
+     * The record is written on a thread of its own (VENTURE #245): a
+     * pause or a resume is an IPC handler on the daemon's main loop, and
+     * the write's fsync must not hold it.  One thread, so two records
+     * land in the order they were made.
+     */
+    GThreadPool *writer;
+    guint        delay_ms;   /* tests: a slow disk */
 };
+
+typedef struct {
+    gchar *path;
+    gchar *text;    /* NULL: no hold, so no file */
+    guint  delay_ms;
+} HoldWrite;
+
+static void
+hold_write(gpointer data, gpointer user_data)
+{
+    HoldWrite *write = data;
+    g_autoptr(GError) error = NULL;
+
+    (void)user_data;
+
+    if (write->delay_ms > 0)
+        g_usleep((gulong)write->delay_ms * 1000);
+
+    if (write->text == NULL) {
+        if (g_file_test(write->path, G_FILE_TEST_EXISTS) &&
+            g_unlink(write->path) != 0)
+            g_message("hold: could not remove %s", write->path);
+    } else if (!clawt_write_file_atomic(write->path, write->text, -1, 0600,
+                                        FALSE, &error)) {
+        /*
+         * 0600: it names every agent that was running, which is a map of
+         * what somebody's fleet does.
+         */
+        g_message("hold: could not write the record: %s", error->message);
+    }
+
+    g_free(write->path);
+    g_free(write->text);
+    g_free(write);
+}
 
 G_DEFINE_FINAL_TYPE(ClawtHold, clawt_hold, G_TYPE_OBJECT)
 
@@ -50,6 +94,10 @@ static void
 clawt_hold_finalize(GObject *object)
 {
     ClawtHold *self = CLAWT_HOLD(object);
+
+    /* Every queued record lands first. */
+    if (self->writer != NULL)
+        g_thread_pool_free(self->writer, FALSE, TRUE);
 
     g_clear_pointer(&self->state_path, g_free);
     g_clear_pointer(&self->agents, g_hash_table_unref);
@@ -199,6 +247,23 @@ add_sequence(YamlMapping *into, const gchar *key, GPtrArray *values)
     yaml_mapping_set_member(into, key, node);
 }
 
+/* The record as it is now, written behind the caller (VENTURE #245). */
+static gboolean
+queue_write(ClawtHold *self, gchar *text)
+{
+    HoldWrite *write = g_new0(HoldWrite, 1);
+
+    write->path = g_strdup(self->state_path);
+    write->text = text;
+    write->delay_ms = self->delay_ms;
+
+    if (self->writer == NULL)
+        self->writer = g_thread_pool_new(hold_write, NULL, 1, TRUE, NULL);
+
+    g_thread_pool_push(self->writer, write, NULL);
+    return TRUE;
+}
+
 gboolean
 clawt_hold_save(ClawtHold *self, GError **error)
 {
@@ -220,16 +285,8 @@ clawt_hold_save(ClawtHold *self, GError **error)
      * which is exactly the kind of pair this codebase keeps getting
      * wrong.
      */
-    if (!clawt_hold_is_any(self) && self->running->len == 0) {
-        if (g_file_test(self->state_path, G_FILE_TEST_EXISTS) &&
-            g_unlink(self->state_path) != 0) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                        "could not remove %s", self->state_path);
-            return FALSE;
-        }
-
-        return TRUE;
-    }
+    if (!clawt_hold_is_any(self) && self->running->len == 0)
+        return queue_write(self, NULL);
 
     root = yaml_node_new_mapping(NULL);
     mapping = yaml_node_get_mapping(root);
@@ -253,12 +310,27 @@ clawt_hold_save(ClawtHold *self, GError **error)
     if (text == NULL)
         return FALSE;
 
-    /*
-     * 0600: it names every agent that was running, which is a map of
-     * what somebody's fleet does.
-     */
-    return clawt_write_file_atomic(self->state_path, text, -1, 0600, FALSE,
-                                   error);
+    return queue_write(self, g_steal_pointer(&text));
+}
+
+void
+clawt_hold_flush(ClawtHold *self)
+{
+    g_return_if_fail(CLAWT_IS_HOLD(self));
+
+    if (self->writer == NULL)
+        return;
+
+    g_thread_pool_free(self->writer, FALSE, TRUE);
+    self->writer = NULL;
+}
+
+void
+clawt_hold_set_delay_for_testing(ClawtHold *self, guint delay_ms)
+{
+    g_return_if_fail(CLAWT_IS_HOLD(self));
+
+    self->delay_ms = delay_ms;
 }
 
 /* ── Applying ────────────────────────────────────────────────────── */

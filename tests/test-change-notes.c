@@ -437,6 +437,9 @@ test_tool_call_is_noted(void)
 	g_assert_nonnull(response);
 	g_assert_null(clawt_change_actor_get());
 
+	/* A tool called in-process: its save lands behind it (VENTURE #243). */
+	clawt_config_wait_for_saves(clawt_daemon_get_config(fixture.daemon));
+
 	alpha = notes_for(&fixture, "alpha");
 	beta = notes_for(&fixture, "beta");
 	g_assert_cmpuint(alpha->len, ==, 1);

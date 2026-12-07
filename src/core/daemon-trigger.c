@@ -1398,14 +1398,14 @@ clawt_daemon_handle_trigger(
             return clawt_ipc_error_new(request, error->code, error->message);
         }
 
-        if (!clawt_daemon_reload(self, &error))
+        /* Reloaded once the save lands (VENTURE #249), then announced. */
+        if (!clawt_daemon_reload_after_save_emit(self, "trigger.changed", id,
+                                                 &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         if (self->trigger_store != NULL)
             endpoint = clawt_trigger_store_endpoint_for(self->trigger_store,
                                                         id, TRUE, NULL);
-
-        clawt_event_bus_emit(self->bus, "trigger.changed", id);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");
@@ -1446,10 +1446,9 @@ clawt_daemon_handle_trigger(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (!clawt_daemon_reload(self, &error))
+        if (!clawt_daemon_reload_after_save_emit(self, "trigger.changed", id,
+                                                 &error))
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_event_bus_emit(self->bus, "trigger.changed", id);
 
         return clawt_ipc_response_new(request, NULL);
     }
@@ -1484,10 +1483,9 @@ clawt_daemon_handle_trigger(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (!clawt_daemon_reload(self, &error))
+        if (!clawt_daemon_reload_after_save_emit(self, "trigger.changed", id,
+                                                 &error))
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_event_bus_emit(self->bus, "trigger.changed", id);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");

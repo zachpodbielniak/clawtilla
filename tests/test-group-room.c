@@ -1590,6 +1590,8 @@ test_a_room_an_agent_made_is_written_to_the_config(void)
     g_assert_no_error(error);
     g_assert_nonnull(room);
 
+    /* Written behind the call (VENTURE #243). */
+    clawt_config_wait_for_saves(clawt_daemon_get_config(fixture.daemon));
     g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
                                       NULL));
     g_assert_nonnull(strstr(saved, "triage"));

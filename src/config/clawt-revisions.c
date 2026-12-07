@@ -42,8 +42,22 @@ static const gchar SCHEMA_SQL[] =
     "  ON skill_test_runs(task_id);";
 
 struct _ClawtRevisions {
-    GObject  parent_instance;
-    sqlite3 *db;
+    GObject      parent_instance;
+    sqlite3     *db;
+
+    /*
+     * One thread of its own (VENTURE #247): records and the IPC reads
+     * run there in the order they were asked for, so nothing the daemon
+     * keeps here is written or read on the main loop.  @lock is held for
+     * every use of @db, the worker's and the remaining synchronous
+     * callers' (a restore, the skill test runs, the tests) alike.
+     */
+    GThreadPool *worker;
+    GMutex       lock;
+    GMutex       idle_lock;
+    GCond        idle_cond;
+    guint        queued;
+    guint        delay_ms;   /* each job, for the tests */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtRevisions, clawt_revisions, G_TYPE_OBJECT)
@@ -53,7 +67,18 @@ clawt_revisions_finalize(GObject *object)
 {
     ClawtRevisions *self = CLAWT_REVISIONS(object);
 
+    /*
+     * Every job still queued runs first: a record asked for before the
+     * store went away is still kept.  Jobs hold no reference, so this
+     * never runs on the worker itself.
+     */
+    if (self->worker != NULL)
+        g_thread_pool_free(g_steal_pointer(&self->worker), FALSE, TRUE);
+
     g_clear_pointer(&self->db, sqlite3_close);
+    g_mutex_clear(&self->lock);
+    g_mutex_clear(&self->idle_lock);
+    g_cond_clear(&self->idle_cond);
 
     G_OBJECT_CLASS(clawt_revisions_parent_class)->finalize(object);
 }
@@ -64,10 +89,15 @@ clawt_revisions_class_init(ClawtRevisionsClass *klass)
     G_OBJECT_CLASS(klass)->finalize = clawt_revisions_finalize;
 }
 
+static void run_job(gpointer data, gpointer user_data);
+
 static void
 clawt_revisions_init(ClawtRevisions *self)
 {
-    (void)self;
+    g_mutex_init(&self->lock);
+    g_mutex_init(&self->idle_lock);
+    g_cond_init(&self->idle_cond);
+    self->worker = g_thread_pool_new(run_job, self, 1, FALSE, NULL);
 }
 
 ClawtRevisions *
@@ -94,9 +124,9 @@ clawt_revisions_new(const gchar *path, GError **error)
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     /*
      * WAL alone still fsync()s every commit: synchronous stays FULL until
-     * it is set.  Recorded on the main loop, so NORMAL, as the task store
-     * does -- a commit then syncs only at a checkpoint
-     * (tests/test-store-sync.c).
+     * it is set.  NORMAL, as the task store does -- a commit then syncs
+     * only at a checkpoint (tests/test-store-sync.c).  Recorded on the
+     * store's own thread since 0.83.8, but a restore still reads here.
      */
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
@@ -139,8 +169,8 @@ newest(ClawtRevisions  *self,
     return id;
 }
 
-gint64
-clawt_revisions_record(ClawtRevisions  *self,
+static gint64
+db_record(ClawtRevisions  *self,
                        const gchar     *kind,
                        const gchar     *subject,
                        const gchar     *text,
@@ -204,8 +234,8 @@ clawt_revisions_record(ClawtRevisions  *self,
     return id;
 }
 
-JsonNode *
-clawt_revisions_list(ClawtRevisions *self,
+static JsonNode *
+db_list(ClawtRevisions *self,
                      const gchar    *kind,
                      const gchar    *subject,
                      guint           limit)
@@ -269,8 +299,8 @@ clawt_revisions_list(ClawtRevisions *self,
     return json_builder_get_root(builder);
 }
 
-gchar *
-clawt_revisions_get(ClawtRevisions  *self,
+static gchar *
+db_get(ClawtRevisions  *self,
                     gint64           id,
                     gchar          **out_kind,
                     gchar          **out_subject)
@@ -301,8 +331,8 @@ clawt_revisions_get(ClawtRevisions  *self,
     return text;
 }
 
-guint
-clawt_revisions_prune(ClawtRevisions *self, guint keep)
+static guint
+db_prune(ClawtRevisions *self, guint keep)
 {
     sqlite3_stmt *stmt = NULL;
     guint removed = 0;
@@ -525,8 +555,8 @@ clawt_revisions_diff(const gchar *before,
 
 /* ── Skill test runs ─────────────────────────────────────────────── */
 
-gint64
-clawt_revisions_newest_id(ClawtRevisions *self,
+static gint64
+db_newest_id(ClawtRevisions *self,
                           const gchar    *kind,
                           const gchar    *subject)
 {
@@ -535,8 +565,8 @@ clawt_revisions_newest_id(ClawtRevisions *self,
     return newest(self, kind, subject, NULL);
 }
 
-gint64
-clawt_revisions_start_test_run(ClawtRevisions *self,
+static gint64
+db_start_test_run(ClawtRevisions *self,
                                const gchar    *skill,
                                const gchar    *test,
                                gint64          revision,
@@ -569,8 +599,8 @@ clawt_revisions_start_test_run(ClawtRevisions *self,
     return id;
 }
 
-gboolean
-clawt_revisions_test_run_for_task(ClawtRevisions  *self,
+static gboolean
+db_test_run_for_task(ClawtRevisions  *self,
                                   const gchar     *task_id,
                                   gchar          **out_skill,
                                   gchar          **out_test)
@@ -601,8 +631,8 @@ clawt_revisions_test_run_for_task(ClawtRevisions  *self,
     return found;
 }
 
-void
-clawt_revisions_finish_test_run(ClawtRevisions *self,
+static void
+db_finish_test_run(ClawtRevisions *self,
                                 const gchar    *task_id,
                                 const gchar    *state,
                                 const gchar    *detail)
@@ -624,8 +654,8 @@ clawt_revisions_finish_test_run(ClawtRevisions *self,
     sqlite3_finalize(stmt);
 }
 
-JsonNode *
-clawt_revisions_last_test_run(ClawtRevisions *self,
+static JsonNode *
+db_last_test_run(ClawtRevisions *self,
                               const gchar    *skill,
                               const gchar    *test)
 {
@@ -672,4 +702,366 @@ clawt_revisions_last_test_run(ClawtRevisions *self,
     sqlite3_finalize(stmt);
 
     return node;
+}
+
+/* ── The synchronous forms: under the lock ───────────────────────── */
+
+gint64
+clawt_revisions_record(ClawtRevisions  *self,
+                       const gchar     *kind,
+                       const gchar     *subject,
+                       const gchar     *text,
+                       const gchar     *author,
+                       const gchar     *note,
+                       GError         **error)
+{
+    gint64 id;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), 0);
+
+    g_mutex_lock(&self->lock);
+    id = db_record(self, kind, subject, text, author, note, error);
+    g_mutex_unlock(&self->lock);
+
+    return id;
+}
+
+JsonNode *
+clawt_revisions_list(ClawtRevisions *self,
+                     const gchar    *kind,
+                     const gchar    *subject,
+                     guint           limit)
+{
+    JsonNode *node;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), NULL);
+
+    g_mutex_lock(&self->lock);
+    node = db_list(self, kind, subject, limit);
+    g_mutex_unlock(&self->lock);
+
+    return node;
+}
+
+gchar *
+clawt_revisions_get(ClawtRevisions  *self,
+                    gint64           id,
+                    gchar          **out_kind,
+                    gchar          **out_subject)
+{
+    gchar *text;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), NULL);
+
+    g_mutex_lock(&self->lock);
+    text = db_get(self, id, out_kind, out_subject);
+    g_mutex_unlock(&self->lock);
+
+    return text;
+}
+
+guint
+clawt_revisions_prune(ClawtRevisions *self, guint keep)
+{
+    guint removed;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), 0);
+
+    g_mutex_lock(&self->lock);
+    removed = db_prune(self, keep);
+    g_mutex_unlock(&self->lock);
+
+    return removed;
+}
+
+gint64
+clawt_revisions_newest_id(ClawtRevisions *self,
+                          const gchar    *kind,
+                          const gchar    *subject)
+{
+    gint64 id;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), 0);
+
+    g_mutex_lock(&self->lock);
+    id = db_newest_id(self, kind, subject);
+    g_mutex_unlock(&self->lock);
+
+    return id;
+}
+
+gint64
+clawt_revisions_start_test_run(ClawtRevisions *self,
+                               const gchar    *skill,
+                               const gchar    *test,
+                               gint64          revision,
+                               const gchar    *agent,
+                               const gchar    *task_id)
+{
+    gint64 id;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), 0);
+
+    g_mutex_lock(&self->lock);
+    id = db_start_test_run(self, skill, test, revision, agent, task_id);
+    g_mutex_unlock(&self->lock);
+
+    return id;
+}
+
+gboolean
+clawt_revisions_test_run_for_task(ClawtRevisions  *self,
+                                  const gchar     *task_id,
+                                  gchar          **out_skill,
+                                  gchar          **out_test)
+{
+    gboolean found;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), FALSE);
+
+    g_mutex_lock(&self->lock);
+    found = db_test_run_for_task(self, task_id, out_skill, out_test);
+    g_mutex_unlock(&self->lock);
+
+    return found;
+}
+
+void
+clawt_revisions_finish_test_run(ClawtRevisions *self,
+                                const gchar    *task_id,
+                                const gchar    *state,
+                                const gchar    *detail)
+{
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+
+    g_mutex_lock(&self->lock);
+    db_finish_test_run(self, task_id, state, detail);
+    g_mutex_unlock(&self->lock);
+}
+
+JsonNode *
+clawt_revisions_last_test_run(ClawtRevisions *self,
+                              const gchar    *skill,
+                              const gchar    *test)
+{
+    JsonNode *node;
+
+    g_return_val_if_fail(CLAWT_IS_REVISIONS(self), NULL);
+
+    g_mutex_lock(&self->lock);
+    node = db_last_test_run(self, skill, test);
+    g_mutex_unlock(&self->lock);
+
+    return node;
+}
+
+/* ── The store's own thread (VENTURE #247) ───────────────────────── */
+
+typedef enum {
+    JOB_RECORD,   /* a text, or a file read here, kept as a revision */
+    JOB_PRUNE,
+    JOB_RUN,      /* a caller's function, answered through a GTask */
+    JOB_MARK      /* nothing: clawt_revisions_flush() waits on it */
+} JobKind;
+
+typedef struct {
+    JobKind              kind;
+
+    /* JOB_RECORD */
+    gchar               *what;
+    gchar               *subject;
+    gchar               *text;
+    gchar               *path;
+    gchar               *author;
+    gchar               *note;
+
+    /* JOB_PRUNE */
+    guint                keep;
+
+    /* JOB_RUN */
+    ClawtRevisionsJobFunc func;
+    gpointer             data;
+    GDestroyNotify       destroy;
+    GTask               *task;
+} Job;
+
+static void
+job_free(Job *job)
+{
+    g_free(job->what);
+    g_free(job->subject);
+    g_free(job->text);
+    g_free(job->path);
+    g_free(job->author);
+    g_free(job->note);
+    if (job->destroy != NULL)
+        job->destroy(job->data);
+    g_clear_object(&job->task);
+    g_free(job);
+}
+
+static void
+queue_job(ClawtRevisions *self, Job *job)
+{
+    g_mutex_lock(&self->idle_lock);
+    self->queued++;
+    g_mutex_unlock(&self->idle_lock);
+
+    g_thread_pool_push(self->worker, job, NULL);
+}
+
+static void
+run_job(gpointer data, gpointer user_data)
+{
+    ClawtRevisions *self = user_data;
+    Job *job = data;
+    g_autoptr(GError) error = NULL;
+
+    if (self->delay_ms > 0 && job->kind != JOB_MARK)
+        g_usleep((gulong)self->delay_ms * 1000);
+
+    switch (job->kind) {
+    case JOB_RECORD:
+        /* A file is read here, as it is now: missing means nothing to keep. */
+        if (job->path != NULL && job->text == NULL &&
+            !g_file_get_contents(job->path, &job->text, NULL, NULL))
+            break;
+
+        g_mutex_lock(&self->lock);
+        if (db_record(self, job->what, job->subject, job->text, job->author,
+                      job->note, &error) == 0)
+            g_warning("revisions: %s %s not kept: %s", job->what,
+                      job->subject, error != NULL ? error->message : "?");
+        g_mutex_unlock(&self->lock);
+        break;
+
+    case JOB_PRUNE:
+        g_mutex_lock(&self->lock);
+        db_prune(self, job->keep);
+        g_mutex_unlock(&self->lock);
+        break;
+
+    case JOB_RUN: {
+        JsonNode *node;
+
+        /* Not under the lock: @func reads through the locked forms. */
+        node = job->func(self, job->data, &error);
+
+        if (node == NULL && error != NULL)
+            g_task_return_error(job->task, g_steal_pointer(&error));
+        else
+            g_task_return_pointer(job->task, node,
+                                  (GDestroyNotify)json_node_unref);
+        break;
+    }
+
+    case JOB_MARK:
+        break;
+    }
+
+    job_free(job);
+
+    g_mutex_lock(&self->idle_lock);
+    self->queued--;
+    g_cond_broadcast(&self->idle_cond);
+    g_mutex_unlock(&self->idle_lock);
+}
+
+void
+clawt_revisions_record_later(ClawtRevisions *self,
+                             const gchar    *kind,
+                             const gchar    *subject,
+                             const gchar    *text,
+                             const gchar    *path,
+                             const gchar    *author,
+                             const gchar    *note)
+{
+    Job *job;
+
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+    g_return_if_fail(kind != NULL && subject != NULL);
+    g_return_if_fail(text != NULL || path != NULL);
+
+    job = g_new0(Job, 1);
+    job->kind = JOB_RECORD;
+    job->what = g_strdup(kind);
+    job->subject = g_strdup(subject);
+    job->text = g_strdup(text);
+    job->path = g_strdup(path);
+    job->author = g_strdup(author);
+    job->note = g_strdup(note);
+    queue_job(self, job);
+}
+
+void
+clawt_revisions_prune_later(ClawtRevisions *self, guint keep)
+{
+    Job *job;
+
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+
+    job = g_new0(Job, 1);
+    job->kind = JOB_PRUNE;
+    job->keep = keep;
+    queue_job(self, job);
+}
+
+void
+clawt_revisions_run_async(ClawtRevisions        *self,
+                          ClawtRevisionsJobFunc  func,
+                          gpointer               data,
+                          GDestroyNotify         destroy,
+                          GCancellable          *cancellable,
+                          GAsyncReadyCallback    callback,
+                          gpointer               user_data)
+{
+    Job *job;
+
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+    g_return_if_fail(func != NULL);
+
+    job = g_new0(Job, 1);
+    job->kind = JOB_RUN;
+    job->func = func;
+    job->data = data;
+    job->destroy = destroy;
+
+    /*
+     * No source object: the worker drops its reference to the task, and
+     * a task holding the store could make that the store's last.
+     */
+    job->task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(job->task, clawt_revisions_run_async);
+    queue_job(self, job);
+}
+
+JsonNode *
+clawt_revisions_run_finish(ClawtRevisions  *self,
+                           GAsyncResult    *result,
+                           GError         **error)
+{
+    (void)self;
+
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+clawt_revisions_flush(ClawtRevisions *self)
+{
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+
+    g_mutex_lock(&self->idle_lock);
+    while (self->queued > 0)
+        g_cond_wait(&self->idle_cond, &self->idle_lock);
+    g_mutex_unlock(&self->idle_lock);
+}
+
+void
+clawt_revisions_set_delay_for_testing(ClawtRevisions *self, guint ms)
+{
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+
+    self->delay_ms = ms;
 }

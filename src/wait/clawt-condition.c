@@ -56,6 +56,29 @@ clawt_routine_kind_get_type(void)
 }
 
 GType
+clawt_routine_notify_get_type(void)
+{
+	static volatile gsize once = 0;
+
+	if (g_once_init_enter(&once)) {
+		static const GEnumValue values[] = {
+			{ CLAWT_ROUTINE_NOTIFY_FULL, "CLAWT_ROUTINE_NOTIFY_FULL",
+			  "full" },
+			{ CLAWT_ROUTINE_NOTIFY_SUMMARY,
+			  "CLAWT_ROUTINE_NOTIFY_SUMMARY", "summary" },
+			{ CLAWT_ROUTINE_NOTIFY_NONE, "CLAWT_ROUTINE_NOTIFY_NONE",
+			  "none" },
+			{ 0, NULL, NULL }
+		};
+		GType type = g_enum_register_static("ClawtRoutineNotify", values);
+
+		g_once_init_leave(&once, type);
+	}
+
+	return once;
+}
+
+GType
 clawt_routine_fire_get_type(void)
 {
 	static volatile gsize once = 0;

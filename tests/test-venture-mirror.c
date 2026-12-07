@@ -364,13 +364,14 @@ fake_send(ClawtVentureMirror     *mirror,
 }
 
 static GStrv
-fake_target(ClawtVentureMirror *mirror, const gchar *task_id, gint64 *repo_id,
-            gpointer user_data)
+fake_target(ClawtVentureMirror *mirror, const gchar *task_id,
+            ClawtTask *task, gint64 *repo_id, gpointer user_data)
 {
     Fixture *fixture = user_data;
     const gchar *one[] = { fixture->remote, NULL };
 
     (void)mirror;
+    (void)task;
     (void)task_id;
     *repo_id = 0;
 
@@ -671,7 +672,7 @@ test_unmatched_is_skipped(Fixture *fixture, gconstpointer data)
 
     g_assert_null(find_sent(fixture, "POST", "/api/v1/ticket"));
     described = clawt_venture_mirror_describe(fixture->store,
-                                              clawt_task_get_id(task));
+                                              clawt_task_get_id(task), NULL);
     g_assert_cmpstr(json_object_get_string_member(
         json_node_get_object(described), "state"), ==, "skipped");
     g_assert_nonnull(strstr(json_object_get_string_member(
@@ -722,7 +723,7 @@ test_refused_token_is_dead_until_retried(Fixture *fixture, gconstpointer data)
     g_test_assert_expected_messages();
 
     described = clawt_venture_mirror_describe(fixture->store,
-                                              clawt_task_get_id(task));
+                                              clawt_task_get_id(task), NULL);
     g_assert_cmpstr(json_object_get_string_member(
         json_node_get_object(described), "state"), ==, "dead");
     reason = json_object_get_string_member(json_node_get_object(described),
@@ -1498,9 +1499,11 @@ test_no_runs_without_cost(Fixture *fixture, gconstpointer data)
 
 static void
 fake_context(ClawtVentureMirror *mirror, const gchar *task_id,
-             gint64 *milestone_id, gint64 *goal_id, gpointer data)
+             ClawtTask *task, gint64 *milestone_id, gint64 *goal_id,
+             gpointer data)
 {
     (void)mirror;
+    (void)task;
     (void)task_id;
     (void)data;
     *milestone_id = 5;
@@ -1771,7 +1774,7 @@ test_a_refused_token_stops_only_its_own(Fixture *fixture, gconstpointer data)
     g_test_assert_expected_messages();
 
     dead = clawt_venture_mirror_describe(fixture->store,
-                                         clawt_task_get_id(theirs));
+                                         clawt_task_get_id(theirs), NULL);
     g_assert_cmpstr(json_object_get_string_member(json_node_get_object(dead),
                                                   "state"), ==, "dead");
 
@@ -1803,7 +1806,7 @@ test_a_viewer_token_is_flagged(Fixture *fixture, gconstpointer data)
     g_test_assert_expected_messages();
 
     dead = clawt_venture_mirror_describe(fixture->store,
-                                         clawt_task_get_id(task));
+                                         clawt_task_get_id(task), NULL);
     reason = json_object_get_string_member(json_node_get_object(dead),
                                            "reason");
     g_assert_nonnull(strstr(reason, "watcher"));
@@ -2932,7 +2935,7 @@ test_404_in_an_unreached_organization_is_kept(Fixture *fixture,
     g_assert_true(warned(fixture, needles));
 
     described = clawt_venture_mirror_describe(fixture->store,
-                                              clawt_task_get_id(task));
+                                              clawt_task_get_id(task), NULL);
     g_assert_cmpstr(json_object_get_string_member(
         json_node_get_object(described), "state"), ==, "queued");
 }

@@ -1143,6 +1143,137 @@ test_agent_workspace_defaults_under_root(void)
 
 /* ── Files on disk ───────────────────────────────────────────────── */
 
+/*
+ * A save is credited to whoever made it, even when it lands after they
+ * have stopped acting: the observer (change notes, revisions) sees the
+ * save's own actor, as a deferred IPC reply sees it (VENTURE #247).
+ */
+static gchar *observed_actor = NULL;
+static gchar *observed_via = NULL;
+static guint observed_saves = 0;
+
+static void
+note_save_actor(ClawtConfig *config, const gchar *text, gpointer data)
+{
+    (void)config;
+    (void)text;
+    (void)data;
+
+    g_free(observed_actor);
+    g_free(observed_via);
+    observed_actor = g_strdup(clawt_change_actor_get());
+    observed_via = g_strdup(clawt_change_actor_get_via());
+    observed_saves++;
+}
+
+static void
+test_a_save_landing_late_keeps_its_actor(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-cfg-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+
+    g_assert_true(g_file_set_contents(path, sample_config, -1, &error));
+    config = clawt_config_load(path, &error);
+    g_assert_no_error(error);
+
+    clawt_config_set_save_context(config, g_main_context_default());
+    clawt_config_set_save_observer(note_save_actor, NULL);
+    observed_saves = 0;
+
+    /* Asked for as alpha via the CLI; landing with nobody acting. */
+    clawt_change_actor_push("alpha", "cli");
+    clawt_config_set_string(config, "defaults.model", "haiku");
+    g_assert_true(clawt_config_save(config, &error));
+    clawt_change_actor_pop();
+    g_assert_null(clawt_change_actor_get());
+
+    clawt_config_wait_for_saves(config);
+    clawt_config_set_save_observer(NULL, NULL);
+
+    g_assert_cmpuint(observed_saves, ==, 1);
+    g_assert_cmpstr(observed_actor, ==, "alpha");
+    g_assert_cmpstr(observed_via, ==, "cli");
+    g_assert_null(clawt_change_actor_get());
+
+    g_clear_pointer(&observed_actor, g_free);
+    g_clear_pointer(&observed_via, g_free);
+    g_clear_object(&config);
+    clawt_test_remove_tree(dir);
+}
+
+
+static gchar *observed_note = NULL;
+
+static void
+note_save_note(ClawtConfig *config, const gchar *text, gpointer data)
+{
+    (void)text;
+    (void)data;
+
+    g_free(observed_note);
+    observed_note = g_strdup(clawt_config_get_saving_note(config));
+}
+
+/*
+ * VENTURE #252: a whole new text (an import, a restore) goes through the
+ * writer over a hand edit, the observer sees its note, and the copy it
+ * replaces refuses saves of its own until it is replaced -- landing
+ * after, one would put the old configuration back.
+ */
+static void
+test_a_replacement_text_is_written_and_holds_off_saves(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-cfg-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *replacement = NULL;
+    g_autofree gchar *contents = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtConfig) taken_up = NULL;
+
+    g_assert_true(g_file_set_contents(path, sample_config, -1, &error));
+    config = clawt_config_load(path, &error);
+    g_assert_no_error(error);
+    clawt_config_set_save_context(config, g_main_context_default());
+    clawt_config_set_save_observer(note_save_note, NULL);
+
+    /* A hand edit the replacement goes over, as a restore always did. */
+    g_assert_true(g_file_set_contents(path, "# edited by hand\n", -1,
+                                      &error));
+
+    replacement = g_strconcat(sample_config, "# replaced\n", NULL);
+    g_assert_true(clawt_config_save_text(config, replacement, "put back",
+                                         &error));
+    g_assert_no_error(error);
+
+    /* Meanwhile this copy refuses to save itself, and a second text. */
+    g_assert_false(clawt_config_save(config, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT);
+    g_clear_error(&error);
+    g_assert_false(clawt_config_save_text(config, sample_config, NULL,
+                                          &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT);
+    g_clear_error(&error);
+
+    clawt_config_wait_for_saves(config);
+    clawt_config_set_save_observer(NULL, NULL);
+
+    g_assert_cmpstr(observed_note, ==, "put back");
+    g_assert_true(g_file_get_contents(path, &contents, NULL, &error));
+    g_assert_cmpstr(contents, ==, replacement);
+
+    /* And what replaces this copy reads the text that was written. */
+    taken_up = clawt_config_load_as_saved(config, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(taken_up);
+
+    g_clear_pointer(&observed_note, g_free);
+    g_clear_object(&config);
+    clawt_test_remove_tree(dir);
+}
+
 static void
 test_save_writes_atomically_and_keeps_a_backup(void)
 {
@@ -3469,6 +3600,10 @@ main(int argc, char *argv[])
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/config/container-init", test_container_init_key);
+    g_test_add_func("/config/save/a-late-save-keeps-its-actor",
+                    test_a_save_landing_late_keeps_its_actor);
+    g_test_add_func("/config/save/a-replacement-text-holds-off-saves",
+                    test_a_replacement_text_is_written_and_holds_off_saves);
     g_test_add_func("/config/selinux-level/at-load",
                     test_selinux_level_at_load);
     g_test_add_func("/config/selinux-level/shared-folder-warns",

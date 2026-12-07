@@ -66,6 +66,7 @@ struct _ClawtLink {
     ClawtLinkMcpHandler mcp_handler;
     gpointer            mcp_data;
     GDestroyNotify      mcp_destroy;
+    const gchar        *mcp_request_id; /* the frame being handled, or NULL */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtLink, clawt_link, G_TYPE_OBJECT)
@@ -567,7 +568,6 @@ handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
 {
     g_autoptr(JsonNode) request = NULL;
     g_autoptr(JsonNode) response = NULL;
-    g_autoptr(GError) error = NULL;
 
     if (self->agent_id == NULL) {
         clawt_link_send_error(self, 401, "send a hello first");
@@ -580,18 +580,18 @@ handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
     request = json_node_new(JSON_NODE_OBJECT);
     json_node_set_object(request, frame->payload);
 
+    /*
+     * The frame's id is readable for the length of the handler, so a
+     * handler that answers later (clawt_link_answer_mcp()) can keep it.
+     */
+    self->mcp_request_id = frame->id;
     response = self->mcp_handler(self, request, self->mcp_data);
+    self->mcp_request_id = NULL;
+
     if (response == NULL)
         return;
 
-    {
-        g_autoptr(JsonObject) payload = json_node_dup_object(response);
-
-        if (!send_frame(self, LC_BRIDGE_FRAME_MCP_RESPONSE, frame->id,
-                        payload, &error))
-            g_warning("link %s: could not answer a tool call: %s",
-                      self->agent_id, error->message);
-    }
+    clawt_link_answer_mcp(self, frame->id, response);
 }
 
 static void
@@ -1291,6 +1291,43 @@ clawt_link_set_mcp_handler(ClawtLink           *self,
     self->mcp_handler = handler;
     self->mcp_data = user_data;
     self->mcp_destroy = destroy;
+}
+
+const gchar *
+clawt_link_get_mcp_request_id(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), NULL);
+
+    return self->mcp_request_id;
+}
+
+void
+clawt_link_answer_mcp(ClawtLink   *self,
+                      const gchar *id,
+                      JsonNode    *response)
+{
+    g_autoptr(JsonObject) payload = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_return_if_fail(CLAWT_IS_LINK(self));
+    g_return_if_fail(response != NULL);
+
+    if (!JSON_NODE_HOLDS_OBJECT(response))
+        return;
+
+    /*
+     * A link that closed while the answer was being made has nobody to
+     * hear it; send_frame() says so, and that is not worth a warning.
+     */
+    if (!self->open)
+        return;
+
+    payload = json_node_dup_object(response);
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_MCP_RESPONSE, id, payload, &error))
+        g_warning("link %s: could not answer a tool call: %s",
+                  self->agent_id != NULL ? self->agent_id : "(unnamed)",
+                  error->message);
 }
 
 /*

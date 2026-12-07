@@ -43,7 +43,7 @@ Inside an `agents[]` entry a key is written without the `agents.` prefix (`compu
 | `browser.*` | [computers.md](computers.md#browser-sessions) |
 | `libreclaw` | verbatim passthrough into the rendered libreclaw config; may not redeclare `agent:`, `ai:`, `session:`, `database:`, `skills:` (refused; `channels:` merges per channel) |
 
-`clawtilla agent set ID KEY VALUE` writes one key (schema-typed; lists are comma strings). A bare name ending exactly one option is that option (`autostart` sets `runtime.autostart`); a key naming no option, or a name several options end in, is refused with the candidates and writes nothing. The reply says whether the agent is (still) a shadow and whether `restart_required`. Check `clawtilla agent show ID` afterwards.
+`clawtilla agent set ID KEY VALUE` writes one key (schema-typed; string lists are comma strings). A bare name ending exactly one option is that option (`autostart` sets `runtime.autostart`); a key naming no option, a name several options end in, a section (`runtime`) or a free-form mapping or list (`env`, `computer.mounts`) is refused with the candidates and writes nothing. `model.fallbacks` is accepted as its one-line spelling (`provider:model@account`). A member (`env.TOKEN`) is a setting. The reply says whether the agent is (still) a shadow and whether `restart_required`. Check `clawtilla agent show ID` afterwards.
 
 ## What a change needs
 

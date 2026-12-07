@@ -678,6 +678,14 @@ test_manager_writes_through_and_restores_silently(
  * still answerable by id, and still in the history.
  */
 static void
+on_fetched(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_assert_true(clawt_task_manager_fetch_finish(
+		CLAWT_TASK_MANAGER(source), result, NULL));
+	*(gboolean *)data = TRUE;
+}
+
+static void
 test_forgotten_tasks_stay_answerable(
 	StoreFixture  *fixture,
 	gconstpointer  data
@@ -710,7 +718,21 @@ test_forgotten_tasks_stay_answerable(
 	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(live, 0)), ==,
 	                open_id);
 
-	/* by id, from the store */
+	/*
+	 * By id, from the store -- read back first, on the store's thread
+	 * (VENTURE #242): get() itself reads nothing.
+	 */
+	g_assert_null(clawt_task_manager_get(manager, done_id));
+	{
+		const gchar *ids[] = { done_id, NULL };
+		gboolean done = FALSE;
+
+		clawt_task_manager_fetch_async(manager, ids, FALSE, NULL,
+		                               on_fetched, &done);
+
+		while (!done)
+			g_main_context_iteration(NULL, TRUE);
+	}
 	task = clawt_task_manager_get(manager, done_id);
 	g_assert_nonnull(task);
 	g_assert_cmpstr(clawt_task_get_result(task), ==, "the answer");
@@ -3399,19 +3421,17 @@ test_fleet_pack_round_trip(void)
 }
 
 /*
- * An import over a hand edit not yet reloaded is refused and leaves the
- * file as edited; after a reload it goes in and keeps the edit.
+ * An import writes a whole new configuration, over a hand edit the
+ * daemon has not reloaded (VENTURE #252).  Reload first and the edit
+ * is what the merge starts from, so both survive.
  */
 static void
-test_fleet_import_keeps_an_unloaded_edit(void)
+test_fleet_import_replaces_an_unloaded_edit(void)
 {
 	DaemonFixture from = { 0 };
 	DaemonFixture into = { 0 };
 	g_autofree gchar *pack_root = NULL;
 	g_autofree gchar *pack = NULL;
-	g_autofree gchar *loaded = NULL;
-	g_autofree gchar *edited = NULL;
-	g_autofree gchar *after = NULL;
 
 	fleet_start(&from,
 		"agents:\n"
@@ -3429,41 +3449,67 @@ test_fleet_import_keeps_an_unloaded_edit(void)
 	daemon_teardown(&from);
 
 	fleet_start(&into, "projects:\n  - id: site\n    goal: as loaded\n");
-
-	g_assert_true(g_file_get_contents(into.config, &loaded, NULL, NULL));
 	{
-		gchar *at = strstr(loaded, "as loaded");
-		g_autoptr(GString) text = g_string_new(loaded);
+		g_autofree gchar *loaded = NULL;
+		g_autofree gchar *edited = NULL;
+		g_autofree gchar *after = NULL;
+		gchar *at;
 
-		g_assert_nonnull(at);
-		g_string_erase(text, at - loaded, strlen("as loaded"));
-		g_string_insert(text, at - loaded, "edited by hand");
-		edited = g_string_free(g_steal_pointer(&text), FALSE);
-	}
-	g_assert_true(g_file_set_contents(into.config, edited, -1, NULL));
+		g_assert_true(g_file_get_contents(into.config, &loaded, NULL, NULL));
+		at = strstr(loaded, "as loaded");
+		{
+			g_autoptr(GString) text = g_string_new(loaded);
 
-	{
-		g_autoptr(JsonNode) refused = ask(&into, "fleet.import",
-			clawt_ipc_payload_new("dir", pack, NULL));
+			g_assert_nonnull(at);
+			g_string_erase(text, at - loaded, strlen("as loaded"));
+			g_string_insert(text, at - loaded, "edited by hand");
+			edited = g_string_free(g_steal_pointer(&text), FALSE);
+		}
+		g_assert_true(g_file_set_contents(into.config, edited, -1, NULL));
 
-		g_assert_true(clawt_ipc_frame_is_error(refused));
-		g_assert_nonnull(strstr(json_object_get_string_member(
-			json_node_get_object(refused), "error"), "changed on disk"));
+		{
+			g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
+				clawt_ipc_payload_new("dir", pack, NULL));
+
+			g_assert_false(clawt_ipc_frame_is_error(taken));
+		}
+		g_assert_nonnull(clawt_config_get_agent(into.daemon->config, "scout"));
 		g_assert_true(g_file_get_contents(into.config, &after, NULL, NULL));
-		g_assert_cmpstr(after, ==, edited);
-		g_assert_null(clawt_config_get_agent(into.daemon->config, "scout"));
+		g_assert_null(strstr(after, "edited by hand"));
+		g_assert_nonnull(strstr(after, "scout"));
 	}
+	daemon_teardown(&into);
 
-	g_assert_true(clawt_daemon_reload(into.daemon, NULL));
-	g_clear_pointer(&after, g_free);
+	fleet_start(&into, "projects:\n  - id: site\n    goal: as loaded\n");
 	{
-		g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
-			clawt_ipc_payload_new("dir", pack, NULL));
+		g_autofree gchar *loaded = NULL;
+		g_autofree gchar *edited = NULL;
+		g_autofree gchar *after = NULL;
+		gchar *at;
 
-		g_assert_false(clawt_ipc_frame_is_error(taken));
+		g_assert_true(g_file_get_contents(into.config, &loaded, NULL, NULL));
+		at = strstr(loaded, "as loaded");
+		{
+			g_autoptr(GString) text = g_string_new(loaded);
+
+			g_assert_nonnull(at);
+			g_string_erase(text, at - loaded, strlen("as loaded"));
+			g_string_insert(text, at - loaded, "edited by hand");
+			edited = g_string_free(g_steal_pointer(&text), FALSE);
+		}
+		g_assert_true(g_file_set_contents(into.config, edited, -1, NULL));
+		g_assert_true(clawt_daemon_reload(into.daemon, NULL));
+
+		{
+			g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
+				clawt_ipc_payload_new("dir", pack, NULL));
+
+			g_assert_false(clawt_ipc_frame_is_error(taken));
+		}
 		g_assert_nonnull(clawt_config_get_agent(into.daemon->config, "scout"));
 		g_assert_true(g_file_get_contents(into.config, &after, NULL, NULL));
 		g_assert_nonnull(strstr(after, "edited by hand"));
+		g_assert_nonnull(strstr(after, "scout"));
 	}
 
 	daemon_teardown(&into);
@@ -3622,6 +3668,287 @@ test_team_selinux_level_change_note(void)
 	g_assert_nonnull(strstr(to_random, "to podman's random pair"));
 }
 
+/* ── The store's own thread (VENTURE #242) ───────────────────────── */
+
+static void
+on_got(GObject *source, GAsyncResult *result, gpointer data)
+{
+	ClawtTask **out = data;
+
+	*out = clawt_task_store_get_finish(CLAWT_TASK_STORE(source), result,
+	                                   NULL);
+	if (*out == NULL)
+		*out = (ClawtTask *)GINT_TO_POINTER(1);
+}
+
+/*
+ * A slow disk -- every job waits 200 ms -- and the caller does not: five
+ * saves, a note, a link and a held delivery return at once, and what a
+ * caller needs answered (the note's id, the link, the delivery) is
+ * answered from memory.  A read queued after them sees them all, and a
+ * reopened store has every row.
+ */
+static void
+test_writes_do_not_wait_for_the_disk(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-store-thread-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "tasks.db", NULL);
+	g_autoptr(ClawtTaskStore) store = clawt_task_store_new(path, NULL);
+	g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) blockers = NULL;
+	g_autoptr(JsonNode) delivery = json_from_string("{\"body\":\"go\"}",
+	                                                NULL);
+	ClawtTask *read = NULL;
+	gint64 started;
+	gint64 note;
+	guint i;
+
+	g_assert_nonnull(store);
+	clawt_task_store_set_delay_for_testing(store, 200);
+
+	started = g_get_monotonic_time();
+
+	for (i = 0; i < 5; i++) {
+		g_autoptr(ClawtTask) task = clawt_task_new("chief", "scout",
+		                                           "work");
+
+		g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
+		g_assert_true(clawt_task_store_save(store, task, "made", NULL));
+	}
+
+	note = clawt_task_store_add_note(store, g_ptr_array_index(ids, 0),
+	                                 "chief", "comment", "please hurry",
+	                                 NULL);
+	g_assert_true(clawt_task_store_add_link(store, g_ptr_array_index(ids, 0),
+	                                        g_ptr_array_index(ids, 1), NULL));
+	g_assert_true(clawt_task_store_hold_delivery(
+		store, g_ptr_array_index(ids, 2), delivery, NULL));
+
+	/* Eight jobs of 200 ms each, and the caller waited for none. */
+	g_assert_cmpint(g_get_monotonic_time() - started, <,
+	                100 * G_TIME_SPAN_MILLISECOND);
+	g_assert_cmpint(note, >, 0);
+	g_assert_cmpuint(clawt_task_store_get_pending(store), >=, 7);
+
+	blockers = clawt_task_store_blockers_of(store, g_ptr_array_index(ids, 1));
+	g_assert_cmpuint(blockers->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(blockers, 0), ==,
+	                g_ptr_array_index(ids, 0));
+	g_assert_true(clawt_task_store_has_delivery(store,
+	                                            g_ptr_array_index(ids, 2)));
+
+	/* Queued behind the writes, so it sees the last task saved. */
+	clawt_task_store_get_async(store, g_ptr_array_index(ids, 4), NULL,
+	                           on_got, &read);
+
+	while (read == NULL)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_true(read != (ClawtTask *)GINT_TO_POINTER(1));
+	g_assert_cmpstr(clawt_task_get_id(read), ==, g_ptr_array_index(ids, 4));
+	clawt_task_free(read);
+
+	clawt_task_store_flush(store);
+	g_assert_cmpuint(clawt_task_store_get_pending(store), ==, 0);
+	g_assert_cmpuint(clawt_task_store_get_failures(store), ==, 0);
+	g_clear_object(&store);
+
+	/* Reopened: every row is on disk, and the copies are read back. */
+	store = clawt_task_store_new(path, NULL);
+
+	for (i = 0; i < ids->len; i++) {
+		g_autoptr(ClawtTask) task = clawt_task_store_get(
+			store, g_ptr_array_index(ids, i));
+
+		g_assert_nonnull(task);
+	}
+
+	g_clear_pointer(&blockers, g_ptr_array_unref);
+	blockers = clawt_task_store_blocked_by(store, g_ptr_array_index(ids, 0));
+	g_assert_cmpuint(blockers->len, ==, 1);
+	g_assert_true(clawt_task_store_has_delivery(store,
+	                                            g_ptr_array_index(ids, 2)));
+	{
+		g_autoptr(JsonNode) notes = clawt_task_store_notes(
+			store, g_ptr_array_index(ids, 0), NULL);
+
+		g_assert_cmpuint(json_array_get_length(json_node_get_array(notes)),
+		                 ==, 1);
+		g_assert_cmpint(json_object_get_int_member(
+			json_array_get_object_element(json_node_get_array(notes), 0),
+			"id"), ==, note);
+	}
+
+	/* A second note gets the next id, after a reopen too. */
+	g_assert_cmpint(clawt_task_store_add_note(store, g_ptr_array_index(ids, 0),
+	                                          NULL, "comment", "again", NULL),
+	                ==, note + 1);
+
+	g_clear_object(&store);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * The daemon's side: with every store job taking 300 ms, a task created,
+ * delegated under it, failed, completed and cancelled are all answered at
+ * once, and a 50 ms timer keeps firing while the rows are written.  After
+ * a restart each is in the state it was left in.
+ */
+static void
+test_the_loop_runs_through_slow_task_writes(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtTaskManager *tasks;
+	ClawtTask *task;
+	g_autofree gchar *parent = NULL;
+	g_autofree gchar *child = NULL;
+	g_autofree gchar *failed = NULL;
+	g_autofree gchar *cancelled = NULL;
+	gint64 started;
+	guint ticks = 0;
+	guint source;
+
+	daemon_setup(&fixture);
+	tasks = fixture.daemon->tasks;
+	clawt_task_store_set_delay_for_testing(fixture.daemon->task_store, 300);
+	source = g_timeout_add(50, count_tick, &ticks);
+
+	started = g_get_monotonic_time();
+	task = clawt_task_manager_create(tasks, "user", "watcher", "the parent",
+	                                 NULL, NULL);
+	parent = g_strdup(clawt_task_get_id(task));
+	task = clawt_task_manager_create(tasks, "watcher", "watcher",
+	                                 "a delegated part", parent, NULL);
+	child = g_strdup(clawt_task_get_id(task));
+	task = clawt_task_manager_create(tasks, "user", "watcher", "will fail",
+	                                 NULL, NULL);
+	failed = g_strdup(clawt_task_get_id(task));
+	task = clawt_task_manager_create(tasks, "user", "watcher", "will stop",
+	                                 NULL, NULL);
+	cancelled = g_strdup(clawt_task_get_id(task));
+
+	clawt_task_manager_fail(tasks, failed, "the CLI said no");
+	clawt_task_manager_complete(tasks, child, "the part is done");
+	g_assert_cmpuint(clawt_task_manager_cancel(tasks, cancelled, "stopped",
+	                                           "user"), >=, 1);
+
+	/* Seven or more writes at 300 ms each; the calls took none of it. */
+	g_assert_cmpint(g_get_monotonic_time() - started, <,
+	                250 * G_TIME_SPAN_MILLISECOND);
+	g_assert_cmpuint(clawt_task_store_get_pending(fixture.daemon->task_store),
+	                 >, 0);
+
+	while (clawt_task_store_get_pending(fixture.daemon->task_store) > 0)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_source_remove(source);
+	g_test_message("writes: %" G_GINT64_FORMAT " ms, %u ticks",
+	               (g_get_monotonic_time() - started) / 1000, ticks);
+	g_assert_cmpint(g_get_monotonic_time() - started, >=,
+	                G_USEC_PER_SEC);
+	g_assert_cmpuint(ticks, >=, 10);
+
+	/* A restart reads back what was written behind the loop's back. */
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	tasks = fixture.daemon->tasks;
+
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(tasks,
+	                failed)), ==, CLAWT_TASK_FAILED);
+	g_assert_cmpstr(clawt_task_get_result(clawt_task_manager_get(tasks,
+	                child)), ==, "the part is done");
+	g_assert_cmpstr(clawt_task_get_parent_id(clawt_task_manager_get(tasks,
+	                child)), ==, parent);
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(tasks,
+	                cancelled)), ==, CLAWT_TASK_CANCELLED);
+
+	daemon_teardown(&fixture);
+}
+
+typedef struct {
+	gboolean  done;
+	JsonNode *reply;
+} Answer;
+
+static void
+on_answer(GObject *source, GAsyncResult *result, gpointer data)
+{
+	Answer *answer = data;
+
+	answer->reply = clawt_client_request_finish(CLAWT_CLIENT(source),
+	                                            result, NULL);
+	answer->done = TRUE;
+}
+
+/*
+ * A task that has left memory, asked about over the socket while the
+ * store is slow: the request is deferred while the task and its notes
+ * are read on the store's thread, the loop keeps turning, and the answer
+ * has both.  get() on its own reads nothing.
+ */
+static void
+test_an_old_task_is_read_ahead_of_its_request(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *socket = NULL;
+	g_autoptr(ClawtClient) client = NULL;
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+	Answer answer = { 0 };
+	JsonObject *shown;
+	guint ticks = 0;
+	GSource *timer;
+
+	daemon_setup(&fixture);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user",
+	                                 "watcher", "long ago", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	clawt_task_manager_add_note(fixture.daemon->tasks, id, "user", "comment",
+	                            "keep this", NULL);
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "done then");
+	clawt_task_store_flush(fixture.daemon->task_store);
+
+	g_assert_cmpuint(clawt_task_manager_forget_finished(
+		fixture.daemon->tasks, G_MAXINT64), ==, 1);
+	g_assert_null(clawt_task_manager_get(fixture.daemon->tasks, id));
+
+	clawt_task_store_set_delay_for_testing(fixture.daemon->task_store, 300);
+
+	/* The daemon's own context: its socket, its timers, the store's answers. */
+	g_main_context_push_thread_default(fixture.context);
+	timer = g_timeout_source_new(50);
+	g_source_set_callback(timer, count_tick, &ticks, NULL);
+	g_source_attach(timer, fixture.context);
+
+	socket = g_build_filename(fixture.dir, "d.sock", NULL);
+	client = clawt_client_new(socket);
+	g_assert_true(clawt_client_connect(client, NULL));
+	clawt_client_request_async(client, "task.show",
+		clawt_ipc_payload_new("task", id, NULL), NULL, on_answer, &answer);
+
+	while (!answer.done)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_source_destroy(timer);
+	g_source_unref(timer);
+	g_main_context_pop_thread_default(fixture.context);
+	/* The client hands back the reply's payload; an error is a GError. */
+	g_assert_nonnull(answer.reply);
+	g_test_message("answered after %u ticks", ticks);
+	g_assert_cmpuint(ticks, >=, 4);
+
+	shown = json_node_get_object(answer.reply);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_object_get_object_member(shown, "task"), "result"), ==,
+		"done then");
+	/* The comment, and the result note completing it left. */
+	g_assert_cmpuint(json_array_get_length(
+		json_object_get_array_member(shown, "notes")), ==, 2);
+	json_node_unref(answer.reply);
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -3715,10 +4042,16 @@ main(
 	g_test_add_func("/task-store/history/config-and-persona", test_history);
 	g_test_add_func("/task-store/history/skills-and-tests",
 	                test_skill_history_and_tests);
+	g_test_add_func("/task-store/thread/writes-do-not-wait",
+	                test_writes_do_not_wait_for_the_disk);
+	g_test_add_func("/task-store/thread/loop-runs-through-slow-writes",
+	                test_the_loop_runs_through_slow_task_writes);
+	g_test_add_func("/task-store/thread/old-task-read-ahead",
+	                test_an_old_task_is_read_ahead_of_its_request);
 	g_test_add_func("/task-store/fleet/round-trip",
 	                test_fleet_pack_round_trip);
-	g_test_add_func("/task-store/fleet/import-keeps-unloaded-edit",
-	                test_fleet_import_keeps_an_unloaded_edit);
+	g_test_add_func("/task-store/fleet/import-replaces-an-unloaded-edit",
+	                test_fleet_import_replaces_an_unloaded_edit);
 
 	return g_test_run();
 }

@@ -41,7 +41,69 @@ struct _ClawtConfig {
      * moves and a fast edit may not.
      */
     gchar       *file_hash;
+
+    /*
+     * Saves off the main loop (VENTURE #243): once the daemon names a
+     * context, a save renders the file here and writes it on a thread of
+     * the config's own, in order.  `known_hash` is that thread's own idea
+     * of what the file holds, so the hand-edit check runs there too.
+     */
+    GThreadPool  *writer;
+    GMainContext *save_context;
+    gchar        *known_hash;   /* writer thread only */
+    guint         save_delay_ms; /* tests: a slow disk */
+    GPtrArray    *capture;      /* ClawtConfigSave *, being collected */
+    GPtrArray    *unapplied;    /* ClawtConfigSave *, queued, main thread */
+
+    /*
+     * The text of the last save that landed (VENTURE #249), so a reload
+     * after it can parse what was written instead of reading the file
+     * back on the main loop.  Main thread; NULL until a save lands.
+     */
+    gchar        *saved_text;
+
+    /* A new text queued to replace the file (VENTURE #252). */
+    gboolean      replacing;
+
+    /* Main thread, while the save observer runs: the save's note. */
+    const gchar  *saving_note;
 };
+
+struct _ClawtConfigSave {
+    gint          ref;
+    ClawtConfig  *config;    /* owned */
+    gchar        *path;
+    gchar        *text;
+    gchar        *hash;      /* of @text */
+    gboolean      done;      /* under save_lock */
+    gboolean      applied;   /* main thread: the result taken in */
+    GError       *error;
+    GPtrArray    *waiters;   /* SaveWaiter *, main thread */
+
+    /*
+     * Who made the save (clawt_change_actor_get()), taken when it was
+     * asked for: the observer runs when the save lands, after the request
+     * that made it has popped its actor, and must still name it.
+     */
+    gchar        *actor;
+    gchar        *via;
+
+    /*
+     * A whole new text replacing the file (VENTURE #252): an import or a
+     * restore.  Written over a hand edit, as those always were, and
+     * kept in the history with @note.
+     */
+    gboolean      force;
+    gchar        *note;
+};
+
+typedef struct {
+    ClawtConfigSaveFunc func;
+    gpointer            data;
+} SaveWaiter;
+
+static GMutex save_lock;
+static GCond  save_done;
 
 G_DEFINE_FINAL_TYPE(ClawtConfig, clawt_config, G_TYPE_OBJECT)
 
@@ -4158,6 +4220,15 @@ clawt_config_finalize(GObject *object)
 {
     ClawtConfig *self = CLAWT_CONFIG(object);
 
+    /* Every queued save lands before the config goes. */
+    if (self->writer != NULL)
+        g_thread_pool_free(self->writer, FALSE, TRUE);
+
+    g_clear_pointer(&self->save_context, g_main_context_unref);
+    g_clear_pointer(&self->known_hash, g_free);
+    g_clear_pointer(&self->capture, g_ptr_array_unref);
+    g_clear_pointer(&self->unapplied, g_ptr_array_unref);
+    g_clear_pointer(&self->saved_text, g_free);
     g_clear_pointer(&self->path, g_free);
     g_clear_pointer(&self->file_hash, g_free);
     g_clear_pointer(&self->root, yaml_node_unref);
@@ -5104,12 +5175,358 @@ clawt_config_file_unchanged(ClawtConfig *self, GError **error)
     return FALSE;
 }
 
+/* ── Saves off the main loop (VENTURE #243) ────────────────────────── */
+
+ClawtConfigSave *
+clawt_config_save_ref(ClawtConfigSave *save)
+{
+    g_atomic_int_inc(&save->ref);
+    return save;
+}
+
+void
+clawt_config_save_unref(ClawtConfigSave *save)
+{
+    if (save == NULL || !g_atomic_int_dec_and_test(&save->ref))
+        return;
+
+    g_object_unref(save->config);
+    g_free(save->path);
+    g_free(save->text);
+    g_free(save->hash);
+    g_free(save->actor);
+    g_free(save->via);
+    g_free(save->note);
+    g_clear_error(&save->error);
+    g_ptr_array_unref(save->waiters);
+    g_free(save);
+}
+
+/*
+ * On the writer thread: the hand-edit check against what this thread
+ * last wrote or was told the file held, then the atomic write.  Only
+ * the disk and the job's own fields are touched here.
+ */
+static void
+save_worker(gpointer data, gpointer user_data)
+{
+    ClawtConfigSave *save = data;
+    ClawtConfig *self = user_data;
+    g_autofree gchar *contents = NULL;
+    g_autoptr(GError) local = NULL;
+    GError *error = NULL;
+    gsize length = 0;
+    gboolean same;
+
+    if (self->save_delay_ms > 0)
+        g_usleep((gulong)self->save_delay_ms * 1000);
+
+    if (!g_file_get_contents(save->path, &contents, &length, &local)) {
+        same = g_error_matches(local, G_FILE_ERROR, G_FILE_ERROR_NOENT) &&
+               self->known_hash == NULL;
+
+        if (!same && !g_error_matches(local, G_FILE_ERROR,
+                                      G_FILE_ERROR_NOENT))
+            g_set_error(&error, local->domain, local->code,
+                        "%s could not be read back before saving: %s",
+                        save->path, local->message);
+    } else {
+        g_autofree gchar *now = g_compute_checksum_for_data(
+            G_CHECKSUM_SHA256, (const guchar *)contents, length);
+
+        same = g_strcmp0(now, self->known_hash) == 0;
+    }
+
+    if (error == NULL && !same && !save->force)
+        g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
+                    "%s changed on disk since clawtilla loaded it, and "
+                    "saving would overwrite that change; nothing was saved. "
+                    "Run `clawtilla config reload` and try again.",
+                    save->path);
+
+    if (error == NULL &&
+        clawt_write_file_atomic(save->path, save->text, -1, 0600, TRUE,
+                                &error)) {
+        g_free(self->known_hash);
+        self->known_hash = g_strdup(save->hash);
+    }
+
+    g_mutex_lock(&save_lock);
+    save->error = error;
+    save->done = TRUE;
+    g_cond_broadcast(&save_done);
+    g_mutex_unlock(&save_lock);
+
+    /*
+     * The queue's reference goes with the result to the main thread and
+     * is dropped there: nothing is touched here after this, so the last
+     * reference to the config -- and its finalize, which waits for this
+     * very thread -- can never be dropped on the writer.
+     */
+    g_main_context_invoke_full(save->config->save_context, G_PRIORITY_DEFAULT,
+                               (GSourceFunc)clawt_config_save_apply, save,
+                               (GDestroyNotify)clawt_config_save_unref);
+}
+
+/*
+ * Main thread, once: the hash this config now knows the file by, the
+ * save observer (revisions, change notes) told, then each waiter.
+ */
+gboolean
+clawt_config_save_apply(ClawtConfigSave *save)
+{
+    guint i;
+
+    if (save->applied)
+        return G_SOURCE_REMOVE;
+
+    save->applied = TRUE;
+
+    if (save->config->unapplied != NULL)
+        g_ptr_array_remove(save->config->unapplied, save);
+
+    if (save->error == NULL) {
+        g_free(save->config->file_hash);
+        save->config->file_hash = g_strdup(save->hash);
+        g_free(save->config->saved_text);
+        save->config->saved_text = g_strdup(save->text);
+
+        /*
+         * Told as the request that made it: the change notes and the
+         * revision history credit the save's own author, not whoever is
+         * acting when it happens to land.
+         */
+        if (save_observer != NULL) {
+            if (save->actor != NULL)
+                clawt_change_actor_push(save->actor, save->via);
+            save->config->saving_note = save->note;
+            save_observer(save->config, save->text, save_observer_data);
+            save->config->saving_note = NULL;
+            if (save->actor != NULL)
+                clawt_change_actor_pop();
+        }
+    } else {
+        g_message("config: not saved: %s", save->error->message);
+    }
+
+    for (i = 0; i < save->waiters->len; i++) {
+        SaveWaiter *waiter = g_ptr_array_index(save->waiters, i);
+
+        waiter->func(save, waiter->data);
+    }
+
+    g_ptr_array_set_size(save->waiters, 0);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+save_queue(ClawtConfig *self, gchar *text, gboolean force, const gchar *note)
+{
+    ClawtConfigSave *save = g_new0(ClawtConfigSave, 1);
+
+    save->force = force;
+    save->note = g_strdup(note);
+
+    save->ref = 1;
+    save->config = g_object_ref(self);
+    save->path = g_strdup(self->path);
+    save->text = text;
+    save->hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text, -1);
+    save->waiters = g_ptr_array_new_with_free_func(g_free);
+    save->actor = g_strdup(clawt_change_actor_get());
+    save->via = g_strdup(clawt_change_actor_get_via());
+
+    if (self->capture != NULL)
+        g_ptr_array_add(self->capture, clawt_config_save_ref(save));
+
+    if (self->unapplied == NULL)
+        self->unapplied = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)clawt_config_save_unref);
+    g_ptr_array_add(self->unapplied, clawt_config_save_ref(save));
+
+    g_thread_pool_push(self->writer, save, NULL);
+    return TRUE;
+}
+
+void
+clawt_config_set_save_context(ClawtConfig *self, GMainContext *context)
+{
+    g_return_if_fail(CLAWT_IS_CONFIG(self));
+    g_return_if_fail(context != NULL);
+
+    if (self->writer != NULL)
+        return;
+
+    self->save_context = g_main_context_ref(context);
+    self->known_hash = g_strdup(self->file_hash);
+    self->writer = g_thread_pool_new(save_worker, self, 1, TRUE, NULL);
+}
+
+gboolean
+clawt_config_capture_saves(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    if (self->writer == NULL || self->capture != NULL)
+        return FALSE;
+
+    self->capture = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_config_save_unref);
+    return TRUE;
+}
+
+GPtrArray *
+clawt_config_take_captured_saves(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    return g_steal_pointer(&self->capture);
+}
+
+void
+clawt_config_save_when_done(ClawtConfigSave     *save,
+                            ClawtConfigSaveFunc  func,
+                            gpointer             data)
+{
+    SaveWaiter *waiter;
+
+    g_return_if_fail(save != NULL && func != NULL);
+
+    if (save->applied) {
+        func(save, data);
+        return;
+    }
+
+    waiter = g_new0(SaveWaiter, 1);
+    waiter->func = func;
+    waiter->data = data;
+    g_ptr_array_add(save->waiters, waiter);
+}
+
+void
+clawt_config_save_wait(ClawtConfigSave *save)
+{
+    g_return_if_fail(save != NULL);
+
+    g_mutex_lock(&save_lock);
+
+    while (!save->done)
+        g_cond_wait(&save_done, &save_lock);
+
+    g_mutex_unlock(&save_lock);
+
+    clawt_config_save_apply(save);
+}
+
+const GError *
+clawt_config_save_get_error(ClawtConfigSave *save)
+{
+    g_return_val_if_fail(save != NULL, NULL);
+
+    return save->error;
+}
+
+void
+clawt_config_set_save_delay_for_testing(ClawtConfig *self, guint delay_ms)
+{
+    g_return_if_fail(CLAWT_IS_CONFIG(self));
+
+    self->save_delay_ms = delay_ms;
+}
+
+gboolean
+clawt_config_has_unapplied_saves(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    return self->unapplied != NULL && self->unapplied->len > 0;
+}
+
+ClawtConfig *
+clawt_config_load_as_saved(ClawtConfig  *self,
+                           GError      **error)
+{
+    g_autoptr(YamlParser) parser = NULL;
+    ClawtConfig *loaded;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    /*
+     * Only when the file is known to hold that text: every save landed,
+     * the last of them written by us.  Anything else is a reload's job.
+     */
+    if (self->saved_text == NULL || self->path == NULL ||
+        clawt_config_has_unapplied_saves(self)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                            "no landed save to load from");
+        return NULL;
+    }
+
+    parser = yaml_parser_new();
+    yaml_parser_set_capture_comments(parser, TRUE);
+
+    if (!yaml_parser_load_from_data(parser, self->saved_text, -1, error)) {
+        g_prefix_error(error, "%s: ", self->path);
+        return NULL;
+    }
+
+    loaded = config_from_parser(parser, self->path, error);
+
+    if (loaded != NULL) {
+        loaded->file_hash = g_strdup(self->file_hash);
+        loaded->saved_text = g_strdup(self->saved_text);
+    }
+
+    return loaded;
+}
+
+void
+clawt_config_wait_for_saves(ClawtConfig *self)
+{
+    g_return_if_fail(CLAWT_IS_CONFIG(self));
+
+    if (self->writer == NULL)
+        return;
+
+    /* Drained and restarted: the pool has no "wait" of its own. */
+    g_thread_pool_free(self->writer, FALSE, TRUE);
+    self->writer = g_thread_pool_new(save_worker, self, 1, TRUE, NULL);
+
+    /* And taken in, in order, rather than left for the loop to get to. */
+    while (self->unapplied != NULL && self->unapplied->len > 0) {
+        ClawtConfigSave *save = clawt_config_save_ref(
+            g_ptr_array_index(self->unapplied, 0));
+
+        clawt_config_save_apply(save);
+        g_ptr_array_remove(self->unapplied, save);
+        clawt_config_save_unref(save);
+    }
+}
+
 gboolean
 clawt_config_save(ClawtConfig *self, GError **error)
 {
     g_autofree gchar *text = NULL;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    if (self->path == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
+                            "this configuration was not loaded from a file");
+        return FALSE;
+    }
+
+    /*
+     * A new text is on its way to the file (an import, a restore), and
+     * this copy is about to be replaced by it: written now, it would land
+     * after and put the old configuration back.
+     */
+    if (self->replacing) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
+                            "the configuration is being replaced by an "
+                            "import or a restore; try again once it has been");
+        return FALSE;
+    }
 
     text = clawt_config_to_string(self);
     if (text == NULL) {
@@ -5118,26 +5535,9 @@ clawt_config_save(ClawtConfig *self, GError **error)
         return FALSE;
     }
 
-    if (!clawt_config_save_text(self, text, error))
-        return FALSE;
-
-    if (save_observer != NULL)
-        save_observer(self, text, save_observer_data);
-
-    return TRUE;
-}
-
-gboolean
-clawt_config_save_text(ClawtConfig *self, const gchar *text, GError **error)
-{
-    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
-    g_return_val_if_fail(text != NULL, FALSE);
-
-    if (self->path == NULL) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
-                            "this configuration was not loaded from a file");
-        return FALSE;
-    }
+    /* On the config's own thread, once the daemon asked for that. */
+    if (self->writer != NULL)
+        return save_queue(self, g_steal_pointer(&text), FALSE, NULL);
 
     /*
      * Not over somebody's hand edit (VENTURE #228).  The daemon writes
@@ -5164,6 +5564,8 @@ clawt_config_save_text(ClawtConfig *self, const gchar *text, GError **error)
     g_free(self->file_hash);
     self->file_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text,
                                                     -1);
+    g_free(self->saved_text);
+    self->saved_text = g_strdup(text);
 
     return TRUE;
 }
@@ -5174,6 +5576,65 @@ clawt_config_set_save_observer(ClawtConfigSaveObserver func,
 {
     save_observer = func;
     save_observer_data = user_data;
+}
+
+gboolean
+clawt_config_save_text(ClawtConfig  *self,
+                       const gchar  *text,
+                       const gchar  *note,
+                       GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(text != NULL, FALSE);
+
+    if (self->path == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
+                            "this configuration was not loaded from a file");
+        return FALSE;
+    }
+
+    if (self->replacing) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT,
+                            "the configuration is already being replaced; "
+                            "try again once it has been");
+        return FALSE;
+    }
+
+    /*
+     * On the writer, behind every save already queued, and captured like
+     * any other; from here on this copy refuses saves of its own.
+     */
+    if (self->writer != NULL) {
+        save_queue(self, g_strdup(text), TRUE, note);
+        self->replacing = TRUE;
+        return TRUE;
+    }
+
+    if (!clawt_write_file_atomic(self->path, text, -1, 0600, TRUE, error))
+        return FALSE;
+
+    self->replacing = TRUE;
+    g_free(self->file_hash);
+    self->file_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text,
+                                                    -1);
+    g_free(self->saved_text);
+    self->saved_text = g_strdup(text);
+
+    if (save_observer != NULL) {
+        self->saving_note = note;
+        save_observer(self, text, save_observer_data);
+        self->saving_note = NULL;
+    }
+
+    return TRUE;
+}
+
+const gchar *
+clawt_config_get_saving_note(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    return self->saving_note;
 }
 
 const gchar *
@@ -5447,6 +5908,21 @@ validate_conditional_routines(ClawtConfig *self, GError **error)
                         "routine %s: kind: must be simple or conditional",
                         id);
             return FALSE;
+        }
+
+        /* What its result is notified with (VENTURE #246). */
+        {
+            const gchar *notify = clawt_routine_get_string(routine,
+                                                           "notify_result");
+            gint value;
+
+            if (!clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY, notify,
+                                      &value)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "routine %s: notify_result: must be full, "
+                            "summary or none", id);
+                return FALSE;
+            }
         }
 
         if (g_strcmp0(fire, "on_change") != 0 &&

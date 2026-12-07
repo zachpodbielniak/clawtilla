@@ -69,9 +69,30 @@ void clawt_hold_load(ClawtHold *self);
  * than writing an empty one, so "there is no hold" and "there is a file
  * saying nothing" cannot become two answers to one question.
  *
- * Returns: %TRUE on success
+ * Rendered here and written on a thread of the hold's own, in order
+ * (VENTURE #245): a write that fails there is logged, and the hold in
+ * memory stands either way.
+ *
+ * Returns: %FALSE when the record could not be rendered; %TRUE when
+ *   queued
  */
 gboolean clawt_hold_save(ClawtHold *self, GError **error);
+
+/**
+ * clawt_hold_flush:
+ * @self: a #ClawtHold
+ *
+ * Waits until every record queued by clawt_hold_save() is on disk.  For
+ * shutdown and tests: it blocks for as long as the disk takes.
+ */
+void clawt_hold_flush(ClawtHold *self);
+
+/**
+ * clawt_hold_set_delay_for_testing: (skip)
+ * @self: a #ClawtHold
+ * @delay_ms: how long each record waits before it is written
+ */
+void clawt_hold_set_delay_for_testing(ClawtHold *self, guint delay_ms);
 
 /**
  * clawt_hold_apply:

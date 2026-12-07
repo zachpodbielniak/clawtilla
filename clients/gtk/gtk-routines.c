@@ -50,6 +50,7 @@ typedef struct {
     GtkWidget   *catch_up_row;
     GtkWidget   *read_only_row;
     GtkWidget   *locked_row;
+    GtkWidget   *notify_row;    /* notify_result (VENTURE #246) */
     GtkWidget   *proactive_row;
     GtkWidget   *jitter_row;
     GtkWidget   *max_failures_row;
@@ -97,6 +98,23 @@ schedule_labels(void)
     for (i = 0; i < clawt_schedule_count(); i++)
         gtk_string_list_append(labels, clawt_schedule_nth_label(i));
     return labels;
+}
+
+/*
+ * `notify_result`, in the order of the enum: the value at row i is the
+ * nick of ClawtRoutineNotify i.
+ */
+static const gchar *const notify_labels[] = {
+    "The whole result", "Just the gist", "Nothing", NULL
+};
+
+static const gchar *
+notify_nick(guint selected)
+{
+    const gchar *nick = clawt_enum_to_nick(CLAWT_TYPE_ROUTINE_NOTIFY,
+                                           (gint)selected);
+
+    return nick != NULL ? nick : "full";
 }
 
 static GtkStringList *
@@ -283,6 +301,10 @@ on_routine_saved(GtkButton *button, gpointer user_data)
     json_builder_add_boolean_value(
         builder, adw_switch_row_get_active(
                      ADW_SWITCH_ROW(dialog->locked_row)));
+    json_builder_set_member_name(builder, "notify_result");
+    json_builder_add_string_value(
+        builder, notify_nick(adw_combo_row_get_selected(
+                     ADW_COMBO_ROW(dialog->notify_row))));
     json_builder_set_member_name(builder, "jitter_seconds");
     json_builder_add_int_value(
         builder, g_ascii_strtoll(
@@ -643,6 +665,33 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
         existing != NULL && json_object_has_member(existing, "locked") &&
         json_object_get_boolean_member(existing, "locked"));
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(when), dialog->locked_row);
+
+    /*
+     * What a notification of a finished run carries (VENTURE #246): the
+     * whole result, its first line, or nothing at all.
+     */
+    {
+        gint value = CLAWT_ROUTINE_NOTIFY_FULL;
+
+        if (existing != NULL)
+            clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY,
+                                 clawt_json_string(existing, "notify_result",
+                                                   "full"), &value);
+
+        dialog->notify_row = clawt_gtk_combo_row_new();
+        adw_preferences_row_set_title(
+            ADW_PREFERENCES_ROW(dialog->notify_row), "Notify with");
+        adw_action_row_set_subtitle(
+            ADW_ACTION_ROW(dialog->notify_row),
+            "What your notify integrations are sent when a run finishes.");
+        adw_combo_row_set_model(
+            ADW_COMBO_ROW(dialog->notify_row),
+            G_LIST_MODEL(gtk_string_list_new(notify_labels)));
+        adw_combo_row_set_selected(ADW_COMBO_ROW(dialog->notify_row),
+                                   (guint)value);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(when),
+                                  dialog->notify_row);
+    }
 
     /*
      * Offered here because the option now does something.

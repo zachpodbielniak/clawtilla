@@ -1292,6 +1292,11 @@ original path after the move, so it said 0 however many there were
 (VENTURE #215).  The usage rows in the aside database are kept; only
 the session rows that would let the CLI resume are cleared.
 
+The move and the clearing are done on a worker thread (since 0.83.7,
+VENTURE #244): the daemon answers every other client while they run,
+and the reset answers -- and starts the agent again, if it was running
+-- once they are done.
+
 More in [[file:spending.org][spending.org]].
 
 ** 13. Driving the workstation's fleet from a laptop

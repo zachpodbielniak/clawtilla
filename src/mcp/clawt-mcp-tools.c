@@ -986,7 +986,11 @@ static const ClawtParamInfo routine_add_params[] = {
       FALSE },
     { "error_limit", "integer", "Consecutive ERRORs before an incident "
       "is raised and the agent is not woken. 0 never raises. Defaults "
-      "to 3.", FALSE }
+      "to 3.", FALSE },
+    { "notify_result", "string", "What the operator's notify integrations "
+      "get when a run finishes: full (the default: the gist as the title, "
+      "the whole result as the body), summary (the gist only) or none.",
+      FALSE }
 };
 
 static const ClawtParamInfo routine_update_params[] = {
@@ -1014,6 +1018,8 @@ static const ClawtParamInfo routine_update_params[] = {
     { "max_runs_per_day", "integer", "At most this many wakes per day.",
       FALSE },
     { "once", "boolean", "Switch it off after one wake.", FALSE },
+    { "notify_result", "string", "full, summary or none: what a finished "
+      "run notifies with.", FALSE },
     { "expires", "string", "Last local day it may wake, YYYY-MM-DD.",
       FALSE },
     { "error_limit", "integer", "Consecutive ERRORs before an incident.",
@@ -9380,6 +9386,41 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	}
 }
 
+/*
+ * Refuses a delegation after its task has been made, and says which task.
+ *
+ * Every refusal past clawt_task_manager_create() ends here.  The task is
+ * cancelled by the delegator rather than failed: the caller is being told
+ * no right now, and a failed task is retryable.  On 2026-12-05 a
+ * rate-limited delegate left a failed task, it was retried a minute
+ * later, and the delegator -- told it had not been delegated -- sent the
+ * work again, so the assignee held two copies of one job.  A cancel is
+ * not retryable, and the settle notice is not sent back to the agent
+ * that cancelled, which also drops the second, late "failed" notice the
+ * delegator got about a task it had already been told about.
+ *
+ * The id goes in the text because the task still shows in listings; a
+ * refusal that does not name it leaves a stranger in the task list.
+ */
+static gchar *
+refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
+                  const gchar *agent_id, const gchar *why,
+                  gboolean *is_error)
+{
+    g_autofree gchar *id = g_strdup(clawt_task_get_id(task));
+    gsize len = (why != NULL) ? strlen(why) : 0;
+
+    clawt_task_manager_cancel(self->tasks, id, why, agent_id);
+    *is_error = TRUE;
+
+    return g_strdup_printf("Not delegated: %s%s Task %s, made for it, is "
+                           "cancelled and will not run; delegate the work "
+                           "again once this is resolved.",
+                           why != NULL ? why : "it was refused",
+                           (len > 0 && why[len - 1] == '.') ? "" : ".",
+                           id);
+}
+
 static gchar *
 tool_delegate(ClawtMcpTools *self,
               const gchar   *agent_id,
@@ -9593,12 +9634,9 @@ tool_delegate(ClawtMcpTools *self,
         reviewer = clawt_task_resolve_reviewer(fleet, spec, agent_id,
                                                assignee, &error);
 
-        if (error != NULL) {
-            clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                      error->message, agent_id);
-            *is_error = TRUE;
-            return g_strdup_printf("Not delegated: %s.", error->message);
-        }
+        if (error != NULL)
+            return refuse_delegation(self, task, agent_id, error->message,
+                                     is_error);
 
         clawt_task_set_reviewer(task, reviewer);
     }
@@ -9617,13 +9655,9 @@ tool_delegate(ClawtMcpTools *self,
 
             if (!clawt_task_checkout_open(task,
                     to != NULL ? clawt_agent_get_config(to) : NULL, repo,
-                    argument_string(arguments, "base"), &error)) {
-                clawt_task_manager_cancel(self->tasks,
-                                          clawt_task_get_id(task),
-                                          error->message, agent_id);
-                *is_error = TRUE;
-                return g_strdup_printf("Not delegated: %s.", error->message);
-            }
+                    argument_string(arguments, "base"), &error))
+                return refuse_delegation(self, task, agent_id,
+                                         error->message, is_error);
         }
     }
 
@@ -9635,12 +9669,9 @@ tool_delegate(ClawtMcpTools *self,
     if (self->project != NULL &&
         !self->project(task, argument_string(arguments, "project"),
                        argument_string(arguments, "review") != NULL,
-                       self->project_data, &error)) {
-        clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                  error->message, agent_id);
-        *is_error = TRUE;
-        return g_strdup_printf("Not delegated: %s.", error->message);
-    }
+                       self->project_data, &error))
+        return refuse_delegation(self, task, agent_id, error->message,
+                                 is_error);
 
     /* Read by the daemon as it delivers the assignment. */
     clawt_task_set_consult(task, consult);
@@ -9662,14 +9693,11 @@ tool_delegate(ClawtMcpTools *self,
                                           agent_id, assignee)
             : NULL;
 
-        if (room == NULL) {
-            clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                    "its own room could not be made");
-            *is_error = TRUE;
-            return g_strdup("thread: new is not available here, so nothing "
-                            "was delegated. Delegate it without thread and it "
-                            "goes into the conversation you share.");
-        }
+        if (room == NULL)
+            return refuse_delegation(self, task, agent_id,
+                "thread: new is not available here; delegate it without "
+                "thread and it goes into the conversation you share",
+                is_error);
 
         clawt_task_set_thread_room(task, clawt_room_get_id(room));
         target = clawt_room_get_id(room);
@@ -9694,13 +9722,9 @@ tool_delegate(ClawtMcpTools *self,
 
         for (i = 0; after[i] != NULL; i++) {
             if (!clawt_task_manager_link(self->tasks, clawt_task_get_id(task),
-                                         after[i], &error)) {
-                clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                          "it could not wait as asked",
-                                          agent_id);
-                *is_error = TRUE;
-                return g_strdup_printf("Not delegated: %s.", error->message);
-            }
+                                         after[i], &error))
+                return refuse_delegation(self, task, agent_id,
+                                         error->message, is_error);
         }
 
         open = clawt_task_manager_waiting_on(self->tasks,
@@ -9718,12 +9742,9 @@ tool_delegate(ClawtMcpTools *self,
 
             if (!clawt_task_manager_hold_delivery(self->tasks,
                                                   clawt_task_get_id(task),
-                                                  held, &error)) {
-                clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                        error->message);
-                *is_error = TRUE;
-                return g_strdup_printf("Not delegated: %s.", error->message);
-            }
+                                                  held, &error))
+                return refuse_delegation(self, task, agent_id,
+                                         error->message, is_error);
 
             clawt_task_manager_block(self->tasks, clawt_task_get_id(task));
 
@@ -9765,17 +9786,14 @@ tool_delegate(ClawtMcpTools *self,
                            outbound_depth(self, agent_id, turn_room),
                            CLAWT_PRIORITY_NORMAL,
                            turn_room,
-                           FALSE, &error)) {
+                           FALSE, &error))
             /*
-             * The task is failed rather than left pending.  A task nobody
-             * was ever told about would sit in the list for ever looking
-             * like work in progress.
+             * Ended rather than left pending: a task nobody was ever told
+             * about would sit in the list for ever looking like work in
+             * progress.  Cancelled, not failed: refuse_delegation().
              */
-            clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                    error->message);
-            *is_error = TRUE;
-            return g_strdup(error->message);
-        }
+            return refuse_delegation(self, task, agent_id, error->message,
+                                     is_error);
     }
 
     {

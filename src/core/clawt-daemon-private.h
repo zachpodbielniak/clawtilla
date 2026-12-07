@@ -74,8 +74,40 @@ typedef void (*ClawtProviderUsageQuery)(ClawtDaemon  *self,
                                         const gchar  *config_dir,
                                         GCancellable *cancellable);
 
+typedef struct _ClawtDaemonReadAhead ClawtDaemonReadAhead;
+
 struct _ClawtDaemon {
     GObject parent_instance;
+
+    /*
+     * What was read on the task store's thread for the request being
+     * answered right now (VENTURE #242), or NULL: see daemon-read-ahead.c.
+     */
+    ClawtDaemonReadAhead *read_ahead;
+
+    /*
+     * What to do once the saves of the request being answered land
+     * (VENTURE #243): SaveOutcome *, or NULL outside a request.
+     */
+    GPtrArray *save_outcomes;
+
+    /*
+     * Where an outcome running as a request's saves settle puts an error
+     * that should become the request's answer (VENTURE #249): a reload
+     * after the save that failed.  NULL outside settling.
+     */
+    GError **settle_error;
+
+    /*
+     * The answer held for the request whose saves are settling, which an
+     * outcome may replace (VENTURE #251): agent.create's, once the agent
+     * exists and has been started.  NULL outside settling, and when the
+     * request answers itself.
+     */
+    JsonNode **settle_reply;
+
+    /* Tests: how long agent.reset's disk work waits first (VENTURE #244). */
+    guint reset_delay_ms;
 
     /*
      * When this daemon last started, as a Unix time.  task.list and
@@ -132,6 +164,8 @@ struct _ClawtDaemon {
     JsonNode           *change_snapshot;  /* the config before the next save, for change notes */
     /* project id -> ProjectSpend, a minute's cache of the month's spend */
     GHashTable         *project_spend;
+    /* project ids whose month is being read on a worker (VENTURE #242) */
+    GHashTable         *project_spend_reading;
     /* "<project>:<YYYY-MM>" for each budget warning already given */
     GHashTable         *project_warned;
     /*
@@ -1137,13 +1171,33 @@ clawt_daemon_catalog(ClawtDaemon *self);
 void
 clawt_daemon_registry_refresh_landed(ClawtDaemon *self);
 
-ClawtAgentConfig *
-clawt_daemon_create_agent(ClawtDaemon  *self,
-                          const gchar  *agent_id,
-                          GHashTable   *fields,
-                          const gchar  *purpose,
-                          gboolean     *purpose_landed,
-                          GError      **error);
+/*
+ * Told once an agent clawt_daemon_create_agent() accepted exists as an
+ * object (VENTURE #251), or why it does not: its save was refused, or
+ * the reload after it failed.
+ */
+typedef void (*ClawtDaemonAgentCreated)(ClawtDaemon  *self,
+                                        const gchar  *agent_id,
+                                        const GError *error,
+                                        gpointer      data);
+
+/*
+ * Adds @agent_id with @fields, writes @purpose into its SOUL.org, and
+ * saves.  FALSE with @error set when it is refused before the save;
+ * otherwise TRUE, and @created told once the reload after the save has
+ * made the agent (or failed to).  Outside a request that is before this
+ * returns.  @destroy is called on @data in every case.
+ */
+gboolean
+clawt_daemon_create_agent(ClawtDaemon             *self,
+                          const gchar             *agent_id,
+                          GHashTable              *fields,
+                          const gchar             *purpose,
+                          gboolean                *purpose_landed,
+                          ClawtDaemonAgentCreated  created,
+                          gpointer                 data,
+                          GDestroyNotify           destroy,
+                          GError                 **error);
 
 gboolean
 clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
@@ -2259,6 +2313,11 @@ void clawt_daemon_revisions_record_file(ClawtDaemon *self,
                                         const gchar *subject,
                                         const gchar *path,
                                         const gchar *author);
+void clawt_daemon_revisions_record_text(ClawtDaemon *self,
+                                        const gchar *kind,
+                                        const gchar *subject,
+                                        const gchar *text,
+                                        const gchar *author);
 void clawt_daemon_revisions_record_persona(ClawtDaemon      *self,
                                            ClawtAgentConfig *agent,
                                            const gchar      *only,
@@ -2279,6 +2338,13 @@ void clawt_daemon_project_remember_spend(ClawtDaemon *self,
 gint64 clawt_daemon_project_spend(ClawtDaemon *self,
                                   const gchar *project_id,
                                   gint64       now);
+/*
+ * Reads @project_id's month now and keeps it, waiting for the disk: at
+ * start, before anything is served, so the cache is never empty after.
+ */
+void clawt_daemon_project_prime_spend(ClawtDaemon *self,
+                                      const gchar *project_id,
+                                      gint64       now);
 gboolean clawt_daemon_project_admit(ClawtDaemon  *self,
                                     const gchar  *project_id,
                                     GError      **error);
@@ -3920,5 +3986,182 @@ gboolean  clawt_daemon_federation_hold_settle(ClawtDaemon   *self,
 void      clawt_daemon_federation_office_visitors(ClawtDaemon *self,
                                                   JsonArray   *participants,
                                                   GHashTable  *fleets_drawn);
+
+/* ── A request's configuration saves (VENTURE #243) ──────────────── */
+
+/*
+ * Called once the saves of the request that registered it have landed:
+ * @refused is why one was refused (the file was edited by hand), or NULL
+ * when all were written.
+ */
+typedef void (*ClawtDaemonSaveOutcome)(ClawtDaemon  *self,
+                                       const GError *refused,
+                                       gpointer      data);
+
+/*
+ * Runs @func once the configuration saves made by the request being
+ * answered are on disk, or refused -- a handler's undo for a change that
+ * must not stand if its save does not.  Outside a request, at once.
+ */
+void clawt_daemon_after_save(ClawtDaemon            *self,
+                             ClawtDaemonSaveOutcome  func,
+                             gpointer                data,
+                             GDestroyNotify          destroy);
+
+/* What a handler does once the reload after its save has run. */
+typedef void (*ClawtDaemonReloaded)(ClawtDaemon *self, gpointer data);
+
+/*
+ * clawt_daemon_reload() after the request's saves (VENTURE #249): once
+ * they land, from the text just written rather than the file read back,
+ * then @then.  A failed reload becomes the request's answer; a refused
+ * save is answered as the refusal, and the file is reloaded as it stands
+ * so memory matches it again.  Outside a request it reloads now, waiting
+ * for the writer, and returns what the reload did.
+ */
+gboolean clawt_daemon_reload_after_save(ClawtDaemon          *self,
+                                        ClawtDaemonReloaded   then,
+                                        gpointer              data,
+                                        GDestroyNotify        destroy,
+                                        GError              **error);
+
+/*
+ * clawt_daemon_reload_after_save(), then @event_kind emitted for @id on
+ * the bus: the common ending of a handler that saves and reloads.
+ */
+gboolean clawt_daemon_reload_after_save_emit(ClawtDaemon  *self,
+                                             const gchar  *event_kind,
+                                             const gchar  *id,
+                                             GError      **error);
+
+/* The reload after a save that landed, from the text it wrote. */
+gboolean clawt_daemon_reload_from_saved(ClawtDaemon  *self,
+                                        GError      **error);
+
+/*
+ * clawt_daemon_reload_after_save(), with @done told how it went whatever
+ * happened (VENTURE #251): NULL once reloaded, else the refusal or the
+ * reload's failure.  Outside a request, before this returns.
+ */
+void clawt_daemon_reload_after_save_full(ClawtDaemon            *self,
+                                         ClawtDaemonSaveOutcome  done,
+                                         gpointer                data,
+                                         GDestroyNotify          destroy);
+
+/*
+ * For an outcome running as a request's saves settle: replaces the
+ * answer held for it with @reply (taken), and returns TRUE.  FALSE, with
+ * @reply left to the caller, outside settling -- the outcome ran at
+ * once, and the handler answers.
+ */
+gboolean clawt_daemon_settle_reply(ClawtDaemon *self, JsonNode *reply);
+
+/*
+ * The same for a tool call's answer: the first text of the tool result
+ * held for it becomes @text.  FALSE outside settling.
+ */
+gboolean clawt_daemon_settle_tool_text(ClawtDaemon *self,
+                                       const gchar *text);
+
+/* ── Saves made outside a request (VENTURE #250) ─────────────────── */
+
+/*
+ * A save scope for work that runs outside a request -- a callback that
+ * finishes a sign-in, a provisioning that came back from the network, a
+ * read that came back from the history's thread -- and so has no
+ * request's capture to put its configuration saves in.  Opaque.
+ */
+typedef struct _ClawtDaemonSaving ClawtDaemonSaving;
+
+/*
+ * Starts collecting the configuration saves made from here on, and what
+ * clawt_daemon_after_save() and clawt_daemon_reload_after_save() are
+ * asked to do after them, as a request does.  Inside a request that is
+ * already collecting, or with no writer thread, nothing new is started:
+ * clawt_daemon_saving_end() then hands its callback to the request, or
+ * runs it at once.
+ */
+ClawtDaemonSaving *clawt_daemon_saving_begin(ClawtDaemon *self);
+
+/*
+ * Ends @scope (and frees it): @settled, which may be NULL, runs once
+ * every save made in it has landed and what was asked to run after them
+ * has run, with why one was refused or the reload after them failed, or
+ * NULL.  With no saves it runs before this returns.
+ */
+void clawt_daemon_saving_end(ClawtDaemon            *self,
+                             ClawtDaemonSaving      *scope,
+                             ClawtDaemonSaveOutcome  settled,
+                             gpointer                data,
+                             GDestroyNotify          destroy);
+
+/*
+ * clawt_daemon_saving_end(), answering @pending (taken) with @reply
+ * (taken) once settled, or with the error, after @error_prefix when it
+ * is not NULL.
+ */
+void clawt_daemon_saving_end_respond(ClawtDaemon       *self,
+                                     ClawtDaemonSaving *scope,
+                                     ClawtIpcPending   *pending,
+                                     JsonNode          *reply,
+                                     const gchar       *error_prefix);
+
+/* ── Reading the task store ahead of a request (VENTURE #242) ────── */
+
+/*
+ * Answers @request once what it needs has been read: a handler, run as
+ * it would have been run with no reading first.
+ */
+typedef JsonNode *(*ClawtDaemonReadAheadFunc)(ClawtDaemon *self,
+                                              JsonNode    *request,
+                                              gpointer     data);
+
+ClawtDaemonReadAhead *clawt_daemon_read_ahead_new(ClawtDaemon *self);
+void clawt_daemon_read_ahead_free(ClawtDaemonReadAhead *ra);
+void clawt_daemon_read_ahead_task(ClawtDaemonReadAhead *ra,
+                                  const gchar          *task_id);
+void clawt_daemon_read_ahead_notes(ClawtDaemonReadAhead *ra,
+                                   gboolean              notes);
+void clawt_daemon_read_ahead_journal(ClawtDaemonReadAhead *ra,
+                                     const gchar          *task_id);
+void clawt_daemon_read_ahead_page_journals(ClawtDaemonReadAhead *ra,
+                                           gboolean              wanted);
+void clawt_daemon_read_ahead_page(ClawtDaemonReadAhead *ra,
+                                  const ClawtTaskQuery *query);
+void clawt_daemon_read_ahead_outbox(ClawtDaemonReadAhead *ra,
+                                    const gchar          *task_id);
+
+/*
+ * Reads what @ra names on the store's thread, then answers @request with
+ * @finish.  A request from a connection is deferred meanwhile and NULL
+ * returned; one made in-process waits for the reads and is answered now.
+ * Consumes @ra.
+ */
+JsonNode *clawt_daemon_read_ahead_run(ClawtDaemonReadAhead     *ra,
+                                      JsonNode                 *request,
+                                      ClawtDaemonReadAheadFunc  finish,
+                                      gpointer                  finish_data,
+                                      GDestroyNotify            finish_destroy);
+
+/*
+ * What a request of @kind will need from the store, or NULL when it
+ * needs nothing beyond memory: every task id it names, and for a few
+ * kinds the notes, journal, history page or outbox they answer with.
+ */
+ClawtDaemonReadAhead *clawt_daemon_read_ahead_plan(ClawtDaemon *self,
+                                                   const gchar *kind,
+                                                   JsonObject  *payload);
+
+/* The outbox state read ahead for @task_id, or NULL. */
+const ClawtVentureOutboxState *
+clawt_daemon_read_ahead_get_outbox(ClawtDaemon *self, const gchar *task_id);
+
+/*
+ * task.list's history query, from its payload, as the handler and the
+ * read-ahead both build it.  FALSE when `state` is not a task state.
+ */
+gboolean clawt_daemon_task_history_query(JsonObject     *payload,
+                                         ClawtTaskQuery *query,
+                                         gint           *state);
 
 G_END_DECLS

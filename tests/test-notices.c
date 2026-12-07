@@ -1040,6 +1040,79 @@ test_a_fleet_resume_keeps_a_named_pause(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #246: a routine says what its result is notified with.  Three
+ * routines, one per notify_result, each run and finished with a result
+ * longer than 140 characters: full has the gist as the title and the
+ * whole result as the body, summary the gist alone, none nothing.  A
+ * task that is not a routine run is notified in full, as before.
+ */
+static void
+run_and_finish(Fixture *fixture, const gchar *routine, const gchar *notify,
+               const gchar *result)
+{
+    g_autofree gchar *add = g_strdup_printf(
+        "{\"id\":\"%s\",\"agent\":\"alpha\","
+        "\"instructions\":\"write the digest\","
+        "\"notify_result\":\"%s\"}", routine, notify);
+    g_autofree gchar *run = g_strdup_printf("{\"id\":\"%s\"}", routine);
+    g_autoptr(JsonNode) added = request(fixture, "routine.add", add);
+    g_autoptr(JsonNode) ran = NULL;
+    const gchar *task_id;
+
+    payload_of(added);
+    ran = request(fixture, "routine.run", run);
+    task_id = json_object_get_string_member(payload_of(ran), "task");
+    g_assert_nonnull(task_id);
+    g_assert_true(clawt_task_manager_complete(
+        clawt_daemon_get_tasks(fixture->daemon), task_id, result));
+}
+
+static void
+test_a_routine_says_what_is_notified(void)
+{
+    Fixture fixture = { 0 };
+    Notified seen = { NULL, NULL };
+    g_autoptr(GString) result = g_string_new("Digest: ");
+    guint i;
+
+    fixture_setup(&fixture);
+    fixture.daemon->notify_sink = on_notified_text;
+    fixture.daemon->notify_sink_data = &seen;
+
+    for (i = 0; i < 40; i++)
+        g_string_append_printf(result, "item %u is fine. ", i);
+    g_string_append(result, "THE END");
+
+    run_and_finish(&fixture, "digest-full", "full", result->str);
+    g_assert_nonnull(seen.title);
+    g_assert_cmpuint(g_utf8_strlen(seen.title, -1), <=, 141);
+    g_assert_cmpstr(seen.body, ==, result->str);
+    g_clear_pointer(&seen.title, g_free);
+    g_clear_pointer(&seen.body, g_free);
+
+    run_and_finish(&fixture, "digest-summary", "summary", result->str);
+    g_assert_nonnull(seen.title);
+    g_assert_true(g_str_has_prefix(seen.title, "Digest: item 0"));
+    g_assert_null(seen.body);
+    g_clear_pointer(&seen.title, g_free);
+
+    run_and_finish(&fixture, "digest-none", "none", result->str);
+    g_assert_null(seen.title);
+    g_assert_null(seen.body);
+
+    /* An unknown value is refused when the routine is saved. */
+    {
+        g_autoptr(JsonNode) refused = request(&fixture, "routine.add",
+            "{\"id\":\"digest-bad\",\"agent\":\"alpha\","
+            "\"instructions\":\"x\",\"notify_result\":\"loud\"}");
+
+        g_assert_true(clawt_ipc_frame_is_error(refused));
+    }
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1069,6 +1142,8 @@ main(int argc, char *argv[])
                     test_notify_skips_a_muted_agent);
     g_test_add_func("/notices/daemon/long-result-notified-whole",
                     test_a_long_result_is_notified_whole);
+    g_test_add_func("/notices/a-routine-says-what-is-notified",
+                    test_a_routine_says_what_is_notified);
     g_test_add_func("/notices/daemon/fleet-resume-keeps-named-pause",
                     test_a_fleet_resume_keeps_a_named_pause);
 

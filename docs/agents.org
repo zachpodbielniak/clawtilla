@@ -1900,7 +1900,7 @@ $ clawtilla agent set chief image quay.io/x
 clawtilla: 'image' is not an agent setting; it could be computer.container.image, computer.distrobox.image, computer.vm.image
 #+end_example
 
-A name inside a free-form section, such as ~env.NAME~, is accepted.
+A member of a free-form mapping, such as ~env.NAME~, is accepted.  The section itself (~runtime~) and the mapping or list (~env~, ~computer.mounts~) are not: ~agent set~ replaces one node with a string, and that must not turn the whole block into one line, so they are refused the same way and nothing is written.  ~model.fallbacks~ is the list that does take a string: ~agent set~ parses its one-line spelling (~provider:model@account~) and still refuses a second sign-in to the same subscription.
 
 Its *session* is another matter.  An AI CLI lists its tools once, when it
 starts, so a tool granted to a running agent reaches its files and not

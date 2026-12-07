@@ -907,6 +907,44 @@ test_a_third_party_goes_on_beside_a_task_without_a_checkout(void)
 }
 
 /*
+ * A checkout left RUNNING does not hold the agent's other turns.  The
+ * task still has its checkout, and the turn now going is a chat room:
+ * a third agent's mail is that chat's business.
+ */
+static void
+test_a_third_party_goes_on_beside_a_checkout_left_running(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+    g_autofree gchar *room = NULL;
+    ClawtAgent *alpha;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                            "  - id: gamma\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    task = start_task_turn(&fixture, tasks, alpha, TRUE);
+    room = g_strdup(clawt_task_get_thread_room(task));
+
+    clawt_agent_note_typing(alpha, room, FALSE);
+    clawt_agent_note_typing(alpha, "chat", TRUE);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+    g_assert_true(clawt_agent_get_busy(alpha));
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "gamma",
+                        "alpha", "normal from gamma", NULL, 0, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    delivered = read_delivered(&fixture);
+    g_assert_nonnull(delivered);
+    g_assert_nonnull(strstr(delivered, "normal from gamma"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Every message in a burst describes its own turn.
  *
  * A peer that sends several messages while the agent is busy has them
@@ -1347,6 +1385,8 @@ main(int argc, char **argv)
                     test_a_third_party_waits_for_a_checkout_turn);
     g_test_add_func("/peer-reply/a-third-party-goes-on-beside-a-task-without-a-checkout",
                     test_a_third_party_goes_on_beside_a_task_without_a_checkout);
+    g_test_add_func("/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running",
+                    test_a_third_party_goes_on_beside_a_checkout_left_running);
     g_test_add_func("/peer-reply/a-fold-does-not-inherit-a-task",
                     test_a_fold_does_not_inherit_a_task);
 

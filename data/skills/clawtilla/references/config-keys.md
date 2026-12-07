@@ -571,6 +571,7 @@ see security.md).
 | `routines.jitter_seconds` | integer | `0` |  | Delay each run by up to this many seconds, chosen at random. |
 | `routines.max_start_failures` | integer | `3` |  | Turn the routine off after this many runs in a row whose computer did not start. |
 | `routines.locked` | boolean | `false` |  | Keep the agent from changing or removing this routine. |
+| `routines.notify_result` | enum | `full` |  | What the notify integrations are sent when a run finishes. |
 | `routines.kind` | enum | `simple` |  | Whether the schedule wakes the agent, or only checks a condition. |
 | `routines.every` | string |  |  | How often a conditional routine is checked, as a duration (5m, 1h). |
 | `routines.when` | mapping |  |  | The condition tree a conditional routine checks. |

@@ -137,6 +137,11 @@ struct _ClawtVentureMirror {
     gpointer                      target_data;
     GDestroyNotify                target_notify;
 
+    /* A task from the daemon's memory (VENTURE #242); NULL reads the store. */
+    ClawtVentureMirrorLookupFunc  lookup;
+    gpointer                      lookup_data;
+    GDestroyNotify                lookup_notify;
+
     ClawtVentureMirrorCostFunc    cost;
     gpointer                      cost_data;
     GDestroyNotify                cost_notify;
@@ -152,6 +157,7 @@ struct _ClawtVentureMirror {
 
     GQueue         *rows;           /* ClawtVentureOutboxRow, being drained */
     gboolean        busy;
+    gboolean        stopped;        /* clawt_venture_mirror_stop() ran */
     gboolean        warned_no_transport;
 
     /* The reverse direction (0.45.0). */
@@ -872,7 +878,8 @@ step_create(Job *job)
         gint64 goal = 0;
 
         job->mirror->context_fn(job->mirror, clawt_task_get_id(job->task),
-                                &milestone, &goal, job->mirror->context_data);
+                                job->task, &milestone, &goal,
+                                job->mirror->context_data);
         if (milestone > 0)
             json_object_set_int_member(o, "milestone_id", milestone);
         if (goal > 0)
@@ -2199,16 +2206,67 @@ note_wanted(ClawtVentureMirror *self, Job *job)
     return TRUE;
 }
 
+/*
+ * A task, from the daemon's memory when it lends one (VENTURE #242);
+ * %NULL when it is not there, and the daemon reads it back meanwhile, so
+ * the next poll pass finds it.  With no lookup -- a mirror used on its
+ * own, as the tests do -- the store is asked and answers in the caller's
+ * time.
+ */
+static ClawtTask *
+lookup_task(ClawtVentureMirror *self, const gchar *task_id)
+{
+    if (self->lookup != NULL)
+        return self->lookup(self, task_id, self->lookup_data);
+
+    return clawt_task_store_get(self->store, task_id);
+}
+
+static void job_with_task(Job *job);
+static void job_with_note(Job *job);
+
+static void
+on_job_note(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Job *job = data;
+
+    job->note = clawt_task_store_note_finish(CLAWT_TASK_STORE(source),
+                                             result, NULL);
+    job_with_note(job);
+}
+
+static void
+on_job_task(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Job *job = data;
+
+    job->task = clawt_task_store_get_finish(CLAWT_TASK_STORE(source), result,
+                                            NULL);
+    job_with_task(job);
+}
+
+/*
+ * A row: its task read on the store's thread (VENTURE #242), then, for
+ * a note, the note, before anything is decided.
+ */
 static void
 job_begin(ClawtVentureMirror *self, ClawtVentureOutboxRow *row)
 {
     Job *job = g_new0(Job, 1);
-    const gchar *origin;
-    const gchar *assignee;
 
     job->mirror = g_object_ref(self);
     job->row = row;
-    job->task = clawt_task_store_get(self->store, row->task_id);
+    clawt_task_store_get_async(self->store, row->task_id, NULL, on_job_task,
+                               job);
+}
+
+static void
+job_with_task(Job *job)
+{
+    ClawtVentureMirror *self = job->mirror;
+    ClawtVentureOutboxRow *row = job->row;
+    const gchar *origin;
+    const gchar *assignee;
 
     /* Pruned since: nothing left to tell. */
     if (job->task == NULL) {
@@ -2275,9 +2333,22 @@ job_begin(ClawtVentureMirror *self, ClawtVentureOutboxRow *row)
      * on the same server.
      */
     if (g_strcmp0(row->kind, "note") == 0) {
-        const gchar *author;
+        clawt_task_store_note_async(self->store, row->note_id, NULL,
+                                    on_job_note, job);
+        return;
+    }
 
-        job->note = clawt_task_store_note(self->store, row->note_id);
+    job_with_note(job);
+}
+
+static void
+job_with_note(Job *job)
+{
+    ClawtVentureMirror *self = job->mirror;
+    ClawtVentureOutboxRow *row = job->row;
+
+    if (g_strcmp0(row->kind, "note") == 0) {
+        const gchar *author;
 
         if (job->note == NULL ||
             clawt_task_store_venture_comment(self->store, row->note_id) > 0 ||
@@ -2303,8 +2374,8 @@ job_begin(ClawtVentureMirror *self, ClawtVentureOutboxRow *row)
 
     if (job->ref == NULL || job->ref->ticket_id == 0) {
         if (self->target != NULL)
-            job->remotes = self->target(self, row->task_id, &job->repo_id,
-                                        self->target_data);
+            job->remotes = self->target(self, row->task_id, job->task,
+                                        &job->repo_id, self->target_data);
     }
 
     job_next(job);
@@ -2335,11 +2406,28 @@ drain_one(ClawtVentureMirror *self)
  * stack.
  */
 static void
-drain(ClawtVentureMirror *self)
+on_due(GObject *source, GAsyncResult *result, gpointer data)
 {
-    g_autoptr(GPtrArray) rows = NULL;
+    ClawtVentureMirror *self = data;
+    g_autoptr(GPtrArray) rows = clawt_task_store_outbox_due_finish(
+        CLAWT_TASK_STORE(source), result, NULL);
     guint i;
 
+    for (i = 0; rows != NULL && i < rows->len; i++)
+        g_queue_push_tail(self->rows, g_ptr_array_steal_index(rows, i--));
+
+    self->busy = FALSE;
+
+    /* Not after a stop: what was read waits for the next start. */
+    if (!self->stopped)
+        drain_one(self);
+
+    g_object_unref(self);
+}
+
+static void
+drain(ClawtVentureMirror *self)
+{
     if (self->busy)
         return;
 
@@ -2367,13 +2455,14 @@ drain(ClawtVentureMirror *self)
     if (g_hash_table_size(self->accounts) == 0)
         return;
 
-    rows = clawt_task_store_outbox_due(self->store, now_seconds(),
-                                       CLAWT_VENTURE_MIRROR_BATCH, NULL);
-
-    for (i = 0; rows != NULL && i < rows->len; i++)
-        g_queue_push_tail(self->rows, g_ptr_array_steal_index(rows, i--));
-
-    drain_one(self);
+    /*
+     * What is due, read on the store's thread (VENTURE #242).  Busy
+     * meanwhile, so a tick or a kick in between does not read it twice.
+     */
+    self->busy = TRUE;
+    clawt_task_store_outbox_due_async(self->store, now_seconds(),
+                                      CLAWT_VENTURE_MIRROR_BATCH, NULL,
+                                      on_due, g_object_ref(self));
 }
 
 static gboolean
@@ -2667,7 +2756,7 @@ poll_apply_ticket(PollJob *poll, JsonObject *ticket)
     if (ref == NULL || ref->ticket_id == 0 || version <= ref->version)
         return;
 
-    task = clawt_task_store_get(self->store, task_id);
+    task = lookup_task(self, task_id);
 
     if (task == NULL)
         return;
@@ -2836,7 +2925,7 @@ static gboolean
 is_assignees_own(ClawtVentureMirror *self, const gchar *task_id,
                  const gchar *author)
 {
-    g_autoptr(ClawtTask) task = clawt_task_store_get(self->store, task_id);
+    g_autoptr(ClawtTask) task = lookup_task(self, task_id);
     Account *owner;
 
     if (task == NULL || clawt_task_get_assignee(task) == NULL)
@@ -4291,6 +4380,22 @@ clawt_venture_mirror_set_cost_func(ClawtVentureMirror        *self,
 }
 
 void
+clawt_venture_mirror_set_lookup_func(ClawtVentureMirror           *self,
+                                     ClawtVentureMirrorLookupFunc  func,
+                                     gpointer                      user_data,
+                                     GDestroyNotify                notify)
+{
+    g_return_if_fail(CLAWT_IS_VENTURE_MIRROR(self));
+
+    if (self->lookup_notify != NULL)
+        self->lookup_notify(self->lookup_data);
+
+    self->lookup = func;
+    self->lookup_data = user_data;
+    self->lookup_notify = notify;
+}
+
+void
 clawt_venture_mirror_set_target_func(ClawtVentureMirror          *self,
                                      ClawtVentureMirrorTargetFunc func,
                                      gpointer                     user_data,
@@ -4463,6 +4568,8 @@ clawt_venture_mirror_start(ClawtVentureMirror *self, guint interval_seconds)
 {
     g_return_if_fail(CLAWT_IS_VENTURE_MIRROR(self));
 
+    self->stopped = FALSE;
+
     if (self->timer != NULL)
         return;
 
@@ -4482,6 +4589,8 @@ void
 clawt_venture_mirror_stop(ClawtVentureMirror *self)
 {
     g_return_if_fail(CLAWT_IS_VENTURE_MIRROR(self));
+
+    self->stopped = TRUE;
 
     if (self->timer != NULL) {
         g_source_destroy(self->timer);
@@ -4521,7 +4630,9 @@ clawt_venture_mirror_is_busy(ClawtVentureMirror *self)
 }
 
 JsonNode *
-clawt_venture_mirror_describe(ClawtTaskStore *store, const gchar *task_id)
+clawt_venture_mirror_describe(ClawtTaskStore                *store,
+                              const gchar                   *task_id,
+                              const ClawtVentureOutboxState *outbox)
 {
     g_autoptr(ClawtVentureRef) ref = NULL;
     g_autofree gchar *last_error = NULL;
@@ -4534,7 +4645,16 @@ clawt_venture_mirror_describe(ClawtTaskStore *store, const gchar *task_id)
     g_return_val_if_fail(task_id != NULL, NULL);
 
     ref = clawt_task_store_venture_ref(store, task_id);
-    clawt_task_store_outbox_state(store, task_id, &queued, &dead, &last_error);
+
+    /* Read ahead on the store's thread, or (in-process) waited for. */
+    if (outbox != NULL) {
+        queued = outbox->queued;
+        dead = outbox->dead;
+        last_error = g_strdup(outbox->last_error);
+    } else {
+        clawt_task_store_outbox_state(store, task_id, &queued, &dead,
+                                      &last_error);
+    }
 
     if (ref == NULL && queued == 0 && dead == 0)
         return NULL;
@@ -4598,6 +4718,8 @@ clawt_venture_mirror_finalize(GObject *object)
         self->request_notify(self->request_data);
     if (self->target_notify != NULL)
         self->target_notify(self->target_data);
+    if (self->lookup_notify != NULL)
+        self->lookup_notify(self->lookup_data);
     if (self->cost_notify != NULL)
         self->cost_notify(self->cost_data);
     if (self->context_notify != NULL)

@@ -189,6 +189,8 @@ test_the_record_round_trips(void)
     clawt_hold_set_running(fixture.hold, running);
 
     g_assert_true(clawt_hold_save(fixture.hold, &error));
+
+    clawt_hold_flush(fixture.hold);
     g_assert_no_error(error);
     g_assert_true(g_file_test(fixture.path, G_FILE_TEST_EXISTS));
 
@@ -255,10 +257,12 @@ test_an_empty_hold_leaves_no_file(void)
 
     clawt_hold_apply(fixture.hold, NULL);
     g_assert_true(clawt_hold_save(fixture.hold, &error));
+    clawt_hold_flush(fixture.hold);
     g_assert_true(g_file_test(fixture.path, G_FILE_TEST_EXISTS));
 
     clawt_hold_release(fixture.hold, NULL);
     g_assert_true(clawt_hold_save(fixture.hold, &error));
+    clawt_hold_flush(fixture.hold);
     g_assert_no_error(error);
     g_assert_false(g_file_test(fixture.path, G_FILE_TEST_EXISTS));
 
@@ -364,6 +368,46 @@ test_a_hold_is_not_an_account_pause(void)
     g_assert_false(clawt_agent_runtime_is_held(runtime));
 }
 
+/*
+ * VENTURE #245: a record is written behind the caller.  With a disk that
+ * takes 400 ms a write, saving returns at once, the file appears when the
+ * write lands, and the last of two saves is what stays.
+ */
+static void
+test_a_record_is_written_behind_the_caller(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtHold) reloaded = NULL;
+    g_autoptr(GError) error = NULL;
+    gint64 started;
+
+    fixture_setup(&fixture);
+    clawt_hold_set_delay_for_testing(fixture.hold, 400);
+
+    started = g_get_monotonic_time();
+    clawt_hold_apply(fixture.hold, NULL);
+    g_assert_true(clawt_hold_save(fixture.hold, &error));
+    clawt_hold_release(fixture.hold, NULL);
+    clawt_hold_apply(fixture.hold, "alpha");
+    g_assert_true(clawt_hold_save(fixture.hold, &error));
+    g_assert_no_error(error);
+
+    g_assert_cmpint(g_get_monotonic_time() - started, <,
+                    100 * G_TIME_SPAN_MILLISECOND);
+    g_assert_false(g_file_test(fixture.path, G_FILE_TEST_EXISTS));
+
+    clawt_hold_flush(fixture.hold);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    800 * G_TIME_SPAN_MILLISECOND);
+
+    reloaded = clawt_hold_new(fixture.path);
+    clawt_hold_load(reloaded);
+    g_assert_false(clawt_hold_is_fleet(reloaded));
+    g_assert_true(clawt_hold_covers(reloaded, "alpha"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -390,5 +434,7 @@ main(int argc, char *argv[])
     g_test_add_func("/hold/a-hold-is-not-an-account-pause",
                     test_a_hold_is_not_an_account_pause);
 
+    g_test_add_func("/hold/written-behind-the-caller",
+                    test_a_record_is_written_behind_the_caller);
     return g_test_run();
 }

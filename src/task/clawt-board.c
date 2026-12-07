@@ -24,7 +24,7 @@
 #define BOARD_TITLE_BYTES (72)
 
 /* The most completed tasks a window longer than a day reads back. */
-#define BOARD_HISTORY_LIMIT (1000)
+#define BOARD_HISTORY_LIMIT (CLAWT_BOARD_HISTORY_LIMIT)
 
 /* The longest window clawt_board_parse_window() accepts, in seconds. */
 #define BOARD_WINDOW_MAX (90 * 86400)
