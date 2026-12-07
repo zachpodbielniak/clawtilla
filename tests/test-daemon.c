@@ -16252,6 +16252,76 @@ test_a_fleet_import_does_not_hold_the_loop(void)
 }
 
 /*
+ * VENTURE #253: skill.tests reads each test's last run on the history's
+ * thread and answers with a deferred reply, instead of a query per test
+ * on the main loop.  With every job there taking 400 ms, a 50 ms timer
+ * fires throughout and the tests are listed after it.
+ */
+static void
+test_listing_skill_tests_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *skill_dir = NULL;
+    g_autofree gchar *tests_dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    SaveProbe probe = { 0 };
+    JsonObject *answer;
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+
+    /* A skill with one saved test, written before the start. */
+    skill_dir = g_build_filename(fixture.dir, "skills", "release", NULL);
+    tests_dir = g_build_filename(skill_dir, "tests", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(tests_dir, 0700), ==, 0);
+    path = g_build_filename(skill_dir, "SKILL.md", NULL);
+    g_assert_true(g_file_set_contents(path,
+        "---\nname: release\n"
+        "description: Use this when writing release notes\n---\n"
+        "Write a ## Fixes section.\n", -1, NULL));
+    g_free(path);
+    path = g_build_filename(tests_dir, "basic.yaml", NULL);
+    g_assert_true(g_file_set_contents(path,
+        "input: \"Notes for 1.2\"\nexpect: [\"## Fixes\"]\n", -1, NULL));
+
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    g_assert_nonnull(fixture.daemon->revisions);
+    clawt_revisions_flush(fixture.daemon->revisions);
+    clawt_revisions_set_delay_for_testing(fixture.daemon->revisions, 400);
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    started = g_get_monotonic_time();
+    answer = ask_over_socket(&fixture, client, "skill.tests",
+        clawt_ipc_payload_new("skill", "release", NULL), &probe);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+    g_assert_cmpuint(json_array_get_length(
+        json_object_get_array_member(answer, "tests")), ==, 1);
+    json_node_unref(probe.reply);
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_cmpuint(ticks, >=, 5);
+
+    clawt_revisions_set_delay_for_testing(fixture.daemon->revisions, 0);
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #244: agent.reset moves the sessions aside and clears their
  * rows on a worker thread.  With that taking 400 ms, a reset over the
  * socket is answered after it, with the aside directory named, while a
@@ -16547,6 +16617,8 @@ main(int argc, char *argv[])
                     test_a_restore_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-fleet-import-does-not-hold-the-loop",
                     test_a_fleet_import_does_not_hold_the_loop);
+    g_test_add_func("/daemon/listing-skill-tests-does-not-hold-the-loop",
+                    test_listing_skill_tests_does_not_hold_the_loop);
     g_test_add_func("/daemon/the-history-does-not-hold-the-loop",
                     test_the_history_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",
