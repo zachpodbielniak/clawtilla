@@ -137,6 +137,15 @@ Every task has a *thread*, kept in ~tasks.db~ beside the journal: notes, each wi
 
 Every client's task row shows the task's title with who it is between underneath ("user · on the backlog" for one with nobody), an *Assign…* control on backlog rows, and *Details*: the prompt, the result, the thread, a box to comment in, and the history.
 
+* What kind of work a task is (since 0.84.0)
+
+A task can carry *tags* naming the kind of work it is -- ~fix~, ~feature~, ~verification~ -- so the spend can be read by kind with ~clawtilla cost --by tag~ (see [[file:spending.org::#tags][spending.org]]).  An agent gives ~clawtilla_delegate~ a ~tags~ (comma-separated); the operator gives ~task.create~ a ~tags~ array (~clawtilla task create --tag fix,verification~).
+
+- A task holds any number of tags, sorted and each once.
+- A tag must be one of =cost.tags=.  An unknown one refuses the task, and the refusal lists the tags there are, so a misspelling never becomes a tag of its own.
+- A task given no tags takes its parent's when it is made, so the work a fix hands on is still the fix.  A best-of group's tags go to each of its candidates the same way.
+- ~clawtilla task show~ prints them, and ~task.show~ carries them as ~tags~.
+
 * Work that waits for other work (since 0.37.0)
 
 A task can wait for other tasks: it is *held* as ~blocked~ and handed over by itself once every task it waits for has *completed*, or is a best-of winner in ~chosen~.  An agent gives ~clawtilla_delegate~ an ~after~ (task ids, comma-separated); the operator gives ~task.create~ an ~after~ (*Wait for* on the New task form, ~clawtilla task create --after~), or links a backlog task with ~task.link~ (*Waits for* in a task's Details, ~clawtilla task link~).
@@ -366,7 +375,7 @@ Events: ~task.changed~ on every transition and every progress or phase report, ~
 clawtilla task list [--history] [--state STATE] [--agent AGENT] [--before UNIX] [--limit N]
 clawtilla task board --agent AGENT [--team TEAM] [--window today|<N>h|<N>d] [--no-timeline] [--json]
 clawtilla task show <task-id> [--journal]
-clawtilla task create [--agent AGENT] [--title TITLE] [--after TASK,TASK] \
+clawtilla task create [--agent AGENT] [--title TITLE] [--after TASK,TASK] [--tag TAG,TAG] \
         [--review lead|delegator|operator|AGENT|none] [--repo DIR [--base REF]] [--project ID] "<prompt>"
 clawtilla task assign <task-id> <agent>
 clawtilla task comment <task-id> "<text>"
@@ -390,7 +399,7 @@ What each agent may call is decided by the ~tools/list~ gate; the =# BEGIN clawt
 
 | Tool                       | Does                                                                     |
 |----------------------------+--------------------------------------------------------------------------|
-| ~clawtilla_delegate~       | hands work to another agent and returns a task id; takes ~after~, ~review~, ~repo~, ~base~, ~project~ |
+| ~clawtilla_delegate~       | hands work to another agent and returns a task id; takes ~tags~, ~after~, ~review~, ~repo~, ~base~, ~project~ |
 | ~clawtilla_task_list~      | what the agent delegated and was delegated, and what those turned into   |
 | ~clawtilla_task_status~    | one task, with the last five comments; a finished one opens with the first lines of its result, and its last progress note is labelled as from before it finished |
 | ~clawtilla_task_result~    | a finished task's result                                                 |

@@ -2856,6 +2856,14 @@ clawt_daemon_usage_origin(
 		origin->provider = g_strdup(
 			clawt_agent_config_get_string(config, "model.provider"));
 
+	if (task_id != NULL && self->tasks != NULL) {
+		ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
+
+		if (task != NULL)
+			origin->tags = g_strdupv(
+				(gchar **)clawt_task_get_tags(task));
+	}
+
 	return origin;
 }
 
@@ -11327,6 +11335,17 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
 
     json_builder_set_member_name(builder, "prompt");
     json_builder_add_string_value(builder, clawt_task_get_prompt(task));
+
+    if (clawt_task_get_tags(task) != NULL) {
+        const gchar *const *tags = clawt_task_get_tags(task);
+        guint i;
+
+        json_builder_set_member_name(builder, "tags");
+        json_builder_begin_array(builder);
+        for (i = 0; tags[i] != NULL; i++)
+            json_builder_add_string_value(builder, tags[i]);
+        json_builder_end_array(builder);
+    }
 
     /* What a list shows instead of a page of prompt. */
     json_builder_set_member_name(builder, "title");

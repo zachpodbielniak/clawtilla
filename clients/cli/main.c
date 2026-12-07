@@ -7531,7 +7531,7 @@ cmd_limits(int argc, char *argv[])
  *
  * A separate frame from the per-agent summary because it answers a
  * different question: not "which agent", but "which model, which
- * routine, which day".  The CSV is the library's, so this file and the
+ * routine, which day, which kind of work".  The CSV is the library's, so this file and the
  * clients' Export buttons write the same document.
  */
 static gint
@@ -7544,9 +7544,6 @@ cost_ledger(
 	g_autoptr(ClawtClient) client = NULL;
 	g_autoptr(JsonNode) reply = NULL;
 	JsonObject *root;
-	JsonObject *total;
-	JsonArray *groups;
-	guint i;
 
 	client = connect_to_daemon();
 	if (client == NULL)
@@ -7566,52 +7563,10 @@ cost_ledger(
 		return EXIT_SUCCESS;
 	}
 
-	groups = json_object_get_array_member(root, "groups");
-	total = json_object_get_object_member(root, "total");
-
 	{
-		g_autofree gchar *heading = g_ascii_strup(
-			member_or(root, "by", "agent"), -1);
+		g_autofree gchar *table = clawt_usage_ledger_table(root);
 
-		g_print("%-28s %8s %9s %12s %12s %12s\n", heading, "TURNS",
-			"UNPRICED", "IN", "OUT", "COST");
-	}
-
-	for (i = 0; groups != NULL && i < json_array_get_length(groups); i++) {
-		JsonObject *group = json_array_get_object_element(groups, i);
-		g_autofree gchar *cost = clawt_usage_ledger_cost_label(group);
-
-		g_print("%-28s %8" G_GINT64_FORMAT " %9" G_GINT64_FORMAT
-			" %12" G_GINT64_FORMAT " %12" G_GINT64_FORMAT " %12s\n",
-			member_or(group, "key", "?"),
-			json_object_get_int_member_with_default(group, "turns", 0),
-			json_object_get_int_member_with_default(group, "unpriced_turns", 0),
-			json_object_get_int_member_with_default(group, "input_tokens", 0),
-			json_object_get_int_member_with_default(group, "output_tokens", 0),
-			cost);
-	}
-
-	if (groups == NULL || json_array_get_length(groups) == 0) {
-		g_print("(nothing recorded)\n");
-		return EXIT_SUCCESS;
-	}
-
-	{
-		g_autofree gchar *cost = clawt_usage_ledger_cost_label(total);
-		g_autofree gchar *unpriced = clawt_usage_ledger_notes(root);
-
-		g_print("%-28s %8" G_GINT64_FORMAT " %9" G_GINT64_FORMAT
-			" %12" G_GINT64_FORMAT " %12" G_GINT64_FORMAT " %12s\n",
-			"total",
-			json_object_get_int_member_with_default(total, "turns", 0),
-			json_object_get_int_member_with_default(total, "unpriced_turns", 0),
-			json_object_get_int_member_with_default(total, "input_tokens", 0),
-			json_object_get_int_member_with_default(total, "output_tokens", 0),
-			cost);
-
-		/* said in words as well as in a column: it is the easy one to miss */
-		if (unpriced != NULL)
-			g_print("\n%s.\n", unpriced);
+		fputs(table, stdout);
 	}
 
 	if (since > 0) {
@@ -7680,8 +7635,8 @@ cmd_cost(int argc, char *argv[])
         } else if (g_strcmp0(argv[i], "--by") == 0 && i + 1 < (guint)argc) {
             group_by = argv[++i];
             if (clawt_usage_group_index(group_by) < 0) {
-                g_printerr("clawtilla cost: --by takes agent, model, origin "
-                           "or day, not '%s'\n", group_by);
+                g_printerr("clawtilla cost: --by takes agent, model, origin, "
+                           "day or tag, not '%s'\n", group_by);
                 return EXIT_FAILURE;
             }
         } else if (g_strcmp0(argv[i], "--csv") == 0) {
@@ -7690,7 +7645,7 @@ cmd_cost(int argc, char *argv[])
                    g_strcmp0(argv[i], "--help") == 0) {
             g_print("Usage: clawtilla cost [--today | --days N] "
                     "[--agent ID] [--by-day]\n"
-                    "       clawtilla cost --by agent|model|origin|day "
+                    "       clawtilla cost --by agent|model|origin|day|tag "
                     "[--csv] [--today | --days N] [--agent ID]\n"
                     "\n"
                     "What the fleet has spent, per agent and in total, most\n"
@@ -7704,8 +7659,16 @@ cmd_cost(int argc, char *argv[])
                     "trigger:<id>, task:<id>, channel:<name>, untagged) or\n"
                     "by day.  UNPRICED counts turns with no recorded price;\n"
                     "they are not in COST, because unknown is not free.\n"
+                    "\n"
+                    "--by tag groups by kind of work: the tags of the task\n"
+                    "each turn ran for, else cost.tag_rules on its origin.\n"
+                    "It prints a row per tag (a turn counts under every tag\n"
+                    "it has, so these overlap), then a row per exact set of\n"
+                    "tags, then untagged; those last two add up to the total.\n"
+                    "\n"
                     "--csv prints the same table as CSV (by agent unless\n"
-                    "--by says otherwise), ready for a spreadsheet.\n"
+                    "--by says otherwise), ready for a spreadsheet; by tag,\n"
+                    "the rows are the sets of tags, which add up.\n"
                     "\n"
                     "Examples:\n"
                     "  clawtilla cost                # everything on record\n"
@@ -7715,6 +7678,7 @@ cmd_cost(int argc, char *argv[])
                     "  clawtilla cost --by-day       # and the last 14 days\n"
                     "  clawtilla cost --by origin    # which routine costs most\n"
                     "  clawtilla cost --by model --days 30\n"
+                    "  clawtilla cost --by tag --days 7  # fixes vs features\n"
                     "  clawtilla cost --by day --csv > spending.csv\n");
             return EXIT_SUCCESS;
         } else {
@@ -8730,6 +8694,17 @@ cmd_task(int argc, char *argv[])
         g_print("from:     %s\n", member_or(task, "origin", "?"));
         g_print("to:       %s\n", member_or(task, "assignee", "?"));
         g_print("state:    %s\n", member_or(task, "state", "?"));
+
+        if (json_object_has_member(task, "tags")) {
+            JsonArray *tags = json_object_get_array_member(task, "tags");
+            guint t;
+
+            g_print("tags:    ");
+            for (t = 0; tags != NULL && t < json_array_get_length(tags); t++)
+                g_print(" %s", json_array_get_string_element(tags, t));
+            g_print("\n");
+        }
+
         g_print("work:     %s\n", member_or(task, "prompt", ""));
 
         if (json_object_has_member(task, "result"))
@@ -8900,6 +8875,15 @@ cmd_task(int argc, char *argv[])
                     json_builder_add_string_value(builder, argv[arg + 1]);
                 }
                 arg++;
+            } else if (g_strcmp0(argv[arg], "--tag") == 0 && arg + 1 < argc) {
+                g_auto(GStrv) tags = clawt_usage_tag_set_parse(argv[++arg]);
+                guint t;
+
+                json_builder_set_member_name(builder, "tags");
+                json_builder_begin_array(builder);
+                for (t = 0; tags != NULL && tags[t] != NULL; t++)
+                    json_builder_add_string_value(builder, tags[t]);
+                json_builder_end_array(builder);
             } else if (prompt == NULL && !g_str_has_prefix(argv[arg], "--")) {
                 prompt = argv[arg];
             } else {
@@ -8913,9 +8897,11 @@ cmd_task(int argc, char *argv[])
                        "[--title TITLE] [--after TASK,TASK] "
                        "[--review lead|delegator|operator|AGENT|none] "
                        "[--repo DIR [--base REF]] [--project ID] "
-                       "<what to do>\n"
+                       "[--tag TAG,TAG] <what to do>\n"
                        "Without --agent the task goes on the backlog; "
-                       "assign it later with `clawtilla task assign`.\n");
+                       "assign it later with `clawtilla task assign`.\n"
+                       "--tag says what kind of work it is, from cost.tags, "
+                       "for `clawtilla cost --by tag`.\n");
             return EXIT_FAILURE;
         }
 
@@ -16581,7 +16567,7 @@ static const ClawtVerb verbs[] = {
     { "event",   "<verb>",   "The daemon's event history",
       cmd_event },
     { "cost",    "[--days N] [--by GROUP] [--csv]",
-      "What the fleet has spent, per agent, model, origin or day",
+      "What the fleet has spent, per agent, model, origin, day or tag",
       cmd_cost },
     { "limits",  "[--cached] [--json]",
       "What each provider login has left of its plan",

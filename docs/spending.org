@@ -26,7 +26,7 @@ chief                       7           28         2834        $0.04  4d ago    
 fleet                      52          210        18130        $0.27
 #+end_example
 
-Agents are listed most expensive first. LAST TURN is the newest recorded turn, and IDLE is =clawt_usage_idle_label()= against =orchestration.idle_hours= -- the same words the Fleet page draws. ~--by-day~ adds the fleet's cost for each of the last 14 days (or ~--days N~) and the strip the Fleet page draws. ~--by model~, ~--by origin~ and ~--by day~ group the same turns another way, ~--csv~ exports them, and turns with no recorded price get a column of their own -- see [[#ledger][the ledger]].
+Agents are listed most expensive first. LAST TURN is the newest recorded turn, and IDLE is =clawt_usage_idle_label()= against =orchestration.idle_hours= -- the same words the Fleet page draws. ~--by-day~ adds the fleet's cost for each of the last 14 days (or ~--days N~) and the strip the Fleet page draws. ~--by model~, ~--by origin~, ~--by day~ and ~--by tag~ group the same turns another way, ~--csv~ exports them, and turns with no recorded price get a column of their own -- see [[#ledger][the ledger]].
 
 ** Where the figure comes from
 
@@ -74,7 +74,7 @@ This is stated in the CLI output, in the GTK page and in the
 these numbers against a provider invoice should not have to guess why
 they differ.
 
-** The ledger: by model, by origin, by day
+** The ledger: by model, by origin, by day, by tag
 :PROPERTIES:
 :CUSTOM_ID: ledger
 :END:
@@ -86,6 +86,7 @@ clawtilla cost --by origin              # what started the work
 clawtilla cost --by model --days 30     # which model the month went on
 clawtilla cost --by day --today         # one row, today
 clawtilla cost --by agent --agent chief # one agent, grouped
+clawtilla cost --by tag --days 7         # what kind of work the week went on
 #+end_src
 
 #+begin_example
@@ -105,6 +106,7 @@ The groupings are =clawt_usage_group_count()= / =_nth()=, the one table every cl
 | ~model~  | the model libreclaw recorded for it, or ~(unknown)~                            |
 | ~origin~ | what started the work -- below                                                 |
 | ~day~    | the local date, oldest first; every other grouping is most expensive first     |
+| ~tag~    | the kind of work -- [[#tags][below]]                                                        |
 
 *** Origins
 
@@ -120,6 +122,54 @@ Every turn is tagged when clawtilla first sees it, from the turn state of the ag
 | ~untagged~        | a turn recorded before the ledger existed, or before the daemon's baseline when it started, or one no turn state described                     |
 
 A routine wins over the agent that delivered its delegated work on purpose: the agent is still there under ~--by agent~, and "which routine" is the question origin exists to answer.  Which run created a task is kept in =<state_dir>/task-sources.tsv= (=ClawtTaskSources=), written when a run creates its task and when a delegated child is first found to belong to one, so a run in flight across a daemon restart is still charged to its routine: tasks themselves live in memory, but a mailbox item carries its task id to the next daemon, and that id is looked up there.  A child is recorded the first time a turn of it is tagged, because its parent link goes with the task manager at a restart.  Entries for finished tasks are swept once the file holds 1024; an entry for a task the running daemon has never heard of -- every entry, just after a restart -- is kept for a week (=CLAWT_TASK_SOURCES_MAX_AGE_SECONDS=).
+
+*** By kind of work: tags
+:PROPERTIES:
+:CUSTOM_ID: tags
+:END:
+
+"How much went on fixes, and how much on checking them" is a question about the work, not about who did it or what started it.  A task says what kind of work it is with *tags* (see [[file:tasks.org][tasks.org]]: ~clawtilla task create --tag fix,verification~, ~tags~ on ~clawtilla_delegate~), and a child given none takes its parent's.  Each turn on the task is written down with the task's tags at the time, so they are still there after the task is pruned.
+
+The tags are a fixed list, =cost.tags= -- by default ~feature~, ~fix~, ~verification~, ~review~, ~ops~, ~research~, ~chat~ and ~routine~ -- and a task naming one that is not on it is refused with the list, so a typo never becomes a tag of its own.  A turn that is on no task, or on one with no tags, is tagged by its origin through =cost.tag_rules=: each rule is a glob on the origin and the tags it gives, and the first that matches wins.
+
+#+begin_src yaml
+cost:
+  tags: [feature, fix, verification, review, ops, research, chat, routine]
+  tag_rules:
+    - { origin: "trigger:forge-pr-*", tags: [review] }
+    - { origin: "routine:*",          tags: [routine] }
+    - { origin: "operator",           tags: [chat] }
+    - { origin: "channel:*",          tags: [chat] }
+#+end_src
+
+A turn can have several tags, so ~--by tag~ prints three blocks:
+
+#+begin_example
+TAG                             TURNS  UNPRICED           IN          OUT         COST
+feature                             1         0        30000         5000        $2.50
+fix                                 2         0        20000         4300        $1.57
+verification                        2         0        20000         4300        $1.57
+review                              1         0         5000          700        $0.41
+routine                             1         0         2000          300        $0.10
+(a turn counts under every tag it has, so these rows overlap and do not add up to the total)
+
+TAGS                            TURNS  UNPRICED           IN          OUT         COST
+feature                             1         0        30000         5000        $2.50
+fix+verification                    2         0        20000         4300        $1.57
+review                              1         0         5000          700        $0.41
+routine                             1         0         2000          300        $0.10
+
+untagged                            2         1         1600          210        $0.08
+total                               7         1        58600        10510        $4.66
+
+1 turn has no recorded price and is not in the total -- unknown, not free.
+#+end_example
+
+- *TAG*, one row per tag.  A turn counts under every tag it has, so a turn tagged ~fix~ and ~verification~ is in both rows, and these rows do not add up to the total.  The table says so.
+- *TAGS*, one row per exact set of tags -- the regions of the Venn diagram.  Each turn is in exactly one, so these rows and the untagged row add up to the total to the cent.
+- *untagged*, the turns no task and no rule tagged, always shown, even at nothing, so the share nobody classified is never hidden.
+
+~--csv~ prints the regions and the untagged row, so a spreadsheet's =SUM= is the total.  ~--today~, ~--days~ and ~--agent~ narrow the turns as for every other grouping.  The reply to ~usage.ledger {by: "tag"}~ carries the regions as ~groups~, the untagged one last, and the per-tag rows as ~tags~; the Spending page's *Group by* shows the regions.
 
 *** Unpriced turns
 
@@ -143,7 +193,7 @@ agent:chief,9,2,36,2210,0.310000
 
 *** Where the tags live
 
-=<state_dir>/agents/<id>/sessions/clawtilla-ledger.db=, table =turn_origin=, one row per =token_usage= row id: ~origin_kind~, ~origin_id~, ~sender~, ~task_id~, ~room~, ~provider~ (the agent's ~model.provider~ when it ran: libreclaw's own ~provider~ column has recorded the provider only since libreclaw v0.30.0, and rows written before that hold the model name, so the tag is what the ledger groups on) and ~model~ (what the delivery asked for, if anything).  The costs stay in libreclaw's table and are read through =lc_database_*=; only the tags are clawtilla's, joined on the row id when the ledger is read.
+=<state_dir>/agents/<id>/sessions/clawtilla-ledger.db=, table =turn_origin=, one row per =token_usage= row id: ~origin_kind~, ~origin_id~, ~sender~, ~task_id~, ~room~, ~tags~ (the task's tags, comma-separated, when it had any), ~provider~ (the agent's ~model.provider~ when it ran: libreclaw's own ~provider~ column has recorded the provider only since libreclaw v0.30.0, and rows written before that hold the model name, so the tag is what the ledger groups on) and ~model~ (what the delivery asked for, if anything).  The costs stay in libreclaw's table and are read through =lc_database_*=; only the tags are clawtilla's, joined on the row id when the ledger is read.
 
 Beside libreclaw's database, inside ~sessions/~, on purpose: =/reset= moves that directory aside and the new database numbers its rows from 1 again, so tags keyed on the old ids go with the rows they describe.  The table is created on the first tag and later columns are added one =ALTER TABLE= at a time, so an older file is brought up to date rather than refused.
 

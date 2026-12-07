@@ -3704,6 +3704,139 @@ room_members_from_node(YamlNode *node)
     return (GStrv)g_ptr_array_free(out, FALSE);
 }
 
+void
+clawt_cost_tag_rule_free(ClawtCostTagRule *self)
+{
+    if (self == NULL)
+        return;
+
+    g_free(self->origin);
+    g_strfreev(self->tags);
+    g_free(self);
+}
+
+GPtrArray *
+clawt_config_get_cost_tag_rules(ClawtConfig *self)
+{
+    GPtrArray *out;
+    YamlNode *rules;
+    YamlSequence *sequence;
+    guint i;
+    guint length;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    out = g_ptr_array_new_with_free_func(
+              (GDestroyNotify)clawt_cost_tag_rule_free);
+
+    rules = node_at_path(self->root, "cost.tag_rules", FALSE);
+    if (rules == NULL || yaml_node_get_node_type(rules) != YAML_NODE_SEQUENCE)
+        return out;
+
+    sequence = yaml_node_get_sequence(rules);
+    length = yaml_sequence_get_length(sequence);
+
+    for (i = 0; i < length; i++) {
+        YamlNode *entry = yaml_sequence_get_element(sequence, i);
+        ClawtCostTagRule *rule;
+        const gchar *origin;
+
+        if (entry == NULL ||
+            yaml_node_get_node_type(entry) != YAML_NODE_MAPPING)
+            continue;
+
+        origin = member_string(yaml_node_get_mapping(entry), "origin");
+        if (origin == NULL)
+            continue;
+
+        rule = g_new0(ClawtCostTagRule, 1);
+        rule->origin = g_strdup(origin);
+        rule->tags = node_to_strv(node_at_path(entry, "tags", FALSE));
+        g_ptr_array_add(out, rule);
+    }
+
+    return out;
+}
+
+gboolean
+clawt_config_check_cost_tags(ClawtConfig        *self,
+                             const gchar *const *tags,
+                             GError            **error)
+{
+    g_auto(GStrv) known = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    known = clawt_config_get_string_list(self, "cost.tags");
+
+    for (i = 0; tags != NULL && tags[i] != NULL; i++) {
+        g_autofree gchar *list = NULL;
+
+        if (known != NULL &&
+            g_strv_contains((const gchar *const *)known, tags[i]))
+            continue;
+
+        list = (known != NULL) ? g_strjoinv(", ", known) : g_strdup("none");
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "unknown tag '%s'; cost.tags has: %s", tags[i], list);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static gboolean
+is_tag_name(const gchar *name)
+{
+    const gchar *p;
+
+    if (name == NULL || *name == '\0')
+        return FALSE;
+
+    for (p = name; *p != '\0'; p++) {
+        if (!g_ascii_islower(*p) && !g_ascii_isdigit(*p) &&
+            *p != '-' && *p != '_')
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+static gboolean
+validate_cost_tags(ClawtConfig *self, GError **error)
+{
+    g_auto(GStrv) known = clawt_config_get_string_list(self, "cost.tags");
+    g_autoptr(GPtrArray) rules = clawt_config_get_cost_tag_rules(self);
+    guint i;
+
+    for (i = 0; known != NULL && known[i] != NULL; i++) {
+        if (!is_tag_name(known[i]) ||
+            g_strcmp0(known[i], CLAWT_USAGE_UNTAGGED) == 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "cost.tags: '%s' is not a tag name; a tag is "
+                        "lower-case letters, digits, '-' and '_', and not "
+                        "'%s'", known[i], CLAWT_USAGE_UNTAGGED);
+            return FALSE;
+        }
+    }
+
+    for (i = 0; i < rules->len; i++) {
+        ClawtCostTagRule *rule = g_ptr_array_index(rules, i);
+        g_autoptr(GError) local = NULL;
+
+        if (!clawt_config_check_cost_tags(
+                self, (const gchar *const *)rule->tags, &local)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "cost.tag_rules[%u] (%s): %s", i, rule->origin,
+                        local->message);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 GPtrArray *
 clawt_config_get_rooms(ClawtConfig *self)
 {
@@ -5505,6 +5638,9 @@ clawt_config_validate(ClawtConfig *self, GError **error)
     }
 
     if (!validate_conditional_routines(self, error))
+        return FALSE;
+
+    if (!validate_cost_tags(self, error))
         return FALSE;
 
     return TRUE;

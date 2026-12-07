@@ -179,6 +179,7 @@ clawt_usage_origin_copy(
 	copy->task_id = g_strdup(self->task_id);
 	copy->provider = g_strdup(self->provider);
 	copy->model = g_strdup(self->model);
+	copy->tags = g_strdupv(self->tags);
 
 	return copy;
 }
@@ -195,11 +196,79 @@ clawt_usage_origin_free(
 	g_free(self->task_id);
 	g_free(self->provider);
 	g_free(self->model);
+	g_strfreev(self->tags);
 	g_free(self);
 }
 
 G_DEFINE_BOXED_TYPE(ClawtUsageOrigin, clawt_usage_origin,
 		    clawt_usage_origin_copy, clawt_usage_origin_free)
+
+static gint
+compare_names(
+	gconstpointer a,
+	gconstpointer b
+){
+	return g_strcmp0(*(const gchar *const *)a, *(const gchar *const *)b);
+}
+
+gchar **
+clawt_usage_tag_set_new(
+	const gchar *const *tags
+){
+	g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+	GPtrArray *set;
+	guint i;
+
+	for (i = 0; tags != NULL && tags[i] != NULL; i++) {
+		gchar *name = g_strstrip(g_strdup(tags[i]));
+
+		if (*name != '\0')
+			g_ptr_array_add(names, name);
+		else
+			g_free(name);
+	}
+
+	if (names->len == 0)
+		return NULL;
+
+	g_ptr_array_sort(names, compare_names);
+
+	set = g_ptr_array_new();
+	for (i = 0; i < names->len; i++) {
+		const gchar *name = g_ptr_array_index(names, i);
+
+		if (set->len == 0 ||
+		    g_strcmp0(g_ptr_array_index(set, set->len - 1), name) != 0)
+			g_ptr_array_add(set, g_strdup(name));
+	}
+	g_ptr_array_add(set, NULL);
+
+	return (gchar **)g_ptr_array_free(set, FALSE);
+}
+
+gchar **
+clawt_usage_tag_set_parse(
+	const gchar *text
+){
+	g_auto(GStrv) names = NULL;
+
+	if (text == NULL)
+		return NULL;
+
+	names = g_strsplit(text, ",", -1);
+
+	return clawt_usage_tag_set_new((const gchar *const *)names);
+}
+
+gchar *
+clawt_usage_tag_set_label(
+	const gchar *const *tags
+){
+	if (tags == NULL || tags[0] == NULL)
+		return g_strdup(CLAWT_USAGE_UNTAGGED);
+
+	return g_strjoinv("+", (gchar **)tags);
+}
 
 /* ── Prices ──────────────────────────────────────────────────────── */
 
@@ -300,7 +369,7 @@ apply_schema(
 	GError **error
 ){
 	static const gchar *const columns[] = {
-		"room", "origin_id", "sender", "task_id", "provider", "model"
+		"room", "origin_id", "sender", "task_id", "provider", "model", "tags"
 	};
 	guint i;
 
@@ -354,13 +423,17 @@ write_tag(
 	GError                **error
 ){
 	sqlite3_stmt *stmt = NULL;
+	g_autofree gchar *tags = NULL;
 	gboolean ok = FALSE;
+
+	if (origin->tags != NULL && origin->tags[0] != NULL)
+		tags = g_strjoinv(",", origin->tags);
 
 	if (sqlite3_prepare_v2(db,
 			       "INSERT OR REPLACE INTO turn_origin"
 			       " (usage_id, recorded_at, origin_kind, room,"
-			       "  origin_id, sender, task_id, provider, model)"
-			       " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			       "  origin_id, sender, task_id, provider, model, tags)"
+			       " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			       -1, &stmt, NULL) != SQLITE_OK) {
 		set_sqlite_error(error, db, "preparing a write");
 		goto out;
@@ -376,6 +449,7 @@ write_tag(
 	bind_text_or_null(stmt, 7, origin->task_id);
 	bind_text_or_null(stmt, 8, origin->provider);
 	bind_text_or_null(stmt, 9, origin->model);
+	bind_text_or_null(stmt, 10, tags);
 
 	if (sqlite3_step(stmt) != SQLITE_DONE) {
 		set_sqlite_error(error, db, "writing a tag");
@@ -638,8 +712,9 @@ clawt_usage_ledger_set_write_delay(
 
 /* One row's tag, as the reader needs it. */
 typedef struct {
-	gchar *label;
-	gchar *model;
+	gchar  *label;
+	gchar  *model;
+	gchar **tags;
 } Tag;
 
 static void
@@ -650,6 +725,7 @@ tag_free(
 
 	g_free(tag->label);
 	g_free(tag->model);
+	g_strfreev(tag->tags);
 	g_free(tag);
 }
 
@@ -668,6 +744,7 @@ read_tags(
 	GError     **error
 ){
 	g_autoptr(GHashTable) tags = NULL;
+	g_autofree gchar *sql = NULL;
 	sqlite3 *db = NULL;
 	sqlite3_stmt *stmt = NULL;
 	gint rc;
@@ -689,13 +766,11 @@ read_tags(
 	sqlite3_busy_timeout(db, 2000);
 
 	/* a file older than a column reads it as absent rather than failing */
-	if (sqlite3_prepare_v2(db,
-			       has_column(db, "model")
-			       ? "SELECT usage_id, origin_kind, origin_id, model"
-				 " FROM turn_origin WHERE recorded_at >= ?"
-			       : "SELECT usage_id, origin_kind, origin_id, NULL"
-				 " FROM turn_origin WHERE recorded_at >= ?",
-			       -1, &stmt, NULL) != SQLITE_OK) {
+	sql = g_strdup_printf("SELECT usage_id, origin_kind, origin_id, %s, %s"
+			      " FROM turn_origin WHERE recorded_at >= ?",
+			      has_column(db, "model") ? "model" : "NULL",
+			      has_column(db, "tags") ? "tags" : "NULL");
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
 		set_sqlite_error(error, db, "preparing a read");
 		sqlite3_close(db);
 		return NULL;
@@ -713,6 +788,8 @@ read_tags(
 		tag->label = clawt_usage_origin_label(
 			kind, (const gchar *)sqlite3_column_text(stmt, 2));
 		tag->model = g_strdup((const gchar *)sqlite3_column_text(stmt, 3));
+		tag->tags = clawt_usage_tag_set_parse(
+			(const gchar *)sqlite3_column_text(stmt, 4));
 		g_hash_table_replace(tags, key, tag);
 	}
 
@@ -738,7 +815,8 @@ static const struct {
 	{ "agent",  "Agent" },
 	{ "model",  "Model" },
 	{ "origin", "Origin" },
-	{ "day",    "Day" }
+	{ "day",    "Day" },
+	{ "tag",    "Tag" }
 };
 
 guint
@@ -794,14 +872,91 @@ group_free(
 	g_free(group);
 }
 
+typedef struct {
+	gchar  *origin;
+	gchar **tags;
+} Rule;
+
+static void
+rule_free(
+	gpointer data
+){
+	Rule *rule = data;
+
+	g_free(rule->origin);
+	g_strfreev(rule->tags);
+	g_free(rule);
+}
+
 struct _ClawtUsageLedger {
 	GObject     parent_instance;
 	gchar      *by;
-	GHashTable *groups;   /* key -> Group* */
+	GHashTable *groups;
+	GHashTable *tag_rows;
+	GPtrArray  *rules;
 	Group       total;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtUsageLedger, clawt_usage_ledger, G_TYPE_OBJECT)
+
+const gchar *
+clawt_usage_ledger_get_by(
+	ClawtUsageLedger *self
+){
+	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), NULL);
+
+	return self->by;
+}
+
+void
+clawt_usage_ledger_add_tag_rule(
+	ClawtUsageLedger   *self,
+	const gchar        *origin,
+	const gchar *const *tags
+){
+	Rule *rule;
+
+	g_return_if_fail(CLAWT_IS_USAGE_LEDGER(self));
+	g_return_if_fail(origin != NULL);
+
+	rule = g_new0(Rule, 1);
+	rule->origin = g_strdup(origin);
+	rule->tags = clawt_usage_tag_set_new(tags);
+	g_ptr_array_add(self->rules, rule);
+}
+
+static const gchar *const *
+rule_tags_for(
+	ClawtUsageLedger *self,
+	const gchar      *origin_label
+){
+	guint i;
+
+	for (i = 0; i < self->rules->len; i++) {
+		Rule *rule = g_ptr_array_index(self->rules, i);
+
+		if (g_pattern_match_simple(rule->origin, origin_label))
+			return (const gchar *const *)rule->tags;
+	}
+
+	return NULL;
+}
+
+static Group *
+group_in(
+	GHashTable  *table,
+	const gchar *key
+){
+	Group *group = g_hash_table_lookup(table, key);
+
+	if (group == NULL) {
+		group = g_new0(Group, 1);
+		group->key = g_strdup(key);
+		g_hash_table_insert(table, group->key, group);
+	}
+
+	return group;
+}
 
 ClawtUsageLedger *
 clawt_usage_ledger_new(
@@ -811,17 +966,10 @@ clawt_usage_ledger_new(
 
 	self = g_object_new(CLAWT_TYPE_USAGE_LEDGER, NULL);
 	self->by = g_strdup(clawt_usage_group_index(by) >= 0 ? by : "agent");
+	if (g_strcmp0(self->by, "tag") == 0)
+		group_in(self->groups, CLAWT_USAGE_UNTAGGED);
 
 	return self;
-}
-
-const gchar *
-clawt_usage_ledger_get_by(
-	ClawtUsageLedger *self
-){
-	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), NULL);
-
-	return self->by;
 }
 
 static void
@@ -849,6 +997,7 @@ clawt_usage_ledger_add_turn(
 	gint64            recorded_at,
 	const gchar      *model,
 	const gchar      *origin_label,
+	const gchar *const *tags,
 	gint64            input_tokens,
 	gint64            output_tokens,
 	gint64            cost_micros
@@ -858,12 +1007,23 @@ clawt_usage_ledger_add_turn(
 
 	g_return_if_fail(CLAWT_IS_USAGE_LEDGER(self));
 
-	if (g_strcmp0(self->by, "model") == 0) {
+	if (!is_set(origin_label))
+		origin_label = clawt_usage_origin_kind_nick(CLAWT_USAGE_ORIGIN_UNKNOWN);
+
+	if (g_strcmp0(self->by, "tag") == 0) {
+		guint i;
+
+		if (tags == NULL || tags[0] == NULL)
+			tags = rule_tags_for(self, origin_label);
+
+		key = clawt_usage_tag_set_label(tags);
+		for (i = 0; tags != NULL && tags[i] != NULL; i++)
+			count_into(group_in(self->tag_rows, tags[i]), input_tokens,
+				   output_tokens, cost_micros);
+	} else if (g_strcmp0(self->by, "model") == 0) {
 		key = g_strdup(is_set(model) ? model : "(unknown)");
 	} else if (g_strcmp0(self->by, "origin") == 0) {
-		key = g_strdup(is_set(origin_label)
-			       ? origin_label
-			       : clawt_usage_origin_kind_nick(CLAWT_USAGE_ORIGIN_UNKNOWN));
+		key = g_strdup(origin_label);
 	} else if (g_strcmp0(self->by, "day") == 0) {
 		g_autoptr(GDateTime) at = g_date_time_new_from_unix_local(recorded_at);
 
@@ -874,12 +1034,7 @@ clawt_usage_ledger_add_turn(
 		key = g_strdup(is_set(agent_id) ? agent_id : "(unknown)");
 	}
 
-	group = g_hash_table_lookup(self->groups, key);
-	if (group == NULL) {
-		group = g_new0(Group, 1);
-		group->key = g_strdup(key);
-		g_hash_table_insert(self->groups, group->key, group);
-	}
+	group = group_in(self->groups, key);
 
 	count_into(group, input_tokens, output_tokens, cost_micros);
 	count_into(&self->total, input_tokens, output_tokens, cost_micros);
@@ -935,6 +1090,8 @@ clawt_usage_ledger_add_agent(
 
 		clawt_usage_ledger_add_turn(self, agent_id, row->recorded_at, model,
 					    tag != NULL ? tag->label : NULL,
+					    tag != NULL ? (const gchar *const *)tag->tags
+							: NULL,
 					    row->input_tokens, row->output_tokens,
 					    row->cost_usd_micros);
 	}
@@ -989,34 +1146,26 @@ add_figures(
 	json_builder_add_int_value(builder, group->cost_micros);
 }
 
-JsonNode *
-clawt_usage_ledger_to_json(
-	ClawtUsageLedger *self
+static void
+add_groups(
+	JsonBuilder  *builder,
+	GHashTable   *table,
+	GCompareFunc  order
 ){
-	g_autoptr(JsonBuilder) builder = json_builder_new();
-	g_autoptr(GPtrArray) order = g_ptr_array_new();
+	g_autoptr(GPtrArray) sorted = g_ptr_array_new();
 	GHashTableIter iter;
 	gpointer value;
 	guint i;
 
-	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), NULL);
-
-	g_hash_table_iter_init(&iter, self->groups);
+	g_hash_table_iter_init(&iter, table);
 	while (g_hash_table_iter_next(&iter, NULL, &value))
-		g_ptr_array_add(order, value);
+		g_ptr_array_add(sorted, value);
 
-	/* a calendar reads oldest first; everything else, most spent first */
-	g_ptr_array_sort(order, g_strcmp0(self->by, "day") == 0 ? group_by_key
-							       : group_by_cost);
+	g_ptr_array_sort(sorted, order);
 
-	json_builder_begin_object(builder);
-	json_builder_set_member_name(builder, "by");
-	json_builder_add_string_value(builder, self->by);
-	json_builder_set_member_name(builder, "groups");
 	json_builder_begin_array(builder);
-
-	for (i = 0; i < order->len; i++) {
-		const Group *group = g_ptr_array_index(order, i);
+	for (i = 0; i < sorted->len; i++) {
+		const Group *group = g_ptr_array_index(sorted, i);
 
 		json_builder_begin_object(builder);
 		json_builder_set_member_name(builder, "key");
@@ -1024,8 +1173,55 @@ clawt_usage_ledger_to_json(
 		add_figures(builder, group);
 		json_builder_end_object(builder);
 	}
-
 	json_builder_end_array(builder);
+}
+
+static gint
+region_order(
+	gconstpointer a,
+	gconstpointer b
+){
+	const Group *x = *(const Group *const *)a;
+	const Group *y = *(const Group *const *)b;
+	gboolean x_untagged = g_strcmp0(x->key, CLAWT_USAGE_UNTAGGED) == 0;
+	gboolean y_untagged = g_strcmp0(y->key, CLAWT_USAGE_UNTAGGED) == 0;
+
+	if (x_untagged != y_untagged)
+		return x_untagged ? 1 : -1;
+	return group_by_cost(a, b);
+}
+
+JsonNode *
+clawt_usage_ledger_to_json(
+	ClawtUsageLedger *self
+){
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	gboolean by_tag;
+	GCompareFunc order;
+
+	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), NULL);
+
+	by_tag = g_strcmp0(self->by, "tag") == 0;
+
+	/* a calendar reads oldest first; everything else, most spent first */
+	if (g_strcmp0(self->by, "day") == 0)
+		order = group_by_key;
+	else if (by_tag)
+		order = region_order;
+	else
+		order = group_by_cost;
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "by");
+	json_builder_add_string_value(builder, self->by);
+	json_builder_set_member_name(builder, "groups");
+	add_groups(builder, self->groups, order);
+
+	if (by_tag) {
+		json_builder_set_member_name(builder, "tags");
+		add_groups(builder, self->tag_rows, group_by_cost);
+	}
+
 	json_builder_set_member_name(builder, "total");
 	json_builder_begin_object(builder);
 	add_figures(builder, &self->total);
@@ -1043,6 +1239,8 @@ clawt_usage_ledger_finalize(
 
 	g_clear_pointer(&self->by, g_free);
 	g_clear_pointer(&self->groups, g_hash_table_unref);
+	g_clear_pointer(&self->tag_rows, g_hash_table_unref);
+	g_clear_pointer(&self->rules, g_ptr_array_unref);
 
 	G_OBJECT_CLASS(clawt_usage_ledger_parent_class)->finalize(object);
 }
@@ -1061,6 +1259,9 @@ clawt_usage_ledger_init(
 	/* the Group owns its key; the table borrows it */
 	self->groups = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 					     group_free);
+	self->tag_rows = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+					       group_free);
+	self->rules = g_ptr_array_new_with_free_func(rule_free);
 }
 
 /* ── The reply, as every client reads it ─────────────────────────── */
@@ -1316,6 +1517,112 @@ clawt_usage_ledger_csv(
 				       clawt_ipc_payload_int(group, "output_tokens", 0),
 				       cost);
 	}
+
+	return g_string_free(out, FALSE);
+}
+
+static void
+table_row(
+	GString     *out,
+	const gchar *key,
+	JsonObject  *group
+){
+	g_autofree gchar *cost = clawt_usage_ledger_cost_label(group);
+
+	g_string_append_printf(out, "%-28s %8" G_GINT64_FORMAT " %9" G_GINT64_FORMAT
+			       " %12" G_GINT64_FORMAT " %12" G_GINT64_FORMAT " %12s\n",
+			       key,
+			       clawt_ipc_payload_int(group, "turns", 0),
+			       clawt_ipc_payload_int(group, "unpriced_turns", 0),
+			       clawt_ipc_payload_int(group, "input_tokens", 0),
+			       clawt_ipc_payload_int(group, "output_tokens", 0),
+			       cost);
+}
+
+static void
+table_heading(
+	GString     *out,
+	const gchar *name
+){
+	g_autofree gchar *heading = g_ascii_strup(name, -1);
+
+	g_string_append_printf(out, "%-28s %8s %9s %12s %12s %12s\n", heading,
+			       "TURNS", "UNPRICED", "IN", "OUT", "COST");
+}
+
+static void
+table_rows(
+	GString     *out,
+	JsonArray   *rows,
+	const gchar *skip
+){
+	guint i;
+
+	for (i = 0; rows != NULL && i < json_array_get_length(rows); i++) {
+		JsonObject *row = json_array_get_object_element(rows, i);
+		const gchar *key = clawt_ipc_payload_string(row, "key");
+
+		if (g_strcmp0(key, skip) != 0)
+			table_row(out, key != NULL ? key : "?", row);
+	}
+}
+
+static void
+tag_table(
+	GString    *out,
+	JsonObject *reply
+){
+	JsonArray *groups = member_array(reply, "groups");
+	guint i;
+
+	table_heading(out, "tag");
+	table_rows(out, member_array(reply, "tags"), NULL);
+	g_string_append(out, "(a turn counts under every tag it has, so these "
+			"rows overlap and do not add up to the total)\n\n");
+
+	table_heading(out, "tags");
+	table_rows(out, groups, CLAWT_USAGE_UNTAGGED);
+	g_string_append_c(out, '\n');
+
+	for (i = 0; groups != NULL && i < json_array_get_length(groups); i++) {
+		JsonObject *group = json_array_get_object_element(groups, i);
+
+		if (g_strcmp0(clawt_ipc_payload_string(group, "key"),
+			      CLAWT_USAGE_UNTAGGED) == 0)
+			table_row(out, CLAWT_USAGE_UNTAGGED, group);
+	}
+}
+
+gchar *
+clawt_usage_ledger_table(
+	JsonObject *reply
+){
+	JsonObject *total = member_object(reply, "total");
+	const gchar *by = clawt_ipc_payload_string(reply, "by");
+	GString *out = g_string_new(NULL);
+	g_autofree gchar *notes = NULL;
+
+	if (clawt_usage_group_index(by) < 0)
+		by = "agent";
+
+	if (clawt_ipc_payload_int(total, "turns", 0) == 0) {
+		table_heading(out, by);
+		g_string_append(out, "(nothing recorded)\n");
+		return g_string_free(out, FALSE);
+	}
+
+	if (g_strcmp0(by, "tag") == 0) {
+		tag_table(out, reply);
+	} else {
+		table_heading(out, by);
+		table_rows(out, member_array(reply, "groups"), NULL);
+	}
+
+	table_row(out, "total", total);
+
+	notes = clawt_usage_ledger_notes(reply);
+	if (notes != NULL)
+		g_string_append_printf(out, "\n%s.\n", notes);
 
 	return g_string_free(out, FALSE);
 }

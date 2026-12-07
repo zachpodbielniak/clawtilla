@@ -61,6 +61,10 @@ clawtilla task comment <task-id> "Leave out internal refactors."
 
 An assigned operator task is sent as `user` with the task contract. A comment on a pending/running task is also sent to the assignee (steered into a running turn or queued, never its own turn); on backlog/blocked/finished tasks it is only kept.
 
+## Tags (`tags`, since 0.84.0)
+
+- `clawtilla_delegate` `tags: "fix,verification"`; `clawtilla task create --tag fix,verification`. Each tag must be in `cost.tags`; an unknown one refuses the task and lists the known ones. A child given none takes its parent's. `clawtilla task show` prints them. Turns are counted by them in `clawtilla cost --by tag`; turns on no tagged task are tagged by `cost.tag_rules` (origin glob → tags) or are `untagged`.
+
 ## Blockers (`after`, since 0.37.0)
 
 - `clawtilla_delegate` `after: "task-a,task-b"`; `clawtilla task create --after A,B`; `clawtilla task link|unlink <task> <blocker>`; agent `clawtilla_task_link` (`task_id`, `after`, `remove`) on a task it delegated that is still `blocked`.

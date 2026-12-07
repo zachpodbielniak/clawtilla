@@ -3314,6 +3314,64 @@ test_selinux_shared_folder_nested_and_random(void)
     g_assert_null(strstr(text, "gamma"));
 }
 
+static void
+test_the_cost_tags(void)
+{
+    static const gchar *const known[] = { "fix", "verification", NULL };
+    static const gchar *const unknown[] = { "fix", "fixes", NULL };
+    g_autoptr(ClawtConfig) defaults = config_from("agents: []\n");
+    g_autoptr(ClawtConfig) ruled = config_from(
+        "cost:\n"
+        "  tags: [fix, review, chat]\n"
+        "  tag_rules:\n"
+        "    - origin: \"trigger:forge-pr-*\"\n"
+        "      tags: [review]\n"
+        "    - origin: operator\n"
+        "      tags: [chat]\n");
+    g_autoptr(ClawtConfig) bad_rule = config_from(
+        "cost:\n"
+        "  tag_rules:\n"
+        "    - origin: \"routine:*\"\n"
+        "      tags: [chores]\n");
+    g_autoptr(ClawtConfig) bad_name = config_from(
+        "cost:\n  tags: [fix, \"a+b\"]\n");
+    g_autoptr(ClawtConfig) reserved = config_from(
+        "cost:\n  tags: [fix, untagged]\n");
+    g_autoptr(GPtrArray) rules = clawt_config_get_cost_tag_rules(ruled);
+    g_autoptr(GError) error = NULL;
+    ClawtCostTagRule *first;
+
+    g_assert_true(clawt_config_check_cost_tags(defaults, known, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_config_check_cost_tags(defaults, NULL, &error));
+
+    g_assert_false(clawt_config_check_cost_tags(defaults, unknown, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpstr(error->message, ==,
+                    "unknown tag 'fixes'; cost.tags has: feature, fix, "
+                    "verification, review, ops, research, chat, routine");
+    g_clear_error(&error);
+
+    g_assert_cmpuint(rules->len, ==, 2);
+    first = g_ptr_array_index(rules, 0);
+    g_assert_cmpstr(first->origin, ==, "trigger:forge-pr-*");
+    g_assert_cmpstr(first->tags[0], ==, "review");
+    g_assert_true(clawt_config_validate(ruled, &error));
+    g_assert_no_error(error);
+
+    g_assert_false(clawt_config_validate(bad_rule, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(error->message, "cost.tag_rules[0]"));
+    g_assert_nonnull(strstr(error->message, "'chores'"));
+    g_clear_error(&error);
+
+    g_assert_false(clawt_config_validate(bad_name, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_clear_error(&error);
+    g_assert_false(clawt_config_validate(reserved, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3492,6 +3550,7 @@ main(int argc, char *argv[])
                     test_the_grok_windows_round_trip);
     g_test_add_func("/config/notice-retention-round-trip",
                     test_the_notice_retention_round_trips);
+    g_test_add_func("/config/cost-tags", test_the_cost_tags);
 
     return g_test_run();
 }

@@ -1232,6 +1232,55 @@ gboolean clawt_config_remove_team(ClawtConfig *self, const gchar *team_id);
 GPtrArray *clawt_config_get_rooms(ClawtConfig *self);
 
 /**
+ * ClawtCostTagRule:
+ * @origin: a glob on a turn's origin label, as "routine:*"
+ * @tags: (array zero-terminated=1) (nullable): the tags a matching turn
+ *   gets
+ *
+ * One entry from the config's `cost.tag_rules:` list.
+ *
+ * Since: 0.84.0
+ */
+typedef struct {
+    gchar *origin;
+    GStrv  tags;
+} ClawtCostTagRule;
+
+void clawt_cost_tag_rule_free(ClawtCostTagRule *self);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtCostTagRule, clawt_cost_tag_rule_free)
+
+/**
+ * clawt_config_get_cost_tag_rules:
+ * @self: a #ClawtConfig
+ *
+ * The `cost.tag_rules`, in the order written: the first a turn's origin
+ * matches is the one that tags it.
+ *
+ * Returns: (transfer full) (element-type ClawtCostTagRule): the rules
+ * Since: 0.84.0
+ */
+GPtrArray *clawt_config_get_cost_tag_rules(ClawtConfig *self);
+
+/**
+ * clawt_config_check_cost_tags:
+ * @self: a #ClawtConfig
+ * @tags: (nullable) (array zero-terminated=1): tag names
+ * @error: (out) (optional): names the first unknown tag and lists the
+ *   known ones
+ *
+ * Whether every name in @tags is in `cost.tags`.  A tag outside the
+ * vocabulary would be a region nobody asked for, splitting one kind of
+ * work over two spellings.
+ *
+ * Returns: %TRUE when all are known, or @tags is empty
+ * Since: 0.84.0
+ */
+gboolean clawt_config_check_cost_tags(ClawtConfig        *self,
+                                      const gchar *const *tags,
+                                      GError            **error);
+
+/**
  * clawt_agent_config_get_id:
  * @self: a #ClawtAgentConfig
  *

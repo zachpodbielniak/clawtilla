@@ -1020,6 +1020,33 @@ const gchar *clawt_task_get_pinned_base(ClawtTask *self);
 void clawt_task_set_pinned_base(ClawtTask *self, const gchar *base);
 
 /**
+ * clawt_task_get_tags:
+ * @self: a #ClawtTask
+ *
+ * What kind of work the task is, from `cost.tags`: `clawtilla cost
+ * --by tag` charges each of its turns to every one of them.  A task
+ * made with none takes its parent's (clawt_task_manager_create()).
+ *
+ * Returns: (transfer none) (nullable) (array zero-terminated=1): the
+ *   tags, sorted, or %NULL for none
+ * Since: 0.84.0
+ */
+const gchar *const *clawt_task_get_tags(ClawtTask *self);
+
+/**
+ * clawt_task_set_tags:
+ * @self: a #ClawtTask
+ * @tags: (nullable) (array zero-terminated=1): the tags; copied,
+ *   sorted, with repeats and empty names dropped
+ *
+ * Not checked against `cost.tags`: clawt_config_check_cost_tags() is,
+ * where a person or an agent names them.
+ *
+ * Since: 0.84.0
+ */
+void clawt_task_set_tags(ClawtTask *self, const gchar *const *tags);
+
+/**
  * clawt_task_get_rank_sent:
  * @self: a #ClawtTask
  *

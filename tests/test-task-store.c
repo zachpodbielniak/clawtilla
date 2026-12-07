@@ -102,6 +102,11 @@ full_task(void)
 	clawt_task_set_title(task, "Export bug");
 	clawt_task_set_reviewer(task, "chief");
 	clawt_task_set_review_round(task, 2);
+	{
+		static const gchar *const tags[] = { "verification", "fix", NULL };
+
+		clawt_task_set_tags(task, tags);
+	}
 	clawt_task_set_result_inferred(task, TRUE);
 	clawt_task_hold_completion(task);
 	clawt_task_transfer_owner(task, "builder");
@@ -160,6 +165,9 @@ test_json_round_trip_keeps_every_field(void)
 	g_assert_cmpstr(clawt_task_get_title(back), ==, "Export bug");
 	g_assert_cmpstr(clawt_task_get_reviewer(back), ==, "chief");
 	g_assert_cmpuint(clawt_task_get_review_round(back), ==, 2);
+	g_assert_cmpstr(clawt_task_get_tags(back)[0], ==, "fix");
+	g_assert_cmpstr(clawt_task_get_tags(back)[1], ==, "verification");
+	g_assert_null(clawt_task_get_tags(back)[2]);
 	g_assert_cmpstr(clawt_task_get_session_key(back), ==,
 	                clawt_task_get_session_key(task));
 	g_assert_true(clawt_task_get_consult(back));

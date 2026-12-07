@@ -503,13 +503,14 @@ clawt_task_manager_create(ClawtTaskManager  *self,
                           GError           **error)
 {
     ClawtTask *task;
+    ClawtTask *parent = NULL;
     gint depth = 0;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
     g_return_val_if_fail(prompt != NULL, NULL);
 
     if (parent_id != NULL) {
-        ClawtTask *parent = clawt_task_manager_get(self, parent_id);
+        parent = clawt_task_manager_get(self, parent_id);
 
         if (parent != NULL)
             depth = clawt_task_get_depth(parent) + 1;
@@ -531,6 +532,9 @@ clawt_task_manager_create(ClawtTaskManager  *self,
     task = clawt_task_new(origin_agent, assignee, prompt);
     clawt_task_set_depth(task, depth);
     clawt_task_set_parent_id(task, parent_id);
+
+    if (parent != NULL)
+        clawt_task_set_tags(task, clawt_task_get_tags(parent));
 
     /*
      * No assignee is the operator's backlog: a task somebody wrote down
