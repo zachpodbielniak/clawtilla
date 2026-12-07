@@ -438,19 +438,41 @@ fixture_teardown(Fixture *fixture, gconstpointer data)
     g_free(fixture->dir);
 }
 
-/* Drains until the mirror has nothing in flight and nothing due. */
+static gboolean
+on_drain_deadline(gpointer data)
+{
+    gboolean *expired = data;
+
+    *expired = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Drains until the mirror has nothing in flight and nothing due.
+ *
+ * Whatever is ready runs first, then the loop blocks for the next event
+ * while a job is in flight: a job that ends kicks the mirror for the next
+ * row, so idle with nothing in flight is only true once that kick has run.
+ * The deadline fails a mirror that never settles; it is not a wait.
+ */
 static void
 drain(Fixture *fixture)
 {
-    guint spins = 0;
+    g_autoptr(GSource) deadline = g_timeout_source_new_seconds(30);
+    gboolean expired = FALSE;
 
     clawt_venture_mirror_kick(fixture->mirror);
+    g_source_set_callback(deadline, on_drain_deadline, &expired, NULL);
+    g_source_attach(deadline, NULL);
 
-    do {
+    for (;;) {
         while (g_main_context_iteration(NULL, FALSE))
             ;
-        spins++;
-    } while (clawt_venture_mirror_is_busy(fixture->mirror) && spins < 10000);
+        if (!clawt_venture_mirror_is_busy(fixture->mirror) || expired)
+            break;
+        g_main_context_iteration(NULL, TRUE);
+    }
+    g_source_destroy(deadline);
 
     g_assert_false(clawt_venture_mirror_is_busy(fixture->mirror));
 }
