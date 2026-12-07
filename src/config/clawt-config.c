@@ -66,6 +66,14 @@ struct _ClawtConfigSave {
     gboolean      applied;   /* main thread: the result taken in */
     GError       *error;
     GPtrArray    *waiters;   /* SaveWaiter *, main thread */
+
+    /*
+     * Who made the save (clawt_change_actor_get()), taken when it was
+     * asked for: the observer runs when the save lands, after the request
+     * that made it has popped its actor, and must still name it.
+     */
+    gchar        *actor;
+    gchar        *via;
 };
 
 typedef struct {
@@ -4915,6 +4923,8 @@ clawt_config_save_unref(ClawtConfigSave *save)
     g_free(save->path);
     g_free(save->text);
     g_free(save->hash);
+    g_free(save->actor);
+    g_free(save->via);
     g_clear_error(&save->error);
     g_ptr_array_unref(save->waiters);
     g_free(save);
@@ -5007,8 +5017,18 @@ clawt_config_save_apply(ClawtConfigSave *save)
         g_free(save->config->file_hash);
         save->config->file_hash = g_strdup(save->hash);
 
-        if (save_observer != NULL)
+        /*
+         * Told as the request that made it: the change notes and the
+         * revision history credit the save's own author, not whoever is
+         * acting when it happens to land.
+         */
+        if (save_observer != NULL) {
+            if (save->actor != NULL)
+                clawt_change_actor_push(save->actor, save->via);
             save_observer(save->config, save->text, save_observer_data);
+            if (save->actor != NULL)
+                clawt_change_actor_pop();
+        }
     } else {
         g_message("config: not saved: %s", save->error->message);
     }
@@ -5034,6 +5054,8 @@ save_queue(ClawtConfig *self, gchar *text)
     save->text = text;
     save->hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text, -1);
     save->waiters = g_ptr_array_new_with_free_func(g_free);
+    save->actor = g_strdup(clawt_change_actor_get());
+    save->via = g_strdup(clawt_change_actor_get_via());
 
     if (self->capture != NULL)
         g_ptr_array_add(self->capture, clawt_config_save_ref(save));
