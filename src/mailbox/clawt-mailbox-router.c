@@ -2907,6 +2907,8 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
      * precisely what a notice's turn is for.
      */
     clawt_agent_deliver_item(agent, item, replies);
+    clawt_agent_set_turn_scope_task(agent,
+        task_cgroup != NULL ? task_id : NULL);
 
     /*
      * Asked to steer: no turn takes this description until the agent
@@ -3146,6 +3148,8 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	}
 
 	clawt_agent_deliver_merged(agent, delivered, parts, replies, peers);
+	clawt_agent_set_turn_scope_task(agent,
+		task_cgroup != NULL ? own_task : NULL);
 	clawt_agent_set_activity(agent, TRUE, from);
 
 	for (i = 0; i < parts->len; i++) {

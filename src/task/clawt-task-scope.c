@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <glib/gstdio.h>
@@ -140,6 +141,17 @@ remove_tree(const gchar *dir)
     return g_rmdir(dir) == 0 || errno == ENOENT;
 }
 
+static gboolean
+end_scope(const gchar *dir)
+{
+    if (setxattr(dir, LC_TASK_CGROUP_ENDED_XATTR, "1", 1, 0) != 0 &&
+        errno != ENOENT)
+        g_warning("task scope: cannot mark %s ended: %s", dir,
+                  g_strerror(errno));
+
+    return write_one(dir, "cgroup.kill", "1");
+}
+
 static void
 end_now(GPtrArray *dirs, gint64 wait_us)
 {
@@ -147,7 +159,7 @@ end_now(GPtrArray *dirs, gint64 wait_us)
     guint i;
 
     for (i = 0; i < dirs->len; i++)
-        write_one(g_ptr_array_index(dirs, i), "cgroup.kill", "1");
+        end_scope(g_ptr_array_index(dirs, i));
 
     for (i = 0; i < dirs->len; i++) {
         const gchar *dir = g_ptr_array_index(dirs, i);
@@ -238,7 +250,7 @@ begin_ending(ClawtTaskScopes *self, const gchar *dir)
     if (g_hash_table_contains(self->ending, dir))
         return;
 
-    if (!write_one(dir, "cgroup.kill", "1") && errno != ENOENT)
+    if (!end_scope(dir) && errno != ENOENT)
         g_warning("task scope: cannot end %s: %s", dir, g_strerror(errno));
 
     ending = g_new0(Ending, 1);

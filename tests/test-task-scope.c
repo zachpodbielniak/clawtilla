@@ -23,6 +23,7 @@
 
 #define FAKE_CLAUDE                                                            \
 	"#!/bin/sh\n"                                                          \
+	"echo ran >> \"$0.ran\"\n"                                             \
 	"cat > /dev/null\n"                                                    \
 	"sleep 1000 >/dev/null 2>&1 &\n"                                       \
 	"said=\"task=${CLAWTILLA_TASK_ID-unset} sleep=$!\"\n"                  \
@@ -246,49 +247,69 @@ give_task(Fixture *fixture, const gchar *prompt)
 	return g_strdup(json_object_get_string_member(task, "id"));
 }
 
+typedef struct {
+	gboolean           done;
+	LcOutboundMessage *out;
+	GError            *error;
+} Outcome;
+
 static void
 on_turn_done(GObject *source, GAsyncResult *result, gpointer data)
 {
-	LcOutboundMessage **out = data;
-	g_autoptr(GError) error = NULL;
+	Outcome *outcome = data;
 
-	*out = lc_session_process_message_finish(LC_SESSION(source), result,
-		&error);
-	g_assert_no_error(error);
+	outcome->out = lc_session_process_message_finish(LC_SESSION(source),
+		result, &outcome->error);
+	outcome->done = TRUE;
 }
 
-static void
-take_turn(Fixture *fixture, Turn *turn, gboolean leave_typing)
+static LcInboundMessage *
+next_inbound(Fixture *fixture)
 {
-	g_autoptr(LcInboundMessage) msg = NULL;
-	LcOutboundMessage *out = NULL;
-	LcOutboundMessage *reply;
-	LcSession *session;
-	const gchar *pid_text;
 	gint64 until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	LcInboundMessage *msg;
 
 	while (g_queue_is_empty(&fixture->inbound) &&
 	       g_get_monotonic_time() < until)
 		pump(fixture, 1);
 	msg = g_queue_pop_head(&fixture->inbound);
 	g_assert_nonnull(msg);
+	return msg;
+}
+
+static void
+process(Fixture *fixture, LcInboundMessage *msg, Outcome *outcome)
+{
+	LcSession *session = lc_session_manager_get_or_create(fixture->sessions,
+		"clawtilla:chief");
+	gint64 until = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+
+	lc_session_process_message_async(session, msg, NULL, on_turn_done,
+		outcome);
+	while (!outcome->done && g_get_monotonic_time() < until)
+		pump(fixture, 1);
+	g_assert_true(outcome->done);
+}
+
+static void
+run_turn(Fixture *fixture, LcInboundMessage *msg, Turn *turn,
+	 gboolean leave_typing)
+{
+	Outcome outcome = { 0 };
+	LcOutboundMessage *reply;
+	const gchar *pid_text;
 
 	turn->task_id = g_strdup(lc_inbound_message_get_task_id(msg));
 	turn->task_cgroup = g_strdup(lc_inbound_message_get_task_cgroup(msg));
 	turn->room = g_strdup(lc_inbound_message_get_room_id(msg));
 
 	lc_channel_set_typing(LC_CHANNEL(fixture->channel), turn->room, TRUE);
-	session = lc_session_manager_get_or_create(fixture->sessions,
-		"clawtilla:chief");
-	lc_session_process_message_async(session, msg, NULL, on_turn_done,
-		&out);
-	until = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
-	while (out == NULL && g_get_monotonic_time() < until)
-		pump(fixture, 1);
-	g_assert_nonnull(out);
+	process(fixture, msg, &outcome);
+	g_assert_no_error(outcome.error);
+	g_assert_nonnull(outcome.out);
+	turn->said = g_strdup(lc_outbound_message_get_body(outcome.out));
+	lc_outbound_message_free(outcome.out);
 
-	turn->said = g_strdup(lc_outbound_message_get_body(out));
-	lc_outbound_message_free(out);
 	pid_text = strstr(turn->said, "sleep=");
 	g_assert_nonnull(pid_text);
 	turn->sleep_pid = (GPid)g_ascii_strtoll(pid_text + 6, NULL, 10);
@@ -304,6 +325,14 @@ take_turn(Fixture *fixture, Turn *turn, gboolean leave_typing)
 		lc_channel_set_typing(LC_CHANNEL(fixture->channel), turn->room,
 			FALSE);
 	pump(fixture, 50);
+}
+
+static void
+take_turn(Fixture *fixture, Turn *turn, gboolean leave_typing)
+{
+	g_autoptr(LcInboundMessage) msg = next_inbound(fixture);
+
+	run_turn(fixture, msg, turn, leave_typing);
 }
 
 static void
@@ -510,6 +539,325 @@ test_one_task_ending_spares_another(Fixture *fixture, gconstpointer data)
 	turn_clear(&running);
 }
 
+static ClawtAgent *
+chief(Fixture *fixture)
+{
+	return clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+		"chief");
+}
+
+static guint
+cli_runs(Fixture *fixture)
+{
+	g_autofree gchar *path = g_build_filename(fixture->dir, "claude.ran",
+		NULL);
+	g_autofree gchar *text = NULL;
+	guint runs = 0;
+	const gchar *p;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	for (p = text; *p != '\0'; p++)
+		if (*p == '\n')
+			runs++;
+	return runs;
+}
+
+static void
+send_about(Fixture *fixture, const gchar *target, const gchar *from,
+	   const gchar *task_id, const gchar *body)
+{
+	g_autoptr(GError) error = NULL;
+	ClawtMessage *message = clawt_message_new(target, from, body);
+
+	clawt_message_set_task_id(message, task_id);
+	if (g_strcmp0(from, CLAWT_SYSTEM_SENDER) == 0)
+		clawt_message_set_invites_reply(message, FALSE);
+	g_assert_cmpint(clawt_mailbox_router_send(fixture->daemon->router,
+		message, &error), >, 0);
+	g_assert_no_error(error);
+	clawt_message_free(message);
+	pump(fixture, 50);
+}
+
+static void
+test_a_queued_turn_of_a_cancelled_task_does_not_run(Fixture *fixture,
+	gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	g_autoptr(LcInboundMessage) queued = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Outcome outcome = { 0 };
+	Turn first = { 0 };
+	Turn after = { 0 };
+	g_autoptr(JsonNode) sent = NULL;
+	guint runs;
+
+	(void)data;
+
+	task_id = give_task(fixture, "start something");
+	take_turn(fixture, &first, FALSE);
+	if (!scopes_here(fixture, &first)) {
+		stop_sleep(first.sleep_pid);
+		turn_clear(&first);
+		return;
+	}
+
+	send_about(fixture, "chief", "user", task_id, "and then this");
+	queued = next_inbound(fixture);
+	g_assert_cmpstr(lc_inbound_message_get_task_cgroup(queued), ==,
+		first.task_cgroup);
+	runs = cli_runs(fixture);
+
+	g_assert_cmpuint(clawt_task_manager_cancel(tasks, task_id,
+		"not wanted", "user"), >, 0);
+	g_assert_true(g_file_test(first.task_cgroup, G_FILE_TEST_IS_DIR));
+
+	lc_channel_set_typing(LC_CHANNEL(fixture->channel),
+		lc_inbound_message_get_room_id(queued), TRUE);
+	process(fixture, queued, &outcome);
+	lc_channel_set_typing(LC_CHANNEL(fixture->channel),
+		lc_inbound_message_get_room_id(queued), FALSE);
+
+	g_assert_error(outcome.error, LC_ERROR, LC_ERROR_TASK_ENDED);
+	g_assert_null(outcome.out);
+	g_assert_null(lc_app_error_to_user_message(outcome.error));
+	g_assert_cmpuint(cli_runs(fixture), ==, runs);
+	g_assert_true(ends_within(fixture, first.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(removed_within(fixture, first.task_cgroup,
+		GONE_WITHIN_MS));
+
+	sent = ask(fixture, "msg.send",
+		"{\"target\":\"chief\",\"body\":\"and how are you\"}");
+	take_turn(fixture, &after, FALSE);
+	g_assert_null(after.task_cgroup);
+	g_assert_true(g_str_has_prefix(after.said, "task=unset "));
+
+	g_clear_error(&outcome.error);
+	stop_sleep(after.sleep_pid);
+	turn_clear(&first);
+	turn_clear(&after);
+}
+
+static void
+test_a_queued_turn_keeps_its_task_scope(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *want = NULL;
+	g_autoptr(LcInboundMessage) waiting = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn running = { 0 };
+	Turn queued = { 0 };
+
+	(void)data;
+
+	task_id = give_task(fixture, "two turns of work");
+	take_turn(fixture, &running, TRUE);
+	if (!scopes_here(fixture, &running)) {
+		turn_end(fixture, &running);
+		stop_sleep(running.sleep_pid);
+		turn_clear(&running);
+		return;
+	}
+	send_about(fixture, "chief", "user", task_id, "one more thing");
+	waiting = next_inbound(fixture);
+	g_assert_false(lc_inbound_message_get_steer(waiting));
+
+	g_assert_true(clawt_task_manager_complete(tasks, task_id, "done"));
+	turn_end(fixture, &running);
+	pump(fixture, 500);
+	g_assert_true(g_file_test(running.task_cgroup, G_FILE_TEST_IS_DIR));
+	g_assert_false(process_ended(running.sleep_pid));
+	g_assert_true(clawt_agent_has_turn_for_task(chief(fixture), task_id));
+
+	run_turn(fixture, waiting, &queued, TRUE);
+	g_assert_cmpstr(queued.task_id, ==, task_id);
+	g_assert_cmpstr(queued.task_cgroup, ==, running.task_cgroup);
+	want = g_strdup_printf("task=%s ", task_id);
+	g_assert_true(g_str_has_prefix(queued.said, want));
+	pump(fixture, 500);
+	g_assert_false(process_ended(queued.sleep_pid));
+	g_assert_true(g_file_test(queued.task_cgroup, G_FILE_TEST_IS_DIR));
+
+	turn_end(fixture, &queued);
+	g_assert_true(ends_within(fixture, queued.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(removed_within(fixture, queued.task_cgroup,
+		GONE_WITHIN_MS));
+
+	turn_clear(&running);
+	turn_clear(&queued);
+}
+
+static void
+test_an_answer_sent_in_a_scope_keeps_it(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	g_autoptr(LcInboundMessage) answer = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	ClawtMessage *message;
+	Turn running = { 0 };
+	Turn after = { 0 };
+
+	(void)data;
+
+	task_id = give_task(fixture, "ask somebody");
+	take_turn(fixture, &running, TRUE);
+	if (!scopes_here(fixture, &running)) {
+		turn_end(fixture, &running);
+		stop_sleep(running.sleep_pid);
+		turn_clear(&running);
+		return;
+	}
+	turn_end(fixture, &running);
+
+	message = clawt_message_new(running.room, CLAWT_SYSTEM_SENDER,
+		"the answer to a question asked outside the task");
+	clawt_message_set_task_id(message, task_id);
+	clawt_message_set_invites_reply(message, FALSE);
+	clawt_message_set_reply_to(message, "item-asked");
+	clawt_message_set_request_context(message, running.room, "user", NULL);
+	g_assert_cmpint(clawt_mailbox_router_send(fixture->daemon->router,
+		message, &error), >, 0);
+	g_assert_no_error(error);
+	clawt_message_free(message);
+
+	answer = next_inbound(fixture);
+	g_assert_cmpstr(lc_inbound_message_get_task_cgroup(answer), ==,
+		running.task_cgroup);
+
+	g_assert_true(clawt_task_manager_complete(tasks, task_id, "done"));
+	pump(fixture, 500);
+	g_assert_true(g_file_test(running.task_cgroup, G_FILE_TEST_IS_DIR));
+	g_assert_false(process_ended(running.sleep_pid));
+	g_assert_true(clawt_agent_has_turn_for_task(chief(fixture), task_id));
+
+	run_turn(fixture, answer, &after, FALSE);
+	g_assert_cmpstr(after.task_cgroup, ==, running.task_cgroup);
+	g_assert_true(ends_within(fixture, after.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+
+	turn_clear(&running);
+	turn_clear(&after);
+}
+
+static void
+test_merged_results_of_one_task_keep_its_scope(Fixture *fixture,
+	gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	g_autoptr(LcInboundMessage) merged = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn running = { 0 };
+	Turn after = { 0 };
+
+	(void)data;
+
+	task_id = give_task(fixture, "wait for two results");
+	take_turn(fixture, &running, TRUE);
+	if (!scopes_here(fixture, &running)) {
+		turn_end(fixture, &running);
+		stop_sleep(running.sleep_pid);
+		turn_clear(&running);
+		return;
+	}
+	send_about(fixture, running.room, CLAWT_SYSTEM_SENDER, task_id,
+		"the first result");
+	send_about(fixture, running.room, CLAWT_SYSTEM_SENDER, task_id,
+		"the second result");
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+
+	turn_end(fixture, &running);
+	merged = next_inbound(fixture);
+	pump(fixture, 200);
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+	g_assert_nonnull(strstr(lc_inbound_message_get_body(merged),
+		"the first result"));
+	g_assert_nonnull(strstr(lc_inbound_message_get_body(merged),
+		"the second result"));
+	g_assert_cmpstr(lc_inbound_message_get_task_id(merged), ==, task_id);
+	g_assert_cmpstr(lc_inbound_message_get_task_cgroup(merged), ==,
+		running.task_cgroup);
+
+	g_assert_true(clawt_task_manager_complete(tasks, task_id, "done"));
+	pump(fixture, 500);
+	g_assert_true(g_file_test(running.task_cgroup, G_FILE_TEST_IS_DIR));
+	g_assert_false(process_ended(running.sleep_pid));
+	g_assert_true(clawt_agent_has_turn_for_task(chief(fixture), task_id));
+
+	run_turn(fixture, merged, &after, FALSE);
+	g_assert_cmpstr(after.task_cgroup, ==, running.task_cgroup);
+	g_assert_true(ends_within(fixture, after.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+
+	turn_clear(&running);
+	turn_clear(&after);
+}
+
+static void
+test_merged_results_of_two_tasks_have_no_scope(Fixture *fixture,
+	gconstpointer data)
+{
+	g_autofree gchar *first_id = NULL;
+	g_autofree gchar *second_id = NULL;
+	g_autoptr(LcInboundMessage) merged = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn first = { 0 };
+	Turn running = { 0 };
+	Turn after = { 0 };
+
+	(void)data;
+
+	first_id = give_task(fixture, "the first");
+	second_id = give_task(fixture, "the second");
+	take_turn(fixture, &first, FALSE);
+	take_turn(fixture, &running, TRUE);
+	if (!scopes_here(fixture, &running)) {
+		turn_end(fixture, &running);
+		stop_sleep(first.sleep_pid);
+		stop_sleep(running.sleep_pid);
+		turn_clear(&first);
+		turn_clear(&running);
+		return;
+	}
+	g_assert_cmpstr(first.task_id, ==, first_id);
+	g_assert_cmpstr(running.task_id, ==, second_id);
+
+	send_about(fixture, running.room, CLAWT_SYSTEM_SENDER, first_id,
+		"a result of the first");
+	send_about(fixture, running.room, CLAWT_SYSTEM_SENDER, second_id,
+		"a result of the second");
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+
+	turn_end(fixture, &running);
+	merged = next_inbound(fixture);
+	g_assert_nonnull(strstr(lc_inbound_message_get_body(merged),
+		"a result of the first"));
+	g_assert_nonnull(strstr(lc_inbound_message_get_body(merged),
+		"a result of the second"));
+	g_assert_null(lc_inbound_message_get_task_id(merged));
+	g_assert_null(lc_inbound_message_get_task_cgroup(merged));
+	g_assert_false(clawt_agent_has_turn_for_task(chief(fixture), first_id));
+	g_assert_false(clawt_agent_has_turn_for_task(chief(fixture),
+		second_id));
+
+	g_assert_true(clawt_task_manager_complete(tasks, first_id, "done"));
+	g_assert_true(ends_within(fixture, first.sleep_pid, GONE_WITHIN_MS));
+
+	run_turn(fixture, merged, &after, FALSE);
+	g_assert_null(after.task_cgroup);
+	g_assert_true(g_str_has_prefix(after.said, "task=unset "));
+
+	g_assert_true(clawt_task_manager_complete(tasks, second_id, "done"));
+	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+
+	stop_sleep(after.sleep_pid);
+	turn_clear(&first);
+	turn_clear(&running);
+	turn_clear(&after);
+}
+
 static void
 test_scopes_refuse_a_foreign_id(void)
 {
@@ -707,6 +1055,22 @@ main(int argc, char *argv[])
 	g_test_add("/task-scope/one-task-ending-spares-another", Fixture,
 		NULL, fixture_setup, test_one_task_ending_spares_another,
 		fixture_teardown);
+	g_test_add("/task-scope/a-queued-turn-of-a-cancelled-task-does-not-run",
+		Fixture, NULL, fixture_setup,
+		test_a_queued_turn_of_a_cancelled_task_does_not_run,
+		fixture_teardown);
+	g_test_add("/task-scope/a-queued-turn-keeps-its-task-scope", Fixture,
+		NULL, fixture_setup, test_a_queued_turn_keeps_its_task_scope,
+		fixture_teardown);
+	g_test_add("/task-scope/an-answer-sent-in-a-scope-keeps-it", Fixture,
+		NULL, fixture_setup, test_an_answer_sent_in_a_scope_keeps_it,
+		fixture_teardown);
+	g_test_add("/task-scope/merged-results-of-one-task-keep-its-scope",
+		Fixture, NULL, fixture_setup,
+		test_merged_results_of_one_task_keep_its_scope, fixture_teardown);
+	g_test_add("/task-scope/merged-results-of-two-tasks-have-no-scope",
+		Fixture, NULL, fixture_setup,
+		test_merged_results_of_two_tasks_have_no_scope, fixture_teardown);
 	g_test_add_func("/task-scope/scopes-refuse-a-foreign-id",
 		test_scopes_refuse_a_foreign_id);
 	g_test_add_func("/task-scope/a-left-scope-is-ended-beside-a-new-one",
