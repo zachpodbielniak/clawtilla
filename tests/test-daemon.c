@@ -15619,6 +15619,111 @@ test_a_waiting_tool_is_served_over_the_link(void)
 }
 
 /*
+ * VENTURE #247: the revision history is kept and read on its own thread.
+ * With every revisions job taking 400 ms, a config save is answered
+ * without waiting for its revision, and revision.list after it -- over
+ * the socket, with a 50 ms timer running -- is answered once the record
+ * ahead of it has run, and lists it.
+ */
+static void
+test_the_history_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    SaveProbe probe = { 0 };
+    SaveProbe listed = { 0 };
+    JsonArray *revisions;
+    JsonObject *newest;
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    g_assert_nonnull(fixture.daemon->revisions);
+
+    /* The baseline recorded at start, then every job slowed. */
+    clawt_revisions_flush(fixture.daemon->revisions);
+    clawt_revisions_set_delay_for_testing(fixture.daemon->revisions, 400);
+
+    started = g_get_monotonic_time();
+    set_over_socket(&fixture, "kept behind the loop", &probe, &ticks);
+    g_assert_no_error(probe.error);
+    g_test_message("save answered after %" G_GINT64_FORMAT " ms",
+                   (g_get_monotonic_time() - started) / 1000);
+    g_assert_cmpint(g_get_monotonic_time() - started, <,
+                    350 * G_TIME_SPAN_MILLISECOND);
+    json_node_unref(probe.reply);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+    ticks = 0;
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    started = g_get_monotonic_time();
+    clawt_client_request_async(client, "revision.list",
+        clawt_ipc_payload_new("kind", "config", NULL), NULL, on_save_probe,
+        &listed);
+
+    while (!listed.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+
+    g_assert_no_error(listed.error);
+    g_test_message("list answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+    g_assert_cmpuint(ticks, >=, 5);
+
+    /* The save's own revision is the newest, credited to its author. */
+    revisions = json_object_get_array_member(
+        json_node_get_object(listed.reply), "revisions");
+    g_assert_cmpuint(json_array_get_length(revisions), >=, 2);
+    newest = json_array_get_object_element(revisions, 0);
+    g_assert_cmpstr(json_object_get_string_member(newest, "author"), ==,
+                    "user");
+
+    /*
+     * The oldest kept version against the file as it is now: the path is
+     * found on the main thread, the file read on the store's -- two hops
+     * -- and the diff shows the value the save wrote.
+     */
+    {
+        SaveProbe diffed = { 0 };
+        g_autofree gchar *from = g_strdup_printf("%" G_GINT64_FORMAT,
+            json_object_get_int_member(json_array_get_object_element(
+                revisions, json_array_get_length(revisions) - 1), "id"));
+        const gchar *diff;
+
+        clawt_client_request_async(client, "revision.diff",
+            clawt_ipc_payload_new("from", from, NULL), NULL, on_save_probe,
+            &diffed);
+
+        while (!diffed.done)
+            g_main_context_iteration(fixture.context, TRUE);
+
+        g_assert_no_error(diffed.error);
+        diff = json_object_get_string_member(
+            json_node_get_object(diffed.reply), "diff");
+        g_assert_nonnull(strstr(diff, "config (now)"));
+        g_assert_nonnull(strstr(diff, "+"));
+        g_assert_nonnull(strstr(diff, "kept behind the loop"));
+        json_node_unref(diffed.reply);
+    }
+
+    json_node_unref(listed.reply);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #244: agent.reset moves the sessions aside and clears their
  * rows on a worker thread.  With that taking 400 ms, a reset over the
  * socket is answered after it, with the aside directory named, while a
@@ -15902,6 +16007,8 @@ main(int argc, char *argv[])
                     test_a_set_over_a_hand_edit_is_refused);
     g_test_add_func("/daemon/a-save-does-not-hold-the-loop",
                     test_a_save_does_not_hold_the_loop);
+    g_test_add_func("/daemon/the-history-does-not-hold-the-loop",
+                    test_the_history_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",
                     test_a_link_tool_call_waits_for_its_save);
     g_test_add_func("/daemon/a-waiting-tool-is-served-over-the-link",

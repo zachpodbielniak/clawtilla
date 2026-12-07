@@ -208,4 +208,105 @@ JsonNode *clawt_revisions_last_test_run(ClawtRevisions *self,
                                         const gchar    *skill,
                                         const gchar    *test);
 
+/**
+ * ClawtRevisionsJobFunc:
+ * @self: the #ClawtRevisions
+ * @data: the data given to clawt_revisions_run_async()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Work run on the store's own thread, after every job queued before it.
+ * It reads through the synchronous forms (clawt_revisions_list(),
+ * clawt_revisions_get()), which may be called from here.
+ *
+ * Returns: (transfer full) (nullable): the answer, or %NULL with @error
+ *   set
+ */
+typedef JsonNode *(*ClawtRevisionsJobFunc)(ClawtRevisions  *self,
+                                           gpointer         data,
+                                           GError         **error);
+
+/**
+ * clawt_revisions_record_later:
+ * @self: a #ClawtRevisions
+ * @kind: `config`, `persona` or `skill`
+ * @subject: what it is a version of
+ * @text: (nullable): the whole text, or %NULL to read @path
+ * @path: (nullable): a file to read on the store's thread when @text is
+ *   %NULL; a file that cannot be read is no revision
+ * @author: (nullable): who saved it
+ * @note: (nullable): why
+ *
+ * clawt_revisions_record() on the store's own thread, in the order asked
+ * for, so the caller never waits on the database (since 0.83.8).  A
+ * failure is logged there.
+ */
+void clawt_revisions_record_later(ClawtRevisions *self,
+                                  const gchar    *kind,
+                                  const gchar    *subject,
+                                  const gchar    *text,
+                                  const gchar    *path,
+                                  const gchar    *author,
+                                  const gchar    *note);
+
+/**
+ * clawt_revisions_prune_later:
+ * @self: a #ClawtRevisions
+ * @keep: how many versions of each subject to keep
+ *
+ * clawt_revisions_prune() on the store's own thread (since 0.83.8).
+ */
+void clawt_revisions_prune_later(ClawtRevisions *self, guint keep);
+
+/**
+ * clawt_revisions_run_async:
+ * @self: a #ClawtRevisions
+ * @func: (scope async): the work
+ * @data: (closure func): data for @func
+ * @destroy: (nullable) (destroy data): frees @data after
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called on the caller's thread-default context
+ * @user_data: (closure callback): data for @callback
+ *
+ * Runs @func on the store's own thread after everything queued before it
+ * -- so a read asked for after a record sees that record (since 0.83.8).
+ */
+void clawt_revisions_run_async(ClawtRevisions        *self,
+                               ClawtRevisionsJobFunc  func,
+                               gpointer               data,
+                               GDestroyNotify         destroy,
+                               GCancellable          *cancellable,
+                               GAsyncReadyCallback    callback,
+                               gpointer               user_data);
+
+/**
+ * clawt_revisions_run_finish:
+ * @self: a #ClawtRevisions
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): what the job returned
+ */
+JsonNode *clawt_revisions_run_finish(ClawtRevisions  *self,
+                                     GAsyncResult    *result,
+                                     GError         **error);
+
+/**
+ * clawt_revisions_flush:
+ * @self: a #ClawtRevisions
+ *
+ * Waits until everything queued on the store's thread has run.  For a
+ * caller that must read what was recorded synchronously: a test, a
+ * restore, shutdown.
+ */
+void clawt_revisions_flush(ClawtRevisions *self);
+
+/**
+ * clawt_revisions_set_delay_for_testing:
+ * @self: a #ClawtRevisions
+ * @ms: milliseconds every queued job sleeps first
+ *
+ * For the tests that prove the main loop does not wait on the store.
+ */
+void clawt_revisions_set_delay_for_testing(ClawtRevisions *self, guint ms);
+
 G_END_DECLS

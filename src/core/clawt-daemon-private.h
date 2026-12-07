@@ -2277,6 +2277,11 @@ void clawt_daemon_revisions_record_file(ClawtDaemon *self,
                                         const gchar *subject,
                                         const gchar *path,
                                         const gchar *author);
+void clawt_daemon_revisions_record_text(ClawtDaemon *self,
+                                        const gchar *kind,
+                                        const gchar *subject,
+                                        const gchar *text,
+                                        const gchar *author);
 void clawt_daemon_revisions_record_persona(ClawtDaemon      *self,
                                            ClawtAgentConfig *agent,
                                            const gchar      *only,

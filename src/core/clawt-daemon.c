@@ -9990,12 +9990,21 @@ clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
 
     /*
      * The file as it is being taken up: a hand edit made outside the
-     * daemon becomes a version here, since no save of ours saw it.
+     * daemon becomes a version here, since no save of ours saw it.  The
+     * text is read here, beside the load, rather than on the revisions
+     * thread later: a save landing in between would otherwise be kept as
+     * this hand edit, and its own author's record dropped as unchanged.
      */
-    clawt_daemon_revisions_record_file(self, "config", "config",
-                                       self->config_path,
-                                       self->revision_author != NULL
-                                           ? self->revision_author : "edit");
+    {
+        g_autofree gchar *taken_up = NULL;
+
+        if (g_file_get_contents(self->config_path, &taken_up, NULL, NULL))
+            clawt_daemon_revisions_record_text(self, "config", "config",
+                                               taken_up,
+                                               self->revision_author != NULL
+                                                   ? self->revision_author
+                                                   : "edit");
+    }
 
     /*
      * And the change notes' snapshot, without a note: a hand edit has
