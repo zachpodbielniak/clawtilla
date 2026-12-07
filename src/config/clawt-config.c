@@ -4892,6 +4892,39 @@ warn_about_socket_mounts(ClawtConfig *self)
         g_ptr_array_add(self->warnings, g_strdup(warnings[i]));
 }
 
+/*
+ * checkout.identity and checkout.trailers decide whose name a commit
+ * bears and whether it says an agent made it, so a value either key
+ * does not have stops the load: a default stood in for a typo would
+ * commit under the identity, or with the trailers, the operator meant
+ * to turn off.
+ */
+static gboolean
+validate_checkout(ClawtConfig *self, GError **error)
+{
+    const gchar *identity = lookup_string(self->root, "checkout.identity");
+    const gchar *trailers = lookup_string(self->root, "checkout.trailers");
+    gint parsed = 0;
+
+    if (identity != NULL &&
+        !clawt_enum_from_nick(CLAWT_TYPE_CHECKOUT_IDENTITY, identity,
+                              &parsed)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "checkout.identity: '%s' is not agent or operator",
+                    identity);
+        return FALSE;
+    }
+
+    if (trailers != NULL && !string_is_boolean(trailers)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "checkout.trailers: '%s' is not true or false",
+                    trailers);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static ClawtConfig *
 config_from_parser(YamlParser *parser, const gchar *path, GError **error)
 {
@@ -4919,6 +4952,11 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     if (root != NULL) {
         g_clear_pointer(&self->root, yaml_node_unref);
         self->root = yaml_node_ref(root);
+    }
+
+    if (!validate_checkout(self, error)) {
+        g_object_unref(self);
+        return NULL;
     }
 
     warn_unknown_keys(self, self->root, NULL);

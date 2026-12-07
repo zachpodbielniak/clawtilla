@@ -1298,13 +1298,21 @@ clawt_task_checkout_open(
 	 */
 	{
 		g_autoptr(GError) provenance_error = NULL;
-		g_autofree gchar *email = clawt_task_checkout_author_email(
-			assignee);
+		ClawtConfig *fleet = clawt_agent_config_get_config(assignee);
+		gboolean as_agent = fleet == NULL ||
+			clawt_config_get_enum(fleet, "checkout.identity") ==
+			CLAWT_CHECKOUT_IDENTITY_AGENT;
+		gboolean trailers = fleet == NULL ||
+			clawt_config_get_boolean(fleet, "checkout.trailers");
+		g_autofree gchar *email = as_agent
+			? clawt_task_checkout_author_email(assignee) : NULL;
 
 		if (!clawt_provenance_install(destination,
 		                              mode == CLAWT_CHECKOUT_WORKTREE,
-		                              clawt_agent_config_get_id(assignee),
-		                              email, &provenance_error))
+		                              as_agent
+		                              ? clawt_agent_config_get_id(assignee)
+		                              : NULL,
+		                              email, trailers, &provenance_error))
 			g_warning("checkout %s: its commits will carry no provenance: %s",
 			          destination, provenance_error->message);
 	}

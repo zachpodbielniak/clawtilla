@@ -409,8 +409,11 @@ gchar *clawt_provenance_git_dir(const gchar *checkout);
  * @checkout: the checkout's top directory
  * @worktree: whether it is a `git worktree` of the operator's repository
  *   (%TRUE) or a clone of its own (%FALSE)
- * @agent_id: whose identity it commits under
- * @author_email: the e-mail address to commit as
+ * @author_name: (nullable): the name to commit as, or %NULL to set no
+ *   identity, so git takes the repository's or the global one
+ * @author_email: (nullable): the e-mail address to commit as; %NULL
+ *   exactly when @author_name is
+ * @trailers: whether commits carry the four `Clawtilla-*` trailers
  * @error: (out) (optional): return location for a #GError
  *
  * Makes the checkout record provenance, touching nothing but the
@@ -418,10 +421,12 @@ gchar *clawt_provenance_git_dir(const gchar *checkout);
  *
  * - `core.hooksPath` names `<git dir>/clawtilla/hooks`, holding a
  *   `prepare-commit-msg` that appends the four trailers from
- *   `<git dir>/clawtilla/provenance`, and a shim for every other client
- *   hook that runs the repository's own one when it has one -- so the
- *   operator's hooks still run in the checkout, unmodified.
- * - `user.name` is @agent_id and `user.email` @author_email.
+ *   `<git dir>/clawtilla/provenance` (with @trailers), and a shim for
+ *   every other client hook (and for `prepare-commit-msg` without
+ *   @trailers) that runs the repository's own one when it has one -- so
+ *   the operator's hooks still run in the checkout, unmodified.
+ * - `user.name` is @author_name and `user.email` @author_email, when
+ *   given.
  *
  * For a worktree both go in its per-worktree configuration
  * (`git config --worktree`), which needs `extensions.worktreeConfig` in
@@ -435,8 +440,9 @@ gchar *clawt_provenance_git_dir(const gchar *checkout);
  */
 gboolean clawt_provenance_install(const gchar  *checkout,
                                   gboolean      worktree,
-                                  const gchar  *agent_id,
+                                  const gchar  *author_name,
                                   const gchar  *author_email,
+                                  gboolean      trailers,
                                   GError      **error);
 
 /**

@@ -1208,6 +1208,50 @@ test_validate_rejects_impossible_values(void)
 }
 
 /*
+ * checkout.identity and checkout.trailers: the defaults keep the agent's
+ * identity and the trailers, and a value either key does not have stops
+ * the load naming the key -- falling back to a default would commit
+ * under an identity, or with a trailer, the operator turned off.
+ */
+static void
+test_checkout_identity_and_trailers(void)
+{
+    static const gchar *const bad[] = {
+        "checkout:\n  identity: operater\n", "checkout.identity",
+        "checkout:\n  trailers: flase\n", "checkout.trailers",
+        NULL
+    };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) defaults = NULL;
+    g_autoptr(ClawtConfig) set = NULL;
+    guint i;
+
+    defaults = clawt_config_load_from_string("daemon:\n  tailscale: false\n",
+                                             &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(clawt_config_get_enum(defaults, "checkout.identity"), ==,
+                    CLAWT_CHECKOUT_IDENTITY_AGENT);
+    g_assert_true(clawt_config_get_boolean(defaults, "checkout.trailers"));
+
+    set = clawt_config_load_from_string(
+        "checkout:\n  identity: operator\n  trailers: false\n", &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(clawt_config_get_enum(set, "checkout.identity"), ==,
+                    CLAWT_CHECKOUT_IDENTITY_OPERATOR);
+    g_assert_false(clawt_config_get_boolean(set, "checkout.trailers"));
+
+    for (i = 0; bad[i] != NULL; i += 2) {
+        g_autoptr(GError) local = NULL;
+        g_autoptr(ClawtConfig) config =
+            clawt_config_load_from_string(bad[i], &local);
+
+        g_assert_null(config);
+        g_assert_error(local, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+        g_assert_nonnull(strstr(local->message, bad[i + 1]));
+    }
+}
+
+/*
  * session.timeout_minutes reaches the agent's own config.yaml, written
  * even at the default -- the same reason as watchdog_timeout_seconds
  * above it: a config that states the value is one somebody can read the
@@ -3600,6 +3644,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/notice-retention-round-trip",
                     test_the_notice_retention_round_trips);
     g_test_add_func("/config/cost-tags", test_the_cost_tags);
+    g_test_add_func("/config/checkout-identity-and-trailers",
+                    test_checkout_identity_and_trailers);
 
     return g_test_run();
 }

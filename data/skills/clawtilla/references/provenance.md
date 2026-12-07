@@ -16,7 +16,7 @@ Per commit: `verdict` (`agent`, `not_agent`, `unknown`, `uncommitted`), `said` (
 
 ## How it is written
 
-- A task's checkout commits as `<agent> <checkout.author_email>` (default `{agent}@clawtilla.invalid`); its `prepare-commit-msg` hook appends `Clawtilla-Task`, `Clawtilla-Agent`, `Clawtilla-Turn`, `Clawtilla-Request` from `<git dir>/clawtilla/provenance`, which the daemon rewrites at each turn's start. Amend/squash keep them (`addIfDifferent`); `--no-verify` does not skip them.
+- A task's checkout commits as `<agent> <checkout.author_email>` (default `{agent}@clawtilla.invalid`); its `prepare-commit-msg` hook appends `Clawtilla-Task`, `Clawtilla-Agent`, `Clawtilla-Turn`, `Clawtilla-Request` from `<git dir>/clawtilla/provenance`, which the daemon rewrites at each turn's start. Amend/squash keep them (`addIfDifferent`); `--no-verify` does not skip them. `checkout.identity: operator` (0.84.0) sets no identity in the checkout, so git uses the repo's or global one; `checkout.trailers: false` (0.84.0) adds no trailer at all.
 - Only the checkout's own config is written. A worktree needs `extensions.worktreeConfig` in the repository's shared config: set once, the single write outside the checkout. The repository's own hooks still run through shims.
 - The ledger `<state_dir>/provenance.db`: Write/Edit/MultiEdit/NotebookEdit with their path, Bash with its command (no path), `computer.exec`, every `clawtilla_*` call. Written by its own thread in batches; never on a turn's path. Details redacted (`clawt_redact_secrets()`, URL passwords too) before every clip, and a clipped detail drops the token the cut went through; a secret-handling tool (`clawtilla_browser_fill_secret`, `clawtilla_secret_ref`) records its name only. Kept `provenance.keep_days` (365).
 - Turn ids (`turn-...`) are minted when a turn begins: on the task journal (`running in turn <id>`), `turn.cost`, every ledger row, the trailer.
@@ -28,7 +28,7 @@ Per commit: `verdict` (`agent`, `not_agent`, `unknown`, `uncommitted`), `said` (
 - A repository owned by another user is refused by git ("dubious ownership"): `why` no longer passes `safe.directory`.
 
 - **Bash**: a shell can change any file; when only a shell could have, the step hop says "changed in a turn that ran a shell" and quotes the command.
-- **Expired branch, no trailers** (commits before 0.82.0, or the hook bypassed): an author ending in the `checkout.author_email` suffix is answered `unknown` ("an agent wrote it; the task cannot be seen"); anything else `not_agent`, with the note that a deleted branch would look the same.
+- **Expired branch, no trailers** (commits before 0.82.0, `checkout.trailers: false`, or the hook bypassed): an author ending in the `checkout.author_email` suffix is answered `unknown` ("an agent wrote it; the task cannot be seen"); anything else `not_agent`, with the note that a deleted branch would look the same.
 - A `clawtilla/<id>` branch also contains what it started from; a commit that is an ancestor of the task's base is not credited to it.
 - A task pruned after `orchestration.task_retention_days`: only what the commit says. A turn older than `provenance.keep_days`: a `checks` entry.
 - A trailer is never trusted alone: a turn the ledger puts on another task or agent is a `checks` entry.

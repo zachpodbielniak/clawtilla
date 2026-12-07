@@ -2540,6 +2540,27 @@ clawt_checkout_mode_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register ClawtCheckoutIdentity as a GLib enum type */
+GType
+clawt_checkout_identity_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_CHECKOUT_IDENTITY_AGENT,
+              "CLAWT_CHECKOUT_IDENTITY_AGENT", "agent" },
+            { CLAWT_CHECKOUT_IDENTITY_OPERATOR,
+              "CLAWT_CHECKOUT_IDENTITY_OPERATOR", "operator" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id =
+            g_enum_register_static("ClawtCheckoutIdentity", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register ClawtTaskPhase as a GLib enum type */
 GType
 clawt_task_phase_get_type(void)

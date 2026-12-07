@@ -1514,6 +1514,20 @@ typedef enum {
 } ClawtCheckoutMode;
 
 /**
+ * ClawtCheckoutIdentity:
+ * @CLAWT_CHECKOUT_IDENTITY_AGENT: the checkout commits as the assignee,
+ *   `<id> <checkout.author_email>`
+ * @CLAWT_CHECKOUT_IDENTITY_OPERATOR: the checkout sets no identity, so
+ *   git takes the repository's or the operator's global one
+ *
+ * Who a task's checkout commits as: `checkout.identity` (since 0.84.0).
+ */
+typedef enum {
+    CLAWT_CHECKOUT_IDENTITY_AGENT = 0,
+    CLAWT_CHECKOUT_IDENTITY_OPERATOR
+} ClawtCheckoutIdentity;
+
+/**
  * ClawtTaskPhase:
  * @CLAWT_TASK_PHASE_NONE: nothing reported; the board infers the column
  *   from the task's state and its children
@@ -1652,6 +1666,8 @@ GType clawt_tool_directory_mode_get_type(void) G_GNUC_CONST;
 GType clawt_apply_writes_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_CHECKOUT_MODE (clawt_checkout_mode_get_type())
 GType clawt_checkout_mode_get_type(void) G_GNUC_CONST;
+#define CLAWT_TYPE_CHECKOUT_IDENTITY (clawt_checkout_identity_get_type())
+GType clawt_checkout_identity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_TASK_PHASE (clawt_task_phase_get_type())
 GType clawt_task_phase_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_BOARD_COLUMN (clawt_board_column_get_type())
