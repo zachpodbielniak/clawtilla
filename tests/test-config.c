@@ -1152,6 +1152,8 @@ test_a_save_landing_late_keeps_its_actor(void)
 
     g_clear_pointer(&observed_actor, g_free);
     g_clear_pointer(&observed_via, g_free);
+    g_clear_object(&config);
+    clawt_test_remove_tree(dir);
 }
 
 
