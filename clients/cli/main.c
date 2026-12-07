@@ -2608,7 +2608,10 @@ cmd_agent(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("%s: %s = %s\n", argv[3], argv[4], argv[5]);
+        g_print("%s: %s = %s\n", argv[3],
+                json_object_get_string_member_with_default(
+                    json_node_get_object(reply), "key", argv[4]),
+                argv[5]);
 
         /*
          * ...but the point of the call is the render, so a refusal means

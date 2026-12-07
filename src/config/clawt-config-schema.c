@@ -6666,6 +6666,81 @@ clawt_config_schema_agent_name(const ClawtSchemaEntry *entry)
     return NULL;
 }
 
+static gboolean
+path_at_or_under(const gchar *path, const gchar *name)
+{
+    gsize n = strlen(name);
+
+    return strncmp(path, name, n) == 0 &&
+           (path[n] == '\0' || path[n] == '.');
+}
+
+ClawtSchemaAgentPath
+clawt_config_schema_agent_path(const gchar *path)
+{
+    gboolean section = FALSE;
+    gsize i;
+
+    g_return_val_if_fail(path != NULL, CLAWT_SCHEMA_AGENT_PATH_UNKNOWN);
+
+    for (i = 0; i < G_N_ELEMENTS(schema); i++) {
+        const ClawtSchemaEntry *entry = &schema[i];
+        const gchar *name = (entry->key != NULL)
+                            ? clawt_config_schema_agent_name(entry) : NULL;
+
+        if (name == NULL && entry->key != NULL &&
+            (entry->type == CLAWT_SCHEMA_MAPPING ||
+             entry->type == CLAWT_SCHEMA_LIST_OF) &&
+            g_str_has_prefix(entry->key, "agents.")) {
+            name = entry->key + strlen("agents.");
+
+            if (path_at_or_under(path, name))
+                return CLAWT_SCHEMA_AGENT_PATH_FREE;
+        } else if (name != NULL && strcmp(name, path) == 0) {
+            return CLAWT_SCHEMA_AGENT_PATH_SETTING;
+        }
+
+        if (name != NULL && !section && path_at_or_under(name, path))
+            section = TRUE;
+    }
+
+    return section ? CLAWT_SCHEMA_AGENT_PATH_SECTION
+                   : CLAWT_SCHEMA_AGENT_PATH_UNKNOWN;
+}
+
+GStrv
+clawt_config_schema_agent_path_candidates(const gchar *path)
+{
+    g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+    const gchar *last;
+    gsize i;
+
+    g_return_val_if_fail(path != NULL, NULL);
+
+    last = strrchr(path, '.');
+    last = (last != NULL) ? last + 1 : path;
+
+    for (i = 0; i < G_N_ELEMENTS(schema); i++) {
+        const gchar *name = (schema[i].key != NULL)
+                            ? clawt_config_schema_agent_name(&schema[i])
+                            : NULL;
+        const gchar *tail;
+
+        if (name == NULL || strcmp(name, path) == 0 ||
+            g_ptr_array_find_with_equal_func(names, name, g_str_equal, NULL))
+            continue;
+
+        tail = strrchr(name, '.');
+        tail = (tail != NULL) ? tail + 1 : name;
+        if (strcmp(tail, last) == 0)
+            g_ptr_array_add(names, g_strdup(name));
+    }
+
+    g_ptr_array_add(names, NULL);
+
+    return (GStrv)g_ptr_array_steal(names, NULL);
+}
+
 const gchar *
 clawt_config_schema_fleet_key_for(const gchar *agent_key)
 {

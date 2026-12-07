@@ -972,7 +972,9 @@ clawtilla config validate
 
 The global ~-c~ / ~--config~ option does not select offline validation. Use ~--file~ after ~config validate~ to choose the candidate explicitly; it takes precedence over any global config path for this check. The ordinary command continues to query the selected daemon, including a remote daemon.
 
-Reports every unknown key by its full path, every list entry it had to
+Reports every unknown key by its full path, inside an agent block too
+(~agents 'scout' sets 'autostart', which no agent has, so it does
+nothing; did you mean 'runtime.autostart'?~), every list entry it had to
 skip (~agents[2] has no id~), every duplicate id, and every agent that
 would become a shadow, with the reason.  Warnings go to stderr and do not
 make the configuration invalid: only an empty ~daemon.socket~ and an

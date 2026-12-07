@@ -329,6 +329,33 @@ clawt_daemon_agent_resolve_cli(ClawtDaemon      *self,
     return TRUE;
 }
 
+static gchar *
+agent_setting_key(const gchar *key, GError **error)
+{
+    g_auto(GStrv) candidates = NULL;
+    g_autofree gchar *listed = NULL;
+
+    if (clawt_config_schema_agent_path(key) !=
+        CLAWT_SCHEMA_AGENT_PATH_UNKNOWN)
+        return g_strdup(key);
+
+    candidates = clawt_config_schema_agent_path_candidates(key);
+
+    if (strchr(key, '.') == NULL && g_strv_length(candidates) == 1)
+        return g_strdup(candidates[0]);
+
+    listed = g_strjoinv(", ", candidates);
+    if (*listed != '\0')
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not an agent setting; it could be %s",
+                    key, listed);
+    else
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not an agent setting", key);
+
+    return NULL;
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -1729,6 +1756,7 @@ clawt_daemon_handle_agent(
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         const gchar *key = clawt_ipc_payload_string(payload, "key");
         const gchar *value = clawt_ipc_payload_string(payload, "value");
+        g_autofree gchar *resolved = NULL;
         ClawtAgentConfig *config;
         g_autofree gchar *level_before = NULL;
         g_autofree gchar *recreate = NULL;
@@ -1742,6 +1770,11 @@ clawt_daemon_handle_agent(
         if (config == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
+
+        resolved = agent_setting_key(key, &error);
+        if (resolved == NULL)
+            return clawt_ipc_error_new(request, error->code, error->message);
+        key = resolved;
 
         /*
          * An enum is checked against the schema before it is written.
@@ -2297,6 +2330,8 @@ clawt_daemon_handle_agent(
 
         json_builder_set_member_name(builder, "agent");
         json_builder_add_string_value(builder, agent_id);
+        json_builder_set_member_name(builder, "key");
+        json_builder_add_string_value(builder, key);
 
         /*
          * The shadow decision is retaken here, not left to the next load.

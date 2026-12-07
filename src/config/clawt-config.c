@@ -4613,9 +4613,6 @@ warn_block_keys_in_lists(ClawtConfig *self)
  *
  * A warning rather than an error: a typo should be visible without being
  * fatal, and a key from a newer version should not stop an older daemon.
- * Agent blocks are skipped here -- they have their own shadow mechanism,
- * and the free-form env, credentials and libreclaw sections legitimately
- * contain keys no schema can enumerate.
  */
 static void
 warn_unknown_keys(ClawtConfig *self,
@@ -4689,6 +4686,86 @@ warn_unknown_keys(ClawtConfig *self,
     }
 
     g_list_free(members);
+}
+
+static void
+warn_unknown_agent_keys_in(ClawtConfig *self,
+                           YamlNode    *node,
+                           const gchar *prefix,
+                           const gchar *where)
+{
+    YamlMapping *mapping;
+    GList *members;
+    GList *l;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return;
+
+    mapping = yaml_node_get_mapping(node);
+    members = yaml_mapping_get_members(mapping);
+
+    for (l = members; l != NULL; l = l->next) {
+        const gchar *key = l->data;
+        g_autofree gchar *full = (prefix != NULL)
+                                 ? g_strdup_printf("%s.%s", prefix, key)
+                                 : g_strdup(key);
+        g_auto(GStrv) meant = NULL;
+        g_autofree gchar *listed = NULL;
+
+        switch (clawt_config_schema_agent_path(full)) {
+        case CLAWT_SCHEMA_AGENT_PATH_SECTION:
+            warn_unknown_agent_keys_in(self,
+                yaml_mapping_get_member(mapping, key), full, where);
+            break;
+        case CLAWT_SCHEMA_AGENT_PATH_UNKNOWN:
+            meant = clawt_config_schema_agent_path_candidates(full);
+            listed = g_strjoinv("' or '", meant);
+            g_ptr_array_add(self->warnings, (*listed != '\0')
+                ? g_strdup_printf("%s sets '%s', which no agent has, so it "
+                                  "does nothing; did you mean '%s'?",
+                                  where, full, listed)
+                : g_strdup_printf("%s sets '%s', which no agent has, so it "
+                                  "does nothing", where, full));
+            break;
+        case CLAWT_SCHEMA_AGENT_PATH_SETTING:
+        case CLAWT_SCHEMA_AGENT_PATH_FREE:
+        default:
+            break;
+        }
+    }
+
+    g_list_free(members);
+}
+
+static void
+warn_unknown_agent_keys(ClawtConfig *self)
+{
+    YamlNode *node = node_at_path(self->root, "agents", FALSE);
+    YamlSequence *sequence;
+    guint length;
+    guint i;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE)
+        return;
+
+    sequence = yaml_node_get_sequence(node);
+    length = yaml_sequence_get_length(sequence);
+
+    for (i = 0; i < length; i++) {
+        YamlNode *element = yaml_sequence_get_element(sequence, i);
+        const gchar *id;
+        g_autofree gchar *where = NULL;
+
+        if (element == NULL ||
+            yaml_node_get_node_type(element) != YAML_NODE_MAPPING)
+            continue;
+
+        id = member_string(yaml_node_get_mapping(element), "id");
+        where = (id != NULL) ? g_strdup_printf("agents '%s'", id)
+                             : g_strdup_printf("agents[%u]", i);
+
+        warn_unknown_agent_keys_in(self, element, NULL, where);
+    }
 }
 
 /*
@@ -4847,6 +4924,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     warn_unknown_keys(self, self->root, NULL);
     warn_block_keys(self, self->root, NULL, NULL);
     warn_block_keys_in_lists(self);
+    warn_unknown_agent_keys(self);
     warn_about_rooms(self);
     warn_about_egress(self);
     reload_agents(self);
