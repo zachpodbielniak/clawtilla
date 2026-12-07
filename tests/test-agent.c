@@ -676,6 +676,32 @@ test_a_released_childs_exit_is_not_reported(void)
     fixture_teardown(&fixture);
 }
 
+static void
+test_a_runtime_rebinds_the_config_it_holds(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtProcessRuntime) runtime = NULL;
+    ClawtAgentConfig *held;
+
+    fixture_setup(&fixture);
+    fixture.config = load_config(&fixture, "agents:\n  - id: chief\n");
+    runtime = clawt_process_runtime_new(
+        clawt_config_get_agent(fixture.config, "chief"), "/dev/null");
+    g_clear_object(&fixture.config);
+
+    held = clawt_agent_runtime_get_config(CLAWT_AGENT_RUNTIME(runtime));
+    clawt_agent_runtime_bind_config(CLAWT_AGENT_RUNTIME(runtime), held);
+
+    g_assert_true(clawt_agent_runtime_get_config(
+                      CLAWT_AGENT_RUNTIME(runtime)) == held);
+    g_assert_cmpstr(clawt_agent_config_get_id(held), ==, "chief");
+    g_assert_cmpstr(clawt_agent_runtime_get_agent_id(
+                        CLAWT_AGENT_RUNTIME(runtime)), ==, "chief");
+
+    g_clear_object(&runtime);
+    fixture_teardown(&fixture);
+}
+
 /* Its output is captured, because by the time anybody wants it the process
  * that owned its stderr is gone. */
 static void
@@ -1755,6 +1781,8 @@ main(int argc, char *argv[])
     g_test_add_func("/agent/runtime/runs", test_process_runtime_runs_and_reports_exit);
     g_test_add_func("/agent/runtime/released-child-exit-is-not-reported",
                     test_a_released_childs_exit_is_not_reported);
+    g_test_add_func("/agent/runtime/rebinds-the-config-it-holds",
+                    test_a_runtime_rebinds_the_config_it_holds);
     g_test_add_func("/agent/runtime/captures-output",
                     test_process_runtime_captures_output);
     g_test_add_func("/agent/runtime/redacts-logs", test_log_lines_are_redacted);

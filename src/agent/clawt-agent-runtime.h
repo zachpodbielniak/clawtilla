@@ -330,8 +330,8 @@ ClawtAgentConfig *clawt_agent_runtime_get_config(ClawtAgentRuntime *self);
  * @self: a #ClawtAgentRuntime
  * @config: (transfer none): the agent's configuration
  *
- * For subclasses: records which agent this runtime hosts.  Call it from
- * the constructor, before anything reads the agent id.
+ * Records which agent this runtime hosts and the configuration it reads,
+ * replacing any earlier binding.  @config may be the one already bound.
  *
  * Declared here rather than forward-declared in each subclass, because it
  * was in two files and the second copy is how a signature change becomes
