@@ -1242,6 +1242,21 @@ const gchar *clawt_agent_get_turn_task_id_in(ClawtAgent  *self,
                                              const gchar *room_id);
 
 /**
+ * clawt_agent_has_turn_for_task:
+ * @self: a #ClawtAgent
+ * @task_id: a task
+ *
+ * Whether a turn of @task_id is running, or has been delivered and not
+ * yet begun: libreclaw holds a message for it that it will still answer.
+ *
+ * Returns: %TRUE while such a turn exists
+ *
+ * Since: 0.83.5
+ */
+gboolean clawt_agent_has_turn_for_task(ClawtAgent  *self,
+                                       const gchar *task_id);
+
+/**
  * clawt_agent_get_last_turn_room:
  * @self: a #ClawtAgent
  *

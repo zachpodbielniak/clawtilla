@@ -1,0 +1,718 @@
+/*
+ * test-task-scope.c - A task's processes end with the task
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ */
+
+#include <clawtilla.h>
+#include <libreclaw.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "clawt-test-util.h"
+
+#include "core/clawt-daemon-private.h"
+
+#define FAKE_CLAUDE                                                            \
+	"#!/bin/sh\n"                                                          \
+	"cat > /dev/null\n"                                                    \
+	"sleep 1000 >/dev/null 2>&1 &\n"                                       \
+	"said=\"task=${CLAWTILLA_TASK_ID-unset} sleep=$!\"\n"                  \
+	"echo \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"s-$$\\\"}\"\n" \
+	"echo \"{\\\"type\\\":\\\"assistant\\\",\\\"message\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"$said\\\"}]}}\"\n" \
+	"echo \"{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"result\\\":\\\"$said\\\",\\\"session_id\\\":\\\"s-$$\\\",\\\"usage\\\":{\\\"input_tokens\\\":1,\\\"output_tokens\\\":1}}\"\n"
+
+#define GONE_WITHIN_MS (5000)
+
+typedef struct {
+	gchar              *dir;
+	gchar              *old_cli;
+	GMainContext       *context;
+	ClawtDaemon        *daemon;
+	LcClawtillaChannel *channel;
+	LcSessionManager   *sessions;
+	GQueue              inbound;
+	gboolean            connected;
+} Fixture;
+
+typedef struct {
+	gchar *task_id;
+	gchar *task_cgroup;
+	gchar *room;
+	gchar *said;
+	GPid   sleep_pid;
+} Turn;
+
+static void
+turn_clear(Turn *turn)
+{
+	g_clear_pointer(&turn->task_id, g_free);
+	g_clear_pointer(&turn->task_cgroup, g_free);
+	g_clear_pointer(&turn->room, g_free);
+	g_clear_pointer(&turn->said, g_free);
+	turn->sleep_pid = 0;
+}
+
+static void
+on_message_received(LcChannel *channel, LcInboundMessage *msg,
+		    gpointer user_data)
+{
+	Fixture *fixture = user_data;
+
+	(void)channel;
+	g_queue_push_tail(&fixture->inbound, lc_inbound_message_copy(msg));
+}
+
+static void
+on_connection_changed(LcChannel *channel, gboolean connected,
+		      gpointer user_data)
+{
+	Fixture *fixture = user_data;
+
+	(void)channel;
+	fixture->connected = connected;
+}
+
+static void
+pump(Fixture *fixture, guint ms)
+{
+	gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < until) {
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(1000);
+	}
+}
+
+static void
+fixture_setup(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
+		"fake-libreclaw", NULL);
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *cli = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *token_path = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *socket_path = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *agent;
+	gint64 until;
+
+	(void)data;
+
+	memset(fixture, 0, sizeof(*fixture));
+	g_queue_init(&fixture->inbound);
+	fixture->dir = g_dir_make_tmp("clawt-task-scope-XXXXXX", &error);
+	g_assert_no_error(error);
+
+	cli = g_build_filename(fixture->dir, "claude", NULL);
+	g_assert_true(g_file_set_contents(cli, FAKE_CLAUDE, -1, NULL));
+	g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
+	fixture->old_cli = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+	g_setenv("CLAUDE_CODE_PATH", cli, TRUE);
+
+	config_path = g_build_filename(fixture->dir, "config.yaml", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  tailscale: false\n"
+		"  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/daemon.sock\"\n"
+		"  automation_dir: \"%s/pods\"\n"
+		"skills:\n  dir: \"%s/skills\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"  libreclaw_binary: \"%s\"\n"
+		"agents:\n"
+		"  - id: chief\n"
+		"    name: Chief\n"
+		"    enabled: true\n"
+		"    env:\n"
+		"      FAKE_LIBRECLAW_SLEEP: \"600\"\n"
+		"    computer:\n"
+		"      type: none\n",
+		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+		fixture->dir, fake);
+	g_assert_true(g_file_set_contents(config_path, yaml, -1, &error));
+	g_assert_no_error(error);
+
+	fixture->context = g_main_context_new();
+	g_main_context_push_thread_default(fixture->context);
+	fixture->daemon = clawt_daemon_new(config_path, fixture->context);
+	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_daemon_start_agent(fixture->daemon, "chief",
+		&error));
+	g_assert_no_error(error);
+
+	state_dir = clawt_config_agent_state_dir(
+		clawt_daemon_get_config(fixture->daemon), "chief");
+	token_path = g_build_filename(state_dir, "token", NULL);
+	g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
+	g_strstrip(token);
+
+	socket_path = g_build_filename(fixture->dir, "state", "agents.sock",
+		NULL);
+	fixture->channel = lc_clawtilla_channel_new(socket_path, "chief");
+	lc_clawtilla_channel_set_token(fixture->channel, token);
+	g_signal_connect(fixture->channel, "message-received",
+		G_CALLBACK(on_message_received), fixture);
+	g_signal_connect(fixture->channel, "connection-changed",
+		G_CALLBACK(on_connection_changed), fixture);
+	lc_channel_connect_async(LC_CHANNEL(fixture->channel), NULL, NULL,
+		NULL);
+
+	workspace = g_build_filename(fixture->dir, "workspace", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+	fixture->sessions = lc_session_manager_new(10, -1, "sonnet", "sys",
+		workspace);
+
+	agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+		"chief");
+	until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (g_get_monotonic_time() < until &&
+	       (!fixture->connected ||
+		clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING))
+		pump(fixture, 1);
+	g_assert_true(fixture->connected);
+	g_assert_cmpint(clawt_agent_get_state(agent), ==,
+		CLAWT_AGENT_STATE_RUNNING);
+}
+
+static void
+fixture_teardown(Fixture *fixture, gconstpointer data)
+{
+	(void)data;
+
+	g_clear_object(&fixture->sessions);
+	g_clear_object(&fixture->channel);
+	g_queue_clear_full(&fixture->inbound,
+		(GDestroyNotify)lc_inbound_message_free);
+
+	if (fixture->daemon != NULL) {
+		clawt_daemon_stop(fixture->daemon);
+		g_clear_object(&fixture->daemon);
+	}
+	if (fixture->context != NULL) {
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+		g_main_context_pop_thread_default(fixture->context);
+	}
+	g_clear_pointer(&fixture->context, g_main_context_unref);
+
+	if (fixture->old_cli != NULL)
+		g_setenv("CLAUDE_CODE_PATH", fixture->old_cli, TRUE);
+	else
+		g_unsetenv("CLAUDE_CODE_PATH");
+	g_clear_pointer(&fixture->old_cli, g_free);
+
+	clawt_test_remove_tree(fixture->dir);
+	g_clear_pointer(&fixture->dir, g_free);
+}
+
+static JsonNode *
+ask(Fixture *fixture, const gchar *kind, const gchar *payload_json)
+{
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new(kind, "t1");
+	g_autoptr(GError) error = NULL;
+	JsonNode *payload = json_from_string(payload_json, &error);
+	JsonNode *answer;
+
+	g_assert_no_error(error);
+	clawt_ipc_frame_set_payload(frame, payload);
+	answer = clawt_daemon_handle_request(fixture->daemon, frame);
+	g_assert_false(clawt_ipc_frame_is_error(answer));
+	return answer;
+}
+
+static gchar *
+give_task(Fixture *fixture, const gchar *prompt)
+{
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"prompt\":\"%s\",\"agent\":\"chief\"}", prompt);
+	g_autoptr(JsonNode) created = ask(fixture, "task.create", payload);
+	JsonObject *task = json_object_get_object_member(
+		clawt_ipc_frame_get_payload(created), "task");
+
+	return g_strdup(json_object_get_string_member(task, "id"));
+}
+
+static void
+on_turn_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+	LcOutboundMessage **out = data;
+	g_autoptr(GError) error = NULL;
+
+	*out = lc_session_process_message_finish(LC_SESSION(source), result,
+		&error);
+	g_assert_no_error(error);
+}
+
+static void
+take_turn(Fixture *fixture, Turn *turn, gboolean leave_typing)
+{
+	g_autoptr(LcInboundMessage) msg = NULL;
+	LcOutboundMessage *out = NULL;
+	LcOutboundMessage *reply;
+	LcSession *session;
+	const gchar *pid_text;
+	gint64 until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+	while (g_queue_is_empty(&fixture->inbound) &&
+	       g_get_monotonic_time() < until)
+		pump(fixture, 1);
+	msg = g_queue_pop_head(&fixture->inbound);
+	g_assert_nonnull(msg);
+
+	turn->task_id = g_strdup(lc_inbound_message_get_task_id(msg));
+	turn->task_cgroup = g_strdup(lc_inbound_message_get_task_cgroup(msg));
+	turn->room = g_strdup(lc_inbound_message_get_room_id(msg));
+
+	lc_channel_set_typing(LC_CHANNEL(fixture->channel), turn->room, TRUE);
+	session = lc_session_manager_get_or_create(fixture->sessions,
+		"clawtilla:chief");
+	lc_session_process_message_async(session, msg, NULL, on_turn_done,
+		&out);
+	until = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+	while (out == NULL && g_get_monotonic_time() < until)
+		pump(fixture, 1);
+	g_assert_nonnull(out);
+
+	turn->said = g_strdup(lc_outbound_message_get_body(out));
+	lc_outbound_message_free(out);
+	pid_text = strstr(turn->said, "sleep=");
+	g_assert_nonnull(pid_text);
+	turn->sleep_pid = (GPid)g_ascii_strtoll(pid_text + 6, NULL, 10);
+	g_assert_cmpint(turn->sleep_pid, >, 0);
+
+	reply = lc_outbound_message_new("clawtilla", turn->room, NULL,
+		turn->said, NULL, NULL);
+	lc_channel_send_message_async(LC_CHANNEL(fixture->channel), reply,
+		NULL, NULL, NULL);
+	lc_outbound_message_free(reply);
+
+	if (!leave_typing)
+		lc_channel_set_typing(LC_CHANNEL(fixture->channel), turn->room,
+			FALSE);
+	pump(fixture, 50);
+}
+
+static void
+turn_end(Fixture *fixture, Turn *turn)
+{
+	lc_channel_set_typing(LC_CHANNEL(fixture->channel), turn->room, FALSE);
+	pump(fixture, 50);
+}
+
+static gboolean
+process_ended(GPid pid)
+{
+	g_autofree gchar *path = g_strdup_printf("/proc/%d/stat", (gint)pid);
+	g_autofree gchar *stat = NULL;
+	const gchar *state;
+
+	if (kill(pid, 0) != 0 && errno == ESRCH)
+		return TRUE;
+	if (!g_file_get_contents(path, &stat, NULL, NULL))
+		return TRUE;
+	state = strrchr(stat, ')');
+	return state != NULL && state[1] == ' ' && state[2] == 'Z';
+}
+
+static gboolean
+ends_within(Fixture *fixture, GPid pid, guint ms)
+{
+	gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < until) {
+		if (process_ended(pid))
+			return TRUE;
+		pump(fixture, 10);
+	}
+	return process_ended(pid);
+}
+
+static gboolean
+removed_within(Fixture *fixture, const gchar *path, guint ms)
+{
+	gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < until) {
+		if (!g_file_test(path, G_FILE_TEST_EXISTS))
+			return TRUE;
+		pump(fixture, 10);
+	}
+	return !g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+static void
+stop_sleep(GPid pid)
+{
+	if (pid > 0 && !process_ended(pid))
+		kill(pid, SIGKILL);
+}
+
+static gboolean
+scopes_here(Fixture *fixture, Turn *turn)
+{
+	if (turn->task_cgroup != NULL)
+		return TRUE;
+	g_assert_false(clawt_task_scopes_get_available(
+		fixture->daemon->task_scopes));
+	g_test_skip("this host gives the daemon no cgroup to make scopes in");
+	return FALSE;
+}
+
+static void
+test_task_id_only_in_a_task_turn(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *want = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	Turn first = { 0 };
+	Turn second = { 0 };
+
+	(void)data;
+
+	task_id = give_task(fixture, "look around");
+	take_turn(fixture, &first, FALSE);
+	g_assert_cmpstr(first.task_id, ==, task_id);
+	want = g_strdup_printf("task=%s ", task_id);
+	g_assert_true(g_str_has_prefix(first.said, want));
+
+	sent = ask(fixture, "msg.send",
+		"{\"target\":\"chief\",\"body\":\"and how are you\"}");
+	take_turn(fixture, &second, FALSE);
+	g_assert_null(second.task_id);
+	g_assert_null(second.task_cgroup);
+	g_assert_true(g_str_has_prefix(second.said, "task=unset "));
+
+	stop_sleep(first.sleep_pid);
+	stop_sleep(second.sleep_pid);
+	turn_clear(&first);
+	turn_clear(&second);
+}
+
+static void
+test_background_job_ends_with_the_task(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	Turn turn = { 0 };
+
+	(void)data;
+
+	task_id = give_task(fixture, "start something");
+	take_turn(fixture, &turn, FALSE);
+	if (!scopes_here(fixture, &turn)) {
+		stop_sleep(turn.sleep_pid);
+		turn_clear(&turn);
+		return;
+	}
+	g_assert_false(process_ended(turn.sleep_pid));
+
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture->daemon), task_id, "done"));
+	g_assert_true(ends_within(fixture, turn.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(removed_within(fixture, turn.task_cgroup,
+		GONE_WITHIN_MS));
+
+	turn_clear(&turn);
+}
+
+static void
+test_a_finishing_turn_is_not_cut_short(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *done_id = NULL;
+	g_autofree gchar *cancelled_id = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn done = { 0 };
+	Turn cancelled = { 0 };
+
+	(void)data;
+
+	done_id = give_task(fixture, "finish from inside");
+	take_turn(fixture, &done, TRUE);
+	if (!scopes_here(fixture, &done)) {
+		turn_end(fixture, &done);
+		stop_sleep(done.sleep_pid);
+		turn_clear(&done);
+		return;
+	}
+
+	g_assert_true(clawt_task_manager_complete(tasks, done_id, "done"));
+	pump(fixture, 500);
+	g_assert_false(process_ended(done.sleep_pid));
+
+	turn_end(fixture, &done);
+	g_assert_true(ends_within(fixture, done.sleep_pid, GONE_WITHIN_MS));
+
+	cancelled_id = give_task(fixture, "be cancelled");
+	take_turn(fixture, &cancelled, TRUE);
+	g_assert_cmpuint(clawt_task_manager_cancel(tasks, cancelled_id,
+		"not wanted", "user"), >, 0);
+	g_assert_true(ends_within(fixture, cancelled.sleep_pid,
+		GONE_WITHIN_MS));
+	turn_end(fixture, &cancelled);
+
+	turn_clear(&done);
+	turn_clear(&cancelled);
+}
+
+static void
+test_one_task_ending_spares_another(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *ended_id = NULL;
+	g_autofree gchar *running_id = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn ended = { 0 };
+	Turn running = { 0 };
+
+	(void)data;
+
+	ended_id = give_task(fixture, "the first");
+	take_turn(fixture, &ended, FALSE);
+	running_id = give_task(fixture, "the second");
+	take_turn(fixture, &running, FALSE);
+	if (!scopes_here(fixture, &ended)) {
+		stop_sleep(ended.sleep_pid);
+		stop_sleep(running.sleep_pid);
+		turn_clear(&ended);
+		turn_clear(&running);
+		return;
+	}
+	g_assert_cmpstr(ended.task_id, ==, ended_id);
+	g_assert_cmpstr(running.task_id, ==, running_id);
+	g_assert_cmpstr(ended.task_cgroup, !=, running.task_cgroup);
+
+	g_assert_cmpuint(clawt_task_manager_cancel(tasks, ended_id,
+		"not wanted", "user"), >, 0);
+	g_assert_true(ends_within(fixture, ended.sleep_pid, GONE_WITHIN_MS));
+
+	pump(fixture, 500);
+	g_assert_false(process_ended(running.sleep_pid));
+	g_assert_true(g_file_test(running.task_cgroup, G_FILE_TEST_IS_DIR));
+	g_assert_false(clawt_task_is_finished(
+		clawt_task_manager_get(tasks, running_id)));
+
+	g_assert_true(clawt_task_manager_complete(tasks, running_id, "done"));
+	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+
+	turn_clear(&ended);
+	turn_clear(&running);
+}
+
+static void
+test_scopes_refuse_a_foreign_id(void)
+{
+	g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
+	g_autoptr(GError) error = NULL;
+
+	g_assert_null(clawt_task_scopes_enter(scopes, "../escape", &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(clawt_task_scopes_enter(scopes, "", &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+	g_assert_true(clawt_task_scopes_get_available(scopes));
+}
+
+static void
+join_cgroup(gpointer data)
+{
+	const gchar *procs = data;
+	gint fd = open(procs, O_WRONLY | O_CLOEXEC);
+
+	if (fd < 0 || write(fd, "0", 1) != 1)
+		_exit(127);
+	close(fd);
+}
+
+static gchar *
+own_cgroup_dir(void)
+{
+	g_autofree gchar *contents = NULL;
+	g_auto(GStrv) lines = NULL;
+	gsize i;
+
+	if (!g_file_get_contents("/proc/self/cgroup", &contents, NULL, NULL))
+		return NULL;
+	lines = g_strsplit(contents, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		if (g_str_has_prefix(lines[i], "0::"))
+			return g_build_filename("/sys/fs/cgroup", lines[i] + 3,
+				NULL);
+	}
+	return NULL;
+}
+
+typedef struct {
+	gchar *dir;
+	GPid   pid;
+} Leftover;
+
+static gboolean
+leave_scope(const gchar *task_id, Leftover *left)
+{
+	g_autofree gchar *own = own_cgroup_dir();
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *procs = NULL;
+	g_autofree gchar *out = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *argv[] = { "/bin/sh", "-c",
+		"sleep 1000 >/dev/null 2>&1 & echo $!", NULL };
+	gint status = 0;
+
+	memset(left, 0, sizeof(*left));
+	if (own == NULL) {
+		g_test_skip("no cgroup v2 hierarchy");
+		return FALSE;
+	}
+	name = g_strconcat("clawtilla-task-", task_id, NULL);
+	left->dir = g_build_filename(own, name, NULL);
+	if (g_mkdir(left->dir, 0755) != 0) {
+		g_autofree gchar *why = g_strdup_printf(
+			"cannot make a child cgroup: %s", g_strerror(errno));
+
+		g_clear_pointer(&left->dir, g_free);
+		g_test_skip(why);
+		return FALSE;
+	}
+	procs = g_build_filename(left->dir, "cgroup.procs", NULL);
+	g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+		join_cgroup, procs, &out, NULL, &status, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_spawn_check_wait_status(status, NULL));
+	left->pid = (GPid)g_ascii_strtoll(out, NULL, 10);
+	g_assert_cmpint(left->pid, >, 0);
+	g_assert_false(process_ended(left->pid));
+	return TRUE;
+}
+
+static void
+leftover_clear(Leftover *left)
+{
+	gint64 until = g_get_monotonic_time() + GONE_WITHIN_MS * 1000;
+
+	stop_sleep(left->pid);
+	while (left->dir != NULL && g_rmdir(left->dir) != 0 && errno != ENOENT &&
+	       g_get_monotonic_time() < until)
+		g_usleep(10000);
+	g_clear_pointer(&left->dir, g_free);
+	left->pid = 0;
+}
+
+static gboolean
+left_ends_within(Leftover *left, guint ms)
+{
+	gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < until) {
+		if (process_ended(left->pid) &&
+		    !g_file_test(left->dir, G_FILE_TEST_EXISTS))
+			return TRUE;
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+	return FALSE;
+}
+
+static void
+test_a_left_scope_is_ended_beside_a_new_one(void)
+{
+	g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task_id = g_strdup_printf("task-left-%d",
+		(gint)getpid());
+	g_autofree gchar *next = NULL;
+	g_autofree gchar *again = NULL;
+	Leftover left;
+
+	if (!leave_scope(task_id, &left))
+		return;
+
+	again = g_strdup(clawt_task_scopes_enter(scopes, task_id, &error));
+	if (again == NULL) {
+		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+		g_test_skip(error->message);
+		leftover_clear(&left);
+		return;
+	}
+	next = g_strconcat(left.dir, ".2", NULL);
+	g_assert_cmpstr(again, ==, next);
+	g_assert_true(g_file_test(again, G_FILE_TEST_IS_DIR));
+
+	g_assert_true(left_ends_within(&left, GONE_WITHIN_MS));
+	g_assert_true(g_file_test(again, G_FILE_TEST_IS_DIR));
+
+	clawt_task_scopes_end(scopes, task_id);
+	g_clear_pointer(&left.dir, g_free);
+	left.dir = g_strdup(again);
+	g_assert_true(left_ends_within(&left, GONE_WITHIN_MS));
+	leftover_clear(&left);
+}
+
+static gboolean
+owns_only_mine(const gchar *task_id, gpointer user_data)
+{
+	return g_strcmp0(task_id, user_data) == 0;
+}
+
+static void
+test_leftovers_of_own_tasks_end_at_start(void)
+{
+	g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
+	g_autofree gchar *mine = g_strdup_printf("task-mine-%d",
+		(gint)getpid());
+	g_autofree gchar *theirs = g_strdup_printf("task-theirs-%d",
+		(gint)getpid());
+	Leftover left_mine;
+	Leftover left_theirs;
+
+	if (!leave_scope(mine, &left_mine))
+		return;
+	g_assert_true(leave_scope(theirs, &left_theirs));
+
+	clawt_task_scopes_end_leftovers(scopes, owns_only_mine, mine);
+	g_assert_true(left_ends_within(&left_mine, GONE_WITHIN_MS));
+	g_assert_false(process_ended(left_theirs.pid));
+	g_assert_true(g_file_test(left_theirs.dir, G_FILE_TEST_IS_DIR));
+
+	leftover_clear(&left_mine);
+	leftover_clear(&left_theirs);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_test_init(&argc, &argv, NULL);
+	g_unsetenv("CLAWTILLA_TASK_ID");
+
+	g_test_add("/task-scope/task-id-only-in-a-task-turn", Fixture, NULL,
+		fixture_setup, test_task_id_only_in_a_task_turn,
+		fixture_teardown);
+	g_test_add("/task-scope/background-job-ends-with-the-task", Fixture,
+		NULL, fixture_setup, test_background_job_ends_with_the_task,
+		fixture_teardown);
+	g_test_add("/task-scope/a-finishing-turn-is-not-cut-short", Fixture,
+		NULL, fixture_setup, test_a_finishing_turn_is_not_cut_short,
+		fixture_teardown);
+	g_test_add("/task-scope/one-task-ending-spares-another", Fixture,
+		NULL, fixture_setup, test_one_task_ending_spares_another,
+		fixture_teardown);
+	g_test_add_func("/task-scope/scopes-refuse-a-foreign-id",
+		test_scopes_refuse_a_foreign_id);
+	g_test_add_func("/task-scope/a-left-scope-is-ended-beside-a-new-one",
+		test_a_left_scope_is_ended_beside_a_new_one);
+	g_test_add_func("/task-scope/leftovers-of-own-tasks-end-at-start",
+		test_leftovers_of_own_tasks_end_at_start);
+
+	return g_test_run();
+}

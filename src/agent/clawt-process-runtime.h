@@ -164,6 +164,19 @@ gboolean clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
                                        GError              **error);
 
 /**
+ * clawt_process_runtime_get_confined:
+ * @self: a #ClawtProcessRuntime
+ *
+ * Whether the child running now was started in the sandbox
+ * (`runtime.confine: bwrap`).
+ *
+ * Returns: %TRUE for a confined child
+ *
+ * Since: 0.83.5
+ */
+gboolean clawt_process_runtime_get_confined(ClawtProcessRuntime *self);
+
+/**
  * clawt_process_runtime_get_superseded_exits:
  * @self: a #ClawtProcessRuntime
  *

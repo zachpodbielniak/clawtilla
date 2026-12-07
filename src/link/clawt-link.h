@@ -226,6 +226,51 @@ gboolean clawt_link_deliver_steer(ClawtLink    *self,
                                   GError      **error);
 
 /**
+ * clawt_link_deliver_task:
+ * @self: a #ClawtLink
+ * @room_id: (nullable): the room the message is in
+ * @sender_id: who sent it
+ * @sender_name: (nullable): their display name
+ * @body: the message
+ * @thread_id: (nullable): thread to reply into
+ * @session_peer: (nullable): as for clawt_link_deliver()
+ * @model: (nullable): as for clawt_link_deliver_full()
+ * @overrides_allowed: as for clawt_link_deliver_full()
+ * @message_id: (nullable): as for clawt_link_deliver_steer()
+ * @steer: as for clawt_link_deliver_steer()
+ * @task_id: (nullable): the task whose turn this message starts, or
+ *   %NULL for a turn that belongs to no task
+ * @task_cgroup: (nullable): with @task_id, the cgroup directory the
+ *   turn's AI CLI is to start in
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_link_deliver_steer() with the two members libreclaw 0.32.3 reads:
+ * the agent runs the turn's CLI with `CLAWTILLA_TASK_ID` set to @task_id,
+ * and starts it in @task_cgroup, so that it and everything it starts end
+ * when the task does.  @task_cgroup is sent only with a @task_id and only
+ * to an agent whose hello listed "task_scope"
+ * (clawt_link_get_can_task_scope()).
+ *
+ * Returns: %TRUE if it reached the socket
+ *
+ * Since: 0.83.5
+ */
+gboolean clawt_link_deliver_task(ClawtLink    *self,
+                                 const gchar  *room_id,
+                                 const gchar  *sender_id,
+                                 const gchar  *sender_name,
+                                 const gchar  *body,
+                                 const gchar  *thread_id,
+                                 const gchar  *session_peer,
+                                 const gchar  *model,
+                                 gboolean      overrides_allowed,
+                                 const gchar  *message_id,
+                                 gboolean      steer,
+                                 const gchar  *task_id,
+                                 const gchar  *task_cgroup,
+                                 GError      **error);
+
+/**
  * clawt_link_get_can_steer:
  * @self: a #ClawtLink
  *
@@ -359,6 +404,21 @@ gboolean clawt_link_session_drop(ClawtLink    *self,
  * Since: 0.83.0
  */
 gboolean clawt_link_get_can_reactions(ClawtLink *self);
+
+/**
+ * clawt_link_get_can_task_scope:
+ * @self: a #ClawtLink
+ *
+ * Whether the agent's hello listed "task_scope" (libreclaw 0.32.3): it
+ * starts a task's turn in the cgroup a chat.message_in names in
+ * `task_cgroup`.  An agent that did not would start the CLI where it is,
+ * so the daemon makes no cgroup for it.
+ *
+ * Returns: %TRUE when it does
+ *
+ * Since: 0.83.5
+ */
+gboolean clawt_link_get_can_task_scope(ClawtLink *self);
 
 /**
  * clawt_link_set_can_reactions:

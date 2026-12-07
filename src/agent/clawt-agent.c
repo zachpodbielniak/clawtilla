@@ -2231,6 +2231,35 @@ clawt_agent_get_turn_task_id_in(ClawtAgent *self, const gchar *room_id)
                            : clawt_agent_get_turn_task_id(self);
 }
 
+gboolean
+clawt_agent_has_turn_for_task(ClawtAgent *self, const gchar *task_id)
+{
+    GHashTableIter iter;
+    gpointer key;
+    GList *l;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+    if (task_id == NULL)
+        return FALSE;
+
+    g_hash_table_iter_init(&iter, self->typing_rooms);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        TurnSetup *setup = g_hash_table_lookup(self->turns, key);
+
+        if (setup != NULL && g_strcmp0(setup->task_id, task_id) == 0)
+            return TRUE;
+    }
+
+    for (l = self->pending->head; l != NULL; l = l->next) {
+        TurnSetup *setup = l->data;
+
+        if (g_strcmp0(setup->task_id, task_id) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /*
  * The one running turn, when exactly one is: what a caller that cannot
  * name a room is asking about.  Two or more is no answer -- a step put

@@ -1722,8 +1722,10 @@ on_agent_state_changed(ClawtAgentManager *manager,
      * the restart policy's respawn included, which passes through ERROR
      * first -- so a rerun is queued before the new process links.
      */
-    if (state == CLAWT_AGENT_STATE_STOPPED || state == CLAWT_AGENT_STATE_ERROR)
+    if (state == CLAWT_AGENT_STATE_STOPPED || state == CLAWT_AGENT_STATE_ERROR) {
         clawt_daemon_turns_recover(self, agent_id);
+        clawt_daemon_task_scope_sweep(self);
+    }
 
     if (state != CLAWT_AGENT_STATE_ERROR &&
         state != CLAWT_AGENT_STATE_DEGRADED)
@@ -2323,6 +2325,9 @@ on_task_changed(ClawtTaskManager *manager,
     if (task != NULL && clawt_task_is_finished(task))
         clawt_daemon_rehearsal_settled(self, task);
 
+    if (task == NULL || clawt_task_is_finished(task))
+        clawt_daemon_task_scope_sweep(self);
+
     if (task != NULL && clawt_task_is_finished(task)) {
         /* a trigger's run gives its max_pending slot back */
         clawt_daemon_triggers_task_settled(self, task);
@@ -2631,6 +2636,7 @@ on_link_typing(ClawtLinkServer *server,
         clawt_daemon_turn_begin_room(self, agent_id, room_id);
     else if (!typing && (edge & CLAWT_TYPING_EDGE_ROOM) != 0) {
         clawt_daemon_turn_settle_room(self, agent_id, room_id);
+        clawt_daemon_task_scope_sweep(self);
 
         /*
          * And whatever results were held for this room while its turn
@@ -6959,6 +6965,7 @@ release_components(ClawtDaemon *self)
      */
     clawt_daemon_reply_parts_teardown(self);
     clawt_daemon_turn_teardown(self);
+    clawt_daemon_task_scope_teardown(self);
     clawt_daemon_sentinel_teardown(self);
     clawt_daemon_tree_teardown(self);
     clawt_daemon_crosstalk_teardown(self);
@@ -9161,6 +9168,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                           self);
     clawt_mailbox_router_set_transcript_index(self->router,
                                               self->transcripts);
+    clawt_daemon_task_scope_setup(self);
     clawt_daemon_best_of_resume(self);
 
     /*
@@ -9859,6 +9867,8 @@ clawt_daemon_stop(ClawtDaemon *self)
 
     if (self->agents != NULL)
         clawt_agent_manager_stop_all(self->agents);
+
+    clawt_daemon_task_scope_teardown(self);
 
     /* After the fleet, whose exits are what revoke the broker's tokens. */
     clawt_daemon_egress_stop(self);

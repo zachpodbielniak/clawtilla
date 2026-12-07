@@ -1273,6 +1273,82 @@ test_session_key_is_omitted_without_the_feature(void)
     fixture_teardown(&fixture);
 }
 
+static void
+deliver_a_task(const gchar *features, JsonObject **out_payload,
+               Fixture *fixture, Capture *capture, Client *client)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    g_autofree gchar *hello = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *delivered;
+
+    fixture_setup(fixture);
+    g_signal_connect(fixture->server, "link-added",
+                     G_CALLBACK(on_link_added), capture);
+    g_assert_true(clawt_link_server_start(fixture->server, &error));
+
+    g_assert_true(client_connect(client, fixture->socket_path));
+    hello = g_strdup_printf(
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{"
+        "\"agent_id\":\"chief\",\"features\":[%s]}}", features);
+    client_send(client, hello);
+    g_assert_true(pump_until(have_added, capture, 2000));
+    welcome = client_read(client, NULL);
+
+    g_assert_true(clawt_link_deliver_task(
+        clawt_link_server_get_link(fixture->server, "chief"),
+        "dm:chief:user", "user", NULL, "do the thing", "task-01a",
+        NULL, NULL, FALSE, NULL, FALSE, "task-01a",
+        "/sys/fs/cgroup/x/clawtilla-task-task-01a", &error));
+    g_assert_no_error(error);
+
+    delivered = client_read(client, &kind);
+    g_assert_cmpstr(kind, ==, "chat.message_in");
+    *out_payload = json_object_ref(
+        json_object_get_object_member(delivered, "payload"));
+    json_object_unref(delivered);
+}
+
+static void
+test_a_task_turn_names_its_task_and_cgroup(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(JsonObject) payload = NULL;
+
+    deliver_a_task("\"task_scope\"", &payload, &fixture, &capture, &client);
+    g_assert_cmpstr(json_object_get_string_member(payload, "task_id"), ==,
+                    "task-01a");
+    g_assert_cmpstr(json_object_get_string_member(payload, "task_cgroup"),
+                    ==, "/sys/fs/cgroup/x/clawtilla-task-task-01a");
+    g_assert_true(clawt_link_get_can_task_scope(
+        clawt_link_server_get_link(fixture.server, "chief")));
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
+static void
+test_task_cgroup_needs_the_feature(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(JsonObject) payload = NULL;
+
+    deliver_a_task("", &payload, &fixture, &capture, &client);
+    g_assert_cmpstr(json_object_get_string_member(payload, "task_id"), ==,
+                    "task-01a");
+    g_assert_false(json_object_has_member(payload, "task_cgroup"));
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
 /*
  * session.reset is one chat.session_drop, and the frame names that
  * session's key only (VENTURE #150, R3).  The other session is not on
@@ -1461,6 +1537,10 @@ main(int argc, char *argv[])
                     test_session_key_is_omitted_without_the_feature);
     g_test_add_func("/link/session-drop-names-that-sessions-key",
                     test_session_drop_names_that_sessions_key);
+    g_test_add_func("/link/a-task-turn-names-its-task-and-cgroup",
+                    test_a_task_turn_names_its_task_and_cgroup);
+    g_test_add_func("/link/task-cgroup-needs-the-feature",
+                    test_task_cgroup_needs_the_feature);
     g_test_add_func("/link/real-channel", test_real_channel_talks_to_the_server);
 
     return g_test_run();
