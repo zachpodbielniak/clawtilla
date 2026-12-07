@@ -5749,6 +5749,73 @@ start_agent_launch_reporting(ClawtDaemon *self, const gchar *agent_id,
     return FALSE;
 }
 
+static gboolean
+process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
+                          ClawtProcessRuntime *runtime, GError **error)
+{
+    ClawtAgentConfig *config = clawt_agent_get_config(agent);
+    g_autofree gchar *configured = NULL;
+    g_autoptr(GHashTable) env = NULL;
+
+    clawt_agent_runtime_bind_config(CLAWT_AGENT_RUNTIME(runtime), config);
+
+    if (self->libreclaw_binary == NULL)
+        configured = clawt_config_get_path_value(self->config,
+                                                 "defaults.libreclaw_binary");
+    clawt_process_runtime_set_binary(runtime, self->libreclaw_binary != NULL
+                                                  ? self->libreclaw_binary
+                                                  : configured);
+
+    env = clawt_agent_config_get_env(config);
+
+    if (env == NULL)
+        env = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(env, g_strdup("CLAWTILLA_AGENT_ID"),
+                        g_strdup(clawt_agent_config_get_id(config)));
+
+    {
+        const gchar *variable = clawt_cli_path_variable(
+            clawt_agent_config_get_string(config, "model.provider"));
+        const gchar *cli = clawt_agent_config_get_string(config,
+                                                         "runtime.cli_path");
+
+        if (variable != NULL && cli != NULL && *cli != '\0' &&
+            !g_hash_table_contains(env, variable))
+            g_hash_table_insert(env, g_strdup(variable), g_strdup(cli));
+    }
+
+    {
+        g_autofree gchar *secrets_dir =
+            clawt_config_get_path_value(self->config, "secrets.dir");
+        g_autoptr(GHashTable) credentials = NULL;
+        g_autoptr(GError) secret_error = NULL;
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+
+        credentials = clawt_agent_config_resolve_credentials(
+            config, secrets_dir,
+            (guint)clawt_config_get_int(self->config,
+                                        "secrets.command_timeout_seconds"),
+            &secret_error);
+
+        if (credentials == NULL) {
+            clawt_agent_mark_shadow(agent, secret_error->message);
+            g_propagate_error(error, g_steal_pointer(&secret_error));
+            return FALSE;
+        }
+
+        g_hash_table_iter_init(&iter, credentials);
+
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            g_hash_table_insert(env, g_strdup(key), g_strdup(value));
+    }
+
+    clawt_process_runtime_set_environment(runtime, env);
+
+    return TRUE;
+}
+
 /*
  * And everything after the computer is up.
  *
@@ -5779,109 +5846,29 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
      */
     clawt_daemon_routine_starts_settle(self, agent_id, NULL);
 
-    if (clawt_agent_get_runtime(agent) == NULL) {
-        ClawtRuntimeType type = (ClawtRuntimeType)
-            clawt_agent_config_get_enum(config, "runtime.type");
+    {
+        ClawtAgentRuntime *runtime = clawt_agent_get_runtime(agent);
+        g_autoptr(ClawtAgentRuntime) built = NULL;
 
-        if (type == CLAWT_RUNTIME_EMBEDDED) {
-            g_autoptr(ClawtEmbeddedRuntime) runtime =
-                clawt_embedded_runtime_new(config, config_path,
-                                           self->main_context);
-
-            clawt_agent_set_runtime(agent, CLAWT_AGENT_RUNTIME(runtime));
-        } else {
-            g_autoptr(ClawtProcessRuntime) runtime =
-                clawt_process_runtime_new(config, config_path);
-            g_autoptr(GHashTable) env = NULL;
-
-            /*
-             * An explicit override wins over the config, so a test or a
-             * host embedding the daemon can point at its own build
-             * without editing anybody's file.
-             */
-            if (self->libreclaw_binary != NULL) {
-                clawt_process_runtime_set_binary(runtime,
-                                                 self->libreclaw_binary);
-            } else {
-                g_autofree gchar *configured = clawt_config_get_path_value(
-                    self->config, "defaults.libreclaw_binary");
-
-                if (configured != NULL)
-                    clawt_process_runtime_set_binary(runtime, configured);
-            }
-
-            env = clawt_agent_config_get_env(config);
-
-            /*
-             * Who this process is, for a clawtilla CLI run from the
-             * agent's own shell: the CLI sends it as `acting_agent`, so a
-             * change it makes is attributed to the agent in the change
-             * notes.  Attribution only; it authorises nothing.
-             */
-            if (env == NULL)
-                env = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                            g_free);
-            g_hash_table_insert(env, g_strdup("CLAWTILLA_AGENT_ID"),
-                                g_strdup(clawt_agent_config_get_id(config)));
-
-            /*
-             * The CLI's own path (VENTURE #226), in the variable its
-             * provider reads, unless env: names that variable itself.
-             */
-            {
-                const gchar *variable = clawt_cli_path_variable(
-                    clawt_agent_config_get_string(config, "model.provider"));
-                const gchar *cli = clawt_agent_config_get_string(
-                    config, "runtime.cli_path");
-
-                if (variable != NULL && cli != NULL && *cli != '\0' &&
-                    !g_hash_table_contains(env, variable))
-                    g_hash_table_insert(env, g_strdup(variable),
-                                        g_strdup(cli));
-            }
-
-            /*
-             * The agent's resolved credentials go in alongside its own
-             * `env:` block: an API key that never reaches the child is an
-             * agent that cannot talk to its provider.
-             */
-            {
-                g_autofree gchar *secrets_dir =
-                    clawt_config_get_path_value(self->config, "secrets.dir");
-                g_autoptr(GHashTable) credentials = NULL;
-                g_autoptr(GError) secret_error = NULL;
-
-                credentials = clawt_agent_config_resolve_credentials(
-                    config, secrets_dir,
-                    (guint)clawt_config_get_int(
-                        self->config, "secrets.command_timeout_seconds"),
-                    &secret_error);
-
-                if (credentials == NULL) {
-                    clawt_agent_mark_shadow(agent, secret_error->message);
-                    g_propagate_error(error, g_steal_pointer(&secret_error));
-                    return FALSE;
-                }
-
-                {
-                    GHashTableIter iter;
-                    gpointer key;
-                    gpointer value;
-
-                    g_hash_table_iter_init(&iter, credentials);
-
-                    while (g_hash_table_iter_next(&iter, &key, &value))
-                        g_hash_table_insert(env, g_strdup(key),
-                                            g_strdup(value));
-                }
-            }
-
-            if (env != NULL)
-                clawt_process_runtime_set_environment(runtime, env);
-
-            clawt_agent_set_runtime(agent, CLAWT_AGENT_RUNTIME(runtime));
+        if (runtime == NULL) {
+            if ((ClawtRuntimeType)clawt_agent_config_get_enum(
+                    config, "runtime.type") == CLAWT_RUNTIME_EMBEDDED)
+                built = CLAWT_AGENT_RUNTIME(clawt_embedded_runtime_new(
+                    config, config_path, self->main_context));
+            else
+                built = CLAWT_AGENT_RUNTIME(
+                    clawt_process_runtime_new(config, config_path));
+            runtime = built;
         }
 
+        if (CLAWT_IS_PROCESS_RUNTIME(runtime) &&
+            !process_runtime_configure(self, agent,
+                                       CLAWT_PROCESS_RUNTIME(runtime),
+                                       error))
+            return FALSE;
+
+        if (built != NULL)
+            clawt_agent_set_runtime(agent, built);
     }
 
     /*
