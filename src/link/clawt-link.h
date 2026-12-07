@@ -45,7 +45,8 @@ G_DECLARE_FINAL_TYPE(ClawtLink, clawt_link, CLAWT, LINK, GObject)
  * Called when an agent invokes an orchestration tool.
  *
  * Returns: (transfer full) (nullable): the JSON-RPC response, or %NULL to
- *   send no reply
+ *   send no reply now -- the handler may answer later with
+ *   clawt_link_answer_mcp()
  */
 typedef JsonNode *(*ClawtLinkMcpHandler)(ClawtLink *link,
                                          JsonNode  *request,
@@ -551,5 +552,35 @@ void clawt_link_set_mcp_handler(ClawtLink           *self,
                                 ClawtLinkMcpHandler  handler,
                                 gpointer             user_data,
                                 GDestroyNotify       destroy);
+
+/**
+ * clawt_link_get_mcp_request_id:
+ * @self: a #ClawtLink
+ *
+ * The id of the mcp.request frame whose handler is running.  A handler
+ * that returns %NULL to answer later keeps a copy of it and passes it to
+ * clawt_link_answer_mcp() when the answer is ready.
+ *
+ * Returns: (nullable): the id, valid only while the handler runs; %NULL
+ *   outside a handler
+ *
+ * Since: 0.83.8
+ */
+const gchar *clawt_link_get_mcp_request_id(ClawtLink *self);
+
+/**
+ * clawt_link_answer_mcp:
+ * @self: a #ClawtLink
+ * @id: (nullable): the request's id, from clawt_link_get_mcp_request_id()
+ * @response: (transfer none): the JSON-RPC response
+ *
+ * Answers an mcp.request whose handler returned %NULL.  Nothing is sent
+ * when the link has closed since.
+ *
+ * Since: 0.83.8
+ */
+void clawt_link_answer_mcp(ClawtLink   *self,
+                           const gchar *id,
+                           JsonNode    *response);
 
 G_END_DECLS

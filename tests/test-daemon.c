@@ -15338,6 +15338,286 @@ test_a_save_does_not_hold_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/* ── Link tool calls wait for their saves (VENTURE #248) ─────────── */
+
+/* Reads frames off @socket, iterating the loop, until one of @kind. */
+static JsonObject *
+link_test_read_frame(Fixture *fixture, GSocket *socket, GString *pending,
+                     const gchar *kind, guint *ticks)
+{
+    gint64 until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+    (void)ticks;
+
+    while (g_get_monotonic_time() < until) {
+        gchar buffer[4096];
+        gchar *newline;
+        gssize got;
+
+        while ((newline = strchr(pending->str, '\n')) != NULL) {
+            g_autofree gchar *line = g_strndup(pending->str,
+                                               newline - pending->str);
+            g_autoptr(JsonParser) parser = json_parser_new();
+
+            g_string_erase(pending, 0, newline - pending->str + 1);
+
+            if (!json_parser_load_from_data(parser, line, -1, NULL) ||
+                !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
+                continue;
+
+            if (g_strcmp0(json_object_get_string_member_with_default(
+                    json_node_get_object(json_parser_get_root(parser)),
+                    "kind", NULL), kind) == 0)
+                return json_object_ref(json_node_get_object(
+                    json_parser_get_root(parser)));
+        }
+
+        g_main_context_iteration(fixture->context, FALSE);
+        got = g_socket_receive(socket, buffer, sizeof buffer, NULL, NULL);
+
+        if (got > 0)
+            g_string_append_len(pending, buffer, got);
+        else
+            g_usleep(2000);
+    }
+
+    return NULL;
+}
+
+static void
+link_test_send(GSocket *socket, const gchar *line)
+{
+    g_autofree gchar *wire = g_strconcat(line, "\n", NULL);
+
+    g_assert_cmpint(g_socket_send(socket, wire, strlen(wire), NULL, NULL),
+                    ==, (gssize)strlen(wire));
+}
+
+/*
+ * A connection to the daemon's link socket that has said hello as
+ * @agent_id, with the token the daemon checks written first so the hello
+ * is authenticated as the agent's own.  Non-blocking.
+ */
+static GSocketConnection *
+link_test_connect(Fixture *fixture, const gchar *agent_id)
+{
+    g_autoptr(GSocketClient) raw = g_socket_client_new();
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *token_path = NULL;
+    g_autofree gchar *hello = NULL;
+    ClawtLinkServer *links = clawt_daemon_get_link_server(fixture->daemon);
+    GSocketConnection *connection;
+    gint64 until;
+
+    state_dir = clawt_config_agent_state_dir(
+        clawt_daemon_get_config(fixture->daemon), agent_id);
+    g_assert_cmpint(g_mkdir_with_parents(state_dir, 0700), ==, 0);
+    token_path = g_build_filename(state_dir, "token", NULL);
+    g_assert_true(g_file_set_contents(token_path, "s3cret", -1, NULL));
+
+    address = g_unix_socket_address_new(
+        clawt_link_server_get_socket_path(links));
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+    g_socket_set_blocking(g_socket_connection_get_socket(connection), FALSE);
+
+    hello = g_strdup_printf("{\"v\":1,\"kind\":\"control.hello\","
+                            "\"payload\":{\"agent_id\":\"%s\","
+                            "\"token\":\"s3cret\"}}", agent_id);
+    link_test_send(g_socket_connection_get_socket(connection), hello);
+
+    until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (clawt_link_server_get_link(links, agent_id) == NULL &&
+           g_get_monotonic_time() < until)
+        g_main_context_iteration(fixture->context, FALSE);
+    g_assert_nonnull(clawt_link_server_get_link(links, agent_id));
+
+    return connection;
+}
+
+/* The text of an MCP tool response, and whether it is an error. */
+static const gchar *
+link_test_result_text(JsonObject *frame, gboolean *is_error)
+{
+    JsonObject *payload = json_object_get_object_member(frame, "payload");
+    JsonObject *result = json_object_get_object_member(payload, "result");
+    JsonArray *content = json_object_get_array_member(result, "content");
+
+    *is_error = json_object_get_boolean_member_with_default(result,
+                                                            "isError",
+                                                            FALSE);
+    return json_object_get_string_member(
+        json_array_get_object_element(content, 0), "text");
+}
+
+/*
+ * A tool call over the agent's own link that saves the configuration is
+ * answered only once the save is on disk, while the loop keeps running;
+ * and a save refused because the file was edited by hand comes back as
+ * the tool's error, with the change taken back in memory.
+ */
+static void
+test_a_link_tool_call_waits_for_its_save(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(GString) pending = g_string_new(NULL);
+    g_autoptr(JsonObject) answer = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autofree gchar *edited = NULL;
+    ClawtConfig *config;
+    GSocket *socket;
+    GSource *timer;
+    gboolean is_error = FALSE;
+    guint ticks = 0;
+    gint64 started;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n"
+                  "routines:\n"
+                  "  - id: watch\n    agent: chief\n"
+                  "    instructions: look\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    config = clawt_daemon_get_config(fixture.daemon);
+
+    connection = link_test_connect(&fixture, "chief");
+    socket = g_socket_connection_get_socket(connection);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    /* Every save takes 400 ms on disk from here. */
+    clawt_config_set_save_delay_for_testing(config, 400);
+
+    started = g_get_monotonic_time();
+    link_test_send(socket,
+        "{\"v\":1,\"kind\":\"mcp.request\",\"id\":\"m1\",\"payload\":"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_routine_update\","
+        "\"arguments\":{\"id\":\"watch\",\"enabled\":false}}}}");
+
+    answer = link_test_read_frame(&fixture, socket, pending, "mcp.response",
+                                  &ticks);
+    g_assert_nonnull(answer);
+    g_assert_cmpstr(json_object_get_string_member(answer, "id"), ==, "m1");
+    link_test_result_text(answer, &is_error);
+    g_assert_false(is_error);
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   (g_get_monotonic_time() - started) / 1000, ticks);
+
+    /* Answered once it was on disk. */
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    400 * G_TIME_SPAN_MILLISECOND);
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "enabled: false"));
+    g_clear_pointer(&answer, json_object_unref);
+
+    /* A hand edit meanwhile: the tool's answer is the refusal. */
+    edited = g_strconcat(saved, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    link_test_send(socket,
+        "{\"v\":1,\"kind\":\"mcp.request\",\"id\":\"m2\",\"payload\":"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_routine_update\","
+        "\"arguments\":{\"id\":\"watch\",\"enabled\":true}}}}");
+
+    answer = link_test_read_frame(&fixture, socket, pending, "mcp.response",
+                                  &ticks);
+    g_assert_nonnull(answer);
+    g_assert_cmpstr(json_object_get_string_member(answer, "id"), ==, "m2");
+    g_assert_nonnull(strstr(link_test_result_text(answer, &is_error),
+                            "changed on disk"));
+    g_assert_true(is_error);
+
+    /* The hand edit stands. */
+    g_clear_pointer(&saved, g_free);
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_cmpstr(saved, ==, edited);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A tool that waits (clawtilla_computer_exec) called over the agent's
+ * link is run on a worker and answered when it ends -- it used to be
+ * refused there, the link having no way to answer later -- and the loop
+ * keeps running while the command does.
+ */
+static void
+test_a_waiting_tool_is_served_over_the_link(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(GString) pending = g_string_new(NULL);
+    g_autoptr(JsonObject) answer = NULL;
+    GSource *timer;
+    gboolean is_error = TRUE;
+    const gchar *text;
+    guint ticks = 0;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: worker\n"
+                  "    computer:\n"
+                  "      type: host\n"
+                  "      host:\n"
+                  "        confirm_host_control: true\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    /* Placed by hand, as the exec test above does: no child is started. */
+    {
+        ClawtAgent *agent = clawt_agent_manager_get(
+            clawt_daemon_get_agents(fixture.daemon), "worker");
+        g_autoptr(ClawtSandbox) sandbox = clawt_sandbox_new(
+            CLAWT_CONFINE_WORKSPACE, fixture.dir);
+        g_autoptr(ClawtComputer) computer = clawt_host_computer_new("worker",
+                                                                    sandbox);
+
+        clawt_agent_set_computer(agent, computer);
+    }
+
+    connection = link_test_connect(&fixture, "worker");
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    link_test_send(g_socket_connection_get_socket(connection),
+        "{\"v\":1,\"kind\":\"mcp.request\",\"id\":\"x1\",\"payload\":"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_computer_exec\","
+        "\"arguments\":{\"command\":\"/bin/sh -c 'sleep 0.5; echo served'\","
+        "\"timeout\":30}}}}");
+
+    answer = link_test_read_frame(&fixture,
+                                  g_socket_connection_get_socket(connection),
+                                  pending, "mcp.response", &ticks);
+    g_assert_nonnull(answer);
+    g_assert_cmpstr(json_object_get_string_member(answer, "id"), ==, "x1");
+    text = link_test_result_text(answer, &is_error);
+    g_test_message("exec over the link: %s", text);
+    g_assert_false(is_error);
+    g_assert_nonnull(strstr(text, "served"));
+    g_assert_cmpuint(ticks, >=, 5);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 /*
  * VENTURE #244: agent.reset moves the sessions aside and clears their
  * rows on a worker thread.  With that taking 400 ms, a reset over the
@@ -15622,6 +15902,10 @@ main(int argc, char *argv[])
                     test_a_set_over_a_hand_edit_is_refused);
     g_test_add_func("/daemon/a-save-does-not-hold-the-loop",
                     test_a_save_does_not_hold_the_loop);
+    g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",
+                    test_a_link_tool_call_waits_for_its_save);
+    g_test_add_func("/daemon/a-waiting-tool-is-served-over-the-link",
+                    test_a_waiting_tool_is_served_over_the_link);
     g_test_add_func("/daemon/a-reset-does-not-hold-the-loop",
                     test_a_reset_does_not_hold_the_loop);
     g_test_add_func("/daemon/agent-set/good-set-on-a-broken-agent",

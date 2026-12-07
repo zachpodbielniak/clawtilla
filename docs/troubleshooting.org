@@ -1004,10 +1004,7 @@ bounded as well as deferred -- it defaults to 120 seconds, enforced on
 ~host~, ~container~ and ~distrobox~ -- but the bound is a backstop now
 rather than the thing that makes it safe.
 
-One caller is left: the agent link's ~mcp.request~ path calls the
-synchronous form, because a link handler has no way to defer.  Nothing
-reaches tools that way today, so it is a future problem rather than a
-current one; it is written down here so it is written down somewhere.
+The agent link's ~mcp.request~ path used to call the synchronous form and refuse a waiting tool, because a link handler could not answer later.  Since 0.83.8 it can (=clawt_link_answer_mcp()=, VENTURE #248): a waiting tool over the link runs on a worker like ~tool.rpc~'s, and its answer goes down the link when it finishes.
 
 The audit line moved with the wait.  Every command run through this
 socket is recorded on the event bus as ~computer.exec~ with its exit

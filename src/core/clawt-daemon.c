@@ -225,6 +225,9 @@ clawt_daemon_authenticate_agent(const gchar *agent_id, const gchar *token,
     return g_strcmp0(token, expected) == 0;
 }
 
+static JsonNode *link_call_saving(ClawtDaemon *self, ClawtLink *link,
+                                  JsonNode *request);
+
 static JsonNode *
 on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
 {
@@ -237,49 +240,16 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
      * drop a tool list handed to them -- and that one carries the room
      * from the environment libreclaw set on the CLI.  Here the tools fold
      * across the agent's running turns instead.
+     *
+     * The link answers a request later as well as now (VENTURE #248):
+     * a tool that waits (clawtilla_computer_exec, clawtilla_routine_test)
+     * runs on a worker and is answered when it finishes, and a tool that
+     * saves the configuration is answered once the save is on disk --
+     * or with the refusal, when the file had been edited by hand -- just
+     * as the same call over IPC (tool.rpc) is.  Nothing here holds the
+     * main context.
      */
-    /*
-     * A tool that waits must not be answered here.
-     *
-     * This handler runs on the daemon's main context and returns a
-     * JsonNode, so it has no way to wait -- and a deferred tool does
-     * wait: clawtilla_computer_exec on a command, for up to an hour, and
-     * clawtilla_routine_test for a leaf's whole timeout.  Answering it
-     * from here held every other agent's link, every IPC client, the
-     * event stream, the turn sweep and SIGTERM for that whole time,
-     * which is exactly
-     * the list clawt_ipc_server_defer() and clawt_mcp_tools_call_async()
-     * were built to protect.  daemon-misc.c's tool.rpc handler asks
-     * clawt_mcp_tools_call_defers() before dispatching; this one did
-     * not, and the synchronous form's own comment says "which is why the
-     * daemon's own tool.rpc path does not use it" without noticing that
-     * something else did.
-     *
-     * Refused rather than deferred because ClawtLink correlates a reply
-     * to a request synchronously -- there is nothing here to answer into
-     * later.  The refusal names the route that works, which is the MCP
-     * server in the agent's .mcp.json, and that is the production route
-     * for tool calls in any case: ai-glib's CLI clients drop a tool list
-     * handed to them directly, which is why the server exists.
-     *
-     * clawt_mcp_tools_call() itself is left alone.  It is documented as
-     * the form "for callers that have no way to wait", and a caller that
-     * can afford to block is entitled to it; the rule being enforced
-     * here is about this main context, not about that function.
-     */
-    if (clawt_mcp_tools_call_defers(self->mcp_tools,
-                                    clawt_link_get_agent_id(link),
-                                    request))
-        return clawt_mcp_tools_refusal(
-            request,
-            "This tool waits, and this connection has no way "
-            "to wait without holding the whole daemon. Call it through the "
-            "clawtilla MCP server named in your .mcp.json, which is where "
-            "the tools are served from.");
-
-    return clawt_mcp_tools_call(self->mcp_tools,
-                                clawt_link_get_agent_id(link), NULL,
-                                request);
+    return link_call_saving(self, link, request);
 }
 
 /* Snapshot historical costs before any startup hook or mailbox can run work.
@@ -12878,6 +12848,8 @@ typedef struct {
     JsonNode        *request;    /* owned */
     JsonNode        *reply;      /* owned */
     ClawtIpcPending *pending;    /* nullable */
+    ClawtLink       *link;       /* owned, nullable: a link tool call */
+    gchar           *link_id;    /* the link's mcp.request id */
     GPtrArray       *saves;      /* ClawtConfigSave *, owned */
     GPtrArray       *outcomes;   /* SaveOutcome *, owned */
     guint            waiting;
@@ -12928,11 +12900,10 @@ clawt_daemon_after_save(ClawtDaemon            *self,
  * the file had been edited by hand and a save was refused -- that
  * refusal, with each handler's own undo run first.
  */
-static JsonNode *
-saves_settled(SaveWait *wait)
+static const GError *
+settle_outcomes(SaveWait *wait)
 {
     const GError *refused = NULL;
-    JsonNode *reply;
     guint i;
 
     for (i = 0; i < wait->saves->len && refused == NULL; i++)
@@ -12945,6 +12916,15 @@ saves_settled(SaveWait *wait)
         outcome->func(wait->daemon, refused, outcome->data);
     }
 
+    return refused;
+}
+
+static JsonNode *
+saves_settled(SaveWait *wait)
+{
+    const GError *refused = settle_outcomes(wait);
+    JsonNode *reply;
+
     if (refused == NULL)
         return g_steal_pointer(&wait->reply);
 
@@ -12954,12 +12934,32 @@ saves_settled(SaveWait *wait)
     return reply;
 }
 
+/*
+ * A link tool call's saves have landed (VENTURE #248): its answer, or a
+ * refused save as the tool's own error, sent down the link now.
+ */
+static void
+link_settled(SaveWait *wait)
+{
+    const GError *refused = settle_outcomes(wait);
+    g_autoptr(JsonNode) reply = NULL;
+
+    reply = (refused != NULL)
+        ? clawt_mcp_tools_refusal(wait->request, refused->message)
+        : g_steal_pointer(&wait->reply);
+
+    if (reply != NULL)
+        clawt_link_answer_mcp(wait->link, wait->link_id, reply);
+}
+
 static void
 save_wait_free(SaveWait *wait)
 {
     g_object_unref(wait->daemon);
     json_node_unref(wait->request);
     g_clear_pointer(&wait->reply, json_node_unref);
+    g_clear_object(&wait->link);
+    g_free(wait->link_id);
     g_ptr_array_unref(wait->saves);
     g_ptr_array_unref(wait->outcomes);
     g_free(wait);
@@ -12975,8 +12975,11 @@ on_save_landed(ClawtConfigSave *save, gpointer data)
     if (--wait->waiting > 0)
         return;
 
-    clawt_ipc_pending_respond(g_steal_pointer(&wait->pending),
-                              saves_settled(wait));
+    if (wait->link != NULL)
+        link_settled(wait);
+    else
+        clawt_ipc_pending_respond(g_steal_pointer(&wait->pending),
+                                  saves_settled(wait));
     save_wait_free(wait);
 }
 
@@ -13005,6 +13008,27 @@ on_save_landed_quietly(ClawtConfigSave *save, gpointer data)
     }
 
     save_wait_free(wait);
+}
+
+/*
+ * @func for every save @wait holds, once each has landed.  One count more
+ * than there are saves is held across the loop and given back after it:
+ * a save already applied calls back at once, and the last callback frees
+ * @wait, which the loop must not then read.
+ */
+static void
+wait_for_each_save(SaveWait *wait, ClawtConfigSaveFunc func)
+{
+    guint n = wait->saves->len;
+    guint i;
+
+    wait->waiting = n + 1;
+
+    for (i = 0; i < n; i++)
+        clawt_config_save_when_done(g_ptr_array_index(wait->saves, i), func,
+                                    wait);
+
+    func(NULL, wait);
 }
 
 static JsonNode *
@@ -13049,12 +13073,8 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
      * its undo still runs if the save is refused.
      */
     if (wait->reply == NULL) {
-        wait->waiting = wait->saves->len;
         wait->pending = NULL;
-
-        for (i = 0; i < wait->saves->len; i++)
-            clawt_config_save_when_done(g_ptr_array_index(wait->saves, i),
-                                        on_save_landed_quietly, wait);
+        wait_for_each_save(wait, on_save_landed_quietly);
         return NULL;
     }
 
@@ -13063,11 +13083,7 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
         wait->pending = clawt_ipc_server_defer(self->ipc_server, request);
 
     if (wait->pending != NULL) {
-        wait->waiting = wait->saves->len;
-
-        for (i = 0; i < wait->saves->len; i++)
-            clawt_config_save_when_done(g_ptr_array_index(wait->saves, i),
-                                        on_save_landed, wait);
+        wait_for_each_save(wait, on_save_landed);
         return NULL;
     }
 
@@ -13081,6 +13097,100 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
         save_wait_free(wait);
         return reply;
     }
+}
+
+/* A waiting tool called over a link: answered when it finishes. */
+typedef struct {
+    ClawtLink *link;  /* owned */
+    gchar     *id;
+} LinkToolCall;
+
+static void
+on_link_tool_finished(GObject *source, GAsyncResult *result,
+                      gpointer user_data)
+{
+    LinkToolCall *call = user_data;
+    g_autoptr(JsonNode) response = NULL;
+
+    response = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source), result);
+
+    if (response != NULL)
+        clawt_link_answer_mcp(call->link, call->id, response);
+
+    g_object_unref(call->link);
+    g_free(call->id);
+    g_free(call);
+}
+
+/*
+ * One tool call from an agent's link, dispatched as handle_request_saving()
+ * dispatches an IPC request: its saves captured, and the answer held
+ * until they land (VENTURE #248).  %NULL when the answer is sent later
+ * with clawt_link_answer_mcp().
+ */
+static JsonNode *
+link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
+{
+    g_autoptr(ClawtConfig) config = (self->config != NULL)
+        ? g_object_ref(self->config) : NULL;
+    GPtrArray *outer_outcomes = self->save_outcomes;
+    const gchar *agent_id = clawt_link_get_agent_id(link);
+    const gchar *id = clawt_link_get_mcp_request_id(link);
+    JsonNode *reply = NULL;
+    SaveWait *wait;
+    gboolean collecting;
+
+    collecting = config != NULL && clawt_config_capture_saves(config);
+
+    if (collecting)
+        self->save_outcomes = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)save_outcome_free);
+
+    /* The call itself: on a worker when it waits, here when it does not. */
+    if (clawt_mcp_tools_call_defers(self->mcp_tools, agent_id, request)) {
+        LinkToolCall *call = g_new0(LinkToolCall, 1);
+
+        call->link = g_object_ref(link);
+        call->id = g_strdup(id);
+        clawt_mcp_tools_call_async(self->mcp_tools, agent_id, NULL, request,
+                                   on_link_tool_finished, call);
+    } else {
+        reply = clawt_mcp_tools_call(self->mcp_tools, agent_id, NULL,
+                                     request);
+    }
+
+    if (!collecting)
+        return reply;
+
+    wait = g_new0(SaveWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->request = json_node_ref(request);
+    wait->reply = reply;
+    wait->saves = clawt_config_take_captured_saves(config);
+    wait->outcomes = g_steal_pointer(&self->save_outcomes);
+    self->save_outcomes = outer_outcomes;
+
+    if (wait->saves == NULL)
+        wait->saves = g_ptr_array_new();
+
+    /* Nothing saved: answered as it always was. */
+    if (wait->saves->len == 0) {
+        settle_outcomes(wait);
+        reply = g_steal_pointer(&wait->reply);
+        save_wait_free(wait);
+        return reply;
+    }
+
+    /* A waiting tool answers itself; only its undo waits for the saves. */
+    if (wait->reply == NULL) {
+        wait_for_each_save(wait, on_save_landed_quietly);
+        return NULL;
+    }
+
+    wait->link = g_object_ref(link);
+    wait->link_id = g_strdup(id);
+    wait_for_each_save(wait, on_save_landed);
+    return NULL;
 }
 
 static JsonNode *

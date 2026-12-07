@@ -956,6 +956,7 @@ Until 0.83.5 each of those writes -- the read-back, the hash and the atomic writ
 - *The reply waits for the file.*  A request that changed the configuration is deferred until its saves are on disk, then answered as before: a client that hears "ok" can read the file and find the change.  A save refused because the file was edited by hand answers as the refusal, =config-conflict= and the same message, and ~agent set~'s value is put back then.  The loop keeps serving everything else meanwhile.
 - *Saves the daemon makes on its own* (an autostart flag, a change note, the custodial team) are queued the same way; a refused one is logged ("config: not saved: ...") and stays refused until a reload, as before.
 - *A reload* first waits for every save already queued, so it reads what the daemon last wrote.
+- *A tool call over an agent's link* (an ~mcp.request~ frame) is held the same way since 0.83.8 (VENTURE #248): its answer goes down the link once the saves are on disk, and a refused save comes back as the tool's error (=isError=, the same message).  Until then the link answered at once, so a refusal never reached the agent and the tool's own undo never ran.
 - A request made in-process (a test, an embedding host) waits for its saves instead of being deferred.
 
 ** Validation

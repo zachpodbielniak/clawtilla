@@ -54,7 +54,7 @@ Offered only to an agent whose integrations include a =libresearch= server. The 
 
 Every one of them waits on the network, and research waits for minutes, so all five take the deferred path an IPC handler uses for anything slow (=clawt_mcp_tools_call_defers()=, then =clawt_mcp_tools_call_async()=): the daemon claims the right to answer, the request runs on the daemon's context, and the reply goes out when the server answers. Nothing else the daemon is doing waits.
 
-They come in only through ~tool.rpc~ (=clawtilla-mcp-server=). The older ~mcp.request~ frame over an agent's link refuses deferred tools, as it does =clawtilla_computer_exec=.
+They come in through ~tool.rpc~ (=clawtilla-mcp-server=). The older ~mcp.request~ frame over an agent's link took them only from 0.83.8 (VENTURE #248); before, it refused deferred tools, as it did =clawtilla_computer_exec=.
 
 *** Errors are the server's own words
 
