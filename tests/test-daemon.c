@@ -1530,6 +1530,111 @@ test_a_set_over_a_hand_edit_is_refused(void)
     fixture_teardown(&fixture);
 }
 
+static void
+test_agent_set_resolves_a_bare_option_name(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autoptr(ClawtConfig) reloaded = NULL;
+    GPtrArray *warnings;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n    runtime:\n"
+                  "      autostart: false\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"autostart\","
+            " \"value\": \"true\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        g_assert_cmpstr(json_object_get_string_member_with_default(
+                            clawt_ipc_frame_get_payload(reply), "key", NULL),
+                        ==, "runtime.autostart");
+    }
+
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                               "chief"),
+        "runtime.autostart"));
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    reloaded = clawt_config_load_from_string(saved, &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(reloaded, "chief"), "runtime.autostart"));
+
+    warnings = clawt_config_get_warnings(reloaded);
+    for (i = 0; i < warnings->len; i++)
+        g_assert_null(strstr(g_ptr_array_index(warnings, i), "autostart"));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_set_refuses_a_key_no_agent_has(void)
+{
+    static const struct {
+        const gchar *key;
+        const gchar *listed[3];
+    } cases[] = {
+        { "no_such_option", { NULL } },
+        { "runtme.autostart", { "runtime.autostart", NULL } },
+        { "image", { "computer.container.image", "computer.vm.image", NULL } },
+    };
+    Fixture fixture = { 0 };
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *saved = NULL;
+    guint i;
+    guint j;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n    runtime:\n"
+                  "      autostart: false\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    g_assert_true(g_file_get_contents(fixture.config_path, &before, NULL,
+                                      NULL));
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *payload = g_strdup_printf(
+            "{\"agent\": \"chief\", \"key\": \"%s\", \"value\": \"true\"}",
+            cases[i].key);
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set", payload);
+        const gchar *message;
+
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+        message = json_object_get_string_member(json_node_get_object(reply),
+                                                "error");
+        g_assert_nonnull(strstr(message, cases[i].key));
+        g_assert_nonnull(strstr(message, "not an agent setting"));
+        for (j = 0; cases[i].listed[j] != NULL; j++)
+            g_assert_nonnull(strstr(message, cases[i].listed[j]));
+    }
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_cmpstr(saved, ==, before);
+
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"env.SOME_TOKEN\","
+            " \"value\": \"abc\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(
+                            clawt_daemon_get_config(fixture.daemon), "chief"),
+                        "env.SOME_TOKEN"),
+                    ==, "abc");
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * A refusal and a write are alternatives, not a pair.
  *
@@ -15679,6 +15784,10 @@ main(int argc, char *argv[])
                     test_a_refused_set_writes_nothing);
     g_test_add_func("/daemon/a-set-over-a-hand-edit-is-refused",
                     test_a_set_over_a_hand_edit_is_refused);
+    g_test_add_func("/daemon/agent-set/resolves-a-bare-option-name",
+                    test_agent_set_resolves_a_bare_option_name);
+    g_test_add_func("/daemon/agent-set/refuses-a-key-no-agent-has",
+                    test_agent_set_refuses_a_key_no_agent_has);
     g_test_add_func("/daemon/agent-set/good-set-on-a-broken-agent",
                     test_a_good_set_survives_an_agent_that_already_fails_to_render);
     g_test_add_func("/daemon/agent-set/replaced-value-reported-once",

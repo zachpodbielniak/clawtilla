@@ -229,6 +229,53 @@ test_unknown_key_warns_but_loads(void)
     g_assert_true(found);
 }
 
+static void
+test_unknown_agent_key_warns(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    GPtrArray *warnings;
+    guint i;
+    guint autostart = 0;
+
+    config = clawt_config_load_from_string(
+        "agents:\n"
+        "  - id: party\n"
+        "    autostart: 'true'\n"
+        "    runtime:\n"
+        "      autostart: false\n"
+        "    mailbox:\n"
+        "      max_depth: 5\n"
+        "    persona:\n"
+        "      system_prompt: hi\n"
+        "    env:\n"
+        "      ANY_NAME_AT_ALL: x\n"
+        "    libreclaw:\n"
+        "      whatever:\n"
+        "        nested: 1\n", &error);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(config);
+
+    warnings = clawt_config_get_warnings(config);
+    for (i = 0; i < warnings->len; i++) {
+        const gchar *warning = g_ptr_array_index(warnings, i);
+
+        g_assert_null(strstr(warning, "max_depth"));
+        g_assert_null(strstr(warning, "system_prompt"));
+        g_assert_null(strstr(warning, "ANY_NAME_AT_ALL"));
+        g_assert_null(strstr(warning, "nested"));
+
+        if (strstr(warning, "'autostart'") != NULL) {
+            g_assert_nonnull(strstr(warning, "party"));
+            g_assert_nonnull(strstr(warning, "runtime.autostart"));
+            autostart++;
+        }
+    }
+
+    g_assert_cmpuint(autostart, ==, 1);
+}
+
 /*
  * A face nobody can draw is a warning naming the agent and the shapes,
  * and the agent is not made a shadow: the setting is cosmetic, and a
@@ -3422,6 +3469,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/unset-returns-default",
                     test_unset_returns_to_default);
     g_test_add_func("/config/unknown-key-warns", test_unknown_key_warns_but_loads);
+    g_test_add_func("/config/unknown-agent-key-warns",
+                    test_unknown_agent_key_warns);
     g_test_add_func("/config/face/unknown-warns", test_unknown_face_warns);
     g_test_add_func("/config/face/schema-lists-shapes",
                     test_face_schema_lists_every_shape);
