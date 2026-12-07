@@ -8782,6 +8782,96 @@ test_agent_restart_gives_the_host_computer_the_reloaded_env(void)
     fixture_teardown(&fixture);
 }
 
+static void
+write_credential_fleet(Fixture *fixture, const gchar *marker,
+                       const gchar *secret)
+{
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+        "      CLAWT_TEST_MARKER: \"%s\"\n"
+        "    credentials:\n"
+        "      api_key:\n"
+        "        file: \"%s\"\n"
+        "    runtime:\n"
+        "      restart: never\n"
+        "    computer:\n"
+        NO_COMPUTER,
+        binary, marker, secret);
+
+    fixture_write_config(fixture, yaml);
+}
+
+static GPid
+restart_worker(Fixture *fixture)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    ClawtAgent *agent;
+    GPid pid;
+
+    g_main_context_push_thread_default(fixture->context);
+    reply = request(fixture, "agent.restart", "{\"agent\": \"worker\"}");
+    g_main_context_pop_thread_default(fixture->context);
+
+    g_assert_nonnull(reply);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "worker");
+    g_assert_nonnull(agent);
+    g_assert_true(clawt_agent_runtime_get_config(
+                      clawt_agent_get_runtime(agent)) ==
+                  clawt_agent_get_config(agent));
+
+    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
+    g_assert_cmpint(pid, >, 0);
+
+    return pid;
+}
+
+static void
+assert_child_env(GPid pid, const gchar *marker, const gchar *key)
+{
+    g_autofree gchar *seen_marker = child_env_value(pid, "CLAWT_TEST_MARKER");
+    g_autofree gchar *seen_key = child_env_value(pid, "API_KEY");
+
+    g_assert_cmpstr(seen_marker, ==, marker);
+    g_assert_cmpstr(seen_key, ==, key);
+}
+
+static void
+test_a_reloaded_env_reaches_the_restarted_child(void)
+{
+    Fixture fixture;
+    g_autofree gchar *secret = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture, NULL);
+    secret = g_build_filename(fixture.dir, "api.key", NULL);
+    g_assert_true(g_file_set_contents(secret, "first-key", -1, NULL));
+    write_credential_fleet(&fixture, "before", secret);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    assert_child_env(restart_worker(&fixture), "before", "first-key");
+
+    g_assert_true(g_file_set_contents(secret, "second-key", -1, NULL));
+    assert_child_env(restart_worker(&fixture), "before", "second-key");
+
+    write_credential_fleet(&fixture, "after", secret);
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+    assert_child_env(restart_worker(&fixture), "after", "second-key");
+
+    fixture_teardown(&fixture);
+}
+
 
 
 /*
@@ -15698,6 +15788,8 @@ main(int argc, char *argv[])
                     test_agent_restart_takes_the_reloaded_env);
     g_test_add_func("/daemon/agent-restart/drops-a-removed-env-key",
                     test_agent_restart_drops_a_removed_env_key);
+    g_test_add_func("/daemon/reloaded-env-reaches-the-restarted-child",
+                    test_a_reloaded_env_reaches_the_restarted_child);
     g_test_add_func("/daemon/agent-restart/host-computer-takes-the-reloaded-env",
                     test_agent_restart_gives_the_host_computer_the_reloaded_env);
     g_test_add_func("/daemon/second-start-reaches-the-computer",

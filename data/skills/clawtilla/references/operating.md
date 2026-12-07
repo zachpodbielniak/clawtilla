@@ -97,7 +97,7 @@ Update check: `daemon.update_check` (off), `daemon.update_url`, `daemon.update_i
 | Change | Do |
 |---|---|
 | Edited `config.yaml` by hand (or over ssh) | `clawtilla config reload` (also `config edit`, SIGHUP, `systemctl --user reload clawtilla`). Re-reads, re-renders every agent, adds/removes agents, reloads rooms, routines, notifier, skills, broker, egress allowlist. **Does not restart running agents** |
-| A running agent should use the re-rendered config | `clawtilla agent restart <id>` |
+| A running agent should use the re-rendered config, its `env:` or a rotated credential | `clawtilla agent restart <id>` |
 | `clawtilla agent set <id> <key> <value>` | writes config, re-renders, re-checks shadow at once. If the reply says `restart_required` (running agent and key is `tools.*`, `persona.*`, `chief_of_staff`, `team_role`, `session.routing_mode`, `runtime.confine`, `runtime.confine_paths`, `runtime.network`) follow it |
 | Tool grants, chief/lead role, confinement, network mode | `agent restart` (an AI CLI lists tools once per session) |
 | `SOUL.org` etc. or `persona.*` | `agent reset <id>`: stops, clears session files and stored sessions, starts again if it was running. A restart only resumes the old session, which never re-reads the prompt |
