@@ -23,7 +23,7 @@ Source docs: docs/orchestration.org (the long version), AGENTS.md "Orchestration
 | tell somebody something, no answer wanted | `clawtilla_message_agent` with `reply: "none"` | receiver's closing text goes nowhere; you are not woken |
 | one answer to a question | `clawtilla_message_agent` (`agent_id`, `body`) or `clawtilla_ask_agent` (`agent_id`, `message`) | answer arrives as a new turn; END YOUR TURN, do not sleep/poll the room |
 | an opinion that must not turn into work | `clawtilla_ask_agent` `consult: true`, or `clawtilla_delegate` `mode: "consult"` | consulted turn gets no tool that acts |
-| work that takes a while | `clawtilla_delegate` (`agent_id`, `task`, optional `reason`, `model`, `thread`, `mode`, `after`, `review`, `repo`, `base`, `project`) | returns a task id now; settle notice comes back to the room you delegated from |
+| work that takes a while | `clawtilla_delegate` (`agent_id`, `task`, optional `reason`, `model`, `thread`, `mode`, `tags`, `after`, `review`, `repo`, `base`, `project`) | returns a task id now; settle notice comes back to the room you delegated from |
 | the same brief, N attempts, one pick | `clawtilla_delegate` with `candidates` or `n` (not both; not with `consult` or `after`) | one group, N checkouts from one base, one settle notice; see Best-of below |
 | work you own that belongs to someone else | `clawtilla_handoff` (`task_id`, `agent_id`, `reason` required) | runs at your turn end; ownership moves |
 | separable work, nobody suitable/free | `clawtilla_ephemeral_spawn` then `clawtilla_delegate` | reap when done |

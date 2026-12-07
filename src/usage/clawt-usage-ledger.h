@@ -121,6 +121,9 @@ gchar *clawt_usage_origin_label(ClawtUsageOriginKind kind, const gchar *id);
  * @task_id: (nullable): the task the turn was about
  * @provider: (nullable): the agent's `model.provider` when it ran
  * @model: (nullable): the model the delivery asked for, if any
+ * @tags: (nullable) (array zero-terminated=1): the task's tags when the
+ *   turn ran, from clawt_usage_tag_set_new(); %NULL for none.  Kept with
+ *   the turn so the task can be pruned and its spend stays tagged.
  *
  * Everything clawtilla knows about one turn that libreclaw's
  * `token_usage` row does not say.
@@ -132,6 +135,7 @@ typedef struct {
 	gchar               *task_id;
 	gchar               *provider;
 	gchar               *model;
+	gchar              **tags;
 } ClawtUsageOrigin;
 
 GType clawt_usage_origin_get_type(void);
@@ -160,6 +164,51 @@ ClawtUsageOrigin *clawt_usage_origin_copy(const ClawtUsageOrigin *self);
  * @self: (transfer full) (nullable): a #ClawtUsageOrigin
  */
 void clawt_usage_origin_free(ClawtUsageOrigin *self);
+
+/**
+ * CLAWT_USAGE_UNTAGGED:
+ *
+ * The region of a ledger grouped by tag that holds the turns with no
+ * tag: no task tag and no `cost.tag_rules` match.
+ *
+ * Since: 0.84.0
+ */
+#define CLAWT_USAGE_UNTAGGED "untagged"
+
+/**
+ * clawt_usage_tag_set_new:
+ * @tags: (nullable) (array zero-terminated=1): tag names
+ *
+ * The one spelling of a set of tags, so a task, a turn and a region all
+ * compare equal: blanks trimmed, empty names dropped, sorted, no
+ * repeats.
+ *
+ * Returns: (transfer full) (nullable) (array zero-terminated=1): the
+ *   set, or %NULL when it is empty
+ * Since: 0.84.0
+ */
+gchar **clawt_usage_tag_set_new(const gchar *const *tags);
+
+/**
+ * clawt_usage_tag_set_parse:
+ * @text: (nullable): names separated by commas, as "fix,verification"
+ *
+ * Returns: (transfer full) (nullable) (array zero-terminated=1): the
+ *   set, as clawt_usage_tag_set_new() spells it
+ * Since: 0.84.0
+ */
+gchar **clawt_usage_tag_set_parse(const gchar *text);
+
+/**
+ * clawt_usage_tag_set_label:
+ * @tags: (nullable) (array zero-terminated=1): a set from
+ *   clawt_usage_tag_set_new()
+ *
+ * Returns: (transfer full): the region's key, "fix+verification", or
+ *   %CLAWT_USAGE_UNTAGGED for an empty set
+ * Since: 0.84.0
+ */
+gchar *clawt_usage_tag_set_label(const gchar *const *tags);
 
 /* ── Whether a turn has a price ──────────────────────────────────── */
 
@@ -270,7 +319,7 @@ void clawt_usage_ledger_set_write_delay(guint milliseconds);
  * clawt_usage_group_count:
  *
  * The ways the Spending page and `clawtilla cost --by` group the
- * ledger: agent, model, origin and day.  One table, walked with _nth by
+ * ledger: agent, model, origin, day and tag.  One table, walked with _nth by
  * every client.
  *
  * Returns: how many there are
@@ -281,7 +330,8 @@ guint clawt_usage_group_count(void);
  * clawt_usage_group_nth:
  * @n: an index below clawt_usage_group_count()
  *
- * Returns: (transfer none): the nick: "agent", "model", "origin", "day"
+ * Returns: (transfer none): the nick: "agent", "model", "origin", "day",
+ *   "tag"
  */
 const gchar *clawt_usage_group_nth(guint n);
 
@@ -326,6 +376,22 @@ ClawtUsageLedger *clawt_usage_ledger_new(const gchar *by);
 const gchar *clawt_usage_ledger_get_by(ClawtUsageLedger *self);
 
 /**
+ * clawt_usage_ledger_add_tag_rule:
+ * @self: a #ClawtUsageLedger
+ * @origin: a glob on clawt_usage_origin_label(), as "routine:*"
+ * @tags: (array zero-terminated=1): the tags a matching turn gets
+ *
+ * One `cost.tag_rules` entry, for a ledger grouped by tag.  A turn whose
+ * task had no tags takes the tags of the first rule its origin matches,
+ * in the order they were added; a turn no rule matches is untagged.
+ *
+ * Since: 0.84.0
+ */
+void clawt_usage_ledger_add_tag_rule(ClawtUsageLedger   *self,
+				     const gchar        *origin,
+				     const gchar *const *tags);
+
+/**
  * clawt_usage_ledger_add_turn:
  * @self: a #ClawtUsageLedger
  * @agent_id: whose turn
@@ -333,6 +399,8 @@ const gchar *clawt_usage_ledger_get_by(ClawtUsageLedger *self);
  * @model: (nullable): the model it ran on
  * @origin_label: (nullable): its clawt_usage_origin_label(), %NULL for
  *   one with no tag
+ * @tags: (nullable) (array zero-terminated=1): its task's tags, from
+ *   clawt_usage_tag_set_new()
  * @input_tokens: input tokens
  * @output_tokens: output tokens
  * @cost_micros: the recorded cost; see clawt_usage_turn_is_priced()
@@ -344,6 +412,7 @@ void clawt_usage_ledger_add_turn(ClawtUsageLedger *self,
 				 gint64            recorded_at,
 				 const gchar      *model,
 				 const gchar      *origin_label,
+				 const gchar *const *tags,
 				 gint64            input_tokens,
 				 gint64            output_tokens,
 				 gint64            cost_micros);
@@ -376,6 +445,12 @@ gboolean clawt_usage_ledger_add_agent(ClawtUsageLedger *self,
  * `unpriced_turns`, `input_tokens`, `output_tokens`, `cost_micros`) and
  * a `total` of the same shape without `key`.  Days run oldest first;
  * everything else most expensive first.
+ *
+ * Grouped by tag, `groups` are the regions -- each exact set of tags a
+ * turn had, keyed as clawt_usage_tag_set_label() spells it, with
+ * %CLAWT_USAGE_UNTAGGED always present and always last -- and they add
+ * up to the total.  `tags` adds one row per tag; a turn counts in every
+ * tag it has, so those rows overlap and do not.
  *
  * Returns: (transfer full): a JSON object node
  */
@@ -482,6 +557,20 @@ gchar *clawt_usage_csv_cell(const gchar *value);
  * Returns: (transfer full): the document
  */
 gchar *clawt_usage_ledger_csv(JsonObject *reply);
+
+/**
+ * clawt_usage_ledger_table:
+ * @reply: a `usage.ledger` reply object
+ *
+ * The reply as the table `clawtilla cost` prints: a heading, a line per
+ * group, the total, and what the total leaves out.  Grouped by tag, it
+ * is three blocks -- the tags, which overlap and say so; the regions;
+ * and untagged -- and the last two add up to the total.
+ *
+ * Returns: (transfer full): the text
+ * Since: 0.84.0
+ */
+gchar *clawt_usage_ledger_table(JsonObject *reply);
 
 /**
  * clawt_usage_ledger_csv_name:

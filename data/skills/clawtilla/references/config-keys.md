@@ -185,6 +185,16 @@ see security.md).
 | `orchestration.stuck.missed_handback_minutes` | integer | `5` |  | How long a task's owner may go without starting a turn after one of its children settled. |
 | `orchestration.stuck.hung_turn_minutes` | integer | `30` |  | How long a working agent may go with nothing heard of it or its task before its turn is called hung. |
 
+## `cost` ([config/cost.md](config/cost.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `cost` | section |  |  | What kind of work the fleet's spend went on. |
+| `cost.tags` | list of strings | `feature,fix,verification,review,ops,research,chat,routine` |  | The tags a task may carry. |
+| `cost.tag_rules` | list of mappings |  |  | Tags for turns that ran for no tagged task, by where they came from. |
+| `cost.tag_rules.origin` | string |  |  | A glob on the origin, `*` and `?` as in a shell: "routine:*", "trigger:forge-pr-*", "operator". |
+| `cost.tag_rules.tags` | list of strings |  |  | The tags a matching turn is counted under, each one from cost.tags. |
+
 ## `memories` ([config/memories.md](config/memories.md))
 
 | Key | Type | Default | Agent | Summary |

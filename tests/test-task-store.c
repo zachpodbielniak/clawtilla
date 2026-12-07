@@ -102,6 +102,11 @@ full_task(void)
 	clawt_task_set_title(task, "Export bug");
 	clawt_task_set_reviewer(task, "chief");
 	clawt_task_set_review_round(task, 2);
+	{
+		static const gchar *const tags[] = { "verification", "fix", NULL };
+
+		clawt_task_set_tags(task, tags);
+	}
 	clawt_task_set_result_inferred(task, TRUE);
 	clawt_task_hold_completion(task);
 	clawt_task_transfer_owner(task, "builder");
@@ -160,6 +165,9 @@ test_json_round_trip_keeps_every_field(void)
 	g_assert_cmpstr(clawt_task_get_title(back), ==, "Export bug");
 	g_assert_cmpstr(clawt_task_get_reviewer(back), ==, "chief");
 	g_assert_cmpuint(clawt_task_get_review_round(back), ==, 2);
+	g_assert_cmpstr(clawt_task_get_tags(back)[0], ==, "fix");
+	g_assert_cmpstr(clawt_task_get_tags(back)[1], ==, "verification");
+	g_assert_null(clawt_task_get_tags(back)[2]);
 	g_assert_cmpstr(clawt_task_get_session_key(back), ==,
 	                clawt_task_get_session_key(task));
 	g_assert_true(clawt_task_get_consult(back));
@@ -986,6 +994,75 @@ test_a_restart_keeps_carried_tasks_and_fails_the_rest(void)
 	g_assert_nonnull(task);
 	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
 	g_assert_cmpstr(clawt_task_get_result(task), ==, "yes");
+
+	daemon_teardown(&fixture);
+}
+
+static gchar *
+kept_open_task(ClawtTaskManager *tasks)
+{
+	ClawtTask *task;
+	g_autofree gchar *held = NULL;
+	gchar *id;
+
+	task = clawt_task_manager_create(tasks, "user", "watcher",
+	                                 "wait for the gate", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_note_progress(tasks, id, "gate running"));
+	g_assert_false(clawt_task_manager_complete_on_turn_end(tasks, id, "watcher",
+	                                                      "back soon", &held));
+	g_assert_nonnull(held);
+
+	return id;
+}
+
+/*
+ * A task its assignee kept open with clawtilla_task_progress survives a
+ * restart, though the turn that reported it ended and spent the hold.
+ */
+static void
+test_a_restart_keeps_a_task_its_assignee_kept_open(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	id = kept_open_task(fixture.daemon->tasks);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "gate running");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Once a later turn of it works, the turn record decides what a restart
+ * cut, as for any task: kept open is not a pass for ever.
+ */
+static void
+test_a_restart_decides_a_resumed_task_by_its_turn(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	id = kept_open_task(fixture.daemon->tasks);
+	clawt_task_manager_note_turn_work(fixture.daemon->tasks, id, "watcher",
+	                                  g_get_real_time() + 1);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
 
 	daemon_teardown(&fixture);
 }
@@ -3343,6 +3420,102 @@ test_fleet_pack_round_trip(void)
 	clawt_test_remove_tree(pack_root);
 }
 
+/*
+ * An import writes a whole new configuration, over a hand edit the
+ * daemon has not reloaded (VENTURE #252).  Reload first and the edit
+ * is what the merge starts from, so both survive.
+ */
+static void
+test_fleet_import_replaces_an_unloaded_edit(void)
+{
+	DaemonFixture from = { 0 };
+	DaemonFixture into = { 0 };
+	g_autofree gchar *pack_root = NULL;
+	g_autofree gchar *pack = NULL;
+
+	fleet_start(&from,
+		"agents:\n"
+		"  - id: scout\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n");
+	pack_root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	pack = g_build_filename(pack_root, "pack", NULL);
+	{
+		g_autoptr(JsonNode) exported = ask(&from, "fleet.export",
+			clawt_ipc_payload_new("dir", pack, NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(exported));
+	}
+	daemon_teardown(&from);
+
+	fleet_start(&into, "projects:\n  - id: site\n    goal: as loaded\n");
+	{
+		g_autofree gchar *loaded = NULL;
+		g_autofree gchar *edited = NULL;
+		g_autofree gchar *after = NULL;
+		gchar *at;
+
+		g_assert_true(g_file_get_contents(into.config, &loaded, NULL, NULL));
+		at = strstr(loaded, "as loaded");
+		{
+			g_autoptr(GString) text = g_string_new(loaded);
+
+			g_assert_nonnull(at);
+			g_string_erase(text, at - loaded, strlen("as loaded"));
+			g_string_insert(text, at - loaded, "edited by hand");
+			edited = g_string_free(g_steal_pointer(&text), FALSE);
+		}
+		g_assert_true(g_file_set_contents(into.config, edited, -1, NULL));
+
+		{
+			g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
+				clawt_ipc_payload_new("dir", pack, NULL));
+
+			g_assert_false(clawt_ipc_frame_is_error(taken));
+		}
+		g_assert_nonnull(clawt_config_get_agent(into.daemon->config, "scout"));
+		g_assert_true(g_file_get_contents(into.config, &after, NULL, NULL));
+		g_assert_null(strstr(after, "edited by hand"));
+		g_assert_nonnull(strstr(after, "scout"));
+	}
+	daemon_teardown(&into);
+
+	fleet_start(&into, "projects:\n  - id: site\n    goal: as loaded\n");
+	{
+		g_autofree gchar *loaded = NULL;
+		g_autofree gchar *edited = NULL;
+		g_autofree gchar *after = NULL;
+		gchar *at;
+
+		g_assert_true(g_file_get_contents(into.config, &loaded, NULL, NULL));
+		at = strstr(loaded, "as loaded");
+		{
+			g_autoptr(GString) text = g_string_new(loaded);
+
+			g_assert_nonnull(at);
+			g_string_erase(text, at - loaded, strlen("as loaded"));
+			g_string_insert(text, at - loaded, "edited by hand");
+			edited = g_string_free(g_steal_pointer(&text), FALSE);
+		}
+		g_assert_true(g_file_set_contents(into.config, edited, -1, NULL));
+		g_assert_true(clawt_daemon_reload(into.daemon, NULL));
+
+		{
+			g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
+				clawt_ipc_payload_new("dir", pack, NULL));
+
+			g_assert_false(clawt_ipc_frame_is_error(taken));
+		}
+		g_assert_nonnull(clawt_config_get_agent(into.daemon->config, "scout"));
+		g_assert_true(g_file_get_contents(into.config, &after, NULL, NULL));
+		g_assert_nonnull(strstr(after, "edited by hand"));
+		g_assert_nonnull(strstr(after, "scout"));
+	}
+
+	daemon_teardown(&into);
+	clawt_test_remove_tree(pack_root);
+}
+
 /* ── Each team's SELinux level ───────────────────────────────────── */
 
 /*
@@ -3826,6 +3999,10 @@ main(
 
 	g_test_add_func("/task-store/daemon/restart",
 	                test_a_restart_keeps_carried_tasks_and_fails_the_rest);
+	g_test_add_func("/task-store/daemon/restart-kept-open",
+	                test_a_restart_keeps_a_task_its_assignee_kept_open);
+	g_test_add_func("/task-store/daemon/restart-resumed-turn",
+	                test_a_restart_decides_a_resumed_task_by_its_turn);
 	g_test_add_func("/task-store/daemon/ipc", test_the_ipc_surface);
 	g_test_add_func("/task-store/daemon/incidents",
 	                test_incidents_are_restored_without_a_second_report);
@@ -3873,6 +4050,8 @@ main(
 	                test_an_old_task_is_read_ahead_of_its_request);
 	g_test_add_func("/task-store/fleet/round-trip",
 	                test_fleet_pack_round_trip);
+	g_test_add_func("/task-store/fleet/import-replaces-an-unloaded-edit",
+	                test_fleet_import_replaces_an_unloaded_edit);
 
 	return g_test_run();
 }

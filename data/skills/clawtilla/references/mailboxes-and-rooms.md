@@ -43,6 +43,8 @@ Stuck-queue checklist (in order): anything queued? (`mailbox list`; 0 usually me
 
 **Queued follow-ups** are different: a message you send to an agent that is mid-turn in your conversation (for `routing_mode: agent`, mid-turn anywhere, since every room is one session; otherwise a turn in another room does not hold it) is held in daemon memory and delivered as one follow-up turn when that turn settles (unless `agents.steer: all` lets it join the running turn). `send` prints `Held: ... is mid-turn`. They appear in `mailbox list` (`follow_ups`), survive an interrupt, **not** a daemon restart, and have no ack/requeue.
 
+**Held for a checkout turn:** while the agent is typing in a running task's own room and that task has a checkout, a mailbox item with no task id for a room that turn is not in stays queued (durable, in `mailbox list`) until the turn ends, so a third agent's DM never starts a second turn in that checkout. A checkout left running does not hold a later turn in another room. Items carrying a task id, and anything for the turn's own room, go on as usual.
+
 **Turn records** (`mailbox.db`): every delivery is recorded until its turn ends. After a crash or daemon restart, `clawt_daemon_turns_recover()` reruns a cut turn **once** if nothing outward is known of it (prefixed with a `[clawtilla]` rerun line), otherwise posts an *interrupted* notice. Outward = `clawtilla_message_user`, exec on host/distrobox, external/desktop-input/exec-class tools, connector writes. Peer messages are inward. `agent stop` (and an approved rebuild) ends turns as interrupted with no rerun; `agent restart` reruns.
 
 ## Rooms

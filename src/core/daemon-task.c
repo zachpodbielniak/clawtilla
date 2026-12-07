@@ -883,12 +883,19 @@ clawt_daemon_handle_task(
         const gchar *prompt = clawt_ipc_payload_string(payload, "prompt");
         const gchar *title = clawt_ipc_payload_string(payload, "title");
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+        g_auto(GStrv) given = clawt_ipc_payload_strv(payload, "tags");
+        g_auto(GStrv) tags = clawt_usage_tag_set_new(
+            (const gchar *const *)given);
         g_autoptr(GError) error = NULL;
         ClawtTask *task;
 
         if (prompt == NULL || *prompt == '\0')
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "what is the task? (prompt)");
+
+        if (!clawt_config_check_cost_tags(self->config,
+                                          (const gchar *const *)tags, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         if (agent != NULL && *agent == '\0')
             agent = NULL;
@@ -904,10 +911,11 @@ clawt_daemon_handle_task(
             if (task_id == NULL)
                 return clawt_ipc_error_new(request, error->code, error->message);
             task = clawt_task_manager_get(self->tasks, task_id);
-            if (title != NULL && *title != '\0') {
+            if (title != NULL && *title != '\0')
                 clawt_task_set_title(task, title);
-                clawt_task_manager_save(self->tasks, task, NULL);
-            }
+            if (tags != NULL)
+                clawt_task_set_tags(task, (const gchar *const *)tags);
+            clawt_task_manager_save(self->tasks, task, NULL);
             json_builder_begin_object(builder);
             json_builder_set_member_name(builder, "task");
             clawt_daemon_add_task_object(builder, task);
@@ -926,10 +934,11 @@ clawt_daemon_handle_task(
         if (task == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (title != NULL && *title != '\0') {
+        if (title != NULL && *title != '\0')
             clawt_task_set_title(task, title);
-            clawt_task_manager_save(self->tasks, task, NULL);
-        }
+        if (tags != NULL)
+            clawt_task_set_tags(task, (const gchar *const *)tags);
+        clawt_task_manager_save(self->tasks, task, NULL);
 
         /*
          * Who reviews it: the operator's `review`, else the assignee's
@@ -1522,6 +1531,9 @@ clawt_daemon_tasks_restore_incidents(
  * each is something that will move it without anybody's help:
  *
  *   - its assignee armed a completion hold (it said it is not done);
+ *   - its assignee's turn ended by spending that hold, and no turn of
+ *     it has worked since: the assignee stopped with the work open, as
+ *     clawtilla_task_progress says it may, and comes back to it;
  *   - a task it handed on has not finished (the child's settle notice
  *     wakes it);
  *   - its assignee's mailbox holds a pending or leased item for it,
@@ -1543,7 +1555,8 @@ task_is_carried(
 	ClawtAgent *agent;
 	ClawtMailbox *mailbox;
 
-	if (clawt_task_get_holds_completion(task))
+	if (clawt_task_get_holds_completion(task) ||
+	    clawt_task_get_kept_open_at(task) != 0)
 		return TRUE;
 
 	/*

@@ -479,8 +479,7 @@ clawt_display_computer_set_environment(ClawtDisplayComputer *self,
     if (env != NULL)
         self->environment = g_hash_table_ref(env);
 
-    /* Before a start the host gets just the agent's, as host would. */
-    clawt_host_computer_set_environment(self->host, env);
+    apply_environment(self);
 }
 
 void

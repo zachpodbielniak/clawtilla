@@ -699,11 +699,14 @@ clawt_agent_runtime_bind_config(ClawtAgentRuntime *self,
 {
     ClawtAgentRuntimePrivate *priv = PRIV(self);
 
+    if (config != NULL)
+        clawt_agent_config_ref(config);
+
     g_clear_pointer(&priv->config, clawt_agent_config_unref);
     g_clear_pointer(&priv->agent_id, g_free);
 
     if (config != NULL) {
-        priv->config = clawt_agent_config_ref(config);
+        priv->config = config;
         priv->agent_id = g_strdup(clawt_agent_config_get_id(config));
     }
 }

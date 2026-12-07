@@ -2291,6 +2291,52 @@ fresh_on_task(ClawtMailboxRouter *self, const gchar *agent_id)
 }
 
 /*
+ * Busy as well as typing: a delivery sets the agent busy at once, and
+ * its turn raises the typing indicator later, so a drain that has just
+ * handed over an item sees no room typing.
+ */
+static gboolean
+turn_running(ClawtAgent *agent)
+{
+	return clawt_agent_get_busy(agent) ||
+	       clawt_agent_get_typing_rooms(agent) > 0;
+}
+
+static gboolean
+checkout_turn_running(ClawtMailboxRouter *self, ClawtAgent *agent)
+{
+	g_autoptr(GPtrArray) tasks = NULL;
+	guint i;
+
+	if (self->tasks == NULL || !turn_running(agent))
+		return FALSE;
+
+	tasks = clawt_task_manager_list(self->tasks, clawt_agent_get_id(agent),
+	                                FALSE);
+
+	/*
+	 * Only while the turn in that task's own room is the one running.
+	 * A checkout left RUNNING after its turn -- kept open, or simply
+	 * not finished -- must not hold a later chat's mail, and busy
+	 * alone does not say which room the turn is in.
+	 */
+	for (i = 0; tasks != NULL && i < tasks->len; i++) {
+		ClawtTask *task = g_ptr_array_index(tasks, i);
+		const gchar *room;
+
+		if (clawt_task_get_state(task) != CLAWT_TASK_RUNNING ||
+		    clawt_task_get_checkout_path(task) == NULL)
+			continue;
+
+		room = clawt_task_get_thread_room(task);
+		if (room != NULL && clawt_agent_is_typing_in(agent, room))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
  * The next item to deliver: the head of the queue, unless it is held --
  * a result for a busy room (result_is_held()), or a notice whose digest
  * is not due yet -- in which case the first one behind it that is not.
@@ -2313,6 +2359,7 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	gboolean fresh_enabled = fresh_on_task(self, agent_id);
 	gint64 now = router_now(self);
 	gboolean one_session_busy;
+	gboolean checkout_busy;
 	guint i;
 
 	*fresh = FALSE;
@@ -2332,10 +2379,17 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	 * mode is unchanged: there another room is another session.
 	 */
 	one_session_busy = digest_spans_rooms(self, agent_id) &&
-	                   (clawt_agent_get_busy(agent) ||
-	                    clawt_agent_get_typing_rooms(agent) > 0);
+	                   turn_running(agent);
 
-	if (!one_session_busy &&
+	/*
+	 * Outside agent mode an item for another room starts a second
+	 * session of the agent, and two turns must not edit one checkout.  An item about
+	 * a task goes on: the delegator's is carried into the task's room
+	 * (#217), and another task's has a checkout of its own.
+	 */
+	checkout_busy = checkout_turn_running(self, agent);
+
+	if (!one_session_busy && !checkout_busy &&
 	    clawt_agent_get_typing_rooms(agent) == 0 && window == 0 &&
 	    !fresh_enabled)
 		return clawt_mailbox_lease(mailbox, 0);
@@ -2347,6 +2401,12 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 		ClawtMailboxItem *leased;
 
 		if (one_session_busy &&
+		    !clawt_agent_is_typing_in(agent,
+		        clawt_mailbox_item_get_room(candidate)))
+			continue;
+
+		if (checkout_busy &&
+		    clawt_mailbox_item_get_task_id(candidate) == NULL &&
 		    !clawt_agent_is_typing_in(agent,
 		        clawt_mailbox_item_get_room(candidate)))
 			continue;
@@ -2363,17 +2423,13 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 
 			/*
 			 * A fresh session is due, but a turn is running: asked
-			 * again on the drain the turn's end makes.  Busy, not only
-			 * typing: a delivery sets the agent busy at once, but its
-			 * turn raises the typing indicator later, so a drain that
-			 * has just handed over an item sees no room typing -- and
-			 * dropping the session then would stop the agent in the
-			 * middle of the turn it was just given.  A new task inside
+			 * again on the drain the turn's end makes.  Dropping the
+			 * session now would stop the agent in the middle of the
+			 * turn it was just given.  A new task inside
 			 * fresh_min_seconds wants no fresh session and goes to the
 			 * running one as usual.
 			 */
-			if (wanted && (clawt_agent_get_busy(agent) ||
-			               clawt_agent_get_typing_rooms(agent) > 0))
+			if (wanted && turn_running(agent))
 				continue;
 
 			task_seen(self, agent_id,

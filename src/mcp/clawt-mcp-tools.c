@@ -310,6 +310,11 @@ static const ClawtParamInfo delegate_params[] = {
       "[clawtilla] line on the message you are handling. Only "
       "needed when you are working in more than one at once; it is "
       "not where the tool acts.", FALSE },
+    { "tags",     "string",
+      "What kind of work this is, for the spend report, separated by "
+      "commas: fix,verification. Each from the fleet's cost.tags; an "
+      "unknown one is refused with the list. Left out, it takes the "
+      "parent task's.", FALSE },
     { "after",    "string",
       "Task ids this work must wait for, separated by commas. It is held "
       "and handed over by itself once every one of them has completed -- "
@@ -3495,6 +3500,35 @@ delegating_from_task(ClawtMcpTools *self, const gchar *agent_id,
         return NULL;
 
     return task_id;
+}
+
+static gboolean
+delegate_tags(ClawtMcpTools *self, JsonObject *arguments, GStrv *out_tags,
+              gchar **out_refusal)
+{
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) tags = clawt_usage_tag_set_parse(
+        argument_string(arguments, "tags"));
+    ClawtConfig *fleet = (self->agents != NULL)
+        ? clawt_agent_manager_get_config(self->agents) : NULL;
+
+    if (tags != NULL && fleet == NULL) {
+        *out_refusal = g_strdup("tags need the fleet's cost.tags, and this "
+                                "daemon has no fleet config. Nothing was "
+                                "delegated.");
+        return FALSE;
+    }
+
+    if (tags != NULL &&
+        !clawt_config_check_cost_tags(fleet, (const gchar *const *)tags,
+                                      &error)) {
+        *out_refusal = g_strdup_printf("%s. Nothing was delegated.",
+                                       error->message);
+        return FALSE;
+    }
+
+    *out_tags = g_steal_pointer(&tags);
+    return TRUE;
 }
 
 /*
@@ -8765,6 +8799,8 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	g_autofree gchar *group_id = NULL;
 	g_autofree gchar *pinned = NULL;
 	g_autofree gchar *budget_hold = NULL;
+	g_autofree gchar *tags_refusal = NULL;
+	g_auto(GStrv) tags = NULL;
 	const gchar *reviewer_note = NULL;
 	gboolean has_n;
 	gboolean has_candidates;
@@ -8805,6 +8841,9 @@ tool_delegate_best_of(ClawtMcpTools *self,
 
 	if (self->tasks == NULL || !can_deliver(self))
 		return g_strdup("Delegation is not available.");
+
+	if (!delegate_tags(self, arguments, &tags, &tags_refusal))
+		return g_steal_pointer(&tags_refusal);
 
 	if (self->agents != NULL)
 		fleet = clawt_agent_manager_get_config(self->agents);
@@ -9124,6 +9163,8 @@ tool_delegate_best_of(ClawtMcpTools *self,
 
 		group_id = g_strdup(clawt_task_get_id(group));
 		clawt_task_set_best_of(group, TRUE);
+		if (tags != NULL)
+			clawt_task_set_tags(group, (const gchar *const *)tags);
 
 		/*
 		 * Before place().  place() checks the ledger only, because
@@ -9394,6 +9435,8 @@ tool_delegate(ClawtMcpTools *self,
     const gchar *mode = argument_string(arguments, "mode");
     g_autoptr(GError) error = NULL;
     g_auto(GStrv) after = NULL;
+    g_auto(GStrv) tags = NULL;
+    g_autofree gchar *tags_refusal = NULL;
     gboolean own_thread = FALSE;
     gboolean consult = FALSE;
     const gchar *target;
@@ -9440,6 +9483,11 @@ tool_delegate(ClawtMcpTools *self,
     if (self->tasks == NULL || !can_deliver(self)) {
         *is_error = TRUE;
         return g_strdup("Delegation is not available.");
+    }
+
+    if (!delegate_tags(self, arguments, &tags, &tags_refusal)) {
+        *is_error = TRUE;
+        return g_steal_pointer(&tags_refusal);
     }
 
     /*
@@ -9528,6 +9576,8 @@ tool_delegate(ClawtMcpTools *self,
     }
 
     clawt_task_set_reason(task, reason);
+    if (tags != NULL)
+        clawt_task_set_tags(task, (const gchar *const *)tags);
 
     /*
      * The model for the assignee's turn, carried on the task: the daemon

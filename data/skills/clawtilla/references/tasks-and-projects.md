@@ -47,7 +47,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 - Journal per task: `clawtilla task show <id> --journal`. Thread (notes: progress, result, comments, review verdicts) emits `task.noted`, never `task.changed`.
 - Live set = unfinished + finished in the last day (`task.list`, clients). Older: `clawtilla task list --history [--state S] [--agent A] [--before UNIX] [--limit N]`. Still answerable by id.
 - Retention `orchestration.task_retention_days` (180; 0 keeps all). Unfinished tasks are never pruned.
-- Restart: tasks restored silently (no notices, no incidents). An unfinished task with nothing carrying it (no progress hold, no unfinished child, no mailbox item, no wait, no queued handoff) is `failed` with "the daemon restarted while this ran ... Retry it". Retry with `clawtilla task retry <id>`.
+- Restart: tasks restored silently (no notices, no incidents). An unfinished task with nothing carrying it (no progress hold, no turn ended on one with no turn working since, no unfinished child, no mailbox item, no wait, no queued handoff) is `failed` with "the daemon restarted while this ran ... Retry it". Retry with `clawtilla task retry <id>`.
 - Task spend is reseeded from usage ledgers so `task_budget_usd` keeps counting.
 - If `tasks.db` will not open the daemon runs in memory and lists say "held in memory" (`clawt_task_list_caption()`).
 
@@ -61,6 +61,10 @@ clawtilla task comment <task-id> "Leave out internal refactors."
 ```
 
 An assigned operator task is sent as `user` with the task contract. A comment on a pending/running task is also sent to the assignee (steered into a running turn or queued, never its own turn); on backlog/blocked/finished tasks it is only kept.
+
+## Tags (`tags`, since 0.84.0)
+
+- `clawtilla_delegate` `tags: "fix,verification"`; `clawtilla task create --tag fix,verification`. Each tag must be in `cost.tags`; an unknown one refuses the task and lists the known ones. A child given none takes its parent's. `clawtilla task show` prints them. Turns are counted by them in `clawtilla cost --by tag`; turns on no tagged task are tagged by `cost.tag_rules` (origin glob → tags) or are `untagged`.
 
 ## Blockers (`after`, since 0.37.0)
 

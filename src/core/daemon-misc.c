@@ -1004,7 +1004,7 @@ clawt_daemon_handle_misc(
 		 */
 		if (by != NULL && *by != '\0' && clawt_usage_group_index(by) < 0)
 			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-				"usage.ledger groups by agent, model, origin or day");
+				"usage.ledger groups by agent, model, origin, day or tag");
 
 		if (only != NULL && *only != '\0' &&
 		    clawt_agent_manager_get(self->agents, only) == NULL)
@@ -1012,6 +1012,18 @@ clawt_daemon_handle_misc(
 						   "no such agent");
 
 		ledger = clawt_usage_ledger_new(by);
+
+		{
+			g_autoptr(GPtrArray) rules =
+				clawt_config_get_cost_tag_rules(self->config);
+
+			for (i = 0; i < rules->len; i++) {
+				ClawtCostTagRule *rule = g_ptr_array_index(rules, i);
+
+				clawt_usage_ledger_add_tag_rule(ledger, rule->origin,
+					(const gchar *const *)rule->tags);
+			}
+		}
 
 		for (i = 0; agents != NULL && i < agents->len; i++) {
 			const gchar *agent_id = clawt_agent_get_id(

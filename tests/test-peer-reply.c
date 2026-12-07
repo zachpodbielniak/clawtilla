@@ -807,6 +807,143 @@ test_room_mode_still_delivers_another_room(void)
     fixture_teardown(&fixture);
 }
 
+static ClawtTask *
+start_task_turn(Fixture *fixture, ClawtTaskManager *tasks, ClawtAgent *alpha,
+                gboolean checkout)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *room = NULL;
+    ClawtTask *task;
+
+    task = clawt_task_manager_create(tasks, "beta", "alpha", "fix the build",
+                                     NULL, &error);
+    g_assert_no_error(error);
+    room = g_strdup_printf("task:%s", clawt_task_get_id(task));
+    clawt_task_set_thread_room(task, room);
+    if (checkout) {
+        g_autofree gchar *path = g_build_filename(fixture->dir, "agents",
+                                                  "alpha", "tasks", "fix",
+                                                  NULL);
+
+        clawt_task_set_checkout(task, "/src/proj", path, "clawtilla/fix",
+                                "main", CLAWT_CHECKOUT_WORKTREE);
+    }
+    g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+
+    clawt_mailbox_router_set_task_manager(fixture->router, tasks);
+    give_agent_a_link(fixture, alpha);
+    clawt_agent_set_activity(alpha, TRUE, "beta");
+    clawt_agent_note_typing(alpha, room, TRUE);
+
+    return task;
+}
+
+/*
+ * A third agent's message waits for a turn working in a checkout, and
+ * is handed over when the turn ends.
+ */
+static void
+test_a_third_party_waits_for_a_checkout_turn(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+    g_autofree gchar *room = NULL;
+    ClawtAgent *alpha;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                            "  - id: gamma\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    task = start_task_turn(&fixture, tasks, alpha, TRUE);
+    room = g_strdup(clawt_task_get_thread_room(task));
+
+    g_assert_cmpint(clawt_mailbox_router_send_to_full(fixture.router, "gamma",
+                        "alpha", "urgent from gamma", NULL, 0,
+                        CLAWT_PRIORITY_URGENT, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    g_assert_null(read_delivered(&fixture));
+    g_assert_cmpuint(pending_for(alpha), ==, 1);
+
+    clawt_agent_note_typing(alpha, room, FALSE);
+    clawt_agent_set_activity(alpha, FALSE, "beta");
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    delivered = read_delivered(&fixture);
+    g_assert_nonnull(delivered);
+    g_assert_nonnull(strstr(delivered, "urgent from gamma"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Without a checkout a task turn holds nothing back: a third agent's
+ * message is handed over beside it.
+ */
+static void
+test_a_third_party_goes_on_beside_a_task_without_a_checkout(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+    ClawtAgent *alpha;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                            "  - id: gamma\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    start_task_turn(&fixture, tasks, alpha, FALSE);
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "gamma",
+                        "alpha", "normal from gamma", NULL, 0, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    delivered = read_delivered(&fixture);
+    g_assert_nonnull(delivered);
+    g_assert_nonnull(strstr(delivered, "normal from gamma"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A checkout left RUNNING does not hold the agent's other turns.  The
+ * task still has its checkout, and the turn now going is a chat room:
+ * a third agent's mail is that chat's business.
+ */
+static void
+test_a_third_party_goes_on_beside_a_checkout_left_running(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+    g_autofree gchar *room = NULL;
+    ClawtAgent *alpha;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                            "  - id: gamma\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    task = start_task_turn(&fixture, tasks, alpha, TRUE);
+    room = g_strdup(clawt_task_get_thread_room(task));
+
+    clawt_agent_note_typing(alpha, room, FALSE);
+    clawt_agent_note_typing(alpha, "chat", TRUE);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+    g_assert_true(clawt_agent_get_busy(alpha));
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "gamma",
+                        "alpha", "normal from gamma", NULL, 0, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    delivered = read_delivered(&fixture);
+    g_assert_nonnull(delivered);
+    g_assert_nonnull(strstr(delivered, "normal from gamma"));
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * Every message in a burst describes its own turn.
  *
@@ -1244,6 +1381,12 @@ main(int argc, char **argv)
                     test_agent_mode_holds_while_busy);
     g_test_add_func("/peer-reply/room-mode-still-delivers-another-room",
                     test_room_mode_still_delivers_another_room);
+    g_test_add_func("/peer-reply/a-third-party-waits-for-a-checkout-turn",
+                    test_a_third_party_waits_for_a_checkout_turn);
+    g_test_add_func("/peer-reply/a-third-party-goes-on-beside-a-task-without-a-checkout",
+                    test_a_third_party_goes_on_beside_a_task_without_a_checkout);
+    g_test_add_func("/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running",
+                    test_a_third_party_goes_on_beside_a_checkout_left_running);
     g_test_add_func("/peer-reply/a-fold-does-not-inherit-a-task",
                     test_a_fold_does_not_inherit_a_task);
 

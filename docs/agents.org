@@ -1884,6 +1884,24 @@ person would skip the only step the security posture has.
 ~agent set~ rewrites the agent's files immediately, so ~TOOLS.org~ and
 the rendered libreclaw config always match the configuration.
 
+A bare name that ends exactly one agent option sets that option, and the
+reply names it in full:
+
+#+begin_example
+$ clawtilla agent set chief autostart true
+chief: runtime.autostart = true
+#+end_example
+
+A key that names no option, or a name several options end in, is refused
+with the options it could be, and nothing is written:
+
+#+begin_example
+$ clawtilla agent set chief image quay.io/x
+clawtilla: 'image' is not an agent setting; it could be computer.container.image, computer.distrobox.image, computer.vm.image
+#+end_example
+
+A member of a free-form mapping, such as ~env.NAME~, is accepted.  The section itself (~runtime~) and the mapping or list (~env~, ~computer.mounts~) are not: ~agent set~ replaces one node with a string, and that must not turn the whole block into one line, so they are refused the same way and nothing is written.
+
 Its *session* is another matter.  An AI CLI lists its tools once, when it
 starts, so a tool granted to a running agent reaches its files and not
 the session it is in the middle of -- and the agent will say, accurately,

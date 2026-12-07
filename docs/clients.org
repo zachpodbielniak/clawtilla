@@ -1177,7 +1177,7 @@ what belongs to the application rather than to any one agent:
 |------+----------------|
 | Cloud images | VM disk images on this machine, and fetching more |
 | Teams | how the fleet is divided, and what each team handles |
-| Spending | what the fleet has cost, by agent, model, origin or day; unpriced turns; Export CSV |
+| Spending | what the fleet has cost, by agent, model, origin, day or tag; unpriced turns; Export CSV |
 | Orchestration | the acknowledgement check: which model, or Off, decides whether an answer only acknowledges; the message budget per task tree; how many replies one thread of a round may run to in each group room |
 | Integrations | Matrix, mail, MCP servers and notifiers, and who gets each |
 | Connectors | connected accounts, and the credential for each |

@@ -1531,6 +1531,135 @@ test_a_set_over_a_hand_edit_is_refused(void)
     fixture_teardown(&fixture);
 }
 
+static void
+test_agent_set_resolves_a_bare_option_name(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autoptr(ClawtConfig) reloaded = NULL;
+    GPtrArray *warnings;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n    runtime:\n"
+                  "      autostart: false\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"autostart\","
+            " \"value\": \"true\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        g_assert_cmpstr(json_object_get_string_member_with_default(
+                            clawt_ipc_frame_get_payload(reply), "key", NULL),
+                        ==, "runtime.autostart");
+    }
+
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                               "chief"),
+        "runtime.autostart"));
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    reloaded = clawt_config_load_from_string(saved, &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(reloaded, "chief"), "runtime.autostart"));
+
+    warnings = clawt_config_get_warnings(reloaded);
+    for (i = 0; i < warnings->len; i++)
+        g_assert_null(strstr(g_ptr_array_index(warnings, i), "autostart"));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_set_refuses_a_key_no_agent_has(void)
+{
+    static const struct {
+        const gchar *key;
+        const gchar *listed[3];
+    } cases[] = {
+        { "no_such_option", { NULL } },
+        { "runtme.autostart", { "runtime.autostart", NULL } },
+        { "image", { "computer.container.image", "computer.vm.image", NULL } },
+    };
+    Fixture fixture = { 0 };
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *saved = NULL;
+    guint i;
+    guint j;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n    runtime:\n"
+                  "      autostart: false\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    g_assert_true(g_file_get_contents(fixture.config_path, &before, NULL,
+                                      NULL));
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *payload = g_strdup_printf(
+            "{\"agent\": \"chief\", \"key\": \"%s\", \"value\": \"true\"}",
+            cases[i].key);
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set", payload);
+        const gchar *message;
+
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+        message = json_object_get_string_member(json_node_get_object(reply),
+                                                "error");
+        g_assert_nonnull(strstr(message, cases[i].key));
+        g_assert_nonnull(strstr(message, "not an agent setting"));
+        for (j = 0; cases[i].listed[j] != NULL; j++)
+            g_assert_nonnull(strstr(message, cases[i].listed[j]));
+    }
+
+    /*
+     * A section and a free-form mapping are not scalars.  Setting
+     * either would replace the block with one string.
+     */
+    {
+        static const gchar *containers[] = { "runtime", "env" };
+        guint c;
+
+        for (c = 0; c < G_N_ELEMENTS(containers); c++) {
+            g_autofree gchar *payload = g_strdup_printf(
+                "{\"agent\": \"chief\", \"key\": \"%s\","
+                " \"value\": \"true\"}", containers[c]);
+            g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+                                                payload);
+            const gchar *message;
+
+            g_assert_true(clawt_ipc_frame_is_error(reply));
+            message = json_object_get_string_member(
+                json_node_get_object(reply), "error");
+            g_assert_nonnull(strstr(message, containers[c]));
+            g_assert_nonnull(strstr(message, "not an agent setting"));
+        }
+    }
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_cmpstr(saved, ==, before);
+
+    {
+        g_autoptr(JsonNode) reply = request(&fixture, "agent.set",
+            "{\"agent\": \"chief\", \"key\": \"env.SOME_TOKEN\","
+            " \"value\": \"abc\"}");
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(
+                            clawt_daemon_get_config(fixture.daemon), "chief"),
+                        "env.SOME_TOKEN"),
+                    ==, "abc");
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * A refusal and a write are alternatives, not a pair.
  *
@@ -8615,6 +8744,261 @@ test_a_changed_restart_policy_reaches_the_runtime(void)
     g_assert_cmpint(
         clawt_agent_runtime_get_restart_policy(clawt_agent_get_runtime(agent)),
         ==, CLAWT_RESTART_ALWAYS);
+
+    fixture_teardown(&fixture);
+}
+
+static gchar *
+child_env_value(GPid pid, const gchar *name)
+{
+    g_autofree gchar *path = g_strdup_printf("/proc/%d/environ", (gint)pid);
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *prefix = g_strconcat(name, "=", NULL);
+    gsize length = 0;
+    gsize at = 0;
+
+    g_assert_true(g_file_get_contents(path, &contents, &length, NULL));
+
+    while (at < length) {
+        const gchar *entry = contents + at;
+
+        if (g_str_has_prefix(entry, prefix))
+            return g_strdup(entry + strlen(prefix));
+
+        at += strlen(entry) + 1;
+    }
+
+    return NULL;
+}
+
+static gchar *
+env_fleet_yaml(const gchar *env_yaml, const gchar *computer_yaml)
+{
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+
+    return g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+        "%s"
+        "    runtime:\n"
+        "      restart: never\n"
+        "    computer:\n"
+        "%s",
+        binary, env_yaml, computer_yaml);
+}
+
+#define NO_COMPUTER "      type: none\n"
+#define HOST_COMPUTER \
+    "      type: host\n"                    \
+    "      host:\n"                         \
+    "        confirm_host_control: true\n"
+
+static ClawtAgent *
+restart_after_env_edit(Fixture *fixture, const gchar *before_env,
+                       const gchar *after_env, const gchar *computer_yaml)
+{
+    g_autofree gchar *before = env_fleet_yaml(before_env, computer_yaml);
+    g_autofree gchar *after = env_fleet_yaml(after_env, computer_yaml);
+    g_autoptr(GError) error = NULL;
+    ClawtAgent *agent;
+
+    fixture_setup(fixture, before);
+    g_assert_true(clawt_daemon_start(fixture->daemon, &error));
+    g_assert_no_error(error);
+
+    g_main_context_push_thread_default(fixture->context);
+    g_assert_true(clawt_daemon_start_agent(fixture->daemon, "worker",
+                                           &error));
+    g_assert_no_error(error);
+
+    fixture_write_config(fixture, after);
+    g_assert_true(clawt_daemon_reload(fixture->daemon, &error));
+    g_assert_no_error(error);
+
+    {
+        g_autoptr(JsonNode) reply = request(fixture, "agent.restart",
+                                            "{\"agent\": \"worker\"}");
+
+        g_assert_nonnull(reply);
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+    }
+    g_main_context_pop_thread_default(fixture->context);
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "worker");
+    g_assert_nonnull(agent);
+
+    return agent;
+}
+
+static void
+test_agent_restart_takes_the_reloaded_env(void)
+{
+    Fixture fixture;
+    ClawtAgent *agent;
+    g_autofree gchar *value = NULL;
+    GPid pid;
+
+    agent = restart_after_env_edit(&fixture,
+                                   "      CLAWT_TEST_VALUE: \"first\"\n",
+                                   "      CLAWT_TEST_VALUE: \"second\"\n",
+                                   NO_COMPUTER);
+
+    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
+    g_assert_cmpint(pid, >, 0);
+
+    value = child_env_value(pid, "CLAWT_TEST_VALUE");
+    g_assert_cmpstr(value, ==, "second");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_restart_drops_a_removed_env_key(void)
+{
+    Fixture fixture;
+    ClawtAgent *agent;
+    g_autofree gchar *removed = NULL;
+    g_autofree gchar *id = NULL;
+    GPid pid;
+
+    agent = restart_after_env_edit(&fixture,
+                                   "      CLAWT_TEST_REMOVED: \"there\"\n",
+                                   "", NO_COMPUTER);
+
+    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
+    g_assert_cmpint(pid, >, 0);
+
+    removed = child_env_value(pid, "CLAWT_TEST_REMOVED");
+    g_assert_null(removed);
+
+    id = child_env_value(pid, "CLAWTILLA_AGENT_ID");
+    g_assert_cmpstr(id, ==, "worker");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_restart_gives_the_host_computer_the_reloaded_env(void)
+{
+    Fixture fixture;
+    ClawtAgent *agent;
+    g_autoptr(ClawtExecResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *argv[] = { "env", NULL };
+    const gchar *out;
+
+    agent = restart_after_env_edit(&fixture,
+                                   "      CLAWT_TEST_VALUE: \"first\"\n"
+                                   "      CLAWT_TEST_REMOVED: \"there\"\n",
+                                   "      CLAWT_TEST_VALUE: \"second\"\n",
+                                   HOST_COMPUTER);
+
+    g_assert_nonnull(clawt_agent_get_computer(agent));
+    result = clawt_computer_exec(clawt_agent_get_computer(agent), argv, NULL,
+                                 10, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(result);
+    g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 0);
+
+    out = clawt_exec_result_get_stdout(result);
+    g_assert_nonnull(strstr(out, "CLAWT_TEST_VALUE=second\n"));
+    g_assert_null(strstr(out, "CLAWT_TEST_REMOVED="));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+write_credential_fleet(Fixture *fixture, const gchar *marker,
+                       const gchar *secret)
+{
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+        "      CLAWT_TEST_MARKER: \"%s\"\n"
+        "    credentials:\n"
+        "      api_key:\n"
+        "        file: \"%s\"\n"
+        "    runtime:\n"
+        "      restart: never\n"
+        "    computer:\n"
+        NO_COMPUTER,
+        binary, marker, secret);
+
+    fixture_write_config(fixture, yaml);
+}
+
+static GPid
+restart_worker(Fixture *fixture)
+{
+    g_autoptr(JsonNode) reply = NULL;
+    ClawtAgent *agent;
+    GPid pid;
+
+    g_main_context_push_thread_default(fixture->context);
+    reply = request(fixture, "agent.restart", "{\"agent\": \"worker\"}");
+    g_main_context_pop_thread_default(fixture->context);
+
+    g_assert_nonnull(reply);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "worker");
+    g_assert_nonnull(agent);
+    g_assert_true(clawt_agent_runtime_get_config(
+                      clawt_agent_get_runtime(agent)) ==
+                  clawt_agent_get_config(agent));
+
+    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
+    g_assert_cmpint(pid, >, 0);
+
+    return pid;
+}
+
+static void
+assert_child_env(GPid pid, const gchar *marker, const gchar *key)
+{
+    g_autofree gchar *seen_marker = child_env_value(pid, "CLAWT_TEST_MARKER");
+    g_autofree gchar *seen_key = child_env_value(pid, "API_KEY");
+
+    g_assert_cmpstr(seen_marker, ==, marker);
+    g_assert_cmpstr(seen_key, ==, key);
+}
+
+static void
+test_a_reloaded_env_reaches_the_restarted_child(void)
+{
+    Fixture fixture;
+    g_autofree gchar *secret = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture, NULL);
+    secret = g_build_filename(fixture.dir, "api.key", NULL);
+    g_assert_true(g_file_set_contents(secret, "first-key", -1, NULL));
+    write_credential_fleet(&fixture, "before", secret);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    assert_child_env(restart_worker(&fixture), "before", "first-key");
+
+    g_assert_true(g_file_set_contents(secret, "second-key", -1, NULL));
+    assert_child_env(restart_worker(&fixture), "before", "second-key");
+
+    write_credential_fleet(&fixture, "after", secret);
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+    assert_child_env(restart_worker(&fixture), "after", "second-key");
 
     fixture_teardown(&fixture);
 }
@@ -16627,6 +17011,10 @@ main(int argc, char *argv[])
                     test_a_waiting_tool_is_served_over_the_link);
     g_test_add_func("/daemon/a-reset-does-not-hold-the-loop",
                     test_a_reset_does_not_hold_the_loop);
+    g_test_add_func("/daemon/agent-set/resolves-a-bare-option-name",
+                    test_agent_set_resolves_a_bare_option_name);
+    g_test_add_func("/daemon/agent-set/refuses-a-key-no-agent-has",
+                    test_agent_set_refuses_a_key_no_agent_has);
     g_test_add_func("/daemon/agent-set/good-set-on-a-broken-agent",
                     test_a_good_set_survives_an_agent_that_already_fails_to_render);
     g_test_add_func("/daemon/agent-set/replaced-value-reported-once",
@@ -16732,6 +17120,14 @@ main(int argc, char *argv[])
                     test_an_agent_that_dies_mid_turn_is_not_left_working);
     g_test_add_func("/daemon/restart-policy-reaches-the-runtime",
                     test_a_changed_restart_policy_reaches_the_runtime);
+    g_test_add_func("/daemon/agent-restart/takes-the-reloaded-env",
+                    test_agent_restart_takes_the_reloaded_env);
+    g_test_add_func("/daemon/agent-restart/drops-a-removed-env-key",
+                    test_agent_restart_drops_a_removed_env_key);
+    g_test_add_func("/daemon/reloaded-env-reaches-the-restarted-child",
+                    test_a_reloaded_env_reaches_the_restarted_child);
+    g_test_add_func("/daemon/agent-restart/host-computer-takes-the-reloaded-env",
+                    test_agent_restart_gives_the_host_computer_the_reloaded_env);
     g_test_add_func("/daemon/second-start-reaches-the-computer",
                     test_a_second_start_reaches_the_computer);
     g_test_add_func("/daemon/task-change-reaches-the-bus",

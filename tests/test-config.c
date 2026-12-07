@@ -229,6 +229,53 @@ test_unknown_key_warns_but_loads(void)
     g_assert_true(found);
 }
 
+static void
+test_unknown_agent_key_warns(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    GPtrArray *warnings;
+    guint i;
+    guint autostart = 0;
+
+    config = clawt_config_load_from_string(
+        "agents:\n"
+        "  - id: party\n"
+        "    autostart: 'true'\n"
+        "    runtime:\n"
+        "      autostart: false\n"
+        "    mailbox:\n"
+        "      max_depth: 5\n"
+        "    persona:\n"
+        "      system_prompt: hi\n"
+        "    env:\n"
+        "      ANY_NAME_AT_ALL: x\n"
+        "    libreclaw:\n"
+        "      whatever:\n"
+        "        nested: 1\n", &error);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(config);
+
+    warnings = clawt_config_get_warnings(config);
+    for (i = 0; i < warnings->len; i++) {
+        const gchar *warning = g_ptr_array_index(warnings, i);
+
+        g_assert_null(strstr(warning, "max_depth"));
+        g_assert_null(strstr(warning, "system_prompt"));
+        g_assert_null(strstr(warning, "ANY_NAME_AT_ALL"));
+        g_assert_null(strstr(warning, "nested"));
+
+        if (strstr(warning, "'autostart'") != NULL) {
+            g_assert_nonnull(strstr(warning, "party"));
+            g_assert_nonnull(strstr(warning, "runtime.autostart"));
+            autostart++;
+        }
+    }
+
+    g_assert_cmpuint(autostart, ==, 1);
+}
+
 /*
  * A face nobody can draw is a warning naming the agent and the shapes,
  * and the agent is not made a shadow: the setting is cosmetic, and a
@@ -3445,6 +3492,64 @@ test_selinux_shared_folder_nested_and_random(void)
     g_assert_null(strstr(text, "gamma"));
 }
 
+static void
+test_the_cost_tags(void)
+{
+    static const gchar *const known[] = { "fix", "verification", NULL };
+    static const gchar *const unknown[] = { "fix", "fixes", NULL };
+    g_autoptr(ClawtConfig) defaults = config_from("agents: []\n");
+    g_autoptr(ClawtConfig) ruled = config_from(
+        "cost:\n"
+        "  tags: [fix, review, chat]\n"
+        "  tag_rules:\n"
+        "    - origin: \"trigger:forge-pr-*\"\n"
+        "      tags: [review]\n"
+        "    - origin: operator\n"
+        "      tags: [chat]\n");
+    g_autoptr(ClawtConfig) bad_rule = config_from(
+        "cost:\n"
+        "  tag_rules:\n"
+        "    - origin: \"routine:*\"\n"
+        "      tags: [chores]\n");
+    g_autoptr(ClawtConfig) bad_name = config_from(
+        "cost:\n  tags: [fix, \"a+b\"]\n");
+    g_autoptr(ClawtConfig) reserved = config_from(
+        "cost:\n  tags: [fix, untagged]\n");
+    g_autoptr(GPtrArray) rules = clawt_config_get_cost_tag_rules(ruled);
+    g_autoptr(GError) error = NULL;
+    ClawtCostTagRule *first;
+
+    g_assert_true(clawt_config_check_cost_tags(defaults, known, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_config_check_cost_tags(defaults, NULL, &error));
+
+    g_assert_false(clawt_config_check_cost_tags(defaults, unknown, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpstr(error->message, ==,
+                    "unknown tag 'fixes'; cost.tags has: feature, fix, "
+                    "verification, review, ops, research, chat, routine");
+    g_clear_error(&error);
+
+    g_assert_cmpuint(rules->len, ==, 2);
+    first = g_ptr_array_index(rules, 0);
+    g_assert_cmpstr(first->origin, ==, "trigger:forge-pr-*");
+    g_assert_cmpstr(first->tags[0], ==, "review");
+    g_assert_true(clawt_config_validate(ruled, &error));
+    g_assert_no_error(error);
+
+    g_assert_false(clawt_config_validate(bad_rule, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(error->message, "cost.tag_rules[0]"));
+    g_assert_nonnull(strstr(error->message, "'chores'"));
+    g_clear_error(&error);
+
+    g_assert_false(clawt_config_validate(bad_name, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_clear_error(&error);
+    g_assert_false(clawt_config_validate(reserved, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3499,6 +3604,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/unset-returns-default",
                     test_unset_returns_to_default);
     g_test_add_func("/config/unknown-key-warns", test_unknown_key_warns_but_loads);
+    g_test_add_func("/config/unknown-agent-key-warns",
+                    test_unknown_agent_key_warns);
     g_test_add_func("/config/face/unknown-warns", test_unknown_face_warns);
     g_test_add_func("/config/face/schema-lists-shapes",
                     test_face_schema_lists_every_shape);
@@ -3627,6 +3734,7 @@ main(int argc, char *argv[])
                     test_the_grok_windows_round_trip);
     g_test_add_func("/config/notice-retention-round-trip",
                     test_the_notice_retention_round_trips);
+    g_test_add_func("/config/cost-tags", test_the_cost_tags);
 
     return g_test_run();
 }

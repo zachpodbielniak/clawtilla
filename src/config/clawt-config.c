@@ -3766,6 +3766,139 @@ room_members_from_node(YamlNode *node)
     return (GStrv)g_ptr_array_free(out, FALSE);
 }
 
+void
+clawt_cost_tag_rule_free(ClawtCostTagRule *self)
+{
+    if (self == NULL)
+        return;
+
+    g_free(self->origin);
+    g_strfreev(self->tags);
+    g_free(self);
+}
+
+GPtrArray *
+clawt_config_get_cost_tag_rules(ClawtConfig *self)
+{
+    GPtrArray *out;
+    YamlNode *rules;
+    YamlSequence *sequence;
+    guint i;
+    guint length;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    out = g_ptr_array_new_with_free_func(
+              (GDestroyNotify)clawt_cost_tag_rule_free);
+
+    rules = node_at_path(self->root, "cost.tag_rules", FALSE);
+    if (rules == NULL || yaml_node_get_node_type(rules) != YAML_NODE_SEQUENCE)
+        return out;
+
+    sequence = yaml_node_get_sequence(rules);
+    length = yaml_sequence_get_length(sequence);
+
+    for (i = 0; i < length; i++) {
+        YamlNode *entry = yaml_sequence_get_element(sequence, i);
+        ClawtCostTagRule *rule;
+        const gchar *origin;
+
+        if (entry == NULL ||
+            yaml_node_get_node_type(entry) != YAML_NODE_MAPPING)
+            continue;
+
+        origin = member_string(yaml_node_get_mapping(entry), "origin");
+        if (origin == NULL)
+            continue;
+
+        rule = g_new0(ClawtCostTagRule, 1);
+        rule->origin = g_strdup(origin);
+        rule->tags = node_to_strv(node_at_path(entry, "tags", FALSE));
+        g_ptr_array_add(out, rule);
+    }
+
+    return out;
+}
+
+gboolean
+clawt_config_check_cost_tags(ClawtConfig        *self,
+                             const gchar *const *tags,
+                             GError            **error)
+{
+    g_auto(GStrv) known = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    known = clawt_config_get_string_list(self, "cost.tags");
+
+    for (i = 0; tags != NULL && tags[i] != NULL; i++) {
+        g_autofree gchar *list = NULL;
+
+        if (known != NULL &&
+            g_strv_contains((const gchar *const *)known, tags[i]))
+            continue;
+
+        list = (known != NULL) ? g_strjoinv(", ", known) : g_strdup("none");
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "unknown tag '%s'; cost.tags has: %s", tags[i], list);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static gboolean
+is_tag_name(const gchar *name)
+{
+    const gchar *p;
+
+    if (name == NULL || *name == '\0')
+        return FALSE;
+
+    for (p = name; *p != '\0'; p++) {
+        if (!g_ascii_islower(*p) && !g_ascii_isdigit(*p) &&
+            *p != '-' && *p != '_')
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+static gboolean
+validate_cost_tags(ClawtConfig *self, GError **error)
+{
+    g_auto(GStrv) known = clawt_config_get_string_list(self, "cost.tags");
+    g_autoptr(GPtrArray) rules = clawt_config_get_cost_tag_rules(self);
+    guint i;
+
+    for (i = 0; known != NULL && known[i] != NULL; i++) {
+        if (!is_tag_name(known[i]) ||
+            g_strcmp0(known[i], CLAWT_USAGE_UNTAGGED) == 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "cost.tags: '%s' is not a tag name; a tag is "
+                        "lower-case letters, digits, '-' and '_', and not "
+                        "'%s'", known[i], CLAWT_USAGE_UNTAGGED);
+            return FALSE;
+        }
+    }
+
+    for (i = 0; i < rules->len; i++) {
+        ClawtCostTagRule *rule = g_ptr_array_index(rules, i);
+        g_autoptr(GError) local = NULL;
+
+        if (!clawt_config_check_cost_tags(
+                self, (const gchar *const *)rule->tags, &local)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "cost.tag_rules[%u] (%s): %s", i, rule->origin,
+                        local->message);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 GPtrArray *
 clawt_config_get_rooms(ClawtConfig *self)
 {
@@ -4551,9 +4684,6 @@ warn_block_keys_in_lists(ClawtConfig *self)
  *
  * A warning rather than an error: a typo should be visible without being
  * fatal, and a key from a newer version should not stop an older daemon.
- * Agent blocks are skipped here -- they have their own shadow mechanism,
- * and the free-form env, credentials and libreclaw sections legitimately
- * contain keys no schema can enumerate.
  */
 static void
 warn_unknown_keys(ClawtConfig *self,
@@ -4627,6 +4757,86 @@ warn_unknown_keys(ClawtConfig *self,
     }
 
     g_list_free(members);
+}
+
+static void
+warn_unknown_agent_keys_in(ClawtConfig *self,
+                           YamlNode    *node,
+                           const gchar *prefix,
+                           const gchar *where)
+{
+    YamlMapping *mapping;
+    GList *members;
+    GList *l;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return;
+
+    mapping = yaml_node_get_mapping(node);
+    members = yaml_mapping_get_members(mapping);
+
+    for (l = members; l != NULL; l = l->next) {
+        const gchar *key = l->data;
+        g_autofree gchar *full = (prefix != NULL)
+                                 ? g_strdup_printf("%s.%s", prefix, key)
+                                 : g_strdup(key);
+        g_auto(GStrv) meant = NULL;
+        g_autofree gchar *listed = NULL;
+
+        switch (clawt_config_schema_agent_path(full)) {
+        case CLAWT_SCHEMA_AGENT_PATH_SECTION:
+            warn_unknown_agent_keys_in(self,
+                yaml_mapping_get_member(mapping, key), full, where);
+            break;
+        case CLAWT_SCHEMA_AGENT_PATH_UNKNOWN:
+            meant = clawt_config_schema_agent_path_candidates(full);
+            listed = g_strjoinv("' or '", meant);
+            g_ptr_array_add(self->warnings, (*listed != '\0')
+                ? g_strdup_printf("%s sets '%s', which no agent has, so it "
+                                  "does nothing; did you mean '%s'?",
+                                  where, full, listed)
+                : g_strdup_printf("%s sets '%s', which no agent has, so it "
+                                  "does nothing", where, full));
+            break;
+        case CLAWT_SCHEMA_AGENT_PATH_SETTING:
+        case CLAWT_SCHEMA_AGENT_PATH_FREE:
+        default:
+            break;
+        }
+    }
+
+    g_list_free(members);
+}
+
+static void
+warn_unknown_agent_keys(ClawtConfig *self)
+{
+    YamlNode *node = node_at_path(self->root, "agents", FALSE);
+    YamlSequence *sequence;
+    guint length;
+    guint i;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE)
+        return;
+
+    sequence = yaml_node_get_sequence(node);
+    length = yaml_sequence_get_length(sequence);
+
+    for (i = 0; i < length; i++) {
+        YamlNode *element = yaml_sequence_get_element(sequence, i);
+        const gchar *id;
+        g_autofree gchar *where = NULL;
+
+        if (element == NULL ||
+            yaml_node_get_node_type(element) != YAML_NODE_MAPPING)
+            continue;
+
+        id = member_string(yaml_node_get_mapping(element), "id");
+        where = (id != NULL) ? g_strdup_printf("agents '%s'", id)
+                             : g_strdup_printf("agents[%u]", i);
+
+        warn_unknown_agent_keys_in(self, element, NULL, where);
+    }
 }
 
 /*
@@ -4785,6 +4995,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     warn_unknown_keys(self, self->root, NULL);
     warn_block_keys(self, self->root, NULL, NULL);
     warn_block_keys_in_lists(self);
+    warn_unknown_agent_keys(self);
     warn_about_rooms(self);
     warn_about_egress(self);
     reload_agents(self);
@@ -5292,7 +5503,7 @@ clawt_config_save(ClawtConfig *self, GError **error)
 
     /*
      * Not over somebody's hand edit (VENTURE #228).  The daemon writes
-     * its in-memory tree back whole, and a change made to the file since
+     * the whole file, and a change made to the file since
      * it was read -- a federation: block added in an editor, a mount
      * taken out -- would be lost without a word, with the revision
      * history recording the daemon's copy as if it were meant.  So the
@@ -5317,9 +5528,6 @@ clawt_config_save(ClawtConfig *self, GError **error)
                                                     -1);
     g_free(self->saved_text);
     self->saved_text = g_strdup(text);
-
-    if (save_observer != NULL)
-        save_observer(self, text, save_observer_data);
 
     return TRUE;
 }
@@ -5984,6 +6192,9 @@ clawt_config_validate(ClawtConfig *self, GError **error)
     }
 
     if (!validate_conditional_routines(self, error))
+        return FALSE;
+
+    if (!validate_cost_tags(self, error))
         return FALSE;
 
     return TRUE;

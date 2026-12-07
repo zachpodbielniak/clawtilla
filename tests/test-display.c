@@ -1037,6 +1037,37 @@ test_computer_commands_and_startup(void)
     fake_x_teardown(&fake);
 }
 
+static void
+test_computer_keeps_the_screen_when_its_env_is_replaced(void)
+{
+    FakeX fake = { 0 };
+    g_autoptr(ClawtComputer) computer = NULL;
+    g_autoptr(ClawtExecResult) result = NULL;
+    g_autoptr(GHashTable) env = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *argv[] = { "sh", "-c",
+                            "printf '%s %s' \"$DISPLAY\" \"$CLAWT_TEST_MARKER\"",
+                            NULL };
+
+    fake_x_setup(&fake);
+    computer = fake_display_computer(&fake, NULL);
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+
+    env = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(env, g_strdup("CLAWT_TEST_MARKER"), g_strdup("after"));
+    g_hash_table_insert(env, g_strdup("DISPLAY"), g_strdup(":0"));
+    clawt_display_computer_set_environment(CLAWT_DISPLAY_COMPUTER(computer),
+                                           env);
+
+    result = clawt_computer_exec(computer, argv, NULL, 10, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(clawt_exec_result_get_stdout(result), ==, ":77 after");
+
+    g_assert_true(clawt_computer_stop(computer, &error));
+    fake_x_teardown(&fake);
+}
+
 /*
  * The Screen tab's contract: a frame, the same frame reported as
  * unchanged (NULL with no error, so nothing is redrawn), and the size.
@@ -2386,6 +2417,8 @@ main(int argc, char *argv[])
                     test_server_launch_quick_app);
     g_test_add_func("/display/computer/commands-and-startup",
                     test_computer_commands_and_startup);
+    g_test_add_func("/display/computer/env-keeps-the-screen",
+                    test_computer_keeps_the_screen_when_its_env_is_replaced);
     g_test_add_func("/display/computer/observable",
                     test_computer_is_observable);
     g_test_add_func("/display/computer/perform", test_perform);

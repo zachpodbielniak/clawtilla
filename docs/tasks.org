@@ -92,6 +92,7 @@ They are restored silently: before anything listens to ~task-changed~, so a rest
 Then, after turn recovery has turned every turn the restart cut short into either a queued item or an interrupted notice, each unfinished task is checked once for something still carrying it forward. A task is carried when any of these holds:
 
 - its assignee armed a completion hold (~clawtilla_task_progress~: "not done yet");
+- its assignee's turn ended by spending that hold, and no turn of it has done work since: the assignee stopped with the work open, as ~clawtilla_task_progress~ says it may, and comes back to it (=clawt_task_get_kept_open_at()=, stored as ~kept_open_at~). A later turn doing work on it clears this, and from then on a restart cutting that turn is decided as any other cut turn;
 - a task it handed on has not finished, so the child's settle notice will wake it;
 - its assignee's mailbox holds a pending or leased item for it, which includes a cut-short turn handed back;
 - its assignee has a wait pending;
@@ -122,9 +123,20 @@ Tested by =/daemon/a-stop-requeues-its-tasks=, =/daemon/a-removed-agent-fails-it
 - Named: the call's ~task_id~ is an open task the caller gave the target.  Anything else is refused.
 - Inferred: no ~task_id~, and the caller has exactly one open (pending or running) task with the target.
 - Several open and none named: the message goes to the direct conversation as before, and the reply lists the open task ids and says to send again with ~task_id~ or to comment on the task.
-- A message from anybody but the delegator is routed as before.
+- A message from anybody but the delegator is routed as before -- to the direct conversation -- but not while the assignee is working in a checkout: see below.
 
 Tested by =/delegation-modes/daemon/a-note-reaches-the-task=.
+
+** A turn in a checkout is not run twice
+
+A worker's direct conversations are sessions of their own (~sender-room~, [[file:orchestration.org][orchestration.org]]), so a third agent's message used to start a second turn of the assignee beside the one doing its task -- two turns editing one checkout.  While the agent is typing in a running task's own room and that task has a checkout, the router holds back every mailbox item that carries no task id and is for a room the turn is not in.  It stays in the durable mailbox, and the drain at the end of that turn hands it over, most urgent first, as for an agent in ~agent~ mode.  A checkout left running after its turn -- the task kept open, or simply not finished -- does not hold a later turn in another room: busy alone does not say which room the turn is in.
+
+- An item carrying a task id goes on: a delegator's note brought into the task's room, a task comment, or another task's assignment, which gets a checkout of its own.
+- A message for the room the turn is in goes on, to be steered into the turn.
+- A task without a checkout holds nothing back: the worker's conversations run side by side as before.
+- The other direction is not held: a task's own item reaches its room while a turn in another room runs.
+
+Tested by =/peer-reply/a-third-party-waits-for-a-checkout-turn=, =/peer-reply/a-third-party-goes-on-beside-a-task-without-a-checkout= and =/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running=.
 
 ** Incidents are kept with them
 
@@ -139,6 +151,15 @@ A task given to an agent this way, at creation or by assigning it, is sent as th
 Every task has a *thread*, kept in ~tasks.db~ beside the journal: notes, each with an author, a kind and a time.  The journal is what /happened/ to a task; the thread is what was /said/ about it.  The manager adds the assignee's progress reports (~progress~) and each result (~result~) itself; the operator adds *comments* (~task.comment~, the *Comment* box on a task's page, ~clawtilla task comment~).  A comment on a task that is with its assignee is also sent to them, from =user=, into the task's own room when it has one and the conversation the work is in otherwise -- the router then steers it into a running turn or queues it, as any message for a busy agent, so a comment never starts a turn of its own.  A comment on a backlog, blocked or finished task is only kept.  ~task.show~ carries the thread as ~notes~, and ~clawtilla_task_status~ shows the last five comments to an agent asking, the operator's named as "the operator".  A note emits ~task.noted~, not ~task.changed~: the settle notice and the incident desk hang off the latter, and a comment on a finished task must not send its delegator the result again.
 
 Every client's task row shows the task's title with who it is between underneath ("user · on the backlog" for one with nobody), an *Assign…* control on backlog rows, and *Details*: the prompt, the result, the thread, a box to comment in, and the history.
+
+* What kind of work a task is (since 0.84.0)
+
+A task can carry *tags* naming the kind of work it is -- ~fix~, ~feature~, ~verification~ -- so the spend can be read by kind with ~clawtilla cost --by tag~ (see [[file:spending.org::#tags][spending.org]]).  An agent gives ~clawtilla_delegate~ a ~tags~ (comma-separated); the operator gives ~task.create~ a ~tags~ array (~clawtilla task create --tag fix,verification~).
+
+- A task holds any number of tags, sorted and each once.
+- A tag must be one of =cost.tags=.  An unknown one refuses the task, and the refusal lists the tags there are, so a misspelling never becomes a tag of its own.
+- A task given no tags takes its parent's when it is made, so the work a fix hands on is still the fix.  A best-of group's tags go to each of its candidates the same way.
+- ~clawtilla task show~ prints them, and ~task.show~ carries them as ~tags~.
 
 * Work that waits for other work (since 0.37.0)
 
@@ -369,7 +390,7 @@ Events: ~task.changed~ on every transition and every progress or phase report, ~
 clawtilla task list [--history] [--state STATE] [--agent AGENT] [--before UNIX] [--limit N]
 clawtilla task board --agent AGENT [--team TEAM] [--window today|<N>h|<N>d] [--no-timeline] [--json]
 clawtilla task show <task-id> [--journal]
-clawtilla task create [--agent AGENT] [--title TITLE] [--after TASK,TASK] \
+clawtilla task create [--agent AGENT] [--title TITLE] [--after TASK,TASK] [--tag TAG,TAG] \
         [--review lead|delegator|operator|AGENT|none] [--repo DIR [--base REF]] [--project ID] "<prompt>"
 clawtilla task assign <task-id> <agent>
 clawtilla task comment <task-id> "<text>"
@@ -393,7 +414,7 @@ What each agent may call is decided by the ~tools/list~ gate; the =# BEGIN clawt
 
 | Tool                       | Does                                                                     |
 |----------------------------+--------------------------------------------------------------------------|
-| ~clawtilla_delegate~       | hands work to another agent and returns a task id; takes ~after~, ~review~, ~repo~, ~base~, ~project~ |
+| ~clawtilla_delegate~       | hands work to another agent and returns a task id; takes ~tags~, ~after~, ~review~, ~repo~, ~base~, ~project~ |
 | ~clawtilla_task_list~      | what the agent delegated and was delegated, and what those turned into   |
 | ~clawtilla_task_status~    | one task, with the last five comments; a finished one opens with the first lines of its result, and its last progress note is labelled as from before it finished |
 | ~clawtilla_task_result~    | a finished task's result                                                 |

@@ -947,6 +947,7 @@ Now the daemon remembers a SHA-256 of the file's bytes each time it reads or wri
 - The comparison is by content, not mtime: a ~touch~, or an editor that saves the same bytes, is not a conflict.
 - ~agent set~ puts the value back in memory when its save is refused, so memory and file agree.  Elsewhere the change the daemon could not save stays in its memory until the reload, which replaces it with what the file says.
 - After a reload the same change saves and keeps the hand edit.
+- ~fleet import~ writes its merged file through the same check (=clawt_config_save_text()=), and asks it before installing any persona file too, so it is refused the same way, writing nothing.
 - ~clawtilla config edit~ asks for a reload as it finishes, so the editor's own change never conflicts.
 
 ** Saves are written off the main loop (since 0.83.5)
@@ -986,7 +987,9 @@ clawtilla config validate
 
 The global ~-c~ / ~--config~ option does not select offline validation. Use ~--file~ after ~config validate~ to choose the candidate explicitly; it takes precedence over any global config path for this check. The ordinary command continues to query the selected daemon, including a remote daemon.
 
-Reports every unknown key by its full path, every list entry it had to
+Reports every unknown key by its full path, inside an agent block too
+(~agents 'scout' sets 'autostart', which no agent has, so it does
+nothing; did you mean 'runtime.autostart'?~), every list entry it had to
 skip (~agents[2] has no id~), every duplicate id, and every agent that
 would become a shadow, with the reason.  Warnings go to stderr and do not
 make the configuration invalid: only an empty ~daemon.socket~ and an

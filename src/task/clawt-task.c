@@ -53,6 +53,8 @@ struct _ClawtTask {
     gchar *reviewer;
     guint  review_round;
 
+    gchar **tags;
+
     /*
      * The task's own checkout, when it named a repository: the host path
      * of the repository, of the checkout, its branch, the commit it
@@ -183,6 +185,7 @@ struct _ClawtTask {
      * it did not survive the restart.
      */
     gint64 hold_armed_at;
+    gint64 kept_open_at;
     gboolean result_inferred;
 
     ClawtTaskState state;
@@ -324,6 +327,7 @@ clawt_task_copy(ClawtTask *self)
 
     copy->holds_completion = self->holds_completion;
     copy->hold_armed_at = self->hold_armed_at;
+    copy->kept_open_at = self->kept_open_at;
     copy->result_inferred = self->result_inferred;
     copy->group_id = g_strdup(self->group_id);
     copy->candidate_index = self->candidate_index;
@@ -337,6 +341,7 @@ clawt_task_copy(ClawtTask *self)
     copy->rank_reasons = g_strdup(self->rank_reasons);
     copy->rank_merge = g_strdup(self->rank_merge);
     copy->pinned_base = g_strdup(self->pinned_base);
+    copy->tags = g_strdupv(self->tags);
     copy->rank_sent = self->rank_sent;
     copy->state = self->state;
     copy->depth = self->depth;
@@ -390,6 +395,7 @@ clawt_task_free(ClawtTask *self)
     g_free(self->rank_reasons);
     g_free(self->rank_merge);
     g_free(self->pinned_base);
+    g_strfreev(self->tags);
     g_clear_pointer(&self->phases, g_array_unref);
     g_clear_pointer(&self->owners, g_ptr_array_unref);
     g_free(self);
@@ -457,6 +463,7 @@ clawt_task_reopen(ClawtTask *self, const gchar *who)
     g_clear_pointer(&self->cancelled_by, g_free);
     self->holds_completion = FALSE;
     self->hold_armed_at = 0;
+    self->kept_open_at = 0;
     self->result_inferred = FALSE;
     self->finished_at = 0;
 
@@ -554,6 +561,35 @@ clawt_task_release_completion_hold(ClawtTask *self, gint64 when)
     self->hold_armed_at = 0;
 
     return TRUE;
+}
+
+void
+clawt_task_keep_open(ClawtTask *self)
+{
+    g_return_if_fail(self != NULL);
+
+    self->kept_open_at = g_get_real_time();
+}
+
+gboolean
+clawt_task_resume_kept_open(ClawtTask *self, gint64 when)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (self->kept_open_at == 0 || when < self->kept_open_at)
+        return FALSE;
+
+    self->kept_open_at = 0;
+
+    return TRUE;
+}
+
+gint64
+clawt_task_get_kept_open_at(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+
+    return self->kept_open_at;
 }
 
 gboolean
@@ -1240,6 +1276,21 @@ add_string(JsonBuilder *builder, const gchar *name, const gchar *value)
 }
 
 static void
+add_strv(JsonBuilder *builder, const gchar *name, gchar **values)
+{
+    guint i;
+
+    if (values == NULL)
+        return;
+
+    json_builder_set_member_name(builder, name);
+    json_builder_begin_array(builder);
+    for (i = 0; values[i] != NULL; i++)
+        json_builder_add_string_value(builder, values[i]);
+    json_builder_end_array(builder);
+}
+
+static void
 add_int(JsonBuilder *builder, const gchar *name, gint64 value)
 {
     json_builder_set_member_name(builder, name);
@@ -1309,6 +1360,7 @@ clawt_task_to_json(ClawtTask *self)
     add_int(builder, "finished_at", self->finished_at);
     add_int(builder, "state_at", self->state_at);
     add_int(builder, "progress_at", self->progress_at);
+    add_int(builder, "kept_open_at", self->kept_open_at);
 
     /* By nickname, so the file survives the enum being reordered. */
     json_builder_set_member_name(builder, "state");
@@ -1373,6 +1425,7 @@ clawt_task_to_json(ClawtTask *self)
     add_string(builder, "rank_reasons", self->rank_reasons);
     add_string(builder, "rank_merge", self->rank_merge);
     add_string(builder, "pinned_base", self->pinned_base);
+    add_strv(builder, "tags", self->tags);
     if (self->rank_sent)
         add_bool(builder, "rank_sent", TRUE);
 
@@ -1391,6 +1444,30 @@ dup_member(JsonObject *object, const gchar *name)
         return NULL;
 
     return g_strdup(json_node_get_string(node));
+}
+
+static gchar **
+tag_set_member(JsonObject *object, const gchar *name)
+{
+    JsonNode *node = json_object_get_member(object, name);
+    g_autoptr(GPtrArray) values = g_ptr_array_new();
+    JsonArray *array;
+    guint i;
+
+    if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
+        return NULL;
+
+    array = json_node_get_array(node);
+    for (i = 0; i < json_array_get_length(array); i++) {
+        JsonNode *element = json_array_get_element(array, i);
+
+        if (JSON_NODE_HOLDS_VALUE(element) &&
+            json_node_get_value_type(element) == G_TYPE_STRING)
+            g_ptr_array_add(values, (gpointer)json_node_get_string(element));
+    }
+    g_ptr_array_add(values, NULL);
+
+    return clawt_usage_tag_set_new((const gchar *const *)values->pdata);
 }
 
 static gint64
@@ -1498,6 +1575,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->started_at = int_member(object, "started_at");
     self->finished_at = int_member(object, "finished_at");
     self->progress_at = int_member(object, "progress_at");
+    self->kept_open_at = int_member(object, "kept_open_at");
 
     /*
      * When the state last moved.  A task saved before 0.78.0 has none:
@@ -1601,6 +1679,8 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->rank_merge = dup_member(object, "rank_merge");
     self->pinned_base = dup_member(object, "pinned_base");
     self->rank_sent = bool_member(object, "rank_sent");
+
+    self->tags = tag_set_member(object, "tags");
 
     /* The history's last entry is the assignee, by the type's own rule. */
     if (self->assignee != NULL &&
@@ -1809,6 +1889,21 @@ clawt_task_set_pinned_base(ClawtTask *self, const gchar *base)
 {
     g_return_if_fail(self != NULL);
     set_owned_string(&self->pinned_base, base);
+}
+
+const gchar *const *
+clawt_task_get_tags(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    return (const gchar *const *)self->tags;
+}
+
+void
+clawt_task_set_tags(ClawtTask *self, const gchar *const *tags)
+{
+    g_return_if_fail(self != NULL);
+    g_clear_pointer(&self->tags, g_strfreev);
+    self->tags = clawt_usage_tag_set_new(tags);
 }
 
 gboolean

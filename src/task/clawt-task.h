@@ -502,6 +502,40 @@ gboolean clawt_task_take_completion_hold(ClawtTask *self);
 gboolean clawt_task_release_completion_hold(ClawtTask *self, gint64 when);
 
 /**
+ * clawt_task_keep_open:
+ * @self: a #ClawtTask
+ *
+ * Records that a turn of @self ended by spending its completion hold:
+ * the assignee stopped with the work open, as clawtilla_task_progress
+ * promises it may, and nothing of it is running.  Stored, so a restart
+ * can tell this task from one nothing is carrying.
+ */
+void clawt_task_keep_open(ClawtTask *self);
+
+/**
+ * clawt_task_resume_kept_open:
+ * @self: a #ClawtTask
+ * @when: when the work was done, in g_get_real_time() microseconds
+ *
+ * Clears what clawt_task_keep_open() recorded, because a turn of @self
+ * is doing work again.  Work stamped before the turn that kept it open
+ * ended does not count: a step can reach the daemon after its turn's end.
+ *
+ * Returns: %TRUE if @self was kept open and no longer is
+ */
+gboolean clawt_task_resume_kept_open(ClawtTask *self, gint64 when);
+
+/**
+ * clawt_task_get_kept_open_at:
+ * @self: a #ClawtTask
+ *
+ * Returns: when a turn last ended keeping @self open, in
+ *   g_get_real_time() microseconds, or 0 if it was never kept open or a
+ *   turn has worked on it since
+ */
+gint64 clawt_task_get_kept_open_at(ClawtTask *self);
+
+/**
  * clawt_task_get_holds_completion:
  * @self: a #ClawtTask
  *
@@ -984,6 +1018,33 @@ const gchar *clawt_task_get_pinned_base(ClawtTask *self);
  * Since: 0.82.0
  */
 void clawt_task_set_pinned_base(ClawtTask *self, const gchar *base);
+
+/**
+ * clawt_task_get_tags:
+ * @self: a #ClawtTask
+ *
+ * What kind of work the task is, from `cost.tags`: `clawtilla cost
+ * --by tag` charges each of its turns to every one of them.  A task
+ * made with none takes its parent's (clawt_task_manager_create()).
+ *
+ * Returns: (transfer none) (nullable) (array zero-terminated=1): the
+ *   tags, sorted, or %NULL for none
+ * Since: 0.84.0
+ */
+const gchar *const *clawt_task_get_tags(ClawtTask *self);
+
+/**
+ * clawt_task_set_tags:
+ * @self: a #ClawtTask
+ * @tags: (nullable) (array zero-terminated=1): the tags; copied,
+ *   sorted, with repeats and empty names dropped
+ *
+ * Not checked against `cost.tags`: clawt_config_check_cost_tags() is,
+ * where a person or an agent names them.
+ *
+ * Since: 0.84.0
+ */
+void clawt_task_set_tags(ClawtTask *self, const gchar *const *tags);
 
 /**
  * clawt_task_get_rank_sent:

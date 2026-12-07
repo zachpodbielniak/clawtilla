@@ -1490,6 +1490,62 @@ static const ClawtSchemaEntry schema[] = {
   "agents.runtime.turn_timeout_seconds is the limit that stops a turn.\n"
   "0 turns the signal off.", "0.82.0" },
 
+{ "cost", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "What kind of work the fleet's spend went on.\n"
+  "\n"
+  "`clawtilla cost --by tag` groups every turn by the tags of the task it\n"
+  "ran for -- fix, feature, verification -- so the spend reads as kinds of\n"
+  "work rather than as agents or models.  A task can hold several tags,\n"
+  "and the report shows each overlap as its own region.", "0.84.0" },
+
+{ "cost.tags", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_COMMENTED,
+  "feature,fix,verification,review,ops,research,chat,routine", NULL,
+  "The tags a task may carry.\n"
+  "\n"
+  "  cost:\n"
+  "    tags: [feature, fix, verification, review, ops, research, chat,\n"
+  "           routine]\n"
+  "\n"
+  "A fixed list, so one kind of work is one name: `clawtilla task create\n"
+  "--tag` and clawtilla_delegate refuse a tag not on it, and say which\n"
+  "are.  A name is lower-case letters, digits, '-' and '_'; `untagged`\n"
+  "is the report's name for turns with none, so it is not a tag.\n"
+  "\n"
+  "A child task given no tags of its own takes its parent's.  The tags a\n"
+  "turn ran under are kept with the turn, so a pruned task's spend stays\n"
+  "where it was counted.", "0.84.0" },
+
+{ "cost.tag_rules", CLAWT_SCHEMA_LIST_OF, CLAWT_SCHEMA_FLAG_COMMENTED,
+  NULL, NULL,
+  "Tags for turns that ran for no tagged task, by where they came from.\n"
+  "\n"
+  "  cost:\n"
+  "    tag_rules:\n"
+  "      - origin: \"trigger:forge-pr-*\"\n"
+  "        tags: [review]\n"
+  "      - origin: \"routine:*\"\n"
+  "        tags: [routine]\n"
+  "      - origin: operator\n"
+  "        tags: [chat]\n"
+  "      - origin: \"channel:*\"\n"
+  "        tags: [chat]\n"
+  "\n"
+  "Matched in order against the origin `clawtilla cost --by origin`\n"
+  "shows, and the first match wins.  A task's own tags win over every\n"
+  "rule.  A turn no rule matches is counted as untagged, and the report\n"
+  "always shows that row, so spend nobody has classified is never out of\n"
+  "sight.", "0.84.0" },
+
+{ "cost.tag_rules.origin", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+  NULL, NULL,
+  "A glob on the origin, `*` and `?` as in a shell: \"routine:*\",\n"
+  "\"trigger:forge-pr-*\", \"operator\".", "0.84.0" },
+
+{ "cost.tag_rules.tags", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_REQUIRED,
+  NULL, NULL,
+  "The tags a matching turn is counted under, each one from cost.tags.",
+  "0.84.0" },
+
 { "memories", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "What an agent remembers between conversations.\n"
   "\n"
@@ -6620,6 +6676,90 @@ clawt_config_schema_agent_name(const ClawtSchemaEntry *entry)
         return clawt_config_schema_agent_key_for(entry->key);
 
     return NULL;
+}
+
+static gboolean
+path_at_or_under(const gchar *path, const gchar *name)
+{
+    gsize n = strlen(name);
+
+    return strncmp(path, name, n) == 0 &&
+           (path[n] == '\0' || path[n] == '.');
+}
+
+ClawtSchemaAgentPath
+clawt_config_schema_agent_path(const gchar *path)
+{
+    gboolean section = FALSE;
+    gsize i;
+
+    g_return_val_if_fail(path != NULL, CLAWT_SCHEMA_AGENT_PATH_UNKNOWN);
+
+    for (i = 0; i < G_N_ELEMENTS(schema); i++) {
+        const ClawtSchemaEntry *entry = &schema[i];
+        const gchar *name = (entry->key != NULL)
+                            ? clawt_config_schema_agent_name(entry) : NULL;
+
+        if (name == NULL && entry->key != NULL &&
+            (entry->type == CLAWT_SCHEMA_MAPPING ||
+             entry->type == CLAWT_SCHEMA_LIST_OF) &&
+            g_str_has_prefix(entry->key, "agents.")) {
+            name = entry->key + strlen("agents.");
+
+            if (path_at_or_under(path, name)) {
+                /*
+                 * The container itself (env, computer.mounts) is a
+                 * section.  agent.set replaces a node with a string,
+                 * which is only a member under it (env.TOKEN).
+                 */
+                if (strcmp(path, name) != 0)
+                    return CLAWT_SCHEMA_AGENT_PATH_FREE;
+
+                section = TRUE;
+            }
+        } else if (name != NULL && strcmp(name, path) == 0) {
+            return CLAWT_SCHEMA_AGENT_PATH_SETTING;
+        }
+
+        if (name != NULL && !section && path_at_or_under(name, path))
+            section = TRUE;
+    }
+
+    return section ? CLAWT_SCHEMA_AGENT_PATH_SECTION
+                   : CLAWT_SCHEMA_AGENT_PATH_UNKNOWN;
+}
+
+GStrv
+clawt_config_schema_agent_path_candidates(const gchar *path)
+{
+    g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+    const gchar *last;
+    gsize i;
+
+    g_return_val_if_fail(path != NULL, NULL);
+
+    last = strrchr(path, '.');
+    last = (last != NULL) ? last + 1 : path;
+
+    for (i = 0; i < G_N_ELEMENTS(schema); i++) {
+        const gchar *name = (schema[i].key != NULL)
+                            ? clawt_config_schema_agent_name(&schema[i])
+                            : NULL;
+        const gchar *tail;
+
+        if (name == NULL || strcmp(name, path) == 0 ||
+            g_ptr_array_find_with_equal_func(names, name, g_str_equal, NULL))
+            continue;
+
+        tail = strrchr(name, '.');
+        tail = (tail != NULL) ? tail + 1 : name;
+        if (strcmp(tail, last) == 0)
+            g_ptr_array_add(names, g_strdup(name));
+    }
+
+    g_ptr_array_add(names, NULL);
+
+    return (GStrv)g_ptr_array_steal(names, NULL);
 }
 
 const gchar *

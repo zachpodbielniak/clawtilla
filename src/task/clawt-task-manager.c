@@ -567,13 +567,14 @@ clawt_task_manager_create(ClawtTaskManager  *self,
                           GError           **error)
 {
     ClawtTask *task;
+    ClawtTask *parent = NULL;
     gint depth = 0;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
     g_return_val_if_fail(prompt != NULL, NULL);
 
     if (parent_id != NULL) {
-        ClawtTask *parent = clawt_task_manager_get(self, parent_id);
+        parent = clawt_task_manager_get(self, parent_id);
 
         if (parent != NULL)
             depth = clawt_task_get_depth(parent) + 1;
@@ -595,6 +596,9 @@ clawt_task_manager_create(ClawtTaskManager  *self,
     task = clawt_task_new(origin_agent, assignee, prompt);
     clawt_task_set_depth(task, depth);
     clawt_task_set_parent_id(task, parent_id);
+
+    if (parent != NULL)
+        clawt_task_set_tags(task, clawt_task_get_tags(parent));
 
     /*
      * No assignee is the operator's backlog: a task somebody wrote down
@@ -1438,6 +1442,8 @@ clawt_task_manager_note_turn_work(ClawtTaskManager *self,
                                   gint64            when)
 {
     ClawtTask *task;
+    gboolean resumed;
+    gboolean released;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
 
@@ -1451,7 +1457,18 @@ clawt_task_manager_note_turn_work(ClawtTaskManager *self,
         g_strcmp0(clawt_task_get_assignee(task), who) != 0)
         return FALSE;
 
-    return clawt_task_release_completion_hold(task, when);
+    /*
+     * Both, then one snapshot.  Persisting between them saved a task
+     * whose kept-open mark was already cleared and whose completion
+     * hold was still set, so a restart still treated it as carried.
+     */
+    resumed = clawt_task_resume_kept_open(task, when);
+    released = clawt_task_release_completion_hold(task, when);
+
+    if (resumed || released)
+        persist(self, task, NULL);
+
+    return released;
 }
 
 /*
@@ -1529,6 +1546,8 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     }
 
     if (clawt_task_take_completion_hold(task)) {
+        clawt_task_keep_open(task);
+
         if (held_reason != NULL)
             *held_reason = g_strdup("its assignee reported progress rather "
                                     "than a result");

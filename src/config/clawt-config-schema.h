@@ -215,6 +215,46 @@ const gchar *
 clawt_config_schema_agent_name(const ClawtSchemaEntry *entry);
 
 /**
+ * ClawtSchemaAgentPath:
+ * @CLAWT_SCHEMA_AGENT_PATH_UNKNOWN: no agent has this key
+ * @CLAWT_SCHEMA_AGENT_PATH_SETTING: an option an agent sets
+ * @CLAWT_SCHEMA_AGENT_PATH_SECTION: holds agent options further down
+ * @CLAWT_SCHEMA_AGENT_PATH_FREE: a free-form mapping or a list, or a
+ *   name inside one, whose contents the schema does not enumerate
+ *
+ * What a dotted key inside an `agents:` block names.
+ */
+typedef enum {
+    CLAWT_SCHEMA_AGENT_PATH_UNKNOWN = 0,
+    CLAWT_SCHEMA_AGENT_PATH_SETTING,
+    CLAWT_SCHEMA_AGENT_PATH_SECTION,
+    CLAWT_SCHEMA_AGENT_PATH_FREE
+} ClawtSchemaAgentPath;
+
+/**
+ * clawt_config_schema_agent_path:
+ * @path: a dotted key inside an agent block, such as `runtime.autostart`
+ *
+ * What @path names inside an agent block.
+ *
+ * Returns: what @path is
+ */
+ClawtSchemaAgentPath
+clawt_config_schema_agent_path(const gchar *path);
+
+/**
+ * clawt_config_schema_agent_path_candidates:
+ * @path: a dotted key no agent has
+ *
+ * The agent options whose last part is @path's last part, so that
+ * `autostart` names `runtime.autostart`.
+ *
+ * Returns: (transfer full): the agent-relative names, possibly none
+ */
+GStrv
+clawt_config_schema_agent_path_candidates(const gchar *path);
+
+/**
  * clawt_config_schema_get:
  * @n_entries: (out): number of entries
  *

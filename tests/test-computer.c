@@ -1926,6 +1926,72 @@ test_factory_builds_an_unconfined_host_when_both_agree(void)
                     CLAWT_COMPUTER_HOST);
 }
 
+static gchar *
+host_marker(ClawtComputer *computer)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtExecResult) result = NULL;
+    const gchar *argv[] = { "sh", "-c", "printf %s \"$CLAWT_TEST_MARKER\"",
+                            NULL };
+
+    result = clawt_computer_exec(computer, argv, NULL, 10, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_exec_result_succeeded(result));
+
+    return g_strdup(clawt_exec_result_get_stdout(result));
+}
+
+static ClawtAgentConfig *
+host_agent_with_marker(ClawtConfig **out_config, const gchar *marker)
+{
+    g_autofree gchar *yaml = g_strdup_printf(
+        "daemon:\n"
+        "  allow_unconfined_host: true\n"
+        "agents:\n"
+        "  - id: chief\n"
+        "    env:\n"
+        "      CLAWT_TEST_MARKER: \"%s\"\n"
+        "    computer:\n"
+        "      type: host\n"
+        "      host:\n"
+        "        confirm_host_control: true\n"
+        "        confine: none\n",
+        marker);
+
+    return agent_from_yaml(out_config, yaml);
+}
+
+static void
+test_factory_refresh_retakes_the_env(void)
+{
+    g_autoptr(ClawtConfig) first = NULL;
+    g_autoptr(ClawtConfig) reloaded = NULL;
+    g_autoptr(ClawtComputer) computer = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *agent = host_agent_with_marker(&first, "before");
+
+    computer = clawt_computer_factory_create(agent, NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+
+    {
+        g_autofree gchar *marker = host_marker(computer);
+
+        g_assert_cmpstr(marker, ==, "before");
+    }
+
+    agent = host_agent_with_marker(&reloaded, "after");
+    g_assert_true(clawt_computer_factory_refresh(agent, computer, &error));
+    g_assert_no_error(error);
+
+    {
+        g_autofree gchar *marker = host_marker(computer);
+
+        g_assert_cmpstr(marker, ==, "after");
+    }
+}
+
 /*
  * A mount written without a type becomes the right one for the backend, so
  * a user does not have to know that a container wants "bind" and a VM wants
@@ -7013,6 +7079,8 @@ main(int argc, char *argv[])
                     test_factory_refuses_unconfined_without_the_fleet_gate);
     g_test_add_func("/computer/factory/unconfined-with-both-acts-builds",
                     test_factory_builds_an_unconfined_host_when_both_agree);
+    g_test_add_func("/computer/factory/refresh-retakes-the-env",
+                    test_factory_refresh_retakes_the_env);
     g_test_add_func("/computer/factory/mount-type",
                     test_factory_picks_the_mount_type_for_the_backend);
     g_test_add_func("/computer/factory/host-mounts-allowlist",

@@ -143,6 +143,319 @@ int_of(
 	return json_object_get_int_member_with_default(object, name, -999);
 }
 
+static void
+expect_int(
+	const gchar *given,
+	const gchar *should,
+	gint64       expected,
+	gint64       got
+){
+	if (expected != got)
+		g_error("given %s, should %s: expected %" G_GINT64_FORMAT
+			", got %" G_GINT64_FORMAT, given, should, expected, got);
+}
+
+static void
+expect_str(
+	const gchar *given,
+	const gchar *should,
+	const gchar *expected,
+	const gchar *got
+){
+	if (g_strcmp0(expected, got) != 0)
+		g_error("given %s, should %s:\nexpected:\n%s\ngot:\n%s", given,
+			should, expected != NULL ? expected : "(null)",
+			got != NULL ? got : "(null)");
+}
+
+static JsonObject *
+row_named(
+	JsonObject  *reply,
+	const gchar *member,
+	const gchar *key
+){
+	JsonArray *rows = json_object_get_array_member(reply, member);
+	guint i;
+
+	for (i = 0; rows != NULL && i < json_array_get_length(rows); i++) {
+		JsonObject *row = json_array_get_object_element(rows, i);
+
+		if (g_strcmp0(json_object_get_string_member(row, "key"), key) == 0)
+			return row;
+	}
+
+	return NULL;
+}
+
+static gint64
+sum_of(
+	JsonObject  *reply,
+	const gchar *member,
+	const gchar *name
+){
+	JsonArray *rows = json_object_get_array_member(reply, member);
+	gint64 sum = 0;
+	guint i;
+
+	for (i = 0; rows != NULL && i < json_array_get_length(rows); i++)
+		sum += int_of(json_array_get_object_element(rows, i), name);
+
+	return sum;
+}
+
+static const gchar *const FIX_CHECKED[] = { "fix", "verification", NULL };
+static const gchar *const FEATURE[] = { "feature", NULL };
+static const gchar *const REVIEW[] = { "review", NULL };
+static const gchar *const ROUTINE[] = { "routine", NULL };
+static const gchar *const CHAT[] = { "chat", NULL };
+
+static ClawtUsageLedger *
+tag_fixture(void)
+{
+	ClawtUsageLedger *ledger = clawt_usage_ledger_new("tag");
+
+	clawt_usage_ledger_add_tag_rule(ledger, "trigger:forge-pr-*", REVIEW);
+	clawt_usage_ledger_add_tag_rule(ledger, "routine:*", ROUTINE);
+	clawt_usage_ledger_add_tag_rule(ledger, "operator", CHAT);
+
+	clawt_usage_ledger_add_turn(ledger, "worker", 1, "opus", "agent:chief",
+				    FIX_CHECKED, 12000, 3400, 1234567);
+	clawt_usage_ledger_add_turn(ledger, "checker", 1, "sonnet",
+				    "agent:worker", FIX_CHECKED, 8000, 900, 333333);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "opus", "operator",
+				    FEATURE, 30000, 5000, 2500001);
+	clawt_usage_ledger_add_turn(ledger, "reviewer", 1, "sonnet",
+				    "trigger:forge-pr-opened", NULL, 5000, 700,
+				    410009);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "haiku",
+				    "routine:morning", NULL, 2000, 300, 99999);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "sonnet",
+				    "channel:matrix", NULL, 1500, 200, 77777);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "local", NULL, NULL,
+				    100, 10, -1);
+
+	return ledger;
+}
+
+static const gchar TAG_TABLE[] =
+	"TAG                             TURNS  UNPRICED           IN          OUT         COST\n"
+	"feature                             1         0        30000         5000        $2.50\n"
+	"fix                                 2         0        20000         4300        $1.57\n"
+	"verification                        2         0        20000         4300        $1.57\n"
+	"review                              1         0         5000          700        $0.41\n"
+	"routine                             1         0         2000          300        $0.10\n"
+	"(a turn counts under every tag it has, so these rows overlap and do not add up to the total)\n"
+	"\n"
+	"TAGS                            TURNS  UNPRICED           IN          OUT         COST\n"
+	"feature                             1         0        30000         5000        $2.50\n"
+	"fix+verification                    2         0        20000         4300        $1.57\n"
+	"review                              1         0         5000          700        $0.41\n"
+	"routine                             1         0         2000          300        $0.10\n"
+	"\n"
+	"untagged                            2         1         1600          210        $0.08\n"
+	"total                               7         1        58600        10510        $4.66\n"
+	"\n"
+	"1 turn has no recorded price and is not in the total -- unknown, not free.\n";
+
+static void
+test_tag_turn_counts_in_each_tag_and_once_in_its_region(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = tag_fixture();
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	JsonObject *reply = json_node_get_object(node);
+	const gchar *given = "two turns of a task tagged fix and verification";
+
+	expect_int(given, "count both turns in the fix row", 2,
+		   int_of(row_named(reply, "tags", "fix"), "turns"));
+	expect_int(given, "count both turns in the verification row", 2,
+		   int_of(row_named(reply, "tags", "verification"), "turns"));
+	expect_int(given, "put their cost in the fix row", 1567900,
+		   int_of(row_named(reply, "tags", "fix"), "cost_micros"));
+	expect_int(given, "put their cost in the verification row", 1567900,
+		   int_of(row_named(reply, "tags", "verification"), "cost_micros"));
+	expect_int(given, "count them once, in the fix+verification region", 2,
+		   int_of(row_named(reply, "groups", "fix+verification"), "turns"));
+	expect_int(given, "make no fix-only region", 0,
+		   row_named(reply, "groups", "fix") != NULL);
+	expect_int(given, "make the tag rows overlap by their cost",
+		   int_of(json_object_get_object_member(reply, "total"),
+			  "cost_micros") - 77777 + 1567900,
+		   sum_of(reply, "tags", "cost_micros"));
+}
+
+static void
+test_tag_regions_add_up_to_the_total(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = tag_fixture();
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	JsonObject *reply = json_node_get_object(node);
+	JsonObject *total = json_object_get_object_member(reply, "total");
+	g_autofree gchar *sum_label = NULL;
+	g_autofree gchar *total_label = NULL;
+	const gchar *given = "the fixture's seven turns, grouped by tag";
+
+	expect_int(given, "sum its regions to the total cost to the micro",
+		   int_of(total, "cost_micros"),
+		   sum_of(reply, "groups", "cost_micros"));
+	expect_int(given, "sum its regions to the total turns",
+		   int_of(total, "turns"), sum_of(reply, "groups", "turns"));
+	expect_int(given, "sum its regions to the total unpriced turns",
+		   int_of(total, "unpriced_turns"),
+		   sum_of(reply, "groups", "unpriced_turns"));
+
+	sum_label = clawt_usage_format_cost(sum_of(reply, "groups", "cost_micros"));
+	total_label = clawt_usage_ledger_cost_label(total);
+	expect_str(given, "show the regions' sum as the total, to the cent",
+		   total_label, sum_label);
+	expect_str(given, "cost $4.66 in all", "$4.66", total_label);
+}
+
+static void
+test_tag_rule_tags_a_trigger_turn(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = tag_fixture();
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	JsonObject *reply = json_node_get_object(node);
+	const gchar *given = "a trigger:forge-pr-opened turn with no task tags";
+
+	expect_int(given, "be counted under review by trigger:forge-pr-*", 410009,
+		   int_of(row_named(reply, "groups", "review"), "cost_micros"));
+
+	given = "an operator turn whose task is tagged feature";
+	expect_int(given, "keep its task's tag over the operator rule", 2500001,
+		   int_of(row_named(reply, "groups", "feature"), "cost_micros"));
+	expect_int(given, "leave the chat rule with nothing", 0,
+		   row_named(reply, "groups", "chat") != NULL);
+}
+
+static void
+test_tag_untagged_is_shown_and_last(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = tag_fixture();
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	JsonObject *reply = json_node_get_object(node);
+	JsonArray *groups = json_object_get_array_member(reply, "groups");
+	const gchar *given = "a channel turn and a turn with no origin, no task "
+			     "and no rule";
+
+	expect_int(given, "count both as untagged", 2,
+		   int_of(row_named(reply, "groups", CLAWT_USAGE_UNTAGGED),
+			  "turns"));
+	expect_int(given, "keep the unpriced one in sight", 1,
+		   int_of(row_named(reply, "groups", CLAWT_USAGE_UNTAGGED),
+			  "unpriced_turns"));
+	expect_str(given, "put untagged last", CLAWT_USAGE_UNTAGGED,
+		   json_object_get_string_member(
+			   json_array_get_object_element(
+				   groups, json_array_get_length(groups) - 1),
+			   "key"));
+	expect_int(given, "keep untagged out of the tag rows", 0,
+		   row_named(reply, "tags", CLAWT_USAGE_UNTAGGED) != NULL);
+
+	{
+		g_autoptr(ClawtUsageLedger) tagged = clawt_usage_ledger_new("tag");
+		g_autoptr(JsonNode) tagged_node = NULL;
+
+		clawt_usage_ledger_add_turn(tagged, "a", 1, "m", "operator",
+					    FEATURE, 1, 1, 500);
+		tagged_node = clawt_usage_ledger_to_json(tagged);
+		given = "a ledger whose every turn is tagged";
+		expect_int(given, "still show untagged, at zero", 0,
+			   int_of(row_named(json_node_get_object(tagged_node),
+					    "groups", CLAWT_USAGE_UNTAGGED),
+				  "turns"));
+	}
+}
+
+static void
+test_tag_table_and_csv(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = tag_fixture();
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	JsonObject *reply = json_node_get_object(node);
+	g_autofree gchar *table = clawt_usage_ledger_table(reply);
+	g_autofree gchar *csv = clawt_usage_ledger_csv(reply);
+	const gchar *given = "the fixture, as `clawtilla cost --by tag` prints it";
+
+	expect_str(given, "print tags, then regions, then untagged, then the "
+		   "total", TAG_TABLE, table);
+
+	given = "the fixture, as `clawtilla cost --by tag --csv` prints it";
+	expect_str(given, "print one line per region, which add up",
+		   "tag,turns,unpriced_turns,input_tokens,output_tokens,cost_usd\r\n"
+		   "feature,1,0,30000,5000,2.500001\r\n"
+		   "fix+verification,2,0,20000,4300,1.567900\r\n"
+		   "review,1,0,5000,700,0.410009\r\n"
+		   "routine,1,0,2000,300,0.099999\r\n"
+		   "untagged,2,1,1600,210,0.077777\r\n",
+		   csv);
+}
+
+static void
+test_tag_set_spelling(void)
+{
+	static const gchar *const messy[] = { " verification", "fix", "", "fix",
+					      NULL };
+	g_auto(GStrv) set = clawt_usage_tag_set_new(messy);
+	g_auto(GStrv) parsed = clawt_usage_tag_set_parse("verification, fix,,fix");
+	g_autofree gchar *label = clawt_usage_tag_set_label(
+		(const gchar *const *)set);
+	g_autofree gchar *none = clawt_usage_tag_set_label(NULL);
+	g_auto(GStrv) empty = clawt_usage_tag_set_parse(" , ");
+	const gchar *given = "\" verification\", \"fix\", \"\", \"fix\"";
+
+	expect_str(given, "sort, trim and drop repeats and blanks",
+		   "fix+verification", label);
+	expect_int(given, "parse from a comma list to the same set", TRUE,
+		   g_strv_equal((const gchar *const *)set,
+				(const gchar *const *)parsed));
+	expect_str("no tags", "be labelled untagged", CLAWT_USAGE_UNTAGGED, none);
+	expect_int("only blanks", "be no set at all", TRUE, empty == NULL);
+}
+
+static void
+test_tag_written_with_the_turn(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autoptr(ClawtUsageLedger) ledger = clawt_usage_ledger_new("tag");
+	g_autoptr(ClawtUsageOrigin) origin = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonObject *reply;
+	gint64 row;
+	const gchar *given = "a turn recorded with the tags fix and verification";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "worker");
+	path = clawt_usage_ledger_path(state_dir);
+
+	row = add_row(state_dir, "dm:chief:worker", "clawtilla", "opus",
+		      10, 100, 20000, 5000);
+	origin = clawt_usage_origin_new(CLAWT_USAGE_ORIGIN_AGENT, "chief");
+	origin->tags = clawt_usage_tag_set_new(FIX_CHECKED);
+	g_assert_true(clawt_usage_ledger_record(path, row, 5000, NULL, origin,
+						&error));
+	g_assert_no_error(error);
+	add_row(state_dir, "nowhere", "clawtilla", "opus", 1, 1, 5, 5001);
+
+	g_assert_true(clawt_usage_ledger_add_agent(ledger, "worker", state_dir, 0,
+						   &error));
+	g_assert_no_error(error);
+	node = clawt_usage_ledger_to_json(ledger);
+	reply = json_node_get_object(node);
+
+	expect_int(given, "read back into its region", 20000,
+		   int_of(row_named(reply, "groups", "fix+verification"),
+			  "cost_micros"));
+	expect_int("a turn with no ledger row", "be untagged", 5,
+		   int_of(row_named(reply, "groups", CLAWT_USAGE_UNTAGGED),
+			  "cost_micros"));
+
+	scratch_teardown(&scratch);
+}
+
 /* ── The origin rule ─────────────────────────────────────────────── */
 
 /*
@@ -265,9 +578,11 @@ test_group_enumeration(void)
 {
 	guint i;
 
-	g_assert_cmpuint(clawt_usage_group_count(), ==, 4);
+	g_assert_cmpuint(clawt_usage_group_count(), ==, 5);
 	g_assert_cmpstr(clawt_usage_group_nth(0), ==, "agent");
 	g_assert_cmpstr(clawt_usage_group_label(0), ==, "Agent");
+	g_assert_cmpstr(clawt_usage_group_nth(4), ==, "tag");
+	g_assert_cmpstr(clawt_usage_group_label(4), ==, "Tag");
 
 	for (i = 0; i < clawt_usage_group_count(); i++)
 		g_assert_cmpint(clawt_usage_group_index(clawt_usage_group_nth(i)), ==,
@@ -302,16 +617,16 @@ test_grouping_and_unpriced_handling(void)
 		guint i;
 
 		clawt_usage_ledger_add_turn(ledger, "chief", one, "sonnet",
-					    "operator", 10, 100, 20000);
+					    "operator", NULL, 10, 100, 20000);
 		clawt_usage_ledger_add_turn(ledger, "chief", one, "sonnet",
-					    "routine:morning", 10, 100, 30000);
+					    "routine:morning", NULL, 10, 100, 30000);
 		clawt_usage_ledger_add_turn(ledger, "worker", two, "opus",
-					    "routine:morning", 10, 100, 500000);
+					    "routine:morning", NULL, 10, 100, 500000);
 		/* two with no price: -1, and libreclaw's 0-with-tokens */
 		clawt_usage_ledger_add_turn(ledger, "worker", two, "local",
-					    NULL, 10, 100, -1);
+					    NULL, NULL, 10, 100, -1);
 		clawt_usage_ledger_add_turn(ledger, "worker", two, "local",
-					    NULL, 10, 100, 0);
+					    NULL, NULL, 10, 100, 0);
 
 		node = clawt_usage_ledger_to_json(ledger);
 		reply = json_node_get_object(node);
@@ -342,10 +657,10 @@ test_grouping_and_unpriced_handling(void)
 		JsonArray *groups;
 		g_autofree gchar *cost = NULL;
 
-		clawt_usage_ledger_add_turn(ledger, "a", one, "sonnet", NULL, 1, 1, 100);
-		clawt_usage_ledger_add_turn(ledger, "a", one, "opus", NULL, 1, 1, 900);
-		clawt_usage_ledger_add_turn(ledger, "a", one, "local", NULL, 1, 1, -1);
-		clawt_usage_ledger_add_turn(ledger, "a", one, NULL, NULL, 1, 1, 5);
+		clawt_usage_ledger_add_turn(ledger, "a", one, "sonnet", NULL, NULL, 1, 1, 100);
+		clawt_usage_ledger_add_turn(ledger, "a", one, "opus", NULL, NULL, 1, 1, 900);
+		clawt_usage_ledger_add_turn(ledger, "a", one, "local", NULL, NULL, 1, 1, -1);
+		clawt_usage_ledger_add_turn(ledger, "a", one, NULL, NULL, NULL, 1, 1, 5);
 
 		node = clawt_usage_ledger_to_json(ledger);
 		reply = json_node_get_object(node);
@@ -370,11 +685,11 @@ test_grouping_and_unpriced_handling(void)
 		g_autoptr(JsonNode) node = NULL;
 		JsonObject *reply;
 
-		clawt_usage_ledger_add_turn(ledger, "a", one, "m", "routine:morning",
+		clawt_usage_ledger_add_turn(ledger, "a", one, "m", "routine:morning", NULL,
 					    1, 1, 100);
-		clawt_usage_ledger_add_turn(ledger, "b", one, "m", "routine:morning",
+		clawt_usage_ledger_add_turn(ledger, "b", one, "m", "routine:morning", NULL,
 					    1, 1, 200);
-		clawt_usage_ledger_add_turn(ledger, "a", one, "m", NULL, 1, 1, 50);
+		clawt_usage_ledger_add_turn(ledger, "a", one, "m", NULL, NULL, 1, 1, 50);
 
 		node = clawt_usage_ledger_to_json(ledger);
 		reply = json_node_get_object(node);
@@ -392,8 +707,8 @@ test_grouping_and_unpriced_handling(void)
 		g_autoptr(JsonNode) node = NULL;
 		JsonArray *groups;
 
-		clawt_usage_ledger_add_turn(ledger, "a", two, "m", NULL, 1, 1, 900);
-		clawt_usage_ledger_add_turn(ledger, "a", one, "m", NULL, 1, 1, 100);
+		clawt_usage_ledger_add_turn(ledger, "a", two, "m", NULL, NULL, 1, 1, 900);
+		clawt_usage_ledger_add_turn(ledger, "a", one, "m", NULL, NULL, 1, 1, 100);
 
 		node = clawt_usage_ledger_to_json(ledger);
 		groups = json_object_get_array_member(json_node_get_object(node),
@@ -426,8 +741,8 @@ test_row_wording(void)
 	g_autofree gchar *cost = NULL;
 	JsonObject *reply;
 
-	clawt_usage_ledger_add_turn(ledger, "chief", 1, "m", NULL, 1, 4210, 20000);
-	clawt_usage_ledger_add_turn(ledger, "chief", 1, "m", NULL, 1, 0, -1);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "m", NULL, NULL, 1, 4210, 20000);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "m", NULL, NULL, 1, 0, -1);
 
 	node = clawt_usage_ledger_to_json(ledger);
 	reply = json_node_get_object(node);
@@ -450,7 +765,7 @@ test_row_wording(void)
 		g_autoptr(ClawtUsageLedger) priced = clawt_usage_ledger_new("agent");
 		g_autoptr(JsonNode) priced_node = NULL;
 
-		clawt_usage_ledger_add_turn(priced, "chief", 1, "m", NULL, 1, 1, 5);
+		clawt_usage_ledger_add_turn(priced, "chief", 1, "m", NULL, NULL, 1, 1, 5);
 		priced_node = clawt_usage_ledger_to_json(priced);
 		g_assert_null(clawt_usage_ledger_unpriced_line(
 				      json_node_get_object(priced_node)));
@@ -553,6 +868,7 @@ test_ledger_migrates_additively(void)
 	origin->task_id = g_strdup("t-1");
 	origin->provider = g_strdup("claude-code");
 	origin->model = g_strdup("opus");
+	origin->tags = g_strsplit("fix,verification", ",", -1);
 	g_assert_true(clawt_usage_ledger_record(path, 1, 10, "room", origin, &error));
 	g_assert_no_error(error);
 
@@ -566,10 +882,10 @@ test_ledger_migrates_additively(void)
 	while (sqlite3_step(stmt) == SQLITE_ROW)
 		columns++;
 	sqlite3_finalize(stmt);
-	g_assert_cmpint(columns, ==, 9);
+	g_assert_cmpint(columns, ==, 10);
 
 	g_assert_cmpint(sqlite3_prepare_v2(db,
-					   "SELECT count(*), provider, task_id"
+					   "SELECT count(*), provider, task_id, tags"
 					   " FROM turn_origin", -1, &stmt, NULL),
 			==, SQLITE_OK);
 	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
@@ -577,6 +893,8 @@ test_ledger_migrates_additively(void)
 	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 1), ==,
 			"claude-code");
 	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 2), ==, "t-1");
+	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 3), ==,
+			"fix,verification");
 	sqlite3_finalize(stmt);
 	sqlite3_close(db);
 
@@ -769,8 +1087,8 @@ test_csv_document(void)
 	g_autoptr(GDateTime) when = g_date_time_new_local(2026, 11, 14, 12, 0, 0);
 	JsonObject *reply;
 
-	clawt_usage_ledger_add_turn(ledger, "a", 1, "=evil()", NULL, 3, 4, 1230000);
-	clawt_usage_ledger_add_turn(ledger, "a", 1, "local,model", NULL, 5, 6, -1);
+	clawt_usage_ledger_add_turn(ledger, "a", 1, "=evil()", NULL, NULL, 3, 4, 1230000);
+	clawt_usage_ledger_add_turn(ledger, "a", 1, "local,model", NULL, NULL, 5, 6, -1);
 
 	node = clawt_usage_ledger_to_json(ledger);
 	reply = json_node_get_object(node);
@@ -842,6 +1160,10 @@ daemon_setup(
 		"    agent: chief\n"
 		"    instructions: \"brief me\"\n"
 		"    schedule: manual\n"
+		"cost:\n"
+		"  tag_rules:\n"
+		"    - origin: \"trigger:forge-pr-*\"\n"
+		"      tags: [review]\n"
 		"defaults:\n  workspace_root: \"%s/agents\"\n",
 		fixture->dir, fixture->dir, fixture->dir, fixture->dir, fixture->dir);
 	g_file_set_contents(fixture->config_path, yaml, -1, &error);
@@ -1149,6 +1471,130 @@ test_daemon_answers_usage_ledger(void)
 	daemon_teardown(&fixture);
 }
 
+static void
+test_daemon_tags_tasks_and_their_turns(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *worker_dir = NULL;
+	g_autofree gchar *ledger_path = NULL;
+	g_autoptr(JsonNode) created = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) shown = NULL;
+	g_autoptr(JsonNode) by_tag = NULL;
+	g_autoptr(ClawtUsageOrigin) origin = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *parent_id = NULL;
+	g_autofree gchar *child_tags = NULL;
+	g_autofree gchar *turn_tags = NULL;
+	ClawtAgent *worker;
+	ClawtTask *parent;
+	ClawtTask *child;
+	JsonObject *reply;
+	gint64 row;
+	const gchar *given;
+
+	daemon_setup(&fixture);
+	worker = clawt_agent_manager_get(fixture.daemon->agents, "worker");
+	worker_dir = clawt_config_agent_state_dir(fixture.daemon->config, "worker");
+	{
+		g_autofree gchar *sessions = g_build_filename(worker_dir, "sessions",
+							      NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	}
+	ledger_path = clawt_usage_ledger_path(worker_dir);
+
+	given = "task.create with the tags verification and fix";
+	created = daemon_request(&fixture, "task.create",
+				 "{\"prompt\":\"fix the drain\","
+				 "\"tags\":[\"verification\",\"fix\"]}");
+	expect_int(given, "make the task", FALSE,
+		   clawt_ipc_frame_is_error(created));
+	parent_id = g_strdup(json_object_get_string_member(
+		json_object_get_object_member(
+			clawt_ipc_frame_get_payload(created), "task"), "id"));
+	parent = clawt_task_manager_get(fixture.daemon->tasks, parent_id);
+	{
+		g_autofree gchar *tags = g_strjoinv(",",
+			(gchar **)clawt_task_get_tags(parent));
+
+		expect_str(given, "hold both, sorted", "fix,verification", tags);
+	}
+
+	given = "task.create with the tag fixes, which cost.tags has not";
+	refused = daemon_request(&fixture, "task.create",
+				 "{\"prompt\":\"x\",\"tags\":[\"fixes\"]}");
+	expect_int(given, "refuse it", TRUE, clawt_ipc_frame_is_error(refused));
+	{
+		g_autoptr(GError) why = clawt_ipc_frame_to_error(refused);
+
+		expect_str(given, "name the tag and list the known ones",
+			   "unknown tag 'fixes'; cost.tags has: feature, fix, "
+			   "verification, review, ops, research, chat, routine",
+			   why != NULL ? why->message : NULL);
+	}
+
+	given = "task.show on the tagged task";
+	{
+		g_autofree gchar *payload = g_strdup_printf("{\"task\":\"%s\"}",
+							    parent_id);
+		JsonArray *tags;
+
+		shown = daemon_request(&fixture, "task.show", payload);
+		tags = json_object_get_array_member(
+			json_object_get_object_member(
+				clawt_ipc_frame_get_payload(shown), "task"), "tags");
+		expect_int(given, "carry its two tags", 2,
+			   tags != NULL ? json_array_get_length(tags) : 0);
+	}
+
+	given = "a child task of the tagged task, made with no tags";
+	child = clawt_task_manager_create(fixture.daemon->tasks, "chief", "worker",
+					  "check the fix", parent_id, &error);
+	g_assert_no_error(error);
+	child_tags = g_strjoinv(",", (gchar **)clawt_task_get_tags(child));
+	expect_str(given, "take its parent's", "fix,verification", child_tags);
+
+	given = "the worker's turn on the child task";
+	clawt_agent_deliver_turn(worker, "dm:chief:worker", 1, TRUE, "chief",
+				 clawt_task_get_id(child));
+	clawt_agent_note_typing(worker, "dm:chief:worker", TRUE);
+	origin = clawt_daemon_usage_origin(fixture.daemon, "worker",
+					   "dm:chief:worker", "clawtilla");
+	turn_tags = g_strjoinv(",", origin->tags);
+	expect_str(given, "carry the task's tags", "fix,verification", turn_tags);
+
+	row = add_row(worker_dir, "dm:chief:worker", "clawtilla", "opus",
+		      10, 100, 1234567, 100);
+	g_assert_true(clawt_usage_ledger_record(ledger_path, row, 100, NULL,
+						origin, &error));
+	g_assert_no_error(error);
+	row = add_row(worker_dir, "trigger:forge-pr-opened", "clawtilla", "opus",
+		      10, 100, 410009, 101);
+	tag_row(worker_dir, row, 101, CLAWT_USAGE_ORIGIN_TRIGGER,
+		"forge-pr-opened");
+	add_row(worker_dir, "nowhere", "clawtilla", "opus", 1, 1, 77777, 102);
+
+	given = "usage.ledger by tag over those three turns";
+	by_tag = daemon_request(&fixture, "usage.ledger", "{\"by\":\"tag\"}");
+	expect_int(given, "answer", FALSE, clawt_ipc_frame_is_error(by_tag));
+	reply = clawt_ipc_frame_get_payload(by_tag);
+	expect_int(given, "count the tagged turn in its region", 1234567,
+		   int_of(row_named(reply, "groups", "fix+verification"),
+			  "cost_micros"));
+	expect_int(given, "tag the trigger turn review by cost.tag_rules", 410009,
+		   int_of(row_named(reply, "groups", "review"), "cost_micros"));
+	expect_int(given, "count the other as untagged", 77777,
+		   int_of(row_named(reply, "groups", CLAWT_USAGE_UNTAGGED),
+			  "cost_micros"));
+	expect_int(given, "add its regions up to the total",
+		   int_of(json_object_get_object_member(reply, "total"),
+			  "cost_micros"),
+		   sum_of(reply, "groups", "cost_micros"));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -1178,6 +1624,20 @@ main(
 			test_daemon_tags_each_origin_from_turn_state);
 	g_test_add_func("/usage-ledger/daemon/keeps-a-run-across-a-restart",
 			test_daemon_keeps_a_run_across_a_restart);
+	g_test_add_func("/usage-ledger/tag/overlap",
+			test_tag_turn_counts_in_each_tag_and_once_in_its_region);
+	g_test_add_func("/usage-ledger/tag/regions-sum",
+			test_tag_regions_add_up_to_the_total);
+	g_test_add_func("/usage-ledger/tag/origin-rule",
+			test_tag_rule_tags_a_trigger_turn);
+	g_test_add_func("/usage-ledger/tag/untagged",
+			test_tag_untagged_is_shown_and_last);
+	g_test_add_func("/usage-ledger/tag/table-and-csv", test_tag_table_and_csv);
+	g_test_add_func("/usage-ledger/tag/spelling", test_tag_set_spelling);
+	g_test_add_func("/usage-ledger/tag/written-with-the-turn",
+			test_tag_written_with_the_turn);
+	g_test_add_func("/usage-ledger/daemon/tags-tasks-and-turns",
+			test_daemon_tags_tasks_and_their_turns);
 	g_test_add_func("/usage-ledger/daemon-ledger",
 			test_daemon_answers_usage_ledger);
 
