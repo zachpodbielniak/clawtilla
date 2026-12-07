@@ -2051,6 +2051,15 @@ on_task_why(HtmxRequest *request, GHashTable *params, gpointer user_data)
             clawt_web_add(card, clawt_web_notice(
                 clawt_web_member(answer, "said", NULL), "info"));
 
+        if (json_object_has_member(answer, "cost_micros")) {
+            g_autofree gchar *money = clawt_usage_format_cost(
+                json_object_get_int_member(answer, "cost_micros"));
+            g_autofree gchar *cost_line = g_strdup_printf(
+                "This turn cost %s.", money);
+
+            clawt_web_add(card, clawt_web_text(cost_line, "why-cost"));
+        }
+
         for (j = 0; hops != NULL && j < json_array_get_length(hops); j++) {
             JsonObject *hop = json_array_get_object_element(hops, j);
             g_autoptr(HtmxDiv) row = htmx_div_new();

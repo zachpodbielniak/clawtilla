@@ -869,6 +869,7 @@ test_ledger_migrates_additively(void)
 	origin->provider = g_strdup("claude-code");
 	origin->model = g_strdup("opus");
 	origin->tags = g_strsplit("fix,verification", ",", -1);
+	origin->turn = g_strdup("turn-migrate");
 	g_assert_true(clawt_usage_ledger_record(path, 1, 10, "room", origin, &error));
 	g_assert_no_error(error);
 
@@ -882,10 +883,10 @@ test_ledger_migrates_additively(void)
 	while (sqlite3_step(stmt) == SQLITE_ROW)
 		columns++;
 	sqlite3_finalize(stmt);
-	g_assert_cmpint(columns, ==, 10);
+	g_assert_cmpint(columns, ==, 11);
 
 	g_assert_cmpint(sqlite3_prepare_v2(db,
-					   "SELECT count(*), provider, task_id, tags"
+					   "SELECT count(*), provider, task_id, tags, turn_id"
 					   " FROM turn_origin", -1, &stmt, NULL),
 			==, SQLITE_OK);
 	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
@@ -895,6 +896,8 @@ test_ledger_migrates_additively(void)
 	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 2), ==, "t-1");
 	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 3), ==,
 			"fix,verification");
+	g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 4), ==,
+			"turn-migrate");
 	sqlite3_finalize(stmt);
 	sqlite3_close(db);
 
@@ -1595,6 +1598,252 @@ test_daemon_tags_tasks_and_their_turns(void)
 	daemon_teardown(&fixture);
 }
 
+static void
+record_full(
+	const gchar         *state_dir,
+	gint64               usage_id,
+	gint64               recorded_at,
+	const gchar         *room,
+	ClawtUsageOriginKind kind,
+	const gchar         *origin_id,
+	const gchar         *task_id,
+	const gchar         *turn_id,
+	const gchar *const  *tags
+){
+	g_autofree gchar *path = clawt_usage_ledger_path(state_dir);
+	g_autoptr(ClawtUsageOrigin) origin = clawt_usage_origin_new(kind,
+								    origin_id);
+	g_autoptr(GError) error = NULL;
+
+	origin->task_id = g_strdup(task_id);
+	origin->turn = g_strdup(turn_id);
+	origin->tags = g_strdupv((gchar **)tags);
+	g_assert_true(clawt_usage_ledger_record(path, usage_id, recorded_at, room,
+						origin, &error));
+	g_assert_no_error(error);
+}
+
+static void
+write_steps(
+	const gchar *path,
+	const gchar *rows_sql
+){
+	sqlite3 *db = NULL;
+
+	g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(db,
+				     "CREATE TABLE steps ("
+				     " id INTEGER PRIMARY KEY,"
+				     " turn TEXT, task TEXT, path TEXT)",
+				     NULL, NULL, NULL), ==, SQLITE_OK);
+	if (rows_sql != NULL)
+		g_assert_cmpint(sqlite3_exec(db, rows_sql, NULL, NULL, NULL), ==,
+				SQLITE_OK);
+	sqlite3_close(db);
+}
+
+static void
+test_work_phrases_and_parent(void)
+{
+	ClawtUsageWork work = { 0 };
+	g_auto(GStrv) tags = NULL;
+	g_autofree gchar *label = NULL;
+	const gchar *given = "a task titled feat: lights";
+
+	work.has_task = TRUE;
+	work.title = "feat: lights";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "tag it feature", "feature", label);
+
+	given = "a title that says fix and verify";
+	g_clear_pointer(&tags, g_strfreev);
+	g_clear_pointer(&label, g_free);
+	work.title = "fix the regression and verify coverage";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "be one region", "fix+verification", label);
+
+	given = "a trigger turn with no task";
+	g_clear_pointer(&tags, g_strfreev);
+	g_clear_pointer(&label, g_free);
+	work.has_task = FALSE;
+	work.title = NULL;
+	work.origin_label = "trigger:forge-pr-opened";
+	work.room = "dm:chief:user";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "be review and not chat", "review", label);
+
+	given = "an operator turn with no task";
+	g_clear_pointer(&tags, g_strfreev);
+	g_clear_pointer(&label, g_free);
+	work.origin_label = "operator";
+	work.room = "dm:chief:user";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "be chat", "chat", label);
+
+	given = "a child whose parent title says transplant";
+	g_clear_pointer(&tags, g_strfreev);
+	g_clear_pointer(&label, g_free);
+	work.has_task = TRUE;
+	work.title = "note the numbers";
+	work.origin_label = NULL;
+	work.room = NULL;
+	work.parent_title = "transplant the ledger";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "inherit feature", "feature", label);
+}
+
+static void
+test_provenance_join_and_chart(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *provenance = NULL;
+	g_autofree gchar *missing = NULL;
+	g_autoptr(ClawtUsageLedger) ledger = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *chart = NULL;
+	JsonObject *reply;
+	gint64 row;
+	gint64 cost = 0;
+	gint64 turns = 0;
+	gboolean found = FALSE;
+	const gchar *fix_only[] = { "fix", NULL };
+	const gchar *given = "one provenance task titled feat: ship";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	provenance = g_build_filename(scratch.dir, "provenance.db", NULL);
+	write_steps(provenance,
+		    "INSERT INTO steps (turn, task, path) VALUES "
+		    "('turn-one', 'task-a', 'src/a.c'),"
+		    "('turn-one', 'task-a', 'src/a.c'),"
+		    "('turn-two', 'task-a', 'src/b.c'),"
+		    "('turn-two', 'task-b', 'src/c.c');");
+
+	row = add_row(state_dir, "dm:chief:user", "clawtilla", "opus",
+		      10, 10, 1000000, 10);
+	record_full(state_dir, row, 10, "dm:chief:user", CLAWT_USAGE_ORIGIN_AGENT,
+		    "chief", NULL, "turn-one", NULL);
+	row = add_row(state_dir, "dm:chief:user", "clawtilla", "opus",
+		      10, 10, 500000, 11);
+	record_full(state_dir, row, 11, "dm:chief:user", CLAWT_USAGE_ORIGIN_OPERATOR,
+		    NULL, NULL, "turn-two", NULL);
+	row = add_row(state_dir, "dm:chief:user", "clawtilla", "opus",
+		      10, 10, 250000, 12);
+	record_full(state_dir, row, 12, "dm:chief:user", CLAWT_USAGE_ORIGIN_AGENT,
+		    "chief", "task-stored", NULL, fix_only);
+
+	ledger = clawt_usage_ledger_new("tag");
+	clawt_usage_ledger_set_work_rules(ledger, TRUE);
+	clawt_usage_ledger_set_provenance(ledger, provenance);
+	clawt_usage_ledger_note_task(ledger, "task-a", "feat: ship", NULL, NULL,
+				     NULL, NULL, NULL);
+	clawt_usage_ledger_note_task(ledger, "task-stored", "feat: ignored", NULL,
+				     NULL, NULL, NULL, NULL);
+	g_assert_true(clawt_usage_ledger_add_agent(ledger, "chief", state_dir, 0,
+						   &error));
+	g_assert_no_error(error);
+
+	node = clawt_usage_ledger_to_json(ledger);
+	reply = json_node_get_object(node);
+	expect_int(given, "count the one task under feature", 1000000,
+		   int_of(row_named(reply, "groups", "feature"), "cost_micros"));
+	expect_int(given, "leave two tasks on one turn untagged", 500000,
+		   int_of(row_named(reply, "groups", CLAWT_USAGE_UNTAGGED),
+			  "cost_micros"));
+	expect_int(given, "keep the stored fix tag", 250000,
+		   int_of(row_named(reply, "groups", "fix"), "cost_micros"));
+
+	chart = clawt_usage_ledger_chart(reply);
+	expect_int(given, "name feature on the chart", TRUE,
+		   strstr(chart, "feature") != NULL);
+	expect_int(given, "name untagged on the chart", TRUE,
+		   strstr(chart, "untagged") != NULL);
+	expect_int(given, "show the overlap dollars", TRUE,
+		   strstr(chart, "$1.00") != NULL && strstr(chart, "$0.50") != NULL);
+
+	{
+		g_autoptr(ClawtUsageLedger) again = clawt_usage_ledger_new("tag");
+
+		missing = g_build_filename(scratch.dir, "no-such-provenance.db",
+					   NULL);
+		clawt_usage_ledger_set_provenance(again, missing);
+		g_assert_true(clawt_usage_ledger_add_agent(again, "chief",
+							   state_dir, 0, &error));
+		g_assert_no_error(error);
+	}
+
+	{
+		g_autofree gchar *ledger_path = clawt_usage_ledger_path(state_dir);
+		g_autofree gchar *db_path = clawt_usage_database_path(state_dir);
+		g_auto(GStrv) paths = NULL;
+
+		g_assert_true(clawt_usage_turn_cost(ledger_path, db_path,
+						    "turn-one", &cost, &found,
+						    &error));
+		g_assert_no_error(error);
+		expect_int(given, "sum only that turn", 1000000, cost);
+		expect_int(given, "find the turn", TRUE, found);
+
+		g_assert_true(clawt_usage_task_totals(ledger_path, db_path,
+						      "task-stored", &cost, &turns,
+						      &error));
+		g_assert_no_error(error);
+		expect_int(given, "sum the stored task", 250000, cost);
+		expect_int(given, "count its priced turn", 1, turns);
+
+		paths = clawt_usage_provenance_paths(provenance, "task-a", &error);
+		g_assert_no_error(error);
+		expect_str(given, "list the file that task wrote", "src/a.c",
+			   paths[0]);
+		expect_str(given, "list the second file once", "src/b.c", paths[1]);
+		g_assert_null(paths[2]);
+	}
+
+	scratch_teardown(&scratch);
+}
+
+static void
+test_task_tags_win_over_the_title(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autoptr(ClawtUsageLedger) ledger = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonObject *reply;
+	gint64 row;
+	const gchar *review[] = { "review", NULL };
+	const gchar *given = "a task stored as review whose title says feat";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	row = add_row(state_dir, "room", "clawtilla", "opus", 1, 1, 42, 10);
+	record_full(state_dir, row, 10, "room", CLAWT_USAGE_ORIGIN_TASK, "task-r",
+		    "task-r", NULL, NULL);
+
+	ledger = clawt_usage_ledger_new("tag");
+	clawt_usage_ledger_set_work_rules(ledger, TRUE);
+	clawt_usage_ledger_note_task(ledger, "task-r", "feat: lights", NULL, NULL,
+				     NULL, NULL, review);
+	g_assert_true(clawt_usage_ledger_add_agent(ledger, "chief", state_dir, 0,
+						   &error));
+	g_assert_no_error(error);
+	node = clawt_usage_ledger_to_json(ledger);
+	reply = json_node_get_object(node);
+	expect_int(given, "count it as review", 42,
+		   int_of(row_named(reply, "groups", "review"), "cost_micros"));
+	g_assert_null(row_named(reply, "groups", "feature"));
+
+	scratch_teardown(&scratch);
+}
+
 int
 main(
 	int   argc,
@@ -1640,6 +1889,11 @@ main(
 			test_daemon_tags_tasks_and_their_turns);
 	g_test_add_func("/usage-ledger/daemon-ledger",
 			test_daemon_answers_usage_ledger);
+	g_test_add_func("/usage-ledger/work-phrases", test_work_phrases_and_parent);
+	g_test_add_func("/usage-ledger/provenance-join",
+			test_provenance_join_and_chart);
+	g_test_add_func("/usage-ledger/task-tags-win",
+			test_task_tags_win_over_the_title);
 
 	return g_test_run();
 }

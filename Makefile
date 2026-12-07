@@ -456,6 +456,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/usage/clawt-usage.c \
 	$(SRCDIR)/usage/clawt-provider-usage.c \
 	$(SRCDIR)/usage/clawt-usage-ledger.c \
+	$(SRCDIR)/usage/clawt-usage-trace.c \
 	$(SRCDIR)/usage/clawt-task-sources.c \
 	$(SRCDIR)/browser/clawt-browser.c \
 	$(SRCDIR)/browser/clawt-secret-vault.c \

@@ -7228,6 +7228,8 @@ cmd_rehearsal(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+static void print_why_cost(JsonNode *answer);
+
 static gint
 cmd_why(int argc, char *argv[])
 {
@@ -7243,6 +7245,7 @@ cmd_why(int argc, char *argv[])
     const gchar *colon;
     gboolean json = FALSE;
     gboolean tree = FALSE;
+    gboolean cost = FALSE;
     guint64 first = 0;
     guint64 last = 0;
     gint i;
@@ -7252,10 +7255,12 @@ cmd_why(int argc, char *argv[])
             json = TRUE;
         } else if (g_strcmp0(argv[i], "--tree") == 0) {
             tree = TRUE;
+        } else if (g_strcmp0(argv[i], "--cost") == 0) {
+            cost = TRUE;
         } else if (g_strcmp0(argv[i], "-h") == 0 ||
                    g_strcmp0(argv[i], "--help") == 0) {
             g_print("Usage: clawtilla why <file>[:<line>[-<line>]] [--json] "
-                    "[--tree]\n"
+                    "[--tree] [--cost]\n"
                     "\n"
                     "Who wrote these lines, and why: git blame to the commit,\n"
                     "its Clawtilla-* trailers (or its clawtilla/<id> branch)\n"
@@ -7270,6 +7275,8 @@ cmd_why(int argc, char *argv[])
                     "  --json   the provenance.why reply, as data\n"
                     "  --tree   every task in the delegation chain, not only\n"
                     "           who asked directly and the root's request\n"
+                    "  --cost   what the turns that wrote these lines cost,\n"
+                    "           from the usage ledger\n"
                     "\n"
                     "Examples:\n"
                     "  clawtilla why src/foo.c:212\n"
@@ -7366,6 +7373,9 @@ cmd_why(int argc, char *argv[])
             g_print("%s", text);
         }
 
+        if (cost)
+            print_why_cost(alone);
+
         return EXIT_SUCCESS;
     }
 
@@ -7396,6 +7406,9 @@ cmd_why(int argc, char *argv[])
         text = clawt_provenance_render_text(json_node_get_object(reply), tree);
         g_print("%s", text);
     }
+
+    if (cost)
+        print_why_cost(reply);
 
     return EXIT_SUCCESS;
 }
@@ -7529,6 +7542,292 @@ cmd_limits(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+static void
+collect_trailer_turns(JsonNode *node, GHashTable *turns)
+{
+	if (node == NULL)
+		return;
+
+	if (JSON_NODE_HOLDS_ARRAY(node)) {
+		JsonArray *array = json_node_get_array(node);
+		guint i;
+
+		for (i = 0; i < json_array_get_length(array); i++)
+			collect_trailer_turns(json_array_get_element(array, i),
+					      turns);
+		return;
+	}
+
+	if (!JSON_NODE_HOLDS_OBJECT(node))
+		return;
+
+	{
+		JsonObject *object = json_node_get_object(node);
+		GList *names = json_object_get_members(object);
+		GList *link;
+
+		if (json_object_has_member(object, "trailers") &&
+		    JSON_NODE_HOLDS_OBJECT(json_object_get_member(object,
+								  "trailers"))) {
+			JsonObject *trailers = json_object_get_object_member(
+				object, "trailers");
+			JsonNode *turn_node = json_object_has_member(trailers,
+								     "turn")
+				? json_object_get_member(trailers, "turn") : NULL;
+			const gchar *turn = NULL;
+
+			if (turn_node != NULL && JSON_NODE_HOLDS_VALUE(turn_node) &&
+			    json_node_get_value_type(turn_node) == G_TYPE_STRING)
+				turn = json_node_get_string(turn_node);
+			if (turn != NULL && turn[0] != '\0' &&
+			    !g_hash_table_contains(turns, turn))
+				g_hash_table_insert(turns, g_strdup(turn),
+						    GINT_TO_POINTER(1));
+		}
+
+		for (link = names; link != NULL; link = link->next)
+			collect_trailer_turns(
+				json_object_get_member(object, link->data), turns);
+		g_list_free(names);
+	}
+}
+
+static void
+print_why_cost(JsonNode *answer)
+{
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GHashTable) turns = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, NULL);
+	g_autofree gchar *state_dir = NULL;
+	GPtrArray *agents;
+	GHashTableIter iter;
+	gpointer key;
+	gint64 total = 0;
+	guint named = 0;
+	guint priced = 0;
+
+	collect_trailer_turns(answer, turns);
+	named = g_hash_table_size(turns);
+	if (named == 0) {
+		g_print("Cost: these lines name no turn.\n");
+		return;
+	}
+
+	config = clawt_config_load(opt_config_path, &error);
+	if (config == NULL) {
+		g_printerr("clawtilla why: %s\n", error->message);
+		return;
+	}
+
+	state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
+	agents = clawt_config_get_agents(config);
+	g_hash_table_iter_init(&iter, turns);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		const gchar *turn_id = key;
+		guint i;
+		gboolean found_turn = FALSE;
+
+		for (i = 0; agents != NULL && i < agents->len; i++) {
+			const gchar *agent_id = clawt_agent_config_get_id(
+				g_ptr_array_index(agents, i));
+			g_autofree gchar *agent_state = NULL;
+			g_autofree gchar *ledger_path = NULL;
+			g_autofree gchar *db_path = NULL;
+			gint64 micros = 0;
+			gboolean found = FALSE;
+
+			agent_state = clawt_config_agent_state_dir(config, agent_id);
+			if (agent_state == NULL)
+				continue;
+
+			ledger_path = clawt_usage_ledger_path(agent_state);
+			db_path = clawt_usage_database_path(agent_state);
+			if (!clawt_usage_turn_cost(ledger_path, db_path, turn_id,
+						   &micros, &found, &error)) {
+				g_printerr("clawtilla why: %s\n", error->message);
+				g_clear_error(&error);
+				return;
+			}
+			if (found) {
+				total += micros;
+				priced++;
+				found_turn = TRUE;
+				break;
+			}
+		}
+
+		(void)found_turn;
+	}
+
+	if (priced == 0) {
+		g_print("Cost: no usage row records these turn ids.\n");
+		return;
+	}
+
+	{
+		g_autofree gchar *money = clawt_usage_format_cost(total);
+
+		g_print("Cost: %s across %u turn%s.\n", money, priced,
+			priced == 1 ? "" : "s");
+	}
+}
+
+static gint
+cost_from_files(
+	gint64       since,
+	const gchar *by,
+	const gchar *only_agent,
+	gboolean     chart,
+	const gchar *task_id
+){
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtUsageLedger) ledger = NULL;
+	g_autoptr(JsonNode) body = NULL;
+	g_autofree gchar *state_dir = NULL;
+	JsonObject *root;
+	GPtrArray *agents;
+	guint i;
+
+	config = clawt_config_load(opt_config_path, &error);
+	if (config == NULL) {
+		g_printerr("clawtilla cost: %s\n", error->message);
+		return EXIT_FAILURE;
+	}
+
+	state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
+	if (state_dir == NULL) {
+		g_printerr("clawtilla cost: daemon.state_dir is not set\n");
+		return EXIT_FAILURE;
+	}
+
+	if (chart)
+		by = "tag";
+
+	ledger = clawt_usage_ledger_new(by);
+	if (g_strcmp0(by, "tag") == 0) {
+		g_autofree gchar *provenance = g_build_filename(
+			state_dir, "provenance.db", NULL);
+		g_autofree gchar *tasks_db = g_build_filename(
+			state_dir, "tasks.db", NULL);
+		g_autoptr(GPtrArray) rules =
+			clawt_config_get_cost_tag_rules(config);
+
+		clawt_usage_ledger_set_work_rules(ledger, TRUE);
+		clawt_usage_ledger_set_provenance(ledger, provenance);
+		if (!clawt_usage_ledger_load_tasks(ledger, tasks_db, &error)) {
+			g_printerr("clawtilla cost: %s\n", error->message);
+			return EXIT_FAILURE;
+		}
+
+		for (i = 0; rules != NULL && i < rules->len; i++) {
+			ClawtCostTagRule *rule = g_ptr_array_index(rules, i);
+
+			clawt_usage_ledger_add_tag_rule(ledger, rule->origin,
+				(const gchar *const *)rule->tags);
+		}
+	}
+
+	agents = clawt_config_get_agents(config);
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		const gchar *agent_id = clawt_agent_config_get_id(
+			g_ptr_array_index(agents, i));
+		g_autofree gchar *agent_state = NULL;
+
+		if (only_agent != NULL && g_strcmp0(only_agent, agent_id) != 0)
+			continue;
+
+		agent_state = clawt_config_agent_state_dir(config, agent_id);
+		if (agent_state == NULL)
+			continue;
+
+		if (!clawt_usage_ledger_add_agent(ledger, agent_id, agent_state,
+						  since, &error)) {
+			g_printerr("clawtilla cost: %s: %s\n", agent_id,
+				   error->message);
+			g_clear_error(&error);
+		}
+	}
+
+	body = clawt_usage_ledger_to_json(ledger);
+	root = json_node_get_object(body);
+
+	if (chart) {
+		g_autofree gchar *drawn = clawt_usage_ledger_chart(root);
+
+		fputs(drawn, stdout);
+	} else {
+		g_autofree gchar *table = clawt_usage_ledger_table(root);
+
+		fputs(table, stdout);
+	}
+
+	if (task_id != NULL) {
+		g_autofree gchar *provenance = g_build_filename(
+			state_dir, "provenance.db", NULL);
+		g_auto(GStrv) paths = NULL;
+		gint64 micros = 0;
+		gint64 turns = 0;
+
+		for (i = 0; agents != NULL && i < agents->len; i++) {
+			const gchar *agent_id = clawt_agent_config_get_id(
+				g_ptr_array_index(agents, i));
+			g_autofree gchar *agent_state = NULL;
+			g_autofree gchar *ledger_path = NULL;
+			g_autofree gchar *db_path = NULL;
+			gint64 one_cost = 0;
+			gint64 one_turns = 0;
+
+			if (only_agent != NULL &&
+			    g_strcmp0(only_agent, agent_id) != 0)
+				continue;
+
+			agent_state = clawt_config_agent_state_dir(config, agent_id);
+			if (agent_state == NULL)
+				continue;
+
+			ledger_path = clawt_usage_ledger_path(agent_state);
+			db_path = clawt_usage_database_path(agent_state);
+			if (!clawt_usage_task_totals(ledger_path, db_path, task_id,
+						     &one_cost, &one_turns, &error)) {
+				g_printerr("clawtilla cost: %s\n", error->message);
+				return EXIT_FAILURE;
+			}
+			micros += one_cost;
+			turns += one_turns;
+		}
+
+		paths = clawt_usage_provenance_paths(provenance, task_id, &error);
+		if (paths == NULL) {
+			g_printerr("clawtilla cost: %s\n", error->message);
+			return EXIT_FAILURE;
+		}
+
+		{
+			g_autofree gchar *money = clawt_usage_format_cost(micros);
+			guint p;
+
+			g_print("\n%s\n%s over %" G_GINT64_FORMAT
+				" priced turn%s\n", task_id, money, turns,
+				turns == 1 ? "" : "s");
+			for (p = 0; paths[p] != NULL; p++)
+				g_print("  %s\n", paths[p]);
+			if (paths[0] == NULL)
+				g_print("  (no file in the provenance ledger)\n");
+		}
+	}
+
+	if (since > 0) {
+		g_autoptr(GDateTime) from = g_date_time_new_from_unix_local(since);
+		g_autofree gchar *stamp = g_date_time_format(from, "%Y-%m-%d %H:%M");
+
+		g_print("\nSince %s.\n", stamp);
+	}
+
+	return EXIT_SUCCESS;
+}
+
 /*
  * clawtilla cost --by / --csv -- the ledger, grouped.
  *
@@ -7606,8 +7905,10 @@ cmd_cost(int argc, char *argv[])
     gint64 days = 0;
     const gchar *only_agent = NULL;
     const gchar *group_by = NULL;
+    const gchar *task_id = NULL;
     gboolean by_day = FALSE;
     gboolean csv = FALSE;
+    gboolean chart = FALSE;
     gdouble budget;
     guint i;
     gint shown = 0;
@@ -7644,12 +7945,17 @@ cmd_cost(int argc, char *argv[])
             }
         } else if (g_strcmp0(argv[i], "--csv") == 0) {
             csv = TRUE;
+        } else if (g_strcmp0(argv[i], "--chart") == 0) {
+            chart = TRUE;
+        } else if (g_strcmp0(argv[i], "--task") == 0 && i + 1 < (guint)argc) {
+            task_id = argv[++i];
         } else if (g_strcmp0(argv[i], "-h") == 0 ||
                    g_strcmp0(argv[i], "--help") == 0) {
             g_print("Usage: clawtilla cost [--today | --days N] "
                     "[--agent ID] [--by-day]\n"
                     "       clawtilla cost --by agent|model|origin|day|tag "
-                    "[--csv] [--today | --days N] [--agent ID]\n"
+                    "[--csv] [--chart] [--task ID] [--today | --days N] "
+                    "[--agent ID]\n"
                     "\n"
                     "What the fleet has spent, per agent and in total, most\n"
                     "first, with how long since each agent's last turn and\n"
@@ -7682,12 +7988,40 @@ cmd_cost(int argc, char *argv[])
                     "  clawtilla cost --by origin    # which routine costs most\n"
                     "  clawtilla cost --by model --days 30\n"
                     "  clawtilla cost --by tag --days 7  # fixes vs features\n"
-                    "  clawtilla cost --by day --csv > spending.csv\n");
+                    "  clawtilla cost --by tag --chart --days 7\n"
+                    "  clawtilla cost --task task-01abc\n"
+                    "  clawtilla cost --by day --csv > spending.csv\n"
+                    "\n"
+                    "--chart draws the tag rows as bars and the exact sets\n"
+                    "as an UpSet. It reads the ledger files in this process\n"
+                    "(--chart implies --by tag). --task prints that task's\n"
+                    "priced turns and the files provenance recorded for it.\n");
             return EXIT_SUCCESS;
         } else {
             g_printerr("clawtilla cost: unknown option '%s'\n", argv[i]);
             return EXIT_FAILURE;
         }
+    }
+
+    if (chart && group_by != NULL && g_strcmp0(group_by, "tag") != 0) {
+        g_printerr("clawtilla cost: --chart is the tag chart; "
+                   "it implies --by tag\n");
+        return EXIT_FAILURE;
+    }
+
+    if (chart || task_id != NULL) {
+        if (by_day) {
+            g_printerr("clawtilla cost: --by-day is the summary's strip\n");
+            return EXIT_FAILURE;
+        }
+        if (csv) {
+            g_printerr("clawtilla cost: --chart and --task print text; "
+                       "use --csv without them\n");
+            return EXIT_FAILURE;
+        }
+        return cost_from_files(since,
+                               group_by != NULL ? group_by : "tag",
+                               only_agent, chart, task_id);
     }
 
     if (group_by != NULL || csv) {
@@ -16569,7 +16903,7 @@ static const ClawtVerb verbs[] = {
       cmd_wait },
     { "event",   "<verb>",   "The daemon's event history",
       cmd_event },
-    { "cost",    "[--days N] [--by GROUP] [--csv]",
+    { "cost",    "[--days N] [--by GROUP] [--csv] [--chart] [--task ID]",
       "What the fleet has spent, per agent, model, origin, day or tag",
       cmd_cost },
     { "limits",  "[--cached] [--json]",

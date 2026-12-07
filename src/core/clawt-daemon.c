@@ -2856,6 +2856,8 @@ clawt_daemon_usage_origin(
 	origin->sender = g_strdup(sender);
 	origin->task_id = g_strdup(task_id);
 	origin->model = g_strdup(model);
+	if (agent != NULL && room != NULL)
+		origin->turn = g_strdup(clawt_agent_get_turn_id_in(agent, room));
 	if (config != NULL)
 		origin->provider = g_strdup(
 			clawt_agent_config_get_string(config, "model.provider"));

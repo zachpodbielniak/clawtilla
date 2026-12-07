@@ -1101,6 +1101,12 @@ spending_content(
 	groups = clawt_web_member_array(root, "groups");
 	total = clawt_web_member_object(root, "total");
 
+	if (g_strcmp0(by, "tag") == 0 && root != NULL) {
+		g_autofree gchar *chart = clawt_usage_ledger_chart(root);
+
+		clawt_web_add(box, clawt_web_text(chart, "pre"));
+	}
+
 	{
 		g_autoptr(HtmxTr) tr = htmx_tr_new();
 

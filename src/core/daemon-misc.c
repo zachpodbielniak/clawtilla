@@ -1013,6 +1013,22 @@ clawt_daemon_handle_misc(
 
 		ledger = clawt_usage_ledger_new(by);
 
+		if (g_strcmp0(by, "tag") == 0 && self->state_dir != NULL) {
+			g_autofree gchar *provenance = g_build_filename(
+				self->state_dir, "provenance.db", NULL);
+			g_autofree gchar *tasks_db = g_build_filename(
+				self->state_dir, "tasks.db", NULL);
+			g_autoptr(GError) tasks_error = NULL;
+
+			clawt_usage_ledger_set_work_rules(ledger, TRUE);
+			clawt_usage_ledger_set_provenance(ledger, provenance);
+			if (!clawt_usage_ledger_load_tasks(ledger, tasks_db,
+							   &tasks_error))
+				g_debug("usage ledger: %s",
+					tasks_error != NULL ? tasks_error->message
+							    : "tasks");
+		}
+
 		{
 			g_autoptr(GPtrArray) rules =
 				clawt_config_get_cost_tag_rules(self->config);

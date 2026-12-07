@@ -180,6 +180,7 @@ clawt_usage_origin_copy(
 	copy->provider = g_strdup(self->provider);
 	copy->model = g_strdup(self->model);
 	copy->tags = g_strdupv(self->tags);
+	copy->turn = g_strdup(self->turn);
 
 	return copy;
 }
@@ -197,6 +198,7 @@ clawt_usage_origin_free(
 	g_free(self->provider);
 	g_free(self->model);
 	g_strfreev(self->tags);
+	g_free(self->turn);
 	g_free(self);
 }
 
@@ -369,7 +371,8 @@ apply_schema(
 	GError **error
 ){
 	static const gchar *const columns[] = {
-		"room", "origin_id", "sender", "task_id", "provider", "model", "tags"
+		"room", "origin_id", "sender", "task_id", "provider", "model",
+		"tags", "turn_id"
 	};
 	guint i;
 
@@ -432,8 +435,9 @@ write_tag(
 	if (sqlite3_prepare_v2(db,
 			       "INSERT OR REPLACE INTO turn_origin"
 			       " (usage_id, recorded_at, origin_kind, room,"
-			       "  origin_id, sender, task_id, provider, model, tags)"
-			       " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			       "  origin_id, sender, task_id, provider, model,"
+			       "  tags, turn_id)"
+			       " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			       -1, &stmt, NULL) != SQLITE_OK) {
 		set_sqlite_error(error, db, "preparing a write");
 		goto out;
@@ -450,6 +454,7 @@ write_tag(
 	bind_text_or_null(stmt, 8, origin->provider);
 	bind_text_or_null(stmt, 9, origin->model);
 	bind_text_or_null(stmt, 10, tags);
+	bind_text_or_null(stmt, 11, origin->turn);
 
 	if (sqlite3_step(stmt) != SQLITE_DONE) {
 		set_sqlite_error(error, db, "writing a tag");
@@ -715,6 +720,9 @@ typedef struct {
 	gchar  *label;
 	gchar  *model;
 	gchar **tags;
+	gchar  *task_id;
+	gchar  *room;
+	gchar  *turn_id;
 } Tag;
 
 static void
@@ -726,6 +734,9 @@ tag_free(
 	g_free(tag->label);
 	g_free(tag->model);
 	g_strfreev(tag->tags);
+	g_free(tag->task_id);
+	g_free(tag->room);
+	g_free(tag->turn_id);
 	g_free(tag);
 }
 
@@ -766,10 +777,13 @@ read_tags(
 	sqlite3_busy_timeout(db, 2000);
 
 	/* a file older than a column reads it as absent rather than failing */
-	sql = g_strdup_printf("SELECT usage_id, origin_kind, origin_id, %s, %s"
-			      " FROM turn_origin WHERE recorded_at >= ?",
+	sql = g_strdup_printf("SELECT usage_id, origin_kind, origin_id, %s, %s, "
+			      "%s, %s, %s FROM turn_origin WHERE recorded_at >= ?",
 			      has_column(db, "model") ? "model" : "NULL",
-			      has_column(db, "tags") ? "tags" : "NULL");
+			      has_column(db, "tags") ? "tags" : "NULL",
+			      has_column(db, "task_id") ? "task_id" : "NULL",
+			      has_column(db, "room") ? "room" : "NULL",
+			      has_column(db, "turn_id") ? "turn_id" : "NULL");
 	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
 		set_sqlite_error(error, db, "preparing a read");
 		sqlite3_close(db);
@@ -790,6 +804,9 @@ read_tags(
 		tag->model = g_strdup((const gchar *)sqlite3_column_text(stmt, 3));
 		tag->tags = clawt_usage_tag_set_parse(
 			(const gchar *)sqlite3_column_text(stmt, 4));
+		tag->task_id = g_strdup((const gchar *)sqlite3_column_text(stmt, 5));
+		tag->room = g_strdup((const gchar *)sqlite3_column_text(stmt, 6));
+		tag->turn_id = g_strdup((const gchar *)sqlite3_column_text(stmt, 7));
 		g_hash_table_replace(tags, key, tag);
 	}
 
@@ -888,12 +905,40 @@ rule_free(
 	g_free(rule);
 }
 
+typedef struct {
+	gchar  *id;
+	gchar  *title;
+	gchar  *prompt;
+	gchar  *assignee;
+	gchar  *task_origin;
+	gchar  *parent_id;
+	gchar **tags;
+} NotedTask;
+
+static void
+noted_free(gpointer data)
+{
+	NotedTask *task = data;
+
+	g_free(task->id);
+	g_free(task->title);
+	g_free(task->prompt);
+	g_free(task->assignee);
+	g_free(task->task_origin);
+	g_free(task->parent_id);
+	g_strfreev(task->tags);
+	g_free(task);
+}
+
 struct _ClawtUsageLedger {
 	GObject     parent_instance;
 	gchar      *by;
 	GHashTable *groups;
 	GHashTable *tag_rows;
 	GPtrArray  *rules;
+	GHashTable *tasks;
+	gchar      *provenance;
+	gboolean    work_rules;
 	Group       total;
 };
 
@@ -923,6 +968,160 @@ clawt_usage_ledger_add_tag_rule(
 	rule->origin = g_strdup(origin);
 	rule->tags = clawt_usage_tag_set_new(tags);
 	g_ptr_array_add(self->rules, rule);
+}
+
+void
+clawt_usage_ledger_set_provenance(
+	ClawtUsageLedger *self,
+	const gchar      *path
+){
+	g_return_if_fail(CLAWT_IS_USAGE_LEDGER(self));
+
+	g_free(self->provenance);
+	self->provenance = g_strdup(path);
+}
+
+void
+clawt_usage_ledger_set_work_rules(
+	ClawtUsageLedger *self,
+	gboolean          enabled
+){
+	g_return_if_fail(CLAWT_IS_USAGE_LEDGER(self));
+
+	self->work_rules = enabled;
+}
+
+void
+clawt_usage_ledger_note_task(
+	ClawtUsageLedger   *self,
+	const gchar        *id,
+	const gchar        *title,
+	const gchar        *prompt,
+	const gchar        *assignee,
+	const gchar        *task_origin,
+	const gchar        *parent_id,
+	const gchar *const *tags
+){
+	NotedTask *task;
+
+	g_return_if_fail(CLAWT_IS_USAGE_LEDGER(self));
+	g_return_if_fail(id != NULL);
+
+	task = g_new0(NotedTask, 1);
+	task->id = g_strdup(id);
+	task->title = g_strdup(title);
+	task->prompt = g_strdup(prompt);
+	task->assignee = g_strdup(assignee);
+	task->task_origin = g_strdup(task_origin);
+	task->parent_id = g_strdup(parent_id);
+	task->tags = clawt_usage_tag_set_new(tags);
+	g_hash_table_replace(self->tasks, task->id, task);
+}
+
+static const gchar *
+json_string(JsonObject *object, const gchar *name)
+{
+	JsonNode *node;
+
+	if (object == NULL || !json_object_has_member(object, name))
+		return NULL;
+
+	node = json_object_get_member(object, name);
+	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING)
+		return NULL;
+
+	return json_node_get_string(node);
+}
+
+gboolean
+clawt_usage_ledger_load_tasks(
+	ClawtUsageLedger  *self,
+	const gchar       *tasks_db,
+	GError           **error
+){
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), FALSE);
+
+	if (tasks_db == NULL || !g_file_test(tasks_db, G_FILE_TEST_EXISTS))
+		return TRUE;
+
+	if (sqlite3_open_v2(tasks_db, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", tasks_db,
+			    db != NULL ? sqlite3_errmsg(db) : "cannot open");
+		if (db != NULL)
+			sqlite3_close(db);
+		return FALSE;
+	}
+
+	sqlite3_busy_timeout(db, 2000);
+	if (sqlite3_prepare_v2(db,
+			       "SELECT id, title, assignee, origin, parent_id, data "
+			       "FROM tasks", -1, &stmt, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", tasks_db, sqlite3_errmsg(db));
+		sqlite3_close(db);
+		return FALSE;
+	}
+
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		const gchar *id = (const gchar *)sqlite3_column_text(stmt, 0);
+		const gchar *col_title = (const gchar *)sqlite3_column_text(stmt, 1);
+		const gchar *col_assignee = (const gchar *)sqlite3_column_text(stmt, 2);
+		const gchar *col_origin = (const gchar *)sqlite3_column_text(stmt, 3);
+		const gchar *col_parent = (const gchar *)sqlite3_column_text(stmt, 4);
+		const gchar *data = (const gchar *)sqlite3_column_text(stmt, 5);
+		g_autoptr(JsonParser) parser = json_parser_new();
+		JsonObject *object;
+		JsonArray *tags;
+		g_autoptr(GPtrArray) names = NULL;
+		guint i;
+
+		if (id == NULL)
+			continue;
+
+		object = NULL;
+		if (data != NULL &&
+		    json_parser_load_from_data(parser, data, -1, NULL) &&
+		    JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
+			object = json_node_get_object(json_parser_get_root(parser));
+
+		tags = NULL;
+		if (object != NULL && json_object_has_member(object, "tags") &&
+		    JSON_NODE_HOLDS_ARRAY(json_object_get_member(object, "tags")))
+			tags = json_node_get_array(
+				json_object_get_member(object, "tags"));
+
+		names = g_ptr_array_new();
+		for (i = 0; tags != NULL && i < json_array_get_length(tags); i++) {
+			JsonNode *element = json_array_get_element(tags, i);
+
+			if (element != NULL && JSON_NODE_HOLDS_VALUE(element) &&
+			    json_node_get_value_type(element) == G_TYPE_STRING)
+				g_ptr_array_add(names,
+					(gpointer)json_node_get_string(element));
+		}
+		g_ptr_array_add(names, NULL);
+
+		clawt_usage_ledger_note_task(
+			self, id,
+			is_set(col_title) ? col_title : json_string(object, "title"),
+			json_string(object, "prompt"),
+			is_set(col_assignee) ? col_assignee
+					     : json_string(object, "assignee"),
+			is_set(col_origin) ? col_origin
+					   : json_string(object, "origin"),
+			is_set(col_parent) ? col_parent
+					   : json_string(object, "parent_id"),
+			(const gchar *const *)names->pdata);
+	}
+
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	return TRUE;
 }
 
 static const gchar *const *
@@ -1084,14 +1283,86 @@ clawt_usage_ledger_add_agent(
 		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
 		Tag *tag = g_hash_table_lookup(tags, &row->id);
 		const gchar *model = row->model;
+		const gchar *const *turn_tags = NULL;
+		const gchar *origin_label = NULL;
+		g_autofree gchar *prov_task = NULL;
+		g_auto(GStrv) worked = NULL;
+		gboolean by_tag = g_strcmp0(self->by, "tag") == 0;
+		gboolean ambiguous = FALSE;
 
 		if (!is_set(model) && tag != NULL)
 			model = tag->model;
 
+		if (tag != NULL)
+			origin_label = tag->label;
+
+		if (!by_tag) {
+			turn_tags = tag != NULL ? (const gchar *const *)tag->tags
+						: NULL;
+		} else if (tag != NULL && tag->tags != NULL && tag->tags[0] != NULL) {
+			turn_tags = (const gchar *const *)tag->tags;
+		} else {
+			const gchar *task_id = NULL;
+			const gchar *room = NULL;
+			NotedTask *noted = NULL;
+			NotedTask *parent = NULL;
+			ClawtUsageWork work;
+
+			if (!is_set(origin_label))
+				origin_label = clawt_usage_origin_kind_nick(
+					CLAWT_USAGE_ORIGIN_UNKNOWN);
+
+			if (tag != NULL && is_set(tag->task_id))
+				task_id = tag->task_id;
+			else if (self->provenance != NULL && tag != NULL &&
+				 is_set(tag->turn_id)) {
+				prov_task = clawt_usage_provenance_task(
+					self->provenance, tag->turn_id, &ambiguous,
+					NULL);
+				task_id = prov_task;
+			}
+
+			if (is_set(task_id))
+				noted = g_hash_table_lookup(self->tasks, task_id);
+
+			if (tag != NULL && is_set(tag->room))
+				room = tag->room;
+			else
+				room = row->room;
+
+			if (noted != NULL && noted->tags != NULL &&
+			    noted->tags[0] != NULL) {
+				turn_tags = (const gchar *const *)noted->tags;
+			} else if (rule_tags_for(self, origin_label) != NULL) {
+				turn_tags = NULL;
+			} else if (self->work_rules && !ambiguous) {
+				memset(&work, 0, sizeof work);
+				if (noted != NULL && is_set(noted->parent_id))
+					parent = g_hash_table_lookup(self->tasks,
+								     noted->parent_id);
+				work.title = noted != NULL ? noted->title : NULL;
+				work.prompt = noted != NULL ? noted->prompt : NULL;
+				work.assignee = noted != NULL ? noted->assignee : NULL;
+				work.agent_id = agent_id;
+				work.origin_label = origin_label;
+				work.room = room;
+				work.task_origin = noted != NULL ? noted->task_origin
+								: NULL;
+				work.has_task = is_set(task_id);
+				if (parent != NULL) {
+					work.parent_title = parent->title;
+					work.parent_prompt = parent->prompt;
+					work.parent_assignee = parent->assignee;
+					work.parent_task_origin = parent->task_origin;
+				}
+				worked = clawt_usage_work_tags(&work);
+				turn_tags = (const gchar *const *)worked;
+			}
+		}
+
 		clawt_usage_ledger_add_turn(self, agent_id, row->recorded_at, model,
 					    tag != NULL ? tag->label : NULL,
-					    tag != NULL ? (const gchar *const *)tag->tags
-							: NULL,
+					    turn_tags,
 					    row->input_tokens, row->output_tokens,
 					    row->cost_usd_micros);
 	}
@@ -1241,6 +1512,8 @@ clawt_usage_ledger_finalize(
 	g_clear_pointer(&self->groups, g_hash_table_unref);
 	g_clear_pointer(&self->tag_rows, g_hash_table_unref);
 	g_clear_pointer(&self->rules, g_ptr_array_unref);
+	g_clear_pointer(&self->tasks, g_hash_table_unref);
+	g_clear_pointer(&self->provenance, g_free);
 
 	G_OBJECT_CLASS(clawt_usage_ledger_parent_class)->finalize(object);
 }
@@ -1262,6 +1535,8 @@ clawt_usage_ledger_init(
 	self->tag_rows = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 					       group_free);
 	self->rules = g_ptr_array_new_with_free_func(rule_free);
+	self->tasks = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+					   noted_free);
 }
 
 /* ── The reply, as every client reads it ─────────────────────────── */
