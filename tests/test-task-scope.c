@@ -1040,7 +1040,7 @@ test_leftovers_of_own_tasks_end_at_start(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 	g_unsetenv("CLAWTILLA_TASK_ID");
 
 	g_test_add("/task-scope/task-id-only-in-a-task-turn", Fixture, NULL,
