@@ -983,7 +983,7 @@ test_room_remove_drops_steps(void)
 int
 main(int argc, char **argv)
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/room-membership/foreign-room-refused",
                     test_foreign_room_refused);

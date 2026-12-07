@@ -2891,7 +2891,7 @@ main(int argc, char *argv[])
 		g_setenv("HOME", home, TRUE);
 	}
 
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/rehearsal/r2/stub-equals-outward",
 	                test_stub_equals_outward);

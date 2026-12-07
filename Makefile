@@ -256,6 +256,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/task/clawt-cron.h \
 	$(SRCDIR)/task/clawt-task.h \
 	$(SRCDIR)/task/clawt-task-manager.h \
+	$(SRCDIR)/task/clawt-task-scope.h \
 	$(SRCDIR)/task/clawt-board.h \
 	$(SRCDIR)/task/clawt-provenance.h \
 	$(SRCDIR)/task/clawt-rehearsal.h \
@@ -359,6 +360,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-mailbox.c \
 	$(SRCDIR)/core/daemon-task.c \
 	$(SRCDIR)/core/daemon-read-ahead.c \
+	$(SRCDIR)/core/daemon-task-scope.c \
 	$(SRCDIR)/core/daemon-best-of.c \
 	$(SRCDIR)/core/daemon-board.c \
 	$(SRCDIR)/core/daemon-project.c \
@@ -574,6 +576,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/task/clawt-cron.c \
 	$(SRCDIR)/task/clawt-task.c \
 	$(SRCDIR)/task/clawt-task-manager.c \
+	$(SRCDIR)/task/clawt-task-scope.c \
 	$(SRCDIR)/task/clawt-board.c \
 	$(SRCDIR)/task/clawt-provenance.c \
 	$(SRCDIR)/task/clawt-provenance-git.c \

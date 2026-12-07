@@ -440,7 +440,7 @@ main(
 	int    argc,
 	char **argv
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/egress-integration/gated-box", test_gated_box);
 	g_test_add_func("/egress-integration/daemon-gated-agent",

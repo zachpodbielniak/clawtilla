@@ -591,7 +591,7 @@ test_claude_max_windows(void)
 gint
 main(gint argc, gchar *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/provider-usage/claude-windows", test_claude_windows);
     g_test_add_func("/provider-usage/direction-unknown", test_direction_unknown);

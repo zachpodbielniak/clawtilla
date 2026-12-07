@@ -3052,7 +3052,7 @@ test_r2_resume_finished_group_sweeps_live_candidates(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/best-of/r1/one-base-n-branches",
 	                test_r1_one_base_n_branches);

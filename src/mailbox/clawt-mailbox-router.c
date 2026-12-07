@@ -55,6 +55,8 @@ struct _ClawtMailboxRouter {
 	gpointer fresh_data;
 	ClawtMailboxRouterTaskFunc scheduled_func;  /* a routine/trigger run? */
 	gpointer scheduled_data;
+	ClawtMailboxRouterTaskScopeFunc task_scope_func;
+	gpointer task_scope_data;
 	ClawtMailboxRouterPrefaceFunc preface_func;
 	gpointer preface_data;
 	ClawtMailboxRouterFenceFunc fence_func;     /* a rehearsal's edge */
@@ -2761,6 +2763,35 @@ steer_wanted(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	return steer;
 }
 
+static const gchar *
+turn_task(ClawtMailboxRouter *self, const gchar *agent_id,
+          const gchar *task_id)
+{
+	ClawtTask *task;
+
+	if (task_id == NULL || self->tasks == NULL)
+		return NULL;
+
+	task = clawt_task_manager_get(self->tasks, task_id);
+	if (task == NULL || clawt_task_is_finished(task) ||
+	    g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
+		return NULL;
+
+	return task_id;
+}
+
+static gchar *
+turn_task_cgroup(ClawtMailboxRouter *self, const gchar *agent_id,
+                 ClawtLink *link, const gchar *task_id)
+{
+	if (task_id == NULL || self->task_scope_func == NULL ||
+	    !clawt_link_get_can_task_scope(link))
+		return NULL;
+
+	return self->task_scope_func(self, agent_id, task_id,
+	                             self->task_scope_data);
+}
+
 /*
  * One delivery, one entry, one turn.
  *
@@ -2773,6 +2804,9 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 {
 	const gchar *agent_id = clawt_agent_get_id(agent);
 	const gchar *from = clawt_mailbox_item_get_from(item);
+	const gchar *task_id = turn_task(self, agent_id,
+		clawt_mailbox_item_get_task_id(item));
+	g_autofree gchar *task_cgroup = NULL;
 	g_autofree gchar *body = NULL;
 	g_autoptr(GError) error = NULL;
 	ClawtRoom *item_room = NULL;
@@ -2798,24 +2832,27 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	 * chose is sent on its own, for that turn only.
 	 */
 	steer = steer_wanted(self, agent, link, item);
+	task_cgroup = turn_task_cgroup(self, agent_id, link, task_id);
 
 	/*
 	 * The item's id rides every delivery, and with a steer request when
 	 * the policy asks for one: the agent answers chat.steered naming it.
 	 */
-	if (!clawt_link_deliver_steer(link,
-	                              clawt_mailbox_item_get_room(item),
-	                              from,
-	                              NULL,
-	                              body,
-	                              clawt_mailbox_item_get_task_id(item),
-	                              session_peer_for(item_room, agent_id),
-	                              clawt_mailbox_item_get_model(item),
-	                              clawt_mailbox_item_get_operator_typed(item) &&
-	                              !peer && !prefaced,
-	                              clawt_mailbox_item_get_id(item),
-	                              steer,
-	                              &error)) {
+	if (!clawt_link_deliver_task(link,
+	                             clawt_mailbox_item_get_room(item),
+	                             from,
+	                             NULL,
+	                             body,
+	                             clawt_mailbox_item_get_task_id(item),
+	                             session_peer_for(item_room, agent_id),
+	                             clawt_mailbox_item_get_model(item),
+	                             clawt_mailbox_item_get_operator_typed(item) &&
+	                             !peer && !prefaced,
+	                             clawt_mailbox_item_get_id(item),
+	                             steer,
+	                             task_id,
+	                             task_cgroup,
+	                             &error)) {
 		/*
 		 * Put back and the drain stops here.  Continuing past a failed
 		 * delivery would hand the agent its messages out of order once
@@ -2881,6 +2918,8 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
      * precisely what a notice's turn is for.
      */
     clawt_agent_deliver_item(agent, item, replies);
+    clawt_agent_set_turn_scope_task(agent,
+        task_cgroup != NULL ? task_id : NULL);
 
     /*
      * Asked to steer: no turn takes this description until the agent
@@ -2944,6 +2983,8 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	g_autofree gchar *text = NULL;
 	const gchar *from = clawt_mailbox_item_get_from(first);
 	const gchar *task_id = clawt_mailbox_item_get_task_id(first);
+	const gchar *own_task;
+	g_autofree gchar *task_cgroup = NULL;
 	gboolean any_peer = FALSE;
 	gboolean any_replies = FALSE;
 	gboolean prefaced = FALSE;
@@ -3057,9 +3098,12 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	text = with_preface(self, agent_id, room_id, text, &prefaced);
 
 	/* A merge is results and notices: never the operator's own words. */
-	if (!clawt_link_deliver_full(link, room_id, from, NULL, text, task_id,
+	own_task = turn_task(self, agent_id, task_id);
+	task_cgroup = turn_task_cgroup(self, agent_id, link, own_task);
+	if (!clawt_link_deliver_task(link, room_id, from, NULL, text, task_id,
 	                             session_peer_for(room, agent_id), NULL,
-	                             FALSE, &error)) {
+	                             FALSE, NULL, FALSE, own_task, task_cgroup,
+	                             &error)) {
 		/* Every part goes back, in order, and the drain stops. */
 		for (i = 0; i < parts->len; i++)
 			clawt_mailbox_nack(mailbox,
@@ -3115,6 +3159,8 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	}
 
 	clawt_agent_deliver_merged(agent, delivered, parts, replies, peers);
+	clawt_agent_set_turn_scope_task(agent,
+		task_cgroup != NULL ? own_task : NULL);
 	clawt_agent_set_activity(agent, TRUE, from);
 
 	for (i = 0; i < parts->len; i++) {
@@ -3416,6 +3462,18 @@ clawt_mailbox_router_set_scheduled_task_func(
 
 	self->scheduled_func = func;
 	self->scheduled_data = user_data;
+}
+
+void
+clawt_mailbox_router_set_task_scope_func(
+	ClawtMailboxRouter              *self,
+	ClawtMailboxRouterTaskScopeFunc  func,
+	gpointer                         user_data)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->task_scope_func = func;
+	self->task_scope_data = user_data;
 }
 
 void

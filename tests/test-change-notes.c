@@ -578,7 +578,7 @@ test_hand_edit_is_not_attributed(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/change/diff/setting", test_setting_old_and_new);
 	g_test_add_func("/change/diff/nothing", test_nothing_changed_is_no_note);

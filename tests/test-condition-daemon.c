@@ -3718,7 +3718,7 @@ main(
 	int    argc,
 	char **argv
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/condition-daemon/test-leaves-the-loop-running",
 	                test_routine_test_leaves_the_loop_running);

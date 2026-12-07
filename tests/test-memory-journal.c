@@ -535,7 +535,7 @@ main(
 	gint   argc,
 	gchar *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/memory-journal/every-change",
 		test_every_change_is_journaled);

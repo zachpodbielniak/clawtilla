@@ -749,8 +749,9 @@ gboolean
 clawt_provenance_install(
 	const gchar  *checkout,
 	gboolean      worktree,
-	const gchar  *agent_id,
+	const gchar  *author_name,
 	const gchar  *author_email,
+	gboolean      trailers,
 	GError      **error
 ){
 	g_autofree gchar *git_dir = NULL;
@@ -760,8 +761,8 @@ clawt_provenance_install(
 	guint i;
 
 	g_return_val_if_fail(checkout != NULL, FALSE);
-	g_return_val_if_fail(agent_id != NULL, FALSE);
-	g_return_val_if_fail(author_email != NULL, FALSE);
+	g_return_val_if_fail((author_name == NULL) == (author_email == NULL),
+	                     FALSE);
 
 	git_dir = clawt_provenance_git_dir(checkout);
 
@@ -819,7 +820,8 @@ clawt_provenance_install(
 		                                             "prepare-commit-msg",
 		                                             NULL);
 
-		if (!write_script(trailer, TRAILER_SCRIPT, error))
+		if (!write_script(trailer, trailers ? TRAILER_SCRIPT : SHIM_SCRIPT,
+		                  error))
 			return FALSE;
 	}
 
@@ -853,12 +855,14 @@ clawt_provenance_install(
 		                             NULL);
 	}
 
-	if (!set_config(checkout, worktree, "core.hooksPath", hook_path, error) ||
-	    !set_config(checkout, worktree, "user.name", agent_id, error) ||
-	    !set_config(checkout, worktree, "user.email", author_email, error))
+	if (!set_config(checkout, worktree, "core.hooksPath", hook_path, error))
 		return FALSE;
 
-	return TRUE;
+	if (author_name == NULL)
+		return TRUE;
+
+	return set_config(checkout, worktree, "user.name", author_name, error) &&
+	       set_config(checkout, worktree, "user.email", author_email, error);
 }
 
 gboolean

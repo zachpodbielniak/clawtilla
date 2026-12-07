@@ -561,7 +561,7 @@ test_no_key(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/office-media/layout", test_layout);
 	g_test_add_func("/office-media/compose", test_compose);

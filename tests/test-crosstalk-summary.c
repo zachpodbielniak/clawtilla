@@ -1425,7 +1425,7 @@ test_the_mark_round_trips(void)
 int
 main(int argc, char **argv)
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	/* The fake Matrix channel's token: resolved when the daemon starts. */
 	g_setenv("CLAWT_TEST_MATRIX_TOKEN", "not-a-real-token", TRUE);

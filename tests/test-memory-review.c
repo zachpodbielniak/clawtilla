@@ -751,7 +751,7 @@ main(
 	int    argc,
 	char **argv
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/memory-review/prompt",
 		test_the_prompt_fences_and_escapes);

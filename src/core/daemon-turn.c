@@ -1129,6 +1129,8 @@ clawt_daemon_turn_settle(ClawtDaemon *self, const gchar *agent_id)
         }
     }
 
+    clawt_daemon_task_scope_sweep(self);
+
     if (self->turn_watch != NULL)
         clawt_turn_watch_end(self->turn_watch, agent_id);
 

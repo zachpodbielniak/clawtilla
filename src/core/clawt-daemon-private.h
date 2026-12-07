@@ -187,6 +187,7 @@ struct _ClawtDaemon {
      * usage ledger asks which routine a turn's work began at.
      */
     ClawtTaskSources   *task_sources;
+    ClawtTaskScopes    *task_scopes;
     ClawtEventBus      *bus;
     ClawtEventLog      *log;
 
@@ -3342,6 +3343,10 @@ ClawtReplyPart clawt_daemon_reply_parts_consider(ClawtDaemon *self,
  * and for tests, which would otherwise wait out the settle window.
  */
 void clawt_daemon_reply_parts_flush(ClawtDaemon *self);
+
+void clawt_daemon_task_scope_setup(ClawtDaemon *self);
+void clawt_daemon_task_scope_teardown(ClawtDaemon *self);
+void clawt_daemon_task_scope_sweep(ClawtDaemon *self);
 
 /* ── Turn hygiene (src/core/daemon-turn.c) ───────────────────────── */
 

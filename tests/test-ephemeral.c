@@ -753,7 +753,7 @@ test_reminder_once(void)
 gint
 main(gint argc, gchar *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/ephemeral/tag-syntax", test_tag_syntax);
     g_test_add_func("/ephemeral/well-known-table", test_well_known_table);

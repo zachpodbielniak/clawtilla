@@ -3075,7 +3075,7 @@ test_a_wait_outside_a_task_room_keeps_its_footer(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/waits/address-policy", test_the_address_policy_table);
 	g_test_add_func("/waits/gated-agent-no-url-wait",

@@ -3486,16 +3486,47 @@ static const ClawtSchemaEntry schema[] = {
 { "checkout", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "How a task's own checkout records who wrote what.\n"
   "\n"
-  "A task that names a repository gets a checkout of its own. Its commits\n"
-  "are made under the assignee's identity and carry Clawtilla-Task,\n"
-  "-Agent, -Turn and -Request trailers, both set in the checkout's own\n"
-  "configuration and never the repository's. See docs/tasks.org,\n"
-  "\"Provenance in a checkout\".", "0.82.0" },
+  "A task that names a repository gets a checkout of its own. By default\n"
+  "its commits are made under the assignee's identity and carry\n"
+  "Clawtilla-Task, -Agent, -Turn and -Request trailers, both set in the\n"
+  "checkout's own configuration and never the repository's. See\n"
+  "docs/tasks.org, \"Provenance in a checkout\".", "0.82.0" },
+
+{ "checkout.identity", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "agent", clawt_checkout_identity_get_type,
+  "Who a checkout commits as: agent or operator.\n"
+  "\n"
+  "agent sets the checkout's user.name to checkout.author_name and its\n"
+  "user.email to checkout.author_email. operator sets neither, so git\n"
+  "takes the repository's or the operator's global identity and the\n"
+  "commits read as the operator's own. A value other than these two\n"
+  "stops the config loading. Applies to checkouts made after the change.",
+  "0.84.0" },
+
+{ "checkout.trailers", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "Whether a checkout's commits carry the Clawtilla-* trailers.\n"
+  "\n"
+  "false leaves every message as written, an amend included; the\n"
+  "repository's own prepare-commit-msg still runs. `why` then finds a\n"
+  "commit's task through the clawtilla/ branch that holds it, and cannot\n"
+  "once that branch is deleted. A value other than true or false stops\n"
+  "the config loading. Applies to checkouts made after the change.",
+  "0.84.0" },
+
+{ "checkout.author_name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "{agent}", NULL,
+  "The name a checkout commits as when checkout.identity is agent.\n"
+  "`{agent}` is replaced by the assignee's id.\n"
+  "\n"
+  "Set it to the operator's name where a commit-msg hook refuses an agent's\n"
+  "name as the author; the Clawtilla-Agent trailer still names the agent.\n"
+  "Applies to checkouts made after the change.", "0.84.0" },
 
 { "checkout.author_email", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   "{agent}@clawtilla.invalid", NULL,
-  "The e-mail address a checkout commits as. `{agent}` is replaced by the\n"
-  "assignee's id; the name is always the id.\n"
+  "The e-mail address a checkout commits as when checkout.identity is\n"
+  "agent. `{agent}` is replaced by the assignee's id.\n"
   "\n"
   "The default's .invalid domain can never be anybody's real address, and\n"
   "`why` reads an author ending in what follows `{agent}` here as an\n"

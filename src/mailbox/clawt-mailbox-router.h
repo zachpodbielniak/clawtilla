@@ -226,6 +226,49 @@ void clawt_mailbox_router_set_scheduled_task_func(
 	gpointer                    user_data);
 
 /**
+ * ClawtMailboxRouterTaskScopeFunc:
+ * @router: the router
+ * @agent_id: the agent the turn is delivered to
+ * @task_id: the agent's own task, not finished, that the turn belongs to
+ * @user_data: what was passed with the function
+ *
+ * The cgroup @task_id's turns are to start their AI CLI in, made if it
+ * does not exist yet.  Asked only for an agent whose link said it starts
+ * a turn there (clawt_link_get_can_task_scope()).
+ *
+ * Returns: (transfer full) (nullable): the cgroup directory, or %NULL to
+ *   run the turn where the agent is
+ *
+ * Since: 0.84.0
+ */
+typedef gchar *(*ClawtMailboxRouterTaskScopeFunc)(ClawtMailboxRouter *router,
+                                                  const gchar        *agent_id,
+                                                  const gchar        *task_id,
+                                                  gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_task_scope_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the cgroup a task's turns start
+ *   in, or %NULL to start every turn where the agent is
+ * @user_data: passed to @func
+ *
+ * A delivery that starts a turn of the recipient's own task -- the task
+ * exists, the recipient is its assignee and it has not finished -- names
+ * the task on the wire, and the agent runs the turn with
+ * `CLAWTILLA_TASK_ID` set to it.  With @func it also names the cgroup the
+ * turn starts in.  Every other delivery names neither: a result notice
+ * about a task the recipient delegated is the delegator's turn, not the
+ * task's.
+ *
+ * Since: 0.84.0
+ */
+void clawt_mailbox_router_set_task_scope_func(
+	ClawtMailboxRouter              *self,
+	ClawtMailboxRouterTaskScopeFunc  func,
+	gpointer                         user_data);
+
+/**
  * ClawtMailboxRouterFenceFunc:
  * @router: the router
  * @sender: (nullable): who sends: an agent id, `user`, the daemon's

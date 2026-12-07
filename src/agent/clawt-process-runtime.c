@@ -952,6 +952,14 @@ process_runtime_start(ClawtAgentRuntime *runtime, GError **error)
     return TRUE;
 }
 
+gboolean
+clawt_process_runtime_get_confined(ClawtProcessRuntime *self)
+{
+    g_return_val_if_fail(CLAWT_IS_PROCESS_RUNTIME(self), FALSE);
+
+    return self->confined;
+}
+
 guint
 clawt_process_runtime_get_superseded_exits(ClawtProcessRuntime *self)
 {

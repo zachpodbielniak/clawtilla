@@ -581,8 +581,10 @@ test_from_the_line_to_the_request(void)
 	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
 	GIT(checkout, "commit", "-q", "-am", "fix(foo): bound the read");
 	trailers = run_in(checkout, (const gchar *const[]){
-		"git", "log", "-1", "--format=%an|%(trailers:only,unfold)", NULL });
-	g_assert_nonnull(strstr(trailers, "worker|"));
+		"git", "log", "-1", "--format=%an <%ae>|%(trailers:only,unfold)",
+		NULL });
+	g_assert_true(g_str_has_prefix(trailers,
+	                               "worker <worker@clawtilla.invalid>|"));
 	g_assert_nonnull(strstr(trailers, clawt_task_get_id(task)));
 	g_assert_nonnull(strstr(trailers, turn));
 	g_assert_nonnull(strstr(trailers, clawt_mailbox_item_get_message_id(
@@ -1107,6 +1109,59 @@ test_agent_may_ask_only_about_its_own(void)
 }
 
 /*
+ * checkout.identity: operator and checkout.trailers: false.  A task's
+ * checkout sets no identity of its own, so the worker commits as the
+ * operator, with no Clawtilla trailer; and why still finds the task,
+ * through the clawtilla/ branch that holds the commit.
+ */
+static void
+test_operator_identity_without_trailers(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *commit = NULL;
+	g_autofree gchar *payload = NULL;
+	JsonObject *answer;
+	const gchar *chat;
+
+	fixture_setup_with(&fixture,
+		"checkout:\n  identity: operator\n  trailers: false\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n");
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+	own = run_in(work.checkout, (const gchar *const[]){
+		"git", "config", "--worktree", "--list", NULL });
+	g_assert_null(strstr(own, "user."));
+
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+	GIT(work.checkout, "commit", "-q", "--amend", "--no-edit");
+	commit = run_in(work.checkout, (const gchar *const[]){
+		"git", "log", "-1", "--format=%an <%ae>|%(trailers:only)", NULL });
+	g_assert_cmpstr(commit, ==, "Operator <op@example.org>|");
+
+	payload = g_strdup_printf("{\"task\":\"%s\",\"path\":\"src/foo.c\","
+	                          "\"line\":2}", clawt_task_get_id(work.task));
+	reply = ask_why(&fixture, payload);
+	answer = first_answer(reply);
+	g_assert_cmpstr(json_object_get_string_member(answer, "verdict"), ==,
+	                "agent");
+	g_assert_cmpstr(json_object_get_string_member(answer, "source"), ==,
+	                "branch");
+	g_assert_nonnull(hop(answer, "task", 0));
+
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
+/*
  * Finding 1 (b): git run on any repository -- one the operator asks
  * about, and the agent's own checkout, whose configuration it writes --
  * starts none of the programs that configuration names, from the
@@ -1560,13 +1615,49 @@ test_later_turn_queues_no_mirror_sync(void)
 	fixture_teardown(&fixture);
 }
 
+static void
+test_checkout_commits_as_the_configured_author(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autofree gchar *commit = NULL;
+	const gchar *chat;
+
+	fixture_setup_with(&fixture,
+		"checkout:\n"
+		"  author_name: \"Operator for {agent}\"\n"
+		"  author_email: \"op@example.org\"\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n");
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+	commit = run_in(work.checkout, (const gchar *const[]){
+		"git", "log", "-1", "--format=%an <%ae>|%(trailers:only,unfold)",
+		NULL });
+	g_assert_true(g_str_has_prefix(commit,
+		"Operator for worker <op@example.org>|"));
+	g_assert_nonnull(strstr(commit, "Clawtilla-Agent: worker"));
+	g_assert_nonnull(strstr(commit, clawt_task_get_id(work.task)));
+
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/provenance/daemon/from-the-line-to-the-request",
 	                test_from_the_line_to_the_request);
+	g_test_add_func("/provenance/daemon/operator-identity-without-trailers",
+	                test_operator_identity_without_trailers);
 	g_test_add_func("/provenance/daemon/why-is-capped-per-agent",
 	                test_why_is_capped_per_agent);
 	g_test_add_func("/provenance/daemon/agent-may-ask-only-about-its-own",
@@ -1585,6 +1676,8 @@ main(int argc, char *argv[])
 	                test_many_trailers_do_not_stall);
 	g_test_add_func("/provenance/daemon/later-turn-queues-no-mirror-sync",
 	                test_later_turn_queues_no_mirror_sync);
+	g_test_add_func("/provenance/daemon/checkout-commits-as-the-configured-author",
+	                test_checkout_commits_as_the_configured_author);
 
 	return g_test_run();
 }

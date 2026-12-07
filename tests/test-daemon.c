@@ -8771,6 +8771,65 @@ child_env_value(GPid pid, const gchar *name)
     return NULL;
 }
 
+static gboolean
+child_has_announced(ClawtAgentRuntime *runtime, GPid pid)
+{
+    g_auto(GStrv) tail = clawt_agent_runtime_get_log_tail(runtime, 50);
+    g_autofree gchar *line = g_strdup_printf("fake-libreclaw %d: ",
+                                             (gint)pid);
+    guint i;
+
+    for (i = 0; tail != NULL && tail[i] != NULL; i++) {
+        if (g_str_has_prefix(tail[i], line))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static gboolean
+on_announce_deadline(gpointer data)
+{
+    gboolean *expired = data;
+
+    *expired = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The new child's pid, once that child has finished its exec.
+ *
+ * agent.restart replies when the spawn returns, and GLib returns from a
+ * spawn when the exec's close-on-exec pipe closes.  The kernel closes it
+ * before it writes the new environment's bounds, so for a moment
+ * /proc/<pid>/environ reads empty.  The fixture's first line is printed
+ * by the new program, so once it is in the log the environment is there.
+ */
+static GPid
+wait_for_restarted_child(Fixture *fixture, ClawtAgent *agent, GPid old_pid)
+{
+    ClawtAgentRuntime *runtime = clawt_agent_get_runtime(agent);
+    GPid pid = clawt_agent_runtime_get_pid(runtime);
+    g_autoptr(GSource) deadline = g_timeout_source_new_seconds(10);
+    g_autofree gchar *id = NULL;
+    gboolean expired = FALSE;
+
+    g_assert_cmpint(pid, >, 0);
+    g_assert_cmpint(pid, !=, old_pid);
+
+    g_source_set_callback(deadline, on_announce_deadline, &expired, NULL);
+    g_source_attach(deadline, fixture->context);
+    while (!child_has_announced(runtime, pid) && !expired)
+        g_main_context_iteration(fixture->context, TRUE);
+    g_source_destroy(deadline);
+    g_assert_true(child_has_announced(runtime, pid));
+
+    id = child_env_value(pid, "CLAWTILLA_AGENT_ID");
+    g_assert_cmpstr(id, ==, clawt_agent_get_id(agent));
+
+    return pid;
+}
+
 static gchar *
 env_fleet_yaml(const gchar *env_yaml, const gchar *computer_yaml)
 {
@@ -8800,12 +8859,14 @@ env_fleet_yaml(const gchar *env_yaml, const gchar *computer_yaml)
 
 static ClawtAgent *
 restart_after_env_edit(Fixture *fixture, const gchar *before_env,
-                       const gchar *after_env, const gchar *computer_yaml)
+                       const gchar *after_env, const gchar *computer_yaml,
+                       GPid *pid)
 {
     g_autofree gchar *before = env_fleet_yaml(before_env, computer_yaml);
     g_autofree gchar *after = env_fleet_yaml(after_env, computer_yaml);
     g_autoptr(GError) error = NULL;
     ClawtAgent *agent;
+    GPid old_pid;
 
     fixture_setup(fixture, before);
     g_assert_true(clawt_daemon_start(fixture->daemon, &error));
@@ -8815,6 +8876,10 @@ restart_after_env_edit(Fixture *fixture, const gchar *before_env,
     g_assert_true(clawt_daemon_start_agent(fixture->daemon, "worker",
                                            &error));
     g_assert_no_error(error);
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "worker");
+    g_assert_nonnull(agent);
+    old_pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
 
     fixture_write_config(fixture, after);
     g_assert_true(clawt_daemon_reload(fixture->daemon, &error));
@@ -8827,11 +8892,12 @@ restart_after_env_edit(Fixture *fixture, const gchar *before_env,
         g_assert_nonnull(reply);
         g_assert_false(clawt_ipc_frame_is_error(reply));
     }
-    g_main_context_pop_thread_default(fixture->context);
 
     agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
                                     "worker");
     g_assert_nonnull(agent);
+    *pid = wait_for_restarted_child(fixture, agent, old_pid);
+    g_main_context_pop_thread_default(fixture->context);
 
     return agent;
 }
@@ -8840,17 +8906,13 @@ static void
 test_agent_restart_takes_the_reloaded_env(void)
 {
     Fixture fixture;
-    ClawtAgent *agent;
     g_autofree gchar *value = NULL;
     GPid pid;
 
-    agent = restart_after_env_edit(&fixture,
-                                   "      CLAWT_TEST_VALUE: \"first\"\n",
-                                   "      CLAWT_TEST_VALUE: \"second\"\n",
-                                   NO_COMPUTER);
-
-    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
-    g_assert_cmpint(pid, >, 0);
+    restart_after_env_edit(&fixture,
+                           "      CLAWT_TEST_VALUE: \"first\"\n",
+                           "      CLAWT_TEST_VALUE: \"second\"\n",
+                           NO_COMPUTER, &pid);
 
     value = child_env_value(pid, "CLAWT_TEST_VALUE");
     g_assert_cmpstr(value, ==, "second");
@@ -8862,23 +8924,15 @@ static void
 test_agent_restart_drops_a_removed_env_key(void)
 {
     Fixture fixture;
-    ClawtAgent *agent;
     g_autofree gchar *removed = NULL;
-    g_autofree gchar *id = NULL;
     GPid pid;
 
-    agent = restart_after_env_edit(&fixture,
-                                   "      CLAWT_TEST_REMOVED: \"there\"\n",
-                                   "", NO_COMPUTER);
-
-    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
-    g_assert_cmpint(pid, >, 0);
+    restart_after_env_edit(&fixture,
+                           "      CLAWT_TEST_REMOVED: \"there\"\n",
+                           "", NO_COMPUTER, &pid);
 
     removed = child_env_value(pid, "CLAWT_TEST_REMOVED");
     g_assert_null(removed);
-
-    id = child_env_value(pid, "CLAWTILLA_AGENT_ID");
-    g_assert_cmpstr(id, ==, "worker");
 
     fixture_teardown(&fixture);
 }
@@ -8892,12 +8946,13 @@ test_agent_restart_gives_the_host_computer_the_reloaded_env(void)
     g_autoptr(GError) error = NULL;
     const gchar *argv[] = { "env", NULL };
     const gchar *out;
+    GPid pid;
 
     agent = restart_after_env_edit(&fixture,
                                    "      CLAWT_TEST_VALUE: \"first\"\n"
                                    "      CLAWT_TEST_REMOVED: \"there\"\n",
                                    "      CLAWT_TEST_VALUE: \"second\"\n",
-                                   HOST_COMPUTER);
+                                   HOST_COMPUTER, &pid);
 
     g_assert_nonnull(clawt_agent_get_computer(agent));
     result = clawt_computer_exec(clawt_agent_get_computer(agent), argv, NULL,
@@ -8944,12 +8999,19 @@ restart_worker(Fixture *fixture)
 {
     g_autoptr(JsonNode) reply = NULL;
     ClawtAgent *agent;
+    ClawtAgentRuntime *runtime;
+    GPid old_pid = 0;
     GPid pid;
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "worker");
+    g_assert_nonnull(agent);
+    runtime = clawt_agent_get_runtime(agent);
+    if (runtime != NULL)
+        old_pid = clawt_agent_runtime_get_pid(runtime);
 
     g_main_context_push_thread_default(fixture->context);
     reply = request(fixture, "agent.restart", "{\"agent\": \"worker\"}");
-    g_main_context_pop_thread_default(fixture->context);
-
     g_assert_nonnull(reply);
     g_assert_false(clawt_ipc_frame_is_error(reply));
 
@@ -8960,8 +9022,8 @@ restart_worker(Fixture *fixture)
                       clawt_agent_get_runtime(agent)) ==
                   clawt_agent_get_config(agent));
 
-    pid = clawt_agent_runtime_get_pid(clawt_agent_get_runtime(agent));
-    g_assert_cmpint(pid, >, 0);
+    pid = wait_for_restarted_child(fixture, agent, old_pid);
+    g_main_context_pop_thread_default(fixture->context);
 
     return pid;
 }
@@ -16798,7 +16860,7 @@ main(int argc, char *argv[])
      */
     g_setenv("XDG_DATA_HOME", data_dir, TRUE);
 
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 	g_test_add_func("/daemon/routine/invalid-update-is-atomic", test_invalid_routine_update_is_atomic);
 	g_test_add_data_func("/daemon/usage/first-turn", GUINT_TO_POINTER(0), test_first_turn_usage_is_charged);
 	g_test_add_data_func("/daemon/usage/excludes-history", GUINT_TO_POINTER(1), test_first_turn_usage_is_charged);

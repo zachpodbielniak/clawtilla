@@ -894,7 +894,7 @@ test_guidance_in_tools_region(void)
 int
 main(int argc, char **argv)
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/reactions/emoji/classifier", test_emoji_classifier);
 	g_test_add_func("/reactions/emoji/prefix-at", test_emoji_prefix_at);

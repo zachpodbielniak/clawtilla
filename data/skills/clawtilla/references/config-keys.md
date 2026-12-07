@@ -496,7 +496,10 @@ see security.md).
 | Key | Type | Default | Agent | Summary |
 |---|---|---|---|---|
 | `checkout` | section |  |  | How a task's own checkout records who wrote what. |
-| `checkout.author_email` | string | `{agent}@clawtilla.invalid` |  | The e-mail address a checkout commits as. |
+| `checkout.identity` | enum | `agent` |  | Who a checkout commits as: agent or operator. |
+| `checkout.trailers` | boolean | `true` |  | Whether a checkout's commits carry the Clawtilla-* trailers. |
+| `checkout.author_name` | string | `{agent}` |  | The name a checkout commits as when checkout.identity is agent. `{agent}` is replaced by the assignee's id. |
+| `checkout.author_email` | string | `{agent}@clawtilla.invalid` |  | The e-mail address a checkout commits as when checkout.identity is agent. |
 
 ## `office` ([config/office.md](config/office.md))
 

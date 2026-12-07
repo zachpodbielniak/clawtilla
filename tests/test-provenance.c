@@ -934,7 +934,8 @@ test_worktree_trailers_and_operator_untouched(void)
 	                                         &error));
 	g_assert_no_error(error);
 	g_assert_true(clawt_provenance_install(checkout, TRUE, "kudu",
-	                                       "kudu@clawtilla.invalid", &error));
+	                                       "kudu@clawtilla.invalid", TRUE,
+	                                       &error));
 	g_assert_no_error(error);
 
 	check_trailers_survive(checkout);
@@ -1000,7 +1001,8 @@ test_clone_trailers(void)
 	                                         CLAWT_CHECKOUT_CLONE, NULL,
 	                                         &error));
 	g_assert_true(clawt_provenance_install(checkout, FALSE, "kudu",
-	                                       "kudu@clawtilla.invalid", &error));
+	                                       "kudu@clawtilla.invalid", TRUE,
+	                                       &error));
 	g_assert_no_error(error);
 
 	hooks_path = GIT_OUT(checkout, "config", "core.hooksPath");
@@ -1038,7 +1040,7 @@ test_turn_file_only_where_installed(void)
 		                                         &error));
 		g_assert_true(clawt_provenance_install(checkout, FALSE, "kudu",
 		                                       "kudu@clawtilla.invalid",
-		                                       &error));
+		                                       TRUE, &error));
 		g_assert_true(clawt_provenance_write_turn(
 			checkout, "task-1", "kudu", "turn-1\nClawtilla-Task: task-evil",
 			NULL, &error));
@@ -1048,6 +1050,109 @@ test_turn_file_only_where_installed(void)
 		trailer = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TASK);
 		g_assert_cmpstr(trailer, ==, "task-1");
 	}
+
+	clawt_test_remove_tree(root);
+}
+
+/* A task checkout of @repo, as checkout open makes one for a host agent. */
+static gchar *
+make_worktree(const gchar *root, const gchar *repo)
+{
+	g_autofree gchar *checkout = g_build_filename(root, "tasks", "01kudu",
+	                                              NULL);
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, checkout,
+	                                         "clawtilla/01kudu",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	return g_steal_pointer(&checkout);
+}
+
+/*
+ * checkout.identity: operator.  The checkout has no identity of its
+ * own, so a commit is the operator's, and the trailers still say which
+ * task and turn made it.
+ */
+static void
+test_operator_identity(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-op-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *checkout = make_worktree(root, repo);
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *author = NULL;
+	g_autofree gchar *task = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(clawt_provenance_install(checkout, TRUE, NULL, NULL, TRUE,
+	                                       &error));
+	g_assert_no_error(error);
+
+	own = GIT_OUT(checkout, "config", "--worktree", "--list");
+	g_assert_null(strstr(own, "user."));
+	g_assert_nonnull(strstr(own, "core.hookspath="));
+
+	start_turn(checkout, "turn-01one");
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+
+	author = GIT_OUT(checkout, "log", "-1", "--format=%an <%ae>");
+	g_assert_cmpstr(author, ==, "Operator <op@example.org>");
+	task = head_trailer(checkout, CLAWT_PROVENANCE_TRAILER_TASK);
+	g_assert_cmpstr(task, ==, "task-01kudu");
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * checkout.trailers: false.  No commit carries a Clawtilla trailer, an
+ * amend included, and the repository's own prepare-commit-msg and
+ * pre-commit still run.
+ */
+static void
+test_trailers_off(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-off-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *checkout = NULL;
+	g_autofree gchar *hook = g_build_filename(repo, ".git", "hooks",
+	                                          "prepare-commit-msg", NULL);
+	g_autofree gchar *ran_path = g_build_filename(repo, ".git",
+	                                              "operator-hook-ran", NULL);
+	g_autofree gchar *author = NULL;
+	g_autofree gchar *trailers = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(g_file_set_contents(hook,
+		"#!/bin/sh\n"
+		"git interpret-trailers --in-place --trailer 'Reviewed-by: Operator' "
+		"\"$1\"\n", -1, NULL));
+	g_assert_cmpint(g_chmod(hook, 0755), ==, 0);
+	checkout = make_worktree(root, repo);
+
+	g_assert_true(clawt_provenance_install(checkout, TRUE, "kudu",
+	                                       "kudu@clawtilla.invalid", FALSE,
+	                                       &error));
+	g_assert_no_error(error);
+
+	start_turn(checkout, "turn-01one");
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+
+	author = GIT_OUT(checkout, "log", "-1", "--format=%an <%ae>");
+	g_assert_cmpstr(author, ==, "kudu <kudu@clawtilla.invalid>");
+	trailers = GIT_OUT(checkout, "log", "-1", "--format=%(trailers:only)");
+	g_assert_cmpstr(trailers, ==, "Reviewed-by: Operator");
+	g_assert_true(g_file_test(ran_path, G_FILE_TEST_EXISTS));
+
+	g_clear_pointer(&trailers, g_free);
+	start_turn(checkout, "turn-02two");
+	GIT(checkout, "commit", "-q", "--amend", "-m", "fix(foo): bound it");
+	trailers = GIT_OUT(checkout, "log", "-1", "--format=%(trailers:only)");
+	g_assert_null(strstr(trailers, "Clawtilla-"));
 
 	clawt_test_remove_tree(root);
 }
@@ -1074,7 +1179,8 @@ test_blame(void)
 	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
 	                                         &error));
 	g_assert_true(clawt_provenance_install(checkout, TRUE, "kudu",
-	                                       "kudu@clawtilla.invalid", &error));
+	                                       "kudu@clawtilla.invalid", TRUE,
+	                                       &error));
 	start_turn(checkout, "turn-01one");
 	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
 	GIT(checkout, "commit", "-q", "-am", "fix(foo): bound the read");
@@ -2530,6 +2636,9 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/git/clone-trailers", test_clone_trailers);
 	g_test_add_func("/provenance/git/turn-file-only-where-installed",
 	                test_turn_file_only_where_installed);
+	g_test_add_func("/provenance/git/operator-identity",
+	                test_operator_identity);
+	g_test_add_func("/provenance/git/trailers-off", test_trailers_off);
 	g_test_add_func("/provenance/git/blame", test_blame);
 	g_test_add_func("/provenance/ledger/redacts-urls-and-cut-keys",
 	                test_ledger_redacts_urls_and_cut_keys);

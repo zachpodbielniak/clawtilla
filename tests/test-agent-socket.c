@@ -1221,7 +1221,7 @@ test_unknown_federation_room_is_refused(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/agent-socket/box-has-no-operator-socket",
                     test_box_has_no_operator_socket);

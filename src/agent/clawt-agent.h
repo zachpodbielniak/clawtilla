@@ -825,6 +825,22 @@ const gchar *clawt_agent_get_turn_origin(ClawtAgent *self);
 void clawt_agent_set_turn_task_id(ClawtAgent *self, const gchar *task_id);
 
 /**
+ * clawt_agent_set_turn_scope_task:
+ * @self: a #ClawtAgent
+ * @task_id: (nullable): the task whose cgroup the delivery was sent with
+ *
+ * Records which task's cgroup the turn about to run will run in: the
+ * task the router passed to clawt_link_deliver_task() with a cgroup,
+ * or %NULL when it passed none.  Set right after the
+ * clawt_agent_deliver_item() or clawt_agent_deliver_merged() it
+ * describes, and read by clawt_agent_has_turn_for_task().
+ *
+ * Since: 0.84.0
+ */
+void clawt_agent_set_turn_scope_task(ClawtAgent  *self,
+                                     const gchar *task_id);
+
+/**
  * clawt_agent_get_turn_task_id:
  * @self: a #ClawtAgent
  *
@@ -1240,6 +1256,21 @@ const gchar *clawt_agent_get_turn_room_of(ClawtAgent  *self,
  */
 const gchar *clawt_agent_get_turn_task_id_in(ClawtAgent  *self,
                                              const gchar *room_id);
+
+/**
+ * clawt_agent_has_turn_for_task:
+ * @self: a #ClawtAgent
+ * @task_id: a task
+ *
+ * Whether a turn that runs in @task_id's cgroup is running, or has been
+ * delivered and not yet begun (see clawt_agent_set_turn_scope_task()).
+ *
+ * Returns: %TRUE while such a turn exists
+ *
+ * Since: 0.84.0
+ */
+gboolean clawt_agent_has_turn_for_task(ClawtAgent  *self,
+                                       const gchar *task_id);
 
 /**
  * clawt_agent_get_last_turn_room:

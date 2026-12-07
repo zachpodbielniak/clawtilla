@@ -60,6 +60,7 @@ struct _ClawtLink {
     gboolean  can_session_drop; /* "session_drop": chat.session_drop */
     gboolean  can_session_fork; /* "session_fork": chat.session_fork */
     gboolean  can_reactions;    /* "reactions": chat.reaction, `reactions` */
+    gboolean  can_task_scope;
     gboolean  reactions_on;     /* the daemon's orchestration.reactions */
 
     ClawtLinkMcpHandler mcp_handler;
@@ -186,6 +187,7 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_session_drop = FALSE;
     self->can_session_fork = FALSE;
     self->can_reactions = FALSE;
+    self->can_task_scope = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -248,6 +250,12 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     g_strcmp0(json_node_get_string(element),
                               "reactions") == 0)
                     self->can_reactions = TRUE;
+
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "task_scope") == 0)
+                    self->can_task_scope = TRUE;
             }
         }
     }
@@ -1110,6 +1118,36 @@ clawt_link_deliver_steer(ClawtLink    *self,
                          gboolean      steer,
                          GError      **error)
 {
+    return clawt_link_deliver_task(self, room_id, sender_id, sender_name,
+                                   body, thread_id, session_peer, model,
+                                   overrides_allowed, message_id, steer,
+                                   NULL, NULL, error);
+}
+
+gboolean
+clawt_link_get_can_task_scope(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_task_scope;
+}
+
+gboolean
+clawt_link_deliver_task(ClawtLink    *self,
+                        const gchar  *room_id,
+                        const gchar  *sender_id,
+                        const gchar  *sender_name,
+                        const gchar  *body,
+                        const gchar  *thread_id,
+                        const gchar  *session_peer,
+                        const gchar  *model,
+                        gboolean      overrides_allowed,
+                        const gchar  *message_id,
+                        gboolean      steer,
+                        const gchar  *task_id,
+                        const gchar  *task_cgroup,
+                        GError      **error)
+{
     g_autoptr(JsonObject) payload = json_object_new();
 
     g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
@@ -1175,6 +1213,13 @@ clawt_link_deliver_steer(ClawtLink    *self,
         if (session_key != NULL)
             json_object_set_string_member(payload, "session_key",
                                           session_key);
+    }
+
+    if (task_id != NULL) {
+        json_object_set_string_member(payload, "task_id", task_id);
+        if (task_cgroup != NULL && self->can_task_scope)
+            json_object_set_string_member(payload, "task_cgroup",
+                                          task_cgroup);
     }
 
     return send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_IN, NULL, payload,

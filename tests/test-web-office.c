@@ -841,7 +841,7 @@ test_board_in_poll(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/web-office/file-types", test_file_types);
     g_test_add_func("/web-office/json-for-script-escapes", test_json_for_script_escapes);

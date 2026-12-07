@@ -14,6 +14,7 @@
 
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -82,4 +83,44 @@ clawt_test_count_substrings(const gchar *haystack, const gchar *needle)
     }
 
     return count;
+}
+
+static inline gchar **
+clawt_test_home_slot(void)
+{
+    static gchar *home;
+
+    return &home;
+}
+
+static inline void
+clawt_test_remove_home(void)
+{
+    gchar **home = clawt_test_home_slot();
+
+    clawt_test_remove_tree(*home);
+    g_clear_pointer(home, g_free);
+}
+
+/*
+ * g_test_init() for a test that starts a daemon: the process gets a home
+ * of its own, made under $TMPDIR, inherited by every child it starts and
+ * removed at exit.
+ *
+ * A daemon reads ~/.agents/skills (skills.extra_dirs) and more under
+ * $HOME, so a test run with the operator's home passed or failed on
+ * their files.  G_TEST_OPTION_ISOLATE_DIRS is no substitute: it gives
+ * children HOME=/dev/null and moves XDG_DATA_DIRS away from GIO's schemas.
+ */
+static inline void
+clawt_test_init(int *argc, char ***argv)
+{
+    gchar **home = clawt_test_home_slot();
+
+    *home = g_dir_make_tmp("clawt-home-XXXXXX", NULL);
+    g_assert_nonnull(*home);
+    g_setenv("HOME", *home, TRUE);
+    atexit(clawt_test_remove_home);
+
+    g_test_init(argc, argv, NULL);
 }
