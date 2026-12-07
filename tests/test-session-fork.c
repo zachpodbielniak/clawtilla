@@ -1223,7 +1223,7 @@ test_reply_path_records_the_turn(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/session-fork/r1-copies-up-to-the-message",
 		test_fork_copies_up_to_the_message);

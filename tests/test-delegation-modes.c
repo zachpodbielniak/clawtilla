@@ -2030,7 +2030,7 @@ test_daemon_decision_operator_first_and_unrouted(void)
 int
 main(int argc, char **argv)
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/delegation-modes/consult-role-and-label",
 		test_consult_role_and_label);

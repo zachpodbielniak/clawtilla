@@ -1600,7 +1600,7 @@ main(
 	int   argc,
 	char *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/usage-ledger/origin-kinds",
 			test_each_origin_kind_is_classified);

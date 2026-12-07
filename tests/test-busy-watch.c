@@ -619,7 +619,7 @@ main(
 ){
 	gint status;
 
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/busy/parse/last-parenthesis",
 		test_parse_counts_from_the_last_parenthesis);

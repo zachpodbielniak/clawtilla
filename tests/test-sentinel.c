@@ -527,7 +527,7 @@ main(
 	gint   argc,
 	gchar *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/sentinel/scan/groups", test_the_scan_groups_into_issues);
 	g_test_add_func("/sentinel/scan/read-only",

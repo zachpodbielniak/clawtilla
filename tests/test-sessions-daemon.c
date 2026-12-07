@@ -951,7 +951,7 @@ test_deleted_row_stays_on_busy(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/sessions/sweep-after-hello", test_sweep_after_hello);
 	g_test_add_func("/sessions/delete-drop-after-connect",

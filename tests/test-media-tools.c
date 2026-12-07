@@ -657,7 +657,7 @@ test_newest_id(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/media/service-for-tool", test_service_for_tool);
 	g_test_add_func("/media/request", test_request);

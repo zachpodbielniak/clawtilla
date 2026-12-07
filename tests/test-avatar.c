@@ -961,7 +961,7 @@ test_avatar_set_has_no_path_parameter(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/avatar/png-detected", test_png_detected);
     g_test_add_func("/avatar/jpg-detected", test_jpg_detected);

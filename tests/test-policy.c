@@ -885,7 +885,7 @@ test_hook_deadline_below_timeout(void)
 gint
 main(gint argc, gchar *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/policy/parse-rule", test_parse_rule);
     g_test_add_func("/policy/local-reads-only", test_local_reads_only);

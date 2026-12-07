@@ -1652,7 +1652,7 @@ test_checkout_commits_as_the_configured_author(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/provenance/daemon/from-the-line-to-the-request",
 	                test_from_the_line_to_the_request);

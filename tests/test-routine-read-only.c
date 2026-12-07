@@ -427,7 +427,7 @@ test_reload_marks_a_routine_room_read_only(void)
 gint
 main(gint argc, gchar *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     /*
      * The fixture's fleet holds a routine the daemon warns about at load,

@@ -1043,7 +1043,7 @@ test_a_fleet_resume_keeps_a_named_pause(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/notices/store/round-trip", test_a_notice_round_trips);
     g_test_add_func("/notices/store/read-dismiss-clear",

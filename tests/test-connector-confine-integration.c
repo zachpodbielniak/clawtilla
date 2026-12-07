@@ -561,7 +561,7 @@ main(
 	int    argc,
 	char **argv
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/connector-confine-integration/open",
 	                test_open_agent_uses_its_connector);

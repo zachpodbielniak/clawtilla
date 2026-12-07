@@ -401,7 +401,7 @@ test_room_read_all_covers_every_room(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/read-store/reopen", test_a_mark_survives_a_reopen);
     g_test_add_func("/read-store/per-room", test_marks_are_per_room);

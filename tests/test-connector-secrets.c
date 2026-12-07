@@ -127,7 +127,7 @@ main(
 	int   argc,
 	char *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/connector-secrets/flat-credential-moves",
 	                test_a_flat_credential_moves_at_start);

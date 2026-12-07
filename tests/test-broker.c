@@ -1848,7 +1848,7 @@ main(
 	int   argc,
 	char *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	/* the same answer here as on a machine without Tailscale */
 	clawt_broker_test_set_tailnet_address("");

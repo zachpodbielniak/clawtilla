@@ -1317,7 +1317,7 @@ test_api_key(void)
 gint
 main(gint argc, gchar *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/office-custodial/paths", test_paths);
     g_test_add_func("/office-custodial/refused-write-is-undone", test_refused_write_is_undone);

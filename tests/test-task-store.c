@@ -3627,7 +3627,7 @@ main(
 	int   argc,
 	char *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/task-store/json/round-trip",
 	                test_json_round_trip_keeps_every_field);

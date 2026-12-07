@@ -636,7 +636,7 @@ test_reaction_reaches_the_host(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/office-feed/change-flips-has-avatar", test_change_flips_has_avatar);
     g_test_add_func("/office-feed/reaction-reaches-the-host", test_reaction_reaches_the_host);

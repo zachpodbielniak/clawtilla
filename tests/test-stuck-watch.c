@@ -868,7 +868,7 @@ test_daemon_hung_turn(void)
 int
 main(int argc, char **argv)
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/stuck/orphaned/fires-once", test_orphaned_fires_once);
 	g_test_add_func("/stuck/orphaned/healthy-never-fires",

@@ -985,7 +985,7 @@ test_shipped_worlds_seat_two_hundred(void)
 gint
 main(gint argc, gchar *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/office/turns-are-per-room", test_turns_are_per_room);
     g_test_add_func("/office/decay", test_decay);

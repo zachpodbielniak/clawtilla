@@ -1428,7 +1428,7 @@ main(
 	int   argc,
 	char *argv[]
 ){
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/tailscale-serve/edit/adds", test_edit_adds_and_is_idempotent);
 	g_test_add_func("/tailscale-serve/edit/keeps-theirs",

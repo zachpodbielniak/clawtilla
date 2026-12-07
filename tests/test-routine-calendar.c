@@ -1451,7 +1451,7 @@ main(
 ){
 	/* Before anything asks GLib for local time, so every answer is Detroit's. */
 	g_setenv("TZ", ZONE, TRUE);
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/calendar/cron/hourly-dst", test_hourly_across_dst);
 	g_test_add_func("/calendar/cron/daily-dst", test_daily_across_dst);

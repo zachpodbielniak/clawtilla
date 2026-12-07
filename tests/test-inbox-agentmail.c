@@ -828,7 +828,7 @@ main(
 	char *argv[]
 ){
 	g_setenv("CLAWT_TEST_AGENTMAIL_KEY", KEY, TRUE);
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/inbox-agentmail/gate", test_gate);
 	g_test_add_func("/inbox-agentmail/tools", test_tools);
