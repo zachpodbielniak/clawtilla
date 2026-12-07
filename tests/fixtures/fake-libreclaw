@@ -14,10 +14,13 @@
 #   FAKE_LIBRECLAW_EXIT_CODE  exit with this status (default 0)
 #   FAKE_LIBRECLAW_SLEEP      stay alive this many seconds first
 #   FAKE_LIBRECLAW_OUTPUT     print this instead of the default line
+#
+# The default line names this shell's pid, so a test can tell which child
+# spoke: a restarted child that has printed it has finished its exec.
 
 set -eu
 
-echo "${FAKE_LIBRECLAW_OUTPUT:-fake-libreclaw: started with $*}"
+echo "${FAKE_LIBRECLAW_OUTPUT:-fake-libreclaw $$: started with $*}"
 
 if [ -n "${FAKE_LIBRECLAW_SLEEP:-}" ]
 then
