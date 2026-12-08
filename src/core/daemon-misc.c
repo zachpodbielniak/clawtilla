@@ -1002,9 +1002,11 @@ clawt_daemon_handle_misc(
 		 * for a grouping this daemon does not have would otherwise draw
 		 * a table under the wrong heading and call it the answer.
 		 */
-		if (by != NULL && *by != '\0' && clawt_usage_group_index(by) < 0)
+		if (by != NULL && *by != '\0' && clawt_usage_group_index(by) < 0 &&
+		    g_strcmp0(by, "agent,tag") != 0)
 			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-				"usage.ledger groups by agent, model, origin, day or tag");
+				"usage.ledger groups by agent, model, origin, day, tag "
+				"or agent,tag");
 
 		if (only != NULL && *only != '\0' &&
 		    clawt_agent_manager_get(self->agents, only) == NULL)
@@ -1013,7 +1015,8 @@ clawt_daemon_handle_misc(
 
 		ledger = clawt_usage_ledger_new(by);
 
-		if (g_strcmp0(by, "tag") == 0 && self->state_dir != NULL) {
+		if ((g_strcmp0(by, "tag") == 0 || g_strcmp0(by, "agent,tag") == 0) &&
+		    self->state_dir != NULL) {
 			g_autofree gchar *provenance = g_build_filename(
 				self->state_dir, "provenance.db", NULL);
 			g_autofree gchar *tasks_db = g_build_filename(

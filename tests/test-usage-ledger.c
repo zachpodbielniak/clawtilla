@@ -1125,6 +1125,15 @@ test_ledger_payload(void)
 	object = json_node_get_object(fallback);
 	g_assert_cmpstr(json_object_get_string_member(object, "by"), ==, "agent");
 	g_assert_false(json_object_has_member(object, "agent"));
+
+	{
+		g_autoptr(JsonNode) cross = clawt_usage_ledger_payload(0, "agent,tag",
+								      NULL);
+
+		object = json_node_get_object(cross);
+		g_assert_cmpstr(json_object_get_string_member(object, "by"), ==,
+				"agent,tag");
+	}
 }
 
 /* ── Through the daemon ──────────────────────────────────────────── */
@@ -1767,6 +1776,8 @@ test_provenance_join_and_chart(void)
 		   strstr(chart, "untagged") != NULL);
 	expect_int(given, "show the overlap dollars", TRUE,
 		   strstr(chart, "$1.00") != NULL && strstr(chart, "$0.50") != NULL);
+	expect_int(given, "name the bot under the chart", TRUE,
+		   strstr(chart, "bots") != NULL && strstr(chart, "chief") != NULL);
 
 	{
 		g_autoptr(ClawtUsageLedger) again = clawt_usage_ledger_new("tag");
@@ -1844,6 +1855,122 @@ test_task_tags_win_over_the_title(void)
 	scratch_teardown(&scratch);
 }
 
+static void
+test_spend_by_bot(void)
+{
+	const gchar *both[] = { "feature", "review", NULL };
+	const gchar *feature[] = { "feature", NULL };
+	const gchar *given = "two bots, one shared tag and one untagged turn";
+	g_autoptr(ClawtUsageLedger) ledger = clawt_usage_ledger_new("agent,tag");
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *chart = NULL;
+	g_autofree gchar *table = NULL;
+	g_autofree gchar *csv = NULL;
+	JsonObject *reply;
+	JsonObject *chief;
+	JsonObject *worker;
+	JsonArray *agents;
+	gint64 sum = 0;
+	guint i;
+
+	g_assert_cmpstr(clawt_usage_ledger_get_by(ledger), ==, "agent,tag");
+	g_assert_cmpint(clawt_usage_group_index("agent,tag"), ==, -1);
+	g_assert_cmpuint(clawt_usage_group_count(), ==, 5);
+
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "opus", "operator",
+				    both, 1, 1, 100);
+	clawt_usage_ledger_add_turn(ledger, "chief", 1, "opus", "operator",
+				    NULL, 1, 1, 40);
+	clawt_usage_ledger_add_turn(ledger, "worker", 1, "opus", "agent:chief",
+				    feature, 1, 1, 50);
+
+	node = clawt_usage_ledger_to_json(ledger);
+	reply = json_node_get_object(node);
+	chief = row_named(reply, "agents", "chief");
+	worker = row_named(reply, "agents", "worker");
+	expect_int(given, "count chief once", 140, int_of(chief, "cost_micros"));
+	expect_int(given, "count the shared tag on chief", 100,
+		   int_of(row_named(chief, "tags", "feature"), "cost_micros"));
+	expect_int(given, "count review on chief", 100,
+		   int_of(row_named(chief, "tags", "review"), "cost_micros"));
+	expect_int(given, "count chief's untagged turn", 40,
+		   int_of(row_named(chief, "tags", CLAWT_USAGE_UNTAGGED),
+			  "cost_micros"));
+	expect_int(given, "count worker once", 50, int_of(worker, "cost_micros"));
+	expect_int(given, "count feature on worker", 50,
+		   int_of(row_named(worker, "tags", "feature"), "cost_micros"));
+	g_assert_null(row_named(worker, "tags", CLAWT_USAGE_UNTAGGED));
+
+	agents = json_object_get_array_member(reply, "agents");
+	for (i = 0; i < json_array_get_length(agents); i++)
+		sum += int_of(json_array_get_object_element(agents, i), "cost_micros");
+	expect_int(given, "add the bots up to the fleet", 
+		   int_of(json_object_get_object_member(reply, "total"),
+			  "cost_micros"),
+		   sum);
+	expect_int(given, "keep the exact set", 100,
+		   int_of(row_named(reply, "groups", "feature+review"),
+			  "cost_micros"));
+
+	chart = clawt_usage_ledger_chart(reply);
+	expect_int(given, "head the bot section", TRUE, strstr(chart, "bots") != NULL);
+	expect_int(given, "name both bots", TRUE,
+		   strstr(chart, "chief") != NULL && strstr(chart, "worker") != NULL);
+
+	table = clawt_usage_ledger_table(reply);
+	expect_int(given, "head the table with the bot", TRUE,
+		   strstr(table, "BOT") != NULL);
+	expect_int(given, "indent a tag under the bot", TRUE,
+		   strstr(table, "  feature") != NULL);
+
+	csv = clawt_usage_ledger_csv(reply);
+	expect_int(given, "head the csv with bot and tag", TRUE,
+		   g_str_has_prefix(csv, "bot,tag,"));
+	expect_int(given, "write chief's feature cell", TRUE,
+		   strstr(csv, "chief,feature,") != NULL);
+	expect_int(given, "write worker's feature cell", TRUE,
+		   strstr(csv, "worker,feature,") != NULL);
+
+	{
+		Scratch scratch = { 0 };
+		g_autofree gchar *state_dir = NULL;
+		g_autofree gchar *provenance = NULL;
+		g_autoptr(ClawtUsageLedger) joined = NULL;
+		g_autoptr(JsonNode) joined_node = NULL;
+		g_autoptr(GError) error = NULL;
+		JsonObject *joined_reply;
+		JsonObject *bot;
+		gint64 row;
+
+		scratch_setup(&scratch);
+		state_dir = make_state_dir(scratch.dir, "chief");
+		provenance = g_build_filename(scratch.dir, "provenance.db", NULL);
+		write_steps(provenance,
+			    "INSERT INTO steps (turn, task, path) VALUES "
+			    "('turn-one', 'task-a', 'src/a.c');");
+		row = add_row(state_dir, "dm:chief:user", "clawtilla", "opus",
+			      1, 1, 70, 10);
+		record_full(state_dir, row, 10, "dm:chief:user",
+			    CLAWT_USAGE_ORIGIN_AGENT, "chief", NULL, "turn-one",
+			    NULL);
+
+		joined = clawt_usage_ledger_new("agent,tag");
+		clawt_usage_ledger_set_work_rules(joined, TRUE);
+		clawt_usage_ledger_set_provenance(joined, provenance);
+		clawt_usage_ledger_note_task(joined, "task-a", "feat: ship", NULL,
+					     NULL, NULL, NULL, NULL);
+		g_assert_true(clawt_usage_ledger_add_agent(joined, "chief",
+							   state_dir, 0, &error));
+		g_assert_no_error(error);
+		joined_node = clawt_usage_ledger_to_json(joined);
+		joined_reply = json_node_get_object(joined_node);
+		bot = row_named(joined_reply, "agents", "chief");
+		expect_int(given, "count the provenance task under the bot", 70,
+			   int_of(row_named(bot, "tags", "feature"), "cost_micros"));
+		scratch_teardown(&scratch);
+	}
+}
+
 int
 main(
 	int   argc,
@@ -1894,6 +2021,7 @@ main(
 			test_provenance_join_and_chart);
 	g_test_add_func("/usage-ledger/task-tags-win",
 			test_task_tags_win_over_the_title);
+	g_test_add_func("/usage-ledger/bots", test_spend_by_bot);
 
 	return g_test_run();
 }

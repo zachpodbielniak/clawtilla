@@ -4,7 +4,7 @@
 
 Show fleet spend by kind of work, as an UpSet chart of the tag overlaps `clawtilla cost --by tag` already counts, and follow one tag down to the task, the turn, and the files that turn changed. From a line, `clawtilla why --cost` reports what that turn cost.
 
-This builds on task tags, `cost.tag_rules`, and `clawtilla cost --by tag` (67944720). It does not add a second grouping.
+This builds on task tags, `cost.tag_rules`, and `clawtilla cost --by tag` (67944720). The tag set is still that one grouping. `--by agent,tag` splits the same tags by agent. The chart calls an agent a bot. The code keeps the name agent.
 
 ## Data path
 
@@ -28,7 +28,8 @@ Live `tasks.db` has 2510 tasks and none with a `tags` field. Live `cost.tag_rule
 
 - Add `turn_id` on `turn_origin`, written at charge time from `clawt_agent_get_turn_id_in()`. Readers of an older file treat the column as absent.
 - When a turn has no stored tags and no stored task, and its `turn_id` is set, read `provenance.db` read-only and take the task if every step of that turn names the same one. No time matching.
-- Tag order, unchanged where it already exists: stored tags, else that task's stored tags, else the first `cost.tag_rules` match, else the work-kind rules from `spend-tags/rules.md` (union, one parent hop). The work-kind rules run only for `--by tag`, and only when the three above produced nothing, so an operator's `cost.tag_rules` still wins and the existing tag tests keep their untagged rows.
+- Tag order, unchanged where it already exists: stored tags, else that task's stored tags, else the first `cost.tag_rules` match, else the work-kind rules from `spend-tags/rules.md` (union, one parent hop). The work-kind rules run only for `--by tag` and `--by agent,tag`, and only when the three above produced nothing, so an operator's `cost.tag_rules` still wins and the existing tag tests keep their untagged rows.
+- Each such turn is also counted once under its agent, and again under every tag it has, including `untagged` when it has none. The five group nicks stay `agent`, `model`, `origin`, `day`, `tag`. `agent,tag` is an extra ledger mode, not a sixth nick, so the Spending selectors do not grow a tab. The tag chart prints the bot section under the UpSet. The web Spending page shows that chart when the grouping is tag.
 - `clawtilla cost --by tag --chart` reads the state files in this process. The running daemon is not restarted and is not asked to group. The same prepare step is on `usage.ledger` for the next time the daemon starts.
 - `clawtilla cost --task ID` lists that task's priced turns and the provenance file paths for it.
 - `clawtilla why --cost` adds the cost of each turn the reply names, from `turn_id` in the ledgers. A turn with no such row is said to have none.
@@ -39,11 +40,15 @@ Work-kind rules follow `rules.md`: prefix and phrase tags on the task title and 
 
 ```
 clawtilla cost --by tag --days 7 --chart
-clawtilla cost --task TASK
+clawtilla cost --by agent,tag --days 7
+clawtilla cost --by agent,tag --agent BOT --days 7
+clawtilla cost --by tag --agent BOT --task TASK
 clawtilla why src/foo.c:212 --cost
 ```
 
-`--chart` implies `--by tag`. It prints the existing tag table, then one bar per tag (share of the priced total, inclusive) and one UpSet row per exact set. Untagged is a row in both.
+`--chart` implies `--by tag` unless `--by agent,tag` is set, and then the chart is the same picture. It prints one bar per tag (share of the priced total, inclusive), one UpSet row per exact set, then one block per bot: that bot's total once, then its tags. Tag lines overlap. Bot totals add up to the fleet total.
+
+`--by agent,tag` prints the cross-tab (heading BOT) instead of the tag table, and `--csv` writes `bot,tag,...`. It reads the state files in this process, same as `--chart`, so today's daemon does not have to be restarted. `--agent ID` keeps one bot. From there `--task TASK` is the task, and `why --cost` is the lines.
 
 ## Web
 
@@ -56,6 +61,7 @@ Settings → Spending (`clients/web/web-settings.c`) is the cost page. It alread
 - Provenance: one turn, one task, the usage row has no task and no tags, `--by tag` with work rules counts it under the task's title. Two tasks on one turn leave it untagged. A missing provenance file does not fail the report.
 - The chart names each tag, the untagged share, and an overlap row whose dollars are the region's.
 - `clawt_usage_turn_cost()` sums only rows with that `turn_id`.
+- `--by agent,tag`: two agents, one shared tag. Each bot's total counts the turn once. The shared tag counts it under both bots. The sum of bot totals is the fleet total. A turn with no tags is that bot's untagged row. The chart heading says bots. The CSV header is `bot,tag`. `clawt_usage_ledger_new("agent,tag")` keeps that mode. `clawt_usage_group_index("agent,tag")` stays -1. A provenance task with no stored tags is counted under that bot.
 
 ## Untagged, measured
 

@@ -7679,7 +7679,8 @@ cost_from_files(
 	const gchar *by,
 	const gchar *only_agent,
 	gboolean     chart,
-	const gchar *task_id
+	const gchar *task_id,
+	gboolean     csv
 ){
 	g_autoptr(ClawtConfig) config = NULL;
 	g_autoptr(GError) error = NULL;
@@ -7702,11 +7703,11 @@ cost_from_files(
 		return EXIT_FAILURE;
 	}
 
-	if (chart)
+	if (chart && g_strcmp0(by, "agent,tag") != 0)
 		by = "tag";
 
 	ledger = clawt_usage_ledger_new(by);
-	if (g_strcmp0(by, "tag") == 0) {
+	if (g_strcmp0(by, "tag") == 0 || g_strcmp0(by, "agent,tag") == 0) {
 		g_autofree gchar *provenance = g_build_filename(
 			state_dir, "provenance.db", NULL);
 		g_autofree gchar *tasks_db = g_build_filename(
@@ -7753,7 +7754,11 @@ cost_from_files(
 	body = clawt_usage_ledger_to_json(ledger);
 	root = json_node_get_object(body);
 
-	if (chart) {
+	if (csv) {
+		g_autofree gchar *document = clawt_usage_ledger_csv(root);
+
+		fputs(document, stdout);
+	} else if (chart) {
 		g_autofree gchar *drawn = clawt_usage_ledger_chart(root);
 
 		fputs(drawn, stdout);
@@ -7938,9 +7943,10 @@ cmd_cost(int argc, char *argv[])
             by_day = TRUE;
         } else if (g_strcmp0(argv[i], "--by") == 0 && i + 1 < (guint)argc) {
             group_by = argv[++i];
-            if (clawt_usage_group_index(group_by) < 0) {
+            if (clawt_usage_group_index(group_by) < 0 &&
+                g_strcmp0(group_by, "agent,tag") != 0) {
                 g_printerr("clawtilla cost: --by takes agent, model, origin, "
-                           "day or tag, not '%s'\n", group_by);
+                           "day, tag or agent,tag, not '%s'\n", group_by);
                 return EXIT_FAILURE;
             }
         } else if (g_strcmp0(argv[i], "--csv") == 0) {
@@ -7953,7 +7959,7 @@ cmd_cost(int argc, char *argv[])
                    g_strcmp0(argv[i], "--help") == 0) {
             g_print("Usage: clawtilla cost [--today | --days N] "
                     "[--agent ID] [--by-day]\n"
-                    "       clawtilla cost --by agent|model|origin|day|tag "
+                    "       clawtilla cost --by agent|model|origin|day|tag|agent,tag "
                     "[--csv] [--chart] [--task ID] [--today | --days N] "
                     "[--agent ID]\n"
                     "\n"
@@ -7974,6 +7980,9 @@ cmd_cost(int argc, char *argv[])
                     "It prints a row per tag (a turn counts under every tag\n"
                     "it has, so these overlap), then a row per exact set of\n"
                     "tags, then untagged; those last two add up to the total.\n"
+                    "--by agent,tag is the same tags per bot: one row for the\n"
+                    "bot (the turn once) and a row per tag. --csv writes\n"
+                    "bot,tag. The code calls a bot an agent.\n"
                     "\n"
                     "--csv prints the same table as CSV (by agent unless\n"
                     "--by says otherwise), ready for a spreadsheet; by tag,\n"
@@ -7989,13 +7998,16 @@ cmd_cost(int argc, char *argv[])
                     "  clawtilla cost --by model --days 30\n"
                     "  clawtilla cost --by tag --days 7  # fixes vs features\n"
                     "  clawtilla cost --by tag --chart --days 7\n"
+                    "  clawtilla cost --by agent,tag --days 7\n"
+                    "  clawtilla cost --by agent,tag --agent chief\n"
                     "  clawtilla cost --task task-01abc\n"
                     "  clawtilla cost --by day --csv > spending.csv\n"
                     "\n"
-                    "--chart draws the tag rows as bars and the exact sets\n"
-                    "as an UpSet. It reads the ledger files in this process\n"
-                    "(--chart implies --by tag). --task prints that task's\n"
-                    "priced turns and the files provenance recorded for it.\n");
+                    "--chart draws the tag rows as bars, the exact sets as\n"
+                    "an UpSet, then each bot. It reads the ledger files in\n"
+                    "this process (--chart implies --by tag). --by agent,tag\n"
+                    "reads the files too. --task prints that task's priced\n"
+                    "turns and the files provenance recorded for it.\n");
             return EXIT_SUCCESS;
         } else {
             g_printerr("clawtilla cost: unknown option '%s'\n", argv[i]);
@@ -8003,25 +8015,26 @@ cmd_cost(int argc, char *argv[])
         }
     }
 
-    if (chart && group_by != NULL && g_strcmp0(group_by, "tag") != 0) {
+    if (chart && group_by != NULL && g_strcmp0(group_by, "tag") != 0 &&
+        g_strcmp0(group_by, "agent,tag") != 0) {
         g_printerr("clawtilla cost: --chart is the tag chart; "
                    "it implies --by tag\n");
         return EXIT_FAILURE;
     }
 
-    if (chart || task_id != NULL) {
+    if (chart || task_id != NULL || g_strcmp0(group_by, "agent,tag") == 0) {
         if (by_day) {
             g_printerr("clawtilla cost: --by-day is the summary's strip\n");
             return EXIT_FAILURE;
         }
-        if (csv) {
+        if (csv && (chart || task_id != NULL)) {
             g_printerr("clawtilla cost: --chart and --task print text; "
                        "use --csv without them\n");
             return EXIT_FAILURE;
         }
         return cost_from_files(since,
                                group_by != NULL ? group_by : "tag",
-                               only_agent, chart, task_id);
+                               only_agent, chart, task_id, csv);
     }
 
     if (group_by != NULL || csv) {

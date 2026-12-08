@@ -853,5 +853,40 @@ clawt_usage_ledger_chart(JsonObject *reply)
 				       untagged ? CLAWT_USAGE_UNTAGGED : key);
 	}
 
+	{
+		JsonArray *agents = array_member(reply, "agents");
+
+		if (agents != NULL && json_array_get_length(agents) > 0) {
+			g_string_append(out, "\nbots (each bot once; a tag line "
+					"counts the whole turn)\n");
+			for (i = 0; i < json_array_get_length(agents); i++) {
+				JsonObject *agent = json_array_get_object_element(
+					agents, i);
+				JsonArray *rows = array_member(agent, "tags");
+				const gchar *key = clawt_ipc_payload_string(agent,
+									    "key");
+				guint r;
+
+				bar_line(out, key != NULL ? key : "?",
+					 clawt_ipc_payload_int(agent, "cost_micros", 0),
+					 total_cost);
+				for (r = 0; rows != NULL &&
+				     r < json_array_get_length(rows); r++) {
+					JsonObject *tag = json_array_get_object_element(
+						rows, r);
+					const gchar *name = clawt_ipc_payload_string(
+						tag, "key");
+					g_autofree gchar *line = g_strdup_printf(
+						"  %s", name != NULL ? name : "?");
+
+					bar_line(out, line,
+						 clawt_ipc_payload_int(tag,
+							"cost_micros", 0),
+						 total_cost);
+				}
+			}
+		}
+	}
+
 	return g_string_free(out, FALSE);
 }

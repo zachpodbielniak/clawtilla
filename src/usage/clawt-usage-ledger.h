@@ -361,7 +361,7 @@ G_DECLARE_FINAL_TYPE(ClawtUsageLedger, clawt_usage_ledger, CLAWT, USAGE_LEDGER,
 
 /**
  * clawt_usage_ledger_new:
- * @by: a nick from clawt_usage_group_nth(); anything else is "agent"
+ * @by: a nick from clawt_usage_group_nth(), or "agent,tag"; anything else is "agent"
  *
  * An accumulator of turns into groups, and the `usage.ledger` reply it
  * makes.
@@ -783,9 +783,10 @@ gboolean clawt_usage_ledger_load_tasks(ClawtUsageLedger  *self,
  * @reply: a `usage.ledger` reply grouped by tag
  *
  * An UpSet of that reply: one bar per tag, sized by its share of the
- * priced total, then one row per exact set of tags.  A turn counts in
- * full under every tag it has.  The sets, including untagged, add up to
- * the total.
+ * priced total, then one row per exact set of tags, then one block per
+ * bot when the reply carries `agents`.  A turn counts in full under
+ * every tag it has.  The sets, including untagged, add up to the total.
+ * Bot totals add up to the same total.
  *
  * Returns: (transfer full): the chart
  * Since: 0.84.0

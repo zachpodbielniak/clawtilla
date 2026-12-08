@@ -869,6 +869,23 @@ clawt_usage_group_index(
 	return -1;
 }
 
+static gboolean
+by_counts_tags(const gchar *by)
+{
+	return g_strcmp0(by, "tag") == 0 || g_strcmp0(by, "agent,tag") == 0;
+}
+
+static const gchar *
+canonical_by(const gchar *by)
+{
+	if (g_strcmp0(by, "agent,tag") == 0)
+		return "agent,tag";
+	if (clawt_usage_group_index(by) >= 0)
+		return by;
+
+	return "agent";
+}
+
 /* One group's running figures. */
 typedef struct {
 	gchar  *key;
@@ -887,6 +904,22 @@ group_free(
 
 	g_free(group->key);
 	g_free(group);
+}
+
+typedef struct {
+	gchar      *key;
+	Group       total;
+	GHashTable *tags;
+} AgentBucket;
+
+static void
+agent_bucket_free(gpointer data)
+{
+	AgentBucket *bucket = data;
+
+	g_hash_table_unref(bucket->tags);
+	g_free(bucket->key);
+	g_free(bucket);
 }
 
 typedef struct {
@@ -935,6 +968,7 @@ struct _ClawtUsageLedger {
 	gchar      *by;
 	GHashTable *groups;
 	GHashTable *tag_rows;
+	GHashTable *agents;
 	GPtrArray  *rules;
 	GHashTable *tasks;
 	gchar      *provenance;
@@ -1164,8 +1198,8 @@ clawt_usage_ledger_new(
 	ClawtUsageLedger *self;
 
 	self = g_object_new(CLAWT_TYPE_USAGE_LEDGER, NULL);
-	self->by = g_strdup(clawt_usage_group_index(by) >= 0 ? by : "agent");
-	if (g_strcmp0(self->by, "tag") == 0)
+	self->by = g_strdup(canonical_by(by));
+	if (by_counts_tags(self->by))
 		group_in(self->groups, CLAWT_USAGE_UNTAGGED);
 
 	return self;
@@ -1189,6 +1223,39 @@ count_into(
 		group->unpriced_turns += 1;
 }
 
+static void
+count_agent(
+	ClawtUsageLedger    *self,
+	const gchar         *agent_id,
+	const gchar *const  *tags,
+	gint64               input_tokens,
+	gint64               output_tokens,
+	gint64               cost_micros
+){
+	const gchar *id = is_set(agent_id) ? agent_id : "(unknown)";
+	AgentBucket *bucket = g_hash_table_lookup(self->agents, id);
+	gboolean any = FALSE;
+	guint i;
+
+	if (bucket == NULL) {
+		bucket = g_new0(AgentBucket, 1);
+		bucket->key = g_strdup(id);
+		bucket->tags = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+						     group_free);
+		g_hash_table_insert(self->agents, bucket->key, bucket);
+	}
+
+	count_into(&bucket->total, input_tokens, output_tokens, cost_micros);
+	for (i = 0; tags != NULL && tags[i] != NULL; i++) {
+		any = TRUE;
+		count_into(group_in(bucket->tags, tags[i]), input_tokens,
+			   output_tokens, cost_micros);
+	}
+	if (!any)
+		count_into(group_in(bucket->tags, CLAWT_USAGE_UNTAGGED),
+			   input_tokens, output_tokens, cost_micros);
+}
+
 void
 clawt_usage_ledger_add_turn(
 	ClawtUsageLedger *self,
@@ -1209,7 +1276,7 @@ clawt_usage_ledger_add_turn(
 	if (!is_set(origin_label))
 		origin_label = clawt_usage_origin_kind_nick(CLAWT_USAGE_ORIGIN_UNKNOWN);
 
-	if (g_strcmp0(self->by, "tag") == 0) {
+	if (by_counts_tags(self->by)) {
 		guint i;
 
 		if (tags == NULL || tags[0] == NULL)
@@ -1219,6 +1286,8 @@ clawt_usage_ledger_add_turn(
 		for (i = 0; tags != NULL && tags[i] != NULL; i++)
 			count_into(group_in(self->tag_rows, tags[i]), input_tokens,
 				   output_tokens, cost_micros);
+		count_agent(self, agent_id, tags, input_tokens, output_tokens,
+			    cost_micros);
 	} else if (g_strcmp0(self->by, "model") == 0) {
 		key = g_strdup(is_set(model) ? model : "(unknown)");
 	} else if (g_strcmp0(self->by, "origin") == 0) {
@@ -1287,7 +1356,7 @@ clawt_usage_ledger_add_agent(
 		const gchar *origin_label = NULL;
 		g_autofree gchar *prov_task = NULL;
 		g_auto(GStrv) worked = NULL;
-		gboolean by_tag = g_strcmp0(self->by, "tag") == 0;
+		gboolean by_tag = by_counts_tags(self->by);
 		gboolean ambiguous = FALSE;
 
 		if (!is_set(model) && tag != NULL)
@@ -1462,6 +1531,52 @@ region_order(
 	return group_by_cost(a, b);
 }
 
+static gint
+bucket_by_cost(
+	gconstpointer a,
+	gconstpointer b
+){
+	const AgentBucket *x = *(const AgentBucket *const *)a;
+	const AgentBucket *y = *(const AgentBucket *const *)b;
+
+	if (x->total.cost_micros != y->total.cost_micros)
+		return x->total.cost_micros > y->total.cost_micros ? -1 : 1;
+	if (x->total.unpriced_turns != y->total.unpriced_turns)
+		return x->total.unpriced_turns > y->total.unpriced_turns ? -1 : 1;
+	return g_strcmp0(x->key, y->key);
+}
+
+static void
+add_agents(
+	JsonBuilder *builder,
+	GHashTable  *table
+){
+	g_autoptr(GPtrArray) sorted = g_ptr_array_new();
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	g_hash_table_iter_init(&iter, table);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		g_ptr_array_add(sorted, value);
+
+	g_ptr_array_sort(sorted, bucket_by_cost);
+
+	json_builder_begin_array(builder);
+	for (i = 0; i < sorted->len; i++) {
+		const AgentBucket *bucket = g_ptr_array_index(sorted, i);
+
+		json_builder_begin_object(builder);
+		json_builder_set_member_name(builder, "key");
+		json_builder_add_string_value(builder, bucket->key);
+		add_figures(builder, &bucket->total);
+		json_builder_set_member_name(builder, "tags");
+		add_groups(builder, bucket->tags, region_order);
+		json_builder_end_object(builder);
+	}
+	json_builder_end_array(builder);
+}
+
 JsonNode *
 clawt_usage_ledger_to_json(
 	ClawtUsageLedger *self
@@ -1472,7 +1587,7 @@ clawt_usage_ledger_to_json(
 
 	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), NULL);
 
-	by_tag = g_strcmp0(self->by, "tag") == 0;
+	by_tag = by_counts_tags(self->by);
 
 	/* a calendar reads oldest first; everything else, most spent first */
 	if (g_strcmp0(self->by, "day") == 0)
@@ -1491,6 +1606,8 @@ clawt_usage_ledger_to_json(
 	if (by_tag) {
 		json_builder_set_member_name(builder, "tags");
 		add_groups(builder, self->tag_rows, group_by_cost);
+		json_builder_set_member_name(builder, "agents");
+		add_agents(builder, self->agents);
 	}
 
 	json_builder_set_member_name(builder, "total");
@@ -1511,6 +1628,7 @@ clawt_usage_ledger_finalize(
 	g_clear_pointer(&self->by, g_free);
 	g_clear_pointer(&self->groups, g_hash_table_unref);
 	g_clear_pointer(&self->tag_rows, g_hash_table_unref);
+	g_clear_pointer(&self->agents, g_hash_table_unref);
 	g_clear_pointer(&self->rules, g_ptr_array_unref);
 	g_clear_pointer(&self->tasks, g_hash_table_unref);
 	g_clear_pointer(&self->provenance, g_free);
@@ -1534,6 +1652,8 @@ clawt_usage_ledger_init(
 					     group_free);
 	self->tag_rows = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 					       group_free);
+	self->agents = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+					     agent_bucket_free);
 	self->rules = g_ptr_array_new_with_free_func(rule_free);
 	self->tasks = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 					   noted_free);
@@ -1553,8 +1673,7 @@ clawt_usage_ledger_payload(
 	json_builder_set_member_name(builder, "since");
 	json_builder_add_int_value(builder, since);
 	json_builder_set_member_name(builder, "by");
-	json_builder_add_string_value(builder,
-				      clawt_usage_group_index(by) >= 0 ? by : "agent");
+	json_builder_add_string_value(builder, canonical_by(by));
 	if (is_set(agent)) {
 		json_builder_set_member_name(builder, "agent");
 		json_builder_add_string_value(builder, agent);
@@ -1756,6 +1875,26 @@ dollars_exact(
 			       micros < 0 ? "-" : "", whole, frac);
 }
 
+static void
+csv_figures(
+	GString    *out,
+	JsonObject *group
+){
+	gint64 turns = clawt_ipc_payload_int(group, "turns", 0);
+	gint64 unpriced = clawt_ipc_payload_int(group, "unpriced_turns", 0);
+	gboolean wholly_unpriced = unpriced > 0 && unpriced >= turns;
+	g_autofree gchar *cost = wholly_unpriced
+		? g_strdup("")
+		: dollars_exact(clawt_ipc_payload_int(group, "cost_micros", 0));
+
+	g_string_append_printf(out, ",%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT
+			       ",%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT ",%s\r\n",
+			       turns, unpriced,
+			       clawt_ipc_payload_int(group, "input_tokens", 0),
+			       clawt_ipc_payload_int(group, "output_tokens", 0),
+			       cost);
+}
+
 gchar *
 clawt_usage_ledger_csv(
 	JsonObject *reply
@@ -1763,9 +1902,38 @@ clawt_usage_ledger_csv(
 	JsonArray *groups = member_array(reply, "groups");
 	const gchar *by = clawt_ipc_payload_string(reply, "by");
 	GString *out = g_string_new(NULL);
-	g_autofree gchar *head = clawt_usage_csv_cell(
-		clawt_usage_group_index(by) >= 0 ? by : "agent");
+	g_autofree gchar *head = NULL;
 	guint i;
+
+	if (g_strcmp0(by, "agent,tag") == 0) {
+		JsonArray *agents = member_array(reply, "agents");
+
+		g_string_append(out, "bot,tag,turns,unpriced_turns,input_tokens,"
+				"output_tokens,cost_usd\r\n");
+		for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
+			JsonObject *agent = json_array_get_object_element(agents, i);
+			JsonArray *tags = member_array(agent, "tags");
+			g_autofree gchar *bot = clawt_usage_csv_cell(
+				clawt_ipc_payload_string(agent, "key"));
+			guint t;
+
+			for (t = 0; tags != NULL && t < json_array_get_length(tags);
+			     t++) {
+				JsonObject *tag = json_array_get_object_element(tags, t);
+				g_autofree gchar *name = clawt_usage_csv_cell(
+					clawt_ipc_payload_string(tag, "key"));
+
+				g_string_append(out, bot);
+				g_string_append_c(out, ',');
+				g_string_append(out, name);
+				csv_figures(out, tag);
+			}
+		}
+
+		return g_string_free(out, FALSE);
+	}
+
+	head = clawt_usage_csv_cell(clawt_usage_group_index(by) >= 0 ? by : "agent");
 
 	g_string_append_printf(out, "%s,turns,unpriced_turns,input_tokens,"
 			       "output_tokens,cost_usd\r\n", head);
@@ -1774,23 +1942,9 @@ clawt_usage_ledger_csv(
 		JsonObject *group = json_array_get_object_element(groups, i);
 		g_autofree gchar *key = clawt_usage_csv_cell(
 			clawt_ipc_payload_string(group, "key"));
-		gint64 turns = clawt_ipc_payload_int(group, "turns", 0);
-		gint64 unpriced = clawt_ipc_payload_int(group, "unpriced_turns", 0);
-		g_autofree gchar *cost = NULL;
 
-		/* empty, not 0.000000: nobody knows what these turns cost */
-		cost = (unpriced > 0 && unpriced >= turns)
-			? g_strdup("")
-			: dollars_exact(clawt_ipc_payload_int(group, "cost_micros", 0));
-
-		g_string_append_printf(out,
-				       "%s,%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT
-				       ",%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT
-				       ",%s\r\n",
-				       key, turns, unpriced,
-				       clawt_ipc_payload_int(group, "input_tokens", 0),
-				       clawt_ipc_payload_int(group, "output_tokens", 0),
-				       cost);
+		g_string_append(out, key);
+		csv_figures(out, group);
 	}
 
 	return g_string_free(out, FALSE);
@@ -1843,6 +1997,35 @@ table_rows(
 }
 
 static void
+agent_tag_table(
+	GString    *out,
+	JsonObject *reply
+){
+	JsonArray *agents = member_array(reply, "agents");
+	guint i;
+
+	table_heading(out, "bot");
+	for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
+		JsonObject *agent = json_array_get_object_element(agents, i);
+		JsonArray *tags = member_array(agent, "tags");
+		const gchar *key = clawt_ipc_payload_string(agent, "key");
+		guint t;
+
+		table_row(out, key != NULL ? key : "?", agent);
+		for (t = 0; tags != NULL && t < json_array_get_length(tags); t++) {
+			JsonObject *tag = json_array_get_object_element(tags, t);
+			const gchar *name = clawt_ipc_payload_string(tag, "key");
+			g_autofree gchar *line = g_strdup_printf("  %s",
+				name != NULL ? name : "?");
+
+			table_row(out, line, tag);
+		}
+	}
+	g_string_append(out, "(a tag line counts the whole turn, so a bot's tag "
+			"lines overlap; the bot row is the turn once)\n");
+}
+
+static void
 tag_table(
 	GString    *out,
 	JsonObject *reply
@@ -1877,16 +2060,18 @@ clawt_usage_ledger_table(
 	GString *out = g_string_new(NULL);
 	g_autofree gchar *notes = NULL;
 
-	if (clawt_usage_group_index(by) < 0)
+	if (g_strcmp0(by, "agent,tag") != 0 && clawt_usage_group_index(by) < 0)
 		by = "agent";
 
 	if (clawt_ipc_payload_int(total, "turns", 0) == 0) {
-		table_heading(out, by);
+		table_heading(out, g_strcmp0(by, "agent,tag") == 0 ? "bot" : by);
 		g_string_append(out, "(nothing recorded)\n");
 		return g_string_free(out, FALSE);
 	}
 
-	if (g_strcmp0(by, "tag") == 0) {
+	if (g_strcmp0(by, "agent,tag") == 0) {
+		agent_tag_table(out, reply);
+	} else if (g_strcmp0(by, "tag") == 0) {
 		tag_table(out, reply);
 	} else {
 		table_heading(out, by);
@@ -1908,13 +2093,11 @@ clawt_usage_ledger_csv_name(
 	gint64      now
 ){
 	const gchar *by = clawt_ipc_payload_string(reply, "by");
+	const gchar *nick = g_strcmp0(by, "agent,tag") == 0 ? "agent-tag"
+		: clawt_usage_group_nth((guint)MAX(clawt_usage_group_index(by), 0));
 	g_autoptr(GDateTime) at = g_date_time_new_from_unix_local(now);
 	g_autofree gchar *date = (at != NULL) ? g_date_time_format(at, "%Y-%m-%d")
 					      : g_strdup("export");
 
-	/* the nick from the table, never the reply's text, into a file name */
-	return g_strdup_printf("clawtilla-spending-by-%s-%s.csv",
-			       clawt_usage_group_nth((guint)MAX(
-				       clawt_usage_group_index(by), 0)),
-			       date);
+	return g_strdup_printf("clawtilla-spending-by-%s-%s.csv", nick, date);
 }
