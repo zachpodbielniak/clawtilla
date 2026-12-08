@@ -36,6 +36,8 @@ Source docs: docs/orchestration.org (the long version), AGENTS.md "Orchestration
 
 Rules for delegation text: the assignee shares none of your context, under any routing mode. Put every constraint, scope limit and "do not" into `task`. Write team descriptions (`teams[].description`) and agent descriptions for the chief: what a team handles and does not.
 
+`model`, each entry of `models`, and each `candidates[].model` must be a name that assignee's provider runs. The list is the catalogue `clawtilla_agent_options` prints. A provider with no list accepts the name. A bad name refuses the call before any task exists and names the assignee, the provider, the name, and the names that provider runs.
+
 ## One message, one answer
 
 An AI CLI cannot end a turn without writing text, so routing decides whether that closing text goes anywhere:

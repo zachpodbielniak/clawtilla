@@ -38,7 +38,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 - Cancel: `clawtilla_task_cancel` (delegator or assignee only) takes the whole subtree. Depth limit is `orchestration.max_hops` measured from the parent.
 - Follow: `clawtilla_task_list`, `clawtilla_task_status` (last five comments), `clawtilla_task_result`. All task verbs check the caller is origin or assignee.
 - `thread: "new"` on delegate gives the task its own room `task:<id>` and a fresh session; default `standing` uses the pair's `dm:` room (tasks between a pair share context and queue). Unknown values refused.
-- `model` on delegate applies to the assignment's turn only (libreclaw >= 0.28.0).
+- `model` on delegate applies to the assignment's turn only (libreclaw >= 0.28.0). It must be a name that assignee's provider runs, from the catalogue `clawtilla_agent_options` prints. A provider with no list accepts the name. A bad name, including one `candidates[].model` or one entry of `models`, refuses the call before any task exists and names the assignee, the provider, the name, and the names that provider runs.
 - A refused delegate (reviewer, repo, project budget, thread room, `after`, or the router's hop/rate/budget/cycle limit at the send) cancels the task it made, as the delegator, and the error names it ("Not delegated: ... Task ID ... is cancelled and will not run"). Nothing was sent and there is nothing to retry or cancel: delegate again once the cause clears.
 
 ## Store and restart (`tasks.db`, since 0.35.0)

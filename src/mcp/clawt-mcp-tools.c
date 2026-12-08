@@ -291,9 +291,11 @@ static const ClawtParamInfo delegate_params[] = {
     { "model",    "string", "A model for the turn that receives this work, "
                             "instead of the assignee's own -- a cheaper one "
                             "for routine checking, a stronger one for hard "
-                            "reasoning. A model name for the assignee's "
-                            "provider; leave it out to use theirs. Their "
-                            "later turns are on their own model.", FALSE },
+                            "reasoning. A name that assignee's provider runs. "
+                            "clawtilla_agent_options lists them. A provider "
+                            "with no list accepts the name. Leave it out to "
+                            "use theirs. Their later turns are on their own "
+                            "model.", FALSE },
     { "thread",   "string",
       "standing (the default) or new. standing puts the work in the "
       "conversation you already share with them, with everything said "
@@ -339,16 +341,19 @@ static const ClawtParamInfo delegate_params[] = {
       "repo is.", FALSE },
     { "candidates", "array",
       "Best-of: a list of {agent_id, model?} attempts of the same task. "
-      "Do not pass n as well. Each attempt gets its own task and "
-      "checkout from one pinned base. You get one settle notice.",
+      "Do not pass n as well. model is a name that assignee's provider "
+      "runs. One name it does not run refuses the whole call. Each "
+      "attempt gets its own task and checkout from one pinned base. "
+      "You get one settle notice.",
       FALSE },
     { "n", "integer",
       "Best-of: how many attempts, all by agent_id. model, or models, "
       "picks the model for each. Do not pass candidates as well.",
       FALSE },
     { "models", "array",
-      "With n: model names, cycled across the attempts. Leave it out to "
-      "use model, or the assignee's own.", FALSE },
+      "With n: model names the assignee's provider runs, cycled across "
+      "the attempts. Leave it out to use model, or the assignee's own. "
+      "One name it does not run refuses the whole call.", FALSE },
     { "auto_pick", "boolean",
       "Best-of: the reviewer's pick stands without an operator. Leave "
       "it out for orchestration.best_of_auto_pick.", FALSE },
@@ -8767,6 +8772,67 @@ best_of_reviewer_from_agents(ClawtMcpTools *self,
 	return NULL;
 }
 
+/*
+ * A model override has to be a name the assignee's provider runs.
+ *
+ * The list is the catalogue clawtilla_agent_options already prints, not
+ * a guess from the name.  A provider with no models in that catalogue
+ * is accepted: there is no list to refuse against.  NULL means the name
+ * may be used.  A refusal names the assignee, the provider, the name,
+ * and the names that provider runs, and no task has been made yet.
+ */
+static gchar *
+delegate_model_refusal(ClawtMcpTools *self,
+                       const gchar   *assignee,
+                       const gchar   *model)
+{
+	ClawtAgent *agent;
+	const gchar *provider_id;
+	const ClawtProviderInfo *provider;
+	gsize i;
+	g_autoptr(GString) accepted = NULL;
+
+	if (model == NULL || model[0] == '\0' || assignee == NULL ||
+	    self == NULL || self->agents == NULL)
+		return NULL;
+
+	agent = clawt_agent_manager_get(self->agents, assignee);
+
+	if (agent == NULL)
+		return NULL;
+
+	provider_id = clawt_agent_config_get_string(
+		clawt_agent_get_config(agent), "model.provider");
+
+	if (provider_id == NULL || provider_id[0] == '\0')
+		return NULL;
+
+	provider = clawt_model_catalog_find_provider(provider_id);
+
+	if (provider == NULL || provider->models == NULL ||
+	    provider->n_models == 0)
+		return NULL;
+
+	for (i = 0; i < provider->n_models; i++) {
+		if (g_strcmp0(provider->models[i].id, model) == 0)
+			return NULL;
+	}
+
+	accepted = g_string_new(NULL);
+
+	for (i = 0; i < provider->n_models; i++) {
+		if (i > 0)
+			g_string_append(accepted, ", ");
+
+		g_string_append(accepted, provider->models[i].id);
+	}
+
+	return g_strdup_printf(
+		"%s runs %s, which does not run '%s'. %s runs %s. "
+		"Nothing was delegated.",
+		assignee, provider_id, model, provider_id, accepted->str);
+}
+
 static gboolean
 best_of_add_attempt(GPtrArray *attempts, const gchar *agent, const gchar *model)
 {
@@ -9023,6 +9089,15 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		        &refusal))
 			return g_strdup(refusal != NULL
 			                ? refusal : "that is not yours to assign");
+
+		{
+			g_autofree gchar *model_refusal =
+				delegate_model_refusal(self, attempt->agent,
+				                       attempt->model);
+
+			if (model_refusal != NULL)
+				return g_steal_pointer(&model_refusal);
+		}
 	}
 
 	if (json_object_has_member(arguments, "deadline_seconds")) {
@@ -9570,6 +9645,16 @@ tool_delegate(ClawtMcpTools *self,
             *is_error = TRUE;
             return g_strdup(refusal != NULL ? refusal
                                             : "that is not yours to assign");
+        }
+    }
+
+    {
+        g_autofree gchar *model_refusal = delegate_model_refusal(
+            self, assignee, argument_string(arguments, "model"));
+
+        if (model_refusal != NULL) {
+            *is_error = TRUE;
+            return g_steal_pointer(&model_refusal);
         }
     }
 

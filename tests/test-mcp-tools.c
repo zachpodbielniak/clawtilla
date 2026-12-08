@@ -692,6 +692,156 @@ test_a_delegation_can_name_a_model(void)
 }
 
 /*
+ * A model override is a name the assignee's provider runs.  The list is
+ * the catalogue clawtilla_agent_options already prints.  A name that
+ * provider does not run is refused before any task exists.
+ */
+static guint
+live_task_count(Fixture *fixture)
+{
+    g_autoptr(GPtrArray) tasks =
+        clawt_task_manager_list(fixture->tasks, NULL, TRUE);
+
+    return tasks->len;
+}
+
+static void
+test_delegate_refuses_a_model_the_provider_does_not_run(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) response = NULL;
+    gboolean is_error = FALSE;
+    const gchar *text;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n    model:\n      provider: grok-build\n");
+
+    response = call_tool(&fixture, "chief", "clawtilla_delegate",
+                         "{\"agent_id\":\"researcher\","
+                         "\"task\":\"summarise the week\","
+                         "\"model\":\"opus\"}");
+    text = response_text(response, &is_error);
+
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, "grok-build"));
+    g_assert_nonnull(strstr(text, "opus"));
+    g_assert_nonnull(strstr(text, "researcher"));
+    g_assert_nonnull(strstr(text, "grok-4.7"));
+    g_assert_cmpuint(live_task_count(&fixture), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_delegate_accepts_a_model_the_provider_runs(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) response = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    gboolean is_error = TRUE;
+    ClawtTask *task;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n    model:\n      provider: grok-build\n");
+
+    response = call_tool(&fixture, "chief", "clawtilla_delegate",
+                         "{\"agent_id\":\"researcher\","
+                         "\"task\":\"summarise the week\","
+                         "\"model\":\"grok-4.7\"}");
+    response_text(response, &is_error);
+    g_assert_false(is_error);
+
+    tasks = clawt_task_manager_list(fixture.tasks, "researcher", TRUE);
+    g_assert_cmpuint(tasks->len, ==, 1);
+    task = g_ptr_array_index(tasks, 0);
+    g_assert_cmpstr(clawt_task_get_model(task), ==, "grok-4.7");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_delegate_accepts_opus_on_claude_code(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) response = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    gboolean is_error = TRUE;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n    model:\n      provider: claude-code\n");
+
+    response = call_tool(&fixture, "chief", "clawtilla_delegate",
+                         "{\"agent_id\":\"researcher\","
+                         "\"task\":\"summarise the week\","
+                         "\"model\":\"opus\"}");
+    response_text(response, &is_error);
+    g_assert_false(is_error);
+
+    tasks = clawt_task_manager_list(fixture.tasks, "researcher", TRUE);
+    g_assert_cmpuint(tasks->len, ==, 1);
+    g_assert_cmpstr(clawt_task_get_model(g_ptr_array_index(tasks, 0)),
+                    ==, "opus");
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_delegate_with_no_model_creates_the_task(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) response = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    gboolean is_error = TRUE;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n    model:\n      provider: grok-build\n");
+
+    response = call_tool(&fixture, "chief", "clawtilla_delegate",
+                         "{\"agent_id\":\"researcher\","
+                         "\"task\":\"summarise the week\"}");
+    response_text(response, &is_error);
+    g_assert_false(is_error);
+
+    tasks = clawt_task_manager_list(fixture.tasks, "researcher", TRUE);
+    g_assert_cmpuint(tasks->len, ==, 1);
+    g_assert_null(clawt_task_get_model(g_ptr_array_index(tasks, 0)));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_delegate_refuses_a_best_of_with_one_bad_model(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) response = NULL;
+    gboolean is_error = FALSE;
+    const gchar *text;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n    model:\n      provider: grok-build\n");
+
+    response = call_tool(&fixture, "chief", "clawtilla_delegate",
+                         "{\"task\":\"compare the parsers\","
+                         "\"candidates\":["
+                         "{\"agent_id\":\"researcher\",\"model\":\"grok-4.7\"},"
+                         "{\"agent_id\":\"researcher\",\"model\":\"opus\"}]}");
+    text = response_text(response, &is_error);
+
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, "grok-build"));
+    g_assert_nonnull(strstr(text, "opus"));
+    g_assert_nonnull(strstr(text, "researcher"));
+    g_assert_cmpuint(live_task_count(&fixture), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A delegation remembers which conversation asked for it.
  *
  * Under per-room sessions "the delegator" is one agent but several
@@ -5359,6 +5509,16 @@ main(int argc, char *argv[])
 
     g_test_add_func("/mcp-tools/delegate/names-a-model",
                     test_a_delegation_can_name_a_model);
+    g_test_add_func("/mcp-tools/delegate/refuses-a-model-the-provider-does-not-run",
+                    test_delegate_refuses_a_model_the_provider_does_not_run);
+    g_test_add_func("/mcp-tools/delegate/accepts-a-model-the-provider-runs",
+                    test_delegate_accepts_a_model_the_provider_runs);
+    g_test_add_func("/mcp-tools/delegate/accepts-opus-on-claude-code",
+                    test_delegate_accepts_opus_on_claude_code);
+    g_test_add_func("/mcp-tools/delegate/no-model-creates-the-task",
+                    test_delegate_with_no_model_creates_the_task);
+    g_test_add_func("/mcp-tools/delegate/refuses-a-best-of-with-one-bad-model",
+                    test_delegate_refuses_a_best_of_with_one_bad_model);
     g_test_add_func("/mcp/team/member-cannot-delegate",
                     test_a_member_is_not_offered_delegation);
     g_test_add_func("/mcp/team/lead-stops-at-its-team",

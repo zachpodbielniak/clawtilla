@@ -669,9 +669,9 @@ test_r2_reviewer_is_never_a_candidate(void)
 		&fixture, NULL,
 		"{\"task\":\"compare the parsers\",\"review\":\"delegator\","
 		"\"candidates\":["
-		"{\"agent_id\":\"beta\",\"model\":\"a\"},"
-		"{\"agent_id\":\"gamma\",\"model\":\"b\"},"
-		"{\"agent_id\":\"beta\",\"model\":\"c\"}]}",
+		"{\"agent_id\":\"beta\",\"model\":\"opus\"},"
+		"{\"agent_id\":\"gamma\",\"model\":\"sonnet\"},"
+		"{\"agent_id\":\"beta\",\"model\":\"haiku\"}]}",
 		&is_error);
 	g_assert_false(is_error);
 	group_id = group_id_from_reply(text);
@@ -2026,7 +2026,7 @@ test_models_cycle(void)
 	text = delegate_best(
 		&fixture, NULL,
 		"{\"task\":\"cycle models\",\"n\":3,\"agent_id\":\"beta\","
-		"\"review\":\"none\",\"models\":[\"one\",\"two\"]}",
+		"\"review\":\"none\",\"models\":[\"opus\",\"sonnet\"]}",
 		&is_error);
 	g_assert_false(is_error);
 	group_id = group_id_from_reply(text);
@@ -2036,7 +2036,7 @@ test_models_cycle(void)
 
 		g_assert_nonnull(child);
 		g_assert_cmpstr(clawt_task_get_model(child), ==,
-		                (i % 2 == 0) ? "one" : "two");
+		                (i % 2 == 0) ? "opus" : "sonnet");
 	}
 
 	daemon_teardown(&fixture);
@@ -2734,8 +2734,8 @@ test_r2_handoff_candidate_and_group_refused(void)
 		&fixture, NULL,
 		"{\"task\":\"rank these\",\"review\":\"delta\","
 		"\"auto_pick\":true,\"candidates\":["
-		"{\"agent_id\":\"gamma\",\"model\":\"b\"},"
-		"{\"agent_id\":\"beta\",\"model\":\"b\"}]}",
+		"{\"agent_id\":\"gamma\",\"model\":\"sonnet\"},"
+		"{\"agent_id\":\"beta\",\"model\":\"sonnet\"}]}",
 		&is_error);
 	g_assert_false(is_error);
 	group_id = group_id_from_reply(text);
@@ -2809,8 +2809,8 @@ test_r2_handoff_rank_backstop_falls_to_card(void)
 		&fixture, NULL,
 		"{\"task\":\"own it\",\"review\":\"delta\","
 		"\"auto_pick\":true,\"candidates\":["
-		"{\"agent_id\":\"gamma\",\"model\":\"b\"},"
-		"{\"agent_id\":\"beta\",\"model\":\"b\"}]}",
+		"{\"agent_id\":\"gamma\",\"model\":\"sonnet\"},"
+		"{\"agent_id\":\"beta\",\"model\":\"sonnet\"}]}",
 		&is_error);
 	g_assert_false(is_error);
 	group_id = group_id_from_reply(text);
