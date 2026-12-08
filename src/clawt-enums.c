@@ -2308,6 +2308,7 @@ static const struct {
     { CLAWT_PAGE_FLOW,      CLAWT_SECTION_WORK,       "flow",      "Flow" },
     { CLAWT_PAGE_ACTIVITY,  CLAWT_SECTION_WORK,       "activity",  "Activity" },
     { CLAWT_PAGE_FLEET,     CLAWT_SECTION_WORK,       "fleet",     "Fleet" },
+    { CLAWT_PAGE_SPEND,     CLAWT_SECTION_WORK,       "spend",     "Spend" },
     { CLAWT_PAGE_GROK,      CLAWT_SECTION_WORK,       "grok",      "Grok" },
     { CLAWT_PAGE_OFFICE,    CLAWT_SECTION_WORK,       "office",    "Office" },
     { CLAWT_PAGE_SKILLS,    CLAWT_SECTION_LIBRARY,    "skills",    "Skills" },

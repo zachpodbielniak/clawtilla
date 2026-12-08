@@ -361,7 +361,8 @@ G_DECLARE_FINAL_TYPE(ClawtUsageLedger, clawt_usage_ledger, CLAWT, USAGE_LEDGER,
 
 /**
  * clawt_usage_ledger_new:
- * @by: a nick from clawt_usage_group_nth(), or "agent,tag"; anything else is "agent"
+ * @by: a nick from clawt_usage_group_nth(), or "agent,tag", "day,tag" or
+ *   "day,agent" (clawt_usage_ledger_by_is_known()); anything else is "agent"
  *
  * An accumulator of turns into groups, and the `usage.ledger` reply it
  * makes.
@@ -456,6 +457,13 @@ gboolean clawt_usage_ledger_add_agent(ClawtUsageLedger *self,
  * up to the total.  `tags` adds one row per tag; a turn counts in every
  * tag it has, so those rows overlap and do not.
  *
+ * Grouped by "day,tag" or "day,agent" (since 0.86.0), `groups` are the
+ * second dimension's totals over the whole window, most expensive first
+ * (by tag, a turn counts in each of its tags, %CLAWT_USAGE_UNTAGGED
+ * included when it has turns), and `days` holds one entry per local date
+ * that has turns, oldest first: `key` ("YYYY-MM-DD"), `total` (the day's
+ * turns, each once) and `groups` (that day's rows, most expensive first).
+ *
  * Returns: (transfer full): a JSON object node
  */
 JsonNode *clawt_usage_ledger_to_json(ClawtUsageLedger *self);
@@ -463,9 +471,39 @@ JsonNode *clawt_usage_ledger_to_json(ClawtUsageLedger *self);
 /* ── Reading the reply, as every client does ─────────────────────── */
 
 /**
+ * clawt_usage_ledger_by_is_known:
+ * @by: (nullable): a `usage.ledger` `by`
+ *
+ * Whether this build groups by @by: a nick from clawt_usage_group_nth(),
+ * or one of the two-dimensional groupings "agent,tag", "day,tag" and
+ * "day,agent".  The daemon refuses anything else rather than answering
+ * it under the wrong heading, and the CLI checks with the same call.
+ *
+ * Returns: %TRUE for a grouping `usage.ledger` answers
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_usage_ledger_by_is_known(const gchar *by);
+
+/**
+ * clawt_usage_ledger_by_reads_tags:
+ * @by: (nullable): a `usage.ledger` `by`
+ *
+ * Whether a ledger grouped by @by needs each turn's tags -- "tag",
+ * "agent,tag" and "day,tag" -- and so the tasks, the provenance file,
+ * `cost.tag_rules` and the phrase rules that find them.
+ *
+ * Returns: %TRUE when @by groups by tag
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_usage_ledger_by_reads_tags(const gchar *by);
+
+/**
  * clawt_usage_ledger_payload:
  * @since: unix seconds, 0 for everything
- * @by: a nick from clawt_usage_group_nth()
+ * @by: a nick from clawt_usage_group_nth(), or a grouping
+ *   clawt_usage_ledger_by_is_known() accepts
  * @agent: (nullable): one agent only
  *
  * Returns: (transfer full): a `usage.ledger` request payload
@@ -556,7 +594,10 @@ gchar *clawt_usage_csv_cell(const gchar *value);
  * group with `turns`, `unpriced_turns`, `input_tokens`, `output_tokens`
  * and `cost_usd`.  No total line, so a spreadsheet's own sum is not
  * doubled.  A group with no priced turn has an empty cost: unknown, not
- * zero.  Lines end in CRLF, as RFC 4180 has it.
+ * zero.  Lines end in CRLF, as RFC 4180 has it.  Grouped by "agent,tag"
+ * the lines are `bot,tag,...`; by "day,tag" or "day,agent" (since
+ * 0.86.0) they are `day,tag,...` or `day,agent,...`, one per day per row
+ * of it -- by tag those overlap, as the tag rows do.
  *
  * Returns: (transfer full): the document
  */
@@ -569,7 +610,9 @@ gchar *clawt_usage_ledger_csv(JsonObject *reply);
  * The reply as the table `clawtilla cost` prints: a heading, a line per
  * group, the total, and what the total leaves out.  Grouped by tag, it
  * is three blocks -- the tags, which overlap and say so; the regions;
- * and untagged -- and the last two add up to the total.
+ * and untagged -- and the last two add up to the total.  Grouped by
+ * "day,tag" or "day,agent" (since 0.86.0), each day's row and its
+ * series indented under it.
  *
  * Returns: (transfer full): the text
  * Since: 0.84.0

@@ -328,7 +328,7 @@ rh_list_row(JsonObject *summary, const gchar *page_agent,
 	                         clawt_web_member(source, "id", ""))
 	       : g_strdup(clawt_web_member(source, "kind", "?"));
 	calls = g_strdup_printf("%" G_GINT64_FORMAT,
-	                        clawt_web_member_int(summary, "calls", 0));
+	                        clawt_rehearsal_call_count(summary));
 	stubbed = g_strdup_printf("%" G_GINT64_FORMAT,
 	                          clawt_web_member_int(summary, "stubbed", 0));
 	contained = g_strdup_printf("%" G_GINT64_FORMAT,

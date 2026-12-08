@@ -56,6 +56,28 @@ clawt_rehearsal_state_is_running(const gchar *state)
 	       g_strcmp0(state, "preparing") == 0;
 }
 
+gint64
+clawt_rehearsal_call_count(JsonObject *summary)
+{
+	JsonNode *node;
+	JsonArray *calls;
+
+	if (summary == NULL || !json_object_has_member(summary, "calls"))
+		return 0;
+
+	/* a summary: the count the daemon made */
+	node = json_object_get_member(summary, "calls");
+	if (!JSON_NODE_HOLDS_ARRAY(node))
+		return json_object_get_int_member_with_default(summary, "calls", 0);
+
+	/* a report: the calls kept, and the ones past the cap that were not */
+	calls = json_node_get_array(node);
+	return (gint64)json_array_get_length(calls) +
+	       MAX(json_object_get_int_member_with_default(summary,
+	                                                   "calls_dropped", 0),
+	           0);
+}
+
 gchar *
 clawt_rehearsal_summary_line(JsonObject *summary)
 {
@@ -75,7 +97,7 @@ clawt_rehearsal_summary_line(JsonObject *summary)
 		member(source, "kind", "?"), member(source, "agent", "?"),
 		json_object_get_double_member_with_default(summary, "spent_usd", 0),
 		json_object_get_double_member_with_default(summary, "budget_usd", 0),
-		json_object_get_int_member_with_default(summary, "calls", 0),
+		clawt_rehearsal_call_count(summary),
 		json_object_get_int_member_with_default(summary, "stubbed", 0),
 		json_object_get_int_member_with_default(summary, "contained", 0));
 }

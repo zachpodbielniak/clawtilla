@@ -1,0 +1,165 @@
+{
+ "by": "tag",
+ "since": 1795737600,
+ "now": 1796299200,
+ "groups": [
+  {
+   "key": "feature",
+   "turns": 2,
+   "unpriced_turns": 1,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 2000000
+  },
+  {
+   "key": "fix+verification",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 1000000
+  },
+  {
+   "key": "review",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 400000
+  },
+  {
+   "key": "fix",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 250000
+  },
+  {
+   "key": "untagged",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 500000
+  }
+ ],
+ "tags": [
+  {
+   "key": "feature",
+   "turns": 2,
+   "unpriced_turns": 1,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 2000000
+  },
+  {
+   "key": "fix",
+   "turns": 2,
+   "unpriced_turns": 0,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 1250000
+  },
+  {
+   "key": "verification",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 1000000
+  },
+  {
+   "key": "review",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 400000
+  }
+ ],
+ "agents": [
+  {
+   "key": "chief",
+   "turns": 3,
+   "unpriced_turns": 1,
+   "input_tokens": 300,
+   "output_tokens": 30,
+   "cost_micros": 2500000,
+   "tags": [
+    {
+     "key": "feature",
+     "turns": 2,
+     "unpriced_turns": 1,
+     "input_tokens": 200,
+     "output_tokens": 20,
+     "cost_micros": 2000000
+    },
+    {
+     "key": "untagged",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 500000
+    }
+   ]
+  },
+  {
+   "key": "worker",
+   "turns": 2,
+   "unpriced_turns": 0,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 1250000,
+   "tags": [
+    {
+     "key": "fix",
+     "turns": 2,
+     "unpriced_turns": 0,
+     "input_tokens": 200,
+     "output_tokens": 20,
+     "cost_micros": 1250000
+    },
+    {
+     "key": "verification",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 1000000
+    }
+   ]
+  },
+  {
+   "key": "reviewer",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 400000,
+   "tags": [
+    {
+     "key": "review",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 400000
+    }
+   ]
+  }
+ ],
+ "total": {
+  "turns": 6,
+  "unpriced_turns": 1,
+  "input_tokens": 600,
+  "output_tokens": 60,
+  "cost_micros": 4150000
+ },
+ "media": {
+  "micro_usd": 120000,
+  "unpriced_credits": 40,
+  "calls": 3
+ }
+}

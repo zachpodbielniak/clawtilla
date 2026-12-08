@@ -251,6 +251,7 @@
 #include "memory/clawt-operator-profile.h"
 #include "memory/clawt-memory-review.h"
 #include "usage/clawt-usage-ledger.h"
+#include "usage/clawt-usage-chart.h"
 #include "usage/clawt-task-sources.h"
 #include "usage/clawt-usage.h"
 #include "usage/clawt-provider-usage.h"

@@ -342,9 +342,14 @@ add_double(JsonBuilder *builder, const gchar *name, gdouble value)
 	json_builder_add_double_value(builder, value);
 }
 
-/* What every listing shows: who, what, how far it got, what it cost. */
+/*
+ * What every listing shows: who, what, how far it got, what it cost.
+ * @with_count is FALSE for the report, whose `calls` is the array of
+ * calls: writing the count as well named one member twice, and the
+ * array silently won.
+ */
 static void
-add_summary(JsonBuilder *builder, Rehearsal *r)
+add_summary(JsonBuilder *builder, Rehearsal *r, gboolean with_count)
 {
 	guint stubbed = 0;
 	guint contained = 0;
@@ -380,7 +385,8 @@ add_summary(JsonBuilder *builder, Rehearsal *r)
 	add_int(builder, "max_turns", r->max_turns);
 	add_int(builder, "max_agents", r->max_agents);
 	add_int(builder, "agents", r->copies->len);
-	add_int(builder, "calls", r->calls->len + r->calls_dropped);
+	if (with_count)
+		add_int(builder, "calls", r->calls->len + r->calls_dropped);
 	add_int(builder, "stubbed", stubbed);
 	add_int(builder, "contained", contained);
 	add_string(builder, "task", r->root_task);
@@ -402,7 +408,7 @@ report_build(Rehearsal *r, JsonArray *conclusions, JsonArray *steps,
 
 	json_builder_begin_object(builder);
 	add_string(builder, "kind", "clawtilla.rehearsal/1");
-	add_summary(builder, r);
+	add_summary(builder, r, FALSE);
 	add_string(builder, "prompt", r->prompt);
 
 	json_builder_set_member_name(builder, "allowed");
@@ -566,6 +572,18 @@ clawt_daemon_rehearsal_note_call(ClawtDaemon               *self,
 
 	r = rehearsal_of_agent(self, agent_id);
 	if (r == NULL || tool == NULL)
+		return;
+
+	/*
+	 * Nothing is recorded once the rehearsal is ending.  Its teardown
+	 * still makes calls on a copy's behalf -- stopping a copy notifies
+	 * the operator, which is contained -- and recording one after the
+	 * report was written made the listing count a call the report did
+	 * not have, and armed a save that wrote a running report, with no
+	 * conclusions or diffs, over the finished one.  The call is still
+	 * contained by whoever asked; only the record is refused.
+	 */
+	if (r->finishing)
 		return;
 
 	if (r->calls->len >= REHEARSAL_CALLS_MAX) {
@@ -2763,6 +2781,18 @@ add_summary_of_report(JsonBuilder *builder, JsonObject *report)
 		if (!json_object_has_member(report, keep[i]))
 			continue;
 		json_builder_set_member_name(builder, keep[i]);
+
+		/*
+		 * A report's `calls` is the array of calls; a summary's is
+		 * their count.  Copied as it was, a finished rehearsal's row
+		 * carried the whole array and every reader of the count got 0.
+		 */
+		if (g_strcmp0(keep[i], "calls") == 0) {
+			json_builder_add_int_value(builder,
+			                           clawt_rehearsal_call_count(report));
+			continue;
+		}
+
 		json_builder_add_value(builder,
 		                       json_node_copy(json_object_get_member(report,
 		                                                             keep[i])));
@@ -2798,7 +2828,7 @@ handle_list(ClawtDaemon *self, JsonNode *request)
 			g_autoptr(JsonBuilder) one = json_builder_new();
 
 			json_builder_begin_object(one);
-			add_summary(one, r);
+			add_summary(one, r, TRUE);
 			json_builder_end_object(one);
 			g_ptr_array_add(reports, json_builder_get_root(one));
 		} else {
@@ -2859,7 +2889,7 @@ clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 			return clawt_ipc_error_new(request, error->code, error->message);
 
 		json_builder_begin_object(builder);
-		add_summary(builder, r);
+		add_summary(builder, r, TRUE);
 		json_builder_end_object(builder);
 		return clawt_ipc_response_new(request, json_builder_get_root(builder));
 	}
@@ -2896,7 +2926,7 @@ clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 		rehearsal_finish(self, r, "cancelled", "cancelled by the operator");
 
 		json_builder_begin_object(builder);
-		add_summary(builder, r);
+		add_summary(builder, r, TRUE);
 		json_builder_end_object(builder);
 		return clawt_ipc_response_new(request, json_builder_get_root(builder));
 	}

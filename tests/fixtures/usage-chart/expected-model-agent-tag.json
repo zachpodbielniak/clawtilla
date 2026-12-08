@@ -1,0 +1,315 @@
+{
+ "by" : "agent,tag",
+ "cards" : [
+  {
+   "key" : "total",
+   "label" : "Total spend",
+   "value" : "$4.15"
+  },
+  {
+   "key" : "turns",
+   "label" : "Turns",
+   "value" : "6"
+  },
+  {
+   "key" : "unpriced",
+   "label" : "Unpriced",
+   "value" : "1",
+   "detail" : "1 turn with no price"
+  }
+ ],
+ "note" : "1 turn has no recorded price and is not in the total -- unknown, not free",
+ "rows" : [
+  {
+   "key" : "chief",
+   "label" : "chief",
+   "color" : "#3584e4",
+   "cost" : "$2.50",
+   "cost_micros" : 2500000,
+   "turns" : 3,
+   "unpriced_turns" : 1,
+   "share" : "60%",
+   "bar" : 1000,
+   "subtitle" : "3 turns · 1 unpriced · 30 tokens out"
+  },
+  {
+   "key" : "worker",
+   "label" : "worker",
+   "color" : "#c64600",
+   "cost" : "$1.25",
+   "cost_micros" : 1250000,
+   "turns" : 2,
+   "unpriced_turns" : 0,
+   "share" : "30%",
+   "bar" : 500,
+   "subtitle" : "2 turns · 20 tokens out"
+  },
+  {
+   "key" : "reviewer",
+   "label" : "reviewer",
+   "color" : "#5e5c64",
+   "cost" : "$0.40",
+   "cost_micros" : 400000,
+   "turns" : 1,
+   "unpriced_turns" : 0,
+   "share" : "10%",
+   "bar" : 160,
+   "subtitle" : "1 turn · 10 tokens out"
+  }
+ ],
+ "agents" : [
+  {
+   "key" : "chief",
+   "label" : "chief",
+   "color" : "#3584e4",
+   "cost" : "$2.50",
+   "cost_micros" : 2500000,
+   "turns" : 3,
+   "unpriced_turns" : 1,
+   "share" : "60%",
+   "bar" : 1000,
+   "subtitle" : "3 turns · 1 unpriced · 30 tokens out",
+   "segments" : [
+    {
+     "key" : "feature",
+     "label" : "feature",
+     "color" : "#4e79a7",
+     "cost" : "$2.00",
+     "cost_micros" : 2000000,
+     "share" : "80%",
+     "width" : 800
+    },
+    {
+     "key" : "untagged",
+     "label" : "untagged",
+     "color" : "#8b9099",
+     "cost" : "$0.50",
+     "cost_micros" : 500000,
+     "share" : "20%",
+     "width" : 200
+    }
+   ]
+  },
+  {
+   "key" : "worker",
+   "label" : "worker",
+   "color" : "#c64600",
+   "cost" : "$1.25",
+   "cost_micros" : 1250000,
+   "turns" : 2,
+   "unpriced_turns" : 0,
+   "share" : "30%",
+   "bar" : 500,
+   "subtitle" : "2 turns · 20 tokens out",
+   "segments" : [
+    {
+     "key" : "fix",
+     "label" : "fix",
+     "color" : "#e15759",
+     "cost" : "$1.25",
+     "cost_micros" : 1250000,
+     "share" : "100%",
+     "width" : 556
+    },
+    {
+     "key" : "verification",
+     "label" : "verification",
+     "color" : "#f28e2b",
+     "cost" : "$1.00",
+     "cost_micros" : 1000000,
+     "share" : "80%",
+     "width" : 444
+    }
+   ]
+  },
+  {
+   "key" : "reviewer",
+   "label" : "reviewer",
+   "color" : "#5e5c64",
+   "cost" : "$0.40",
+   "cost_micros" : 400000,
+   "turns" : 1,
+   "unpriced_turns" : 0,
+   "share" : "10%",
+   "bar" : 160,
+   "subtitle" : "1 turn · 10 tokens out",
+   "segments" : [
+    {
+     "key" : "review",
+     "label" : "review",
+     "color" : "#b07aa1",
+     "cost" : "$0.40",
+     "cost_micros" : 400000,
+     "share" : "100%",
+     "width" : 1000
+    }
+   ]
+  }
+ ],
+ "legend" : [
+  {
+   "key" : "feature",
+   "label" : "feature",
+   "color" : "#4e79a7"
+  },
+  {
+   "key" : "fix",
+   "label" : "fix",
+   "color" : "#e15759"
+  },
+  {
+   "key" : "verification",
+   "label" : "verification",
+   "color" : "#f28e2b"
+  },
+  {
+   "key" : "review",
+   "label" : "review",
+   "color" : "#b07aa1"
+  },
+  {
+   "key" : "untagged",
+   "label" : "untagged",
+   "color" : "#8b9099"
+  }
+ ],
+ "trend" : {
+  "by" : "day",
+  "series" : [
+   {
+    "key" : "(total)",
+    "label" : "Total",
+    "color" : "#5e81ac"
+   }
+  ],
+  "max_micros" : 3500000,
+  "days" : [
+   {
+    "key" : "2026-11-27",
+    "label" : "Nov 27",
+    "cost" : "$0.00",
+    "cost_micros" : 0,
+    "turns" : 0,
+    "unpriced_turns" : 0,
+    "bar" : 0,
+    "values" : [
+     0
+    ],
+    "parts" : [
+     0
+    ],
+    "shares" : [
+     "0%"
+    ]
+   },
+   {
+    "key" : "2026-11-28",
+    "label" : "Nov 28",
+    "cost" : "$0.00",
+    "cost_micros" : 0,
+    "turns" : 0,
+    "unpriced_turns" : 0,
+    "bar" : 0,
+    "values" : [
+     0
+    ],
+    "parts" : [
+     0
+    ],
+    "shares" : [
+     "0%"
+    ]
+   },
+   {
+    "key" : "2026-11-29",
+    "label" : "Nov 29",
+    "cost" : "$0.00",
+    "cost_micros" : 0,
+    "turns" : 0,
+    "unpriced_turns" : 0,
+    "bar" : 0,
+    "values" : [
+     0
+    ],
+    "parts" : [
+     0
+    ],
+    "shares" : [
+     "0%"
+    ]
+   },
+   {
+    "key" : "2026-11-30",
+    "label" : "Nov 30",
+    "cost" : "$0.00",
+    "cost_micros" : 0,
+    "turns" : 0,
+    "unpriced_turns" : 0,
+    "bar" : 0,
+    "values" : [
+     0
+    ],
+    "parts" : [
+     0
+    ],
+    "shares" : [
+     "0%"
+    ]
+   },
+   {
+    "key" : "2026-12-01",
+    "label" : "Dec 1",
+    "cost" : "$3.50",
+    "cost_micros" : 3500000,
+    "turns" : 3,
+    "unpriced_turns" : 0,
+    "bar" : 1000,
+    "values" : [
+     3500000
+    ],
+    "parts" : [
+     1000
+    ],
+    "shares" : [
+     "100%"
+    ]
+   },
+   {
+    "key" : "2026-12-02",
+    "label" : "Dec 2",
+    "cost" : "$0.00",
+    "cost_micros" : 0,
+    "turns" : 0,
+    "unpriced_turns" : 0,
+    "bar" : 0,
+    "values" : [
+     0
+    ],
+    "parts" : [
+     0
+    ],
+    "shares" : [
+     "0%"
+    ]
+   },
+   {
+    "key" : "2026-12-03",
+    "label" : "Dec 3",
+    "cost" : "$0.65",
+    "cost_micros" : 650000,
+    "turns" : 3,
+    "unpriced_turns" : 1,
+    "bar" : 186,
+    "values" : [
+     650000
+    ],
+    "parts" : [
+     1000
+    ],
+    "shares" : [
+     "100%"
+    ]
+   }
+  ]
+ }
+}

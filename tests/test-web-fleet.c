@@ -27,6 +27,7 @@
 #include "../clients/web/web-ui.c"
 #include "../clients/web/web-style.c"
 #include "../clients/web/web-fleet.c"
+#include "../clients/web/web-spend.c"
 
 #define NOW (1000000)
 

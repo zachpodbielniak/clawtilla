@@ -434,6 +434,13 @@ declare -A AFFORDANCES=(
     # and still offer no way to choose; the control is each client's own.
     #
     ["spending group by"]="on_spending_group_changed|spending_tabs(\"Group by\"|clawt_lrg_form_add(form, \"Group by\""
+    #
+    # The Spend page (docs/spending.org, "The Spend page"): every client
+    # draws clawt_usage_chart_model() and decides nothing of its own.
+    # The period and view lists are clawt_usage_chart_period_* and
+    # clawt_usage_chart_view_*, compared by layer 3 without a row here.
+    #
+    ["spend chart model"]="clawt_usage_chart_model|clawt_usage_chart_model|clawt_usage_chart_model"
     ["acknowledged answers"]="clawt_message_ack_label|clawt_message_ack_label|clawt_message_ack_label"
     # A teammate's answer handed back to the conversation that asked
     # (answer_from), and what a turn that asked ended with (waiting_on).

@@ -19,10 +19,11 @@ clawtilla cost --today               # since local midnight
 clawtilla cost --days 7
 clawtilla cost --agent chief         # one agent, fleet line still printed for scale
 clawtilla cost --by-day              # + fleet cost for each of the last 14 days (or --days N)
-clawtilla cost --by agent|model|origin|day|tag|agent,tag [--csv] [--today | --days N] [--agent ID]
+clawtilla cost --by agent|model|origin|day|tag|agent,tag|day,tag|day,agent [--csv] [--today | --days N] [--agent ID]
 clawtilla cost --by tag --chart          # bars, UpSet, then each bot
 clawtilla cost --by agent,tag            # one row per bot, then its tags (the chart calls an agent a bot)
 clawtilla cost --by day --csv > spending.csv
+clawtilla cost --by day,tag --days 7     # each day once, then its tags (they overlap); day,agent likewise
 clawtilla cost --task ID            # priced turns stored for that task, plus a turn with no stored task whose provenance steps all name it
 clawtilla why FILE --cost           # priced total; an unpriced turn is left out and the line says it has no price. A free turn stays $0.00
 ```
@@ -33,6 +34,7 @@ clawtilla why FILE --cost           # priced total; an unpriced turn is left out
 - Sub-cent non-zero costs keep four decimals.
 - IDLE uses `orchestration.idle_hours` (72; a label only). `agents.runtime.idle_stop_hours` (0 = off) actually stops an agent with no turn for that long; the next queued message wakes it (`agent.idle_stopped` event).
 - IPC: `usage.summary`, `usage.ledger`. Clients: Settings → Spending (period, Group by, Export CSV) and Work → Fleet (ranked cost, 14-day strip, idle agents with Stop, the fleet cap beside today's spend).
+- Work → Spend (0.86.0, after Fleet): charts of the ledger by tag, agent, agent × tag, model and origin over Today/7/30/90 days/All time, with a daily trend from `usage.ledger` `by: "day,tag"` / `"day,agent"` (each day's rows; a day with no turns is absent from the reply). Every client draws `clawt_usage_chart_model()` (libclawt), so colours (`clawt_usage_tag_color()`), shares and folding to 8 + Other are the same everywhere. GTK, the web client and the libregnum client draw it (headline cards, a stacked daily trend with hover, breakdown bars, the UpSet list of exact tag sets on Tags, per-agent tag bars on Agents × tags; clicking an agent narrows to its tags) and re-read on `turn.cost`, `usage.*` and `spending.*`; a daemon before 0.86.0 refuses the day,* groupings with INVALID_ARGUMENT.
 - Agents: `clawtilla_fleet_cost` (per agent + the task budget). ALL-TIME only; will not match a windowed CLI figure. A chief should check it before a wide fan-out.
 - Hand query: `sqlite3 <state_dir>/agents/<id>/sessions/libreclaw.db "SELECT date(recorded_at, 'unixepoch') AS day, count(*), sum(cost_usd_micros)/1000000.0 FROM token_usage GROUP BY day ORDER BY day DESC;"` (single quotes inside, double outside). Read-only; never write to it.
 

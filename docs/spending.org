@@ -177,6 +177,38 @@ A turn is tagged in this order: the tags stored on its ledger row, else the tags
 
 ~--csv~ prints the regions and the untagged row, so a spreadsheet's =SUM= is the total.  ~--today~, ~--days~ and ~--agent~ narrow the turns as for every other grouping.  The reply to ~usage.ledger {by: "tag"}~ carries the regions as ~groups~, the untagged one last, and the per-tag rows as ~tags~; the Spending page's *Group by* shows the regions.
 
+*** By day and tag, by day and agent
+:PROPERTIES:
+:CUSTOM_ID: by-day-and-tag
+:END:
+
+Since 0.86.0 the ledger also groups by day *and* a second dimension, for the trend the [[#spend-page][Spend page]] draws: ~--by day,tag~ and ~--by day,agent~ (=usage.ledger {by: "day,tag"}= and ~"day,agent"~).  They are not in the *Group by* table (=clawt_usage_group_count()=) because they are not one dimension; =clawt_usage_ledger_by_is_known()= is the whole list, and =clawt_usage_ledger_by_reads_tags()= says which need each turn's tags (~tag~, ~agent,tag~ and ~day,tag~ -- those read the tasks, the provenance file, =cost.tag_rules= and the phrase rules exactly as ~--by tag~ does).
+
+#+begin_src bash
+clawtilla cost --by day,tag --days 7           # each day, then its tags
+clawtilla cost --by day,agent --days 30 --csv  # day,agent,turns,...
+#+end_src
+
+#+begin_example
+DAY                             TURNS  UNPRICED           IN          OUT         COST
+2026-12-01                          3         0          300           30        $3.50
+  feature                           1         0          100           10        $2.00
+  fix                               1         0          100           10        $1.00
+  verification                      1         0          100           10        $1.00
+  untagged                          1         0          100           10        $0.50
+2026-12-03                          3         1          300           30        $0.65
+  review                            1         0          100           10        $0.40
+  fix                               1         0          100           10        $0.25
+  feature                           1         1          100           10     unpriced
+(a tag line counts the whole turn, so a day's tag lines overlap; the day row is the turn once)
+total                               6         1          600           60        $4.15
+#+end_example
+
+- The reply's ~groups~ are the second dimension's totals over the whole window, most expensive first: the series a chart names.  By tag a turn counts under each of its tags, so these overlap, and ~untagged~ is one of them when any turn had no tag (it is not kept at zero, as it is for ~--by tag~: a series of nothing would be a legend entry for a colour drawn nowhere).
+- ~days~ is one entry per local date that has turns, oldest first, each with its ~total~ (each turn once) and its ~groups~.  A day with no turns is not in the reply -- Dec 2 above -- and the chart draws it as an empty slot (=clawt_usage_chart_trend()=).
+- ~--csv~ writes ~day,tag,...~ or ~day,agent,...~, one line per day per row; by tag those lines overlap.
+- A daemon before 0.86.0 refuses these with =INVALID_ARGUMENT=; a client then draws the trend from ~--by day~ as a single series.
+
 *** Unpriced turns
 
 An *unpriced* turn is one whose recorded cost is not a price: negative (=-1= is unknown all the way through), or =0= against tokens -- which is what libreclaw writes for a turn whose provider reported no cost when it has no price table to estimate from (=clawt_usage_turn_is_priced()=).  They are counted in ~TURNS~ and in ~UNPRICED~, and added to no cost.  A group whose every turn is unpriced shows ~unpriced~ where a cost would be, not =$0.00=, and an empty cost cell in the CSV.  The same rule now keeps a negative cost out of the per-agent summary, where a =-1= used to subtract a micro-dollar.
@@ -237,6 +269,8 @@ answer.
 
 All three graphical clients have a *Spending* page under Settings: a period selector, a *Group by* selector (Agent, Model, Origin, Day), one row per group with its cost, turns and unpriced turns, a fleet total, a sentence when any turn in the period has no price, and *Export CSV* -- a save dialog in GTK and libregnum, a download in the web client.  See [[#ledger][the ledger]].
 
+Under Work, right after Fleet, the *Spend* page charts the same ledger by tag, agent, model and origin over a period -- [[#spend-page][below]].
+
 All three graphical clients have a *Fleet* page under Work, which adds what Spending does not: agents ranked by cost with their share, the last fourteen days, how long since each agent's last turn, and Stop for the ones sitting idle. See [[file:clients.org::#fleet-tab][the Fleet tab]].
 
 An agent can ask too.  =clawtilla_fleet_cost= reports the same per-agent
@@ -248,6 +282,87 @@ until it could see the figure, "delegate this to five agents" and
 It is *all-time only*: it takes no window and passes =since = 0=, unlike
 the CLI and the GTK page.  So an agent's figure and yours will not match
 unless you asked for everything.
+
+** The Spend page
+:PROPERTIES:
+:CUSTOM_ID: spend-page
+:END:
+
+One page, the same in the GTK, libregnum (lrg), web and Android clients: *Work > Spend*, right after Fleet in the Work section (=CLAWT_PAGE_SPEND=, nick ~spend~, label "Spend", since 0.86.0).  It charts what the fleet spent -- by kind of work (tag), by agent, by agent and tag, by model and by origin -- over a period, with a trend over days.  Settings > Spending (the ledger table and the CSV export) stays as it is: this page is for looking, that one is for the books.
+
+In 0.86.0 the library half is in place -- the page in the enumeration, the two new groupings and the chart model below -- and every client draws the page: GTK ([[file:clients.org::#spend-tab][clients.org]]), the web client ([[file:web-client.org::*Spend][web-client.org]]) and the libregnum client ([[file:lrg-client.org][lrg-client.org]]).
+
+*** Data
+
+Everything comes from ~usage.ledger~ (see [[#ledger][the ledger]]; =docs/ipc-protocol.org=): ~{since, by, agent?}~ with ~by~ one of ~agent~, ~model~, ~origin~, ~day~, ~tag~, ~agent,tag~, and for the trend ~day,tag~ and ~day,agent~ ([[#by-day-and-tag][by day and tag]]).  A view asks twice: once for its breakdown (=clawt_usage_chart_view_by()=) and once for its trend (=clawt_usage_chart_view_trend_by()=).
+
+| View          | nick         | breakdown ~by~ | trend ~by~  |
+|---------------+--------------+----------------+-------------|
+| Tags          | ~tags~       | ~tag~          | ~day,tag~   |
+| Agents        | ~agents~     | ~agent~        | ~day,agent~ |
+| Agents × tags | ~agent-tags~ | ~agent,tag~    | ~day~       |
+| Models        | ~models~     | ~model~        | ~day~       |
+| Origins       | ~origins~    | ~origin~       | ~day~       |
+
+A daemon older than 0.86.0 answers ~day,tag~ and ~day,agent~ with =INVALID_ARGUMENT=: the client asks again with ~day~ and draws the day totals as one series, and says nothing about it beyond the legend.
+
+*** Layout
+
+Top to bottom; adapt to width.
+
+1. *Controls.*  Period -- Today, 7 days, 30 days, 90 days, All time (=clawt_usage_chart_period_*=; ~since~ is local midnight /N/-1 days back, All time is 0; the page opens on 30 days) -- and View: Tags | Agents | Agents × tags | Models | Origins (=clawt_usage_chart_view_*=).  An optional agent filter narrows the Tags and Agents × tags views to one agent with ~agent~.
+2. *Headline cards* (=cards=): Total spend, Turns, Unpriced ("N turns with no price" -- never shown as =$0.00=: unknown is not free), Media when ~media.calls~ > 0, and on the Tags view the share untagged.
+3. *Trend* (=trend=): stacked bars per day over the period, a day with no turns drawn as an empty slot; stacked by tag (~day,tag~) on Tags and by agent (~day,agent~) on Agents, one series (the day's total) on the other views.  At most eight series are named, the rest folded into "Other".  Hover or tap a bar: the day, its total, and each series' share.
+4. *Breakdown* (=rows=): horizontal bars, most expensive first, label, cost and share, the bar's length proportional.  For Tags, the per-tag rows and then an *UpSet* list of the exact tag sets (=sets=): each set a row of tag chips with its cost bar -- what =clawtilla cost --chart= prints.  For Agents × tags, each agent one stacked bar segmented by its tags (=agents=, with a =legend=).  Models and Origins are plain bars.
+5. *Tap or click a breakdown row.*  On Agents, switch to Agents × tags narrowed to that agent (or open a panel with that agent's tags).  On Tags, highlight that tag in the trend.
+
+*** The chart model
+
+Four clients drawing their own percentages, colours and empty days would be four answers to one question, so everything a chart *says* is decided in libclawt (=src/usage/clawt-usage-chart.c=) and a client only lays out what it is given.  The Android client ports that file to Kotlin with its tests (=tests/test-usage-chart.c= and the JSON under =tests/fixtures/usage-chart/=, written to be copied).
+
+=clawt_usage_chart_model(breakdown, trend, agent_colors)= takes the two replies and the client's agent colours (agent id to colour, nullable) and returns one JSON object:
+
+| Member   | What                                                                                                                                                       |
+|----------+------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| ~by~     | the breakdown's grouping                                                                                                                                   |
+| ~cards~  | =clawt_usage_chart_cards()=: ~[{key, label, value, detail?}]~ -- ~total~, ~turns~, ~unpriced~, ~media~ (when there were calls), ~untagged~ (Tags only)      |
+| ~note~   | =clawt_usage_ledger_notes()= when it has a sentence (unpriced turns, paid media)                                                                           |
+| ~rows~   | =clawt_usage_chart_rows()=: ~[{key, label, color, cost, cost_micros, turns, unpriced_turns, share, bar, subtitle}]~                                         |
+| ~sets~   | Tags only, =clawt_usage_chart_sets()=: the exact tag sets with turns, ~{key, label, tags, colors, cost, cost_micros, turns, unpriced_turns, share, bar}~     |
+| ~agents~ | Agents × tags only, =clawt_usage_chart_agents()=: each agent's row fields and ~segments~ ~[{key, label, color, cost, cost_micros, share, width}]~           |
+| ~legend~ | Agents × tags only: ~[{key, label, color}]~, the tags in the reply's ~tags~ order, then untagged when any agent has it                                     |
+| ~trend~  | when a trend reply was given, =clawt_usage_chart_trend()=: ~{by, series, max_micros, days}~                                                               |
+
+Lengths are integers in thousandths, never doubles, so every port draws the same bar to the pixel:
+
+- ~bar~ is a row's length against the longest row's, rounded half up (0 when nothing is priced).
+- ~width~ is a segment's part of its agent's bar.  An agent's tags overlap (a turn counts under each of its tags), so the widths are apportioned by cost and add up to exactly 1000: each is the difference of the rounded running totals.  A turn with two tags takes half its width under each; the segment's ~share~ still says what the tag cost against the agent, which can add up to more than 100%.
+- A trend day's ~bar~ is its height against the most expensive day's (~max_micros~); ~values~ are each series' cost that day in micro-dollars, in ~series~ order; ~parts~ split the day's bar between them the same way as ~width~ (by tag a day's values can add up to more than the day); ~shares~ are each value against the day's cost, for a hover.
+- ~days~ runs from the reply's ~since~ (its first day for All time) to its ~now~, every date included, at most 1000 (the newest kept).  ~label~ is "Dec 2" (=clawt_usage_chart_day_label()=, English month whatever the locale).
+
+=clawt_usage_chart_fold(rows, keep)= keeps the first ~keep~ rows and sums the rest into one keyed =CLAWT_USAGE_CHART_OTHER= (~(other)~, labelled "Other"): with =CLAWT_USAGE_CHART_SERIES_MAX= (8), nine rows are eight and an Other of one -- at most eight are named, whatever room it would save.  A ~day~ reply's single series is =CLAWT_USAGE_CHART_TOTAL= (~(total)~, labelled "Total").
+
+*** Colours and words
+
+| What                                  | Colour                                                                                                     |
+|---------------------------------------+------------------------------------------------------------------------------------------------------------|
+| feature, fix, verification, review    | ~#4e79a7~, ~#e15759~, ~#f28e2b~, ~#b07aa1~                                                                 |
+| ops, research, chat, routine          | ~#76b7b2~, ~#59a14f~, ~#edc948~, ~#ff9da7~                                                                 |
+| any other tag, a model, an origin     | ~#2f6eba~ ~#c45a2c~ ~#3f9d8c~ ~#8f6bd1~ ~#b8a03a~ ~#d1557d~ ~#5c8a3a~ ~#7d6b5d~, by 32-bit FNV-1a of the name modulo 8 |
+| untagged                              | ~#8b9099~, a neutral grey                                                                                  |
+| Other                                 | ~#c7cbd1~, a lighter grey                                                                                  |
+| a day's total                         | ~#5e81ac~                                                                                                  |
+| an agent                              | its face colour: the client's ~color_resolved~ when it passes one, else =clawt_avatar_color()= of its id  |
+
+The fixed palette follows the default =cost.tags= list in order, read from the config schema (=clawt_usage_tag_color()=); =clawt_usage_chart_color()= is the one rule for every dimension.  The words are the ones the rest of spending uses: =clawt_usage_format_cost()= and =clawt_usage_ledger_cost_label()= for money ("unpriced" where nothing had a price), =clawt_usage_share_label()= for a share (rounded half up, "<1%" for a sliver, never above 100%), =clawt_usage_ledger_row_subtitle()= under a row, =clawt_usage_ledger_notes()= under the page.  An origin key is shown as =clawt_usage_origin_label()= wrote it (~routine:morning~).
+
+*** Live updates
+
+Read again, debounced, on ~turn.cost~ and on ~usage.*~ and ~spending.*~ events while the page is shown; never poll faster than that.
+
+*** Look
+
+Generous spacing, rounded bars, legend chips, subtle grid lines, numbers right-aligned in tabular figures, light and dark themes, and readable on a phone: on Android a single column, the trend scrolling sideways only when the day count needs it; on a tablet the trend and the breakdown side by side.
 
 ** The task budget
 

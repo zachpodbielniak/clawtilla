@@ -1,0 +1,51 @@
+{
+ "by": "origin",
+ "since": 1795737600,
+ "now": 1796299200,
+ "groups": [
+  {
+   "key": "operator",
+   "turns": 2,
+   "unpriced_turns": 1,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 2000000
+  },
+  {
+   "key": "agent:chief",
+   "turns": 2,
+   "unpriced_turns": 0,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 1250000
+  },
+  {
+   "key": "channel:matrix",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 500000
+  },
+  {
+   "key": "trigger:forge-pr-7",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 400000
+  }
+ ],
+ "total": {
+  "turns": 6,
+  "unpriced_turns": 1,
+  "input_tokens": 600,
+  "output_tokens": 60,
+  "cost_micros": 4150000
+ },
+ "media": {
+  "micro_usd": 0,
+  "unpriced_credits": 0,
+  "calls": 0
+ }
+}

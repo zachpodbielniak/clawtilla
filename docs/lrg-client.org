@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: software documentation
 #+created: [2026-11-07 Sat]
-#+updated: [2026-11-14 Sat]
+#+updated: [2026-12-08 Tue]
 #+version: 0.7.0
 
 * The libregnum client
@@ -942,6 +942,52 @@ A section under the cards: the age of the last sentinel report (=clawt_sentinel_
 
 The read is =clawt_lrg_request()= with a generation guard, at most one in flight with one queued behind it, so a period change while a read is out draws the newer period and never the older. Events (~message~, ~agent.state~, ~agent.idle_stopped~, ~spending.limit-reached~) re-read only while the page is showing; the shell's 250 ms coalescer is for its own lists, and this page's one request is already bounded by the in-flight flag.
 
+** Spend
+:PROPERTIES:
+:CUSTOM_ID: lrg-spend
+:END:
+=clients/lrg/lrg-spend.c=, after Fleet under Work (=CLAWT_PAGE_SPEND=, since 0.86.0): what the fleet spent, charted -- [[file:spending.org::#spend-page][the Spend page]] as every client draws it.  Every number, word, colour and length of the data comes from =clawt_usage_chart_model()= in libclawt; the theme gives only the chrome around it (text, gridlines, the readout's surface).  What the page decides that is not drawing lives in =clients/lrg/lrg-spend-model.c= (=clawt-lrg-spend-model.h=), tested by =tests/test-lrg-models-spend.c= on libclawt's own chart fixtures.
+
+*** What it draws
+
+Top to bottom:
+
+1. *Controls*, in a card.  /Period/ and /View/ are rows of tab buttons (=clawt-tab=, the chosen one =clawt-tab-active=) walked from =clawt_usage_chart_period_count()= / =_label()= and =clawt_usage_chart_view_count()= / =_label()=, wrapping in a narrow window.  The page opens on 30 days and Tags.  /Agent/ -- a combo of "All agents" and the fleet (=clawt_lrg_spend_agent_choices()=) -- shows only on Tags and Agents × tags, the views that take one (=clawt_lrg_spend_narrows()=); the choice is kept while another view is shown, and sent only where it applies.
+2. *Headline cards*: the model's =cards= in a wrapping row, each its caption, its value in the title size, and its detail -- Total spend, Turns, Unpriced ("N turns with no price", never =$0.00=), Media when there were calls, and Untagged on Tags.  The model's =note= (unpriced turns, paid media) follows as a muted paragraph.
+3. *Trend*, an =LrgCustomWidget= drawn on the paint list.  Cost ticks down the left at round figures with a gridline at each (=clawt_lrg_spend_axis()=: the smallest 1, 2 or 5 × 10^n step that reaches the busiest day in four, so the top line is a round figure just above it), a stacked bar per day with a rounded top and a hairline between segments, a day nothing priced drawn as a faint stub on the baseline, and the dates thinned to what fits (=clawt_lrg_spend_label_stride()=, counted back from today so today is always named).  Under the pointer the day's column lights and a lifted readout beside it says the date, the cost and turns (and how many were unpriced), and each series that spent with its chip, cost and share (=clawt_lrg_spend_day_readout()=).  The caption names what is stacked ("Each day, by tag", "Each day, by agent", "Each day's total"), and a legend of the series follows when there is more than one.
+4. *Breakdown*, headed with the view's label (and " · <agent>" when narrowed) and a sentence saying what a click does.  Each row is a chip in the row's colour, its label and subtitle, a rounded bar whose length is the model's =bar=, the cost (right-aligned, heading size) and the share.  The label gives way first in a narrow window, then the bar; the figures never do.
+   - *Tags*: the per-tag rows, then *Tag sets* -- the UpSet list of exact sets (=sets=): each row starts with a dot per tag column (=clawt_lrg_spend_set_columns()=, the tags in the rows' order), filled in the tag's colour when the set has it and faint when not, with a line joining the set's dots; the bar is the tag's colour for a one-tag set and Other's grey for a mix, since splitting it would claim a share the ledger never measured.
+   - *Agents × tags*: each agent one bar segmented by its tags (=agents[].segments=, widths in thousandths that add up to 1000), then the =legend=.
+   - *Agents*, *Models*, *Origins*: one bar per row.
+5. *Nothing spent* -- no turns and no paid media in the period -- is an empty state saying so, not a page of empty axes (=clawt_lrg_spend_is_empty()=).  A breakdown the daemon refused is an empty state with the daemon's sentence verbatim; a trend that fails for any other reason draws the page without it.
+
+The toolbar has *Ledger…* (Settings → Spending, the table and the CSV export) and *Refresh*.
+
+*** Clicks
+
+=clawt_lrg_spend_click()= decides; the page does what it answers on the next idle, because the click rebuilds the row whose catcher is handling it (the sidebar's clickable-row pattern: a press is taken so the release comes back).
+
+| View | A click on a row | Then |
+|------+------------------+------|
+| Tags | lights that tag in the trend (the other series drawn faint, the row highlighted); again puts it out | redraw |
+| Agents | switches to Agents × tags narrowed to that agent | read |
+| Agents × tags | narrows to that agent; the narrowed agent again widens to the fleet | read |
+| Models, Origins | nothing; rows are not clickable | -- |
+
+Other is a sum of several, so it is never clickable.
+
+*** Reading
+
+Two ~usage.ledger~ reads per question, both =CLAWT_LRG_QUIET= (a refusal is the page's to show, not a toast per event): the breakdown (=clawt_lrg_spend_breakdown_payload()=: =since= from =clawt_usage_chart_period_since()=, the view's =by=, =agent= when narrowed) and the trend (=clawt_lrg_spend_trend_payload()=).  When both have answered, the replies go to the model with the agents' face colours from the last ~agent.list~ (=clawt_lrg_spend_agent_colors_new()=: =color_resolved=, else =color=) and the page is drawn again.
+
+A daemon before 0.86.0 answers ~day,tag~ and ~day,agent~ with =INVALID_ARGUMENT=.  =clawt_lrg_spend_trend_refused()= recognises exactly that, and the trend is asked again by ~day~ within the same read and drawn as one series; the page says nothing about it beyond the caption and the missing legend.  The fallback holds until the page is shown again, when the daemon may have been upgraded.
+
+Reads are coalesced as the Tasks board's are: a burst of ~turn.cost~, ~usage.*~ and ~spending.*~ events while the page is showing is one pair of reads on the next idle, and an event while a read is in flight schedules exactly one more after it lands.  Nothing is read while the page is not showing; showing it reads.
+
+*** Tested by
+
+- =tests/test-lrg-models-spend.c=: defaults and payloads, the agent filter per view, the =INVALID_ARGUMENT= fallback (once, and never for a trend that is already ~day~), the chart from the tag, agent-tag and day fixtures, the set matrix's columns and membership, the readout's lines on a busy day, a day with an unpriced turn and an empty day, empty versus media-only, every click, the axis (including a fraction of a cent and nothing at all) and the date stride.
+- =tests/test-lrgui-widgets.c= (=/lrgui/widgets/spend-page-fits-with-charts=): every view drawn from the fixtures, through =clawt_lrg_spend_debug_show()=, fits the window at 1600 wide and at the minimum; nothing spent is one sentence.
 
 ** Office
 =clients/lrg/lrg-office.c=, the third drawing of [[file:clients.org::#office-page][the Office page]] (since 0.56.0). The toolbar carries the office's on/off button and a combo of the world packs ~office.worlds~ lists, each sent with ~office.set~ and followed by a re-read of both lists. Under them, the drawn office in an =OFFICE=1= build (drawn natively in this process, by the same renderer as =clawtilla-office=) or a note, then the roster: one row per participant with the activity badge in =clawt_office_activity_tone()= and =clawt_office_roster_line()= under the name. Re-read on ~office.presence~, ~agent.created~ and ~agent.removed~ while the page is showing, with a generation guard so an older reply never overwrites a newer one.
@@ -1361,6 +1407,8 @@ A colour this client reads but the palette leaves out falls back to libadwaita's
 | ~lrg-schedule-model.c~, ~clawt-lrg-schedule-model.h~ | the calendar's rows, window and refused sentence | ~gtk-schedule.c~ (compiled in) |
 | ~lrg-triggers.c~ | Triggers, the editor, the secret shown once, capture | ~gtk-triggers.c~ |
 | ~lrg-rehearsals.c~ | Rehearsals: the list, a report with its held calls highlighted, the Rehearse form, and the Rehearse actions the other pages call | ~gtk-rehearsals.c~ |
+| ~lrg-spend.c~ | Spend: controls, cards, the trend, the breakdown, the tag-set matrix, per-agent stacked bars | ~gtk-spend.c~ |
+| ~lrg-spend-model.c~, ~clawt-lrg-spend-model.h~ | the Spend page's state, frames, trend fallback, clicks, axis, readout | -- |
 | ~lrg-tasks.c~ | delegated work, as a tree | ~gtk-tasks.c~ |
 | ~lrg-board.c~ | Tasks Board and Timeline, and the Agent status card | ~gtk-board.c~ |
 | ~lrg-board-model.c~, ~clawt-lrg-board-model.h~ | columns, chip lines, wait labels, timeline spans | ~gtk-board.c~ (compiled in) |

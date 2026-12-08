@@ -7722,7 +7722,7 @@ cost_from_files(
 		by = "tag";
 
 	ledger = clawt_usage_ledger_new(by);
-	if (g_strcmp0(by, "tag") == 0 || g_strcmp0(by, "agent,tag") == 0) {
+	if (clawt_usage_ledger_by_reads_tags(by)) {
 		g_autofree gchar *provenance = g_build_filename(
 			state_dir, "provenance.db", NULL);
 		g_autofree gchar *tasks_db = g_build_filename(
@@ -8006,10 +8006,10 @@ cmd_cost(int argc, char *argv[])
             by_day = TRUE;
         } else if (g_strcmp0(argv[i], "--by") == 0 && i + 1 < (guint)argc) {
             group_by = argv[++i];
-            if (clawt_usage_group_index(group_by) < 0 &&
-                g_strcmp0(group_by, "agent,tag") != 0) {
+            if (!clawt_usage_ledger_by_is_known(group_by)) {
                 g_printerr("clawtilla cost: --by takes agent, model, origin, "
-                           "day, tag or agent,tag, not '%s'\n", group_by);
+                           "day, tag, agent,tag, day,tag or day,agent, "
+                           "not '%s'\n", group_by);
                 return EXIT_FAILURE;
             }
         } else if (g_strcmp0(argv[i], "--csv") == 0) {
@@ -8022,7 +8022,8 @@ cmd_cost(int argc, char *argv[])
                    g_strcmp0(argv[i], "--help") == 0) {
             g_print("Usage: clawtilla cost [--today | --days N] "
                     "[--agent ID] [--by-day]\n"
-                    "       clawtilla cost --by agent|model|origin|day|tag|agent,tag "
+                    "       clawtilla cost --by agent|model|origin|day|tag|agent,tag|"
+                    "day,tag|day,agent "
                     "[--csv] [--chart] [--task ID] [--today | --days N] "
                     "[--agent ID]\n"
                     "\n"
@@ -8046,6 +8047,9 @@ cmd_cost(int argc, char *argv[])
                     "--by agent,tag is the same tags per bot: one row for the\n"
                     "bot (the turn once) and a row per tag. --csv writes\n"
                     "bot,tag. The code calls a bot an agent.\n"
+                    "--by day,tag and --by day,agent print each day once,\n"
+                    "then its tags or its agents under it (a day's tag\n"
+                    "lines overlap): the Spend page's trend, as text.\n"
                     "\n"
                     "--csv prints the same table as CSV (by agent unless\n"
                     "--by says otherwise), ready for a spreadsheet; by tag,\n"
@@ -8063,6 +8067,8 @@ cmd_cost(int argc, char *argv[])
                     "  clawtilla cost --by tag --chart --days 7\n"
                     "  clawtilla cost --by agent,tag --days 7\n"
                     "  clawtilla cost --by agent,tag --agent chief\n"
+                    "  clawtilla cost --by day,tag --days 7\n"
+                    "  clawtilla cost --by day,agent --days 30 --csv\n"
                     "  clawtilla cost --task task-01abc\n"
                     "  clawtilla cost --by day --csv > spending.csv\n"
                     "\n"

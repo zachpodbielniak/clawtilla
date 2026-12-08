@@ -250,6 +250,8 @@ The rooms a copy was in: a room with no live agent in it is the rehearsal's, and
 
 At most 2000 calls are kept (=calls_dropped= counts the rest).
 
+In the report =calls= is that array; in a ~rehearsal.list~ row it is the count, the array's length plus =calls_dropped=, which the daemon works out when it lists a finished rehearsal from its ~report.json~.  Every reader counts through =clawt_rehearsal_call_count()=, which takes either shape: before 0.86.0 a finished rehearsal's summary line and list row read the array as a number and said "0 calls".
+
 ** Teardown, the crash sweep and pruning
 
 - A daemon that stops ends every running rehearsal (=cancelled=: "the daemon stopped") and removes its copies.

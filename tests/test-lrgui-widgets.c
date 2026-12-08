@@ -1101,6 +1101,87 @@ test_reactions_row(Fixture *fixture, gconstpointer data)
     g_assert_null(none);
 }
 
+/* A chart fixture from tests/fixtures/usage-chart/ (json_node_unref) */
+static JsonNode *
+spend_fixture(const gchar *name)
+{
+    g_autofree gchar *path = g_build_filename(CLAWT_TEST_FIXTURES,
+                                              "usage-chart", name, NULL);
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(GError) error = NULL;
+
+    if (!json_parser_load_from_file(parser, path, &error))
+        g_error("%s: %s", path, error->message);
+
+    return json_node_copy(json_parser_get_root(parser));
+}
+
+/*
+ * The Spend page drawn from real replies -- every view, with its trend
+ * -- fits the window wide and at the minimum.  The disconnected walk in
+ * every-page-fits only ever sees "Reading the ledger", and the rows (a
+ * name, a bar, a cost and a share, or a set's dots) are what could run
+ * off a narrow window.
+ */
+static void
+test_spend_page_fits_with_charts(Fixture *fixture, gconstpointer data)
+{
+    static const gchar *const cases[][3] = {
+        { "tags",       "reply-tag.json",       "reply-day-tag.json" },
+        { "agents",     "reply-agent.json",     "reply-day-agent.json" },
+        { "agent-tags", "reply-agent-tag.json", "reply-day.json" },
+        { "models",     "reply-model.json",     "reply-day.json" },
+        { "origins",    "reply-origin.json",    "reply-day-tag-ten.json" }
+    };
+    ClawtLrgApp *app = fixture->app;
+    g_autoptr(JsonNode) nothing = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    guint i;
+
+    (void)data;
+    clawt_lrg_show_page(app, CLAWT_PAGE_SPEND);
+    drain(app);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(JsonNode) breakdown = spend_fixture(cases[i][1]);
+        g_autoptr(JsonNode) trend = spend_fixture(cases[i][2]);
+        LrgWidget *past;
+
+        /* the cards, the trend and the breakdown, and a note if any */
+        g_assert_cmpuint(clawt_lrg_spend_debug_show(app, cases[i][0],
+                                                    breakdown, trend),
+                         >=, 3);
+
+        resize_to(app, 1600.0f, 900.0f);
+        past = first_past(LRG_WIDGET(app->canvas), 1600.0f);
+        if (past != NULL)
+            g_error("spend %s: a %s ends at %.0f in a 1600-wide window",
+                    cases[i][0], G_OBJECT_TYPE_NAME(past),
+                    lrg_widget_get_world_x(past) + lrg_widget_get_width(past));
+
+        resize_to(app, (gfloat)CLAWT_LRG_MIN_WIDTH,
+                  (gfloat)CLAWT_LRG_MIN_HEIGHT);
+        past = first_past(LRG_WIDGET(app->canvas),
+                          (gfloat)CLAWT_LRG_MIN_WIDTH);
+        if (past != NULL)
+            g_error("spend %s: a %s ends at %.0f after shrinking to %d",
+                    cases[i][0], G_OBJECT_TYPE_NAME(past),
+                    lrg_widget_get_world_x(past) + lrg_widget_get_width(past),
+                    CLAWT_LRG_MIN_WIDTH);
+    }
+
+    /* nothing spent is one sentence, not a page of empty axes */
+    g_assert_true(json_parser_load_from_data(parser,
+        "{\"by\": \"tag\", \"groups\": [], \"tags\": [],"
+        " \"total\": {\"turns\": 0, \"cost_micros\": 0},"
+        " \"media\": {\"calls\": 0}}", -1, NULL));
+    nothing = json_node_copy(json_parser_get_root(parser));
+    g_assert_cmpuint(clawt_lrg_spend_debug_show(app, "tags", nothing, NULL),
+                     ==, 1);
+
+    resize_to(app, 1280.0f, 800.0f);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1126,6 +1207,9 @@ main(int argc, char *argv[])
                fixture_set_up, test_shortcode_completion, fixture_tear_down);
     g_test_add("/lrgui/widgets/every-page-fits", Fixture, NULL, fixture_set_up,
                test_every_page_fits_the_window, fixture_tear_down);
+    g_test_add("/lrgui/widgets/spend-page-fits-with-charts", Fixture, NULL,
+               fixture_set_up, test_spend_page_fits_with_charts,
+               fixture_tear_down);
     g_test_add("/lrgui/widgets/sidebar-toggle", Fixture, NULL, fixture_set_up,
                test_sidebar_toggles_and_drawers, fixture_tear_down);
     g_test_add("/lrgui/widgets/section-tabs", Fixture, NULL, fixture_set_up,
