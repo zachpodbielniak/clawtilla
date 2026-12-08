@@ -835,7 +835,7 @@ void clawt_agent_set_turn_task_id(ClawtAgent *self, const gchar *task_id);
  * clawt_agent_deliver_item() or clawt_agent_deliver_merged() it
  * describes, and read by clawt_agent_has_turn_for_task().
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 void clawt_agent_set_turn_scope_task(ClawtAgent  *self,
                                      const gchar *task_id);
@@ -1267,7 +1267,7 @@ const gchar *clawt_agent_get_turn_task_id_in(ClawtAgent  *self,
  *
  * Returns: %TRUE while such a turn exists
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 gboolean clawt_agent_has_turn_for_task(ClawtAgent  *self,
                                        const gchar *task_id);

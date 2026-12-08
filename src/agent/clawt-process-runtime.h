@@ -172,7 +172,7 @@ gboolean clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
  *
  * Returns: %TRUE for a confined child
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 gboolean clawt_process_runtime_get_confined(ClawtProcessRuntime *self);
 

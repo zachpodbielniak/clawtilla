@@ -254,7 +254,7 @@ gboolean clawt_link_deliver_steer(ClawtLink    *self,
  *
  * Returns: %TRUE if it reached the socket
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 gboolean clawt_link_deliver_task(ClawtLink    *self,
                                  const gchar  *room_id,
@@ -417,7 +417,7 @@ gboolean clawt_link_get_can_reactions(ClawtLink *self);
  *
  * Returns: %TRUE when it does
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 gboolean clawt_link_get_can_task_scope(ClawtLink *self);
 

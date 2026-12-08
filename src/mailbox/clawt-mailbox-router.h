@@ -239,7 +239,7 @@ void clawt_mailbox_router_set_scheduled_task_func(
  * Returns: (transfer full) (nullable): the cgroup directory, or %NULL to
  *   run the turn where the agent is
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 typedef gchar *(*ClawtMailboxRouterTaskScopeFunc)(ClawtMailboxRouter *router,
                                                   const gchar        *agent_id,
@@ -261,7 +261,7 @@ typedef gchar *(*ClawtMailboxRouterTaskScopeFunc)(ClawtMailboxRouter *router,
  * about a task the recipient delegated is the delegator's turn, not the
  * task's.
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 void clawt_mailbox_router_set_task_scope_func(
 	ClawtMailboxRouter              *self,

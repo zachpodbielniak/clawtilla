@@ -24,7 +24,7 @@ G_BEGIN_DECLS
  * a warning names it.  It is not given up: cgroup.kill is written
  * again on every check, and the directory goes once it is empty.
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 #define CLAWT_TASK_SCOPE_END_SECONDS (5)
 
@@ -40,7 +40,7 @@ G_DECLARE_FINAL_TYPE(ClawtTaskScopes, clawt_task_scopes,
  *
  * Returns: %TRUE when @task_id is a task of this daemon's
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 typedef gboolean (*ClawtTaskScopesOwnsFunc)(const gchar *task_id,
                                             gpointer     user_data);
@@ -58,7 +58,7 @@ typedef gboolean (*ClawtTaskScopesOwnsFunc)(const gchar *task_id,
  *
  * Returns: (transfer full): a new #ClawtTaskScopes
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 ClawtTaskScopes *clawt_task_scopes_new(GMainContext *context);
 
@@ -83,7 +83,7 @@ ClawtTaskScopes *clawt_task_scopes_new(GMainContext *context);
  * Returns: (transfer none) (nullable): the cgroup directory, or %NULL
  *   with @error set
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 const gchar *clawt_task_scopes_enter(ClawtTaskScopes  *self,
                                      const gchar      *task_id,
@@ -96,7 +96,7 @@ const gchar *clawt_task_scopes_enter(ClawtTaskScopes  *self,
  * Returns: %FALSE once this host has refused a scope for a reason that
  *   holds for every task
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 gboolean clawt_task_scopes_get_available(ClawtTaskScopes *self);
 
@@ -107,7 +107,7 @@ gboolean clawt_task_scopes_get_available(ClawtTaskScopes *self);
  * Returns: (transfer full) (element-type utf8): the tasks with a scope
  *   that has not been ended
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 GPtrArray *clawt_task_scopes_dup_ids(ClawtTaskScopes *self);
 
@@ -123,7 +123,7 @@ GPtrArray *clawt_task_scopes_dup_ids(ClawtTaskScopes *self);
  * joined after the first one ends too.  Nothing for a task without a
  * scope.
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 void clawt_task_scopes_end(ClawtTaskScopes *self, const gchar *task_id);
 
@@ -138,7 +138,7 @@ void clawt_task_scopes_end(ClawtTaskScopes *self, const gchar *task_id);
  * A directory of another task is left alone: two daemons may share one
  * cgroup, and the other one's tasks are not this one's to end.
  *
- * Since: 0.83.5
+ * Since: 0.84.0
  */
 void clawt_task_scopes_end_leftovers(ClawtTaskScopes         *self,
                                      ClawtTaskScopesOwnsFunc  owns,
