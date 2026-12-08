@@ -942,6 +942,9 @@ A section under the cards: the age of the last sentinel report (=clawt_sentinel_
 
 The read is =clawt_lrg_request()= with a generation guard, at most one in flight with one queued behind it, so a period change while a read is out draws the newer period and never the older. Events (~message~, ~agent.state~, ~agent.idle_stopped~, ~spending.limit-reached~) re-read only while the page is showing; the shell's 250 ms coalescer is for its own lists, and this page's one request is already bounded by the in-flight flag.
 
+** Spend
+=clients/lrg/lrg-spend.c=, after Fleet under Work (=CLAWT_PAGE_SPEND=, since 0.86.0).  For now a placeholder: the page's heading and a sentence pointing at Settings > Spending and Fleet.  The page it becomes is [[file:spending.org::#spend-page][the Spend page]]: every number, colour and length comes from =clawt_usage_chart_model()=, so this client only lays it out.
+
 
 ** Office
 =clients/lrg/lrg-office.c=, the third drawing of [[file:clients.org::#office-page][the Office page]] (since 0.56.0). The toolbar carries the office's on/off button and a combo of the world packs ~office.worlds~ lists, each sent with ~office.set~ and followed by a re-read of both lists. Under them, the drawn office in an =OFFICE=1= build (drawn natively in this process, by the same renderer as =clawtilla-office=) or a note, then the roster: one row per participant with the activity badge in =clawt_office_activity_tone()= and =clawt_office_roster_line()= under the name. Re-read on ~office.presence~, ~agent.created~ and ~agent.removed~ while the page is showing, with a generation guard so an older reply never overwrites a newer one.
@@ -1361,6 +1364,7 @@ A colour this client reads but the palette leaves out falls back to libadwaita's
 | ~lrg-schedule-model.c~, ~clawt-lrg-schedule-model.h~ | the calendar's rows, window and refused sentence | ~gtk-schedule.c~ (compiled in) |
 | ~lrg-triggers.c~ | Triggers, the editor, the secret shown once, capture | ~gtk-triggers.c~ |
 | ~lrg-rehearsals.c~ | Rehearsals: the list, a report with its held calls highlighted, the Rehearse form, and the Rehearse actions the other pages call | ~gtk-rehearsals.c~ |
+| ~lrg-spend.c~ | Spend: a placeholder until the charts are drawn from =clawt_usage_chart_model()= | ~gtk-spend.c~ |
 | ~lrg-tasks.c~ | delegated work, as a tree | ~gtk-tasks.c~ |
 | ~lrg-board.c~ | Tasks Board and Timeline, and the Agent status card | ~gtk-board.c~ |
 | ~lrg-board-model.c~, ~clawt-lrg-board-model.h~ | columns, chip lines, wait labels, timeline spans | ~gtk-board.c~ (compiled in) |

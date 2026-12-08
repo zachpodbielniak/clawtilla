@@ -264,6 +264,7 @@ void clawt_web_register_board(HtmxRouter *router, ClawtWebApp *app);
 HtmxElement *clawt_web_flow_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_activity_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_fleet_usage_body(ClawtWebApp *app, const gchar *agent_id);
+HtmxElement *clawt_web_spend_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_grok_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_office_body(ClawtWebApp *app, const gchar *agent_id);
 /* the drawn office (web-office-view.c): a canvas with OFFICE=1, else a note */

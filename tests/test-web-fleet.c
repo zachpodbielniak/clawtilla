@@ -57,6 +57,7 @@ STUB_BODY(clawt_web_office_body, agent_id)
 STUB_BODY(clawt_web_room_body, room_id)
 STUB_BODY(clawt_web_routines_body, agent_id)
 STUB_BODY(clawt_web_skills_body, agent_id)
+STUB_BODY(clawt_web_spend_body, agent_id)
 STUB_BODY(clawt_web_tasks_body, agent_id)
 STUB_BODY(clawt_web_triggers_body, agent_id)
 

@@ -2516,6 +2516,8 @@ const gchar *clawt_grok_job_state_label(ClawtGrokJobState state);
  *   the next runs (since 0.78.0)
  * @CLAWT_PAGE_REHEARSALS: work run against throwaway copies, and what it
  *   would have done (since 0.82.0, VENTURE #148)
+ * @CLAWT_PAGE_SPEND: what the fleet spent, charted by tag, agent, model
+ *   and origin over a period, with a trend over days (since 0.86.0)
  *
  * Every page either client can show, in the order they are drawn.
  *
@@ -2540,7 +2542,8 @@ typedef enum {
     CLAWT_PAGE_GROK,
     CLAWT_PAGE_OFFICE,
     CLAWT_PAGE_SCHEDULE,
-    CLAWT_PAGE_REHEARSALS
+    CLAWT_PAGE_REHEARSALS,
+    CLAWT_PAGE_SPEND
 } ClawtPage;
 
 /**

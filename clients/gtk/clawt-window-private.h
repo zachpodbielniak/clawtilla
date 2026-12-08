@@ -1640,6 +1640,11 @@ clawt_gtk_build_fleet_page(ClawtWindow *self);
 void
 clawt_gtk_refresh_fleet(ClawtWindow *self);
 
+/* ── Defined in gtk-spend.c: the Spend page (a placeholder for now) ── */
+
+GtkWidget *
+clawt_gtk_build_spend_page(ClawtWindow *self);
+
 /* ── Defined in gtk-schedule.c: Day / Week / Month / Upcoming ───── */
 
 GtkWidget *

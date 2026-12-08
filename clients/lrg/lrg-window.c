@@ -33,9 +33,9 @@
  * One slot per ClawtPage.  From the enumeration's last value rather than
  * a number: the Rehearsals page made seventeen, the arrays below kept
  * sixteen, and its tab was read from past the end (a page added after
- * REHEARSALS must move this too; building the page tabs asserts it).
+ * SPEND must move this too; building the page tabs asserts it).
  */
-#define N_PAGES (CLAWT_PAGE_REHEARSALS + 1)
+#define N_PAGES (CLAWT_PAGE_SPEND + 1)
 
 /*
  * How long fleet events are gathered before the lists they invalidate
@@ -112,6 +112,7 @@ clawt_lrg_page_for(ClawtPage page)
     case CLAWT_PAGE_FLOW:      return clawt_lrg_flow_page();
     case CLAWT_PAGE_ACTIVITY:  return clawt_lrg_activity_page();
     case CLAWT_PAGE_FLEET:     return clawt_lrg_fleet_page();
+    case CLAWT_PAGE_SPEND:     return clawt_lrg_spend_page();
     case CLAWT_PAGE_GROK:      return clawt_lrg_grok_page();
     case CLAWT_PAGE_OFFICE:    return clawt_lrg_office_page();
     case CLAWT_PAGE_SKILLS:    return clawt_lrg_skills_page();

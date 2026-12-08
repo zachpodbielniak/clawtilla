@@ -3364,6 +3364,13 @@ The page re-reads on ~message~, ~agent.state~, ~agent.idle_stopped~, ~agent.fail
 
 The GTK client keeps a row you expanded open across refreshes. The web client polls the panel every four seconds while the tab is visible and draws the steps as plain lines, since a swap that frequent would close anything somebody had opened.
 
+*** The Spend tab
+:PROPERTIES:
+:CUSTOM_ID: spend-tab
+:END:
+
+Under Work, right after Fleet (=CLAWT_PAGE_SPEND=, since 0.86.0): what the fleet spent, charted by tag, agent, agent and tag, model and origin over a period, with a trend over days.  The design, the data and the chart model every client draws (=clawt_usage_chart_model()=) are in [[file:spending.org::#spend-page][spending.org]].  In 0.86.0 each client's page (=gtk-spend.c=, =web-spend.c=, =lrg-spend.c=) is a placeholder that points at Settings > Spending and Fleet; the charts follow.
+
 *** The Grok tab
 :PROPERTIES:
 :CUSTOM_ID: grok-tab

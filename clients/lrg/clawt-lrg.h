@@ -449,6 +449,7 @@ void clawt_lrg_rescue_refresh(ClawtLrgApp *app);
 LrgWidget *clawt_lrg_steps_build(ClawtLrgApp *app);
 void clawt_lrg_steps_refresh(ClawtLrgApp *app);
 const ClawtLrgPage *clawt_lrg_fleet_page(void);      /* lrg-fleet-page.c */
+const ClawtLrgPage *clawt_lrg_spend_page(void);      /* lrg-spend.c */
 const ClawtLrgPage *clawt_lrg_grok_page(void);       /* lrg-grok.c */
 const ClawtLrgPage *clawt_lrg_office_page(void);     /* lrg-office.c */
 /* The drawn office on the Office page: native with OFFICE=1, else a note. */

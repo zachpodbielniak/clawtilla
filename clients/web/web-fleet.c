@@ -1595,6 +1595,8 @@ clawt_web_view_body(ClawtWebApp *app, const gchar *agent_id, ClawtPage view)
         return clawt_web_activity_body(app, agent_id);
     case CLAWT_PAGE_FLEET:
         return clawt_web_fleet_usage_body(app, agent_id);
+    case CLAWT_PAGE_SPEND:
+        return clawt_web_spend_body(app, agent_id);
     case CLAWT_PAGE_GROK:
         return clawt_web_grok_body(app, agent_id);
     case CLAWT_PAGE_OFFICE:

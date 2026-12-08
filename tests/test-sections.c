@@ -294,6 +294,25 @@ test_the_grouping_is_the_one_intended(void)
                     CLAWT_SECTION_WORK);
     g_assert_cmpint(clawt_page_section(CLAWT_PAGE_FLOW), ==,
                     CLAWT_SECTION_WORK);
+
+    /* Spend straight after Fleet: Fleet ranks agents, Spend charts them */
+    g_assert_cmpint(clawt_page_section(CLAWT_PAGE_SPEND), ==,
+                    CLAWT_SECTION_WORK);
+    g_assert_cmpstr(clawt_page_nick(CLAWT_PAGE_SPEND), ==, "spend");
+    g_assert_cmpstr(clawt_page_label(CLAWT_PAGE_SPEND), ==, "Spend");
+    g_assert_cmpint(clawt_page_from_nick("spend"), ==, CLAWT_PAGE_SPEND);
+    {
+        guint n = clawt_section_page_count(CLAWT_SECTION_WORK);
+        guint j;
+
+        for (j = 0; j + 1 < n; j++)
+            if (clawt_section_page_nth(CLAWT_SECTION_WORK, j) ==
+                CLAWT_PAGE_FLEET)
+                break;
+        g_assert_cmpuint(j + 1, <, n);
+        g_assert_cmpint(clawt_section_page_nth(CLAWT_SECTION_WORK, j + 1), ==,
+                        CLAWT_PAGE_SPEND);
+    }
     g_assert_cmpint(clawt_page_section(CLAWT_PAGE_SKILLS), ==,
                     CLAWT_SECTION_LIBRARY);
     g_assert_cmpint(clawt_page_section(CLAWT_PAGE_MEMORY), ==,

@@ -6723,6 +6723,7 @@ build_page(ClawtWindow *self, ClawtPage page)
     case CLAWT_PAGE_FLOW:      return clawt_gtk_build_flow_page(self);
     case CLAWT_PAGE_ACTIVITY:  return clawt_gtk_build_activity_page(self);
     case CLAWT_PAGE_FLEET:     return clawt_gtk_build_fleet_page(self);
+    case CLAWT_PAGE_SPEND:     return clawt_gtk_build_spend_page(self);
     case CLAWT_PAGE_GROK:      return clawt_gtk_build_grok_page(self);
     case CLAWT_PAGE_OFFICE:    return clawt_gtk_build_office_page(self);
     case CLAWT_PAGE_SKILLS:    return clawt_gtk_build_skill_page(self);
