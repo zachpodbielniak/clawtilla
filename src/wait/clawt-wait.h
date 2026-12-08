@@ -160,6 +160,9 @@ typedef struct _ClawtWait ClawtWait;
  * @job: (nullable): the background job it is waiting on, as the agent
  *   named it -- `gate g39 in clawt-oxpecker` -- which a person is shown
  *   instead of @label when it is set (since 0.78.0)
+ * @owner_task: (nullable): the task whose assignee set it from a turn
+ *   on that task; while it is pending, the end of the assignee's turn
+ *   does not complete that task (since 0.83.11)
  * @kind: what is looked at
  * @state: where it stands
  * @url: (nullable): for %CLAWT_WAIT_URL
@@ -200,6 +203,7 @@ struct _ClawtWait {
 	gchar           *label;
 	gchar           *note;
 	gchar           *job;
+	gchar           *owner_task;
 	ClawtWaitKind    kind;
 	ClawtWaitState   state;
 

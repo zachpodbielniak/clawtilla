@@ -647,6 +647,7 @@ test_a_wait_survives_a_restart(void)
 	url->status = 200;
 	url->contains = g_strdup("shipped");
 	url->job = g_strdup("deploy 12 in clawt-kudu");
+	url->owner_task = g_strdup("task-land");
 	g_assert_true(clawt_wait_manager_add(fixture.manager, url, 0, 0, now + 1,
 	                                     &error));
 
@@ -671,6 +672,7 @@ test_a_wait_survives_a_restart(void)
 	g_assert_cmpstr(read->label, ==, "the build log appears");
 	g_assert_cmpstr(read->note, ==, "then summarise it");
 	g_assert_null(read->job);
+	g_assert_null(read->owner_task);
 	g_assert_cmpstr(clawt_wait_display_label(read), ==,
 	                "the build log appears");
 	g_assert_cmpstr(read->path, ==, "build/out.log");
@@ -687,6 +689,9 @@ test_a_wait_survives_a_restart(void)
 	g_assert_cmpstr(read->contains, ==, "shipped");
 	g_assert_cmpstr(read->url, ==, "https://example.com/release");
 	g_assert_cmpstr(read->job, ==, "deploy 12 in clawt-kudu");
+	g_assert_cmpstr(read->owner_task, ==, "task-land");
+	g_assert_cmpuint(clawt_wait_manager_count_for_task(fixture.manager,
+	                                                   "task-land"), ==, 1);
 	g_assert_cmpstr(clawt_wait_display_label(read), ==,
 	                "deploy 12 in clawt-kudu");
 	/* Backed off: the URL's second look is two minutes after its first. */
@@ -3072,6 +3077,131 @@ test_a_wait_outside_a_task_room_keeps_its_footer(void)
 	daemon_teardown(&fixture);
 }
 
+static gchar *
+kudu_ends_a_turn_with_a_wait_pending(DaemonFixture *fixture,
+                                     const gchar *thread,
+                                     ClawtTask **out_task,
+                                     const gchar **out_room)
+{
+	g_autoptr(ClawtMailboxItem) assignment = NULL;
+	g_autoptr(GPtrArray) tasks = NULL;
+	g_autofree gchar *delegate = NULL;
+	g_autofree gchar *reply = NULL;
+	ClawtTask *task;
+	const gchar *room;
+	gboolean is_error = TRUE;
+
+	delegate = g_strdup_printf("{\"agent_id\":\"kudu\",\"task\":\"land it\","
+	                           "\"thread\":\"%s\"}", thread);
+	reply = call_tool_in(fixture, "chief", NULL, "clawtilla_delegate",
+	                     delegate, &is_error);
+	g_assert_false(is_error);
+
+	tasks = clawt_task_manager_list(clawt_daemon_get_tasks(fixture->daemon),
+	                                NULL, TRUE);
+	g_assert_cmpuint(tasks->len, ==, 1);
+	task = g_ptr_array_index(tasks, 0);
+
+	assignment = kudu_takes_the_next(fixture, TRUE);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(assignment), ==,
+	                clawt_task_get_id(task));
+	room = clawt_mailbox_item_get_room(assignment);
+
+	g_free(reply);
+	reply = call_tool_in(fixture, "kudu", room, "clawtilla_wait_until",
+		"{\"label\":\"the land\",\"kind\":\"file\","
+		"\"path\":\"land.done\"}", &is_error);
+	g_assert_false(is_error);
+
+	kudu_ends_its_turn(fixture, room,
+	                   "The land is running; the wait reports when it ends.",
+	                   clawt_task_get_id(task));
+
+	*out_task = task;
+	*out_room = clawt_room_get_id(clawt_room_manager_get(
+		clawt_daemon_get_rooms(fixture->daemon), room));
+	return id_from_reply(reply);
+}
+
+static void
+land_finishes(DaemonFixture *fixture, const gchar *wait_id)
+{
+	g_autofree gchar *workspace = workspace_of(fixture, "kudu");
+	g_autofree gchar *done = g_build_filename(workspace, "land.done", NULL);
+	ClawtWait *wait = clawt_wait_manager_get(fixture->daemon->waits, wait_id);
+
+	g_assert_nonnull(wait);
+	g_assert_true(g_file_set_contents(done, "rc=0", -1, NULL));
+	clawt_wait_manager_tick(fixture->daemon->waits,
+	                        wait->next_check_at + SECOND);
+	g_assert_null(clawt_wait_manager_get(fixture->daemon->waits, wait_id));
+}
+
+static void
+test_a_pending_wait_keeps_its_task_open(gconstpointer data)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(ClawtMailboxItem) notice = NULL;
+	g_autofree gchar *wait_id = NULL;
+	ClawtTask *task = NULL;
+	const gchar *room = NULL;
+	const gchar *hand_back = "Landed: #604 merged as 6581ec5.";
+
+	daemon_setup_agents(&fixture, NULL, TASK_AGENTS);
+	wait_id = kudu_ends_a_turn_with_a_wait_pending(&fixture, data, &task,
+	                                               &room);
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_false(clawt_task_get_result_inferred(task));
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==,
+	                "The land is running; the wait reports when it ends.");
+	g_assert_false(mailbox_mentions(&fixture, "chief", "is finished"));
+
+	land_finishes(&fixture, wait_id);
+	notice = kudu_takes_the_next(&fixture, FALSE);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(notice), ==, room);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(notice), ==,
+	                clawt_task_get_id(task));
+
+	kudu_ends_its_turn(&fixture, room, hand_back,
+	                   clawt_mailbox_item_get_task_id(notice));
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, hand_back);
+	g_assert_true(mailbox_mentions(&fixture, "chief", hand_back));
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_a_cancelled_wait_lets_its_task_end(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *wait_id = NULL;
+	g_autofree gchar *cancel = NULL;
+	g_autofree gchar *reply = NULL;
+	ClawtTask *task = NULL;
+	const gchar *room = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_setup_agents(&fixture, NULL, TASK_AGENTS);
+	wait_id = kudu_ends_a_turn_with_a_wait_pending(&fixture, "new", &task,
+	                                               &room);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	cancel = g_strdup_printf("{\"wait_id\":\"%s\"}", wait_id);
+	reply = call_tool_in(&fixture, "kudu", room, "clawtilla_wait_cancel",
+	                     cancel, &is_error);
+	g_assert_false(is_error);
+	kudu_ends_its_turn(&fixture, room, "Dropped the land; nothing to do.",
+	                   clawt_task_get_id(task));
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_true(clawt_task_get_result_inferred(task));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3138,6 +3268,12 @@ main(int argc, char *argv[])
 	                test_a_wait_in_a_task_room_can_stay_open);
 	g_test_add_func("/waits/daemon/task-room/footer-elsewhere",
 	                test_a_wait_outside_a_task_room_keeps_its_footer);
+	g_test_add_data_func("/waits/daemon/task-turn/pending-wait-keeps-open",
+	                     "new", test_a_pending_wait_keeps_its_task_open);
+	g_test_add_data_func("/waits/daemon/task-turn/pending-wait-keeps-open-standing",
+	                     "standing", test_a_pending_wait_keeps_its_task_open);
+	g_test_add_func("/waits/daemon/task-turn/cancelled-wait-lets-it-end",
+	                test_a_cancelled_wait_lets_its_task_end);
 	g_test_add_func("/waits/schedule-label", test_the_schedule_label);
 	g_test_add_func("/waits/summary", test_the_summary);
 	g_test_add_func("/waits/daemon/agent-row-follows-waits",

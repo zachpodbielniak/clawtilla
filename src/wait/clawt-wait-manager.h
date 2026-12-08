@@ -198,6 +198,25 @@ clawt_wait_manager_count(
 );
 
 /**
+ * clawt_wait_manager_count_for_task:
+ * @self: a #ClawtWaitManager
+ * @task_id: the task
+ *
+ * How many pending waits name @task_id as their owner task: the waits
+ * its assignee set from a turn on it.  A wait that has ended, and is
+ * still in the table only while its notice goes out, is not counted.
+ *
+ * Returns: how many are pending for @task_id
+ *
+ * Since: 0.83.11
+ */
+guint
+clawt_wait_manager_count_for_task(
+	ClawtWaitManager *self,
+	const gchar      *task_id
+);
+
+/**
  * clawt_wait_manager_cancel:
  * @self: a #ClawtWaitManager
  * @id: which wait

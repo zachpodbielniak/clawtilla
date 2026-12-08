@@ -533,6 +533,33 @@ clawt_wait_manager_count(
 	return count;
 }
 
+guint
+clawt_wait_manager_count_for_task(
+	ClawtWaitManager *self,
+	const gchar      *task_id
+){
+	GHashTableIter iter;
+	gpointer value;
+	guint count = 0;
+
+	g_return_val_if_fail(CLAWT_IS_WAIT_MANAGER(self), 0);
+
+	if (task_id == NULL)
+		return 0;
+
+	g_hash_table_iter_init(&iter, self->waits);
+
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		ClawtWait *wait = value;
+
+		if (wait->state == CLAWT_WAIT_PENDING &&
+		    g_strcmp0(wait->owner_task, task_id) == 0)
+			count++;
+	}
+
+	return count;
+}
+
 gboolean
 clawt_wait_manager_cancel(
 	ClawtWaitManager  *self,

@@ -47,6 +47,7 @@ wait_clear(
 	g_free(self->label);
 	g_free(self->note);
 	g_free(self->job);
+	g_free(self->owner_task);
 	g_free(self->url);
 	g_free(self->contains);
 	g_free(self->path);
@@ -1044,6 +1045,7 @@ clawt_wait_to_json(
 	add_string(builder, "label", self->label);
 	add_string(builder, "note", self->note);
 	add_string(builder, "job", self->job);
+	add_string(builder, "owner_task", self->owner_task);
 	add_string(builder, "kind", clawt_wait_kind_nick(self->kind));
 	add_string(builder, "state", clawt_wait_state_nick(self->state));
 
@@ -1185,6 +1187,7 @@ clawt_wait_from_json(
 	wait->note = dup_member(object, "note");
 	/* absent in every record written before 0.78.0, which is no job */
 	wait->job = dup_member(object, "job");
+	wait->owner_task = dup_member(object, "owner_task");
 
 	wait->url = dup_member(object, "url");
 	wait->status = (gint)int_member(object, "status");

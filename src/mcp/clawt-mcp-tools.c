@@ -3502,6 +3502,21 @@ delegating_from_task(ClawtMcpTools *self, const gchar *agent_id,
     return task_id;
 }
 
+static const gchar *
+assigned_turn_task(ClawtMcpTools *self, const gchar *agent_id,
+                   const gchar *turn_room)
+{
+    const gchar *task_id = delegating_from_task(self, agent_id, turn_room);
+
+    if (task_id == NULL ||
+        g_strcmp0(clawt_task_get_assignee(
+                      clawt_task_manager_get(self->tasks, task_id)),
+                  agent_id) != 0)
+        return NULL;
+
+    return task_id;
+}
+
 static gboolean
 delegate_tags(ClawtMcpTools *self, JsonObject *arguments, GStrv *out_tags,
               gchar **out_refusal)
@@ -13205,6 +13220,9 @@ tool_wait_until(
 	if (argument_string(arguments, "job") != NULL &&
 	    *argument_string(arguments, "job") != '\0')
 		wait->job = g_strdup(argument_string(arguments, "job"));
+
+	wait->owner_task = g_strdup(
+		assigned_turn_task(self, agent_id, turn_room));
 
 	if (wait->room_id == NULL)
 		return g_strdup("There is no conversation to send the notice to.");
