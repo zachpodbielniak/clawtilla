@@ -1908,7 +1908,7 @@ kept a task alive; reporting once at the end closed it early.
 
 Fixed in ~clawt_task_manager_complete_on_turn_end()~, and no restart is
 needed for the part that matters: a task whose children are still running
-cannot be completed by a turn ending.  Since 0.83.11 neither can a task
+cannot be completed by a turn ending.  Since 0.85.0 neither can a task
 whose assignee set a wait from a turn on it that is still pending: the
 wait records the task (~owner_task~), and its notice starts the turn that
 reports.  For the case with neither -- the assignee is waiting on

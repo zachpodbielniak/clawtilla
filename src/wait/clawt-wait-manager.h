@@ -208,7 +208,7 @@ clawt_wait_manager_count(
  *
  * Returns: how many are pending for @task_id
  *
- * Since: 0.83.11
+ * Since: 0.85.0
  */
 guint
 clawt_wait_manager_count_for_task(

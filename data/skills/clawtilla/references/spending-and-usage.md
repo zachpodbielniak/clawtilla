@@ -23,8 +23,11 @@ clawtilla cost --by agent|model|origin|day|tag|agent,tag [--csv] [--today | --da
 clawtilla cost --by tag --chart          # bars, UpSet, then each bot
 clawtilla cost --by agent,tag            # one row per bot, then its tags (the chart calls an agent a bot)
 clawtilla cost --by day --csv > spending.csv
+clawtilla cost --task ID            # priced turns stored for that task, plus a turn with no stored task whose provenance steps all name it
+clawtilla why FILE --cost           # priced total; an unpriced turn is left out and the line says it has no price. A free turn stays $0.00
 ```
 
+- `--chart`, `--by agent,tag` and `--task` open the session database read-only and do not create tables. A file with no `token_usage` table is no history. `clawtilla-ledger.db` uses WAL, so that read does not make a tag write fail with `database is locked`.
 - Origins (`clawt_usage_origin_classify()`): `routine:<id>` and `trigger:<id>` (including work they delegated on), `operator`, `agent:<id>`, `task:<id>`, `channel:<name>` (the agent's own Matrix/email channel), `other:<sender>` (e.g. a Grok bot), `untagged`. Run-to-task mapping survives restarts in `<state_dir>/task-sources.tsv`.
 - CSV: RFC 4180, CRLF, exact six-place dollars, no total line, formula-looking cells prefixed with `'`.
 - Sub-cent non-zero costs keep four decimals.

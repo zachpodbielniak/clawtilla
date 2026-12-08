@@ -1868,10 +1868,10 @@ test_provenance_join_and_chart(void)
 		g_assert_nonnull(error);
 		g_clear_error(&error);
 		{
-			g_autoptr(JsonNode) node =
+			g_autoptr(JsonNode) report =
 				clawt_usage_ledger_to_json(broken);
 			JsonObject *total = json_object_get_object_member(
-				json_node_get_object(node), "total");
+				json_node_get_object(report), "total");
 
 			/* a failed read adds none of that agent's turns */
 			g_assert_cmpint(json_object_get_int_member(total, "turns"),
@@ -2199,11 +2199,33 @@ test_chart_read_does_not_write_the_session_db(void)
 	g_autoptr(ClawtUsageLedger) by_bot = NULL;
 	g_autoptr(JsonNode) node = NULL;
 	g_autoptr(GError) error = NULL;
-	const gchar *given = "a session database that holds only token_usage";
+	const gchar *given = "a session database with no token_usage table";
 
 	scratch_setup(&scratch);
 	state_dir = make_state_dir(scratch.dir, "chief");
 	db_path = clawt_usage_database_path(state_dir);
+	{
+		sqlite3 *db = NULL;
+
+		g_assert_cmpint(sqlite3_open(db_path, &db), ==, SQLITE_OK);
+		sqlite3_close(db);
+	}
+
+	by_tag = clawt_usage_ledger_new("tag");
+	g_assert_true(clawt_usage_ledger_add_agent(by_tag, "chief", state_dir, 50,
+						   &error));
+	g_assert_no_error(error);
+	node = clawt_usage_ledger_to_json(by_tag);
+	expect_int(given, "count nothing when the table is absent", 0,
+		   int_of(json_object_get_object_member(json_node_get_object(node),
+							"total"),
+			  "cost_micros"));
+	expect_int(given, "not create a table to say so", 0,
+		   user_tables(db_path));
+	g_clear_object(&by_tag);
+	g_clear_pointer(&node, json_node_unref);
+
+	given = "a session database that holds only token_usage";
 	write_token_usage_only(db_path);
 
 	by_tag = clawt_usage_ledger_new("tag");

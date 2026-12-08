@@ -665,7 +665,7 @@ void clawt_task_manager_set_max_depth(ClawtTaskManager *self,
  *
  * Returns: how many waits set for @task_id by its assignee are pending
  *
- * Since: 0.83.11
+ * Since: 0.85.0
  */
 typedef guint (*ClawtTaskPendingWaitsFunc)(const gchar *task_id,
                                            gpointer     user_data);
@@ -683,7 +683,7 @@ typedef guint (*ClawtTaskPendingWaitsFunc)(const gchar *task_id,
  * the assignee has pending for a task.  A manager without a function
  * counts none.
  *
- * Since: 0.83.11
+ * Since: 0.85.0
  */
 void clawt_task_manager_set_pending_waits_func(ClawtTaskManager          *self,
                                                ClawtTaskPendingWaitsFunc  func,

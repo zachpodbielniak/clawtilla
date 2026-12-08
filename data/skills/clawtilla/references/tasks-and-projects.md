@@ -31,7 +31,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 
 ## How a task finishes (agent side)
 
-- Assignee: `clawtilla_task_complete` (`task_id`, `result`), or just answer: the last thing it wrote is taken as the result (marked *inferred*; status/result say so).
+- Assignee: `clawtilla_task_complete` (`task_id`, `result`), or just answer: the last thing it wrote is taken as the result (marked *inferred*; status/result say so). A `clawtilla_wait_until` it set from a turn on that task keeps the task open while the wait is pending; the turn's text becomes the progress note, and the wait's notice is the turn that reports (0.85.0).
 - Not done yet: `clawtilla_task_progress` (`task_id`, `note`) holds it open past THIS turn only (repeat each turn) and marks it `running`. Optional `phase` (since 0.78.0) says where on the agent board it is; see "The agent board".
 - Turn-end completion is vetoed when: the turn was not the assignee's; the assignee is still typing; it called `clawtilla_task_progress` this turn; it has children still running.
 - Settle notice: on any terminal state clawtilla (not the assignee) tells the delegator, in the room the delegation was made in, closed exchange. Act with tools: `clawtilla_message_user` for a root task, `clawtilla_task_progress`/`_complete` on the parent mid-chain. Never poll; results for a busy room are held and merged.

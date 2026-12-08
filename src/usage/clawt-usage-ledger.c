@@ -5,6 +5,17 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * This file is part of clawtilla.
+ *
+ * libreclaw writes one `token_usage` row per AI turn: when, which model,
+ * the tokens and the cost.  What it cannot write is *why* the turn
+ * happened -- the operator, a peer, a routine at six in the morning --
+ * because that is clawtilla's knowledge, held in the turn state of the
+ * agent that ran it.  So the cost stays in libreclaw's database and
+ * clawtilla keeps a tag per row in a file of its own beside it.  A
+ * report reads `token_usage` itself, read-only, and does not create
+ * tables.  The tag file is WAL, so that read does not block a tag write.
+ * The two are joined on the row id; a row with no tag is reported as
+ * untagged rather than guessed at.
  */
 
 #include "clawtilla.h"
@@ -1361,6 +1372,12 @@ prov_hit_free(
 	g_free(hit);
 }
 
+/*
+ * The rows libreclaw stored.  The column order is lc_db_token_usage_new(),
+ * the same list sqlite_query_token_usage() reads, so a libreclaw schema
+ * change has to be copied here.  A file with no token_usage table is no
+ * history: opening it through lc_database_open() used to create the table.
+ */
 static GPtrArray *
 read_token_usage(const gchar *db_path, gint64 since, GError **error)
 {
@@ -1393,6 +1410,13 @@ read_token_usage(const gchar *db_path, gint64 since, GError **error)
 		  "model, input_tokens, output_tokens, cost_usd_micros "
 		  "FROM token_usage ORDER BY recorded_at DESC";
 	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		if (sqlite3_errcode(db) == SQLITE_ERROR &&
+		    strstr(sqlite3_errmsg(db), "no such table") != NULL) {
+			sqlite3_close(db);
+			return g_ptr_array_new_with_free_func(
+				(GDestroyNotify)lc_db_token_usage_free);
+		}
+
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 			    "reading %s: %s", db_path, sqlite3_errmsg(db));
 		sqlite3_close(db);

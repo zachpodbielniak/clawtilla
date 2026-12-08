@@ -162,7 +162,7 @@ typedef struct _ClawtWait ClawtWait;
  *   instead of @label when it is set (since 0.78.0)
  * @owner_task: (nullable): the task whose assignee set it from a turn
  *   on that task; while it is pending, the end of the assignee's turn
- *   does not complete that task (since 0.83.11)
+ *   does not complete that task (since 0.85.0)
  * @kind: what is looked at
  * @state: where it stands
  * @url: (nullable): for %CLAWT_WAIT_URL
