@@ -177,6 +177,38 @@ A turn is tagged in this order: the tags stored on its ledger row, else the tags
 
 ~--csv~ prints the regions and the untagged row, so a spreadsheet's =SUM= is the total.  ~--today~, ~--days~ and ~--agent~ narrow the turns as for every other grouping.  The reply to ~usage.ledger {by: "tag"}~ carries the regions as ~groups~, the untagged one last, and the per-tag rows as ~tags~; the Spending page's *Group by* shows the regions.
 
+*** By day and tag, by day and agent
+:PROPERTIES:
+:CUSTOM_ID: by-day-and-tag
+:END:
+
+Since 0.86.0 the ledger also groups by day *and* a second dimension, for the trend the Spend page draws: ~--by day,tag~ and ~--by day,agent~ (=usage.ledger {by: "day,tag"}= and ~"day,agent"~).  They are not in the *Group by* table (=clawt_usage_group_count()=) because they are not one dimension; =clawt_usage_ledger_by_is_known()= is the whole list, and =clawt_usage_ledger_by_reads_tags()= says which need each turn's tags (~tag~, ~agent,tag~ and ~day,tag~ -- those read the tasks, the provenance file, =cost.tag_rules= and the phrase rules exactly as ~--by tag~ does).
+
+#+begin_src bash
+clawtilla cost --by day,tag --days 7           # each day, then its tags
+clawtilla cost --by day,agent --days 30 --csv  # day,agent,turns,...
+#+end_src
+
+#+begin_example
+DAY                             TURNS  UNPRICED           IN          OUT         COST
+2026-12-01                          3         0          300           30        $3.50
+  feature                           1         0          100           10        $2.00
+  fix                               1         0          100           10        $1.00
+  verification                      1         0          100           10        $1.00
+  untagged                          1         0          100           10        $0.50
+2026-12-03                          3         1          300           30        $0.65
+  review                            1         0          100           10        $0.40
+  fix                               1         0          100           10        $0.25
+  feature                           1         1          100           10     unpriced
+(a tag line counts the whole turn, so a day's tag lines overlap; the day row is the turn once)
+total                               6         1          600           60        $4.15
+#+end_example
+
+- The reply's ~groups~ are the second dimension's totals over the whole window, most expensive first: the series a chart names.  By tag a turn counts under each of its tags, so these overlap, and ~untagged~ is one of them when any turn had no tag (it is not kept at zero, as it is for ~--by tag~: a series of nothing would be a legend entry for a colour drawn nowhere).
+- ~days~ is one entry per local date that has turns, oldest first, each with its ~total~ (each turn once) and its ~groups~.  A day with no turns is not in the reply -- Dec 2 above -- and the chart draws it as an empty slot.
+- ~--csv~ writes ~day,tag,...~ or ~day,agent,...~, one line per day per row; by tag those lines overlap.
+- A daemon before 0.86.0 refuses these with =INVALID_ARGUMENT=; a client then draws the trend from ~--by day~ as a single series.
+
 *** Unpriced turns
 
 An *unpriced* turn is one whose recorded cost is not a price: negative (=-1= is unknown all the way through), or =0= against tokens -- which is what libreclaw writes for a turn whose provider reported no cost when it has no price table to estimate from (=clawt_usage_turn_is_priced()=).  They are counted in ~TURNS~ and in ~UNPRICED~, and added to no cost.  A group whose every turn is unpriced shows ~unpriced~ where a cost would be, not =$0.00=, and an empty cost cell in the CSV.  The same rule now keeps a negative cost out of the per-agent summary, where a =-1= used to subtract a micro-dollar.

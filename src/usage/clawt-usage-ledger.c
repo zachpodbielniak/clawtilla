@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "usage/clawt-usage-ledger.h"
+#include "usage/clawt-usage-private.h"
 
 /* ── Origins ─────────────────────────────────────────────────────── */
 
@@ -905,17 +906,52 @@ clawt_usage_group_index(
 	return -1;
 }
 
+/*
+ * The groupings that are not a single dimension, and so are not in the
+ * *Group by* table above: tags per agent (0.84.0), and a second
+ * dimension per day for the Spend page's trend (0.86.0).
+ */
+static const gchar *const usage_cross_groups[] = {
+	"agent,tag", "day,tag", "day,agent", NULL
+};
+
+gboolean
+clawt_usage_ledger_by_is_known(
+	const gchar *by
+){
+	return clawt_usage_group_index(by) >= 0 ||
+	       (by != NULL && g_strv_contains(usage_cross_groups, by));
+}
+
+gboolean
+clawt_usage_ledger_by_reads_tags(
+	const gchar *by
+){
+	return g_strcmp0(by, "tag") == 0 || g_strcmp0(by, "agent,tag") == 0 ||
+	       g_strcmp0(by, "day,tag") == 0;
+}
+
 static gboolean
 by_counts_tags(const gchar *by)
 {
-	return g_strcmp0(by, "tag") == 0 || g_strcmp0(by, "agent,tag") == 0;
+	return clawt_usage_ledger_by_reads_tags(by);
+}
+
+/* day,tag and day,agent: a `days` array beside the window's groups */
+static gboolean
+by_is_daily(const gchar *by)
+{
+	return g_strcmp0(by, "day,tag") == 0 || g_strcmp0(by, "day,agent") == 0;
 }
 
 static const gchar *
 canonical_by(const gchar *by)
 {
-	if (g_strcmp0(by, "agent,tag") == 0)
-		return "agent,tag";
+	guint i;
+
+	for (i = 0; usage_cross_groups[i] != NULL; i++)
+		if (g_strcmp0(by, usage_cross_groups[i]) == 0)
+			return usage_cross_groups[i];
 	if (clawt_usage_group_index(by) >= 0)
 		return by;
 
@@ -942,6 +978,11 @@ group_free(
 	g_free(group);
 }
 
+/*
+ * A key with its own total and a table of rows under it: an agent and
+ * its tags, or a day and its tags or agents.  The total counts each turn
+ * once; the rows may overlap (a turn is in each of its tags).
+ */
 typedef struct {
 	gchar      *key;
 	Group       total;
@@ -1005,6 +1046,7 @@ struct _ClawtUsageLedger {
 	GHashTable *groups;
 	GHashTable *tag_rows;
 	GHashTable *agents;
+	GHashTable *days;
 	GPtrArray  *rules;
 	GHashTable *tasks;
 	gchar      *provenance;
@@ -1247,7 +1289,14 @@ clawt_usage_ledger_new(
 
 	self = g_object_new(CLAWT_TYPE_USAGE_LEDGER, NULL);
 	self->by = g_strdup(canonical_by(by));
-	if (by_counts_tags(self->by))
+
+	/*
+	 * Untagged is always a region, even at nothing, so the share nobody
+	 * classified is never hidden.  Not for day,tag: its groups are a
+	 * chart's series, and a series of nothing is a legend entry for a
+	 * colour that is drawn nowhere.
+	 */
+	if (by_counts_tags(self->by) && !by_is_daily(self->by))
 		group_in(self->groups, CLAWT_USAGE_UNTAGGED);
 
 	return self;
@@ -1271,6 +1320,83 @@ count_into(
 		group->unpriced_turns += 1;
 }
 
+static AgentBucket *
+bucket_in(
+	GHashTable  *table,
+	const gchar *key
+){
+	AgentBucket *bucket = g_hash_table_lookup(table, key);
+
+	if (bucket == NULL) {
+		bucket = g_new0(AgentBucket, 1);
+		bucket->key = g_strdup(key);
+		bucket->tags = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+						     group_free);
+		g_hash_table_insert(table, bucket->key, bucket);
+	}
+
+	return bucket;
+}
+
+/* the person's day, not UTC's: "Tuesday" means their Tuesday */
+static gchar *
+day_key(
+	gint64 recorded_at
+){
+	g_autoptr(GDateTime) at = g_date_time_new_from_unix_local(recorded_at);
+
+	return (at != NULL) ? g_date_time_format(at, "%Y-%m-%d")
+			    : g_strdup("(unknown)");
+}
+
+/*
+ * One turn into its day and into the window's rows, for day,tag and
+ * day,agent.  By tag it counts under each of its tags, or untagged, so
+ * a day's rows (and the window's) overlap exactly as the tag rows do;
+ * the day's total counts it once.
+ */
+static void
+count_daily(
+	ClawtUsageLedger    *self,
+	const gchar         *agent_id,
+	gint64               recorded_at,
+	const gchar *const  *tags,
+	gint64               input_tokens,
+	gint64               output_tokens,
+	gint64               cost_micros
+){
+	g_autofree gchar *day = day_key(recorded_at);
+	AgentBucket *bucket = bucket_in(self->days, day);
+	guint i;
+
+	count_into(&bucket->total, input_tokens, output_tokens, cost_micros);
+
+	if (g_strcmp0(self->by, "day,agent") == 0) {
+		const gchar *id = is_set(agent_id) ? agent_id : "(unknown)";
+
+		count_into(group_in(bucket->tags, id), input_tokens,
+			   output_tokens, cost_micros);
+		count_into(group_in(self->groups, id), input_tokens,
+			   output_tokens, cost_micros);
+		return;
+	}
+
+	if (tags == NULL || tags[0] == NULL) {
+		count_into(group_in(bucket->tags, CLAWT_USAGE_UNTAGGED),
+			   input_tokens, output_tokens, cost_micros);
+		count_into(group_in(self->groups, CLAWT_USAGE_UNTAGGED),
+			   input_tokens, output_tokens, cost_micros);
+		return;
+	}
+
+	for (i = 0; tags[i] != NULL; i++) {
+		count_into(group_in(bucket->tags, tags[i]), input_tokens,
+			   output_tokens, cost_micros);
+		count_into(group_in(self->groups, tags[i]), input_tokens,
+			   output_tokens, cost_micros);
+	}
+}
+
 static void
 count_agent(
 	ClawtUsageLedger    *self,
@@ -1281,17 +1407,9 @@ count_agent(
 	gint64               cost_micros
 ){
 	const gchar *id = is_set(agent_id) ? agent_id : "(unknown)";
-	AgentBucket *bucket = g_hash_table_lookup(self->agents, id);
+	AgentBucket *bucket = bucket_in(self->agents, id);
 	gboolean any = FALSE;
 	guint i;
-
-	if (bucket == NULL) {
-		bucket = g_new0(AgentBucket, 1);
-		bucket->key = g_strdup(id);
-		bucket->tags = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
-						     group_free);
-		g_hash_table_insert(self->agents, bucket->key, bucket);
-	}
 
 	count_into(&bucket->total, input_tokens, output_tokens, cost_micros);
 	for (i = 0; tags != NULL && tags[i] != NULL; i++) {
@@ -1324,11 +1442,18 @@ clawt_usage_ledger_add_turn(
 	if (!is_set(origin_label))
 		origin_label = clawt_usage_origin_kind_nick(CLAWT_USAGE_ORIGIN_UNKNOWN);
 
+	if (by_counts_tags(self->by) && (tags == NULL || tags[0] == NULL))
+		tags = rule_tags_for(self, origin_label);
+
+	if (by_is_daily(self->by)) {
+		count_daily(self, agent_id, recorded_at, tags, input_tokens,
+			    output_tokens, cost_micros);
+		count_into(&self->total, input_tokens, output_tokens, cost_micros);
+		return;
+	}
+
 	if (by_counts_tags(self->by)) {
 		guint i;
-
-		if (tags == NULL || tags[0] == NULL)
-			tags = rule_tags_for(self, origin_label);
 
 		key = clawt_usage_tag_set_label(tags);
 		for (i = 0; tags != NULL && tags[i] != NULL; i++)
@@ -1341,11 +1466,7 @@ clawt_usage_ledger_add_turn(
 	} else if (g_strcmp0(self->by, "origin") == 0) {
 		key = g_strdup(origin_label);
 	} else if (g_strcmp0(self->by, "day") == 0) {
-		g_autoptr(GDateTime) at = g_date_time_new_from_unix_local(recorded_at);
-
-		/* the person's day, not UTC's: "Tuesday" means their Tuesday */
-		key = (at != NULL) ? g_date_time_format(at, "%Y-%m-%d")
-				   : g_strdup("(unknown)");
+		key = day_key(recorded_at);
 	} else {
 		key = g_strdup(is_set(agent_id) ? agent_id : "(unknown)");
 	}
@@ -1728,6 +1849,52 @@ bucket_by_cost(
 	return g_strcmp0(x->key, y->key);
 }
 
+static gint
+bucket_by_key(
+	gconstpointer a,
+	gconstpointer b
+){
+	const AgentBucket *x = *(const AgentBucket *const *)a;
+	const AgentBucket *y = *(const AgentBucket *const *)b;
+
+	return g_strcmp0(x->key, y->key);
+}
+
+/* day,tag and day,agent: each day oldest first, its rows most spent first */
+static void
+add_days(
+	JsonBuilder *builder,
+	GHashTable  *table
+){
+	g_autoptr(GPtrArray) sorted = g_ptr_array_new();
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	g_hash_table_iter_init(&iter, table);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		g_ptr_array_add(sorted, value);
+
+	g_ptr_array_sort(sorted, bucket_by_key);
+
+	json_builder_begin_array(builder);
+	for (i = 0; i < sorted->len; i++) {
+		const AgentBucket *bucket = g_ptr_array_index(sorted, i);
+
+		json_builder_begin_object(builder);
+		json_builder_set_member_name(builder, "key");
+		json_builder_add_string_value(builder, bucket->key);
+		json_builder_set_member_name(builder, "total");
+		json_builder_begin_object(builder);
+		add_figures(builder, &bucket->total);
+		json_builder_end_object(builder);
+		json_builder_set_member_name(builder, "groups");
+		add_groups(builder, bucket->tags, group_by_cost);
+		json_builder_end_object(builder);
+	}
+	json_builder_end_array(builder);
+}
+
 static void
 add_agents(
 	JsonBuilder *builder,
@@ -1769,9 +1936,13 @@ clawt_usage_ledger_to_json(
 
 	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), NULL);
 
-	by_tag = by_counts_tags(self->by);
+	by_tag = by_counts_tags(self->by) && !by_is_daily(self->by);
 
-	/* a calendar reads oldest first; everything else, most spent first */
+	/*
+	 * A calendar reads oldest first; everything else, most spent first.
+	 * day,tag and day,agent are the window's series, most spent first,
+	 * untagged among them by what it cost; their days follow.
+	 */
 	if (g_strcmp0(self->by, "day") == 0)
 		order = group_by_key;
 	else if (by_tag)
@@ -1790,6 +1961,11 @@ clawt_usage_ledger_to_json(
 		add_groups(builder, self->tag_rows, group_by_cost);
 		json_builder_set_member_name(builder, "agents");
 		add_agents(builder, self->agents);
+	}
+
+	if (by_is_daily(self->by)) {
+		json_builder_set_member_name(builder, "days");
+		add_days(builder, self->days);
 	}
 
 	json_builder_set_member_name(builder, "total");
@@ -1811,6 +1987,7 @@ clawt_usage_ledger_finalize(
 	g_clear_pointer(&self->groups, g_hash_table_unref);
 	g_clear_pointer(&self->tag_rows, g_hash_table_unref);
 	g_clear_pointer(&self->agents, g_hash_table_unref);
+	g_clear_pointer(&self->days, g_hash_table_unref);
 	g_clear_pointer(&self->rules, g_ptr_array_unref);
 	g_clear_pointer(&self->tasks, g_hash_table_unref);
 	g_clear_pointer(&self->provenance, g_free);
@@ -1836,6 +2013,8 @@ clawt_usage_ledger_init(
 					       group_free);
 	self->agents = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 					     agent_bucket_free);
+	self->days = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+					   agent_bucket_free);
 	self->rules = g_ptr_array_new_with_free_func(rule_free);
 	self->tasks = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 					   noted_free);
@@ -1905,9 +2084,8 @@ clawt_usage_ledger_cost_label(
 	return clawt_usage_format_cost(clawt_ipc_payload_int(group, "cost_micros", 0));
 }
 
-/* 4210 -> "4,210": a column of token counts is read, not parsed */
-static gchar *
-grouped_digits(
+gchar *
+clawt_usage_grouped_digits(
 	gint64 value
 ){
 	g_autofree gchar *plain = g_strdup_printf("%" G_GINT64_FORMAT, ABS(value));
@@ -1930,7 +2108,7 @@ clawt_usage_ledger_row_subtitle(
 ){
 	gint64 turns = clawt_ipc_payload_int(group, "turns", 0);
 	gint64 unpriced = clawt_ipc_payload_int(group, "unpriced_turns", 0);
-	g_autofree gchar *out_tokens = grouped_digits(
+	g_autofree gchar *out_tokens = clawt_usage_grouped_digits(
 		clawt_ipc_payload_int(group, "output_tokens", 0));
 	GString *out = g_string_new(NULL);
 
@@ -2115,6 +2293,36 @@ clawt_usage_ledger_csv(
 		return g_string_free(out, FALSE);
 	}
 
+	/* day,tag and day,agent: a line per day per series */
+	if (by_is_daily(by)) {
+		JsonArray *days = member_array(reply, "days");
+
+		g_string_append_printf(out, "day,%s,turns,unpriced_turns,"
+				       "input_tokens,output_tokens,cost_usd\r\n",
+				       g_strcmp0(by, "day,tag") == 0 ? "tag" : "agent");
+		for (i = 0; days != NULL && i < json_array_get_length(days); i++) {
+			JsonObject *day = json_array_get_object_element(days, i);
+			JsonArray *rows = member_array(day, "groups");
+			g_autofree gchar *date = clawt_usage_csv_cell(
+				clawt_ipc_payload_string(day, "key"));
+			guint r;
+
+			for (r = 0; rows != NULL && r < json_array_get_length(rows);
+			     r++) {
+				JsonObject *row = json_array_get_object_element(rows, r);
+				g_autofree gchar *name = clawt_usage_csv_cell(
+					clawt_ipc_payload_string(row, "key"));
+
+				g_string_append(out, date);
+				g_string_append_c(out, ',');
+				g_string_append(out, name);
+				csv_figures(out, row);
+			}
+		}
+
+		return g_string_free(out, FALSE);
+	}
+
 	head = clawt_usage_csv_cell(clawt_usage_group_index(by) >= 0 ? by : "agent");
 
 	g_string_append_printf(out, "%s,turns,unpriced_turns,input_tokens,"
@@ -2207,6 +2415,38 @@ agent_tag_table(
 			"lines overlap; the bot row is the turn once)\n");
 }
 
+/* day,tag and day,agent: each day once, then its series under it */
+static void
+daily_table(
+	GString    *out,
+	JsonObject *reply
+){
+	JsonArray *days = member_array(reply, "days");
+	const gchar *by = clawt_ipc_payload_string(reply, "by");
+	guint i;
+
+	table_heading(out, "day");
+	for (i = 0; days != NULL && i < json_array_get_length(days); i++) {
+		JsonObject *day = json_array_get_object_element(days, i);
+		JsonArray *rows = member_array(day, "groups");
+		const gchar *key = clawt_ipc_payload_string(day, "key");
+		guint r;
+
+		table_row(out, key != NULL ? key : "?", member_object(day, "total"));
+		for (r = 0; rows != NULL && r < json_array_get_length(rows); r++) {
+			JsonObject *row = json_array_get_object_element(rows, r);
+			const gchar *name = clawt_ipc_payload_string(row, "key");
+			g_autofree gchar *line = g_strdup_printf("  %s",
+				name != NULL ? name : "?");
+
+			table_row(out, line, row);
+		}
+	}
+	if (g_strcmp0(by, "day,tag") == 0)
+		g_string_append(out, "(a tag line counts the whole turn, so a day's "
+				"tag lines overlap; the day row is the turn once)\n");
+}
+
 static void
 tag_table(
 	GString    *out,
@@ -2242,17 +2482,20 @@ clawt_usage_ledger_table(
 	GString *out = g_string_new(NULL);
 	g_autofree gchar *notes = NULL;
 
-	if (g_strcmp0(by, "agent,tag") != 0 && clawt_usage_group_index(by) < 0)
+	if (!clawt_usage_ledger_by_is_known(by))
 		by = "agent";
 
 	if (clawt_ipc_payload_int(total, "turns", 0) == 0) {
-		table_heading(out, g_strcmp0(by, "agent,tag") == 0 ? "bot" : by);
+		table_heading(out, g_strcmp0(by, "agent,tag") == 0 ? "bot"
+				   : by_is_daily(by) ? "day" : by);
 		g_string_append(out, "(nothing recorded)\n");
 		return g_string_free(out, FALSE);
 	}
 
 	if (g_strcmp0(by, "agent,tag") == 0) {
 		agent_tag_table(out, reply);
+	} else if (by_is_daily(by)) {
+		daily_table(out, reply);
 	} else if (g_strcmp0(by, "tag") == 0) {
 		tag_table(out, reply);
 	} else {
@@ -2276,6 +2519,8 @@ clawt_usage_ledger_csv_name(
 ){
 	const gchar *by = clawt_ipc_payload_string(reply, "by");
 	const gchar *nick = g_strcmp0(by, "agent,tag") == 0 ? "agent-tag"
+		: g_strcmp0(by, "day,tag") == 0 ? "day-tag"
+		: g_strcmp0(by, "day,agent") == 0 ? "day-agent"
 		: clawt_usage_group_nth((guint)MAX(clawt_usage_group_index(by), 0));
 	g_autoptr(GDateTime) at = g_date_time_new_from_unix_local(now);
 	g_autofree gchar *date = (at != NULL) ? g_date_time_format(at, "%Y-%m-%d")

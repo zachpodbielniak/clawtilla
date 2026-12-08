@@ -19,10 +19,11 @@ clawtilla cost --today               # since local midnight
 clawtilla cost --days 7
 clawtilla cost --agent chief         # one agent, fleet line still printed for scale
 clawtilla cost --by-day              # + fleet cost for each of the last 14 days (or --days N)
-clawtilla cost --by agent|model|origin|day|tag|agent,tag [--csv] [--today | --days N] [--agent ID]
+clawtilla cost --by agent|model|origin|day|tag|agent,tag|day,tag|day,agent [--csv] [--today | --days N] [--agent ID]
 clawtilla cost --by tag --chart          # bars, UpSet, then each bot
 clawtilla cost --by agent,tag            # one row per bot, then its tags (the chart calls an agent a bot)
 clawtilla cost --by day --csv > spending.csv
+clawtilla cost --by day,tag --days 7     # each day once, then its tags (they overlap); day,agent likewise
 clawtilla cost --task ID            # priced turns stored for that task, plus a turn with no stored task whose provenance steps all name it
 clawtilla why FILE --cost           # priced total; an unpriced turn is left out and the line says it has no price. A free turn stays $0.00
 ```

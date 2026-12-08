@@ -1136,6 +1136,228 @@ test_ledger_payload(void)
 	}
 }
 
+/* ── By day and a second dimension: the Spend page's trend ───────── */
+
+static const gchar *const FIX[] = { "fix", NULL };
+
+/*
+ * Six turns over two days, three days apart, so a day with none sits
+ * between them:
+ *
+ *   Dec 1  worker  fix+verification   $1.00
+ *          chief   feature            $2.00
+ *          chief   (channel, no rule) $0.50   untagged
+ *   Dec 3  worker  fix                $0.25
+ *          chief   feature            unpriced (-1)
+ *          reviewer (trigger:forge-pr-7, rule) $0.40  review
+ *
+ * Every turn is 100 tokens in and 10 out.
+ */
+static ClawtUsageLedger *
+daily_fixture(
+	const gchar *by
+){
+	ClawtUsageLedger *ledger = clawt_usage_ledger_new(by);
+	g_autoptr(GDateTime) dec1 = g_date_time_new_local(2026, 12, 1, 10, 0, 0);
+	g_autoptr(GDateTime) dec3 = g_date_time_new_local(2026, 12, 3, 10, 0, 0);
+	gint64 one = g_date_time_to_unix(dec1);
+	gint64 three = g_date_time_to_unix(dec3);
+
+	clawt_usage_ledger_add_tag_rule(ledger, "trigger:forge-pr-*", REVIEW);
+
+	clawt_usage_ledger_add_turn(ledger, "worker", one, "opus", "agent:chief",
+				    FIX_CHECKED, 100, 10, 1000000);
+	clawt_usage_ledger_add_turn(ledger, "chief", one, "opus", "operator",
+				    FEATURE, 100, 10, 2000000);
+	clawt_usage_ledger_add_turn(ledger, "chief", one, "sonnet",
+				    "channel:matrix", NULL, 100, 10, 500000);
+	clawt_usage_ledger_add_turn(ledger, "worker", three, "sonnet",
+				    "agent:chief", FIX, 100, 10, 250000);
+	clawt_usage_ledger_add_turn(ledger, "chief", three, "local", "operator",
+				    FEATURE, 100, 10, -1);
+	clawt_usage_ledger_add_turn(ledger, "reviewer", three, "sonnet",
+				    "trigger:forge-pr-7", NULL, 100, 10, 400000);
+
+	return ledger;
+}
+
+/*
+ * The reply, whole: the window's tags most expensive first (a turn in
+ * each of its tags, untagged among them), then each day that had turns,
+ * oldest first -- Dec 2 had none and is not there -- with its total
+ * (each turn once) and its tags.
+ */
+static const gchar DAY_TAG_REPLY[] =
+	"{\"by\":\"day,tag\","
+	"\"groups\":["
+	"{\"key\":\"feature\",\"turns\":2,\"unpriced_turns\":1,\"input_tokens\":200,\"output_tokens\":20,\"cost_micros\":2000000},"
+	"{\"key\":\"fix\",\"turns\":2,\"unpriced_turns\":0,\"input_tokens\":200,\"output_tokens\":20,\"cost_micros\":1250000},"
+	"{\"key\":\"verification\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":1000000},"
+	"{\"key\":\"untagged\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":500000},"
+	"{\"key\":\"review\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":400000}],"
+	"\"days\":["
+	"{\"key\":\"2026-12-01\","
+	"\"total\":{\"turns\":3,\"unpriced_turns\":0,\"input_tokens\":300,\"output_tokens\":30,\"cost_micros\":3500000},"
+	"\"groups\":["
+	"{\"key\":\"feature\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":2000000},"
+	"{\"key\":\"fix\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":1000000},"
+	"{\"key\":\"verification\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":1000000},"
+	"{\"key\":\"untagged\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":500000}]},"
+	"{\"key\":\"2026-12-03\","
+	"\"total\":{\"turns\":3,\"unpriced_turns\":1,\"input_tokens\":300,\"output_tokens\":30,\"cost_micros\":650000},"
+	"\"groups\":["
+	"{\"key\":\"review\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":400000},"
+	"{\"key\":\"fix\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":250000},"
+	"{\"key\":\"feature\",\"turns\":1,\"unpriced_turns\":1,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":0}]}],"
+	"\"total\":{\"turns\":6,\"unpriced_turns\":1,\"input_tokens\":600,\"output_tokens\":60,\"cost_micros\":4150000}}";
+
+static const gchar DAY_AGENT_REPLY[] =
+	"{\"by\":\"day,agent\","
+	"\"groups\":["
+	"{\"key\":\"chief\",\"turns\":3,\"unpriced_turns\":1,\"input_tokens\":300,\"output_tokens\":30,\"cost_micros\":2500000},"
+	"{\"key\":\"worker\",\"turns\":2,\"unpriced_turns\":0,\"input_tokens\":200,\"output_tokens\":20,\"cost_micros\":1250000},"
+	"{\"key\":\"reviewer\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":400000}],"
+	"\"days\":["
+	"{\"key\":\"2026-12-01\","
+	"\"total\":{\"turns\":3,\"unpriced_turns\":0,\"input_tokens\":300,\"output_tokens\":30,\"cost_micros\":3500000},"
+	"\"groups\":["
+	"{\"key\":\"chief\",\"turns\":2,\"unpriced_turns\":0,\"input_tokens\":200,\"output_tokens\":20,\"cost_micros\":2500000},"
+	"{\"key\":\"worker\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":1000000}]},"
+	"{\"key\":\"2026-12-03\","
+	"\"total\":{\"turns\":3,\"unpriced_turns\":1,\"input_tokens\":300,\"output_tokens\":30,\"cost_micros\":650000},"
+	"\"groups\":["
+	"{\"key\":\"reviewer\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":400000},"
+	"{\"key\":\"worker\",\"turns\":1,\"unpriced_turns\":0,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":250000},"
+	"{\"key\":\"chief\",\"turns\":1,\"unpriced_turns\":1,\"input_tokens\":100,\"output_tokens\":10,\"cost_micros\":0}]}],"
+	"\"total\":{\"turns\":6,\"unpriced_turns\":1,\"input_tokens\":600,\"output_tokens\":60,\"cost_micros\":4150000}}";
+
+static const gchar DAY_TAG_TABLE[] =
+	"DAY                             TURNS  UNPRICED           IN          OUT         COST\n"
+	"2026-12-01                          3         0          300           30        $3.50\n"
+	"  feature                           1         0          100           10        $2.00\n"
+	"  fix                               1         0          100           10        $1.00\n"
+	"  verification                      1         0          100           10        $1.00\n"
+	"  untagged                          1         0          100           10        $0.50\n"
+	"2026-12-03                          3         1          300           30        $0.65\n"
+	"  review                            1         0          100           10        $0.40\n"
+	"  fix                               1         0          100           10        $0.25\n"
+	"  feature                           1         1          100           10     unpriced\n"
+	"(a tag line counts the whole turn, so a day's tag lines overlap; the day row is the turn once)\n"
+	"total                               6         1          600           60        $4.15\n"
+	"\n"
+	"1 turn has no recorded price and is not in the total -- unknown, not free.\n";
+
+static void
+test_day_tag_reply(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = daily_fixture("day,tag");
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	g_autofree gchar *text = json_to_string(node, FALSE);
+	JsonObject *reply = json_node_get_object(node);
+	g_autofree gchar *table = clawt_usage_ledger_table(reply);
+	g_autofree gchar *csv = clawt_usage_ledger_csv(reply);
+	g_autofree gchar *name = clawt_usage_ledger_csv_name(reply, 0);
+	const gchar *given = "the six turns over Dec 1 and Dec 3, by day,tag";
+
+	expect_str(given, "answer the window's tags and each day's", DAY_TAG_REPLY,
+		   text);
+	expect_int(given, "count the day's turns once in its total", 3,
+		   int_of(json_object_get_object_member(json_array_get_object_element(
+			   json_object_get_array_member(reply, "days"), 0), "total"),
+			  "turns"));
+	expect_int(given, "have no Dec 2: a day with no turns is not in the reply",
+		   2, json_array_get_length(json_object_get_array_member(reply,
+									 "days")));
+	expect_str(given, "print each day, then its tags", DAY_TAG_TABLE, table);
+	expect_str(given, "write a line per day per tag",
+		   "day,tag,turns,unpriced_turns,input_tokens,output_tokens,cost_usd\r\n"
+		   "2026-12-01,feature,1,0,100,10,2.000000\r\n"
+		   "2026-12-01,fix,1,0,100,10,1.000000\r\n"
+		   "2026-12-01,verification,1,0,100,10,1.000000\r\n"
+		   "2026-12-01,untagged,1,0,100,10,0.500000\r\n"
+		   "2026-12-03,review,1,0,100,10,0.400000\r\n"
+		   "2026-12-03,fix,1,0,100,10,0.250000\r\n"
+		   "2026-12-03,feature,1,1,100,10,\r\n",
+		   csv);
+	g_assert_true(g_str_has_prefix(name, "clawtilla-spending-by-day-tag-"));
+
+	{
+		g_autoptr(ClawtUsageLedger) empty = clawt_usage_ledger_new("day,tag");
+		g_autoptr(JsonNode) none = clawt_usage_ledger_to_json(empty);
+		g_autofree gchar *none_text = json_to_string(none, FALSE);
+
+		given = "a day,tag ledger with no turns";
+		expect_str(given, "have no untagged series of nothing",
+			   "{\"by\":\"day,tag\",\"groups\":[],\"days\":[],"
+			   "\"total\":{\"turns\":0,\"unpriced_turns\":0,"
+			   "\"input_tokens\":0,\"output_tokens\":0,\"cost_micros\":0}}",
+			   none_text);
+	}
+}
+
+static void
+test_day_agent_reply(void)
+{
+	g_autoptr(ClawtUsageLedger) ledger = daily_fixture("day,agent");
+	g_autoptr(JsonNode) node = clawt_usage_ledger_to_json(ledger);
+	g_autofree gchar *text = json_to_string(node, FALSE);
+	g_autofree gchar *csv = clawt_usage_ledger_csv(json_node_get_object(node));
+	const gchar *given = "the six turns over Dec 1 and Dec 3, by day,agent";
+
+	expect_str(given, "answer the window's agents and each day's",
+		   DAY_AGENT_REPLY, text);
+	expect_str(given, "write a line per day per agent",
+		   "day,agent,turns,unpriced_turns,input_tokens,output_tokens,cost_usd\r\n"
+		   "2026-12-01,chief,2,0,200,20,2.500000\r\n"
+		   "2026-12-01,worker,1,0,100,10,1.000000\r\n"
+		   "2026-12-03,reviewer,1,0,100,10,0.400000\r\n"
+		   "2026-12-03,worker,1,0,100,10,0.250000\r\n"
+		   "2026-12-03,chief,1,1,100,10,\r\n",
+		   csv);
+}
+
+/* Which groupings exist, and which need each turn's tags. */
+static void
+test_by_values(void)
+{
+	static const gchar *const known[] = {
+		"agent", "model", "origin", "day", "tag", "agent,tag", "day,tag",
+		"day,agent", NULL
+	};
+	static const gchar *const unknown[] = {
+		"", "provider", "tag,agent", "day,model", "day,origin", "Day,tag", NULL
+	};
+	guint i;
+
+	for (i = 0; known[i] != NULL; i++) {
+		g_autoptr(ClawtUsageLedger) ledger = clawt_usage_ledger_new(known[i]);
+		g_autoptr(JsonNode) payload = clawt_usage_ledger_payload(0, known[i],
+									 NULL);
+
+		expect_int(known[i], "be a grouping", 1,
+			   clawt_usage_ledger_by_is_known(known[i]));
+		expect_str(known[i], "be kept as asked", known[i],
+			   clawt_usage_ledger_get_by(ledger));
+		expect_str(known[i], "be sent as asked", known[i],
+			   json_object_get_string_member(json_node_get_object(payload),
+							 "by"));
+	}
+	for (i = 0; unknown[i] != NULL; i++)
+		expect_int(unknown[i], "not be a grouping", 0,
+			   clawt_usage_ledger_by_is_known(unknown[i]));
+	expect_int("NULL", "not be a grouping", 0,
+		   clawt_usage_ledger_by_is_known(NULL));
+
+	expect_int("tag", "read tags", 1, clawt_usage_ledger_by_reads_tags("tag"));
+	expect_int("agent,tag", "read tags", 1,
+		   clawt_usage_ledger_by_reads_tags("agent,tag"));
+	expect_int("day,tag", "read tags", 1,
+		   clawt_usage_ledger_by_reads_tags("day,tag"));
+	expect_int("day,agent", "not read tags", 0,
+		   clawt_usage_ledger_by_reads_tags("day,agent"));
+	expect_int("day", "not read tags", 0, clawt_usage_ledger_by_reads_tags("day"));
+}
+
 /* ── Through the daemon ──────────────────────────────────────────── */
 
 typedef struct {
@@ -1476,6 +1698,42 @@ test_daemon_answers_usage_ledger(void)
 	/* refused, rather than drawn under the wrong heading */
 	bad_by = daemon_request(&fixture, "usage.ledger", "{\"by\":\"provider\"}");
 	g_assert_true(clawt_ipc_frame_is_error(bad_by));
+
+	/* the Spend page's trend: by day and a second dimension (0.86.0) */
+	{
+		g_autoptr(JsonNode) by_day_tag = daemon_request(&fixture,
+			"usage.ledger", "{\"by\":\"day,tag\"}");
+		g_autoptr(JsonNode) by_day_agent = daemon_request(&fixture,
+			"usage.ledger", "{\"by\":\"day,agent\"}");
+		g_autoptr(JsonNode) by_day_model = daemon_request(&fixture,
+			"usage.ledger", "{\"by\":\"day,model\"}");
+		JsonArray *days;
+		JsonObject *day;
+
+		g_assert_false(clawt_ipc_frame_is_error(by_day_tag));
+		reply = clawt_ipc_frame_get_payload(by_day_tag);
+		g_assert_cmpstr(json_object_get_string_member(reply, "by"), ==,
+				"day,tag");
+		g_assert_true(json_object_has_member(reply, "now"));
+		g_assert_true(json_object_has_member(reply, "media"));
+		days = json_object_get_array_member(reply, "days");
+		g_assert_cmpuint(json_array_get_length(days), ==, 1);
+		day = json_array_get_object_element(days, 0);
+		g_assert_cmpint(int_of(json_object_get_object_member(day, "total"),
+				       "cost_micros"), ==, 7000);
+		g_assert_cmpint(int_of(json_object_get_object_member(day, "total"),
+				       "turns"), ==, 3);
+
+		g_assert_false(clawt_ipc_frame_is_error(by_day_agent));
+		reply = clawt_ipc_frame_get_payload(by_day_agent);
+		g_assert_cmpint(int_of(group_named(reply, "worker"), "cost_micros"),
+				==, 4000);
+		g_assert_cmpint(int_of(group_named(reply, "chief"), "cost_micros"),
+				==, 3000);
+
+		/* not a grouping, so refused: a client then asks by day alone */
+		g_assert_true(clawt_ipc_frame_is_error(by_day_model));
+	}
 	bad_agent = daemon_request(&fixture, "usage.ledger",
 				   "{\"agent\":\"nobody\"}");
 	g_assert_true(clawt_ipc_frame_is_error(bad_agent));
@@ -2399,6 +2657,9 @@ main(
 			test_csv_cells_are_quoted_and_neutralised);
 	g_test_add_func("/usage-ledger/csv-document", test_csv_document);
 	g_test_add_func("/usage-ledger/payload", test_ledger_payload);
+	g_test_add_func("/usage-ledger/day-tag/reply", test_day_tag_reply);
+	g_test_add_func("/usage-ledger/day-agent/reply", test_day_agent_reply);
+	g_test_add_func("/usage-ledger/by-values", test_by_values);
 	g_test_add_func("/usage-ledger/daemon-origins",
 			test_daemon_tags_each_origin_from_turn_state);
 	g_test_add_func("/usage-ledger/daemon/keeps-a-run-across-a-restart",
