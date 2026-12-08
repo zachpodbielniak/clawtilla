@@ -981,10 +981,17 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
             g_autofree gchar *db_path = clawt_usage_database_path(state_dir);
             gint64 micros = 0;
             gboolean found = FALSE;
+            gboolean unpriced = FALSE;
 
             if (clawt_usage_turn_cost(ledger_path, db_path, turn_id, &micros,
-                                      &found, NULL) && found)
-                add_int(builder, "cost_micros", micros);
+                                      &found, &unpriced, NULL)) {
+                if (found)
+                    add_int(builder, "cost_micros", micros);
+                else if (unpriced) {
+                    json_builder_set_member_name(builder, "unpriced");
+                    json_builder_add_boolean_value(builder, TRUE);
+                }
+            }
         }
     }
 

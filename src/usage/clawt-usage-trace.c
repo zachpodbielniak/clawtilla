@@ -68,12 +68,20 @@ work_text(const gchar *title, const gchar *prompt)
 
 	goal = prompt != NULL ? strstr(prompt, "Goal:") : NULL;
 	if (goal != NULL) {
+		g_autofree gchar *body = NULL;
+
 		end = strstr(goal, "\nSteps:");
 		done = strstr(goal, "\nDone when");
 		if (done != NULL && (end == NULL || done < end))
 			end = done;
-		joined = end != NULL ? g_strndup(goal, (gsize)(end - goal))
-				     : g_strdup(goal);
+		body = end != NULL ? g_strndup(goal, (gsize)(end - goal))
+				   : g_strdup(goal);
+		if (title != NULL && title[0] != '\0' && body[0] != '\0')
+			joined = g_strdup_printf("%s\n%s", title, body);
+		else if (title != NULL && title[0] != '\0')
+			joined = g_strdup(title);
+		else
+			joined = g_strdup(body);
 	} else if (title != NULL && title[0] != '\0' &&
 		   prompt != NULL && prompt[0] != '\0') {
 		joined = g_strdup_printf("%s\n%s", title, prompt);
@@ -438,6 +446,36 @@ clawt_usage_work_tags(const ClawtUsageWork *work)
 }
 
 static gboolean
+origin_column(sqlite3 *db, const gchar *path, const gchar *name, gboolean *has,
+	      GError **error)
+{
+	sqlite3_stmt *stmt = NULL;
+	gint rc;
+
+	if (sqlite3_prepare_v2(db,
+			       "SELECT 1 FROM pragma_table_info('turn_origin') "
+			       "WHERE name = ?",
+			       -1, &stmt, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", path, sqlite3_errmsg(db));
+		return FALSE;
+	}
+
+	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+	rc = sqlite3_step(stmt);
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", path, sqlite3_errmsg(db));
+		sqlite3_finalize(stmt);
+		return FALSE;
+	}
+
+	*has = rc == SQLITE_ROW;
+	sqlite3_finalize(stmt);
+	return TRUE;
+}
+
+static gboolean
 open_ro(const gchar *path, sqlite3 **db, GError **error)
 {
 	if (path == NULL || !g_file_test(path, G_FILE_TEST_EXISTS)) {
@@ -588,12 +626,14 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 		      const gchar  *turn_id,
 		      gint64       *cost_micros,
 		      gboolean     *found,
+		      gboolean     *unpriced,
 		      GError      **error)
 {
 	sqlite3 *ledger = NULL;
 	sqlite3 *usage = NULL;
 	sqlite3_stmt *stmt = NULL;
 	gboolean have_turn = FALSE;
+	gboolean saw_unpriced = FALSE;
 	gint rc;
 
 	g_return_val_if_fail(turn_id != NULL, FALSE);
@@ -602,32 +642,18 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 
 	*cost_micros = 0;
 	*found = FALSE;
+	if (unpriced != NULL)
+		*unpriced = FALSE;
 
 	if (!open_ro(ledger_path, &ledger, error))
 		return FALSE;
 	if (ledger == NULL)
 		return TRUE;
 
-	if (sqlite3_prepare_v2(ledger,
-			       "SELECT 1 FROM pragma_table_info('turn_origin') "
-			       "WHERE name = 'turn_id'",
-			       -1, &stmt, NULL) != SQLITE_OK) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
+	if (!origin_column(ledger, ledger_path, "turn_id", &have_turn, error)) {
 		sqlite3_close(ledger);
 		return FALSE;
 	}
-	rc = sqlite3_step(stmt);
-	if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
-		sqlite3_finalize(stmt);
-		sqlite3_close(ledger);
-		return FALSE;
-	}
-	have_turn = rc == SQLITE_ROW;
-	sqlite3_finalize(stmt);
-	stmt = NULL;
 
 	if (!have_turn) {
 		sqlite3_close(ledger);
@@ -654,7 +680,6 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 		sqlite3_stmt *row = NULL;
 		gint64 id = sqlite3_column_int64(stmt, 0);
 
-		*found = TRUE;
 		if (usage == NULL)
 			continue;
 
@@ -678,8 +703,12 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 				gint64 in_tokens = sqlite3_column_int64(row, 1);
 				gint64 out_tokens = sqlite3_column_int64(row, 2);
 
-				if (priced(cost, in_tokens, out_tokens))
+				if (priced(cost, in_tokens, out_tokens)) {
 					*cost_micros += cost;
+					*found = TRUE;
+				} else {
+					saw_unpriced = TRUE;
+				}
 			} else if (step != SQLITE_DONE) {
 				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 					    "reading %s: %s", db_path,
@@ -708,12 +737,112 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 	sqlite3_close(ledger);
 	if (usage != NULL)
 		sqlite3_close(usage);
+	if (unpriced != NULL)
+		*unpriced = !*found && saw_unpriced;
 	return TRUE;
+}
+
+gchar *
+clawt_usage_why_cost_line(gint64 cost_micros, gboolean found, gboolean unpriced)
+{
+	if (found) {
+		g_autofree gchar *money = clawt_usage_format_cost(cost_micros);
+
+		return g_strdup_printf("This turn cost %s.", money);
+	}
+
+	if (unpriced)
+		return g_strdup("This turn has no price.");
+
+	return NULL;
+}
+
+static gboolean
+provenance_turns(const gchar *provenance_path, GHashTable **out, GError **error)
+{
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	g_autoptr(GHashTable) turns = g_hash_table_new_full(g_str_hash, g_str_equal,
+							    g_free, g_free);
+	g_autoptr(GHashTable) several = g_hash_table_new_full(g_str_hash,
+							      g_str_equal,
+							      g_free, NULL);
+	gint rc;
+
+	*out = NULL;
+
+	if (!open_ro(provenance_path, &db, error))
+		return FALSE;
+	if (db == NULL) {
+		*out = g_steal_pointer(&turns);
+		return TRUE;
+	}
+
+	if (sqlite3_prepare_v2(db,
+			       "SELECT turn, task FROM steps "
+			       "WHERE turn IS NOT NULL AND turn != '' "
+			       "AND task IS NOT NULL AND task != ''",
+			       -1, &stmt, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", provenance_path, sqlite3_errmsg(db));
+		sqlite3_close(db);
+		return FALSE;
+	}
+
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+		const gchar *turn = (const gchar *)sqlite3_column_text(stmt, 0);
+		const gchar *task = (const gchar *)sqlite3_column_text(stmt, 1);
+		const gchar *have;
+
+		if (turn == NULL || task == NULL)
+			continue;
+		if (g_hash_table_contains(several, turn))
+			continue;
+
+		have = g_hash_table_lookup(turns, turn);
+		if (have == NULL)
+			g_hash_table_insert(turns, g_strdup(turn), g_strdup(task));
+		else if (g_strcmp0(have, task) != 0) {
+			g_hash_table_remove(turns, turn);
+			g_hash_table_insert(several, g_strdup(turn),
+					    GINT_TO_POINTER(1));
+		}
+	}
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", provenance_path, sqlite3_errmsg(db));
+		sqlite3_finalize(stmt);
+		sqlite3_close(db);
+		return FALSE;
+	}
+
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	*out = g_steal_pointer(&turns);
+	return TRUE;
+}
+
+static gboolean
+row_belongs_to_task(const gchar *stored, const gchar *turn, GHashTable *prov,
+		    const gchar *task_id)
+{
+	const gchar *named;
+
+	if (stored != NULL && stored[0] != '\0')
+		return g_strcmp0(stored, task_id) == 0;
+
+	if (turn == NULL || prov == NULL)
+		return FALSE;
+
+	named = g_hash_table_lookup(prov, turn);
+	return named != NULL && g_strcmp0(named, task_id) == 0;
 }
 
 gboolean
 clawt_usage_task_totals(const gchar  *ledger_path,
 			const gchar  *db_path,
+			const gchar  *provenance_path,
 			const gchar  *task_id,
 			gint64       *cost_micros,
 			gint64       *turns,
@@ -722,6 +851,10 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 	sqlite3 *ledger = NULL;
 	sqlite3 *usage = NULL;
 	sqlite3_stmt *stmt = NULL;
+	g_autoptr(GHashTable) prov = NULL;
+	gboolean have_task = FALSE;
+	gboolean have_turn = FALSE;
+	const gchar *sql;
 	gint rc;
 
 	g_return_val_if_fail(task_id != NULL, FALSE);
@@ -731,20 +864,34 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 	*cost_micros = 0;
 	*turns = 0;
 
+	if (provenance_path != NULL &&
+	    !provenance_turns(provenance_path, &prov, error))
+		return FALSE;
+
 	if (!open_ro(ledger_path, &ledger, error))
 		return FALSE;
 	if (ledger == NULL)
 		return TRUE;
 
-	if (sqlite3_prepare_v2(ledger,
-			       "SELECT usage_id FROM turn_origin WHERE task_id = ?",
-			       -1, &stmt, NULL) != SQLITE_OK) {
+	if (!origin_column(ledger, ledger_path, "task_id", &have_task, error) ||
+	    !origin_column(ledger, ledger_path, "turn_id", &have_turn, error)) {
+		sqlite3_close(ledger);
+		return FALSE;
+	}
+
+	if (!have_task) {
+		sqlite3_close(ledger);
+		return TRUE;
+	}
+
+	sql = have_turn ? "SELECT usage_id, task_id, turn_id FROM turn_origin"
+			: "SELECT usage_id, task_id, NULL FROM turn_origin";
+	if (sqlite3_prepare_v2(ledger, sql, -1, &stmt, NULL) != SQLITE_OK) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 			    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
 		sqlite3_close(ledger);
 		return FALSE;
 	}
-	sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
 
 	if (!open_ro(db_path, &usage, error)) {
 		sqlite3_finalize(stmt);
@@ -754,7 +901,12 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 
 	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
 		sqlite3_stmt *row = NULL;
+		const gchar *stored = (const gchar *)sqlite3_column_text(stmt, 1);
+		const gchar *turn = (const gchar *)sqlite3_column_text(stmt, 2);
 		gint64 id = sqlite3_column_int64(stmt, 0);
+
+		if (!row_belongs_to_task(stored, turn, prov, task_id))
+			continue;
 
 		if (usage == NULL)
 			continue;

@@ -1421,6 +1421,8 @@ Answered later (deferred): git runs on a worker.
 | ~trailers~ | object | the last ~task~, ~agent~, ~turn~ and ~request~ the commit's trailers name, each optional |
 | ~hops~ | array | the chain, in this order |
 | ~checks~ | array of string | disagreements between the trailers and the ledger, and what could not be seen (a cut at 64 trailers or 256 ledger lookups, steps withheld from an agent) |
+| ~cost_micros~ | int, optional | the priced cost of the turn the trailers name.  Absent when that turn has no priced row |
+| ~unpriced~ | bool, optional | =true= when that turn has a usage row and none of it is priced.  Absent otherwise.  A client prints "This turn has no price." and does not print =$0.00= |
 
 *A hop* always has ~kind~, ~label~ (what the text view prints before it) and ~text~ (one line, or a line and the quoted request); the link members a client turns into links are ~task~, ~room~ (with ~message~ for the message in it) and ~agent~.  By ~kind~:
 

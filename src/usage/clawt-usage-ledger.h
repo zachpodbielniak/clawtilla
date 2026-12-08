@@ -428,9 +428,10 @@ void clawt_usage_ledger_add_turn(ClawtUsageLedger *self,
  * @since: unix seconds to count from, 0 for everything
  * @error: (out) (optional): return location for a #GError
  *
- * Reads an agent's `token_usage` rows through libreclaw and its tags
- * from the ledger file, and counts each row.  A missing database or
- * ledger is no history, and neither is created.
+ * Reads an agent's `token_usage` rows directly, read-only, and its tags
+ * from the ledger file, and counts each row.  The read does not create
+ * tables.  A missing database or ledger is no history, and neither is
+ * created.
  *
  * Returns: %TRUE if both could be read (or were not there)
  */
@@ -677,11 +678,13 @@ gchar **clawt_usage_provenance_paths(const gchar  *provenance_path,
  * @db_path: that agent's libreclaw database
  * @turn_id: a turn id
  * @cost_micros: (out): the priced cost of the rows that name @turn_id
- * @found: (out): %TRUE when a row names @turn_id
+ * @found: (out): %TRUE when a priced row names @turn_id
+ * @unpriced: (out) (optional): %TRUE when a row names @turn_id and none
+ *   of those rows is priced
  * @error: (out) (optional): return location for a #GError
  *
  * A file that is not there is no row: @found is %FALSE and this returns
- * %TRUE.  An unpriced row is found and adds nothing.
+ * %TRUE.  An unpriced row does not set @found and adds nothing.
  *
  * Returns: %FALSE when a file is there and cannot be read
  * Since: 0.84.0
@@ -691,24 +694,47 @@ gboolean clawt_usage_turn_cost(const gchar  *ledger_path,
 			       const gchar  *turn_id,
 			       gint64       *cost_micros,
 			       gboolean     *found,
+			       gboolean     *unpriced,
 			       GError      **error);
+
+/**
+ * clawt_usage_why_cost_line:
+ * @cost_micros: the priced sum from clawt_usage_turn_cost()
+ * @found: the @found flag from that call
+ * @unpriced: the @unpriced flag from that call
+ *
+ * The sentence a Why answer prints for one turn.
+ *
+ * Returns: (transfer full) (nullable): "This turn cost $1.00.",
+ *   "This turn has no price.", or %NULL when the turn has no usage row
+ * Since: 0.84.0
+ */
+gchar *clawt_usage_why_cost_line(gint64   cost_micros,
+				 gboolean found,
+				 gboolean unpriced);
 
 /**
  * clawt_usage_task_totals:
  * @ledger_path: one agent's `clawtilla-ledger.db`
  * @db_path: that agent's libreclaw database
+ * @provenance_path: (nullable): the fleet `provenance.db`.  %NULL counts
+ *   only rows whose stored task id is @task_id
  * @task_id: a task id
- * @cost_micros: (out): the priced cost of turns stored for @task_id
+ * @cost_micros: (out): the priced cost of turns for @task_id
  * @turns: (out): how many priced turns that was
  * @error: (out) (optional): return location for a #GError
  *
- * A file that is not there counts as nothing and returns %TRUE.
+ * A row with a stored task id counts for that task only.  A row with no
+ * stored task id counts when every provenance step of its turn names
+ * @task_id.  A missing file counts as nothing and returns %TRUE.  A
+ * provenance file that is there and cannot be read fails the total.
  *
  * Returns: %FALSE when a file is there and cannot be read
  * Since: 0.84.0
  */
 gboolean clawt_usage_task_totals(const gchar  *ledger_path,
 				 const gchar  *db_path,
+				 const gchar  *provenance_path,
 				 const gchar  *task_id,
 				 gint64       *cost_micros,
 				 gint64       *turns,

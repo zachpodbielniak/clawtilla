@@ -27,7 +27,7 @@ Phrase rules, live sessions, 7 days, ledger task only: 29.1% untagged ($6,696 of
 
 * Phrase rules
 
-The text is the task title and prompt.  A =Goal:= section stops at =Steps:= or =Done when=.  A title that is only the worker.md line is ignored.  Parentheticals are removed.  A parent contributes its feature, fix, verification, ops, or research tags when this task has none of those, and the parent's title says transplant or its assignee starts with =ls-dev=.  =task-sources.tsv= is not read.
+The text is the task title, then the =Goal:= section when the prompt has one.  That section stops at =Steps:= or =Done when=.  A title that is only the worker.md line is left out.  Parentheticals are removed.  A parent contributes its feature, fix, verification, ops, or research tags when this task has none of those, and the parent's title says transplant or its assignee starts with =ls-dev=.  =task-sources.tsv= is not read.
 
 A turn with no task is tagged from its origin instead: a routine origin is routine, a trigger whose id ends in =pr-opened= or =pr-sync= is review, an operator or channel origin is chat, and a direct message with the user from an other, agent, or untagged origin is chat.
 

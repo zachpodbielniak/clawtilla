@@ -1707,6 +1707,36 @@ test_work_phrases_and_parent(void)
 }
 
 static void
+test_goal_keeps_the_title(void)
+{
+	ClawtUsageWork work = { 0 };
+	g_auto(GStrv) tags = NULL;
+	g_autofree gchar *label = NULL;
+	const gchar *given =
+		"a title feat: lights and a Goal line that says verify";
+
+	work.has_task = TRUE;
+	work.title = "feat: lights";
+	work.prompt = "Goal: verify coverage\n"
+		      "Steps: restart the fleet\n"
+		      "Done when: the chart is right";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "keep the title and the Goal line",
+		   "feature+verification", label);
+
+	given = "a title that is only the worker.md line";
+	g_clear_pointer(&tags, g_strfreev);
+	g_clear_pointer(&label, g_free);
+	work.title = "Read /tmp/worker.md before anything else.";
+	work.prompt = "Goal: verify coverage\nSteps: feat: lights";
+	tags = clawt_usage_work_tags(&work);
+	label = clawt_usage_tag_set_label((const gchar *const *)tags);
+	expect_str(given, "ignore that title and stop before Steps",
+		   "verification", label);
+}
+
+static void
 test_provenance_join_and_chart(void)
 {
 	Scratch scratch = { 0 };
@@ -1797,14 +1827,14 @@ test_provenance_join_and_chart(void)
 
 		g_assert_true(clawt_usage_turn_cost(ledger_path, db_path,
 						    "turn-one", &cost, &found,
-						    &error));
+						    NULL, &error));
 		g_assert_no_error(error);
 		expect_int(given, "sum only that turn", 1000000, cost);
 		expect_int(given, "find the turn", TRUE, found);
 
 		g_assert_true(clawt_usage_task_totals(ledger_path, db_path,
-						      "task-stored", &cost, &turns,
-						      &error));
+						      provenance, "task-stored",
+						      &cost, &turns, &error));
 		g_assert_no_error(error);
 		expect_int(given, "sum the stored task", 250000, cost);
 		expect_int(given, "count its priced turn", 1, turns);
@@ -2003,6 +2033,325 @@ test_spend_by_bot(void)
 	}
 }
 
+static void
+test_unpriced_turn_is_not_a_zero_cost(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *ledger_path = NULL;
+	g_autofree gchar *db_path = NULL;
+	gint64 cost = 0;
+	gboolean found = FALSE;
+	gboolean unpriced = FALSE;
+	const gchar *given = "an unpriced turn and a free turn";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	ledger_path = clawt_usage_ledger_path(state_dir);
+	db_path = clawt_usage_database_path(state_dir);
+
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 0, 0, 0, 10),
+		    10, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", NULL, "free",
+		    NULL);
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 10, 4, 0, 11),
+		    11, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", NULL, "zero",
+		    NULL);
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 3, 3, -1, 12),
+		    12, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", NULL, "neg",
+		    NULL);
+
+	{
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *line = NULL;
+
+		g_assert_true(clawt_usage_turn_cost(ledger_path, db_path, "free",
+						    &cost, &found, &unpriced,
+						    &error));
+		g_assert_no_error(error);
+		expect_int(given, "find a free turn", TRUE, found);
+		expect_int(given, "price a free turn at zero", 0, cost);
+		expect_int(given, "not call a free turn unpriced", FALSE, unpriced);
+		line = clawt_usage_why_cost_line(cost, found, unpriced);
+		expect_str(given, "say the free price", "This turn cost $0.00.",
+			   line);
+	}
+	{
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *line = NULL;
+
+		cost = 99;
+		found = TRUE;
+		unpriced = FALSE;
+		g_assert_true(clawt_usage_turn_cost(ledger_path, db_path, "zero",
+						    &cost, &found, &unpriced,
+						    &error));
+		g_assert_no_error(error);
+		expect_int(given, "leave a zero-with-tokens turn unfound", FALSE,
+			   found);
+		expect_int(given, "add nothing for that turn", 0, cost);
+		expect_int(given, "mark a zero-with-tokens turn unpriced", TRUE,
+			   unpriced);
+		line = clawt_usage_why_cost_line(cost, found, unpriced);
+		expect_str(given, "say the turn has no price",
+			   "This turn has no price.", line);
+	}
+	{
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *line = NULL;
+
+		cost = 99;
+		found = TRUE;
+		unpriced = FALSE;
+		g_assert_true(clawt_usage_turn_cost(ledger_path, db_path, "neg",
+						    &cost, &found, &unpriced,
+						    &error));
+		g_assert_no_error(error);
+		expect_int(given, "leave a negative cost unfound", FALSE, found);
+		expect_int(given, "add nothing for a negative cost", 0, cost);
+		expect_int(given, "mark a negative cost unpriced", TRUE, unpriced);
+		line = clawt_usage_why_cost_line(cost, found, unpriced);
+		expect_str(given, "say a negative cost has no price",
+			   "This turn has no price.", line);
+	}
+	{
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *line = NULL;
+
+		cost = 99;
+		found = TRUE;
+		unpriced = TRUE;
+		g_assert_true(clawt_usage_turn_cost(ledger_path, db_path, "missing",
+						    &cost, &found, &unpriced,
+						    &error));
+		g_assert_no_error(error);
+		expect_int(given, "miss a turn that has no row", FALSE, found);
+		expect_int(given, "add nothing for a missing turn", 0, cost);
+		expect_int(given, "not call a missing turn unpriced", FALSE,
+			   unpriced);
+		line = clawt_usage_why_cost_line(cost, found, unpriced);
+		expect_str(given, "say nothing when the turn has no row", NULL,
+			   line);
+	}
+
+	scratch_teardown(&scratch);
+}
+
+static guint
+user_tables(
+	const gchar *path
+){
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	guint n = 0;
+
+	g_assert_cmpint(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL),
+			==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_prepare_v2(db,
+					   "SELECT name FROM sqlite_master "
+					   "WHERE type = 'table'",
+					   -1, &stmt, NULL), ==, SQLITE_OK);
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		const gchar *name = (const gchar *)sqlite3_column_text(stmt, 0);
+
+		g_assert_cmpstr(name, ==, "token_usage");
+		n++;
+	}
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	return n;
+}
+
+static void
+write_token_usage_only(
+	const gchar *path
+){
+	sqlite3 *db = NULL;
+
+	g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(db,
+				     "CREATE TABLE token_usage ("
+				     " id INTEGER PRIMARY KEY,"
+				     " recorded_at INTEGER NOT NULL,"
+				     " session_key TEXT, channel TEXT, room TEXT,"
+				     " provider TEXT, model TEXT,"
+				     " input_tokens INTEGER NOT NULL,"
+				     " output_tokens INTEGER NOT NULL,"
+				     " cost_usd_micros INTEGER NOT NULL);"
+				     "INSERT INTO token_usage (id, recorded_at,"
+				     " room, model, input_tokens, output_tokens,"
+				     " cost_usd_micros) VALUES"
+				     " (1, 10, 'room', 'opus', 1, 1, 111),"
+				     " (2, 90, 'room', 'opus', 1, 1, 222);",
+				     NULL, NULL, NULL), ==, SQLITE_OK);
+	sqlite3_close(db);
+}
+
+static void
+test_chart_read_does_not_write_the_session_db(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autoptr(ClawtUsageLedger) by_tag = NULL;
+	g_autoptr(ClawtUsageLedger) by_bot = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *given = "a session database that holds only token_usage";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	db_path = clawt_usage_database_path(state_dir);
+	write_token_usage_only(db_path);
+
+	by_tag = clawt_usage_ledger_new("tag");
+	g_assert_true(clawt_usage_ledger_add_agent(by_tag, "chief", state_dir, 50,
+						   &error));
+	g_assert_no_error(error);
+	node = clawt_usage_ledger_to_json(by_tag);
+	expect_int(given, "count the row inside the window", 222,
+		   int_of(json_object_get_object_member(json_node_get_object(node),
+							"total"),
+			  "cost_micros"));
+	expect_int(given, "leave the session database with one table", 1,
+		   user_tables(db_path));
+
+	by_bot = clawt_usage_ledger_new("agent,tag");
+	g_assert_true(clawt_usage_ledger_add_agent(by_bot, "chief", state_dir, 50,
+						   &error));
+	g_assert_no_error(error);
+	expect_int(given, "leave that table after an agent,tag read", 1,
+		   user_tables(db_path));
+
+	scratch_teardown(&scratch);
+}
+
+static void
+test_ledger_file_is_wal(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *ledger_path = NULL;
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	const gchar *mode = NULL;
+	const gchar *given = "a ledger file after one tag is written";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	record_full(state_dir, 1, 10, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief",
+		    NULL, NULL, NULL);
+	ledger_path = clawt_usage_ledger_path(state_dir);
+	g_assert_cmpint(sqlite3_open_v2(ledger_path, &db, SQLITE_OPEN_READONLY,
+					NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &stmt,
+					   NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+	mode = (const gchar *)sqlite3_column_text(stmt, 0);
+	expect_str(given, "use WAL", "wal", mode);
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	scratch_teardown(&scratch);
+}
+
+static void
+test_task_total_counts_a_provenance_turn(void)
+{
+	Scratch scratch = { 0 };
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *ledger_path = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *provenance = NULL;
+	g_autofree gchar *missing = NULL;
+	g_autofree gchar *broken = NULL;
+	gint64 cost = 0;
+	gint64 turns = 0;
+	const gchar *given =
+		"turns stored with no task, and turns that already name one";
+
+	scratch_setup(&scratch);
+	state_dir = make_state_dir(scratch.dir, "chief");
+	ledger_path = clawt_usage_ledger_path(state_dir);
+	db_path = clawt_usage_database_path(state_dir);
+	provenance = g_build_filename(scratch.dir, "provenance.db", NULL);
+	missing = g_build_filename(scratch.dir, "missing-provenance.db", NULL);
+	broken = g_build_filename(scratch.dir, "broken-provenance.db", NULL);
+
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 1, 1, 400, 10),
+		    10, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", NULL, "prov-a",
+		    NULL);
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 1, 1, 70, 11),
+		    11, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", "task-a",
+		    "stored-a", NULL);
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 1, 1, 900, 12),
+		    12, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", "task-b",
+		    "stored-b", NULL);
+	record_full(state_dir,
+		    add_row(state_dir, "room", "clawtilla", "opus", 1, 1, 50, 13),
+		    13, "room", CLAWT_USAGE_ORIGIN_AGENT, "chief", NULL, "mix",
+		    NULL);
+	write_steps(provenance,
+		    "INSERT INTO steps (turn, task, path) VALUES "
+		    "('prov-a', 'task-a', 'src/a.c'),"
+		    "('prov-a', 'task-a', 'src/b.c'),"
+		    "('stored-a', 'task-b', 'src/c.c'),"
+		    "('stored-b', 'task-a', 'src/d.c'),"
+		    "('mix', 'task-a', 'src/e.c'),"
+		    "('mix', 'task-b', 'src/f.c');");
+
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(clawt_usage_task_totals(ledger_path, db_path,
+						      provenance, "task-a",
+						      &cost, &turns, &error));
+		g_assert_no_error(error);
+		expect_int(given, "sum the empty row and the stored row", 470,
+			   cost);
+		expect_int(given, "count those two turns", 2, turns);
+	}
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(clawt_usage_task_totals(ledger_path, db_path,
+						      provenance, "task-b",
+						      &cost, &turns, &error));
+		g_assert_no_error(error);
+		expect_int(given, "keep a stored task id as the one count", 900,
+			   cost);
+		expect_int(given, "not count the ambiguous turn", 1, turns);
+	}
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(clawt_usage_task_totals(ledger_path, db_path,
+						      missing, "task-a",
+						      &cost, &turns, &error));
+		g_assert_no_error(error);
+		expect_int(given, "count only the stored row when provenance is missing",
+			   70, cost);
+		expect_int(given, "count that one stored turn", 1, turns);
+	}
+	{
+		sqlite3 *db = NULL;
+		g_autoptr(GError) error = NULL;
+
+		g_assert_cmpint(sqlite3_open(broken, &db), ==, SQLITE_OK);
+		sqlite3_close(db);
+		g_assert_false(clawt_usage_task_totals(ledger_path, db_path,
+						       broken, "task-a",
+						       &cost, &turns, &error));
+		g_assert_nonnull(error);
+	}
+
+	scratch_teardown(&scratch);
+}
+
 int
 main(
 	int   argc,
@@ -2049,6 +2398,16 @@ main(
 	g_test_add_func("/usage-ledger/daemon-ledger",
 			test_daemon_answers_usage_ledger);
 	g_test_add_func("/usage-ledger/work-phrases", test_work_phrases_and_parent);
+	g_test_add_func("/usage-ledger/goal-keeps-the-title",
+			test_goal_keeps_the_title);
+	g_test_add_func("/usage-ledger/unpriced-turn-is-not-a-zero-cost",
+			test_unpriced_turn_is_not_a_zero_cost);
+	g_test_add_func("/usage-ledger/chart-read-does-not-write",
+			test_chart_read_does_not_write_the_session_db);
+	g_test_add_func("/usage-ledger/ledger-file-is-wal",
+			test_ledger_file_is_wal);
+	g_test_add_func("/usage-ledger/task-total-counts-a-provenance-turn",
+			test_task_total_counts_a_provenance_turn);
 	g_test_add_func("/usage-ledger/provenance-join",
 			test_provenance_join_and_chart);
 	g_test_add_func("/usage-ledger/task-tags-win",
