@@ -647,6 +647,7 @@ test_a_wait_survives_a_restart(void)
 	url->status = 200;
 	url->contains = g_strdup("shipped");
 	url->job = g_strdup("deploy 12 in clawt-kudu");
+	url->owner_task = g_strdup("task-land");
 	g_assert_true(clawt_wait_manager_add(fixture.manager, url, 0, 0, now + 1,
 	                                     &error));
 
@@ -671,6 +672,7 @@ test_a_wait_survives_a_restart(void)
 	g_assert_cmpstr(read->label, ==, "the build log appears");
 	g_assert_cmpstr(read->note, ==, "then summarise it");
 	g_assert_null(read->job);
+	g_assert_null(read->owner_task);
 	g_assert_cmpstr(clawt_wait_display_label(read), ==,
 	                "the build log appears");
 	g_assert_cmpstr(read->path, ==, "build/out.log");
@@ -687,6 +689,9 @@ test_a_wait_survives_a_restart(void)
 	g_assert_cmpstr(read->contains, ==, "shipped");
 	g_assert_cmpstr(read->url, ==, "https://example.com/release");
 	g_assert_cmpstr(read->job, ==, "deploy 12 in clawt-kudu");
+	g_assert_cmpstr(read->owner_task, ==, "task-land");
+	g_assert_cmpuint(clawt_wait_manager_count_for_task(fixture.manager,
+	                                                   "task-land"), ==, 1);
 	g_assert_cmpstr(clawt_wait_display_label(read), ==,
 	                "deploy 12 in clawt-kudu");
 	/* Backed off: the URL's second look is two minutes after its first. */

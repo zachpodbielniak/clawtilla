@@ -905,6 +905,35 @@ tell_in_channel(
 	return TRUE;
 }
 
+static ClawtTask *
+owner_task_of(
+	ClawtDaemon *self,
+	ClawtWait   *wait
+){
+	ClawtTask *task;
+
+	if (wait->owner_task == NULL)
+		return NULL;
+
+	task = clawt_task_manager_get(self->tasks, wait->owner_task);
+
+	if (task == NULL ||
+	    !clawt_task_state_is_active(clawt_task_get_state(task)) ||
+	    g_strcmp0(clawt_task_get_assignee(task), wait->agent_id) != 0)
+		return NULL;
+
+	return task;
+}
+
+static guint
+count_pending_waits(
+	const gchar *task_id,
+	gpointer     user_data
+){
+	return clawt_wait_manager_count_for_task(CLAWT_WAIT_MANAGER(user_data),
+	                                         task_id);
+}
+
 /*
  * Sends the notice into the room the wait was set from.
  *
@@ -912,9 +941,10 @@ tell_in_channel(
  * and at depth zero -- the same shape as a settled task's notice, and
  * for the same reasons: nobody asked this turn into being, so
  * clawtilla_message_user is open to it, and a wait ending is not a hop
- * in anybody's chain.  In the room of an open task the agent is
- * assigned, the closed exchange is the task's own rule instead: the
- * notice names the task, and the turn's closing text is its result.
+ * in anybody's chain.  For a wait set for an open task of the agent's,
+ * or in the room of one, the closed exchange is the task's own rule
+ * instead: the notice names the task, and the turn's closing text is
+ * its result.
  */
 static void
 on_wait_ended(
@@ -929,7 +959,7 @@ on_wait_ended(
 	g_autofree gchar *why = NULL;
 	ClawtAgent *agent;
 	ClawtRoom *room = NULL;
-	ClawtTask *task;
+	ClawtTask *task = NULL;
 
 	(void)manager;
 
@@ -967,21 +997,24 @@ on_wait_ended(
 		return;
 
 	/*
-	 * The room of a task this agent is working on: the turn the notice
-	 * starts is a turn of that task (VENTURE #193).  The notice carries
-	 * the task's id, as every other notice about a task to its assignee
-	 * does (a resume, a delegator's answer to a decision), so libreclaw
-	 * files the turn under it and its closing text reaches
-	 * clawt_task_manager_complete_on_turn_end() like the end of any
-	 * other turn of the task: the result, unless clawtilla_task_progress
-	 * held it.  Without the id the turn was nobody's, and a hand-back
-	 * written in it was dropped as the end of a closed exchange.
+	 * The task the wait was set for, or the room of a task this agent
+	 * is working on: the turn the notice starts is a turn of that task
+	 * (VENTURE #193).  The notice carries the task's id, as every other
+	 * notice about a task to its assignee does (a resume, a delegator's
+	 * answer to a decision), so libreclaw files the turn under it and
+	 * its closing text reaches clawt_task_manager_complete_on_turn_end()
+	 * like the end of any other turn of the task: the result, unless
+	 * clawtilla_task_progress held it.  Without the id the turn was
+	 * nobody's, and a hand-back written in it was dropped as the end of
+	 * a closed exchange.
 	 */
-	task = (self->tasks != NULL)
-		? clawt_task_manager_get_open_in_room(self->tasks,
-		                                      clawt_room_get_id(room),
-		                                      wait->agent_id)
-		: NULL;
+	if (self->tasks != NULL) {
+		task = owner_task_of(self, wait);
+
+		if (task == NULL)
+			task = clawt_task_manager_get_open_in_room(
+				self->tasks, clawt_room_get_id(room), wait->agent_id);
+	}
 
 	body = (task != NULL)
 		? clawt_wait_compose_task_notice(wait, clawt_task_get_id(task),
@@ -1266,6 +1299,11 @@ clawt_daemon_wait_setup(
 	if (self->mcp_tools != NULL)
 		clawt_mcp_tools_set_waits(self->mcp_tools, self->waits);
 
+	if (self->tasks != NULL)
+		clawt_task_manager_set_pending_waits_func(
+			self->tasks, count_pending_waits, g_object_ref(self->waits),
+			g_object_unref);
+
 	clawt_wait_manager_start(self->waits, self->main_context);
 
 	/*
@@ -1302,6 +1340,10 @@ clawt_daemon_wait_teardown(
 	 */
 	if (self->mcp_tools != NULL)
 		clawt_mcp_tools_set_waits(self->mcp_tools, NULL);
+
+	if (self->tasks != NULL)
+		clawt_task_manager_set_pending_waits_func(self->tasks, NULL, NULL,
+		                                          NULL);
 
 	clawt_wait_manager_stop(self->waits);
 	clawt_wait_manager_set_probe_func(self->waits, NULL, NULL, NULL);
