@@ -1794,6 +1794,33 @@ test_fleet_connection_is_fenced(void)
     pair_down(&p);
 }
 
+static void
+test_delegation_names_its_task(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *proxy_id = NULL;
+    gboolean is_error = TRUE;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[0]);
+    wait_for_refs(&p, p.ca, "b-chief@bravo-lab");
+
+    said = call_tool(p.a, "a-chief", "clawtilla_delegate",
+                     "{\"agent_id\":\"b-chief@bravo-lab\","
+                     "\"task\":\"Read the rules first.\\nSum the lab notes.\","
+                     "\"title\":\"Sum the lab notes\"}",
+                     &is_error);
+    g_assert_false(is_error);
+    proxy_id = task_id_in(said);
+    g_assert_cmpstr(clawt_task_get_title(clawt_task_manager_get(
+                        clawt_daemon_get_tasks(p.a), proxy_id)),
+                    ==, "Sum the lab notes");
+    pair_down(&p);
+}
+
 /* Grants are set through the field table and explained by source. */
 static void
 test_grant_override_and_explain(void)
@@ -1900,6 +1927,7 @@ main(int argc, char *argv[])
     }
     g_test_add_func("/fed-link/fleet-connection-is-fenced", test_fleet_connection_is_fenced);
     g_test_add_func("/fed-link/grant-override-and-explain", test_grant_override_and_explain);
+    g_test_add_func("/fed-link/delegation-names-its-task", test_delegation_names_its_task);
     g_test_add_func("/fed-link/agent-tools", test_agent_tools);
     g_test_add_func("/fed-link/discover-and-migrate", test_discover_and_migrate);
     g_test_add_func("/fed-link/reach-admin-and-rules", test_reach_admin_and_rules);

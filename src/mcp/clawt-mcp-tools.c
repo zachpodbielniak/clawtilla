@@ -286,6 +286,8 @@ static const ClawtParamInfo delegate_params[] = {
                             "parent's budget and project are shared.", FALSE },
     { "task",     "string", "What they should do. Be specific: they cannot "
                             "see this conversation.", TRUE },
+    { "title",    "string", "One line that says what the work is. It is the "
+                            "task's name in every list.", FALSE },
     { "reason",   "string", "Why this agent. Recorded for the audit trail.",
       FALSE },
     { "model",    "string", "A model for the turn that receives this work, "
@@ -8873,6 +8875,7 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	const gchar *repo = argument_string(arguments, "repo");
 	const gchar *base_arg = argument_string(arguments, "base");
 	const gchar *reason = argument_string(arguments, "reason");
+	const gchar *title = argument_string(arguments, "title");
 	ClawtConfig *fleet = NULL;
 	g_autoptr(GPtrArray) attempts = NULL;
 	g_autoptr(GError) error = NULL;
@@ -9270,6 +9273,7 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		clawt_task_set_deadline_seconds(group, deadline);
 		clawt_task_set_room(group, turn_room);
 		clawt_task_set_reason(group, reason);
+		clawt_task_set_title(group, title);
 
 		/*
 		 * place() reads the repository off the task.  The group does
@@ -9319,6 +9323,7 @@ tool_delegate_best_of(ClawtMcpTools *self,
 
 		clawt_task_set_group_id(child, group_id);
 		clawt_task_set_candidate_index(child, (gint)i);
+		clawt_task_set_title(child, title);
 		clawt_task_set_model(child, attempt->model);
 		clawt_task_set_room(child, turn_room);
 		clawt_task_set_reviewer(child, NULL);
@@ -9521,6 +9526,7 @@ tool_delegate(ClawtMcpTools *self,
     const gchar *assignee = argument_string(arguments, "agent_id");
     const gchar *work = argument_string(arguments, "task");
     const gchar *reason = argument_string(arguments, "reason");
+    const gchar *title = argument_string(arguments, "title");
     const gchar *thread = argument_string(arguments, "thread");
     const gchar *mode = argument_string(arguments, "mode");
     g_autoptr(GError) error = NULL;
@@ -9593,9 +9599,8 @@ tool_delegate(ClawtMcpTools *self,
                                    "hand work to other fleets (agents.tools.federation "
                                    "is off).", assignee);
         }
-        return self->federation.delegate(agent_id, assignee, work,
-                                         argument_string(arguments, "reason"), turn_room,
-                                         is_error, self->federation_data);
+        return self->federation.delegate(agent_id, assignee, work, title, reason,
+                                         turn_room, is_error, self->federation_data);
     }
 
     if (clawt_agent_manager_get(self->agents, assignee) == NULL) {
@@ -9676,6 +9681,7 @@ tool_delegate(ClawtMcpTools *self,
     }
 
     clawt_task_set_reason(task, reason);
+    clawt_task_set_title(task, title);
     if (tags != NULL)
         clawt_task_set_tags(task, (const gchar *const *)tags);
 

@@ -3973,6 +3973,7 @@ gchar    *clawt_daemon_federation_delegate(ClawtDaemon  *self,
                                            const gchar  *from,
                                            const gchar  *ref,
                                            const gchar  *work,
+                                           const gchar  *title,
                                            const gchar  *reason,
                                            const gchar  *turn_room,
                                            GError      **error);

@@ -2042,6 +2042,43 @@ test_models_cycle(void)
 	daemon_teardown(&fixture);
 }
 
+static void
+test_best_of_names_its_tasks(void)
+{
+	static const gchar *const calls[] = {
+		"{\"task\":\"Read the rules first.\\nTune the parser.\","
+		"\"title\":\"Tune the parser\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"none\"}",
+		"{\"task\":\"Read the rules first.\\nTune the parser.\","
+		"\"title\":\"Tune the parser\",\"review\":\"none\","
+		"\"candidates\":[{\"agent_id\":\"beta\"},{\"agent_id\":\"gamma\"}]}",
+	};
+	guint c;
+
+	for (c = 0; c < G_N_ELEMENTS(calls); c++) {
+		Daemon fixture = { 0 };
+		g_autofree gchar *text = NULL;
+		g_autofree gchar *group_id = NULL;
+		gboolean is_error = TRUE;
+		gint i;
+
+		daemon_setup(&fixture);
+		text = delegate_best(&fixture, NULL, calls[c], &is_error);
+		g_assert_false(is_error);
+		group_id = group_id_from_reply(text);
+		g_assert_cmpstr(clawt_task_get_title(clawt_task_manager_get(
+		                    clawt_daemon_get_tasks(fixture.daemon), group_id)),
+		                ==, "Tune the parser");
+
+		for (i = 0; i < 2; i++)
+			g_assert_cmpstr(clawt_task_get_title(
+			                    child_at(&fixture, group_id, i)),
+			                ==, "Tune the parser");
+
+		daemon_teardown(&fixture);
+	}
+}
+
 /* n above orchestration.best_of_max is refused.  The default is 4. */
 static void
 test_n_cap(void)
@@ -3097,6 +3134,7 @@ main(int argc, char *argv[])
 	                test_l5_cancelled_message);
 	g_test_add_func("/best-of/d5/brief-and-tests", test_d5_brief_and_tests);
 	g_test_add_func("/best-of/models-cycle", test_models_cycle);
+	g_test_add_func("/best-of/names-its-tasks", test_best_of_names_its_tasks);
 	g_test_add_func("/best-of/n-cap", test_n_cap);
 	g_test_add_func("/best-of/assignee-cannot-settle",
 	                test_assignee_cannot_settle_group);

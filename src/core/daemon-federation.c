@@ -133,8 +133,8 @@ static void apply_task_answer(ClawtDaemon *self, const gchar *alias, const gchar
 static ClawtTask *start_remote_task(ClawtDaemon *self, ClawtFedPeer *peer, JsonObject *o,
                                     GError **error);
 static gchar *hook_delegate(const gchar *agent_id, const gchar *ref, const gchar *work,
-                            const gchar *reason, const gchar *turn_room, gboolean *is_error,
-                            gpointer user_data);
+                            const gchar *title, const gchar *reason, const gchar *turn_room,
+                            gboolean *is_error, gpointer user_data);
 static ClawtPolicyMode hook_cap(const gchar *agent_id, const gchar *room_id, const gchar *tool,
                                 ClawtActionClass action, gpointer user_data);
 
@@ -4312,6 +4312,7 @@ clawt_daemon_federation_delegate(
     const gchar  *from,
     const gchar  *ref,
     const gchar  *work,
+    const gchar  *title,
     const gchar  *reason,
     const gchar  *turn_room,
     GError      **error
@@ -4369,6 +4370,7 @@ clawt_daemon_federation_delegate(
     task = clawt_task_manager_create(self->tasks, from, ref, work, parent, error);
     if (task == NULL)
         return NULL;
+    clawt_task_set_title(task, title);
     if (reason != NULL && *reason != '\0')
         clawt_task_set_reason(task, reason);
     clawt_task_set_remote(task, alias, clawt_task_get_id(task));
@@ -5915,6 +5917,7 @@ hook_delegate(
     const gchar *agent_id,
     const gchar *ref,
     const gchar *work,
+    const gchar *title,
     const gchar *reason,
     const gchar *turn_room,
     gboolean    *is_error,
@@ -5922,8 +5925,8 @@ hook_delegate(
 ){
     ClawtDaemon *self = user_data;
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *task_id = clawt_daemon_federation_delegate(self, agent_id, ref, work, reason,
-                                                                  turn_room, &error);
+    g_autofree gchar *task_id = clawt_daemon_federation_delegate(self, agent_id, ref, work, title,
+                                                                  reason, turn_room, &error);
 
     if (task_id == NULL) {
         *is_error = TRUE;

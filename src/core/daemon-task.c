@@ -907,13 +907,11 @@ clawt_daemon_handle_task(
          */
         if (agent != NULL && strchr(agent, '@') != NULL) {
             g_autofree gchar *task_id = clawt_daemon_federation_delegate(
-                self, "user", agent, prompt, NULL, NULL, &error);
+                self, "user", agent, prompt, title, NULL, NULL, &error);
 
             if (task_id == NULL)
                 return clawt_ipc_error_new(request, error->code, error->message);
             task = clawt_task_manager_get(self->tasks, task_id);
-            if (title != NULL && *title != '\0')
-                clawt_task_set_title(task, title);
             if (tags != NULL)
                 clawt_task_set_tags(task, (const gchar *const *)tags);
             clawt_task_manager_save(self->tasks, task, NULL);

@@ -824,8 +824,8 @@ typedef struct {
     gchar *(*list)(const gchar *agent_id, gpointer user_data);
     gchar *(*peers)(const gchar *agent_id, gpointer user_data);
     gchar *(*delegate)(const gchar *agent_id, const gchar *ref, const gchar *work,
-                       const gchar *reason, const gchar *turn_room, gboolean *is_error,
-                       gpointer user_data);
+                       const gchar *title, const gchar *reason, const gchar *turn_room,
+                       gboolean *is_error, gpointer user_data);
     ClawtPolicyMode (*cap)(const gchar *agent_id, const gchar *room_id, const gchar *tool,
                            ClawtActionClass action, gpointer user_data);
     gchar *(*admin)(const gchar *agent_id, const gchar *tool, JsonObject *arguments,

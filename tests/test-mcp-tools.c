@@ -691,6 +691,47 @@ test_a_delegation_can_name_a_model(void)
     fixture_teardown(&fixture);
 }
 
+static void
+test_a_delegation_can_name_its_task(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) named = NULL;
+    g_autoptr(JsonNode) plain = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    gboolean is_error = TRUE;
+    guint i;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n");
+
+    named = call_tool(&fixture, "chief", "clawtilla_delegate",
+                      "{\"agent_id\":\"researcher\","
+                      "\"task\":\"Read the rules first.\\nCount the files.\","
+                      "\"title\":\"Count the files\"}");
+    response_text(named, &is_error);
+    g_assert_false(is_error);
+    plain = call_tool(&fixture, "chief", "clawtilla_delegate",
+                      "{\"agent_id\":\"researcher\","
+                      "\"task\":\"Read the rules first.\\nSort the files.\"}");
+    response_text(plain, &is_error);
+    g_assert_false(is_error);
+
+    tasks = clawt_task_manager_list(fixture.tasks, "researcher", TRUE);
+    g_assert_cmpuint(tasks->len, ==, 2);
+    for (i = 0; i < tasks->len; i++) {
+        ClawtTask *task = g_ptr_array_index(tasks, i);
+
+        if (strstr(clawt_task_get_prompt(task), "Count") != NULL)
+            g_assert_cmpstr(clawt_task_get_title(task), ==, "Count the files");
+        else
+            g_assert_cmpstr(clawt_task_get_title(task), ==,
+                            "Read the rules first.");
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * A model override is a name the assignee's provider runs.  The list is
  * the catalogue clawtilla_agent_options already prints.  A name that
@@ -5507,6 +5548,8 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/mcp-tools/delegate/names-its-task",
+                    test_a_delegation_can_name_its_task);
     g_test_add_func("/mcp-tools/delegate/names-a-model",
                     test_a_delegation_can_name_a_model);
     g_test_add_func("/mcp-tools/delegate/refuses-a-model-the-provider-does-not-run",
