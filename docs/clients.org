@@ -3369,7 +3369,7 @@ The GTK client keeps a row you expanded open across refreshes. The web client po
 :CUSTOM_ID: spend-tab
 :END:
 
-Under Work, right after Fleet (=CLAWT_PAGE_SPEND=, since 0.86.0): what the fleet spent, charted by tag, agent, agent and tag, model and origin over a period, with a trend over days.  The design, the data and the chart model every client draws (=clawt_usage_chart_model()=) are in [[file:spending.org::#spend-page][spending.org]].  Each client draws the same model; a client lays out what it is given and decides no colour, share, bar length or empty day of its own.
+Under Work, right after Fleet (=CLAWT_PAGE_SPEND=, since 0.86.0): what the fleet spent, charted by tag, agent, agent and tag, model and origin over a period, with a trend over days.  The design, the data and the chart model every client draws (=clawt_usage_chart_model()=) are in [[file:spending.org::#spend-page][spending.org]].  Each client draws the same model; a client lays out what it is given and decides no colour, share, bar length or empty day of its own.  The web client draws it in =web-spend.c= ([[file:web-client.org::*Spend][web-client.org]]) and the libregnum client in =lrg-spend.c= ([[file:lrg-client.org][lrg-client.org]]); the GTK page is below.
 
 **** In the GTK client
 

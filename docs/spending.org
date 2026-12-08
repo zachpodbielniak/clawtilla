@@ -290,7 +290,7 @@ unless you asked for everything.
 
 One page, the same in the GTK, libregnum (lrg), web and Android clients: *Work > Spend*, right after Fleet in the Work section (=CLAWT_PAGE_SPEND=, nick ~spend~, label "Spend", since 0.86.0).  It charts what the fleet spent -- by kind of work (tag), by agent, by agent and tag, by model and by origin -- over a period, with a trend over days.  Settings > Spending (the ledger table and the CSV export) stays as it is: this page is for looking, that one is for the books.
 
-In 0.86.0 the library half is in place -- the page in the enumeration, the two new groupings and the chart model below -- and the GTK client draws the page ([[file:clients.org::#spend-tab][clients.org]]); a client whose charts are not drawn yet shows a placeholder that points at Settings > Spending and Fleet.
+In 0.86.0 the library half is in place -- the page in the enumeration, the two new groupings and the chart model below -- and every client draws the page: GTK ([[file:clients.org::#spend-tab][clients.org]]), the web client ([[file:web-client.org::*Spend][web-client.org]]) and the libregnum client ([[file:lrg-client.org][lrg-client.org]]).
 
 *** Data
 

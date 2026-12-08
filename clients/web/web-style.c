@@ -394,6 +394,98 @@ clawt_web_stylesheet(void)
     ".fleet-usage-total{font-size:1.5rem;font-weight:700;margin:8px 0 2px}"
     ".fleet-usage-strip{font-size:1.4rem;letter-spacing:2px;line-height:1.2;margin-bottom:12px}"
     /*
+     * The Spend page.  Every colour of a mark comes from the library's
+     * chart model, inline; everything else -- the boxes, the grid, the
+     * text -- is a token here, so light, dark and the palettes all hold.
+     * Figures are tabular and right-aligned so a column of costs reads
+     * down; marks are thin and rounded at their data end only.
+     */
+    ".spend{display:flex;flex-direction:column;gap:18px}"
+    ".spend p{margin:0}"
+    ".spend-controls{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;"
+      "justify-content:space-between}"
+    ".spend-filter{display:flex;gap:12px;align-items:center;font-size:13px}"
+    ".spend-filter-label{font-weight:600}"
+    ".spend-filter-clear{color:var(--info-fg)}"
+    ".spend-cards{display:grid;gap:12px;"
+      "grid-template-columns:repeat(auto-fit,minmax(min(11rem,100%),1fr))}"
+    ".spend-card{background:var(--surface);border:1px solid var(--line);"
+      "border-radius:var(--radius);padding:14px 16px;display:flex;"
+      "flex-direction:column;gap:2px;min-width:0}"
+    ".spend-card-label{color:var(--muted);font-size:12px;letter-spacing:.04em;"
+      "text-transform:uppercase;font-weight:600}"
+    ".spend-card-value{font-size:1.6rem;font-weight:700;letter-spacing:-.02em;"
+      "font-variant-numeric:tabular-nums;color:var(--ink)}"
+    ".spend-card-detail{color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}"
+    ".spend-box{background:var(--surface);border:1px solid var(--line);"
+      "border-radius:var(--radius);padding:16px 18px;display:flex;"
+      "flex-direction:column;gap:10px;min-width:0}"
+    ".spend-box-title{font-weight:700;font-size:1.02rem}"
+    ".spend-box-note{color:var(--muted);font-size:12.5px}"
+    /* the trend: scrolls sideways only when a long period needs it */
+    ".spend-trend-scroll{overflow-x:auto}"
+    ".spend-trend-svg{display:block;width:100%;min-width:30rem;height:auto}"
+    ".spend-grid{stroke:var(--line);stroke-width:1;stroke-dasharray:2 3}"
+    ".spend-base{stroke:var(--line-strong);stroke-width:1}"
+    ".spend-tick,.spend-day-label{fill:var(--muted);font-size:11px;"
+      "font-family:var(--sans);font-variant-numeric:tabular-nums}"
+    ".spend-hit{fill:transparent}"
+    ".spend-day:hover .spend-hit{fill:var(--surface-2)}"
+    /* a 1px surface seam between stacked segments, and a dim for the
+     * series a highlight is not on */
+    ".spend-seg{stroke:var(--surface);stroke-width:1;transition:opacity 160ms}"
+    ".spend-seg.is-dim{opacity:.22}"
+    ".spend-dot{fill:var(--line-strong)}"
+    ".spend-dot-unpriced{fill:var(--surface);stroke:var(--muted);stroke-width:1}"
+    ".spend-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px}"
+    ".spend-legend-item{display:inline-flex;align-items:center;gap:6px;"
+      "color:var(--ink-2);text-decoration:none;padding:2px 6px;"
+      "border-radius:var(--radius-sm)}"
+    "a.spend-legend-item:hover{background:var(--surface-2)}"
+    ".spend-legend-item[aria-current]{background:var(--surface-2);font-weight:600}"
+    ".spend-chip{display:inline-block;width:10px;height:10px;border-radius:3px;"
+      "background:var(--muted);flex:none}"
+    /* a row: chip, label, cost, share; its bar on a line of its own */
+    ".spend-rows{display:flex;flex-direction:column;gap:2px}"
+    ".spend-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto 3.2rem;"
+      "grid-template-rows:auto auto;align-items:center;gap:4px 10px;"
+      "padding:8px 8px;border-radius:var(--radius-sm);color:var(--ink);"
+      "text-decoration:none}"
+    "a.spend-row:hover{background:var(--surface-2)}"
+    ".spend-row[aria-current]{background:var(--surface-2)}"
+    ".spend-row>.spend-chip{grid-column:1;grid-row:1}"
+    ".spend-row-main{grid-column:2;grid-row:1;display:flex;flex-direction:column;min-width:0}"
+    ".spend-row-label{font-weight:600;overflow:hidden;text-overflow:ellipsis;"
+      "white-space:nowrap;color:var(--ink);text-decoration:none}"
+    "a.spend-row-label:hover{text-decoration:underline}"
+    ".spend-row-sub{color:var(--muted);font-size:12px;overflow:hidden;"
+      "text-overflow:ellipsis;white-space:nowrap}"
+    ".spend-row-cost,.spend-row-share{grid-row:1;text-align:right;"
+      "font-variant-numeric:tabular-nums;white-space:nowrap}"
+    ".spend-row-cost{grid-column:3;font-weight:600}"
+    ".spend-row-share{grid-column:4;color:var(--muted);font-size:12.5px}"
+    ".spend-track{grid-column:2/-1;grid-row:2;height:8px;border-radius:4px;"
+      "background:var(--surface-2);overflow:hidden;display:block}"
+    ".spend-fill{display:block;height:100%;border-radius:0 4px 4px 0;"
+      "background:var(--muted);min-width:0}"
+    /* agents x tags: the agent's own length, split by its tags */
+    ".spend-stack{display:flex;height:100%;gap:1px;overflow:hidden;"
+      "border-radius:0 4px 4px 0;background:none}"
+    ".spend-stack-part{display:block;height:100%;flex:none}"
+    /* UpSet: the dots take the chip's column and the label's place moves over */
+    ".spend-set{grid-template-columns:auto minmax(0,1fr) auto 3.2rem}"
+    ".spend-set-dots{grid-column:1;grid-row:1/3;display:block}"
+    ".spend-set>.spend-row-label{grid-column:2;grid-row:1}"
+    ".spend-set-on{stroke:var(--surface);stroke-width:1}"
+    ".spend-set-off{fill:var(--line)}"
+    ".spend-set-line{stroke:var(--muted);stroke-width:2}"
+    /* the library's notes are a line per condition */
+    ".spend>.notice{white-space:pre-line}"
+    ".spend-foot{font-size:12.5px}"
+    ".spend-foot a{color:var(--info-fg)}"
+    "@media (max-width:640px){.spend-card-value{font-size:1.3rem}"
+      ".spend-box{padding:12px}.spend-controls{flex-direction:column;align-items:stretch}}"
+    /*
      * The Schedule page.  A grid of day cells with the upcoming runs
      * beside it; both stack on a narrow screen.  A card that has not
      * happened yet is dimmed rather than recoloured, because the badge

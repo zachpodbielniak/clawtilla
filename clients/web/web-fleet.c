@@ -1596,7 +1596,7 @@ clawt_web_view_body(ClawtWebApp *app, const gchar *agent_id, ClawtPage view)
     case CLAWT_PAGE_FLEET:
         return clawt_web_fleet_usage_body(app, agent_id);
     case CLAWT_PAGE_SPEND:
-        return clawt_web_spend_body(app, agent_id);
+        return clawt_web_spend_body(app, agent_id, NULL);
     case CLAWT_PAGE_GROK:
         return clawt_web_grok_body(app, agent_id);
     case CLAWT_PAGE_OFFICE:
@@ -1857,6 +1857,9 @@ on_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     } else if (view == CLAWT_PAGE_REHEARSALS) {
         /* The report to open, ?id=, is in the query, which only this has. */
         body = clawt_web_rehearsals_body(app, agent_id, request);
+    } else if (view == CLAWT_PAGE_SPEND) {
+        /* Period, view, agent and highlight are in the query. */
+        body = clawt_web_spend_body(app, agent_id, request);
     } else if (view == CLAWT_PAGE_TASKS) {
         /* List, Board or Timeline: ?v= is in the query, which only this has. */
         body = clawt_web_tasks_page(app, agent_id, request);
