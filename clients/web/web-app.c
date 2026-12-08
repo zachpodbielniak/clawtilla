@@ -807,6 +807,21 @@ clawt_web_app_stream_count(ClawtWebApp *self)
 }
 
 /*
+ * Whether @kind moves what the Spend page draws: a turn's cost, and
+ * anything usage.* or spending.* (docs/spending.org, "Live updates").
+ * usage.providers_changed never reaches this: it is ephemeral, so it
+ * goes out as `step` alone, and it is the allowances, not the spend.
+ */
+static gboolean
+event_moves_spend(const gchar *kind)
+{
+    return kind != NULL &&
+           (g_strcmp0(kind, "turn.cost") == 0 ||
+            g_str_has_prefix(kind, "usage.") ||
+            g_str_has_prefix(kind, "spending."));
+}
+
+/*
  * Tell every listening browser that something moved.
  *
  * The event carries a name and nothing else.  A browser told "the fleet
@@ -972,6 +987,17 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
          */
         if (kind != NULL && g_str_has_prefix(kind, "rehearsal."))
             htmx_sse_connection_send_event(connection, "rehearsal",
+                                           subject != NULL ? subject : "",
+                                           NULL);
+
+        /*
+         * The Spend page's panel listens for `spend`: undotted for the
+         * reason `step` is, and not the `fleet` umbrella, which every
+         * step of every turn fires -- the page would read the ledger
+         * twice per tool call.
+         */
+        if (event_moves_spend(kind))
+            htmx_sse_connection_send_event(connection, "spend",
                                            subject != NULL ? subject : "",
                                            NULL);
 

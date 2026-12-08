@@ -3369,7 +3369,7 @@ The GTK client keeps a row you expanded open across refreshes. The web client po
 :CUSTOM_ID: spend-tab
 :END:
 
-Under Work, right after Fleet (=CLAWT_PAGE_SPEND=, since 0.86.0): what the fleet spent, charted by tag, agent, agent and tag, model and origin over a period, with a trend over days.  The design, the data and the chart model every client draws (=clawt_usage_chart_model()=) are in [[file:spending.org::#spend-page][spending.org]].  In 0.86.0 each client's page (=gtk-spend.c=, =web-spend.c=, =lrg-spend.c=) is a placeholder that points at Settings > Spending and Fleet; the charts follow.
+Under Work, right after Fleet (=CLAWT_PAGE_SPEND=, since 0.86.0): what the fleet spent, charted by tag, agent, agent and tag, model and origin over a period, with a trend over days.  The design, the data and the chart model every client draws (=clawt_usage_chart_model()=) are in [[file:spending.org::#spend-page][spending.org]].  The web client draws it (=web-spend.c=; [[file:web-client.org::*Spend][web-client.org]]); the GTK and lrg pages (=gtk-spend.c=, =lrg-spend.c=) point at Settings > Spending and Fleet until theirs land.
 
 *** The Grok tab
 :PROPERTIES:

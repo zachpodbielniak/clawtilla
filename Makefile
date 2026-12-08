@@ -954,8 +954,17 @@ $(OUTDIR)/tests/test-web-routines-conditional: \
                                    $(WEB_SRCDIR)/clawt-web.h
 $(OUTDIR)/tests/test-web-routines-conditional: CFLAGS += -I$(CLI_SRCDIR)
 
-# test-web-fleet.c #includes the Fleet sidebar and what it is drawn with.
+# test-web-fleet.c #includes the Fleet sidebar and what it is drawn with
+# -- and the Spend page, whose body the view dispatch names.
 $(OUTDIR)/tests/test-web-fleet: $(WEB_SRCDIR)/web-fleet.c \
+                                $(WEB_SRCDIR)/web-spend.c \
+                                $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
+                                $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
+                                $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
+                                $(WEB_SRCDIR)/clawt-web.h
+
+# test-web-spend.c #includes the Spend page and what it is drawn with.
+$(OUTDIR)/tests/test-web-spend: $(WEB_SRCDIR)/web-spend.c \
                                 $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
                                 $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
                                 $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \

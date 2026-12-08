@@ -109,7 +109,7 @@ The same seven the GTK client's view switcher has, in the same order.
 | Flow     | what the agents are saying to each other; each room's card carries the anchor a cross-talk summary's "View in Flow" links to |
 | Activity | every running turn, to stop or steer ([[file:clients.org::#activity-tab][the Activity tab]]) |
 | Fleet    | cost per agent, the last fourteen days, idle agents to stop ([[file:clients.org::#fleet-tab][the Fleet tab]]) |
-| Spend    | what the fleet spent, charted ([[file:clients.org::#spend-tab][the Spend tab]]); a placeholder in 0.86.0, =web-spend.c= |
+| Spend    | what the fleet spent, charted by tag, agent, agent and tag, model and origin ([[file:clients.org::#spend-tab][the Spend tab]]; below), =web-spend.c= |
 
 And the settings pages: fleet, VM images, teams, projects, history, export & import, shared folders,
 spending, orchestration, integrations, connectors, appearance, connections
@@ -118,6 +118,49 @@ and devices.
 *** Spending
 
 =/settings/spending?period=N&by=NICK= draws two rows of tabs -- the periods from =clawt_usage_period_count()= and the groupings from =clawt_usage_group_count()=, both by index into the library's tables, so there is no list of slugs here to drift -- then ~usage.ledger~'s groups as a table with Turns, Unpriced, In, Out and Cost columns and a Fleet footer.  An unpriced turn in the period adds a notice under the table saying how many and that they are not in the cost.  *Export CSV* is a plain =<a download>= to =/settings/spending/export= with the same query; that route asks the daemon again and answers =text/csv= with a =Content-Disposition= attachment, because the browser is not necessarily on the machine running =clawtilla-web=.  The document is =clawt_usage_ledger_csv()='s, the same bytes the CLI and the other clients write.
+
+*** Spend
+
+=/a/<agent>/spend= (=clients/web/web-spend.c=) draws [[file:spending.org::#spend-page][the Spend page]] on the server, from =clawt_usage_chart_model()=: every figure, share, bar length in thousandths, colour, day and fold into "Other" is the library's, and this file only lays it out.  The agent in the path is only whose sidebar and tabs stay on screen; the figures are the fleet's.  =/spend= on its own redirects to the first agent's page with its query.
+
+**** The state is the URL
+
+| Parameter | What                                                                                                   |
+|-----------+--------------------------------------------------------------------------------------------------------|
+| ~period~  | a nick from =clawt_usage_chart_period_nth()= (~today~, ~7d~, ~30d~, ~90d~, ~all~); anything else is 30 days |
+| ~view~    | a nick from =clawt_usage_chart_view_nth()= (~tags~, ~agents~, ~agent-tags~, ~models~, ~origins~); anything else is Tags |
+| ~agent~   | narrow both reads to one agent (~usage.ledger~'s ~agent~); a chip above the cards says so and offers *Show every agent* |
+| ~tag~     | the series highlighted in the trend: its segments stay, every other one is drawn at a fifth of its opacity |
+
+Every control -- the View and Period tabs, a breakdown row, a legend chip, an agent's name -- is an ordinary =<a href>= to that address, so the page works with JavaScript off.  htmx's =hx-get= on the same link fetches =/f/spend= (the same query plus ~page=~, because the fragment has no path to say whose page it is on), swaps =#spend-panel= whole and pushes the page's address, so Back and a bookmark work.  Changing the view drops ~tag~: a highlight is a series of one view's trend.
+
+**** The two reads
+
+Each render asks ~usage.ledger~ twice with the same ~since~ (=clawt_usage_chart_period_since()=) and ~agent~: once with the view's breakdown ~by~ (=clawt_usage_chart_view_by()=) and once with its trend ~by~ (=clawt_usage_chart_view_trend_by()=).  A daemon older than 0.86.0 answers ~day,tag~ and ~day,agent~ with =INVALID_ARGUMENT=; the trend is then asked again with ~day~ and drawn as one series, and nothing else says so.  A trend read that fails any other way is left out and the rest of the page is drawn; a breakdown that fails draws the daemon's sentence verbatim under the controls.  Agent colours come from ~agent.list~'s ~color~, the faces every other page paints, passed to the model as its =agent_colors=.
+
+**** What it draws
+
+- *Cards* (=cards=): label, value in tabular figures, detail -- Total spend, Turns, Unpriced, Media when there were calls, Untagged on Tags.
+- *Per day* (=trend=): an inline SVG, =viewBox= 720 by 232, scaled to the box's width and scrolling sideways only when a long period would squeeze it under 30rem.  Cost ticks every 1, 2, 2.5 or 5 times a power of ten (at most four steps, formatted by =clawt_usage_format_cost()=) with dashed gridlines and a firm baseline.  Each day is a =<g>= with a transparent hit area the plot's height and a =<title>= with the day, its cost, its turns and each series' cost and share; its segments are stacked in series order from the baseline, cumulatively so they meet exactly, a 1px surface-coloured seam between them, and the top one a path with rounded top corners.  Each segment's own =<title>= names its series first and then the day.  A day with no turns is a dot on the baseline; a day whose turns were all unpriced is a hollow dot.  A day label every few days, the newest always labelled.
+- *Legend*: a chip per series when there is more than one.  On Tags a chip toggles ~tag~; on Agents it narrows to that agent on Agents × tags.  Other and Total are never links.
+- *Breakdown* (=rows=): chip, label and subtitle, cost and share right-aligned, and a bar underneath whose width is =bar= / 10 percent of the track, in the row's colour.  On Agents a row narrows to Agents × tags for that agent; on Tags it toggles the highlight; Models and Origins are plain.
+- *Tag sets* (=sets=, Tags only): the UpSet matrix -- an SVG of dots per row, a column per tag in the breakdown's order, filled in the tag's colour where the set holds it, joined by a line -- then the set's label, cost, share, and a bar striped in its tags' colours in equal hard-edged parts.
+- *Agents by tag* (=agents=, Agents × tags): the model's =legend=, then per agent a bar as long as its =bar=, split into its tags' =width= thousandths, each part titled with the tag's cost and share of the agent's.  The agent's name narrows the page to it.
+- The model's =note=, as a notice, one line per condition; and a link to Settings > Spending for the ledger and its CSV.
+
+**** Escaping
+
+Agent ids, tags, models and origins are other people's text.  They reach the page only through =htmx_node_set_text_content()= and =htmx_element_set_attribute()= (SVG elements are =htmx_node_new()= with a tag name, never a string), and in a URL they are percent-encoded.  A colour goes into a =style= or =fill= only after =spend_color()= has checked it is =#= and three to eight hex digits: the model passes an agent's colour through "as given".
+
+**** Live
+
+The panel carries =hx-trigger="sse:spend delay:1500ms"=.  =web-app.c= sends the undotted ~spend~ event for ~turn.cost~ and any ~usage.*~ or ~spending.*~ kind (=event_moves_spend()=) -- not the ~fleet~ umbrella, which fires for every step of every turn -- and htmx's =delay:= is a debounce, so a burst of costs is one re-read after it.  Nothing polls.
+
+**** Styling
+
+=.spend-*= rules in =web-style.c=, every colour that is not a mark a token (=--surface=, =--line=, =--muted=, ...), so the light and dark themes and the palettes hold.  The marks' colours are inline, from the model.
+
+=tests/test-web-spend.c= renders the panel from the fixtures under =tests/fixtures/usage-chart/= (the replies the library's own test and the Android port read) and checks the cards, row colours and lengths, the UpSet stripes, the trend's paths, hovers and empty-day dots, the links, the highlight, the agent narrowing, the escaping of hostile keys and colours, the error sentence, and which events re-read it.
 
 *** Connectors
 

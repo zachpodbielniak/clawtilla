@@ -264,7 +264,28 @@ void clawt_web_register_board(HtmxRouter *router, ClawtWebApp *app);
 HtmxElement *clawt_web_flow_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_activity_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_fleet_usage_body(ClawtWebApp *app, const gchar *agent_id);
-HtmxElement *clawt_web_spend_body(ClawtWebApp *app, const gchar *agent_id);
+/**
+ * clawt_web_spend_body:
+ * @app: a #ClawtWebApp
+ * @agent_id: (nullable): the agent whose page the Spend tab is drawn on;
+ *   the figures are the fleet's
+ * @request: (nullable): the request, for ?period, ?view, ?agent (narrow
+ *   to one agent) and ?tag (the series highlighted in the trend); %NULL
+ *   draws the defaults
+ *
+ * The Spend page (docs/spending.org, "The Spend page"): headline cards,
+ * a stacked trend per day as inline SVG, and the view's breakdown, all
+ * laid out from clawt_usage_chart_model().  Every control is a link, so
+ * it works with JavaScript off; the panel refreshes itself on the
+ * `spend` stream event.
+ *
+ * Returns: (transfer full): the view
+ */
+HtmxElement *clawt_web_spend_body(ClawtWebApp *app, const gchar *agent_id,
+                                  HtmxRequest *request);
+
+/** clawt_web_register_spend: registers /f/spend (the panel) and /spend. */
+void clawt_web_register_spend(HtmxRouter *router, ClawtWebApp *app);
 HtmxElement *clawt_web_grok_body(ClawtWebApp *app, const gchar *agent_id);
 HtmxElement *clawt_web_office_body(ClawtWebApp *app, const gchar *agent_id);
 /* the drawn office (web-office-view.c): a canvas with OFFICE=1, else a note */
