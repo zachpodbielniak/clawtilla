@@ -121,6 +121,7 @@ typedef enum {
     CLAWT_REFRESH_OFFICE,
     CLAWT_REFRESH_SCHEDULE,
     CLAWT_REFRESH_REHEARSALS,
+    CLAWT_REFRESH_SPEND,
     CLAWT_N_REFRESH
 } ClawtRefreshKind;
 
@@ -1640,10 +1641,21 @@ clawt_gtk_build_fleet_page(ClawtWindow *self);
 void
 clawt_gtk_refresh_fleet(ClawtWindow *self);
 
-/* ── Defined in gtk-spend.c: the Spend page (a placeholder for now) ── */
+/* ── Defined in gtk-spend.c: the Spend page's charts ───────────────── */
 
 GtkWidget *
 clawt_gtk_build_spend_page(ClawtWindow *self);
+
+/* Two usage.ledger reads and agent.list, drawn through the chart model. */
+void
+clawt_gtk_refresh_spend(ClawtWindow *self);
+
+/*
+ * turn.cost, usage.* and spending.* while the page is shown: one re-read
+ * once the burst settles.  Every other event is ignored.
+ */
+void
+clawt_gtk_spend_on_event(ClawtWindow *self, ClawtEvent *event);
 
 /* ── Defined in gtk-schedule.c: Day / Week / Month / Upcoming ───── */
 
