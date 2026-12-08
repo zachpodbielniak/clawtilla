@@ -121,6 +121,12 @@ ack arriving after its lease expired refers to work that has already
 been handed to somebody else, and honouring it would mark that second
 delivery done before it had happened.
 
+A pending or leased message whose task has ended, and whose recipient is
+that task's assignee, is marked ~dead~ when the mailbox is drained.  Its
+~last_error~ says the task has ended, and the message is not handed to
+the agent.  A message already acknowledged for a running turn stays as
+it is.
+
 *** Several results, one lease each
 
 A drain that finds several results waiting in one room --- answers from

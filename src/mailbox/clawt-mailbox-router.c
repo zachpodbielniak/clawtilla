@@ -3180,6 +3180,66 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	return TRUE;
 }
 
+/*
+ * A queued message starts a turn only in this drain.  Every way a task
+ * ends leaves that message queued, so the one check is here.  A message
+ * a running turn already took is acknowledged when it reaches the socket,
+ * so it is not pending or leased and this leaves that turn alone.
+ */
+static void
+drop_settled_assignee_items(ClawtMailboxRouter *self,
+                            const gchar *agent_id,
+                            ClawtMailbox *mailbox)
+{
+	static const ClawtMailboxState states[] = {
+		CLAWT_MAILBOX_PENDING,
+		CLAWT_MAILBOX_LEASED
+	};
+	guint s;
+
+	if (self->tasks == NULL)
+		return;
+
+	for (s = 0; s < G_N_ELEMENTS(states); s++) {
+		ClawtMailboxFilter filter;
+		g_autoptr(GPtrArray) items = NULL;
+		guint i;
+
+		filter.state = states[s];
+		filter.limit = 0;
+		filter.include_future = TRUE;
+		items = clawt_mailbox_list(mailbox, &filter);
+
+		if (items == NULL)
+			continue;
+
+		for (i = 0; i < items->len; i++) {
+			ClawtMailboxItem *item = g_ptr_array_index(items, i);
+			const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+			const gchar *item_id = clawt_mailbox_item_get_id(item);
+			ClawtTask *task;
+			g_autoptr(GError) error = NULL;
+
+			if (task_id == NULL)
+				continue;
+
+			task = clawt_task_manager_get(self->tasks, task_id);
+
+			if (task == NULL || !clawt_task_is_finished(task) ||
+			    g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
+				continue;
+
+			if (!clawt_mailbox_drop(mailbox, item_id,
+			                        "the task has ended", &error))
+				g_warning("mailbox %s: message %s stayed queued "
+				          "after its task ended: %s",
+				          agent_id, item_id,
+				          error != NULL ? error->message
+				                        : "drop failed");
+		}
+	}
+}
+
 guint
 clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 {
@@ -3251,6 +3311,8 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
                                      g_get_real_time() / G_USEC_PER_SEC))
             return 0;
     }
+
+    drop_settled_assignee_items(self, agent_id, mailbox);
 
     for (;;) {
         g_autoptr(ClawtMailboxItem) item = NULL;

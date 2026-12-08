@@ -1095,6 +1095,51 @@ clawt_mailbox_nack(ClawtMailbox  *self,
 }
 
 gboolean
+clawt_mailbox_drop(ClawtMailbox  *self,
+                   const gchar   *id,
+                   const gchar   *reason,
+                   GError       **error)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE items SET state = ?, last_error = ?,"
+            " lease_expires_at = 0 WHERE id = ? AND state IN (?, ?)",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "dropping a message");
+        return FALSE;
+    }
+
+    sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_DEAD);
+    sqlite3_bind_text(stmt, 2, reason, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, CLAWT_MAILBOX_PENDING);
+    sqlite3_bind_int(stmt, 5, CLAWT_MAILBOX_LEASED);
+
+    if (!step_write(self, stmt, "dropping a message", error))
+        return FALSE;
+
+    if (sqlite3_changes(self->db) == 0) {
+        if (item_is_in_state(self, id, CLAWT_MAILBOX_DEAD))
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s is not waiting, so it cannot be dropped", id);
+        return FALSE;
+    }
+
+    g_info("mailbox %s: message %s was not delivered: %s",
+           self->agent_id, id,
+           reason != NULL ? reason : "no reason given");
+    g_signal_emit(self, signals[SIGNAL_ITEM_DEAD_LETTERED], 0, id);
+    emit_depth_changed(self);
+    return TRUE;
+}
+
+gboolean
 clawt_mailbox_requeue(ClawtMailbox *self, const gchar *id, GError **error)
 {
     sqlite3_stmt *stmt = NULL;

@@ -169,6 +169,23 @@ gboolean clawt_mailbox_nack(ClawtMailbox  *self,
                             GError       **error);
 
 /**
+ * clawt_mailbox_drop:
+ * @self: a #ClawtMailbox
+ * @id: the item's id
+ * @reason: (nullable): why it will not be delivered, kept on the item
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Marks a pending or leased item dead so it is not delivered.  An item
+ * that is already dead is left as it is.  Attempts are not counted.
+ *
+ * Returns: %TRUE if the item is dead
+ */
+gboolean clawt_mailbox_drop(ClawtMailbox  *self,
+                            const gchar   *id,
+                            const gchar   *reason,
+                            GError       **error);
+
+/**
  * clawt_mailbox_requeue:
  * @self: a #ClawtMailbox
  * @id: a dead-lettered item's id
