@@ -85,6 +85,10 @@ struct _ClawtTaskManager {
      * persists.
      */
     GHashTable *children; /* parent_id -> GPtrArray of child ids (owned) */
+
+    ClawtTaskPendingWaitsFunc pending_waits;
+    gpointer                  pending_waits_data;
+    GDestroyNotify            pending_waits_destroy;
 };
 
 /*
@@ -141,6 +145,22 @@ clawt_task_manager_set_amend_minutes(ClawtTaskManager *self, guint minutes)
     g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
 
     self->amend_minutes = minutes;
+}
+
+void
+clawt_task_manager_set_pending_waits_func(ClawtTaskManager          *self,
+                                          ClawtTaskPendingWaitsFunc  func,
+                                          gpointer                   user_data,
+                                          GDestroyNotify             destroy)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    if (self->pending_waits_destroy != NULL)
+        self->pending_waits_destroy(self->pending_waits_data);
+
+    self->pending_waits = func;
+    self->pending_waits_data = user_data;
+    self->pending_waits_destroy = destroy;
 }
 
 guint
@@ -1478,11 +1498,12 @@ clawt_task_manager_note_turn_work(ClawtTaskManager *self,
  * writing something, so the last thing it wrote is all there is to go
  * on.  It is right for the ordinary case -- work, answer, done -- and
  * wrong for every assignee that batches, which is the behaviour the rest
- * of the guidance asks for.  So the two ways it can be wrong are checked
+ * of the guidance asks for.  So the ways it can be wrong are checked
  * here, once, rather than at whichever call site last noticed:
  *
  *   - the assignee said so, through clawtilla_task_progress;
- *   - the task has work outstanding that it handed on itself.
+ *   - the task has work outstanding that it handed on itself;
+ *   - the assignee set a wait for it that is still pending.
  *
  * The second could not fire at all until clawtilla_delegate started
  * recording a parent: every agent-delegated task was a root, so a fan-out
@@ -1501,6 +1522,7 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
 {
     ClawtTask *task;
     guint unfinished;
+    guint waits;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
     g_return_val_if_fail(who != NULL, FALSE);
@@ -1578,6 +1600,21 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
          * open by its own fan-out has no deliberate note, so the end of
          * the turn is the freshest thing anybody knows about it.
          */
+        clawt_task_set_progress_note(task, result);
+        emit_changed(self, task, NULL);
+
+        return FALSE;
+    }
+
+    waits = (self->pending_waits != NULL)
+            ? self->pending_waits(task_id, self->pending_waits_data) : 0;
+
+    if (waits > 0) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup_printf(
+                "%u wait%s its assignee set for it %s still pending", waits,
+                waits == 1 ? "" : "s", waits == 1 ? "is" : "are");
+
         clawt_task_set_progress_note(task, result);
         emit_changed(self, task, NULL);
 
@@ -3074,6 +3111,7 @@ clawt_task_manager_finalize(GObject *object)
     g_clear_pointer(&self->notes, g_hash_table_unref);
     g_clear_pointer(&self->tasks, g_hash_table_unref);
     g_clear_object(&self->store);
+    clawt_task_manager_set_pending_waits_func(self, NULL, NULL, NULL);
 
     G_OBJECT_CLASS(clawt_task_manager_parent_class)->finalize(object);
 }

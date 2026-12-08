@@ -339,6 +339,10 @@ gboolean clawt_task_manager_note_turn_work(ClawtTaskManager *self,
  * worse answer.  The child veto could not fire at all until
  * clawtilla_delegate began recording a parent.
  *
+ * A third vetoes it and records @result like the second: a wait the
+ * assignee set from a turn on the task is still pending
+ * (clawt_task_manager_set_pending_waits_func()).
+ *
  * Returns: %TRUE if the task was completed
  */
 gboolean clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
@@ -653,6 +657,38 @@ guint clawt_task_manager_orphan_agent_tasks(ClawtTaskManager *self,
  */
 void clawt_task_manager_set_max_depth(ClawtTaskManager *self,
                                       guint             max_depth);
+
+/**
+ * ClawtTaskPendingWaitsFunc:
+ * @task_id: an open task
+ * @user_data: the data given to clawt_task_manager_set_pending_waits_func()
+ *
+ * Returns: how many waits set for @task_id by its assignee are pending
+ *
+ * Since: 0.83.11
+ */
+typedef guint (*ClawtTaskPendingWaitsFunc)(const gchar *task_id,
+                                           gpointer     user_data);
+
+/**
+ * clawt_task_manager_set_pending_waits_func:
+ * @self: a #ClawtTaskManager
+ * @func: (nullable) (scope notified) (closure user_data): counts a
+ *   task's pending waits, or %NULL for none
+ * @user_data: passed to @func
+ * @destroy: (nullable): frees @user_data when @func is replaced or the
+ *   manager is finalized
+ *
+ * Sets how clawt_task_manager_complete_on_turn_end() counts the waits
+ * the assignee has pending for a task.  A manager without a function
+ * counts none.
+ *
+ * Since: 0.83.11
+ */
+void clawt_task_manager_set_pending_waits_func(ClawtTaskManager          *self,
+                                               ClawtTaskPendingWaitsFunc  func,
+                                               gpointer                   user_data,
+                                               GDestroyNotify             destroy);
 
 /**
  * clawt_task_manager_set_amend_minutes:
