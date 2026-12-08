@@ -8774,15 +8774,6 @@ best_of_reviewer_from_agents(ClawtMcpTools *self,
 	return NULL;
 }
 
-/*
- * A model override has to be a name the assignee's provider runs.
- *
- * The list is the catalogue clawtilla_agent_options already prints, not
- * a guess from the name.  A provider with no models in that catalogue
- * is accepted: there is no list to refuse against.  NULL means the name
- * may be used.  A refusal names the assignee, the provider, the name,
- * and the names that provider runs, and no task has been made yet.
- */
 static gchar *
 delegate_model_refusal(ClawtMcpTools *self,
                        const gchar   *assignee,

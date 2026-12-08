@@ -732,11 +732,6 @@ test_a_delegation_can_name_its_task(void)
     fixture_teardown(&fixture);
 }
 
-/*
- * A model override is a name the assignee's provider runs.  The list is
- * the catalogue clawtilla_agent_options already prints.  A name that
- * provider does not run is refused before any task exists.
- */
 static guint
 live_task_count(Fixture *fixture)
 {
