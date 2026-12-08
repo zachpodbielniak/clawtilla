@@ -313,6 +313,58 @@ test_message_without_task_is_delivered(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A system notice for a finished task still starts a turn.  The
+ * delegator of a best-of group is also its assignee, and the notice
+ * is the result.
+ */
+static void
+test_system_notice_for_ended_task_is_delivered(void)
+{
+	Fixture fixture = { 0 };
+	ClawtAgent *worker;
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) waiting = NULL;
+	g_autoptr(ClawtMailboxItem) item = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *item_id = NULL;
+	g_autofree gchar *handed = NULL;
+	const gchar *body = "the task ended and this is the notice";
+
+	fixture_setup(&fixture);
+	task_id = start_task(&fixture, "do the queued job");
+	g_assert_null(clawt_agent_get_link(
+		clawt_agent_manager_get(fixture.agents, "worker")));
+
+	message = clawt_message_new("worker", CLAWT_SYSTEM_SENDER, body);
+	clawt_message_set_task_id(message, task_id);
+	clawt_message_set_invites_reply(message, FALSE);
+	g_assert_cmpint(clawt_mailbox_router_send(fixture.router, message,
+	                                          &error), ==, 1);
+	g_assert_no_error(error);
+	waiting = clawt_mailbox_list(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.agents, "worker")), NULL);
+	g_assert_cmpuint(waiting->len, ==, 1);
+	item_id = g_strdup(clawt_mailbox_item_get_id(
+		g_ptr_array_index(waiting, 0)));
+
+	end_task(&fixture, task_id, CLAWT_TASK_CANCELLED);
+
+	g_assert_cmpuint(start_agent(&fixture), ==, 1);
+	worker = clawt_agent_manager_get(fixture.agents, "worker");
+	g_assert_true(clawt_agent_get_busy(worker));
+	handed = read_all(&fixture, "worker");
+	g_assert_nonnull(strstr(handed, body));
+
+	item = clawt_mailbox_get(clawt_agent_get_mailbox(worker), item_id);
+	g_assert_nonnull(item);
+	g_assert_cmpint(clawt_mailbox_item_get_state(item), ==,
+	                CLAWT_MAILBOX_ACKED);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -328,6 +380,8 @@ main(int argc, char **argv)
 	                test_open_task_is_delivered);
 	g_test_add_func("/settled-task-mail/no-task-is-delivered",
 	                test_message_without_task_is_delivered);
+	g_test_add_func("/settled-task-mail/system-notice-is-delivered",
+	                test_system_notice_for_ended_task_is_delivered);
 
 	return g_test_run();
 }

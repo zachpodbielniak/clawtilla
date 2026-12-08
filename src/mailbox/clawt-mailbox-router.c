@@ -3185,6 +3185,9 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
  * ends leaves that message queued, so the one check is here.  A message
  * a running turn already took is acknowledged when it reaches the socket,
  * so it is not pending or leased and this leaves that turn alone.
+ *
+ * A notice from the system still goes out.  The delegator of a best-of
+ * group is also its assignee, and that notice is the result.
  */
 static void
 drop_settled_assignee_items(ClawtMailboxRouter *self,
@@ -3221,6 +3224,10 @@ drop_settled_assignee_items(ClawtMailboxRouter *self,
 			g_autoptr(GError) error = NULL;
 
 			if (task_id == NULL)
+				continue;
+
+			if (g_strcmp0(clawt_mailbox_item_get_from(item),
+			              CLAWT_SYSTEM_SENDER) == 0)
 				continue;
 
 			task = clawt_task_manager_get(self->tasks, task_id);
