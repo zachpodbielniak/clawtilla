@@ -2856,6 +2856,8 @@ clawt_daemon_usage_origin(
 	origin->sender = g_strdup(sender);
 	origin->task_id = g_strdup(task_id);
 	origin->model = g_strdup(model);
+	if (agent != NULL && room != NULL)
+		origin->turn = g_strdup(clawt_agent_get_turn_id_in(agent, room));
 	if (config != NULL)
 		origin->provider = g_strdup(
 			clawt_agent_config_get_string(config, "model.provider"));
@@ -10012,6 +10014,13 @@ clawt_daemon_stop(ClawtDaemon *self)
 
     if (self->link_server != NULL)
         clawt_link_server_stop(self->link_server);
+
+    /*
+     * The usage ledger's queued tags, once no link is left to queue
+     * more: they are writes in the state directory too, and a tag still
+     * queued when the process exits is never written.
+     */
+    clawt_usage_ledger_flush();
 
     if (self->bus != NULL)
         clawt_event_bus_emit(self->bus, "daemon.stopped", NULL);

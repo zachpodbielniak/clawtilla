@@ -1085,11 +1085,14 @@ guint clawt_task_store_prune_finish(ClawtTaskStore  *self,
 /**
  * clawt_task_store_outbox_due_async: (skip)
  * @self: a #ClawtTaskStore
+ * @limit: at most this many
  *
- * The async form of the blocking call of the same name.
+ * The async form of the blocking call of the same name, due by the clock
+ * when the read runs on the store's thread.  A task saved before this
+ * call is stamped due when its save runs, before the read, so a row it
+ * made due now is in the answer.
  */
 void clawt_task_store_outbox_due_async(ClawtTaskStore      *self,
-                                       gint64               now,
                                        guint                limit,
                                        GCancellable        *cancellable,
                                        GAsyncReadyCallback  callback,

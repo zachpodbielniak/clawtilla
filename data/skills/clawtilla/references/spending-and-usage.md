@@ -1,6 +1,6 @@
 # Spending, budgets and provider plan limits
 
-Source docs: docs/spending.org, docs/provider-usage.org, docs/tasks.org (project budgets), src/core/clawt-daemon.c (`charge_turn_to_task()`). Key defaults: [config-keys.md](config-keys.md). Two different questions: *what did it cost* (spend, below) and *how long can it keep going* (plan allowances, further down). On a subscription CLI the second is what stops the fleet.
+Source docs: docs/spending.org, docs/spend-trace.org (the phrase rules used when a turn has no stored tag and no `cost.tag_rules` match), docs/provider-usage.org, docs/tasks.org (project budgets), src/core/clawt-daemon.c (`charge_turn_to_task()`). Key defaults: [config-keys.md](config-keys.md). Two different questions: *what did it cost* (spend, below) and *how long can it keep going* (plan allowances, further down). On a subscription CLI the second is what stops the fleet.
 
 ## Where the cost figure comes from
 
@@ -19,7 +19,9 @@ clawtilla cost --today               # since local midnight
 clawtilla cost --days 7
 clawtilla cost --agent chief         # one agent, fleet line still printed for scale
 clawtilla cost --by-day              # + fleet cost for each of the last 14 days (or --days N)
-clawtilla cost --by agent|model|origin|day [--csv] [--today | --days N] [--agent ID]
+clawtilla cost --by agent|model|origin|day|tag|agent,tag [--csv] [--today | --days N] [--agent ID]
+clawtilla cost --by tag --chart          # bars, UpSet, then each bot
+clawtilla cost --by agent,tag            # one row per bot, then its tags (the chart calls an agent a bot)
 clawtilla cost --by day --csv > spending.csv
 ```
 

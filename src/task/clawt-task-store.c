@@ -3201,6 +3201,20 @@ run_outbox_due(ClawtTaskStore *self, gpointer args, GError **error)
     return db_outbox_due(self, a->now, a->limit, error);
 }
 
+/*
+ * Due by the clock when the read runs, not when it was asked for: a
+ * save queued before the read is stamped due as it runs, which can be a
+ * second later than the asking.
+ */
+static gpointer
+run_outbox_due_now(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    DueArgs *a = args;
+
+    return db_outbox_due(self, g_get_real_time() / G_USEC_PER_SEC, a->limit,
+                         error);
+}
+
 GPtrArray *
 clawt_task_store_outbox_due(ClawtTaskStore  *self,
                             gint64           now,
@@ -3219,7 +3233,6 @@ clawt_task_store_outbox_due(ClawtTaskStore  *self,
 
 void
 clawt_task_store_outbox_due_async(ClawtTaskStore      *self,
-                                  gint64               now,
                                   guint                limit,
                                   GCancellable        *cancellable,
                                   GAsyncReadyCallback  callback,
@@ -3230,9 +3243,8 @@ clawt_task_store_outbox_due_async(ClawtTaskStore      *self,
     g_return_if_fail(CLAWT_IS_TASK_STORE(self));
 
     a = g_new0(DueArgs, 1);
-    a->now = now;
     a->limit = limit;
-    store_async(self, clawt_task_store_outbox_due_async, run_outbox_due, a,
+    store_async(self, clawt_task_store_outbox_due_async, run_outbox_due_now, a,
                 g_free, (GDestroyNotify)g_ptr_array_unref, cancellable,
                 callback, user_data);
 }

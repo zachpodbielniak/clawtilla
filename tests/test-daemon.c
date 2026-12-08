@@ -17,6 +17,7 @@
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
 #include <signal.h>
+#include <sqlite3.h>
 #include <sys/socket.h>
 #include <utime.h>
 
@@ -16846,6 +16847,76 @@ test_a_reset_does_not_hold_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+static gint64
+count_ledger_tags(const gchar *ledger_path)
+{
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	gint64 count;
+
+	g_assert_cmpint(sqlite3_open_v2(ledger_path, &db, SQLITE_OPEN_READONLY,
+		NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_prepare_v2(db, "SELECT count(*) FROM turn_origin",
+		-1, &stmt, NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+	count = sqlite3_column_int64(stmt, 0);
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+
+	return count;
+}
+
+/* A tag still queued for the ledger's writer is on disk once stop returns. */
+static void
+test_stop_writes_the_queued_tags(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *sessions = NULL;
+	g_autofree gchar *ledger_path = NULL;
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	config = clawt_config_load(fixture.config_path, &error);
+	g_assert_no_error(error);
+	state_dir = clawt_config_agent_state_dir(config, "worker");
+	db_path = clawt_usage_database_path(state_dir);
+	ledger_path = clawt_usage_ledger_path_beside(db_path);
+	sessions = g_path_get_dirname(db_path);
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "old", "clawtilla", "room",
+		"model", "model", 1, 1, 1000, now, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
+		"tagged task", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task)));
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "new", "clawtilla", "room",
+		"model", "model", 1, 1, 1000, now, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	clawt_usage_ledger_set_write_delay(200);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon), "message",
+		"worker", "dm:user:worker", "Done", clawt_task_get_id(task));
+	clawt_daemon_stop(fixture.daemon);
+	clawt_usage_ledger_set_write_delay(0);
+
+	g_assert_true(g_file_test(ledger_path, G_FILE_TEST_EXISTS));
+	g_assert_cmpint(count_ledger_tags(ledger_path), ==, 1);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -16866,6 +16937,7 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/daemon/usage/excludes-history", GUINT_TO_POINTER(1), test_first_turn_usage_is_charged);
 	g_test_add_data_func("/daemon/usage/new-link", GUINT_TO_POINTER(2), test_first_turn_usage_is_charged);
 	g_test_add_data_func("/daemon/usage/reconnect-keeps-pending", GUINT_TO_POINTER(3), test_first_turn_usage_is_charged);
+	g_test_add_func("/daemon/usage/stop-writes-queued-tags", test_stop_writes_the_queued_tags);
 
     g_test_add_func("/daemon/usage/fleet-page-summary",
                     test_usage_summary_for_the_fleet_page);

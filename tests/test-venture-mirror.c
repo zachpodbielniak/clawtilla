@@ -438,19 +438,41 @@ fixture_teardown(Fixture *fixture, gconstpointer data)
     g_free(fixture->dir);
 }
 
-/* Drains until the mirror has nothing in flight and nothing due. */
+static gboolean
+on_drain_deadline(gpointer data)
+{
+    gboolean *expired = data;
+
+    *expired = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Drains until the mirror has nothing in flight and nothing due.
+ *
+ * Whatever is ready runs first, then the loop blocks for the next event
+ * while a job is in flight: a job that ends kicks the mirror for the next
+ * row, so idle with nothing in flight is only true once that kick has run.
+ * The deadline fails a mirror that never settles; it is not a wait.
+ */
 static void
 drain(Fixture *fixture)
 {
-    guint spins = 0;
+    g_autoptr(GSource) deadline = g_timeout_source_new_seconds(30);
+    gboolean expired = FALSE;
 
     clawt_venture_mirror_kick(fixture->mirror);
+    g_source_set_callback(deadline, on_drain_deadline, &expired, NULL);
+    g_source_attach(deadline, NULL);
 
-    do {
+    for (;;) {
         while (g_main_context_iteration(NULL, FALSE))
             ;
-        spins++;
-    } while (clawt_venture_mirror_is_busy(fixture->mirror) && spins < 10000);
+        if (!clawt_venture_mirror_is_busy(fixture->mirror) || expired)
+            break;
+        g_main_context_iteration(NULL, TRUE);
+    }
+    g_source_destroy(deadline);
 
     g_assert_false(clawt_venture_mirror_is_busy(fixture->mirror));
 }
@@ -568,6 +590,27 @@ test_account_learned_once(Fixture *fixture, gconstpointer data)
     g_free(learned.user);
 }
 
+
+/*
+ * A task saved just before the mirror reads its outbox is in that read.
+ *
+ * The save is stamped due when it runs on the store's thread, which is
+ * after it was queued; a delay that pushes it past a second boundary
+ * makes the race certain rather than one run in fifty.
+ */
+static void
+test_a_row_saved_before_the_read_is_due(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = NULL;
+
+    (void)data;
+    clawt_task_store_set_delay_for_testing(fixture->store, 1100);
+    task = save_task(fixture, "lead", "scout", CLAWT_TASK_PENDING);
+    drain(fixture);
+    clawt_task_store_set_delay_for_testing(fixture->store, 0);
+
+    g_assert_nonnull(find_sent(fixture, "POST", "/api/v1/ticket"));
+}
 
 /*
  * The delegator files the ticket as its own account, assigned to the
@@ -3178,6 +3221,8 @@ main(int argc, char *argv[])
 
     ADD("files-then-updates-as-each-agent",
         test_files_then_updates_as_each_agent);
+    ADD("a-row-saved-before-the-read-is-due",
+        test_a_row_saved_before_the_read_is_due);
     ADD("unmatched-is-skipped", test_unmatched_is_skipped);
     ADD("no-account-sends-nothing", test_no_account_sends_nothing);
     ADD("refused-token-is-dead-until-retried",

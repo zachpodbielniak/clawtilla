@@ -1101,6 +1101,20 @@ spending_content(
 	groups = clawt_web_member_array(root, "groups");
 	total = clawt_web_member_object(root, "total");
 
+	if (g_strcmp0(by, "tag") == 0 && root != NULL) {
+		g_autofree gchar *chart = clawt_usage_ledger_chart(root);
+		g_autoptr(HtmxElement) pre = HTMX_ELEMENT(htmx_pre_new());
+
+		/*
+		 * A paragraph collapses the chart's lines.  The bars and
+		 * the UpSet are text, so they go in a pre, escaped.
+		 */
+		htmx_element_add_class(pre, "console");
+		htmx_node_set_text_content(HTMX_NODE(pre),
+					   chart != NULL ? chart : "");
+		clawt_web_add(box, g_steal_pointer(&pre));
+	}
+
 	{
 		g_autoptr(HtmxTr) tr = htmx_tr_new();
 

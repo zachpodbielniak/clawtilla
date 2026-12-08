@@ -8,7 +8,7 @@ tasks). Verified against clients/cli/main.c and clients/cli/backup.c.
 | Command | What it does |
 |---|---|
 | `clawtilla cost [--today \| --days N] [--agent ID] [--by-day]` | spend per agent and total, last turn, idle flag (`orchestration.idle_hours`); `--by-day` adds 14 days (or N) |
-| `clawtilla cost --by agent\|model\|origin\|day [--csv] [--today \| --days N] [--agent ID]` | group the ledger; UNPRICED turns are counted, not priced (unknown is not free) |
+| `clawtilla cost --by agent\|model\|origin\|day\|tag\|agent,tag [--csv] [--chart] [--task ID] [--today \| --days N] [--agent ID]` | group the ledger; UNPRICED turns are counted, not priced (unknown is not free). `--chart` is the tag bars and UpSet, then each bot. `--by agent,tag` is one row per bot (the turn once) and a row per tag. `--task` lists that task's priced turns and provenance paths. `--chart`, `--by agent,tag` and `--task` read the ledger files in this process |
 | `clawtilla limits [--cached] [--json]` | each provider login's plan windows, credits and resets; runs each CLI (up to 60 s) unless `--cached` |
 | `clawtilla sentinel [--events DIR] [--output FILE\|-] [--days N] [--min-failures N] [--queue-wait SECONDS] [--daily-spend MICROS]` | read-only scan of the event log; writes `<state_dir>/sentinel.yaml` (the Issues view) |
 | `clawtilla memory list <agent> [--category C]` / `search <agent> <query>` / `journal <agent>` | what an agent wrote down (read-only from the CLI) |

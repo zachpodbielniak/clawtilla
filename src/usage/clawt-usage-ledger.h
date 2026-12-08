@@ -124,6 +124,8 @@ gchar *clawt_usage_origin_label(ClawtUsageOriginKind kind, const gchar *id);
  * @tags: (nullable) (array zero-terminated=1): the task's tags when the
  *   turn ran, from clawt_usage_tag_set_new(); %NULL for none.  Kept with
  *   the turn so the task can be pruned and its spend stays tagged.
+ * @turn: (nullable): the turn id (clawt_agent_get_turn_id_in()), the key
+ *   provenance stores.  %NULL on a row written before it was kept.
  *
  * Everything clawtilla knows about one turn that libreclaw's
  * `token_usage` row does not say.
@@ -136,6 +138,7 @@ typedef struct {
 	gchar               *provider;
 	gchar               *model;
 	gchar              **tags;
+	gchar               *turn;
 } ClawtUsageOrigin;
 
 GType clawt_usage_origin_get_type(void);
@@ -358,7 +361,7 @@ G_DECLARE_FINAL_TYPE(ClawtUsageLedger, clawt_usage_ledger, CLAWT, USAGE_LEDGER,
 
 /**
  * clawt_usage_ledger_new:
- * @by: a nick from clawt_usage_group_nth(); anything else is "agent"
+ * @by: a nick from clawt_usage_group_nth(), or "agent,tag"; anything else is "agent"
  *
  * An accumulator of turns into groups, and the `usage.ledger` reply it
  * makes.
@@ -581,6 +584,214 @@ gchar *clawt_usage_ledger_table(JsonObject *reply);
  *   "clawtilla-spending-by-model-2026-11-14.csv"
  */
 gchar *clawt_usage_ledger_csv_name(JsonObject *reply, gint64 now);
+
+/**
+ * ClawtUsageWork:
+ * @title: (nullable): the task title
+ * @prompt: (nullable): the task prompt
+ * @assignee: (nullable): the task's assignee
+ * @agent_id: (nullable): the agent whose turn it was
+ * @origin_label: (nullable): clawt_usage_origin_label()
+ * @room: (nullable): the room the turn ran in
+ * @task_origin: (nullable): the task's origin, "routine" among them
+ * @has_task: %TRUE when a task was joined
+ * @parent_title: (nullable): the parent task's title
+ * @parent_prompt: (nullable): the parent task's prompt
+ * @parent_assignee: (nullable): the parent task's assignee
+ * @parent_task_origin: (nullable): the parent task's origin
+ *
+ * The text and the origin a work-kind rule reads.  Plain fields, borrowed
+ * for the call.
+ *
+ * Since: 0.84.0
+ */
+typedef struct {
+	const gchar *title;
+	const gchar *prompt;
+	const gchar *assignee;
+	const gchar *agent_id;
+	const gchar *origin_label;
+	const gchar *room;
+	const gchar *task_origin;
+	gboolean     has_task;
+	const gchar *parent_title;
+	const gchar *parent_prompt;
+	const gchar *parent_assignee;
+	const gchar *parent_task_origin;
+} ClawtUsageWork;
+
+/**
+ * clawt_usage_work_tags:
+ * @work: the turn's task text and origin
+ *
+ * Tags for a turn that stored none and matched no `cost.tag_rules` entry.
+ * A turn may match more than one.  The set is the union, spelled as
+ * clawt_usage_tag_set_new() spells it.
+ *
+ * Returns: (transfer full) (nullable) (array zero-terminated=1): the tags,
+ *   or %NULL when nothing matched
+ * Since: 0.84.0
+ */
+gchar **clawt_usage_work_tags(const ClawtUsageWork *work);
+
+/**
+ * clawt_usage_provenance_task:
+ * @provenance_path: `<state_dir>/provenance.db`
+ * @turn_id: a turn id
+ * @ambiguous: (out) (optional): set when the steps name two tasks
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The task every step of @turn_id names, read without writing the file.
+ * A missing file, a turn with no steps, and a turn whose steps name two
+ * tasks are %NULL and not an error.  @ambiguous is set when the steps
+ * name more than one task, so the caller does not treat that turn as
+ * having no task.
+ *
+ * Returns: (transfer full) (nullable): the task id
+ * Since: 0.84.0
+ */
+gchar *clawt_usage_provenance_task(const gchar  *provenance_path,
+				   const gchar  *turn_id,
+				   gboolean     *ambiguous,
+				   GError      **error);
+
+/**
+ * clawt_usage_provenance_paths:
+ * @provenance_path: `<state_dir>/provenance.db`
+ * @task_id: a task id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The file paths steps of @task_id recorded, in the order they first
+ * appear.  A missing file is an empty list.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the paths
+ * Since: 0.84.0
+ */
+gchar **clawt_usage_provenance_paths(const gchar  *provenance_path,
+				     const gchar  *task_id,
+				     GError      **error);
+
+/**
+ * clawt_usage_turn_cost:
+ * @ledger_path: one agent's `clawtilla-ledger.db`
+ * @db_path: that agent's libreclaw database
+ * @turn_id: a turn id
+ * @cost_micros: (out): the priced cost of the rows that name @turn_id
+ * @found: (out): %TRUE when a row names @turn_id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * A file that is not there is no row: @found is %FALSE and this returns
+ * %TRUE.  An unpriced row is found and adds nothing.
+ *
+ * Returns: %FALSE when a file is there and cannot be read
+ * Since: 0.84.0
+ */
+gboolean clawt_usage_turn_cost(const gchar  *ledger_path,
+			       const gchar  *db_path,
+			       const gchar  *turn_id,
+			       gint64       *cost_micros,
+			       gboolean     *found,
+			       GError      **error);
+
+/**
+ * clawt_usage_task_totals:
+ * @ledger_path: one agent's `clawtilla-ledger.db`
+ * @db_path: that agent's libreclaw database
+ * @task_id: a task id
+ * @cost_micros: (out): the priced cost of turns stored for @task_id
+ * @turns: (out): how many priced turns that was
+ * @error: (out) (optional): return location for a #GError
+ *
+ * A file that is not there counts as nothing and returns %TRUE.
+ *
+ * Returns: %FALSE when a file is there and cannot be read
+ * Since: 0.84.0
+ */
+gboolean clawt_usage_task_totals(const gchar  *ledger_path,
+				 const gchar  *db_path,
+				 const gchar  *task_id,
+				 gint64       *cost_micros,
+				 gint64       *turns,
+				 GError      **error);
+
+/**
+ * clawt_usage_ledger_set_provenance:
+ * @self: a #ClawtUsageLedger
+ * @path: (nullable): the fleet's provenance.db
+ *
+ * Where a tag report reads a task for a turn that stored a turn id and
+ * no task.  %NULL reads none.
+ *
+ * Since: 0.84.0
+ */
+void clawt_usage_ledger_set_provenance(ClawtUsageLedger *self,
+				       const gchar      *path);
+
+/**
+ * clawt_usage_ledger_set_work_rules:
+ * @self: a #ClawtUsageLedger
+ * @enabled: whether a tag report with no stored tags and no
+ *   `cost.tag_rules` match uses clawt_usage_work_tags()
+ *
+ * Since: 0.84.0
+ */
+void clawt_usage_ledger_set_work_rules(ClawtUsageLedger *self,
+				       gboolean          enabled);
+
+/**
+ * clawt_usage_ledger_note_task:
+ * @self: a #ClawtUsageLedger
+ * @id: the task id
+ * @title: (nullable): its title
+ * @prompt: (nullable): its prompt
+ * @assignee: (nullable): its assignee
+ * @task_origin: (nullable): its origin
+ * @parent_id: (nullable): its parent task
+ * @tags: (nullable) (array zero-terminated=1): tags stored on the task
+ *
+ * One task a tag report may join.  Noting the same id again replaces it.
+ *
+ * Since: 0.84.0
+ */
+void clawt_usage_ledger_note_task(ClawtUsageLedger   *self,
+				  const gchar        *id,
+				  const gchar        *title,
+				  const gchar        *prompt,
+				  const gchar        *assignee,
+				  const gchar        *task_origin,
+				  const gchar        *parent_id,
+				  const gchar *const *tags);
+
+/**
+ * clawt_usage_ledger_load_tasks:
+ * @self: a #ClawtUsageLedger
+ * @tasks_db: the fleet's tasks.db
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Notes every task in @tasks_db.  A file that is not there notes nothing
+ * and returns %TRUE.
+ *
+ * Returns: %FALSE when the file is there and cannot be read
+ * Since: 0.84.0
+ */
+gboolean clawt_usage_ledger_load_tasks(ClawtUsageLedger  *self,
+				       const gchar       *tasks_db,
+				       GError           **error);
+
+/**
+ * clawt_usage_ledger_chart:
+ * @reply: a `usage.ledger` reply grouped by tag
+ *
+ * An UpSet of that reply: one bar per tag, sized by its share of the
+ * priced total, then one row per exact set of tags, then one block per
+ * bot when the reply carries `agents`.  A turn counts in full under
+ * every tag it has.  The sets, including untagged, add up to the total.
+ * Bot totals add up to the same total.
+ *
+ * Returns: (transfer full): the chart
+ * Since: 0.84.0
+ */
+gchar *clawt_usage_ledger_chart(JsonObject *reply);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtUsageOrigin, clawt_usage_origin_free)
 

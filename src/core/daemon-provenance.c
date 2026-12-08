@@ -972,6 +972,22 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
                trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_REQUEST, NULL));
     json_builder_end_object(builder);
 
+    if (turn_id != NULL && agent_id != NULL) {
+        g_autofree gchar *state_dir = clawt_config_agent_state_dir(
+            self->config, agent_id);
+
+        if (state_dir != NULL) {
+            g_autofree gchar *ledger_path = clawt_usage_ledger_path(state_dir);
+            g_autofree gchar *db_path = clawt_usage_database_path(state_dir);
+            gint64 micros = 0;
+            gboolean found = FALSE;
+
+            if (clawt_usage_turn_cost(ledger_path, db_path, turn_id, &micros,
+                                      &found, NULL) && found)
+                add_int(builder, "cost_micros", micros);
+        }
+    }
+
     if (task_id != NULL || agent_id != NULL || turn_id != NULL) {
         source = "trailers";
         if (n_tasks > 1)
