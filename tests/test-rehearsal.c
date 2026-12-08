@@ -1001,10 +1001,70 @@ test_report_and_teardown(void)
 	g_assert_null(clawt_config_get_agent(fixture.daemon->config, copy));
 	g_assert_cmpuint(events_of(&fixture, "rehearsal.finished"), ==, 1);
 
+	/*
+	 * Read back from report.json, the summary still counts the calls:
+	 * the report's `calls` is the array, and both the summary line and
+	 * the list row once read it as a number and said "0 calls".
+	 */
+	{
+		g_autofree gchar *line = clawt_rehearsal_summary_line(report);
+
+		g_assert_nonnull(strstr(line, "  2 calls  "));
+	}
+
+	/*
+	 * A rehearsal an earlier daemon ran: only its report.json is left,
+	 * so its row is built from the file.  Three calls kept and one
+	 * dropped past the cap are four.
+	 */
+	{
+		g_autofree gchar *old_dir = g_build_filename(
+			fixture.dir, "state", "rehearsals", "rhold00001", NULL);
+		g_autofree gchar *old_report = g_build_filename(old_dir,
+		                                                "report.json", NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(old_dir, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(old_report,
+			"{\"kind\":\"clawtilla.rehearsal/1\",\"id\":\"rhold00001\","
+			"\"state\":\"finished\",\"created_at\":1,"
+			"\"stubbed\":1,\"contained\":0,"
+			"\"calls\":[{\"tool\":\"a\",\"disposition\":\"stub\"},"
+			"{\"tool\":\"b\",\"disposition\":\"run\"},"
+			"{\"tool\":\"c\",\"disposition\":\"run\"}],"
+			"\"calls_dropped\":1}", -1, NULL));
+	}
+
 	/* Listed, and removable. */
 	listed = ask_daemon(&fixture, "rehearsal.list", "{}");
 	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
-		json_node_get_object(listed), "rehearsals")), ==, 1);
+		json_node_get_object(listed), "rehearsals")), ==, 2);
+	{
+		JsonArray *rows = json_object_get_array_member(
+			json_node_get_object(listed), "rehearsals");
+		JsonObject *row = json_array_get_object_element(rows, 0);
+		JsonObject *old = json_array_get_object_element(rows, 1);
+		g_autofree gchar *line = clawt_rehearsal_summary_line(row);
+		g_autofree gchar *old_line = clawt_rehearsal_summary_line(old);
+
+		/*
+		 * The documented summary: a count, never the array.  And the
+		 * same count the report has: a call the teardown made after
+		 * the report was written once made it three.
+		 */
+		g_assert_cmpstr(json_object_get_string_member(row, "id"), ==, rid);
+		g_assert_true(JSON_NODE_HOLDS_VALUE(json_object_get_member(row,
+		                                                           "calls")));
+		g_assert_cmpint(json_object_get_int_member(row, "calls"), ==, 2);
+		g_assert_cmpint(json_object_get_int_member(row, "stubbed"), ==, 1);
+		g_assert_nonnull(strstr(line, "  2 calls  "));
+
+		g_assert_cmpstr(json_object_get_string_member(old, "id"), ==,
+		                "rhold00001");
+		g_assert_true(JSON_NODE_HOLDS_VALUE(json_object_get_member(old,
+		                                                           "calls")));
+		g_assert_cmpint(json_object_get_int_member(old, "calls"), ==, 4);
+		g_assert_nonnull(strstr(old_line, "  4 calls  "));
+	}
 	payload = g_strdup_printf("{\"id\":\"%s\"}", rid);
 	g_clear_pointer(&got, json_node_unref);
 	got = ask_daemon(&fixture, "rehearsal.delete", payload);
@@ -1012,6 +1072,47 @@ test_report_and_teardown(void)
 	g_assert_false(g_file_test(report_path, G_FILE_TEST_EXISTS));
 
 	fixture_teardown(&fixture);
+}
+
+/*
+ * The summary line, from the two shapes it is handed: a summary, whose
+ * `calls` is a count, and a report, whose `calls` is the array of calls
+ * kept and `calls_dropped` the ones that were not.  A report once said
+ * "0 calls" however many it held.
+ */
+static void
+test_summary_counts_calls(void)
+{
+	static const gchar summary_json[] =
+		"{\"id\":\"rh-1\",\"state\":\"running\","
+		"\"source\":{\"kind\":\"brief\",\"agent\":\"chief\"},"
+		"\"budget_usd\":2.0,\"spent_usd\":0.5,"
+		"\"calls\":4,\"stubbed\":1,\"contained\":0}";
+	static const gchar report_json[] =
+		"{\"id\":\"rh-2\",\"state\":\"finished\","
+		"\"source\":{\"kind\":\"routine\",\"id\":\"nightly\","
+		"\"agent\":\"chief\"},"
+		"\"budget_usd\":2.0,\"spent_usd\":1.25,"
+		"\"stubbed\":2,\"contained\":1,"
+		"\"calls\":[{\"disposition\":\"stub\"},"
+		"{\"disposition\":\"stub\"},{\"disposition\":\"contained\"}],"
+		"\"calls_dropped\":2}";
+	g_autoptr(JsonNode) summary = json_from_string(summary_json, NULL);
+	g_autoptr(JsonNode) report = json_from_string(report_json, NULL);
+	g_autofree gchar *summary_line = NULL;
+	g_autofree gchar *report_line = NULL;
+
+	g_assert_nonnull(summary);
+	g_assert_nonnull(report);
+	summary_line = clawt_rehearsal_summary_line(json_node_get_object(summary));
+	report_line = clawt_rehearsal_summary_line(json_node_get_object(report));
+
+	g_assert_cmpstr(summary_line, ==,
+	                "rh-1         running     brief    chief          "
+	                "$0.50/$2.00    4 calls    1 stubbed    0 contained");
+	g_assert_cmpstr(report_line, ==,
+	                "rh-2         finished    routine  chief          "
+	                "$1.25/$2.00    5 calls    2 stubbed    1 contained");
 }
 
 static void
@@ -2903,6 +3004,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/rehearsal/r5/budget", test_budget);
 	g_test_add_func("/rehearsal/report-and-teardown",
 	                test_report_and_teardown);
+	g_test_add_func("/rehearsal/summary-counts-calls",
+	                test_summary_counts_calls);
 	g_test_add_func("/rehearsal/turn-limit", test_turn_limit);
 	g_test_add_func("/rehearsal/replay-sources", test_replay_sources);
 	g_test_add_func("/rehearsal/sweep", test_sweep);

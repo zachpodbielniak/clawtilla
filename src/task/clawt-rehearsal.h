@@ -30,13 +30,31 @@ G_BEGIN_DECLS
  * @summary: one entry of rehearsal.list's `rehearsals`, or a report
  *
  * One line: id, state, source, agent, spend against budget, and how many
- * calls were made, stubbed and contained.
+ * calls were made (clawt_rehearsal_call_count(), so a report counts its
+ * array), stubbed and contained.
  *
  * Returns: (transfer full): the line, without a newline
  *
  * Since: 0.82.0
  */
 gchar *clawt_rehearsal_summary_line(JsonObject *summary);
+
+/**
+ * clawt_rehearsal_call_count:
+ * @summary: one entry of rehearsal.list's `rehearsals`, or a report
+ *
+ * How many calls a rehearsal made, from either shape it arrives in.  In
+ * a summary `calls` is that number; in rehearsal.get's report `calls` is
+ * the array of the calls kept, and `calls_dropped` counts the ones past
+ * the cap that were not -- so a report's count is the two added.  Read
+ * as a number, a report's array was 0, and a finished rehearsal said
+ * "0 calls" however many it had made.
+ *
+ * Returns: the number of calls, 0 when neither shape is there
+ *
+ * Since: 0.86.0
+ */
+gint64 clawt_rehearsal_call_count(JsonObject *summary);
 
 /**
  * clawt_rehearsal_render_text:
