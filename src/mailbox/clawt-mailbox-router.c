@@ -3180,15 +3180,6 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	return TRUE;
 }
 
-/*
- * A queued message starts a turn only in this drain.  Every way a task
- * ends leaves that message queued, so the one check is here.  A message
- * a running turn already took is acknowledged when it reaches the socket,
- * so it is not pending or leased and this leaves that turn alone.
- *
- * A notice from the system still goes out.  The delegator of a best-of
- * group is also its assignee, and that notice is the result.
- */
 static void
 drop_settled_assignee_items(ClawtMailboxRouter *self,
                             const gchar *agent_id,

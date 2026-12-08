@@ -1,16 +1,3 @@
-/*
- * test-settled-task-mail.c - A finished task's queued message starts no turn
- *
- * Copyright (C) 2026
- * SPDX-License-Identifier: AGPL-3.0-or-later
- *
- * This file is part of clawtilla.
- *
- * A message queued for an agent that is stopped stays in its mailbox.
- * When the task that message belongs to has ended, starting the agent
- * must not hand that message over as a turn.
- */
-
 #include <clawtilla.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -24,7 +11,6 @@
 	"  - id: chief\n" \
 	"  - id: worker\n"
 
-/* What a drop writes on the item, so a dead letter says why it stopped. */
 #define DROP_REASON "the task has ended"
 
 typedef struct {
@@ -139,10 +125,6 @@ start_task(Fixture *fixture, const gchar *prompt)
 	return g_strdup(clawt_task_get_id(task));
 }
 
-/*
- * Queue @body for a stopped worker.  @task_id, when set, is the task the
- * message belongs to.  Returns the mailbox item id.
- */
 static gchar *
 queue_while_stopped(Fixture *fixture, const gchar *task_id, const gchar *body)
 {
@@ -172,7 +154,6 @@ queue_while_stopped(Fixture *fixture, const gchar *task_id, const gchar *body)
 	return g_strdup(clawt_mailbox_item_get_id(item));
 }
 
-/* The agent connects, which is when a stopped agent's queue is drained. */
 static guint
 start_agent(Fixture *fixture)
 {
@@ -200,11 +181,6 @@ end_task(Fixture *fixture, const gchar *task_id, ClawtTaskState state)
 	                    fixture->tasks, task_id)), ==, state);
 }
 
-/*
- * Given a stopped worker with a pending item for task T, and T ended
- * as @state: when the worker starts, it takes no turn for that item,
- * and the item is marked not delivered, with a reason.
- */
 static void
 assert_ended_task_starts_no_turn(ClawtTaskState state)
 {
@@ -255,7 +231,6 @@ test_completed_task_starts_no_turn(void)
 	assert_ended_task_starts_no_turn(CLAWT_TASK_COMPLETED);
 }
 
-/* A pending item for a task that is still open is delivered on start. */
 static void
 test_open_task_is_delivered(void)
 {
@@ -285,7 +260,6 @@ test_open_task_is_delivered(void)
 	fixture_teardown(&fixture);
 }
 
-/* A message that names no task is delivered on start. */
 static void
 test_message_without_task_is_delivered(void)
 {
@@ -313,13 +287,8 @@ test_message_without_task_is_delivered(void)
 	fixture_teardown(&fixture);
 }
 
-/*
- * A system notice for a finished task still starts a turn.  The
- * delegator of a best-of group is also its assignee, and the notice
- * is the result.
- */
 static void
-test_system_notice_for_ended_task_is_delivered(void)
+test_best_of_result_notice_reaches_its_delegator(void)
 {
 	Fixture fixture = { 0 };
 	ClawtAgent *worker;
@@ -380,8 +349,8 @@ main(int argc, char **argv)
 	                test_open_task_is_delivered);
 	g_test_add_func("/settled-task-mail/no-task-is-delivered",
 	                test_message_without_task_is_delivered);
-	g_test_add_func("/settled-task-mail/system-notice-is-delivered",
-	                test_system_notice_for_ended_task_is_delivered);
+	g_test_add_func("/settled-task-mail/best-of-result-notice-reaches-its-delegator",
+	                test_best_of_result_notice_reaches_its_delegator);
 
 	return g_test_run();
 }
