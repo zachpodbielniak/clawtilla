@@ -1290,15 +1290,6 @@ report_missing () {
 # shellcheck disable=SC2034
 declare -A WEB_MAY_NOT_WALK=(
     ["clawt_window_buttons"]="minimize, maximize and close belong to a desktop window; the web client's window is the browser's, and it draws none to hide"
-    #
-    # INTEGRATION ONLY -- delete both when the GTK and lrg Spend pages
-    # merge.  The three Spend pages are built on separate branches, and
-    # the web one walks the period and view lists first; once all three
-    # walk them this map must not mention them, so the check compares
-    # every client again.
-    #
-    ["clawt_usage_chart_period"]="the GTK and lrg Spend pages land on their own branches (feat/spend-page-gtk, feat/spend-page-lrg); remove at their merge"
-    ["clawt_usage_chart_view"]="the same: remove at the merge of the GTK and lrg Spend pages"
 )
 
 #
