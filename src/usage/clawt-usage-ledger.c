@@ -5,16 +5,6 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * This file is part of clawtilla.
- *
- * libreclaw writes one `token_usage` row per AI turn: when, which model,
- * the tokens and the cost.  What it cannot write is *why* the turn
- * happened -- the operator, a peer, a routine at six in the morning --
- * because that is clawtilla's knowledge, held in the turn state of the
- * agent that ran it.  So the cost stays where libreclaw keeps it and is
- * read through lc_database_*, and clawtilla keeps a tag per row in a
- * file of its own beside it.  The two are joined on the row id when the
- * ledger is read; a row with no tag is reported as untagged rather than
- * guessed at.
  */
 
 #include "clawtilla.h"
@@ -333,6 +323,26 @@ set_sqlite_error(
 }
 
 static gboolean
+open_ledger_write(const gchar *path, sqlite3 **db, GError **error)
+{
+	if (sqlite3_open(path, db) != SQLITE_OK) {
+		set_sqlite_error(error, *db, "opening");
+		return FALSE;
+	}
+
+	sqlite3_busy_timeout(*db, 2000);
+	if (sqlite3_exec(*db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) !=
+	    SQLITE_OK) {
+		set_sqlite_error(error, *db, "setting WAL");
+		sqlite3_close(*db);
+		*db = NULL;
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+static gboolean
 has_column(
 	sqlite3     *db,
 	const gchar *column
@@ -484,13 +494,8 @@ clawt_usage_ledger_record(
 	g_return_val_if_fail(ledger_path != NULL, FALSE);
 	g_return_val_if_fail(origin != NULL, FALSE);
 
-	if (sqlite3_open(ledger_path, &db) != SQLITE_OK) {
-		set_sqlite_error(error, db, "opening");
+	if (!open_ledger_write(ledger_path, &db, error))
 		goto out;
-	}
-
-	/* the agent's own sqlite connection writes beside this one */
-	sqlite3_busy_timeout(db, 2000);
 
 	if (!apply_schema(db, error))
 		goto out;
@@ -570,14 +575,10 @@ writer_db_for(
 		return entry->db;
 
 	entry = g_new0(WriterDb, 1);
-	if (sqlite3_open(path, &entry->db) != SQLITE_OK) {
-		set_sqlite_error(error, entry->db, "opening");
+	if (!open_ledger_write(path, &entry->db, error)) {
 		writer_db_free(entry);
 		return NULL;
 	}
-
-	/* the agent's own sqlite connection writes beside this one */
-	sqlite3_busy_timeout(entry->db, 2000);
 
 	/*
 	 * NORMAL rather than FULL: the tags are a report, rebuilt by
@@ -1360,6 +1361,75 @@ prov_hit_free(
 	g_free(hit);
 }
 
+static GPtrArray *
+read_token_usage(const gchar *db_path, gint64 since, GError **error)
+{
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	GPtrArray *rows;
+	const gchar *sql;
+	gint rc;
+
+	if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
+		return g_ptr_array_new_with_free_func(
+			(GDestroyNotify)lc_db_token_usage_free);
+
+	if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", db_path,
+			    db != NULL ? sqlite3_errmsg(db) : "cannot open");
+		if (db != NULL)
+			sqlite3_close(db);
+		return NULL;
+	}
+
+	sqlite3_busy_timeout(db, 2000);
+	sql = since > 0
+		? "SELECT id, recorded_at, session_key, channel, room, provider, "
+		  "model, input_tokens, output_tokens, cost_usd_micros "
+		  "FROM token_usage WHERE recorded_at >= ? "
+		  "ORDER BY recorded_at DESC"
+		: "SELECT id, recorded_at, session_key, channel, room, provider, "
+		  "model, input_tokens, output_tokens, cost_usd_micros "
+		  "FROM token_usage ORDER BY recorded_at DESC";
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", db_path, sqlite3_errmsg(db));
+		sqlite3_close(db);
+		return NULL;
+	}
+
+	if (since > 0)
+		sqlite3_bind_int64(stmt, 1, since);
+
+	rows = g_ptr_array_new_with_free_func((GDestroyNotify)lc_db_token_usage_free);
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+		g_ptr_array_add(rows, lc_db_token_usage_new(
+			sqlite3_column_int64(stmt, 0),
+			sqlite3_column_int64(stmt, 1),
+			(const gchar *)sqlite3_column_text(stmt, 2),
+			(const gchar *)sqlite3_column_text(stmt, 3),
+			(const gchar *)sqlite3_column_text(stmt, 4),
+			(const gchar *)sqlite3_column_text(stmt, 5),
+			(const gchar *)sqlite3_column_text(stmt, 6),
+			sqlite3_column_int64(stmt, 7),
+			sqlite3_column_int64(stmt, 8),
+			sqlite3_column_int64(stmt, 9)));
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", db_path, sqlite3_errmsg(db));
+		sqlite3_finalize(stmt);
+		sqlite3_close(db);
+		g_ptr_array_unref(rows);
+		return NULL;
+	}
+
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	return rows;
+}
+
 gboolean
 clawt_usage_ledger_add_agent(
 	ClawtUsageLedger *self,
@@ -1372,7 +1442,6 @@ clawt_usage_ledger_add_agent(
 	g_autofree gchar *ledger_path = NULL;
 	g_autoptr(GHashTable) tags = NULL;
 	g_autoptr(GHashTable) prov_hits = NULL;
-	g_autoptr(LcDatabase) db = NULL;
 	GPtrArray *rows;
 	guint i;
 
@@ -1383,7 +1452,6 @@ clawt_usage_ledger_add_agent(
 	db_path = clawt_usage_database_path(state_dir);
 	ledger_path = clawt_usage_ledger_path_beside(db_path);
 
-	/* opening creates the file: an agent that never ran has no history */
 	if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
 		return TRUE;
 
@@ -1391,15 +1459,9 @@ clawt_usage_ledger_add_agent(
 	if (tags == NULL)
 		return FALSE;
 
-	db = LC_DATABASE(lc_sqlite_database_new());
-	if (!lc_database_open(db, db_path, error))
+	rows = read_token_usage(db_path, since, error);
+	if (rows == NULL)
 		return FALSE;
-
-	rows = lc_database_query_token_usage(db, NULL, NULL, since, 0, error);
-	if (rows == NULL) {
-		lc_database_close(db);
-		return FALSE;
-	}
 
 	/*
 	 * Read every provenance task before any turn is counted.  A failure
@@ -1433,7 +1495,6 @@ clawt_usage_ledger_add_agent(
 				g_propagate_error(error,
 						  g_steal_pointer(&prov_error));
 				g_ptr_array_unref(rows);
-				lc_database_close(db);
 				return FALSE;
 			}
 
@@ -1535,7 +1596,6 @@ clawt_usage_ledger_add_agent(
 	}
 
 	g_ptr_array_unref(rows);
-	lc_database_close(db);
 
 	return TRUE;
 }

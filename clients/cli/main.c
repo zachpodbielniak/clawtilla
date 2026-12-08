@@ -7605,6 +7605,7 @@ print_why_cost(JsonNode *answer)
 	gint64 total = 0;
 	guint named = 0;
 	guint priced = 0;
+	guint unpriced_turns = 0;
 
 	collect_trailer_turns(answer, turns);
 	named = g_hash_table_size(turns);
@@ -7624,7 +7625,7 @@ print_why_cost(JsonNode *answer)
 	while (g_hash_table_iter_next(&iter, &key, NULL)) {
 		const gchar *turn_id = key;
 		guint i;
-		gboolean found_turn = FALSE;
+		gboolean saw_unpriced = FALSE;
 
 		for (i = 0; agents != NULL && i < agents->len; i++) {
 			const gchar *agent_id = clawt_agent_config_get_id(
@@ -7634,6 +7635,7 @@ print_why_cost(JsonNode *answer)
 			g_autofree gchar *db_path = NULL;
 			gint64 micros = 0;
 			gboolean found = FALSE;
+			gboolean unpriced = FALSE;
 
 			agent_state = clawt_config_agent_state_dir(config, agent_id);
 			if (agent_state == NULL)
@@ -7642,23 +7644,33 @@ print_why_cost(JsonNode *answer)
 			ledger_path = clawt_usage_ledger_path(agent_state);
 			db_path = clawt_usage_database_path(agent_state);
 			if (!clawt_usage_turn_cost(ledger_path, db_path, turn_id,
-						   &micros, &found, &error)) {
+						   &micros, &found, &unpriced, &error)) {
 				g_printerr("clawtilla why: %s\n", error->message);
 				return EXIT_FAILURE;
 			}
 			if (found) {
 				total += micros;
 				priced++;
-				found_turn = TRUE;
+				saw_unpriced = FALSE;
 				break;
 			}
+			if (unpriced)
+				saw_unpriced = TRUE;
 		}
 
-		(void)found_turn;
+		if (saw_unpriced)
+			unpriced_turns++;
+	}
+
+	if (priced == 0 && unpriced_turns == 0) {
+		g_print("Cost: no usage row records these turn ids.\n");
+		return EXIT_SUCCESS;
 	}
 
 	if (priced == 0) {
-		g_print("Cost: no usage row records these turn ids.\n");
+		g_print("Cost: %s no price.\n",
+			unpriced_turns == 1 ? "this turn has"
+					    : "these turns have");
 		return EXIT_SUCCESS;
 	}
 
@@ -7667,6 +7679,10 @@ print_why_cost(JsonNode *answer)
 
 		g_print("Cost: %s across %u turn%s.\n", money, priced,
 			priced == 1 ? "" : "s");
+		if (unpriced_turns > 0)
+			g_print("%u turn%s %s no price.\n", unpriced_turns,
+				unpriced_turns == 1 ? "" : "s",
+				unpriced_turns == 1 ? "has" : "have");
 	}
 
 	return EXIT_SUCCESS;
@@ -7840,8 +7856,9 @@ cost_from_files(
 
 			ledger_path = clawt_usage_ledger_path(agent_state);
 			db_path = clawt_usage_database_path(agent_state);
-			if (!clawt_usage_task_totals(ledger_path, db_path, task_id,
-						     &one_cost, &one_turns, &error)) {
+			if (!clawt_usage_task_totals(ledger_path, db_path, provenance,
+						     task_id, &one_cost, &one_turns,
+						     &error)) {
 				g_printerr("clawtilla cost: %s\n", error->message);
 				return EXIT_FAILURE;
 			}
