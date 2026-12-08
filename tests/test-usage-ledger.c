@@ -1817,6 +1817,38 @@ test_provenance_join_and_chart(void)
 		g_assert_null(paths[2]);
 	}
 
+	/*
+	 * A provenance file that is there but cannot be read is not "no
+	 * task".  The report would otherwise count the turn as untagged
+	 * and exit as if that were the answer.
+	 */
+	{
+		g_autoptr(ClawtUsageLedger) broken = clawt_usage_ledger_new("tag");
+		g_autofree gchar *empty = g_build_filename(scratch.dir,
+							   "empty-provenance.db",
+							   NULL);
+		sqlite3 *db = NULL;
+
+		g_assert_cmpint(sqlite3_open(empty, &db), ==, SQLITE_OK);
+		sqlite3_close(db);
+		clawt_usage_ledger_set_work_rules(broken, TRUE);
+		clawt_usage_ledger_set_provenance(broken, empty);
+		g_assert_false(clawt_usage_ledger_add_agent(broken, "chief",
+							    state_dir, 0, &error));
+		g_assert_nonnull(error);
+		g_clear_error(&error);
+		{
+			g_autoptr(JsonNode) node =
+				clawt_usage_ledger_to_json(broken);
+			JsonObject *total = json_object_get_object_member(
+				json_node_get_object(node), "total");
+
+			/* a failed read adds none of that agent's turns */
+			g_assert_cmpint(json_object_get_int_member(total, "turns"),
+					==, 0);
+		}
+	}
+
 	scratch_teardown(&scratch);
 }
 

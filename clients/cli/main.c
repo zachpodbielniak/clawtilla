@@ -7228,7 +7228,7 @@ cmd_rehearsal(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
-static void print_why_cost(JsonNode *answer);
+static gint print_why_cost(JsonNode *answer);
 
 static gint
 cmd_why(int argc, char *argv[])
@@ -7373,8 +7373,8 @@ cmd_why(int argc, char *argv[])
             g_print("%s", text);
         }
 
-        if (cost)
-            print_why_cost(alone);
+        if (cost && print_why_cost(alone) != EXIT_SUCCESS)
+            return EXIT_FAILURE;
 
         return EXIT_SUCCESS;
     }
@@ -7407,8 +7407,8 @@ cmd_why(int argc, char *argv[])
         g_print("%s", text);
     }
 
-    if (cost)
-        print_why_cost(reply);
+    if (cost && print_why_cost(reply) != EXIT_SUCCESS)
+        return EXIT_FAILURE;
 
     return EXIT_SUCCESS;
 }
@@ -7592,14 +7592,13 @@ collect_trailer_turns(JsonNode *node, GHashTable *turns)
 	}
 }
 
-static void
+static gint
 print_why_cost(JsonNode *answer)
 {
 	g_autoptr(ClawtConfig) config = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GHashTable) turns = g_hash_table_new_full(
 		g_str_hash, g_str_equal, g_free, NULL);
-	g_autofree gchar *state_dir = NULL;
 	GPtrArray *agents;
 	GHashTableIter iter;
 	gpointer key;
@@ -7611,16 +7610,15 @@ print_why_cost(JsonNode *answer)
 	named = g_hash_table_size(turns);
 	if (named == 0) {
 		g_print("Cost: these lines name no turn.\n");
-		return;
+		return EXIT_SUCCESS;
 	}
 
 	config = clawt_config_load(opt_config_path, &error);
 	if (config == NULL) {
 		g_printerr("clawtilla why: %s\n", error->message);
-		return;
+		return EXIT_FAILURE;
 	}
 
-	state_dir = clawt_config_get_path_value(config, "daemon.state_dir");
 	agents = clawt_config_get_agents(config);
 	g_hash_table_iter_init(&iter, turns);
 	while (g_hash_table_iter_next(&iter, &key, NULL)) {
@@ -7646,8 +7644,7 @@ print_why_cost(JsonNode *answer)
 			if (!clawt_usage_turn_cost(ledger_path, db_path, turn_id,
 						   &micros, &found, &error)) {
 				g_printerr("clawtilla why: %s\n", error->message);
-				g_clear_error(&error);
-				return;
+				return EXIT_FAILURE;
 			}
 			if (found) {
 				total += micros;
@@ -7662,7 +7659,7 @@ print_why_cost(JsonNode *answer)
 
 	if (priced == 0) {
 		g_print("Cost: no usage row records these turn ids.\n");
-		return;
+		return EXIT_SUCCESS;
 	}
 
 	{
@@ -7671,6 +7668,8 @@ print_why_cost(JsonNode *answer)
 		g_print("Cost: %s across %u turn%s.\n", money, priced,
 			priced == 1 ? "" : "s");
 	}
+
+	return EXIT_SUCCESS;
 }
 
 static gint
@@ -7747,12 +7746,59 @@ cost_from_files(
 						  since, &error)) {
 			g_printerr("clawtilla cost: %s: %s\n", agent_id,
 				   error->message);
-			g_clear_error(&error);
+			return EXIT_FAILURE;
 		}
 	}
 
 	body = clawt_usage_ledger_to_json(ledger);
 	root = json_node_get_object(body);
+
+	/*
+	 * The daemon's usage.ledger reply puts paid media beside the
+	 * turns.  This path reads the files itself, so it has to add the
+	 * same object or --by agent,tag and --chart drop that line.
+	 */
+	{
+		JsonObject *media = json_object_new();
+		gint64 credit_micros = clawt_config_get_int(config,
+			"orchestration.meshy_credit_micros");
+		gint64 micros = 0;
+		gint64 unpriced_credits = 0;
+		gint64 calls = 0;
+
+		for (i = 0; agents != NULL && i < agents->len; i++) {
+			const gchar *agent_id = clawt_agent_config_get_id(
+				g_ptr_array_index(agents, i));
+			g_autofree gchar *agent_state = NULL;
+			g_autofree gchar *path = NULL;
+			gint64 one_micros = 0;
+			gint64 one_unpriced = 0;
+			gint64 one_calls = 0;
+
+			if (only_agent != NULL &&
+			    g_strcmp0(only_agent, agent_id) != 0)
+				continue;
+
+			agent_state = clawt_config_agent_state_dir(config, agent_id);
+			if (agent_state == NULL)
+				continue;
+
+			path = clawt_media_spend_path(agent_state);
+			clawt_media_spend_since(path, since, credit_micros,
+						&one_micros, &one_unpriced,
+						&one_calls);
+			micros = (one_micros > G_MAXINT64 - micros)
+				? G_MAXINT64 : micros + one_micros;
+			unpriced_credits += one_unpriced;
+			calls += one_calls;
+		}
+
+		json_object_set_int_member(media, "micro_usd", micros);
+		json_object_set_int_member(media, "unpriced_credits",
+					   unpriced_credits);
+		json_object_set_int_member(media, "calls", calls);
+		json_object_set_object_member(root, "media", media);
+	}
 
 	if (csv) {
 		g_autofree gchar *document = clawt_usage_ledger_csv(root);

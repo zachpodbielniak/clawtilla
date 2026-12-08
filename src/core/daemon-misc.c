@@ -1026,10 +1026,22 @@ clawt_daemon_handle_misc(
 			clawt_usage_ledger_set_work_rules(ledger, TRUE);
 			clawt_usage_ledger_set_provenance(ledger, provenance);
 			if (!clawt_usage_ledger_load_tasks(ledger, tasks_db,
-							   &tasks_error))
-				g_debug("usage ledger: %s",
+							   &tasks_error)) {
+				g_autofree gchar *message = g_strdup_printf(
+					"usage ledger: %s",
 					tasks_error != NULL ? tasks_error->message
 							    : "tasks");
+
+				/*
+				 * ledger is a g_autoptr, so the early return
+				 * releases it.  A present tasks.db that cannot
+				 * be read is a failed report, not an empty tag
+				 * table.
+				 */
+				return clawt_ipc_error_new(request,
+							   CLAWT_ERROR_FAILED,
+							   message);
+			}
 		}
 
 		{

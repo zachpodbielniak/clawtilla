@@ -1,0 +1,38 @@
+#+title: Spend trace
+#+description: How a turn with no stored tag is classified, and why the join is by turn id
+#+authors: Zach Podbielniak
+#+categories: software documentation
+#+created: [2026-12-07 Mon]
+#+updated: [2026-12-07 Mon]
+#+version: 0.1.0
+
+* Spend trace
+
+~clawtilla cost --by tag~ and ~--by agent,tag~ classify a turn in this order.  See [[file:spending.org::#tags][spending.org]].
+
+1. Tags stored on the usage row.
+2. Tags stored on the task, including a task read from ~provenance.db~ when the row has no task and its =turn_id= is set, and every step of that turn names the same task.
+3. The first matching =cost.tag_rules= glob on the origin label.
+4. The phrase rules below, and only then.
+
+The phrase rules are this fleet's own kinds of work.  They are the fallback for rows nobody tagged.  They are not a general classifier, and a stored tag is never replaced by them.
+
+* Why the join is equality on turn id
+
+Libreclaw's =token_usage= row has no turn id.  Provenance keys by turn.  A time join (same agent and room, =recorded_at= inside the step span or within 15 seconds after it) was measured on the live fleet for =recorded_at >= 1796076730= (priced turns, live sessions only, about $23,019).  It agreed with the ledger on 200 turns and disagreed on 6, including turns whose ledger task is the one =describe_turn_in= recorded.  The nearest previous step span is often the previous turn, because a turn with no file or shell step leaves no row.  That join is not used.
+
+On the same window the ledger already has a task for about $9,183.  Filling a missing task from provenance by that time join would move about $148.  Inside the provenance file's own span (about 12 hours) a phrase tagger's untagged share moves from 6.0% to 5.9%.  Provenance does not cover the earlier days.  A direct-message turn whose task column is null has the same answer in both stores, because both read one turn.  Scraping task ids out of shell text tags status checks as the tasks they mentioned.  That is not done.
+
+Phrase rules, live sessions, 7 days, ledger task only: 29.1% untagged ($6,696 of $23,014).  Equality on =turn_id= moves nothing until rows store a turn id.  That column is written at charge time from =clawt_agent_get_turn_id_in()=.
+
+* Phrase rules
+
+The text is the task title and prompt.  A =Goal:= section stops at =Steps:= or =Done when=.  A title that is only the worker.md line is ignored.  Parentheticals are removed.  A parent contributes its feature, fix, verification, ops, or research tags when this task has none of those, and the parent's title says transplant or its assignee starts with =ls-dev=.  =task-sources.tsv= is not read.
+
+A turn with no task is tagged from its origin instead: a routine origin is routine, a trigger whose id ends in =pr-opened= or =pr-sync= is review, an operator or channel origin is chat, and a direct message with the user from an other, agent, or untagged origin is chat.
+
+Prefixes: =feat=, =feature=, =perf= and =refactor= are feature.  =fix=, =bug= and =hotfix= are fix.  =test= and =tests= are verification.  =build=, =ci=, =chore= and =ops= are ops.
+
+Phrases, on the lowered text: transplant, =/ct/=, core-transplant and =ct/t= are feature.  A "row N" in the first 240 characters together with lightsite, daemon, or transplant is feature.  Ship blocker, regression, bugfix and =fix/= are fix.  An assignee or agent whose id ends in =-fix= is fix.  Coverage, verify, make check, mutation test and tattletale are verification.  Pull request and "review it" are review.  A head that starts with restart or deploy, or that contains restart lightsite, restart the fleet, restart clawtilla, incident, or outage, is ops.  Research, literature and investigat are research.  Check-in and good morning are chat.  Morning brief, or "every" together with minute or hour, is routine.
+
+These agents, or an assignee of the same id, add a tag of their own: =pr-steward= and =ls-review-2= are review; =pstack-ship= and =slop-gate= are verification; =neurite-rd= and =neurite-lit= are research.

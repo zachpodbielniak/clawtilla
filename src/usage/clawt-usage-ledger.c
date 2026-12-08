@@ -690,11 +690,35 @@ clawt_usage_ledger_record_queued(
 	tag->room = g_strdup(room);
 	tag->origin = clawt_usage_origin_copy(origin);
 
+	/*
+	 * Count the tag before the pool can run it.  The writer decrements
+	 * as soon as it finishes, and a decrement that wins the race turns
+	 * the count over and clawt_usage_ledger_flush() never returns.
+	 * A tag the pool refuses is counted back off: flush waits while the
+	 * count is above zero, and clawt_daemon_stop() would otherwise wait
+	 * for a write that is not coming.
+	 */
+	if (ledger_writer == NULL) {
+		g_warning("usage: the ledger writer refused a tag for %s",
+			  ledger_path);
+		queued_tag_free(tag);
+		return;
+	}
+
 	g_mutex_lock(&ledger_lock);
 	ledger_pending++;
 	g_mutex_unlock(&ledger_lock);
 
-	g_thread_pool_push(ledger_writer, tag, NULL);
+	if (!g_thread_pool_push(ledger_writer, tag, NULL)) {
+		g_warning("usage: the ledger writer refused a tag for %s",
+			  ledger_path);
+		queued_tag_free(tag);
+		g_mutex_lock(&ledger_lock);
+		ledger_pending--;
+		if (ledger_pending == 0)
+			g_cond_broadcast(&ledger_idle);
+		g_mutex_unlock(&ledger_lock);
+	}
 }
 
 void
@@ -1101,7 +1125,10 @@ clawt_usage_ledger_load_tasks(
 		return FALSE;
 	}
 
-	while (sqlite3_step(stmt) == SQLITE_ROW) {
+	{
+	gint rc;
+
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
 		const gchar *id = (const gchar *)sqlite3_column_text(stmt, 0);
 		const gchar *col_title = (const gchar *)sqlite3_column_text(stmt, 1);
 		const gchar *col_assignee = (const gchar *)sqlite3_column_text(stmt, 2);
@@ -1151,6 +1178,15 @@ clawt_usage_ledger_load_tasks(
 			is_set(col_parent) ? col_parent
 					   : json_string(object, "parent_id"),
 			(const gchar *const *)names->pdata);
+	}
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", tasks_db, sqlite3_errmsg(db));
+		sqlite3_finalize(stmt);
+		sqlite3_close(db);
+		return FALSE;
+	}
 	}
 
 	sqlite3_finalize(stmt);
@@ -1308,6 +1344,22 @@ clawt_usage_ledger_add_turn(
 	count_into(&self->total, input_tokens, output_tokens, cost_micros);
 }
 
+/* One provenance answer, kept until the agent's turns are counted. */
+typedef struct {
+	gchar    *task;
+	gboolean  ambiguous;
+} ProvHit;
+
+static void
+prov_hit_free(
+	gpointer data
+){
+	ProvHit *hit = data;
+
+	g_free(hit->task);
+	g_free(hit);
+}
+
 gboolean
 clawt_usage_ledger_add_agent(
 	ClawtUsageLedger *self,
@@ -1319,6 +1371,7 @@ clawt_usage_ledger_add_agent(
 	g_autofree gchar *db_path = NULL;
 	g_autofree gchar *ledger_path = NULL;
 	g_autoptr(GHashTable) tags = NULL;
+	g_autoptr(GHashTable) prov_hits = NULL;
 	g_autoptr(LcDatabase) db = NULL;
 	GPtrArray *rows;
 	guint i;
@@ -1348,13 +1401,55 @@ clawt_usage_ledger_add_agent(
 		return FALSE;
 	}
 
+	/*
+	 * Read every provenance task before any turn is counted.  A failure
+	 * returns with this agent absent from the ledger: the daemon keeps
+	 * the rest of the fleet, and a half-counted agent would look like a
+	 * smaller bill.
+	 */
+	if (by_counts_tags(self->by) && self->provenance != NULL) {
+		prov_hits = g_hash_table_new_full(g_str_hash, g_str_equal,
+						   g_free, prov_hit_free);
+
+		for (i = 0; i < rows->len; i++) {
+			LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+			Tag *tag = g_hash_table_lookup(tags, &row->id);
+			g_autoptr(GError) prov_error = NULL;
+			gboolean ambiguous = FALSE;
+			gchar *task;
+			ProvHit *hit;
+
+			if (tag == NULL ||
+			    (tag->tags != NULL && tag->tags[0] != NULL) ||
+			    is_set(tag->task_id) || !is_set(tag->turn_id) ||
+			    g_hash_table_contains(prov_hits, tag->turn_id))
+				continue;
+
+			task = clawt_usage_provenance_task(self->provenance,
+							   tag->turn_id,
+							   &ambiguous,
+							   &prov_error);
+			if (prov_error != NULL) {
+				g_propagate_error(error,
+						  g_steal_pointer(&prov_error));
+				g_ptr_array_unref(rows);
+				lc_database_close(db);
+				return FALSE;
+			}
+
+			hit = g_new0(ProvHit, 1);
+			hit->task = task;
+			hit->ambiguous = ambiguous;
+			g_hash_table_insert(prov_hits, g_strdup(tag->turn_id), hit);
+		}
+	}
+
 	for (i = 0; i < rows->len; i++) {
 		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
 		Tag *tag = g_hash_table_lookup(tags, &row->id);
 		const gchar *model = row->model;
 		const gchar *const *turn_tags = NULL;
 		const gchar *origin_label = NULL;
-		g_autofree gchar *prov_task = NULL;
 		g_auto(GStrv) worked = NULL;
 		gboolean by_tag = by_counts_tags(self->by);
 		gboolean ambiguous = FALSE;
@@ -1383,12 +1478,15 @@ clawt_usage_ledger_add_agent(
 
 			if (tag != NULL && is_set(tag->task_id))
 				task_id = tag->task_id;
-			else if (self->provenance != NULL && tag != NULL &&
+			else if (prov_hits != NULL && tag != NULL &&
 				 is_set(tag->turn_id)) {
-				prov_task = clawt_usage_provenance_task(
-					self->provenance, tag->turn_id, &ambiguous,
-					NULL);
-				task_id = prov_task;
+				ProvHit *hit = g_hash_table_lookup(prov_hits,
+								   tag->turn_id);
+
+				if (hit != NULL) {
+					ambiguous = hit->ambiguous;
+					task_id = hit->task;
+				}
 			}
 
 			if (is_set(task_id))

@@ -225,6 +225,13 @@ tag_text(GPtrArray *names, const gchar *text, const gchar *assignee,
 
 	prefix_of(lower, prefix, sizeof prefix);
 
+	/*
+	 * Fallback when a turn stored no tags, its task stored none, and
+	 * no cost.tag_rules entry matched.  The phrases and the agent
+	 * names are this fleet's own kinds of work (docs/spend-trace.org).
+	 * They are not a general classifier.  An operator's cost.tag_rules
+	 * still wins, and a stored tag is never replaced.
+	 */
 	if (g_strcmp0(prefix, "feat") == 0 ||
 	    g_strcmp0(prefix, "feature") == 0 ||
 	    g_strcmp0(prefix, "perf") == 0 ||
@@ -462,6 +469,7 @@ clawt_usage_provenance_task(const gchar  *provenance_path,
 	sqlite3_stmt *stmt = NULL;
 	g_autofree gchar *task = NULL;
 	gboolean several = FALSE;
+	gint rc;
 
 	if (ambiguous != NULL)
 		*ambiguous = FALSE;
@@ -484,11 +492,19 @@ clawt_usage_provenance_task(const gchar  *provenance_path,
 	}
 
 	sqlite3_bind_text(stmt, 1, turn_id, -1, SQLITE_TRANSIENT);
-	while (sqlite3_step(stmt) == SQLITE_ROW) {
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
 		if (task != NULL)
 			several = TRUE;
 		else
 			task = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
+	}
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", provenance_path, sqlite3_errmsg(db));
+		sqlite3_finalize(stmt);
+		sqlite3_close(db);
+		return NULL;
 	}
 
 	sqlite3_finalize(stmt);
@@ -511,6 +527,7 @@ clawt_usage_provenance_paths(const gchar  *provenance_path,
 	sqlite3 *db = NULL;
 	sqlite3_stmt *stmt = NULL;
 	g_autoptr(GPtrArray) paths = g_ptr_array_new_with_free_func(g_free);
+	gint rc;
 
 	g_return_val_if_fail(task_id != NULL, NULL);
 
@@ -533,7 +550,7 @@ clawt_usage_provenance_paths(const gchar  *provenance_path,
 	}
 
 	sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-	while (sqlite3_step(stmt) == SQLITE_ROW) {
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
 		const gchar *path = (const gchar *)sqlite3_column_text(stmt, 0);
 		guint i;
 		gboolean seen = FALSE;
@@ -543,6 +560,14 @@ clawt_usage_provenance_paths(const gchar  *provenance_path,
 				seen = TRUE;
 		if (!seen)
 			g_ptr_array_add(paths, g_strdup(path));
+	}
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", provenance_path, sqlite3_errmsg(db));
+		sqlite3_finalize(stmt);
+		sqlite3_close(db);
+		return NULL;
 	}
 
 	sqlite3_finalize(stmt);
@@ -569,6 +594,7 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 	sqlite3 *usage = NULL;
 	sqlite3_stmt *stmt = NULL;
 	gboolean have_turn = FALSE;
+	gint rc;
 
 	g_return_val_if_fail(turn_id != NULL, FALSE);
 	g_return_val_if_fail(cost_micros != NULL, FALSE);
@@ -591,7 +617,15 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 		sqlite3_close(ledger);
 		return FALSE;
 	}
-	have_turn = sqlite3_step(stmt) == SQLITE_ROW;
+	rc = sqlite3_step(stmt);
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
+		sqlite3_finalize(stmt);
+		sqlite3_close(ledger);
+		return FALSE;
+	}
+	have_turn = rc == SQLITE_ROW;
 	sqlite3_finalize(stmt);
 	stmt = NULL;
 
@@ -616,7 +650,7 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 		return FALSE;
 	}
 
-	while (sqlite3_step(stmt) == SQLITE_ROW) {
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
 		sqlite3_stmt *row = NULL;
 		gint64 id = sqlite3_column_int64(stmt, 0);
 
@@ -636,15 +670,38 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 			return FALSE;
 		}
 		sqlite3_bind_int64(row, 1, id);
-		if (sqlite3_step(row) == SQLITE_ROW) {
-			gint64 cost = sqlite3_column_int64(row, 0);
-			gint64 in_tokens = sqlite3_column_int64(row, 1);
-			gint64 out_tokens = sqlite3_column_int64(row, 2);
+		{
+			gint step = sqlite3_step(row);
 
-			if (priced(cost, in_tokens, out_tokens))
-				*cost_micros += cost;
+			if (step == SQLITE_ROW) {
+				gint64 cost = sqlite3_column_int64(row, 0);
+				gint64 in_tokens = sqlite3_column_int64(row, 1);
+				gint64 out_tokens = sqlite3_column_int64(row, 2);
+
+				if (priced(cost, in_tokens, out_tokens))
+					*cost_micros += cost;
+			} else if (step != SQLITE_DONE) {
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+					    "reading %s: %s", db_path,
+					    sqlite3_errmsg(usage));
+				sqlite3_finalize(row);
+				sqlite3_finalize(stmt);
+				sqlite3_close(ledger);
+				sqlite3_close(usage);
+				return FALSE;
+			}
 		}
 		sqlite3_finalize(row);
+	}
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
+		sqlite3_finalize(stmt);
+		sqlite3_close(ledger);
+		if (usage != NULL)
+			sqlite3_close(usage);
+		return FALSE;
 	}
 
 	sqlite3_finalize(stmt);
@@ -665,6 +722,7 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 	sqlite3 *ledger = NULL;
 	sqlite3 *usage = NULL;
 	sqlite3_stmt *stmt = NULL;
+	gint rc;
 
 	g_return_val_if_fail(task_id != NULL, FALSE);
 	g_return_val_if_fail(cost_micros != NULL, FALSE);
@@ -694,7 +752,7 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 		return FALSE;
 	}
 
-	while (sqlite3_step(stmt) == SQLITE_ROW) {
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
 		sqlite3_stmt *row = NULL;
 		gint64 id = sqlite3_column_int64(stmt, 0);
 
@@ -713,17 +771,40 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 			return FALSE;
 		}
 		sqlite3_bind_int64(row, 1, id);
-		if (sqlite3_step(row) == SQLITE_ROW) {
-			gint64 cost = sqlite3_column_int64(row, 0);
-			gint64 in_tokens = sqlite3_column_int64(row, 1);
-			gint64 out_tokens = sqlite3_column_int64(row, 2);
+		{
+			gint step = sqlite3_step(row);
 
-			if (priced(cost, in_tokens, out_tokens)) {
-				*cost_micros += cost;
-				*turns += 1;
+			if (step == SQLITE_ROW) {
+				gint64 cost = sqlite3_column_int64(row, 0);
+				gint64 in_tokens = sqlite3_column_int64(row, 1);
+				gint64 out_tokens = sqlite3_column_int64(row, 2);
+
+				if (priced(cost, in_tokens, out_tokens)) {
+					*cost_micros += cost;
+					*turns += 1;
+				}
+			} else if (step != SQLITE_DONE) {
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+					    "reading %s: %s", db_path,
+					    sqlite3_errmsg(usage));
+				sqlite3_finalize(row);
+				sqlite3_finalize(stmt);
+				sqlite3_close(ledger);
+				sqlite3_close(usage);
+				return FALSE;
 			}
 		}
 		sqlite3_finalize(row);
+	}
+
+	if (rc != SQLITE_DONE) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
+		sqlite3_finalize(stmt);
+		sqlite3_close(ledger);
+		if (usage != NULL)
+			sqlite3_close(usage);
+		return FALSE;
 	}
 
 	sqlite3_finalize(stmt);
