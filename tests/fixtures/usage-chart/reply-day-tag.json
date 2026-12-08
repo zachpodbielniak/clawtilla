@@ -1,0 +1,141 @@
+{
+ "by": "day,tag",
+ "since": 1795737600,
+ "now": 1796299200,
+ "groups": [
+  {
+   "key": "feature",
+   "turns": 2,
+   "unpriced_turns": 1,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 2000000
+  },
+  {
+   "key": "fix",
+   "turns": 2,
+   "unpriced_turns": 0,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 1250000
+  },
+  {
+   "key": "verification",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 1000000
+  },
+  {
+   "key": "untagged",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 500000
+  },
+  {
+   "key": "review",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 400000
+  }
+ ],
+ "days": [
+  {
+   "key": "2026-12-01",
+   "total": {
+    "turns": 3,
+    "unpriced_turns": 0,
+    "input_tokens": 300,
+    "output_tokens": 30,
+    "cost_micros": 3500000
+   },
+   "groups": [
+    {
+     "key": "feature",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 2000000
+    },
+    {
+     "key": "fix",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 1000000
+    },
+    {
+     "key": "verification",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 1000000
+    },
+    {
+     "key": "untagged",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 500000
+    }
+   ]
+  },
+  {
+   "key": "2026-12-03",
+   "total": {
+    "turns": 3,
+    "unpriced_turns": 1,
+    "input_tokens": 300,
+    "output_tokens": 30,
+    "cost_micros": 650000
+   },
+   "groups": [
+    {
+     "key": "review",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 400000
+    },
+    {
+     "key": "fix",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 250000
+    },
+    {
+     "key": "feature",
+     "turns": 1,
+     "unpriced_turns": 1,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 0
+    }
+   ]
+  }
+ ],
+ "total": {
+  "turns": 6,
+  "unpriced_turns": 1,
+  "input_tokens": 600,
+  "output_tokens": 60,
+  "cost_micros": 4150000
+ },
+ "media": {
+  "micro_usd": 0,
+  "unpriced_credits": 0,
+  "calls": 0
+ }
+}

@@ -1,0 +1,35 @@
+{
+ "by": "day",
+ "since": 1795737600,
+ "now": 1796299200,
+ "groups": [
+  {
+   "key": "2026-12-01",
+   "turns": 3,
+   "unpriced_turns": 0,
+   "input_tokens": 300,
+   "output_tokens": 30,
+   "cost_micros": 3500000
+  },
+  {
+   "key": "2026-12-03",
+   "turns": 3,
+   "unpriced_turns": 1,
+   "input_tokens": 300,
+   "output_tokens": 30,
+   "cost_micros": 650000
+  }
+ ],
+ "total": {
+  "turns": 6,
+  "unpriced_turns": 1,
+  "input_tokens": 600,
+  "output_tokens": 60,
+  "cost_micros": 4150000
+ },
+ "media": {
+  "micro_usd": 0,
+  "unpriced_credits": 0,
+  "calls": 0
+ }
+}

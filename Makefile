@@ -141,6 +141,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/memory/clawt-operator-profile.h \
 	$(SRCDIR)/memory/clawt-memory-review.h \
 	$(SRCDIR)/usage/clawt-usage-ledger.h \
+	$(SRCDIR)/usage/clawt-usage-chart.h \
 	$(SRCDIR)/usage/clawt-task-sources.h \
 	$(SRCDIR)/usage/clawt-usage.h \
 	$(SRCDIR)/usage/clawt-provider-usage.h \
@@ -457,6 +458,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/usage/clawt-provider-usage.c \
 	$(SRCDIR)/usage/clawt-usage-ledger.c \
 	$(SRCDIR)/usage/clawt-usage-trace.c \
+	$(SRCDIR)/usage/clawt-usage-chart.c \
 	$(SRCDIR)/usage/clawt-task-sources.c \
 	$(SRCDIR)/browser/clawt-browser.c \
 	$(SRCDIR)/browser/clawt-secret-vault.c \

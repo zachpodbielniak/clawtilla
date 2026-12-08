@@ -1,0 +1,43 @@
+{
+ "by": "model",
+ "since": 1795737600,
+ "now": 1796299200,
+ "groups": [
+  {
+   "key": "opus",
+   "turns": 2,
+   "unpriced_turns": 0,
+   "input_tokens": 200,
+   "output_tokens": 20,
+   "cost_micros": 3000000
+  },
+  {
+   "key": "sonnet",
+   "turns": 3,
+   "unpriced_turns": 0,
+   "input_tokens": 300,
+   "output_tokens": 30,
+   "cost_micros": 1150000
+  },
+  {
+   "key": "local",
+   "turns": 1,
+   "unpriced_turns": 1,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 0
+  }
+ ],
+ "total": {
+  "turns": 6,
+  "unpriced_turns": 1,
+  "input_tokens": 600,
+  "output_tokens": 60,
+  "cost_micros": 4150000
+ },
+ "media": {
+  "micro_usd": 0,
+  "unpriced_credits": 0,
+  "calls": 0
+ }
+}

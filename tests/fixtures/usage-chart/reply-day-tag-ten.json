@@ -1,0 +1,193 @@
+{
+ "by": "day,tag",
+ "since": 1796169600,
+ "now": 1796299200,
+ "groups": [
+  {
+   "key": "t01",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 1000000
+  },
+  {
+   "key": "t02",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 900000
+  },
+  {
+   "key": "t03",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 800000
+  },
+  {
+   "key": "t04",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 700000
+  },
+  {
+   "key": "t05",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 600000
+  },
+  {
+   "key": "t06",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 500000
+  },
+  {
+   "key": "t07",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 400000
+  },
+  {
+   "key": "t08",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 300000
+  },
+  {
+   "key": "t09",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 200000
+  },
+  {
+   "key": "t10",
+   "turns": 1,
+   "unpriced_turns": 0,
+   "input_tokens": 100,
+   "output_tokens": 10,
+   "cost_micros": 100000
+  }
+ ],
+ "days": [
+  {
+   "key": "2026-12-03",
+   "total": {
+    "turns": 10,
+    "unpriced_turns": 0,
+    "input_tokens": 1000,
+    "output_tokens": 100,
+    "cost_micros": 5500000
+   },
+   "groups": [
+    {
+     "key": "t01",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 1000000
+    },
+    {
+     "key": "t02",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 900000
+    },
+    {
+     "key": "t03",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 800000
+    },
+    {
+     "key": "t04",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 700000
+    },
+    {
+     "key": "t05",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 600000
+    },
+    {
+     "key": "t06",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 500000
+    },
+    {
+     "key": "t07",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 400000
+    },
+    {
+     "key": "t08",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 300000
+    },
+    {
+     "key": "t09",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 200000
+    },
+    {
+     "key": "t10",
+     "turns": 1,
+     "unpriced_turns": 0,
+     "input_tokens": 100,
+     "output_tokens": 10,
+     "cost_micros": 100000
+    }
+   ]
+  }
+ ],
+ "total": {
+  "turns": 10,
+  "unpriced_turns": 0,
+  "input_tokens": 1000,
+  "output_tokens": 100,
+  "cost_micros": 5500000
+ },
+ "media": {
+  "micro_usd": 0,
+  "unpriced_credits": 0,
+  "calls": 0
+ }
+}
