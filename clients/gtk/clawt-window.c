@@ -2179,6 +2179,13 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     clawt_gtk_board_on_event(self, event);
 
     /*
+     * The Spend page while it is up: a turn priced, a usage or spending
+     * event.  Coalesced in gtk-spend.c, so a busy fleet is one re-read
+     * per burst rather than three requests per turn.
+     */
+    clawt_gtk_spend_on_event(self, event);
+
+    /*
      * The notification list is the daemon's (docs/clients.org,
      * "Notifications"), so nothing is recorded here: the panel and the
      * bell are asked for again when anything they count may have moved
@@ -6503,6 +6510,10 @@ on_page_shown(ClawtWindow *self)
     }
     if (clawt_gtk_current_page(self) == CLAWT_PAGE_REHEARSALS) {
         clawt_gtk_refresh_rehearsals(self);
+        return;
+    }
+    if (clawt_gtk_current_page(self) == CLAWT_PAGE_SPEND) {
+        clawt_gtk_refresh_spend(self);
         return;
     }
     if (clawt_gtk_current_page(self) != CLAWT_PAGE_MEMORY)

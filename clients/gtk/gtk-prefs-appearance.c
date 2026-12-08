@@ -99,6 +99,16 @@ static const gchar CLAWT_STRUCTURE_CSS[] =
     ".clawt-meter.success > trough > progress { background-color: @success_bg_color; }\n"
     ".clawt-meter.warning > trough > progress { background-color: @warning_bg_color; }\n"
     ".clawt-meter.error > trough > progress { background-color: @error_bg_color; }\n"
+    /*
+     * The Spend page (gtk-spend.c).  Its chart colours are the chart
+     * model's and are drawn, never styled; these are only the frames
+     * around them, in named colours so a palette reaches them.
+     */
+    ".clawt-spend-card { padding: 14px 16px; }\n"
+    ".clawt-spend-section { padding: 16px 18px; }\n"
+    ".clawt-spend-legend { min-height: 24px; padding: 0 8px; border-radius: 999px; }\n"
+    ".clawt-spend-legend.clawt-spend-on { background-color: alpha(@accent_bg_color, 0.18); }\n"
+    ".clawt-spend-row.clawt-spend-on { background-color: alpha(@accent_bg_color, 0.10); }\n"
     ".clawt-badge {\n"
     "  font-weight: bold;\n"
     "}\n"
