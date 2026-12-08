@@ -1,0 +1,6 @@
+[gate]
+	command = make test
+[tests]
+	path = tests/*
+	run = tests/test-*.c
+	command = t=$(basename \"$1\" .c) && make \"build/release/tests/$t\" && \"build/release/tests/$t\"
