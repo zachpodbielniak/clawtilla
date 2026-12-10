@@ -13118,6 +13118,82 @@ test_usage_summary_for_the_fleet_page(void)
     fixture_teardown(&fixture);
 }
 
+/* One agent.reset, answered: the directory its sessions were moved to. */
+static gchar *
+reset_agent(Fixture *fixture, const gchar *agent_id)
+{
+    g_autofree gchar *body = g_strdup_printf("{\"agent\":\"%s\"}", agent_id);
+    g_autoptr(JsonNode) reply = request(fixture, "agent.reset", body);
+    const gchar *moved;
+
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    moved = json_object_get_string_member(
+        clawt_ipc_frame_get_payload(reply), "moved");
+    g_assert_true(moved != NULL && *moved != '\0');
+    return g_strdup(moved);
+}
+
+static gint64
+reply_total_cost(JsonNode *reply)
+{
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    return json_object_get_int_member(json_object_get_object_member(
+        clawt_ipc_frame_get_payload(reply), "total"), "cost_micros");
+}
+
+/*
+ * VENTURE #1060: a reset moves the sessions, and the spend recorded in
+ * them, to sessions.reset-<time>.  `clawtilla cost --days N` (usage.summary)
+ * and `cost --by` (usage.ledger) read only the live database, so spend from
+ * before a reset vanished from both.  Two resets, a turn before each and
+ * one after: every turn in the window counts once, and an archived turn
+ * older than the window still does not.
+ */
+static void
+test_spend_survives_a_reset(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *since_body = NULL;
+    g_autoptr(JsonNode) summary = NULL;
+    g_autoptr(JsonNode) ledger = NULL;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gint64 since = now - 7 * 86400;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    record_turn(&fixture, "chief", 7000000, now - 30 * 86400);
+    record_turn(&fixture, "chief", 100000, now - 60);
+    first = reset_agent(&fixture, "chief");
+
+    /* the archive is named by the second: a second reset needs a new one */
+    while (g_get_real_time() / G_USEC_PER_SEC <=
+           g_ascii_strtoll(strrchr(first, '-') + 1, NULL, 10))
+        g_usleep(50000);
+    record_turn(&fixture, "chief", 20000, now - 30);
+    second = reset_agent(&fixture, "chief");
+    g_assert_cmpstr(first, !=, second);
+
+    record_turn(&fixture, "chief", 3000, now);
+
+    since_body = g_strdup_printf("{\"since\":%" G_GINT64_FORMAT
+                                 ",\"days\":7,\"sort\":\"cost\"}", since);
+    summary = request(&fixture, "usage.summary", since_body);
+    g_assert_cmpint(reply_total_cost(summary), ==, 123000);
+    g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(
+        clawt_ipc_frame_get_payload(summary), "total"), "turns"), ==, 3);
+
+    g_clear_pointer(&since_body, g_free);
+    since_body = g_strdup_printf("{\"since\":%" G_GINT64_FORMAT
+                                 ",\"by\":\"agent\"}", since);
+    ledger = request(&fixture, "usage.ledger", since_body);
+    g_assert_cmpint(reply_total_cost(ledger), ==, 123000);
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * A daily cap that refuses work is a notice in the alerts drawer.
  *
@@ -17071,6 +17147,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/daemon/usage/fleet-page-summary",
                     test_usage_summary_for_the_fleet_page);
+    g_test_add_func("/daemon/spend-survives-a-reset",
+                    test_spend_survives_a_reset);
     g_test_add_func("/daemon/trigger/tool-says-what-trigger-add-does",
                     test_the_trigger_tool_says_what_trigger_add_does);
     g_test_add_func("/daemon/venture/health-is-an-event",
