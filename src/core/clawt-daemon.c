@@ -4752,7 +4752,8 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	g_autofree gchar *stale = NULL;
 	ClawtTask *about = (task_id != NULL && self->tasks != NULL)
 		? clawt_task_manager_get(self->tasks, task_id) : NULL;
-	const gchar *answer_to = about != NULL
+	const gchar *answer_to = (about != NULL &&
+		g_strcmp0(clawt_task_get_thread_room(about), target) == 0)
 		? clawt_task_get_assignee(about) : target;
 
 	stale = clawt_daemon_refuse_stale_answer(self, from_agent, answer_to,

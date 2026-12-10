@@ -1628,6 +1628,124 @@ test_the_answering_session_may_add_to_its_answer(void)
 	fixture_teardown(&fixture);
 }
 
+static void
+test_a_turn_after_the_answer_is_not_kept(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *chat;
+	g_autofree gchar *wait_args = NULL;
+	g_autofree gchar *text = NULL;
+	ClawtPairAnswer *answer;
+	ClawtTask *task;
+	gboolean is_error;
+	guint told;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = room_of(&fixture, "chief", "user");
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+	                                 "worker", "land PR 228", NULL, NULL);
+	clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+
+	wait_args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"the runner cancels the job\","
+		"\"waiting_on\":\"chief\",\"question\":\"Raise the runner "
+		"timeout, or cut the job's scope?\"}", clawt_task_get_id(task));
+	text = call_tool(&fixture, "worker", NULL, "clawtilla_task_progress",
+	                 wait_args, &is_error);
+	g_assert_false(is_error);
+
+	typing(&fixture, "chief", chat, TRUE);
+	g_clear_pointer(&text, g_free);
+	text = call_tool(&fixture, "chief", chat, "clawtilla_message_agent",
+		"{\"agent_id\":\"worker\",\"body\":\"Keep the runner at 30m and "
+		"cut the job's scope.\"}", &is_error);
+	g_assert_false(is_error);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	answer = g_hash_table_lookup(fixture.daemon->answers_by_pair,
+	                             "worker\nchief");
+	g_assert_nonnull(answer);
+	told = g_hash_table_size(answer->told_turns);
+
+	typing(&fixture, "chief", chat, FALSE);
+	g_usleep(2);
+	typing(&fixture, "chief", chat, TRUE);
+	g_clear_pointer(&text, g_free);
+	text = call_tool(&fixture, "chief", chat, "clawtilla_message_agent",
+		"{\"agent_id\":\"worker\",\"body\":\"Merge it once it is "
+		"green.\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpuint(g_hash_table_size(answer->told_turns), ==, told);
+
+	fixture_teardown(&fixture);
+}
+
+static void
+test_a_reply_about_anothers_task_is_checked_against_its_target(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *chat;
+	const gchar *pair;
+	g_autoptr(ClawtMailboxItem) note = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *wait_args = NULL;
+	g_autofree gchar *reply_args = NULL;
+	g_autofree gchar *note_id = NULL;
+	g_autofree gchar *text = NULL;
+	ClawtTask *task;
+	gboolean is_error;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	connect_agent(&fixture, "other");
+	chat = room_of(&fixture, "chief", "user");
+	pair = room_of(&fixture, "chief", "worker");
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+	                                 "worker", "land PR 228", NULL, NULL);
+	clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+
+	wait_args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"the runner cancels the job\","
+		"\"waiting_on\":\"chief\",\"question\":\"Raise the runner "
+		"timeout, or cut the job's scope?\"}", clawt_task_get_id(task));
+	text = call_tool(&fixture, "worker", NULL, "clawtilla_task_progress",
+	                 wait_args, &is_error);
+	g_assert_false(is_error);
+
+	typing(&fixture, "chief", pair, TRUE);
+	typing(&fixture, "chief", chat, TRUE);
+	closing_text(&fixture, "chief", pair,
+	             "Keep the runner at 30m and cut the job's scope.");
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	note = clawt_mailbox_item_new("other", "chief",
+	                              "PR 228 needs a second reviewer.");
+	clawt_mailbox_item_set_task_id(note, clawt_task_get_id(task));
+	note_id = clawt_mailbox_post(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.daemon->agents, "chief")), note,
+		&error);
+	g_assert_no_error(error);
+
+	reply_args = g_strdup_printf(
+		"{\"message_id\":\"%s\",\"body\":\"I will review it "
+		"myself.\"}", note_id);
+	g_clear_pointer(&text, g_free);
+	text = call_tool(&fixture, "chief", chat, "clawtilla_mailbox_reply",
+	                 reply_args, &is_error);
+	g_assert_false(is_error);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1654,6 +1772,10 @@ main(int argc, char **argv)
 	                test_a_blocked_question_is_answered_once);
 	g_test_add_func("/request-answer/daemon/answering-session-adds-to-it",
 	                test_the_answering_session_may_add_to_its_answer);
+	g_test_add_func("/request-answer/daemon/late-turn-not-kept",
+	                test_a_turn_after_the_answer_is_not_kept);
+	g_test_add_func("/request-answer/daemon/reply-checked-against-target",
+	                test_a_reply_about_anothers_task_is_checked_against_its_target);
 	g_test_add_func("/request-answer/daemon/pair-room-when-it-must",
 	                test_the_answer_stays_in_the_pair_room_when_it_must);
 	g_test_add_func("/request-answer/daemon/pair-budget-is-wired",

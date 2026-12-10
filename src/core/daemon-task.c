@@ -519,17 +519,10 @@ on_answer_idle(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-typedef struct {
-    gchar      *text;
-    gint64      asked_at;
-    gint64      answered_at;
-    GHashTable *told_turns;
-} PairAnswer;
-
 static void
 pair_answer_free(gpointer data)
 {
-    PairAnswer *answer = data;
+    ClawtPairAnswer *answer = data;
 
     g_free(answer->text);
     g_hash_table_unref(answer->told_turns);
@@ -547,6 +540,13 @@ turn_key(const gchar *room_id, gint64 started)
 {
     return g_strdup_printf("%s\n%" G_GINT64_FORMAT,
                            room_id != NULL ? room_id : "", started);
+}
+
+static gboolean
+began_before_the_answer(const ClawtPairAnswer *answer, gint64 started)
+{
+    return started != 0 && started >= answer->asked_at &&
+           started < answer->answered_at;
 }
 
 static gchar *
@@ -578,11 +578,11 @@ remember_answer(ClawtDaemon *self, const gchar *assignee, const gchar *party,
                 const gchar *room_id, GPtrArray *waiting)
 {
     ClawtAgent *answerer = clawt_agent_manager_get(self->agents, party);
-    PairAnswer *answer;
+    ClawtPairAnswer *answer;
     gint64 started;
     guint i;
 
-    answer = g_new0(PairAnswer, 1);
+    answer = g_new0(ClawtPairAnswer, 1);
     answer->text = newest_body_from(
         clawt_agent_manager_get(self->agents, assignee), party, room_id);
     answer->answered_at = g_get_real_time();
@@ -606,7 +606,7 @@ remember_answer(ClawtDaemon *self, const gchar *assignee, const gchar *party,
                          answer);
 }
 
-static PairAnswer *
+static ClawtPairAnswer *
 answer_between(ClawtDaemon *self, const gchar *assignee, const gchar *party)
 {
     g_autofree gchar *key = NULL;
@@ -622,7 +622,7 @@ void
 clawt_daemon_note_answer_sent(ClawtDaemon *self, const gchar *party,
                               const gchar *assignee, const gchar *turn_room)
 {
-    PairAnswer *answer;
+    ClawtPairAnswer *answer;
     gint64 started;
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
@@ -633,7 +633,7 @@ clawt_daemon_note_answer_sent(ClawtDaemon *self, const gchar *party,
 
     started = clawt_agent_get_turn_started_in(
         clawt_agent_manager_get(self->agents, party), turn_room);
-    if (started != 0)
+    if (began_before_the_answer(answer, started))
         g_hash_table_add(answer->told_turns, turn_key(turn_room, started));
 }
 
@@ -643,7 +643,7 @@ clawt_daemon_refuse_stale_answer(ClawtDaemon *self, const gchar *party,
                                  const gchar *turn_room)
 {
     g_autofree gchar *turn = NULL;
-    PairAnswer *answer;
+    ClawtPairAnswer *answer;
     gint64 started;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
@@ -654,8 +654,7 @@ clawt_daemon_refuse_stale_answer(ClawtDaemon *self, const gchar *party,
 
     started = clawt_agent_get_turn_started_in(
         clawt_agent_manager_get(self->agents, party), turn_room);
-    if (started == 0 || started < answer->asked_at ||
-        started >= answer->answered_at)
+    if (!began_before_the_answer(answer, started))
         return NULL;
 
     turn = turn_key(turn_room, started);

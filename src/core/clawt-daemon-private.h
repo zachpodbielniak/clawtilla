@@ -1528,6 +1528,13 @@ void clawt_daemon_tasks_watch_waits(ClawtDaemon *self);
 /* The bus handler clawt_daemon_tasks_watch_waits() connected, gone. */
 void clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self);
 
+typedef struct {
+    gchar      *text;
+    gint64      asked_at;
+    gint64      answered_at;
+    GHashTable *told_turns;
+} ClawtPairAnswer;
+
 gchar *clawt_daemon_refuse_stale_answer(ClawtDaemon *self,
                                         const gchar *party,
                                         const gchar *assignee,
