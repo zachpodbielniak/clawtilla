@@ -509,12 +509,15 @@ counted as zero, so one bad file does not refuse a report about the other
 nine.  It is logged at =g_debug= level only, so run the daemon with
 =G_MESSAGES_DEBUG=Clawtilla= if an agent you know has turns reports none.
 
-*** The numbers reset after =/reset=
+*** The numbers after =/reset=
 
-They do.  =/reset= moves the sessions directory aside, and the history
-goes with it.  The old directory is kept as
-=sessions.reset-<timestamp>=, so the rows are still there to be read by
-hand if you want them.
+They stay.  =/reset= moves the sessions directory aside as
+=sessions.reset-<timestamp>=, with its =token_usage= rows and the ledger
+beside them.  Every spend read -- =clawtilla cost= with or without
+~--by~, ~--chart~ and ~--task~, the Fleet and Spending pages, the daily
+caps, and the task and project budgets -- reads the live database and
+each of these archives, from =clawt_usage_database_paths()=.  A reset
+moves rows and does not copy them, so each turn counts one time.
 
 It also drops the in-memory watermark for that agent, and that half is
 not optional.  The replacement database numbers its rows from 1 again, so

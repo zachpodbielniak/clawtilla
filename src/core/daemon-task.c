@@ -1654,17 +1654,20 @@ seed_task_spend(
 			g_ptr_array_index(agents, i));
 		g_autofree gchar *state_dir = clawt_config_agent_state_dir(
 			self->config, agent_id);
-		g_autofree gchar *db_path = NULL;
+		g_autoptr(GPtrArray) paths = NULL;
 		g_autoptr(GError) error = NULL;
+		guint p;
 
 		if (state_dir == NULL)
 			continue;
 
-		db_path = clawt_usage_database_path(state_dir);
-
-		if (!clawt_usage_task_spend(db_path, ids, spend, &error))
+		paths = clawt_usage_database_paths(state_dir, &error);
+		for (p = 0; paths != NULL && p < paths->len && error == NULL; p++)
+			clawt_usage_task_spend(g_ptr_array_index(paths, p), ids, spend,
+			                       &error);
+		if (error != NULL)
 			g_warning("%s: could not read what its tasks spent: %s",
-			          agent_id, error != NULL ? error->message : "unknown");
+			          agent_id, error->message);
 	}
 
 	g_hash_table_iter_init(&iter, spend);

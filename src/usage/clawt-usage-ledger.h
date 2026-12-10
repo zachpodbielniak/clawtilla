@@ -430,7 +430,9 @@ void clawt_usage_ledger_add_turn(ClawtUsageLedger *self,
  * @error: (out) (optional): return location for a #GError
  *
  * Reads an agent's `token_usage` rows directly, read-only, and its tags
- * from the ledger file, and counts each row.  The read does not create
+ * from the ledger file, and counts each row.  It reads each database
+ * from clawt_usage_database_paths() with the ledger beside it, so the
+ * turns from before an agent reset are counted.  The read does not create
  * tables.  A missing database, a database with no `token_usage` table,
  * or a missing ledger is no history, and none of them is created.
  *

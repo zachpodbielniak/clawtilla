@@ -1575,38 +1575,52 @@ read_token_usage(const gchar *db_path, gint64 since, GError **error)
 	return rows;
 }
 
-gboolean
-clawt_usage_ledger_add_agent(
+/* One of the agent's databases, read, with the tags in the ledger beside it. */
+typedef struct {
+	GHashTable *tags;
+	GPtrArray  *rows;
+	GHashTable *prov_hits;
+} DatabaseRead;
+
+static void
+database_read_free(
+	gpointer data
+){
+	DatabaseRead *read = data;
+
+	g_clear_pointer(&read->tags, g_hash_table_unref);
+	g_clear_pointer(&read->rows, g_ptr_array_unref);
+	g_clear_pointer(&read->prov_hits, g_hash_table_unref);
+	g_free(read);
+}
+
+/* %NULL with @error unset is a database that is not there: no history. */
+static DatabaseRead *
+read_database(
 	ClawtUsageLedger *self,
-	const gchar      *agent_id,
-	const gchar      *state_dir,
+	const gchar      *db_path,
 	gint64            since,
 	GError          **error
 ){
-	g_autofree gchar *db_path = NULL;
 	g_autofree gchar *ledger_path = NULL;
 	g_autoptr(GHashTable) tags = NULL;
 	g_autoptr(GHashTable) prov_hits = NULL;
+	DatabaseRead *read;
 	GPtrArray *rows;
 	guint i;
 
-	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), FALSE);
-	g_return_val_if_fail(agent_id != NULL, FALSE);
-	g_return_val_if_fail(state_dir != NULL, FALSE);
-
-	db_path = clawt_usage_database_path(state_dir);
 	ledger_path = clawt_usage_ledger_path_beside(db_path);
 
 	if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
-		return TRUE;
+		return NULL;
 
 	tags = read_tags(ledger_path, since, error);
 	if (tags == NULL)
-		return FALSE;
+		return NULL;
 
 	rows = read_token_usage(db_path, since, error);
 	if (rows == NULL)
-		return FALSE;
+		return NULL;
 
 	/*
 	 * Read every provenance task before any turn is counted.  A failure
@@ -1640,7 +1654,7 @@ clawt_usage_ledger_add_agent(
 				g_propagate_error(error,
 						  g_steal_pointer(&prov_error));
 				g_ptr_array_unref(rows);
-				return FALSE;
+				return NULL;
 			}
 
 			hit = g_new0(ProvHit, 1);
@@ -1649,6 +1663,24 @@ clawt_usage_ledger_add_agent(
 			g_hash_table_insert(prov_hits, g_strdup(tag->turn_id), hit);
 		}
 	}
+
+	read = g_new0(DatabaseRead, 1);
+	read->tags = g_steal_pointer(&tags);
+	read->rows = rows;
+	read->prov_hits = g_steal_pointer(&prov_hits);
+	return read;
+}
+
+static void
+count_database(
+	ClawtUsageLedger   *self,
+	const gchar        *agent_id,
+	const DatabaseRead *read
+){
+	GHashTable *tags = read->tags;
+	GHashTable *prov_hits = read->prov_hits;
+	GPtrArray *rows = read->rows;
+	guint i;
 
 	for (i = 0; i < rows->len; i++) {
 		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
@@ -1739,8 +1771,46 @@ clawt_usage_ledger_add_agent(
 					    row->input_tokens, row->output_tokens,
 					    row->cost_usd_micros);
 	}
+}
 
-	g_ptr_array_unref(rows);
+gboolean
+clawt_usage_ledger_add_agent(
+	ClawtUsageLedger *self,
+	const gchar      *agent_id,
+	const gchar      *state_dir,
+	gint64            since,
+	GError          **error
+){
+	g_autoptr(GPtrArray) paths = NULL;
+	g_autoptr(GPtrArray) reads = NULL;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_USAGE_LEDGER(self), FALSE);
+	g_return_val_if_fail(agent_id != NULL, FALSE);
+	g_return_val_if_fail(state_dir != NULL, FALSE);
+
+	paths = clawt_usage_database_paths(state_dir, error);
+	if (paths == NULL)
+		return FALSE;
+
+	/* Every database read before any is counted, as for provenance above. */
+	reads = g_ptr_array_new_with_free_func(database_read_free);
+	for (i = 0; i < paths->len; i++) {
+		g_autoptr(GError) local = NULL;
+		DatabaseRead *read = read_database(self,
+						   g_ptr_array_index(paths, i),
+						   since, &local);
+
+		if (local != NULL) {
+			g_propagate_error(error, g_steal_pointer(&local));
+			return FALSE;
+		}
+		if (read != NULL)
+			g_ptr_array_add(reads, read);
+	}
+
+	for (i = 0; i < reads->len; i++)
+		count_database(self, agent_id, g_ptr_array_index(reads, i));
 
 	return TRUE;
 }

@@ -482,13 +482,16 @@ mirror_cost(ClawtVentureMirror *mirror, const gchar *task_id,
     for (i = 0; agents != NULL && i < agents->len; i++) {
         g_autofree gchar *state_dir = clawt_config_agent_state_dir(
             self->config, clawt_agent_get_id(g_ptr_array_index(agents, i)));
-        g_autofree gchar *db_path = NULL;
+        g_autoptr(GPtrArray) paths = NULL;
+        guint p;
 
         if (state_dir == NULL)
             continue;
 
-        db_path = clawt_usage_database_path(state_dir);
-        clawt_usage_task_spend(db_path, ids, spend, NULL);
+        paths = clawt_usage_database_paths(state_dir, NULL);
+        for (p = 0; paths != NULL && p < paths->len; p++)
+            clawt_usage_task_spend(g_ptr_array_index(paths, p), ids, spend,
+                                   NULL);
     }
 
     value = g_hash_table_lookup(spend, task_id);

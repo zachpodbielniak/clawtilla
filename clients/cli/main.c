@@ -7841,10 +7841,8 @@ cost_from_files(
 			const gchar *agent_id = clawt_agent_config_get_id(
 				g_ptr_array_index(agents, i));
 			g_autofree gchar *agent_state = NULL;
-			g_autofree gchar *ledger_path = NULL;
-			g_autofree gchar *db_path = NULL;
-			gint64 one_cost = 0;
-			gint64 one_turns = 0;
+			g_autoptr(GPtrArray) dbs = NULL;
+			guint d;
 
 			if (only_agent != NULL &&
 			    g_strcmp0(only_agent, agent_id) != 0)
@@ -7854,16 +7852,26 @@ cost_from_files(
 			if (agent_state == NULL)
 				continue;
 
-			ledger_path = clawt_usage_ledger_path(agent_state);
-			db_path = clawt_usage_database_path(agent_state);
-			if (!clawt_usage_task_totals(ledger_path, db_path, provenance,
-						     task_id, &one_cost, &one_turns,
-						     &error)) {
+			dbs = clawt_usage_database_paths(agent_state, &error);
+			for (d = 0; dbs != NULL && d < dbs->len; d++) {
+				const gchar *db_path = g_ptr_array_index(dbs, d);
+				g_autofree gchar *ledger_path =
+					clawt_usage_ledger_path_beside(db_path);
+				gint64 one_cost = 0;
+				gint64 one_turns = 0;
+
+				if (!clawt_usage_task_totals(ledger_path, db_path,
+							     provenance, task_id,
+							     &one_cost, &one_turns,
+							     &error))
+					break;
+				micros += one_cost;
+				turns += one_turns;
+			}
+			if (error != NULL) {
 				g_printerr("clawtilla cost: %s\n", error->message);
 				return EXIT_FAILURE;
 			}
-			micros += one_cost;
-			turns += one_turns;
 		}
 
 		paths = clawt_usage_provenance_paths(provenance, task_id, &error);

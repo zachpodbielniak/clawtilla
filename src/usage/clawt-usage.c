@@ -109,6 +109,41 @@ clawt_usage_database_path(const gchar *state_dir)
     return g_build_filename(state_dir, "sessions", "libreclaw.db", NULL);
 }
 
+static gint
+compare_paths(gconstpointer a, gconstpointer b)
+{
+    return g_strcmp0(*(const gchar *const *)a, *(const gchar *const *)b);
+}
+
+GPtrArray *
+clawt_usage_database_paths(const gchar *state_dir, GError **error)
+{
+    g_autoptr(GPtrArray) paths = NULL;
+    g_autoptr(GDir) dir = NULL;
+    g_autoptr(GError) local = NULL;
+    const gchar *name;
+
+    g_return_val_if_fail(state_dir != NULL, NULL);
+
+    paths = g_ptr_array_new_with_free_func(g_free);
+    dir = g_dir_open(state_dir, 0, &local);
+    if (dir == NULL) {
+        if (!g_error_matches(local, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            g_propagate_error(error, g_steal_pointer(&local));
+            return NULL;
+        }
+    } else {
+        while ((name = g_dir_read_name(dir)) != NULL)
+            if (g_str_has_prefix(name, "sessions.reset-"))
+                g_ptr_array_add(paths, g_build_filename(state_dir, name,
+                                                        "libreclaw.db", NULL));
+        g_ptr_array_sort(paths, compare_paths);
+    }
+    g_ptr_array_insert(paths, 0, clawt_usage_database_path(state_dir));
+
+    return g_steal_pointer(&paths);
+}
+
 /* ── Reading ─────────────────────────────────────────────────────── */
 
 /*
@@ -234,28 +269,20 @@ clawt_usage_day_starts(gint64 now, guint days)
     return starts;
 }
 
-gboolean
-clawt_usage_read_report(const gchar       *db_path,
-                        gint64             since,
-                        const gint64      *day_starts,
-                        guint              days,
-                        ClawtUsageTotals  *out,
-                        gint64            *last_turn_at,
-                        gint64            *daily_micros,
-                        GError           **error)
+/* One database's rows, added to what @out and the rest already hold. */
+static gboolean
+add_report(const gchar       *db_path,
+           gint64             since,
+           const gint64      *day_starts,
+           guint              days,
+           ClawtUsageTotals  *out,
+           gint64            *last_turn_at,
+           gint64            *daily_micros,
+           GError           **error)
 {
     g_autoptr(LcDatabase) db = NULL;
     GPtrArray *rows;
     guint i;
-
-    g_return_val_if_fail(db_path != NULL, FALSE);
-    g_return_val_if_fail(out != NULL, FALSE);
-
-    memset(out, 0, sizeof(*out));
-    if (last_turn_at != NULL)
-        *last_turn_at = 0;
-    if (daily_micros != NULL && days > 0)
-        memset(daily_micros, 0, sizeof(gint64) * days);
 
     db = open_agent_database(db_path, error);
     if (db == NULL)
@@ -302,6 +329,64 @@ clawt_usage_read_report(const gchar       *db_path,
 
     g_ptr_array_unref(rows);
     lc_database_close(db);
+
+    return TRUE;
+}
+
+static void
+clear_report(ClawtUsageTotals *out, gint64 *last_turn_at,
+             gint64 *daily_micros, guint days)
+{
+    memset(out, 0, sizeof(*out));
+    if (last_turn_at != NULL)
+        *last_turn_at = 0;
+    if (daily_micros != NULL && days > 0)
+        memset(daily_micros, 0, sizeof(gint64) * days);
+}
+
+gboolean
+clawt_usage_read_report(const gchar       *db_path,
+                        gint64             since,
+                        const gint64      *day_starts,
+                        guint              days,
+                        ClawtUsageTotals  *out,
+                        gint64            *last_turn_at,
+                        gint64            *daily_micros,
+                        GError           **error)
+{
+    g_return_val_if_fail(db_path != NULL, FALSE);
+    g_return_val_if_fail(out != NULL, FALSE);
+
+    clear_report(out, last_turn_at, daily_micros, days);
+    return add_report(db_path, since, day_starts, days, out, last_turn_at,
+                      daily_micros, error);
+}
+
+gboolean
+clawt_usage_read_agent_report(const gchar       *state_dir,
+                              gint64             since,
+                              const gint64      *day_starts,
+                              guint              days,
+                              ClawtUsageTotals  *out,
+                              gint64            *last_turn_at,
+                              gint64            *daily_micros,
+                              GError           **error)
+{
+    g_autoptr(GPtrArray) paths = NULL;
+    guint i;
+
+    g_return_val_if_fail(state_dir != NULL, FALSE);
+    g_return_val_if_fail(out != NULL, FALSE);
+
+    clear_report(out, last_turn_at, daily_micros, days);
+    paths = clawt_usage_database_paths(state_dir, error);
+    if (paths == NULL)
+        return FALSE;
+
+    for (i = 0; i < paths->len; i++)
+        if (!add_report(g_ptr_array_index(paths, i), since, day_starts, days,
+                        out, last_turn_at, daily_micros, error))
+            return FALSE;
 
     return TRUE;
 }

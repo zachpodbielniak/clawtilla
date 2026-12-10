@@ -107,6 +107,24 @@ gchar *clawt_usage_format_cost(gint64 cost_micros);
 gchar *clawt_usage_database_path(const gchar *state_dir);
 
 /**
+ * clawt_usage_database_paths:
+ * @state_dir: an agent's state directory
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Every database that holds the agent's recorded turns: the live one
+ * from clawt_usage_database_path() first, then the one in each
+ * `sessions.reset-<time>` directory that `agent.reset` moved aside,
+ * oldest first.  A reset moves rows and never copies them, so a sum
+ * over these paths counts each turn one time.  The paths need not
+ * exist.  A state directory that is not there gives the live path only.
+ *
+ * Returns: (transfer full) (element-type utf8) (nullable): the paths, or
+ *   %NULL when the state directory could not be read
+ */
+GPtrArray *clawt_usage_database_paths(const gchar  *state_dir,
+                                      GError      **error);
+
+/**
  * clawt_usage_read_totals:
  * @db_path: an agent's libreclaw database
  * @since: unix seconds to count from, or 0 for everything
@@ -175,6 +193,33 @@ gboolean clawt_usage_read_report(const gchar       *db_path,
                                  gint64            *last_turn_at,
                                  gint64            *daily_micros,
                                  GError           **error);
+
+/**
+ * clawt_usage_read_agent_report: (skip)
+ * @state_dir: an agent's state directory
+ * @since: as for clawt_usage_read_report()
+ * @day_starts: (nullable): as for clawt_usage_read_report()
+ * @days: as for clawt_usage_read_report()
+ * @out: (out caller-allocates): the totals since @since
+ * @last_turn_at: (out) (optional): as for clawt_usage_read_report()
+ * @daily_micros: (out caller-allocates) (array length=days) (optional):
+ *   as for clawt_usage_read_report()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_usage_read_report() over every database from
+ * clawt_usage_database_paths(), summed: the agent's spend with the
+ * turns from before each reset still in it.
+ *
+ * Returns: %TRUE if every database could be read (or was not there)
+ */
+gboolean clawt_usage_read_agent_report(const gchar       *state_dir,
+                                       gint64             since,
+                                       const gint64      *day_starts,
+                                       guint              days,
+                                       ClawtUsageTotals  *out,
+                                       gint64            *last_turn_at,
+                                       gint64            *daily_micros,
+                                       GError           **error);
 
 /**
  * ClawtIdleState:
@@ -458,7 +503,8 @@ gint64 clawt_usage_drain_tagged(ClawtUsage           *self,
 
 /**
  * clawt_usage_task_spend:
- * @db_path: an agent's libreclaw database (clawt_usage_database_path())
+ * @db_path: one of an agent's libreclaw databases
+ *   (clawt_usage_database_paths()); call it for each
  * @task_ids: (element-type utf8 utf8): the tasks to total, as a set
  * @spend: (element-type utf8 gint64): where each task's cost in
  *   micro-dollars is added, keyed by task id; tasks this agent spent

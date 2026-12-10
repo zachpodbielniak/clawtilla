@@ -835,7 +835,6 @@ clawt_daemon_handle_misc(
             ClawtAgent *agent = g_ptr_array_index(agents, i);
             const gchar *agent_id = clawt_agent_get_id(agent);
             g_autofree gchar *state_dir = NULL;
-            g_autofree gchar *db_path = NULL;
             g_autoptr(GError) read_error = NULL;
             UsageRow row = { 0 };
 
@@ -843,7 +842,6 @@ clawt_daemon_handle_misc(
             if (state_dir == NULL)
                 continue;
 
-            db_path = clawt_usage_database_path(state_dir);
             row.agent = agent;
             if (days > 0)
                 row.daily = g_new0(gint64, days);
@@ -853,9 +851,10 @@ clawt_daemon_handle_misc(
              * fleet report that refuses because one agent's file is
              * mid-write tells you nothing about the other nine.
              */
-            if (!clawt_usage_read_report(db_path, since, day_starts, days,
-                                         &row.totals, &row.last_turn_at, row.daily,
-                                         &read_error)) {
+            if (!clawt_usage_read_agent_report(state_dir, since, day_starts,
+                                               days, &row.totals,
+                                               &row.last_turn_at, row.daily,
+                                               &read_error)) {
                 g_debug("usage: %s: %s", agent_id,
                         read_error != NULL ? read_error->message : "unknown");
             }

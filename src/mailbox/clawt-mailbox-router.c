@@ -103,15 +103,24 @@ daily_cost(ClawtConfig *config, const gchar *id, gint64 since,
            gint64 *cost, GError **error)
 {
 	g_autofree gchar *state = clawt_config_agent_state_dir(config, id);
-	g_autofree gchar *path = clawt_usage_database_path(state);
-	g_autoptr(GDir) dir = NULL;
+	g_autoptr(GPtrArray) paths = NULL;
 	ClawtUsageTotals totals;
-	const gchar *name;
+	guint i;
 
 	*cost = 0;
-	if (!daily_read_totals(path, since, &totals, error))
+	paths = clawt_usage_database_paths(state, error);
+	if (paths == NULL)
 		return FALSE;
-	*cost = MAX(totals.cost_micros, 0);
+	for (i = 0; i < paths->len; i++) {
+		if (!daily_read_totals(g_ptr_array_index(paths, i), since, &totals,
+		                       error))
+			return FALSE;
+		/* Saturation keeps corrupt/extreme totals from reopening admission. */
+		if (totals.cost_micros > G_MAXINT64 - *cost)
+			*cost = G_MAXINT64;
+		else
+			*cost += MAX(totals.cost_micros, 0);
+	}
 	if (!g_file_test(state, G_FILE_TEST_EXISTS))
 		return TRUE;
 
@@ -127,23 +136,6 @@ daily_cost(ClawtConfig *config, const gchar *id, gint64 since,
 			clawt_config_get_int(config, "orchestration.meshy_credit_micros"),
 			&micros, NULL, NULL);
 		*cost = (micros > G_MAXINT64 - *cost) ? G_MAXINT64 : *cost + micros;
-	}
-	dir = g_dir_open(state, 0, error);
-	if (dir == NULL)
-		return FALSE;
-	while ((name = g_dir_read_name(dir)) != NULL) {
-		g_autofree gchar *archive = NULL;
-
-		if (!g_str_has_prefix(name, "sessions.reset-"))
-			continue;
-		archive = g_build_filename(state, name, "libreclaw.db", NULL);
-		if (!daily_read_totals(archive, since, &totals, error))
-			return FALSE;
-		/* Saturation keeps corrupt/extreme totals from reopening admission. */
-		if (totals.cost_micros > G_MAXINT64 - *cost)
-			*cost = G_MAXINT64;
-		else
-			*cost += MAX(totals.cost_micros, 0);
 	}
 	return TRUE;
 }

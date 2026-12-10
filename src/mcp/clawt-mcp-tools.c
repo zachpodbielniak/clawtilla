@@ -6069,7 +6069,6 @@ tool_fleet_cost(ClawtMcpTools *self, const gchar *agent_id)
         ClawtAgent *agent = g_ptr_array_index(agents, i);
         const gchar *id = clawt_agent_get_id(agent);
         g_autofree gchar *state_dir = NULL;
-        g_autofree gchar *db_path = NULL;
         g_autofree gchar *cost = NULL;
         ClawtUsageTotals totals = { 0, 0, 0, 0 };
 
@@ -6077,8 +6076,8 @@ tool_fleet_cost(ClawtMcpTools *self, const gchar *agent_id)
         if (state_dir == NULL)
             continue;
 
-        db_path = clawt_usage_database_path(state_dir);
-        clawt_usage_read_totals(db_path, 0, &totals, NULL);
+        clawt_usage_read_agent_report(state_dir, 0, NULL, 0, &totals, NULL,
+                                      NULL, NULL);
         clawt_usage_totals_add(&fleet, &totals);
 
         cost = clawt_usage_format_cost(totals.cost_micros);

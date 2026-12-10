@@ -97,10 +97,13 @@ spend_read_new(ClawtDaemon *self, const gchar *project_id, gint64 now)
 	for (i = 0; agents != NULL && i < agents->len; i++) {
 		g_autofree gchar *state_dir = clawt_config_agent_state_dir(
 			self->config, clawt_agent_get_id(g_ptr_array_index(agents, i)));
+		g_autoptr(GPtrArray) paths = NULL;
 
 		if (state_dir != NULL)
-			g_ptr_array_add(read->ledgers,
-			                clawt_usage_database_path(state_dir));
+			paths = clawt_usage_database_paths(state_dir, NULL);
+		if (paths != NULL)
+			g_ptr_array_extend_and_steal(read->ledgers,
+			                             g_steal_pointer(&paths));
 	}
 
 	return read;
