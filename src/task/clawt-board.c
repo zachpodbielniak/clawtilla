@@ -241,16 +241,8 @@ clawt_board_parse_window(const gchar  *spec,
 
 /* ── Classification: the rules ─────────────────────────────────────── */
 
-/*
- * Whether the card's assignee has said anything since @child finished:
- * a progress note, a wait or a phase report after a failure is the
- * agent having seen it and gone on, so the failure no longer pins the
- * card.  Without this a fan-out that replaced one failed child with a
- * fresh delegation would stay blocked until the day dropped the failure
- * out of memory.
- */
 static gboolean
-child_acknowledged(ClawtTask *card, ClawtTask *child)
+assignee_reported_since(ClawtTask *card, ClawtTask *child)
 {
     gint64 finished = clawt_task_get_finished_at(child);
     gint64 said = MAX(clawt_task_get_reported_at(card),
@@ -389,11 +381,11 @@ clawt_board_classify(const ClawtBoardFacts *facts,
             review_for_owner = TRUE;
 
         if (child_state == CLAWT_TASK_FAILED &&
-            !child_acknowledged(task, child))
+            !assignee_reported_since(task, child))
             why |= CLAWT_BOARD_BLOCK_CHILD_FAILED;
 
         if (child_state == CLAWT_TASK_STALLED &&
-            !child_acknowledged(task, child))
+            !assignee_reported_since(task, child))
             why |= CLAWT_BOARD_BLOCK_CHILD_STALLED;
 
         /* A child that waits on the operator is the operator's decision. */
@@ -1124,7 +1116,7 @@ add_blocks(JsonBuilder *builder, const Build *b, Card *card)
                 ClawtTask *child = g_ptr_array_index(card->children, i);
 
                 if (clawt_task_get_state(child) != want ||
-                    child_acknowledged(task, child))
+                    assignee_reported_since(task, child))
                     continue;
 
                 json_builder_begin_object(builder);

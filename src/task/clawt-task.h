@@ -1342,8 +1342,11 @@ gint64 clawt_task_get_progress_at(ClawtTask *self);
  * clawt_task_get_reported_at:
  * @self: a #ClawtTask
  *
- * Returns: when its assignee last reported on it on purpose, through a
- *   progress note or a wait, a Unix time, or 0
+ * When its assignee last wrote a progress note or started a wait on it.
+ * Unlike clawt_task_get_progress_at(), a wait moves it too.  A turn
+ * that ended with the work still open does not.
+ *
+ * Returns: a Unix time, or 0
  */
 gint64 clawt_task_get_reported_at(ClawtTask *self);
 
@@ -1352,8 +1355,8 @@ gint64 clawt_task_get_reported_at(ClawtTask *self);
  * @self: a #ClawtTask
  * @at: a Unix time
  *
- * Sets when its assignee last reported on it on purpose.  A turn that
- * ended with the work still open does not count.
+ * Sets when its assignee last wrote a progress note or started a wait on
+ * it.
  */
 void clawt_task_set_reported_at(ClawtTask *self, gint64 at);
 
