@@ -1342,9 +1342,10 @@ gint64 clawt_task_get_progress_at(ClawtTask *self);
  * clawt_task_get_reported_at:
  * @self: a #ClawtTask
  *
- * When its assignee last wrote a progress note or started a wait on it.
- * Unlike clawt_task_get_progress_at(), a wait moves it too.  A turn
- * that ended with the work still open does not.
+ * When its assignee last wrote a progress note, reported a new phase or
+ * started a wait on it.  Unlike clawt_task_get_progress_at(), a phase or
+ * a wait moves it too.  A turn that ended with the work still open does
+ * not, and neither does a phase the task manager set on its own.
  *
  * Returns: a Unix time, or 0
  */
@@ -1355,8 +1356,8 @@ gint64 clawt_task_get_reported_at(ClawtTask *self);
  * @self: a #ClawtTask
  * @at: a Unix time
  *
- * Sets when its assignee last wrote a progress note or started a wait on
- * it.
+ * Sets when its assignee last wrote a progress note, reported a new phase
+ * or started a wait on it.
  */
 void clawt_task_set_reported_at(ClawtTask *self, gint64 at);
 

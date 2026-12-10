@@ -1416,6 +1416,8 @@ clawt_task_manager_set_phase(ClawtTaskManager  *self,
         !clawt_task_set_phase(task, phase, 0))
         return TRUE;
 
+    clawt_task_set_reported_at(task, clawt_task_get_phase_at(task));
+
     what = g_strdup_printf("phase %s", clawt_task_phase_to_nick(phase));
     emit_changed(self, task, what);
 

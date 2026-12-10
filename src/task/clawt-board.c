@@ -245,10 +245,8 @@ static gboolean
 assignee_reported_since(ClawtTask *card, ClawtTask *child)
 {
     gint64 finished = clawt_task_get_finished_at(child);
-    gint64 said = MAX(clawt_task_get_reported_at(card),
-                      clawt_task_get_phase_at(card));
 
-    return finished > 0 && said > finished;
+    return finished > 0 && clawt_task_get_reported_at(card) > finished;
 }
 
 gboolean

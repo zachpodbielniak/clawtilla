@@ -1354,6 +1354,54 @@ test_board_turn_end_keeps_failure_pinned(
 	}
 }
 
+static void
+test_board_only_a_report_unpins_failure(
+	BoardFixture  *fixture,
+	gconstpointer  data
+){
+	g_autoptr(GError) error = NULL;
+	ClawtTask *old;
+	ClawtTask *child;
+
+	(void)data;
+
+	old = make_task("old", "oxpecker", "running", NULL, NOW - HOUR,
+	                NOW - HOUR, NOW - HOUR, 0,
+	                "\"phase\":\"gating\",\"phase_at\":1799999940,");
+	g_assert_cmpint(clawt_task_get_phase_at(old), ==, NOW - MINUTE);
+	g_assert_cmpint(clawt_task_get_reported_at(old), ==, 0);
+	save(fixture, old);
+	save(fixture, make_task("old-1", "wildebuild", "failed", "old",
+	                        NOW - HOUR, NOW - HOUR, NOW - 10 * MINUTE,
+	                        NOW - 10 * MINUTE, NULL));
+	g_assert_cmpuint(clawt_task_manager_load(fixture->manager, WINDOW_START,
+	                                         &error), ==, 2);
+	g_assert_no_error(error);
+	{
+		g_autoptr(JsonNode) board = build_board(fixture, FALSE);
+		g_autofree gchar *blocked = column_ids(json_node_get_object(board),
+		                                       "blocked");
+
+		g_assert_cmpstr(blocked, ==, "old");
+	}
+
+	g_assert_true(clawt_task_manager_fail(fixture->manager, "del-a-1",
+	                                      "the build broke"));
+	child = clawt_task_manager_get(fixture->manager, "del-a-1");
+	clawt_task_set_finished_at(child, clawt_task_get_finished_at(child) - 60);
+	g_assert_true(clawt_task_manager_set_phase(fixture->manager, "del-a",
+	                                           CLAWT_TASK_PHASE_GATING,
+	                                           &error));
+	g_assert_no_error(error);
+	{
+		g_autoptr(JsonNode) board = build_board(fixture, FALSE);
+		g_autofree gchar *blocked = column_ids(json_node_get_object(board),
+		                                       "blocked");
+
+		g_assert_cmpstr(blocked, ==, "old");
+	}
+}
+
 /* What leaves the board is counted, so the totals still add up. */
 static void
 test_board_done_and_hidden(
@@ -1552,6 +1600,9 @@ main(int argc, char *argv[])
 	           test_board_pins_blocked, board_teardown);
 	g_test_add("/board/build/turn-end-keeps-failure-pinned", BoardFixture,
 	           NULL, board_setup, test_board_turn_end_keeps_failure_pinned,
+	           board_teardown);
+	g_test_add("/board/build/only-a-report-unpins-failure", BoardFixture,
+	           NULL, board_setup, test_board_only_a_report_unpins_failure,
 	           board_teardown);
 	g_test_add("/board/build/done-and-hidden", BoardFixture, NULL,
 	           board_setup, test_board_done_and_hidden, board_teardown);
