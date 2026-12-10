@@ -1528,6 +1528,60 @@ test_daemon_a_note_reaches_the_task(void)
 }
 
 /*
+ * A second turn of beta that carries @task but runs in the pair's direct
+ * room, beside the one in the task's own room.
+ */
+static void
+beta_turn_in_direct_room(Daemon *fixture, ClawtTask *task)
+{
+	ClawtLinkServer *server = clawt_daemon_get_link_server(fixture->daemon);
+	const gchar *room = clawt_room_get_id(clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture->daemon), "beta", "chief"));
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("chief", "beta",
+		"carry on with it");
+
+	clawt_mailbox_item_set_room(item, room);
+	clawt_mailbox_item_set_task_id(item, clawt_task_get_id(task));
+	clawt_agent_deliver_item(daemon_agent(fixture, "beta"), item, TRUE);
+	g_signal_emit_by_name(server, "typing", "beta", room, TRUE);
+}
+
+/*
+ * A turn that carries a task but is not the one working on it -- beta's
+ * turn in the direct room, while its turn in the task's room is still
+ * running -- ending does not settle the task.
+ */
+static void
+test_daemon_another_turn_ending_keeps_the_task(void)
+{
+	Daemon fixture = { 0 };
+	ClawtLinkServer *server;
+	ClawtTask *task;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autofree gchar *direct = clawt_room_manager_direct_id("beta", "chief");
+
+	daemon_setup(&fixture);
+	server = clawt_daemon_get_link_server(fixture.daemon);
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	taken = beta_takes_its_work(&fixture);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(taken), ==,
+		clawt_task_get_thread_room(task));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	beta_turn_in_direct_room(&fixture, task);
+	g_signal_emit_by_name(server, "typing", "beta", direct, FALSE);
+	g_signal_emit_by_name(server, "message", "beta", direct,
+		"Noted, the task session has it.", clawt_task_get_id(task));
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * VENTURE #224: a delegation is filed under the calling turn's task only
  * when the turn has one, or when asked.  The chief runs a task turn in
  * room-a and a plain conversation in room-b at once:
@@ -2182,6 +2236,8 @@ main(int argc, char **argv)
 		test_daemon_thread_and_consult_delegation);
 	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-task",
 	                test_daemon_a_note_reaches_the_task);
+	g_test_add_func("/delegation-modes/daemon/another-turn-keeps-the-task",
+	                test_daemon_another_turn_ending_keeps_the_task);
 	g_test_add_func("/delegation-modes/daemon/parent-follows-the-turn",
 	                test_daemon_delegation_parent_follows_the_turn);
 	g_test_add_func("/delegation-modes/daemon/parent-is-never-borrowed",
