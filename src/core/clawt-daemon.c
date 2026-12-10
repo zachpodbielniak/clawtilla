@@ -4749,6 +4749,18 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	ClawtTask *assignment = NULL;
 	const gchar *answered_room = NULL;
 	const gchar *asked_from = NULL;
+	g_autofree gchar *stale = NULL;
+	ClawtTask *about = (task_id != NULL && self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+	const gchar *answer_to = about != NULL
+		? clawt_task_get_assignee(about) : target;
+
+	stale = clawt_daemon_refuse_stale_answer(self, from_agent, answer_to,
+		turn_room);
+	if (stale != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, stale);
+		return FALSE;
+	}
 
 	/*
 	 * The task's own assignment: its first delivery, from its delegator,
@@ -4927,6 +4939,8 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 
 	if (clawt_mailbox_router_send(self->router, message, error) < 0)
 		return FALSE;
+
+	clawt_daemon_note_answer_sent(self, from_agent, answer_to, turn_room);
 
 	/*
 	 * What this call means for the text the turn ends with (0.34.2):

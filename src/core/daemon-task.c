@@ -519,6 +519,159 @@ on_answer_idle(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+typedef struct {
+    gchar      *text;
+    gint64      asked_at;
+    gint64      answered_at;
+    GHashTable *told_turns;
+} PairAnswer;
+
+static void
+pair_answer_free(gpointer data)
+{
+    PairAnswer *answer = data;
+
+    g_free(answer->text);
+    g_hash_table_unref(answer->told_turns);
+    g_free(answer);
+}
+
+static gchar *
+pair_key(const gchar *assignee, const gchar *party)
+{
+    return g_strconcat(assignee, "\n", party, NULL);
+}
+
+static gchar *
+turn_key(const gchar *room_id, gint64 started)
+{
+    return g_strdup_printf("%s\n%" G_GINT64_FORMAT,
+                           room_id != NULL ? room_id : "", started);
+}
+
+static gchar *
+newest_body_from(ClawtAgent *assignee, const gchar *party,
+                 const gchar *room_id)
+{
+    ClawtMailboxFilter every_item = { -1, 0, TRUE };
+    g_autoptr(GPtrArray) items = NULL;
+    guint i;
+
+    if (assignee == NULL || clawt_agent_get_mailbox(assignee) == NULL)
+        return NULL;
+
+    items = clawt_mailbox_list(clawt_agent_get_mailbox(assignee),
+                               &every_item);
+    for (i = items != NULL ? items->len : 0; i > 0; i--) {
+        ClawtMailboxItem *item = g_ptr_array_index(items, i - 1);
+
+        if (g_strcmp0(clawt_mailbox_item_get_from(item), party) == 0 &&
+            g_strcmp0(clawt_mailbox_item_get_room(item), room_id) == 0)
+            return g_strdup(clawt_mailbox_item_get_body(item));
+    }
+
+    return NULL;
+}
+
+static void
+remember_answer(ClawtDaemon *self, const gchar *assignee, const gchar *party,
+                const gchar *room_id, GPtrArray *waiting)
+{
+    ClawtAgent *answerer = clawt_agent_manager_get(self->agents, party);
+    PairAnswer *answer;
+    gint64 started;
+    guint i;
+
+    answer = g_new0(PairAnswer, 1);
+    answer->text = newest_body_from(
+        clawt_agent_manager_get(self->agents, assignee), party, room_id);
+    answer->answered_at = g_get_real_time();
+    answer->asked_at = answer->answered_at;
+    answer->told_turns = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+
+    for (i = 0; i < waiting->len; i++)
+        answer->asked_at = MIN(answer->asked_at,
+            clawt_task_get_state_at(g_ptr_array_index(waiting, i)) *
+            G_USEC_PER_SEC);
+
+    started = clawt_agent_get_turn_started_in(answerer, room_id);
+    if (started != 0)
+        g_hash_table_add(answer->told_turns, turn_key(room_id, started));
+
+    if (self->answers_by_pair == NULL)
+        self->answers_by_pair = g_hash_table_new_full(g_str_hash,
+            g_str_equal, g_free, pair_answer_free);
+    g_hash_table_replace(self->answers_by_pair, pair_key(assignee, party),
+                         answer);
+}
+
+static PairAnswer *
+answer_between(ClawtDaemon *self, const gchar *assignee, const gchar *party)
+{
+    g_autofree gchar *key = NULL;
+
+    if (self->answers_by_pair == NULL || party == NULL || assignee == NULL)
+        return NULL;
+
+    key = pair_key(assignee, party);
+    return g_hash_table_lookup(self->answers_by_pair, key);
+}
+
+void
+clawt_daemon_note_answer_sent(ClawtDaemon *self, const gchar *party,
+                              const gchar *assignee, const gchar *turn_room)
+{
+    PairAnswer *answer;
+    gint64 started;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    answer = answer_between(self, assignee, party);
+    if (answer == NULL)
+        return;
+
+    started = clawt_agent_get_turn_started_in(
+        clawt_agent_manager_get(self->agents, party), turn_room);
+    if (started != 0)
+        g_hash_table_add(answer->told_turns, turn_key(turn_room, started));
+}
+
+gchar *
+clawt_daemon_refuse_stale_answer(ClawtDaemon *self, const gchar *party,
+                                 const gchar *assignee,
+                                 const gchar *turn_room)
+{
+    g_autofree gchar *turn = NULL;
+    PairAnswer *answer;
+    gint64 started;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    answer = answer_between(self, assignee, party);
+    if (answer == NULL)
+        return NULL;
+
+    started = clawt_agent_get_turn_started_in(
+        clawt_agent_manager_get(self->agents, party), turn_room);
+    if (started == 0 || started < answer->asked_at ||
+        started >= answer->answered_at)
+        return NULL;
+
+    turn = turn_key(turn_room, started);
+    if (!g_hash_table_add(answer->told_turns, g_steal_pointer(&turn)))
+        return NULL;
+
+    return g_strdup_printf(
+        "Not sent: another of your sessions already answered %s's question, "
+        "after this session began, and %s is working on that answer:\n\n"
+        "%s\n\n"
+        "If yours still has to reach %s knowing that, send it again.",
+        assignee, assignee,
+        answer->text != NULL ? answer->text : "(its text was not kept)",
+        assignee);
+}
+
 static void
 on_answer_queued(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
@@ -554,6 +707,8 @@ on_answer_queued(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
     waiting = tasks_waiting_for(self, assignee, party);
     if (waiting->len == 0)
         return;
+
+    remember_answer(self, assignee, party, room, waiting);
 
     answered = g_new0(Answered, 1);
     answered->daemon = g_object_ref(self);
@@ -651,6 +806,7 @@ clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self)
     if (self->bus != NULL && self->waits_bus_handler != 0)
         g_signal_handler_disconnect(self->bus, self->waits_bus_handler);
     self->waits_bus_handler = 0;
+    g_clear_pointer(&self->answers_by_pair, g_hash_table_unref);
 }
 
 gboolean

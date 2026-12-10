@@ -1580,6 +1580,54 @@ test_a_blocked_question_is_answered_once(void)
 	fixture_teardown(&fixture);
 }
 
+static void
+test_the_answering_session_may_add_to_its_answer(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *chat;
+	g_autofree gchar *wait_args = NULL;
+	g_autofree gchar *text = NULL;
+	ClawtTask *task;
+	gboolean is_error;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = room_of(&fixture, "chief", "user");
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+	                                 "worker", "land PR 228", NULL, NULL);
+	clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+
+	wait_args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"the runner cancels the job\","
+		"\"waiting_on\":\"chief\",\"question\":\"Raise the runner "
+		"timeout, or cut the job's scope?\"}", clawt_task_get_id(task));
+	text = call_tool(&fixture, "worker", NULL, "clawtilla_task_progress",
+	                 wait_args, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+
+	typing(&fixture, "chief", chat, TRUE);
+
+	g_clear_pointer(&text, g_free);
+	text = call_tool(&fixture, "chief", chat, "clawtilla_message_agent",
+		"{\"agent_id\":\"worker\",\"body\":\"Keep the runner at 30m and "
+		"cut the job's scope.\"}", &is_error);
+	g_assert_false(is_error);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	g_clear_pointer(&text, g_free);
+	text = call_tool(&fixture, "chief", chat, "clawtilla_message_agent",
+		"{\"agent_id\":\"worker\",\"body\":\"Cut the mutation tests "
+		"first.\"}", &is_error);
+	g_assert_false(is_error);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1604,6 +1652,8 @@ main(int argc, char **argv)
 	                test_a_message_to_the_asker_is_the_one_answer);
 	g_test_add_func("/request-answer/daemon/blocked-question-answered-once",
 	                test_a_blocked_question_is_answered_once);
+	g_test_add_func("/request-answer/daemon/answering-session-adds-to-it",
+	                test_the_answering_session_may_add_to_its_answer);
 	g_test_add_func("/request-answer/daemon/pair-room-when-it-must",
 	                test_the_answer_stays_in_the_pair_room_when_it_must);
 	g_test_add_func("/request-answer/daemon/pair-budget-is-wired",

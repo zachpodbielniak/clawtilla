@@ -682,6 +682,7 @@ struct _ClawtDaemon {
     gulong             stuck_bus_handler;
     /* daemon-task.c: an answer from a waited-on agent ends the wait. */
     gulong             waits_bus_handler;
+    GHashTable        *answers_by_pair;
 
     /* daemon-browser.c: every browser session, made on an agent's first call */
     ClawtBrowserManager *browsers;
@@ -1526,6 +1527,15 @@ void clawt_daemon_tasks_watch_waits(ClawtDaemon *self);
 
 /* The bus handler clawt_daemon_tasks_watch_waits() connected, gone. */
 void clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self);
+
+gchar *clawt_daemon_refuse_stale_answer(ClawtDaemon *self,
+                                        const gchar *party,
+                                        const gchar *assignee,
+                                        const gchar *turn_room);
+void clawt_daemon_note_answer_sent(ClawtDaemon *self,
+                                   const gchar *party,
+                                   const gchar *assignee,
+                                   const gchar *turn_room);
 
 /*
  * clawt_daemon_held_changed:
