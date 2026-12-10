@@ -1299,6 +1299,62 @@ test_board_pins_blocked(
 	}
 }
 
+static void
+test_board_turn_end_keeps_failure_pinned(
+	BoardFixture  *fixture,
+	gconstpointer  data
+){
+	ClawtTask *child;
+	g_autofree gchar *held = NULL;
+
+	(void)data;
+
+	g_assert_true(clawt_task_manager_fail(fixture->manager, "del-a-1",
+	                                      "the build broke"));
+	g_assert_nonnull(clawt_task_manager_create(fixture->manager, "oxpecker",
+	                                           "wildebuild", "try again",
+	                                           "del-a", NULL));
+	child = clawt_task_manager_get(fixture->manager, "del-a-1");
+	clawt_task_set_finished_at(child, clawt_task_get_finished_at(child) - 60);
+
+	g_assert_false(clawt_task_manager_complete_on_turn_end(
+		fixture->manager, "del-a", "oxpecker", "I will check back shortly",
+		&held));
+	g_assert_cmpstr(clawt_task_get_progress_note(clawt_task_manager_get(
+		fixture->manager, "del-a")), ==, "I will check back shortly");
+	{
+		g_autoptr(JsonNode) board = build_board(fixture, FALSE);
+		g_autofree gchar *blocked = column_ids(json_node_get_object(board),
+		                                       "blocked");
+
+		g_assert_cmpstr(blocked, ==, "del-a");
+	}
+
+	g_assert_true(clawt_task_manager_wait_on(fixture->manager, "del-a",
+	                                         "pelican", NULL, NULL, 0, NULL));
+	{
+		g_autoptr(JsonNode) board = build_board(fixture, FALSE);
+		JsonArray *blocks = json_object_get_array_member(
+			find_card(json_node_get_object(board), "del-a"), "blocks");
+		guint i;
+
+		for (i = 0; i < json_array_get_length(blocks); i++)
+			g_assert_cmpstr(json_object_get_string_member(
+				json_array_get_object_element(blocks, i), "reason"), !=,
+				"child_failed");
+	}
+
+	g_assert_true(clawt_task_manager_note_progress(fixture->manager, "del-a",
+	                                               "retrying it elsewhere"));
+	{
+		g_autoptr(JsonNode) board = build_board(fixture, FALSE);
+		g_autofree gchar *blocked = column_ids(json_node_get_object(board),
+		                                       "blocked");
+
+		g_assert_cmpstr(blocked, ==, "");
+	}
+}
+
 /* What leaves the board is counted, so the totals still add up. */
 static void
 test_board_done_and_hidden(
@@ -1495,6 +1551,9 @@ main(int argc, char *argv[])
 	           test_board_acceptance, board_teardown);
 	g_test_add("/board/build/pins-blocked", BoardFixture, NULL, board_setup,
 	           test_board_pins_blocked, board_teardown);
+	g_test_add("/board/build/turn-end-keeps-failure-pinned", BoardFixture,
+	           NULL, board_setup, test_board_turn_end_keeps_failure_pinned,
+	           board_teardown);
 	g_test_add("/board/build/done-and-hidden", BoardFixture, NULL,
 	           board_setup, test_board_done_and_hidden, board_teardown);
 	g_test_add("/board/build/text-matches-json", BoardFixture, NULL,
