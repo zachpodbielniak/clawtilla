@@ -239,7 +239,7 @@ test_not_held_runs_every_slot(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/routine-hold/one-agent-held-runs-once",
 	                test_one_agent_held);
