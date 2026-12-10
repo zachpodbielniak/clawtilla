@@ -370,6 +370,23 @@ clawt_daemon_venture_mirror_intake(ClawtDaemon *self, const gchar *agent_id,
         g_autofree gchar *sent = g_strconcat(clawt_task_get_prompt(task),
                                              guidance, NULL);
 
+        if (clawt_loop_guard_rate_wait(self->guard, from_agent) > 0) {
+            g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
+                "router", from_agent, agent_id, sent, 0,
+                CLAWT_PRIORITY_NORMAL, NULL);
+
+            if (clawt_daemon_tasks_hold_for_rate(self, task, held, &error))
+                g_message("venture mirror: ticket #%" G_GINT64_FORMAT
+                          " became task %s for %s, held for %s's rate limit",
+                          ticket, clawt_task_get_id(task), agent_id,
+                          from_agent);
+            else
+                clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
+                                        error->message);
+
+            return g_strdup(clawt_task_get_id(task));
+        }
+
         if (clawt_mailbox_router_send_to(self->router, from_agent, agent_id,
                                          sent, clawt_task_get_id(task), 0,
                                          &error) < 0) {

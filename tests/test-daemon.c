@@ -6140,6 +6140,7 @@ test_venture_intake_waits_out_the_rate_limit(void)
 {
     Fixture fixture = { 0 };
     g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    guint held = 0;
     guint i;
 
     fixture_setup(&fixture,
@@ -6165,6 +6166,24 @@ test_venture_intake_waits_out_the_rate_limit(void)
         g_assert_nonnull(task);
         g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
         g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_CANCELLED);
+
+        if (clawt_task_store_has_delivery(fixture.daemon->task_store,
+                                          g_ptr_array_index(ids, i)))
+            held++;
+    }
+
+    g_assert_cmpuint(held, ==, 4);
+
+    clawt_loop_guard_set_limits(fixture.daemon->guard, 0, 0, 0);
+    g_assert_cmpint(clawt_daemon_tasks_send_rate_held(fixture.daemon), ==, 0);
+
+    for (i = 0; i < ids->len; i++) {
+        ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+                                                 g_ptr_array_index(ids, i));
+
+        g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
+        g_assert_false(clawt_task_store_has_delivery(
+            fixture.daemon->task_store, g_ptr_array_index(ids, i)));
     }
 
     fixture_teardown(&fixture);

@@ -410,6 +410,39 @@ check_rate(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
     return TRUE;
 }
 
+gint64
+clawt_loop_guard_rate_wait(ClawtLoopGuard *self, const gchar *sender)
+{
+    RateWindow *window;
+    GList *l;
+    gint64 cutoff;
+    guint inside;
+
+    g_return_val_if_fail(CLAWT_IS_LOOP_GUARD(self), 0);
+
+    if (self->rate_per_minute == 0 || sender == NULL)
+        return 0;
+
+    window = g_hash_table_lookup(self->rates, sender);
+    if (window == NULL)
+        return 0;
+
+    cutoff = g_get_monotonic_time() - (gint64)G_USEC_PER_SEC * 60;
+
+    for (l = window->timestamps->head; l != NULL; l = l->next)
+        if (*(gint64 *)l->data >= cutoff)
+            break;
+
+    inside = g_list_length(l);
+
+    if (inside < self->rate_per_minute)
+        return 0;
+
+    l = g_list_nth(l, inside - self->rate_per_minute);
+
+    return *(gint64 *)l->data - cutoff + 1;
+}
+
 static gboolean
 check_cycle(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
 {

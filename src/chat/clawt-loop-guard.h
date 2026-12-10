@@ -147,6 +147,19 @@ void clawt_loop_guard_set_task_budget(ClawtLoopGuard *self,
                                       gdouble         budget_usd);
 
 /**
+ * clawt_loop_guard_rate_wait:
+ * @self: a #ClawtLoopGuard
+ * @sender: who would send
+ *
+ * How long @sender must wait before orchestration.rate_limit_per_minute
+ * lets one more message from it through.  Records nothing.
+ *
+ * Returns: microseconds, or 0 when it may send now
+ */
+gint64 clawt_loop_guard_rate_wait(ClawtLoopGuard *self,
+                                  const gchar    *sender);
+
+/**
  * clawt_loop_guard_check:
  * @self: a #ClawtLoopGuard
  * @message: (transfer none): the message about to be sent

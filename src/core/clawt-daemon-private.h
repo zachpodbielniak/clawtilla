@@ -156,6 +156,7 @@ struct _ClawtDaemon {
     /* task id -> cached diff text.  Memory only: a restart refills it
      * before the ranking consult is sent again. */
     GHashTable         *best_of_diffs;
+    GSource            *rate_held;
     /* every version of the config, the persona files and the skills */
     ClawtRevisions     *revisions;
     /* who and why for the save being made now (a restore), else NULL */
@@ -2703,6 +2704,11 @@ void clawt_daemon_tasks_start_pruning(ClawtDaemon *self);
 void clawt_daemon_tasks_stop(ClawtDaemon *self);
 gboolean clawt_daemon_tasks_release_ready(ClawtDaemon *self,
                                           const gchar *task_id);
+gboolean clawt_daemon_tasks_hold_for_rate(ClawtDaemon  *self,
+                                          ClawtTask    *task,
+                                          JsonNode     *delivery,
+                                          GError      **error);
+gint64 clawt_daemon_tasks_send_rate_held(ClawtDaemon *self);
 void clawt_daemon_tasks_blocker_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_tasks_review_requested(ClawtDaemon *self, ClawtTask *task);
 gboolean clawt_daemon_tasks_remove_checkout(ClawtDaemon  *self,

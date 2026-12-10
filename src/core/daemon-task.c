@@ -193,6 +193,7 @@ clawt_daemon_deliver_operator_task(
 
 static void publish_note(ClawtDaemon *self, ClawtTask *task,
                          const gchar *author);
+static void arm_rate_held(ClawtDaemon *self, gint64 wait);
 
 /*
  * A comment on a task: kept as a note by @author and, while the task is
@@ -1559,6 +1560,10 @@ task_is_carried(
 	    clawt_task_get_kept_open_at(task) != 0)
 		return TRUE;
 
+	if (self->task_store != NULL &&
+	    clawt_task_store_has_delivery(self->task_store, task_id))
+		return TRUE;
+
 	/*
 	 * A proxy for work another fleet is doing (0.69.0) is carried by
 	 * that fleet, whatever this one did: its state comes back over the
@@ -1714,6 +1719,8 @@ clawt_daemon_tasks_reconcile(
 		if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED)
 			clawt_daemon_tasks_release_ready(self, clawt_task_get_id(task));
 	}
+
+	arm_rate_held(self, clawt_daemon_tasks_send_rate_held(self));
 
 	/*
 	 * Decided first and failed after, because failing a task emits and
@@ -2247,9 +2254,172 @@ clawt_daemon_tasks_stop(
 	}
 
 	clawt_daemon_best_of_stop(self);
+	if (self->rate_held != NULL) {
+		g_source_destroy(self->rate_held);
+		g_clear_pointer(&self->rate_held, g_source_unref);
+	}
 }
 
 /* ── Blockers ────────────────────────────────────────────────────── */
+
+static gboolean
+send_held_delivery(
+	ClawtDaemon  *self,
+	const gchar  *task_id,
+	JsonNode     *held,
+	GError      **error
+){
+	JsonObject *delivery;
+
+	if (held == NULL || !JSON_NODE_HOLDS_OBJECT(held))
+		return FALSE;
+
+	delivery = json_node_get_object(held);
+
+	if (g_strcmp0(json_object_get_string_member_with_default(delivery, "via",
+	                                                         ""), "tool") == 0
+	    && self->mcp_tools != NULL)
+		return clawt_mcp_tools_deliver_held(
+			self->mcp_tools,
+			json_object_get_string_member_with_default(delivery, "from", ""),
+			json_object_get_string_member_with_default(delivery, "target", ""),
+			json_object_get_string_member_with_default(delivery, "body", ""),
+			task_id,
+			(gint)json_object_get_int_member_with_default(delivery, "depth", 0),
+			(ClawtPriority)json_object_get_int_member_with_default(
+				delivery, "priority", CLAWT_PRIORITY_NORMAL),
+			json_object_get_string_member_with_default(delivery, "turn_room",
+			                                           NULL),
+			error);
+
+	if (self->router == NULL)
+		return FALSE;
+
+	return clawt_mailbox_router_send_to(
+		self->router,
+		json_object_get_string_member_with_default(delivery, "from", "user"),
+		json_object_get_string_member_with_default(delivery, "target", ""),
+		json_object_get_string_member_with_default(delivery, "body", ""),
+		task_id,
+		(gint)json_object_get_int_member_with_default(delivery, "depth", 0),
+		error) >= 0;
+}
+
+static gboolean
+on_rate_held_tick(
+	gpointer data
+){
+	ClawtDaemon *self = data;
+
+	g_clear_pointer(&self->rate_held, g_source_unref);
+	arm_rate_held(self, clawt_daemon_tasks_send_rate_held(self));
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+arm_rate_held(
+	ClawtDaemon *self,
+	gint64       wait
+){
+	gint64 due;
+
+	if (wait <= 0)
+		return;
+
+	due = g_get_monotonic_time() + wait;
+
+	if (self->rate_held != NULL) {
+		if (g_source_get_ready_time(self->rate_held) <= due)
+			return;
+
+		g_source_destroy(self->rate_held);
+		g_clear_pointer(&self->rate_held, g_source_unref);
+	}
+
+	self->rate_held = clawt_timeout_add_seconds(
+		(guint)((wait + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC),
+		on_rate_held_tick, self);
+}
+
+gboolean
+clawt_daemon_tasks_hold_for_rate(
+	ClawtDaemon  *self,
+	ClawtTask    *task,
+	JsonNode     *delivery,
+	GError      **error
+){
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	if (!clawt_task_manager_hold_delivery(self->tasks,
+	                                      clawt_task_get_id(task), delivery,
+	                                      error))
+		return FALSE;
+
+	arm_rate_held(self, clawt_loop_guard_rate_wait(
+		self->guard, clawt_task_get_origin(task)));
+	return TRUE;
+}
+
+gint64
+clawt_daemon_tasks_send_rate_held(
+	ClawtDaemon *self
+){
+	g_autoptr(GPtrArray) live = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	gint64 soonest = 0;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
+
+	if (self->task_store == NULL)
+		return 0;
+
+	live = clawt_task_manager_list(self->tasks, NULL, FALSE);
+	held = g_ptr_array_new_with_free_func(g_free);
+
+	for (i = live->len; i > 0; i--) {
+		ClawtTask *task = g_ptr_array_index(live, i - 1);
+
+		if (clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+		    clawt_task_store_has_delivery(self->task_store,
+		                                  clawt_task_get_id(task)))
+			g_ptr_array_add(held, g_strdup(clawt_task_get_id(task)));
+	}
+
+	for (i = 0; i < held->len; i++) {
+		const gchar *task_id = g_ptr_array_index(held, i);
+		ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
+		g_autoptr(JsonNode) delivery = NULL;
+		g_autoptr(GError) error = NULL;
+		gint64 wait;
+
+		if (task == NULL || clawt_task_get_state(task) != CLAWT_TASK_PENDING)
+			continue;
+
+		wait = clawt_loop_guard_rate_wait(self->guard,
+		                                  clawt_task_get_origin(task));
+
+		if (wait > 0) {
+			if (soonest == 0 || wait < soonest)
+				soonest = wait;
+			continue;
+		}
+
+		delivery = clawt_task_manager_take_delivery(self->tasks, task_id);
+
+		if (!send_held_delivery(self, task_id, delivery, &error)) {
+			g_autofree gchar *why = g_strdup_printf(
+				"it waited for its sender's rate limit, then could not be "
+				"handed over: %s",
+				error != NULL ? error->message : "no way to send it");
+
+			clawt_task_manager_fail(self->tasks, task_id, why);
+		}
+	}
+
+	return soonest;
+}
 
 /*
  * Hands a held task over, now that nothing holds it.
@@ -2269,9 +2439,7 @@ clawt_daemon_tasks_release_ready(
 	g_autoptr(GPtrArray) open = NULL;
 	g_autoptr(JsonNode) held = NULL;
 	g_autoptr(GError) error = NULL;
-	JsonObject *delivery;
 	ClawtTask *task;
-	gboolean sent = FALSE;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
@@ -2307,35 +2475,7 @@ clawt_daemon_tasks_release_ready(
 	if (held == NULL || !JSON_NODE_HOLDS_OBJECT(held))
 		return TRUE;
 
-	delivery = json_node_get_object(held);
-
-	if (g_strcmp0(json_object_get_string_member_with_default(delivery, "via",
-	                                                         ""), "tool") == 0
-	    && self->mcp_tools != NULL) {
-		sent = clawt_mcp_tools_deliver_held(
-			self->mcp_tools,
-			json_object_get_string_member_with_default(delivery, "from", ""),
-			json_object_get_string_member_with_default(delivery, "target", ""),
-			json_object_get_string_member_with_default(delivery, "body", ""),
-			task_id,
-			(gint)json_object_get_int_member_with_default(delivery, "depth", 0),
-			(ClawtPriority)json_object_get_int_member_with_default(
-				delivery, "priority", CLAWT_PRIORITY_NORMAL),
-			json_object_get_string_member_with_default(delivery, "turn_room",
-			                                           NULL),
-			&error);
-	} else if (self->router != NULL) {
-		sent = clawt_mailbox_router_send_to(
-			self->router,
-			json_object_get_string_member_with_default(delivery, "from", "user"),
-			json_object_get_string_member_with_default(delivery, "target", ""),
-			json_object_get_string_member_with_default(delivery, "body", ""),
-			task_id,
-			(gint)json_object_get_int_member_with_default(delivery, "depth", 0),
-			&error) >= 0;
-	}
-
-	if (!sent) {
+	if (!send_held_delivery(self, task_id, held, &error)) {
 		g_autofree gchar *why = g_strdup_printf(
 			"everything it waited for completed, but it could not be handed "
 			"over: %s", error != NULL ? error->message : "no way to send it");
