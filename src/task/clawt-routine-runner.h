@@ -132,9 +132,8 @@ void clawt_routine_runner_set_run_func(ClawtRoutineRunner  *self,
  * @agent_id: the routine's agent
  * @user_data: data passed to clawt_routine_runner_set_withheld_func()
  *
- * Whether @agent_id's mailbox is being withheld from it: held by an
- * operator, or out of its account's allowance.  A scheduled run for such
- * an agent is not started; its slots wait and fold into one run, for the
+ * Whether @agent_id can take no work now.  A scheduled run for such an
+ * agent is not started; its slots wait and fold into one run, for the
  * latest of them, once this answers %FALSE.
  *
  * Returns: %TRUE while nothing would be delivered to @agent_id
@@ -145,7 +144,8 @@ typedef gboolean (*ClawtRoutineWithheldFunc)(const gchar *agent_id,
 /**
  * clawt_routine_runner_set_withheld_func:
  * @self: a #ClawtRoutineRunner
- * @func: (scope forever) (nullable): the question, or %NULL for "never"
+ * @func: (scope forever) (nullable): the check, or %NULL to treat no
+ *   agent as withheld
  * @user_data: data for @func
  *
  * Set once, by the daemon.
