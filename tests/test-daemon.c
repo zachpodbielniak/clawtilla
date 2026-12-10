@@ -6135,6 +6135,69 @@ test_venture_intake_handed_to_itself(void)
     fixture_teardown(&fixture);
 }
 
+static void
+test_venture_intake_waits_out_the_rate_limit(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    guint i;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  rate_limit_per_minute: 6\n"
+                  "agents:\n  - id: boss\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 10; i++) {
+        g_autofree gchar *title = g_strdup_printf("Ticket %u", i);
+        g_autofree gchar *url = g_strdup_printf(
+            "https://venture.test/ticket/%u", 60 + i);
+        gchar *id = clawt_daemon_venture_mirror_intake(fixture.daemon,
+            "worker", 60 + i, title, "d", url, "boss");
+
+        g_assert_nonnull(id);
+        g_ptr_array_add(ids, id);
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+                                                 g_ptr_array_index(ids, i));
+
+        g_assert_nonnull(task);
+        g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
+        g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_CANCELLED);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_agent_messages_past_the_rate_limit_are_refused(void)
+{
+    static const gchar *const words[] = {
+        "Apples", "Bridges", "Clouds", "Deserts", "Engines", "Forests",
+        "Glaciers"
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  rate_limit_per_minute: 6\n"
+                  "agents:\n  - id: boss\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 6; i++)
+        g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+            "boss", "worker", words[i], NULL, 0, NULL), >=, 0);
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+        "boss", "worker", words[6], NULL, 0, &error), <, 0);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+    g_assert_nonnull(strstr(error->message, "messages in the last minute"));
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * team.list counts the running agents itself. Three clients counting the
  * same thing is three chances to disagree about what "active" means.
@@ -17005,6 +17068,10 @@ main(int argc, char *argv[])
                     test_venture_team_standing);
     g_test_add_func("/daemon/venture-intake-handed-to-itself",
                     test_venture_intake_handed_to_itself);
+    g_test_add_func("/daemon/venture-intake-waits-out-the-rate-limit",
+                    test_venture_intake_waits_out_the_rate_limit);
+    g_test_add_func("/daemon/agent-messages-past-the-rate-limit-refused",
+                    test_agent_messages_past_the_rate_limit_are_refused);
     g_test_add_func("/daemon/team-list-counts-and-warns",
                     test_team_list_counts_and_warns);
     g_test_add_func("/daemon/team-edits-guarded",
