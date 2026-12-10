@@ -311,6 +311,54 @@ test_stopping_releases_the_state_lock(void)
     fixture_teardown(&fixture);
 }
 
+typedef struct {
+    ClawtDaemon *daemon;
+    gboolean     fired;
+} QuitTimer;
+
+static gboolean
+quit_from_timer(gpointer user_data)
+{
+    QuitTimer *timer = user_data;
+
+    timer->fired = TRUE;
+    clawt_daemon_quit(timer->daemon);
+
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+run_with_timer(Fixture *fixture, guint ms)
+{
+    QuitTimer timer = { fixture->daemon, FALSE };
+    GSource *source = g_timeout_source_new(ms);
+
+    g_source_set_callback(source, quit_from_timer, &timer, NULL);
+    g_source_attach(source, fixture->context);
+
+    g_assert_cmpint(clawt_daemon_run(fixture->daemon), ==, 0);
+
+    g_source_destroy(source);
+    g_source_unref(source);
+
+    return timer.fired;
+}
+
+static void
+test_a_quit_before_run_stops_the_run(void)
+{
+    Fixture fixture = { 0 };
+
+    fixture_setup(&fixture, NULL);
+
+    clawt_daemon_quit(fixture.daemon);
+    g_assert_false(run_with_timer(&fixture, 5000));
+
+    g_assert_true(run_with_timer(&fixture, 50));
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * An agent clawtilla cannot understand becomes a shadow; the fleet still
  * starts.  This is what lets a config written by a newer build load in an
@@ -17062,6 +17110,8 @@ main(int argc, char *argv[])
                     test_refuses_a_second_daemon_on_the_same_state_dir);
     g_test_add_func("/daemon/stopping-releases-the-state-lock",
                     test_stopping_releases_the_state_lock);
+    g_test_add_func("/daemon/a-quit-before-run-stops-the-run",
+                    test_a_quit_before_run_stops_the_run);
     g_test_add_func("/daemon/reply-after-turn-counts-hops",
                     test_a_reply_after_the_turn_ends_still_counts_hops);
     g_test_add_func("/daemon/a-reply-earns-no-reply",
