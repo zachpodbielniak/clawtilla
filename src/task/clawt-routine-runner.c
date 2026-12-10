@@ -805,6 +805,13 @@ clawt_routine_runner_set_run_func(ClawtRoutineRunner  *self,
     self->run_data = user_data;
 }
 
+static GDateTime *
+runner_now(ClawtRoutineRunner *self)
+{
+    return g_date_time_new_from_unix_local(
+        clawt_routine_runner_now_us(self) / G_USEC_PER_SEC);
+}
+
 void
 clawt_routine_runner_set_config(ClawtRoutineRunner *self, ClawtConfig *config)
 {
@@ -1112,7 +1119,7 @@ start_run(ClawtRoutineRunner *self, ClawtRoutine *routine, gboolean by_hand,
     clear_jitter(record);
     record->jitter_slot = 0;
 
-    record->last_run = g_get_real_time() / G_USEC_PER_SEC;
+    record->last_run = clawt_routine_runner_now_us(self) / G_USEC_PER_SEC;
     g_clear_pointer(&record->detail, g_free);
     g_clear_pointer(&record->task_id, g_free);
 
@@ -1441,7 +1448,7 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
 
     g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
 
-    now = g_date_time_new_now_local();
+    now = runner_now(self);
     routines = clawt_config_get_routines(self->config);
 
     for (i = 0; routines != NULL && i < routines->len; i++) {
@@ -1595,7 +1602,7 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
 
     g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
 
-    now = g_date_time_new_now_local();
+    now = runner_now(self);
     routines = clawt_config_get_routines(self->config);
 
     for (i = 0; routines != NULL && i < routines->len; i++) {
@@ -1634,7 +1641,8 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
          */
         if (record == NULL || record->last_run == 0) {
             record = record_for(self, id);
-            record->last_run = g_get_real_time() / G_USEC_PER_SEC;
+            record->last_run =
+                clawt_routine_runner_now_us(self) / G_USEC_PER_SEC;
             record->state = CLAWT_RUN_NEVER;
             continue;
         }
@@ -1673,7 +1681,7 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
                      CLAWT_RUN_OUTCOME_MISSED, FALSE,
                      "the daemon was not running", NULL);
 
-        record->last_run = g_get_real_time() / G_USEC_PER_SEC;
+        record->last_run = clawt_routine_runner_now_us(self) / G_USEC_PER_SEC;
         record->state = CLAWT_RUN_MISSED;
         g_clear_pointer(&record->detail, g_free);
         record->detail = g_date_time_format(due, "due %Y-%m-%d %H:%M, but "

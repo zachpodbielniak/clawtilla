@@ -128,8 +128,8 @@ clawt_routine_runner_drain(ClawtRoutineRunner *self)
 		          DRAIN_WAIT_SECONDS, left == 1 ? "it is" : "they are");
 }
 
-static gint64
-now_of(ClawtRoutineRunner *self)
+gint64
+clawt_routine_runner_now_us(ClawtRoutineRunner *self)
 {
 	if (self->clock_func != NULL)
 		return self->clock_func(self->clock_data);
@@ -820,7 +820,7 @@ clawt_routine_runner_consider(ClawtRoutineRunner *self, ClawtRoutine *routine)
 	if (id == NULL || g_hash_table_lookup(self->in_flight, id) != NULL)
 		return;
 
-	now_us = now_of(self);
+	now_us = clawt_routine_runner_now_us(self);
 
 	if (!check_is_due(self, routine, now_us))
 		return;
@@ -907,7 +907,7 @@ check_existing(ClawtRoutineRunner *self, const gchar *routine_id,
 	if (tree == NULL)
 		return NULL;
 
-	now_us = now_of(self);
+	now_us = clawt_routine_runner_now_us(self);
 	g_hash_table_insert(self->in_flight, g_strdup(routine_id),
 	                    GINT_TO_POINTER(1));
 	eval = evaluate_routine(self, routine, tree, now_us, persist, may_wake,
@@ -991,7 +991,7 @@ test_plan(ClawtRoutineRunner *self, const gchar *routine_id, JsonNode *when,
 	}
 
 	plan->agent = g_strdup(agent);
-	plan->ctx = make_context(self, agent, now_of(self));
+	plan->ctx = make_context(self, agent, clawt_routine_runner_now_us(self));
 
 	if (routine_id != NULL) {
 		state = state_load(self, routine_id);

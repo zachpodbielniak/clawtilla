@@ -80,6 +80,8 @@ struct _ClawtRoutineRunner {
  */
 void clawt_routine_runner_drain(ClawtRoutineRunner *self);
 
+gint64 clawt_routine_runner_now_us(ClawtRoutineRunner *self);
+
 /* The schedule's start, with the fence text consumed and cleared. */
 const gchar *clawt_routine_runner_wake(ClawtRoutineRunner *self,
                                        ClawtRoutine       *routine,
