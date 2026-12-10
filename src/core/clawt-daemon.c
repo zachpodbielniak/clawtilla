@@ -10055,12 +10055,11 @@ clawt_daemon_run(ClawtDaemon *self)
         return 1;
     }
 
-    self->loop = g_main_loop_new(self->main_context, FALSE);
-    g_main_loop_run(self->loop);
+    while (!g_atomic_int_compare_and_exchange(&self->quit_requested,
+                                              TRUE, FALSE))
+        g_main_context_iteration(self->main_context, TRUE);
 
     clawt_daemon_stop(self);
-
-    g_clear_pointer(&self->loop, g_main_loop_unref);
 
     return 0;
 }
@@ -10070,8 +10069,8 @@ clawt_daemon_quit(ClawtDaemon *self)
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-    if (self->loop != NULL)
-        g_main_loop_quit(self->loop);
+    g_atomic_int_set(&self->quit_requested, TRUE);
+    g_main_context_wakeup(self->main_context);
 }
 
 /*

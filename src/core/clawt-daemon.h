@@ -125,7 +125,8 @@ gint clawt_daemon_run(ClawtDaemon *self);
  * clawt_daemon_quit:
  * @self: a #ClawtDaemon
  *
- * Asks a running clawt_daemon_run() to return.
+ * Asks clawt_daemon_run() to return.  Asked before the run, it makes the
+ * next run return as soon as it has started.  Safe from any thread.
  */
 void clawt_daemon_quit(ClawtDaemon *self);
 

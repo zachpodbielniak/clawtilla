@@ -128,7 +128,7 @@ struct _ClawtDaemon {
 
     gchar        *config_path;
     GMainContext *main_context;
-    GMainLoop    *loop;
+    gint          quit_requested;
 
     ClawtConfig        *config;
     ClawtAgentManager  *agents;
