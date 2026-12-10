@@ -693,6 +693,23 @@ clawt_agent_is_turn_held(ClawtAgent *self, gint64 now)
     return clawt_failover_is_held(self->failover) && now < self->held_until;
 }
 
+gboolean
+clawt_agent_is_withheld(ClawtAgent *self, gint64 now)
+{
+    ClawtAgentRuntime *runtime;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+    runtime = clawt_agent_get_runtime(self);
+
+    if (runtime != NULL &&
+        (clawt_agent_runtime_is_held(runtime) ||
+         clawt_agent_runtime_is_paused(runtime, now)))
+        return TRUE;
+
+    return clawt_agent_is_turn_held(self, now);
+}
+
 gint64
 clawt_agent_get_held_until(ClawtAgent *self)
 {

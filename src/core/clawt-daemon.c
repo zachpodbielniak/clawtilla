@@ -1327,6 +1327,21 @@ incident_rerun(
 	                                             error));
 }
 
+static gboolean
+routine_agent_withheld(const gchar *agent_id, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtAgent *agent;
+
+    if (self->hold != NULL && clawt_hold_covers(self->hold, agent_id))
+        return TRUE;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    return agent != NULL &&
+           clawt_agent_is_withheld(agent, g_get_real_time() / G_USEC_PER_SEC);
+}
+
 /*
  * Starting one scheduled run.
  *
@@ -9201,6 +9216,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
 
     self->notifier = clawt_notifier_new(self->config);
 
+    clawt_daemon_hold_start(self);
+
     {
         g_autofree gchar *routine_state =
             g_build_filename(self->state_dir, "routines.yaml", NULL);
@@ -9208,6 +9225,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
         self->routines = clawt_routine_runner_new(self->config,
                                                   routine_state);
         clawt_routine_runner_set_run_func(self->routines, run_routine, self);
+        clawt_routine_runner_set_withheld_func(self->routines,
+                                               routine_agent_withheld, self);
         clawt_routine_runner_set_store(self->routines, self->task_store);
         clawt_routine_runner_set_context_func(self->routines,
                                               clawt_daemon_routine_context,
@@ -9226,8 +9245,6 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
         clawt_routine_runner_catch_up(self->routines);
         clawt_routine_runner_start(self->routines, self->main_context);
     }
-
-    clawt_daemon_hold_start(self);
     clawt_daemon_updates_start(self);
     clawt_daemon_triggers_start(self);
     clawt_daemon_venture_start(self);

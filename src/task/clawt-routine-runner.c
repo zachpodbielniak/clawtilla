@@ -98,6 +98,8 @@ typedef struct {
 
     /* The scheduled time a pending jitter is for, while one is armed. */
     gint64         jitter_slot;
+
+    gboolean       withheld;
 } RunRecord;
 
 /*
@@ -805,6 +807,26 @@ clawt_routine_runner_set_run_func(ClawtRoutineRunner  *self,
     self->run_data = user_data;
 }
 
+void
+clawt_routine_runner_set_withheld_func(ClawtRoutineRunner       *self,
+                                       ClawtRoutineWithheldFunc  func,
+                                       gpointer                  user_data)
+{
+    g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+    self->withheld_func = func;
+    self->withheld_data = user_data;
+}
+
+static gboolean
+agent_withheld(ClawtRoutineRunner *self, ClawtRoutine *routine)
+{
+    const gchar *agent = clawt_routine_get_string(routine, "agent");
+
+    return self->withheld_func != NULL && agent != NULL &&
+           self->withheld_func(agent, self->withheld_data);
+}
+
 static GDateTime *
 runner_now(ClawtRoutineRunner *self)
 {
@@ -1118,6 +1140,7 @@ start_run(ClawtRoutineRunner *self, ClawtRoutine *routine, gboolean by_hand,
      */
     clear_jitter(record);
     record->jitter_slot = 0;
+    record->withheld = FALSE;
 
     record->last_run = clawt_routine_runner_now_us(self) / G_USEC_PER_SEC;
     g_clear_pointer(&record->detail, g_free);
@@ -1308,6 +1331,11 @@ on_jitter_elapsed(gpointer user_data)
     if (routine == NULL || !clawt_routine_get_boolean(routine, "enabled"))
         return G_SOURCE_REMOVE;
 
+    if (agent_withheld(self, routine)) {
+        record_for(self, arm->id)->withheld = TRUE;
+        return G_SOURCE_REMOVE;
+    }
+
     if (start_run(self, routine, FALSE, arm->slot, &error) == NULL)
         g_warning("routine '%s': %s", arm->id,
                   error != NULL ? error->message : "it did not start");
@@ -1458,6 +1486,7 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
         g_autoptr(GDateTime) due = NULL;
         g_autoptr(GError) error = NULL;
         RunRecord *record;
+        gboolean folded;
         gint64 jitter;
         gint64 slot;
         guint noted = 0;
@@ -1503,10 +1532,23 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
         if (due == NULL || g_date_time_compare(due, now) > 0)
             continue;
 
-        slot = settle_slot(self, record_for(self, id), cron, due, now,
-                           CLAWT_RUN_OUTCOME_MISSED,
-                           "its time passed while the daemon was busy or "
-                           "the machine was asleep", &noted);
+        record = record_for(self, id);
+
+        if (agent_withheld(self, routine)) {
+            record->withheld = TRUE;
+            continue;
+        }
+
+        folded = record->withheld;
+        slot = settle_slot(self, record, cron, due, now,
+                           folded ? CLAWT_RUN_OUTCOME_CAUGHT_UP
+                                  : CLAWT_RUN_OUTCOME_MISSED,
+                           folded ? "its agent was held, so it was folded "
+                                    "into the one run made when the hold "
+                                    "lifted"
+                                  : "its time passed while the daemon was "
+                                    "busy or the machine was asleep",
+                           &noted);
         jitter = clawt_routine_jitter_seconds(routine);
 
         if (jitter > 0) {
@@ -1654,6 +1696,11 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
             continue;
 
         if (clawt_routine_get_boolean(routine, "catch_up")) {
+            if (agent_withheld(self, routine)) {
+                record->withheld = TRUE;
+                continue;
+            }
+
             /*
              * Once, however many were missed.  A laptop opened after a
              * long weekend should not deliver a stack of good mornings.

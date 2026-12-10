@@ -206,6 +206,20 @@ void              clawt_agent_set_failover(ClawtAgent *self,
 gboolean          clawt_agent_is_turn_held(ClawtAgent *self, gint64 now);
 
 /**
+ * clawt_agent_is_withheld:
+ * @self: a #ClawtAgent
+ * @now: Unix seconds
+ *
+ * Whether the router keeps the agent's mailbox from it: its runtime is
+ * held by an operator (clawt_agent_runtime_is_held()), paused for its
+ * account's session allowance (clawt_agent_runtime_is_paused()), or it
+ * said it is held (clawt_agent_is_turn_held()).
+ *
+ * Returns: %TRUE while nothing would be delivered to it
+ */
+gboolean          clawt_agent_is_withheld(ClawtAgent *self, gint64 now);
+
+/**
  * clawt_agent_get_held_until:
  * @self: a #ClawtAgent
  *

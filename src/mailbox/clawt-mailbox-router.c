@@ -3272,35 +3272,8 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
      * outlive an agent that cannot take it yet, and the next drain after
      * the reset delivers it in order.
      */
-    {
-        ClawtAgentRuntime *runtime = clawt_agent_get_runtime(agent);
-
-        /*
-         * Two reasons, asked separately because they are two reasons.
-         * An account out of session allowance clears at a time we know;
-         * an operator's hold clears when they say so, and must not be
-         * lifted by the first.  The effect here is the same and the
-         * effect elsewhere is not -- the restart accounting reads only
-         * the first, and calling a held agent's death a rate limit
-         * would send whoever reads that log to the wrong layer.
-         */
-        if (runtime != NULL &&
-            (clawt_agent_runtime_is_held(runtime) ||
-             clawt_agent_runtime_is_paused(
-                 runtime, g_get_real_time() / G_USEC_PER_SEC)))
-            return 0;
-
-        /*
-         * And a third, said by the agent rather than read from its log:
-         * every turn it takes is refused (agent.failover, state "held")
-         * -- a login that is gone has no reset for the pause above to
-         * read.  Fed again when the hold runs out; the daemon drains it
-         * then (daemon-held.c).
-         */
-        if (clawt_agent_is_turn_held(agent,
-                                     g_get_real_time() / G_USEC_PER_SEC))
-            return 0;
-    }
+    if (clawt_agent_is_withheld(agent, g_get_real_time() / G_USEC_PER_SEC))
+        return 0;
 
     drop_settled_assignee_items(self, agent_id, mailbox);
 

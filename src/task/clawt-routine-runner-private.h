@@ -36,6 +36,9 @@ struct _ClawtRoutineRunner {
 	ClawtRoutineRunFunc run_func;
 	gpointer            run_data;
 
+	ClawtRoutineWithheldFunc withheld_func;
+	gpointer                 withheld_data;
+
 	GSource *tick;
 
 	ClawtTaskStore             *condition_store;

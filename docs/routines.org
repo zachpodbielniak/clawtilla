@@ -1127,6 +1127,13 @@ With =catch_up= off, a missed run still advances the last-run time.  The
 list= stops mentioning a weekend outage after the routine next fires --
 it has not been forgotten, it has been superseded.
 
+*A held agent runs once on resume.*  While an agent is paused
+(=clawtilla pause=, for it or for the whole fleet), or its account is out
+of session allowance, its routines start nothing.  When that ends, the
+next tick runs each routine once, for its latest missed time, and keeps
+the earlier times as =caught-up=.  Three hourly slots under a pause are
+one run after =clawtilla resume=, not three.
+
 ** Where it runs
 
 #+begin_src yaml
@@ -1536,7 +1543,7 @@ start within the window is not.
 | =ok= | it ran: its task completed (or is no longer known, but started) |
 | =failed= | it could not be started, or its task failed or stalled |
 | =running= | its task is still open |
-| =skipped= | it did not run, for a reason that is not a fault: =daemon_down= (the daemon was not running, or the machine slept through it), =catch_up= (folded into the one run a =catch_up= routine makes), =agent_stopped= (waiting in a stopped agent's mailbox -- =queued=, it runs when the agent starts), =refused= (the loop guard or a spending cap), =cancelled= |
+| =skipped= | it did not run, for a reason that is not a fault: =daemon_down= (the daemon was not running, or the machine slept through it), =catch_up= (folded into one later run: the one a =catch_up= routine makes, or the one made when a held agent is resumed), =agent_stopped= (waiting in a stopped agent's mailbox -- =queued=, it runs when the agent starts), =refused= (the loop guard or a spending cap), =cancelled= |
 | =due= | its time has come and the run has not started: the next tick (for two minutes), or a jitter being waited out |
 | =unknown= | nothing was recorded: before the history was kept, pruned from it, or while the routine was off; and every past libreclaw cron, which clawtilla does not run |
 | =upcoming= | still to come |

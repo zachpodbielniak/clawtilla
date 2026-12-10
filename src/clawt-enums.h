@@ -1312,8 +1312,9 @@ typedef enum {
  *   guard or a spending cap -- and its task cancelled with the reason
  * @CLAWT_RUN_OUTCOME_MISSED: its time passed while the daemon was not
  *   running or not ticking (a machine asleep)
- * @CLAWT_RUN_OUTCOME_CAUGHT_UP: missed, and folded into the one run a
- *   `catch_up` routine makes for everything it missed
+ * @CLAWT_RUN_OUTCOME_CAUGHT_UP: missed, and folded into one later run: the
+ *   one a `catch_up` routine makes for everything it missed, or the one
+ *   made when its agent's hold lifted
  *
  * What happened to one scheduled time of a routine, as the runner's
  * history keeps it (since 0.78.0).
