@@ -194,6 +194,14 @@ FALSE: the condition was "this status" and it was a different one. A
 not compile or whose match PCRE2 aborts (its match limit) is ERROR.
 =not:= does not invert that into TRUE.
 
+A =command= or =script_file= with no =expect_exit=, =stdout_matches= or
+=stdout_json= is never FALSE: TRUE on exit 0, ERROR on any other exit.
+Under an odd number of =not:=s such a tree could only read FALSE or
+ERROR, so routine add, routine update, =routine test= and =wait_until=
+refuse it, naming the leaf (=when.not: ...=). To mean "it fails", set
+the exit it fails with, as in =expect_exit: 1= for a =grep -q= that
+finds nothing.
+
 ERROR never wakes the agent. =routines.error_limit= (default 3, and 0
 means never) raises the existing routine-failed incident after that many
 ERROR checks in a row, and does not raise it again until a check is TRUE

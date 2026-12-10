@@ -278,6 +278,8 @@ JsonNode *clawt_condition_mapping_from_yaml(const gchar  *yaml,
  *
  * Checks every leaf's fields.  A bad regex, a bad duration, an unknown
  * kind or a missing required field fails here, with the path of the field.
+ * So does a leaf under an odd number of `not`s that can never be false,
+ * such as a command with no expect_exit: that `not` could never be true.
  *
  * Returns: %TRUE when the tree can be evaluated
  */

@@ -65,6 +65,16 @@ gboolean clawt_condition_result_from_nick(const gchar           *nick,
 void clawt_condition_register_service_leaves(void);
 
 /*
+ * For a leaf under an odd number of nots.  Refuses a leaf of @kind at
+ * @path that can never read false, as judge_output() judges it, since
+ * that not could never read true; TRUE for every other leaf.
+ */
+gboolean clawt_condition_leaf_valid_negated(const gchar  *kind,
+                                            JsonObject   *fields,
+                                            const gchar  *path,
+                                            GError      **error);
+
+/*
  * How many command, script_file, git and crispy leaves @self holds:
  * the leaves that start a process on the agent's computer at every
  * check.  tools.condition_exec_limit caps them per agent, at

@@ -1331,6 +1331,29 @@ test_a_satisfied_wait_is_a_mailbox_delivery(void)
 }
 
 /*
+ * The daemon starts no agent, so kudu has no computer yet: give it a
+ * host computer confined to its workspace, as an agent start would.
+ */
+static ClawtAgent *
+give_kudu_a_computer(DaemonFixture *fixture)
+{
+	ClawtAgent *kudu;
+	g_autofree gchar *workspace = workspace_of(fixture, "kudu");
+	g_autoptr(ClawtSandbox) sandbox = clawt_sandbox_new(
+		CLAWT_CONFINE_WORKSPACE, workspace);
+	g_autoptr(ClawtComputer) computer = clawt_host_computer_new("kudu",
+	                                                            sandbox);
+
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+	                               "kudu");
+	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+	g_assert_true(clawt_computer_start(computer, NULL));
+	clawt_agent_set_computer(kudu, computer);
+
+	return kudu;
+}
+
+/*
  * VENTURE #214: a command wait the computer's confinement refuses.  At
  * creation it is refused with the reason and pointed at kind: file, and
  * nothing is stored.  One that is in the manager anyway -- set before
@@ -1353,24 +1376,8 @@ test_a_refused_command_wait(void)
 	g_autofree gchar *id = NULL;
 	g_autofree gchar *body = NULL;
 
-	/*
-	 * The daemon starts no agent, so kudu has no computer yet: give it a
-	 * host computer confined to its workspace, as an agent start would.
-	 */
 	daemon_setup(&fixture);
-	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
-	                               "kudu");
-	{
-		g_autofree gchar *workspace = workspace_of(&fixture, "kudu");
-		g_autoptr(ClawtSandbox) sandbox = clawt_sandbox_new(
-			CLAWT_CONFINE_WORKSPACE, workspace);
-		g_autoptr(ClawtComputer) computer = clawt_host_computer_new("kudu",
-		                                                            sandbox);
-
-		g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
-		g_assert_true(clawt_computer_start(computer, NULL));
-		clawt_agent_set_computer(kudu, computer);
-	}
+	kudu = give_kudu_a_computer(&fixture);
 
 	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
 		"{\"label\":\"the gate files\",\"kind\":\"command\","
@@ -1408,6 +1415,34 @@ test_a_refused_command_wait(void)
 	body = clawt_mailbox_item_dup_delivered_body(
 		g_ptr_array_index(items, 0));
 	g_assert_nonnull(strstr(body, "/etc/shadow"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #1119: a condition wait on `not` over a command with no
+ * expect_exit could never be met, only ERROR.  wait_until refuses it
+ * with the path to the leaf and the fix, and stores nothing.
+ */
+static void
+test_a_negated_command_wait_needs_expect_exit(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	gboolean is_error = FALSE;
+
+	daemon_setup(&fixture);
+	give_kudu_a_computer(&fixture);
+
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"landed\",\"kind\":\"condition\","
+		"\"when\":{\"not\":{\"kind\":\"command\","
+		"\"command\":\"grep -q ^EXIT: out\"}}}", &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply, "when.not: "));
+	g_assert_nonnull(strstr(reply, "expect_exit: 1"));
+	g_assert_cmpuint(clawt_wait_manager_count(fixture.daemon->waits, "kudu"),
+	                 ==, 0);
 
 	daemon_teardown(&fixture);
 }
@@ -3242,6 +3277,8 @@ main(int argc, char *argv[])
 	                test_a_wait_notice_stays_out_of_a_strangers_room);
 	g_test_add_func("/waits/daemon/refused-command-wait",
 	                test_a_refused_command_wait);
+	g_test_add_func("/waits/daemon/negated-command-needs-expect-exit",
+	                test_a_negated_command_wait_needs_expect_exit);
 	g_test_add_func("/waits/daemon/mailbox-delivery",
 	                test_a_satisfied_wait_is_a_mailbox_delivery);
 	g_test_add_func("/waits/daemon/restart",

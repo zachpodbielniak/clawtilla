@@ -831,6 +831,48 @@ test_a_boolean_word_command_survives_a_reload(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #1119: `not` over a command with no expect_exit.  The leaf
+ * reads true or ERROR, never false, so the tree could never read true:
+ * every check until the line appeared was ERROR.  routine add refuses
+ * it and says what to write instead.  That fix, a grep with
+ * expect_exit: 1, reads true while the line is missing.
+ */
+static void
+test_a_negated_command_needs_expect_exit(void)
+{
+	Fixture fixture;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *out = NULL;
+	g_autofree gchar *tree = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	gboolean is_error = FALSE;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+
+	text = add_through_the_tool(&fixture, "worker",
+		"{\"id\": \"land\", \"instructions\": \"look\", "
+		"\"kind\": \"conditional\", \"every\": \"1h\", "
+		"\"when\": {\"not\": {\"kind\": \"command\", "
+		"\"command\": \"grep -q ^EXIT: out\"}}}",
+		&is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "when.not: "));
+	g_assert_nonnull(strstr(text, "expect_exit: 1"));
+	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "land"));
+
+	out = g_build_filename(fixture.dir, "out", NULL);
+	g_assert_true(g_file_set_contents(out, "still running\n", -1, NULL));
+	tree = g_strdup_printf("{\"kind\": \"command\", "
+	                       "\"command\": \"grep -q ^EXIT: %s\", "
+	                       "\"expect_exit\": 1}", out);
+	node = test_tree(&fixture, "worker", tree);
+	g_assert_cmpstr(result_of(node), ==, "true");
+
+	fixture_teardown(&fixture);
+}
+
 static JsonNode *parse_json(const gchar *json);
 
 /*
@@ -3785,6 +3827,8 @@ main(
 
 	g_test_add_func("/condition-daemon/yaml-boolean-command",
 	                test_a_boolean_word_command_survives_a_reload);
+	g_test_add_func("/condition-daemon/negated-command-needs-expect-exit",
+	                test_a_negated_command_needs_expect_exit);
 	g_test_add_func("/condition-daemon/yaml-round-trip",
 	                test_every_string_field_survives_a_reload);
 	g_test_add_func("/condition-daemon/yaml-null-refused",

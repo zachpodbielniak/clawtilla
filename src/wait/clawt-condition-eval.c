@@ -1127,6 +1127,34 @@ judge_output(JsonObject *fields, gint exit_status, const gchar *stdout_text,
 	leaf_set(out_leaf, CLAWT_CONDITION_TRUE, NULL, g_steal_pointer(&value));
 }
 
+gboolean
+clawt_condition_leaf_valid_negated(const gchar *kind, JsonObject *fields,
+                                   const gchar *path, GError **error)
+{
+	const gchar *pattern = NULL;
+
+	if (g_strcmp0(kind, "command") != 0 &&
+	    g_strcmp0(kind, "script_file") != 0)
+		return TRUE;
+
+	if (json_object_has_member(fields, "stdout_matches"))
+		pattern = json_object_get_string_member(fields, "stdout_matches");
+
+	if (json_object_has_member(fields, "expect_exit") ||
+	    (pattern != NULL && *pattern != '\0') ||
+	    json_object_has_member(fields, "stdout_json"))
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+	            "%s: a %s with no expect_exit is never false: it is true "
+	            "on exit 0 and ERROR on any other exit, so under not it "
+	            "can only read false or ERROR.  To mean \"it fails\", "
+	            "set the exit it fails with, for example expect_exit: 1 "
+	            "for a grep that finds nothing",
+	            path, kind);
+	return FALSE;
+}
+
 static void
 eval_command(ClawtConditionContext *ctx, JsonObject *fields,
              const gchar *path, JsonObject *prior, JsonObject *out_leaf,

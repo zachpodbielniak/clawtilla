@@ -843,8 +843,13 @@ clawt_condition_from_routine(ClawtRoutine *routine, GError **error)
 
 /* ── Validate ────────────────────────────────────────────────────── */
 
+/*
+ * Validates @self and its children.  @negated: @self sits under an odd
+ * number of nots.
+ */
 static gboolean
-validate_tree(ClawtCondition *self, const gchar *path, GError **error)
+validate_tree(ClawtCondition *self, const gchar *path, gboolean negated,
+              GError **error)
 {
 	guint i;
 
@@ -857,8 +862,16 @@ validate_tree(ClawtCondition *self, const gchar *path, GError **error)
 			return FALSE;
 		}
 
-		return ops.validate(self->fields, path, error);
+		if (!ops.validate(self->fields, path, error))
+			return FALSE;
+
+		return !negated ||
+		       clawt_condition_leaf_valid_negated(self->kind, self->fields,
+		                                          path, error);
 	}
+
+	if (self->op == CLAWT_CONDITION_OP_NOT)
+		negated = !negated;
 
 	for (i = 0; i < self->children->len; i++) {
 		g_autofree gchar *child = NULL;
@@ -875,7 +888,7 @@ validate_tree(ClawtCondition *self, const gchar *path, GError **error)
 			child = g_strdup_printf("%s.%s[%u]", path, key, i);
 
 		if (!validate_tree(g_ptr_array_index(self->children, i), child,
-		                   error))
+		                   negated, error))
 			return FALSE;
 	}
 
@@ -888,7 +901,8 @@ clawt_condition_validate(ClawtCondition *self, const gchar *path,
 {
 	g_return_val_if_fail(self != NULL, FALSE);
 
-	return validate_tree(self, (path != NULL) ? path : "when", error);
+	return validate_tree(self, (path != NULL) ? path : "when", FALSE,
+	                     error);
 }
 
 /* ── Duration and date ───────────────────────────────────────────── */

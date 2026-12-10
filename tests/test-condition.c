@@ -496,6 +496,96 @@ test_a_bad_regex_names_its_path(void)
 	g_free(dir);
 }
 
+/* @yaml validated; NULL when it passes, else the refusal. */
+static gchar *
+refusal_of(
+	const gchar *yaml
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = clawt_condition_parse_yaml(yaml, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(tree);
+
+	if (clawt_condition_validate(tree, "when", &error))
+		return NULL;
+
+	return g_strdup(error->message);
+}
+
+/*
+ * A command or script_file leaf with no expect_exit, stdout_matches or
+ * stdout_json reads true or ERROR, never false.  Under an odd number of
+ * nots that `not` can never read true, so it is refused with the path to
+ * the leaf and the fix.  Under an even number, or with any check that
+ * can read false, it stands.  An empty stdout_matches checks nothing.
+ */
+static void
+test_a_negated_leaf_that_cannot_read_false_is_refused(void)
+{
+	static const struct {
+		const gchar *yaml;
+		const gchar *path;
+	} refused[] = {
+		{ "not:\n  kind: command\n  command: \"grep -q ^EXIT: out\"\n",
+		  "when.not: " },
+		{ "not:\n  kind: script_file\n  path: check.sh\n",
+		  "when.not: " },
+		{ "not:\n  all:\n    - kind: command\n      command: \"true\"\n",
+		  "when.not.all[0]: " },
+		{ "any:\n  - kind: command\n    command: \"true\"\n"
+		  "  - not:\n      any:\n        - kind: command\n"
+		  "          command: \"true\"\n          expect_exit: 0\n"
+		  "        - kind: command\n          command: \"true\"\n",
+		  "when.any[1].not.any[1]: " },
+		{ "not:\n  not:\n    not:\n      kind: command\n"
+		  "      command: \"true\"\n",
+		  "when.not.not.not: " },
+	};
+	static const gchar *const accepted[] = {
+		"kind: command\ncommand: \"true\"\n",
+		"not:\n  not:\n    kind: command\n    command: \"true\"\n",
+		"not:\n  kind: command\n  command: \"grep -q ^EXIT: out\"\n"
+		"  expect_exit: 0\n",
+		"not:\n  kind: command\n  command: \"cat out\"\n"
+		"  stdout_matches: \"^EXIT:\"\n",
+		"not:\n  kind: command\n  command: \"cat out.json\"\n"
+		"  stdout_json: {path: done, op: eq, value: true}\n",
+		"not:\n  kind: script_file\n  path: check.sh\n  expect_exit: 1\n",
+		"not:\n  kind: file\n  path: out\n  exists: true\n",
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		g_autofree gchar *why = refusal_of(refused[i].yaml);
+
+		g_assert_nonnull(why);
+		g_assert_true(g_str_has_prefix(why, refused[i].path));
+		g_assert_nonnull(strstr(why, "expect_exit: 1"));
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(accepted); i++) {
+		g_autofree gchar *why = refusal_of(accepted[i]);
+
+		g_assert_null(why);
+	}
+
+	{
+		g_autoptr(JsonParser) parser = json_parser_new();
+		g_autoptr(GError) error = NULL;
+		g_autoptr(ClawtCondition) tree = NULL;
+
+		g_assert_true(json_parser_load_from_data(parser,
+			"{\"not\": {\"kind\": \"command\", \"command\": \"cat out\", "
+			"\"stdout_matches\": \"\"}}", -1, &error));
+		tree = clawt_condition_parse_json(json_parser_get_root(parser),
+		                                  "when", &error);
+		g_assert_nonnull(tree);
+		g_assert_false(clawt_condition_validate(tree, "when", &error));
+		g_assert_true(g_str_has_prefix(error->message, "when.not: "));
+	}
+}
+
 static void
 test_simple_is_the_default_and_does_not_check(void)
 {
@@ -902,7 +992,8 @@ test_combinators_and_for_n(void)
 	node = eval_tree(
 		"not:\n"
 		"  kind: command\n"
-		"  command: \"boom\"\n",
+		"  command: \"boom\"\n"
+		"  expect_exit: 0\n",
 		&cmd, NULL, NULL, 0, FALSE, &error);
 	g_assert_cmpstr(result_text(node), ==, "error");
 	json_node_unref(node);
@@ -1970,6 +2061,11 @@ nested_nots(
 
 	g_string_append(yaml, "command: \"true\"\n");
 
+	for (pad = 0; pad < n_nots; pad++)
+		g_string_append(yaml, "  ");
+
+	g_string_append(yaml, "expect_exit: 0\n");
+
 	return g_string_free(yaml, FALSE);
 }
 
@@ -2066,6 +2162,8 @@ main(
 	                test_depth_and_size_are_capped);
 	g_test_add_func("/condition/for-max", test_for_above_g_maxint_is_refused);
 	g_test_add_func("/condition/bad-regex", test_a_bad_regex_names_its_path);
+	g_test_add_func("/condition/negated-never-false",
+	                test_a_negated_leaf_that_cannot_read_false_is_refused);
 	g_test_add_func("/condition/simple-default",
 	                test_simple_is_the_default_and_does_not_check);
 	g_test_add_func("/condition/stubs", test_stubs_are_accepted_and_answer_error);
