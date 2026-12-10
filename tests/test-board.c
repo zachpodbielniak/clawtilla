@@ -296,9 +296,8 @@ test_classify_table(void)
 		if (g_strcmp0(row->state, "review") == 0)
 			g_string_append(extra, "\"reviewer\":\"chief\",");
 
-		/* A note after the child failed: the agent has seen it. */
 		if (row->children != NULL && strstr(row->children, "failed-ack"))
-			g_string_append_printf(extra, "\"progress_at\":%" G_GINT64_FORMAT
+			g_string_append_printf(extra, "\"reported_at\":%" G_GINT64_FORMAT
 			                       ",", NOW - 2 * MINUTE);
 
 		task = make_task("card", row->owner != NULL ? row->owner : "oxpecker",
@@ -1288,7 +1287,7 @@ test_board_pins_blocked(
 	/* The agent reporting since the failure unpins it. */
 	g_assert_true(clawt_task_manager_note_progress(fixture->manager, "del-a",
 	                                               "retrying it elsewhere"));
-	clawt_task_set_progress_at(clawt_task_manager_get(fixture->manager,
+	clawt_task_set_reported_at(clawt_task_manager_get(fixture->manager,
 	                                                  "del-a"), NOW);
 	{
 		g_autoptr(JsonNode) again = build_board(fixture, FALSE);

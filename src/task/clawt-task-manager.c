@@ -1329,6 +1329,7 @@ clawt_task_manager_note_progress_in_phase(ClawtTaskManager *self,
                                           ClawtTaskPhase    phase)
 {
     ClawtTask *task = clawt_task_manager_get(self, task_id);
+    gint64 now;
 
     /* Progress is the assignee's to report, on work it has. */
     if (task == NULL)
@@ -1361,7 +1362,9 @@ clawt_task_manager_note_progress_in_phase(ClawtTaskManager *self,
      * after the state has moved, since a move back to pending is what
      * clears one.  One save and one ::task-changed carry all of it.
      */
-    clawt_task_set_progress_at(task, g_get_real_time() / G_USEC_PER_SEC);
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    clawt_task_set_progress_at(task, now);
+    clawt_task_set_reported_at(task, now);
 
     if (phase != CLAWT_TASK_PHASE_NONE &&
         clawt_task_set_phase(task, phase, 0)) {
@@ -2799,6 +2802,7 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
 
     if (note_text != NULL)
         clawt_task_set_progress_note(task, note_text);
+    clawt_task_set_reported_at(task, g_get_real_time() / G_USEC_PER_SEC);
     clawt_task_set_state(task, CLAWT_TASK_BLOCKED);
 
     /*

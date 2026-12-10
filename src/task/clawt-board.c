@@ -243,16 +243,17 @@ clawt_board_parse_window(const gchar  *spec,
 
 /*
  * Whether the card's assignee has said anything since @child finished:
- * a progress note or a phase report after a failure is the agent having
- * seen it and gone on, so the failure no longer pins the card.  Without
- * this a fan-out that replaced one failed child with a fresh delegation
- * would stay blocked until the day dropped the failure out of memory.
+ * a progress note, a wait or a phase report after a failure is the
+ * agent having seen it and gone on, so the failure no longer pins the
+ * card.  Without this a fan-out that replaced one failed child with a
+ * fresh delegation would stay blocked until the day dropped the failure
+ * out of memory.
  */
 static gboolean
 child_acknowledged(ClawtTask *card, ClawtTask *child)
 {
     gint64 finished = clawt_task_get_finished_at(child);
-    gint64 said = MAX(clawt_task_get_progress_at(card),
+    gint64 said = MAX(clawt_task_get_reported_at(card),
                       clawt_task_get_phase_at(card));
 
     return finished > 0 && said > finished;

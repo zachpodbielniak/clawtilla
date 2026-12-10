@@ -126,6 +126,7 @@ struct _ClawtTask {
      */
     gint64 state_at;
     gint64 progress_at;
+    gint64 reported_at;
     gint64 activity_at;
 
     /*
@@ -309,6 +310,7 @@ clawt_task_copy(ClawtTask *self)
                             self->phases->len);
     copy->state_at = self->state_at;
     copy->progress_at = self->progress_at;
+    copy->reported_at = self->reported_at;
     copy->activity_at = self->activity_at;
 
     /*
@@ -460,6 +462,7 @@ clawt_task_reopen(ClawtTask *self, const gchar *who)
     g_clear_pointer(&self->result, g_free);
     g_clear_pointer(&self->reason, g_free);
     g_clear_pointer(&self->progress_note, g_free);
+    self->reported_at = 0;
     g_clear_pointer(&self->cancelled_by, g_free);
     self->holds_completion = FALSE;
     self->hold_armed_at = 0;
@@ -903,6 +906,20 @@ clawt_task_set_progress_at(ClawtTask *self, gint64 at)
 {
     g_return_if_fail(self != NULL);
     self->progress_at = at;
+}
+
+gint64
+clawt_task_get_reported_at(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->reported_at;
+}
+
+void
+clawt_task_set_reported_at(ClawtTask *self, gint64 at)
+{
+    g_return_if_fail(self != NULL);
+    self->reported_at = at;
 }
 
 gint64
@@ -1360,6 +1377,7 @@ clawt_task_to_json(ClawtTask *self)
     add_int(builder, "finished_at", self->finished_at);
     add_int(builder, "state_at", self->state_at);
     add_int(builder, "progress_at", self->progress_at);
+    add_int(builder, "reported_at", self->reported_at);
     add_int(builder, "kept_open_at", self->kept_open_at);
 
     /* By nickname, so the file survives the enum being reordered. */
@@ -1575,6 +1593,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->started_at = int_member(object, "started_at");
     self->finished_at = int_member(object, "finished_at");
     self->progress_at = int_member(object, "progress_at");
+    self->reported_at = int_member(object, "reported_at");
     self->kept_open_at = int_member(object, "kept_open_at");
 
     /*
