@@ -227,6 +227,8 @@ GType clawt_fed_transcripts_get_type(void) G_GNUC_CONST;
  * @see_presence: who is working
  * @see_typing: who is typing where
  * @see_tasks: the state of tasks the peer is party to
+ * @see_details: each agent's role, description, model and computer, and
+ *   each team's lead, in the roster (VENTURE #233); on for the owned tier
  * @transcripts: what may be read back
  * @caps: the cap on work done for the peer, per action class
  * @budget_cents_per_day: spend on the peer's behalf; 0 is unlimited
@@ -249,6 +251,7 @@ typedef struct {
     gboolean             see_presence;
     gboolean             see_typing;
     gboolean             see_tasks;
+    gboolean             see_details;
     ClawtFedTranscripts  transcripts;
     ClawtPolicyMode      caps[CLAWT_FED_ACTION_CLASSES];
     gint                 budget_cents_per_day;

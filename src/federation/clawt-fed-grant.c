@@ -265,6 +265,12 @@ clawt_fed_grant_preset(
         g->message = CLAWT_POLICY_ALLOW;
         g->delegate = CLAWT_POLICY_ALLOW;
         g->see_roster = g->see_presence = g->see_typing = g->see_tasks = TRUE;
+        /*
+         * Only between one person's own fleets: who leads each team and
+         * what each agent is (VENTURE #233).  Every other tier keeps the
+         * roster it always had; a rule or an override can still open it.
+         */
+        g->see_details = TRUE;
         g->transcripts = CLAWT_FED_TRANSCRIPTS_REACHABLE;
         for (i = 0; i < CLAWT_FED_ACTION_CLASSES; i++)
             g->caps[i] = CLAWT_POLICY_ALLOW;
@@ -367,6 +373,10 @@ static const Field fields[] = {
     { "see_tasks", CLAWT_FED_FIELD_BOOL, NULL,
       G_STRUCT_OFFSET(ClawtFedGrant, see_tasks),
       "Whether the peer sees the state of tasks it is party to." },
+    { "see_details", CLAWT_FED_FIELD_BOOL, NULL,
+      G_STRUCT_OFFSET(ClawtFedGrant, see_details),
+      "Whether the peer sees each agent's role, description, model and computer, "
+      "and each team's lead." },
     { "transcripts", CLAWT_FED_FIELD_ENUM, clawt_fed_transcripts_get_type,
       G_STRUCT_OFFSET(ClawtFedGrant, transcripts),
       "What the peer may read back: none, own_tasks or reachable." },

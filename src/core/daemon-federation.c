@@ -76,6 +76,7 @@ typedef struct {
     JsonObject      *roster_out;
     guint            roster_out_epoch;
     gchar           *roster_out_key;
+    gboolean         roster_building; /* a worker is building it (VENTURE #233) */
 } PeerState;
 
 /* One envelope waiting to go to another fleet (0.68.0). */
@@ -715,84 +716,378 @@ set_health(
 #define ROSTER_MAX_TEAMS (100)
 
 /*
- * Our agents as @peer may see them: only those its grant reaches, and
- * of each only what see_presence and see_typing allow.  A grant without
- * see_roster sees nobody.  Built fresh for every send -- the grant can
- * change between two.
+ * The detail fields an owned link carries (VENTURE #233), and how long
+ * each may be.  The sender bounds them and the receiver drops anything
+ * longer, so a fleet that sends more is refused the field, not trusted
+ * with a truncation it did not choose.
+ */
+#define ROSTER_DESCRIPTION_MAX (280)
+#define ROSTER_MODEL_MAX (64)
+
+/*
+ * One agent as the roster may tell of it, copied out of the fleet on
+ * the main loop so a worker can build every peer's roster from it
+ * without touching an agent, a config or the team table.
+ */
+typedef struct {
+    gchar    *id;
+    gchar    *name;
+    gchar    *team;        /* nullable */
+    gchar    *team_name;   /* nullable: the spec's name, else the id */
+    gchar   **team_tags;   /* nullable */
+    gchar    *color;       /* nullable */
+    gchar   **reach;       /* nullable: agents.federation_reach */
+    gchar    *state;       /* its state's nick */
+    gboolean  inbox;
+    gboolean  busy;
+    gboolean  rehearsal;   /* a rehearsal's copy: never a team's lead */
+    /* the details (VENTURE #233), sent only under see_details */
+    gboolean  lead;
+    gchar    *description; /* nullable */
+    gchar    *model;       /* nullable */
+    gchar    *computer;    /* its computer type's nick */
+} RosterEntry;
+
+static void
+roster_entry_free(
+    RosterEntry *e
+){
+    g_free(e->id);
+    g_free(e->name);
+    g_free(e->team);
+    g_free(e->team_name);
+    g_strfreev(e->team_tags);
+    g_free(e->color);
+    g_strfreev(e->reach);
+    g_free(e->state);
+    g_free(e->description);
+    g_free(e->model);
+    g_free(e->computer);
+    g_free(e);
+}
+
+/*
+ * The fleet as every roster is built from it: one walk of the agents and
+ * their configuration, kept until the roster epoch moves.  It is the one
+ * part that has to run on the main loop -- the agents and the config are
+ * the main loop's -- and it is shared by every peer, so a fleet with
+ * three links walks its agents once per change, not three times.  The
+ * array is never changed once made; a worker holds its own reference.
+ *
+ * Returns: (transfer full) (element-type RosterEntry): the snapshot
+ */
+static GPtrArray *
+roster_snapshot(
+    ClawtDaemon *self
+){
+    GPtrArray *all;
+    const gchar *inbox;
+    guint i;
+
+    if (self->fed_roster_snapshot != NULL
+        && self->fed_roster_snapshot_epoch == self->fed_roster_epoch)
+        return g_ptr_array_ref(self->fed_roster_snapshot);
+
+    g_clear_pointer(&self->fed_roster_snapshot, g_ptr_array_unref);
+    self->fed_roster_snapshot = g_ptr_array_new_with_free_func((GDestroyNotify)roster_entry_free);
+    self->fed_roster_snapshot_epoch = self->fed_roster_epoch;
+    all = self->agents != NULL ? clawt_agent_manager_list(self->agents) : NULL;
+    inbox = inbox_agent(self);
+
+    for (i = 0; all != NULL && i < all->len; i++) {
+        ClawtAgent *agent = g_ptr_array_index(all, i);
+        ClawtAgentConfig *config = clawt_agent_get_config(agent);
+        const gchar *team = config != NULL ? clawt_agent_config_get_string(config, "team") : NULL;
+        g_autoptr(ClawtTeamSpec) spec = NULL;
+        RosterEntry *e = g_new0(RosterEntry, 1);
+
+        if (team != NULL && *team != '\0')
+            spec = clawt_config_get_team(self->config, team);
+        e->id = g_strdup(clawt_agent_get_id(agent));
+        e->name = g_strdup(clawt_agent_get_name(agent));
+        if (team != NULL && *team != '\0') {
+            e->team = g_strdup(team);
+            e->team_name = g_strdup(spec != NULL && spec->name != NULL ? spec->name : team);
+        }
+        e->team_tags = spec != NULL ? g_strdupv(spec->tags) : NULL;
+        e->color = config != NULL ? g_strdup(clawt_agent_config_get_string(config, "color")) : NULL;
+        e->reach = config != NULL
+            ? clawt_agent_config_get_string_list(config, "federation_reach") : NULL;
+        e->state = g_strdup(clawt_enum_to_nick(CLAWT_TYPE_AGENT_STATE,
+                                               clawt_agent_get_state(agent)));
+        e->inbox = g_strcmp0(e->id, inbox) == 0;
+        e->busy = clawt_agent_get_typing_rooms(agent) > 0;
+        e->rehearsal = config != NULL && clawt_agent_config_get_rehearsal_id(config) != NULL;
+        e->lead = config != NULL && clawt_team_role_of(config) == CLAWT_TEAM_LEAD;
+        e->description = g_strdup(clawt_agent_get_description(agent));
+        e->model = config != NULL ? g_strdup(clawt_agent_config_get_string(config, "model.model"))
+                                  : NULL;
+        e->computer = g_strdup(clawt_enum_to_nick(
+            CLAWT_TYPE_COMPUTER_TYPE,
+            config != NULL ? clawt_agent_config_get_enum(config, "computer.type") : 0));
+        g_ptr_array_add(self->fed_roster_snapshot, e);
+    }
+    return g_ptr_array_ref(self->fed_roster_snapshot);
+}
+
+/*
+ * The details an owned link sees of one agent (VENTURE #233): its role,
+ * and -- each only when it has one -- its description and model, bounded,
+ * and its computer's kind.  Kept apart from roster_build() so the fields
+ * a lower tier sees stay exactly what they were.
+ */
+static void
+roster_add_details(
+    JsonObject        *a,
+    const RosterEntry *e
+){
+    json_object_set_string_member(a, "role", e->lead ? "lead" : "member");
+    if (e->description != NULL && *e->description != '\0') {
+        g_autofree gchar *text = bounded(e->description, ROSTER_DESCRIPTION_MAX);
+        json_object_set_string_member(a, "description", text);
+    }
+    if (e->model != NULL && *e->model != '\0') {
+        g_autofree gchar *text = bounded(e->model, ROSTER_MODEL_MAX);
+        json_object_set_string_member(a, "model", text);
+    }
+    if (e->computer != NULL)
+        json_object_set_string_member(a, "computer", e->computer);
+}
+
+/*
+ * Our agents as @grant lets a peer see them: only those it reaches, and
+ * of each only what see_presence, see_typing and see_details allow.  A
+ * grant without see_roster sees nobody.  Pure: it reads only the
+ * snapshot, the grant and the peer's selector facts, so it runs on a
+ * worker (VENTURE #233) -- for 500 agents it is the JSON for all of them.
+ *
+ * Returns: (transfer full): the roster, "time" unset
  */
 static JsonObject *
 roster_build(
-    ClawtDaemon  *self,
-    ClawtFedPeer *peer
+    GPtrArray           *snapshot,
+    const ClawtFedGrant *grant,
+    JsonObject          *facts,
+    const gchar         *inbox
 ){
-    g_autoptr(ClawtFedGrant) grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
-    g_autoptr(JsonObject) facts = clawt_fed_peer_selector_json(peer, CLAWT_FED_HEALTH_LIVE);
-    g_autoptr(GHashTable) teams = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_autoptr(GHashTable) teams = g_hash_table_new(g_str_hash, g_str_equal);
     JsonObject *roster = json_object_new();
     JsonArray *agents = json_array_new();
     JsonArray *team_list = json_array_new();
-    GPtrArray *all = self->agents != NULL ? clawt_agent_manager_list(self->agents) : NULL;
-    const gchar *inbox = inbox_agent(self);
     guint i;
 
-    for (i = 0; grant->see_roster && all != NULL && i < all->len; i++) {
-        ClawtAgent *agent = g_ptr_array_index(all, i);
-        ClawtAgentConfig *config = clawt_agent_get_config(agent);
-        const gchar *id = clawt_agent_get_id(agent);
-        const gchar *team = config != NULL ? clawt_agent_config_get_string(config, "team") : NULL;
-        g_autoptr(ClawtTeamSpec) spec = team != NULL ? clawt_config_get_team(self->config, team) : NULL;
+    for (i = 0; grant->see_roster && snapshot != NULL && i < snapshot->len; i++) {
+        const RosterEntry *e = g_ptr_array_index(snapshot, i);
         JsonObject *a;
 
-        g_auto(GStrv) reach = config != NULL
-            ? clawt_agent_config_get_string_list(config, "federation_reach") : NULL;
-
-        if (!clawt_fed_grant_reaches(grant, id, team, spec != NULL ? spec->tags : NULL, inbox,
-                                     reach, facts))
+        if (!clawt_fed_grant_reaches(grant, e->id, e->team, e->team_tags, inbox, e->reach, facts))
             continue;
         a = json_object_new();
-        json_object_set_string_member(a, "id", id);
-        json_object_set_string_member(a, "name", clawt_agent_get_name(agent));
-        if (team != NULL && *team != '\0') {
-            json_object_set_string_member(a, "team", team);
-            if (!g_hash_table_contains(teams, team)) {
-                JsonObject *t = json_object_new();
-                json_object_set_string_member(t, "id", team);
-                json_object_set_string_member(t, "name", spec != NULL && spec->name != NULL
-                                                         ? spec->name : team);
+        json_object_set_string_member(a, "id", e->id);
+        json_object_set_string_member(a, "name", e->name);
+        if (e->team != NULL) {
+            JsonObject *t = g_hash_table_lookup(teams, e->team);
+
+            json_object_set_string_member(a, "team", e->team);
+            if (t == NULL) {
+                t = json_object_new();
+                json_object_set_string_member(t, "id", e->team);
+                json_object_set_string_member(t, "name", e->team_name);
                 json_array_add_object_element(team_list, t);
-                g_hash_table_add(teams, g_strdup(team));
+                g_hash_table_insert(teams, e->team, t);
             }
+            /* Only a lead the peer can see is named, and never a rehearsal's copy. */
+            if (grant->see_details && e->lead && !e->rehearsal && !json_object_has_member(t, "lead"))
+                json_object_set_string_member(t, "lead", e->id);
         }
-        if (config != NULL && clawt_agent_config_get_string(config, "color") != NULL)
-            json_object_set_string_member(a, "color", clawt_agent_config_get_string(config, "color"));
-        json_object_set_boolean_member(a, "inbox", g_strcmp0(id, inbox) == 0);
+        if (e->color != NULL)
+            json_object_set_string_member(a, "color", e->color);
+        json_object_set_boolean_member(a, "inbox", e->inbox);
         if (grant->see_presence)
-            json_object_set_string_member(a, "state",
-                                          clawt_enum_to_nick(CLAWT_TYPE_AGENT_STATE,
-                                                             clawt_agent_get_state(agent)));
+            json_object_set_string_member(a, "state", e->state);
         if (grant->see_typing)
-            json_object_set_boolean_member(a, "busy", clawt_agent_get_typing_rooms(agent) > 0);
+            json_object_set_boolean_member(a, "busy", e->busy);
+        if (grant->see_details)
+            roster_add_details(a, e);
         json_array_add_object_element(agents, a);
         if (json_array_get_length(agents) >= ROSTER_MAX_AGENTS)
             break;
     }
     json_object_set_array_member(roster, "agents", agents);
     json_object_set_array_member(roster, "teams", team_list);
-    json_object_set_int_member(roster, "time", now_s());
     return roster;
 }
 
+/* The cache key: everything about @peer its roster depends on. */
+static gchar *
+roster_key(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer
+){
+    g_autoptr(ClawtFedGrant) grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
+    g_autoptr(JsonObject) grant_json = clawt_fed_grant_to_json(grant);
+    g_autofree gchar *grant_text = object_text(grant_json);
+
+    return g_strdup_printf("%p|%s|%s|%s|%s", (gpointer)self->config,
+                           peer->fleet_id != NULL ? peer->fleet_id : "",
+                           clawt_fed_tier_nick(peer->tier),
+                           peer->status != NULL ? peer->status : "",
+                           grant_text);
+}
+
+/* One roster being built on a worker for one peer. */
+typedef struct {
+    ClawtDaemon   *daemon;     /* owned */
+    gchar         *alias;
+    gchar         *key;
+    guint          epoch;
+    GPtrArray     *snapshot;   /* owned reference */
+    ClawtFedGrant *grant;
+    JsonObject    *facts;
+    gchar         *inbox;
+    JsonObject    *roster;     /* the result */
+} RosterJob;
+
+static void
+roster_job_free(
+    RosterJob *job
+){
+    g_object_unref(job->daemon);
+    g_free(job->alias);
+    g_free(job->key);
+    g_ptr_array_unref(job->snapshot);
+    clawt_fed_grant_free(job->grant);
+    if (job->facts != NULL)
+        json_object_unref(job->facts);
+    g_free(job->inbox);
+    if (job->roster != NULL)
+        json_object_unref(job->roster);
+    g_free(job);
+}
+
 /*
- * Our roster as @peer may see it, from the cache when nothing it is made
- * of has moved (VENTURE #212).  It was built on every ping and hello,
- * for every peer -- a walk of every agent and its configuration on the
- * main loop each time -- while what it is made of changes only with an
- * agent.* or team.* event (which bumps fed_roster_epoch and pushes the
- * roster anyway), a configuration change, or the peer's own standing.
- * The state and busy flags it carries are those events too.  "time" is
- * when it is sent.
+ * For tests: run where a roster is built, before it is (VENTURE #233).
+ * Set from the main thread while no build is in flight; read on a worker.
+ */
+static ClawtFedRosterBuildHook roster_build_hook;
+static gpointer roster_build_hook_data;
+
+void
+clawt_daemon_federation_set_roster_build_hook(
+    ClawtFedRosterBuildHook hook,
+    gpointer                data
+){
+    roster_build_hook_data = data;
+    g_atomic_pointer_set(&roster_build_hook, hook);
+}
+
+/* On a worker: the JSON for every agent the peer may see. */
+static void
+roster_job_run(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    RosterJob *job = task_data;
+
+    ClawtFedRosterBuildHook hook = g_atomic_pointer_get(&roster_build_hook);
+
+    (void)source;
+    (void)cancellable;
+    if (hook != NULL)
+        hook(roster_build_hook_data);
+    job->roster = roster_build(job->snapshot, job->grant, job->facts, job->inbox);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void push_roster(ClawtDaemon *self, ClawtFedPeer *peer, PeerState *ps);
+
+/*
+ * Back on the main loop: keep what the worker built as the peer's roster
+ * and send it.  Kept with the epoch the snapshot had, so a change that
+ * landed while it was being built is built again on the next push.
+ */
+static void
+on_roster_built(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    RosterJob *job = g_task_get_task_data(G_TASK(result));
+    ClawtDaemon *self = job->daemon;
+    PeerState *ps;
+    ClawtFedPeer *peer;
+
+    (void)source;
+    (void)user_data;
+    if (!g_task_propagate_boolean(G_TASK(result), NULL) || !fed_on(self))
+        return;
+    ps = state_of(self, job->alias);
+    if (ps == NULL)
+        return;
+    if (ps->roster_out != NULL)
+        json_object_unref(ps->roster_out);
+    ps->roster_out = g_steal_pointer(&job->roster);
+    ps->roster_out_epoch = job->epoch;
+    g_free(ps->roster_out_key);
+    ps->roster_out_key = g_steal_pointer(&job->key);
+    ps->roster_building = FALSE;
+    self->fed_roster_builds++;
+    /*
+     * Sent at once.  Anything asked for while it was building asked for
+     * this; a change that landed meanwhile moved the epoch, so the push
+     * starts the next build and that one is sent when it lands.
+     */
+    peer = clawt_fed_registry_get(self->fed_registry, job->alias);
+    if (peer != NULL)
+        push_roster(self, peer, ps);
+}
+
+/*
+ * Starts building @peer's roster on a worker, unless one is already on
+ * its way: that one is pushed when it lands, and a push checks again.
+ */
+static void
+roster_build_async(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    PeerState    *ps,
+    gchar        *key
+){
+    g_autoptr(GTask) task = NULL;
+    RosterJob *job;
+
+    if (ps->roster_building) {
+        g_free(key);
+        return;
+    }
+    ps->roster_building = TRUE;
+    job = g_new0(RosterJob, 1);
+    job->daemon = g_object_ref(self);
+    job->alias = g_strdup(peer->alias);
+    job->key = key;
+    job->epoch = self->fed_roster_epoch;
+    job->snapshot = roster_snapshot(self);
+    job->grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
+    job->facts = clawt_fed_peer_selector_json(peer, CLAWT_FED_HEALTH_LIVE);
+    job->inbox = g_strdup(inbox_agent(self));
+    task = g_task_new(NULL, NULL, on_roster_built, NULL);
+    g_task_set_source_tag(task, roster_build_async);
+    g_task_set_task_data(task, job, (GDestroyNotify)roster_job_free);
+    g_task_run_in_thread(task, roster_job_run);
+}
+
+/*
+ * Our roster as @peer may see it, as last built, when it is still what
+ * the fleet looks like (VENTURE #212).  The roster is never built here:
+ * when it is stale or missing a build is started on a worker (VENTURE
+ * #233), which pushes it when it lands, and the caller sends the last
+ * one it had -- or none, the first time -- meanwhile.  A hello that goes
+ * without one is followed by the push, or by the next hello's.
  *
- * Returns: (transfer full): a copy the caller may hand on
+ * Returns: (transfer full) (nullable): a copy the caller may hand on,
+ *   with "time" set to now
  */
 static JsonObject *
 roster_for(
@@ -800,32 +1095,25 @@ roster_for(
     ClawtFedPeer *peer
 ){
     PeerState *ps = state_of(self, peer->alias);
-    g_autoptr(ClawtFedGrant) grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
-    g_autoptr(JsonObject) grant_json = clawt_fed_grant_to_json(grant);
-    g_autofree gchar *grant_text = object_text(grant_json);
-    g_autofree gchar *key = g_strdup_printf("%p|%s|%s|%s|%s", (gpointer)self->config,
-                                            peer->fleet_id != NULL ? peer->fleet_id : "",
-                                            clawt_fed_tier_nick(peer->tier),
-                                            peer->status != NULL ? peer->status : "",
-                                            grant_text);
+    g_autofree gchar *key = NULL;
     g_autoptr(JsonNode) wrap = NULL;
     g_autoptr(JsonNode) copy = NULL;
     JsonObject *out;
 
-    if (ps == NULL) {
-        self->fed_roster_builds++;
-        return roster_build(self, peer);
-    }
-
+    if (ps == NULL)
+        return NULL;
+    key = roster_key(self, peer);
     if (ps->roster_out == NULL || ps->roster_out_epoch != self->fed_roster_epoch ||
         g_strcmp0(ps->roster_out_key, key) != 0) {
-        if (ps->roster_out != NULL)
-            json_object_unref(ps->roster_out);
-        ps->roster_out = roster_build(self, peer);
-        ps->roster_out_epoch = self->fed_roster_epoch;
-        g_free(ps->roster_out_key);
-        ps->roster_out_key = g_steal_pointer(&key);
-        self->fed_roster_builds++;
+        gboolean same_peer = ps->roster_out != NULL && g_strcmp0(ps->roster_out_key, key) == 0;
+
+        roster_build_async(self, peer, ps, g_steal_pointer(&key));
+        /*
+         * A roster built for another grant is never sent in its place:
+         * it could show what the peer may no longer see.
+         */
+        if (!same_peer)
+            return NULL;
     }
 
     wrap = json_node_new(JSON_NODE_OBJECT);
@@ -834,6 +1122,34 @@ roster_for(
     out = json_node_dup_object(copy);
     json_object_set_int_member(out, "time", now_s());
     return out;
+}
+
+/**
+ * clawt_daemon_federation_build_roster:
+ * @self: the daemon
+ * @alias: a linked fleet
+ *
+ * For tests: builds @alias's roster on the main thread from a fresh
+ * snapshot, the way a worker does.
+ *
+ * Returns: (transfer full) (nullable): the roster
+ */
+JsonObject *
+clawt_daemon_federation_build_roster(
+    ClawtDaemon *self,
+    const gchar *alias
+){
+    ClawtFedPeer *peer = fed_on(self) ? clawt_fed_registry_get(self->fed_registry, alias) : NULL;
+    g_autoptr(GPtrArray) snapshot = NULL;
+    g_autoptr(ClawtFedGrant) grant = NULL;
+    g_autoptr(JsonObject) facts = NULL;
+
+    if (peer == NULL)
+        return NULL;
+    snapshot = roster_snapshot(self);
+    grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
+    facts = clawt_fed_peer_selector_json(peer, CLAWT_FED_HEALTH_LIVE);
+    return roster_build(snapshot, grant, facts, inbox_agent(self));
 }
 
 /*
@@ -858,6 +1174,79 @@ roster_id_ok(
     const gchar *id
 ){
     return id != NULL && clawt_is_valid_id(id);
+}
+
+/*
+ * A detail string another fleet sent (VENTURE #233): kept only when it is
+ * a string no longer than @max characters, and then made single-line and
+ * printable.  Longer is dropped rather than cut, so what is shown is
+ * never a truncation the sender did not choose.
+ */
+static gchar *
+roster_detail_text(
+    JsonObject  *in,
+    const gchar *name,
+    glong        max
+){
+    const gchar *text = obj_str(in, name);
+
+    if (text == NULL || *text == '\0' || !g_utf8_validate(text, -1, NULL)
+        || g_utf8_strlen(text, -1) > max)
+        return NULL;
+    return bounded(text, max);
+}
+
+/*
+ * The details of one agent, as roster_add_details() sends them: a role
+ * from its two words, a description and a model within their bounds, a
+ * computer kind this fleet knows.  Anything else is dropped.
+ */
+static void
+roster_sanitize_details(
+    JsonObject *in,
+    JsonObject *out
+){
+    const gchar *role = obj_str(in, "role");
+    const gchar *computer = obj_str(in, "computer");
+    g_autofree gchar *description = roster_detail_text(in, "description", ROSTER_DESCRIPTION_MAX);
+    g_autofree gchar *model = roster_detail_text(in, "model", ROSTER_MODEL_MAX);
+    gint value;
+
+    if (g_strcmp0(role, "lead") == 0 || g_strcmp0(role, "member") == 0)
+        json_object_set_string_member(out, "role", role);
+    if (description != NULL)
+        json_object_set_string_member(out, "description", description);
+    if (model != NULL)
+        json_object_set_string_member(out, "model", model);
+    if (computer != NULL && clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE, computer, &value))
+        json_object_set_string_member(out, "computer", computer);
+}
+
+/*
+ * A team's lead (VENTURE #233): an id this fleet would accept, naming an
+ * agent of that team in the roster as sanitised.  A lead the roster does
+ * not list is dropped -- a client would draw a badge on nobody.
+ */
+static void
+roster_sanitize_lead(
+    JsonObject *in,
+    JsonObject *out,
+    JsonArray  *agents
+){
+    const gchar *lead = obj_str(in, "lead");
+    guint i;
+
+    if (!roster_id_ok(lead))
+        return;
+    for (i = 0; i < json_array_get_length(agents); i++) {
+        JsonObject *a = json_array_get_object_element(agents, i);
+
+        if (g_strcmp0(obj_str(a, "id"), lead) == 0
+            && g_strcmp0(obj_str(a, "team"), obj_str(out, "id")) == 0) {
+            json_object_set_string_member(out, "lead", lead);
+            return;
+        }
+    }
 }
 
 /*
@@ -911,6 +1300,7 @@ roster_sanitize(
                 && JSON_NODE_HOLDS_VALUE(json_object_get_member(in, "inbox"))
                 && json_node_get_value_type(json_object_get_member(in, "inbox")) == G_TYPE_BOOLEAN)
                 json_object_set_boolean_member(out, "inbox", json_object_get_boolean_member(in, "inbox"));
+            roster_sanitize_details(in, out);
             json_array_add_object_element(agents, out);
         }
     }
@@ -929,12 +1319,28 @@ roster_sanitize(
             out = json_object_new();
             json_object_set_string_member(out, "id", obj_str(in, "id"));
             json_object_set_string_member(out, "name", name != NULL ? name : obj_str(in, "id"));
+            roster_sanitize_lead(in, out, agents);
             json_array_add_object_element(teams, out);
         }
     }
     json_object_set_array_member(clean, "agents", agents);
     json_object_set_array_member(clean, "teams", teams);
     return clean;
+}
+
+/**
+ * clawt_daemon_federation_roster_sanitize:
+ * @raw: (nullable): a roster as another fleet sent it
+ *
+ * For tests: what roster_sanitize() keeps of @raw.
+ *
+ * Returns: (transfer full): the sanitised roster
+ */
+JsonObject *
+clawt_daemon_federation_roster_sanitize(
+    JsonObject *raw
+){
+    return roster_sanitize(raw);
 }
 
 /* Keeps @raw as @ps's roster; publishes only when it changed. */
@@ -1113,6 +1519,9 @@ push_roster(
     if (peer == NULL || ps == NULL || g_strcmp0(peer->status, "active") != 0)
         return;
     roster = roster_for(self, peer);
+    /* Not built yet: the worker building it pushes it when it lands. */
+    if (roster == NULL)
+        return;
     body = object_text(roster);
 
     if (ps->link != NULL) {
@@ -1290,11 +1699,70 @@ clawt_daemon_federation_office_visitors(
     }
 }
 
+#define FLEET_TASKS_MAX (20)
+
+/*
+ * The open tasks this fleet handed each linked fleet (VENTURE #233),
+ * by alias: its proxies -- remote_peer names the fleet and the task did
+ * not come from it -- newest first, at most FLEET_TASKS_MAX each.
+ *
+ * Read from the task manager's memory: an open task is always held
+ * there, so this is a walk of a list, never a read of the task store,
+ * and finished work (which may live only in the store) is not listed.
+ * Each entry is what a client draws: id, title, state, assignee, when.
+ *
+ * Returns: (transfer full): alias -> JsonArray
+ */
+static GHashTable *
+fleet_tasks_index(
+    ClawtDaemon *self
+){
+    GHashTable *index = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                              (GDestroyNotify)json_array_unref);
+    g_autoptr(GPtrArray) open = self->tasks != NULL
+        ? clawt_task_manager_list(self->tasks, NULL, FALSE) : NULL;
+    guint i;
+
+    for (i = 0; open != NULL && i < open->len; i++) {
+        ClawtTask *task = g_ptr_array_index(open, i);
+        const gchar *alias = clawt_task_get_remote_peer(task);
+        const gchar *title = clawt_task_get_title(task);
+        g_autofree gchar *head = NULL;
+        JsonArray *list;
+        JsonObject *o;
+
+        if (alias == NULL
+            || clawt_sender_kind_of(clawt_task_get_origin(task)) == CLAWT_SENDER_REMOTE)
+            continue;
+        list = g_hash_table_lookup(index, alias);
+        if (list == NULL) {
+            list = json_array_new();
+            g_hash_table_insert(index, g_strdup(alias), list);
+        }
+        if (json_array_get_length(list) >= FLEET_TASKS_MAX)
+            continue;
+        if (title == NULL || *title == '\0')
+            title = head = bounded(clawt_task_get_prompt(task), 80);
+        o = json_object_new();
+        json_object_set_string_member(o, "id", clawt_task_get_id(task));
+        json_object_set_string_member(o, "title", title != NULL ? title : "");
+        json_object_set_string_member(o, "state",
+                                      clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+                                                         clawt_task_get_state(task)));
+        json_object_set_string_member(o, "assignee", clawt_task_get_assignee(task));
+        json_object_set_string_member(o, "origin", clawt_task_get_origin(task));
+        json_object_set_int_member(o, "created_at", clawt_task_get_created_at(task));
+        json_array_add_object_element(list, o);
+    }
+    return index;
+}
+
 JsonNode *
 clawt_daemon_federation_fleets(
     ClawtDaemon *self
 ){
     g_autoptr(GPtrArray) peers = NULL;
+    g_autoptr(GHashTable) tasks = NULL;
     JsonArray *fleets = json_array_new();
     JsonNode *node = json_node_new(JSON_NODE_ARRAY);
     guint i;
@@ -1304,10 +1772,12 @@ clawt_daemon_federation_fleets(
         return node;
     }
     peers = clawt_fed_registry_list(self->fed_registry);
+    tasks = fleet_tasks_index(self);
     for (i = 0; i < peers->len; i++) {
         ClawtFedPeer *peer = g_ptr_array_index(peers, i);
         PeerState *ps = state_of(self, peer->alias);
         ClawtFedHealth health = health_of(self, peer);
+        JsonArray *handed = g_hash_table_lookup(tasks, peer->alias);
         JsonObject *fleet;
         JsonArray *agents = json_array_new();
         JsonArray *teams = json_array_new();
@@ -1360,6 +1830,9 @@ clawt_daemon_federation_fleets(
         }
         json_object_set_array_member(fleet, "agents", agents);
         json_object_set_array_member(fleet, "teams", teams);
+        /* The work this fleet handed that one, under it (VENTURE #233). */
+        json_object_set_array_member(fleet, "tasks", handed != NULL ? json_array_ref(handed)
+                                                                    : json_array_new());
         json_array_add_object_element(fleets, fleet);
     }
     json_node_take_array(node, fleets);
@@ -1684,7 +2157,11 @@ receive_hello(
         gdouble spent = 0.0;
         JsonObject *budget = json_object_new();
 
-        json_object_set_object_member(me, "roster", roster_for(self, peer));
+        JsonObject *roster = roster_for(self, peer);
+
+        /* None yet: it is being built, and pushed or sent with the next hello. */
+        if (roster != NULL)
+            json_object_set_object_member(me, "roster", roster);
         flush_soon(self, peer->alias);
         /* Their work here, for the estimate they show before delegating (0.71.0). */
         peer_work_stats(self, peer->alias, &running, &spent);
@@ -2393,8 +2870,11 @@ ping_peer(
     me = self_description(self);
     {
         ClawtFedPeer *peer = clawt_fed_registry_get(self->fed_registry, ps->alias);
-        if (peer != NULL && g_strcmp0(peer->status, "active") == 0)
-            json_object_set_object_member(me, "roster", roster_for(self, peer));
+        JsonObject *roster = peer != NULL && g_strcmp0(peer->status, "active") == 0
+            ? roster_for(self, peer) : NULL;
+
+        if (roster != NULL)
+            json_object_set_object_member(me, "roster", roster);
     }
     body = object_text(me);
     clawt_fed_link_request_async(ps->link, "hello", body, NULL, on_ping, call);
@@ -2710,6 +3190,7 @@ clawt_daemon_federation_teardown(
         g_source_destroy(self->fed_push_soon);
         g_clear_pointer(&self->fed_push_soon, g_source_unref);
     }
+    g_clear_pointer(&self->fed_roster_snapshot, g_ptr_array_unref);
 
     g_clear_pointer(&self->fed_links, g_hash_table_unref);
     g_clear_pointer(&self->fed_outbox, g_ptr_array_unref);

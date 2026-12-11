@@ -467,6 +467,8 @@ struct _ClawtDaemon {
     GSource                 *fed_push_soon;   /* the debounce for those pushes */
     guint                    fed_roster_epoch;  /* moves when a roster would (#212) */
     guint                    fed_roster_builds; /* how many were built: for tests */
+    GPtrArray               *fed_roster_snapshot;       /* RosterEntry*: the fleet, copied (#233) */
+    guint                    fed_roster_snapshot_epoch; /* the epoch it was copied at */
     /*
      * Messages between fleets (0.68.0).  The outbox and the holds are
      * written through to <state_dir>/federation/, so a restart neither
@@ -4195,6 +4197,21 @@ void clawt_daemon_federation_receive_task_state(ClawtDaemon *self,
 void clawt_daemon_federation_refresh_links(ClawtDaemon *self);
 const gchar *clawt_daemon_federation_fleet_id(ClawtDaemon *self);
 JsonNode *clawt_daemon_federation_fleets(ClawtDaemon *self);
+/*
+ * For tests (VENTURE #233): what the receiving side keeps of a roster
+ * another fleet sent, and the roster this fleet would send @alias, built
+ * on the calling thread from a fresh snapshot.
+ */
+JsonObject *clawt_daemon_federation_roster_sanitize(JsonObject *raw);
+JsonObject *clawt_daemon_federation_build_roster(ClawtDaemon *self,
+                                                 const gchar *alias);
+/*
+ * For tests (VENTURE #233): called where each roster is built, before it
+ * is -- on a worker, so a test can show the main loop runs meanwhile.
+ */
+typedef void (*ClawtFedRosterBuildHook)(gpointer data);
+void clawt_daemon_federation_set_roster_build_hook(ClawtFedRosterBuildHook hook,
+                                                   gpointer                data);
 gboolean  clawt_daemon_federation_send_ref(ClawtDaemon  *self,
                                            const gchar  *from,
                                            const gchar  *ref,
