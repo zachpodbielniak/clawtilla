@@ -398,7 +398,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now clawtilla
 #+end_src
 
-The unit is =Type=notify= with a watchdog. The daemon sends =READY=1= once its configuration is loaded, =daemon.sock= is listening and every autostart agent has been started, so =systemctl --user start= returns only then. It asks systemd for five more minutes as it starts each agent (=TimeoutStartSec=300= is the base).
+The unit is =Type=notify= with a watchdog. The daemon sends =READY=1= once its configuration is loaded, its control socket is listening and every autostart agent has been started, so =systemctl --user start= returns only then. It asks systemd for five more minutes as it starts each agent (=TimeoutStartSec=300= is the base).
 
 After that its main loop sends =WATCHDOG=1= at half of =WatchdogSec=. A daemon whose loop has stalled, or whose process is stopped, goes quiet; systemd kills it and =Restart=on-failure= starts it again. =STOPPING=1= is sent on a clean shutdown. Run any other way (a terminal, =clawtilla daemon=) there is no =$NOTIFY_SOCKET= and none of this happens.
 
