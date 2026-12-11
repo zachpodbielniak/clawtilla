@@ -940,13 +940,80 @@ ask(
 }
 
 /*
- * What a restart keeps, and what it fails:
+ * Lets the reconciliation's re-queues run, one per idle tick (VENTURE
+ * #230), and counts how many times a test timer fired meanwhile -- the
+ * loop has to go round between them.
+ */
+static gboolean
+on_restart_tick(
+	gpointer user_data
+){
+	guint *ticks = user_data;
+
+	(*ticks)++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static guint
+run_restart_retries(
+	DaemonFixture *fixture
+){
+	GSource *ticker = g_idle_source_new();
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	guint ticks = 0;
+
+	g_source_set_priority(ticker, G_PRIORITY_DEFAULT_IDLE);
+	g_source_set_callback(ticker, on_restart_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture->context);
+
+	while (fixture->daemon->restart_retry_source != NULL &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, FALSE);
+
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+	g_assert_null(fixture->daemon->restart_retry_source);
+
+	return ticks;
+}
+
+/* The queued items carrying @task_id in @agent_id's mailbox. */
+static GPtrArray *
+queued_items_for(
+	DaemonFixture *fixture,
+	const gchar   *agent_id,
+	const gchar   *task_id
+){
+	ClawtAgent *agent = clawt_agent_manager_get(fixture->daemon->agents,
+	                                            agent_id);
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(
+		clawt_agent_get_mailbox(agent), NULL);
+	GPtrArray *out = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
+	guint i;
+
+	for (i = 0; i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) == 0)
+			g_ptr_array_add(out, clawt_mailbox_item_copy(item));
+	}
+
+	return out;
+}
+
+/*
+ * What a restart keeps, and what it retries (VENTURE #230):
  *
  *   - a parent waiting on its child: kept (the child carries it);
  *   - that child, whose assignee said it is not done: kept;
- *   - a task with nothing carrying it: failed, with a reason that says
- *     why and how to run it again;
- *   - a task that had already finished: as it was.
+ *   - a task with nothing carrying it: retried once, by clawtilla, and
+ *     marked so; its assignee is handed the work again;
+ *   - a task that had already finished, or was cancelled: as it was.
+ *
+ * A second restart that again leaves it with nothing carrying it fails
+ * it, saying it was already retried once.
  */
 static void
 test_a_restart_keeps_carried_tasks_and_fails_the_rest(void)
@@ -1010,17 +1077,175 @@ test_a_restart_keeps_carried_tasks_and_fails_the_rest(void)
 	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
 	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "waiting on CI");
 
+	/* Not failed: re-queued once, on the loop, and marked. */
+	(void)run_restart_retries(&fixture);
 	task = clawt_task_manager_get(fixture.daemon->tasks, orphan_id);
 	g_assert_nonnull(task);
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
-	g_assert_nonnull(strstr(clawt_task_get_reason(task),
-	                        "the daemon restarted"));
-	g_assert_true(clawt_task_state_is_retryable(clawt_task_get_state(task)));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+	g_assert_true(clawt_task_get_retried_after_restart(task));
+	g_assert_cmpuint(clawt_task_get_retries(task), ==, 1);
+	g_assert_cmpstr(clawt_task_get_retried_by(task), ==, "clawtilla");
+
+	/* Visible to whoever asks for it. */
+	{
+		g_autoptr(JsonNode) shown = ask(&fixture, "task.show",
+			clawt_ipc_payload_new("task", orphan_id, NULL));
+		JsonObject *object;
+
+		g_assert_false(clawt_ipc_frame_is_error(shown));
+		object = json_object_get_object_member(
+			clawt_ipc_frame_get_payload(shown), "task");
+		g_assert_true(json_object_get_boolean_member_with_default(
+			object, "retried_after_restart", FALSE));
+	}
+
+	/* Its assignee is handed the work again, told why. */
+	{
+		g_autoptr(GPtrArray) queued = queued_items_for(&fixture, "watcher",
+		                                         orphan_id);
+
+		g_assert_cmpuint(queued->len, ==, 1);
+		g_assert_nonnull(strstr(clawt_mailbox_item_get_body(
+			g_ptr_array_index(queued, 0)), "nobody will do this"));
+		g_assert_nonnull(strstr(clawt_mailbox_item_get_body(
+			g_ptr_array_index(queued, 0)),
+			"cut short because the daemon restarted"));
+	}
 
 	task = clawt_task_manager_get(fixture.daemon->tasks, done_id);
 	g_assert_nonnull(task);
 	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
 	g_assert_cmpstr(clawt_task_get_result(task), ==, "yes");
+
+	/*
+	 * The retried attempt is lost too -- its message gone with nothing
+	 * else carrying it -- and the next restart fails it, once and for
+	 * all.
+	 */
+	{
+		ClawtAgent *agent = clawt_agent_manager_get(fixture.daemon->agents,
+		                                            "watcher");
+		g_autoptr(GPtrArray) queued = queued_items_for(&fixture, "watcher",
+		                                         orphan_id);
+
+		g_assert_true(clawt_mailbox_drop(clawt_agent_get_mailbox(agent),
+			clawt_mailbox_item_get_id(g_ptr_array_index(queued, 0)),
+			"lost in the test", NULL));
+	}
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	(void)run_restart_retries(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, orphan_id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(strstr(clawt_task_get_reason(task),
+	                        "already been retried once"));
+	g_assert_true(clawt_task_get_retried_after_restart(task));
+	g_assert_true(clawt_task_state_is_retryable(clawt_task_get_state(task)));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A cancelled task is never retried, and a task whose cut turn acted
+ * outside the fleet is failed rather than retried by itself.
+ */
+static void
+test_a_restart_never_retries_cancelled_or_outward(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *cancelled_id = NULL;
+	g_autofree gchar *outward_id = NULL;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "stop this", NULL, NULL);
+	cancelled_id = g_strdup(clawt_task_get_id(task));
+	g_assert_cmpuint(clawt_task_manager_cancel(fixture.daemon->tasks,
+		cancelled_id, "not wanted", "user"), ==, 1);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	(void)run_restart_retries(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, cancelled_id);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_CANCELLED);
+	g_assert_false(clawt_task_get_retried_after_restart(task));
+	{
+		g_autoptr(GPtrArray) queued = queued_items_for(&fixture, "watcher",
+		                                         cancelled_id);
+
+		g_assert_cmpuint(queued->len, ==, 0);
+	}
+
+	daemon_teardown(&fixture);
+
+	/*
+	 * The outward rule, on a fresh daemon: what the settle step notes for
+	 * a turn that had acted outward (test-replay covers the noting), then
+	 * the reconciliation the start runs after it.
+	 */
+	daemon_setup(&fixture);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "email the customer", NULL, NULL);
+	outward_id = g_strdup(clawt_task_get_id(task));
+	clawt_daemon_tasks_note_cut_outward(fixture.daemon, outward_id);
+	(void)clawt_daemon_tasks_reconcile(fixture.daemon);
+	(void)run_restart_retries(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, outward_id);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(strstr(clawt_task_get_reason(task),
+	                        "acted outside the fleet"));
+	g_assert_false(clawt_task_get_retried_after_restart(task));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Twenty tasks cut at once are re-queued one per tick: a timer on the
+ * daemon's context keeps firing between them (VENTURE #230).
+ */
+static void
+test_a_restart_retries_without_holding_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+	guint ticks;
+	guint i;
+
+	daemon_setup(&fixture);
+
+	for (i = 0; i < 20; i++) {
+		g_autofree gchar *prompt = g_strdup_printf("job %u", i);
+		ClawtTask *task = clawt_task_manager_create(fixture.daemon->tasks,
+			"user", "watcher", prompt, NULL, NULL);
+
+		g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
+	}
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+
+	/* Decided at start, done on the loop: none is re-queued yet. */
+	g_assert_nonnull(fixture.daemon->restart_retry_source);
+	g_assert_cmpuint(g_queue_get_length(fixture.daemon->restart_retries),
+	                 ==, 20);
+
+	ticks = run_restart_retries(&fixture);
+	g_assert_cmpuint(ticks, >=, 10);
+
+	for (i = 0; i < ids->len; i++) {
+		ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+		                                         g_ptr_array_index(ids, i));
+
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+		g_assert_true(clawt_task_get_retried_after_restart(task));
+	}
 
 	daemon_teardown(&fixture);
 }
@@ -1070,7 +1295,8 @@ test_a_restart_keeps_a_task_its_assignee_kept_open(void)
 
 /*
  * Once a later turn of it works, the turn record decides what a restart
- * cut, as for any task: kept open is not a pass for ever.
+ * cut, as for any task: kept open is not a pass for ever.  Cut, it is
+ * retried once (VENTURE #230) rather than failed.
  */
 static void
 test_a_restart_decides_a_resumed_task_by_its_turn(void)
@@ -1086,10 +1312,12 @@ test_a_restart_decides_a_resumed_task_by_its_turn(void)
 
 	daemon_stop(&fixture);
 	daemon_start(&fixture);
+	(void)run_restart_retries(&fixture);
 
 	task = clawt_task_manager_get(fixture.daemon->tasks, id);
 	g_assert_nonnull(task);
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+	g_assert_true(clawt_task_get_retried_after_restart(task));
 
 	daemon_teardown(&fixture);
 }
@@ -4898,6 +5126,10 @@ main(
 
 	g_test_add_func("/task-store/daemon/restart",
 	                test_a_restart_keeps_carried_tasks_and_fails_the_rest);
+	g_test_add_func("/task-store/daemon/restart-never-retries-cancelled-or-outward",
+	                test_a_restart_never_retries_cancelled_or_outward);
+	g_test_add_func("/task-store/daemon/restart-retries-on-the-loop",
+	                test_a_restart_retries_without_holding_the_loop);
 	g_test_add_func("/task-store/daemon/restart-kept-open",
 	                test_a_restart_keeps_a_task_its_assignee_kept_open);
 	g_test_add_func("/task-store/daemon/restart-resumed-turn",
