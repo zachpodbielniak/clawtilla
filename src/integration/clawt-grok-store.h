@@ -55,6 +55,17 @@ G_DECLARE_FINAL_TYPE(ClawtGrokStore, clawt_grok_store, CLAWT, GROK_STORE,
 ClawtGrokStore *clawt_grok_store_new(const gchar *path, GError **error);
 
 /**
+ * clawt_grok_store_arm_stop: (skip)
+ * @self: a #ClawtGrokStore
+ * @flag: (nullable): an atomic #gint, not owned
+ *
+ * A statement waiting on the database lock reads @flag from that wait.
+ * Non-zero ends the wait and the statement returns without writing.
+ * The pointer is not freed here.  %NULL is the plain five-second timeout.
+ */
+void clawt_grok_store_arm_stop(ClawtGrokStore *self, gint *flag);
+
+/**
  * clawt_grok_store_add:
  * @self: a #ClawtGrokStore
  * @job: the job, with every field it will be known by

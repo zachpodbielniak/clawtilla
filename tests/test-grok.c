@@ -3206,19 +3206,39 @@ http_report(Fixture *fixture, SoupSession *session, const gchar *job_id,
     g_object_unref(message);
 }
 
+/* An idle is always ready, so one iteration of stop's context fires it. */
+static gboolean
+on_idle_tick(gpointer data)
+{
+    gint *ticks = data;
+
+    *ticks = *ticks + 1;
+
+    return G_SOURCE_CONTINUE;
+}
+
 /*
- * Stop while a report worker is blocked in the store.  The worker is
- * the webhook path: handle() never queues one.  The reply is delivered
- * only if stop lets that worker finish before it drops Grok.
+ * Stop while a report worker is blocked in the store.  Stop must return
+ * without iterating the context.  The daemon is then finalized before
+ * the lock is released, so the late completion runs against a freed
+ * daemon and must not touch it.  The job stays sent: nothing settled it.
  */
 static void
-test_stop_drains_a_report_worker(void)
+test_stop_returns_while_a_report_is_blocked(void)
 {
     Fixture fixture = { 0 };
     DbHold hold = { 0 };
     HttpDone done = { 0 };
     g_autoptr(SoupSession) session = NULL;
-    GThread *thread;
+    GSource *idle = NULL;
+    gint ticks = 0;
+    gint before = 0;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *path = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    gint state = -1;
+    gint rc = 0;
 
     fixture_setup_loopback(&fixture);
     add_job(&fixture, "gj-drain", "chief", "tok",
@@ -3228,30 +3248,69 @@ test_stop_drains_a_report_worker(void)
     g_main_context_push_thread_default(fixture.context);
     session = soup_session_new();
     g_main_context_pop_thread_default(fixture.context);
-    http_report(&fixture, session, "gj-drain", "tok", "drained-report",
+    http_report(&fixture, session, "gj-drain", "tok", "still-open-report",
                 &done);
     pump_for(&fixture, 400);
 
-    thread = g_thread_new("grok-release", release_later, &hold);
-    clawt_daemon_stop(fixture.daemon);
-    g_thread_join(thread);
-
-    g_assert_true(bodies_contain(&fixture, "drained-report"));
-    g_assert_true(bodies_contain(&fixture, "untrusted-grok-report"));
+    idle = g_idle_source_new();
+    g_source_set_callback(idle, on_idle_tick, &ticks, NULL);
+    g_source_attach(idle, fixture.context);
+    before = ticks;
 
     /*
-     * The report's HTTP reply is still on this context.  Completing it
-     * with the process default as the thread default is the soup
-     * assertion in message_completed.  The other live tests push for
-     * the same reason.  Do it before teardown iterates the context.
+     * The old stop iterates until the worker leaves the store.  The
+     * lock holds the write, so that iteration runs until the busy
+     * timeout.  alarm() bounds the fail-before.  This stop must return
+     * with the idle count unchanged, while the lock is still held.
      */
+    alarm(2);
+    clawt_daemon_grok_stop(fixture.daemon);
+    alarm(0);
+
+    g_assert_cmpint(ticks, ==, before);
+    g_source_destroy(idle);
+    g_source_unref(idle);
+    idle = NULL;
+
+    /*
+     * Finalize before the worker can leave sqlite.  The completion is
+     * queued on this context, which outlives the daemon.
+     */
+    state_dir = g_strdup(fixture.daemon->state_dir);
+    g_signal_handlers_disconnect_by_data(fixture.daemon->bus, &fixture);
+    g_object_unref(fixture.daemon);
+    fixture.daemon = NULL;
+
+    hold_release(&hold);
+
     g_main_context_push_thread_default(fixture.context);
+    pump_for(&fixture, 500);
     g_clear_object(&session);
 
     while (g_main_context_iteration(fixture.context, FALSE))
         ;
 
     g_main_context_pop_thread_default(fixture.context);
+
+    g_assert_false(bodies_contain(&fixture, "still-open-report"));
+    g_assert_false(bodies_contain(&fixture, "untrusted-grok-report"));
+
+    path = g_build_filename(state_dir, "grok-jobs.db", NULL);
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    sqlite3_busy_timeout(db, 2000);
+    g_assert_cmpint(sqlite3_prepare_v2(
+                        db,
+                        "SELECT state, result FROM jobs WHERE id = ?",
+                        -1, &stmt, NULL),
+                    ==, SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, "gj-drain", -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    g_assert_cmpint(rc, ==, SQLITE_ROW);
+    state = sqlite3_column_int(stmt, 0);
+    g_assert_cmpint(state, ==, (gint)CLAWT_GROK_JOB_SENT);
+    g_assert_cmpint(sqlite3_column_type(stmt, 1), ==, SQLITE_NULL);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
 
     if (hold.db != NULL)
         sqlite3_close(hold.db);
@@ -3744,8 +3803,8 @@ main(int argc, char **argv)
                     test_a_mention_in_an_exhausted_tree_is_refused);
     g_test_add_func("/grok/sec/fence-holds",
                     test_a_fence_holds_a_report_and_a_note);
-    g_test_add_func("/grok/sec/stop-drains-report",
-                    test_stop_drains_a_report_worker);
+    g_test_add_func("/grok/sec/stop-returns",
+                    test_stop_returns_while_a_report_is_blocked);
     g_test_add_func("/grok/sec/bot-name-exact",
                     test_an_unprefixed_bot_name_is_exact);
     g_test_add_func("/grok/ticket235/live-loop",

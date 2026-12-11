@@ -61,6 +61,9 @@ static const gchar SCHEMA_SQL[] =
 
 #define BUSY_TIMEOUT_MS (5000)
 
+/* One millisecond per busy-handler call.  5000 calls is the old timeout. */
+#define BUSY_SLEEP_US (1000)
+
 #define JOB_COLUMNS \
     "id, bot, agent_id, room_id, task_id, depth, run_uuid, instructions," \
     " state, result, note, created_at, updated_at, expires_at"
@@ -98,6 +101,7 @@ struct _ClawtGrokStore {
     sqlite3 *db;
     gchar   *path;
     gchar   *settled;   /* "4,5,6,7,8": the IN () list */
+    gint    *stop_flag; /* atomic, not owned. Non-zero: abandon a lock wait. */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtGrokStore, clawt_grok_store, G_TYPE_OBJECT)
@@ -107,6 +111,46 @@ set_sqlite_error(GError **error, sqlite3 *db, const gchar *what)
 {
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "%s: %s", what,
                 db != NULL ? sqlite3_errmsg(db) : "no database");
+}
+
+/*
+ * Replaces sqlite3_busy_timeout.  Same five seconds when nothing has
+ * asked to stop.  Stop sets the flag from another thread while this
+ * wait is inside sqlite3_step, on the thread that holds the store
+ * lock.  Returning 0 here makes that step SQLITE_BUSY before the
+ * statement writes.  The flag is only read.  No sqlite call from here:
+ * the connection is mid-statement.
+ */
+static int
+store_busy(void *data, int count)
+{
+    ClawtGrokStore *self = data;
+    gint *flag;
+
+    flag = g_atomic_pointer_get(&self->stop_flag);
+
+    if (flag != NULL && g_atomic_int_get(flag) != 0)
+        return 0;
+
+    if ((count + 1) >= BUSY_TIMEOUT_MS)
+        return 0;
+
+    g_usleep(BUSY_SLEEP_US);
+
+    flag = g_atomic_pointer_get(&self->stop_flag);
+
+    if (flag != NULL && g_atomic_int_get(flag) != 0)
+        return 0;
+
+    return 1;
+}
+
+void
+clawt_grok_store_arm_stop(ClawtGrokStore *self, gint *flag)
+{
+    g_return_if_fail(CLAWT_IS_GROK_STORE(self));
+
+    g_atomic_pointer_set(&self->stop_flag, flag);
 }
 
 static void
@@ -188,7 +232,7 @@ clawt_grok_store_new(const gchar *path, GError **error)
         return NULL;
     }
 
-    sqlite3_busy_timeout(self->db, BUSY_TIMEOUT_MS);
+    sqlite3_busy_handler(self->db, store_busy, self);
 
     if (sqlite3_exec(self->db, SCHEMA_SQL, NULL, NULL, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "creating the Grok job schema");

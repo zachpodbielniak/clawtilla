@@ -94,9 +94,8 @@
  */
 struct _ClawtDaemonGrok {
     gint            refs;
-    gint            inflight;      /* workers whose completion is not done */
-    gboolean        stopped;
-    ClawtDaemon    *daemon;       /* not owned: it owns this */
+    gint            stopped;       /* atomic: set before stop returns */
+    ClawtDaemon    *daemon;       /* not owned; NULL after stop */
     ClawtGrokStore *store;        /* owned */
     SoupSession    *session;      /* owned: the POSTs to Grok */
     GSource        *sweep;        /* owned */
@@ -192,18 +191,11 @@ grok_unref(Grok *self)
     g_free(self);
 }
 
-/* A worker was queued.  stop waits until its completion has returned. */
-static void
-grok_workers_begin(Grok *self)
+/* TRUE once stop has returned.  Workers read this from another thread. */
+static gboolean
+grok_has_stopped(Grok *self)
 {
-    g_atomic_int_inc(&self->inflight);
-}
-
-static void
-grok_workers_end(Grok *self)
-{
-    if (self != NULL)
-        g_atomic_int_add(&self->inflight, -1);
+    return g_atomic_int_get(&self->stopped) != 0;
 }
 
 /* ── Which bots ──────────────────────────────────────────────────── */
@@ -301,23 +293,29 @@ on_dns_name(GObject *source, GAsyncResult *result, gpointer user_data)
 
     name = clawt_tailscale_dns_name_finish(result, &error);
 
-    if (!self->stopped) {
-        g_clear_pointer(&self->dns_name, g_free);
-        g_clear_pointer(&self->dns_error, g_free);
-
-        if (name != NULL) {
-            self->dns_name = name;
-        } else {
-            /*
-             * Asked again on the next sweep: tailscaled restarting under
-             * us must not leave every later job refused until the daemon
-             * is restarted too.
-             */
-            self->dns_error = g_strdup(error->message);
-            self->dns_asked = FALSE;
-        }
-    } else {
+    /*
+     * Stop may already have returned and finalized the daemon.  The
+     * lookup itself does not use it.  Drop the name and this ref.
+     */
+    if (grok_has_stopped(self)) {
         g_free(name);
+        grok_unref(self);
+        return;
+    }
+
+    g_clear_pointer(&self->dns_name, g_free);
+    g_clear_pointer(&self->dns_error, g_free);
+
+    if (name != NULL) {
+        self->dns_name = name;
+    } else {
+        /*
+         * Asked again on the next sweep: tailscaled restarting under
+         * us must not leave every later job refused until the daemon
+         * is restarted too.
+         */
+        self->dns_error = g_strdup(error->message);
+        self->dns_asked = FALSE;
     }
 
     /*
@@ -325,7 +323,7 @@ on_dns_name(GObject *source, GAsyncResult *result, gpointer user_data)
      * one.  `draining` makes a failure refuse with tailscaled's own
      * reason rather than hold the send again, which would wait for ever.
      */
-    if (!self->stopped && self->held != NULL && self->held->len > 0) {
+    if (self->held != NULL && self->held->len > 0) {
         g_autoptr(GPtrArray) held = g_steal_pointer(&self->held);
         guint i;
 
@@ -1038,6 +1036,16 @@ take_report(ClawtDaemon       *daemon,
     job = clawt_grok_store_get(self->store, job_id);
 
     /*
+     * Stop can return while get() is blocked on the store lock.  The
+     * daemon may already be finalized.  Leave the row as it was: open,
+     * not settled, so the next start still has it.
+     */
+    if (grok_has_stopped(self)) {
+        *out_text = g_strdup("Grok jobs are not available");
+        return 503;
+    }
+
+    /*
      * Unknown and wrong-token answer alike, so a caller without the
      * token learns nothing about which job ids exist.
      */
@@ -1092,8 +1100,14 @@ take_report(ClawtDaemon       *daemon,
              * update refuses a row that settled after the get above.
              * That is the same answer as losing settle: nothing more is
              * accepted.  A sqlite failure is the note that could not be
-             * recorded.
+             * recorded.  Stopped: do not write, and do not touch the
+             * daemon.  The row stays at the state get() read.
              */
+            if (grok_has_stopped(self)) {
+                *out_text = g_strdup("Grok jobs are not available");
+                return 503;
+            }
+
             if (!clawt_grok_store_update(self->store, job, &error)) {
                 if (g_error_matches(error, CLAWT_ERROR,
                                     CLAWT_ERROR_NOT_FOUND) ||
@@ -1126,9 +1140,22 @@ take_report(ClawtDaemon       *daemon,
         g_autoptr(GError) error = NULL;
         g_autofree gchar *valid = g_utf8_make_valid(text != NULL ? text : "",
                                                     -1);
-        g_autoptr(ClawtGrokJob) settled =
-            clawt_grok_store_settle(self->store, job_id, state, valid, now,
-                                    &error);
+        g_autoptr(ClawtGrokJob) settled = NULL;
+
+        /*
+         * Same as the note path.  A settle that is still waiting on the
+         * store lock gives that wait up when stopped is set, and the
+         * statement returns without writing.  One that already committed
+         * cannot be undone here without another store write, which stop
+         * forbids.  The blocked-get case returns above, before this call.
+         */
+        if (grok_has_stopped(self)) {
+            *out_text = g_strdup("Grok jobs are not available");
+            return 503;
+        }
+
+        settled = clawt_grok_store_settle(self->store, job_id, state, valid,
+                                          now, &error);
 
         /* Lost a race to another report or to the sweep: one wins. */
         if (settled == NULL) {
@@ -1354,7 +1381,7 @@ on_pushed(GObject *source, GAsyncResult *result, gpointer user_data)
     body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
                                            &error);
 
-    if (!push->grok->stopped && push->grok->store != NULL) {
+    if (!grok_has_stopped(push->grok) && push->grok->store != NULL) {
         gsize length = 0;
         const gchar *data = body != NULL ? g_bytes_get_data(body, &length)
                                          : NULL;
@@ -2291,8 +2318,11 @@ report_worker(GTask        *task,
 
     result = g_new0(IntakeResult, 1);
 
-    if (work->grok == NULL || work->grok->stopped ||
-        work->daemon->grok == NULL) {
+    /*
+     * Stop may have finalized the daemon before this worker ran, or
+     * while it was queued.  Do not read work->daemon.
+     */
+    if (work->grok == NULL || grok_has_stopped(work->grok)) {
         result->status = 503;
         result->text = g_strdup("Grok jobs are not available\n");
         g_task_return_pointer(task, result, intake_result_free);
@@ -2324,8 +2354,20 @@ on_report_applied(GObject *source, GAsyncResult *result, gpointer user_data)
 
     ready = g_task_propagate_pointer(task, &error);
 
-    if (ready != NULL && work->grok != NULL && !work->grok->stopped &&
-        work->daemon->grok != NULL)
+    /*
+     * Stop already returned.  The daemon, and the soup server with it,
+     * may be finalized.  Drop the result.  The paused message is
+     * released with the task data; unpausing it would touch a server
+     * that may already be gone.
+     */
+    if (work->grok == NULL || grok_has_stopped(work->grok)) {
+        if (ready != NULL)
+            intake_result_free(ready);
+
+        return;
+    }
+
+    if (ready != NULL && work->daemon->grok != NULL)
         report_apply(work->daemon, &ready->apply);
     else if (ready != NULL)
         report_apply_clear(&ready->apply);
@@ -2346,9 +2388,6 @@ on_report_applied(GObject *source, GAsyncResult *result, gpointer user_data)
 
     if (ready != NULL)
         intake_result_free(ready);
-
-    /* Paired with the begin in on_grok_report.  stop is waiting on it. */
-    grok_workers_end(work->grok);
 }
 
 static void
@@ -2363,8 +2402,38 @@ on_grok_report(ClawtWebhookRoute  route,
     ReportIntake *work;
     g_autoptr(GTask) task = NULL;
     GMainContext *context_main;
+    SoupServerMessage *server_message;
+    const gchar *unavailable = "Grok jobs are not available\n";
 
     (void)route;
+
+    /*
+     * Stop clears this func on the main thread before it returns.  A
+     * handler that already copied the pointer can still enter, and the
+     * ingress is still listening until triggers stop.  The message is
+     * paused, and the headers, body and message ref belong to us.
+     * Answer here, while the daemon is still alive.
+     */
+    if (daemon->grok == NULL || grok_has_stopped(daemon->grok)) {
+        if (headers != NULL)
+            g_hash_table_unref(headers);
+
+        if (body != NULL)
+            g_bytes_unref(body);
+
+        server_message = message;
+
+        if (server_message != NULL) {
+            soup_server_message_set_status(server_message, 503, NULL);
+            soup_server_message_set_response(server_message, "text/plain",
+                                             SOUP_MEMORY_COPY, unavailable,
+                                             strlen(unavailable));
+            soup_server_message_unpause(server_message);
+            g_object_unref(server_message);
+        }
+
+        return;
+    }
 
     work = g_new0(ReportIntake, 1);
     work->daemon = daemon;
@@ -2385,11 +2454,6 @@ on_grok_report(ClawtWebhookRoute  route,
 
     task = g_task_new(NULL, NULL, on_report_applied, NULL);
     g_task_set_task_data(task, work, report_intake_free);
-
-    /* Only when there is a grok to drain.  The end is on that same pointer. */
-    if (work->grok != NULL)
-        grok_workers_begin(work->grok);
-
     g_task_run_in_thread(task, report_worker);
 
     if (context_main != NULL)
@@ -2573,13 +2637,16 @@ on_posted_applied(GObject *source, GAsyncResult *result, gpointer user_data)
 
     posted = g_task_propagate_pointer(task, &error);
 
-    if (self->stopped) {
-        if (work->done != NULL)
-            work->done(NULL, "the daemon stopped before Grok answered",
-                       work->done_data);
+    /*
+     * done would run on_mention_sent, which uses the daemon.  done_data
+     * (a MentionSent, SendPending or HookSend) has no destroy notify, so
+     * this one in-flight send leaks it.  Calling done would use a daemon
+     * stop may already have finalized.
+     */
+    if (grok_has_stopped(self)) {
         if (posted != NULL)
             posted_result_free(posted);
-        grok_workers_end(self);
+
         return;
     }
 
@@ -2587,7 +2654,6 @@ on_posted_applied(GObject *source, GAsyncResult *result, gpointer user_data)
         if (work->done != NULL)
             work->done(NULL, error != NULL ? error->message : "it failed",
                        work->done_data);
-        grok_workers_end(self);
         return;
     }
 
@@ -2596,7 +2662,6 @@ on_posted_applied(GObject *source, GAsyncResult *result, gpointer user_data)
             work->done(NULL, "the job vanished from the store",
                        work->done_data);
         posted_result_free(posted);
-        grok_workers_end(self);
         return;
     }
 
@@ -2642,7 +2707,6 @@ on_posted_applied(GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
     posted_result_free(posted);
-    grok_workers_end(self);
 }
 
 static void
@@ -2677,10 +2741,11 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
 
     send_free(send);
 
-    if (self->stopped) {
-        if (work->done != NULL)
-            work->done(NULL, "the daemon stopped before Grok answered",
-                       work->done_data);
+    /*
+     * Same leak as on_posted_applied.  done_data outlives this callback
+     * only because calling done would touch the daemon.
+     */
+    if (grok_has_stopped(self)) {
         posted_work_free(work);
         return;
     }
@@ -2698,7 +2763,6 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
 
     task = g_task_new(NULL, NULL, on_posted_applied, NULL);
     g_task_set_task_data(task, work, posted_work_free);
-    grok_workers_begin(self);
     g_task_run_in_thread(task, posted_worker);
 
     if (context_main != NULL)
@@ -2891,7 +2955,7 @@ prepared_worker(GTask        *task,
         return;
     }
 
-    if (self->stopped) {
+    if (grok_has_stopped(self)) {
         secret_clear(key);
         g_task_return_new_error(
             task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
@@ -2910,7 +2974,7 @@ prepared_worker(GTask        *task,
      * Stopped after the row exists.  Settle it here, on this thread, so
      * the completion does not write sqlite to say the POST never left.
      */
-    if (self->stopped) {
+    if (grok_has_stopped(self)) {
         g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
             self->store, job_id, CLAWT_GROK_JOB_REFUSED,
             "the daemon stopped before the job was sent", now, &error);
@@ -2960,15 +3024,14 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
 
     ready = g_task_propagate_pointer(task, &error);
 
-    if (self->stopped) {
-        if (prep->done != NULL)
-            prep->done(NULL, "the daemon stopped before the job was sent",
-                       prep->done_data);
-
+    /*
+     * done_data leaks.  Calling done would use the daemon, which stop
+     * may already have finalized.
+     */
+    if (grok_has_stopped(self)) {
         if (ready != NULL)
             prepared_result_free(ready);
 
-        grok_workers_end(self);
         return;
     }
 
@@ -2976,7 +3039,6 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
         if (prep->done != NULL)
             prep->done(NULL, error != NULL ? error->message : "it failed",
                        prep->done_data);
-        grok_workers_end(self);
         return;
     }
 
@@ -2991,7 +3053,6 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
                            : "the daemon stopped before the job was sent",
                        prep->done_data);
         prepared_result_free(ready);
-        grok_workers_end(self);
         return;
     }
 
@@ -3019,7 +3080,6 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
                        "that bot's routine url is not one clawtilla can dial",
                        prep->done_data);
         prepared_result_free(ready);
-        grok_workers_end(self);
         return;
     }
 
@@ -3057,7 +3117,6 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
         g_main_context_pop_thread_default(context_main);
 
     prepared_result_free(ready);
-    grok_workers_end(self);
 }
 
 void
@@ -3156,7 +3215,7 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
     if (url == NULL || ref == NULL)
         REFUSE("that bot's integration has no routine url or key");
 
-    if (self->stopped)
+    if (grok_has_stopped(self))
         REFUSE("the daemon stopped before the job was sent");
 
     /*
@@ -3215,7 +3274,6 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
 
     task = g_task_new(NULL, NULL, on_prepared, NULL);
     g_task_set_task_data(task, prep, prepared_send_free);
-    grok_workers_begin(self);
     g_task_run_in_thread(task, prepared_worker);
 
     if (context_main != NULL)
@@ -3596,6 +3654,8 @@ clawt_daemon_grok_start(ClawtDaemon *daemon)
      */
     if (self->store == NULL)
         g_warning("grok: %s", error->message);
+    else
+        clawt_grok_store_arm_stop(self->store, &self->stopped);
 
     /*
      * Old jobs go at start too -- the one moment nobody is waiting on the
@@ -3704,41 +3764,25 @@ clawt_daemon_grok_stop(ClawtDaemon *daemon)
     }
 
     /*
-     * Cancel and abort before the drain, so an in-flight POST fails
-     * instead of starting another one that nobody will complete.
-     * stopped stays FALSE until the drain finishes: a report's
-     * completion delivers only while it is FALSE, and stop has to
-     * outlive that worker.  The worker's ClawtDaemon pointer is the
-     * one stop is running on, so it stays valid for the wait.
-     *
-     * Iterate the daemon context, and make it the thread default for
-     * the wait.  The completion is queued there.  A soup message that
-     * was sent on that context asserts if it completes while some
-     * other context is the thread default.  This loop takes no store
-     * lock: the worker may be inside sqlite with that mutex held.
+     * Stop does not wait, and it does not iterate the loop.  Each
+     * worker and completion holds its own Grok ref.  stopped is set
+     * before abort, so a completion that runs now or later drops its
+     * result and does not touch the daemon.  The daemon's ref is
+     * dropped here.  A worker's ref keeps the store alive until that
+     * worker returns.  A report blocked in the store leaves its row
+     * open: the worker sees stopped and does not settle, and a
+     * statement still waiting on the database lock gives up without
+     * writing.
      */
-    if (daemon->main_context != NULL)
-        g_main_context_push_thread_default(daemon->main_context);
+    g_atomic_int_set(&self->stopped, TRUE);
+    self->daemon = NULL;
+    daemon->grok = NULL;
 
     g_cancellable_cancel(self->cancellable);
 
     if (self->session != NULL)
         soup_session_abort(self->session);
 
-    while (g_atomic_int_get(&self->inflight) > 0) {
-        if (daemon->main_context != NULL) {
-            if (!g_main_context_iteration(daemon->main_context, FALSE))
-                g_thread_yield();
-        } else {
-            g_thread_yield();
-        }
-    }
-
-    if (daemon->main_context != NULL)
-        g_main_context_pop_thread_default(daemon->main_context);
-
-    self->stopped = TRUE;
-    daemon->grok = NULL;
     grok_unref(self);
 }
 
