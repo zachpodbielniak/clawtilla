@@ -309,15 +309,18 @@ clawt_lrg_settings_team_subtitle(JsonObject *team)
 {
     const gchar *description = nonempty(team, "description");
     const gchar *lead = nonempty(team, "lead");
+    /* other fleets' agents, with fleet and presence (VENTURE #232) */
+    g_autofree gchar *remote = clawt_team_remote_members_label(team);
 
     return g_strdup_printf(
         "%s \342\200\224 %" G_GINT64_FORMAT " of %" G_GINT64_FORMAT
-        " running, lead: %s",
+        " running, lead: %s%s%s",
         (description != NULL) ? description
             : "no description, so nothing will be sent here",
         clawt_ipc_payload_int(team, "running", 0),
         clawt_ipc_payload_int(team, "total", 0),
-        (lead != NULL) ? lead : "nobody");
+        (lead != NULL) ? lead : "nobody",
+        (*remote != '\0') ? " \302\267 other fleets: " : "", remote);
 }
 
 gchar *

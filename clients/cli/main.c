@@ -4726,7 +4726,7 @@ cmd_team(int argc, char *argv[])
 
     if (verb == NULL) {
         g_printerr("Usage: clawtilla team "
-                   "<list|create|set|rm|assign> [ARGS...]\n");
+                   "<list|create|set|rm|assign|unassign> [ARGS...]\n");
         g_printerr("\n");
         g_printerr("  list                          teams, who leads them "
                    "and how many are running\n");
@@ -4736,7 +4736,17 @@ cmd_team(int argc, char *argv[])
         g_printerr("  rm <id>                       remove it; its agents "
                    "become teamless\n");
         g_printerr("  assign <agent> <team> [lead]  put an agent on a "
-                   "team\n");
+                   "team; AGENT@ALIAS puts\n"
+                   "                                another fleet's agent on "
+                   "it (owned links only,\n"
+                   "                                never as lead)\n");
+        g_printerr("  unassign AGENT@ALIAS [team]   take another fleet's "
+                   "agent off a team\n");
+        g_printerr("\n");
+        g_printerr("Examples:\n");
+        g_printerr("  clawtilla team assign wildebuild forge lead\n");
+        g_printerr("  clawtilla team assign worker@lab forge\n");
+        g_printerr("  clawtilla team unassign worker@lab\n");
         g_printerr("  tag <list|add|remove> ...     tags that give a team a "
                    "job (docs/team-tags.org)\n");
         return EXIT_FAILURE;
@@ -4787,6 +4797,14 @@ cmd_team(int argc, char *argv[])
                     json_object_get_int_member(team, "running"),
                     json_object_get_int_member(team, "total"),
                     lead != NULL ? lead : "nobody");
+
+            /* other fleets' agents on it, with where they are (VENTURE #232) */
+            {
+                g_autofree gchar *remote = clawt_team_remote_members_label(team);
+
+                if (*remote != '\0')
+                    g_print("%-16s other fleets: %s\n", "", remote);
+            }
         }
 
         /*
@@ -5011,8 +5029,45 @@ cmd_team(int argc, char *argv[])
 
         if (argc < 5) {
             g_printerr("Usage: clawtilla team assign <agent> <team> "
-                       "[lead]\n");
+                       "[lead]\n"
+                       "       clawtilla team assign AGENT@ALIAS <team>\n");
             return EXIT_FAILURE;
+        }
+
+        /*
+         * Another fleet's agent (VENTURE #232): a remote member on the
+         * team itself, since there is no agent config here to name the
+         * team in.  The daemon refuses a link that is not owned, and a
+         * remote lead, saying which.
+         */
+        if (strchr(argv[3], '@') != NULL) {
+            g_autoptr(JsonBuilder) builder = json_builder_new();
+
+            json_builder_begin_object(builder);
+            json_builder_set_member_name(builder, "ref");
+            json_builder_add_string_value(builder, argv[3]);
+            json_builder_set_member_name(builder, "team");
+            json_builder_add_string_value(builder, argv[4]);
+            json_builder_set_member_name(builder, "lead");
+            json_builder_add_boolean_value(builder, lead);
+            json_builder_end_object(builder);
+
+            reply = call(client, "team.member.add",
+                         json_builder_get_root(builder));
+            if (reply == NULL)
+                return EXIT_FAILURE;
+
+            {
+                const gchar *left = member_or(json_node_get_object(reply),
+                                              "left", NULL);
+
+                g_print("%s is now a member of %s, from another fleet.%s%s%s\n",
+                        argv[3], argv[4],
+                        left != NULL ? " It left " : "",
+                        left != NULL ? left : "",
+                        left != NULL ? "." : "");
+            }
+            return EXIT_SUCCESS;
         }
 
         reply = call(client, "agent.set",
@@ -5037,6 +5092,31 @@ cmd_team(int argc, char *argv[])
                 return EXIT_FAILURE;
         }
 
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "unassign") == 0) {
+        if (argc < 4 || strchr(argv[3], '@') == NULL) {
+            g_printerr("Usage: clawtilla team unassign AGENT@ALIAS [team]\n"
+                       "\n"
+                       "Takes another fleet's agent off a team. A local "
+                       "agent leaves a team with\n"
+                       "  clawtilla agent set <agent> team \"\"\n"
+                       "\n"
+                       "Examples:\n"
+                       "  clawtilla team unassign worker@lab\n"
+                       "  clawtilla team unassign worker@lab forge\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "team.member.remove",
+                     build_payload("ref", argv[3],
+                                   argc > 4 ? "team" : NULL,
+                                   argc > 4 ? argv[4] : NULL, NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        g_print("%s is off the team.\n", argv[3]);
         return EXIT_SUCCESS;
     }
 

@@ -885,11 +885,17 @@ teams_content(ClawtWebApp *app)
                                    json_array_get_string_element(member_array,
                                                                  m));
 
-        members = g_strdup_printf(
-            "%" G_GINT64_FORMAT " of %" G_GINT64_FORMAT " running · %s",
-            clawt_web_member_int(team, "running", 0),
-            clawt_web_member_int(team, "total", 0),
-            joined->len > 0 ? joined->str : "no members");
+        /* other fleets' agents, with fleet and presence (VENTURE #232) */
+        {
+            g_autofree gchar *remote = clawt_team_remote_members_label(team);
+
+            members = g_strdup_printf(
+                "%" G_GINT64_FORMAT " of %" G_GINT64_FORMAT " running · %s%s%s",
+                clawt_web_member_int(team, "running", 0),
+                clawt_web_member_int(team, "total", 0),
+                joined->len > 0 ? joined->str : "no members",
+                *remote != '\0' ? " · other fleets: " : "", remote);
+        }
 
         card = clawt_web_card(clawt_web_member(team, "name", id), members);
         body = clawt_web_card_body(card);

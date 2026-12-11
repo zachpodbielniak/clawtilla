@@ -338,17 +338,21 @@ clawt_gtk_refresh_settings_teams(ClawtWindow *self)
 
             {
                 g_autofree gchar *tags = clawt_team_tags_label(team);
+                /* other fleets' agents, with fleet and presence (VENTURE #232) */
+                g_autofree gchar *remote = clawt_team_remote_members_label(team);
 
                 subtitle = g_strdup_printf(
                     "%s \342\200\224 %" G_GINT64_FORMAT " of %"
-                    G_GINT64_FORMAT " running, lead: %s%s%s",
+                    G_GINT64_FORMAT " running, lead: %s%s%s%s%s",
                     (description != NULL && *description != '\0')
                         ? description
                         : "no description, so nothing will be sent here",
                     clawt_json_int(team, "running", 0),
                     clawt_json_int(team, "total", 0),
                     lead != NULL ? lead : "nobody",
-                    *tags != '\0' ? " \302\267 tags: " : "", tags);
+                    *tags != '\0' ? " \302\267 tags: " : "", tags,
+                    *remote != '\0' ? " \302\267 other fleets: " : "",
+                    remote);
             }
 
             adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row),
