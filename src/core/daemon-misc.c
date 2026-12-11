@@ -12,9 +12,15 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
-/* One agent's line in usage.summary, read before any is written. */
+/*
+ * One agent's line in usage.summary, read before any is written.  Named
+ * by id and directory, not by a borrowed #ClawtAgent: the read runs on a
+ * worker (VENTURE #311), and the agent is looked up again on the main
+ * thread to write its line.
+ */
 typedef struct {
-    ClawtAgent       *agent;     /* borrowed: the manager holds it */
+    gchar            *agent_id;
+    gchar            *state_dir;
     ClawtUsageTotals  totals;
     gint64            last_turn_at;
     gint64           *daily;     /* days entries, or NULL */
@@ -25,6 +31,8 @@ usage_row_clear(gpointer data)
 {
     UsageRow *row = data;
 
+    g_clear_pointer(&row->agent_id, g_free);
+    g_clear_pointer(&row->state_dir, g_free);
     g_clear_pointer(&row->daily, g_free);
 }
 
@@ -37,7 +45,7 @@ usage_row_by_cost(gconstpointer a, gconstpointer b)
 
     if (x->totals.cost_micros != y->totals.cost_micros)
         return x->totals.cost_micros > y->totals.cost_micros ? -1 : 1;
-    return g_strcmp0(clawt_agent_get_id(x->agent), clawt_agent_get_id(y->agent));
+    return g_strcmp0(x->agent_id, y->agent_id);
 }
 
 #include "core/clawt-daemon.h"
@@ -175,6 +183,578 @@ on_policy_check_reply(gboolean allowed, const gchar *refusal, gpointer data)
     clawt_ipc_pending_respond(pending,
         clawt_ipc_response_new(clawt_ipc_pending_get_request(pending),
                                json_builder_get_root(builder)));
+}
+
+/* ── usage.summary and usage.ledger, read on a worker ─────────────── */
+
+/*
+ * Both reports read every agent's ledgers: a directory listing for its
+ * reset archives, a SQLite read per database, the media ledger -- and
+ * usage.ledger the task store and provenance too.  That is disk, and it
+ * used to happen inside the handler on the daemon's main loop, for every
+ * Fleet page refresh and every `clawtilla cost` (VENTURE #311).
+ *
+ * Now the handler gathers what the read needs from the daemon's state
+ * on the main thread (which agents, where, the config values), defers
+ * its answer, and runs the read in a GTask worker.  The worker touches
+ * only the disk and its own job; the answer is built and sent back on
+ * the main thread, where the agents are looked up again for the parts
+ * of a line that are live state (name, state, asleep, failover).
+ *
+ * A request with no connection to answer later -- made in-process, or
+ * by a test calling the handler directly -- is read and answered in
+ * place, as before: there is nobody to defer to.
+ */
+typedef struct {
+    ClawtDaemon     *daemon;    /* owned */
+    JsonNode        *request;   /* owned copy */
+    ClawtIpcPending *pending;   /* owned until answered */
+    gint64           since;
+    guint            days;
+    gint64           now;
+    gint64           idle_hours;
+    gint64          *day_starts;
+    gboolean         by_cost;
+    GArray          *rows;      /* UsageRow */
+} SummaryJob;
+
+static void
+summary_job_free(gpointer data)
+{
+    SummaryJob *job = data;
+
+    g_clear_object(&job->daemon);
+    g_clear_pointer(&job->request, json_node_unref);
+    g_clear_pointer(&job->day_starts, g_free);
+    g_clear_pointer(&job->rows, g_array_unref);
+    g_free(job);
+}
+
+/* Disk only: every agent's report, into its row. */
+static void
+summary_job_read(SummaryJob *job)
+{
+    guint i;
+
+    for (i = 0; i < job->rows->len; i++) {
+        UsageRow *row = &g_array_index(job->rows, UsageRow, i);
+        g_autoptr(GError) read_error = NULL;
+
+        /*
+         * One unreadable database does not fail the summary.  A fleet
+         * report that refuses because one agent's file is mid-write
+         * tells you nothing about the other nine.
+         */
+        if (!clawt_usage_read_agent_report(row->state_dir, job->since,
+                                           job->day_starts, job->days,
+                                           &row->totals, &row->last_turn_at,
+                                           row->daily, &read_error))
+            g_debug("usage: %s: %s", row->agent_id,
+                    read_error != NULL ? read_error->message : "unknown");
+    }
+
+    if (job->by_cost)
+        g_array_sort(job->rows, usage_row_by_cost);
+}
+
+/* On the main thread: the reply, from the rows and the agents as they are. */
+static JsonNode *
+summary_job_reply(SummaryJob *job)
+{
+    ClawtDaemon *self = job->daemon;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    ClawtUsageTotals fleet = { 0, 0, 0, 0 };
+    g_autofree gint64 *fleet_daily = NULL;
+    guint days = job->days;
+    guint i;
+
+    if (days > 0)
+        fleet_daily = g_new0(gint64, days);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agents");
+    json_builder_begin_array(builder);
+
+    for (i = 0; i < job->rows->len; i++) {
+        UsageRow *row = &g_array_index(job->rows, UsageRow, i);
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents,
+                                                    row->agent_id);
+        ClawtIdleState idle;
+        guint d;
+
+        /* removed while its ledgers were being read: no line */
+        if (agent == NULL)
+            continue;
+
+        clawt_usage_totals_add(&fleet, &row->totals);
+        idle = clawt_usage_idle_state(row->last_turn_at, job->now,
+                                      job->idle_hours);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "id");
+        json_builder_add_string_value(builder, clawt_agent_get_id(agent));
+        json_builder_set_member_name(builder, "name");
+        json_builder_add_string_value(builder,
+                                      clawt_agent_get_name(agent));
+        json_builder_set_member_name(builder, "turns");
+        json_builder_add_int_value(builder, row->totals.turns);
+        json_builder_set_member_name(builder, "input_tokens");
+        json_builder_add_int_value(builder, row->totals.input_tokens);
+        json_builder_set_member_name(builder, "output_tokens");
+        json_builder_add_int_value(builder, row->totals.output_tokens);
+        json_builder_set_member_name(builder, "cost_micros");
+        json_builder_add_int_value(builder, row->totals.cost_micros);
+
+        /* 0 is never: an agent idle longer than the period is the point */
+        json_builder_set_member_name(builder, "last_turn_at");
+        json_builder_add_int_value(builder, row->last_turn_at);
+        json_builder_set_member_name(builder, "idle");
+        json_builder_add_string_value(builder, clawt_usage_idle_label(idle));
+        json_builder_set_member_name(builder, "idle_tone");
+        json_builder_add_string_value(builder, clawt_usage_idle_tone(idle));
+        json_builder_set_member_name(builder, "state");
+        json_builder_add_string_value(builder,
+            clawt_enum_to_nick(CLAWT_TYPE_AGENT_STATE,
+                               clawt_agent_get_state(agent)));
+        json_builder_set_member_name(builder, "idle_stop_hours");
+        json_builder_add_int_value(builder,
+            clawt_agent_config_get_int(clawt_agent_get_config(agent),
+                                       "runtime.idle_stop_hours"));
+        json_builder_set_member_name(builder, "asleep");
+        json_builder_add_boolean_value(builder,
+            clawt_daemon_idle_is_asleep(self, clawt_agent_get_id(agent)));
+
+        /* The Fleet page badges an agent on a fallback, as the sidebar does. */
+        clawt_daemon_add_failover_members(builder, agent);
+
+        if (days > 0) {
+            json_builder_set_member_name(builder, "daily");
+            json_builder_begin_array(builder);
+            for (d = 0; d < days; d++) {
+                json_builder_add_int_value(builder, row->daily[d]);
+                fleet_daily[d] += row->daily[d];
+            }
+            json_builder_end_array(builder);
+        }
+        json_builder_end_object(builder);
+    }
+
+    json_builder_end_array(builder);
+
+    if (days > 0) {
+        guint d;
+
+        /* the fleet's spend per day, oldest first, and where each starts */
+        json_builder_set_member_name(builder, "days");
+        json_builder_begin_array(builder);
+        for (d = 0; d < days; d++) {
+            json_builder_begin_object(builder);
+            json_builder_set_member_name(builder, "start");
+            json_builder_add_int_value(builder, job->day_starts[d]);
+            json_builder_set_member_name(builder, "cost_micros");
+            json_builder_add_int_value(builder, fleet_daily[d]);
+            json_builder_end_object(builder);
+        }
+        json_builder_end_array(builder);
+    }
+
+    json_builder_set_member_name(builder, "now");
+    json_builder_add_int_value(builder, job->now);
+    json_builder_set_member_name(builder, "idle_hours");
+    json_builder_add_int_value(builder, job->idle_hours);
+    json_builder_set_member_name(builder, "daily_fleet_budget_micros");
+    json_builder_add_int_value(builder,
+        clawt_config_get_int(self->config,
+                             "orchestration.daily_fleet_budget_micros"));
+
+    json_builder_set_member_name(builder, "total");
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "turns");
+    json_builder_add_int_value(builder, fleet.turns);
+    json_builder_set_member_name(builder, "input_tokens");
+    json_builder_add_int_value(builder, fleet.input_tokens);
+    json_builder_set_member_name(builder, "output_tokens");
+    json_builder_add_int_value(builder, fleet.output_tokens);
+    json_builder_set_member_name(builder, "cost_micros");
+    json_builder_add_int_value(builder, fleet.cost_micros);
+    json_builder_end_object(builder);
+
+    json_builder_set_member_name(builder, "since");
+    json_builder_add_int_value(builder, job->since);
+
+    /*
+     * What the budget would refuse right now, so a client can show
+     * the cap beside the spend rather than making somebody go and
+     * read the config to find out what the number means.
+     */
+    json_builder_set_member_name(builder, "task_budget_usd");
+    json_builder_add_double_value(
+        builder,
+        clawt_config_get_double(self->config,
+                                "orchestration.task_budget_usd"));
+
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(job->request,
+                                  json_builder_get_root(builder));
+}
+
+static void
+summary_job_thread(GTask *task, gpointer source, gpointer data,
+                   GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    summary_job_read(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_summary_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+    SummaryJob *job = g_task_get_task_data(G_TASK(result));
+
+    (void)source;
+    (void)data;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
+                              summary_job_reply(job));
+}
+
+/*
+ * Runs @thread on a worker with @job as its data, the callback landing
+ * on the daemon's context.  No source object: the worker drops its
+ * reference to the task, and that must never be the daemon's last --
+ * each job holds its own reference to the daemon instead.
+ */
+static void
+usage_run_in_thread(ClawtDaemon *self, gpointer job, GDestroyNotify free_job,
+                    GTaskThreadFunc thread, GAsyncReadyCallback callback)
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    task = g_task_new(NULL, NULL, callback, NULL);
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, job, free_job);
+    g_task_run_in_thread(task, thread);
+}
+
+static JsonNode *
+usage_summary_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    gint64 days_asked = clawt_ipc_payload_int(payload, "days", 0);
+    SummaryJob *job = g_new0(SummaryJob, 1);
+    guint i;
+
+    job->daemon = g_object_ref(self);
+    job->request = json_node_copy(request);
+    job->since = clawt_ipc_payload_int(payload, "since", 0);
+    job->days = (guint)CLAMP(days_asked, 0, 92);
+    job->now = g_get_real_time() / G_USEC_PER_SEC;
+    job->idle_hours = clawt_config_get_int(self->config,
+                                           "orchestration.idle_hours");
+    job->by_cost = g_strcmp0(clawt_ipc_payload_string(payload, "sort"),
+                             "cost") == 0;
+
+    /*
+     * The Fleet page's read, on request: the last turn and the idle
+     * state always (they are cheap and every caller wants them), a
+     * per-day series only when asked for, since it is the part that
+     * grows with the window.  Capped at a quarter so a typo cannot
+     * ask for a decade of empty days.
+     */
+    if (job->days > 0)
+        job->day_starts = clawt_usage_day_starts(job->now, job->days);
+
+    /*
+     * Which agents, and where: from the config, on this thread.  Read
+     * every agent first, then write: "sort": "cost" orders the rows by
+     * what they spent in the period, most first -- ordering is the
+     * daemon's to decide, as the fleet grouping is, so the clients do
+     * not each sort a list their own way.
+     */
+    job->rows = g_array_new(FALSE, TRUE, sizeof(UsageRow));
+    g_array_set_clear_func(job->rows, usage_row_clear);
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        const gchar *agent_id = clawt_agent_get_id(
+            g_ptr_array_index(agents, i));
+        UsageRow row = { 0 };
+
+        row.state_dir = clawt_config_agent_state_dir(self->config, agent_id);
+        if (row.state_dir == NULL)
+            continue;
+
+        row.agent_id = g_strdup(agent_id);
+        if (job->days > 0)
+            row.daily = g_new0(gint64, job->days);
+        g_array_append_val(job->rows, row);
+    }
+
+    /* in-process, with no connection to answer later: read here */
+    if (!clawt_ipc_server_can_defer(self->ipc_server) ||
+        (job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                               request)) == NULL) {
+        JsonNode *reply;
+
+        summary_job_read(job);
+        reply = summary_job_reply(job);
+        summary_job_free(job);
+        return reply;
+    }
+
+    usage_run_in_thread(self, job, summary_job_free, summary_job_thread,
+                        on_summary_read);
+    return NULL;
+}
+
+/* One agent the ledger reads, and where. */
+typedef struct {
+    gchar *agent_id;
+    gchar *state_dir;
+} LedgerAgent;
+
+static void
+ledger_agent_free(gpointer data)
+{
+    LedgerAgent *agent = data;
+
+    g_free(agent->agent_id);
+    g_free(agent->state_dir);
+    g_free(agent);
+}
+
+typedef struct {
+    ClawtDaemon     *daemon;      /* owned */
+    JsonNode        *request;     /* owned copy */
+    ClawtIpcPending *pending;     /* owned until answered */
+    gchar           *by;
+    gchar           *only;
+    gint64           since;
+    gint64           credit_micros;
+    gchar           *provenance;  /* when grouping reads tags */
+    gchar           *tasks_db;    /* likewise */
+    GPtrArray       *rules;       /* ClawtCostTagRule, owned */
+    GPtrArray       *agents;      /* LedgerAgent */
+    JsonNode        *body;        /* the worker's answer */
+    gchar           *failure;     /* ...or why there is none */
+} LedgerJob;
+
+static void
+ledger_job_free(gpointer data)
+{
+    LedgerJob *job = data;
+
+    g_clear_object(&job->daemon);
+    g_clear_pointer(&job->request, json_node_unref);
+    g_free(job->by);
+    g_free(job->only);
+    g_free(job->provenance);
+    g_free(job->tasks_db);
+    g_clear_pointer(&job->rules, g_ptr_array_unref);
+    g_clear_pointer(&job->agents, g_ptr_array_unref);
+    g_clear_pointer(&job->body, json_node_unref);
+    g_free(job->failure);
+    g_free(job);
+}
+
+/* Disk only: the ledger, built and turned into its reply body. */
+static void
+ledger_job_read(LedgerJob *job)
+{
+    g_autoptr(ClawtUsageLedger) ledger = clawt_usage_ledger_new(job->by);
+    JsonObject *object;
+    guint i;
+
+    if (job->tasks_db != NULL) {
+        g_autoptr(GError) tasks_error = NULL;
+
+        clawt_usage_ledger_set_work_rules(ledger, TRUE);
+        clawt_usage_ledger_set_provenance(ledger, job->provenance);
+
+        /*
+         * A present tasks.db that cannot be read is a failed report,
+         * not an empty tag table.
+         */
+        if (!clawt_usage_ledger_load_tasks(ledger, job->tasks_db,
+                                           &tasks_error)) {
+            job->failure = g_strdup_printf("usage ledger: %s",
+                tasks_error != NULL ? tasks_error->message : "tasks");
+            return;
+        }
+    }
+
+    for (i = 0; i < job->rules->len; i++) {
+        ClawtCostTagRule *rule = g_ptr_array_index(job->rules, i);
+
+        clawt_usage_ledger_add_tag_rule(ledger, rule->origin,
+                                        (const gchar *const *)rule->tags);
+    }
+
+    for (i = 0; i < job->agents->len; i++) {
+        LedgerAgent *agent = g_ptr_array_index(job->agents, i);
+        g_autoptr(GError) read_error = NULL;
+
+        /* one unreadable file does not refuse a report on the rest */
+        if (!clawt_usage_ledger_add_agent(ledger, agent->agent_id,
+                                          agent->state_dir, job->since,
+                                          &read_error))
+            g_debug("usage ledger: %s: %s", agent->agent_id,
+                    read_error != NULL ? read_error->message : "unknown");
+    }
+
+    job->body = clawt_usage_ledger_to_json(ledger);
+    object = json_node_get_object(job->body);
+    json_object_set_int_member(object, "since", job->since);
+
+    /*
+     * Paid media beside the turns: not a turn, so not in the groups,
+     * but what an agent spent all the same (0.75.0).
+     */
+    {
+        JsonObject *media = json_object_new();
+        gint64 micros = 0, unpriced = 0, calls = 0;
+
+        for (i = 0; i < job->agents->len; i++) {
+            LedgerAgent *agent = g_ptr_array_index(job->agents, i);
+            g_autofree gchar *path = clawt_media_spend_path(agent->state_dir);
+            gint64 m = 0, u = 0, c = 0;
+
+            clawt_media_spend_since(path, job->since, job->credit_micros,
+                                    &m, &u, &c);
+            micros = (m > G_MAXINT64 - micros) ? G_MAXINT64 : micros + m;
+            unpriced += u;
+            calls += c;
+        }
+
+        json_object_set_int_member(media, "micro_usd", micros);
+        json_object_set_int_member(media, "unpriced_credits", unpriced);
+        json_object_set_int_member(media, "calls", calls);
+        json_object_set_object_member(object, "media", media);
+    }
+    json_object_set_int_member(object, "now",
+                               g_get_real_time() / G_USEC_PER_SEC);
+    if (job->only != NULL)
+        json_object_set_string_member(object, "agent", job->only);
+}
+
+static JsonNode *
+ledger_job_reply(LedgerJob *job)
+{
+    if (job->failure != NULL)
+        return clawt_ipc_error_new(job->request, CLAWT_ERROR_FAILED,
+                                   job->failure);
+
+    return clawt_ipc_response_new(job->request, g_steal_pointer(&job->body));
+}
+
+static void
+ledger_job_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    ledger_job_read(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_ledger_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+    LedgerJob *job = g_task_get_task_data(G_TASK(result));
+
+    (void)source;
+    (void)data;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
+                              ledger_job_reply(job));
+}
+
+static JsonNode *
+usage_ledger_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    const gchar *by = clawt_ipc_payload_string(payload, "by");
+    const gchar *only = clawt_ipc_payload_string(payload, "agent");
+    LedgerJob *job;
+    guint i;
+
+    /*
+     * Refused rather than quietly read as "agent": a client asking for a
+     * grouping this daemon does not have would otherwise draw a table
+     * under the wrong heading and call it the answer.
+     */
+    if (by != NULL && *by != '\0' && !clawt_usage_ledger_by_is_known(by))
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+            "usage.ledger groups by agent, model, origin, day, tag, "
+            "agent,tag, day,tag or day,agent");
+
+    if (only != NULL && *only != '\0' &&
+        clawt_agent_manager_get(self->agents, only) == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                   "no such agent");
+
+    job = g_new0(LedgerJob, 1);
+    job->daemon = g_object_ref(self);
+    job->request = json_node_copy(request);
+    job->by = g_strdup(by);
+    job->only = (only != NULL && *only != '\0') ? g_strdup(only) : NULL;
+    job->since = clawt_ipc_payload_int(payload, "since", 0);
+    job->credit_micros = clawt_config_get_int(self->config,
+        "orchestration.meshy_credit_micros");
+    job->rules = clawt_config_get_cost_tag_rules(self->config);
+
+    if (clawt_usage_ledger_by_reads_tags(by) && self->state_dir != NULL) {
+        job->provenance = g_build_filename(self->state_dir, "provenance.db",
+                                           NULL);
+        job->tasks_db = g_build_filename(self->state_dir, "tasks.db", NULL);
+    }
+
+    /* Which agents, and where: from the config, on this thread. */
+    job->agents = g_ptr_array_new_with_free_func(ledger_agent_free);
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        const gchar *agent_id = clawt_agent_get_id(
+            g_ptr_array_index(agents, i));
+        LedgerAgent *agent;
+        gchar *state_dir;
+
+        if (job->only != NULL && g_strcmp0(job->only, agent_id) != 0)
+            continue;
+
+        state_dir = clawt_config_agent_state_dir(self->config, agent_id);
+        if (state_dir == NULL)
+            continue;
+
+        agent = g_new0(LedgerAgent, 1);
+        agent->agent_id = g_strdup(agent_id);
+        agent->state_dir = state_dir;
+        g_ptr_array_add(job->agents, agent);
+    }
+
+    /* in-process, with no connection to answer later: read here */
+    if (!clawt_ipc_server_can_defer(self->ipc_server) ||
+        (job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                               request)) == NULL) {
+        JsonNode *reply;
+
+        ledger_job_read(job);
+        reply = ledger_job_reply(job);
+        ledger_job_free(job);
+        return reply;
+    }
+
+    usage_run_in_thread(self, job, ledger_job_free, ledger_job_thread,
+                        on_ledger_read);
+    return NULL;
 }
 
 JsonNode *
@@ -796,330 +1376,11 @@ clawt_daemon_handle_misc(
     }
 
     /* ── usage ── */
-    if (g_strcmp0(kind, "usage.summary") == 0) {
-        GPtrArray *agents = clawt_agent_manager_list(self->agents);
-        ClawtUsageTotals fleet = { 0, 0, 0, 0 };
-        gint64 since = clawt_ipc_payload_int(payload, "since", 0);
-        gint64 days_asked = clawt_ipc_payload_int(payload, "days", 0);
-        guint days = (guint)CLAMP(days_asked, 0, 92);
-        gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-        gint64 idle_hours = clawt_config_get_int(self->config,
-                                                 "orchestration.idle_hours");
-        g_autofree gint64 *day_starts = NULL;
-        g_autofree gint64 *fleet_daily = NULL;
-        g_autoptr(GArray) rows = NULL;
-        guint i;
+    if (g_strcmp0(kind, "usage.summary") == 0)
+        return usage_summary_start(self, request, payload);
 
-        /*
-         * The Fleet page's read, on request: the last turn and the idle
-         * state always (they are cheap and every caller wants them), a
-         * per-day series only when asked for, since it is the part that
-         * grows with the window.  Capped at a quarter so a typo cannot
-         * ask for a decade of empty days.
-         */
-        if (days > 0) {
-            day_starts = clawt_usage_day_starts(now, days);
-            fleet_daily = g_new0(gint64, days);
-        }
-
-        /*
-         * Read every agent first, then write: "sort": "cost" orders the
-         * rows by what they spent in the period, most first -- ordering
-         * is the daemon's to decide, as the fleet grouping is, so the
-         * clients do not each sort a list their own way.
-         */
-        rows = g_array_new(FALSE, TRUE, sizeof(UsageRow));
-        g_array_set_clear_func(rows, usage_row_clear);
-
-        for (i = 0; i < agents->len; i++) {
-            ClawtAgent *agent = g_ptr_array_index(agents, i);
-            const gchar *agent_id = clawt_agent_get_id(agent);
-            g_autofree gchar *state_dir = NULL;
-            g_autoptr(GError) read_error = NULL;
-            UsageRow row = { 0 };
-
-            state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-            if (state_dir == NULL)
-                continue;
-
-            row.agent = agent;
-            if (days > 0)
-                row.daily = g_new0(gint64, days);
-
-            /*
-             * One unreadable database does not fail the summary.  A
-             * fleet report that refuses because one agent's file is
-             * mid-write tells you nothing about the other nine.
-             */
-            if (!clawt_usage_read_agent_report(state_dir, since, day_starts,
-                                               days, &row.totals,
-                                               &row.last_turn_at, row.daily,
-                                               &read_error)) {
-                g_debug("usage: %s: %s", agent_id,
-                        read_error != NULL ? read_error->message : "unknown");
-            }
-
-            g_array_append_val(rows, row);
-        }
-
-        if (g_strcmp0(clawt_ipc_payload_string(payload, "sort"), "cost") == 0)
-            g_array_sort(rows, usage_row_by_cost);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "agents");
-        json_builder_begin_array(builder);
-
-        for (i = 0; i < rows->len; i++) {
-            UsageRow *row = &g_array_index(rows, UsageRow, i);
-            ClawtAgent *agent = row->agent;
-            ClawtIdleState idle;
-            guint d;
-
-            clawt_usage_totals_add(&fleet, &row->totals);
-            idle = clawt_usage_idle_state(row->last_turn_at, now, idle_hours);
-
-            json_builder_begin_object(builder);
-            json_builder_set_member_name(builder, "id");
-            json_builder_add_string_value(builder, clawt_agent_get_id(agent));
-            json_builder_set_member_name(builder, "name");
-            json_builder_add_string_value(builder,
-                                          clawt_agent_get_name(agent));
-            json_builder_set_member_name(builder, "turns");
-            json_builder_add_int_value(builder, row->totals.turns);
-            json_builder_set_member_name(builder, "input_tokens");
-            json_builder_add_int_value(builder, row->totals.input_tokens);
-            json_builder_set_member_name(builder, "output_tokens");
-            json_builder_add_int_value(builder, row->totals.output_tokens);
-            json_builder_set_member_name(builder, "cost_micros");
-            json_builder_add_int_value(builder, row->totals.cost_micros);
-
-            /* 0 is never: an agent idle longer than the period is the point */
-            json_builder_set_member_name(builder, "last_turn_at");
-            json_builder_add_int_value(builder, row->last_turn_at);
-            json_builder_set_member_name(builder, "idle");
-            json_builder_add_string_value(builder, clawt_usage_idle_label(idle));
-            json_builder_set_member_name(builder, "idle_tone");
-            json_builder_add_string_value(builder, clawt_usage_idle_tone(idle));
-            json_builder_set_member_name(builder, "state");
-            json_builder_add_string_value(builder,
-                clawt_enum_to_nick(CLAWT_TYPE_AGENT_STATE,
-                                   clawt_agent_get_state(agent)));
-            json_builder_set_member_name(builder, "idle_stop_hours");
-            json_builder_add_int_value(builder,
-                clawt_agent_config_get_int(clawt_agent_get_config(agent),
-                                           "runtime.idle_stop_hours"));
-            json_builder_set_member_name(builder, "asleep");
-            json_builder_add_boolean_value(builder,
-                clawt_daemon_idle_is_asleep(self, clawt_agent_get_id(agent)));
-
-            /* The Fleet page badges an agent on a fallback, as the sidebar does. */
-            clawt_daemon_add_failover_members(builder, agent);
-
-            if (days > 0) {
-                json_builder_set_member_name(builder, "daily");
-                json_builder_begin_array(builder);
-                for (d = 0; d < days; d++) {
-                    json_builder_add_int_value(builder, row->daily[d]);
-                    fleet_daily[d] += row->daily[d];
-                }
-                json_builder_end_array(builder);
-            }
-            json_builder_end_object(builder);
-        }
-
-        json_builder_end_array(builder);
-
-        if (days > 0) {
-            guint d;
-
-            /* the fleet's spend per day, oldest first, and where each starts */
-            json_builder_set_member_name(builder, "days");
-            json_builder_begin_array(builder);
-            for (d = 0; d < days; d++) {
-                json_builder_begin_object(builder);
-                json_builder_set_member_name(builder, "start");
-                json_builder_add_int_value(builder, day_starts[d]);
-                json_builder_set_member_name(builder, "cost_micros");
-                json_builder_add_int_value(builder, fleet_daily[d]);
-                json_builder_end_object(builder);
-            }
-            json_builder_end_array(builder);
-        }
-
-        json_builder_set_member_name(builder, "now");
-        json_builder_add_int_value(builder, now);
-        json_builder_set_member_name(builder, "idle_hours");
-        json_builder_add_int_value(builder, idle_hours);
-        json_builder_set_member_name(builder, "daily_fleet_budget_micros");
-        json_builder_add_int_value(builder,
-            clawt_config_get_int(self->config,
-                                 "orchestration.daily_fleet_budget_micros"));
-
-        json_builder_set_member_name(builder, "total");
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "turns");
-        json_builder_add_int_value(builder, fleet.turns);
-        json_builder_set_member_name(builder, "input_tokens");
-        json_builder_add_int_value(builder, fleet.input_tokens);
-        json_builder_set_member_name(builder, "output_tokens");
-        json_builder_add_int_value(builder, fleet.output_tokens);
-        json_builder_set_member_name(builder, "cost_micros");
-        json_builder_add_int_value(builder, fleet.cost_micros);
-        json_builder_end_object(builder);
-
-        json_builder_set_member_name(builder, "since");
-        json_builder_add_int_value(builder, since);
-
-        /*
-         * What the budget would refuse right now, so a client can show
-         * the cap beside the spend rather than making somebody go and
-         * read the config to find out what the number means.
-         */
-        json_builder_set_member_name(builder, "task_budget_usd");
-        json_builder_add_double_value(
-            builder,
-            clawt_config_get_double(self->config,
-                                    "orchestration.task_budget_usd"));
-
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
-    }
-
-    if (g_strcmp0(kind, "usage.ledger") == 0) {
-		GPtrArray *agents = clawt_agent_manager_list(self->agents);
-		gint64 since = clawt_ipc_payload_int(payload, "since", 0);
-		const gchar *by = clawt_ipc_payload_string(payload, "by");
-		const gchar *only = clawt_ipc_payload_string(payload, "agent");
-		g_autoptr(ClawtUsageLedger) ledger = NULL;
-		JsonNode *body;
-		JsonObject *object;
-		guint i;
-
-		/*
-		 * Refused rather than quietly read as "agent": a client asking
-		 * for a grouping this daemon does not have would otherwise draw
-		 * a table under the wrong heading and call it the answer.
-		 */
-		if (by != NULL && *by != '\0' && !clawt_usage_ledger_by_is_known(by))
-			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-				"usage.ledger groups by agent, model, origin, day, tag, "
-				"agent,tag, day,tag or day,agent");
-
-		if (only != NULL && *only != '\0' &&
-		    clawt_agent_manager_get(self->agents, only) == NULL)
-			return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-						   "no such agent");
-
-		ledger = clawt_usage_ledger_new(by);
-
-		if (clawt_usage_ledger_by_reads_tags(by) && self->state_dir != NULL) {
-			g_autofree gchar *provenance = g_build_filename(
-				self->state_dir, "provenance.db", NULL);
-			g_autofree gchar *tasks_db = g_build_filename(
-				self->state_dir, "tasks.db", NULL);
-			g_autoptr(GError) tasks_error = NULL;
-
-			clawt_usage_ledger_set_work_rules(ledger, TRUE);
-			clawt_usage_ledger_set_provenance(ledger, provenance);
-			if (!clawt_usage_ledger_load_tasks(ledger, tasks_db,
-							   &tasks_error)) {
-				g_autofree gchar *message = g_strdup_printf(
-					"usage ledger: %s",
-					tasks_error != NULL ? tasks_error->message
-							    : "tasks");
-
-				/*
-				 * ledger is a g_autoptr, so the early return
-				 * releases it.  A present tasks.db that cannot
-				 * be read is a failed report, not an empty tag
-				 * table.
-				 */
-				return clawt_ipc_error_new(request,
-							   CLAWT_ERROR_FAILED,
-							   message);
-			}
-		}
-
-		{
-			g_autoptr(GPtrArray) rules =
-				clawt_config_get_cost_tag_rules(self->config);
-
-			for (i = 0; i < rules->len; i++) {
-				ClawtCostTagRule *rule = g_ptr_array_index(rules, i);
-
-				clawt_usage_ledger_add_tag_rule(ledger, rule->origin,
-					(const gchar *const *)rule->tags);
-			}
-		}
-
-		for (i = 0; agents != NULL && i < agents->len; i++) {
-			const gchar *agent_id = clawt_agent_get_id(
-				g_ptr_array_index(agents, i));
-			g_autofree gchar *state_dir = NULL;
-			g_autoptr(GError) read_error = NULL;
-
-			if (only != NULL && *only != '\0' && g_strcmp0(only, agent_id) != 0)
-				continue;
-
-			state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-			if (state_dir == NULL)
-				continue;
-
-			/* one unreadable file does not refuse a report on the rest */
-			if (!clawt_usage_ledger_add_agent(ledger, agent_id, state_dir,
-							  since, &read_error))
-				g_debug("usage ledger: %s: %s", agent_id,
-					read_error != NULL ? read_error->message : "unknown");
-		}
-
-		body = clawt_usage_ledger_to_json(ledger);
-		object = json_node_get_object(body);
-		json_object_set_int_member(object, "since", since);
-
-		/*
-		 * Paid media beside the turns: not a turn, so not in the
-		 * groups, but what an agent spent all the same (0.75.0).
-		 */
-		{
-			JsonObject *media = json_object_new();
-			gint64 credit_micros = clawt_config_get_int(self->config,
-				"orchestration.meshy_credit_micros");
-			gint64 micros = 0, unpriced = 0, calls = 0;
-
-			for (i = 0; agents != NULL && i < agents->len; i++) {
-				const gchar *agent_id = clawt_agent_get_id(
-					g_ptr_array_index(agents, i));
-				g_autofree gchar *state_dir = NULL;
-				g_autofree gchar *path = NULL;
-				gint64 m = 0, u = 0, c = 0;
-
-				if (only != NULL && *only != '\0' &&
-				    g_strcmp0(only, agent_id) != 0)
-					continue;
-				state_dir = clawt_config_agent_state_dir(self->config,
-				                                         agent_id);
-				if (state_dir == NULL)
-					continue;
-				path = clawt_media_spend_path(state_dir);
-				clawt_media_spend_since(path, since, credit_micros, &m, &u, &c);
-				micros = (m > G_MAXINT64 - micros) ? G_MAXINT64 : micros + m;
-				unpriced += u;
-				calls += c;
-			}
-
-			json_object_set_int_member(media, "micro_usd", micros);
-			json_object_set_int_member(media, "unpriced_credits", unpriced);
-			json_object_set_int_member(media, "calls", calls);
-			json_object_set_object_member(object, "media", media);
-		}
-		json_object_set_int_member(object, "now",
-					   g_get_real_time() / G_USEC_PER_SEC);
-		if (only != NULL && *only != '\0')
-			json_object_set_string_member(object, "agent", only);
-
-		return clawt_ipc_response_new(request, body);
-	}
+    if (g_strcmp0(kind, "usage.ledger") == 0)
+        return usage_ledger_start(self, request, payload);
 
     if (g_strcmp0(kind, "attachment.put") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
