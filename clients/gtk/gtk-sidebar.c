@@ -2223,8 +2223,10 @@ fed_agent_row(ClawtWindow *self, JsonObject *fleet, JsonObject *agent)
         "%s%s%s", presence,
         clawt_json_string(agent, "team", NULL) != NULL ? " \302\267 " : "",
         clawt_json_string(agent, "team", ""));
+    g_autofree gchar *details = clawt_fed_agent_details(fleet, agent);
     g_autofree gchar *tip = g_strdup_printf(
-        "%s, in %s. Click to write to them; their fleet's grant decides whether it lands.",
+        "%s%s%s, in %s. Click to write to them; their fleet's grant decides whether it lands.",
+        details != NULL ? details : "", details != NULL ? "\n\n" : "",
         clawt_json_string(agent, "ref", "?"), clawt_json_string(fleet, "label", "?"));
     GtkGesture *click = gtk_gesture_click_new();
 
@@ -2235,6 +2237,11 @@ fed_agent_row(ClawtWindow *self, JsonObject *fleet, JsonObject *agent)
     gtk_widget_add_css_class(dot, g_strcmp0(tone, "neutral") == 0 ? "dim-label" : tone);
     gtk_widget_add_css_class(dot, "caption");
     adw_action_row_add_prefix(ADW_ACTION_ROW(row), dot);
+    /* Only an owned link names its leads (VENTURE #233); details are in the tooltip. */
+    if (clawt_fed_agent_is_lead(fleet, agent))
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row),
+                                  clawt_gtk_badge("LEAD", "success",
+                                                  "leads its team in that fleet"));
     gtk_widget_set_tooltip_text(row, tip);
     gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
     gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
@@ -2243,6 +2250,39 @@ fed_agent_row(ClawtWindow *self, JsonObject *fleet, JsonObject *agent)
                            g_strdup(clawt_json_string(agent, "ref", "")), g_free);
     g_signal_connect(click, "pressed", G_CALLBACK(on_fed_agent_pressed), self);
     gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(click));
+    return row;
+}
+
+/*
+ * One task this fleet handed a linked fleet (VENTURE #233), listed under
+ * it: its title, then its state and who has it.  Not a link of its own;
+ * the task list is where it is opened.
+ */
+static GtkWidget *
+fed_task_row(JsonObject *task)
+{
+    GtkWidget *row = adw_action_row_new();
+    GtkWidget *glyph = gtk_label_new("\342\206\227");
+    g_autofree gchar *subtitle = g_strdup_printf(
+        "%s%s%s", clawt_json_string(task, "state", "unknown"),
+        clawt_json_string(task, "assignee", NULL) != NULL ? " \302\267 " : "",
+        clawt_json_string(task, "assignee", ""));
+    g_autofree gchar *tip = g_strdup_printf("%s, handed to that fleet from here.",
+                                            clawt_json_string(task, "id", "?"));
+    const gchar *title = clawt_json_string(task, "title", NULL);
+
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
+                                  title != NULL && *title != '\0'
+                                  ? title : clawt_json_string(task, "id", "?"));
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+    gtk_widget_add_css_class(glyph, "dim-label");
+    gtk_widget_add_css_class(glyph, "caption");
+    adw_action_row_add_prefix(ADW_ACTION_ROW(row), glyph);
+    gtk_widget_set_tooltip_text(row, tip);
+    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+    gtk_widget_add_css_class(row, "clawt-fed-task");
     return row;
 }
 
@@ -2337,6 +2377,13 @@ append_fleets(ClawtWindow *self, JsonArray *fleets)
         for (j = 0; j < n; j++)
             gtk_list_box_append(self->sidebar,
                                 fed_agent_row(self, fleet, json_array_get_object_element(agents, j)));
+        /* The work handed to it from here, under its people (VENTURE #233). */
+        {
+            g_autoptr(GPtrArray) handed = clawt_fed_fleet_tasks(fleet);
+
+            for (j = 0; j < handed->len; j++)
+                gtk_list_box_append(self->sidebar, fed_task_row(g_ptr_array_index(handed, j)));
+        }
     }
 }
 

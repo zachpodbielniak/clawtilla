@@ -627,3 +627,148 @@ clawt_fed_sender_label(
         return g_strdup_printf("%s@%s", agent, alias);
     return g_strdup(sender);
 }
+
+/* ---- details and handed work (VENTURE #233) ------------------------------ */
+
+const gchar *
+clawt_fed_team_lead(
+    JsonObject  *fleet,
+    const gchar *team
+){
+    JsonNode *node = fleet != NULL ? json_object_get_member(fleet, "teams") : NULL;
+    JsonArray *teams;
+    guint i;
+
+    if (team == NULL || node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
+        return NULL;
+    teams = json_node_get_array(node);
+    for (i = 0; teams != NULL && i < json_array_get_length(teams); i++) {
+        JsonNode *item = json_array_get_element(teams, i);
+        JsonObject *t = JSON_NODE_HOLDS_OBJECT(item) ? json_node_get_object(item) : NULL;
+
+        if (g_strcmp0(str(t, "id"), team) == 0)
+            return str(t, "lead");
+    }
+    return NULL;
+}
+
+gboolean
+clawt_fed_agent_is_lead(
+    JsonObject *fleet,
+    JsonObject *agent
+){
+    const gchar *lead;
+
+    if (agent == NULL)
+        return FALSE;
+    if (g_strcmp0(str(agent, "role"), "lead") == 0)
+        return TRUE;
+    lead = clawt_fed_team_lead(fleet, str(agent, "team"));
+    return lead != NULL && g_strcmp0(lead, str(agent, "id")) == 0;
+}
+
+/* A team's display name in @fleet, or its id. */
+static const gchar *
+team_name(
+    JsonObject  *fleet,
+    const gchar *team
+){
+    JsonNode *node = fleet != NULL ? json_object_get_member(fleet, "teams") : NULL;
+    JsonArray *teams = node != NULL && JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+    guint i;
+
+    for (i = 0; teams != NULL && i < json_array_get_length(teams); i++) {
+        JsonNode *item = json_array_get_element(teams, i);
+        JsonObject *t = JSON_NODE_HOLDS_OBJECT(item) ? json_node_get_object(item) : NULL;
+
+        if (g_strcmp0(str(t, "id"), team) == 0 && str(t, "name") != NULL)
+            return str(t, "name");
+    }
+    return team;
+}
+
+gchar *
+clawt_fed_agent_details(
+    JsonObject *fleet,
+    JsonObject *agent
+){
+    const gchar *role = str(agent, "role");
+    const gchar *team = str(agent, "team");
+    const gchar *model = str(agent, "model");
+    const gchar *computer = str(agent, "computer");
+    const gchar *description = str(agent, "description");
+    gboolean lead = clawt_fed_agent_is_lead(fleet, agent);
+    GString *out;
+
+    /* Nothing but what every tier sees: no details to show. */
+    if (role == NULL && model == NULL && computer == NULL && description == NULL && !lead)
+        return NULL;
+    out = g_string_new(NULL);
+
+    /* Who it is in its team. */
+    if (team != NULL)
+        g_string_append_printf(out, "%s of %s", lead ? "Lead" : "Member", team_name(fleet, team));
+    else if (lead)
+        g_string_append(out, "Lead");
+
+    /* What it runs on. */
+    if (model != NULL || computer != NULL) {
+        if (out->len > 0)
+            g_string_append_c(out, '\n');
+        if (model != NULL)
+            g_string_append_printf(out, "Model: %s", model);
+        if (model != NULL && computer != NULL)
+            g_string_append(out, " \xc2\xb7 ");
+        if (computer != NULL)
+            g_string_append_printf(out, "Computer: %s", computer);
+    }
+
+    /* What it is for, in its own words. */
+    if (description != NULL) {
+        if (out->len > 0)
+            g_string_append_c(out, '\n');
+        g_string_append(out, description);
+    }
+    if (out->len == 0) {
+        g_string_free(out, TRUE);
+        return NULL;
+    }
+    return g_string_free(out, FALSE);
+}
+
+GPtrArray *
+clawt_fed_fleet_tasks(
+    JsonObject *fleet
+){
+    GPtrArray *out = g_ptr_array_new();
+    JsonNode *node = fleet != NULL ? json_object_get_member(fleet, "tasks") : NULL;
+    JsonArray *tasks = node != NULL && JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+    guint i;
+
+    for (i = 0; tasks != NULL && i < json_array_get_length(tasks)
+                && out->len < CLAWT_FED_FLEET_TASKS_MAX; i++) {
+        JsonNode *item = json_array_get_element(tasks, i);
+        JsonObject *t = JSON_NODE_HOLDS_OBJECT(item) ? json_node_get_object(item) : NULL;
+
+        if (str(t, "id") == NULL)
+            continue;
+        g_ptr_array_add(out, t);
+    }
+    return out;
+}
+
+gchar *
+clawt_fed_task_line(
+    JsonObject *task
+){
+    const gchar *title = str(task, "title");
+    const gchar *state = str(task, "state");
+    const gchar *assignee = str(task, "assignee");
+
+    if (title == NULL || *title == '\0')
+        title = str(task, "id");
+    return g_strdup_printf("%s \xe2\x80\x94 %s%s%s", title != NULL ? title : "",
+                           state != NULL ? state : "unknown",
+                           assignee != NULL ? " \xc2\xb7 " : "",
+                           assignee != NULL ? assignee : "");
+}

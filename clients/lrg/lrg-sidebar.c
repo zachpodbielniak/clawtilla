@@ -1522,22 +1522,55 @@ fed_agent_row(ClawtLrgApp *app, JsonObject *fleet, JsonObject *agent)
     const gchar *presence = clawt_fed_agent_presence(agent, &tone);
     const gchar *team = clawt_ipc_payload_string(agent, "team");
     const gchar *name = clawt_ipc_payload_string(agent, "name");
-    g_autofree gchar *line = g_strdup_printf("%s%s%s", presence,
+    /*
+     * An owned link's model and computer (VENTURE #233) ride on the row's
+     * line: this client has no hover, and a click opens the conversation.
+     */
+    const gchar *model = clawt_ipc_payload_string(agent, "model");
+    const gchar *computer = clawt_ipc_payload_string(agent, "computer");
+    g_autofree gchar *line = g_strdup_printf("%s%s%s%s%s%s%s", presence,
                                              team != NULL ? " \302\267 " : "",
-                                             team != NULL ? team : "");
+                                             team != NULL ? team : "",
+                                             model != NULL ? " \302\267 " : "",
+                                             model != NULL ? model : "",
+                                             computer != NULL ? " \302\267 " : "",
+                                             computer != NULL ? computer : "");
     LrgWidget *row = clawt_lrg_row(name != NULL ? name
                                                 : clawt_ipc_payload_string(agent, "id"),
                                    line);
 
     LrgWidget *clickable;
 
-    (void)fleet;
     lrg_container_set_padding(LRG_CONTAINER(row), 6.0f);
     clawt_lrg_row_add_prefix(row, clawt_lrg_badge("\342\227\217", clawt_fed_badge_tone(tone)));
+    if (clawt_fed_agent_is_lead(fleet, agent))
+        clawt_lrg_row_add_suffix(row, clawt_lrg_badge("lead", "good"));
     clickable = clickable_new(app, row, on_fed_agent_clicked,
                               g_strdup(clawt_ipc_payload_string(agent, "ref")), g_free);
     lrg_widget_set_name(clickable, "clawt-fed-agent");
     return clickable;
+}
+
+/*
+ * One task this fleet handed a linked fleet (VENTURE #233): its title,
+ * then its state and who has it, under the fleet's people.
+ */
+static LrgWidget *
+fed_task_row(JsonObject *task)
+{
+    const gchar *title = clawt_ipc_payload_string(task, "title");
+    const gchar *assignee = clawt_ipc_payload_string(task, "assignee");
+    const gchar *state = clawt_ipc_payload_string(task, "state");
+    g_autofree gchar *line = g_strdup_printf("%s%s%s", state != NULL ? state : "unknown",
+                                             assignee != NULL ? " \302\267 " : "",
+                                             assignee != NULL ? assignee : "");
+    LrgWidget *row = clawt_lrg_row(title != NULL && *title != '\0'
+                                   ? title : clawt_ipc_payload_string(task, "id"), line);
+
+    lrg_container_set_padding(LRG_CONTAINER(row), 6.0f);
+    clawt_lrg_row_add_prefix(row, clawt_lrg_badge("\342\206\227", "neutral"));
+    lrg_widget_set_name(row, "clawt-fed-task");
+    return row;
 }
 
 /*
@@ -1621,6 +1654,13 @@ append_fleets(ClawtLrgApp *app)
         for (j = 0; !folded && j < n; j++)
             clawt_lrg_take(sidebar.list,
                            fed_agent_row(app, fleet, json_array_get_object_element(agents, j)));
+        /* The work handed to it from here, under its people (VENTURE #233). */
+        if (!folded) {
+            g_autoptr(GPtrArray) handed = clawt_fed_fleet_tasks(fleet);
+
+            for (j = 0; j < handed->len; j++)
+                clawt_lrg_take(sidebar.list, fed_task_row(g_ptr_array_index(handed, j)));
+        }
     }
 }
 

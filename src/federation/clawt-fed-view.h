@@ -342,4 +342,77 @@ gchar *clawt_fed_post_text(const gchar *room,
  */
 const gchar *clawt_fed_delivery_label(const gchar *state);
 
+/**
+ * CLAWT_FED_FLEET_TASKS_MAX:
+ *
+ * The most proxy tasks a client lists under one linked fleet; the daemon
+ * sends no more than this either (VENTURE #233).
+ */
+#define CLAWT_FED_FLEET_TASKS_MAX (20)
+
+/**
+ * clawt_fed_team_lead:
+ * @fleet: one entry of `agent.list`'s `fleets`
+ * @team: (nullable): a team id of that fleet
+ *
+ * Who leads @team, as the fleet's roster says (VENTURE #233).  Only an
+ * owned link (`see_details`) names a lead; any other says nothing.
+ *
+ * Returns: (transfer none) (nullable): the lead's agent id, or %NULL
+ */
+const gchar *clawt_fed_team_lead(JsonObject  *fleet,
+                                 const gchar *team);
+
+/**
+ * clawt_fed_agent_is_lead:
+ * @fleet: (nullable): the fleet @agent is listed under
+ * @agent: one remote agent from that fleet's `agents`
+ *
+ * Whether a client draws the lead badge on @agent: its own `role` says
+ * lead, or its team names it.  %FALSE when the link shows no details.
+ *
+ * Returns: %TRUE for a team's lead
+ */
+gboolean clawt_fed_agent_is_lead(JsonObject *fleet,
+                                 JsonObject *agent);
+
+/**
+ * clawt_fed_agent_details:
+ * @fleet: (nullable): the fleet @agent is listed under
+ * @agent: one remote agent from that fleet's `agents`
+ *
+ * What a client shows on hover or click (VENTURE #233): one line for the
+ * team and role, one for model and computer, then the description --
+ * each only when the roster carries it.
+ *
+ * Returns: (transfer full) (nullable): the text, or %NULL when the link
+ *   carries no details for @agent
+ */
+gchar *clawt_fed_agent_details(JsonObject *fleet,
+                               JsonObject *agent);
+
+/**
+ * clawt_fed_fleet_tasks:
+ * @fleet: one entry of `agent.list`'s `fleets`
+ *
+ * The tasks this fleet handed @fleet that are still open, as a client
+ * lists them under its section (VENTURE #233): each an object with a
+ * string `id`, newest first, at most %CLAWT_FED_FLEET_TASKS_MAX.  Entries
+ * without an id are skipped.  The objects are @fleet's own: keep @fleet
+ * while the array is in use.
+ *
+ * Returns: (transfer container) (element-type Json.Object): the tasks
+ */
+GPtrArray *clawt_fed_fleet_tasks(JsonObject *fleet);
+
+/**
+ * clawt_fed_task_line:
+ * @task: one entry of clawt_fed_fleet_tasks()
+ *
+ * One task as a row: its title, its state and who is doing it.
+ *
+ * Returns: (transfer full): the line
+ */
+gchar *clawt_fed_task_line(JsonObject *task);
+
 G_END_DECLS

@@ -1047,9 +1047,12 @@ append_linked_fleets(HtmxDiv *scroll, JsonArray *fleets,
             g_autofree gchar *line = g_strdup_printf("%s%s%s", presence,
                                                      *team != '\0' ? " \302\267 " : "",
                                                      team);
+            /* An owned link's details (VENTURE #233) head the hover text. */
+            g_autofree gchar *details = clawt_fed_agent_details(fleet, agent);
             g_autofree gchar *tip = g_strdup_printf(
-                "%s, in %s. Open to write to them; their fleet's grant decides "
-                "whether it lands.", clawt_web_member(agent, "ref", "?"),
+                "%s%s%s, in %s. Open to write to them; their fleet's grant decides "
+                "whether it lands.", details != NULL ? details : "",
+                details != NULL ? "\n\n" : "", clawt_web_member(agent, "ref", "?"),
                 clawt_web_member(fleet, "label", alias));
 
             htmx_element_add_class(HTMX_ELEMENT(row), "fed-agent");
@@ -1062,10 +1065,44 @@ append_linked_fleets(HtmxDiv *scroll, JsonArray *fleets,
                                        clawt_web_member(agent, "name",
                                                         clawt_web_member(agent, "id", "?")));
             htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(who));
+            if (clawt_fed_agent_is_lead(fleet, agent)) {
+                HtmxSpan *lead = clawt_web_badge("lead", "good");
+
+                htmx_element_set_attribute(HTMX_ELEMENT(lead), "title",
+                                           "leads its team in that fleet");
+                clawt_web_add(row, lead);
+            }
             htmx_element_add_class(HTMX_ELEMENT(state), "fed-agent-state");
             htmx_node_set_text_content(HTMX_NODE(state), line);
             htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(state));
             htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+        }
+
+        /* The work handed to it from here, under its people (VENTURE #233). */
+        if (!folded) {
+            g_autoptr(GPtrArray) handed = clawt_fed_fleet_tasks(fleet);
+
+            for (j = 0; j < handed->len; j++) {
+                JsonObject *task = g_ptr_array_index(handed, j);
+                g_autofree gchar *escaped = g_uri_escape_string(
+                    clawt_web_member(task, "id", ""), NULL, FALSE);
+                g_autofree gchar *href = g_strdup_printf("/tasks/%s", escaped);
+                g_autofree gchar *line = clawt_fed_task_line(task);
+                g_autoptr(HtmxA) row = htmx_a_new_with_href(href);
+                g_autoptr(HtmxSpan) mark = htmx_span_new();
+                g_autoptr(HtmxSpan) text = htmx_span_new();
+
+                htmx_element_add_class(HTMX_ELEMENT(row), "fed-task");
+                htmx_element_set_attribute(HTMX_ELEMENT(row), "title",
+                                           "Handed to that fleet from here");
+                htmx_element_add_class(HTMX_ELEMENT(mark), "fed-presence");
+                htmx_node_set_text_content(HTMX_NODE(mark), "\342\206\227");
+                htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(mark));
+                htmx_element_add_class(HTMX_ELEMENT(text), "fed-agent-state");
+                htmx_node_set_text_content(HTMX_NODE(text), line);
+                htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(text));
+                htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+            }
         }
     }
 

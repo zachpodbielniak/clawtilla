@@ -285,6 +285,8 @@ clawt_web_stylesheet(void)
     ".fed-agent-state{font-size:12px;color:var(--muted);overflow:hidden;"
       "text-overflow:ellipsis;white-space:nowrap;min-width:0}"
     ".fed-presence{font-size:9px}"
+    ".fed-task{display:flex;align-items:center;gap:8px;padding:4px 20px 4px 34px;"
+      "color:var(--muted);min-width:0;text-decoration:none}"
     ".fed-weather{font-size:10px;color:var(--muted);letter-spacing:-1px}"
     ".fed-delivery{text-align:right;font-size:11px;color:var(--muted);padding:0 24px 4px}"
     ".fed-banner{background:var(--info-bg);color:var(--info-fg);"
