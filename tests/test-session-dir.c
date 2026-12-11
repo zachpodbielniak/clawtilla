@@ -1199,18 +1199,19 @@ test_startup_sweep_keeps_live_rooms(void)
 	g_assert_true(g_file_test(direct_dir, G_FILE_TEST_IS_DIR));
 
 	/*
-	 * The restart failed the task -- nothing was left to carry it on --
-	 * which finished its room: its clean directory went with it.
+	 * Since VENTURE #230 a restart no longer fails a live task: one its
+	 * mailbox still carries stays queued, and one nothing carries is
+	 * retried once.  Either way it is not finished, so neither room is
+	 * over and the sweep, which runs after the tasks are reconciled,
+	 * keeps both directories -- the clean one as well as the one with
+	 * work in it.  A finished task's clean directory going is
+	 * /session-dir/daemon/finished-task-releases; the sweep removing
+	 * clean rooms is the orphans below.
 	 */
-	g_assert_true(clawt_task_is_finished(clawt_task_manager_get(
+	g_assert_false(clawt_task_is_finished(clawt_task_manager_get(
 		clawt_daemon_get_tasks(fixture.daemon), task_room + strlen("task:"))));
-	g_assert_false(g_file_test(task_dir, G_FILE_TEST_EXISTS));
-
-	/*
-	 * The same, for a task whose directory has uncommitted work: the
-	 * dirty rule beats the terminal one, and the directory stays.
-	 */
-	g_assert_true(clawt_task_is_finished(clawt_task_manager_get(
+	g_assert_true(g_file_test(task_dir, G_FILE_TEST_IS_DIR));
+	g_assert_false(clawt_task_is_finished(clawt_task_manager_get(
 		clawt_daemon_get_tasks(fixture.daemon),
 		worked_room + strlen("task:"))));
 	g_assert_true(g_file_test(worked_dir, G_FILE_TEST_IS_DIR));
