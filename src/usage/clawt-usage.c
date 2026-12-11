@@ -24,6 +24,7 @@
 #include <glib/gstdio.h>
 
 #include "usage/clawt-usage.h"
+#include "usage/clawt-usage-private.h"
 
 /*
  * One agent's place in its own history.
@@ -115,6 +116,21 @@ compare_paths(gconstpointer a, gconstpointer b)
     return g_strcmp0(*(const gchar *const *)a, *(const gchar *const *)b);
 }
 
+/*
+ * The test seam on the directory scan (clawt-usage-private.h).  Set by a
+ * test before the reads it watches start, and only read after, so a
+ * plain pair is enough: the GTask that runs a read is the barrier.
+ */
+static ClawtUsageScanHook scan_hook = NULL;
+static gpointer scan_hook_data = NULL;
+
+void
+clawt_usage_set_scan_hook(ClawtUsageScanHook hook, gpointer user_data)
+{
+    scan_hook = hook;
+    scan_hook_data = user_data;
+}
+
 GPtrArray *
 clawt_usage_database_paths(const gchar *state_dir, GError **error)
 {
@@ -124,6 +140,9 @@ clawt_usage_database_paths(const gchar *state_dir, GError **error)
     const gchar *name;
 
     g_return_val_if_fail(state_dir != NULL, NULL);
+
+    if (scan_hook != NULL)
+        scan_hook(state_dir, scan_hook_data);
 
     paths = g_ptr_array_new_with_free_func(g_free);
     dir = g_dir_open(state_dir, 0, &local);
@@ -996,6 +1015,48 @@ clawt_usage_task_spend(const gchar  *db_path,
         total += row->cost_usd_micros;
         g_hash_table_insert(spend, g_strdup(task_id),
                             GSIZE_TO_POINTER((gsize)total));
+    }
+
+    return TRUE;
+}
+
+gboolean
+clawt_usage_agents_task_spend(GPtrArray   *state_dirs,
+                              GHashTable  *task_ids,
+                              GHashTable  *spend,
+                              GError     **error)
+{
+    g_autoptr(GError) first = NULL;
+    guint i;
+
+    g_return_val_if_fail(state_dirs != NULL, FALSE);
+    g_return_val_if_fail(task_ids != NULL, FALSE);
+    g_return_val_if_fail(spend != NULL, FALSE);
+
+    /*
+     * Each agent in turn: its live database and every reset archive
+     * beside it.  One agent that cannot be read does not stop the rest
+     * -- a figure that leaves out one agent is still most of the truth
+     * -- but the first failure is what the caller is told.
+     */
+    for (i = 0; g_hash_table_size(task_ids) > 0 && i < state_dirs->len; i++) {
+        g_autoptr(GPtrArray) paths = NULL;
+        g_autoptr(GError) local = NULL;
+        guint p;
+
+        paths = clawt_usage_database_paths(g_ptr_array_index(state_dirs, i),
+                                           &local);
+        for (p = 0; paths != NULL && p < paths->len && local == NULL; p++)
+            clawt_usage_task_spend(g_ptr_array_index(paths, p), task_ids,
+                                   spend, &local);
+
+        if (local != NULL && first == NULL)
+            first = g_steal_pointer(&local);
+    }
+
+    if (first != NULL) {
+        g_propagate_error(error, g_steal_pointer(&first));
+        return FALSE;
     }
 
     return TRUE;

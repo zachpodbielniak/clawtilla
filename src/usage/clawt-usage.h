@@ -525,6 +525,30 @@ gboolean clawt_usage_task_spend(const gchar  *db_path,
                                 GError      **error);
 
 /**
+ * clawt_usage_agents_task_spend:
+ * @state_dirs: (element-type filename): agents' state directories
+ * @task_ids: (element-type utf8 utf8): the tasks to total, as a set
+ * @spend: (element-type utf8 gint64): where each task's cost in
+ *   micro-dollars is added, keyed by task id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_usage_task_spend() over every database of every agent in
+ * @state_dirs -- the live one and each reset archive
+ * (clawt_usage_database_paths()) -- so a task's cost keeps the turns
+ * from before an `agent.reset`.  An agent that cannot be read is
+ * skipped and the rest are still added; the first failure is returned.
+ *
+ * It lists directories and reads SQLite files: call it from a worker
+ * thread, never from a main loop.
+ *
+ * Returns: %TRUE when every agent could be read
+ */
+gboolean clawt_usage_agents_task_spend(GPtrArray   *state_dirs,
+                                       GHashTable  *task_ids,
+                                       GHashTable  *spend,
+                                       GError     **error);
+
+/**
  * clawt_usage_forget:
  * @self: a #ClawtUsage
  * @agent_id: an agent id
