@@ -321,6 +321,27 @@ void clawt_loop_guard_record_spend(ClawtLoopGuard *self,
                                    gdouble         amount_usd);
 
 /**
+ * clawt_loop_guard_set_spend_pending:
+ * @self: a #ClawtLoopGuard
+ * @task_ids: (nullable) (element-type utf8 utf8): the tasks whose spend
+ *   is still being read back, as a set; %NULL or empty when none is
+ *
+ * Marks tasks whose cost so far is not yet known -- a restarted daemon
+ * reads it back from the agents' ledgers on a worker thread.  Until it
+ * is cleared, a fleet agent's message (clawt_loop_guard_set_peer_func())
+ * for one of them, or for a task in a tree whose root is one of them,
+ * is refused with %CLAWT_ERROR_LOOP_LIMIT as a budget refusal is, saying
+ * to try again: a budget check against a figure that has not arrived
+ * would let an over-budget task go on.  Anybody else's message is
+ * checked against the figure as it stands.  Only while a task budget is
+ * set, as the budget check itself.
+ *
+ * Since: 0.86.0
+ */
+void clawt_loop_guard_set_spend_pending(ClawtLoopGuard *self,
+                                        GHashTable     *task_ids);
+
+/**
  * clawt_loop_guard_get_task_spend:
  * @self: a #ClawtLoopGuard
  * @task_id: a task id

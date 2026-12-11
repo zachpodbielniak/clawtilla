@@ -8799,6 +8799,20 @@ autostart_schedule(ClawtDaemon *self)
     g_source_attach(self->autostart_source, self->main_context);
 }
 
+void
+clawt_daemon_autostart_after_seed(ClawtDaemon *self)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (!self->autostart_after_seed)
+        return;
+
+    self->autostart_after_seed = FALSE;
+
+    if (self->running)
+        autostart_schedule(self);
+}
+
 /*
  * A fresh session for an agent the router decided should have one
  * (agents.session.fresh_on_task): its process is stopped, the session
@@ -9916,7 +9930,16 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     /* Scratch agents a previous daemon made for skill tests: their files. */
     clawt_daemon_skill_tests_sweep(self);
 
-    autostart_schedule(self);
+    /*
+     * Not before the restored tasks' spend is in (seed_task_spend()):
+     * an agent's first turn must be checked against what its task had
+     * already cost, and that is read on a worker so the loop is free
+     * meanwhile.  The read schedules it when it lands.
+     */
+    if (self->spend_seed_pending)
+        self->autostart_after_seed = TRUE;
+    else
+        autostart_schedule(self);
 
     /*
      * The model cache is not warmed here.
@@ -9954,6 +9977,8 @@ clawt_daemon_stop(ClawtDaemon *self)
      * walked past them.
      */
     autostart_cancel(self);
+    self->autostart_after_seed = FALSE;
+    clawt_daemon_tasks_seed_cancel(self);
 
     /*
      * The other initiators with it.  Everything here can start new work

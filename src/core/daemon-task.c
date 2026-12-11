@@ -1777,55 +1777,101 @@ task_is_carried(
  * orchestration.task_budget_usd keeps counting where it left off:
  * a budget that reset on every restart would be a budget a crash loop
  * never meets.
+ *
+ * The reading is every agent's ledger, its database and each reset
+ * archive beside it -- directory listings and SQLite files -- so it runs
+ * on a worker, and the charges are applied back on the daemon's context
+ * (on_seed_read()).  Until they are:
+ *
+ * - autostart is held (clawt_daemon_start() checks spend_seed_pending),
+ *   so no agent of this daemon takes a turn, on a restored task or any
+ *   other;
+ * - the guard refuses an agent's message for a restored task, or for
+ *   one in a tree whose root is restored
+ *   (clawt_loop_guard_set_spend_pending()), with "try again", where a
+ *   task budget is set.  Only an agent process that outlived the last
+ *   daemon could send one; this daemon's own are not started yet.
+ *
+ * What else can run in the window: the operator over IPC, a routine, a
+ * trigger, VENTURE intake, a held task's hand-over.  Their messages are
+ * checked against the figure as it stands and queued; they are not
+ * refused, because a refused hand-over fails its task.  No agent is
+ * running to take them, so nothing is spent until the read has landed.
+ * The one gap: budget is checked when a message is admitted, not when it
+ * is delivered, so a message for a restored task that was already over
+ * its budget, admitted in the window, is delivered once after it and
+ * costs that one turn; the agent's own messages on the task are then
+ * refused as usual.  The window is the read itself -- milliseconds on an
+ * ordinary fleet.
+ *
+ * A task made in the window has no history of its own to wait for.  A
+ * live charge in the window (an agent that outlived the daemon) adds to
+ * the seed rather than being replaced by it, so the figure can only come
+ * out high, never low.
  */
+typedef struct {
+	GPtrArray  *state_dirs;  /* gchar *, owned */
+	GHashTable *ids;         /* task id set, owned */
+	GHashTable *spend;       /* task id -> micros, filled by the worker */
+	gchar      *error;       /* the first agent that could not be read */
+	guint       serial;
+} SeedRead;
+
 static void
-seed_task_spend(
-	ClawtDaemon *self,
-	GPtrArray   *live
+seed_read_free(SeedRead *read)
+{
+	g_ptr_array_unref(read->state_dirs);
+	g_hash_table_unref(read->ids);
+	g_hash_table_unref(read->spend);
+	g_free(read->error);
+	g_free(read);
+}
+
+/* On the worker: disk only, no daemon state. */
+static void
+seed_read_thread(
+	GTask        *task,
+	gpointer      source,
+	gpointer      data,
+	GCancellable *cancellable
 ){
-	g_autoptr(GHashTable) ids = NULL;
-	g_autoptr(GHashTable) spend = NULL;
+	SeedRead *read = data;
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+	(void)cancellable;
+
+	if (!clawt_usage_agents_task_spend(read->state_dirs, read->ids,
+	                                   read->spend, &error))
+		read->error = g_strdup(error->message);
+
+	g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the daemon's context: the charges, then the held autostart. */
+static void
+on_seed_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	g_autoptr(ClawtDaemon) self = data;
+	SeedRead *read = g_task_get_task_data(G_TASK(result));
 	GHashTableIter iter;
 	gpointer key;
 	gpointer value;
-	GPtrArray *agents;
-	guint i;
 
-	if (self->guard == NULL || live == NULL || live->len == 0)
+	(void)source;
+
+	/* Overtaken by a stop, or by the next start's own read. */
+	if (read->serial != self->spend_seed_serial || !self->spend_seed_pending)
 		return;
 
-	ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	spend = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	if (read->error != NULL)
+		g_warning("tasks: could not read everything the restored tasks "
+		          "spent: %s", read->error);
 
-	for (i = 0; i < live->len; i++)
-		g_hash_table_add(ids, g_strdup(clawt_task_get_id(
-			g_ptr_array_index(live, i))));
-
-	/* transfer none: the manager's own list */
-	agents = clawt_agent_manager_list(self->agents);
-
-	for (i = 0; agents != NULL && i < agents->len; i++) {
-		const gchar *agent_id = clawt_agent_get_id(
-			g_ptr_array_index(agents, i));
-		g_autofree gchar *state_dir = clawt_config_agent_state_dir(
-			self->config, agent_id);
-		g_autoptr(GPtrArray) paths = NULL;
-		g_autoptr(GError) error = NULL;
-		guint p;
-
-		if (state_dir == NULL)
-			continue;
-
-		paths = clawt_usage_database_paths(state_dir, &error);
-		for (p = 0; paths != NULL && p < paths->len && error == NULL; p++)
-			clawt_usage_task_spend(g_ptr_array_index(paths, p), ids, spend,
-			                       &error);
-		if (error != NULL)
-			g_warning("%s: could not read what its tasks spent: %s",
-			          agent_id, error->message);
-	}
-
-	g_hash_table_iter_init(&iter, spend);
+	g_hash_table_iter_init(&iter, read->spend);
 
 	while (g_hash_table_iter_next(&iter, &key, &value)) {
 		gint64 micros = (gint64)GPOINTER_TO_SIZE(value);
@@ -1838,6 +1884,75 @@ seed_task_spend(
 			clawt_daemon_tree_charge(self, key,
 			                         (gdouble)micros / 1000000.0);
 	}
+
+	self->spend_seed_pending = FALSE;
+
+	if (self->guard != NULL)
+		clawt_loop_guard_set_spend_pending(self->guard, NULL);
+
+	clawt_daemon_autostart_after_seed(self);
+}
+
+static void
+seed_task_spend(
+	ClawtDaemon *self,
+	GPtrArray   *live
+){
+	g_autoptr(GTask) task = NULL;
+	SeedRead *read;
+	guint i;
+
+	if (self->guard == NULL || live == NULL || live->len == 0)
+		return;
+
+	read = g_new0(SeedRead, 1);
+	read->ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	read->spend = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                    NULL);
+
+	for (i = 0; i < live->len; i++)
+		g_hash_table_add(read->ids, g_strdup(clawt_task_get_id(
+			g_ptr_array_index(live, i))));
+
+	/* Which agents, from the config on this thread: no file is touched. */
+	read->state_dirs = clawt_daemon_agent_state_dirs(self);
+	read->serial = ++self->spend_seed_serial;
+	self->spend_seed_pending = TRUE;
+	clawt_loop_guard_set_spend_pending(self->guard, read->ids);
+
+	/*
+	 * The callback lands on the daemon's context.  No source object: the
+	 * worker drops its reference to the task, and that must never be the
+	 * daemon's last; the daemon rides along to the callback instead.
+	 */
+	if (self->main_context != NULL)
+		g_main_context_push_thread_default(self->main_context);
+
+	task = g_task_new(NULL, NULL, on_seed_read, g_object_ref(self));
+
+	if (self->main_context != NULL)
+		g_main_context_pop_thread_default(self->main_context);
+
+	g_task_set_source_tag(task, seed_task_spend);
+	g_task_set_task_data(task, read, (GDestroyNotify)seed_read_free);
+	g_task_run_in_thread(task, seed_read_thread);
+}
+
+void
+clawt_daemon_tasks_seed_cancel(
+	ClawtDaemon *self
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (!self->spend_seed_pending)
+		return;
+
+	/* The read still lands, and finds its serial stale. */
+	self->spend_seed_serial++;
+	self->spend_seed_pending = FALSE;
+
+	if (self->guard != NULL)
+		clawt_loop_guard_set_spend_pending(self->guard, NULL);
 }
 
 guint

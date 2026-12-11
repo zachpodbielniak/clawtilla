@@ -331,6 +331,17 @@ struct _ClawtDaemon {
     guint       autostart_next;
 
     /*
+     * The restored tasks' spend, read back at start on a worker
+     * (seed_task_spend() in daemon-task.c).  Autostart waits for it, so
+     * no agent takes a turn before every restored task's budget has its
+     * figure; the guard refuses those tasks' messages until then.  The
+     * serial tells a read that a stop (or another start) overtook it.
+     */
+    gboolean    autostart_after_seed;
+    gboolean    spend_seed_pending;
+    guint       spend_seed_serial;
+
+    /*
      * Designs waiting to be reviewed.
      *
      * design.agent used to run the model, show a preview, and then --
@@ -2734,6 +2745,17 @@ void clawt_daemon_tasks_setup(ClawtDaemon *self);
 void clawt_daemon_set_wire_tasks(ClawtTaskManager *tasks);
 void clawt_daemon_tasks_restore_incidents(ClawtDaemon *self);
 guint clawt_daemon_tasks_reconcile(ClawtDaemon *self);
+/*
+ * Drops a start's spend read that has not landed (clawt_daemon_stop()):
+ * its answer is then ignored, and the guard no longer holds the restored
+ * tasks for it.
+ */
+void clawt_daemon_tasks_seed_cancel(ClawtDaemon *self);
+/*
+ * Called once the start's spend read has landed: schedules the autostart
+ * clawt_daemon_start() held back for it, if the daemon is still running.
+ */
+void clawt_daemon_autostart_after_seed(ClawtDaemon *self);
 void clawt_daemon_tasks_start_pruning(ClawtDaemon *self);
 void clawt_daemon_tasks_stop(ClawtDaemon *self);
 gboolean clawt_daemon_tasks_release_ready(ClawtDaemon *self,

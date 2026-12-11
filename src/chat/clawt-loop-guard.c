@@ -199,6 +199,8 @@ struct _ClawtLoopGuard {
     GHashTable *rates;         /* agent_id -> RateWindow */
     GHashTable *recent;        /* room_id -> GQueue of CycleEntry, oldest first */
     GHashTable *task_spend;    /* task_id -> gdouble* */
+    GHashTable *spend_pending; /* task_id set: spend not read back yet;
+                                * NULL when none is */
     GHashTable *stalls;        /* room_id -> Stall* */
     GHashTable *trees;         /* root task id -> TreeCount* */
     guint       tree_budget;
@@ -746,6 +748,38 @@ check_budget(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
 
     if (self->task_budget_usd <= 0.0 || task_id == NULL)
         return TRUE;
+
+    /*
+     * A restart is still reading back what this task (or the tree it is
+     * in) had spent: there is no figure to hold an agent to yet, so its
+     * message waits rather than being let through on a zero.  The read
+     * is a worker's, and short; the agent is told to try again.
+     *
+     * Only an agent's.  A person's, a routine's or a hand-over's is
+     * checked against the figure as it stands: refusing those would fail
+     * real work (a held task released in the window fails outright when
+     * its hand-over is refused), and none of them is a turn -- the daemon
+     * holds autostart until the read lands, so whatever they queue is
+     * delivered after it.
+     */
+    if (self->spend_pending != NULL && sender_is_peer(self, message)) {
+        g_autofree gchar *pending_root = NULL;
+
+        if (!g_hash_table_contains(self->spend_pending, task_id))
+            pending_root = clawt_loop_guard_resolve_tree(self,
+                clawt_message_get_sender_id(message),
+                clawt_message_get_room_id(message), task_id);
+
+        if (g_hash_table_contains(self->spend_pending, task_id) ||
+            (pending_root != NULL &&
+             g_hash_table_contains(self->spend_pending, pending_root))) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+                        "what this task has already spent is still being "
+                        "read back after a restart, so its budget cannot be "
+                        "checked yet. Try again in a moment.");
+            return FALSE;
+        }
+    }
 
     spent = g_hash_table_lookup(self->task_spend, task_id);
     if (spent != NULL && *spent >= self->task_budget_usd) {
@@ -1366,6 +1400,27 @@ clawt_loop_guard_record_spend(ClawtLoopGuard *self,
     *spent += amount_usd;
 }
 
+void
+clawt_loop_guard_set_spend_pending(ClawtLoopGuard *self, GHashTable *task_ids)
+{
+    GHashTableIter iter;
+    gpointer key;
+
+    g_return_if_fail(CLAWT_IS_LOOP_GUARD(self));
+
+    g_clear_pointer(&self->spend_pending, g_hash_table_unref);
+
+    if (task_ids == NULL || g_hash_table_size(task_ids) == 0)
+        return;
+
+    /* A copy: the caller's set is the reader's, and goes to a worker. */
+    self->spend_pending = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    g_hash_table_iter_init(&iter, task_ids);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        g_hash_table_add(self->spend_pending, g_strdup(key));
+}
+
 gdouble
 clawt_loop_guard_get_task_spend(ClawtLoopGuard *self, const gchar *task_id)
 {
@@ -1419,6 +1474,7 @@ clawt_loop_guard_finalize(GObject *object)
     g_clear_pointer(&self->rates, g_hash_table_unref);
     g_clear_pointer(&self->recent, g_hash_table_unref);
     g_clear_pointer(&self->task_spend, g_hash_table_unref);
+    g_clear_pointer(&self->spend_pending, g_hash_table_unref);
     g_clear_pointer(&self->stalls, g_hash_table_unref);
 
     G_OBJECT_CLASS(clawt_loop_guard_parent_class)->finalize(object);
