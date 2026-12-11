@@ -27,6 +27,7 @@
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 #include <glib/gstdio.h>
 #include <sqlite3.h>
@@ -3949,6 +3950,353 @@ test_an_old_task_is_read_ahead_of_its_request(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── Spend reads off the main loop (reset archives) ─────────────── */
+
+/*
+ * A watch on clawt_usage_database_paths(), the directory listing that
+ * finds an agent's reset archives.  It counts a listing made on the
+ * test's own thread -- the daemon's main thread -- and holds one made
+ * anywhere else until the test releases it, so the test can run the
+ * daemon's loop meanwhile and see it is free.  A listing on the main
+ * thread is not held: it is the failure, and is only counted.
+ */
+typedef struct {
+	GMutex   lock;
+	GCond    cond;
+	GThread *main;
+	guint    calls;
+	guint    on_main;
+	gboolean released;
+	gboolean starved;
+} SlowScan;
+
+static void
+slow_scan_hook(
+	const gchar *state_dir,
+	gpointer     data
+){
+	SlowScan *scan = data;
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	(void)state_dir;
+
+	g_mutex_lock(&scan->lock);
+	scan->calls++;
+	g_cond_broadcast(&scan->cond);
+
+	if (g_thread_self() == scan->main) {
+		scan->on_main++;
+		g_mutex_unlock(&scan->lock);
+		return;
+	}
+
+	while (!scan->released)
+		if (!g_cond_wait_until(&scan->cond, &scan->lock, deadline)) {
+			scan->starved = TRUE;
+			break;
+		}
+
+	g_mutex_unlock(&scan->lock);
+}
+
+static void
+slow_scan_install(
+	SlowScan *scan
+){
+	memset(scan, 0, sizeof(*scan));
+	g_mutex_init(&scan->lock);
+	g_cond_init(&scan->cond);
+	scan->main = g_thread_self();
+	clawt_usage_set_scan_hook(slow_scan_hook, scan);
+}
+
+static void
+slow_scan_release(
+	SlowScan *scan
+){
+	g_mutex_lock(&scan->lock);
+	scan->released = TRUE;
+	g_cond_broadcast(&scan->cond);
+	g_mutex_unlock(&scan->lock);
+}
+
+static void
+slow_scan_remove(
+	SlowScan *scan
+){
+	clawt_usage_set_scan_hook(NULL, NULL);
+	g_mutex_clear(&scan->lock);
+	g_cond_clear(&scan->cond);
+}
+
+static guint
+slow_scan_calls(
+	SlowScan *scan
+){
+	guint calls;
+
+	g_mutex_lock(&scan->lock);
+	calls = scan->calls;
+	g_mutex_unlock(&scan->lock);
+
+	return calls;
+}
+
+/*
+ * While a held listing is out on a worker: a 10 ms timeout on the
+ * daemon's context goes on firing, which is what a free main loop is.
+ * Then the listing is let go.  A read on the main thread never reaches
+ * here held -- it was counted and let through -- so this passes for it
+ * and the on_main count is what fails it.
+ */
+static void
+tick_while_held(
+	DaemonFixture *fixture,
+	SlowScan      *scan
+){
+	GSource *timer = g_timeout_source_new(10);
+	guint ticks = 0;
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	g_source_set_callback(timer, count_tick, &ticks, NULL);
+	g_source_attach(timer, fixture->context);
+
+	while (slow_scan_calls(scan) == 0 && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, FALSE);
+
+	while (ticks < 5 && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_source_destroy(timer);
+	g_source_unref(timer);
+	g_assert_cmpuint(ticks, >=, 5);
+
+	slow_scan_release(scan);
+}
+
+/*
+ * One turn of @cost_micros tagged with @task_id, in the agent's
+ * database under @sessions ("sessions", or a "sessions.reset-<time>"
+ * archive), with the ledger tag beside it.  One row per database, so
+ * its id is 1.
+ */
+static void
+tag_turn(
+	ClawtDaemon *daemon,
+	const gchar *agent_id,
+	const gchar *sessions,
+	gint64       cost_micros,
+	const gchar *task_id
+){
+	g_autofree gchar *state_dir = clawt_config_agent_state_dir(
+		clawt_daemon_get_config(daemon), agent_id);
+	g_autofree gchar *dir = g_build_filename(state_dir, sessions, NULL);
+	g_autofree gchar *db_path = g_build_filename(dir, "libreclaw.db", NULL);
+	g_autofree gchar *ledger = clawt_usage_ledger_path_beside(db_path);
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(ClawtUsageOrigin) origin = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "s", "clawtilla", "r",
+		"test", "test", 1, 1, cost_micros, now, &error));
+	lc_database_close(db);
+
+	origin = clawt_usage_origin_new(CLAWT_USAGE_ORIGIN_TASK, task_id);
+	g_free(origin->task_id);
+	origin->task_id = g_strdup(task_id);
+	g_assert_true(clawt_usage_ledger_record(ledger, 1, now, "r", origin,
+	                                        &error));
+	g_assert_no_error(error);
+}
+
+/*
+ * A restart seeds each restored task's budget with what it had spent,
+ * reset archives included -- read on a worker, while the daemon's loop
+ * runs.  Until the figure lands an agent's messages on the task wait
+ * ("try again") rather than being checked against nothing, and the
+ * operator's are checked as things stand; once it has, the task is over
+ * its $1 budget on $0.30 live and $0.80 from before a reset.
+ */
+static void
+test_a_restart_seeds_spend_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(GError) error = NULL;
+	SlowScan scan;
+	ClawtTask *task;
+	gint64 deadline;
+
+	daemon_setup(&fixture);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "spend a dollar", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_note_progress(fixture.daemon->tasks, id,
+	                                               "still on it"));
+	tag_turn(fixture.daemon, "watcher", "sessions", 300000, id);
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 800000, id);
+	daemon_stop(&fixture);
+
+	slow_scan_install(&scan);
+	daemon_start(&fixture);
+	clawt_loop_guard_set_task_budget(fixture.daemon->guard, 1.0);
+
+	/* Out on a worker: the task's figure is not in yet, so it waits. */
+	g_assert_true(fixture.daemon->spend_seed_pending);
+	message = clawt_message_new("dm:user:watcher", "watcher", "more");
+	clawt_message_set_task_id(message, id);
+	g_assert_false(clawt_loop_guard_check(fixture.daemon->guard, message,
+	                                      &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+	g_assert_nonnull(strstr(error->message, "still being read back"));
+	g_clear_error(&error);
+
+	/* The operator's is checked as things stand, not refused. */
+	{
+		g_autoptr(ClawtMessage) operator = clawt_message_new(
+			"dm:user:watcher", "user", "how is it going?");
+
+		clawt_message_set_task_id(operator, id);
+		g_assert_true(clawt_loop_guard_check(fixture.daemon->guard, operator,
+		                                     &error));
+		g_assert_no_error(error);
+	}
+
+	tick_while_held(&fixture, &scan);
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (fixture.daemon->spend_seed_pending &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_false(fixture.daemon->spend_seed_pending);
+
+	g_assert_cmpfloat_with_epsilon(clawt_loop_guard_get_task_spend(
+		fixture.daemon->guard, id), 1.10, 1e-9);
+	g_assert_false(clawt_loop_guard_check(fixture.daemon->guard, message,
+	                                      &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+	g_assert_nonnull(strstr(error->message, "which is its budget"));
+
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+typedef struct {
+	gboolean answered;
+	gint64   micros;
+} CostAnswer;
+
+static void
+on_cost_answer(
+	gint64   micros,
+	gpointer data
+){
+	CostAnswer *answer = data;
+
+	answer->answered = TRUE;
+	answer->micros = micros;
+}
+
+/*
+ * The venture mirror's run cost: every agent's turns on the task, the
+ * reset archives' too, read on a worker and answered on the daemon's
+ * context -- never inline, so the mirror's step machine on the main
+ * loop does not wait on the disk.
+ */
+static void
+test_the_mirror_cost_is_read_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	CostAnswer answer = { FALSE, 0 };
+	SlowScan scan;
+	gint64 deadline;
+
+	daemon_setup(&fixture);
+	tag_turn(fixture.daemon, "watcher", "sessions", 250000, "task-run");
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 4000000,
+	         "task-run");
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-2000", 9000000,
+	         "task-other");
+
+	slow_scan_install(&scan);
+	clawt_daemon_venture_mirror_cost(fixture.daemon, "task-run",
+	                                 on_cost_answer, &answer);
+	g_assert_false(answer.answered);
+
+	tick_while_held(&fixture, &scan);
+	g_assert_false(answer.answered);
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!answer.answered && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_assert_true(answer.answered);
+	g_assert_cmpint(answer.micros, ==, 4250000);
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A project's month, refreshed once the cached figure is a minute old:
+ * the agents' databases are found (archives and all) on the worker that
+ * reads them, not on the main thread that asked.
+ */
+static void
+test_a_project_refresh_lists_archives_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	SlowScan scan;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 deadline;
+
+	daemon_setup(&fixture);
+	{
+		g_autoptr(JsonNode) made = ask(&fixture, "project.create",
+			clawt_ipc_payload_new("project", "site", "monthly_budget_usd",
+			                      "10", NULL));
+		g_autoptr(JsonNode) task = ask(&fixture, "task.create",
+			clawt_ipc_payload_new("prompt", "Fix the header", "agent",
+			                      "watcher", "project", "site", NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(made));
+		g_assert_false(clawt_ipc_frame_is_error(task));
+		id = g_strdup(json_object_get_string_member(
+			json_object_get_object_member(clawt_ipc_frame_get_payload(task),
+			                              "task"), "id"));
+	}
+	tag_turn(fixture.daemon, "watcher", "sessions", 500000, id);
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 2000000, id);
+
+	/* A stale figure: the next question refreshes it on a worker. */
+	clawt_daemon_project_remember_spend(fixture.daemon, "site", 0, now - 61);
+	slow_scan_install(&scan);
+	g_assert_cmpint(clawt_daemon_project_spend(fixture.daemon, "site", now),
+	                ==, 0);
+
+	tick_while_held(&fixture, &scan);
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (g_hash_table_size(fixture.daemon->project_spend_reading) > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_assert_cmpint(clawt_daemon_project_spend(fixture.daemon, "site", now),
+	                ==, 2500000);
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -3996,6 +4344,12 @@ main(
 	                test_without_a_store_nothing_is_forgotten);
 
 	g_test_add_func("/task-store/spend", test_task_spend_is_read_back);
+	g_test_add_func("/task-store/spend-off-loop/restart-seed",
+	                test_a_restart_seeds_spend_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/mirror-cost",
+	                test_the_mirror_cost_is_read_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/project-refresh",
+	                test_a_project_refresh_lists_archives_off_the_main_loop);
 
 	g_test_add_func("/task-store/daemon/restart",
 	                test_a_restart_keeps_carried_tasks_and_fails_the_rest);
