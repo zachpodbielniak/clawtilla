@@ -13,11 +13,15 @@
  * report, an MCP call and an expiry are exercised exactly as a bot and a
  * clock would, without a socket.
  *
- * The live tests are the exception, and they stay on loopback.  A child
- * process gets a user namespace and a network namespace, builds a
- * tailscale0 with a real tailnet address, and speaks HTTP only to a stub
- * and to the daemon's own listener.  The tailnet check is the same one
- * a fleet uses; the test does not weaken it.
+ * The live tests are the exception, and they stay on loopback.  The
+ * parent process never unshares: it re-execs this binary with -p for
+ * that one path.  The child enters a user namespace and a network
+ * namespace before g_test_init(), builds a tailscale0 with a real
+ * tailnet address, and speaks HTTP only to a stub and to the daemon's
+ * own listener.  The tailnet check is the same one a fleet uses; the
+ * test does not weaken it.  If unshare(CLONE_NEWUSER) fails with
+ * EPERM, EINVAL or ENOSYS, the child exits 77 and the parent skips.
+ * The other tests keep running in the original namespaces.
  */
 
 #include <clawtilla.h>
@@ -35,6 +39,7 @@
 #include <net/if.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <linux/if_link.h>
 #include <linux/netlink.h>
@@ -1859,6 +1864,17 @@ enter_tailnet(GError **error)
     int nl;
     gssize wrote;
 
+    /*
+     * Where unprivileged user namespaces work, this is the forced
+     * failure: the syscall is not attempted, and the error is EPERM,
+     * the same result as kernel.unprivileged_userns_clone=0.
+     */
+    if (getenv("CLAWT_GROK_DENY_USERNS") != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "user namespace: %s", g_strerror(EPERM));
+        return FALSE;
+    }
+
     uid = getuid();
     gid = getgid();
 
@@ -2012,6 +2028,21 @@ spawn_live(const gchar *path)
                                child_marks_itself, NULL, &output, &errors,
                                &status, &error));
     g_assert_no_error(error);
+
+    /*
+     * 77 is the child's "no user namespace" exit.  Skip this test and
+     * leave the rest of the suite in the parent's namespaces.
+     */
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        g_autofree gchar *reason = NULL;
+
+        reason = g_strdup(errors != NULL && errors[0] != '\0'
+                          ? errors
+                          : "user namespace unavailable");
+        g_strchomp(reason);
+        g_test_skip(reason);
+        return;
+    }
 
     if (!g_spawn_check_wait_status(status, &error)) {
         g_printerr("%s%s\n", output != NULL ? output : "",
@@ -2685,19 +2716,33 @@ int
 main(int argc, char **argv)
 {
     /*
-     * unshare(CLONE_NEWUSER) returns EINVAL once this process has more
-     * than one thread.  g_test_init() starts threads, so the live child
-     * enters its tailnet first.  require_tailnet() then sees the address.
-     * snprintf, not g_snprintf, on that path: a GLib call here can start
-     * the thread that makes the second unshare fail.
+     * Only the re-exec'd child, and only the -p path it was given.  The
+     * parent suite does not enter a namespace.  unshare(CLONE_NEWUSER)
+     * returns EINVAL once the process has more than one thread, and
+     * g_test_init() starts threads, so the child enters here.
+     * enter_tailnet() uses snprintf on that path: a GLib call can start
+     * the thread that makes the second unshare fail.  A missing user
+     * namespace (EPERM, EINVAL, ENOSYS) is exit 77, which spawn_live()
+     * turns into g_test_skip.  The suite keeps running.  Anything else
+     * (the namespace was entered, then setup failed) is a real failure.
      */
     if (getenv("CLAWT_GROK_LIVE_CHILD") != NULL) {
         GError *error = NULL;
 
         if (!enter_tailnet(&error)) {
-            g_printerr("enter_tailnet: %s\n",
-                       error != NULL ? error->message : "it failed");
+            const gchar *message;
+            gboolean no_userns;
+
+            message = error != NULL ? error->message : "it failed";
+            no_userns = error != NULL &&
+                g_str_has_prefix(message, "user namespace:");
+            g_printerr("%s\n", message);
+            fflush(stderr);
             g_clear_error(&error);
+
+            if (no_userns)
+                return 77;
+
             return 1;
         }
     }
