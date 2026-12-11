@@ -825,6 +825,91 @@ it, and has to work out from an error that it never had it.
 Leaving ~tools~ unset means every tool the server offers.  An empty list
 is treated the same, rather than as a lockout nobody asked for.
 
+** A worker that may file issues
+
+~tools: [create_issue]~ does not name a repository.  The connector's
+token is the account's token: Forgejo and Gitea cannot scope one to a
+repository, and a GitHub or GitLab token that can is still shared by
+every agent on the grant.  Action rules do not see the call's arguments
+(see [[file:security.org][security.org]], "Action policy").  ~repos:~ is
+the allowlist, checked in the connector relay before that gate.
+
+#+begin_src yaml
+integrations:
+  - name: forge
+    type: connector
+    provider: forgejo
+    scope: selected
+    agents: [scribe]
+    tools: [create_issue, add_issue_comment]
+    repos: [zachpodbielniak/clawtilla, zachpodbielniak/*]
+#+end_src
+
+With ~repos:~ set, ~create_issue~ for ~zachpodbielniak/clawtilla~ is
+allowed and the same call for any other repository is refused.  The
+refusal names the allowlist.  A call that does not name a repository
+this connector knows how to read is refused too.  Unset or empty,
+~repos:~ changes nothing.
+
+The check matches strings already loaded with the grant.  It does not
+call the forge.  A numeric GitLab project id is allowed only when that
+exact id is an entry (~repos: ["42", "group/proj"]~).  ~0123~ is not
+~123~.  An id and a path in the same call have to be the same text;
+nothing here can prove that ~42~ is ~group/proj~.
+
+*** Globs
+
+~*~ matches inside one path segment and does not cross ~/~.  ~group/*~
+is ~group/proj~ and not ~group/sub/proj~.  ~**~ is a whole segment and
+matches one or more segments, so ~group/**~ is both ~group/proj~ and
+~group/sub/proj~, and not ~group~ itself.  A pattern may contain that
+segment once; ~**/**~ matches nothing, so the check cannot search every
+way of splitting a path.  ~**~ does not match a numeric id.  ~?~ is a
+literal character, not a one-character wildcard.  A pattern that does
+not normalise (~owner/../x~, a second encoding, a blank segment) matches
+nothing.
+
+GitHub, Gitea and Forgejo match without regard to case, because those
+forges do.  GitLab matches case-sensitively: folding ~Group/Proj~ onto
+~group/proj~ would be a different project.
+
+Before the comparison, each value is percent-decoded once, trimmed at
+the ends, and rejected if it still contains a percent, a backslash, a
+scheme (~://~), a double slash, ~.~ or ~..~, whitespace in the middle,
+a control byte, or anything outside ASCII letters, digits, ~.~, ~_~ and
+~-~.  ~owner~ and ~repo~ are each one segment.  A second pair
+(~related_owner~ and ~related_repo~, or ~source_project_id~ and
+~target_project_id~) is a second repository and has to be listed too,
+and if one side of the pair is present the other is required.
+
+*** What ~repos:~ means for each tool
+
+The catalogue is the tables in ~src/integration/clawt-connector-repos.c~,
+one per pack.  ~gitlab.yaml~ replaces the built-in GitLab entry, so the
+table is keyed by the provider id and is not stored on the catalogue
+struct.  Forgejo uses the Gitea table: same ~owner~ and ~repo~ arguments.
+
+| Pack | Fields that name the repository | Case | Numeric ids |
+|------+---------------------------------+------+-------------|
+| github | ~owner~ and ~repo~ (both required). ~repository~, ~full_name~ and ~url~, if also sent, must be the same path | insensitive | no |
+| gitea, forgejo | same as github. ~related_owner~ and ~related_repo~ are a second repository | insensitive | no |
+| gitlab | at least one of ~id~, ~project_id~, ~project_path~, ~url~. All of them, plus ~owner~ and ~repo~ if either is sent, must agree | sensitive | yes, exact text only |
+
+| Class | When ~repos:~ is set |
+|-------+----------------------|
+| repo-scoped | allowed when every repository the call names is on the list |
+| repo-less-safe | allowed.  If the call also carries a repository field, that field has to be on the list |
+| global search | refused, even when the query text mentions an allowed repository |
+| not in the table | refused.  A tool a later server adds does not widen the grant |
+
+Repo-less-safe:
+
+- github: ~get_me~, ~list_notifications~, ~github_support_docs_search~, ~list_available_automation_tools~, ~list_available_automation_triggers~, ~run_secret_scanning~
+- gitlab: ~get_mcp_server_version~, ~get_user~, ~list_todos~
+- gitea and forgejo: ~get_gitea_mcp_server_version~, ~get_me~, ~notification_read~
+
+Global search, among the rest: ~search_issues~, ~search_repositories~, ~search_code~, ~create_repository~, ~fork_repository~, gist and notification-by-id tools, org and project tools (github); ~search~, ~search_labels~, ~semantic_search~, ~list_projects~, ~list_groups~, ~get_group~, ~fork_repository~, Duo and saved-view tools (gitlab); ~search_repos~, ~search_issues~, ~search_users~, ~notification_write~, ~get_user_orgs~ (gitea, forgejo).  Every other name in the table is repo-scoped.  ~create_issue~ is scoped on all four.  ~repo_write~ is scoped too: a create that does not name an allowlisted ~owner~ and ~repo~ fails closed, and an update of one that is listed is allowed.
+
 ** Servers with many tools
 
 Every tool a server lists is read by the model on every call: its name,
@@ -1473,6 +1558,7 @@ that matter here:
 | ~integrations.token_file~              | where the credential went; set for you    |
 | ~integrations.credential_name~         | the variable or header it goes in         |
 | ~integrations.tools~                   | narrow the agent to these                 |
+| ~integrations.repos~                   | narrow a forge connector to these repositories |
 | ~integrations.directory~               | ~auto~, ~always~ or ~never~ present it as a directory |
 | ~connectors.directory_min_tools~       | more tools than this is big               |
 | ~connectors.directory_min_chars~       | more characters of tool definitions than this is big |

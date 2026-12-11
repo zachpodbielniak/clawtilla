@@ -380,6 +380,7 @@ see security.md).
 | `integrations.token_file` | string |  |  | connector: where the credential is kept, mode 0600. |
 | `integrations.credential_name` | string |  |  | connector: the environment variable or header the credential goes in. |
 | `integrations.tools` | list of strings |  |  | connector: the only tools the agent may use, if you want fewer. |
+| `integrations.repos` | list of strings |  |  | connector: the only repositories a forge connector may touch, if you want fewer than the token can reach. |
 | `integrations.directory` | enum | `auto` |  | connector: whether its tools are listed one by one or searched. |
 | `integrations.max_result_bytes` | integer | `-1` |  | connector: the most of one tool result the agent is shown, in bytes. |
 | `integrations.show_apps` | boolean | `false` |  | connector: show its apps in chat. |

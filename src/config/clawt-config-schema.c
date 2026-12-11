@@ -2701,6 +2701,26 @@ static const ClawtSchemaEntry schema[] = {
   "around it and has to work out from an error that it never had it.",
   "0.2.0" },
 
+{ "integrations.repos", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "connector: the only repositories a forge connector may touch, if you\n"
+  "want fewer than the token can reach.\n"
+  "\n"
+  "Each entry is `owner/repo` or a glob. `*` matches inside one path\n"
+  "segment and does not cross `/`, so `group/*` is `group/proj` and not\n"
+  "`group/sub/proj`; `**` is one or more segments, so `group/**` is both,\n"
+  "and a pattern may contain that segment only once.\n"
+  "`?` is not a wildcard. GitHub, Gitea and Forgejo match without regard\n"
+  "to case. GitLab matches case-sensitively, because its paths do.\n"
+  "A numeric GitLab project id is allowed only when that exact id is an\n"
+  "entry: the check does not ask the forge what an id points at.\n"
+  "Empty means the same as unset, which is every repository the token can\n"
+  "reach. Set, a call that names no repository this connector knows how\n"
+  "to read is refused, and so is a search or any tool the catalogue does\n"
+  "not list as safe to call with no repository. See docs/connectors.org,\n"
+  "\"A worker that may file issues\".",
+  "0.86.0" },
+
 { "integrations.directory", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "auto", clawt_tool_directory_mode_get_type,
   "connector: whether its tools are listed one by one or searched.\n"

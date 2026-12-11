@@ -492,6 +492,12 @@ static const ClawtIntegrationField fields[] = {
       "list_issues, create_issue",
       CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
 
+    { "connector", "repos", "Repositories",
+      "Which repositories a forge connector may touch. Empty means every "
+      "repository the token can reach. A glob's * does not cross a slash.",
+      "owner/allowed, group/*",
+      CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
+
     /* ── notify ──────────────────────────────────────────────────── */
 
     /*

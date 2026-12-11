@@ -16,6 +16,9 @@
 # Set `command:` or `url:` on your own integration once you have picked
 # one; a personal access token (`clawtilla connector key`) works today
 # without any of that.
+#
+# `repos:` uses the same tool table as forgejo (owner and repo).  The
+# table is in clawt-connector-repos.c, keyed by this id.
 connectors:
   - id: gitea
     name: Gitea

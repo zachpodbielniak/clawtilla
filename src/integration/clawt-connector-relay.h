@@ -136,6 +136,19 @@ typedef struct {
 
     /* the rehearsal this relay serves (VENTURE #148), or %NULL */
     gchar   *rehearsal_id;
+
+    /*
+     * Repository allowlist (VENTURE #222).  %NULL or an empty list means
+     * the grant was not narrowed by repository, and the relay's gate is
+     * the caller's gate exactly.  @provider is the catalogue id the
+     * allowlist is classified against.  The two gate fields remember the
+     * caller's gate while a repos gate is wrapped in front of it; the
+     * plan is not shared across relays.
+     */
+    GStrv              repos;
+    gchar             *provider;
+    ClawtMcpRelayGate  repos_inner;
+    gpointer           repos_inner_data;
 } ClawtConnectorPlan;
 
 /**
@@ -379,5 +392,64 @@ gchar *clawt_connector_relay_failure_reply(const gchar *line,
 ClawtMcpDirectory *clawt_connector_directory_new(ClawtConfig             *config,
                                                  ClawtIntegrationBinding *binding,
                                                  const gchar             *agent_id);
+
+/**
+ * clawt_connector_repos_admit: (skip)
+ * @provider: (nullable): the catalogue id (`github`, `gitlab`, `gitea`,
+ *   `forgejo`)
+ * @repos: (array zero-terminated=1) (nullable): the grant's `repos:`
+ *   allowlist; %NULL or empty means the allowlist is not set
+ * @tool: (nullable): the tool about to be called, after the account
+ *   prefix has been removed
+ * @arguments: (nullable): that call's arguments
+ * @refusal: (out) (transfer full) (nullable): the sentence told to the
+ *   agent when the answer is no; names the allowlist
+ *
+ * Whether this call may run under a repository allowlist.
+ *
+ * Pure in-memory matching against @repos, which the caller already
+ * loaded.  No file, socket, forge or DNS lookup: a numeric project id
+ * matches only an allowlist entry that is that exact id.  Unset, the
+ * answer is yes and @refusal is left alone, so a grant with no `repos:`
+ * behaves as it did before the key existed.
+ *
+ * Returns: %TRUE if the call may go on to the action-rule gate
+ */
+gboolean clawt_connector_repos_admit(const gchar *provider,
+                                     GStrv        repos,
+                                     const gchar *tool,
+                                     JsonObject  *arguments,
+                                     gchar      **refusal);
+
+/**
+ * clawt_connector_repos_catalogue_ok: (skip)
+ *
+ * Whether each forge pack's tool table names every tool once.  The
+ * catalogue test calls this; the relay does not.
+ *
+ * Returns: %TRUE when the tables are well formed
+ */
+gboolean clawt_connector_repos_catalogue_ok(void);
+
+/**
+ * clawt_connector_relay_policy_from_plan: (skip)
+ * @plan: the plan
+ * @gate: (nullable): the action-rule gate, asked only after `repos:`
+ *   has allowed the call
+ * @gate_data: data for @gate
+ * @directory: (nullable): the tool directory
+ * @policy: (out): the policy both transports apply
+ *
+ * The policy clawt_connector_relay_run_full() installs.  Exposed so a
+ * test can drive one call through it without a subprocess.  When @plan
+ * has a repository allowlist, @policy's gate is the allowlist and @gate
+ * is reached only for a call the allowlist allows.  Otherwise @policy's
+ * gate is @gate itself.
+ */
+void clawt_connector_relay_policy_from_plan(ClawtConnectorPlan  *plan,
+                                            ClawtMcpRelayGate    gate,
+                                            gpointer             gate_data,
+                                            ClawtMcpDirectory   *directory,
+                                            ClawtMcpRelayPolicy *policy);
 
 G_END_DECLS

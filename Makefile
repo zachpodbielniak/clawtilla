@@ -418,6 +418,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/clawt-sd-notify.c \
 	$(SRCDIR)/integration/clawt-connector.c \
 	$(SRCDIR)/integration/clawt-connector-relay.c \
+	$(SRCDIR)/integration/clawt-connector-repos.c \
 	$(SRCDIR)/integration/clawt-connector-registry.c \
 	$(SRCDIR)/integration/clawt-integration.c \
 	$(SRCDIR)/integration/clawt-integration-field.c \

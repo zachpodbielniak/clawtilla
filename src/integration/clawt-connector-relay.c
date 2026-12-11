@@ -150,6 +150,8 @@ clawt_connector_plan_free(ClawtConnectorPlan *self)
     clawt_mcp_apps_free(self->apps);
     g_free(self->gateway);
     g_free(self->rehearsal_id);
+    g_strfreev(self->repos);
+    g_free(self->provider);
 
     g_free(self);
 }
@@ -279,6 +281,7 @@ clawt_connector_plan_new(const ClawtConnectorInfo *info,
     g_return_val_if_fail(binding != NULL, NULL);
 
     plan->name = g_strdup(clawt_integration_binding_get_name(binding));
+    plan->provider = g_strdup(info->id);
 
     /*
      * A broker's catalogue entry means a gateway answers, not the
@@ -519,6 +522,20 @@ clawt_connector_plan_new(const ClawtConnectorInfo *info,
         }
 
         plan->permitted = g_steal_pointer(&tools);
+    }
+
+    /*
+     * Same shape as tools:, and the same reading of a blank key: unset
+     * and empty both mean "no repository allowlist", which is every
+     * repository the token can already reach.  An explicit list is the
+     * only thing that narrows (VENTURE #222).
+     */
+    {
+        g_auto(GStrv) repos =
+            clawt_integration_binding_get_string_list(binding, "repos");
+
+        if (repos != NULL && repos[0] != NULL)
+            plan->repos = g_steal_pointer(&repos);
     }
 
     return g_steal_pointer(&plan);
@@ -1208,16 +1225,47 @@ clawt_connector_relay_run_gated(ClawtConnectorPlan *plan,
 }
 
 /*
+ * Repository allowlist in front of the action-rule gate (VENTURE #222).
+ *
+ * The action-rule gate fails open when the daemon cannot be asked, and
+ * it is not given the call's arguments.  The allowlist is the opposite:
+ * it is decided here, from the plan, and a call it refuses never reaches
+ * that gate.  Matching is pure memory; clawt_connector_repos_admit()
+ * does not read a file or call a forge.
+ */
+static gboolean
+repos_gate(const gchar  *tool,
+           JsonObject   *arguments,
+           gchar       **refusal,
+           gpointer      user_data)
+{
+    ClawtConnectorPlan *plan = user_data;
+
+    if (!clawt_connector_repos_admit(plan->provider, plan->repos,
+                                     tool, arguments, refusal))
+        return FALSE;
+
+    if (plan->repos_inner == NULL)
+        return TRUE;
+
+    return plan->repos_inner(tool, arguments, refusal,
+                             plan->repos_inner_data);
+}
+
+/*
  * The one policy both transports apply, from the plan.  Its own function
  * so the stream-driven entry point below cannot build a different one.
  */
-static void
-policy_from_plan(ClawtConnectorPlan  *plan,
-                 ClawtMcpRelayGate    gate,
-                 gpointer             gate_data,
-                 ClawtMcpDirectory   *directory,
-                 ClawtMcpRelayPolicy *policy)
+void
+clawt_connector_relay_policy_from_plan(ClawtConnectorPlan  *plan,
+                                       ClawtMcpRelayGate    gate,
+                                       gpointer             gate_data,
+                                       ClawtMcpDirectory   *directory,
+                                       ClawtMcpRelayPolicy *policy)
 {
+    g_return_if_fail(plan != NULL);
+    g_return_if_fail(policy != NULL);
+
     memset(policy, 0, sizeof(*policy));
 
     /*
@@ -1230,8 +1278,25 @@ policy_from_plan(ClawtConnectorPlan  *plan,
     policy->filter = (plan->permitted != NULL);
     policy->hint = (plan->gateway != NULL) ? BROKER_REFUSAL_HINT
                                            : CONNECTOR_REFUSAL_HINT;
-    policy->gate = gate;
-    policy->gate_data = gate_data;
+
+    /*
+     * No repos: the caller's gate, unchanged, including a NULL gate.
+     * With repos, the allowlist is asked first and the caller's gate
+     * only sees a call the allowlist already allowed.  The plan outlives
+     * the relay run; it is not used by two relays at once.
+     */
+    if (plan->repos != NULL && plan->repos[0] != NULL) {
+        plan->repos_inner = gate;
+        plan->repos_inner_data = gate_data;
+        policy->gate = repos_gate;
+        policy->gate_data = plan;
+    } else {
+        plan->repos_inner = NULL;
+        plan->repos_inner_data = NULL;
+        policy->gate = gate;
+        policy->gate_data = gate_data;
+    }
+
     policy->directory = directory;
 
     /*
@@ -1262,7 +1327,8 @@ clawt_connector_relay_run_full(ClawtConnectorPlan *plan,
 
     g_return_val_if_fail(plan != NULL, EXIT_FAILURE);
 
-    policy_from_plan(plan, gate, gate_data, directory, &policy);
+    clawt_connector_relay_policy_from_plan(plan, gate, gate_data,
+                                           directory, &policy);
 
     if (plan->url != NULL)
         return run_http(plan, &policy);
@@ -1286,7 +1352,8 @@ clawt_connector_relay_run_http_on(ClawtConnectorPlan *plan,
     g_return_val_if_fail(G_IS_INPUT_STREAM(in), EXIT_FAILURE);
     g_return_val_if_fail(G_IS_OUTPUT_STREAM(out), EXIT_FAILURE);
 
-    policy_from_plan(plan, gate, gate_data, directory, &policy);
+    clawt_connector_relay_policy_from_plan(plan, gate, gate_data,
+                                           directory, &policy);
 
     return run_http_on(plan, &policy, session, FALSE, in, out);
 }

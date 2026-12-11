@@ -2471,6 +2471,24 @@ integrations:
     # around it and has to work out from an error that it never had it.
     tools: []
 
+    # connector: the only repositories a forge connector may touch, if you
+    # want fewer than the token can reach.
+    #
+    # Each entry is `owner/repo` or a glob. `*` matches inside one path
+    # segment and does not cross `/`, so `group/*` is `group/proj` and not
+    # `group/sub/proj`; `**` is one or more segments, so `group/**` is both,
+    # and a pattern may contain that segment only once.
+    # `?` is not a wildcard. GitHub, Gitea and Forgejo match without regard
+    # to case. GitLab matches case-sensitively, because its paths do.
+    # A numeric GitLab project id is allowed only when that exact id is an
+    # entry: the check does not ask the forge what an id points at.
+    # Empty means the same as unset, which is every repository the token can
+    # reach. Set, a call that names no repository this connector knows how
+    # to read is refused, and so is a search or any tool the catalogue does
+    # not list as safe to call with no repository. See docs/connectors.org,
+    # "A worker that may file issues".
+    repos: []
+
     # connector: whether its tools are listed one by one or searched.
     #
     # A server with hundreds of tools puts every description into every

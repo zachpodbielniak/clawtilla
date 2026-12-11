@@ -1513,6 +1513,8 @@ agents:
 
 Each rule is ~MATCH=MODE~. ~MATCH~ is an action class or a tool-name glob (~clawtilla_create_*~, ~Bash~, ~mcp__github__*~). The first rule that matches decides; a call no rule matches runs -- except a paid media generation (~clawtilla_meshy_generate~, ~clawtilla_pixellab_generate~, since 0.75.0), which is asked when no rule matches, because spending money until somebody writes a rule is the wrong default (see [[file:media-generation.org][media-generation.org]]). An agent's own ~policy.rules~ replaces the fleet's ~defaults.policy.rules~ rather than adding to it, so one list, read top to bottom, is the whole answer.
 
+~repos:~ on a connector grant is not an action rule.  A rule matches a tool name or an action class and never the call's arguments, and the daemon's ~policy.check~ is not given those arguments.  ~repos:~ is a per-call allowlist of repositories, enforced in the connector relay before the action-rule gate, from the config already loaded.  It fails closed: a repository that is not on the list, or that the relay cannot read out of the arguments, is refused, and the refusal names the allowlist.  The check does not call the forge, so a numeric project id is allowed only when the list contains that exact id.  Unset, it changes nothing.  See [[file:connectors.org][connectors.org]], "A worker that may file issues".
+
 | Class           | Covers |
 |-----------------+--------|
 | ~read~          | looks and changes nothing: ~Read~, ~Grep~, ~WebFetch~, the listing and search tools, ~clawtilla_web_*~ |

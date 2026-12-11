@@ -19,6 +19,10 @@
 # A person who would rather run a stdio MCP server of their own for
 # GitLab can still set `command:` on their own integration -- that wins
 # over both this file and the built-in table, exactly as it always has.
+#
+# `repos:` classification for this id lives in clawt-connector-repos.c,
+# not on this entry.  An overlay replaces a built-in wholesale, so a
+# pointer hung only on the compiled gitlab row would be dropped here.
 connectors:
   - id: gitlab
     name: GitLab
