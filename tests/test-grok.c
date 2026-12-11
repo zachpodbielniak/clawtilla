@@ -616,8 +616,12 @@ on_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
     fixture->refusal = g_strdup(refusal);
 }
 
+/*
+ * Named send_dispatch so it does not collide with POSIX send() from
+ * sys/socket.h, which this file sees through GIO.
+ */
 static void
-send(Fixture *fixture, const gchar *agent, const gchar *bot)
+send_dispatch(Fixture *fixture, const gchar *agent, const gchar *bot)
 {
     fixture->answered = FALSE;
     g_clear_pointer(&fixture->refusal, g_free);
@@ -642,17 +646,17 @@ test_dispatch_is_scoped_and_refuses_without_a_listener(void)
 
     fixture_setup(&fixture);
 
-    send(&fixture, "ibex", "chief");
+    send_dispatch(&fixture, "ibex", "chief");
     g_assert_nonnull(strstr(fixture.refusal, "no Grok bot called"));
     g_assert_nonnull(strstr(fixture.refusal, "ops"));
     g_assert_null(strstr(fixture.refusal, "research"));
 
-    send(&fixture, "oryx", "ops");
+    send_dispatch(&fixture, "oryx", "ops");
     g_assert_nonnull(strstr(fixture.refusal, "chief"));
     g_assert_nonnull(strstr(fixture.refusal, "research"));
 
     /* Reachable, and refused for the listener -- before anything is sent. */
-    send(&fixture, "oryx", "Chief");
+    send_dispatch(&fixture, "oryx", "Chief");
     g_assert_nonnull(strstr(fixture.refusal, "daemon.webhook_enabled"));
 
     {
@@ -1996,7 +2000,7 @@ spawn_live(const gchar *path)
                                &status, &error));
     g_assert_no_error(error);
 
-    if (!g_spawn_check_exit_status(status, &error)) {
+    if (!g_spawn_check_wait_status(status, &error)) {
         g_printerr("%s%s\n", output != NULL ? output : "",
                    errors != NULL ? errors : "");
         g_assert_no_error(error);
@@ -2192,7 +2196,7 @@ stub_has_body(gpointer data)
 /*
  * Holds grok-jobs.db exclusively.  A worker blocked on the store leaves
  * the loop free, so the tick source keeps firing.  A store write that
- * still ran on the caller would sit inside send() until this released,
+ * still ran on the caller would sit inside send_dispatch() until this released,
  * and the ticks would not have moved yet.
  *
  * The helper thread is the backstop for that older shape: the caller
