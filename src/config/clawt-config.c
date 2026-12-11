@@ -483,6 +483,28 @@ agent_validate(ClawtAgentConfig *self)
     }
 
     /*
+     * prompt.tools_listing is read when TOOLS.org is regenerated. A
+     * word this build does not know must not come out as full: that
+     * is the larger listing, and the operator wrote the other one.
+     */
+    {
+        const gchar *listing =
+            clawt_agent_config_get_string(self, "prompt.tools_listing");
+
+        if (listing != NULL &&
+            !clawt_enum_from_nick(CLAWT_TYPE_TOOLS_LISTING, listing,
+                                  &value)) {
+            g_autofree gchar *known =
+                clawt_enum_nick_list(CLAWT_TYPE_TOOLS_LISTING);
+
+            agent_mark_shadow(self,
+                              "unknown prompt.tools_listing '%s'; this "
+                              "build knows %s", listing, known);
+            return;
+        }
+    }
+
+    /*
      * The container's SELinux level.  A value that is not auto, random or
      * an MCS level is a shadow with the reason, never a container made at
      * podman's random pair instead: the operator chose a level so that a
@@ -4566,7 +4588,8 @@ warn_block_keys(ClawtConfig *self,
         }
 
         if (agent_enum && (g_strcmp0(path, "computer.type") == 0 ||
-                           g_strcmp0(path, "computer.host.confine") == 0))
+                           g_strcmp0(path, "computer.host.confine") == 0 ||
+                           g_strcmp0(path, "prompt.tools_listing") == 0))
             continue;
 
         if (agent_enum) {

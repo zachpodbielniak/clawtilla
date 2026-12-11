@@ -1848,6 +1848,23 @@ An agent *with* a computer is unaffected and still gets the full
 section: the shell-quoting rule, the host-versus-guest paths, and the
 shares.
 
+*** How the tool table is written
+
+=prompt.tools_listing= chooses the shape of the permitted-tool list
+inside this region. Defaults to =defaults.tools_listing=.
+
+- =full= (the default) is the table: one row per tool, with its
+  description.
+- =names= is the same tools as one comma-separated list of ~tool~
+  names, without descriptions. The heading, the introduction and the
+  closing paragraph stay. An agent with no permitted tools still gets
+  the None paragraph, in either mode.
+
+=tools/list= still carries the descriptions in both modes. The Grok
+bots table and the connector directory paragraphs are not this list
+and are written the same either way. A value this build does not know
+shadows the agent rather than quietly writing the full table.
+
 
 ** Skills
 

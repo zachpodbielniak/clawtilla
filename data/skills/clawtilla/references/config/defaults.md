@@ -30,6 +30,29 @@ Default AI provider, naming an entry in the agent's libreclaw providers.
 
 Default model for new agents.
 
+### `defaults.tools_listing`
+
+- Type: enum
+- Values: full, names
+- Default: `full`
+- Inside an agent: `prompt.tools_listing`
+- Since: 0.86.0
+
+How the generated tool list in TOOLS.org is written.
+
+full is the table: one row per permitted tool, with its
+description. names is those same tools as one comma-separated
+list of ~tool~ names, without descriptions. tools/list still
+carries the descriptions either way.
+
+The heading, the introduction and the closing paragraph stay,
+and an agent with no permitted tools still gets the None
+paragraph. The Grok bots table and the connector directory
+paragraphs are not part of this list and are written the same
+in both modes.
+
+An agent overrides this with prompt.tools_listing.
+
 ### `defaults.computer`
 
 - Type: enum

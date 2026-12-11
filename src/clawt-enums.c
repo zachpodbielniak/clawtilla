@@ -203,6 +203,24 @@ clawt_crosstalk_summary_to_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register ClawtToolsListing as a GLib enum type */
+GType
+clawt_tools_listing_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_TOOLS_LISTING_FULL, "CLAWT_TOOLS_LISTING_FULL", "full" },
+            { CLAWT_TOOLS_LISTING_NAMES, "CLAWT_TOOLS_LISTING_NAMES", "names" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtToolsListing", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register ClawtCrosstalkSummary as a GLib enum type */
 GType
 clawt_crosstalk_summary_get_type(void)

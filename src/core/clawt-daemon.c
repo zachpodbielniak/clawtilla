@@ -10452,7 +10452,15 @@ clawt_daemon_setting_needs_a_new_session(const gchar *key)
          * (clawt_policy_agent_reads_without_daemon) but it is a fleet
          * key and never arrives here.
          */
-        "policy.rules"
+        "policy.rules",
+
+        /*
+         * TOOLS.org is part of the system prompt, which a resumed
+         * session never re-reads. prompt.tools_listing changes that
+         * region, so the running process keeps the listing it started
+         * with until it is started again.
+         */
+        "prompt.tools_listing"
     };
     gsize i;
 

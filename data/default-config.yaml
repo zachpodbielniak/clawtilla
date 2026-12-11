@@ -283,6 +283,22 @@ defaults:
   # Default model for new agents.
   model: "sonnet"
 
+  # How the generated tool list in TOOLS.org is written.
+  #
+  # full is the table: one row per permitted tool, with its
+  # description. names is those same tools as one comma-separated
+  # list of ~tool~ names, without descriptions. tools/list still
+  # carries the descriptions either way.
+  #
+  # The heading, the introduction and the closing paragraph stay,
+  # and an agent with no permitted tools still gets the None
+  # paragraph. The Grok bots table and the connector directory
+  # paragraphs are not part of this list and are written the same
+  # in both modes.
+  #
+  # An agent overrides this with prompt.tools_listing.
+  tools_listing: "full"
+
   # Default computer type for new agents. The permitted values are
   # listed above, from the schema itself rather than written out again
   # here -- the copy that was written out here had already gone stale.

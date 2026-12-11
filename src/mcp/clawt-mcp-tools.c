@@ -5640,36 +5640,72 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
         "this file was written once when the workspace was made: believe\n"
         "this one.\n\n");
 
-    for (i = 0; i < G_N_ELEMENTS(tools); i++) {
-        if (!clawt_mcp_tools_is_permitted(self, agent_id,
-                                          tools[i].name))
-            continue;
+    /*
+     * prompt.tools_listing. full is the table this region has always
+     * written. names is the same tools with the descriptions left out,
+     * because tools/list already carries them and the table is most of
+     * the identity. Anything above this heading -- the Grok bots table
+     * included -- is not this list.
+     */
+    {
+        ClawtAgent *me = (self->agents != NULL)
+                         ? clawt_agent_manager_get(self->agents, agent_id)
+                         : NULL;
+        ClawtAgentConfig *mine = (me != NULL)
+                                 ? clawt_agent_get_config(me) : NULL;
+        ClawtToolsListing listing = CLAWT_TOOLS_LISTING_FULL;
 
-        if (offered == 0)
+        if (mine != NULL)
+            listing = (ClawtToolsListing)clawt_agent_config_get_enum(
+                mine, "prompt.tools_listing");
+
+        for (i = 0; i < G_N_ELEMENTS(tools); i++) {
+            if (!clawt_mcp_tools_is_permitted(self, agent_id,
+                                              tools[i].name))
+                continue;
+
+            if (listing == CLAWT_TOOLS_LISTING_NAMES) {
+                if (offered > 0)
+                    g_string_append(out, ", ");
+
+                g_string_append_printf(out, "~%s~", tools[i].name);
+            } else {
+                if (offered == 0)
+                    g_string_append(out,
+                        "| Tool | What it does |\n"
+                        "|------+--------------|\n");
+
+                g_string_append_printf(out, "| ~%s~ | %s |\n",
+                                       tools[i].name,
+                                       tools[i].description);
+            }
+
+            offered++;
+        }
+
+        if (offered == 0) {
+            /*
+             * Said rather than left blank. An empty list reads as
+             * "clawtilla has not worked this out yet", and an agent
+             * that suspects it has unlisted tools goes looking for
+             * them. The same paragraph in both modes.
+             */
             g_string_append(out,
-                "| Tool | What it does |\n"
-                "|------+--------------|\n");
-
-        g_string_append_printf(out, "| ~%s~ | %s |\n", tools[i].name,
-                               tools[i].description);
-        offered++;
-    }
-
-    if (offered == 0) {
-        /*
-         * Said rather than left blank. An empty list reads as "clawtilla
-         * has not worked this out yet", and an agent that suspects it
-         * has unlisted tools goes looking for them.
-         */
-        g_string_append(out,
-            "None. You have no orchestration tools at all -- you cannot\n"
-            "reach the other agents, and there is nothing here to try.\n");
-    } else {
-        g_string_append(out,
-            "\nThis list is regenerated every time you start, so it is\n"
-            "what you have now. If something you expect is missing it has\n"
-            "not been granted -- say so rather than looking for another\n"
-            "way round, because there is not one.\n");
+                "None. You have no orchestration tools at all -- you cannot\n"
+                "reach the other agents, and there is nothing here to try.\n");
+        } else if (listing == CLAWT_TOOLS_LISTING_NAMES) {
+            g_string_append(out,
+                "\n\nThis list is regenerated every time you start, so it is\n"
+                "what you have now. If something you expect is missing it has\n"
+                "not been granted -- say so rather than looking for another\n"
+                "way round, because there is not one.\n");
+        } else {
+            g_string_append(out,
+                "\nThis list is regenerated every time you start, so it is\n"
+                "what you have now. If something you expect is missing it has\n"
+                "not been granted -- say so rather than looking for another\n"
+                "way round, because there is not one.\n");
+        }
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);

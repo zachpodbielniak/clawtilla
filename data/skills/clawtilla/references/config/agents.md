@@ -242,6 +242,33 @@ without rewriting the rest -- `clawtilla agent edit <id>` opens them.
 Set it to take control of the list: to reorder, to drop one, or to add
 a file of your own. An inline system_prompt replaces the lot.
 
+## `agents.prompt`
+
+What is written into this agent's prompt.
+
+### `agents.prompt.tools_listing`
+
+- Type: enum
+- Values: full, names
+- Default: `full`
+- Since: 0.86.0
+
+How this agent's generated tool list in TOOLS.org is written.
+Defaults to defaults.tools_listing.
+
+full is the table, one row per permitted tool with its
+description. names is those same tools as one comma-separated
+list of ~tool~ names and none of the descriptions. The heading,
+the introduction and the closing paragraph stay. An agent with
+no permitted tools still gets the None paragraph in both modes.
+
+tools/list still carries the descriptions. The Grok bots table
+and the connector directory paragraphs are written the same in
+both modes.
+
+A value this build does not know shadows the agent rather than
+quietly using full.
+
 ### `agents.prompt_suffix`
 
 - Type: string

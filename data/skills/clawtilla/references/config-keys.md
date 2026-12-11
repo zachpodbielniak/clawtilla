@@ -49,6 +49,7 @@ see security.md).
 | `defaults` | section |  |  | What a new agent gets when its own block does not say. |
 | `defaults.provider` | string | `claude-code` | `model.provider` | Default AI provider, naming an entry in the agent's libreclaw providers. |
 | `defaults.model` | string | `sonnet` | `model.model` | Default model for new agents. |
+| `defaults.tools_listing` | enum | `full` | `prompt.tools_listing` | How the generated tool list in TOOLS.org is written. |
 | `defaults.computer` | enum | `none` | `computer.type` | Default computer type for new agents. |
 | `defaults.container_image` | string | `registry.fedoraproject.org/fedora:45` | `computer.container.image` | Image a container agent gets when it does not name one. |
 | `defaults.container_images` | list of strings |  |  | Extra images to offer in a client's image list. |
@@ -635,6 +636,8 @@ see security.md).
 | `agents.persona` | section |  |  | Who the agent is. |
 | `agents.persona.system_prompt` | string |  |  | System prompt, inline. |
 | `agents.persona.identity_files` | list of strings |  |  | Files in the workspace concatenated into the system prompt, in order. |
+| `agents.prompt` | section |  |  | What is written into this agent's prompt. |
+| `agents.prompt.tools_listing` | enum | `full` |  | How this agent's generated tool list in TOOLS.org is written. Defaults to defaults.tools_listing. |
 | `agents.prompt_suffix` | string |  |  | Text appended to every turn this agent runs. |
 | `agents.memory` | section |  |  | The agent's long-term memory file. |
 | `agents.memory.enabled` | boolean | `true` |  | Whether MEMORY.md is loaded into the prompt. |

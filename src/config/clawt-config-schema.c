@@ -325,6 +325,23 @@ static const ClawtSchemaEntry schema[] = {
   "sonnet", NULL,
   "Default model for new agents.", "0.1.0" },
 
+{ "defaults.tools_listing", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "full", clawt_tools_listing_get_type,
+  "How the generated tool list in TOOLS.org is written.\n"
+  "\n"
+  "full is the table: one row per permitted tool, with its\n"
+  "description. names is those same tools as one comma-separated\n"
+  "list of ~tool~ names, without descriptions. tools/list still\n"
+  "carries the descriptions either way.\n"
+  "\n"
+  "The heading, the introduction and the closing paragraph stay,\n"
+  "and an agent with no permitted tools still gets the None\n"
+  "paragraph. The Grok bots table and the connector directory\n"
+  "paragraphs are not part of this list and are written the same\n"
+  "in both modes.\n"
+  "\n"
+  "An agent overrides this with prompt.tools_listing.", "0.86.0" },
+
 { "defaults.computer", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "none", clawt_computer_type_get_type,
   "Default computer type for new agents. The permitted values are\n"
@@ -4467,6 +4484,27 @@ static const ClawtSchemaEntry schema[] = {
   "Set it to take control of the list: to reorder, to drop one, or to add\n"
   "a file of your own. An inline system_prompt replaces the lot.", "0.1.0" },
 
+{ "agents.prompt", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "What is written into this agent's prompt.", "0.86.0" },
+
+{ "agents.prompt.tools_listing", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "full", clawt_tools_listing_get_type,
+  "How this agent's generated tool list in TOOLS.org is written.\n"
+  "Defaults to defaults.tools_listing.\n"
+  "\n"
+  "full is the table, one row per permitted tool with its\n"
+  "description. names is those same tools as one comma-separated\n"
+  "list of ~tool~ names and none of the descriptions. The heading,\n"
+  "the introduction and the closing paragraph stay. An agent with\n"
+  "no permitted tools still gets the None paragraph in both modes.\n"
+  "\n"
+  "tools/list still carries the descriptions. The Grok bots table\n"
+  "and the connector directory paragraphs are written the same in\n"
+  "both modes.\n"
+  "\n"
+  "A value this build does not know shadows the agent rather than\n"
+  "quietly using full.", "0.86.0" },
+
 { "agents.prompt_suffix", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL,
   "Text appended to every turn this agent runs.\n"
@@ -6646,6 +6684,7 @@ static const ClawtSchemaAgentKey agent_keys[] = {
     { "memories.summarise",         "memories.summarise" },
     { "memories.nudge_turns",       "memories.nudge_turns" },
     { "skills",                     "defaults.skills" },
+    { "prompt.tools_listing",       "defaults.tools_listing" },
 
     /*
      * `agents.*` options whose default comes from the `defaults:`

@@ -610,6 +610,46 @@ test_unknown_computer_type_becomes_shadow(void)
         clawt_config_get_agent(config, "fine")));
 }
 
+/*
+ * prompt.tools_listing is full or names. Anything else is a shadow with
+ * the reason, the same way an unknown computer type is: the listing is
+ * what the agent is told it can call, and a typo must not be read as
+ * full in silence.
+ */
+static void
+test_unknown_tools_listing_becomes_shadow(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    ClawtAgentConfig *agent;
+    const gchar *reason;
+
+    config = clawt_config_load_from_string(
+        "agents:\n"
+        "  - id: fine\n"
+        "    prompt:\n"
+        "      tools_listing: names\n"
+        "  - id: future\n"
+        "    prompt:\n"
+        "      tools_listing: verbose\n", &error);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(config);
+
+    agent = clawt_config_get_agent(config, "future");
+    g_assert_nonnull(agent);
+    g_assert_true(clawt_agent_config_is_shadow(agent));
+
+    reason = clawt_agent_config_get_shadow_reason(agent);
+    g_assert_nonnull(strstr(reason, "verbose"));
+    g_assert_nonnull(strstr(reason, "prompt.tools_listing"));
+    g_assert_nonnull(strstr(reason, "full"));
+    g_assert_nonnull(strstr(reason, "names"));
+
+    g_assert_false(clawt_agent_config_is_shadow(
+        clawt_config_get_agent(config, "fine")));
+}
+
 /* Two chiefs-of-staff would make fleet routing a coin toss. */
 static void
 test_two_chiefs_of_staff_is_a_shadow(void)
@@ -3669,6 +3709,8 @@ main(int argc, char *argv[])
                     test_reserved_sender_names_are_not_agent_ids);
     g_test_add_func("/config/agents/unknown-computer-shadow",
                     test_unknown_computer_type_becomes_shadow);
+    g_test_add_func("/config/agents/unknown-tools-listing-shadow",
+                    test_unknown_tools_listing_becomes_shadow);
     g_test_add_func("/config/agents/two-chiefs",
                     test_two_chiefs_of_staff_is_a_shadow);
     g_test_add_func("/config/agents/host-needs-confirmation",

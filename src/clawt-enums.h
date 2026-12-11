@@ -225,6 +225,24 @@ typedef enum {
 } ClawtCrosstalkSummaryTo;
 
 /**
+ * ClawtToolsListing:
+ * @CLAWT_TOOLS_LISTING_FULL: the permitted-tool table, one row per tool
+ *   with its description; the default
+ * @CLAWT_TOOLS_LISTING_NAMES: the same tools as one comma-separated list
+ *   of names, without descriptions
+ *
+ * How the generated tool list in TOOLS.org is written
+ * (`defaults.tools_listing`, per agent `prompt.tools_listing`, since
+ * 0.86.0).  tools/list still carries the descriptions either way.  The
+ * Grok bots table and the connector directory paragraphs are not part
+ * of this list.
+ */
+typedef enum {
+    CLAWT_TOOLS_LISTING_FULL = 0,
+    CLAWT_TOOLS_LISTING_NAMES
+} ClawtToolsListing;
+
+/**
  * ClawtCrosstalkOutcome:
  * @CLAWT_CROSSTALK_ANSWERED: somebody other than whoever reached out
  *   answered
@@ -1619,6 +1637,7 @@ GType clawt_runtime_network_get_type(void) G_GNUC_CONST;
 GType clawt_steer_policy_get_type(void) G_GNUC_CONST;
 GType clawt_crosstalk_summary_get_type(void) G_GNUC_CONST;
 GType clawt_crosstalk_summary_to_get_type(void) G_GNUC_CONST;
+GType clawt_tools_listing_get_type(void) G_GNUC_CONST;
 GType clawt_crosstalk_outcome_get_type(void) G_GNUC_CONST;
 GType clawt_net_address_class_get_type(void) G_GNUC_CONST;
 GType clawt_team_role_get_type(void) G_GNUC_CONST;
@@ -1685,6 +1704,7 @@ GType clawt_agent_activity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_STEER_POLICY     (clawt_steer_policy_get_type())
 #define CLAWT_TYPE_CROSSTALK_SUMMARY (clawt_crosstalk_summary_get_type())
 #define CLAWT_TYPE_CROSSTALK_SUMMARY_TO (clawt_crosstalk_summary_to_get_type())
+#define CLAWT_TYPE_TOOLS_LISTING (clawt_tools_listing_get_type())
 #define CLAWT_TYPE_CROSSTALK_OUTCOME (clawt_crosstalk_outcome_get_type())
 #define CLAWT_TYPE_TEAM_ROLE        (clawt_team_role_get_type())
 #define CLAWT_TYPE_RESTART_POLICY   (clawt_restart_policy_get_type())
