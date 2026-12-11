@@ -457,6 +457,342 @@ test_the_store_removes_settled_jobs_only(void)
 }
 
 /*
+ * A settled job stays settled.  update() used to write state by id
+ * alone, so a note that lost the race to settle put the job back in
+ * flight and a second settle could win.
+ */
+static void
+test_an_update_does_not_revive_a_settled_job(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-grok-revive-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "grok-jobs.db", NULL);
+    g_autoptr(ClawtGrokStore) store = clawt_grok_store_new(path, NULL);
+    gint64 now = g_get_real_time();
+    g_autoptr(ClawtGrokJob) job = make_job("gj-revive", "chief",
+                                           now + (gint64)3600 * G_USEC_PER_SEC);
+    g_autoptr(ClawtGrokJob) settled = NULL;
+    g_autoptr(ClawtGrokJob) back = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_grok_store_add(store, job, "d1", NULL));
+    settled = clawt_grok_store_settle(store, "gj-revive",
+                                      CLAWT_GROK_JOB_DONE, "pong", now,
+                                      NULL);
+    g_assert_nonnull(settled);
+
+    clawt_grok_job_set_state(settled, CLAWT_GROK_JOB_WORKING);
+    clawt_grok_job_set_note(settled, "late");
+    clawt_grok_job_set_updated_at(settled, now + 1);
+    g_assert_false(clawt_grok_store_update(store, settled, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE);
+
+    back = clawt_grok_store_get(store, "gj-revive");
+    g_assert_nonnull(back);
+    g_assert_cmpint(clawt_grok_job_get_state(back), ==, CLAWT_GROK_JOB_DONE);
+    g_assert_cmpstr(clawt_grok_job_get_result(back), ==, "pong");
+    g_assert_null(clawt_grok_job_get_note(back));
+
+    g_clear_object(&store);
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * Grok's POST answer is one compare-and-set.  `sent` becomes `accepted`.
+ * A job already `working` keeps that state and gains the run id.  A
+ * settled job is not wound back.
+ */
+static void
+test_accept_moves_sent_and_leaves_a_settled_job(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-grok-accept-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "grok-jobs.db", NULL);
+    g_autoptr(ClawtGrokStore) store = clawt_grok_store_new(path, NULL);
+    gint64 now = g_get_real_time();
+    g_autoptr(ClawtGrokJob) sent = make_job("gj-sent", "chief",
+                                            now + (gint64)3600 * G_USEC_PER_SEC);
+    g_autoptr(ClawtGrokJob) working = make_job("gj-work", "chief",
+                                               now + (gint64)3600 * G_USEC_PER_SEC);
+    g_autoptr(ClawtGrokJob) accepted = NULL;
+    g_autoptr(ClawtGrokJob) kept = NULL;
+    g_autoptr(ClawtGrokJob) settled = NULL;
+    g_autoptr(ClawtGrokJob) late = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_grok_store_add(store, sent, "d1", NULL));
+    g_assert_true(clawt_grok_store_add(store, working, "d2", NULL));
+
+    accepted = clawt_grok_store_accept(store, "gj-sent", "run-1", now, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(accepted);
+    g_assert_cmpint(clawt_grok_job_get_state(accepted), ==,
+                    CLAWT_GROK_JOB_ACCEPTED);
+    g_assert_cmpstr(clawt_grok_job_get_run_uuid(accepted), ==, "run-1");
+
+    clawt_grok_job_set_state(working, CLAWT_GROK_JOB_WORKING);
+    clawt_grok_job_set_note(working, "halfway");
+    g_assert_true(clawt_grok_store_update(store, working, &error));
+    g_assert_no_error(error);
+
+    kept = clawt_grok_store_accept(store, "gj-work", "run-2", now + 1, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(kept);
+    g_assert_cmpint(clawt_grok_job_get_state(kept), ==, CLAWT_GROK_JOB_WORKING);
+    g_assert_cmpstr(clawt_grok_job_get_run_uuid(kept), ==, "run-2");
+    g_assert_cmpstr(clawt_grok_job_get_note(kept), ==, "halfway");
+
+    settled = clawt_grok_store_settle(store, "gj-sent", CLAWT_GROK_JOB_DONE,
+                                      "pong", now + 2, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(settled);
+
+    late = clawt_grok_store_accept(store, "gj-sent", "run-late", now + 3,
+                                   &error);
+    g_assert_null(late);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE);
+    g_clear_error(&error);
+    g_clear_pointer(&settled, clawt_grok_job_free);
+    settled = clawt_grok_store_get(store, "gj-sent");
+    g_assert_cmpint(clawt_grok_job_get_state(settled), ==, CLAWT_GROK_JOB_DONE);
+    g_assert_cmpstr(clawt_grok_job_get_run_uuid(settled), ==, "run-1");
+
+    g_clear_object(&store);
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * How hard the overlapping-job hammer hits.  Raised if a run on the
+ * unlocked store does not lose; the hand-back records the rate at this
+ * count.  8 threads, 16 jobs, 4000 rounds each: settle, update and
+ * add_reply on the same ids.
+ */
+#define HAMMER_JOBS    (16)
+#define HAMMER_THREADS (8)
+#define HAMMER_ROUNDS  (4000)
+
+typedef struct {
+    gint64  id;
+    gchar  *body;
+} ReplyClaim;
+
+typedef struct {
+    ClawtGrokStore *store;
+    gint            index;
+    gint           *wins;
+    GArray         *claims;
+    gint            zero_ids;
+} HammerSlot;
+
+static void
+reply_claim_clear(gpointer data)
+{
+    ReplyClaim *claim = data;
+
+    g_free(claim->body);
+}
+
+static guint
+reply_id_hash(gconstpointer key)
+{
+    const gint64 *id = key;
+
+    return (guint)(*id ^ (*id >> 32));
+}
+
+static gboolean
+reply_id_equal(gconstpointer left, gconstpointer right)
+{
+    const gint64 *a = left;
+    const gint64 *b = right;
+
+    return *a == *b;
+}
+
+/* One pool thread.  No lock of its own: the store is the shared state. */
+static gpointer
+hammer_thread(gpointer data)
+{
+    HammerSlot *slot = data;
+    gint i;
+
+    for (i = 0; i < HAMMER_ROUNDS; i++) {
+        gint job_index = (slot->index + i) % HAMMER_JOBS;
+        gchar job_id[32];
+        gint op = (slot->index + i) % 3;
+
+        g_snprintf(job_id, sizeof(job_id), "gj-h-%d", job_index);
+
+        if (op == 0) {
+            g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
+                slot->store, job_id, CLAWT_GROK_JOB_DONE, "done",
+                g_get_real_time(), NULL);
+
+            if (settled != NULL)
+                g_atomic_int_inc(&slot->wins[job_index]);
+        } else if (op == 1) {
+            g_autoptr(ClawtGrokJob) row = clawt_grok_store_get(slot->store,
+                                                              job_id);
+
+            /*
+             * Write the state this thread read.  A read of `sent` that
+             * lands after another thread's settle puts the job back in
+             * flight unless update itself refuses a settled row.
+             */
+            if (row != NULL) {
+                clawt_grok_job_set_note(row, "progress");
+                clawt_grok_job_set_updated_at(row, g_get_real_time());
+                clawt_grok_store_update(slot->store, row, NULL);
+            }
+        } else {
+            ReplyClaim claim;
+
+            claim.body = g_strdup_printf("t%d-r%d", slot->index, i);
+            claim.id = clawt_grok_store_add_reply(slot->store, "chief",
+                                                  "oryx", "room",
+                                                  claim.body, 1, NULL);
+
+            if (claim.id == 0) {
+                slot->zero_ids++;
+                g_free(claim.body);
+            } else {
+                g_array_append_val(slot->claims, claim);
+            }
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * Threads share one store.  Each job settles once, and every reply id
+ * selects the row that thread inserted.  sqlite3_changes() and
+ * sqlite3_last_insert_rowid() are connection state read after the step;
+ * another thread's write in between answers for the wrong statement.
+ */
+static void
+test_the_store_settles_once_from_many_threads(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-grok-hammer-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "grok-jobs.db", NULL);
+    g_autoptr(ClawtGrokStore) store = clawt_grok_store_new(path, NULL);
+    gint64 later = g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC;
+    HammerSlot slots[HAMMER_THREADS];
+    GThread *threads[HAMMER_THREADS];
+    gint wins[HAMMER_JOBS];
+    g_autoptr(GHashTable) claims = NULL;
+    g_autoptr(GHashTable) rows = NULL;
+    g_autoptr(JsonArray) replies = NULL;
+    gint duplicates = 0;
+    gint mismatches = 0;
+    gint claim_count = 0;
+    gint zero_ids = 0;
+    gint i;
+
+    memset(wins, 0, sizeof(wins));
+
+    for (i = 0; i < HAMMER_JOBS; i++) {
+        gchar job_id[32];
+        g_autoptr(ClawtGrokJob) job = NULL;
+
+        g_snprintf(job_id, sizeof(job_id), "gj-h-%d", i);
+        job = make_job(job_id, "chief", later);
+        g_assert_true(clawt_grok_store_add(store, job, "digest", NULL));
+    }
+
+    claims = g_hash_table_new_full(reply_id_hash, reply_id_equal,
+                                   g_free, g_free);
+
+    for (i = 0; i < HAMMER_THREADS; i++) {
+        slots[i].store = store;
+        slots[i].index = i;
+        slots[i].wins = wins;
+        slots[i].zero_ids = 0;
+        slots[i].claims = g_array_new(FALSE, FALSE, sizeof(ReplyClaim));
+        g_array_set_clear_func(slots[i].claims, reply_claim_clear);
+        threads[i] = g_thread_new("grok-hammer", hammer_thread, &slots[i]);
+    }
+
+    for (i = 0; i < HAMMER_THREADS; i++)
+        g_thread_join(threads[i]);
+
+    for (i = 0; i < HAMMER_THREADS; i++) {
+        guint c;
+
+        zero_ids += slots[i].zero_ids;
+
+        for (c = 0; c < slots[i].claims->len; c++) {
+            ReplyClaim *claim = &g_array_index(slots[i].claims, ReplyClaim, c);
+            gint64 *key = g_new(gint64, 1);
+
+            *key = claim->id;
+            claim_count++;
+
+            if (g_hash_table_contains(claims, key)) {
+                duplicates++;
+                g_free(key);
+            } else {
+                g_hash_table_insert(claims, key, g_strdup(claim->body));
+            }
+        }
+
+        g_array_free(slots[i].claims, TRUE);
+    }
+
+    replies = clawt_grok_store_take_replies(store, "chief", NULL, 1000000);
+    rows = g_hash_table_new_full(reply_id_hash, reply_id_equal, g_free, NULL);
+
+    {
+        guint n;
+        guint r;
+
+        n = json_array_get_length(replies);
+
+        for (r = 0; r < n; r++) {
+            JsonObject *reply = json_array_get_object_element(replies, r);
+            gint64 *key = g_new(gint64, 1);
+            const gchar *body = json_object_get_string_member(reply, "body");
+
+            *key = json_object_get_int_member(reply, "id");
+            g_hash_table_insert(rows, key, (gpointer)body);
+        }
+    }
+
+    {
+        GHashTableIter iter;
+        gpointer key_ptr;
+        gpointer body_ptr;
+
+        g_hash_table_iter_init(&iter, claims);
+
+        while (g_hash_table_iter_next(&iter, &key_ptr, &body_ptr)) {
+            const gchar *found = g_hash_table_lookup(rows, key_ptr);
+
+            if (found == NULL || g_strcmp0(found, body_ptr) != 0)
+                mismatches++;
+        }
+    }
+
+    g_assert_cmpint(zero_ids, ==, 0);
+    g_assert_cmpint(duplicates, ==, 0);
+    g_assert_cmpint(mismatches, ==, 0);
+    g_assert_cmpint(json_array_get_length(replies), ==, claim_count);
+
+    for (i = 0; i < HAMMER_JOBS; i++) {
+        gchar job_id[32];
+        g_autoptr(ClawtGrokJob) back = NULL;
+
+        g_snprintf(job_id, sizeof(job_id), "gj-h-%d", i);
+        back = clawt_grok_store_get(store, job_id);
+        g_assert_nonnull(back);
+        g_assert_cmpint(g_atomic_int_get(&wins[i]), ==, 1);
+        g_assert_cmpint(clawt_grok_job_get_state(back), ==,
+                        CLAWT_GROK_JOB_DONE);
+    }
+
+    g_clear_object(&store);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * The verb and the question every client puts on a job: Cancel for an
  * open one (an agent is told), Remove for a settled one (nothing is).
  * Swapped, a person would cancel work believing they only tidied a list.
@@ -2871,6 +3207,12 @@ main(int argc, char **argv)
     g_test_add_func("/grok/store/due", test_only_past_deadlines_are_due);
     g_test_add_func("/grok/store/remove-settled-only",
                     test_the_store_removes_settled_jobs_only);
+    g_test_add_func("/grok/store/update-does-not-revive",
+                    test_an_update_does_not_revive_a_settled_job);
+    g_test_add_func("/grok/store/accept-compare-and-set",
+                    test_accept_moves_sent_and_leaves_a_settled_job);
+    g_test_add_func("/grok/store/hammer",
+                    test_the_store_settles_once_from_many_threads);
     g_test_add_func("/grok/state/remove-words",
                     test_remove_is_worded_by_state);
     g_test_add_func("/grok/daemon/remove-cancels-or-forgets",

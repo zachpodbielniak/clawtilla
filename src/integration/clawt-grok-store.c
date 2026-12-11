@@ -94,6 +94,7 @@ settled_list(void)
 
 struct _ClawtGrokStore {
     GObject  parent_instance;
+    GMutex   lock;      /* held across one public call, not recursive */
     sqlite3 *db;
     gchar   *path;
     gchar   *settled;   /* "4,5,6,7,8": the IN () list */
@@ -113,11 +114,20 @@ clawt_grok_store_dispose(GObject *object)
 {
     ClawtGrokStore *self = CLAWT_GROK_STORE(object);
 
+    /*
+     * Wait out a call that is in a statement.  dispose does not run on
+     * the thread that holds the lock: no public function drops the
+     * store's last reference.
+     */
+    g_mutex_lock(&self->lock);
+
     /* _v2: the plain form refuses with SQLITE_BUSY and leaks the handle. */
     if (self->db != NULL) {
         sqlite3_close_v2(self->db);
         self->db = NULL;
     }
+
+    g_mutex_unlock(&self->lock);
 
     g_clear_pointer(&self->path, g_free);
     g_clear_pointer(&self->settled, g_free);
@@ -126,14 +136,28 @@ clawt_grok_store_dispose(GObject *object)
 }
 
 static void
+clawt_grok_store_finalize(GObject *object)
+{
+    ClawtGrokStore *self = CLAWT_GROK_STORE(object);
+
+    g_mutex_clear(&self->lock);
+
+    G_OBJECT_CLASS(clawt_grok_store_parent_class)->finalize(object);
+}
+
+static void
 clawt_grok_store_class_init(ClawtGrokStoreClass *klass)
 {
-    G_OBJECT_CLASS(klass)->dispose = clawt_grok_store_dispose;
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = clawt_grok_store_dispose;
+    object_class->finalize = clawt_grok_store_finalize;
 }
 
 static void
 clawt_grok_store_init(ClawtGrokStore *self)
 {
+    g_mutex_init(&self->lock);
     self->settled = settled_list();
 }
 
@@ -233,18 +257,21 @@ clawt_grok_store_add(ClawtGrokStore  *self,
                      GError         **error)
 {
     sqlite3_stmt *stmt = NULL;
-    gboolean ok;
+    gboolean ok = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), FALSE);
     g_return_val_if_fail(job != NULL, FALSE);
     g_return_val_if_fail(token_digest != NULL, FALSE);
 
-    if (sqlite3_prepare_v2(self->db,
+    g_mutex_lock(&self->lock);
+
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db,
             "INSERT INTO jobs(" JOB_COLUMNS ", token_digest)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "recording a Grok job");
-        return FALSE;
+        goto out;
     }
 
     bind_text(stmt, 1, clawt_grok_job_get_id(job));
@@ -270,18 +297,20 @@ clawt_grok_store_add(ClawtGrokStore  *self,
 
     sqlite3_finalize(stmt);
 
+out:
+    g_mutex_unlock(&self->lock);
+
     return ok;
 }
 
-ClawtGrokJob *
-clawt_grok_store_get(ClawtGrokStore *self, const gchar *id)
+/* Caller holds self->lock. */
+static ClawtGrokJob *
+get_in(ClawtGrokStore *self, const gchar *id)
 {
     sqlite3_stmt *stmt = NULL;
     ClawtGrokJob *job = NULL;
 
-    g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
-
-    if (id == NULL)
+    if (id == NULL || self->db == NULL)
         return NULL;
 
     if (sqlite3_prepare_v2(self->db,
@@ -299,6 +328,36 @@ clawt_grok_store_get(ClawtGrokStore *self, const gchar *id)
     return job;
 }
 
+/* Caller holds self->lock.  changes() was 0: missing, or settled. */
+static void
+explain_unchanged(ClawtGrokStore *self, const gchar *id, GError **error)
+{
+    g_autoptr(ClawtGrokJob) existing = get_in(self, id);
+
+    if (existing == NULL)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no Grok job %s", id);
+    else
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                    "Grok job %s was already settled as %s", id,
+                    clawt_enum_to_nick(CLAWT_TYPE_GROK_JOB_STATE,
+                        (gint)clawt_grok_job_get_state(existing)));
+}
+
+ClawtGrokJob *
+clawt_grok_store_get(ClawtGrokStore *self, const gchar *id)
+{
+    ClawtGrokJob *job;
+
+    g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
+
+    g_mutex_lock(&self->lock);
+    job = get_in(self, id);
+    g_mutex_unlock(&self->lock);
+
+    return job;
+}
+
 gboolean
 clawt_grok_store_check_token(ClawtGrokStore *self,
                              const gchar    *id,
@@ -312,17 +371,21 @@ clawt_grok_store_check_token(ClawtGrokStore *self,
     if (id == NULL || presented == NULL)
         return FALSE;
 
-    if (sqlite3_prepare_v2(self->db,
+    g_mutex_lock(&self->lock);
+
+    if (self->db != NULL &&
+        sqlite3_prepare_v2(self->db,
             "SELECT token_digest FROM jobs WHERE id = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return FALSE;
+            -1, &stmt, NULL) == SQLITE_OK) {
+        bind_text(stmt, 1, id);
 
-    bind_text(stmt, 1, id);
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            digest = g_strdup(column_text(stmt, 0));
 
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        digest = g_strdup(column_text(stmt, 0));
+        sqlite3_finalize(stmt);
+    }
 
-    sqlite3_finalize(stmt);
+    g_mutex_unlock(&self->lock);
 
     return clawt_grok_token_matches(digest, presented);
 }
@@ -333,17 +396,29 @@ clawt_grok_store_update(ClawtGrokStore  *self,
                         GError         **error)
 {
     sqlite3_stmt *stmt = NULL;
-    gboolean ok;
+    g_autofree gchar *sql = NULL;
+    gboolean ok = FALSE;
+    gint step;
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), FALSE);
     g_return_val_if_fail(job != NULL, FALSE);
 
-    if (sqlite3_prepare_v2(self->db,
-            "UPDATE jobs SET state = ?, run_uuid = ?, result = ?, note = ?,"
-            " updated_at = ? WHERE id = ?",
-            -1, &stmt, NULL) != SQLITE_OK) {
+    g_mutex_lock(&self->lock);
+
+    /*
+     * Settled rows are excluded in the statement, not by the caller
+     * remembering what it read.  A note that lost the race to settle
+     * must not put the job back in flight.
+     */
+    sql = g_strdup_printf("UPDATE jobs SET state = ?, run_uuid = ?,"
+                          " result = ?, note = ?, updated_at = ?"
+                          " WHERE id = ? AND state NOT IN (%s)",
+                          self->settled);
+
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "updating a Grok job");
-        return FALSE;
+        goto out;
     }
 
     sqlite3_bind_int(stmt, 1, (gint)clawt_grok_job_get_state(job));
@@ -353,12 +428,18 @@ clawt_grok_store_update(ClawtGrokStore  *self,
     sqlite3_bind_int64(stmt, 5, clawt_grok_job_get_updated_at(job));
     bind_text(stmt, 6, clawt_grok_job_get_id(job));
 
-    ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(self->db) == 1;
+    step = sqlite3_step(stmt);
+    ok = step == SQLITE_DONE && sqlite3_changes(self->db) == 1;
 
-    if (!ok)
+    if (step != SQLITE_DONE)
         set_sqlite_error(error, self->db, "updating a Grok job");
+    else if (!ok)
+        explain_unchanged(self, clawt_grok_job_get_id(job), error);
 
     sqlite3_finalize(stmt);
+
+out:
+    g_mutex_unlock(&self->lock);
 
     return ok;
 }
@@ -373,24 +454,31 @@ clawt_grok_store_settle(ClawtGrokStore     *self,
 {
     sqlite3_stmt *stmt = NULL;
     g_autofree gchar *sql = NULL;
+    ClawtGrokJob *job = NULL;
+    gint step;
     gboolean changed;
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
     g_return_val_if_fail(clawt_grok_job_state_is_settled(state), NULL);
 
+    g_mutex_lock(&self->lock);
+
     /*
      * The not-already-settled condition is in the UPDATE itself.  A read
      * then a write would let a report and the expiry sweep both see an
      * open job and both deliver -- one "here is the result" and one "it
-     * never answered" for the same job.
+     * never answered" for the same job.  The change count is read before
+     * the lock is dropped: it is connection state, and another thread's
+     * statement would otherwise answer for this one.
      */
     sql = g_strdup_printf("UPDATE jobs SET state = ?, result = ?,"
                           " updated_at = ? WHERE id = ?"
                           " AND state NOT IN (%s)", self->settled);
 
-    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "settling a Grok job");
-        return NULL;
+        goto out;
     }
 
     sqlite3_bind_int(stmt, 1, (gint)state);
@@ -398,26 +486,80 @@ clawt_grok_store_settle(ClawtGrokStore     *self,
     sqlite3_bind_int64(stmt, 3, now);
     bind_text(stmt, 4, id);
 
-    changed = sqlite3_step(stmt) == SQLITE_DONE &&
-              sqlite3_changes(self->db) == 1;
+    step = sqlite3_step(stmt);
+    changed = step == SQLITE_DONE && sqlite3_changes(self->db) == 1;
     sqlite3_finalize(stmt);
 
-    if (!changed) {
-        g_autoptr(ClawtGrokJob) existing = clawt_grok_store_get(self, id);
+    if (step != SQLITE_DONE)
+        set_sqlite_error(error, self->db, "settling a Grok job");
+    else if (!changed)
+        explain_unchanged(self, id, error);
+    else
+        job = get_in(self, id);
 
-        if (existing == NULL)
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-                        "there is no Grok job %s", id);
-        else
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
-                        "Grok job %s was already settled as %s", id,
-                        clawt_enum_to_nick(CLAWT_TYPE_GROK_JOB_STATE,
-                            (gint)clawt_grok_job_get_state(existing)));
+out:
+    g_mutex_unlock(&self->lock);
 
-        return NULL;
+    return job;
+}
+
+ClawtGrokJob *
+clawt_grok_store_accept(ClawtGrokStore *self,
+                        const gchar    *id,
+                        const gchar    *run_uuid,
+                        gint64          now,
+                        GError        **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    g_autofree gchar *sql = NULL;
+    ClawtGrokJob *job = NULL;
+    gint step;
+    gboolean changed;
+
+    g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
+    g_return_val_if_fail(id != NULL, NULL);
+
+    g_mutex_lock(&self->lock);
+
+    /*
+     * Compare-and-set, not a lock the caller holds across get and
+     * update.  A lock around the caller's decision still writes the
+     * state it read, which may have moved.  `sent` becomes `accepted`.
+     * Anything further along (a progress note already recorded) keeps
+     * its state and only gains the run id.  Settled is untouched.
+     */
+    sql = g_strdup_printf("UPDATE jobs SET run_uuid = ?, updated_at = ?,"
+                          " state = CASE WHEN state = ? THEN ? ELSE state END"
+                          " WHERE id = ? AND state NOT IN (%s)",
+                          self->settled);
+
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "recording that Grok accepted");
+        goto out;
     }
 
-    return clawt_grok_store_get(self, id);
+    bind_text(stmt, 1, run_uuid);
+    sqlite3_bind_int64(stmt, 2, now);
+    sqlite3_bind_int(stmt, 3, (gint)CLAWT_GROK_JOB_SENT);
+    sqlite3_bind_int(stmt, 4, (gint)CLAWT_GROK_JOB_ACCEPTED);
+    bind_text(stmt, 5, id);
+
+    step = sqlite3_step(stmt);
+    changed = step == SQLITE_DONE && sqlite3_changes(self->db) == 1;
+    sqlite3_finalize(stmt);
+
+    if (step != SQLITE_DONE)
+        set_sqlite_error(error, self->db, "recording that Grok accepted");
+    else if (!changed)
+        explain_unchanged(self, id, error);
+    else
+        job = get_in(self, id);
+
+out:
+    g_mutex_unlock(&self->lock);
+
+    return job;
 }
 
 static GPtrArray *
@@ -444,7 +586,11 @@ clawt_grok_store_list(ClawtGrokStore *self,
     sqlite3_stmt *stmt = NULL;
     g_autofree gchar *sql = NULL;
 
+    GPtrArray *jobs;
+
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
+
+    g_mutex_lock(&self->lock);
 
     {
         g_autofree gchar *open_clause = open_only
@@ -458,15 +604,21 @@ clawt_grok_store_list(ClawtGrokStore *self,
             " ORDER BY created_at DESC LIMIT ?3", open_clause);
     }
 
-    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        g_mutex_unlock(&self->lock);
         return g_ptr_array_new_with_free_func(
             (GDestroyNotify)clawt_grok_job_free);
+    }
 
     bind_text(stmt, 1, bot);
     bind_text(stmt, 2, agent_id);
     sqlite3_bind_int(stmt, 3, (gint)MAX(limit, 1));
 
-    return collect(stmt);
+    jobs = collect(stmt);
+    g_mutex_unlock(&self->lock);
+
+    return jobs;
 }
 
 GPtrArray *
@@ -474,20 +626,29 @@ clawt_grok_store_due(ClawtGrokStore *self, gint64 now)
 {
     sqlite3_stmt *stmt = NULL;
     g_autofree gchar *sql = NULL;
+    GPtrArray *jobs;
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
+
+    g_mutex_lock(&self->lock);
 
     sql = g_strdup_printf("SELECT " JOB_COLUMNS " FROM jobs"
                           " WHERE state NOT IN (%s) AND expires_at <= ?"
                           " ORDER BY expires_at", self->settled);
 
-    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        g_mutex_unlock(&self->lock);
         return g_ptr_array_new_with_free_func(
             (GDestroyNotify)clawt_grok_job_free);
+    }
 
     sqlite3_bind_int64(stmt, 1, now);
 
-    return collect(stmt);
+    jobs = collect(stmt);
+    g_mutex_unlock(&self->lock);
+
+    return jobs;
 }
 
 guint
@@ -499,18 +660,22 @@ clawt_grok_store_prune(ClawtGrokStore *self, gint64 before)
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), 0);
 
+    g_mutex_lock(&self->lock);
+
     sql = g_strdup_printf("DELETE FROM jobs WHERE state IN (%s)"
                           " AND updated_at < ?", self->settled);
 
-    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK)
-        return 0;
+    if (self->db != NULL &&
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, before);
 
-    sqlite3_bind_int64(stmt, 1, before);
+        if (sqlite3_step(stmt) == SQLITE_DONE)
+            removed = (guint)sqlite3_changes(self->db);
 
-    if (sqlite3_step(stmt) == SQLITE_DONE)
-        removed = (guint)sqlite3_changes(self->db);
+        sqlite3_finalize(stmt);
+    }
 
-    sqlite3_finalize(stmt);
+    g_mutex_unlock(&self->lock);
 
     return removed;
 }
@@ -520,7 +685,7 @@ clawt_grok_store_remove(ClawtGrokStore *self, const gchar *id)
 {
     sqlite3_stmt *stmt = NULL;
     g_autofree gchar *sql = NULL;
-    gboolean removed;
+    gboolean removed = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), FALSE);
     g_return_val_if_fail(id != NULL, FALSE);
@@ -530,17 +695,23 @@ clawt_grok_store_remove(ClawtGrokStore *self, const gchar *id)
      * UPDATE: a job that is still owed an answer has an agent waiting on
      * it, and dropping its row would leave that agent waiting forever.
      */
+    g_mutex_lock(&self->lock);
+
     sql = g_strdup_printf("DELETE FROM jobs WHERE id = ? AND state IN (%s)",
                           self->settled);
 
-    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        g_mutex_unlock(&self->lock);
         return FALSE;
+    }
 
     bind_text(stmt, 1, id);
 
     removed = sqlite3_step(stmt) == SQLITE_DONE &&
               sqlite3_changes(self->db) == 1;
     sqlite3_finalize(stmt);
+    g_mutex_unlock(&self->lock);
 
     return removed;
 }
@@ -561,12 +732,15 @@ clawt_grok_store_add_reply(ClawtGrokStore  *self,
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), 0);
 
-    if (sqlite3_prepare_v2(self->db,
+    g_mutex_lock(&self->lock);
+
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db,
             "INSERT INTO replies(bot, agent_id, room_id, body, depth,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "recording a reply to a bot");
-        return 0;
+        goto out;
     }
 
     bind_text(stmt, 1, bot);
@@ -583,15 +757,20 @@ clawt_grok_store_add_reply(ClawtGrokStore  *self,
 
     sqlite3_finalize(stmt);
 
+out:
+    g_mutex_unlock(&self->lock);
+
     return id;
 }
 
-void
-clawt_grok_store_mark_reply_read(ClawtGrokStore *self, gint64 id)
+/* Caller holds self->lock. */
+static void
+mark_reply_read_in(ClawtGrokStore *self, gint64 id)
 {
     sqlite3_stmt *stmt = NULL;
 
-    g_return_if_fail(CLAWT_IS_GROK_STORE(self));
+    if (self->db == NULL)
+        return;
 
     if (sqlite3_prepare_v2(self->db,
             "UPDATE replies SET read = 1 WHERE id = ?",
@@ -601,6 +780,16 @@ clawt_grok_store_mark_reply_read(ClawtGrokStore *self, gint64 id)
     sqlite3_bind_int64(stmt, 1, id);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
+}
+
+void
+clawt_grok_store_mark_reply_read(ClawtGrokStore *self, gint64 id)
+{
+    g_return_if_fail(CLAWT_IS_GROK_STORE(self));
+
+    g_mutex_lock(&self->lock);
+    mark_reply_read_in(self, id);
+    g_mutex_unlock(&self->lock);
 }
 
 JsonArray *
@@ -616,12 +805,17 @@ clawt_grok_store_take_replies(ClawtGrokStore *self,
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), out);
 
-    if (sqlite3_prepare_v2(self->db,
+    g_mutex_lock(&self->lock);
+
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db,
             "SELECT id, agent_id, room_id, body, depth, created_at"
             " FROM replies WHERE bot = ?1 AND read = 0"
             " AND (?2 IS NULL OR agent_id = ?2) ORDER BY id LIMIT ?3",
-            -1, &stmt, NULL) != SQLITE_OK)
+            -1, &stmt, NULL) != SQLITE_OK) {
+        g_mutex_unlock(&self->lock);
         return out;
+    }
 
     bind_text(stmt, 1, bot);
     bind_text(stmt, 2, agent_id);
@@ -646,9 +840,15 @@ clawt_grok_store_take_replies(ClawtGrokStore *self,
 
     sqlite3_finalize(stmt);
 
-    /* Taken is read: a reply handed over twice would be answered twice. */
+    /*
+     * Taken is read: a reply handed over twice would be answered twice.
+     * The select and the marks are one hold of the lock, so a second
+     * taker waits until these rows are no longer unread.
+     */
     for (i = 0; i < ids->len; i++)
-        clawt_grok_store_mark_reply_read(self, g_array_index(ids, gint64, i));
+        mark_reply_read_in(self, g_array_index(ids, gint64, i));
+
+    g_mutex_unlock(&self->lock);
 
     return out;
 }

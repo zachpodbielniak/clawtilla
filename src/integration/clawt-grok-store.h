@@ -29,6 +29,19 @@ G_BEGIN_DECLS
 
 #define CLAWT_TYPE_GROK_STORE (clawt_grok_store_get_type())
 
+/**
+ * ClawtGrokStore:
+ *
+ * The Grok jobs and the replies waiting for a bot, in one sqlite file.
+ *
+ * Thread-safe per call.  Each public function holds the store's lock
+ * across the statement and the connection state read after it (the
+ * change count, the inserted row id, the error text), so a worker and
+ * the daemon thread may share one store.  A sequence of calls is not
+ * one critical section: settle, update and accept decide a race in the
+ * SQL, by refusing a row that is already settled, rather than by the
+ * caller holding a lock across the calls.
+ */
 G_DECLARE_FINAL_TYPE(ClawtGrokStore, clawt_grok_store, CLAWT, GROK_STORE,
                      GObject)
 
@@ -86,13 +99,40 @@ gboolean clawt_grok_store_check_token(ClawtGrokStore *self,
  * @error: (out) (optional): return location for a #GError
  *
  * Writes state, run id, result, note and updated time.  The identity
- * fields -- bot, agent, room, task, token -- are fixed at add.
+ * fields -- bot, agent, room, task, token -- are fixed at add.  A job
+ * that is already settled is left alone, so a note that lost the race
+ * to a report or the sweep cannot put it back in flight.
  *
- * Returns: %TRUE if the row was changed
+ * Returns: %TRUE if the row was changed.  %FALSE with
+ *   %CLAWT_ERROR_NOT_FOUND when there is no such job, or
+ *   %CLAWT_ERROR_AGENT_STATE when it is already settled.
  */
 gboolean clawt_grok_store_update(ClawtGrokStore  *self,
                                  ClawtGrokJob    *job,
                                  GError         **error);
+
+/**
+ * clawt_grok_store_accept:
+ * @self: a #ClawtGrokStore
+ * @id: the job
+ * @run_uuid: (nullable): the run Grok assigned
+ * @now: microseconds
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Records that Grok accepted the POST.  One statement.  %CLAWT_GROK_JOB_SENT
+ * becomes %CLAWT_GROK_JOB_ACCEPTED.  A job the bot has already moved
+ * keeps that state and still gains the run id.  A settled job is left
+ * alone: a late POST answer must not wind it back.
+ *
+ * Returns: (transfer full) (nullable): the job as it stands after the
+ *   write, or %NULL when it is missing or already settled (@error says
+ *   which)
+ */
+ClawtGrokJob *clawt_grok_store_accept(ClawtGrokStore *self,
+                                      const gchar    *id,
+                                      const gchar    *run_uuid,
+                                      gint64          now,
+                                      GError        **error);
 
 /**
  * clawt_grok_store_settle:

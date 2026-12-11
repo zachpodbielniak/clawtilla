@@ -963,9 +963,27 @@ take_report(ClawtDaemon       *daemon,
         clawt_grok_job_set_note(job, note);
         clawt_grok_job_set_updated_at(job, now);
 
-        if (!clawt_grok_store_update(self->store, job, NULL)) {
-            *out_text = g_strdup("the note could not be recorded");
-            return 500;
+        {
+            g_autoptr(GError) error = NULL;
+
+            /*
+             * update refuses a row that settled after the get above.
+             * That is the same answer as losing settle: nothing more is
+             * accepted.  A sqlite failure is the note that could not be
+             * recorded.
+             */
+            if (!clawt_grok_store_update(self->store, job, &error)) {
+                if (g_error_matches(error, CLAWT_ERROR,
+                                    CLAWT_ERROR_NOT_FOUND) ||
+                    g_error_matches(error, CLAWT_ERROR,
+                                    CLAWT_ERROR_AGENT_STATE)) {
+                    *out_text = g_strdup(error->message);
+                    return 410;
+                }
+
+                *out_text = g_strdup("the note could not be recorded");
+                return 500;
+            }
         }
 
         if (apply != NULL) {
@@ -2314,24 +2332,51 @@ posted_worker(GTask        *task,
     }
 
     if (reading == CLAWT_GROK_JOB_ACCEPTED) {
-        clawt_grok_job_set_run_uuid(result->job, run_uuid);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtGrokJob) noted = NULL;
 
         /*
-         * Only from `sent`: a bot fast enough to report before Grok's own
-         * answer reached us has already moved the job on, and `accepted`
-         * must not wind it back.
+         * One statement, not the state this thread read.  `sent` becomes
+         * `accepted`.  A progress note that landed first keeps `working`.
+         * A job already settled is left to whoever settled it: this POST
+         * must not publish a stale `accepted`.
          */
-        if (clawt_grok_job_get_state(result->job) == CLAWT_GROK_JOB_SENT)
-            clawt_grok_job_set_state(result->job, CLAWT_GROK_JOB_ACCEPTED);
+        noted = clawt_grok_store_accept(self->store, work->job_id, run_uuid,
+                                        now, &error);
 
-        clawt_grok_job_set_updated_at(result->job, now);
-        clawt_grok_store_update(self->store, result->job, NULL);
-        result->accepted = TRUE;
+        if (noted != NULL) {
+            g_clear_pointer(&result->job, clawt_grok_job_free);
+            result->job = g_steal_pointer(&noted);
+            result->accepted = TRUE;
+        } else if (g_error_matches(error, CLAWT_ERROR,
+                                   CLAWT_ERROR_NOT_FOUND)) {
+            result->missing = TRUE;
+            g_clear_pointer(&result->job, clawt_grok_job_free);
+        } else {
+            g_clear_pointer(&result->job, clawt_grok_job_free);
+            result->job = clawt_grok_store_get(self->store, work->job_id);
+            result->accepted = FALSE;
+        }
     } else {
+        g_autoptr(GError) error = NULL;
+
         result->reason = g_steal_pointer(&reason);
         result->settled = clawt_grok_store_settle(
             self->store, work->job_id, CLAWT_GROK_JOB_REFUSED,
-            result->reason, now, NULL);
+            result->reason, now, &error);
+
+        /*
+         * Lost to a report or the sweep.  This POST did not refuse the
+         * job, so the caller is not told the send failed.  The row they
+         * are handed is the one that won.
+         */
+        if (result->settled == NULL &&
+            g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE)) {
+            g_clear_error(&error);
+            g_clear_pointer(&result->reason, g_free);
+            g_clear_pointer(&result->job, clawt_grok_job_free);
+            result->job = clawt_grok_store_get(self->store, work->job_id);
+        }
     }
 
     g_task_return_pointer(task, result, posted_result_free);
@@ -2687,7 +2732,17 @@ prepared_worker(GTask        *task,
     if (self->stopped) {
         g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
             self->store, job_id, CLAWT_GROK_JOB_REFUSED,
-            "the daemon stopped before the job was sent", now, NULL);
+            "the daemon stopped before the job was sent", now, &error);
+
+        /*
+         * Lost to a settle that already landed.  Publish that row, not
+         * the in-memory `sent` job this worker still holds.
+         */
+        if (settled == NULL &&
+            g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE)) {
+            g_clear_error(&error);
+            settled = clawt_grok_store_get(self->store, job_id);
+        }
 
         secret_clear(key);
         ready = g_new0(PreparedResult, 1);
