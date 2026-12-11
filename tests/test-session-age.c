@@ -523,7 +523,7 @@ test_the_kept_start_time(void)
 int
 main(int argc, char **argv)
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/session-age/kept-start-time",
 	                test_the_kept_start_time);
