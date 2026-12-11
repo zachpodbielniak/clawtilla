@@ -32,6 +32,7 @@
 #include <glib/gstdio.h>
 #include <sqlite3.h>
 #include <string.h>
+#include <sys/socket.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -865,9 +866,15 @@ daemon_stop(
 	g_clear_pointer(&fixture->context, g_main_context_unref);
 }
 
+/*
+ * The one-agent fleet, with @extra (top-level YAML, or %NULL) added, and
+ * @more_agents (list entries, or %NULL) after the watcher.
+ */
 static void
-daemon_setup(
-	DaemonFixture *fixture
+daemon_setup_full(
+	DaemonFixture *fixture,
+	const gchar   *extra,
+	const gchar   *more_agents
 ){
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *yaml = NULL;
@@ -878,13 +885,32 @@ daemon_setup(
 		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
 		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
 		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"%s"
 		"agents:\n"
 		"  - id: watcher\n"
 		"    model:\n      provider: claude-code\n"
-		"    runtime:\n      autostart: false\n",
-		fixture->dir, fixture->dir, fixture->dir, fixture->dir);
+		"    runtime:\n      autostart: false\n"
+		"%s",
+		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+		extra != NULL ? extra : "",
+		more_agents != NULL ? more_agents : "");
 	g_assert_true(g_file_set_contents(fixture->config, yaml, -1, &error));
 	daemon_start(fixture);
+}
+
+static void
+daemon_setup_with(
+	DaemonFixture *fixture,
+	const gchar   *extra
+){
+	daemon_setup_full(fixture, extra, NULL);
+}
+
+static void
+daemon_setup(
+	DaemonFixture *fixture
+){
+	daemon_setup_with(fixture, NULL);
 }
 
 static void
@@ -4276,6 +4302,17 @@ test_a_project_refresh_lists_archives_off_the_main_loop(void)
 	tag_turn(fixture.daemon, "watcher", "sessions", 500000, id);
 	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 2000000, id);
 
+	/*
+	 * The delegation above was the new project's first question, and its
+	 * first read is a worker's too (VENTURE #311): let it land before
+	 * the figure is made stale, or it would land on top of it.
+	 */
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (fixture.daemon->project_spend_reading != NULL &&
+	       g_hash_table_size(fixture.daemon->project_spend_reading) > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+
 	/* A stale figure: the next question refreshes it on a worker. */
 	clawt_daemon_project_remember_spend(fixture.daemon, "site", 0, now - 61);
 	slow_scan_install(&scan);
@@ -4294,6 +4331,502 @@ test_a_project_refresh_lists_archives_off_the_main_loop(void)
 	g_assert_cmpuint(scan.on_main, ==, 0);
 	g_assert_false(scan.starved);
 	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+/* ── The daily caps and the usage reports off the main loop (#311) ── */
+
+/* Iterates @fixture's loop without blocking until @done, or ten seconds. */
+static void
+spin_until(
+	DaemonFixture *fixture,
+	gboolean      *done
+){
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	while (!*done && g_get_monotonic_time() < deadline) {
+		if (!g_main_context_iteration(fixture->context, FALSE))
+			g_usleep(1000);
+	}
+}
+
+/*
+ * The daily cap on a routed send.  The agent's spend today -- $0.30
+ * live and $0.40 from before a reset, against a $0.50 fleet cap -- is
+ * read on a worker while the daemon's loop runs: a send before it lands
+ * is admitted (its delivery waits for the figure), and once it has, the
+ * cap refuses.  Before VENTURE #311 every routed send listed and read
+ * the ledgers on the main thread.
+ */
+static void
+test_the_daily_cap_is_read_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	SlowScan scan;
+	gint64 deadline;
+	gint sent;
+
+	daemon_setup_with(&fixture,
+		"orchestration:\n  daily_fleet_budget_micros: 500000\n");
+	tag_turn(fixture.daemon, "watcher", "sessions", 300000, "task-day");
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 400000,
+	         "task-day");
+	daemon_stop(&fixture);
+
+	slow_scan_install(&scan);
+	daemon_start(&fixture);
+
+	/* Out on a worker: admitted, and held from delivery, not refused. */
+	sent = clawt_mailbox_router_send_to(fixture.daemon->router, "user",
+	                                    "watcher", "before the figure",
+	                                    NULL, 0, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(sent, >=, 0);
+
+	tick_while_held(&fixture, &scan);
+
+	/* Landed: $0.70 against $0.50, the reset archive counted. */
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	do {
+		g_clear_error(&error);
+		while (g_main_context_iteration(fixture.context, FALSE))
+			;
+		sent = clawt_mailbox_router_send_to(fixture.daemon->router, "user",
+		                                    "watcher", "after the figure",
+		                                    NULL, 0, &error);
+		if (sent >= 0)
+			g_usleep(1000);
+	} while (sent >= 0 && g_get_monotonic_time() < deadline);
+	g_assert_cmpint(sent, ==, -1);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+typedef struct {
+	gboolean  done;
+	JsonNode *reply;
+	GError   *error;
+} ReportAnswer;
+
+static void
+on_report_answer(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	ReportAnswer *answer = data;
+
+	answer->reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+	                                            &answer->error);
+	answer->done = TRUE;
+}
+
+/* @kind over the daemon's socket, answered while the listing is held. */
+static gint64
+report_off_the_loop(
+	DaemonFixture *fixture,
+	ClawtClient   *client,
+	const gchar   *kind
+){
+	ReportAnswer answer = { FALSE, NULL, NULL };
+	SlowScan scan;
+	gint64 cost;
+
+	slow_scan_install(&scan);
+	clawt_client_request_async(client, kind, NULL, NULL, on_report_answer,
+	                           &answer);
+	tick_while_held(fixture, &scan);
+	spin_until(fixture, &answer.done);
+
+	g_assert_true(answer.done);
+	g_assert_no_error(answer.error);
+	g_assert_nonnull(answer.reply);
+	cost = json_object_get_int_member(json_object_get_object_member(
+		json_node_get_object(answer.reply), "total"), "cost_micros");
+	json_node_unref(answer.reply);
+
+	g_test_message("%s: %u listings, %u on the main thread", kind,
+	               scan.calls, scan.on_main);
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+
+	return cost;
+}
+
+/*
+ * usage.summary (the Fleet page, `clawtilla cost`) and usage.ledger
+ * (`cost --by`), asked over the socket: each reads every agent's
+ * ledgers, archives included, on a worker and answers from the
+ * callback -- the loop goes on running meanwhile.
+ */
+static void
+test_the_usage_reports_are_read_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autofree gchar *socket = NULL;
+
+	daemon_setup(&fixture);
+	tag_turn(fixture.daemon, "watcher", "sessions", 300000, "task-r");
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 400000,
+	         "task-r");
+
+	g_main_context_push_thread_default(fixture.context);
+	socket = g_build_filename(fixture.dir, "d.sock", NULL);
+	client = clawt_client_new(socket);
+	g_assert_true(clawt_client_connect(client, NULL));
+
+	g_assert_cmpint(report_off_the_loop(&fixture, client, "usage.summary"),
+	                ==, 700000);
+	g_assert_cmpint(report_off_the_loop(&fixture, client, "usage.ledger"),
+	                ==, 700000);
+
+	g_clear_object(&client);
+	g_main_context_pop_thread_default(fixture.context);
+	daemon_teardown(&fixture);
+}
+
+typedef struct {
+	gboolean  done;
+	JsonNode *node;
+} LeafAnswer;
+
+static void
+on_leaf_answer(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	LeafAnswer *answer = data;
+	g_autoptr(GError) error = NULL;
+
+	answer->node = clawt_routine_runner_test_finish(
+		CLAWT_ROUTINE_RUNNER(source), result, &error);
+	g_assert_no_error(error);
+	answer->done = TRUE;
+}
+
+/*
+ * The usage condition leaf's day's spend ("measure": "cost"): the
+ * check runs on a worker, which asks the main loop only for where to
+ * read, and reads the ledgers itself.  Before VENTURE #311 the whole
+ * read was handed to the main loop.
+ */
+static void
+test_the_cost_leaf_is_read_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	LeafAnswer answer = { FALSE, NULL };
+	g_autoptr(JsonParser) parser = json_parser_new();
+	JsonObject *leaf;
+	SlowScan scan;
+
+	daemon_setup_with(&fixture,
+		"orchestration:\n  chief_of_staff: watcher\n");
+	tag_turn(fixture.daemon, "watcher", "sessions", 300000, "task-c");
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 400000,
+	         "task-c");
+	g_assert_true(json_parser_load_from_data(parser,
+		"{\"kind\": \"usage\", \"measure\": \"cost\", \"usd_above\": 0.5}",
+		-1, NULL));
+
+	slow_scan_install(&scan);
+	g_main_context_push_thread_default(fixture.context);
+	clawt_routine_runner_test_async(fixture.daemon->routines, NULL,
+	                                json_parser_get_root(parser), "watcher",
+	                                NULL, on_leaf_answer, &answer);
+	tick_while_held(&fixture, &scan);
+	spin_until(&fixture, &answer.done);
+	g_main_context_pop_thread_default(fixture.context);
+
+	g_assert_true(answer.done);
+	g_assert_nonnull(answer.node);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(answer.node), "result"), ==, "true");
+	leaf = json_array_get_object_element(json_object_get_array_member(
+		json_node_get_object(answer.node), "leaves"), 0);
+	g_assert_cmpint(json_object_get_int_member(
+		json_object_get_object_member(leaf, "value"), "micros"), ==, 700000);
+	json_node_unref(answer.node);
+
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A project made after start has never been read.  Its first figure
+ * used to be read inline on the main thread -- the store and every
+ * agent's ledgers -- on the delegation that first asked; it is read on
+ * a worker like a stale one (VENTURE #311).
+ */
+static void
+test_a_new_project_is_read_off_the_main_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	SlowScan scan;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 deadline;
+
+	daemon_setup(&fixture);
+	slow_scan_install(&scan);
+	{
+		g_autoptr(JsonNode) made = ask(&fixture, "project.create",
+			clawt_ipc_payload_new("project", "site", "monthly_budget_usd",
+			                      "10", NULL));
+		g_autoptr(JsonNode) task = ask(&fixture, "task.create",
+			clawt_ipc_payload_new("prompt", "Fix the header", "agent",
+			                      "watcher", "project", "site", NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(made));
+		g_assert_false(clawt_ipc_frame_is_error(task));
+		id = g_strdup(json_object_get_string_member(
+			json_object_get_object_member(clawt_ipc_frame_get_payload(task),
+			                              "task"), "id"));
+	}
+	/* written while the first read is held at its listing */
+	tag_turn(fixture.daemon, "watcher", "sessions", 500000, id);
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 2000000, id);
+	g_assert_cmpint(clawt_daemon_project_spend(fixture.daemon, "site", now),
+	                ==, 0);
+
+	tick_while_held(&fixture, &scan);
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (fixture.daemon->project_spend_reading != NULL &&
+	       g_hash_table_size(fixture.daemon->project_spend_reading) > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_assert_cmpint(clawt_daemon_project_spend(fixture.daemon, "site", now),
+	                ==, 2500000);
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The budget gap after a restart.  A restored task that had already
+ * spent $1.10 of a $1 budget; while its spend is being read back, the
+ * operator writes to it.  A person's message is not refused in that
+ * window (refusing a hand-over would fail real work) -- but it must not
+ * cost the task a turn either: nothing is delivered until the figure
+ * has landed, and then the delivery is checked against it and the
+ * message dead-lettered.  Before VENTURE #311 it was delivered.
+ */
+static void
+test_an_over_budget_restored_task_gets_no_turn(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GSocket) near_end = NULL;
+	g_autoptr(GSocket) far_end = NULL;
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(ClawtLink) link = NULL;
+	g_autoptr(GPtrArray) dead = NULL;
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	ClawtTask *task;
+	SlowScan scan;
+	gchar buffer[64];
+	gssize got;
+	gint64 deadline;
+	int fds[2];
+
+	daemon_setup(&fixture);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "spend a dollar", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_note_progress(fixture.daemon->tasks, id,
+	                                               "still on it"));
+	tag_turn(fixture.daemon, "watcher", "sessions", 300000, id);
+	tag_turn(fixture.daemon, "watcher", "sessions.reset-1000", 800000, id);
+	daemon_stop(&fixture);
+
+	slow_scan_install(&scan);
+	daemon_start(&fixture);
+	clawt_loop_guard_set_task_budget(fixture.daemon->guard, 1.0);
+	g_assert_true(fixture.daemon->spend_seed_pending);
+
+	/* The agent is connected: anything delivered reaches this socket. */
+	agent = clawt_agent_manager_get(fixture.daemon->agents, "watcher");
+	g_assert_nonnull(agent);
+	mailbox = clawt_agent_get_mailbox(agent);
+	g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), ==, 0);
+	near_end = g_socket_new_from_fd(fds[0], &error);
+	g_assert_no_error(error);
+	far_end = g_socket_new_from_fd(fds[1], &error);
+	g_assert_no_error(error);
+	connection = g_socket_connection_factory_create_connection(near_end);
+	link = clawt_link_new(connection);
+	clawt_agent_set_link(agent, link);
+
+	/* The operator, in the window: admitted, as things stand. */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "watcher", "how is it going?", id, 0, &error), >=, 0);
+	g_assert_no_error(error);
+
+	tick_while_held(&fixture, &scan);
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (fixture.daemon->spend_seed_pending &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_false(fixture.daemon->spend_seed_pending);
+
+	/* And any drain after: still nothing on the wire. */
+	clawt_mailbox_router_drain(fixture.daemon->router, "watcher");
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+
+	g_socket_set_blocking(far_end, FALSE);
+	got = g_socket_receive(far_end, buffer, sizeof(buffer), NULL, &error);
+	g_test_message("the agent's end read %" G_GSSIZE_FORMAT " bytes", got);
+	g_assert_cmpint(got, ==, -1);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+	g_clear_error(&error);
+
+	/* Not lost: dead-lettered with the budget's reason. */
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 0);
+	dead = clawt_mailbox_dead_letters(mailbox);
+	g_assert_cmpuint(dead->len, ==, 1);
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_last_error(
+		g_ptr_array_index(dead, 0)), "which is its budget"));
+
+	clawt_agent_set_link(agent, NULL);
+	g_assert_cmpuint(scan.on_main, ==, 0);
+	g_assert_false(scan.starved);
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+/* Whether any message waiting in @agent_id's mailbox says all of @words. */
+static gboolean
+mailbox_says(
+	DaemonFixture      *fixture,
+	const gchar        *agent_id,
+	const gchar *const *words
+){
+	ClawtAgent *agent = clawt_agent_manager_get(fixture->daemon->agents,
+	                                            agent_id);
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(
+		clawt_agent_get_mailbox(agent), NULL);
+	guint i;
+
+	for (i = 0; items != NULL && i < items->len; i++) {
+		const gchar *body = clawt_mailbox_item_get_body(
+			g_ptr_array_index(items, i));
+		guint w;
+
+		for (w = 0; words[w] != NULL; w++)
+			if (body == NULL || strstr(body, words[w]) == NULL)
+				break;
+		if (words[w] == NULL)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * The delivery check on an agent's message.  helper asks the watcher
+ * about lead's task while it is under its $1 budget; the message waits
+ * (the watcher is not connected), and the task then spends $1.50.  When
+ * the watcher connects, the message is not delivered -- and not lost in
+ * silence: it is dead-lettered, and helper (who sent it) and lead (who
+ * delegated the task) each get a notice from the system naming the
+ * budget, as an admission refusal would have told helper (VENTURE #311).
+ * Before, it was delivered and cost a turn.
+ */
+static void
+test_an_undelivered_message_is_said(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GSocket) near_end = NULL;
+	g_autoptr(GSocket) far_end = NULL;
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(ClawtLink) link = NULL;
+	g_autoptr(GPtrArray) dead = NULL;
+	ClawtAgent *agent;
+	ClawtTask *task;
+	gchar buffer[64];
+	gssize got;
+	int fds[2];
+
+	daemon_setup_full(&fixture, NULL,
+		"  - id: helper\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n"
+		"  - id: lead\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n");
+	clawt_loop_guard_set_task_budget(fixture.daemon->guard, 1.0);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "lead", "watcher",
+	                                 "spend a dollar", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_note_progress(fixture.daemon->tasks, id,
+	                                               "on it"));
+
+	/* Under budget: admitted, and queued for a watcher not connected. */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"helper", "watcher", "how far along is it?", id, 0, &error), >=, 0);
+	g_assert_no_error(error);
+
+	clawt_daemon_tree_charge(fixture.daemon, id, 1.5);
+
+	agent = clawt_agent_manager_get(fixture.daemon->agents, "watcher");
+	g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), ==, 0);
+	near_end = g_socket_new_from_fd(fds[0], &error);
+	g_assert_no_error(error);
+	far_end = g_socket_new_from_fd(fds[1], &error);
+	g_assert_no_error(error);
+	connection = g_socket_connection_factory_create_connection(near_end);
+	link = clawt_link_new(connection);
+	clawt_agent_set_link(agent, link);
+
+	clawt_mailbox_router_drain(fixture.daemon->router, "watcher");
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+
+	g_socket_set_blocking(far_end, FALSE);
+	got = g_socket_receive(far_end, buffer, sizeof(buffer), NULL, &error);
+	g_test_message("the watcher's end read %" G_GSSIZE_FORMAT " bytes", got);
+	g_assert_cmpint(got, ==, -1);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+	g_clear_error(&error);
+
+	dead = clawt_mailbox_dead_letters(clawt_agent_get_mailbox(agent));
+	g_assert_cmpuint(dead->len, ==, 1);
+
+	/* Said to the sender, and to the delegator, with the budget in it. */
+	{
+		const gchar *sender_words[] = { "was not delivered", "watcher", id,
+		                                "which is its budget", NULL };
+		const gchar *lead_words[] = { "which you delegated",
+		                              "was not delivered", id,
+		                              "which is its budget", NULL };
+
+		g_assert_true(mailbox_says(&fixture, "helper", sender_words));
+		g_assert_true(mailbox_says(&fixture, "lead", lead_words));
+	}
+
+	/* A running task is the watcher's to settle: not failed by this. */
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		fixture.daemon->tasks, id)), ==, CLAWT_TASK_RUNNING);
+
+	clawt_agent_set_link(agent, NULL);
 	daemon_teardown(&fixture);
 }
 
@@ -4350,6 +4883,18 @@ main(
 	                test_the_mirror_cost_is_read_off_the_main_loop);
 	g_test_add_func("/task-store/spend-off-loop/project-refresh",
 	                test_a_project_refresh_lists_archives_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/daily-cap",
+	                test_the_daily_cap_is_read_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/usage-reports",
+	                test_the_usage_reports_are_read_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/cost-leaf",
+	                test_the_cost_leaf_is_read_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/new-project",
+	                test_a_new_project_is_read_off_the_main_loop);
+	g_test_add_func("/task-store/spend-off-loop/restored-over-budget",
+	                test_an_over_budget_restored_task_gets_no_turn);
+	g_test_add_func("/task-store/delivery-budget/undelivered-is-said",
+	                test_an_undelivered_message_is_said);
 
 	g_test_add_func("/task-store/daemon/restart",
 	                test_a_restart_keeps_carried_tasks_and_fails_the_rest);
