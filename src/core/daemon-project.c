@@ -238,19 +238,23 @@ clawt_daemon_project_prime_spend(
 	spend_read_free(read);
 }
 
-gint64
-clawt_daemon_project_spend(
+gboolean
+clawt_daemon_project_spend_known(
 	ClawtDaemon *self,
 	const gchar *project_id,
-	gint64       now
+	gint64       now,
+	gint64      *out_micros
 ){
 	ProjectSpend *cached;
 	gint64 month;
 
-	g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	if (out_micros != NULL)
+		*out_micros = 0;
 
 	if (project_id == NULL || self->task_store == NULL)
-		return 0;
+		return TRUE;
 
 	month = clawt_project_month_start(now);
 
@@ -258,25 +262,47 @@ clawt_daemon_project_spend(
 		? g_hash_table_lookup(self->project_spend, project_id) : NULL;
 
 	if (cached != NULL && cached->month == month &&
-	    now - cached->read_at < PROJECT_SPEND_TTL_SECONDS)
-		return cached->micros;
+	    now - cached->read_at < PROJECT_SPEND_TTL_SECONDS) {
+		if (out_micros != NULL)
+			*out_micros = cached->micros;
+		return TRUE;
+	}
 
 	/*
 	 * Read on a worker thread (VENTURE #242): the store and every agent's
 	 * ledger are disk, and this is asked on every delegation.  Until it
 	 * lands the last figure stands -- it was already up to a minute old.
-	 * A month just begun starts at nothing.  Only a project never read
-	 * at all (one made before priming, or a test) is read here and now.
+	 * A month just begun starts at nothing.
+	 *
+	 * A project never read at all -- one added after start, by
+	 * project.create or a reload -- has no figure to stand on.  It used
+	 * to be read here and now, on the main loop; it is read on a worker
+	 * like the rest (VENTURE #311), and until that lands its figure is
+	 * not known: %FALSE, and a hard stop asks the caller to try again
+	 * rather than admit work on a zero.
 	 */
-	if (cached != NULL) {
-		refresh_spend(self, project_id, now);
-		return (cached->month == month) ? cached->micros : 0;
-	}
+	refresh_spend(self, project_id, now);
 
-	clawt_daemon_project_prime_spend(self, project_id, now);
-	cached = g_hash_table_lookup(self->project_spend, project_id);
+	if (cached == NULL)
+		return FALSE;
 
-	return (cached != NULL) ? cached->micros : 0;
+	if (out_micros != NULL)
+		*out_micros = (cached->month == month) ? cached->micros : 0;
+	return TRUE;
+}
+
+gint64
+clawt_daemon_project_spend(
+	ClawtDaemon *self,
+	const gchar *project_id,
+	gint64       now
+){
+	gint64 micros = 0;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
+
+	clawt_daemon_project_spend_known(self, project_id, now, &micros);
+	return micros;
 }
 
 /*
@@ -342,7 +368,17 @@ clawt_daemon_project_admit(
 	if (spec == NULL || spec->monthly_budget_usd <= 0)
 		return TRUE;
 
-	micros = clawt_daemon_project_spend(self, project_id, now);
+	if (!clawt_daemon_project_spend_known(self, project_id, now, &micros)) {
+		/* not read yet (a project new since start): no figure, no warning */
+		if (!spec->budget_hard_stop)
+			return TRUE;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+		            "what project %s has spent this month is still being "
+		            "read, so its budget cannot be checked yet. Try again "
+		            "in a moment.", project_id);
+		return FALSE;
+	}
 	budget = (gint64)(spec->monthly_budget_usd * 1000000.0);
 
 	if (micros * 100 >= budget * spec->budget_warn_percent)
@@ -620,7 +656,13 @@ best_of_product_fits(
 		return TRUE;
 
 	now_us = g_get_real_time() / G_USEC_PER_SEC;
-	micros = clawt_daemon_project_spend(self, spec->id, now_us);
+	if (!clawt_daemon_project_spend_known(self, spec->id, now_us, &micros)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+		            "what project %s has spent this month is still being "
+		            "read, so its budget cannot be checked yet. Try again "
+		            "in a moment.", spec->id);
+		return FALSE;
+	}
 	cap = (gint64)(spec->monthly_budget_usd * 1000000.0);
 	product = (gdouble)count * unit;
 	estimate = (gint64)(product * 1000000.0);
@@ -969,8 +1011,21 @@ saved_and_rendered(
 	if (!clawt_config_save(self->config, &error))
 		return clawt_ipc_error_new(request, error->code, error->message);
 
-	if (self->project_spend != NULL)
-		g_hash_table_remove(self->project_spend, project_id);
+	/*
+	 * The figure is read again on the next question -- made stale, not
+	 * forgotten (VENTURE #311): a forgotten one used to be read inline on
+	 * the main loop, and is now unknown until a worker's read lands,
+	 * which a hard stop would refuse.  The month's figure stands
+	 * meanwhile, as a stale one always does; a project just made stands
+	 * on the zero project.create remembered.
+	 */
+	if (self->project_spend != NULL) {
+		ProjectSpend *cached = g_hash_table_lookup(self->project_spend,
+		                                           project_id);
+
+		if (cached != NULL)
+			cached->read_at = G_MININT64 / 2;
+	}
 
 	refusals = clawt_daemon_render_refusals_new();
 	clawt_daemon_render_all_agents_into(self, refusals);

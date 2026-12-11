@@ -410,6 +410,15 @@ query_venture(
 /* ── usage: plan windows, the day's spend, a project's budget ────── */
 
 /*
+ * The members of the hand-off from read_usage() to read_cost(): where to
+ * read the day's spend.  Never a leaf's answer -- read_cost() replaces
+ * the object with {"micros": N}.
+ */
+#define COST_READ_DIRS   "clawtilla.cost.dirs"
+#define COST_READ_SINCE  "clawtilla.cost.since"
+#define COST_READ_CREDIT "clawtilla.cost.credit"
+
+/*
  * On the main loop: every login's windows (and a refresh started behind
  * the answer, throttled per login), the day's spend, or a project's
  * month.  The leaf compares; the permission check was the leaf's, before
@@ -447,8 +456,8 @@ read_usage(
 		g_autoptr(GDateTime) local = g_date_time_new_from_unix_local(now);
 		g_autoptr(GDateTime) midnight = NULL;
 		GPtrArray *agents;
+		JsonArray *dirs;
 		gint64 since;
-		gint64 total = 0;
 		guint i;
 
 		if (local == NULL) {
@@ -470,32 +479,48 @@ read_usage(
 			return NULL;
 		}
 
+		/*
+		 * Where to read, not the read (VENTURE #311): each agent's state
+		 * directory and the credit price, from the config on this
+		 * thread.  The ledgers themselves are read by query_usage() on
+		 * the check's worker -- a directory listing, a stat and a SQLite
+		 * read per database, and the media ledger, which do not belong
+		 * on the main loop.
+		 */
 		agents = clawt_config_get_agents(self->config);
+		dirs = json_array_new();
 
 		for (i = 0; agents != NULL && i < agents->len; i++) {
 			const gchar *id = clawt_agent_config_get_id(
 				g_ptr_array_index(agents, i));
-			gint64 micros = 0;
+			g_autofree gchar *state_dir = NULL;
 
 			if (one != NULL && g_strcmp0(id, one) != 0)
 				continue;
 
-			if (!clawt_mailbox_router_spend_since(self->config, id, since,
-			                                      &micros, error))
+			state_dir = clawt_config_agent_state_dir(self->config, id);
+			if (state_dir == NULL) {
+				json_array_unref(dirs);
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				            "%s has no state directory to read", id);
 				return NULL;
-
-			total = (micros > G_MAXINT64 - total) ? G_MAXINT64
-			                                      : total + micros;
+			}
+			json_array_add_string_element(dirs, state_dir);
 		}
 
 		fact = json_object_new();
-		json_object_set_int_member(fact, "micros", total);
+		json_object_set_array_member(fact, COST_READ_DIRS, dirs);
+		json_object_set_int_member(fact, COST_READ_SINCE, since);
+		json_object_set_int_member(fact, COST_READ_CREDIT,
+			clawt_config_get_int(self->config,
+			                     "orchestration.meshy_credit_micros"));
 		return fact;
 	}
 
 	{
 		const gchar *id = field_text(fields, "project");
 		g_autoptr(ClawtProjectSpec) spec = NULL;
+		gint64 spent = 0;
 
 		spec = (id != NULL) ? clawt_config_get_project(self->config, id)
 		                    : NULL;
@@ -507,14 +532,53 @@ read_usage(
 			return NULL;
 		}
 
+		/* never read yet (new since start): ERROR, not a zero */
+		if (!clawt_daemon_project_spend_known(self, id, now, &spent)) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "project %s's spend is still being read", id);
+			return NULL;
+		}
+
 		fact = json_object_new();
 		json_object_set_int_member(
 			fact, "budget_micros",
 			(gint64)(spec->monthly_budget_usd * 1000000.0));
-		json_object_set_int_member(fact, "spent_micros",
-		                           clawt_daemon_project_spend(self, id, now));
+		json_object_set_int_member(fact, "spent_micros", spent);
 		return fact;
 	}
+}
+
+/*
+ * The day's spend, read here on the check's worker from what
+ * read_usage() gathered on the main loop: the same figure the daily caps
+ * hold an agent to (clawt_mailbox_router_spend_since_dir()).
+ */
+static JsonObject *
+read_cost(
+	JsonObject  *where,
+	GError     **error
+){
+	JsonArray *dirs = json_object_get_array_member(where, COST_READ_DIRS);
+	gint64 since = json_object_get_int_member(where, COST_READ_SINCE);
+	gint64 credit = json_object_get_int_member(where, COST_READ_CREDIT);
+	gint64 total = 0;
+	JsonObject *fact;
+	guint i;
+
+	for (i = 0; dirs != NULL && i < json_array_get_length(dirs); i++) {
+		gint64 micros = 0;
+
+		if (!clawt_mailbox_router_spend_since_dir(
+		        json_array_get_string_element(dirs, i), since, credit,
+		        &micros, error))
+			return NULL;
+
+		total = (micros > G_MAXINT64 - total) ? G_MAXINT64 : total + micros;
+	}
+
+	fact = json_object_new();
+	json_object_set_int_member(fact, "micros", total);
+	return fact;
 }
 
 static JsonObject *
@@ -524,9 +588,19 @@ query_usage(
 	JsonObject             *fields,
 	GError                **error
 ){
-	return on_main(self, clawt_condition_context_get_agent(ctx), fields,
+	JsonObject *fact;
+	JsonObject *cost;
+
+	fact = on_main(self, clawt_condition_context_get_agent(ctx), fields,
 	               clawt_condition_context_get_now(ctx), read_usage,
 	               ctx->cancellable, error);
+
+	if (fact == NULL || !json_object_has_member(fact, COST_READ_DIRS))
+		return fact;
+
+	cost = read_cost(fact, error);
+	json_object_unref(fact);
+	return cost;
 }
 
 /* ── integration and connector: what an agent has ────────────────── */

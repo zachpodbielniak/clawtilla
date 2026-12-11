@@ -2381,9 +2381,20 @@ void clawt_daemon_project_remember_spend(ClawtDaemon *self,
                                          const gchar *project_id,
                                          gint64       micros,
                                          gint64       now);
+/*
+ * @project_id's spend this month, from the cache; a stale figure is read
+ * again on a worker and stands meanwhile.  A project never read (added
+ * since start) is read on a worker too, never inline (VENTURE #311), and
+ * is 0 until it lands -- clawt_daemon_project_spend_known() says which.
+ */
 gint64 clawt_daemon_project_spend(ClawtDaemon *self,
                                   const gchar *project_id,
                                   gint64       now);
+/* The same, %FALSE while a never-read project's first read is out. */
+gboolean clawt_daemon_project_spend_known(ClawtDaemon *self,
+                                          const gchar *project_id,
+                                          gint64       now,
+                                          gint64      *out_micros);
 /*
  * Reads @project_id's month now and keeps it, waiting for the disk: at
  * start, before anything is served, so the cache is never empty after.
