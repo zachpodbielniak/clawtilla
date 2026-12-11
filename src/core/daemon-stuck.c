@@ -217,10 +217,30 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
         return;
 
     if (g_strcmp0(what, "agent.activity") == 0) {
-        const gchar *nick = clawt_event_get_detail(event, "activity");
+        /*
+         * The event's `activity` is the roster's reading, which counts an
+         * open task as waiting (#198/#306).  The watch wants the
+         * waits-only reading, as feed_activity() gives it: read that from
+         * the agent, in memory, and fall back to the event's nick only for
+         * an agent this daemon does not hold.
+         */
+        ClawtAgent *agent = is_local_agent(self, subject)
+            ? clawt_agent_manager_get(self->agents, subject) : NULL;
+        gboolean known = FALSE;
 
-        if (subject != NULL &&
-            clawt_enum_from_nick(CLAWT_TYPE_AGENT_ACTIVITY, nick, &value)) {
+        if (agent != NULL) {
+            ClawtDaemonActivity activity;
+
+            clawt_daemon_activity_get(self, agent, &activity);
+            value = (gint)activity.wait_activity;
+            clawt_daemon_activity_clear(&activity);
+            known = TRUE;
+        } else if (subject != NULL) {
+            known = clawt_enum_from_nick(CLAWT_TYPE_AGENT_ACTIVITY,
+                clawt_event_get_detail(event, "activity"), &value);
+        }
+
+        if (known) {
             clawt_stuck_watch_set_activity(self->stuck, subject,
                                            (ClawtAgentActivity)value);
 
