@@ -14,7 +14,13 @@ Documentation=man:clawtillad(1)
 After=network.target
 
 [Service]
-Type=simple
+# The daemon says when it is up, then pings from its main loop; a
+# stalled one is killed and restarted.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+# Extended by the daemon for each agent it starts.
+TimeoutStartSec=300
 ExecStart=@BINDIR@/clawtillad --foreground --config %h/.clawtilla/config.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 

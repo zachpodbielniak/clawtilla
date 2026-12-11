@@ -29,6 +29,7 @@ see security.md).
 | `daemon.tls_cert` | path |  |  | TLS certificate for the TCP listener. |
 | `daemon.tls_key` | path |  |  | TLS private key matching tls_cert. |
 | `daemon.token_file` | path |  |  | File holding the bearer token remote clients must present. |
+| `daemon.watchdog_seconds` | integer | `60` |  | Seconds systemd waits for a sign of life before restarting the daemon. 0 turns the watchdog off. |
 | `daemon.device_idle_days` | integer | `90` |  | Days a paired device may go unseen before its token stops working. 0 means never. |
 | `daemon.event_log_days` | integer | `30` |  | How many days of per-room event logs to keep. |
 | `daemon.routine_history_days` | integer | `62` |  | How many days of each routine's run history to keep: what happened at every scheduled time -- started (and which task), failed, refused, missed while the daemon was down, or folded into a catch-up run. |

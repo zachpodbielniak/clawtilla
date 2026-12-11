@@ -390,7 +390,7 @@ main(int argc, char *argv[])
     if (!opt_foreground) {
         /*
          * There is no fork-and-detach here on purpose.  This runs under
-         * systemd --user as a Type=simple service, which wants the process
+         * systemd --user as a Type=notify service, which wants the process
          * in the foreground; daemonising ourselves would make systemd
          * think the service exited immediately.  The flag is accepted so
          * that scripts written against it keep working, and says so.

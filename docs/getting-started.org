@@ -398,6 +398,20 @@ systemctl --user daemon-reload
 systemctl --user enable --now clawtilla
 #+end_src
 
+The unit is =Type=notify= with a watchdog. The daemon sends =READY=1= once its configuration is loaded, =daemon.sock= is listening and every autostart agent has been started, so =systemctl --user start= returns only then. It asks systemd for five more minutes as it starts each agent (=TimeoutStartSec=300= is the base).
+
+After that its main loop sends =WATCHDOG=1= at half of =WatchdogSec=. A daemon whose loop has stalled, or whose process is stopped, goes quiet; systemd kills it and =Restart=on-failure= starts it again. =STOPPING=1= is sent on a clean shutdown. Run any other way (a terminal, =clawtilla daemon=) there is no =$NOTIFY_SOCKET= and none of this happens.
+
+The interval is =daemon.watchdog_seconds= (60; 0 turns the watchdog off). The generator reads it from the configuration, so after changing it write the unit again:
+
+#+begin_src bash
+clawtilla --generate-systemd-service > ~/.config/systemd/user/clawtilla.service
+systemctl --user daemon-reload
+systemctl --user restart clawtilla
+#+end_src
+
+A unit installed by an older version stays =Type=simple= until it is generated again.
+
 The agents' sockets live under ~$XDG_RUNTIME_DIR~, which systemd removes
 when your last session ends.  For a fleet that survives logout:
 

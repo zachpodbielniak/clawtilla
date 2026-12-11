@@ -141,6 +141,17 @@ daemon:
   # cannot leave the daemon open by omission.
   token_file: null
 
+  # Seconds systemd waits for a sign of life before restarting the daemon.
+  # 0 turns the watchdog off.
+  #
+  # Written as WatchdogSec= into the unit that `clawtilla
+  # --generate-systemd-service` prints, so after changing it generate the
+  # unit again, run `systemctl --user daemon-reload` and restart the
+  # service. The daemon pings at half this interval from its main loop: a
+  # loop that has stalled, or a stopped process, stops pinging and is
+  # restarted.
+  watchdog_seconds: 60
+
   # Days a paired device may go unseen before its token stops working.
   # 0 means never.
   #

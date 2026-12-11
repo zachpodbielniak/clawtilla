@@ -167,6 +167,18 @@ static const ClawtSchemaEntry schema[] = {
   "first time a TCP or tailnet listener needs one, so enabling either\n"
   "cannot leave the daemon open by omission.", "0.1.0" },
 
+{ "daemon.watchdog_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "60", NULL,
+  "Seconds systemd waits for a sign of life before restarting the daemon.\n"
+  "0 turns the watchdog off.\n"
+  "\n"
+  "Written as WatchdogSec= into the unit that `clawtilla\n"
+  "--generate-systemd-service` prints, so after changing it generate the\n"
+  "unit again, run `systemctl --user daemon-reload` and restart the\n"
+  "service. The daemon pings at half this interval from its main loop: a\n"
+  "loop that has stalled, or a stopped process, stops pinging and is\n"
+  "restarted.", "0.86.0" },
+
 { "daemon.device_idle_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "90", NULL,
   "Days a paired device may go unseen before its token stops working.\n"

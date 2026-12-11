@@ -8732,6 +8732,10 @@ on_autostart_tick(gpointer user_data)
         g_clear_pointer(&self->autostart_queue, g_ptr_array_unref);
         self->autostart_next = 0;
 
+        /* The last agent has been started: start-up is over. */
+        if (self->running)
+            clawt_sd_notify_ready(self->sd_notify, self->main_context);
+
         return G_SOURCE_REMOVE;
     }
 
@@ -8739,6 +8743,7 @@ on_autostart_tick(gpointer user_data)
                                  self->autostart_next);
     self->autostart_next++;
 
+    clawt_sd_notify_extend_start(self->sd_notify);
     daemon_start_agent_async(self, agent_id, autostart_next);
 
     return G_SOURCE_REMOVE;
@@ -8799,6 +8804,7 @@ autostart_schedule(ClawtDaemon *self)
 
     if (self->autostart_queue->len == 0) {
         g_clear_pointer(&self->autostart_queue, g_ptr_array_unref);
+        clawt_sd_notify_ready(self->sd_notify, self->main_context);
         return;
     }
 
@@ -9986,6 +9992,10 @@ clawt_daemon_stop(ClawtDaemon *self)
 
     self->running = FALSE;
 
+    /* Said before the teardown below, which holds the loop for a while. */
+    clawt_sd_notify_stopping(self->sd_notify);
+    g_clear_pointer(&self->sd_notify, clawt_sd_notify_free);
+
     /*
      * First, and before the fleet is stopped: a pending autostart would
      * otherwise carry on starting agents behind a stop that had already
@@ -10122,8 +10132,16 @@ clawt_daemon_run(ClawtDaemon *self)
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), 1);
 
+    /*
+     * Here and not in clawt_daemon_start(): an embedding host owns its
+     * process, and answering systemd for it is not ours to do.
+     */
+    if (self->sd_notify == NULL)
+        self->sd_notify = clawt_sd_notify_new();
+
     if (!clawt_daemon_start(self, &error)) {
         g_printerr("clawtillad: %s\n", error->message);
+        g_clear_pointer(&self->sd_notify, clawt_sd_notify_free);
         return 1;
     }
 

@@ -215,6 +215,13 @@ print_version(void)
 static void
 print_systemd_service(void)
 {
+    g_autoptr(ClawtConfig) config = clawt_config_load(opt_config_path, NULL);
+    gint64 watchdog = config != NULL
+        ? clawt_config_get_int(config, "daemon.watchdog_seconds") : 60;
+
+    if (watchdog < 0)
+        watchdog = 60;
+
     g_print(
         "# clawtilla.service - the clawtilla agent orchestration daemon\n"
         "#\n"
@@ -229,7 +236,13 @@ print_systemd_service(void)
         "After=network.target\n"
         "\n"
         "[Service]\n"
-        "Type=simple\n"
+        "# The daemon says when it is up, then pings from its main loop; a\n"
+        "# stalled one is killed and restarted (daemon.watchdog_seconds).\n"
+        "Type=notify\n"
+        "NotifyAccess=main\n"
+        "WatchdogSec=%" G_GINT64_FORMAT "\n"
+        "# Extended by the daemon for each agent it starts.\n"
+        "TimeoutStartSec=300\n"
         "ExecStart=%s/clawtillad --foreground "
         "--config %%h/.clawtilla/config.yaml\n"
         "ExecReload=/bin/kill -HUP $MAINPID\n"
@@ -247,7 +260,7 @@ print_systemd_service(void)
         "# The agents' sockets live under XDG_RUNTIME_DIR, which systemd\n"
         "# removes when your last session ends.  For a fleet that survives\n"
         "# logout:  loginctl enable-linger $USER\n",
-        CLAWT_BINDIR);
+        watchdog, CLAWT_BINDIR);
 }
 
 static void

@@ -200,6 +200,22 @@ for. Left unset, a token is generated into <state_dir>/tcp-token the
 first time a TCP or tailnet listener needs one, so enabling either
 cannot leave the daemon open by omission.
 
+*** =daemon.watchdog_seconds=
+
+- Type :: integer
+- Default :: =60=
+- Since :: 0.86.0
+
+Seconds systemd waits for a sign of life before restarting the daemon.
+0 turns the watchdog off.
+
+Written as WatchdogSec= into the unit that `clawtilla
+--generate-systemd-service` prints, so after changing it generate the
+unit again, run `systemctl --user daemon-reload` and restart the
+service. The daemon pings at half this interval from its main loop: a
+loop that has stalled, or a stopped process, stops pinging and is
+restarted.
+
 *** =daemon.device_idle_days=
 
 - Type :: integer

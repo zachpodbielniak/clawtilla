@@ -411,6 +411,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/clawt-event-bus.c \
 	$(SRCDIR)/core/clawt-event-log.c \
 	$(SRCDIR)/core/clawt-sentinel.c \
+	$(SRCDIR)/core/clawt-sd-notify.c \
 	$(SRCDIR)/integration/clawt-connector.c \
 	$(SRCDIR)/integration/clawt-connector-relay.c \
 	$(SRCDIR)/integration/clawt-connector-registry.c \
@@ -1415,6 +1416,8 @@ $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-sentinel: $(CLI_BIN_TARGET)
 # The policy hook test runs the real CLI's policy-hook against a fake daemon.
 $(OUTDIR)/tests/test-policy-hook: $(CLI_BIN_TARGET)
+# The notify test reads the unit the real CLI generates.
+$(OUTDIR)/tests/test-daemon-notify: $(CLI_BIN_TARGET)
 # routine set --when runs the real CLI against a fake daemon.
 $(OUTDIR)/tests/test-routine-set-when: $(CLI_BIN_TARGET)
 

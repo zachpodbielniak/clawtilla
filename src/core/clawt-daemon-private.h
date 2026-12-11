@@ -16,6 +16,7 @@
 #include <glib-object.h>
 #include <json-glib/json-glib.h>
 
+#include "core/clawt-sd-notify.h"
 #include "core/clawt-daemon.h"
 #include "computer/clawt-computer.h"
 #include "computer/clawt-vm-image.h"
@@ -326,6 +327,9 @@ struct _ClawtDaemon {
      * and could not be asked to stop; systemd eventually escalated to
      * SIGABRT and the agents were SIGKILLed rather than stopped.
      */
+    /* READY=1 and the watchdog; NULL unless clawt_daemon_run() made it. */
+    ClawtSdNotify *sd_notify;
+
     GSource    *autostart_source;
     GPtrArray  *autostart_queue;   /* gchar*, agent ids, in order */
     guint       autostart_next;
