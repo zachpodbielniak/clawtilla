@@ -82,6 +82,25 @@ are written `vendor:name`.  A tag is lowercase letters, digits and
 hyphens.  `clawtilla team tag list --well-known` lists the tags this
 clawtilla knows.  See docs/team-tags.org.
 
+### `teams.remote_members`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.86.0
+
+Agents of other fleets on this team, written AGENT@ALIAS.
+
+Only over a link of tier owned: a fleet you run yourself.  The lead
+of the team (and the chief of staff) delegates to one the way it
+delegates to a local member, and the work goes over the link as a
+task there; its spend is counted on the fleet that runs it.  A
+remote agent cannot be a team's lead.  A member whose link is
+revoked or is no longer owned, or that has left its fleet's roster,
+stays listed and is marked stale, and cannot be given work until it
+is back.  Set with `clawtilla team assign AGENT@ALIAS TEAM`, removed
+with `clawtilla team unassign AGENT@ALIAS`.  See
+docs/federation.org.
+
 ### `teams.skills`
 
 - Type: list of strings

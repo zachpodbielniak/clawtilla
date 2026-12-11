@@ -444,6 +444,20 @@ written in =teams.tags=; ~team.create~ takes ~tags~ (an array); and
 and is never written as a single string.  A malformed tag is refused
 there.  See [[file:team-tags.org][team-tags.org]].
 
+Since 0.86.0 (VENTURE #232) a team can list another fleet's agents.
+~team.list~ carries ~remote_members~ on every team, an array of
+~{ref, agent, alias, fleet, tier, name, state, busy, stale,
+stale_reason}~ -- not in ~members~, ~running~ or ~total~, which count
+this fleet's agents.  ~stale~ is worked out on each call from the link
+and that fleet's last roster, never stored.  ~team.member.add~ takes
+~team~, ~ref~ (=AGENT@ALIAS=) and ~lead~ (a boolean) and answers with
+~team~, ~ref~ and ~left~ (the team it was taken off, if any); it is
+refused unless the link is active at tier =owned= and its last roster
+names the agent, and always for ~lead: true~.  ~team.member.remove~
+takes ~ref~ and optionally ~team~ and answers with ~teams~, the ones it
+left.  Neither rewrites agent files, so neither carries ~refused~.  See
+[[file:federation.org::#remote-team-members][federation.org]].
+
 ~agent.list~ carries ~team~ and ~team_role~ per agent, and returns the
 fleet grouped by team so a client can emit a header when the team
 changes rather than gathering the fleet itself.

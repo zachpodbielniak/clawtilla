@@ -62,12 +62,21 @@ clawtilla team create research "Reads sources ..."
 clawtilla team set research description "..."    # keys: name, description, color, order
 clawtilla team assign reader research            # member
 clawtilla team assign lead-r research lead       # lead (sets agents.team and agents.team_role)
+clawtilla team assign worker@lab research        # another fleet's agent (owned link only, never lead)
+clawtilla team unassign worker@lab [research]    # off again
 clawtilla team rm research                       # its agents become teamless; reassign them
 clawtilla team tag list [--well-known]
 clawtilla team tag add|remove <team> <tag>
 ```
 
-IPC: `team.list` (with `tags`, `warnings`), `team.create` (takes `tags`), `team.set` (`key`, `value`, or `values` array for lists; dispatches on schema type, so `tags` and `skills` are lists), `team.remove`. A role change needs `clawtilla agent restart <id>` (tool list read at session start).
+### Members in another fleet (0.86.0, VENTURE #232)
+
+- `teams[].remote_members: [AGENT@ALIAS]`. Only over an **active link at tier owned**; refused otherwise, with the tier named. A remote agent is **never a lead**. Checked against that fleet's last roster (a name it does not list, or no roster yet, is refused). One team per ref.
+- The team's lead and the chief `clawtilla_delegate agent_id=worker@lab` like a local member -- no `tools.federation` needed (`federation_may_reach` still applies). It goes as a federation proxy task; spend is charged on the fleet that runs it.
+- **Stale** (listed, with `stale_reason`, not assignable by anyone): link revoked/pending/gone/not owned, or the agent is off that fleet's roster. Computed on read, never written; comes back by itself. Remove with `team unassign`.
+- Shown in `team.list` `remote_members` (`ref`, `fleet`, `tier`, `name`, `state`, `busy`, `stale`, `stale_reason`; not in `members`/`total`), `clawtilla team list`, the clients' team rows (`clawt_team_remote_members_label()`), `clawtilla_list_teams` ("From other fleets"), and TOOLS.org "Who is here" for the chief and the lead (at the next render). See docs/federation.org "One team across two fleets".
+
+IPC: `team.list` (with `tags`, `warnings`, `remote_members`), `team.member.add` (`team`, `ref`, `lead`), `team.member.remove` (`ref`, `team`?), `team.create` (takes `tags`), `team.set` (`key`, `value`, or `values` array for lists; dispatches on schema type, so `tags` and `skills` are lists), `team.remove`. A role change needs `clawtilla agent restart <id>` (tool list read at session start).
 
 ## Team tags
 

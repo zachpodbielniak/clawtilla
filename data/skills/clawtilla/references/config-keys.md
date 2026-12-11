@@ -284,6 +284,7 @@ see security.md).
 | `teams.color` | string |  |  | Accent colour in the clients, as a hex string. |
 | `teams.order` | integer | `0` |  | Where this team sits in the list, lowest first. |
 | `teams.tags` | list of strings |  |  | Labels that give this team a job in the software, by tag rather than by name, so the team can be called whatever you like. |
+| `teams.remote_members` | list of strings |  |  | Agents of other fleets on this team, written AGENT@ALIAS. |
 | `teams.skills` | list of strings |  |  | Skills every agent on this team gets. |
 | `teams.broker_server` | string |  |  | The broker's gateway server for this team's agents. |
 | `teams.computer` | section |  |  | Defaults for the computers of this team's agents. |

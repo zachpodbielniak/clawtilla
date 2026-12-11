@@ -422,6 +422,44 @@ Since 0.71.0 a fleet's answer to every hello tells you, of your work there: what
 *** Spend
 Spend is charged where the work runs: the doing fleet's usage ledger and task budgets count it, and its =budget_cents_per_day= caps it.  The proxy costs the delegating fleet nothing.
 
+** One team across two fleets
+:PROPERTIES:
+:CUSTOM_ID: remote-team-members
+:END:
+
+Since 0.86.0 (VENTURE #232) a team can have members in a fleet you also run: a lead on fleet A with workers on A and on B, delegating to both the same way.  Until then a team's members were only the local agents whose own config said =team: <id>=, and the only way to put work on another fleet's agent was per-task =AGENT@ALIAS= delegation by an agent with =agents.tools.federation=.
+
+*** Putting another fleet's agent on a team
+#+begin_src sh
+clawtilla federation peer set lab tier owned      # only an owned link can do this
+clawtilla team assign worker@lab web              # worker in the fleet lab joins web
+clawtilla team list                               # web ... other fleets: worker@lab [Lab, running]
+clawtilla team unassign worker@lab                # and off again
+#+end_src
+
+- *Only at tier owned.*  The link must be active and held at tier =owned= on this side: a fleet you run yourself, so its agents are your agents.  Any other tier is refused with a reason that names the tier ("the link with lab is tier trusted ...").  A team lead hands its members work without asking anybody; for a fleet that is somebody else's, what its agents do and spend is that operator's call, and per-task delegation is still there.
+- *Never as lead.*  =clawtilla team assign worker@lab web lead= is refused at every tier: a lead is an agent this fleet starts, stops and reads, which a remote agent is not.
+- *Only an agent the fleet has.*  The ref is checked against the roster that fleet last sent; a name it does not list, or a link whose roster has not arrived yet, is refused.  Nothing is asked of the other fleet: the check reads what this daemon already holds.
+- *Stored on the team*, as =teams[].remote_members: [worker@lab]=, because a remote agent has no agent config here to name its team in.  One team per ref, as for a local agent: assigning it to another team takes it off the first.  The same ref on two teams by hand is a fleet warning, and the first team in the list keeps it.
+- The save goes through the config's own writer thread like every config change; the IPC reply waits for it without the main loop waiting (=/fed-team/assign-and-delegate= keeps a 1 ms timer firing while the save is held for 300 ms).
+
+*** Delegating to one
+The team's lead -- and the chief of staff -- delegates with ~clawtilla_delegate~ and =agent_id: worker@lab=, exactly as to a local member.  It does not need =agents.tools.federation=: the operator putting the agent on the team is the permission, as it is for a local member.  (=agents.federation_may_reach= still applies, since it is the operator narrowing that agent.)  The work goes over the existing federation task path: a proxy task here, the real one on the doing fleet, kept in step as in [[#delegation][Delegation]]; that fleet's grant to you still decides whether it is taken.  Spend is counted where the work runs, as for any delegation: the doing fleet's ledger and task budgets, and its =budget_cents_per_day=.
+
+Anybody else is refused as for a local member: a team member has no ~clawtilla_delegate~ at all, another team's lead is told the agent is on another team, and an agent with =agents.tools.federation= that is not the lead still hands work over per task as before -- except to a stale member.
+
+*** Stale members
+A member is *stale* -- still listed, with the reason, and not assignable to anybody -- while
+- its link is revoked, pending, forgotten, or no longer at tier owned; or
+- its fleet's last roster does not name it (it left, or that fleet's grant or the agent's =federation_reach= hides it from you).
+
+Stale is worked out each time from the link's record and the last roster, *not written down*: a revoke or a roster change writes nothing to the config (the roster handler only publishes ~team.changed~ for the teams concerned, so clients redraw), the operator's assignment is kept, and a member that comes back -- named on the roster again, the tier set back to owned -- is assignable again without anybody marking it so.  Marking rather than dropping was chosen for that reason: dropping on a revoke would lose the operator's decision to a link that is often revoked to be re-issued, and a roster blip (a grant edited, a reach narrowed for a minute) would silently empty a team.  Take a member off for good with ~clawtilla team unassign~.  Before a link's first roster arrives nobody is missing from it, so a member is not stale for that alone.
+
+*** Where it shows
+- ~team.list~ carries each team's =remote_members=: =ref=, =agent=, =alias=, =fleet= (the link's label), =tier=, =name= and =state= and =busy= from that fleet's roster (=unknown= when its grant withholds presence or no roster has arrived), =stale= and =stale_reason=.  They are not in =members=, =running= or =total=, which count agents this fleet runs.
+- ~clawtilla team list~, the GTK and web team settings and the libregnum team rows show them after the local members, one ~clawt_team_remote_members_label()~ each: =worker@lab [Lab, running]=, or =worker@lab [Lab, stale: the link with lab is revoked]=.
+- ~clawtilla_list_teams~ lists them under "From other fleets".  The "Who is here" table in the generated TOOLS.org lists them for the chief of staff (every team) and for the team's lead, with the fleet and, when stale, why -- as of when the file was written, like the rest of the table: it is rewritten at the agent's next start or render, not on the assignment itself, because rendering writes files on the main loop.
+
 ** Transcripts
 :PROPERTIES:
 :CUSTOM_ID: transcripts
