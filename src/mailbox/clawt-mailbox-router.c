@@ -3531,9 +3531,11 @@ typedef enum {
  * The scope for this delivery, or a request to hold it.
  *
  * SCOPE_LATER means the func called clawt_mailbox_router_defer_scope():
- * the directory is not ready.  The caller puts the leased item back and
- * the func's callback drains again.  A string returned with that request
- * is dropped; the next drain asks again.
+ * the directory is not ready.  The caller puts the leased item back,
+ * unless the room directory is also still being made, in which case the
+ * lease stays in the held table so the mailbox does not hand over a
+ * second copy.  The func's callback drains again.  A string returned
+ * with that request is dropped; the next drain asks again.
  */
 static ScopeAnswer
 turn_task_scope(ClawtMailboxRouter *self, const gchar *agent_id,

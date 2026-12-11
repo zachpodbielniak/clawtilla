@@ -23,7 +23,9 @@
  *   - the cleanup runs off the main context: with a slow git, a 50 ms
  *     timer keeps firing, and no disk operation runs on the main thread;
  *   - the start-up sweep keeps a live or restored room's directory and
- *     removes an orphaned clean one.
+ *     removes an orphaned clean one;
+ *   - a task turn whose room directory and task scope are both still
+ *     being made is delivered once, with both set.
  */
 
 #include <clawtilla.h>
@@ -599,9 +601,12 @@ typedef struct {
 	GString           *pending;
 } Agent;
 
-/* Starts chief and dials the daemon as its libreclaw would. */
+/*
+ * Starts chief and dials the daemon as its libreclaw would.
+ * @features is the inside of the hello's features array, already quoted.
+ */
 static void
-agent_connect(Fixture *fixture, Agent *out)
+agent_connect_features(Fixture *fixture, Agent *out, const gchar *features)
 {
 	g_autofree gchar *socket_path = NULL;
 	g_autofree gchar *state_dir = NULL;
@@ -635,7 +640,7 @@ agent_connect(Fixture *fixture, Agent *out)
 	hello = g_strdup_printf(
 		"{\"v\":1,\"kind\":\"control.hello\",\"payload\":"
 		"{\"agent_id\":\"chief\",\"token\":\"%s\",\"features\":"
-		"[\"session_key\",\"session_drop\"]}}\n", token);
+		"[%s]}}\n", token, features);
 	g_assert_true(g_output_stream_write_all(
 		g_io_stream_get_output_stream(G_IO_STREAM(out->connection)),
 		hello, strlen(hello), NULL, NULL, &error));
@@ -652,6 +657,14 @@ agent_connect(Fixture *fixture, Agent *out)
 
 	g_assert_cmpint(clawt_agent_get_state(agent), ==,
 		CLAWT_AGENT_STATE_RUNNING);
+}
+
+/* The features every other test in this file announces. */
+static void
+agent_connect(Fixture *fixture, Agent *out)
+{
+	agent_connect_features(fixture, out,
+		"\"session_key\",\"session_drop\"");
 }
 
 static void
@@ -1439,6 +1452,87 @@ test_a_slow_make_is_waited_for_a_bounded_time(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A new task is a new room and a new scope.  Both are asked in one
+ * pass, and the turn is handed over once, with both set.  The scope
+ * base is a plain directory, so this does not need a writable cgroup.
+ */
+static void
+test_scope_and_dir_deliver_once(void)
+{
+	Fixture fixture = { 0 };
+	Agent agent = { 0 };
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *room = NULL;
+	g_autoptr(JsonNode) created = NULL;
+	g_autoptr(JsonObject) in = NULL;
+	g_autoptr(JsonObject) again = NULL;
+	JsonObject *task;
+	const gchar *session_dir;
+	const gchar *task_cgroup;
+	gint64 until;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect_features(&fixture, &agent,
+		"\"session_key\",\"session_drop\",\"task_scope\"");
+
+	until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (clawt_task_scopes_get_probing(fixture.daemon->task_scopes) &&
+	       g_get_monotonic_time() < until)
+		pump(&fixture, 1);
+	g_assert_false(clawt_task_scopes_get_probing(
+		fixture.daemon->task_scopes));
+
+	base = g_build_filename(fixture.dir, "scopes", NULL);
+	g_assert_cmpint(g_mkdir(base, 0700), ==, 0);
+	clawt_task_scopes_set_plain_for_testing(fixture.daemon->task_scopes,
+		base);
+
+	created = request(&fixture, "task.create",
+		"{\"prompt\":\"both at once\",\"agent\":\"chief\"}");
+	g_assert_false(clawt_ipc_frame_is_error(created));
+	task = json_object_get_object_member(
+		clawt_ipc_frame_get_payload(created), "task");
+	g_assert_nonnull(task);
+	task_id = g_strdup(json_object_get_string_member(task, "id"));
+	room = clawt_room_manager_task_room_id(task_id);
+
+	in = agent_expect_in(&fixture, &agent, room, 8000);
+	g_assert_nonnull(in);
+
+	session_dir = json_object_get_string_member_with_default(in,
+		"session_dir", NULL);
+	task_cgroup = json_object_get_string_member_with_default(in,
+		"task_cgroup", NULL);
+	g_assert_nonnull(session_dir);
+	g_assert_nonnull(task_cgroup);
+	g_assert_true(g_file_test(session_dir, G_FILE_TEST_IS_DIR));
+	g_assert_true(g_file_test(task_cgroup, G_FILE_TEST_IS_DIR));
+	g_assert_true(g_str_has_prefix(task_cgroup, base));
+	g_assert_cmpstr(json_object_get_string_member_with_default(in,
+		"task_id", NULL), ==, task_id);
+
+	/*
+	 * Both workers have answered.  A second copy of this turn would
+	 * already be on the socket.
+	 */
+	pump_until_idle(&fixture, 5000);
+	until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (clawt_task_scopes_get_pending_for_testing(
+		       fixture.daemon->task_scopes) > 0 &&
+	       g_get_monotonic_time() < until)
+		pump(&fixture, 1);
+	again = agent_expect_in(&fixture, &agent, room, 400);
+	g_assert_null(again);
+
+	agent_close(&agent);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1479,6 +1573,8 @@ main(int argc, char **argv)
 		test_a_failed_make_never_holds);
 	g_test_add_func("/session-dir/daemon/wait-is-bounded",
 		test_a_slow_make_is_waited_for_a_bounded_time);
+	g_test_add_func("/session-dir/daemon/scope-and-dir-once",
+		test_scope_and_dir_deliver_once);
 
 	return g_test_run();
 }
