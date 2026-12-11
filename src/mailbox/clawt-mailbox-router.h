@@ -356,6 +356,65 @@ void clawt_mailbox_router_set_task_scope_func(
 	gpointer                         user_data);
 
 /**
+ * CLAWT_MAILBOX_ROUTER_HOLD_SECONDS:
+ *
+ * How long the router holds a leased item whose room's directory is
+ * still being made -- well inside the mailbox's lease (300 s by
+ * default), so the item is never handed over twice.
+ *
+ * Since: 0.86.0
+ */
+#define CLAWT_MAILBOX_ROUTER_HOLD_SECONDS (60)
+
+/**
+ * ClawtMailboxRouterSessionDirFunc:
+ * @router: the router
+ * @agent_id: the agent the turn is delivered to
+ * @room_id: the room the turn is in
+ * @out_pending: (out): set to %TRUE when the directory is still being
+ *   made, and the delivery must wait for it
+ * @user_data: what was passed with the function
+ *
+ * @room_id's own directory for @agent_id (VENTURE #213), asked before
+ * each turn is delivered.  The function never touches the disk: it
+ * answers from what it knows, and when it does not know yet it starts
+ * the work elsewhere, says @out_pending, and drains @agent_id again
+ * (clawt_mailbox_router_drain()) once the answer is in.
+ *
+ * Returns: (transfer full) (nullable): the directory, or %NULL for a turn
+ *   with none -- the feature is off, or the directory could not be made
+ *
+ * Since: 0.86.0
+ */
+typedef gchar *(*ClawtMailboxRouterSessionDirFunc)(ClawtMailboxRouter *router,
+                                                   const gchar        *agent_id,
+                                                   const gchar        *room_id,
+                                                   gboolean           *out_pending,
+                                                   gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_session_dir_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): the room's directory, or %NULL for
+ *   deliveries that name none
+ * @user_data: passed to @func
+ *
+ * With @func, every delivery names its room's directory on the wire, and
+ * a turn whose directory is still being made waits for it: the item is
+ * leased and held by the router, nothing more is delivered to that
+ * agent, and the drain @func asks for when the directory is there hands
+ * it over first.  A held item whose link has changed since, or that was
+ * held for longer than %CLAWT_MAILBOX_ROUTER_HOLD_SECONDS, is let go
+ * instead: its lease runs out and the mailbox hands it over again.
+ *
+ * Since: 0.86.0
+ */
+void clawt_mailbox_router_set_session_dir_func(
+	ClawtMailboxRouter               *self,
+	ClawtMailboxRouterSessionDirFunc  func,
+	gpointer                          user_data);
+
+/**
  * ClawtMailboxRouterFenceFunc:
  * @router: the router
  * @sender: (nullable): who sends: an agent id, `user`, the daemon's

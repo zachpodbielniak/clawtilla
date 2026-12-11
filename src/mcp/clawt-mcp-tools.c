@@ -5546,6 +5546,60 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
             "\n");
 
     /*
+     * The room's own directory (VENTURE #213): one line on where ad-hoc
+     * trees go, and, for a computer the workspace is shared into, where
+     * that directory is inside it.  Only for an agent that has them.
+     *
+     * The host root is named relative to the workspace, the directory
+     * the agent runs in: the text then says the same for every agent
+     * with the same setting, as the rest of this listing does, and it
+     * holds wherever the workspace is.
+     */
+    {
+        ClawtAgent *me = (self->agents != NULL)
+                         ? clawt_agent_manager_get(self->agents, agent_id)
+                         : NULL;
+        ClawtAgentConfig *config = (me != NULL) ? clawt_agent_get_config(me)
+                                                : NULL;
+        g_autofree gchar *root = (config != NULL)
+            ? clawt_session_dir_root_for(config) : NULL;
+        g_autofree gchar *guest = (config != NULL)
+            ? clawt_session_dir_guest_root_for(config) : NULL;
+        g_autofree gchar *workspace = (root != NULL)
+            ? clawt_agent_config_get_workspace(config) : NULL;
+        const gchar *relative = root;
+
+        /* root is g_build_filename(workspace, setting): strip the first. */
+        if (root != NULL && workspace != NULL && *workspace != '\0' &&
+            g_str_has_prefix(root, workspace) &&
+            root[strlen(workspace)] == G_DIR_SEPARATOR)
+            relative = root + strlen(workspace) + 1;
+
+        if (root != NULL) {
+            g_string_append(out,
+                "* A directory for this conversation\n"
+                "\n"
+                "Put ad-hoc worktrees and build trees under "
+                "~$CLAWT_SESSION_DIR~,\n"
+                "a directory of this conversation's own that no other "
+                "session of\n"
+                "yours shares; it goes to the trash when the conversation "
+                "ends,\n"
+                "unless it holds uncommitted or unpushed git work. It is\n");
+            if (relative != root)
+                g_string_append_printf(out,
+                    "a directory under ~%s/~ in your workspace", relative);
+            else
+                g_string_append_printf(out, "a directory under ~%s~", root);
+            if (guest != NULL)
+                g_string_append_printf(out,
+                    ", and inside your computer\nthe same name under ~%s~",
+                    guest);
+            g_string_append(out, ".\n\n");
+        }
+    }
+
+    /*
      * Says it is the list, because for a while it was not the only one.
      *
      * TOOLS.org was scaffolded with hand-written tables of the

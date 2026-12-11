@@ -1251,6 +1251,9 @@ clawt_daemon_handle_agent(
         if (was_running)
             clawt_daemon_stop_agent(self, agent_id, FALSE);
 
+        /* Every conversation ends here, and so do its directories (#213). */
+        clawt_daemon_session_dirs_release_agent(self, agent_id);
+
         state_dir = clawt_config_agent_state_dir(self->config, agent_id);
 
         /*

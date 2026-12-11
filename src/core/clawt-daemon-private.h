@@ -586,6 +586,17 @@ struct _ClawtDaemon {
     GSource           *sessions_sweep;
 
     /*
+     * Each room's own directory (daemon-session-dir.c, VENTURE #213):
+     * "agent\x1froom" -> its state, the jobs on workers, and the
+     * ::task-changed handler that ends a task's room.
+     */
+    GHashTable        *session_dirs;
+    guint              session_dirs_busy;
+    gulong             session_dirs_task_handler;
+    guint              session_dirs_wait_ms;        /* 0: the default */
+    guint              session_dirs_retry_seconds;  /* 0: the default */
+
+    /*
      * The fleet's notification list, and the mutes (daemon-notice.c,
      * core/clawt-notice-store.h): <state_dir>/notices.db, fed from this
      * daemon's own bus.  NULL when it would not open.  `notices_lapse`
@@ -2472,6 +2483,38 @@ clawt_daemon_handle_session(
     JsonObject   *payload,
     gboolean     *handled
 );
+
+/*
+ * Each room's own directory (daemon-session-dir.c, VENTURE #213).  setup
+ * runs after the tasks and the sessions are restored: it installs the
+ * router's question and follows ::task-changed.  sweep, started by
+ * clawt_daemon_start() after clawt_daemon_tasks_reconcile(), cleans up
+ * directories whose rooms are over (room_is_over: a terminal task, a
+ * session room that is gone).  release cleans up one room's
+ * directory on a worker (trash, or kept when git would lose work);
+ * release_room does it for every agent that has one; release_agent for
+ * every directory of an agent (an agent reset).  busy is how many jobs
+ * are on workers, for tests.  set_timing changes how long a delivery
+ * waits for its directory (wait_ms) and how soon a failed make is tried
+ * again (retry_seconds), for tests; 0 keeps a default.
+ */
+void     clawt_daemon_session_dirs_setup(ClawtDaemon *self);
+void     clawt_daemon_session_dirs_teardown(ClawtDaemon *self);
+void     clawt_daemon_session_dirs_sweep(ClawtDaemon *self);
+void     clawt_daemon_session_dir_release(ClawtDaemon *self,
+                                          const gchar *agent_id,
+                                          const gchar *room_id);
+void     clawt_daemon_session_dir_release_room(ClawtDaemon *self,
+                                               const gchar *room_id);
+void     clawt_daemon_session_dirs_release_agent(ClawtDaemon *self,
+                                                 const gchar *agent_id);
+gboolean clawt_daemon_session_dir_room_is_over(ClawtDaemon *self,
+                                               const gchar *agent_id,
+                                               const gchar *room_id);
+guint    clawt_daemon_session_dirs_busy(ClawtDaemon *self);
+void     clawt_daemon_session_dirs_set_timing(ClawtDaemon *self,
+                                              guint        wait_ms,
+                                              guint        retry_seconds);
 
 void clawt_daemon_sessions_setup(ClawtDaemon *self);
 void clawt_daemon_sessions_restore(ClawtDaemon *self);

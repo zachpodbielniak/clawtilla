@@ -572,6 +572,10 @@ clawt_daemon_on_session_dropped(ClawtLinkServer *server,
 			wait->agent, wait->sid);
 
 		clawt_session_store_forget_turns(self->sessions, dropped_room);
+
+		/* And its own directory, on a worker (VENTURE #213). */
+		clawt_daemon_session_dir_release(self, wait->agent,
+		                                 dropped_room);
 	}
 
 	if (wait->sweep) {

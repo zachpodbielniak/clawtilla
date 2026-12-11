@@ -268,6 +268,7 @@
 #include "agent/clawt-agent.h"
 #include "agent/clawt-agent-manager.h"
 #include "agent/clawt-session-clear.h"
+#include "agent/clawt-session-dir.h"
 #include "agent/clawt-workspace.h"
 #include "agent/clawt-avatar.h"
 #include "agent/clawt-face.h"

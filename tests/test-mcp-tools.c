@@ -5836,6 +5836,13 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    /*
+     * The TOOLS.org golden below is the listing before session
+     * directories (VENTURE #213) existed; their section is checked in
+     * tests/test-session-dir.c.  Off here, as clawt_test_init() has it.
+     */
+    clawt_session_dir_set_off_for_tests(TRUE);
+
     g_test_add_func("/mcp-tools/delegate/names-its-task",
                     test_a_delegation_can_name_its_task);
     g_test_add_func("/mcp-tools/delegate/names-a-model",

@@ -1148,6 +1148,29 @@ clawt_link_deliver_task(ClawtLink    *self,
                         const gchar  *task_cgroup,
                         GError      **error)
 {
+    return clawt_link_deliver_turn(self, room_id, sender_id, sender_name,
+                                   body, thread_id, session_peer, model,
+                                   overrides_allowed, message_id, steer,
+                                   task_id, task_cgroup, NULL, error);
+}
+
+gboolean
+clawt_link_deliver_turn(ClawtLink    *self,
+                        const gchar  *room_id,
+                        const gchar  *sender_id,
+                        const gchar  *sender_name,
+                        const gchar  *body,
+                        const gchar  *thread_id,
+                        const gchar  *session_peer,
+                        const gchar  *model,
+                        gboolean      overrides_allowed,
+                        const gchar  *message_id,
+                        gboolean      steer,
+                        const gchar  *task_id,
+                        const gchar  *task_cgroup,
+                        const gchar  *session_dir,
+                        GError      **error)
+{
     g_autoptr(JsonObject) payload = json_object_new();
 
     g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
@@ -1221,6 +1244,15 @@ clawt_link_deliver_task(ClawtLink    *self,
             json_object_set_string_member(payload, "task_cgroup",
                                           task_cgroup);
     }
+
+    /*
+     * The room's own directory (VENTURE #213), which the agent exports to
+     * the turn's CLI as CLAWT_SESSION_DIR.  Sent whatever the hello said:
+     * libreclaw reads the members it knows and passes over the rest, so
+     * an older agent takes the turn as before, without the variable.
+     */
+    if (session_dir != NULL && *session_dir != '\0')
+        json_object_set_string_member(payload, "session_dir", session_dir);
 
     return send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_IN, NULL, payload,
                       error);

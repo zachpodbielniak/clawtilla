@@ -158,6 +158,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/agent/clawt-agent.h \
 	$(SRCDIR)/agent/clawt-agent-manager.h \
 	$(SRCDIR)/agent/clawt-session-clear.h \
+	$(SRCDIR)/agent/clawt-session-dir.h \
 	$(SRCDIR)/agent/clawt-workspace.h \
 	$(SRCDIR)/agent/clawt-avatar.h \
 	$(SRCDIR)/agent/clawt-face.h \
@@ -348,6 +349,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-team.c \
 	$(SRCDIR)/core/daemon-room.c \
 	$(SRCDIR)/core/daemon-session.c \
+	$(SRCDIR)/core/daemon-session-dir.c \
 	$(SRCDIR)/core/daemon-session-fork.c \
 	$(SRCDIR)/core/daemon-notice.c \
 	$(SRCDIR)/core/daemon-provenance.c \
@@ -476,6 +478,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/agent/clawt-agent.c \
 	$(SRCDIR)/agent/clawt-agent-manager.c \
 	$(SRCDIR)/agent/clawt-session-clear.c \
+	$(SRCDIR)/agent/clawt-session-dir.c \
 	$(SRCDIR)/agent/clawt-workspace.c \
 	$(SRCDIR)/agent/clawt-avatar.c \
 	$(SRCDIR)/agent/clawt-face.c \

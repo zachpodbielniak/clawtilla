@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agent/clawt-session-dir-private.h"
+
 /*
  * Removes a temporary directory and everything in it.
  *
@@ -111,11 +113,18 @@ clawt_test_remove_home(void)
  * $HOME, so a test run with the operator's home passed or failed on
  * their files.  G_TEST_OPTION_ISOLATE_DIRS is no substitute: it gives
  * children HOME=/dev/null and moves XDG_DATA_DIRS away from GIO's schemas.
+ *
+ * Session directories (VENTURE #213) are off: with them a room's first
+ * delivery waits a worker's round trip for its directory, and the suites
+ * that check a delivery straight after sending it are about something
+ * else.  tests/test-session-dir.c turns them back on.
  */
 static inline void
 clawt_test_init(int *argc, char ***argv)
 {
     gchar **home = clawt_test_home_slot();
+
+    clawt_session_dir_set_off_for_tests(TRUE);
 
     *home = g_dir_make_tmp("clawt-home-XXXXXX", NULL);
     g_assert_nonnull(*home);

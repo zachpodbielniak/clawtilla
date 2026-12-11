@@ -4907,6 +4907,26 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
 
+{ "agents.sessions.scratch_dir", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "session-scratch", NULL,
+  "Where each room's own directory goes, relative to the workspace.\n"
+  "\n"
+  "Every room the agent talks in -- a task's, a trigger's, a session's,\n"
+  "the direct one -- gets <workspace>/<scratch_dir>/<room>/, made before\n"
+  "the room's first delivery and given to the turn's CLI as\n"
+  "CLAWT_SESSION_DIR, so two sessions running at once do not build in\n"
+  "each other's trees. When the room's session ends the directory goes\n"
+  "to the trash, unless git would lose something in it: uncommitted\n"
+  "changes or commits no remote has. Those are kept and logged.\n"
+  "\n"
+  "Relative, so the directory stays wherever the workspace is shared: a\n"
+  "bwrap box, or /mnt/clawtilla/workspace in a container or VM. An\n"
+  "absolute path or one with .. in it turns the feature off for the\n"
+  "agent; 'none' turns it off on purpose. Not 'sessions': that is libreclaw's\n"
+  "own state directory.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.86.0" },
+
 { "agents.runtime", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "How this agent's libreclaw instance is hosted.", "0.1.0" },
 

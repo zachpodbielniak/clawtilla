@@ -7125,6 +7125,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_crosstalk_teardown(self);
     clawt_daemon_handoff_teardown(self);
     clawt_daemon_sessions_teardown(self);
+    clawt_daemon_session_dirs_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
     clawt_daemon_provenance_teardown(self);
@@ -9828,6 +9829,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      */
     clawt_daemon_sessions_setup(self);
     clawt_daemon_sessions_restore(self);
+    /* After the tasks and the sessions: its sweep asks which are over. */
+    clawt_daemon_session_dirs_setup(self);
     clawt_daemon_reads_setup(self);
 
     /*
@@ -9997,6 +10000,13 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_tasks_reconcile(self);
     clawt_daemon_tasks_start_pruning(self);
 
+    /*
+     * The session-directory sweep (VENTURE #213), once the restart's task
+     * decisions above have settled: it asks whether each task is
+     * terminal, and a task the restart re-queues must read as live.
+     */
+    clawt_daemon_session_dirs_sweep(self);
+
     /* Scratch agents a previous daemon made for skill tests: their files. */
     clawt_daemon_skill_tests_sweep(self);
 
@@ -10098,6 +10108,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_crosstalk_teardown(self);
     clawt_daemon_handoff_teardown(self);
     clawt_daemon_sessions_teardown(self);
+    clawt_daemon_session_dirs_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
     clawt_daemon_provenance_teardown(self);

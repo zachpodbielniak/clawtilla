@@ -70,6 +70,9 @@ struct _ClawtMailboxRouter {
 	gpointer scheduled_data;
 	ClawtMailboxRouterTaskScopeFunc task_scope_func;
 	gpointer task_scope_data;
+	ClawtMailboxRouterSessionDirFunc session_dir_func;  /* VENTURE #213 */
+	gpointer session_dir_data;
+	GHashTable *held;           /* agent -> HeldItem, waiting on its dir */
 	ClawtMailboxRouterPrefaceFunc preface_func;
 	gpointer preface_data;
 	ClawtMailboxRouterFenceFunc fence_func;     /* a rehearsal's edge */
@@ -3375,6 +3378,113 @@ turn_task_cgroup(ClawtMailboxRouter *self, const gchar *agent_id,
 }
 
 /*
+ * @room_id's own directory for @agent_id, or %NULL (VENTURE #213).  Asked
+ * at delivery, when clawt_mailbox_router_drain() has already seen the
+ * head item's directory ready; a merged turn's other rooms are not
+ * waited for, and go without one if theirs is not there yet.
+ */
+static gchar *
+turn_session_dir(ClawtMailboxRouter *self, const gchar *agent_id,
+                 const gchar *room_id)
+{
+	gboolean pending = FALSE;
+	gchar *path;
+
+	if (self->session_dir_func == NULL || room_id == NULL)
+		return NULL;
+
+	path = self->session_dir_func(self, agent_id, room_id, &pending,
+	                              self->session_dir_data);
+	if (pending)
+		g_clear_pointer(&path, g_free);
+
+	return path;
+}
+
+/*
+ * A leased item waiting for its room's directory: the copy, the link it
+ * was leased for, and when.
+ */
+typedef struct {
+	ClawtMailboxItem *item;
+	ClawtLink        *link;   /* compared, never dereferenced */
+	gint64            since;  /* monotonic microseconds */
+} HeldItem;
+
+static void
+held_item_free(gpointer data)
+{
+	HeldItem *held = data;
+
+	clawt_mailbox_item_free(held->item);
+	g_free(held);
+}
+
+/*
+ * The item the drain held for @agent_id, if there is one it may still
+ * deliver.  One held under another link, or for too long, is dropped
+ * here: its lease is the mailbox's to run out, and the mailbox hands
+ * the item over again, so delivering the copy too would be twice.
+ */
+static ClawtMailboxItem *
+take_held(ClawtMailboxRouter *self, const gchar *agent_id, ClawtLink *link)
+{
+	HeldItem *held = g_hash_table_lookup(self->held, agent_id);
+	ClawtMailboxItem *item;
+
+	if (held == NULL)
+		return NULL;
+
+	if (held->link != link ||
+	    g_get_monotonic_time() - held->since >
+	        (gint64)CLAWT_MAILBOX_ROUTER_HOLD_SECONDS * G_USEC_PER_SEC) {
+		g_message("router: let %s's held item %s go; the mailbox gives "
+		          "it back when its lease runs out", agent_id,
+		          clawt_mailbox_item_get_id(held->item));
+		g_hash_table_remove(self->held, agent_id);
+		return NULL;
+	}
+
+	item = g_steal_pointer(&held->item);
+	held->item = NULL;
+	g_hash_table_remove(self->held, agent_id);
+
+	return item;
+}
+
+/*
+ * Whether @item's room directory is still being made.  The function
+ * then drains @agent_id again once it is, so the item is held here
+ * until that drain.
+ */
+static gboolean
+hold_for_session_dir(ClawtMailboxRouter *self, const gchar *agent_id,
+                     ClawtLink *link, ClawtMailboxItem **item)
+{
+	gboolean pending = FALSE;
+	g_autofree gchar *path = NULL;
+	HeldItem *held;
+
+	if (self->session_dir_func == NULL ||
+	    clawt_mailbox_item_get_room(*item) == NULL)
+		return FALSE;
+
+	path = self->session_dir_func(self, agent_id,
+	                              clawt_mailbox_item_get_room(*item),
+	                              &pending, self->session_dir_data);
+	if (!pending)
+		return FALSE;
+
+	held = g_new0(HeldItem, 1);
+	held->item = g_steal_pointer(item);
+	held->link = link;
+	held->since = g_get_monotonic_time();
+	g_hash_table_replace(self->held, g_strdup(agent_id), held);
+
+	return TRUE;
+}
+
+/*
  * One delivery, one entry, one turn.
  *
  * Returns: %FALSE when the link refused it; the item is put back and
@@ -3389,6 +3499,7 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	const gchar *task_id = turn_task(self, agent_id,
 		clawt_mailbox_item_get_task_id(item));
 	g_autofree gchar *task_cgroup = NULL;
+	g_autofree gchar *session_dir = NULL;
 	g_autofree gchar *body = NULL;
 	g_autoptr(GError) error = NULL;
 	ClawtRoom *item_room = NULL;
@@ -3415,12 +3526,14 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	 */
 	steer = steer_wanted(self, agent, link, item);
 	task_cgroup = turn_task_cgroup(self, agent_id, link, task_id);
+	session_dir = turn_session_dir(self, agent_id,
+	                               clawt_mailbox_item_get_room(item));
 
 	/*
 	 * The item's id rides every delivery, and with a steer request when
 	 * the policy asks for one: the agent answers chat.steered naming it.
 	 */
-	if (!clawt_link_deliver_task(link,
+	if (!clawt_link_deliver_turn(link,
 	                             clawt_mailbox_item_get_room(item),
 	                             from,
 	                             NULL,
@@ -3434,6 +3547,7 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	                             steer,
 	                             task_id,
 	                             task_cgroup,
+	                             session_dir,
 	                             &error)) {
 		/*
 		 * Put back and the drain stops here.  Continuing past a failed
@@ -3567,6 +3681,7 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	const gchar *task_id = clawt_mailbox_item_get_task_id(first);
 	const gchar *own_task;
 	g_autofree gchar *task_cgroup = NULL;
+	g_autofree gchar *session_dir = NULL;
 	gboolean any_peer = FALSE;
 	gboolean any_replies = FALSE;
 	gboolean prefaced = FALSE;
@@ -3682,10 +3797,11 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	/* A merge is results and notices: never the operator's own words. */
 	own_task = turn_task(self, agent_id, task_id);
 	task_cgroup = turn_task_cgroup(self, agent_id, link, own_task);
-	if (!clawt_link_deliver_task(link, room_id, from, NULL, text, task_id,
+	session_dir = turn_session_dir(self, agent_id, room_id);
+	if (!clawt_link_deliver_turn(link, room_id, from, NULL, text, task_id,
 	                             session_peer_for(room, agent_id), NULL,
 	                             FALSE, NULL, FALSE, own_task, task_cgroup,
-	                             &error)) {
+	                             session_dir, &error)) {
 		/* Every part goes back, in order, and the drain stops. */
 		for (i = 0; i < parts->len; i++)
 			clawt_mailbox_nack(mailbox,
@@ -3897,7 +4013,13 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 		}
 		g_hash_table_remove(self->budget_waiting, agent_id);
 
-        item = lease_next(self, agent, mailbox, &fresh);
+		/*
+		 * An item held for its room's directory goes first: it was
+		 * leased before anything behind it (VENTURE #213).
+		 */
+		item = take_held(self, agent_id, link);
+		if (item == NULL)
+			item = lease_next(self, agent, mailbox, &fresh);
 
 		/*
 		 * A new task, for an agent that starts each one afresh: the
@@ -3955,6 +4077,17 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 				continue;
 			}
 		}
+
+		/*
+		 * After the budget: an item that is not handed over at all
+		 * needs no directory.
+		 *
+		 * Its room's directory is still being made: held, and nothing
+		 * after it goes either, so the order the agent sees is kept.
+		 * The drain the directory's arrival asks for picks it up.
+		 */
+		if (hold_for_session_dir(self, agent_id, link, &item))
+			break;
 
 		/*
 		 * The notices in its digest go with it, as one turn; so do the
@@ -4066,6 +4199,7 @@ clawt_mailbox_router_dispose(GObject *object)
 	g_clear_pointer(&self->fresh_last, g_hash_table_unref);
 	g_clear_pointer(&self->resetting, g_hash_table_unref);
 	g_clear_pointer(&self->brief_pending, g_hash_table_unref);
+	g_clear_pointer(&self->held, g_hash_table_unref);
 
     G_OBJECT_CLASS(clawt_mailbox_router_parent_class)->dispose(object);
 }
@@ -4093,6 +4227,8 @@ clawt_mailbox_router_init(ClawtMailboxRouter *self)
 		NULL);
 	self->brief_pending = g_hash_table_new_full(g_str_hash, g_str_equal,
 		g_free, NULL);
+	self->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		held_item_free);
 	self->born_at = g_get_real_time() / G_USEC_PER_SEC;
 }
 
@@ -4153,6 +4289,18 @@ clawt_mailbox_router_set_task_scope_func(
 
 	self->task_scope_func = func;
 	self->task_scope_data = user_data;
+}
+
+void
+clawt_mailbox_router_set_session_dir_func(
+	ClawtMailboxRouter               *self,
+	ClawtMailboxRouterSessionDirFunc  func,
+	gpointer                          user_data)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->session_dir_func = func;
+	self->session_dir_data = user_data;
 }
 
 void
