@@ -62,6 +62,103 @@ gboolean clawt_team_may_assign(ClawtAgentConfig  *from,
                                gchar            **reason);
 
 /**
+ * CLAWT_TEAM_REMOTE_MEMBERS_KEY:
+ *
+ * The team key that lists another fleet's agents on a team, as
+ * `AGENT@ALIAS` (`teams.remote_members`, VENTURE #232).
+ */
+#define CLAWT_TEAM_REMOTE_MEMBERS_KEY "remote_members"
+
+/**
+ * clawt_team_of_remote:
+ * @config: the fleet configuration
+ * @ref: (nullable): another fleet's agent, `AGENT@ALIAS`
+ *
+ * Which team lists @ref in its `remote_members`: the first in the team
+ * list, as clawt_team_find_by_tag() picks one.  A ref on two teams is a
+ * fleet warning (clawt_team_validate_fleet()).
+ *
+ * Returns: (transfer full) (nullable): the team id, or %NULL when no
+ *   team has @ref
+ */
+gchar *clawt_team_of_remote(ClawtConfig *config, const gchar *ref);
+
+/**
+ * clawt_team_may_take_remote:
+ * @ref: the agent to put on a team, `AGENT@ALIAS`
+ * @tier: the tier this fleet holds the link with ALIAS at
+ * @status: (nullable): the link's status (`active`, `pending`,
+ *   `revoked`); %NULL when there is no link at all
+ * @lead: whether it would be the team's lead
+ * @reason: (out) (optional) (transfer full): why not, naming what to
+ *   change, when the answer is %FALSE
+ *
+ * Whether another fleet's agent may join a team here (VENTURE #232).
+ *
+ * Only over an active link of tier owned -- a fleet the operator runs
+ * too, so its agents are this operator's agents -- and never as the
+ * lead: a lead has to be somebody this fleet can start, read the
+ * workspace of and stop, and a remote agent is none of those.
+ *
+ * Pure, as clawt_team_may_assign() is.  Whether the agent is on that
+ * fleet's roster is the daemon's question, not this one's.
+ *
+ * Returns: %TRUE when it may
+ */
+gboolean clawt_team_may_take_remote(const gchar  *ref,
+                                    gint          tier,
+                                    const gchar  *status,
+                                    gboolean      lead,
+                                    gchar       **reason);
+
+/**
+ * clawt_team_may_assign_remote:
+ * @from: (nullable): the agent that wants to hand work over
+ * @ref: the other fleet's agent, `AGENT@ALIAS`
+ * @ref_team: (nullable): the team that lists @ref, from
+ *   clawt_team_of_remote()
+ * @stale: (nullable): why @ref is stale, or %NULL when it is not
+ * @reason: (out) (optional) (transfer full): why not, when the answer is
+ *   %FALSE
+ *
+ * clawt_team_may_assign() for a remote member (VENTURE #232): the chief
+ * of staff, and the lead of the team that lists @ref.  A stale member is
+ * refused to everybody, with the reason it is stale.
+ *
+ * Returns: %TRUE when @from may put work on @ref's list as a team member
+ */
+gboolean clawt_team_may_assign_remote(ClawtAgentConfig  *from,
+                                      const gchar       *ref,
+                                      const gchar       *ref_team,
+                                      const gchar       *stale,
+                                      gchar            **reason);
+
+/**
+ * clawt_team_remote_member_label:
+ * @member: (nullable): one entry of a team's `remote_members` in
+ *   `team.list`
+ *
+ * How a client shows another fleet's agent on a team: the ref, a fleet
+ * badge and its presence there, or why it is stale -- "worker@lab
+ * [Lab, running]", "worker@lab [Lab, stale: the link is revoked]".  One
+ * spelling for the CLI, GTK, web and libregnum clients.
+ *
+ * Returns: (transfer full): the label; empty for %NULL
+ */
+gchar *clawt_team_remote_member_label(JsonObject *member);
+
+/**
+ * clawt_team_remote_members_label:
+ * @team: (nullable): a team from `team.list`
+ *
+ * Every remote member's clawt_team_remote_member_label(), comma
+ * separated, in the order written.
+ *
+ * Returns: (transfer full): the labels, or an empty string for none
+ */
+gchar *clawt_team_remote_members_label(JsonObject *team);
+
+/**
  * ClawtTeamBadge:
  * @CLAWT_TEAM_BADGE_NONE: nothing to say -- an ordinary member
  * @CLAWT_TEAM_BADGE_LEAD: may hand work to its own team

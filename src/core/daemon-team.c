@@ -128,6 +128,34 @@ clawt_daemon_handle_team(
 
             json_builder_end_array(builder);
 
+            /*
+             * Another fleet's agents on this team (VENTURE #232), apart
+             * from `members` because a client looks each of those up as
+             * an agent of this fleet.  Each says where it is, what its
+             * fleet's roster says of it, and -- worked out now, never
+             * stored -- whether it is stale and why.  Not in running or
+             * total: those count agents this fleet runs.
+             */
+            {
+                g_auto(GStrv) refs = clawt_config_get_team_string_list(
+                    self->config, team->id, CLAWT_TEAM_REMOTE_MEMBERS_KEY);
+                guint r;
+
+                json_builder_set_member_name(builder, "remote_members");
+                json_builder_begin_array(builder);
+
+                for (r = 0; refs != NULL && refs[r] != NULL; r++) {
+                    g_autoptr(JsonObject) member =
+                        clawt_daemon_federation_member_json(self, refs[r]);
+                    JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+
+                    json_node_set_object(node, member);
+                    json_builder_add_value(builder, node);
+                }
+
+                json_builder_end_array(builder);
+            }
+
             clawt_daemon_add_string_member(builder, "lead", lead);
 
             /*
@@ -409,6 +437,155 @@ team_saved:
 
         return clawt_ipc_response_new(request,
                                       json_builder_get_root(builder));
+    }
+
+    /*
+     * Another fleet's agent onto a team (VENTURE #232).  Checked against
+     * what the daemon holds in memory -- the link's tier and status and
+     * the roster the peer last sent -- so nothing here waits on the
+     * other fleet; the save is queued and written off the main loop, and
+     * the reply waits for it as every config change does.  A ref is on
+     * one team, as an agent is: joining one leaves the other.
+     *
+     * The agents' TOOLS.org is not rewritten here.  Rendering writes
+     * files on the main loop, and a worker writing TOOLS.org would race
+     * the main loop's writes to its other regions; the lead's roster
+     * picks the member up at its next render, and clawtilla_list_teams
+     * shows it at once.
+     */
+    if (g_strcmp0(kind, "team.member.add") == 0) {
+        const gchar *team_id = clawt_ipc_payload_string(payload, "team");
+        const gchar *ref = clawt_ipc_payload_string(payload, "ref");
+        gboolean lead = clawt_ipc_payload_boolean(payload, "lead", FALSE);
+        g_autoptr(ClawtTeamSpec) spec = NULL;
+        g_autoptr(GPtrArray) teams = NULL;
+        g_autofree gchar *left = NULL;
+        guint i;
+
+        if (team_id == NULL || ref == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "team and ref are both required");
+
+        spec = clawt_config_get_team(self->config, team_id);
+        if (spec == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "no such team");
+
+        if (!clawt_daemon_federation_member_check(self, ref, lead, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        teams = clawt_config_get_teams(self->config);
+
+        for (i = 0; i < teams->len; i++) {
+            ClawtTeamSpec *other = g_ptr_array_index(teams, i);
+            g_auto(GStrv) refs = clawt_config_get_team_string_list(
+                self->config, other->id, CLAWT_TEAM_REMOTE_MEMBERS_KEY);
+            g_autoptr(GPtrArray) kept = g_ptr_array_new();
+            gboolean had = FALSE;
+            guint r;
+
+            for (r = 0; refs != NULL && refs[r] != NULL; r++) {
+                if (g_strcmp0(refs[r], ref) == 0) {
+                    had = TRUE;
+                    continue;
+                }
+                g_ptr_array_add(kept, refs[r]);
+            }
+
+            if (g_strcmp0(other->id, team_id) == 0) {
+                g_ptr_array_add(kept, (gpointer)ref);
+            } else if (!had) {
+                continue;
+            } else if (left == NULL) {
+                left = g_strdup(other->id);
+            }
+
+            g_ptr_array_add(kept, NULL);
+            clawt_config_set_team_string_list(
+                self->config, other->id, CLAWT_TEAM_REMOTE_MEMBERS_KEY,
+                (const gchar *const *)kept->pdata);
+        }
+
+        if (!clawt_config_save(self->config, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        if (left != NULL)
+            clawt_event_bus_emit(self->bus, "team.changed", left);
+        clawt_event_bus_emit(self->bus, "team.changed", team_id);
+
+        json_builder_begin_object(builder);
+        clawt_daemon_add_string_member(builder, "team", team_id);
+        clawt_daemon_add_string_member(builder, "ref", ref);
+        clawt_daemon_add_string_member(builder, "left", left);
+        json_builder_end_object(builder);
+
+        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+    }
+
+    /*
+     * Off a team: the one named, or whichever has it.  Allowed whatever
+     * the link's state, because taking a stale member off is what an
+     * operator does about one.
+     */
+    if (g_strcmp0(kind, "team.member.remove") == 0) {
+        const gchar *team_id = clawt_ipc_payload_string(payload, "team");
+        const gchar *ref = clawt_ipc_payload_string(payload, "ref");
+        g_autoptr(GPtrArray) teams = NULL;
+        g_autoptr(GPtrArray) from = g_ptr_array_new_with_free_func(g_free);
+        guint i;
+
+        if (ref == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "which agent? (ref, AGENT@ALIAS)");
+
+        teams = clawt_config_get_teams(self->config);
+
+        for (i = 0; i < teams->len; i++) {
+            ClawtTeamSpec *other = g_ptr_array_index(teams, i);
+            g_auto(GStrv) refs = NULL;
+            g_autoptr(GPtrArray) kept = g_ptr_array_new();
+            guint r;
+
+            if (team_id != NULL && g_strcmp0(other->id, team_id) != 0)
+                continue;
+
+            refs = clawt_config_get_team_string_list(
+                self->config, other->id, CLAWT_TEAM_REMOTE_MEMBERS_KEY);
+            if (refs == NULL ||
+                !g_strv_contains((const gchar *const *)refs, ref))
+                continue;
+
+            for (r = 0; refs[r] != NULL; r++)
+                if (g_strcmp0(refs[r], ref) != 0)
+                    g_ptr_array_add(kept, refs[r]);
+            g_ptr_array_add(kept, NULL);
+            clawt_config_set_team_string_list(
+                self->config, other->id, CLAWT_TEAM_REMOTE_MEMBERS_KEY,
+                (const gchar *const *)kept->pdata);
+            g_ptr_array_add(from, g_strdup(other->id));
+        }
+
+        if (from->len == 0)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       team_id != NULL
+                                           ? "that team has no such remote member"
+                                           : "no team has that remote member");
+
+        if (!clawt_config_save(self->config, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "teams");
+        json_builder_begin_array(builder);
+        for (i = 0; i < from->len; i++) {
+            clawt_event_bus_emit(self->bus, "team.changed",
+                                 g_ptr_array_index(from, i));
+            json_builder_add_string_value(builder, g_ptr_array_index(from, i));
+        }
+        json_builder_end_array(builder);
+        json_builder_end_object(builder);
+
+        return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
 
     if (g_strcmp0(kind, "team.remove") == 0) {

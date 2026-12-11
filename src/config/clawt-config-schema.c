@@ -2123,6 +2123,21 @@ static const ClawtSchemaEntry schema[] = {
   "hyphens.  `clawtilla team tag list --well-known` lists the tags this\n"
   "clawtilla knows.  See docs/team-tags.org.", "0.55.0" },
 
+{ "teams.remote_members", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "Agents of other fleets on this team, written AGENT@ALIAS.\n"
+  "\n"
+  "Only over a link of tier owned: a fleet you run yourself.  The lead\n"
+  "of the team (and the chief of staff) delegates to one the way it\n"
+  "delegates to a local member, and the work goes over the link as a\n"
+  "task there; its spend is counted on the fleet that runs it.  A\n"
+  "remote agent cannot be a team's lead.  A member whose link is\n"
+  "revoked or is no longer owned, or that has left its fleet's roster,\n"
+  "stays listed and is marked stale, and cannot be given work until it\n"
+  "is back.  Set with `clawtilla team assign AGENT@ALIAS TEAM`, removed\n"
+  "with `clawtilla team unassign AGENT@ALIAS`.  See\n"
+  "docs/federation.org.", "0.86.0" },
+
 /* ── integrations ────────────────────────────────────────────────── */
 { "teams.skills", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,

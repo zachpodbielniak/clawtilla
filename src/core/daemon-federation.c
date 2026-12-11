@@ -138,6 +138,8 @@ static gchar *hook_delegate(const gchar *agent_id, const gchar *ref, const gchar
                             gboolean *is_error, gpointer user_data);
 static ClawtPolicyMode hook_cap(const gchar *agent_id, const gchar *room_id, const gchar *tool,
                                 ClawtActionClass action, gpointer user_data);
+static void remote_members_changed(ClawtDaemon *self, const gchar *alias);
+static JsonObject *hook_member(const gchar *ref, gpointer user_data);
 
 static void
 peer_state_free(
@@ -413,6 +415,14 @@ publish_peer(
     clawt_event_set_detail(event, "alias", alias);
     clawt_event_set_detail(event, "change", change);
     clawt_event_bus_publish(self->bus, event);
+
+    /*
+     * A link revoked, re-tiered, forgotten or approved changes whether
+     * its agents on teams here are stale (VENTURE #232).  Health does
+     * not, and is published on every ping that moves it.
+     */
+    if (g_strcmp0(change, "health") != 0)
+        remote_members_changed(self, alias);
 }
 
 /*
@@ -1413,6 +1423,8 @@ store_roster(
         clawt_event_set_detail(event, "alias", ps->alias);
         clawt_event_bus_publish(self->bus, event);
     }
+    /* An agent that left (or came back to) its roster is (no longer) stale. */
+    remote_members_changed(self, ps->alias);
 }
 
 /* ---- pushing our roster ------------------------------------------------ */
@@ -3152,7 +3164,8 @@ clawt_daemon_federation_setup(
     clawt_daemon_federation_refresh_links(self);
     if (self->mcp_tools != NULL) {
         static const ClawtMcpFederationHooks hooks = {
-            hook_send, hook_list, hook_peers, hook_delegate, hook_cap, hook_admin
+            hook_send, hook_list, hook_peers, hook_delegate, hook_cap, hook_admin,
+            hook_member
         };
         clawt_mcp_tools_set_federation_hooks(self->mcp_tools, &hooks, self, NULL);
     }
@@ -4148,6 +4161,223 @@ clawt_daemon_federation_remote_agents(
     return out;
 }
 
+/* ---- another fleet's agents on a team here (VENTURE #232) -------------- */
+
+/*
+ * Why the remote member @ref cannot be given work, or NULL when it can.
+ *
+ * Worked out each time from what the daemon already holds -- the link's
+ * record and the last roster the peer sent -- rather than written down
+ * when something changes.  So nothing is written when a link is revoked
+ * or a roster moves, the operator's assignment is never lost, and a
+ * member that comes back (a roster that names it again, the tier set
+ * back to owned) is assignable again without anybody marking it so.
+ *
+ * A roster not received yet is not a reason: until the peer has said
+ * who it has, nobody is missing from it.  @out_entry is the member's
+ * row in that roster, when there is one.
+ */
+static gchar *
+member_stale(
+    ClawtDaemon   *self,
+    const gchar   *ref,
+    ClawtFedPeer **out_peer,
+    JsonObject   **out_entry
+){
+    g_autofree gchar *agent = NULL;
+    g_autofree gchar *alias = NULL;
+    ClawtFedPeer *peer;
+    PeerState *ps;
+    JsonArray *agents;
+    guint i;
+
+    if (out_peer != NULL)
+        *out_peer = NULL;
+    if (out_entry != NULL)
+        *out_entry = NULL;
+
+    if (!clawt_fed_ref_parse(ref, &agent, &alias))
+        return g_strdup("it is not AGENT@ALIAS");
+    if (!fed_on(self) || self->fed_registry == NULL)
+        return g_strdup("federation is off on this fleet");
+
+    peer = clawt_fed_registry_get(self->fed_registry, alias);
+    if (out_peer != NULL)
+        *out_peer = peer;
+    if (peer == NULL)
+        return g_strdup_printf("there is no link with %s any more", alias);
+    if (g_strcmp0(peer->status, "revoked") == 0)
+        return g_strdup_printf("the link with %s is revoked", alias);
+    if (g_strcmp0(peer->status, "active") != 0)
+        return g_strdup_printf("the link with %s is %s, not active", alias,
+                               peer->status != NULL ? peer->status : "unknown");
+    if (peer->tier != CLAWT_FED_TIER_OWNED)
+        return g_strdup_printf("the link with %s is tier %s, no longer owned", alias,
+                               clawt_fed_tier_nick(peer->tier));
+
+    ps = state_of(self, alias);
+    if (ps == NULL || ps->roster == NULL)
+        return NULL;
+
+    agents = json_object_get_array_member(ps->roster, "agents");
+    for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
+        JsonObject *a = json_array_get_object_element(agents, i);
+
+        if (g_strcmp0(obj_str(a, "id"), agent) == 0) {
+            if (out_entry != NULL)
+                *out_entry = a;
+            return NULL;
+        }
+    }
+    return g_strdup_printf("%s is no longer on %s's roster", agent, alias);
+}
+
+gchar *
+clawt_daemon_federation_member_stale(
+    ClawtDaemon *self,
+    const gchar *ref
+){
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    return member_stale(self, ref, NULL, NULL);
+}
+
+JsonObject *
+clawt_daemon_federation_member_json(
+    ClawtDaemon *self,
+    const gchar *ref
+){
+    g_autofree gchar *agent = NULL;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *stale = NULL;
+    ClawtFedPeer *peer = NULL;
+    JsonObject *entry = NULL;
+    JsonObject *o = json_object_new();
+
+    stale = member_stale(self, ref, &peer, &entry);
+    clawt_fed_ref_parse(ref, &agent, &alias);
+
+    json_object_set_string_member(o, "ref", ref);
+    if (agent != NULL)
+        json_object_set_string_member(o, "agent", agent);
+    if (alias != NULL)
+        json_object_set_string_member(o, "alias", alias);
+    json_object_set_string_member(o, "fleet", peer != NULL && peer->label != NULL
+                                              ? peer->label
+                                              : (alias != NULL ? alias : ref));
+    if (peer != NULL)
+        json_object_set_string_member(o, "tier", clawt_fed_tier_nick(peer->tier));
+    json_object_set_string_member(o, "name", obj_str(entry, "name") != NULL
+                                             ? obj_str(entry, "name")
+                                             : (agent != NULL ? agent : ref));
+    /*
+     * Presence is what the roster says, and only what it says: a peer
+     * whose grant hides presence sends none, and "unknown" is the
+     * honest answer then -- as it is before the first roster arrives.
+     */
+    json_object_set_string_member(o, "state", obj_str(entry, "state") != NULL
+                                              ? obj_str(entry, "state") : "unknown");
+    json_object_set_boolean_member(o, "busy",
+                                   entry != NULL &&
+                                   json_object_get_boolean_member_with_default(entry, "busy",
+                                                                               FALSE));
+    json_object_set_boolean_member(o, "stale", stale != NULL);
+    if (stale != NULL)
+        json_object_set_string_member(o, "stale_reason", stale);
+    return o;
+}
+
+gboolean
+clawt_daemon_federation_member_check(
+    ClawtDaemon  *self,
+    const gchar  *ref,
+    gboolean      lead,
+    GError      **error
+){
+    g_autofree gchar *agent = NULL;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *reason = NULL;
+    g_autofree gchar *stale = NULL;
+    ClawtFedPeer *peer;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (!fed_on(self) || self->fed_registry == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                    "federation is off on this fleet, so %s cannot be on a team here",
+                    ref != NULL ? ref : "another fleet's agent");
+        return FALSE;
+    }
+    if (!clawt_fed_ref_parse(ref, &agent, &alias) || g_strcmp0(agent, "user") == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "\"%s\" is not AGENT@ALIAS", ref != NULL ? ref : "");
+        return FALSE;
+    }
+
+    peer = clawt_fed_registry_get(self->fed_registry, alias);
+    if (!clawt_team_may_take_remote(ref, peer != NULL ? (gint)peer->tier : 0,
+                                    peer != NULL ? peer->status : NULL, lead, &reason)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED, reason);
+        return FALSE;
+    }
+
+    /*
+     * And on its fleet's roster.  Here, unlike member_stale(), a roster
+     * not received yet is a refusal: putting a name on a team nobody
+     * can check is how a typo becomes a member that never answers.
+     */
+    {
+        PeerState *ps = state_of(self, alias);
+
+        if (ps == NULL || ps->roster == NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+                        "%s has not sent its roster yet, so there is no telling whether "
+                        "it has an agent called %s; try again once the link is live",
+                        alias, agent);
+            return FALSE;
+        }
+    }
+    stale = member_stale(self, ref, NULL, NULL);
+    if (stale != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND, "%s cannot join a team: %s",
+                    ref, stale);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * A team with a member at @alias reads differently now -- its link
+ * changed, or the roster it is judged against did -- so the clients
+ * redraw it.  An event only; nothing is written.
+ */
+static void
+remote_members_changed(
+    ClawtDaemon *self,
+    const gchar *alias
+){
+    g_autoptr(GPtrArray) teams = NULL;
+    g_autofree gchar *suffix = NULL;
+    guint i;
+
+    if (self->config == NULL || self->bus == NULL || alias == NULL)
+        return;
+    teams = clawt_config_get_teams(self->config);
+    suffix = g_strdup_printf("@%s", alias);
+    for (i = 0; teams != NULL && i < teams->len; i++) {
+        ClawtTeamSpec *spec = g_ptr_array_index(teams, i);
+        g_auto(GStrv) refs = clawt_config_get_team_string_list(self->config, spec->id,
+                                                               CLAWT_TEAM_REMOTE_MEMBERS_KEY);
+        guint r;
+
+        for (r = 0; refs != NULL && refs[r] != NULL; r++)
+            if (g_str_has_suffix(refs[r], suffix)) {
+                clawt_event_bus_emit(self->bus, "team.changed", spec->id);
+                break;
+            }
+    }
+}
+
 /* ---- delegation between fleets (0.69.0) -------------------------------- */
 
 /*
@@ -4807,6 +5037,7 @@ clawt_daemon_federation_delegate(
     ClawtTask *task;
     ClawtFedPeer *peer;
     gint depth = 0;
+    gboolean as_member = FALSE;
 
     if (!fed_on(self)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED, "federation is off on this fleet");
@@ -4816,6 +5047,34 @@ clawt_daemon_federation_delegate(
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "\"%s\" is not AGENT@FLEET", ref != NULL ? ref : "");
         return NULL;
+    }
+    /*
+     * A remote member of a team here (VENTURE #232) is assigned the way
+     * a local one is: its team's lead and the chief of staff may, without
+     * agents.tools.federation, and a stale one may not be given work by
+     * any agent -- said first, with why it is stale, because "the link
+     * is revoked" alone does not tell a lead that its team changed.
+     */
+    if (g_strcmp0(from, "user") != 0) {
+        g_autofree gchar *team = clawt_team_of_remote(self->config, ref);
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, from);
+
+        if (team != NULL) {
+            g_autofree gchar *stale = member_stale(self, ref, NULL, NULL);
+            g_autofree gchar *why = NULL;
+
+            if (clawt_team_may_assign_remote(agent != NULL ? clawt_agent_get_config(agent)
+                                                           : NULL,
+                                             ref, team, stale, &why))
+                as_member = TRUE;
+            else if (stale != NULL ||
+                     agent == NULL ||
+                     !clawt_agent_config_get_boolean(clawt_agent_get_config(agent),
+                                                     "tools.federation")) {
+                g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED, why);
+                return NULL;
+            }
+        }
     }
     peer = clawt_fed_registry_get(self->fed_registry, alias);
     if (peer == NULL || g_strcmp0(peer->status, "active") != 0) {
@@ -4827,7 +5086,9 @@ clawt_daemon_federation_delegate(
         const gchar *turn_task;
 
         if (agent == NULL
-            || !clawt_agent_config_get_boolean(clawt_agent_get_config(agent), "tools.federation")) {
+            || (!as_member
+                && !clawt_agent_config_get_boolean(clawt_agent_get_config(agent),
+                                                   "tools.federation"))) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
                         "%s may not hand work to other fleets (agents.tools.federation is off)",
                         from);
@@ -6425,6 +6686,14 @@ hook_delegate(
                                "cancels the work there too.%s%s", ref, task_id,
                                escrow != NULL ? " " : "", escrow != NULL ? escrow : "");
     }
+}
+
+static JsonObject *
+hook_member(
+    const gchar *ref,
+    gpointer     user_data
+){
+    return clawt_daemon_federation_member_json(user_data, ref);
 }
 
 static ClawtPolicyMode

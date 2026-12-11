@@ -4226,6 +4226,27 @@ gchar    *clawt_daemon_federation_open(ClawtDaemon  *self,
 JsonArray *clawt_daemon_federation_remote_agents(ClawtDaemon *self);
 GPtrArray *clawt_daemon_federation_mention_names(ClawtDaemon *self, const gchar *room_id);
 JsonObject *clawt_daemon_federation_deliveries(ClawtDaemon *self, const gchar *room_id);
+/*
+ * Another fleet's agents on a team here (VENTURE #232).
+ *
+ * clawt_daemon_federation_member_stale(): why @ref cannot be given work
+ *   (its link revoked, not active, no longer owned, or it left the
+ *   peer's roster), or NULL; worked out from what is held, never stored.
+ * clawt_daemon_federation_member_json(): @ref as team.list shows it --
+ *   ref, agent, alias, fleet, tier, name, state, busy, stale and
+ *   stale_reason.
+ * clawt_daemon_federation_member_check(): whether @ref may join a team
+ *   (and as lead): an owned, active link, its roster received and
+ *   naming it.  Reads only what is in memory.
+ */
+gchar      *clawt_daemon_federation_member_stale(ClawtDaemon *self,
+                                                 const gchar *ref);
+JsonObject *clawt_daemon_federation_member_json(ClawtDaemon *self,
+                                                const gchar *ref);
+gboolean    clawt_daemon_federation_member_check(ClawtDaemon  *self,
+                                                 const gchar  *ref,
+                                                 gboolean      lead,
+                                                 GError      **error);
 gchar    *clawt_daemon_federation_delegate(ClawtDaemon  *self,
                                            const gchar  *from,
                                            const gchar  *ref,

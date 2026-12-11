@@ -813,6 +813,9 @@ void clawt_mcp_tools_set_ephemeral_hooks(ClawtMcpTools                *self,
  * @admin: runs one of the `clawtilla_federation_*` admin tools (invite,
  *   set_tier, tag, revoke) as @agent_id, answering what to tell it
  *   (transfer full) (0.72.0)
+ * @member: another fleet's agent @ref as a team member here, the
+ *   object `team.list` carries under `remote_members` (ref, fleet,
+ *   state, stale, stale_reason ...) (transfer full) (VENTURE #232)
  *
  * What the daemon supplies for federation (since 0.68.0).  Unset, no
  * agent is offered another fleet; set, only an agent with
@@ -830,6 +833,7 @@ typedef struct {
                            ClawtActionClass action, gpointer user_data);
     gchar *(*admin)(const gchar *agent_id, const gchar *tool, JsonObject *arguments,
                     gboolean *is_error, gpointer user_data);
+    JsonObject *(*member)(const gchar *ref, gpointer user_data);
 } ClawtMcpFederationHooks;
 
 /**
