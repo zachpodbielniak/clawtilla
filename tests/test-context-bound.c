@@ -173,6 +173,14 @@ end_turn(Fixture *fixture, const gchar *agent_id)
 	                                                 agent_id), FALSE, NULL);
 }
 
+/* Busy, as just after a delivery: a turn is running. */
+static gboolean
+turn_running_for_test(ClawtAgent *agent)
+{
+	return clawt_agent_get_busy(agent) ||
+	       clawt_agent_get_typing_rooms(agent) > 0;
+}
+
 /* A settle notice into @room for @agent_id, as send_settle_notice() does. */
 static void
 send_notice(Fixture *fixture, const gchar *room, const gchar *agent_id,
@@ -848,6 +856,436 @@ test_clearing_sessions_keeps_the_database(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── A session's age (session.max_age_minutes, VENTURE #225) ──────── */
+
+#define AGE_FLEET \
+	"agents:\n" \
+	"  - id: lead\n    session:\n      routing_mode: agent\n" \
+	"      max_age_minutes: 1\n"
+
+/* The router's start time for @agent_id is between @low and @high. */
+static void
+assert_started_between(ClawtMailboxRouter *router, const gchar *agent_id,
+                       gint64 low, gint64 high)
+{
+	gint64 started = clawt_mailbox_router_get_session_started(router,
+	                                                          agent_id);
+
+	g_assert_cmpint(started, >=, low);
+	g_assert_cmpint(started, <=, high);
+}
+
+/* What the router published of @kind since @cursor, counted. */
+static guint
+events_of(ClawtEventBus *bus, guint64 cursor, const gchar *kind,
+          gchar **detail_out, const gchar *detail_key)
+{
+	g_autoptr(GPtrArray) events = clawt_event_bus_replay(bus, cursor, NULL);
+	guint count = 0;
+	guint i;
+
+	for (i = 0; events != NULL && i < events->len; i++) {
+		ClawtEvent *event = g_ptr_array_index(events, i);
+
+		if (g_strcmp0(clawt_event_get_kind(event), kind) != 0)
+			continue;
+		count++;
+		if (detail_out != NULL && detail_key != NULL) {
+			g_free(*detail_out);
+			*detail_out = g_strdup(clawt_event_get_detail(event,
+			                                              detail_key));
+		}
+	}
+
+	return count;
+}
+
+/*
+ * With max_age_minutes 1 and the router's clock moved past it: a session
+ * whose turn is still running is left alone and the item for it waits;
+ * the turn's end drops the session before the next delivery, which
+ * waits for the new one and opens with the brief.  The reset is logged
+ * and published as session.aged_out, and the age starts again.
+ */
+static void
+test_an_old_session_is_reset_at_the_turn_boundary(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(64);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *delivered = NULL;
+	g_autofree gchar *minutes = NULL;
+	ClawtAgent *lead;
+	const gchar *user_room;
+	gint64 first;
+
+	fixture_setup(&fixture, AGE_FLEET);
+	clawt_mailbox_router_set_event_bus(fixture.router, bus);
+	lead = clawt_agent_manager_get(fixture.agents, "lead");
+	give_agent_a_link(&fixture, "lead");
+	user_room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "lead", "user"));
+
+	/* The session's first turn: its age counts from this delivery. */
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), ==, 0);
+	first = fixture_clock(&fixture);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		user_room, "the first thing", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	assert_started_between(fixture.router, "lead", first,
+	                       fixture_clock(&fixture));
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "the first thing"));
+
+	/*
+	 * A minute and more later, with that turn still running: nothing is
+	 * touched and the new item waits -- it must not reach the old
+	 * session either.
+	 */
+	fixture.offset = 61;
+	g_assert_true(turn_running_for_test(lead));
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		user_room, "while it works", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+	g_clear_pointer(&delivered, g_free);
+	delivered = read_all(&fixture, "lead");
+	g_assert_cmpstr(delivered, ==, "");
+	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(lead)),
+	                 ==, 1);
+
+	/* The turn ends: dropped before the next delivery, which waits. */
+	end_turn(&fixture, "lead");
+	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "lead"),
+	                 ==, 0);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	g_assert_cmpuint(events_of(bus, 0, "session.aged_out", &minutes,
+	                           "age_minutes"), ==, 1);
+	g_assert_cmpstr(minutes, ==, "1");
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), ==, 0);
+	g_assert_cmpuint(clawt_mailbox_router_get_session_generation(
+		fixture.router, "lead"), ==, 1);
+
+	/* Half-reset: a drain hands nothing over. */
+	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "lead"),
+	                 ==, 0);
+	g_clear_pointer(&delivered, g_free);
+	delivered = read_all(&fixture, "lead");
+	g_assert_cmpstr(delivered, ==, "");
+
+	/* The new session: its first delivery opens with the brief. */
+	give_agent_a_link(&fixture, "lead");
+	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	g_clear_pointer(&delivered, g_free);
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "This is a fresh session"));
+	g_assert_nonnull(strstr(delivered, "while it works"));
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	/* ...and the age starts again from it. */
+	assert_started_between(fixture.router, "lead", first + 61,
+	                       fixture_clock(&fixture));
+
+	fixture_teardown(&fixture);
+}
+
+/* 0 never drops a session for its age, however old. */
+static void
+test_max_age_zero_never_resets(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *delivered = NULL;
+	const gchar *room;
+	guint i;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: dev\n    session:\n      max_age_minutes: 0\n");
+	give_agent_a_link(&fixture, "dev");
+	room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "dev", "user"));
+
+	for (i = 0; i < 4; i++) {
+		g_autofree gchar *body = g_strdup_printf("message %u", i);
+
+		/* A year apart. */
+		fixture.offset = (gint64)i * 365 * 24 * 3600;
+		g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router,
+			"user", room, body, NULL, 0, &error), ==, 1);
+		g_assert_no_error(error);
+		end_turn(&fixture, "dev");
+	}
+
+	delivered = read_all(&fixture, "dev");
+	g_assert_nonnull(strstr(delivered, "message 3"));
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A new task's fresh session restarts the age: 100 s after the session
+ * that preceded it began, but 50 s into the new one, a 1-minute limit
+ * does not drop it.
+ */
+static void
+test_a_fresh_task_session_restarts_the_age(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task = NULL;
+	g_autofree gchar *delivered = NULL;
+	const gchar *room;
+
+	fixture_setup(&fixture, AGE_FLEET
+		"      fresh_on_task: true\n      fresh_min_seconds: 0\n");
+	give_agent_a_link(&fixture, "lead");
+	room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "lead", "user"));
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		room, "good morning", NULL, 0, &error), ==, 1);
+	end_turn(&fixture, "lead");
+
+	/* 50 s in, a new task: fresh_on_task drops the session. */
+	fixture.offset = 50;
+	task = start_task(&fixture, "chief", "lead", "the widget");
+	send_task(&fixture, "chief", "lead", task, "build the widget");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), ==, 0);
+	give_agent_a_link(&fixture, "lead");
+	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), >=, fixture_clock(&fixture) - 1);
+	end_turn(&fixture, "lead");
+
+	/* 100 s after the first session began, 50 s into this one. */
+	fixture.offset = 100;
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		room, "how is it going", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "how is it going"));
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Both reasons at one boundary -- a new task reaching a session past its
+ * age -- are one fresh session, and the task is not taken as new again
+ * by the session it started.  Then, inside session.fresh_min_seconds,
+ * an old session is left alone; past it, it is dropped.
+ */
+static void
+test_both_reasons_are_one_reset(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task = NULL;
+	g_autofree gchar *delivered = NULL;
+	const gchar *room;
+
+	fixture_setup(&fixture, AGE_FLEET
+		"      fresh_on_task: true\n      fresh_min_seconds: 600\n");
+	give_agent_a_link(&fixture, "lead");
+	room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "lead", "user"));
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		room, "good morning", NULL, 0, &error), ==, 1);
+	end_turn(&fixture, "lead");
+
+	/* Old, and a new task arrives: one fresh session. */
+	fixture.offset = 61;
+	task = start_task(&fixture, "chief", "lead", "the widget");
+	send_task(&fixture, "chief", "lead", task, "build the widget");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "lead"),
+	                 ==, 0);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	give_agent_a_link(&fixture, "lead");
+	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "build the widget"));
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	g_assert_cmpuint(clawt_mailbox_router_get_session_generation(
+		fixture.router, "lead"), ==, 1);
+	end_turn(&fixture, "lead");
+
+	/* 2 min into the new session, but inside fresh_min_seconds: kept. */
+	fixture.offset = 61 + 120;
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		room, "still there?", NULL, 0, &error), ==, 1);
+	g_clear_pointer(&delivered, g_free);
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "still there?"));
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	end_turn(&fixture, "lead");
+
+	/* Past it: dropped. */
+	fixture.offset = 61 + 601;
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		room, "and now?", NULL, 0, &error), ==, 1);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 2);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A start time read back from the disk: the older wins, and one read
+ * for a session a fresh one has since replaced is not taken.
+ */
+static void
+test_a_restored_start_time(void)
+{
+	Fixture fixture = { 0 };
+
+	fixture_setup(&fixture, AGE_FLEET);
+
+	g_assert_false(clawt_mailbox_router_restore_session_started(
+		fixture.router, "lead", 0, 0));
+	g_assert_true(clawt_mailbox_router_restore_session_started(
+		fixture.router, "lead", 5000, 0));
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), ==, 5000);
+
+	/* Newer than what the router has: kept as it is. */
+	g_assert_false(clawt_mailbox_router_restore_session_started(
+		fixture.router, "lead", 6000, 0));
+	g_assert_true(clawt_mailbox_router_restore_session_started(
+		fixture.router, "lead", 4000, 0));
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), ==, 4000);
+
+	/* Another generation's is not this session's. */
+	g_assert_false(clawt_mailbox_router_restore_session_started(
+		fixture.router, "lead", 1000, 7));
+	g_assert_cmpint(clawt_mailbox_router_get_session_started(
+		fixture.router, "lead"), ==, 4000);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Room mode, where a busy agent is still handed another room's item: an
+ * old session is not dropped under the running turn, and the item waits
+ * -- it must not reach the old session -- until the turn's end.
+ */
+static void
+test_an_old_session_waits_out_a_turn_in_room_mode(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *delivered = NULL;
+	ClawtAgent *dev;
+	const gchar *user_room;
+	const gchar *peer_room;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: dev\n    session:\n      routing_mode: room\n"
+		"      max_age_minutes: 1\n");
+	dev = clawt_agent_manager_get(fixture.agents, "dev");
+	give_agent_a_link(&fixture, "dev");
+	user_room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "dev", "user"));
+	peer_room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "dev", "chief"));
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		user_room, "start on it", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	g_free(read_all(&fixture, "dev"));
+
+	/* Old, mid-turn, and another room speaks: held, nothing dropped. */
+	fixture.offset = 61;
+	g_assert_true(turn_running_for_test(dev));
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "chief",
+		peer_room, "a side question", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+	delivered = read_all(&fixture, "dev");
+	g_assert_null(strstr(delivered, "a side question"));
+	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(dev)),
+	                 ==, 1);
+
+	/* The turn ends: dropped, and the item waits for the new session. */
+	end_turn(&fixture, "dev");
+	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "dev"),
+	                 ==, 0);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Both reasons at one boundary with no minimum gap
+ * (fresh_min_seconds: 0): still one reset.  The task the old session's
+ * reset was for is remembered as seen, so the new session it starts is
+ * not dropped for it again.
+ */
+static void
+test_both_reasons_are_one_reset_without_a_gap(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task = NULL;
+	g_autofree gchar *delivered = NULL;
+	const gchar *room;
+
+	fixture_setup(&fixture, AGE_FLEET
+		"      fresh_on_task: true\n      fresh_min_seconds: 0\n");
+	give_agent_a_link(&fixture, "lead");
+	room = clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture.rooms, "lead", "user"));
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		room, "good morning", NULL, 0, &error), ==, 1);
+	end_turn(&fixture, "lead");
+
+	fixture.offset = 61;
+	task = start_task(&fixture, "chief", "lead", "the widget");
+	send_task(&fixture, "chief", "lead", task, "build the widget");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	give_agent_a_link(&fixture, "lead");
+	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "build the widget"));
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/* `config validate` refuses a negative max_age_minutes. */
+static void
+test_a_negative_max_age_is_refused(void)
+{
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+
+	config = clawt_config_load_from_string(
+		"agents:\n  - id: lead\n    session:\n      max_age_minutes: -5\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_config_validate(config, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, "session.max_age_minutes"));
+	g_clear_error(&error);
+	g_clear_object(&config);
+
+	config = clawt_config_load_from_string(
+		"agents:\n  - id: lead\n    session:\n      max_age_minutes: 0\n",
+		&error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_config_validate(config, &error));
+	g_assert_no_error(error);
+}
+
 /* ── Defaults ────────────────────────────────────────────────────── */
 
 /*
@@ -946,6 +1384,41 @@ test_fresh_default_follows_routing_mode(void)
 		clawt_config_get_agent(config, "dev"), "session.fresh_on_task"));
 }
 
+/*
+ * session.max_age_minutes follows session.fresh_on_task's default: a day
+ * for a coordinator in routing_mode agent, 0 for one in room mode and
+ * for everybody else, and a value said out loud wins.
+ */
+static void
+test_max_age_default_follows_the_role(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = NULL;
+
+	config = clawt_config_load_from_string(
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"    session:\n      routing_mode: room\n"
+		"  - id: lead\n    team: build\n    team_role: lead\n"
+		"  - id: quiet\n    team: build\n    team_role: lead\n"
+		"    session:\n      max_age_minutes: 0\n"
+		"  - id: dev\n    team: build\n    team_role: member\n"
+		"  - id: asked\n    session:\n      max_age_minutes: 90\n",
+		&error);
+	g_assert_no_error(error);
+
+	g_assert_cmpint(clawt_agent_config_get_int(clawt_config_get_agent(
+		config, "lead"), "session.max_age_minutes"), ==, 1440);
+	g_assert_cmpint(clawt_agent_config_get_int(clawt_config_get_agent(
+		config, "chief"), "session.max_age_minutes"), ==, 0);
+	g_assert_cmpint(clawt_agent_config_get_int(clawt_config_get_agent(
+		config, "quiet"), "session.max_age_minutes"), ==, 0);
+	g_assert_cmpint(clawt_agent_config_get_int(clawt_config_get_agent(
+		config, "dev"), "session.max_age_minutes"), ==, 0);
+	g_assert_cmpint(clawt_agent_config_get_int(clawt_config_get_agent(
+		config, "asked"), "session.max_age_minutes"), ==, 90);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -975,6 +1448,24 @@ main(int argc, char **argv)
 	                test_clearing_sessions_keeps_the_database);
 	g_test_add_func("/context-bound/defaults/follow-the-role",
 	                test_defaults_follow_the_role);
+	g_test_add_func("/context-bound/age/reset-at-the-turn-boundary",
+	                test_an_old_session_is_reset_at_the_turn_boundary);
+	g_test_add_func("/context-bound/age/room-mode-waits-out-a-turn",
+	                test_an_old_session_waits_out_a_turn_in_room_mode);
+	g_test_add_func("/context-bound/age/both-reasons-one-reset-no-gap",
+	                test_both_reasons_are_one_reset_without_a_gap);
+	g_test_add_func("/context-bound/age/zero-never-resets",
+	                test_max_age_zero_never_resets);
+	g_test_add_func("/context-bound/age/fresh-task-restarts-the-age",
+	                test_a_fresh_task_session_restarts_the_age);
+	g_test_add_func("/context-bound/age/both-reasons-one-reset",
+	                test_both_reasons_are_one_reset);
+	g_test_add_func("/context-bound/age/restored-start-time",
+	                test_a_restored_start_time);
+	g_test_add_func("/context-bound/age/negative-refused",
+	                test_a_negative_max_age_is_refused);
+	g_test_add_func("/context-bound/defaults/max-age-follows-role",
+	                test_max_age_default_follows_the_role);
 	g_test_add_func("/context-bound/defaults/fresh-follows-routing-mode",
 	                test_fresh_default_follows_routing_mode);
 

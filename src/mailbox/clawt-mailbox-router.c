@@ -85,7 +85,27 @@ struct _ClawtMailboxRouter {
 	GHashTable *resetting;      /* agents whose session is being dropped */
 	GHashTable *brief_pending;  /* agents whose next delivery opens with
 	                             * the session brief */
+
+	/*
+	 * Each session's age (session.max_age_minutes, VENTURE #225): agent
+	 * -> SessionAge.  The start is the first delivery of the session,
+	 * kept on the disk by whoever set session_start_func, so a restart
+	 * does not make an old session young; the generation counts fresh
+	 * sessions, so a start time read back after one is not taken.
+	 */
+	GHashTable *session_age;
+	ClawtMailboxRouterSessionStartFunc session_start_func;
+	gpointer session_start_data;
 };
+
+typedef struct {
+	gint64 started_at;   /* first turn of the session; 0 for none yet */
+	guint  generation;   /* fresh sessions so far */
+} SessionAge;
+
+/* A delivery reached the agent; defined with the fresh-session code. */
+static void session_turn_began(ClawtMailboxRouter *self,
+                               const gchar        *agent_id);
 
 G_DEFINE_FINAL_TYPE(ClawtMailboxRouter, clawt_mailbox_router, G_TYPE_OBJECT)
 
@@ -2509,12 +2529,17 @@ with_ack_notes(ClawtMailboxRouter *self, const gchar *agent_id, gchar *body)
 	return out;
 }
 
-/* What with_ack_notes() opened a delivery with has now been said. */
+/*
+ * What with_ack_notes() opened a delivery with has now been said.  Every
+ * delivery that reached the agent comes through here, so it is also
+ * where a session's first turn is noted (session_turn_began()).
+ */
 static void
 opened_delivered(ClawtMailboxRouter *self, const gchar *agent_id)
 {
 	g_hash_table_remove(self->ack_notes, agent_id);
 	g_hash_table_remove(self->brief_pending, agent_id);
+	session_turn_began(self, agent_id);
 }
 
 /*
@@ -2770,6 +2795,107 @@ task_seen(ClawtMailboxRouter *self, const gchar *agent_id,
 	g_hash_table_add(seen, g_strdup(task_id));
 }
 
+/* @agent_id's age record, made on first use. */
+static SessionAge *
+session_age(ClawtMailboxRouter *self, const gchar *agent_id)
+{
+	SessionAge *age = g_hash_table_lookup(self->session_age, agent_id);
+
+	if (age == NULL) {
+		age = g_new0(SessionAge, 1);
+		g_hash_table_insert(self->session_age, g_strdup(agent_id), age);
+	}
+
+	return age;
+}
+
+/*
+ * The first delivery of a session has reached the agent: its age counts
+ * from now.  Said to the daemon, which keeps it on the disk on a worker
+ * and hands back the older of it and what was there already.
+ */
+static void
+session_turn_began(ClawtMailboxRouter *self, const gchar *agent_id)
+{
+	SessionAge *age = session_age(self, agent_id);
+
+	if (age->started_at > 0)
+		return;
+
+	age->started_at = router_now(self);
+
+	if (self->session_start_func != NULL)
+		self->session_start_func(self, agent_id, age->started_at,
+		                         age->generation, self->session_start_data);
+}
+
+/*
+ * A fresh session is starting, whatever asked for it: the next one's
+ * age counts from its own first turn, and a start time still on its way
+ * back from the disk belongs to the session being dropped.
+ */
+static void
+session_age_reset(ClawtMailboxRouter *self, const gchar *agent_id)
+{
+	SessionAge *age = session_age(self, agent_id);
+
+	age->started_at = 0;
+	age->generation++;
+}
+
+/*
+ * Whether @agent_id's session is at least `session.max_age_minutes` old;
+ * its age in seconds goes to *@age_out.  Never when the key is 0, the
+ * daemon cannot make fresh sessions, or the session has had no turn.  A
+ * comparison of two numbers in memory: this runs on every drain.
+ */
+static gboolean
+session_overdue(ClawtMailboxRouter *self, const gchar *agent_id, gint64 now,
+                gint64 *age_out)
+{
+	ClawtAgentConfig *config = agent_config(self, agent_id);
+	SessionAge *age;
+	gint64 limit;
+
+	*age_out = 0;
+
+	if (self->fresh_func == NULL || config == NULL)
+		return FALSE;
+
+	limit = clawt_agent_config_get_int(config, "session.max_age_minutes");
+	if (limit <= 0)
+		return FALSE;
+
+	age = g_hash_table_lookup(self->session_age, agent_id);
+	if (age == NULL || age->started_at <= 0)
+		return FALSE;
+
+	*age_out = MAX(0, now - age->started_at);
+
+	return *age_out >= limit * 60;
+}
+
+/*
+ * Whether `session.fresh_min_seconds` has passed since @agent_id's last
+ * fresh session.  Both reasons for one share the gap: an old session is
+ * not dropped again a minute after a new task dropped it.
+ */
+static gboolean
+fresh_gap_passed(ClawtMailboxRouter *self, const gchar *agent_id, gint64 now)
+{
+	ClawtAgentConfig *config = agent_config(self, agent_id);
+	gint64 *last = g_hash_table_lookup(self->fresh_last, agent_id);
+	gint64 gap;
+
+	if (last == NULL || config == NULL)
+		return TRUE;
+
+	gap = MAX(0, clawt_agent_config_get_int(config,
+	                                        "session.fresh_min_seconds"));
+
+	return now - *last >= gap;
+}
+
 /*
  * Whether @agent_id gets a fresh session now, for a new task: it asked
  * for them (`session.fresh_on_task`), the daemon can make one, and its
@@ -2781,18 +2907,12 @@ fresh_session_wanted(ClawtMailboxRouter *self, const gchar *agent_id,
                      gint64 now)
 {
 	ClawtAgentConfig *config = agent_config(self, agent_id);
-	gint64 *last;
-	gint64 gap;
 
 	if (self->fresh_func == NULL || config == NULL ||
 	    !clawt_agent_config_get_boolean(config, "session.fresh_on_task"))
 		return FALSE;
 
-	gap = MAX(0, clawt_agent_config_get_int(config,
-	                                        "session.fresh_min_seconds"));
-	last = g_hash_table_lookup(self->fresh_last, agent_id);
-
-	return last == NULL || now - *last >= gap;
+	return fresh_gap_passed(self, agent_id, now);
 }
 
 static gboolean
@@ -2865,18 +2985,30 @@ checkout_turn_running(ClawtMailboxRouter *self, ClawtAgent *agent)
  */
 static ClawtMailboxItem *
 lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
-           gboolean *fresh)
+           gboolean *fresh, gint64 *aged)
 {
 	const gchar *agent_id = clawt_agent_get_id(agent);
 	g_autoptr(GPtrArray) waiting = NULL;
 	gint64 window = digest_window(self, agent_id);
 	gboolean fresh_enabled = fresh_on_task(self, agent_id);
 	gint64 now = router_now(self);
+	gint64 age = 0;
+	gboolean overdue;
 	gboolean one_session_busy;
 	gboolean checkout_busy;
 	guint i;
 
 	*fresh = FALSE;
+	*aged = 0;
+
+	/*
+	 * An old session (`session.max_age_minutes`, VENTURE #225) is
+	 * dropped before the next delivery, never under a turn, and not
+	 * inside `session.fresh_min_seconds` of the last fresh session --
+	 * which a new task's may have been a moment ago.
+	 */
+	overdue = session_overdue(self, agent_id, now, &age) &&
+	          fresh_gap_passed(self, agent_id, now);
 
 	/*
 	 * One session for every room (`session.routing_mode: agent`): an
@@ -2905,7 +3037,7 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 
 	if (!one_session_busy && !checkout_busy &&
 	    clawt_agent_get_typing_rooms(agent) == 0 && window == 0 &&
-	    !fresh_enabled)
+	    !fresh_enabled && !overdue)
 		return clawt_mailbox_lease(mailbox, 0);
 
 	waiting = clawt_mailbox_list(mailbox, NULL);
@@ -2931,6 +3063,28 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 		if (window > 0 && item_is_notice(self, candidate) &&
 		    !digest_due(self, agent_id, waiting, candidate, window, now))
 			continue;
+
+		/*
+		 * Something is about to be handed over and the session is too
+		 * old.  Under a turn it waits -- the turn's end drains again --
+		 * so nothing more reaches the old session.  Between turns the
+		 * session is dropped and this waits for the new one.  One fresh
+		 * session serves both reasons: a new task it carries is
+		 * remembered as seen, so fresh_on_task does not drop the new
+		 * session for it a second time.
+		 */
+		if (overdue) {
+			if (turn_running(agent))
+				continue;
+
+			if (fresh_enabled && task_is_new(self, agent_id, candidate))
+				task_seen(self, agent_id,
+				          clawt_mailbox_item_get_task_id(candidate));
+
+			*fresh = TRUE;
+			*aged = age;
+			return NULL;
+		}
 
 		if (fresh_enabled && task_is_new(self, agent_id, candidate)) {
 			gboolean wanted = fresh_session_wanted(self, agent_id, now);
@@ -3990,6 +4144,7 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 		g_autoptr(GPtrArray) parts = NULL;
         g_autoptr(GError) error = NULL;
 		gboolean fresh = FALSE;
+		gint64 aged = 0;
 
 		/*
 		 * Queued work survives a cap: never lease/ack it while blocked,
@@ -4017,16 +4172,18 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 
 		/*
 		 * An item held for its room's directory goes first: it was
-		 * leased before anything behind it (VENTURE #213).
+		 * leased before anything behind it (VENTURE #213), and the
+		 * session's age was asked about when it was (lease_next()).
 		 */
 		item = take_held(self, agent_id, link);
 		if (item == NULL)
-			item = lease_next(self, agent, mailbox, &fresh);
+			item = lease_next(self, agent, mailbox, &fresh, &aged);
 
 		/*
-		 * A new task, for an agent that starts each one afresh: the
-		 * daemon drops the session, and nothing more is delivered until
-		 * it says the new one is there.
+		 * A new task, for an agent that starts each one afresh, or a
+		 * session past `session.max_age_minutes`: the daemon drops the
+		 * session, and nothing more is delivered until it says the new
+		 * one is there.  Either reason restarts the age clock.
 		 */
 		if (fresh) {
 			gint64 *when = g_new(gint64, 1);
@@ -4035,6 +4192,23 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 			g_hash_table_insert(self->fresh_last, g_strdup(agent_id), when);
 			g_hash_table_add(self->resetting, g_strdup(agent_id));
 			g_hash_table_add(self->brief_pending, g_strdup(agent_id));
+			session_age_reset(self, agent_id);
+
+			if (aged > 0) {
+				g_autofree gchar *minutes = g_strdup_printf(
+					"%" G_GINT64_FORMAT, aged / 60);
+
+				g_message("agent %s: session aged out after %s minute(s) "
+				          "(agents.session.max_age_minutes %" G_GINT64_FORMAT
+				          "); a fresh one starts before its next delivery",
+				          agent_id, minutes,
+				          clawt_agent_config_get_int(
+				              agent_config(self, agent_id),
+				              "session.max_age_minutes"));
+				publish(self, "session.aged_out", agent_id, NULL,
+				        "age_minutes", minutes);
+			}
+
 			publish(self, "mailbox.fresh_session", agent_id, NULL, NULL,
 			        NULL);
 			self->fresh_func(self, agent_id, self->fresh_data);
@@ -4202,6 +4376,7 @@ clawt_mailbox_router_dispose(GObject *object)
 	g_clear_pointer(&self->resetting, g_hash_table_unref);
 	g_clear_pointer(&self->brief_pending, g_hash_table_unref);
 	g_clear_pointer(&self->held, g_hash_table_unref);
+	g_clear_pointer(&self->session_age, g_hash_table_unref);
 
     G_OBJECT_CLASS(clawt_mailbox_router_parent_class)->dispose(object);
 }
@@ -4231,6 +4406,8 @@ clawt_mailbox_router_init(ClawtMailboxRouter *self)
 		g_free, NULL);
 	self->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 		held_item_free);
+	self->session_age = g_hash_table_new_full(g_str_hash, g_str_equal,
+		g_free, g_free);
 	self->born_at = g_get_real_time() / G_USEC_PER_SEC;
 }
 
@@ -4354,4 +4531,72 @@ clawt_mailbox_router_fresh_session_done(ClawtMailboxRouter *self,
 		return;
 
 	clawt_mailbox_router_drain(self, agent_id);
+}
+
+void
+clawt_mailbox_router_set_session_start_func(
+	ClawtMailboxRouter                 *self,
+	ClawtMailboxRouterSessionStartFunc  func,
+	gpointer                            user_data)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->session_start_func = func;
+	self->session_start_data = user_data;
+}
+
+gint64
+clawt_mailbox_router_get_session_started(ClawtMailboxRouter *self,
+                                         const gchar        *agent_id)
+{
+	SessionAge *age;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), 0);
+	g_return_val_if_fail(agent_id != NULL, 0);
+
+	age = g_hash_table_lookup(self->session_age, agent_id);
+
+	return age != NULL ? age->started_at : 0;
+}
+
+guint
+clawt_mailbox_router_get_session_generation(ClawtMailboxRouter *self,
+                                            const gchar        *agent_id)
+{
+	SessionAge *age;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), 0);
+	g_return_val_if_fail(agent_id != NULL, 0);
+
+	age = g_hash_table_lookup(self->session_age, agent_id);
+
+	return age != NULL ? age->generation : 0;
+}
+
+gboolean
+clawt_mailbox_router_restore_session_started(ClawtMailboxRouter *self,
+                                             const gchar        *agent_id,
+                                             gint64              started_at,
+                                             guint               generation)
+{
+	SessionAge *age;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), FALSE);
+	g_return_val_if_fail(agent_id != NULL, FALSE);
+
+	if (started_at <= 0)
+		return FALSE;
+
+	age = session_age(self, agent_id);
+
+	/* A fresh session came between: this is the dropped one's time. */
+	if (age->generation != generation)
+		return FALSE;
+
+	if (age->started_at > 0 && age->started_at <= started_at)
+		return FALSE;
+
+	age->started_at = started_at;
+
+	return TRUE;
 }

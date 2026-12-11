@@ -8889,83 +8889,6 @@ clawt_daemon_autostart_after_seed(ClawtDaemon *self)
 }
 
 /*
- * A fresh session for an agent the router decided should have one
- * (agents.session.fresh_on_task): its process is stopped, the session
- * it would resume is cleared, and it is started again.  The router has
- * held its mailbox meanwhile, and opens it again with a session brief
- * once clawt_mailbox_router_fresh_session_done() is called.
- *
- * Not clawt_daemon_stop_agent(), on purpose.  That one puts every task
- * the agent was working on back in its queue to be handed over again
- * at its next start (VENTURE #219) -- the task that asked for this
- * session among them; it also announces agent.stopped, which closes the agent's
- * browser and runs every plugin hook on a stop.  The agent is not
- * stopping: it is changing sessions, between turns, with its tasks and
- * its machine kept.  The usage database is kept too, so the spend
- * watermark stays valid.
- */
-typedef struct {
-    ClawtDaemon *daemon;
-    gchar       *agent_id;
-} FreshSessionJob;
-
-static void
-fresh_session_job_free(gpointer data)
-{
-    FreshSessionJob *job = data;
-
-    g_object_unref(job->daemon);
-    g_free(job->agent_id);
-    g_free(job);
-}
-
-static gboolean
-on_fresh_session_idle(gpointer user_data)
-{
-    FreshSessionJob *job = user_data;
-    ClawtDaemon *self = job->daemon;
-    ClawtAgent *agent = clawt_agent_manager_get(self->agents, job->agent_id);
-    g_autofree gchar *state_dir = NULL;
-    g_autoptr(GError) error = NULL;
-    gboolean was_running;
-    guint cleared;
-
-    if (agent == NULL) {
-        clawt_mailbox_router_fresh_session_done(self->router, job->agent_id);
-        return G_SOURCE_REMOVE;
-    }
-
-    was_running = clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED;
-
-    /* Stopped first: the process holds its session files and database. */
-    if (was_running) {
-        clawt_daemon_agent_socket_close(self, job->agent_id);
-        clawt_agent_stop(agent);
-    }
-
-    state_dir = clawt_config_agent_state_dir(self->config, job->agent_id);
-    cleared = clawt_session_clear(state_dir, &error);
-
-    if (error != NULL)
-        g_warning("agent %s: its session was not fully cleared for a fresh "
-                  "one: %s", job->agent_id, error->message);
-    else
-        g_message("agent %s: fresh session for a new task (%u session "
-                  "row(s) cleared; agents.session.fresh_on_task)",
-                  job->agent_id, cleared);
-
-    g_clear_error(&error);
-
-    if (was_running && !clawt_daemon_start_agent(self, job->agent_id, &error))
-        g_warning("agent %s: did not start again after its session was "
-                  "cleared: %s", job->agent_id, error->message);
-
-    clawt_mailbox_router_fresh_session_done(self->router, job->agent_id);
-
-    return G_SOURCE_REMOVE;
-}
-
-/*
  * Whether @task_id is a routine or trigger run, or a task one of them
  * delegated.  Such a task never earns its assignee a fresh session.
  */
@@ -8976,29 +8899,6 @@ on_task_is_scheduled(ClawtMailboxRouter *router, const gchar *task_id,
     (void)router;
 
     return task_source(CLAWT_DAEMON(user_data), task_id) != NULL;
-}
-
-/*
- * Called from inside the router's drain, so the work is moved to an
- * idle: stopping a process and starting another under a drain that is
- * still walking the mailbox is not something to do in place.
- */
-static void
-on_fresh_session_wanted(ClawtMailboxRouter *router, const gchar *agent_id,
-                        gpointer user_data)
-{
-    ClawtDaemon *self = CLAWT_DAEMON(user_data);
-    FreshSessionJob *job = g_new0(FreshSessionJob, 1);
-    GSource *source = g_idle_source_new();
-
-    (void)router;
-
-    job->daemon = g_object_ref(self);
-    job->agent_id = g_strdup(agent_id);
-    g_source_set_callback(source, on_fresh_session_idle, job,
-                          fresh_session_job_free);
-    g_source_attach(source, self->main_context);
-    g_source_unref(source);
 }
 
 gboolean
@@ -9407,9 +9307,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * again after each turn (charge_turn_to_task()) and media job.
      */
     clawt_mailbox_router_track_daily_spend(self->router, self->main_context);
-    clawt_mailbox_router_set_fresh_session_func(self->router,
-                                                on_fresh_session_wanted,
-                                                self);
+    /* Fresh sessions and each session's age (daemon-fresh.c, #225). */
+    clawt_daemon_fresh_setup(self);
     clawt_mailbox_router_set_scheduled_task_func(self->router,
                                                  on_task_is_scheduled,
                                                  self);
@@ -14208,6 +14107,12 @@ clawt_daemon_finalize(GObject *object)
     g_free(self->state_dir);
     g_free(self->link_socket);
     g_free(self->fleet_id);
+    /*
+     * Idle by now: every session job holds a reference on the daemon
+     * until its answer has run on the loop (daemon-fresh.c).
+     */
+    if (self->session_io != NULL)
+        g_thread_pool_free(self->session_io, FALSE, TRUE);
     g_clear_pointer(&self->main_context, g_main_context_unref);
 
     G_OBJECT_CLASS(clawt_daemon_parent_class)->finalize(object);

@@ -4888,6 +4888,41 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
 
+{ "agents.session.max_age_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "0", NULL,
+  "The oldest this agent's session may get, in minutes, before it is\n"
+  "dropped for a fresh one. 0 never drops a session for its age.\n"
+  "\n"
+  "Age counts from the session's first turn, whatever happened since --\n"
+  "unlike `session.timeout_minutes`, which counts from the last activity\n"
+  "and so never ends a session that something wakes every few minutes: a\n"
+  "lead that workers settle, waits fire on and routines run in keeps one\n"
+  "context that only grows. Past the limit the session is dropped at the\n"
+  "next turn boundary, never during a turn: the next delivery waits while\n"
+  "the daemon stops the agent, clears its saved conversations and starts\n"
+  "it again, and then opens with the same brief a fresh session for a new\n"
+  "task gets (`session.fresh_on_task`) -- every open task with its latest\n"
+  "progress note, and the last thing said in each room. It is the same\n"
+  "reset: every session is cleared, not just one room's.\n"
+  "\n"
+  "Not more often than `session.fresh_min_seconds`, which both reasons\n"
+  "share; when a new task and the age want a fresh session at the same\n"
+  "boundary there is one. Any fresh session restarts the age. The start\n"
+  "time is kept in the agent's state directory (`sessions/started-at`),\n"
+  "so a daemon restart, which resumes the same session, does not make it\n"
+  "young again. Each one is logged and published as `session.aged_out`.\n"
+  "\n"
+  "When unset, 1440 (a day) for an agent that coordinates -- the chief of\n"
+  "staff, or a team's `lead` -- and runs in `routing_mode: agent`, the\n"
+  "same agents `session.fresh_on_task` is on for by default: their\n"
+  "routine and trigger wakes, and wakes with no new task, never reach\n"
+  "that. 0 for every other agent; an explicit value wins.\n"
+  "\n"
+  "A whole number, 0 or more. `clawtilla config validate` rejects a\n"
+  "negative number.\n"
+  "\n"
+  "Not rendered into libreclaw: the daemon does this.", "0.86.0" },
+
 { "agents.session.max_parked", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "0", NULL,
   "How many parked conversations libreclaw keeps for this agent.\n"

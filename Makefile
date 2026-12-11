@@ -367,6 +367,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-task-scope.c \
 	$(SRCDIR)/core/daemon-best-of.c \
 	$(SRCDIR)/core/daemon-board.c \
+	$(SRCDIR)/core/daemon-fresh.c \
 	$(SRCDIR)/core/daemon-project.c \
 	$(SRCDIR)/core/daemon-revisions.c \
 	$(SRCDIR)/core/daemon-skill-tests.c \

@@ -1137,13 +1137,17 @@ agent_coordinates(ClawtAgentConfig *self)
  * The defaults that bound a coordinating agent's context, when nobody
  * set them: notices in a ten-minute digest, and -- when it runs one
  * conversation (routing_mode agent) -- a fresh session for each new
- * task.  Everybody else gets the schema's, which is off for both.
+ * task and one at least once a day (VENTURE #225: a lead woken only by
+ * settles, waits and routines never gets a new task, and grew one
+ * context for three days).  Everybody else gets the schema's, which is
+ * off for all three.
  */
 static const gchar *
 context_role_default(ClawtAgentConfig *self, const gchar *key)
 {
     if (g_strcmp0(key, "mailbox.digest_seconds") != 0 &&
-        g_strcmp0(key, "session.fresh_on_task") != 0)
+        g_strcmp0(key, "session.fresh_on_task") != 0 &&
+        g_strcmp0(key, "session.max_age_minutes") != 0)
         return NULL;
 
     if (!agent_coordinates(self))
@@ -1161,6 +1165,9 @@ context_role_default(ClawtAgentConfig *self, const gchar *key)
     if (g_strcmp0(clawt_agent_config_get_string(self, "session.routing_mode"),
                   "agent") != 0)
         return NULL;
+
+    if (g_strcmp0(key, "session.max_age_minutes") == 0)
+        return "1440";
 
     return "true";
 }
@@ -6146,7 +6153,8 @@ clawt_config_validate(ClawtConfig *self, GError **error)
 			static const gchar *const non_negative_keys[] = {
 				"session.max_wait_queue_depth",
 				"session.max_queue_wait_seconds",
-				"session.max_parked"
+				"session.max_parked",
+				"session.max_age_minutes"
 			};
 			guint k;
 

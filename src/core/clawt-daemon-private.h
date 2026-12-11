@@ -111,6 +111,25 @@ struct _ClawtDaemon {
     guint reset_delay_ms;
 
     /*
+     * The one worker for session disk work (daemon-fresh.c, VENTURE
+     * #225): clearing a dropped session and keeping when each session
+     * started.  One thread, so the jobs run in order.  Made on first
+     * use; freed at finalize.
+     */
+    GThreadPool *session_io;
+
+    /*
+     * Session work not over yet: a fresh session's idle not yet run, and
+     * jobs handed to session_io whose answer has not run on the loop.
+     * Touched on the loop only.  Tests wait for 0 before they remove the
+     * state directory a job may still be writing into.
+     */
+    guint session_jobs;
+
+    /* Tests: how long a fresh session's clear waits first (#225). */
+    guint fresh_clear_delay_ms;
+
+    /*
      * When this daemon last started, as a Unix time.  task.list and
      * incident.list still carry it (`since`): a daemon whose task store
      * would not open holds its lists in memory only, and then this is how
@@ -3554,6 +3573,16 @@ ClawtReplyPart clawt_daemon_reply_parts_consider(ClawtDaemon *self,
 void clawt_daemon_reply_parts_flush(ClawtDaemon *self);
 
 void clawt_daemon_task_scope_setup(ClawtDaemon *self);
+
+/* ── Fresh sessions (src/core/daemon-fresh.c) ────────────────────── */
+
+/*
+ * Gives the router what it needs to drop sessions (fresh_on_task and
+ * max_age_minutes, VENTURE #225) and to keep when each one started, and
+ * reads every agent's kept start time back on the session worker.  Once
+ * per router, after it is made.
+ */
+void clawt_daemon_fresh_setup(ClawtDaemon *self);
 void clawt_daemon_task_scope_teardown(ClawtDaemon *self);
 void clawt_daemon_task_scope_sweep(ClawtDaemon *self);
 

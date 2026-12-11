@@ -525,6 +525,103 @@ void clawt_mailbox_router_fresh_session_done(ClawtMailboxRouter *self,
                                              const gchar        *agent_id);
 
 /**
+ * ClawtMailboxRouterSessionStartFunc:
+ * @router: the router
+ * @agent_id: the agent whose session just had its first turn
+ * @started_at: when, as a Unix time on the router's clock
+ * @generation: the agent's session generation it belongs to
+ *   (clawt_mailbox_router_get_session_generation())
+ * @user_data: what was passed with the function
+ *
+ * Told once per session, when the first delivery of a session reaches
+ * the agent: the moment its age (`session.max_age_minutes`) is counted
+ * from.  Called on the router's thread; whoever keeps the time on disk
+ * must do the write somewhere else, and hands back what it kept with
+ * clawt_mailbox_router_restore_session_started().
+ *
+ * Since: 0.86.0
+ */
+typedef void (*ClawtMailboxRouterSessionStartFunc)(ClawtMailboxRouter *router,
+                                                   const gchar        *agent_id,
+                                                   gint64              started_at,
+                                                   guint               generation,
+                                                   gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_session_start_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): told when a session has its first
+ *   turn, or %NULL to tell nobody
+ * @user_data: passed to @func
+ *
+ * How the daemon learns when each agent's session started, so that the
+ * age survives a restart (VENTURE #225).
+ *
+ * Since: 0.86.0
+ */
+void clawt_mailbox_router_set_session_start_func(
+	ClawtMailboxRouter                 *self,
+	ClawtMailboxRouterSessionStartFunc  func,
+	gpointer                            user_data);
+
+/**
+ * clawt_mailbox_router_get_session_started:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: an agent
+ *
+ * When @agent_id's current session had its first turn, as the router
+ * knows it: recorded at that delivery, or restored from the disk after a
+ * restart.  0 when it has had no turn since its last fresh session, or
+ * the router has not heard yet.
+ *
+ * Returns: a Unix time, or 0
+ *
+ * Since: 0.86.0
+ */
+gint64 clawt_mailbox_router_get_session_started(ClawtMailboxRouter *self,
+                                                const gchar        *agent_id);
+
+/**
+ * clawt_mailbox_router_get_session_generation:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: an agent
+ *
+ * A count of @agent_id's fresh sessions since this router was made,
+ * whatever asked for them.  A start time read from the disk is taken
+ * only for the generation it was asked for: one that lands after a
+ * fresh session belongs to the session that was dropped.
+ *
+ * Returns: the generation, 0 before the first fresh session
+ *
+ * Since: 0.86.0
+ */
+guint clawt_mailbox_router_get_session_generation(ClawtMailboxRouter *self,
+                                                  const gchar        *agent_id);
+
+/**
+ * clawt_mailbox_router_restore_session_started:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: an agent
+ * @started_at: when its session started, as kept on the disk
+ * @generation: the generation the value was read or written for
+ *
+ * Takes a session's start time back from the disk.  Ignored when
+ * @generation is no longer the agent's (a fresh session came between)
+ * or @started_at is not positive; otherwise the older of it and the one
+ * the router has wins, so a first turn recorded just after a restart,
+ * before the disk was read, does not make an old session young again.
+ *
+ * Returns: %TRUE when the router's time changed
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_mailbox_router_restore_session_started(
+	ClawtMailboxRouter *self,
+	const gchar        *agent_id,
+	gint64              started_at,
+	guint               generation);
+
+/**
  * clawt_mailbox_router_set_transcript_index:
  * @self: a #ClawtMailboxRouter
  * @index: (transfer none) (nullable): where to record what was said, or
