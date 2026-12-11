@@ -1472,6 +1472,111 @@ test_a_muted_pill_is_not_in_the_total(void)
     g_assert_false(clawt_lrg_notice_in_scope(NULL, "lead"));
 }
 
+/*
+ * The roster's waiting mark in the libregnum model (#198 #306): a row
+ * waiting on a wait or on an open task carries the flag and the tooltip,
+ * which is its subtitle when nothing else is said; a turn beats it, even
+ * one only the typing frames have heard of; a team entry counts waiting
+ * beside working; and the sidebar wants its ticker only while somebody
+ * waits.
+ */
+static void
+test_the_waiting_mark(void)
+{
+    g_autoptr(JsonNode) waiting = parse(
+        "{\"id\":\"kudu\",\"state\":\"running\",\"waiting\":true,"
+        "\"activity\":\"waiting\",\"waits_pending\":0,"
+        "\"waiting_reason\":\"task: t-12\"}");
+    g_autoptr(JsonNode) idle = parse(
+        "{\"id\":\"ibis\",\"state\":\"running\",\"activity\":\"idle\"}");
+    g_autoptr(GHashTable) unread = new_unread();
+    g_autoptr(GHashTable) typing = new_typing();
+    g_autoptr(GHashTable) typing_now = new_typing();
+    g_autoptr(ClawtLrgAgentRow) row = clawt_lrg_agent_row_new(
+        json_node_get_object(waiting), unread, typing, TRUE);
+    g_autoptr(ClawtLrgAgentRow) quiet = clawt_lrg_agent_row_new(
+        json_node_get_object(idle), unread, typing, TRUE);
+    g_autoptr(ClawtLrgAgentRow) turned = NULL;
+
+    g_assert_true(row->waiting);
+    g_assert_false(row->busy);
+    g_assert_cmpstr(row->waiting_tip, ==, "waiting: task: t-12");
+    g_assert_cmpstr(row->subtitle, ==, "waiting: task: t-12");
+    g_assert_false(quiet->waiting);
+    g_assert_null(quiet->waiting_tip);
+
+    /* a typing frame since the listing: a turn, so not waiting */
+    clawt_lrg_typing_note(typing_now, "kudu", "dm:kudu:user", TRUE);
+    turned = clawt_lrg_agent_row_new(json_node_get_object(waiting), unread,
+                                     typing_now, TRUE);
+    g_assert_true(turned->busy);
+    g_assert_false(turned->waiting);
+}
+
+static void
+test_the_team_entry_counts_waiting(void)
+{
+    g_autoptr(JsonNode) agents = parse(
+        "{\"agents\":["
+        "{\"id\":\"a\",\"team\":\"forge\",\"state\":\"running\","
+        "\"busy\":true},"
+        "{\"id\":\"b\",\"team\":\"forge\",\"state\":\"running\","
+        "\"waiting\":true},"
+        "{\"id\":\"c\",\"team\":\"forge\",\"state\":\"running\","
+        "\"waiting\":true}]}");
+    g_autoptr(JsonNode) none = parse(
+        "{\"agents\":[{\"id\":\"d\",\"team\":\"forge\","
+        "\"state\":\"running\"}]}");
+    g_autoptr(GHashTable) folded = g_hash_table_new_full(g_str_hash,
+                                                         g_str_equal,
+                                                         g_free, NULL);
+    g_autoptr(GPtrArray) entries = NULL;
+    g_autoptr(GPtrArray) idle = NULL;
+    const ClawtLrgSidebarEntry *head;
+    g_autofree gchar *text = NULL;
+
+    entries = clawt_lrg_sidebar_entries(agents, NULL, NULL, NULL);
+    head = NULL;
+    {
+        guint i;
+
+        for (i = 0; i < entries->len; i++) {
+            const ClawtLrgSidebarEntry *e = g_ptr_array_index(entries, i);
+
+            if (e->kind == CLAWT_LRG_ENTRY_TEAM &&
+                g_strcmp0(e->id, "forge") == 0)
+                head = e;
+        }
+    }
+    g_assert_nonnull(head);
+    g_assert_cmpuint(head->busy, ==, 1);
+    g_assert_cmpuint(head->waiting, ==, 2);
+    g_assert_cmpstr(head->subtitle, ==, "1 working, 2 waiting \302\267 3/3");
+    g_assert_true(clawt_lrg_sidebar_wants_dots(entries));
+
+    /* folded: the rows go, the heading's count and the ticker stay */
+    g_hash_table_add(folded, g_strdup("forge"));
+    g_clear_pointer(&entries, g_ptr_array_unref);
+    entries = clawt_lrg_sidebar_entries(agents, NULL, NULL, folded);
+    {
+        guint i;
+
+        for (i = 0; i < entries->len; i++)
+            g_assert_cmpint(((const ClawtLrgSidebarEntry *)
+                             g_ptr_array_index(entries, i))->kind, !=,
+                            CLAWT_LRG_ENTRY_AGENT);
+    }
+    g_assert_true(clawt_lrg_sidebar_wants_dots(entries));
+
+    /* nobody waiting: no ticker */
+    idle = clawt_lrg_sidebar_entries(none, NULL, NULL, NULL);
+    g_assert_false(clawt_lrg_sidebar_wants_dots(idle));
+    g_assert_false(clawt_lrg_sidebar_wants_dots(NULL));
+
+    text = clawt_lrg_team_tally_text_full(1, 2, 0, 0);
+    g_assert_cmpstr(text, ==, "1/2");
+}
+
 gint
 main(gint argc, gchar **argv)
 {
@@ -1526,6 +1631,11 @@ main(gint argc, gchar **argv)
 
     g_test_add_func("/lrg-models/chat/muted-pill-not-in-total",
                     test_a_muted_pill_is_not_in_the_total);
+
+    g_test_add_func("/lrg-models/chat/roster/waiting-mark",
+                    test_the_waiting_mark);
+    g_test_add_func("/lrg-models/chat/roster/team-entry",
+                    test_the_team_entry_counts_waiting);
 
     return g_test_run();
 }

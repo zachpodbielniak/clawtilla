@@ -113,27 +113,11 @@ clawt_web_find_agent(ClawtWebApp *app, const gchar *agent_id)
 gchar *
 clawt_web_agent_waiting_text(JsonObject *agent, gint64 now)
 {
-    g_autofree gchar *base = NULL;
-    gint64 pending;
-
-    /* only `waiting` -- a running turn is working whatever is pending */
-    if (agent == NULL ||
-        g_strcmp0(clawt_web_member(agent, "activity", "idle"),
-                  "waiting") != 0)
-        return NULL;
-
-    pending = clawt_web_member_int(agent, "waits_pending", 0);
-
-    /* the one spelling every surface uses; the library words the age */
-    base = clawt_board_waiting_label(
-        clawt_web_member(agent, "wait_label", NULL),
-        clawt_web_member_int(agent, "waiting_since", 0), now);
-
-    /* the label is the newest wait's: how many more are behind it */
-    if (pending > 1)
-        return g_strdup_printf("%s +%" G_GINT64_FORMAT, base, pending - 1);
-
-    return g_steal_pointer(&base);
+    /*
+     * The library's line (#198 #306): the roster's rule and #71's words,
+     * the same as the libregnum and GTK Fleet pages and the CLI.
+     */
+    return clawt_roster_agent_waiting_label(agent, now);
 }
 
 HtmxElement *
@@ -153,6 +137,35 @@ clawt_web_agent_waiting_line(JsonObject *agent, gint64 now)
 }
 
 /* ── The sidebar ─────────────────────────────────────────────────── */
+
+/*
+ * The roster's mark (#198 #306): animated dots for a waiting agent, drawn
+ * by CSS (`.roster-dots`, five frames at 300 ms) so no script and no
+ * timer of this client's is involved.  The text inside is the state in
+ * words for a reader with styles or motion off; `title` is the tooltip.
+ */
+HtmxElement *
+clawt_web_roster_mark(const gchar *css_class, const gchar *tip)
+{
+    g_autoptr(HtmxSpan) mark = htmx_span_new();
+    g_autoptr(HtmxSpan) words = htmx_span_new();
+
+    htmx_element_add_class(HTMX_ELEMENT(mark), "roster-dots");
+    if (css_class != NULL)
+        htmx_element_add_class(HTMX_ELEMENT(mark), css_class);
+    htmx_element_set_attribute(HTMX_ELEMENT(mark), "role", "img");
+    htmx_element_set_attribute(HTMX_ELEMENT(mark), "aria-label",
+                               tip != NULL ? tip : "waiting");
+    if (tip != NULL)
+        htmx_element_set_attribute(HTMX_ELEMENT(mark), "title", tip);
+
+    /* hidden by the stylesheet; what is left when there is none */
+    htmx_element_add_class(HTMX_ELEMENT(words), "roster-dots-text");
+    htmx_node_set_text_content(HTMX_NODE(words), "waiting");
+    htmx_node_add_child(HTMX_NODE(mark), HTMX_NODE(words));
+
+    return HTMX_ELEMENT(g_steal_pointer(&mark));
+}
 
 static HtmxElement *
 agent_row(JsonObject *agent, const gchar *selected, ClawtPage view,
@@ -202,6 +215,29 @@ agent_row(JsonObject *agent, const gchar *selected, ClawtPage view,
     htmx_element_add_class(HTMX_ELEMENT(label), "agent-name");
     htmx_node_set_text_content(HTMX_NODE(label), name);
     htmx_node_add_child(HTMX_NODE(line), HTMX_NODE(label));
+
+    /*
+     * Waiting between turns on work in flight (#198 #306): the dots, by
+     * the library's rule, never beside a turn.  A turn keeps its
+     * "working" badge below; dots and a word read apart without colour.
+     */
+    if (clawt_roster_agent_activity(agent) == CLAWT_AGENT_ACTIVITY_WAITING) {
+        /*
+         * The age only, never the wait's label: the label is the agent's
+         * own free text, and htmx-glib escapes only `"` and `&` in an
+         * attribute, so a `<script>` in it would reach the page verbatim
+         * (harmless inside a quoted value, but the row's contract is no
+         * raw markup from an agent anywhere).  The label is already on
+         * the row, escaped, in the waiting line below.
+         */
+        g_autofree gchar *tip = clawt_roster_waiting_tip(
+            NULL,
+            json_object_get_int_member_with_default(agent, "waiting_since", 0),
+            g_get_real_time() / G_USEC_PER_SEC);
+
+        htmx_element_add_class(HTMX_ELEMENT(row), "is-waiting");
+        clawt_web_add(line, clawt_web_roster_mark("clawt-waiting", tip));
+    }
 
     /*
      * Who may put work on somebody's list.
@@ -616,8 +652,12 @@ team_header(JsonArray *teams, JsonArray *agents, const gchar *team_id)
     guint total = 0;
     guint running = 0;
     guint busy = 0;
+    guint working = 0;
+    guint waiting = 0;
 
     clawt_team_tally(agents, team_id, &total, &running, &busy);
+    /* the library's counts, the rule the rows draw with (#198 #306) */
+    clawt_roster_team_tally(agents, team_id, &working, &waiting);
 
     htmx_element_add_class(HTMX_ELEMENT(head), "team-head");
 
@@ -685,9 +725,26 @@ team_header(JsonArray *teams, JsonArray *agents, const gchar *team_id)
      * than drawn as "0 working", which is a count nobody is looking for
      * taking space on every idle heading.
      */
-    text = (busy > 0) ? g_strdup_printf("%u working \302\267 %u/%u",
-                                        busy, running, total)
-                      : g_strdup_printf("%u/%u", running, total);
+    /*
+     * And the dots while anybody on it waits between turns, so a folded
+     * team whose agents are all on a gate does not read as idle.
+     */
+    if (waiting > 0) {
+        g_autofree gchar *tip = g_strdup_printf(
+            waiting == 1 ? "%u agent here is waiting on work in flight"
+                         : "%u agents here are waiting on work in flight",
+            waiting);
+
+        clawt_web_add(head, clawt_web_roster_mark("clawt-team-waiting", tip));
+    }
+
+    {
+        g_autofree gchar *counts = clawt_roster_team_text(busy, waiting);
+
+        text = (counts != NULL)
+               ? g_strdup_printf("%s \302\267 %u/%u", counts, running, total)
+               : g_strdup_printf("%u/%u", running, total);
+    }
     htmx_element_add_class(HTMX_ELEMENT(tally), "team-tally");
     htmx_node_set_text_content(HTMX_NODE(tally), text);
     htmx_node_add_child(HTMX_NODE(head), HTMX_NODE(tally));

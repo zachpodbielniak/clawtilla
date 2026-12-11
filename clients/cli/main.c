@@ -1179,20 +1179,16 @@ cmd_agent(int argc, char *argv[])
                 json_object_has_member(agent, "draining") &&
                     json_object_get_boolean_member(agent, "draining"));
             /*
-             * Waiting on its own background work, between turns: the
-             * daemon's `activity` (clawt_board_agent_activity()), so the
+             * Waiting between turns on work in flight -- a wait pending
+             * or a task open -- by the roster's rule (#198 #306), so the
              * column says `waiting` rather than nothing, and a line under
-             * the row says on what and for how long.
+             * the row says on what and for how long, in the words every
+             * client uses.
              */
-            gboolean waiting = g_strcmp0(member_or(agent, "activity", NULL),
-                                         "waiting") == 0;
-            g_autofree gchar *waiting_line = waiting
-                ? clawt_board_waiting_label(
-                      member_or(agent, "wait_label", NULL),
-                      json_object_get_int_member_with_default(
-                          agent, "waiting_since", 0),
-                      g_get_real_time() / G_USEC_PER_SEC)
-                : NULL;
+            gboolean waiting = clawt_roster_agent_activity(agent) ==
+                               CLAWT_AGENT_ACTIVITY_WAITING;
+            g_autofree gchar *waiting_line = clawt_roster_agent_waiting_label(
+                agent, g_get_real_time() / G_USEC_PER_SEC);
             /*
              * A hold outranks what the agent is doing, because it
              * changes what "working" means: a draining agent is
@@ -1347,9 +1343,14 @@ cmd_agent(int argc, char *argv[])
                 json_object_has_member(agent, "draining") &&
                     json_object_get_boolean_member(agent, "draining"));
 
+            g_autofree gchar *waiting = clawt_roster_agent_waiting_label(
+                agent, g_get_real_time() / G_USEC_PER_SEC);
+
+            /* waiting (#198 #306) says on what, where idle would be */
             g_print("work:        %s\n",
                     hold != NULL ? hold
-                                 : (activity != NULL ? activity : "idle"));
+                                 : activity != NULL ? activity
+                                 : waiting != NULL ? waiting : "idle");
         }
 
         /*

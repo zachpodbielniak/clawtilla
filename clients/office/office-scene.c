@@ -63,6 +63,7 @@ typedef struct {
     gchar           *own_color;     /* from the participant: a visitor's own fleet colour */
     gchar           *visiting_from; /* a visitor's fleet, said on hover */
     gboolean         plate_full;    /* the plate says "name · fleet" now */
+    gchar           *waiting_tip;   /* at its desk between turns, and why (#306) */
     gchar           *activity;
     gchar           *pose;
     gchar           *prop;
@@ -100,6 +101,7 @@ actor_free(Actor *a)
     g_free(a->emote);
     g_free(a->facing);
     g_free(a->detail);
+    g_free(a->waiting_tip);
     g_free(a->bubble_text);
     g_clear_object(&a->plate);
     g_clear_object(&a->bubble);
@@ -917,6 +919,16 @@ clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout)
         replace(&a->emote, member(pl, "emote"));
         replace(&a->facing, member(pl, "facing"));
         replace(&a->detail, p != NULL ? member(p, "detail") : NULL);
+        /*
+         * Waiting between turns on work in flight (#198 #306): the
+         * daemon already seats it at its desk, working; the hover says
+         * why, in the library's words.
+         */
+        g_clear_pointer(&a->waiting_tip, g_free);
+        if (p != NULL && json_object_has_member(p, "waiting") &&
+            json_object_get_boolean_member(p, "waiting"))
+            a->waiting_tip = clawt_roster_waiting_tip(member(p, "waiting_reason"),
+                                                      0, 0);
         lrg_nameplate_set_text(a->plate, a->name);
         a->color = actor_color(self, a);
         a->tx = (gfloat)json_object_get_double_member(pl, "x");
@@ -2535,12 +2547,18 @@ sync_plate(ClawtOfficeScene *self, Actor *a)
      * says which fleet it is from.  Two "Ada · studio" plates at adjacent
      * visitor desks covered each other.  Set only on a change of hover.
      */
-    if (a->visiting_from != NULL &&
+    /*
+     * The same for an agent waiting at its desk between turns: hovered,
+     * its plate says what it waits on (#198 #306).
+     */
+    if ((a->visiting_from != NULL || a->waiting_tip != NULL) &&
         a->plate_full != (g_strcmp0(self->hovered, a->id) == 0)) {
         a->plate_full = !a->plate_full;
         if (a->plate_full) {
             g_autofree gchar *full = g_strdup_printf("%s \302\267 %s", a->name,
-                                                     a->visiting_from);
+                                                     a->visiting_from != NULL
+                                                         ? a->visiting_from
+                                                         : a->waiting_tip);
 
             lrg_nameplate_set_text(a->plate, full);
         } else {

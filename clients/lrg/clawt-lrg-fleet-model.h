@@ -827,11 +827,11 @@ GPtrArray *clawt_lrg_agent_memories(JsonNode    *reply,
  *
  * What a Fleet row says under its cost line when the agent is waiting,
  * or %NULL when the row is unchanged.  The order is
- * clawt_board_agent_activity(): a running turn (`activity` `working`)
- * is working whatever is pending, nothing pending is idle, and only
- * then is it waiting.  The words are clawt_board_waiting_label() --
- * `waiting: <label> (<age>)` -- with ` +N` for the N waits behind the
- * newest.  The age is @now minus `waiting_since`, so a page with no
+ * clawt_roster_agent_activity(): a running turn is working whatever is
+ * pending; a wait pending or a task open is waiting; nothing is idle.
+ * The words are clawt_board_waiting_label() -- `waiting: <label>
+ * (<age>)` -- with ` +N` for the N waits behind the newest, or, with no
+ * wait pending, `waiting: task: <id> (<age>)`.  The age is @now minus `waiting_since`, so a page with no
  * clock of its own shows the age as of the event that asked it to draw.
  *
  * Returns: (transfer full) (nullable): the line, or %NULL

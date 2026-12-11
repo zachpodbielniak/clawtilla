@@ -231,6 +231,11 @@ gchar *clawt_lrg_typing_activity(gboolean typing_now, const gchar *peer);
  * @color: (nullable): its colour
  * @computer: its computer type
  * @busy: whether a turn is running
+ * @waiting: not in a turn, with work in flight -- a wait pending or a
+ *   task open (clawt_roster_agent_activity(), #198 #306); never with @busy
+ * @waiting_tip: (nullable): clawt_roster_agent_tip() while @waiting:
+ *   `waiting 12m: wait: gate int6`, also the subtitle when nothing else
+ *   is said there
  * @live: whether its process is up (the avatar glows)
  * @has_avatar: whether it has a picture
  * @host: whether it can run commands on this machine (HOST badge)
@@ -263,6 +268,8 @@ typedef struct {
     gchar          *color;
     gchar          *computer;
     gboolean        busy;
+    gboolean        waiting;
+    gchar          *waiting_tip;
     gboolean        live;
     gboolean        has_avatar;
     gboolean        host;
@@ -339,6 +346,7 @@ typedef enum {
  * @running: a team's running agents
  * @total: a team's agents
  * @busy: a team's agents mid-turn
+ * @waiting: a team's agents waiting (clawt_roster_team_tally())
  * @collapsed: whether a team heading is folded
  * @object: (nullable): the agent or room object, borrowed from the reply
  */
@@ -352,6 +360,7 @@ typedef struct {
     guint              running;
     guint              total;
     guint              busy;
+    guint              waiting;
     gboolean           collapsed;
     JsonObject        *object;
 } ClawtLrgSidebarEntry;
@@ -378,8 +387,27 @@ GPtrArray *clawt_lrg_sidebar_entries(JsonNode   *agents,
                                      JsonNode   *rooms,
                                      GHashTable *collapsed);
 
+/**
+ * clawt_lrg_sidebar_wants_dots:
+ * @entries: (nullable) (element-type ClawtLrgSidebarEntry):
+ *   clawt_lrg_sidebar_entries()
+ *
+ * Whether the sidebar's #ClawtRosterTicker should run: a team heading
+ * counts somebody waiting (folded or not), or an agent row is waiting.
+ *
+ * Returns: %TRUE when any entry draws the waiting dots
+ */
+gboolean clawt_lrg_sidebar_wants_dots(GPtrArray *entries);
+
 /* "2/3", or "1 working · 2/3" when anybody is mid-turn. */
 gchar *clawt_lrg_team_tally_text(guint running, guint total, guint busy);
+
+/*
+ * "2/3", or clawt_roster_team_text() before it -- "1 working, 2 waiting
+ * · 2/3" -- when anybody is mid-turn or waiting (#198 #306).
+ */
+gchar *clawt_lrg_team_tally_text_full(guint running, guint total, guint busy,
+                                      guint waiting);
 
 /* A room's name, or its members when nobody named it. */
 gchar *clawt_lrg_room_label(JsonObject *room);

@@ -229,6 +229,44 @@ unread_badge(guint count)
     return label;
 }
 
+/* One frame on: the label shows it.  Nothing else happens here. */
+static void
+on_roster_tick(ClawtRosterTicker *ticker, guint frame, gpointer user_data)
+{
+    gtk_label_set_text(GTK_LABEL(user_data), clawt_roster_dots_frame(frame));
+}
+
+GtkWidget *
+clawt_gtk_roster_dots_new(ClawtRosterTicker *ticker,
+                          const gchar       *css_class,
+                          const gchar       *tip)
+{
+    GtkWidget *label = gtk_label_new(clawt_roster_ticker_get_text(ticker));
+
+    /*
+     * Fixed width and left-aligned, so "...." growing out of "" never
+     * pushes the badges beside it about.  Bold, and dots rather than a
+     * spinner: a turn spins, a wait ticks, and the two read apart without
+     * anybody having to know what a colour means.
+     */
+    gtk_label_set_width_chars(GTK_LABEL(label), CLAWT_ROSTER_DOTS_WIDTH);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), CLAWT_ROSTER_DOTS_WIDTH);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_widget_set_valign(label, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(label, "heading");
+    gtk_widget_add_css_class(label, "clawt-waiting-dots");
+    if (css_class != NULL)
+        gtk_widget_add_css_class(label, css_class);
+    if (tip != NULL)
+        gtk_widget_set_tooltip_text(label, tip);
+
+    /* tied to the label's life: a rebuilt sidebar drops its old handlers */
+    g_signal_connect_object(ticker, "tick", G_CALLBACK(on_roster_tick),
+                            label, 0);
+
+    return label;
+}
+
 static GtkWidget *
 agent_row(ClawtWindow *self, JsonObject *agent, guint unread)
 {
@@ -347,12 +385,34 @@ agent_row(ClawtWindow *self, JsonObject *agent, guint unread)
          * A spinner beside the dot, because a colour that means "busy"
          * is a colour somebody has to learn and movement is not.
          */
-        if (busy) {
-            GtkWidget *spinner = gtk_spinner_new();
+        /*
+         * And dots when it is waiting (#198 #306): not in a turn, but a
+         * wait pending or a task open -- a gate running, say.  Without
+         * them such an agent looked exactly like one with nothing to do.
+         * The rule is the library's, never both with the spinner.
+         */
+        switch (clawt_roster_agent_activity(agent)) {
+        case CLAWT_AGENT_ACTIVITY_WORKING:
+            if (busy) {
+                GtkWidget *spinner = gtk_spinner_new();
 
-            gtk_spinner_set_spinning(GTK_SPINNER(spinner), TRUE);
-            gtk_widget_set_tooltip_text(spinner, "taking a turn");
-            gtk_box_append(GTK_BOX(box), spinner);
+                gtk_spinner_set_spinning(GTK_SPINNER(spinner), TRUE);
+                gtk_widget_set_tooltip_text(spinner, "taking a turn");
+                gtk_box_append(GTK_BOX(box), spinner);
+            }
+            break;
+        case CLAWT_AGENT_ACTIVITY_WAITING: {
+            g_autofree gchar *tip = clawt_roster_agent_tip(
+                agent, g_get_real_time() / G_USEC_PER_SEC);
+
+            gtk_box_append(GTK_BOX(box),
+                           clawt_gtk_roster_dots_new(self->roster_ticker,
+                                                     "clawt-waiting", tip));
+            break;
+        }
+        case CLAWT_AGENT_ACTIVITY_IDLE:
+        default:
+            break;
         }
     }
 
@@ -757,7 +817,8 @@ team_header_row(ClawtWindow *self,
                 const gchar *description,
                 guint        running,
                 guint        total,
-                guint        busy)
+                guint        busy,
+                guint        waiting)
 {
     GtkWidget *row = gtk_list_box_row_new();
     GtkWidget *button = gtk_button_new();
@@ -848,9 +909,29 @@ team_header_row(ClawtWindow *self,
      * when it is zero rather than drawn as "0 working", which is a
      * count nobody is looking for taking space on every idle heading.
      */
-    tally = (busy > 0) ? g_strdup_printf("%u working \302\267 %u/%u",
-                                         busy, running, total)
-                       : g_strdup_printf("%u/%u", running, total);
+    /*
+     * And waiting beside it (#198 #306), dots like the rows: a folded
+     * team whose agents are all between turns on a gate is not an idle
+     * team, and this line is the only one left to say so.
+     */
+    if (waiting > 0) {
+        g_autofree gchar *tip = g_strdup_printf(
+            waiting == 1 ? "%u agent here is waiting on work in flight"
+                         : "%u agents here are waiting on work in flight",
+            waiting);
+
+        gtk_box_append(GTK_BOX(box),
+                       clawt_gtk_roster_dots_new(self->roster_ticker,
+                                                 "clawt-team-waiting", tip));
+    }
+
+    {
+        g_autofree gchar *counts = clawt_roster_team_text(busy, waiting);
+
+        tally = (counts != NULL)
+                ? g_strdup_printf("%s \302\267 %u/%u", counts, running, total)
+                : g_strdup_printf("%u/%u", running, total);
+    }
     /*
      * One condition, not two.  busy is a subset of running -- the tally
      * enforces it -- so a `busy ? accent : running ? accent : dim` reads
@@ -862,6 +943,9 @@ team_header_row(ClawtWindow *self,
                                    (busy > 0)
                              ? "agents running on this team, and how many"
                                " are taking a turn"
+                             : (waiting > 0)
+                             ? "agents running on this team, and how many"
+                               " are waiting on work in flight"
                              : "agents running on this team"));
 
     gtk_button_set_child(GTK_BUTTON(button), box);
@@ -1670,11 +1754,15 @@ append_team_header(ClawtWindow *self, JsonArray *teams, JsonArray *agents,
     guint running = 0;
     guint total = 0;
     guint busy = 0;
+    guint working = 0;
+    guint waiting = 0;
 
     if (g_hash_table_contains(*emitted, id))
         return;
 
     clawt_team_tally(agents, team_id, &total, &running, &busy);
+    /* the library's counts, the same rule the rows draw with */
+    clawt_roster_team_tally(agents, team_id, &working, &waiting);
 
     gtk_list_box_append(
         self->sidebar,
@@ -1682,7 +1770,7 @@ append_team_header(ClawtWindow *self, JsonArray *teams, JsonArray *agents,
                         (*id != '\0') ? team_display_name(teams, id)
                                       : "No team",
                         team_description(teams, team_id),
-                        running, total, busy));
+                        running, total, working, waiting));
 
     g_hash_table_add(*emitted, g_strdup(id));
 }
@@ -2397,6 +2485,14 @@ refresh_agents_once(ClawtWindow *self)
     }
 
     clawt_gtk_update_unread_tab(self);
+
+    /*
+     * One ticker for every waiting row and header, and none at all
+     * while nobody waits.  Decided from the listing being drawn, so it
+     * follows the pushed events that asked for it.
+     */
+    clawt_roster_ticker_set_wanted(self->roster_ticker,
+                                   clawt_roster_any_waiting(agents));
 
     if (json_array_get_length(agents) == 0) {
         GtkWidget *row = adw_action_row_new();

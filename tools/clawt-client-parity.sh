@@ -254,6 +254,15 @@ declare -A AFFORDANCES=(
     ["fleet warnings"]="append_warning_rows|clawt_web_warnings|append_warning_rows"
     ["peer conversations"]="fill_conversation_menu|conversation_switcher|conversation_picker"
     ["team busy marker"]="clawt-team-busy|clawt-team-busy|clawt-team-busy"
+    #
+    # The roster's waiting mark (#198 #306): an agent between turns with
+    # a wait pending or a task open is drawn with animated dots, on its
+    # row and on its team's heading.  Quoted, so the shared helpers'
+    # own "clawt-waiting-dots" class cannot stand in for a row that
+    # stopped asking for the mark.
+    #
+    ["sidebar waiting mark"]="\"clawt-waiting\"|\"clawt-waiting\"|\"clawt-waiting\""
+    ["team waiting marker"]="\"clawt-team-waiting\"|\"clawt-team-waiting\"|\"clawt-team-waiting\""
     ["team tags on the heading"]="clawt-team-tags|clawt-team-tags|clawt-team-tags"
     ["follow the live edge"]="clawt_transcript_is_at_bottom|transcript-end|clawt_transcript_is_at_bottom"
     ["notification sections"]="append_chats|clawt_web_notices_sections|append_chats"

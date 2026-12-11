@@ -38,6 +38,7 @@ typedef struct {
     GPtrArray   *entries;      /* what the list was built from */
     gboolean     teams_asked;
     ClawtPage    page_seen;    /* for the Chat tab's badge */
+    ClawtRosterTicker *ticker; /* the waiting dots, one for every row */
 } Sidebar;
 
 static Sidebar sidebar;
@@ -213,6 +214,40 @@ on_ticker_step(LrgCustomWidget *widget, gfloat dt, gpointer user_data)
         update_unread_total(app);
 
     return FALSE;
+}
+
+/* ── The waiting mark (#198 #306) ─────────────────────────────────── */
+
+/* One frame on: the label shows it, and nothing else happens here. */
+static void
+on_dots_tick(ClawtRosterTicker *ticker, guint frame, gpointer user_data)
+{
+    lrg_label_set_text(LRG_LABEL(user_data), clawt_roster_dots_frame(frame));
+}
+
+/*
+ * The dots: a label wide enough for "....", so a row does not shift as
+ * they grow, following the sidebar's one ticker for as long as the label
+ * lives.  Bold dots for waiting, the shimmer for a turn: movement either
+ * way, and two kinds of it, so neither leans on a colour.
+ */
+static LrgWidget *
+waiting_dots_new(ClawtLrgApp *app, const gchar *name)
+{
+    LrgWidget *label = clawt_lrg_label(
+        clawt_roster_ticker_get_text(sidebar.ticker), "heading");
+
+    lrg_widget_set_name(label, name);
+    lrg_widget_add_class(label, "clawt-waiting-dots");
+    lrg_widget_set_min_size(label,
+                            (gfloat)CLAWT_ROSTER_DOTS_WIDTH * 8.0f *
+                                (gfloat)app->scale,
+                            0.0f);
+    lrg_widget_set_valign(label, LRG_ALIGN_CENTER);
+    g_signal_connect_object(sidebar.ticker, "tick", G_CALLBACK(on_dots_tick),
+                            label, 0);
+
+    return label;
 }
 
 /* ── Lifecycle verbs ──────────────────────────────────────────────── */
@@ -1106,6 +1141,10 @@ team_header(ClawtLrgApp *app, const ClawtLrgSidebarEntry *entry)
      * is the only place left to say the team is busy -- hence the
      * shimmer on it as well as on the rows.
      */
+    /* dots while anybody on it waits between turns: folded, it is not idle */
+    if (entry->waiting > 0)
+        clawt_lrg_take(box, waiting_dots_new(app, "clawt-team-waiting"));
+
     clawt_lrg_take(box, clawt_lrg_badge(entry->subtitle,
                                         entry->running > 0 ? "info"
                                                            : "neutral"));
@@ -1194,6 +1233,13 @@ agent_row(ClawtLrgApp *app, const ClawtLrgSidebarEntry *entry)
 
         clawt_lrg_take(badges, pill);
     }
+
+    /*
+     * Waiting between turns on work in flight (#198 #306): the dots,
+     * with the reason in the subtitle (the model put it there).
+     */
+    if (agent->waiting)
+        clawt_lrg_take(badges, waiting_dots_new(app, "clawt-waiting"));
 
     /*
      * Running on one of its fallbacks: the answers come from a model
@@ -1633,6 +1679,14 @@ rebuild(ClawtLrgApp *app)
     g_hash_table_unref(sidebar.seen);
     sidebar.seen = g_hash_table_ref(now_seen);
 
+    /*
+     * The ticker runs while some row or folded team shows the dots, and
+     * not at all otherwise: an idle fleet costs no timeout.
+     */
+    clawt_roster_ticker_set_wanted(sidebar.ticker,
+                                   clawt_lrg_sidebar_wants_dots(
+                                       sidebar.entries));
+
     append_fleets(app);
 
     update_unread_total(app);
@@ -1695,8 +1749,11 @@ clawt_lrg_sidebar_build(ClawtLrgApp *app)
     LrgCustomWidget *ticker = lrg_custom_widget_new();
     g_autofree gchar *where = clawt_connection_describe(app->connection);
 
+    g_clear_object(&sidebar.ticker);
     memset(&sidebar, 0, sizeof(sidebar));
     sidebar.app = app;
+    /* on the app's own context, which is not the thread default here */
+    sidebar.ticker = clawt_roster_ticker_new(app->context, 0);
     sidebar.root = root;
     sidebar.fed_terms = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                               NULL);

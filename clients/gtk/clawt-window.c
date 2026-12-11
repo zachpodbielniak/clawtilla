@@ -2586,6 +2586,13 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
         return;
     }
 
+    /*
+     * Waiting began or ended somewhere (#198 #306): the sidebar asks
+     * again, as it does on a typing edge.  Pushed, never polled.
+     */
+    if (g_strcmp0(kind, "agent.activity") == 0)
+        clawt_gtk_refresh_agents(self);
+
     if (g_strcmp0(kind, "agent.typing") == 0) {
         const gchar *typing = clawt_event_get_detail(event, "typing");
         const gchar *peer = clawt_event_get_detail(event, "peer");
@@ -7760,6 +7767,8 @@ clawt_window_dispose(GObject *object)
     clawt_gtk_office_view_dispose(self);
     g_clear_handle_id(&self->activity_tick, g_source_remove);
     g_clear_pointer(&self->activity_expanded, g_hash_table_unref);
+    /* the dots' timeout goes with the ticker */
+    g_clear_object(&self->roster_ticker);
 
     /*
      * The composer that is open right now.  Leaving an agent saves its
@@ -7926,6 +7935,7 @@ clawt_window_init(ClawtWindow *self)
                                              g_free, NULL);
     self->drafts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          g_free);
+    self->roster_ticker = clawt_roster_ticker_new(NULL, 0);
     self->unread = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          NULL);
     self->connected_at = g_get_real_time();

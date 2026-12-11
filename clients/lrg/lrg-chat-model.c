@@ -442,6 +442,18 @@ clawt_lrg_agent_row_new(JsonObject *agent, GHashTable *unread,
      * a draining agent will not start another turn; the queue is merged
      * in because it was the subtitle's in GTK too.
      */
+    /*
+     * Waiting (#198 #306): between turns with a wait pending or a task
+     * open.  The library's rule over the listing, and never beside a turn
+     * the typing frames have heard of since.
+     */
+    row->waiting = !row->busy &&
+                   clawt_roster_agent_activity(agent) ==
+                       CLAWT_AGENT_ACTIVITY_WAITING;
+    if (row->waiting)
+        row->waiting_tip = clawt_roster_agent_tip(
+            agent, g_get_real_time() / G_USEC_PER_SEC);
+
     doing = clawt_agent_activity_label(row->busy, peer);
     hold = clawt_hold_label(clawt_ipc_payload_boolean(agent, "held", FALSE),
                             clawt_ipc_payload_boolean(agent, "draining",
@@ -466,6 +478,13 @@ clawt_lrg_agent_row_new(JsonObject *agent, GHashTable *unread,
      * a list that stops saying who is working answers a different
      * question from the one the setting was turned off to answer.
      */
+    /*
+     * Nothing else to say and waiting: say why, since this canvas has no
+     * tooltip to put it in.
+     */
+    if (activity == NULL && row->waiting_tip != NULL)
+        activity = g_strdup(row->waiting_tip);
+
     if (activity != NULL)
         row->subtitle = g_steal_pointer(&activity);
     else if (show_descriptions && description != NULL && *description != '\0')
@@ -492,6 +511,7 @@ clawt_lrg_agent_row_free(ClawtLrgAgentRow *row)
     g_free(row->fallback);
     g_free(row->fallback_message);
     g_free(row->helper_tooltip);
+    g_free(row->waiting_tip);
     g_free(row);
 }
 
@@ -575,6 +595,39 @@ clawt_lrg_team_tally_text(guint running, guint total, guint busy)
     if (busy > 0)
         return g_strdup_printf("%u working \302\267 %u/%u", busy, running,
                                total);
+
+    return g_strdup_printf("%u/%u", running, total);
+}
+
+gboolean
+clawt_lrg_sidebar_wants_dots(GPtrArray *entries)
+{
+    guint i;
+
+    for (i = 0; entries != NULL && i < entries->len; i++) {
+        const ClawtLrgSidebarEntry *entry = g_ptr_array_index(entries, i);
+
+        if (entry->kind == CLAWT_LRG_ENTRY_TEAM && entry->waiting > 0)
+            return TRUE;
+
+        if (entry->kind == CLAWT_LRG_ENTRY_AGENT &&
+            clawt_roster_agent_activity(entry->object) ==
+                CLAWT_AGENT_ACTIVITY_WAITING)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+gchar *
+clawt_lrg_team_tally_text_full(guint running, guint total, guint busy,
+                               guint waiting)
+{
+    g_autofree gchar *counts = clawt_roster_team_text(busy, waiting);
+
+    /* the library's words for the counts, so every header says the same */
+    if (counts != NULL)
+        return g_strdup_printf("%s \302\267 %u/%u", counts, running, total);
 
     return g_strdup_printf("%u/%u", running, total);
 }
@@ -678,8 +731,17 @@ layout_header(Layout *layout, const gchar *team_id)
         clawt_team_tally(layout->agents, id, &entry->total, &entry->running,
                          &entry->busy);
 
-    entry->subtitle = clawt_lrg_team_tally_text(entry->running, entry->total,
-                                                entry->busy);
+    /* and how many wait between turns: a folded team is not idle (#306) */
+    if (layout->agents != NULL) {
+        guint working = 0;
+
+        clawt_roster_team_tally(layout->agents, id, &working, &entry->waiting);
+    }
+
+    entry->subtitle = clawt_lrg_team_tally_text_full(entry->running,
+                                                     entry->total,
+                                                     entry->busy,
+                                                     entry->waiting);
 
     g_ptr_array_add(layout->out, entry);
     g_hash_table_add(layout->headers, g_strdup(id));

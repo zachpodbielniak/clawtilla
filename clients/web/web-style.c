@@ -333,6 +333,22 @@ clawt_web_stylesheet(void)
       "-webkit-line-clamp:2;line-clamp:2}"
     ".agent-waiting{margin-top:3px;font-size:12px;line-height:1.35;"
       "color:var(--warn-fg);min-width:0;overflow-wrap:anywhere}"
+    /*
+     * The roster's waiting mark (#198 #306): bold dots cycling '' . ..
+     * ... .... every 300 ms, in a box four characters wide so nothing
+     * beside it moves.  Steps, not a fade: five frames, like the other
+     * clients.  The word inside is for a page read without this sheet.
+     */
+    ".roster-dots{display:inline-block;width:4ch;flex:none;font-weight:700;"
+      "color:var(--warn-fg);text-align:left;line-height:1}"
+    ".roster-dots-text{position:absolute;width:1px;height:1px;overflow:hidden;"
+      "clip:rect(0 0 0 0);white-space:nowrap}"
+    ".roster-dots::after{content:'';"
+      "animation:roster-dots 1.5s step-end infinite}"
+    "@keyframes roster-dots{0%{content:''}20%{content:'.'}"
+      "40%{content:'..'}60%{content:'...'}80%{content:'....'}}"
+    "@media (prefers-reduced-motion:reduce){"
+      ".roster-dots::after{animation:none;content:'...'}}"
     ".dot{width:7px;height:7px;border-radius:9999px;flex:none}"
     ".dot-good{background:var(--good-fg)}"
     ".dot-warn{background:var(--warn-fg)}"

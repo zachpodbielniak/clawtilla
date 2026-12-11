@@ -704,6 +704,12 @@ struct _ClawtWindow {
     guint              activity_tick;      /* ages while the page is up */
 
     /*
+     * The sidebar's waiting dots (#198 #306): one ticker for every row
+     * and team header, running only while some agent is waiting.
+     */
+    ClawtRosterTicker *roster_ticker;
+
+    /*
      * Choices agents are waiting on somebody for.
      *
      * Its own page rather than a section of the alerts panel: an alert
@@ -2109,6 +2115,25 @@ clawt_gtk_on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer user_dat
 
 void
 clawt_gtk_refresh_agents(ClawtWindow *self);
+
+/**
+ * clawt_gtk_roster_dots_new:
+ * @ticker: the window's #ClawtRosterTicker
+ * @css_class: the label's class: `clawt-waiting` on an agent row,
+ *   `clawt-team-waiting` on a team header
+ * @tip: (nullable): the tooltip, clawt_roster_agent_tip()
+ *
+ * The waiting mark (#198 #306): a label %CLAWT_ROSTER_DOTS_WIDTH
+ * characters wide, so the row does not move, that shows the ticker's
+ * frame and follows its ::tick for as long as the label lives.  The
+ * handler only sets the label's text.
+ *
+ * Returns: (transfer floating): the label
+ */
+GtkWidget *
+clawt_gtk_roster_dots_new(ClawtRosterTicker *ticker,
+                          const gchar       *css_class,
+                          const gchar       *tip);
 
 GtkStringList *
 clawt_gtk_team_choices(ClawtWindow *self, const gchar *current, GStrv *out_ids);

@@ -257,6 +257,107 @@ test_no_second_listener(void)
 	}
 }
 
+/*
+ * The roster's waiting mark (#198 #306): a waiting row -- on a wait, or
+ * on an open task with none -- carries the dots with the tooltip and the
+ * word for a page read without styles; a working row and an idle one do
+ * not; and the mark asks for no script, no timer and no listener.
+ */
+static void
+test_the_waiting_mark(void)
+{
+	g_autoptr(JsonParser) p1 = json_parser_new();
+	g_autoptr(JsonParser) p2 = json_parser_new();
+	g_autoptr(JsonParser) p3 = json_parser_new();
+	g_autoptr(JsonParser) p4 = json_parser_new();
+	g_autofree gchar *on_wait = NULL;
+	g_autofree gchar *on_task = NULL;
+	g_autofree gchar *working = NULL;
+	g_autofree gchar *idle = NULL;
+
+	on_wait = row_html(make_agent(p1,
+		"{\"id\":\"x\",\"state\":\"running\",\"activity\":\"waiting\","
+		"\"waiting\":true,\"waits_pending\":1,\"wait_label\":\"gate int6\","
+		"\"waiting_reason\":\"wait: gate int6\",\"waiting_since\":1}"));
+	on_task = row_html(make_agent(p2,
+		"{\"id\":\"x\",\"state\":\"running\",\"activity\":\"waiting\","
+		"\"waiting\":true,\"waits_pending\":0,"
+		"\"waiting_reason\":\"task: t-12\",\"waiting_task\":\"t-12\"}"));
+	working = row_html(make_agent(p3,
+		"{\"id\":\"x\",\"state\":\"running\",\"busy\":true,"
+		"\"activity\":\"working\",\"waiting\":false,\"waits_pending\":1}"));
+	idle = row_html(make_agent(p4,
+		"{\"id\":\"x\",\"state\":\"running\",\"activity\":\"idle\","
+		"\"waiting\":false,\"waits_pending\":0}"));
+
+	/*
+	 * The mark, with the tooltip in the library's words -- the age only:
+	 * the wait's label is the agent's free text, which an attribute does
+	 * not escape `<` in, so it stays in the escaped line under the row.
+	 */
+	g_assert_cmpuint(count_of(on_wait, "roster-dots clawt-waiting"), ==, 1);
+	g_assert_nonnull(strstr(on_wait, "title=\"waiting "));
+	g_assert_null(strstr(on_wait, ": wait: gate int6\""));
+	g_assert_nonnull(strstr(on_wait, "gate int6"));
+	g_assert_nonnull(strstr(on_wait, "is-waiting"));
+	/* readable with the stylesheet off: the word is in the row */
+	g_assert_nonnull(strstr(on_wait, ">waiting</span>"));
+
+	/* an open task and no wait is waiting too, and says which */
+	g_assert_cmpuint(count_of(on_task, "roster-dots clawt-waiting"), ==, 1);
+	g_assert_nonnull(strstr(on_task, "title=\"waiting\""));
+	g_assert_nonnull(strstr(on_task, "waiting: task: t-12"));
+	g_assert_nonnull(strstr(on_task, "class=\"agent-waiting\""));
+
+	/* a turn beats a wait: no dots; idle: nothing */
+	g_assert_null(strstr(working, "roster-dots"));
+	g_assert_null(strstr(idle, "roster-dots"));
+
+	/* no script and no timer came with it */
+	g_assert_cmpuint(count_of(on_wait, "<script"), ==, 0);
+	g_assert_cmpuint(count_of(on_wait, "hx-trigger"), ==, 0);
+}
+
+/*
+ * A team heading says working and waiting apart, and draws the dots
+ * while anybody on it waits -- so a team folded away is not idle.
+ */
+static void
+test_the_team_heading_counts(void)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+	JsonArray *agents;
+	HtmxElement *head;
+	g_autofree gchar *html = NULL;
+	g_autofree gchar *quiet = NULL;
+
+	g_assert_true(json_parser_load_from_data(parser,
+		"[{\"id\":\"a\",\"team\":\"forge\",\"state\":\"running\","
+		"\"busy\":true},"
+		"{\"id\":\"b\",\"team\":\"forge\",\"state\":\"running\","
+		"\"waiting\":true},"
+		"{\"id\":\"c\",\"team\":\"forge\",\"state\":\"running\","
+		"\"waiting\":true},"
+		"{\"id\":\"d\",\"team\":\"quiet\",\"state\":\"running\"}]",
+		-1, &error));
+	g_assert_no_error(error);
+	agents = json_node_get_array(json_parser_get_root(parser));
+
+	head = team_header(NULL, agents, "forge");
+	html = htmx_element_render(head);
+	g_object_unref(head);
+	g_assert_nonnull(strstr(html, "1 working, 2 waiting"));
+	g_assert_cmpuint(count_of(html, "roster-dots clawt-team-waiting"), ==, 1);
+	g_assert_nonnull(strstr(html, "clawt-team-busy"));
+
+	head = team_header(NULL, agents, "quiet");
+	quiet = htmx_element_render(head);
+	g_object_unref(head);
+	g_assert_null(strstr(quiet, "roster-dots"));
+	g_assert_null(strstr(quiet, "waiting"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -269,6 +370,9 @@ main(int argc, char **argv)
 	                test_row_says_waiting_and_escapes);
 	g_test_add_func("/web/fleet/no-second-listener",
 	                test_no_second_listener);
+	g_test_add_func("/web/fleet/roster/waiting-mark", test_the_waiting_mark);
+	g_test_add_func("/web/fleet/roster/team-heading",
+	                test_the_team_heading_counts);
 
 	return g_test_run();
 }

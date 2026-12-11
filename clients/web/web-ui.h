@@ -38,6 +38,22 @@ G_BEGIN_DECLS
 /* ── The document ────────────────────────────────────────────────── */
 
 /**
+ * clawt_web_roster_mark:
+ * @css_class: (nullable): `clawt-waiting` on a row, `clawt-team-waiting`
+ *   on a team heading
+ * @tip: (nullable): the tooltip; never an agent's free text, which an
+ *   attribute does not escape `<` in (clawt_roster_waiting_tip() with no
+ *   reason gives the age alone)
+ *
+ * The sidebar's waiting mark (#198 #306): a `.roster-dots` span the
+ * stylesheet animates through five frames, holding the word "waiting"
+ * for a page read without styles.
+ *
+ * Returns: (transfer full): the span
+ */
+HtmxElement *clawt_web_roster_mark(const gchar *css_class, const gchar *tip);
+
+/**
  * clawt_web_page:
  * @app: a #ClawtWebApp
  * @agent_id: (nullable): the selected agent
