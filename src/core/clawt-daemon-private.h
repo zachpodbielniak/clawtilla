@@ -2447,8 +2447,11 @@ void clawt_daemon_project_remember_spend(ClawtDaemon *self,
 /*
  * @project_id's spend this month, from the cache; a stale figure is read
  * again on a worker and stands meanwhile.  A project never read (added
- * since start) is read on a worker too, never inline (VENTURE #311), and
- * is 0 until it lands -- clawt_daemon_project_spend_known() says which.
+ * since start) is read on a worker too, never inline (VENTURE #311).
+ * The worker starts on the next iteration of the daemon context, so a
+ * write the caller still has to queue lands on the store first, and the
+ * figure is 0 until it lands -- clawt_daemon_project_spend_known() says
+ * which.
  */
 gint64 clawt_daemon_project_spend(ClawtDaemon *self,
                                   const gchar *project_id,
@@ -2465,6 +2468,8 @@ gboolean clawt_daemon_project_spend_known(ClawtDaemon *self,
 void clawt_daemon_project_prime_spend(ClawtDaemon *self,
                                       const gchar *project_id,
                                       gint64       now);
+/* Drops spend reads still waiting to start.  One already on a worker finishes. */
+void clawt_daemon_project_drop_pending_spend(ClawtDaemon *self);
 gboolean clawt_daemon_project_admit(ClawtDaemon  *self,
                                     const gchar  *project_id,
                                     GError      **error);

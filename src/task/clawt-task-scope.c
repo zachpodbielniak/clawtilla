@@ -13,6 +13,12 @@
  * g_dir_open, g_file_get_contents, g_file_test, setxattr, the
  * cgroup.kill write and g_usleep appear only in the worker_* helpers
  * and in scope_worker(), which is the pool function.
+ *
+ * clawt_task_scopes_stop() does not iterate the caller's context.  The
+ * worker pushes each finished job onto a queue and wakes that context.
+ * Stop publishes a second context before the flush job is queued, then
+ * iterates only the second one.  A source already attached to the
+ * caller's context (a broker completion, a spend refresh) stays queued.
  */
 
 #include "clawtilla.h"
@@ -94,6 +100,12 @@ struct _ClawtTaskScopes {
     GObject       parent_instance;
 
     GMainContext *context;
+    GMainContext *stop_context; /* atomic; stop iterates only this */
+    GSource      *reply_source; /* caller's context; does not ref self */
+    GSource      *stop_source;  /* stop_context; does not ref self */
+    GMutex        reply_mu;
+    GQueue        replies;      /* Job *; worker pushes, a context pops */
+    gint          reply_hold;   /* atomic; stop owns the queue while set */
     gchar        *base;
     gchar        *unavailable;
     gboolean      probing;
@@ -117,6 +129,8 @@ static void queue_job(ClawtTaskScopes *self, Job *job);
 static void begin_ending(ClawtTaskScopes *self, const gchar *dir);
 static void finish_pending(ClawtTaskScopes *self, const gchar *task_id,
                            const gchar *dir, const GError *error);
+static void ensure_reply_source(ClawtTaskScopes *self);
+static void ensure_stop_context(ClawtTaskScopes *self);
 
 static gboolean
 task_id_is_plain(const gchar *task_id)
@@ -503,18 +517,26 @@ job_free(Job *job)
     g_free(job);
 }
 
-static gboolean on_job_done(gpointer data);
-
+/*
+ * Pool thread, or the caller when the pool could not be started.
+ * The queue owns the job until a context applies it.  Waking the
+ * caller's context during stop is harmless: that source reports not
+ * ready while reply_hold is set, and does not pop.
+ */
 static void
 defer_job(Job *job)
 {
-    GSource *source;
+    ClawtTaskScopes *self = job->self;
+    GMainContext *stop_context;
 
-    source = g_timeout_source_new(0);
-    g_source_set_callback(source, on_job_done, job, NULL);
-    g_source_set_name(source, "clawtilla task scope job");
-    g_source_attach(source, job->self->context);
-    g_source_unref(source);
+    g_mutex_lock(&self->reply_mu);
+    g_queue_push_tail(&self->replies, job);
+    g_mutex_unlock(&self->reply_mu);
+
+    g_main_context_wakeup(self->context);
+    stop_context = g_atomic_pointer_get(&self->stop_context);
+    if (stop_context != NULL)
+        g_main_context_wakeup(stop_context);
 }
 
 /*
@@ -573,6 +595,7 @@ queue_job(ClawtTaskScopes *self, Job *job)
 {
     GError *error = NULL;
 
+    ensure_reply_source(self);
     job->self = g_object_ref(self);
     job->delay_ms = self->delay_ms;
     job->plain = self->plain;
@@ -986,15 +1009,127 @@ apply_job(Job *job)
     }
 }
 
+typedef struct {
+    GSource          parent;
+    ClawtTaskScopes *self;
+    gboolean         stop_side;
+} ReplySource;
+
 static gboolean
-on_job_done(gpointer data)
+reply_is_ready(ReplySource *reply)
 {
-    Job *job = data;
+    gboolean ready;
+
+    /*
+     * Stop iterates its own context.  The caller's source stays
+     * attached and must not pop the same queue.
+     */
+    if (!reply->stop_side &&
+        g_atomic_int_get(&reply->self->reply_hold))
+        return FALSE;
+
+    g_mutex_lock(&reply->self->reply_mu);
+    ready = !g_queue_is_empty(&reply->self->replies);
+    g_mutex_unlock(&reply->self->reply_mu);
+    return ready;
+}
+
+static gboolean
+reply_prepare(GSource *source, gint *timeout)
+{
+    *timeout = -1;
+    return reply_is_ready((ReplySource *)source);
+}
+
+static gboolean
+reply_check(GSource *source)
+{
+    return reply_is_ready((ReplySource *)source);
+}
+
+/*
+ * One job per dispatch, so a timeout on the caller's context still
+ * runs between completions.  The last unref may finalize this object
+ * from inside the dispatch; do not touch the source after the unref.
+ */
+static gboolean
+reply_dispatch(GSource *source, GSourceFunc callback, gpointer user_data)
+{
+    ReplySource *reply = (ReplySource *)source;
+    Job *job;
+
+    (void)callback;
+    (void)user_data;
+
+    if (!reply->stop_side &&
+        g_atomic_int_get(&reply->self->reply_hold))
+        return G_SOURCE_CONTINUE;
+
+    g_mutex_lock(&reply->self->reply_mu);
+    job = g_queue_pop_head(&reply->self->replies);
+    g_mutex_unlock(&reply->self->reply_mu);
+    if (job == NULL)
+        return G_SOURCE_CONTINUE;
 
     apply_job(job);
     g_object_unref(job->self);
     job_free(job);
-    return G_SOURCE_REMOVE;
+    return G_SOURCE_CONTINUE;
+}
+
+static GSourceFuncs reply_funcs = {
+    reply_prepare, reply_check, reply_dispatch, NULL, NULL, NULL
+};
+
+static GSource *
+attach_reply_source(ClawtTaskScopes *self, GMainContext *context,
+                    gboolean stop_side, const gchar *name)
+{
+    GSource *source;
+
+    source = g_source_new(&reply_funcs, sizeof(ReplySource));
+    ((ReplySource *)source)->self = self;
+    ((ReplySource *)source)->stop_side = stop_side;
+    /*
+     * Higher than the stop budget timer, so a reply that is already
+     * queued is applied in the iteration where the bound also expires.
+     * The caller's source stays at the default priority and interleaves
+     * with that context's timeouts.
+     */
+    g_source_set_priority(source, stop_side ? G_PRIORITY_HIGH
+                                            : G_PRIORITY_DEFAULT);
+    g_source_set_static_name(source, name);
+    g_source_attach(source, context);
+    return source;
+}
+
+static void
+ensure_reply_source(ClawtTaskScopes *self)
+{
+    if (self->reply_source != NULL)
+        return;
+
+    self->reply_source = attach_reply_source(self, self->context, FALSE,
+                                             "clawtilla task scope reply");
+}
+
+static void
+ensure_stop_context(ClawtTaskScopes *self)
+{
+    GMainContext *context;
+
+    if (g_atomic_pointer_get(&self->stop_context) != NULL)
+        return;
+
+    context = g_main_context_new();
+    self->stop_source = attach_reply_source(self, context, TRUE,
+                                            "clawtilla task scope stop reply");
+    /*
+     * Publish after the source is attached.  A job that finished
+     * earlier is already on the queue.  The flush job is queued
+     * after this returns, and its completion wakes this context.
+     */
+    g_atomic_pointer_set(&self->stop_context, context);
 }
 
 typedef struct {
@@ -1066,22 +1201,32 @@ await_stop(ClawtTaskScopes *self, guint budget_ms)
 {
     GSource *timer;
     gboolean timed_out = FALSE;
+    GMainContext *stop_context;
 
     if (self->stop_done)
         return;
 
+    ensure_reply_source(self);
+    ensure_stop_context(self);
+    stop_context = g_atomic_pointer_get(&self->stop_context);
+
     timer = g_timeout_source_new(budget_ms);
     g_source_set_callback(timer, stop_timed_out, &timed_out, NULL);
-    g_source_attach(timer, self->context);
+    g_source_attach(timer, stop_context);
 
     /*
-     * clawt_daemon_run() has already left its loop, and a test calls
-     * stop on the context's thread.  The second of waiting is inside
-     * the flush job, on the pool thread.  This iteration only receives
-     * that job's completion.
+     * Iterate only the stop context.  The caller's context keeps every
+     * other source queued: a broker completion dispatched from here
+     * aborts daemon stop (VENTURE #308).  The bound is slept on the
+     * worker, inside the flush job.  This loop only applies that job
+     * and anything already on the reply queue.
      */
+    g_atomic_int_set(&self->reply_hold, TRUE);
+    g_main_context_push_thread_default(stop_context);
     while (!self->stop_done && !timed_out)
-        g_main_context_iteration(self->context, TRUE);
+        g_main_context_iteration(stop_context, TRUE);
+    g_main_context_pop_thread_default(stop_context);
+    g_atomic_int_set(&self->reply_hold, FALSE);
 
     g_source_destroy(timer);
     g_source_unref(timer);
@@ -1142,6 +1287,27 @@ clawt_task_scopes_finalize(GObject *object)
     if (self->pool != NULL)
         g_thread_pool_free(self->pool, FALSE, TRUE);
     self->pool = NULL;
+    /*
+     * The pool is idle, so nothing else pushes.  A job still queued
+     * would hold a reference and this finalize would not be running.
+     * Free any leftover record without unreffing self.
+     */
+    g_mutex_lock(&self->reply_mu);
+    while (!g_queue_is_empty(&self->replies))
+        job_free(g_queue_pop_head(&self->replies));
+    g_mutex_unlock(&self->reply_mu);
+    if (self->reply_source != NULL) {
+        g_source_destroy(self->reply_source);
+        g_source_unref(self->reply_source);
+        self->reply_source = NULL;
+    }
+    if (self->stop_source != NULL) {
+        g_source_destroy(self->stop_source);
+        g_source_unref(self->stop_source);
+        self->stop_source = NULL;
+    }
+    g_clear_pointer(&self->stop_context, g_main_context_unref);
+    g_mutex_clear(&self->reply_mu);
     g_clear_pointer(&self->made, g_ptr_array_unref);
     g_clear_pointer(&self->scopes, g_hash_table_unref);
     g_clear_pointer(&self->ending, g_hash_table_unref);
@@ -1185,6 +1351,8 @@ pending_free(gpointer data)
 static void
 clawt_task_scopes_init(ClawtTaskScopes *self)
 {
+    g_mutex_init(&self->reply_mu);
+    g_queue_init(&self->replies);
     self->scopes = g_hash_table_new_full(g_str_hash, g_str_equal,
                                          g_free, g_free);
     self->ending = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -1200,6 +1368,7 @@ clawt_task_scopes_new(GMainContext *context)
 
     if (context != NULL)
         self->context = g_main_context_ref(context);
+    ensure_reply_source(self);
     return self;
 }
 
@@ -1420,6 +1589,14 @@ clawt_task_scopes_stop(ClawtTaskScopes *self)
         g_hash_table_remove_all(self->scopes);
     if (self->ending != NULL)
         g_hash_table_remove_all(self->ending);
+
+    /*
+     * The flush job can finish as soon as it is queued.  The worker
+     * has to be able to see the stop context before that, or the
+     * reply wakes only the caller's context.
+     */
+    ensure_reply_source(self);
+    ensure_stop_context(self);
 
     job = g_new0(Job, 1);
     job->kind = JOB_FLUSH;

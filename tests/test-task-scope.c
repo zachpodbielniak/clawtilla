@@ -1258,6 +1258,79 @@ test_the_loop_keeps_firing(void)
 	clawt_test_remove_tree(base);
 }
 
+/*
+ * A source already ready on the scopes' context must not run inside
+ * clawt_task_scopes_stop().  Stop waits on a context of its own, so a
+ * broker callback or a spend refresh attached beside the scopes stays
+ * queued until that context is iterated again (VENTURE #308).
+ */
+static gint stop_reentered;
+
+static gboolean
+stop_reenter(gpointer data)
+{
+	(void)data;
+
+	stop_reentered++;
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+test_stop_does_not_run_the_daemon_context(void)
+{
+	g_autoptr(ClawtTaskScopes) scopes = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	GMainContext *context;
+	GSource *idle;
+	ScopeResult got = { 0 };
+
+	alarm(15);
+	base = g_dir_make_tmp("clawt-scope-stop-XXXXXX", &error);
+	g_assert_no_error(error);
+	context = g_main_context_new();
+	scopes = clawt_task_scopes_new(context);
+	clawt_task_scopes_set_plain_for_testing(scopes, base);
+	clawt_task_scopes_set_delay_for_testing(scopes, 80);
+	clawt_task_scopes_enter_async(scopes, "stop-quiet", on_scope_result,
+		&got, NULL);
+	while (!got.done)
+		g_main_context_iteration(context, TRUE);
+	g_assert_no_error(got.error);
+	g_assert_nonnull(got.dir);
+	g_assert_true(g_file_test(got.dir, G_FILE_TEST_IS_DIR));
+
+	/*
+	 * Ready for the whole wait, at a lower priority than the job
+	 * completion, so it cannot starve that completion.  One iteration
+	 * of this context runs it.  Stop must not.
+	 */
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, stop_reenter, NULL, NULL);
+	g_source_attach(idle, context);
+	stop_reentered = 0;
+
+	clawt_task_scopes_stop(scopes);
+
+	g_assert_cmpint(stop_reentered, ==, 0);
+	g_assert_false(g_file_test(got.dir, G_FILE_TEST_EXISTS));
+
+	while (stop_reentered == 0)
+		g_main_context_iteration(context, TRUE);
+	g_assert_cmpint(stop_reentered, ==, 1);
+
+	g_source_destroy(idle);
+	g_source_unref(idle);
+	g_free(got.dir);
+	g_clear_error(&got.error);
+	g_clear_object(&scopes);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_unref(context);
+	alarm(0);
+	clawt_test_remove_tree(base);
+}
+
 static void
 test_enter_then_end_leaves_nothing(void)
 {
@@ -1418,6 +1491,8 @@ main(int argc, char *argv[])
 		test_enter_then_end_leaves_nothing);
 	g_test_add_func("/task-scope/the-loop-keeps-firing",
 		test_the_loop_keeps_firing);
+	g_test_add_func("/task-scope/stop-does-not-run-the-daemon-context",
+		test_stop_does_not_run_the_daemon_context);
 
 	return g_test_run();
 }

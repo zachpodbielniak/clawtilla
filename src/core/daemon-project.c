@@ -187,36 +187,119 @@ on_spend_read(GObject *source, GAsyncResult *result, gpointer data)
 	                                    read->now);
 }
 
-/* A fresh read of @project_id's month, on a worker thread. */
+typedef struct {
+	ClawtDaemon *self;
+	gchar       *project_id;
+	gint64       now;
+} SpendKick;
+
 static void
-refresh_spend(ClawtDaemon *self, const gchar *project_id, gint64 now)
+spend_kick_free(gpointer data)
 {
+	SpendKick *kick = data;
+
+	g_free(kick->project_id);
+	g_free(kick);
+}
+
+/*
+ * Runs on the daemon context, one iteration after the caller asked.
+ * A task.create that places a project queues the row with that project
+ * before it returns, and does not iterate.  Starting the worker here
+ * means that write is already on the store's single thread, ahead of
+ * this read's listing (VENTURE #308).  The caller can also record the
+ * turns it is about to count before this runs.
+ */
+static gboolean
+spend_kick(gpointer data)
+{
+	SpendKick *kick = data;
 	g_autoptr(GTask) task = NULL;
 
-	if (self->project_spend_reading == NULL)
-		self->project_spend_reading = g_hash_table_new_full(
-			g_str_hash, g_str_equal, g_free, NULL);
+	/*
+	 * NULL means the worker is out.  A source still stored is one that
+	 * has not run; dispose destroys those.
+	 */
+	if (kick->self->project_spend_reading != NULL)
+		g_hash_table_insert(kick->self->project_spend_reading,
+		                    g_strdup(kick->project_id), NULL);
 
-	/* One read at a time per project: every delegation asks. */
-	if (!g_hash_table_add(self->project_spend_reading, g_strdup(project_id)))
-		return;
-
-	if (self->main_context != NULL)
-		g_main_context_push_thread_default(self->main_context);
+	if (kick->self->main_context != NULL)
+		g_main_context_push_thread_default(kick->self->main_context);
 
 	/*
 	 * No source object: the worker drops its reference to the task, and
 	 * that must never be the daemon's last.  The daemon rides along to
 	 * the callback instead, on the main thread.
 	 */
-	task = g_task_new(NULL, NULL, on_spend_read, g_object_ref(self));
+	task = g_task_new(NULL, NULL, on_spend_read, g_object_ref(kick->self));
 
-	if (self->main_context != NULL)
-		g_main_context_pop_thread_default(self->main_context);
+	if (kick->self->main_context != NULL)
+		g_main_context_pop_thread_default(kick->self->main_context);
 
-	g_task_set_task_data(task, spend_read_new(self, project_id, now),
+	g_task_set_task_data(task,
+	                     spend_read_new(kick->self, kick->project_id,
+	                                    kick->now),
 	                     (GDestroyNotify)spend_read_free);
 	g_task_run_in_thread(task, spend_read_thread);
+	return G_SOURCE_REMOVE;
+}
+
+/* A fresh read of @project_id's month, on a worker thread. */
+static void
+refresh_spend(ClawtDaemon *self, const gchar *project_id, gint64 now)
+{
+	SpendKick *kick;
+	GSource *source;
+
+	if (self->project_spend_reading == NULL)
+		self->project_spend_reading = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+
+	/* One read at a time per project: every delegation asks. */
+	if (g_hash_table_contains(self->project_spend_reading, project_id))
+		return;
+
+	kick = g_new0(SpendKick, 1);
+	kick->self = self;
+	kick->project_id = g_strdup(project_id);
+	kick->now = now;
+
+	source = g_timeout_source_new(0);
+	g_source_set_callback(source, spend_kick, kick, spend_kick_free);
+	g_source_set_static_name(source, "clawtilla project spend refresh");
+	g_source_attach(source, self->main_context);
+	/*
+	 * The hash borrows the context's reference.  dispose destroys any
+	 * source still stored, which is one that has not run yet.
+	 */
+	g_hash_table_insert(self->project_spend_reading,
+	                    g_strdup(project_id), source);
+	g_source_unref(source);
+}
+
+void
+clawt_daemon_project_drop_pending_spend(ClawtDaemon *self)
+{
+	GHashTableIter iter;
+	gpointer value;
+	g_autoptr(GPtrArray) pending = NULL;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->project_spend_reading == NULL)
+		return;
+
+	pending = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, self->project_spend_reading);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		if (value != NULL)
+			g_ptr_array_add(pending, value);
+	}
+
+	for (i = 0; i < pending->len; i++)
+		g_source_destroy(g_ptr_array_index(pending, i));
 }
 
 void

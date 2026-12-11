@@ -231,11 +231,12 @@ void clawt_task_scopes_end_leftovers(ClawtTaskScopes         *self,
  * Ends every scope still live or still ending, on the worker, and
  * waits until that has finished or the bound has passed.  The bound is
  * about a second per directory, slept on the worker, plus a little
- * over.  This thread only iterates the context given to
- * clawt_task_scopes_new() to take the result.  A second call waits for
- * the same stop.  Dropping the object without calling this does not
- * remove directories and does not sleep; callbacks still waiting are
- * cancelled.
+ * over.  This thread iterates a private context that receives only
+ * these workers' replies, not the context given to
+ * clawt_task_scopes_new(), so a source already attached there does not
+ * run.  A second call waits for the same stop.  Dropping the object
+ * without calling this does not remove directories and does not sleep;
+ * callbacks still waiting are cancelled.
  *
  * Since: 0.86.1
  */
