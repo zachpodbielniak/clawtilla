@@ -329,7 +329,7 @@ test_generated_unit(void)
 int
 main(int argc, char **argv)
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/daemon-notify/ready-pings-stopping",
                     test_ready_once_then_pings_then_stopping);
