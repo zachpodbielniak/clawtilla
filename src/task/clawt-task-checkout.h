@@ -236,6 +236,32 @@ gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
 gboolean clawt_task_checkout_is_dirty(const gchar *destination);
 
 /**
+ * clawt_task_checkout_read_git_bounded: (skip)
+ * @directory: a work tree an agent may have written
+ * @args: (array zero-terminated=1): git's arguments, after `-C @directory`
+ * @timeout_ms: how long the run may take, 0 for no limit
+ * @out_stdout: (out) (optional): what git printed
+ * @error: (out) (optional): return location for a #GError
+ *
+ * One git command that reads an agent's work tree, hardened the way
+ * clawt_task_checkout_is_dirty()'s is -- the operator's configuration
+ * outside the run, the agent's hooks, fsmonitor and filter drivers
+ * overridden, and Landlock where the kernel has it -- and killed once
+ * @timeout_ms has passed, which fails with %G_IO_ERROR_TIMED_OUT.
+ *
+ * Blocking: it waits on the calling thread, so call it from a worker and
+ * never from the daemon's main context (VENTURE #213's session
+ * directories run it from their own worker).
+ *
+ * Returns: %TRUE when git ran and exited 0
+ */
+gboolean clawt_task_checkout_read_git_bounded(const gchar         *directory,
+                                              const gchar * const *args,
+                                              guint                timeout_ms,
+                                              gchar              **out_stdout,
+                                              GError             **error);
+
+/**
  * clawt_task_checkout_mode_for:
  * @config: the assignee's configuration
  * @error: (out) (optional): return location for a #GError

@@ -135,6 +135,117 @@ set_config(
 }
 
 /*
+ * The wait for one git, bounded (VENTURE #213).
+ *
+ * @deadline is g_get_monotonic_time() microseconds, 0 for no limit.
+ * With no limit this is g_subprocess_communicate_utf8(), as it always
+ * was.  With one, the process is read on a private main context made
+ * thread-default for the wait -- these runs are on a worker, never the
+ * daemon's loop -- and killed when the deadline passes, which is
+ * reported as G_IO_ERROR_TIMED_OUT.  A git that hangs on a stalled disk
+ * then holds its worker for the bound and no longer.
+ */
+typedef struct {
+	gboolean  done;
+	gboolean  ok;
+	gchar    *out;
+	gchar    *err;
+	GError   *error;
+} BoundedWait;
+
+static void
+on_bounded_communicated(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	BoundedWait *wait = user_data;
+
+	wait->ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source),
+		result, &wait->out, &wait->err, &wait->error);
+	wait->done = TRUE;
+}
+
+static gboolean
+on_bounded_expired(
+	gpointer user_data
+){
+	g_cancellable_cancel(G_CANCELLABLE(user_data));
+
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+communicate_until(
+	GSubprocess  *process,
+	gint64        deadline,
+	gchar       **out_stdout,
+	gchar       **out_stderr,
+	GError      **error
+){
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GCancellable) cancellable = NULL;
+	g_autoptr(GSource) timer = NULL;
+	BoundedWait wait = { FALSE, FALSE, NULL, NULL, NULL };
+	gint64 left;
+
+	if (deadline <= 0)
+		return g_subprocess_communicate_utf8(process, NULL, NULL,
+		                                     out_stdout, out_stderr, error);
+
+	left = deadline - g_get_monotonic_time();
+	if (left <= 0) {
+		g_subprocess_force_exit(process);
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+		            "git did not answer in time");
+		return FALSE;
+	}
+
+	context = g_main_context_new();
+	cancellable = g_cancellable_new();
+	g_main_context_push_thread_default(context);
+
+	timer = g_timeout_source_new((guint)MAX(left / 1000, 1));
+	g_source_set_callback(timer, on_bounded_expired, cancellable, NULL);
+	g_source_attach(timer, context);
+
+	g_subprocess_communicate_utf8_async(process, NULL, cancellable,
+	                                    on_bounded_communicated, &wait);
+	while (!wait.done)
+		g_main_context_iteration(context, TRUE);
+
+	g_source_destroy(timer);
+	g_main_context_pop_thread_default(context);
+
+	if (!wait.ok) {
+		/* Cancelled by the timer: the process is still there. */
+		if (g_error_matches(wait.error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+			g_subprocess_force_exit(process);
+			g_clear_error(&wait.error);
+			g_set_error(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+			            "git did not answer in time");
+		} else {
+			g_propagate_error(error, wait.error);
+		}
+		g_free(wait.out);
+		g_free(wait.err);
+		return FALSE;
+	}
+
+	if (out_stdout != NULL)
+		*out_stdout = wait.out;
+	else
+		g_free(wait.out);
+
+	if (out_stderr != NULL)
+		*out_stderr = wait.err;
+	else
+		g_free(wait.err);
+
+	return TRUE;
+}
+
+/*
  * A small hardened git, run to completion with no confinement and no
  * filter overrides: for the two questions asked before a reading run
  * (which filters, which git directory), neither of which reads the work
@@ -143,7 +254,8 @@ set_config(
 static gchar *
 ask_git(
 	const gchar         *directory,
-	const gchar * const *args
+	const gchar * const *args,
+	gint64               deadline
 ){
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSubprocess) process = NULL;
@@ -169,8 +281,7 @@ ask_git(
 		(const gchar * const *)argv->pdata, NULL);
 
 	if (process == NULL ||
-	    !g_subprocess_communicate_utf8(process, NULL, NULL, &out, NULL,
-	                                   NULL))
+	    !communicate_until(process, deadline, &out, NULL, NULL))
 		return NULL;
 
 	return g_steal_pointer(&out);
@@ -184,11 +295,12 @@ ask_git(
  */
 static GPtrArray *
 checkout_filters(
-	const gchar *directory
+	const gchar *directory,
+	gint64       deadline
 ){
 	const gchar *args[] = { "config", "--show-scope", "--name-only",
 	                        "--get-regexp", "^filter\\.", NULL };
-	g_autofree gchar *out = ask_git(directory, args);
+	g_autofree gchar *out = ask_git(directory, args, deadline);
 	g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
 	g_auto(GStrv) lines = NULL;
 	guint i;
@@ -234,12 +346,13 @@ checkout_filters(
  */
 static ClawtGitConfine *
 checkout_confine(
-	const gchar *directory
+	const gchar *directory,
+	gint64       deadline
 ){
 	const gchar *args[] = { "rev-parse", "--path-format=absolute",
 	                        "--git-dir", "--git-common-dir", NULL };
 	static gsize warned = 0;
-	g_autofree gchar *out = ask_git(directory, args);
+	g_autofree gchar *out = ask_git(directory, args, deadline);
 	g_autoptr(GStrvBuilder) builder = g_strv_builder_new();
 	g_auto(GStrv) roots = NULL;
 	g_auto(GStrv) lines = NULL;
@@ -282,6 +395,7 @@ prepare_git(
 	const gchar * const  *args,
 	GSubprocessFlags      flags,
 	GPtrArray            *argv,
+	gint64                deadline,
 	ClawtGitConfine     **out_confine,
 	GError              **error
 ){
@@ -305,7 +419,8 @@ prepare_git(
 	}
 
 	if (how == CHECKOUT_READ) {
-		g_autoptr(GPtrArray) filters = checkout_filters(directory);
+		g_autoptr(GPtrArray) filters = checkout_filters(directory,
+			deadline);
 		static const gchar *const parts[] = { "clean", "smudge",
 		                                      "process", NULL };
 
@@ -320,7 +435,7 @@ prepare_git(
 			}
 		}
 
-		*out_confine = checkout_confine(directory);
+		*out_confine = checkout_confine(directory, deadline);
 		if (*out_confine != NULL) {
 			/* The operator's global configuration is outside the box. */
 			g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
@@ -347,6 +462,7 @@ run_git_how(
 	const gchar         *directory,
 	CheckoutRun          how,
 	const gchar * const *args,
+	gint64               deadline,
 	gchar              **out_stdout,
 	GError             **error
 ){
@@ -360,7 +476,7 @@ run_git_how(
 	launcher = prepare_git(directory, how, args,
 	                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
 	                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
-	                       argv, &confine, error);
+	                       argv, deadline, &confine, error);
 	if (launcher == NULL)
 		return FALSE;
 
@@ -370,8 +486,7 @@ run_git_how(
 	if (process == NULL)
 		return FALSE;
 
-	if (!g_subprocess_communicate_utf8(process, NULL, NULL, &out, &err,
-	                                   error))
+	if (!communicate_until(process, deadline, &out, &err, error))
 		return FALSE;
 
 	if (!g_subprocess_get_successful(process)) {
@@ -397,7 +512,8 @@ run_git(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	return run_git_how(directory, CHECKOUT_PLAIN, args, out_stdout, error);
+	return run_git_how(directory, CHECKOUT_PLAIN, args, 0, out_stdout,
+	                   error);
 }
 
 /* A command that reads the agent's work tree (status, diff, ls-files). */
@@ -408,7 +524,8 @@ read_git(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	return run_git_how(directory, CHECKOUT_READ, args, out_stdout, error);
+	return run_git_how(directory, CHECKOUT_READ, args, 0, out_stdout,
+	                   error);
 }
 
 static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
@@ -495,7 +612,7 @@ run_git_stream(
 	launcher = prepare_git(directory, CHECKOUT_READ, args,
 	                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
 	                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
-	                       argv, &confine, error);
+	                       argv, 0, &confine, error);
 	if (launcher == NULL)
 		return FALSE;
 	process = g_subprocess_launcher_spawnv(launcher,
@@ -807,6 +924,30 @@ clawt_task_checkout_is_dirty(
 		return TRUE;
 
 	return *g_strstrip(out) != '\0';
+}
+
+gboolean
+clawt_task_checkout_read_git_bounded(
+	const gchar         *directory,
+	const gchar * const *args,
+	guint                timeout_ms,
+	gchar              **out_stdout,
+	GError             **error
+){
+	gint64 deadline = 0;
+
+	g_return_val_if_fail(directory != NULL, FALSE);
+	g_return_val_if_fail(args != NULL && args[0] != NULL, FALSE);
+
+	/*
+	 * One deadline for the whole run, the questions prepare_git() asks
+	 * first included: a slow git is slow for each of them.
+	 */
+	if (timeout_ms > 0)
+		deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
+
+	return run_git_how(directory, CHECKOUT_READ, args, deadline,
+	                   out_stdout, error);
 }
 
 /* ── Diff ────────────────────────────────────────────────────────── */
