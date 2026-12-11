@@ -541,6 +541,9 @@ finish_saving(
 		                              &spend_error))
 			g_warning("media: %s: spend not recorded: %s", call->agent_id,
 			          spend_error->message);
+		/* the daily caps read it again (VENTURE #311) */
+		if (self->router != NULL)
+			clawt_mailbox_router_note_spend(self->router, call->agent_id);
 	}
 	if (record != NULL) {
 		json_object_set_string_member(record, "saved", call->dir);

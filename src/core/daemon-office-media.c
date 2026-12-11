@@ -417,6 +417,10 @@ record_spend(
 			g_warning("office: %s: spend not recorded: %s", road->agent,
 			          error->message);
 	}
+
+	/* the daily caps read it again (VENTURE #311) */
+	if (road->self->router != NULL)
+		clawt_mailbox_router_note_spend(road->self->router, road->agent);
 }
 
 /* Writes @bytes to a temporary file and imports it into the character. */

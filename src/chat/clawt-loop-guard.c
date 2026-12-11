@@ -738,13 +738,14 @@ check_stall(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
  * ancestor between them.  Before 0.65.2 only the task's own figure was
  * read, so a lead that handed out ten subtasks had ten budgets.
  */
+static gboolean check_spent(ClawtLoopGuard *self, const gchar *sender_id,
+                            const gchar *room_id, const gchar *task_id,
+                            GError **error);
+
 static gboolean
 check_budget(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
 {
     const gchar *task_id = clawt_message_get_task_id(message);
-    g_autofree gchar *root = NULL;
-    gdouble *spent;
-    gdouble *tree_spent;
 
     if (self->task_budget_usd <= 0.0 || task_id == NULL)
         return TRUE;
@@ -759,8 +760,11 @@ check_budget(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
      * checked against the figure as it stands: refusing those would fail
      * real work (a held task released in the window fails outright when
      * its hand-over is refused), and none of them is a turn -- the daemon
-     * holds autostart until the read lands, so whatever they queue is
-     * delivered after it.
+     * holds autostart until the read lands, the router holds every
+     * delivery meanwhile (clawt_loop_guard_get_spend_pending()), and
+     * each is checked again when it is delivered
+     * (clawt_loop_guard_check_delivery()), against the figure that has
+     * landed by then (VENTURE #311).
      */
     if (self->spend_pending != NULL && sender_is_peer(self, message)) {
         g_autofree gchar *pending_root = NULL;
@@ -781,6 +785,24 @@ check_budget(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
         }
     }
 
+    return check_spent(self, clawt_message_get_sender_id(message),
+                       clawt_message_get_room_id(message), task_id, error);
+}
+
+/*
+ * Whether @task_id, or the tree it is in, has spent its budget -- the
+ * figure as it stands.  Shared by the admission check above and the
+ * delivery check (clawt_loop_guard_check_delivery()), so a message is
+ * held to one rule at both ends.
+ */
+static gboolean
+check_spent(ClawtLoopGuard *self, const gchar *sender_id,
+            const gchar *room_id, const gchar *task_id, GError **error)
+{
+    g_autofree gchar *root = NULL;
+    gdouble *spent;
+    gdouble *tree_spent;
+
     spent = g_hash_table_lookup(self->task_spend, task_id);
     if (spent != NULL && *spent >= self->task_budget_usd) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
@@ -790,9 +812,7 @@ check_budget(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
         return FALSE;
     }
 
-    root = clawt_loop_guard_resolve_tree(self,
-        clawt_message_get_sender_id(message),
-        clawt_message_get_room_id(message), task_id);
+    root = clawt_loop_guard_resolve_tree(self, sender_id, room_id, task_id);
     if (root == NULL || g_strcmp0(root, task_id) == 0)
         return TRUE;
 
@@ -1419,6 +1439,33 @@ clawt_loop_guard_set_spend_pending(ClawtLoopGuard *self, GHashTable *task_ids)
     g_hash_table_iter_init(&iter, task_ids);
     while (g_hash_table_iter_next(&iter, &key, NULL))
         g_hash_table_add(self->spend_pending, g_strdup(key));
+}
+
+gboolean
+clawt_loop_guard_get_spend_pending(ClawtLoopGuard *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LOOP_GUARD(self), FALSE);
+
+    return self->spend_pending != NULL && self->task_budget_usd > 0.0;
+}
+
+gboolean
+clawt_loop_guard_check_delivery(ClawtLoopGuard  *self,
+                                const gchar     *sender_id,
+                                const gchar     *room_id,
+                                const gchar     *task_id,
+                                GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_LOOP_GUARD(self), FALSE);
+
+    /* The system's own notices pass, as they do at admission. */
+    if (g_strcmp0(sender_id, CLAWT_SYSTEM_SENDER) == 0)
+        return TRUE;
+
+    if (self->task_budget_usd <= 0.0 || task_id == NULL)
+        return TRUE;
+
+    return check_spent(self, sender_id, room_id, task_id, error);
 }
 
 gdouble

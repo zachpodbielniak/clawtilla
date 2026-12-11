@@ -37,10 +37,18 @@ G_DECLARE_FINAL_TYPE(ClawtMailboxRouter, clawt_mailbox_router, CLAWT,
  * @now: current Unix seconds (converted to the local calendar day)
  * @error: (out) (optional): refusal or accounting error
  *
- * Checks persisted usage before admission, including reset archives. A failed
- * read refuses work. Calls belong on the router's owning main context, like
- * send and drain. Already admitted requests reserve no estimated cost and may
- * overshoot. Publishes spending.limit-reached once per scope/day per router.
+ * Checks persisted usage, including reset archives, by reading every
+ * figure from the ledgers on the calling thread. A failed read refuses.
+ * Already admitted requests reserve no estimated cost and may overshoot.
+ * Publishes spending.limit-reached once per scope/day per router.
+ *
+ * Synchronous: it reads the ledgers on the calling thread. For tests and
+ * tools only -- never call it from the daemon's main context. Nothing in
+ * the daemon does: the router's own sends and deliveries answer from
+ * figures read on a worker once the daemon tracks the day's spend
+ * (clawt_mailbox_router_track_daily_spend()). The read here fills the
+ * same in-memory figures and is judged by the same code those use, so
+ * a call is a direct test of the tracked path's rule.
  *
  * Returns: %TRUE when both the fleet and recipient are below their caps
  */
@@ -70,6 +78,85 @@ gboolean clawt_mailbox_router_spend_since(ClawtConfig  *config,
                                           gint64        since,
                                           gint64       *out_micros,
                                           GError      **error);
+
+/**
+ * clawt_mailbox_router_spend_since_dir: (skip)
+ * @state_dir: (nullable): the agent's state directory
+ * @since: Unix seconds to count from
+ * @credit_micros: what one Meshy credit costs
+ *   (`orchestration.meshy_credit_micros`)
+ * @out_micros: (out): what it spent since then, in micro-dollars
+ * @error: (out) (optional): why it could not be read
+ *
+ * clawt_mailbox_router_spend_since() with the configuration already
+ * looked up, so it can run on a worker thread: it reads the disk and
+ * nothing else.  A %NULL @state_dir is an error.
+ *
+ * Returns: %TRUE with @out_micros set
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_mailbox_router_spend_since_dir(const gchar  *state_dir,
+                                              gint64        since,
+                                              gint64        credit_micros,
+                                              gint64       *out_micros,
+                                              GError      **error);
+
+/**
+ * clawt_mailbox_router_track_daily_spend:
+ * @self: a #ClawtMailboxRouter
+ * @context: (nullable): where the reads land, or %NULL for the
+ *   thread-default context of the caller
+ *
+ * Holds the daily caps to figures kept in memory instead of reading the
+ * ledgers on every send and delivery.  Each agent's spend today is read
+ * on a worker -- at once for every agent when a cap is set, and again
+ * after clawt_mailbox_router_note_spend(), at local midnight, and when a
+ * check finds a figure missing or failed -- and lands on @context.
+ *
+ * Until an agent's figure has landed, and while a newer read of it is
+ * out, a message to it is admitted (queued) but not delivered: the
+ * drain holds it, and the read's landing drains it again.  A cap the
+ * figures already reach refuses at once, since a read can only raise
+ * them.  A read that failed refuses, as a failed direct read does.  So
+ * the cap refuses at exactly the totals a direct read would, and nothing
+ * is delivered on a figure that might be short.
+ *
+ * Since: 0.86.0
+ */
+void clawt_mailbox_router_track_daily_spend(ClawtMailboxRouter *self,
+                                            GMainContext       *context);
+
+/**
+ * clawt_mailbox_router_note_spend:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: (nullable): an agent that may have spent something
+ *
+ * Says @agent_id may have spent something -- a turn was drained, a media
+ * job recorded -- so its figure is read again on a worker (when a daily
+ * cap is set; otherwise it is only marked stale).  Nothing on an
+ * untracked router.
+ *
+ * Since: 0.86.0
+ */
+void clawt_mailbox_router_note_spend(ClawtMailboxRouter *self,
+                                     const gchar        *agent_id);
+
+/**
+ * clawt_mailbox_router_get_daily_spend:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: an agent
+ * @out_micros: (out) (optional): its spend today, in micro-dollars
+ *
+ * The figure the daily caps hold @agent_id to, from memory.
+ *
+ * Returns: %TRUE when there is one and no newer read is out
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_mailbox_router_get_daily_spend(ClawtMailboxRouter *self,
+                                              const gchar        *agent_id,
+                                              gint64             *out_micros);
 
 /**
  * clawt_mailbox_router_new:
@@ -591,6 +678,18 @@ void clawt_mailbox_router_add_ack_note(ClawtMailboxRouter *self,
  */
 guint clawt_mailbox_router_count_ack_notes(ClawtMailboxRouter *self,
                                            const gchar        *agent_id);
+
+/**
+ * clawt_mailbox_router_release_held:
+ * @self: a #ClawtMailboxRouter
+ *
+ * Drains every agent whose deliveries were held -- by a daily cap, by a
+ * spend figure still being read, or by a restart's task spend read
+ * (clawt_loop_guard_get_spend_pending()) -- now that it may have cleared.
+ *
+ * Since: 0.86.0
+ */
+void clawt_mailbox_router_release_held(ClawtMailboxRouter *self);
 
 /**
  * clawt_mailbox_router_drain_all:

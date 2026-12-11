@@ -342,6 +342,50 @@ void clawt_loop_guard_set_spend_pending(ClawtLoopGuard *self,
                                         GHashTable     *task_ids);
 
 /**
+ * clawt_loop_guard_get_spend_pending:
+ * @self: a #ClawtLoopGuard
+ *
+ * Whether some task's spend is still being read back
+ * (clawt_loop_guard_set_spend_pending()) while a task budget is set.
+ * The router delivers nothing meanwhile: a delivery is a turn, and a
+ * turn must be checked against a figure that has arrived.
+ *
+ * Returns: %TRUE while a read is out and a task budget is set
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_loop_guard_get_spend_pending(ClawtLoopGuard *self);
+
+/**
+ * clawt_loop_guard_check_delivery:
+ * @self: a #ClawtLoopGuard
+ * @sender_id: (nullable): who sent the message being delivered
+ * @room_id: (nullable): the room it was sent in
+ * @task_id: (nullable): the task it is about
+ * @error: (out) (optional): the refusal
+ *
+ * The task budget again, at delivery.  A message is checked when it is
+ * admitted (clawt_loop_guard_check()), but a task can reach its budget
+ * between admission and delivery -- most sharply after a restart, when
+ * a person's or a routine's message for a restored task is admitted
+ * before the task's spend has been read back.  Delivering it would cost
+ * a turn on a task that has spent its budget, so the router asks again
+ * here, against the figure as it stands, before leasing it out.
+ *
+ * The system's own notices pass, as they do at admission.  Only the
+ * spend is checked: hops, rates and stalls were settled at admission.
+ *
+ * Returns: %TRUE when the message may be delivered
+ *
+ * Since: 0.86.0
+ */
+gboolean clawt_loop_guard_check_delivery(ClawtLoopGuard  *self,
+                                         const gchar     *sender_id,
+                                         const gchar     *room_id,
+                                         const gchar     *task_id,
+                                         GError         **error);
+
+/**
  * clawt_loop_guard_get_task_spend:
  * @self: a #ClawtLoopGuard
  * @task_id: a task id

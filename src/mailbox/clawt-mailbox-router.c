@@ -29,6 +29,19 @@ struct _ClawtMailboxRouter {
     gint64 budget_day;
 
 	/*
+	 * Today's spend per agent (agent id -> DaySpend), read on workers,
+	 * for the daily caps when the daemon tracks it
+	 * (clawt_mailbox_router_track_daily_spend()).  spend_day is the local
+	 * midnight the figures count from; spend_context is where the reads
+	 * land.  Untracked, the caps read the disk as they always did.
+	 */
+	gboolean      spend_tracked;
+	GHashTable   *day_spend;
+	gint64        spend_day;
+	guint         spend_serial;
+	GMainContext *spend_context;
+
+	/*
 	 * agent -> GPtrArray of lines: acknowledgements recorded instead of
 	 * delivered, waiting to open the agent's next turn.  In memory: the
 	 * answers themselves are in their rooms for good, and this is only
@@ -97,17 +110,28 @@ daily_read_totals(const gchar *path, gint64 since,
 	return clawt_usage_read_totals(path, since, totals, error);
 }
 
-/* Include reset archives: resetting a conversation must not reset its cap. */
+/*
+ * Include reset archives: resetting a conversation must not reset its cap.
+ *
+ * Disk only, and nothing of the daemon's: the state directory and the
+ * Meshy credit price are worked out by the caller, so this runs on any
+ * thread -- the router's refresh worker (spend_read_thread()) and the
+ * usage condition leaf's evaluator both call it off the main loop.
+ */
 static gboolean
-daily_cost(ClawtConfig *config, const gchar *id, gint64 since,
-           gint64 *cost, GError **error)
+daily_cost_at(const gchar *state, gint64 since, gint64 credit_micros,
+              gint64 *cost, GError **error)
 {
-	g_autofree gchar *state = clawt_config_agent_state_dir(config, id);
 	g_autoptr(GPtrArray) paths = NULL;
 	ClawtUsageTotals totals;
 	guint i;
 
 	*cost = 0;
+	if (state == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			"There is no state directory to read daily spending from");
+		return FALSE;
+	}
 	paths = clawt_usage_database_paths(state, error);
 	if (paths == NULL)
 		return FALSE;
@@ -132,12 +156,23 @@ daily_cost(ClawtConfig *config, const gchar *id, gint64 since,
 		g_autofree gchar *media = clawt_media_spend_path(state);
 		gint64 micros = 0;
 
-		clawt_media_spend_since(media, since,
-			clawt_config_get_int(config, "orchestration.meshy_credit_micros"),
-			&micros, NULL, NULL);
+		clawt_media_spend_since(media, since, credit_micros, &micros, NULL,
+		                        NULL);
 		*cost = (micros > G_MAXINT64 - *cost) ? G_MAXINT64 : *cost + micros;
 	}
 	return TRUE;
+}
+
+/* The same, finding the directory and the credit price in @config. */
+static gboolean
+daily_cost(ClawtConfig *config, const gchar *id, gint64 since,
+           gint64 *cost, GError **error)
+{
+	g_autofree gchar *state = clawt_config_agent_state_dir(config, id);
+
+	return daily_cost_at(state, since,
+		clawt_config_get_int(config, "orchestration.meshy_credit_micros"),
+		cost, error);
 }
 
 gboolean
@@ -150,6 +185,16 @@ clawt_mailbox_router_spend_since(ClawtConfig *config, const gchar *agent_id,
 	g_return_val_if_fail(out_micros != NULL, FALSE);
 
 	return daily_cost(config, agent_id, since, out_micros, error);
+}
+
+gboolean
+clawt_mailbox_router_spend_since_dir(const gchar *state_dir, gint64 since,
+                                     gint64 credit_micros, gint64 *out_micros,
+                                     GError **error)
+{
+	g_return_val_if_fail(out_micros != NULL, FALSE);
+
+	return daily_cost_at(state_dir, since, credit_micros, out_micros, error);
 }
 
 /* An edge is retained until midnight, even if an operator raises the cap. */
@@ -171,10 +216,437 @@ budget_alert(ClawtMailboxRouter *self, const gchar *scope,
 	clawt_event_bus_publish(self->bus, event);
 }
 
+/* ── The day's spend, in memory (VENTURE #311) ─────────────────── */
+
+/*
+ * One agent's spend today, as the last read found it.
+ *
+ * The router's own sends and deliveries are checked against these
+ * figures, not the disk: they are asked on the daemon's main loop, on
+ * every routed message and in every drain, and reading an agent's
+ * databases there (a directory listing, a stat and a SQLite read per
+ * database, and the media ledger) was main-loop I/O.
+ *
+ * A figure is read on a worker (spend_read_thread()) and lands back on
+ * the router's context.  It is read again whenever the daemon says the
+ * agent may have spent something (clawt_mailbox_router_note_spend(): a
+ * turn drained, a media job recorded), at local midnight, and whenever a
+ * check finds it missing or failed.  Each read counts the whole day from
+ * the ledgers, so the figure is exactly what the disk said when it was
+ * read -- the cap refuses at the same totals as a direct read would.
+ */
+typedef struct {
+	gint64    micros;
+	GError   *error;    /* the newest read failed: refuse, fail closed */
+	guint     serial;   /* the newest read asked for */
+	gboolean  known;    /* micros is today's, from a read that landed */
+	gboolean  reading;  /* a read is out; micros may be behind the disk */
+} DaySpend;
+
+static void
+day_spend_free(gpointer data)
+{
+	DaySpend *spend = data;
+
+	g_clear_error(&spend->error);
+	g_free(spend);
+}
+
+/* What one read is for: built on the main thread, filled by the worker. */
+typedef struct {
+	gchar  *agent_id;
+	gchar  *state_dir;
+	guint   serial;
+	gint64  micros;
+	GError *error;
+} SpendJob;
+
+static void
+spend_job_free(gpointer data)
+{
+	SpendJob *job = data;
+
+	g_free(job->agent_id);
+	g_free(job->state_dir);
+	g_clear_error(&job->error);
+	g_free(job);
+}
+
+typedef struct {
+	GPtrArray *jobs;           /* SpendJob *, owned */
+	gint64     since;          /* the local midnight it counts from */
+	gint64     credit_micros;  /* orchestration.meshy_credit_micros */
+} SpendRead;
+
+static void
+spend_read_free(gpointer data)
+{
+	SpendRead *read = data;
+
+	g_ptr_array_unref(read->jobs);
+	g_free(read);
+}
+
+/* On the worker: disk only, nothing of the router's. */
+static void
+spend_read_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+	SpendRead *read = data;
+	guint i;
+
+	(void)source;
+	(void)cancellable;
+
+	for (i = 0; i < read->jobs->len; i++) {
+		SpendJob *job = g_ptr_array_index(read->jobs, i);
+		if (!daily_cost_at(job->state_dir, read->since, read->credit_micros,
+		                   &job->micros, &job->error) && job->error == NULL)
+			job->error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                                 "Cannot read daily spending");
+	}
+
+	g_task_return_boolean(task, TRUE);
+}
+
+/* Every agent a daily cap held back, given another go. */
+static void
+release_budget_waiting(ClawtMailboxRouter *self)
+{
+	g_autofree gpointer *ids = NULL;
+	guint n = 0;
+	guint i;
+
+	if (self->budget_waiting == NULL ||
+	    g_hash_table_size(self->budget_waiting) == 0)
+		return;
+
+	/* Copied: a drain adds to and removes from the set. */
+	ids = g_hash_table_get_keys_as_array(self->budget_waiting, &n);
+	for (i = 0; i < n; i++) {
+		g_autofree gchar *id = g_strdup(ids[i]);
+
+		clawt_mailbox_router_drain(self, id);
+	}
+}
+
+/* Back on the router's context: the figures, then the held deliveries. */
+static void
+on_spend_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(ClawtMailboxRouter) self = data;
+	SpendRead *read = g_task_get_task_data(G_TASK(result));
+	guint i;
+
+	(void)source;
+
+	/* Disposed meanwhile, or the day turned over under the read. */
+	if (self->day_spend == NULL || read->since != self->spend_day)
+		return;
+
+	for (i = 0; i < read->jobs->len; i++) {
+		SpendJob *job = g_ptr_array_index(read->jobs, i);
+		DaySpend *spend = g_hash_table_lookup(self->day_spend, job->agent_id);
+
+		/* A newer read was asked for since: that one decides. */
+		if (spend == NULL || spend->serial != job->serial)
+			continue;
+
+		spend->reading = FALSE;
+		g_clear_error(&spend->error);
+
+		if (job->error != NULL) {
+			spend->known = FALSE;
+			spend->error = g_steal_pointer(&job->error);
+			g_debug("router: %s's spend today could not be read: %s",
+			        job->agent_id, spend->error->message);
+			continue;
+		}
+
+		spend->known = TRUE;
+		spend->micros = job->micros;
+	}
+
+	release_budget_waiting(self);
+}
+
+/*
+ * Reads @agent_id's spend today again (every agent's when %NULL), on a
+ * worker.  Its figure counts as unsettled -- a delivery waits for it --
+ * until the read lands; a read already out for it is overtaken.
+ */
+static void
+spend_refresh(ClawtMailboxRouter *self, const gchar *agent_id)
+{
+	ClawtConfig *config = clawt_agent_manager_get_config(self->agents);
+	g_autoptr(GTask) task = NULL;
+	GPtrArray *agents;
+	SpendRead *read;
+	guint i;
+
+	if (!self->spend_tracked || config == NULL)
+		return;
+
+	read = g_new0(SpendRead, 1);
+	read->jobs = g_ptr_array_new_with_free_func(spend_job_free);
+	read->since = self->spend_day;
+	read->credit_micros = clawt_config_get_int(config,
+		"orchestration.meshy_credit_micros");
+
+	/* Which agents, and where, from the config on this thread. */
+	agents = clawt_config_get_agents(config);
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		const gchar *id = clawt_agent_config_get_id(
+			g_ptr_array_index(agents, i));
+		DaySpend *spend;
+		SpendJob *job;
+
+		if (agent_id != NULL && g_strcmp0(id, agent_id) != 0)
+			continue;
+
+		spend = g_hash_table_lookup(self->day_spend, id);
+		if (spend == NULL) {
+			spend = g_new0(DaySpend, 1);
+			g_hash_table_insert(self->day_spend, g_strdup(id), spend);
+		}
+		spend->serial = ++self->spend_serial;
+		spend->reading = TRUE;
+
+		job = g_new0(SpendJob, 1);
+		job->agent_id = g_strdup(id);
+		job->state_dir = clawt_config_agent_state_dir(config, id);
+		job->serial = spend->serial;
+		g_ptr_array_add(read->jobs, job);
+	}
+
+	if (read->jobs->len == 0) {
+		spend_read_free(read);
+		return;
+	}
+
+	/*
+	 * The callback lands on the router's context.  No source object: the
+	 * worker drops its reference to the task, and that must never be the
+	 * router's last; the router rides along to the callback instead.
+	 */
+	if (self->spend_context != NULL)
+		g_main_context_push_thread_default(self->spend_context);
+
+	task = g_task_new(NULL, NULL, on_spend_read, g_object_ref(self));
+
+	if (self->spend_context != NULL)
+		g_main_context_pop_thread_default(self->spend_context);
+
+	g_task_set_source_tag(task, spend_refresh);
+	g_task_set_task_data(task, read, spend_read_free);
+	g_task_run_in_thread(task, spend_read_thread);
+}
+
+/* Whether any daily cap is set: without one nothing needs the figures. */
+static gboolean
+daily_caps_set(ClawtConfig *config)
+{
+	GPtrArray *agents;
+	guint i;
+
+	if (config == NULL)
+		return FALSE;
+	if (clawt_config_get_int(config, "orchestration.daily_fleet_budget_micros") != 0)
+		return TRUE;
+
+	agents = clawt_config_get_agents(config);
+	for (i = 0; agents != NULL && i < agents->len; i++)
+		if (clawt_agent_config_get_int(g_ptr_array_index(agents, i),
+		                               "daily_agent_budget_micros") != 0)
+			return TRUE;
+
+	return FALSE;
+}
+
+/* A new local day: every figure is yesterday's, so all are read again. */
+static void
+spend_roll_to(ClawtMailboxRouter *self, gint64 since)
+{
+	GHashTableIter iter;
+	gpointer value;
+
+	if (self->spend_day == since)
+		return;
+
+	self->spend_day = since;
+	g_hash_table_iter_init(&iter, self->day_spend);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		DaySpend *spend = value;
+
+		spend->known = FALSE;
+		spend->micros = 0;
+		g_clear_error(&spend->error);
+	}
+	spend_refresh(self, NULL);
+}
+
+void
+clawt_mailbox_router_track_daily_spend(ClawtMailboxRouter *self,
+                                       GMainContext       *context)
+{
+	g_autoptr(GDateTime) local = NULL;
+	g_autoptr(GDateTime) midnight = NULL;
+
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	g_clear_pointer(&self->spend_context, g_main_context_unref);
+	self->spend_context = (context != NULL) ? g_main_context_ref(context)
+	                                        : NULL;
+
+	if (self->spend_tracked)
+		return;
+
+	self->spend_tracked = TRUE;
+
+	/* Seeded now, on a worker, when a cap needs it; else on demand. */
+	local = g_date_time_new_now_local();
+	midnight = g_date_time_new_local(g_date_time_get_year(local),
+		g_date_time_get_month(local), g_date_time_get_day_of_month(local),
+		0, 0, 0);
+	self->spend_day = g_date_time_to_unix(midnight);
+
+	if (daily_caps_set(clawt_agent_manager_get_config(self->agents)))
+		spend_refresh(self, NULL);
+}
+
+void
+clawt_mailbox_router_note_spend(ClawtMailboxRouter *self,
+                                const gchar        *agent_id)
+{
+	DaySpend *spend;
+
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	if (!self->spend_tracked || agent_id == NULL)
+		return;
+
+	if (daily_caps_set(clawt_agent_manager_get_config(self->agents))) {
+		spend_refresh(self, agent_id);
+		return;
+	}
+
+	/* No cap to hold it to: forgotten, so one set later reads it fresh. */
+	spend = g_hash_table_lookup(self->day_spend, agent_id);
+	if (spend != NULL && !spend->reading)
+		spend->known = FALSE;
+}
+
 gboolean
-clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
-                                       const gchar *agent_id,
-                                       gint64 now, GError **error)
+clawt_mailbox_router_get_daily_spend(ClawtMailboxRouter *self,
+                                     const gchar        *agent_id,
+                                     gint64             *out_micros)
+{
+	DaySpend *spend;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), FALSE);
+	g_return_val_if_fail(agent_id != NULL, FALSE);
+
+	spend = (self->day_spend != NULL)
+		? g_hash_table_lookup(self->day_spend, agent_id) : NULL;
+
+	if (spend == NULL || !spend->known || spend->reading)
+		return FALSE;
+
+	if (out_micros != NULL)
+		*out_micros = spend->micros;
+
+	return TRUE;
+}
+
+typedef enum {
+	DAILY_ADMIT,    /* under every cap */
+	DAILY_REFUSE,   /* at or over one, or the spend could not be read */
+	DAILY_UNKNOWN   /* a figure is still being read: wait for it */
+} DailyVerdict;
+
+/*
+ * The figure @id is held to, from memory.  DAILY_UNKNOWN when there is
+ * none yet, or a read is out that may raise it -- and a read is started
+ * when none is.  A figure whose last read failed is a refusal, as a
+ * failed direct read always was.
+ */
+static DailyVerdict
+remembered_cost(ClawtMailboxRouter *self, const gchar *id, gint64 *cost,
+                GError **error)
+{
+	DaySpend *spend = g_hash_table_lookup(self->day_spend, id);
+
+	*cost = 0;
+
+	/*
+	 * The last read failed: refused, as a failed direct read always was,
+	 * until a read succeeds.  Another is started now if none is out.
+	 */
+	if (spend != NULL && spend->error != NULL) {
+		g_propagate_error(error, g_error_copy(spend->error));
+		if (!spend->reading)
+			spend_refresh(self, id);
+		return DAILY_REFUSE;
+	}
+
+	if (spend == NULL || (!spend->known && !spend->reading)) {
+		spend_refresh(self, id);
+		return DAILY_UNKNOWN;
+	}
+
+	/* What has been read so far still counts: it can only grow today. */
+	if (spend->known)
+		*cost = spend->micros;
+
+	return spend->reading ? DAILY_UNKNOWN : DAILY_ADMIT;
+}
+
+/*
+ * Reads @id's spend today here and now, on the calling thread, into the
+ * same figure a worker's read fills -- overtaking any read that is out.
+ * Only for a router the daemon does not track, and for
+ * clawt_mailbox_router_check_daily_budget(): never on the daemon's main
+ * context.
+ */
+static void
+spend_seed_sync(ClawtMailboxRouter *self, ClawtConfig *config,
+                const gchar *id)
+{
+	DaySpend *spend = g_hash_table_lookup(self->day_spend, id);
+	GError *read_error = NULL;
+	gint64 cost = 0;
+
+	if (spend == NULL) {
+		spend = g_new0(DaySpend, 1);
+		g_hash_table_insert(self->day_spend, g_strdup(id), spend);
+	}
+
+	spend->serial = ++self->spend_serial;
+	spend->reading = FALSE;
+	g_clear_error(&spend->error);
+
+	if (!daily_cost(config, id, self->spend_day, &cost, &read_error)) {
+		spend->known = FALSE;
+		spend->error = (read_error != NULL) ? read_error
+			: g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                      "Cannot read daily spending");
+		return;
+	}
+
+	spend->known = TRUE;
+	spend->micros = cost;
+}
+
+/*
+ * The daily caps, for @agent_id's next delivery.  @from_disk reads every
+ * figure from the ledgers here and now, as clawt_mailbox_router_check_
+ * daily_budget() always has; otherwise a router the daemon tracks
+ * (clawt_mailbox_router_track_daily_spend()) answers from memory, and
+ * an untracked one reads the disk as before.
+ */
+static DailyVerdict
+daily_verdict(ClawtMailboxRouter *self, const gchar *agent_id, gint64 now,
+              gboolean from_disk, GError **error)
 {
 	ClawtConfig *config;
 	ClawtAgentConfig *recipient;
@@ -182,26 +654,28 @@ clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
 	g_autoptr(GDateTime) local = NULL;
 	g_autoptr(GDateTime) midnight = NULL;
 	gint64 fleet_cap, agent_cap, fleet_cost = 0, agent_cost = 0, since;
-	guint i;
+	gboolean memory = self->spend_tracked && !from_disk;
+	gboolean unknown = FALSE;
+	gboolean agent_unknown = FALSE;
 	gboolean blocked = FALSE;
+	guint i;
 
-	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), FALSE);
 	config = clawt_agent_manager_get_config(self->agents);
 	recipient = clawt_config_get_agent(config, agent_id);
 	fleet_cap = clawt_config_get_int(config, "orchestration.daily_fleet_budget_micros");
 	agent_cap = recipient != NULL ? clawt_agent_config_get_int(recipient,
 		"daily_agent_budget_micros") : 0;
 	if (fleet_cap == 0 && agent_cap == 0)
-		return TRUE;
+		return DAILY_ADMIT;
 	if (fleet_cap < 0 || agent_cap < 0) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 			"Daily spending limits must be nonnegative integer micro-dollars");
-		return FALSE;
+		return DAILY_REFUSE;
 	}
 	local = g_date_time_new_from_unix_local(now);
 	if (local == NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID, "Invalid budget clock");
-		return FALSE;
+		return DAILY_REFUSE;
 	}
 	midnight = g_date_time_new_local(g_date_time_get_year(local),
 		g_date_time_get_month(local), g_date_time_get_day_of_month(local), 0, 0, 0);
@@ -210,22 +684,45 @@ clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
 		g_hash_table_remove_all(self->budget_alerts);
 		self->budget_day = since;
 	}
+	spend_roll_to(self, since);
 	agents = clawt_config_get_agents(config);
 	for (i = 0; i < agents->len; i++) {
 		const gchar *id = clawt_agent_config_get_id(g_ptr_array_index(agents, i));
 		gint64 cost;
 		g_autoptr(GError) read_error = NULL;
+		DailyVerdict verdict;
 
 		if (fleet_cap == 0 && g_strcmp0(id, agent_id) != 0)
 			continue;
-		if (!daily_cost(config, id, since, &cost, &read_error)) {
+
+		/*
+		 * Untracked, or asked for a direct read: the figure is read now,
+		 * on this thread, and then judged exactly as a worker's is.
+		 */
+		if (!memory)
+			spend_seed_sync(self, config, id);
+
+		verdict = remembered_cost(self, id, &cost, &read_error);
+		if (verdict == DAILY_REFUSE) {
 			g_propagate_error(error, g_steal_pointer(&read_error));
-			return FALSE;
+			return DAILY_REFUSE;
+		}
+		if (verdict == DAILY_UNKNOWN) {
+			unknown = TRUE;
+			if (g_strcmp0(id, agent_id) == 0)
+				agent_unknown = TRUE;
 		}
 		fleet_cost = cost > G_MAXINT64 - fleet_cost ? G_MAXINT64 : fleet_cost + cost;
 		if (g_strcmp0(id, agent_id) == 0)
 			agent_cost = cost;
 	}
+
+	/*
+	 * Figures still being read can only raise these sums, so a cap they
+	 * already reach is reached: refused now, as a direct read would.
+	 * Anything short of a cap with a figure outstanding is not known to
+	 * be under it, and waits.
+	 */
 	if (fleet_cap > 0 && fleet_cost >= fleet_cap) {
 		budget_alert(self, "fleet", fleet_cost, fleet_cap);
 		blocked = TRUE;
@@ -235,11 +732,25 @@ clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
 		budget_alert(self, scope, agent_cost, agent_cap);
 		blocked = TRUE;
 	}
-	if (blocked)
+	if (blocked) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
 			"Daily spending limit reached for %s; retry after local midnight or raise the cap",
 			agent_id);
-	return !blocked;
+		return DAILY_REFUSE;
+	}
+	if ((fleet_cap > 0 && unknown) || (agent_cap > 0 && agent_unknown))
+		return DAILY_UNKNOWN;
+	return DAILY_ADMIT;
+}
+
+gboolean
+clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
+                                       const gchar *agent_id,
+                                       gint64 now, GError **error)
+{
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), FALSE);
+
+	return daily_verdict(self, agent_id, now, TRUE, error) == DAILY_ADMIT;
 }
 
 ClawtMailboxRouter *
@@ -1148,8 +1659,13 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 	/* Refuse the complete recipient set before recording or queueing any part. */
 	for (i = 0; i < recipients->len; i++) {
 		ClawtAgent *recipient = g_ptr_array_index(recipients, i);
-		if (!clawt_mailbox_router_check_daily_budget(self,
-			clawt_agent_get_id(recipient), g_get_real_time() / G_USEC_PER_SEC, error))
+		/*
+		 * A figure still being read admits: the message is queued, and
+		 * its delivery waits for the figure (the drain below), so no
+		 * turn is spent on a guess.
+		 */
+		if (daily_verdict(self, clawt_agent_get_id(recipient),
+			g_get_real_time() / G_USEC_PER_SEC, FALSE, error) == DAILY_REFUSE)
 			return -1;
 	}
 
@@ -2445,6 +2961,80 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	return NULL;
 }
 
+/* A notice from the system to @target, in its own conversation with it. */
+static void
+tell_undelivered(ClawtMailboxRouter *self, const gchar *target,
+                 const gchar *task_id, const gchar *body)
+{
+	g_autoptr(GError) error = NULL;
+
+	if (clawt_mailbox_router_send_to(self, CLAWT_SYSTEM_SENDER, target, body,
+	                                 task_id, 0, &error) < 0)
+		g_message("router: %s could not be told a message was not "
+		          "delivered: %s", target,
+		          error != NULL ? error->message : "refused");
+}
+
+/*
+ * What follows a delivery the task budget refused (VENTURE #311).  An
+ * admit-time refusal is an error the sender sees at once; a delivery-time
+ * one happens later, with nobody waiting on the call, so it is said in
+ * words instead:
+ *
+ * - a task whose hand-over it was, still waiting on @agent_id to pick it
+ *   up, is failed with the reason, as one whose hand-over was refused at
+ *   admission is -- otherwise it would wait for an agent never told
+ *   about it.  Its settle notice reaches the delegator; nothing more is
+ *   said.
+ * - otherwise the sender, when it is an agent, and the task's delegator,
+ *   when that is another agent, each get a notice from the system naming
+ *   the message, the task and the budget.  Those are the system's own
+ *   notices, which no budget check refuses.  A person's, a routine's or
+ *   a trigger's message is dead-lettered and logged; there is no agent
+ *   to tell.
+ */
+static void
+undelivered(ClawtMailboxRouter *self, const gchar *agent_id,
+            ClawtMailboxItem *item, const gchar *reason)
+{
+	const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+	const gchar *from = clawt_mailbox_item_get_from(item);
+	const gchar *origin = NULL;
+	ClawtTask *task = NULL;
+
+	if (self->tasks != NULL && task_id != NULL)
+		task = clawt_task_manager_get(self->tasks, task_id);
+
+	if (task != NULL && clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+	    g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0 &&
+	    clawt_task_manager_fail(self->tasks, task_id, reason))
+		return;
+
+	if (task != NULL)
+		origin = clawt_task_get_origin(task);
+
+	if (from != NULL && g_strcmp0(from, agent_id) != 0 &&
+	    clawt_agent_manager_get(self->agents, from) != NULL) {
+		g_autofree gchar *body = g_strdup_printf(
+			"[clawtilla] Your message to %s on task %s was not delivered, "
+			"and %s took no turn on it: %s", agent_id,
+			task_id != NULL ? task_id : "(none)", agent_id, reason);
+
+		tell_undelivered(self, from, task_id, body);
+	}
+
+	if (origin != NULL && g_strcmp0(origin, agent_id) != 0 &&
+	    g_strcmp0(origin, from) != 0 &&
+	    clawt_agent_manager_get(self->agents, origin) != NULL) {
+		g_autofree gchar *body = g_strdup_printf(
+			"[clawtilla] A message from %s to %s on task %s, which you "
+			"delegated, was not delivered: %s",
+			from != NULL ? from : "(nobody)", agent_id, task_id, reason);
+
+		tell_undelivered(self, origin, task_id, body);
+	}
+}
+
 /*
  * The notices in @head's digest, leased, with a copy of @head first --
  * or %NULL when @head is not a notice or is alone.  Every notice in the
@@ -3283,9 +3873,25 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
         g_autoptr(GError) error = NULL;
 		gboolean fresh = FALSE;
 
-		/* Queued work survives a cap: never lease/ack it while blocked. */
-		if (!clawt_mailbox_router_check_daily_budget(self, agent_id,
-			g_get_real_time() / G_USEC_PER_SEC, &error)) {
+		/*
+		 * Queued work survives a cap: never lease/ack it while blocked,
+		 * nor while a figure it depends on is still being read -- the
+		 * read's landing drains this agent again (on_spend_read()).
+		 */
+		if (daily_verdict(self, agent_id,
+			g_get_real_time() / G_USEC_PER_SEC, FALSE, &error) != DAILY_ADMIT) {
+			g_hash_table_add(self->budget_waiting, g_strdup(agent_id));
+			break;
+		}
+
+		/*
+		 * Nor while a restart is still reading back what the restored
+		 * tasks had spent (VENTURE #311): a delivery is a turn, and the
+		 * figure a delivery is checked against below is not in yet.  The
+		 * read's landing releases it (clawt_mailbox_router_release_held()).
+		 */
+		if (self->guard != NULL &&
+		    clawt_loop_guard_get_spend_pending(self->guard)) {
 			g_hash_table_add(self->budget_waiting, g_strdup(agent_id));
 			break;
 		}
@@ -3313,6 +3919,42 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 
         if (item == NULL)
             break;
+
+		/*
+		 * The task budget at delivery as well as admission (VENTURE #311).
+		 * A message admitted while its task was under budget -- or while
+		 * a restart was still reading the task's spend back, which admits
+		 * a person's, a routine's or a trigger's message on the figure as
+		 * it stood -- is not handed over once the task has spent its
+		 * budget: it is dead-lettered with the reason, where the operator
+		 * can requeue it after raising the budget, and costs no turn.
+		 */
+		if (self->guard != NULL) {
+			g_autoptr(GError) spent = NULL;
+
+			if (!clawt_loop_guard_check_delivery(self->guard,
+			        clawt_mailbox_item_get_from(item),
+			        clawt_mailbox_item_get_room(item),
+			        clawt_mailbox_item_get_task_id(item), &spent)) {
+				g_autoptr(GError) drop_error = NULL;
+
+				g_message("router: message %s to %s on %s was not delivered: "
+				          "%s", clawt_mailbox_item_get_id(item), agent_id,
+				          clawt_mailbox_item_get_task_id(item),
+				          spent != NULL ? spent->message : "over budget");
+				if (!clawt_mailbox_drop(mailbox,
+				        clawt_mailbox_item_get_id(item),
+				        spent != NULL ? spent->message : "over budget",
+				        &drop_error)) {
+					g_message("router: %s: %s", agent_id,
+					          drop_error->message);
+					break;
+				}
+				undelivered(self, agent_id, item,
+					spent != NULL ? spent->message : "over budget");
+				continue;
+			}
+		}
 
 		/*
 		 * The notices in its digest go with it, as one turn; so do the
@@ -3343,6 +3985,14 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
     }
 
     return delivered;
+}
+
+void
+clawt_mailbox_router_release_held(ClawtMailboxRouter *self)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	release_budget_waiting(self);
 }
 
 guint
@@ -3409,6 +4059,8 @@ clawt_mailbox_router_dispose(GObject *object)
     g_clear_object(&self->transcripts);
 	g_clear_pointer(&self->budget_alerts, g_hash_table_unref);
 	g_clear_pointer(&self->budget_waiting, g_hash_table_unref);
+	g_clear_pointer(&self->day_spend, g_hash_table_unref);
+	g_clear_pointer(&self->spend_context, g_main_context_unref);
 	g_clear_pointer(&self->ack_notes, g_hash_table_unref);
 	g_clear_pointer(&self->fresh_seen, g_hash_table_unref);
 	g_clear_pointer(&self->fresh_last, g_hash_table_unref);
@@ -3429,6 +4081,8 @@ clawt_mailbox_router_init(ClawtMailboxRouter *self)
 {
 	self->budget_alerts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->budget_waiting = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	self->day_spend = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		day_spend_free);
 	self->ack_notes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 		(GDestroyNotify)g_ptr_array_unref);
 	self->fresh_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,

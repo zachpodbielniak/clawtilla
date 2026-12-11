@@ -2934,6 +2934,15 @@ charge_turn_to_task(ClawtDaemon *self, const gchar *agent_id,
                                            origin_for_turn, self);
 
     /*
+     * The daily caps' figure for the agent, read again on a worker
+     * (VENTURE #311).  On every reply, not only a costly one: the first
+     * drain after a start primes the watermark and reports nothing, but
+     * what it skipped is on the disk, and the caps count the disk.
+     */
+    if (self->router != NULL)
+        clawt_mailbox_router_note_spend(self->router, agent_id);
+
+    /*
      * Into the event log as well, so `clawtilla sentinel` can see what a
      * day of turns cost without opening anybody's usage database -- the
      * scanner reads the log and nothing else.  The drain is what makes
@@ -9326,6 +9335,12 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                             self->guard);
     clawt_mailbox_router_set_event_bus(self->router, self->bus);
     clawt_mailbox_router_set_task_manager(self->router, self->tasks);
+    /*
+     * The daily caps from figures read on workers, never from the disk
+     * on this loop (VENTURE #311): seeded now when a cap is set, read
+     * again after each turn (charge_turn_to_task()) and media job.
+     */
+    clawt_mailbox_router_track_daily_spend(self->router, self->main_context);
     clawt_mailbox_router_set_fresh_session_func(self->router,
                                                 on_fresh_session_wanted,
                                                 self);

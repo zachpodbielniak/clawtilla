@@ -1795,14 +1795,14 @@ task_is_carried(
  * What else can run in the window: the operator over IPC, a routine, a
  * trigger, VENTURE intake, a held task's hand-over.  Their messages are
  * checked against the figure as it stands and queued; they are not
- * refused, because a refused hand-over fails its task.  No agent is
- * running to take them, so nothing is spent until the read has landed.
- * The one gap: budget is checked when a message is admitted, not when it
- * is delivered, so a message for a restored task that was already over
- * its budget, admitted in the window, is delivered once after it and
- * costs that one turn; the agent's own messages on the task are then
- * refused as usual.  The window is the read itself -- milliseconds on an
- * ordinary fleet.
+ * refused, because a refused hand-over fails its task.  The router
+ * delivers nothing to anybody while the read is out
+ * (clawt_loop_guard_get_spend_pending()), and on_seed_read() releases
+ * what it held; each delivery is then checked against the figure that
+ * has landed (clawt_loop_guard_check_delivery()), so a message for a
+ * restored task that was already over its budget is dead-lettered
+ * rather than costing a turn (VENTURE #311).  Before that check only
+ * admission looked at the budget, and such a message was delivered once.
  *
  * A task made in the window has no history of its own to wait for.  A
  * live charge in the window (an agent that outlived the daemon) adds to
@@ -1889,6 +1889,15 @@ on_seed_read(
 
 	if (self->guard != NULL)
 		clawt_loop_guard_set_spend_pending(self->guard, NULL);
+
+	/*
+	 * What the router held while the figures were out: each delivery is
+	 * now checked against them (clawt_loop_guard_check_delivery()), so a
+	 * message admitted in the window for a task already over its budget
+	 * costs no turn (VENTURE #311).
+	 */
+	if (self->router != NULL)
+		clawt_mailbox_router_release_held(self->router);
 
 	clawt_daemon_autostart_after_seed(self);
 }
