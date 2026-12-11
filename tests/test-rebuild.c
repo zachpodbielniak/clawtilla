@@ -71,6 +71,13 @@ setup(
 	fixture->context = g_main_context_new();
 	fixture->daemon = clawt_daemon_new(path, fixture->context);
 	g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+
+	/*
+	 * The task-scope probe logs when it answers on a host without
+	 * cgroups, which would fail a test that expects other messages.
+	 */
+	while (clawt_task_scopes_get_probing(fixture->daemon->task_scopes))
+		g_main_context_iteration(fixture->context, TRUE);
 }
 
 static void

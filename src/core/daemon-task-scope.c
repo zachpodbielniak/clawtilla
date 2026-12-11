@@ -79,6 +79,7 @@ clawt_daemon_task_scope_setup(ClawtDaemon *self)
     g_return_if_fail(self->router != NULL);
 
     self->task_scopes = clawt_task_scopes_new(self->main_context);
+    clawt_task_scopes_probe(self->task_scopes, NULL);
     clawt_task_scopes_end_leftovers(self->task_scopes, owns_task, self);
     clawt_mailbox_router_set_task_scope_func(self->router,
                                              on_task_scope_wanted, self);

@@ -13,12 +13,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
 #include <glib/gstdio.h>
 
 #define SCOPE_PREFIX       "clawtilla-task-"
+#define PROBE_TEMPLATE     "clawtilla-probe-XXXXXX"
 #define END_POLL_MS        (50)
 #define END_RETRY_MS       (1000)
 #define DISPOSE_WAIT_US    (G_USEC_PER_SEC)
@@ -38,6 +40,7 @@ struct _ClawtTaskScopes {
     GMainContext *context;
     gchar        *base;
     gchar        *unavailable;
+    gboolean      probing;
     GHashTable   *scopes;
     GHashTable   *ending;
 };
@@ -306,6 +309,103 @@ resolve_base(ClawtTaskScopes *self, GError **error)
     return TRUE;
 }
 
+/* What the probe thread found: the directory scopes go in, or why not. */
+typedef struct {
+    gchar *base;
+    gchar *reason;
+} Probe;
+
+static void
+probe_free(gpointer data)
+{
+    Probe *probe = data;
+
+    g_free(probe->base);
+    g_free(probe->reason);
+    g_free(probe);
+}
+
+static void
+weak_ref_free(gpointer data)
+{
+    GWeakRef *ref = data;
+
+    g_weak_ref_clear(ref);
+    g_free(ref);
+}
+
+/*
+ * Runs on a worker thread, so it touches nothing of the object's.  It
+ * makes a child cgroup the way a task's would be made and removes it
+ * again, which answers a read-only mount, a missing permission (for
+ * root too) and a kernel without cgroup.kill alike.  The base's own
+ * cgroup.kill is not looked at: the root cgroup has none.
+ */
+static void
+probe_thread(GTask        *task,
+             gpointer      source_object,
+             gpointer      task_data,
+             GCancellable *cancellable)
+{
+    const gchar *wanted = task_data;
+    Probe *probe = g_new0(Probe, 1);
+    g_autofree gchar *child = NULL;
+    g_autofree gchar *kill_path = NULL;
+
+    (void)source_object;
+    (void)cancellable;
+
+    probe->base = wanted != NULL ? g_strdup(wanted) : own_cgroup_dir();
+    if (probe->base == NULL) {
+        probe->reason = g_strdup("this process has no cgroup v2 path");
+        g_task_return_pointer(task, probe, probe_free);
+        return;
+    }
+
+    child = g_build_filename(probe->base, PROBE_TEMPLATE, NULL);
+    if (g_mkdtemp_full(child, 0755) == NULL) {
+        probe->reason = g_strdup_printf("cannot make a cgroup in %s: %s",
+                                        probe->base, g_strerror(errno));
+        g_task_return_pointer(task, probe, probe_free);
+        return;
+    }
+
+    kill_path = g_build_filename(child, "cgroup.kill", NULL);
+    if (!g_file_test(kill_path, G_FILE_TEST_EXISTS))
+        probe->reason = g_strdup_printf("a cgroup in %s has no cgroup.kill "
+                                        "(Linux 5.14)", probe->base);
+    if (g_rmdir(child) != 0)
+        g_message("task scope: cannot remove %s: %s", child,
+                  g_strerror(errno));
+
+    g_task_return_pointer(task, probe, probe_free);
+}
+
+/* Back on the object's context with what probe_thread() found. */
+static void
+on_probed(GObject *source_object, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(ClawtTaskScopes) self = g_weak_ref_get(user_data);
+    Probe *probe;
+
+    (void)source_object;
+
+    probe = g_task_propagate_pointer(G_TASK(result), NULL);
+    weak_ref_free(user_data);
+
+    if (self != NULL && probe != NULL) {
+        self->probing = FALSE;
+        if (probe->reason != NULL) {
+            mark_unavailable(self, NULL, "%s", probe->reason);
+            g_message("task scope: unavailable, so what a task starts "
+                      "outlives it: %s", probe->reason);
+        } else if (self->base == NULL) {
+            self->base = g_steal_pointer(&probe->base);
+        }
+    }
+    g_clear_pointer(&probe, probe_free);
+}
+
 static void
 clawt_task_scopes_dispose(GObject *object)
 {
@@ -373,6 +473,41 @@ clawt_task_scopes_new(GMainContext *context)
     return self;
 }
 
+void
+clawt_task_scopes_probe(ClawtTaskScopes *self, const gchar *base)
+{
+    g_autoptr(GTask) task = NULL;
+    GWeakRef *ref;
+
+    g_return_if_fail(CLAWT_IS_TASK_SCOPES(self));
+    g_return_if_fail(!self->probing);
+
+    self->probing = TRUE;
+
+    /*
+     * A weak ref rather than the task's source object: a daemon that
+     * stops before the answer arrives must still dispose its scopes.
+     */
+    ref = g_new0(GWeakRef, 1);
+    g_weak_ref_init(ref, self);
+
+    /* The callback runs on whatever context is the default right here. */
+    g_main_context_push_thread_default(self->context);
+    task = g_task_new(NULL, NULL, on_probed, ref);
+    g_main_context_pop_thread_default(self->context);
+
+    g_task_set_task_data(task, g_strdup(base), g_free);
+    g_task_run_in_thread(task, probe_thread);
+}
+
+gboolean
+clawt_task_scopes_get_probing(ClawtTaskScopes *self)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_SCOPES(self), FALSE);
+
+    return self->probing;
+}
+
 static gchar *
 scope_dir(ClawtTaskScopes *self, const gchar *task_id, guint generation)
 {
@@ -423,6 +558,12 @@ clawt_task_scopes_enter(ClawtTaskScopes  *self,
     known = g_hash_table_lookup(self->scopes, task_id);
     if (known != NULL)
         return known;
+
+    if (self->probing) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_PENDING,
+                    "task scopes are not yet known to be available");
+        return NULL;
+    }
 
     if (self->unavailable != NULL) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
@@ -478,7 +619,7 @@ clawt_task_scopes_get_available(ClawtTaskScopes *self)
 {
     g_return_val_if_fail(CLAWT_IS_TASK_SCOPES(self), FALSE);
 
-    return self->unavailable == NULL;
+    return !self->probing && self->unavailable == NULL;
 }
 
 GPtrArray *

@@ -94,6 +94,19 @@ pump(Fixture *fixture, guint ms)
 }
 
 static void
+wait_for_probe(ClawtTaskScopes *scopes, GMainContext *context)
+{
+	gint64 until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+	while (clawt_task_scopes_get_probing(scopes) &&
+	       g_get_monotonic_time() < until) {
+		g_main_context_iteration(context, FALSE);
+		g_usleep(1000);
+	}
+	g_assert_false(clawt_task_scopes_get_probing(scopes));
+}
+
+static void
 fixture_setup(Fixture *fixture, gconstpointer data)
 {
 	g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
@@ -187,6 +200,9 @@ fixture_setup(Fixture *fixture, gconstpointer data)
 	g_assert_true(fixture->connected);
 	g_assert_cmpint(clawt_agent_get_state(agent), ==,
 		CLAWT_AGENT_STATE_RUNNING);
+
+	/* A task given before the probe answers gets no scope. */
+	wait_for_probe(fixture->daemon->task_scopes, fixture->context);
 }
 
 static void
@@ -872,6 +888,71 @@ test_scopes_refuse_a_foreign_id(void)
 	g_assert_true(clawt_task_scopes_get_available(scopes));
 }
 
+/* Probes @base and asserts the scopes are unavailable before any task. */
+static void
+assert_probe_refuses(const gchar *base)
+{
+	g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
+	g_autoptr(GError) error = NULL;
+
+	clawt_task_scopes_probe(scopes, base);
+
+	/* Not yet answered: not available, and no scope is made. */
+	g_assert_true(clawt_task_scopes_get_probing(scopes));
+	g_assert_false(clawt_task_scopes_get_available(scopes));
+	g_assert_null(clawt_task_scopes_enter(scopes, "task-early", &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PENDING);
+	g_clear_error(&error);
+
+	wait_for_probe(scopes, NULL);
+	g_assert_false(clawt_task_scopes_get_available(scopes));
+	g_assert_null(clawt_task_scopes_enter(scopes, "task-later", &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+}
+
+static void
+test_probe_refuses_a_read_only_base(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (geteuid() == 0) {
+		g_test_skip("root ignores a directory's mode");
+		return;
+	}
+	dir = g_dir_make_tmp("clawt-task-probe-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(g_chmod(dir, 0555), ==, 0);
+
+	assert_probe_refuses(dir);
+
+	g_assert_cmpint(g_chmod(dir, 0700), ==, 0);
+	clawt_test_remove_tree(dir);
+}
+
+/* A plain directory takes a child, which has no cgroup.kill. */
+static void
+test_probe_refuses_a_base_without_cgroup_kill(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-task-probe-XXXXXX",
+		&error);
+
+	g_assert_no_error(error);
+
+	assert_probe_refuses(dir);
+
+	/* The trial directory was removed again. */
+	g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+/* mkdir fails below a file, for root as well. */
+static void
+test_probe_refuses_a_base_it_cannot_write(void)
+{
+	assert_probe_refuses("/dev/null");
+}
+
 static void
 join_cgroup(gpointer data)
 {
@@ -1073,6 +1154,12 @@ main(int argc, char *argv[])
 		test_merged_results_of_two_tasks_have_no_scope, fixture_teardown);
 	g_test_add_func("/task-scope/scopes-refuse-a-foreign-id",
 		test_scopes_refuse_a_foreign_id);
+	g_test_add_func("/task-scope/probe-refuses-a-read-only-base",
+		test_probe_refuses_a_read_only_base);
+	g_test_add_func("/task-scope/probe-refuses-a-base-without-cgroup-kill",
+		test_probe_refuses_a_base_without_cgroup_kill);
+	g_test_add_func("/task-scope/probe-refuses-a-base-it-cannot-write",
+		test_probe_refuses_a_base_it_cannot_write);
 	g_test_add_func("/task-scope/a-left-scope-is-ended-beside-a-new-one",
 		test_a_left_scope_is_ended_beside_a_new_one);
 	g_test_add_func("/task-scope/leftovers-of-own-tasks-end-at-start",

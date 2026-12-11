@@ -63,6 +63,33 @@ typedef gboolean (*ClawtTaskScopesOwnsFunc)(const gchar *task_id,
 ClawtTaskScopes *clawt_task_scopes_new(GMainContext *context);
 
 /**
+ * clawt_task_scopes_probe:
+ * @self: a #ClawtTaskScopes
+ * @base: (nullable): the directory to try instead of this process's own
+ *   cgroup, or %NULL
+ *
+ * Finds out before the first task whether scopes can be made here, by
+ * making a child cgroup and removing it, on a worker thread.  The answer
+ * arrives on the context given to clawt_task_scopes_new().  Until then
+ * the scopes are not available and clawt_task_scopes_enter() makes none.
+ * A host that cannot have them is logged once, as a message rather than
+ * a warning.  Must not be called again while a probe is running.
+ *
+ * Since: 0.86.1
+ */
+void clawt_task_scopes_probe(ClawtTaskScopes *self, const gchar *base);
+
+/**
+ * clawt_task_scopes_get_probing:
+ * @self: a #ClawtTaskScopes
+ *
+ * Returns: %TRUE while clawt_task_scopes_probe() has not answered
+ *
+ * Since: 0.86.1
+ */
+gboolean clawt_task_scopes_get_probing(ClawtTaskScopes *self);
+
+/**
  * clawt_task_scopes_enter:
  * @self: a #ClawtTaskScopes
  * @task_id: the task
@@ -78,7 +105,8 @@ ClawtTaskScopes *clawt_task_scopes_new(GMainContext *context);
  * %G_IO_ERROR_NOT_SUPPORTED when this process has no cgroup v2 path, or
  * its cgroup cannot have a child made in it or that child has no
  * cgroup.kill; those hold for every task, so the scopes then report
- * themselves unavailable and fail at once.
+ * themselves unavailable and fail at once.  Fails with
+ * %G_IO_ERROR_PENDING while clawt_task_scopes_probe() has not answered.
  *
  * Returns: (transfer none) (nullable): the cgroup directory, or %NULL
  *   with @error set
@@ -93,7 +121,8 @@ const gchar *clawt_task_scopes_enter(ClawtTaskScopes  *self,
  * clawt_task_scopes_get_available:
  * @self: a #ClawtTaskScopes
  *
- * Returns: %FALSE once this host has refused a scope for a reason that
+ * Returns: %FALSE while clawt_task_scopes_probe() has not answered,
+ *   and once the probe or a task has found a reason against scopes that
  *   holds for every task
  *
  * Since: 0.84.0
