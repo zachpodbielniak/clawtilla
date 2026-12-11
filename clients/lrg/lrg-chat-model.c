@@ -357,6 +357,10 @@ clawt_lrg_agent_verb_allowed(const gchar *state, const gchar *verb)
 {
     gboolean shadow = g_strcmp0(state, "shadow") == 0;
 
+    /* A Grok bot is listed and has no process to start, stop or delete. */
+    if (g_strcmp0(state, "external") == 0)
+        return FALSE;
+
     if (g_strcmp0(verb, "start") == 0)
         return !shadow && g_strcmp0(state, "running") != 0;
 

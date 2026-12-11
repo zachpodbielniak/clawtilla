@@ -264,6 +264,9 @@ agent_row(JsonObject *agent, const gchar *selected, ClawtPage view,
         break;
     }
 
+    if (g_strcmp0(state, "external") == 0)
+        clawt_web_add(line, clawt_web_badge("external", "neutral"));
+
     /* an ephemeral helper, amber once its work is done and it awaits reaping */
     {
         const gchar *tone = NULL;
@@ -1361,7 +1364,9 @@ clawt_web_sidebar(ClawtWebApp *app, const gchar *selected, ClawtPage view,
          * lives in clawtilla.yaml, so an agent moved here is moved in
          * the GTK client too.
          */
-        if (g_strcmp0(clawt_web_member(agent, "id", ""), selected) == 0) {
+        if (g_strcmp0(clawt_web_member(agent, "id", ""), selected) == 0 &&
+            g_strcmp0(clawt_web_member(agent, "state", ""),
+                      "external") != 0) {
             g_autoptr(HtmxDiv) move = htmx_div_new();
             g_autofree gchar *escaped = g_uri_escape_string(
                 clawt_web_member(agent, "id", ""), NULL, FALSE);

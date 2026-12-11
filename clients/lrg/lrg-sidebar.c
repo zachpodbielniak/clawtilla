@@ -1253,6 +1253,10 @@ agent_row(ClawtLrgApp *app, const ClawtLrgSidebarEntry *entry)
     if (agent->host)
         clawt_lrg_take(badges, clawt_lrg_badge("HOST", "bad"));
 
+    if (g_strcmp0(clawt_ipc_payload_string(entry->object, "state"),
+                  "external") == 0)
+        clawt_lrg_take(badges, clawt_lrg_badge("EXTERNAL", "info"));
+
     /*
      * Which standing, from the library, and never both.  No `default:`,
      * so a standing added later is a -Wswitch warning here rather than an

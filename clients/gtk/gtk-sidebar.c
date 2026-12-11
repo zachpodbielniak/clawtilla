@@ -510,6 +510,15 @@ agent_row(ClawtWindow *self, JsonObject *agent, guint unread)
                                        "this agent can run commands on this machine"));
 
     /*
+     * A Grok bot is a member of the list and not a process.  The badge
+     * is the only control it gets: start and stop are not verbs it has.
+     */
+    if (g_strcmp0(clawt_json_string(agent, "state", ""), "external") == 0)
+        gtk_box_append(GTK_BOX(box),
+                       clawt_gtk_badge("EXTERNAL", "accent",
+                                       "a Grok bot running elsewhere"));
+
+    /*
      * Who may put work on somebody's list.
      *
      * Which of the two badges -- and that it is never both -- is
@@ -2819,6 +2828,15 @@ static void
 set_agent_action_states(ClawtWindow *self, const gchar *state)
 {
     gboolean shadow = g_strcmp0(state, "shadow") == 0;
+
+    if (g_strcmp0(state, "external") == 0) {
+        enable_agent_action(self, "start", FALSE);
+        enable_agent_action(self, "stop", FALSE);
+        enable_agent_action(self, "restart", FALSE);
+        enable_agent_action(self, "rehearse", FALSE);
+        enable_agent_action(self, "delete", FALSE);
+        return;
+    }
 
     enable_agent_action(self, "start",
                         !shadow && g_strcmp0(state, "running") != 0);
