@@ -77,7 +77,7 @@ licence, send nothing, and exit 0.
 | ~status~ | version, build, hold, update, agent and client counts |
 | ~pause [agent]~ | hold the fleet: stop delivery, let running turns finish |
 | ~resume [agent]~ | take the hold off; queued work goes out in order |
-| ~agent list [--json]~ | id, state, work, queue depth, link, description; a waiting agent gets a line under its row, ~waiting: <label> (<age>)~; ~--json~ prints the ~agent.list~ reply |
+| ~agent list [--json]~ | id, state, work, queue depth, link, description; a waiting agent -- a wait pending or a task open, and no turn -- gets ~waiting~ in WORK and a line under its row, ~waiting: <label> (<age>)~ or ~waiting: task: <id> (<age>)~; ~--json~ prints the ~agent.list~ reply |
 | ~agent show <id>~ | everything about one agent |
 | ~agent create --id X [--name…] [--model…] [--computer…] [--image…] [--vm-image PATH] [--no-start]~ | |
 | ~agent new~ | answer six questions; a model drafts it |
@@ -960,6 +960,36 @@ When an agent calls ~clawtilla_skill_propose~, its decision card is drawn differ
 
 The Skills page lists what is pending under *Proposed by agents*: the skill's name, who proposed it and how long ago, and their reason, with a *Review* button that opens Decisions.  There is deliberately no Approve there -- that would be a way to approve a skill without the card that shows its text.  The GTK client builds both in =gtk-decisions.c= and =gtk-skills.c=, the web client in =web-decisions.c= (~POST /decisions/proposal~) and =web-skills.c=, and the libregnum client in =lrg-decisions.c= and =lrg-skills.c=.  See [[file:skills.org::*Skills agents propose][Skills agents propose]].
 
+*** Taking a turn, waiting, idle: the sidebar's mark
+
+Since #198 / #306 every sidebar row says which of three things an agent is doing, and only one of them at a time:
+
+| Activity | When | The mark | Tooltip |
+|----------+------+----------+---------|
+| taking a turn | a turn is running (~busy~) | GTK: a spinner; web: the ~working~ badge; libregnum: the row's shimmer (~clawt-busy~) | ~taking a turn~ |
+| waiting | no turn, and a clawtilla wait pending *or* an open task in its hands | bold animated dots, ~''~ → ~.~ → ~..~ → ~...~ → ~....~ → ~''~, five frames of 300 ms, in a label four characters wide | ~waiting 12m: wait: gate int6~ or ~waiting 12m: task: <id>~ |
+| idle | neither | nothing | -- |
+
+An agent that ended its turn with a gate running in its computer and a ~clawtilla_wait_until~ pending, or with a task still open, used to look exactly like one with nothing to do; Zach twice had to ask whether an agent was stuck while its gate ran.  Waiting is the answer: work is in flight and the agent went quiet on purpose.
+
+*Spinner or dots.*  A turn keeps the mark it had in each client -- a spinner in GTK, the ~working~ badge in the web client, the shimmer in libregnum -- and waiting is always dots.  The two are different *shapes* of movement (a turning ring or a word against a row of dots), so they read apart at a glance without anybody having to know what a colour means; the dots are also bold.  Making a turn dots too, in another colour, would have leaned on the colour alone.
+
+*The rule, once.*  The daemon decides, from in-memory state only -- the agent's busy flag, the wait manager's pending waits and the task manager's open tasks; no store read on its loop -- with =clawt_roster_activity()=: a turn first, then waiting, then idle, so ~busy~ and ~waiting~ are never both true.  An open task is one assigned to the agent that is ~running~, or ~blocked~ on the agent's own ~clawtilla_task_progress~ ~waiting_on~; a pending task (not picked up) and one held behind blockers (not handed over) are not.  ~agent.list~ says it as ~activity~ plus ~waiting~ (boolean), ~waiting_reason~ (=clawt_roster_waiting_reason()=: the wait's ~job~ or label as ~wait: <label>~ while one is pending, else ~task: <id>~), ~waiting_task~ and ~waiting_since~; ~agent.activity~ carries the same, so a row moves when a wait is set, fires, expires or is cancelled, when a task starts, blocks, resumes or ends, and on every turn edge.  Clients read it back with =clawt_roster_agent_activity()=, write the tooltip with =clawt_roster_agent_tip()= and the line under a Fleet row with =clawt_roster_agent_waiting_label()= -- one implementation in libclawt (=src/task/clawt-roster.c=), not one per client.  The stuck watch keeps #71's waits-only reading (=clawt_board_agent_activity()=): an open task with no wait and no turn is exactly the orphan it looks for.
+
+*One ticker per client.*  The dots are driven by a =ClawtRosterTicker=: a single ~300 ms GLib timeout for every row and team header, installed only while some agent is waiting (=clawt_roster_any_waiting()=) and removed as soon as none is.  Its handlers only set a label's text: no I/O, no daemon call.  State reaches a client only through the pushed ~agent.activity~ events -- the GTK client asks ~agent.list~ again on one, as it does on a typing edge, and the libregnum client already re-lists on every ~agent.*~ event -- never by polling.  The GTK sidebar keeps it on the window (=clawt_gtk_roster_dots_new()= ties each label's handler to the label's life with ~g_signal_connect_object()~); the libregnum sidebar keeps it on the app's own context, which is not the thread default there.
+
+*Per client.*
+
+- *GTK sidebar* (=clients/gtk/gtk-sidebar.c=): the dots label (classes ~clawt-waiting-dots~ and ~clawt-waiting~) beside the face where the spinner would be, with the tooltip.
+- *Web sidebar* (=clients/web/web-fleet.c=): a ~.roster-dots~ span (=clawt_web_roster_mark()=) after the name, animated by CSS (~@keyframes roster-dots~, ~step-end~, 1.5 s); under ~prefers-reduced-motion~ it holds still at ~...~.  The span holds the word ~waiting~ for a page read without the stylesheet, its ~title~ and ~aria-label~ are the tooltip with the age alone (=clawt_roster_waiting_tip()= with no reason: the reason can be an agent's free text, and htmx-glib escapes only ~"~ and ~&~ in an attribute, so it is never put in one), and #71's ~waiting: <label> (<age>)~ line still sits under the badges -- all server-rendered, so it reads the same with scripts off, and it moves with the sidebar's ~hx-trigger="sse:fleet"~ swap.
+- *libregnum sidebar* (=clients/lrg/lrg-sidebar.c=): the dots among the row's badges (no tooltip exists on that canvas, so the reason is the row's subtitle when it has nothing else to say: ~ClawtLrgAgentRow.waiting_tip~).
+- *Office view* (=clients/office=): the presence fold already seats a waiting agent at its desk, working, rather than in the lounge; it now counts an open task as well (=clawt_office_presence_note_roster_waiting()=, fed from ~agent.activity~), and the participant carries ~waiting~ and ~waiting_reason~, which the hovered nameplate shows: ~kudu · waiting: task: t-12~.
+- *CLI*: ~clawtilla agent list~ prints ~waiting~ in WORK and the line under the row for a task as well as a wait; ~agent show~'s ~work:~ says it where it said ~idle~; ~clawtilla task board~'s header and lanes say ~waiting~ and the line under them by the same rule.
+
+*The stuck state* (#207's ~task.stuck~) is not on the agent object, so no sidebar renders it; klipspringer's consumer is where it is drawn.
+
+=make parity= declares ~sidebar waiting mark~ and ~team waiting marker~: each client's renderer must ask for ~"clawt-waiting"~ and ~"clawt-team-waiting"~, quoted so the shared helper's own class cannot stand in.
+
 *** Teams in the sidebar
 
 Agents are grouped under their team, with a header showing how many of
@@ -980,6 +1010,8 @@ is how many, because one busy out of seven is a different fleet state
 from seven out of seven and a bare marker collapses the two. At zero it
 is left off entirely rather than drawn as "0 working": a count nobody is
 looking for, on every idle heading.
+
+Waiting counts too (#198 / #306).  A heading draws the dots when anybody on it is waiting, and its count names both -- ~2 working, 3 waiting · 5/7~ -- from =clawt_roster_team_tally()= and =clawt_roster_team_text()=, so a folded team whose agents are all between turns on a gate still shows activity.
 
 The rule itself is ~clawt_team_tally()~ in the library, not a copy in
 each client. It had already been written twice, with the out-parameters
