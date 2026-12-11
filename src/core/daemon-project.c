@@ -59,16 +59,48 @@ clawt_daemon_project_remember_spend(
 }
 
 /*
+ * Every agent's state directory, for a read that runs elsewhere.  Only
+ * the configuration is consulted -- no file is touched -- so this is
+ * the part of a spend read that belongs on the main thread; turning the
+ * directories into database paths (clawt_usage_database_paths() lists
+ * each one, reset archives and all) is the worker's.
+ */
+GPtrArray *
+clawt_daemon_agent_state_dirs(ClawtDaemon *self)
+{
+	GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+	GPtrArray *agents;  /* transfer none: the manager's own list */
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), dirs);
+
+	agents = (self->agents != NULL)
+		? clawt_agent_manager_list(self->agents) : NULL;
+
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		gchar *state_dir = clawt_config_agent_state_dir(self->config,
+			clawt_agent_get_id(g_ptr_array_index(agents, i)));
+
+		if (state_dir != NULL)
+			g_ptr_array_add(dirs, state_dir);
+	}
+
+	return dirs;
+}
+
+/*
  * What a read of a project's month needs, gathered on the main thread so
- * the read itself can run anywhere: the store, and each agent's usage
- * ledger path (VENTURE #242).
+ * the read itself can run anywhere: the store, and each agent's state
+ * directory (VENTURE #242).  The directories are listed for their
+ * databases by the read, not here: a reset archive is found by reading
+ * the directory, and that is disk.
  */
 typedef struct {
 	ClawtTaskStore *store;      /* owned */
 	gchar          *project_id;
 	gint64          month;
 	gint64          now;
-	GPtrArray      *ledgers;    /* gchar *, owned */
+	GPtrArray      *state_dirs; /* gchar *, owned */
 	gint64          total;
 } SpendRead;
 
@@ -77,7 +109,7 @@ spend_read_free(SpendRead *read)
 {
 	g_object_unref(read->store);
 	g_free(read->project_id);
-	g_ptr_array_unref(read->ledgers);
+	g_ptr_array_unref(read->state_dirs);
 	g_free(read);
 }
 
@@ -85,35 +117,22 @@ static SpendRead *
 spend_read_new(ClawtDaemon *self, const gchar *project_id, gint64 now)
 {
 	SpendRead *read = g_new0(SpendRead, 1);
-	GPtrArray *agents = clawt_agent_manager_list(self->agents);
-	guint i;
 
 	read->store = g_object_ref(self->task_store);
 	read->project_id = g_strdup(project_id);
 	read->month = clawt_project_month_start(now);
 	read->now = now;
-	read->ledgers = g_ptr_array_new_with_free_func(g_free);
-
-	for (i = 0; agents != NULL && i < agents->len; i++) {
-		g_autofree gchar *state_dir = clawt_config_agent_state_dir(
-			self->config, clawt_agent_get_id(g_ptr_array_index(agents, i)));
-		g_autoptr(GPtrArray) paths = NULL;
-
-		if (state_dir != NULL)
-			paths = clawt_usage_database_paths(state_dir, NULL);
-		if (paths != NULL)
-			g_ptr_array_extend_and_steal(read->ledgers,
-			                             g_steal_pointer(&paths));
-	}
+	read->state_dirs = clawt_daemon_agent_state_dirs(self);
 
 	return read;
 }
 
 /*
- * The month's tasks, then what each agent's turns on them cost.  A task
- * made late last month that ran into this one counts towards last month:
- * a month is the work started in it.  Disk only, no daemon state: run on
- * a worker thread, or (before the cache is primed) waited for.
+ * The month's tasks, then what each agent's turns on them cost, the
+ * turns in its reset archives included.  A task made late last month
+ * that ran into this one counts towards last month: a month is the work
+ * started in it.  Disk only, no daemon state: run on a worker thread,
+ * or (before the cache is primed) waited for.
  */
 static void
 spend_read_run(SpendRead *read)
@@ -134,9 +153,7 @@ spend_read_run(SpendRead *read)
 		g_hash_table_add(ids, g_strdup(clawt_task_get_id(
 			g_ptr_array_index(tasks, i))));
 
-	for (i = 0; g_hash_table_size(ids) > 0 && i < read->ledgers->len; i++)
-		clawt_usage_task_spend(g_ptr_array_index(read->ledgers, i), ids,
-		                       spend, NULL);
+	clawt_usage_agents_task_spend(read->state_dirs, ids, spend, NULL);
 
 	read->total = 0;
 	g_hash_table_iter_init(&iter, spend);

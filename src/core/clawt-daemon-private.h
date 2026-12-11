@@ -2349,6 +2349,12 @@ clawt_daemon_handle_project(
     JsonObject   *payload,
     gboolean     *handled
 );
+/*
+ * Every agent's state directory, from the configuration only: what a
+ * spend read hands to its worker, which lists each one for its
+ * databases (clawt_usage_agents_task_spend()).  Never touches a file.
+ */
+GPtrArray *clawt_daemon_agent_state_dirs(ClawtDaemon *self);
 void clawt_daemon_project_remember_spend(ClawtDaemon *self,
                                          const gchar *project_id,
                                          gint64       micros,
