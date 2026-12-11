@@ -1453,9 +1453,11 @@ test_a_slow_make_is_waited_for_a_bounded_time(void)
 }
 
 /*
- * A new task is a new room and a new scope.  Both are asked in one
- * pass, and the turn is handed over once, with both set.  The scope
- * base is a plain directory, so this does not need a writable cgroup.
+ * The operator's task.create is the first message in the direct room
+ * and the first turn of a new task.  The room directory and the task
+ * scope are both still being made, both are asked in one pass, and the
+ * turn is handed over once, with both set.  The scope base is a plain
+ * directory, so this does not need a writable cgroup.
  */
 static void
 test_scope_and_dir_deliver_once(void)
@@ -1499,7 +1501,8 @@ test_scope_and_dir_deliver_once(void)
 		clawt_ipc_frame_get_payload(created), "task");
 	g_assert_nonnull(task);
 	task_id = g_strdup(json_object_get_string_member(task, "id"));
-	room = clawt_room_manager_task_room_id(task_id);
+	/* deliver_operator_task sends into the pair's direct room. */
+	room = clawt_room_manager_direct_id("user", "chief");
 
 	in = agent_expect_in(&fixture, &agent, room, 8000);
 	g_assert_nonnull(in);
