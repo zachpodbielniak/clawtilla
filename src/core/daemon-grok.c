@@ -2650,9 +2650,12 @@ prepared_worker(GTask        *task,
 
     /*
      * Parsed here, before the row exists, so a URL clawtilla cannot dial
-     * never lands in the store.  The message is not sent.
+     * never lands in the store.  The probe is discarded and carries no
+     * header.  The POST that carries the bearer is built on the loop
+     * with CLAWT_HTTP_CARRIES_CREDENTIALS.
      */
-    probe = soup_message_new("POST", prep->url);
+    probe = clawt_http_message_new("POST", prep->url,
+                                   CLAWT_HTTP_NO_CREDENTIALS);
 
     if (probe == NULL) {
         secret_clear(key);
