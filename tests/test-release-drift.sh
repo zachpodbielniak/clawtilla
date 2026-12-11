@@ -63,6 +63,7 @@ SCOPE_B=(
 EXCEPTIONS=(
     "running"    # a flag: stop() lowers it, and it holds no memory
     "started_at" # a timestamp: the next start overwrites it, and it holds no memory
+    "autostart_after_seed" # a flag: stop() lowers it, and it holds no memory
 )
 
 # Comments are text too.  A member assigned in a comment, or a clear
