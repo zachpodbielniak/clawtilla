@@ -323,7 +323,9 @@ gchar *clawt_task_checkout_root_for(ClawtAgentConfig *config);
  * @error: (out) (optional): return location for a #GError
  *
  * Makes @task's checkout in @assignee's workspace and records it on the
- * task.  Saving the task is the caller's.
+ * task.  Saving the task is the caller's.  Unless `checkout.provenance`
+ * is false, the checkout is also given its provenance hooks path and
+ * identity (clawt_provenance_install()).
  *
  * Returns: %TRUE when the task has its checkout
  */

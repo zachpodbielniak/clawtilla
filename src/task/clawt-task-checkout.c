@@ -1240,6 +1240,7 @@ clawt_task_checkout_open(
 	g_autofree gchar *guest = NULL;
 	const gchar *short_id;
 	ClawtCheckoutMode mode;
+	ClawtConfig *fleet;
 
 	g_return_val_if_fail(task != NULL, FALSE);
 	g_return_val_if_fail(repository != NULL, FALSE);
@@ -1295,10 +1296,16 @@ clawt_task_checkout_open(
 	 * A failure here costs the commits their trailers, not the work its
 	 * checkout, so it is said and the checkout kept -- `why` then reports
 	 * the commits as carrying no trailers rather than guessing.
+	 *
+	 * With checkout.provenance false (VENTURE #254) none of it is set up,
+	 * so the host's own identity and hooks apply and `why` finds the task
+	 * by its branch.
 	 */
-	{
+	fleet = clawt_agent_config_get_config(assignee);
+
+	if (fleet == NULL ||
+	    clawt_config_get_boolean(fleet, "checkout.provenance")) {
 		g_autoptr(GError) provenance_error = NULL;
-		ClawtConfig *fleet = clawt_agent_config_get_config(assignee);
 		gboolean as_agent = fleet == NULL ||
 			clawt_config_get_enum(fleet, "checkout.identity") ==
 			CLAWT_CHECKOUT_IDENTITY_AGENT;

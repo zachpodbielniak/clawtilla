@@ -129,7 +129,7 @@ Proved by:
 
 * Writing it: the checkout
 
-When a task's checkout is opened (docs/tasks.org, "Provenance in a checkout"), =clawt_provenance_install()= sets it up, touching nothing but the checkout's own configuration and git directory:
+When a task's checkout is opened (docs/tasks.org, "Provenance in a checkout"), =clawt_provenance_install()= sets it up, touching nothing but the checkout's own configuration and git directory.  With =checkout.provenance: false= (since 0.86.0) it is not called: the checkout gets none of what follows, and the host's own identity and hooks apply.
 
 - =core.hooksPath= names =<git dir>/clawtilla/hooks=, holding a =prepare-commit-msg= that appends the four trailers from =<git dir>/clawtilla/provenance=, and a shim for every other client hook that runs the repository's own one when there is one -- so the operator's =pre-commit= still runs in the checkout.  With =checkout.trailers: false= (since 0.84.0) =prepare-commit-msg= is one more shim and no commit carries a trailer.
 - ~user.name~ is =checkout.author_name= (default ={agent}=, the agent's id) and ~user.email~ is =checkout.author_email= (default ={agent}@clawtilla.invalid=), so with the defaults =git log --author= finds an agent's work too.  With =checkout.identity: operator= (since 0.84.0) neither is set, and the commits bear the repository's or the operator's global identity.
@@ -176,6 +176,7 @@ The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the 
 
 - *A line no agent wrote* says so (=verdict= =not_agent=), and adds that a task whose branch was deleted would look the same.
 - *An agent's commit whose branch is gone and that has no trailers* (anything committed before 0.82.0, with =checkout.trailers: false=, or with the hook bypassed) is recognised by its author address -- anything ending in what follows ={agent}= in =checkout.author_email= -- and answered =unknown=: an agent wrote it, and the task, turn and request cannot be seen.  A commit made under =checkout.identity: operator= has no such address, so with its branch gone it reads =not_agent=.
+- *A commit from a checkout made with* =checkout.provenance: false= carries no trailers and the host's identity.  While its branch exists the answer is =agent= with =source= =branch=, naming the task and its assignee, with the turn =not recorded=; once the branch is deleted it reads =not_agent=.
 - *Several* =clawtilla/= branches containing a commit with no trailers: =unknown=, listing them.
 - *A task the daemon no longer knows* (pruned after =orchestration.task_retention_days=, or another fleet's): only what the commit says.
 - *Not committed yet*: =uncommitted=.

@@ -16,6 +16,24 @@ Clawtilla-Task, -Agent, -Turn and -Request trailers, both set in the
 checkout's own configuration and never the repository's. See
 docs/tasks.org, "Provenance in a checkout".
 
+### `checkout.provenance`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.86.0
+
+Whether clawtilla sets a hooks path and an identity in a checkout.
+
+false writes no core.hooksPath, user.name or user.email for the
+checkout, so git uses the host's own configuration and hooks, and
+checkout.identity, trailers, author_name and author_email do nothing.
+Use it where a global hook refuses an agent's identity or trailers.
+`why` then finds a commit's task and agent through the clawtilla/
+branch that holds it; the turn is not recorded, and once the branch is
+deleted the commit reads as no agent's. A value other than true or
+false stops the config loading. Applies to checkouts made after the
+change.
+
 ### `checkout.identity`
 
 - Type: enum

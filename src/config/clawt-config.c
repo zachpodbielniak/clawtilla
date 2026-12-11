@@ -4987,18 +4987,26 @@ warn_about_socket_mounts(ClawtConfig *self)
 }
 
 /*
- * checkout.identity and checkout.trailers decide whose name a commit
- * bears and whether it says an agent made it, so a value either key
- * does not have stops the load: a default stood in for a typo would
- * commit under the identity, or with the trailers, the operator meant
- * to turn off.
+ * checkout.provenance, checkout.identity and checkout.trailers decide
+ * whose name a commit bears and whether it says an agent made it, so a
+ * value a key does not have stops the load: a default stood in for a
+ * typo would commit under the identity, or with the trailers, the
+ * operator meant to turn off.
  */
 static gboolean
 validate_checkout(ClawtConfig *self, GError **error)
 {
     const gchar *identity = lookup_string(self->root, "checkout.identity");
     const gchar *trailers = lookup_string(self->root, "checkout.trailers");
+    const gchar *provenance = lookup_string(self->root, "checkout.provenance");
     gint parsed = 0;
+
+    if (provenance != NULL && !string_is_boolean(provenance)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "checkout.provenance: '%s' is not true or false",
+                    provenance);
+        return FALSE;
+    }
 
     if (identity != NULL &&
         !clawt_enum_from_nick(CLAWT_TYPE_CHECKOUT_IDENTITY, identity,

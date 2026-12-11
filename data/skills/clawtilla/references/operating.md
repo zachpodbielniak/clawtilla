@@ -102,6 +102,7 @@ Update check: `daemon.update_check` (off), `daemon.update_url`, `daemon.update_i
 | Tool grants, chief/lead role, confinement, network mode | `agent restart` (an AI CLI lists tools once per session) |
 | `SOUL.org` etc. or `persona.*` | `agent reset <id>`: stops, clears session files and stored sessions, starts again if it was running. A restart only resumes the old session, which never re-reads the prompt |
 | A commit-msg hook refuses a task checkout's author (an agent's name) | set `checkout.author_name` and `checkout.author_email` to the operator's, or `checkout.identity: operator` to use the repository's or global identity, then `config reload`. Checkouts made after it commit under that identity; the `Clawtilla-Agent` trailer still names the agent unless `checkout.trailers: false` |
+| A host's global hook refuses task commits (agent identity or trailers), or is not run in a task checkout | `checkout.provenance: false`, then `config reload`. Checkouts made after it get no `core.hooksPath` or identity of their own; `why` finds the task by its `clawtilla/` branch, without the turn |
 | Computer config for a stopped machine | `config reload` then `agent start`: the stale computer is rebuilt |
 | Devices of a running machine, VM image or seed | `clawtilla computer rebuild <agent>` (cloud-init reads its seed once). See [computers.md](computers.md) |
 | `daemon.socket`, `daemon.state_dir`, listeners, TLS, token | daemon restart (reload does not rebind) |

@@ -3521,6 +3521,21 @@ static const ClawtSchemaEntry schema[] = {
   "checkout's own configuration and never the repository's. See\n"
   "docs/tasks.org, \"Provenance in a checkout\".", "0.82.0" },
 
+{ "checkout.provenance", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "Whether clawtilla sets a hooks path and an identity in a checkout.\n"
+  "\n"
+  "false writes no core.hooksPath, user.name or user.email for the\n"
+  "checkout, so git uses the host's own configuration and hooks, and\n"
+  "checkout.identity, trailers, author_name and author_email do nothing.\n"
+  "Use it where a global hook refuses an agent's identity or trailers.\n"
+  "`why` then finds a commit's task and agent through the clawtilla/\n"
+  "branch that holds it; the turn is not recorded, and once the branch is\n"
+  "deleted the commit reads as no agent's. A value other than true or\n"
+  "false stops the config loading. Applies to checkouts made after the\n"
+  "change.",
+  "0.86.0" },
+
 { "checkout.identity", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "agent", clawt_checkout_identity_get_type,
   "Who a checkout commits as: agent or operator.\n"

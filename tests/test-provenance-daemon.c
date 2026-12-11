@@ -1162,6 +1162,169 @@ test_operator_identity_without_trailers(void)
 }
 
 /*
+ * A global git configuration of the test's own: an identity, and a
+ * core.hooksPath whose commit-msg leaves @marker.  Set after the fixture
+ * made its repository, whose own identity is then removed so the global
+ * one is what git finds.  The operator's ~/.gitconfig is never read.
+ */
+static void
+use_host_git_config(Fixture *fixture, const gchar *marker)
+{
+	g_autofree gchar *hooks = g_build_filename(fixture->dir, "host-hooks",
+	                                           NULL);
+	g_autofree gchar *hook = g_build_filename(hooks, "commit-msg", NULL);
+	g_autofree gchar *config = g_build_filename(fixture->dir, "gitconfig",
+	                                            NULL);
+	g_autofree gchar *script = g_strdup_printf("#!/bin/sh\ntouch '%s'\n",
+	                                           marker);
+	g_autofree gchar *text = g_strdup_printf(
+		"[user]\n\tname = Host\n\temail = host@example.org\n"
+		"[core]\n\thooksPath = %s\n", hooks);
+
+	GIT(fixture->repo, "config", "--unset", "user.name");
+	GIT(fixture->repo, "config", "--unset", "user.email");
+	g_assert_cmpint(g_mkdir_with_parents(hooks, 0755), ==, 0);
+	g_assert_true(g_file_set_contents(hook, script, -1, NULL));
+	g_assert_cmpint(g_chmod(hook, 0755), ==, 0);
+	g_assert_true(g_file_set_contents(config, text, -1, NULL));
+	g_assert_true(g_setenv("GIT_CONFIG_GLOBAL", config, TRUE));
+}
+
+/* Puts GIT_CONFIG_GLOBAL back as @before had it. */
+static void
+restore_git_config(const gchar *before)
+{
+	if (before != NULL)
+		g_setenv("GIT_CONFIG_GLOBAL", before, TRUE);
+	else
+		g_unsetenv("GIT_CONFIG_GLOBAL");
+}
+
+/*
+ * checkout.provenance: false.  The checkout sets no hooks path and no
+ * identity, so the host's own apply: its identity is on the commit, its
+ * commit-msg runs and there is no trailer.  why still finds the task and
+ * the agent through the clawtilla/ branch; the turn is not recorded.
+ */
+static void
+test_provenance_off_leaves_git_to_the_host(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *before = g_strdup(g_getenv("GIT_CONFIG_GLOBAL"));
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *commit = NULL;
+	g_autofree gchar *scopes = NULL;
+	g_autofree gchar *payload = NULL;
+	JsonObject *answer;
+	JsonObject *agent;
+	const gchar *chat;
+
+	fixture_setup_with(&fixture,
+		"checkout:\n  provenance: false\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n");
+	marker = g_build_filename(fixture.dir, "host-hook-ran", NULL);
+	use_host_git_config(&fixture, marker);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+	g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+	commit = run_in(work.checkout, (const gchar *const[]){
+		"git", "log", "-1",
+		"--format=%an <%ae>|%cn <%ce>|%(trailers:only)", NULL });
+	g_assert_cmpstr(commit, ==,
+	                "Host <host@example.org>|Host <host@example.org>|");
+	g_assert_true(g_file_test(marker, G_FILE_TEST_EXISTS));
+
+	/* Nothing of the three was written for the checkout. */
+	scopes = run_in(work.checkout, (const gchar *const[]){
+		"git", "config", "--list", "--show-scope", NULL });
+	g_assert_null(strstr(scopes, "worktree\t"));
+	g_assert_null(strstr(scopes, "local\tcore.hookspath="));
+	g_assert_null(strstr(scopes, "local\tuser."));
+
+	payload = g_strdup_printf("{\"task\":\"%s\",\"path\":\"src/foo.c\","
+	                          "\"line\":2}", clawt_task_get_id(work.task));
+	reply = ask_why(&fixture, payload);
+	answer = first_answer(reply);
+	g_assert_cmpstr(json_object_get_string_member(answer, "verdict"), ==,
+	                "agent");
+	g_assert_cmpstr(json_object_get_string_member(answer, "source"), ==,
+	                "branch");
+	g_assert_nonnull(hop(answer, "task", 0));
+	g_assert_cmpstr(json_object_get_string_member(hop(answer, "task", 0),
+	                                              "task"),
+	                ==, clawt_task_get_id(work.task));
+	agent = hop(answer, "agent", 0);
+	g_assert_nonnull(agent);
+	g_assert_cmpstr(json_object_get_string_member(agent, "agent"), ==,
+	                "worker");
+	g_assert_null(json_object_get_string_member_with_default(agent, "turn",
+	                                                         NULL));
+
+	restore_git_config(before);
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * checkout.provenance unset, and true: the agent's identity and the
+ * trailers, over the same host configuration.
+ */
+static void
+test_provenance_on_by_default_and_when_true(void)
+{
+	static const gchar *const yaml[] = {
+		"", "checkout:\n  provenance: true\n"
+	};
+	g_autofree gchar *before = g_strdup(g_getenv("GIT_CONFIG_GLOBAL"));
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(yaml); i++) {
+		Fixture fixture = { 0 };
+		Work work = { 0 };
+		g_autofree gchar *agents = g_strconcat(yaml[i],
+			"agents:\n"
+			"  - id: chief\n    chief_of_staff: true\n"
+			"  - id: worker\n", NULL);
+		g_autofree gchar *marker = NULL;
+		g_autofree gchar *commit = NULL;
+		const gchar *chat;
+
+		fixture_setup_with(&fixture, agents);
+		marker = g_build_filename(fixture.dir, "host-hook-ran", NULL);
+		use_host_git_config(&fixture, marker);
+		connect_agent(&fixture, "chief");
+		connect_agent(&fixture, "worker");
+		chat = chief_on_turn(&fixture);
+		delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+		write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+		GIT(work.checkout, "commit", "-q", "-am",
+		    "fix(foo): bound the read");
+		commit = run_in(work.checkout, (const gchar *const[]){
+			"git", "log", "-1",
+			"--format=%an <%ae>|%(trailers:only,unfold)", NULL });
+		g_assert_true(g_str_has_prefix(commit,
+		              "worker <worker@clawtilla.invalid>|"));
+		g_assert_nonnull(strstr(commit, "Clawtilla-Task: "));
+		g_assert_nonnull(strstr(commit, clawt_task_get_id(work.task)));
+		g_assert_nonnull(strstr(commit, work.turn));
+
+		restore_git_config(before);
+		work_clear(&work);
+		fixture_teardown(&fixture);
+	}
+}
+
+/*
  * Finding 1 (b): git run on any repository -- one the operator asks
  * about, and the agent's own checkout, whose configuration it writes --
  * starts none of the programs that configuration names, from the
@@ -1658,6 +1821,10 @@ main(int argc, char *argv[])
 	                test_from_the_line_to_the_request);
 	g_test_add_func("/provenance/daemon/operator-identity-without-trailers",
 	                test_operator_identity_without_trailers);
+	g_test_add_func("/provenance/daemon/provenance-off-leaves-git-to-the-host",
+	                test_provenance_off_leaves_git_to_the_host);
+	g_test_add_func("/provenance/daemon/provenance-on-by-default-and-when-true",
+	                test_provenance_on_by_default_and_when_true);
 	g_test_add_func("/provenance/daemon/why-is-capped-per-agent",
 	                test_why_is_capped_per_agent);
 	g_test_add_func("/provenance/daemon/agent-may-ask-only-about-its-own",

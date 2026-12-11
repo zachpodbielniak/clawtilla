@@ -1390,6 +1390,8 @@ test_checkout_identity_and_trailers(void)
     static const gchar *const bad[] = {
         "checkout:\n  identity: operater\n", "checkout.identity",
         "checkout:\n  trailers: flase\n", "checkout.trailers",
+        "checkout:\n  provenance: flase\n", "checkout.provenance",
+        "checkout:\n  provenance: 7\n", "checkout.provenance",
         NULL
     };
     g_autoptr(GError) error = NULL;
@@ -1403,6 +1405,7 @@ test_checkout_identity_and_trailers(void)
     g_assert_cmpint(clawt_config_get_enum(defaults, "checkout.identity"), ==,
                     CLAWT_CHECKOUT_IDENTITY_AGENT);
     g_assert_true(clawt_config_get_boolean(defaults, "checkout.trailers"));
+    g_assert_true(clawt_config_get_boolean(defaults, "checkout.provenance"));
 
     set = clawt_config_load_from_string(
         "checkout:\n  identity: operator\n  trailers: false\n", &error);
@@ -1410,6 +1413,18 @@ test_checkout_identity_and_trailers(void)
     g_assert_cmpint(clawt_config_get_enum(set, "checkout.identity"), ==,
                     CLAWT_CHECKOUT_IDENTITY_OPERATOR);
     g_assert_false(clawt_config_get_boolean(set, "checkout.trailers"));
+
+    for (i = 0; i < 2; i++) {
+        g_autoptr(GError) local = NULL;
+        g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+            i == 0 ? "checkout:\n  provenance: false\n"
+                   : "checkout:\n  provenance: true\n", &local);
+
+        g_assert_no_error(local);
+        g_assert_cmpint(clawt_config_get_boolean(config,
+                                                 "checkout.provenance"),
+                        ==, i == 1);
+    }
 
     for (i = 0; bad[i] != NULL; i += 2) {
         g_autoptr(GError) local = NULL;

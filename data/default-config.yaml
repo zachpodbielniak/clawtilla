@@ -2221,6 +2221,19 @@ rehearsal:
 # docs/tasks.org, "Provenance in a checkout".
 checkout:
 
+  # Whether clawtilla sets a hooks path and an identity in a checkout.
+  #
+  # false writes no core.hooksPath, user.name or user.email for the
+  # checkout, so git uses the host's own configuration and hooks, and
+  # checkout.identity, trailers, author_name and author_email do nothing.
+  # Use it where a global hook refuses an agent's identity or trailers.
+  # `why` then finds a commit's task and agent through the clawtilla/
+  # branch that holds it; the turn is not recorded, and once the branch is
+  # deleted the commit reads as no agent's. A value other than true or
+  # false stops the config loading. Applies to checkouts made after the
+  # change.
+  provenance: true
+
   # Who a checkout commits as: agent or operator.
   #
   # agent sets the checkout's user.name to checkout.author_name and its
