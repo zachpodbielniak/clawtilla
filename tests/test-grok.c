@@ -25,6 +25,8 @@
 #include <glib/gstdio.h>
 #include <libsoup/soup.h>
 #include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <arpa/inet.h>
@@ -1873,7 +1875,7 @@ enter_tailnet(GError **error)
         close(fd);
     }
 
-    g_snprintf(map, sizeof map, "0 %u 1\n", (guint)uid);
+    snprintf(map, sizeof map, "0 %u 1\n", (guint)uid);
     fd = (int)open("/proc/self/uid_map", O_WRONLY);
 
     if (fd < 0) {
@@ -1891,7 +1893,7 @@ enter_tailnet(GError **error)
         return FALSE;
     }
 
-    g_snprintf(map, sizeof map, "0 %u 1\n", (guint)gid);
+    snprintf(map, sizeof map, "0 %u 1\n", (guint)gid);
     fd = (int)open("/proc/self/gid_map", O_WRONLY);
 
     if (fd < 0) {
@@ -1963,11 +1965,22 @@ enter_tailnet(GError **error)
     return TRUE;
 }
 
-/* Prints the namespace error before the assert, which would otherwise hide it. */
+/*
+ * Prints the namespace error before the assert, which would otherwise hide it.
+ * The live child already entered in main(), before g_test_init() created
+ * threads.  unshare(CLONE_NEWUSER) returns EINVAL in a multithreaded
+ * process, so a second enter only checks that the address is still there.
+ */
 static void
 require_tailnet(void)
 {
+    g_autofree gchar *found = NULL;
     g_autoptr(GError) error = NULL;
+
+    found = clawt_tailscale_find_address();
+
+    if (g_strcmp0(found, "100.64.0.2") == 0)
+        return;
 
     if (enter_tailnet(&error))
         return;
@@ -2671,6 +2684,24 @@ test_message_agent_lands_the_report_in_the_bot_room(void)
 int
 main(int argc, char **argv)
 {
+    /*
+     * unshare(CLONE_NEWUSER) returns EINVAL once this process has more
+     * than one thread.  g_test_init() starts threads, so the live child
+     * enters its tailnet first.  require_tailnet() then sees the address.
+     * snprintf, not g_snprintf, on that path: a GLib call here can start
+     * the thread that makes the second unshare fail.
+     */
+    if (getenv("CLAWT_GROK_LIVE_CHILD") != NULL) {
+        GError *error = NULL;
+
+        if (!enter_tailnet(&error)) {
+            g_printerr("enter_tailnet: %s\n",
+                       error != NULL ? error->message : "it failed");
+            g_clear_error(&error);
+            return 1;
+        }
+    }
+
     clawt_test_init(&argc, &argv);
 
     g_test_add_func("/grok/bot/name-case-prefix",
