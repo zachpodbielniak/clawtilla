@@ -70,6 +70,7 @@ struct _ClawtMailboxRouter {
 	gpointer scheduled_data;
 	ClawtMailboxRouterTaskScopeFunc task_scope_func;
 	gpointer task_scope_data;
+	gboolean task_scope_defer;
 	ClawtMailboxRouterSessionDirFunc session_dir_func;  /* VENTURE #213 */
 	gpointer session_dir_data;
 	GHashTable *held;           /* agent -> HeldItem, waiting on its dir */
@@ -3520,16 +3521,45 @@ turn_task(ClawtMailboxRouter *self, const gchar *agent_id,
 	return task_id;
 }
 
-static gchar *
-turn_task_cgroup(ClawtMailboxRouter *self, const gchar *agent_id,
-                 ClawtLink *link, const gchar *task_id)
+typedef enum {
+	SCOPE_NONE,
+	SCOPE_READY,
+	SCOPE_LATER
+} ScopeAnswer;
+
+/*
+ * The scope for this delivery, or a request to hold it.
+ *
+ * SCOPE_LATER means the func called clawt_mailbox_router_defer_scope():
+ * the directory is not ready.  The caller puts the leased item back and
+ * the func's callback drains again.  A string returned with that request
+ * is dropped; the next drain asks again.
+ */
+static ScopeAnswer
+turn_task_scope(ClawtMailboxRouter *self, const gchar *agent_id,
+                ClawtLink *link, const gchar *task_id, gchar **cgroup)
 {
+	gchar *dir;
+
+	*cgroup = NULL;
+	self->task_scope_defer = FALSE;
+
 	if (task_id == NULL || self->task_scope_func == NULL ||
 	    !clawt_link_get_can_task_scope(link))
-		return NULL;
+		return SCOPE_NONE;
 
-	return self->task_scope_func(self, agent_id, task_id,
-	                             self->task_scope_data);
+	dir = self->task_scope_func(self, agent_id, task_id,
+	                            self->task_scope_data);
+	if (self->task_scope_defer) {
+		g_free(dir);
+		self->task_scope_defer = FALSE;
+		return SCOPE_LATER;
+	}
+	if (dir == NULL)
+		return SCOPE_NONE;
+
+	*cgroup = dir;
+	return SCOPE_READY;
 }
 
 /*
@@ -3680,7 +3710,21 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	 * chose is sent on its own, for that turn only.
 	 */
 	steer = steer_wanted(self, agent, link, item);
-	task_cgroup = turn_task_cgroup(self, agent_id, link, task_id);
+	if (turn_task_scope(self, agent_id, link, task_id, &task_cgroup) ==
+	    SCOPE_LATER) {
+		/*
+		 * The drain asks for the scope before it delivers, and stops
+		 * when the directory is not ready.  A call that still gets
+		 * here puts the lease back.  A copy held for the room's
+		 * directory is dropped with it: the mailbox hands the item
+		 * over again, and delivering the copy too would be twice.
+		 * Nothing has been acknowledged.
+		 */
+		g_hash_table_remove(self->held, agent_id);
+		clawt_mailbox_unlease(mailbox, clawt_mailbox_item_get_id(item),
+		                      NULL);
+		return FALSE;
+	}
 	session_dir = turn_session_dir(self, agent_id,
 	                               clawt_mailbox_item_get_room(item));
 
@@ -3952,7 +3996,22 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 
 	/* A merge is results and notices: never the operator's own words. */
 	own_task = turn_task(self, agent_id, task_id);
-	task_cgroup = turn_task_cgroup(self, agent_id, link, own_task);
+	if (turn_task_scope(self, agent_id, link, own_task, &task_cgroup) ==
+	    SCOPE_LATER) {
+		guint part_i;
+
+		/*
+		 * Same as one delivery: the lease goes back, and a held copy
+		 * does not stay behind to be delivered as well.
+		 */
+		g_hash_table_remove(self->held, agent_id);
+		for (part_i = 0; part_i < parts->len; part_i++)
+			clawt_mailbox_unlease(mailbox,
+				clawt_mailbox_item_get_id(
+					g_ptr_array_index(parts, part_i)),
+				NULL);
+		return FALSE;
+	}
 	session_dir = turn_session_dir(self, agent_id, room_id);
 	if (!clawt_link_deliver_turn(link, room_id, from, NULL, text, task_id,
 	                             session_peer_for(room, agent_id), NULL,
@@ -4255,13 +4314,33 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 		}
 
 		/*
-		 * After the budget: an item that is not handed over at all
-		 * needs no directory.
-		 *
-		 * Its room's directory is still being made: held, and nothing
-		 * after it goes either, so the order the agent sees is kept.
-		 * The drain the directory's arrival asks for picks it up.
+		 * After the budget (VENTURE #311): an item that is not handed
+		 * over at all needs neither directory.  The task scope and the
+		 * room directory are asked in this same pass.  The turn is
+		 * delivered only when neither is still being made.  A scope
+		 * that is not ready puts the lease back, unless the directory
+		 * is also pending: then the lease stays in the held table, and
+		 * dropping it as well would let the mailbox deliver a second
+		 * copy.  Nothing after this item goes out either way.
 		 */
+		{
+			g_autofree gchar *scope_dir = NULL;
+			const gchar *scope_task = turn_task(self, agent_id,
+				clawt_mailbox_item_get_task_id(item));
+
+			if (turn_task_scope(self, agent_id, link, scope_task,
+			                    &scope_dir) == SCOPE_LATER) {
+				if (!hold_for_session_dir(self, agent_id, link,
+				                          &item)) {
+					g_hash_table_remove(self->held, agent_id);
+					clawt_mailbox_unlease(mailbox,
+						clawt_mailbox_item_get_id(item),
+						NULL);
+				}
+				break;
+			}
+		}
+
 		if (hold_for_session_dir(self, agent_id, link, &item))
 			break;
 
@@ -4480,6 +4559,14 @@ clawt_mailbox_router_set_session_dir_func(
 
 	self->session_dir_func = func;
 	self->session_dir_data = user_data;
+}
+
+void
+clawt_mailbox_router_defer_scope(ClawtMailboxRouter *self)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->task_scope_defer = TRUE;
 }
 
 void

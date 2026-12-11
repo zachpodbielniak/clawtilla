@@ -95,18 +95,22 @@ gboolean clawt_task_scopes_get_probing(ClawtTaskScopes *self);
  * @task_id: the task
  * @error: return location for a #GError, or %NULL
  *
- * The cgroup @task_id's processes are to start in, made on the first
- * call for it.  It never waits: a directory of the task's that is still
- * there is ended in the background, and the task gets a new one, so a
- * task that outlives a restart starts without its old processes.
+ * The cgroup @task_id's processes are to start in, when one has already
+ * been made.  This does not make one and does not touch the filesystem:
+ * clawt_task_scopes_enter_async() does, on the worker.  A directory of
+ * the task's that is still there is ended in the background when the
+ * new one is made, and the task gets a new generation, so a task that
+ * outlives a restart starts without its old processes.
  *
  * Fails with %G_IO_ERROR_INVALID_ARGUMENT when @task_id is not an id
  * this tree makes (letters, digits, `-` and `_`).  Fails with
- * %G_IO_ERROR_NOT_SUPPORTED when this process has no cgroup v2 path, or
- * its cgroup cannot have a child made in it or that child has no
- * cgroup.kill; those hold for every task, so the scopes then report
- * themselves unavailable and fail at once.  Fails with
+ * %G_IO_ERROR_CANCELLED when clawt_task_scopes_stop() has started.
+ * Fails with %G_IO_ERROR_NOT_SUPPORTED when this process has no cgroup
+ * v2 path, or its cgroup cannot have a child made in it or that child
+ * has no cgroup.kill; those hold for every task, so the scopes then
+ * report themselves unavailable and fail at once.  Fails with
  * %G_IO_ERROR_PENDING while clawt_task_scopes_probe() has not answered.
+ * Fails with %G_IO_ERROR_NOT_FOUND when @task_id has no scope yet.
  *
  * Returns: (transfer none) (nullable): the cgroup directory, or %NULL
  *   with @error set
@@ -116,6 +120,53 @@ gboolean clawt_task_scopes_get_probing(ClawtTaskScopes *self);
 const gchar *clawt_task_scopes_enter(ClawtTaskScopes  *self,
                                      const gchar      *task_id,
                                      GError          **error);
+
+/**
+ * ClawtTaskScopesEnterFunc:
+ * @self: a #ClawtTaskScopes
+ * @task_id: the task
+ * @dir: (nullable): the scope directory, valid only for this call
+ * @error: (nullable): why there is no directory
+ * @user_data: what was passed to clawt_task_scopes_enter_async()
+ *
+ * Called on the context given to clawt_task_scopes_new() when the
+ * scope exists or has failed.  May run with %G_IO_ERROR_CANCELLED
+ * from clawt_task_scopes_stop(), or from the last completion if the
+ * object is dropped with a job still queued.  Do not call
+ * clawt_task_scopes_enter_async() again from a callback that is
+ * running because the object is being dropped.
+ *
+ * Since: 0.86.1
+ */
+typedef void (*ClawtTaskScopesEnterFunc)(ClawtTaskScopes *self,
+                                         const gchar     *task_id,
+                                         const gchar     *dir,
+                                         const GError    *error,
+                                         gpointer         user_data);
+
+/**
+ * clawt_task_scopes_enter_async:
+ * @self: a #ClawtTaskScopes
+ * @task_id: the task
+ * @func: (nullable) (scope notified) (closure user_data): called when
+ *   the directory exists or has failed
+ * @user_data: passed to @func
+ * @notify: (nullable): frees @user_data after @func
+ *
+ * Makes @task_id's scope on the serial worker and calls @func on the
+ * main context.  A scope already made, a bad id, or a host already
+ * known to have no scopes, is handed back the same way on the next
+ * iteration, so the caller can finish the delivery it has leased.
+ * While clawt_task_scopes_probe() has not answered, the make waits
+ * for that answer and then runs.
+ *
+ * Since: 0.86.1
+ */
+void clawt_task_scopes_enter_async(ClawtTaskScopes          *self,
+                                   const gchar              *task_id,
+                                   ClawtTaskScopesEnterFunc  func,
+                                   gpointer                  user_data,
+                                   GDestroyNotify            notify);
 
 /**
  * clawt_task_scopes_get_available:
@@ -172,5 +223,54 @@ void clawt_task_scopes_end(ClawtTaskScopes *self, const gchar *task_id);
 void clawt_task_scopes_end_leftovers(ClawtTaskScopes         *self,
                                      ClawtTaskScopesOwnsFunc  owns,
                                      gpointer                 user_data);
+
+/**
+ * clawt_task_scopes_stop:
+ * @self: a #ClawtTaskScopes
+ *
+ * Ends every scope still live or still ending, on the worker, and
+ * waits until that has finished or the bound has passed.  The bound is
+ * about a second per directory, slept on the worker, plus a little
+ * over.  This thread only iterates the context given to
+ * clawt_task_scopes_new() to take the result.  A second call waits for
+ * the same stop.  Dropping the object without calling this does not
+ * remove directories and does not sleep; callbacks still waiting are
+ * cancelled.
+ *
+ * Since: 0.86.1
+ */
+void clawt_task_scopes_stop(ClawtTaskScopes *self);
+
+/**
+ * clawt_task_scopes_set_delay_for_testing: (skip)
+ * @self: a #ClawtTaskScopes
+ * @delay_ms: how long each job already queued from now waits on the worker
+ *
+ * Copied into a job when it is queued.  A job already on the worker
+ * keeps the delay it was given.
+ */
+void clawt_task_scopes_set_delay_for_testing(ClawtTaskScopes *self,
+                                             guint            delay_ms);
+
+/**
+ * clawt_task_scopes_set_plain_for_testing: (skip)
+ * @self: a #ClawtTaskScopes
+ * @base: a directory that is not a cgroup
+ *
+ * Later jobs mkdir under @base and treat a directory as empty, with no
+ * cgroup.kill and no cgroup.events.  Clears a probe that already
+ * refused the host.  Call it after the probe has answered.
+ */
+void clawt_task_scopes_set_plain_for_testing(ClawtTaskScopes *self,
+                                             const gchar     *base);
+
+/**
+ * clawt_task_scopes_get_pending_for_testing: (skip)
+ * @self: a #ClawtTaskScopes
+ *
+ * Returns: jobs on the worker, plus enters not yet queued because the
+ *   probe has not answered
+ */
+guint clawt_task_scopes_get_pending_for_testing(ClawtTaskScopes *self);
 
 G_END_DECLS

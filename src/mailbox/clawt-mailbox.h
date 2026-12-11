@@ -169,6 +169,24 @@ gboolean clawt_mailbox_nack(ClawtMailbox  *self,
                             GError       **error);
 
 /**
+ * clawt_mailbox_unlease:
+ * @self: a #ClawtMailbox
+ * @id: the item's id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Puts a leased item back to pending without counting the lease as an
+ * attempt and without a retry delay.  A delivery that is waiting for
+ * its task scope uses this, then leases the same item again.
+ *
+ * Returns: %TRUE if the item was leased and is pending again
+ *
+ * Since: 0.86.1
+ */
+gboolean clawt_mailbox_unlease(ClawtMailbox  *self,
+                               const gchar   *id,
+                               GError       **error);
+
+/**
  * clawt_mailbox_drop:
  * @self: a #ClawtMailbox
  * @id: the item's id

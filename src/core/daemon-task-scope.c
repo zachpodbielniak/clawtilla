@@ -12,6 +12,22 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 
+typedef struct {
+    ClawtDaemon *daemon;
+    gchar       *agent_id;
+    gboolean     was_available;
+    gboolean     from_probe;
+} ScopeWait;
+
+static void
+scope_wait_free(gpointer data)
+{
+    ScopeWait *wait = data;
+
+    g_free(wait->agent_id);
+    g_free(wait);
+}
+
 static gboolean
 scope_is_done(ClawtDaemon *self, const gchar *task_id)
 {
@@ -30,6 +46,40 @@ scope_is_done(ClawtDaemon *self, const gchar *task_id)
     return agent == NULL || !clawt_agent_has_turn_for_task(agent, task_id);
 }
 
+/*
+ * The directory is ready, or it will not be.  Runs on the daemon
+ * context, after the router has put the leased delivery back, and
+ * drains that agent again.  A failure still delivers, with no
+ * task_cgroup, and warns only when the host had looked usable.
+ */
+static void
+on_scope_ready(ClawtTaskScopes *scopes,
+               const gchar     *task_id,
+               const gchar     *dir,
+               const GError    *error,
+               gpointer         user_data)
+{
+    ScopeWait *wait = user_data;
+    ClawtDaemon *self = wait->daemon;
+
+    (void)scopes;
+    (void)dir;
+
+    if (error != NULL &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
+        (wait->was_available ||
+         (wait->from_probe &&
+          !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))))
+        g_warning("task %s runs outside a cgroup of its own, so its "
+                  "processes outlive it: %s",
+                  task_id != NULL ? task_id : "?", error->message);
+
+    if (!self->running || self->router == NULL || self->task_scopes == NULL)
+        return;
+
+    clawt_mailbox_router_drain(self->router, wait->agent_id);
+}
+
 static gchar *
 on_task_scope_wanted(ClawtMailboxRouter *router,
                      const gchar        *agent_id,
@@ -39,11 +89,11 @@ on_task_scope_wanted(ClawtMailboxRouter *router,
     ClawtDaemon *self = user_data;
     ClawtAgent *agent;
     ClawtAgentRuntime *runtime;
+    ScopeWait *wait;
     gboolean was_available;
+    gboolean from_probe;
     const gchar *dir;
     g_autoptr(GError) error = NULL;
-
-    (void)router;
 
     agent = clawt_agent_manager_get(self->agents, agent_id);
     if (agent == NULL)
@@ -56,13 +106,29 @@ on_task_scope_wanted(ClawtMailboxRouter *router,
 
     was_available = clawt_task_scopes_get_available(self->task_scopes);
     dir = clawt_task_scopes_enter(self->task_scopes, task_id, &error);
-    if (dir == NULL) {
-        if (was_available)
-            g_warning("task %s runs outside a cgroup of its own, so its "
-                      "processes outlive it: %s", task_id, error->message);
+    if (dir != NULL)
+        return g_strdup(dir);
+
+    from_probe = error != NULL &&
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PENDING);
+    if (from_probe ||
+        (error != NULL &&
+         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))) {
+        wait = g_new0(ScopeWait, 1);
+        wait->daemon = self;
+        wait->agent_id = g_strdup(agent_id);
+        wait->was_available = was_available;
+        wait->from_probe = from_probe;
+        clawt_task_scopes_enter_async(self->task_scopes, task_id,
+                                      on_scope_ready, wait, scope_wait_free);
+        clawt_mailbox_router_defer_scope(router);
         return NULL;
     }
-    return g_strdup(dir);
+
+    if (was_available && error != NULL)
+        g_warning("task %s runs outside a cgroup of its own, so its "
+                  "processes outlive it: %s", task_id, error->message);
+    return NULL;
 }
 
 static gboolean
@@ -108,5 +174,7 @@ clawt_daemon_task_scope_teardown(ClawtDaemon *self)
 {
     if (self->router != NULL)
         clawt_mailbox_router_set_task_scope_func(self->router, NULL, NULL);
+    if (self->task_scopes != NULL)
+        clawt_task_scopes_stop(self->task_scopes);
     g_clear_object(&self->task_scopes);
 }

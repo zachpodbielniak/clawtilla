@@ -201,7 +201,7 @@ fixture_setup(Fixture *fixture, gconstpointer data)
 	g_assert_cmpint(clawt_agent_get_state(agent), ==,
 		CLAWT_AGENT_STATE_RUNNING);
 
-	/* A task given before the probe answers gets no scope. */
+	/* The probe has answered, so later tests see a settled scope. */
 	wait_for_probe(fixture->daemon->task_scopes, fixture->context);
 }
 
@@ -1053,27 +1053,72 @@ left_ends_within(Leftover *left, guint ms)
 	return FALSE;
 }
 
+typedef struct {
+	gchar *dir;
+	GError *error;
+	gboolean done;
+} ScopeResult;
+
+static void
+on_scope_result(ClawtTaskScopes *scopes, const gchar *task_id,
+		const gchar *dir, const GError *error, gpointer user_data)
+{
+	ScopeResult *result = user_data;
+
+	(void)scopes;
+	(void)task_id;
+	g_free(result->dir);
+	result->dir = g_strdup(dir);
+	g_clear_error(&result->error);
+	if (error != NULL)
+		result->error = g_error_copy(error);
+	result->done = TRUE;
+}
+
+static void
+wait_scope_result(ClawtTaskScopes *scopes, GMainContext *context,
+		ScopeResult *got)
+{
+	gint64 until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+	while (!got->done && g_get_monotonic_time() < until) {
+		g_main_context_iteration(context, FALSE);
+		g_usleep(1000);
+	}
+	while (clawt_task_scopes_get_pending_for_testing(scopes) > 0 &&
+	       g_get_monotonic_time() < until) {
+		g_main_context_iteration(context, FALSE);
+		g_usleep(1000);
+	}
+}
+
 static void
 test_a_left_scope_is_ended_beside_a_new_one(void)
 {
 	g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
-	g_autoptr(GError) error = NULL;
 	g_autofree gchar *task_id = g_strdup_printf("task-left-%d",
 		(gint)getpid());
 	g_autofree gchar *next = NULL;
 	g_autofree gchar *again = NULL;
+	ScopeResult got = { 0 };
 	Leftover left;
 
 	if (!leave_scope(task_id, &left))
 		return;
 
-	again = g_strdup(clawt_task_scopes_enter(scopes, task_id, &error));
-	if (again == NULL) {
-		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
-		g_test_skip(error->message);
+	clawt_task_scopes_enter_async(scopes, task_id, on_scope_result,
+		&got, NULL);
+	wait_scope_result(scopes, NULL, &got);
+	g_assert_true(got.done);
+	if (got.error != NULL) {
+		g_assert_error(got.error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+		g_test_skip(got.error->message);
+		g_clear_error(&got.error);
+		g_free(got.dir);
 		leftover_clear(&left);
 		return;
 	}
+	again = g_steal_pointer(&got.dir);
 	next = g_strconcat(left.dir, ".2", NULL);
 	g_assert_cmpstr(again, ==, next);
 	g_assert_true(g_file_test(again, G_FILE_TEST_IS_DIR));
@@ -1086,12 +1131,214 @@ test_a_left_scope_is_ended_beside_a_new_one(void)
 	left.dir = g_strdup(again);
 	g_assert_true(left_ends_within(&left, GONE_WITHIN_MS));
 	leftover_clear(&left);
+	wait_scope_result(scopes, NULL, &got);
 }
 
 static gboolean
 owns_only_mine(const gchar *task_id, gpointer user_data)
 {
 	return g_strcmp0(task_id, user_data) == 0;
+}
+
+/* A 20 ms timeout on the scopes' context.  It must keep firing. */
+static guint stall_beats;
+
+static gboolean
+stall_beat(gpointer data)
+{
+	(void)data;
+
+	stall_beats++;
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+test_the_loop_keeps_firing(void)
+{
+	g_autoptr(ClawtTaskScopes) scopes = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	g_autoptr(GPtrArray) ids = NULL;
+	GMainContext *context;
+	GSource *tick;
+	ScopeResult got = { 0 };
+	guint before;
+	gint64 started;
+	gint64 elapsed;
+
+	alarm(15);
+	base = g_dir_make_tmp("clawt-scope-loop-XXXXXX", &error);
+	g_assert_no_error(error);
+	context = g_main_context_new();
+	scopes = clawt_task_scopes_new(context);
+	tick = g_timeout_source_new(20);
+	g_source_set_callback(tick, stall_beat, NULL, NULL);
+	g_source_attach(tick, context);
+	stall_beats = 0;
+
+	/*
+	 * The probe is slowed on the worker.  The enter is not answered,
+	 * and this timeout keeps firing, until that probe comes back.
+	 */
+	clawt_task_scopes_set_delay_for_testing(scopes, 300);
+	clawt_task_scopes_probe(scopes, "/dev/null");
+	clawt_task_scopes_enter_async(scopes, "probe-wait", on_scope_result,
+		&got, NULL);
+	while (stall_beats < 5 && !got.done)
+		g_main_context_iteration(context, TRUE);
+	g_assert_cmpuint(stall_beats, >=, 5);
+	g_assert_false(got.done);
+	while (!got.done)
+		g_main_context_iteration(context, TRUE);
+	g_assert_error(got.error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+
+	g_clear_error(&got.error);
+	g_free(got.dir);
+	got.dir = NULL;
+	got.done = FALSE;
+	clawt_task_scopes_set_plain_for_testing(scopes, base);
+	clawt_task_scopes_set_delay_for_testing(scopes, 300);
+	before = stall_beats;
+	clawt_task_scopes_enter_async(scopes, "live-task", on_scope_result,
+		&got, NULL);
+	while (stall_beats < before + 5 && !got.done)
+		g_main_context_iteration(context, TRUE);
+	g_assert_cmpuint(stall_beats, >=, before + 5);
+	g_assert_false(got.done);
+	while (!got.done)
+		g_main_context_iteration(context, TRUE);
+	g_assert_no_error(got.error);
+	g_assert_nonnull(got.dir);
+
+	before = stall_beats;
+	clawt_task_scopes_end(scopes, "live-task");
+	while (stall_beats < before + 5 &&
+	       clawt_task_scopes_get_pending_for_testing(scopes) > 0)
+		g_main_context_iteration(context, TRUE);
+	g_assert_cmpuint(stall_beats, >=, before + 5);
+	g_assert_cmpuint(clawt_task_scopes_get_pending_for_testing(scopes), >, 0);
+	while (clawt_task_scopes_get_pending_for_testing(scopes) > 0)
+		g_main_context_iteration(context, TRUE);
+	g_assert_false(g_file_test(got.dir, G_FILE_TEST_EXISTS));
+	ids = clawt_task_scopes_dup_ids(scopes);
+	g_assert_cmpuint(ids->len, ==, 0);
+
+	/*
+	 * Dropping a live scope does not sleep.  The timeout is still
+	 * attached to this context and fires again afterwards.
+	 */
+	clawt_task_scopes_set_delay_for_testing(scopes, 0);
+	g_free(got.dir);
+	got.dir = NULL;
+	g_clear_error(&got.error);
+	got.done = FALSE;
+	clawt_task_scopes_enter_async(scopes, "drop-task", on_scope_result,
+		&got, NULL);
+	while (!got.done ||
+	       clawt_task_scopes_get_pending_for_testing(scopes) > 0)
+		g_main_context_iteration(context, TRUE);
+	g_assert_no_error(got.error);
+	started = g_get_monotonic_time();
+	g_clear_object(&scopes);
+	elapsed = g_get_monotonic_time() - started;
+	g_assert_true(elapsed < 200000);
+	before = stall_beats;
+	while (stall_beats == before)
+		g_main_context_iteration(context, TRUE);
+	g_assert_cmpuint(stall_beats, >, before);
+
+	g_free(got.dir);
+	g_clear_error(&got.error);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_unref(context);
+	alarm(0);
+	clawt_test_remove_tree(base);
+}
+
+static void
+test_enter_then_end_leaves_nothing(void)
+{
+	g_autoptr(ClawtTaskScopes) scopes = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autoptr(GPtrArray) ids = NULL;
+	ScopeResult got = { 0 };
+	gint64 until;
+
+	alarm(8);
+	base = g_dir_make_tmp("clawt-scope-order-XXXXXX", &error);
+	g_assert_no_error(error);
+	scopes = clawt_task_scopes_new(NULL);
+	clawt_task_scopes_set_plain_for_testing(scopes, base);
+	clawt_task_scopes_set_delay_for_testing(scopes, 200);
+	clawt_task_scopes_enter_async(scopes, "order-task", on_scope_result,
+		&got, NULL);
+	clawt_task_scopes_end(scopes, "order-task");
+	until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (clawt_task_scopes_get_pending_for_testing(scopes) > 0 &&
+	       g_get_monotonic_time() < until) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+	g_assert_cmpuint(clawt_task_scopes_get_pending_for_testing(scopes), ==,
+		0);
+	g_assert_true(got.done);
+	g_assert_error(got.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+	dir = g_build_filename(base, "clawtilla-task-order-task", NULL);
+	g_assert_false(g_file_test(dir, G_FILE_TEST_EXISTS));
+	ids = clawt_task_scopes_dup_ids(scopes);
+	g_assert_cmpuint(ids->len, ==, 0);
+	clawt_task_scopes_set_delay_for_testing(scopes, 0);
+	g_clear_error(&got.error);
+	g_free(got.dir);
+	alarm(0);
+	clawt_test_remove_tree(base);
+}
+
+static void
+test_delivery_waits_for_the_scope(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *scope = NULL;
+	g_autoptr(GError) error = NULL;
+	LcInboundMessage *msg;
+	const gchar *got;
+
+	(void)data;
+
+	base = g_dir_make_tmp("clawt-scope-deliver-XXXXXX", &error);
+	g_assert_no_error(error);
+	clawt_task_scopes_set_plain_for_testing(fixture->daemon->task_scopes,
+		base);
+	clawt_task_scopes_set_delay_for_testing(fixture->daemon->task_scopes,
+		1000);
+	task_id = give_task(fixture, "wait for the scope");
+	name = g_strconcat("clawtilla-task-", task_id, NULL);
+	scope = g_build_filename(base, name, NULL);
+	g_assert_false(g_file_test(scope, G_FILE_TEST_EXISTS));
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+	pump(fixture, 150);
+	g_assert_false(g_file_test(scope, G_FILE_TEST_EXISTS));
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+
+	msg = next_inbound(fixture);
+	got = lc_inbound_message_get_task_cgroup(msg);
+	g_assert_cmpstr(got, ==, scope);
+	g_assert_cmpstr(lc_inbound_message_get_task_id(msg), ==, task_id);
+	g_assert_true(g_file_test(scope, G_FILE_TEST_IS_DIR));
+	lc_inbound_message_free(msg);
+
+	clawt_task_scopes_set_delay_for_testing(fixture->daemon->task_scopes,
+		0);
+	clawt_task_scopes_end(fixture->daemon->task_scopes, task_id);
+	g_assert_true(removed_within(fixture, scope, GONE_WITHIN_MS));
+	clawt_test_remove_tree(base);
 }
 
 static void
@@ -1164,6 +1411,13 @@ main(int argc, char *argv[])
 		test_a_left_scope_is_ended_beside_a_new_one);
 	g_test_add_func("/task-scope/leftovers-of-own-tasks-end-at-start",
 		test_leftovers_of_own_tasks_end_at_start);
+	g_test_add("/task-scope/delivery-waits-for-the-scope", Fixture, NULL,
+		fixture_setup, test_delivery_waits_for_the_scope,
+		fixture_teardown);
+	g_test_add_func("/task-scope/enter-then-end-leaves-nothing",
+		test_enter_then_end_leaves_nothing);
+	g_test_add_func("/task-scope/the-loop-keeps-firing",
+		test_the_loop_keeps_firing);
 
 	return g_test_run();
 }

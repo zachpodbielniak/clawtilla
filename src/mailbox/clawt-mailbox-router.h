@@ -324,7 +324,10 @@ void clawt_mailbox_router_set_scheduled_task_func(
  * a turn there (clawt_link_get_can_task_scope()).
  *
  * Returns: (transfer full) (nullable): the cgroup directory, or %NULL to
- *   run the turn where the agent is
+ *   run the turn where the agent is.  A func that calls
+ *   clawt_mailbox_router_defer_scope() and returns %NULL holds this
+ *   delivery until the directory exists or has failed.  The router
+ *   puts the leased item back and does not acknowledge it.
  *
  * Since: 0.84.0
  */
@@ -354,6 +357,21 @@ void clawt_mailbox_router_set_task_scope_func(
 	ClawtMailboxRouter              *self,
 	ClawtMailboxRouterTaskScopeFunc  func,
 	gpointer                         user_data);
+
+/**
+ * clawt_mailbox_router_defer_scope:
+ * @self: a #ClawtMailboxRouter
+ *
+ * Holds the delivery whose scope func is running.  The func returns
+ * %NULL.  The router does not acknowledge the item.  When the room's
+ * directory is also still being made, the lease stays in the held
+ * table.  Otherwise the lease goes back to the mailbox, and a held
+ * copy of that agent is dropped so the mailbox's redelivery is the
+ * only one.  The drain stops.  The func's later callback drains again.
+ *
+ * Since: 0.86.1
+ */
+void clawt_mailbox_router_defer_scope(ClawtMailboxRouter *self);
 
 /**
  * CLAWT_MAILBOX_ROUTER_HOLD_SECONDS:

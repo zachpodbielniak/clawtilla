@@ -1115,6 +1115,46 @@ clawt_mailbox_nack(ClawtMailbox  *self,
 }
 
 gboolean
+clawt_mailbox_unlease(ClawtMailbox *self, const gchar *id, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+
+    if (!item_is_in_state(self, id, CLAWT_MAILBOX_LEASED)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s is not leased; it cannot be put back", id);
+        return FALSE;
+    }
+
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE items SET state = ?, "
+            " attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,"
+            " not_before = 0, last_error = NULL, lease_expires_at = 0"
+            " WHERE id = ? AND state = ?",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "putting a message back");
+        return FALSE;
+    }
+
+    sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_PENDING);
+    sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, CLAWT_MAILBOX_LEASED);
+
+    if (!step_write(self, stmt, "putting a message back", error))
+        return FALSE;
+
+    if (sqlite3_changes(self->db) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s is not leased; it cannot be put back", id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
 clawt_mailbox_drop(ClawtMailbox  *self,
                    const gchar   *id,
                    const gchar   *reason,
