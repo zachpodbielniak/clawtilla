@@ -10,7 +10,7 @@ src/mcp/clawt-mcp-tools.c. Config keys: [config-keys.md](config-keys.md).
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_list_agents` | the fleet: what each agent is for, whether running | -- | none | read |
+| `clawtilla_list_agents` | the fleet: what each agent is for, whether running. Each configured Grok bot is included with `external: true` and state `external`, and has no start or stop | -- | none | read |
 | `clawtilla_get_agent` | one agent's description, state and abilities | agent_id* | none | read |
 | `clawtilla_agent_options` | providers and models, fetched disk images, settable keys | -- | fleet-admin | read |
 | `clawtilla_create_agent` | add an agent and (by default) start it; not reversible here | agent_id*, description*, name, purpose, provider, model, computer (none/host/container/vm), container_image, vm_image, settings (key=value lines), start | fleet-admin | fleet_admin |
@@ -174,7 +174,7 @@ Connector tools themselves come from their own `clawtilla-*` servers in
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_grok_dispatch` | hand work to a Grok bot, get a job id | bot*, instructions*, context, timeout_minutes | grok | external |
+| `clawtilla_grok_dispatch` | old name, for one release, of messaging the bot with `clawtilla_message_agent` (`grok:<bot>` or the bot's name); still hands work over and returns a job id. The report comes back in the room between the two | bot*, instructions*, context, timeout_minutes | grok | external |
 | `clawtilla_grok_jobs` | your Grok jobs: open, answered, what they said | -- | grok | read |
 | `clawtilla_grok_report` | bot reports a job done, failed or needing input | job_id*, job_token*, status*, result* | never | external |
 | `clawtilla_grok_progress` | bot reports progress on a job | job_id*, job_token*, note* | never | external |

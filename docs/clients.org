@@ -3458,8 +3458,10 @@ Under Work, after Fleet, in all three graphical clients (=clients/gtk/gtk-grok.c
 
 - *Whether a job could be sent right now*, from ~grok.bots~' ~reachable~ and ~unreachable_reason~ -- the same check a send makes, so the page and a refusal say the same thing.
 - *The bots*, each with its description, the agents it is shared with, a "no key" badge when the integration names none, and whether it reports by MCP or HTTP only. *Routine prompt* shows the standing instructions to paste into Grok (~grok.routine_prompt~); *Mint MCP key* asks first, then shows the key and URL once (~grok.mcp_key~).
-- *A composer*: a bot, the agent the answer goes to (only agents some bot is shared with), the instructions and optional context, sent with ~grok.send~.
+- *A composer*: a bot, the agent the answer goes to (only agents some bot is shared with), the instructions and optional context, sent with ~grok.send~.  That job lands in the room between the named agent and =grok:<bot>=, the same room a message to the bot uses, not in the agent's chat with the operator.
 - *The jobs*, newest first: the state in =clawt_grok_job_state_label()= and =clawt_grok_job_state_tone()=, the bot and what was asked, the agent and how long ago, Grok's run id, and -- expandable -- what the bot reported, drawn as text.
+
+The same bots are sidebar members, from ~agent.list~, with ~external: true~, state =external= and an external badge.  That row has no start or stop.  This tab stays the detail view: job states, run ids, deadlines, the routine prompt and the minted key.
 
 The tab's badge is ~grok.jobs~' ~attention~: jobs that failed, were refused, went unanswered or came back with a question in the last three days.  Each job carries *Cancel* (open) or *Remove* (settled), asked first in =clawt_grok_job_remove_question()='s words and sent as ~grok.remove~: GTK a button on the row and its right-click (or long-press), libregnum a button and the row's context menu, the web client a button. Every client re-reads it when ~grok.job_updated~ or ~grok.bots_changed~ arrives, and the Work section's badge sums it with the decision count. The web panel also reloads itself every fifteen seconds while visible. ~clawtilla grok~ is the CLI for the same; see [[file:grok.org][grok.org]].
 

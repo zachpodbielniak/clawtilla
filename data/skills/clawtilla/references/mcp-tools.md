@@ -147,7 +147,7 @@ clawtilla agent restart ID
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_message_agent` *hop* | queue a message to an agent (works if stopped); `agent_id` may be `AGENT@ALIAS` in a linked fleet, with `tools.federation` | agent_id*, body*, reply (answer/none), priority (low..urgent), turn_room | peer | message |
+| `clawtilla_message_agent` *hop* | queue a message to an agent (works if stopped); `agent_id` may be `AGENT@ALIAS` in a linked fleet, with `tools.federation`. `grok:<name>`, or a configured Grok bot's name, creates a job instead and the report comes back from `grok:<name>` in that room; `clawtilla_grok_dispatch` is the old name for one release | agent_id*, body*, reply (answer/none), priority (low..urgent), turn_room | peer | message |
 | `clawtilla_ask_agent` *hop* | ask a question; answer arrives as a later message | agent_id*, message*, consult, turn_room | peer | message |
 | `clawtilla_message_user` | say something to the human operator | body*, attachments, turn_room | none | message |
 | `clawtilla_post_room` | post to a room; delivered only to @named members | room_id*, body*, reply, turn_room | peer | message |

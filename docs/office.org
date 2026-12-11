@@ -242,7 +242,7 @@ The order, first match:
 
 1. A *character sheet or mesh* the custodial team made (below).  The picture is still remembered (=has_picture=) but it is not what is drawn.
 2. A *profile picture*, when ~agent.list~ says =has_avatar=.  The web page uses =/a/<id>/avatar=.  The native office fetches the bytes with ~agent.avatar~ (the same call the GTK sidebar uses), keeps a bounded cache keyed by the agent and the picture's etag, and refreshes it on ~agent.changed~ and on any ~agent.avatar*~ event, so a new picture shows up without restarting the office.  Each list request carries a sequence number, and a reply older than the newest one already applied changes nothing, so a slow list that still says there is no picture cannot clear one a newer list has shown.  The fetch and the decode never run on the render loop.
-3. A *generated face*, the shape of the id.  A Grok bot and a visitor from another fleet are not in ~agent.list~, so this is what they wear, which is what the web office already did.
+3. A *generated face*, the shape of the id.  A Grok bot is in ~agent.list~ with ~has_avatar~ false, and a visitor from another fleet is not in ~agent.list~; both wear this face, which is what the web office already did.
 4. The *letter disc*, the colour blob, when the configured face is =initials= (or a shape name this build does not know).
 
 In 2D the picture is a round token on the coloured body -- standing, seated and walking -- the size the head already is, so Fit keeps it legible.  In 3D it is a billboard disc above the body, in place of the plain sphere.  A pixel-art world still samples a character sheet as points; the portrait is bilinear, because a face a few pixels across turns to noise when it is not.  The name, the hover and the click are unchanged.

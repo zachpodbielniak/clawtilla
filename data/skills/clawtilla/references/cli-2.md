@@ -99,7 +99,7 @@ See [integrations.md](integrations.md), [connectors.md](connectors.md).
 | `clawtilla trigger test <id> [--run]` / `replay <id> [receipt] [--run]` | show the prompt or run it; replay a stored delivery |
 | `clawtilla trigger capture <id>` / `check <id> [path=value...]` / `deliveries [id]` | first delivery as it arrived; try a filter; what came of each |
 | `clawtilla grok bots` / `jobs [--bot B] [--agent A] [--open]` | Grok bots and their jobs |
-| `clawtilla grok send <bot> <instructions...> --agent A [--context TEXT] [--timeout MINUTES]` / `test <bot> --agent A` | hand a job over; ping |
+| `clawtilla grok send <bot> <instructions...> --agent A [--context TEXT] [--timeout MINUTES]` / `test <bot> --agent A` | hand a job over; the answer lands in the room between that agent and `grok:<bot>`, the same room a message to the bot uses. Ping |
 | `clawtilla grok routine-prompt <bot>` / `mcp-key <bot>` / `remove <job>` | paste-once instructions; mint MCP key (printed once); cancel or forget |
 
 See [routines-and-triggers.md](routines-and-triggers.md), [grok-and-venture.md](grok-and-venture.md).

@@ -10,10 +10,10 @@ There is no API for driving a Grok bot. There is a Grok *routine* with a *webhoo
 
 ### How a job travels
 
-1. An agent calls `clawtilla_grok_dispatch` (`bot`, `instructions`, optional `context`, `timeout_minutes`), or a person runs `clawtilla grok send`. A job id `gj-...` and a token are minted from `/dev/urandom`; only the token's SHA-256 is stored, in `<state_dir>/grok-jobs.db`, before sending.
+1. An agent calls `clawtilla_message_agent` with `grok:<bot>` or the bot's name (a mention of the bot in its room does the same), or a person runs `clawtilla grok send`. `clawtilla_grok_dispatch` (`bot`, `instructions`, optional `context`, `timeout_minutes`) is the old name for that job and goes away next release. A job id `gj-...` and a token are minted from `/dev/urandom`; only the token's SHA-256 is stored, in `<state_dir>/grok-jobs.db`, before sending.
 2. The routine webhook gets an envelope with the instructions, deadline and exact reporting contract. Grok's `200 {runUuid}` means *started*. The tool returns at once: the agent should end its turn, not wait.
 3. The bot reports `done`, `failed` or `needs_input` once (optionally `progress` notes before).
-4. The answer arrives as a message from `grok:<bot>` in the room the dispatching turn was in (or the agent's operator room if no turn sent it), one hop deeper, fenced as untrusted data. It starts the agent's next turn. Under a task, a progress note goes on the task and the answer arrives under it.
+4. The answer arrives as a message from `grok:<bot>` in the direct room between that agent and `grok:<bot>`, one hop deeper, fenced as untrusted data. A job from the CLI or a client, with no turn behind it, lands in that same room, not in the agent's chat with the operator. It starts the agent's next turn. Under a task, a progress note goes on the task and the answer arrives under it.
 5. No report by `grok.job_ttl_minutes` (120): the job expires, the agent is told, a late report is refused.
 
 ### Setting one up (the operator does the Grok-side steps)
@@ -44,7 +44,7 @@ There is no API for driving a Grok bot. There is a Grok *routine* with a *webhoo
 |---|---|---|
 | `bots` | `grok.bots` | bots, who may reach each, key configured, MCP or HTTP, and whether a job could be sent right now (and why not) |
 | `jobs [--bot B] [--agent A] [--open]` | `grok.jobs` | jobs newest first |
-| `send <bot> <instructions...> --agent A [--context T] [--timeout MIN]` | `grok.send` | dispatch on an agent's behalf; answer goes to that agent |
+| `send <bot> <instructions...> --agent A [--context T] [--timeout MIN]` | `grok.send` | dispatch on an agent's behalf; the answer lands in the room between that agent and `grok:<bot>` |
 | `test <bot> --agent A` | `grok.send` | ping job |
 | `routine-prompt <bot>` | `grok.routine_prompt` | standing instructions for the routine |
 | `mcp-key <bot>` | `grok.mcp_key` | mint the MCP key (shown once) |
@@ -56,7 +56,7 @@ Clients: Work -> Grok in GTK, web and lrg.
 
 | Who | Tools |
 |---|---|
-| agents the bot is shared with | `clawtilla_grok_dispatch`, `clawtilla_grok_jobs` (own jobs, newest 20), plus a `TOOLS.org` section listing reachable bots with descriptions |
+| agents the bot is shared with | `clawtilla_message_agent` to `grok:<name>` or the bot's name (the job; the report comes back in that room), `clawtilla_grok_dispatch` (the old name, one release), `clawtilla_grok_jobs` (own jobs, newest 20), plus a `TOOLS.org` section listing reachable bots with descriptions. Each bot is also an `agent.list` member with `external: true` and state `external`, no start or stop, and an external badge in the GTK, web and lrg sidebars. Work -> Grok stays the detail view (job states, run ids, deadlines, routine prompt, minted key). Hops, budgets, scope and the untrusted-report fence are unchanged |
 | the bot, on `POST /mcp/grok` with its MCP key | `clawtilla_grok_report` (`job_id`, `job_token`, `status`, `result`), `clawtilla_grok_progress` (`job_id`, `job_token`, `note`), `clawtilla_grok_assigned`, `clawtilla_grok_agents`, `clawtilla_grok_message` (`agent`, `message`), `clawtilla_grok_replies` (optional `agent`) |
 
 Bot names match exactly, case-insensitively, or by a unique prefix; an unknown or ambiguous name is refused with the list. HTTP report: `POST http://<callback_host>:8788/grok/<job id>`, `Authorization: Bearer <job token>`, JSON `{"status": ..., "result": ...}` (token may go in the body, never the URL), at most 256 KiB; 404 = no such job *or* wrong token (indistinguishable on purpose), 410 already settled.

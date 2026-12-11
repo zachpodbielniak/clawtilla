@@ -2036,9 +2036,9 @@ exchange and name its path.
 
 ** Handing work to a Grok bot
 
-A Grok bot is not an agent in the fleet: it runs on xAI's side, reached through a routine's webhook, and reports back over the tailnet.  An agent a =grokbot= integration is shared with gets ~clawtilla_grok_dispatch~ and ~clawtilla_grok_jobs~, and its =TOOLS.org= lists the bots it may reach by name with what each is for.
+A Grok bot runs on xAI's side, reached through a routine's webhook, and reports back over the tailnet.  It is listed in ~agent.list~ as an external member (~external: true~, state =external=) and has no start or stop.  An agent messages it with ~clawtilla_message_agent~ (=grok:<bot>=, or the bot's name).  ~clawtilla_grok_dispatch~ is the old name for that job and goes away next release; ~clawtilla_grok_jobs~ still lists the agent's own jobs, and =TOOLS.org= lists the bots it may reach by name with what each is for.
 
-The call returns as soon as Grok has started a run.  The answer arrives later as a message from =grok:<bot>= in the room the dispatching turn was in, one hop further along than that turn -- so =max_hops= still bounds a chain that passes through a bot -- and under the task that turn was working on.  Sending a job under a task notes progress on it, which holds off the turn-end completion for the turn that sent it: the task is completed by the turn the answer starts, not by the turn that asked.  A job nobody answers is given up at its deadline and the agent is told so.  See [[file:grok.org][grok.org]].
+The call returns as soon as the job is queued, or, for the old tool, as soon as Grok has started a run.  The answer arrives later as a message from =grok:<bot>= in the room between the two, one hop further along than the turn that sent it -- so =max_hops= still bounds a chain that passes through a bot -- and under the task that turn was working on.  A job from the CLI or a client, with no turn behind it, lands in that same room.  Sending a job under a task notes progress on it, which holds off the turn-end completion for the turn that sent it: the task is completed by the turn the answer starts, not by the turn that asked.  A job nobody answers is given up at its deadline and the agent is told so.  See [[file:grok.org][grok.org]].
 
 ** Telling you about cross-talk
 :PROPERTIES:

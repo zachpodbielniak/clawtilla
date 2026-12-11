@@ -465,7 +465,7 @@ Not an =mcp= entry, because the tools are clawtilla's own and answered on the da
 
 ** grokbot -- handing work to a Grok bot
 
-A Grok bot, reached through one of its routines' webhook triggers. Name the integration for the bot -- =chief=, =research= -- because the name is what agents use: "ask our chief Grok bot" becomes ~clawtilla_grok_dispatch~ with =bot: chief=. The agents in scope get ~clawtilla_grok_dispatch~ and ~clawtilla_grok_jobs~, and a section of =TOOLS.org= listing every bot they may reach with its =description=.
+A Grok bot, reached through one of its routines' webhook triggers. Name the integration for the bot -- =chief=, =research= -- because the name is what agents use. Each configured bot is a member of ~agent.list~ with ~external: true~ and state =external=, and it has no start or stop; the GTK, web and lrg sidebars show that row with an external badge. "Ask our chief Grok bot" is ~clawtilla_message_agent~ to =grok:chief= (or =chief=), and the report comes back in the room between the two. A job from the CLI or a client, with no turn behind it, lands in that same room. ~clawtilla_grok_dispatch~ with =bot: chief= is the old name for the same job and goes away next release. The agents in scope still get that tool and ~clawtilla_grok_jobs~, and a section of =TOOLS.org= listing every bot they may reach with its =description=. Work → Grok stays the detail view: job states, run ids, deadlines, the routine prompt and the minted key.
 
 #+begin_src yaml
 integrations:
