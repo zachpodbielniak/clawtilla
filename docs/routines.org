@@ -489,7 +489,13 @@ when:
 A field of another measure is refused. No selected plan window that says
 how much is left is ERROR (a provider not read yet, or one whose window
 has a number and no direction): silence is not a plan with room in it.
-A project with no monthly budget is ERROR.
+A project with no monthly budget is ERROR, and so is a project made
+since the daemon started whose first month's read has not landed yet
+(the next check has it).
+
+=cost= reads the ledgers on the check's own worker thread: the main loop
+is asked only which agents and where (VENTURE #311).  =project= answers
+from the spend cache, which is filled on workers.
 
 *** Who may read what
 

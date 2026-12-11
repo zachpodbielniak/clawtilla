@@ -400,7 +400,8 @@ and the spend a restart reseeds from the ledgers.
 When a task reaches its cap -- the test is spend *>=* budget, so it fires
 *at* the figure and not past it -- further messages belonging to it are
 refused with =CLAWT_ERROR_LOOP_LIMIT=, and the refusal names both the
-spend and the cap:
+spend and the cap (and a message already queued is not delivered: see
+[[#delivery-check][The budget at delivery]]):
 
 #+begin_example
 this task has spent $5.40, which is its budget of $5.00. Stop and report
@@ -414,6 +415,47 @@ instead.
 The spend is charged when the agent answers.  Each reply drains what that
 agent has spent since its previous turn and books it against the task the
 reply is about.
+
+*** The budget at delivery
+:PROPERTIES:
+:CUSTOM_ID: delivery-check
+:END:
+
+The budget is checked twice: when a message is admitted, and again when
+the router leases it out to its agent (=clawt_loop_guard_check_delivery()=,
+since 0.86.0, VENTURE #311).  The second check is the same rule against
+the figure as it stands then -- the task's own spend and its tree's --
+and the system's own notices pass it, as they pass the first.  A message
+that fails it is not delivered and costs no turn: it is dead-lettered
+with the refusal as its reason (=clawtilla mailbox dead= shows it, and
+it can be requeued once the budget is raised).  It does not vanish
+silently: when the refused message was the hand-over of a task still
+waiting for its assignee to pick it up, that task is failed with the
+same reason, as a hand-over refused at admission fails its task, and its
+settle notice reaches the delegator.  Otherwise the sender, when it is an
+agent, and the task's delegator, when that is another agent, each get a
+notice from the system naming the message's recipient, the task and the
+budget -- the words an admission refusal would have given.  A person's,
+a routine's or a trigger's message has no agent to tell: it is
+dead-lettered and logged.
+
+It exists for the gap between the two.  A task can reach its budget
+after a message for it was admitted.  And after a restart, the restored
+tasks' spend is read back on a worker; in that window a person's, a
+routine's, a trigger's or a hand-over's message for a restored task is
+admitted on the figure as it stood (refusing it would fail real work),
+and before 0.86.0 a task that was already over its budget was then
+delivered that message once, and paid for the turn.  Now the router
+delivers nothing while that read is out (=clawt_loop_guard_get_spend_pending()=),
+and the read's landing releases the held deliveries into the check.
+
+Checking at delivery was chosen over holding only the restored tasks'
+deliveries until the read lands: a hold alone would still deliver the
+message once the read landed, since admission had already passed it.
+Something has to look at the figure at delivery, and once something
+does, it covers every route to the gap -- the restart window, a task
+that went over while a message waited, and a message carried in the
+durable mailbox across a restart.
 
 *** Charged to the task, not to the agent
 
@@ -517,7 +559,7 @@ beside them.  Every spend read -- =clawtilla cost= with or without
 ~--by~, ~--chart~ and ~--task~, the Fleet and Spending pages, the daily
 caps, and the task and project budgets -- reads the live database and
 each of these archives, from =clawt_usage_database_paths()=.  A reset
-moves rows and does not copy them, so each turn counts one time.  Finding the archives lists the agent's state directory, so the task budgets, the project totals and the VENTURE mirror's run cost do it on a worker thread, never on the daemon's main loop; a restart holds autostart until that read has landed, and refuses an agent's message for a restored task with "try again" meanwhile.
+moves rows and does not copy them, so each turn counts one time.  Finding the archives lists the agent's state directory, so every one of these reads runs on a worker thread, never on the daemon's main loop: the task budgets, the project totals (a project's first read included), the VENTURE mirror's run cost, the daily caps (see [[#daily-limits][Daily fleet and agent admission limits]]), the usage condition leaf's day's spend, and the =usage.summary= and =usage.ledger= replies behind =clawtilla cost=, the Fleet page and the Spending page (VENTURE #311).  A restart holds autostart until the restored tasks' read has landed, refuses an agent's message for a restored task with "try again" meanwhile, and delivers nothing to anybody until it lands; each delivery is then checked against the figure (see [[#delivery-check][The budget at delivery]]).
 
 It also drops the in-memory watermark for that agent, and that half is
 not optional.  The replacement database numbers its rows from 1 again, so
@@ -561,7 +603,9 @@ agents:
 
 The library mailbox router checks every actual recipient before queueing a message, and checks again before leasing each pending delivery. Chat, delegation, routines, triggers and peer messages using the router share this check. A refused send returns an error without enqueueing any recipient. Previously queued messages remain pending while spending is at or above either cap; the next drain after the cap is raised or the day changes can deliver them. Transcript-only notes require no AI turn and remain available.
 
-Accounting uses persisted libreclaw usage since midnight in the daemon's local timezone, recalculating the calendar boundary for daylight-saving changes. Restarting the daemon does not reset spend. =sessions.reset-*= archives count too, so resetting a conversation does not restore today's allowance. Missing databases mean no recorded usage; unreadable existing databases refuse admission. Fleet totals include agents currently in the configuration; removing an agent or deleting its databases removes that accounting history. Keep usage history for the whole day when relying on these limits.
+Accounting uses persisted libreclaw usage since midnight in the daemon's local timezone, recalculating the calendar boundary for daylight-saving changes.
+
+The daemon does not read that usage on its main loop (VENTURE #311).  It keeps each agent's spend today in memory, in the router, and every figure is read on a worker thread: for every agent at start when a cap is set, again for an agent each time it answers (its turn has been recorded) or a paid media job of its is recorded, for every agent at local midnight, and whenever a check finds a figure missing or its last read failed.  Each read counts the whole day from the ledgers, archives and media included, so a figure is exactly what the disk held when it was read -- the caps refuse at the same totals a direct read would.  Until an agent's figure has landed, and while a newer read of it is out, a message to it is admitted (queued) but not delivered; the read's landing drains it.  A cap the known figures already reach refuses at once, since a read can only raise them.  So nothing is delivered on a figure that might be short, and nothing waits longer than the read.  Spend the daemon is not told about -- a turn the agent process takes on its own, with no reply -- is counted at the agent's next reply.  =clawt_mailbox_router_check_daily_budget()= reads the ledgers synchronously, on the calling thread, into the same figures and judges them with the same code; it is for tests and tools, never the daemon's main context, and nothing in the daemon calls it.  A router the daemon does not track (one built on its own, as a test does) reads the same way on every check. Restarting the daemon does not reset spend. =sessions.reset-*= archives count too, so resetting a conversation does not restore today's allowance. Missing databases mean no recorded usage; unreadable existing databases refuse admission (and a figure whose read failed keeps refusing until a read succeeds; each refusal starts another). Fleet totals include agents currently in the configuration; removing an agent or deleting its databases removes that accounting history. Keep usage history for the whole day when relying on these limits.
 
 These are admission limits, not provider-side hard billing ceilings. Admissions run on the router's owning main context; several requests can be delivered while recorded spend is still below the cap. No speculative amount is reserved for queued or in-flight requests, and an already running request can exceed either limit before its usage is recorded. Internal model/tool iterations and provider calls outside mailbox routing are not interrupted by this mechanism. Task budgets remain an additional independent guard.
 

@@ -1649,6 +1649,15 @@ object per agent with ~id~, ~name~, ~turns~, ~input_tokens~,
 the ~since~ it was answered for, and ~task_budget_usd~ so a client can
 show the cap beside the spend.
 
+Since 0.86.0 (VENTURE #311) ~usage.summary~ and ~usage.ledger~ are
+answered later, from a worker: the handler defers the reply
+(=clawt_ipc_server_defer()=), reads every agent's ledgers on a GTask
+thread, and answers from the callback on the daemon's context, so the
+loop is not held while the databases are read.  A client sees no
+difference but the order replies can arrive in.  A request with no
+connection to answer later -- in-process, or a test calling the handler
+directly -- is read and answered in place.
+
 Cost crosses the wire in *micro-dollars as an integer*, not as a float.
 It is summed across every agent, and a running total of floats disagrees
 with itself depending on the order the agents happened to be visited in.
