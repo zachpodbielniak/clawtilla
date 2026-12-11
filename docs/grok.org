@@ -17,7 +17,7 @@ There is no API for driving a Grok bot.  What there is, is a *routine* with a *w
 #+begin_src text
 agent (or a person)                     clawtilla daemon                         Grok
   clawtilla_message_agent(grok:chief) ->  records the job (token digest only)
-     or the bot's name, or a mention
+     or the bot's name, or an @ mention (@grok:name or @name)
                                           POST routine webhook  ------------->  run starts,
                                           <- 200 {runUuid}  <-----------------  answers at once
   <- "queued for grok:chief; the answer
@@ -35,7 +35,7 @@ agent (or a person)                     clawtilla daemon                        
 1. *Recorded.*  A job id (=gj-…=) and a token are minted from =/dev/urandom=; only the SHA-256 of the token is stored, in =<state_dir>/grok-jobs.db=.  The job is written /before/ it is sent, so a bot that answers faster than Grok's own reply arrives finds it.  The file is one sqlite connection.  Each store call holds its lock for the whole statement, including the change count and the inserted row id read afterwards, so a report on a worker, the sweep and a dispatch may use it at once.  A call is atomic.  A late note or a second report does not move a finished job: update, accept and settle refuse a row that is already settled, in the statement itself.
 2. *Sent.*  The routine's webhook gets a self-describing envelope: the instructions, any context, the deadline, and exactly how to report back -- the URL, the header, the body's shape, and the MCP tool when the bot has been connected to it.  Grok answers =200 {"success":true,"runUuid":…}= at once, before the run has done anything; that is a job *started*, not finished.
 3. *Answered.*  When the bot stops it reports =done=, =failed= or =needs_input=, once.  It may send =progress= notes before that.
-4. *Delivered.*  The report arrives in the room between the asker and =grok:<bot>=, as a message from =grok:<bot>=, one hop further along than the turn that sent it.  A job from the CLI or a client, with no turn behind it, uses that same room.  The bot's own words are inside a fence the agent is told to read as data.
+4. *Delivered.*  The report arrives in the room between the asker and =grok:<bot>=, as a message from =grok:<bot>=, one hop further along than the turn that sent it.  A job from the CLI or a client, with no turn behind it, uses that same room.  The bot's own words, and a progress note, are inside a fence longer than any backtick run in them.  The agent is told to read that fence as data.
 5. *Or given up.*  If nothing comes back by the deadline (=grok.job_ttl_minutes=, two hours by default) the job expires, the agent is told so with Grok's run id, and a late report is refused.
 
 ** Setting one up
@@ -117,16 +117,16 @@ An agent a bot is shared with messages that bot, and gets ~clawtilla_grok_jobs~ 
 | ~clawtilla_grok_dispatch~ | the old name for the same job, for one release (~bot~, ~instructions~, optional ~context~ and ~timeout_minutes~); returns the job id at once |
 | ~clawtilla_grok_jobs~ | the agent's own jobs, newest twenty, with their states |
 
-The bot is named the way an agent would say it: exactly, in any case, or by a prefix only one bot has (=ch= for =chief=).  An unknown or ambiguous name is refused and the refusal lists every bot the agent may reach -- a guess at the wrong bot would do the work somewhere nobody looks.  A bot not shared with the agent is simply not among them.
+The bot is named exactly, in any case.  A name with no =grok:= prefix is that exact name only: =ch= does not mean =chief=.  A =grok:= name may still be a unique prefix.  An unknown or ambiguous name is refused and the refusal lists every bot the agent may reach -- a guess at the wrong bot would do the work somewhere nobody looks.  A bot not shared with the agent is simply not among them.
 
 The tool returns as soon as Grok has started the run, and says so: the answer is a later message, so the agent should finish its turn rather than wait.
 
 *** Turns, rooms, tasks and hops
 
-- *The room.*  One room per bot per counterpart, the direct room between the agent (or the person) and =grok:<bot>=.  =clawtilla_message_agent= to =grok:<bot>= or the bot's name, or a mention of it, creates the job, and the report comes back in that room as a message from =grok:<bot>=.  A job sent from the CLI or a client, with no turn behind it, lands in that same room.  It does not land in the agent's conversation with its operator.
-- *The hop depth.*  The answer arrives one hop further along than the turn that sent it, so a bot whose answer leads to another job still counts toward =orchestration.max_hops=.
-- *The task.*  A job sent while the agent works on a task is recorded against it; when Grok accepts the job, a progress note goes on the task ("Handed part of this to the Grok bot …"), which also holds off the turn-end completion for that one turn.  The answer arrives under the same task, and that turn's end is what completes it.
-- *Progress notes* go on the record in the room -- seen by people, found by recall -- and start no turn.
+- *The room.*  One room per bot per counterpart, the direct room between the agent (or the person) and =grok:<bot>=.  =clawtilla_message_agent= to =grok:<bot>= or the bot's name, or an @ mention of it (=@grok:<bot>= or =@<bot>=, not the bare word), creates the job, and the report comes back in that room as a message from =grok:<bot>=.  A job sent from the CLI or a client, with no turn behind it, lands in that same room.  It does not land in the agent's conversation with its operator.
+- *The hop depth.*  The answer arrives one hop further along than the turn that sent it, so a bot whose answer leads to another job still counts toward =orchestration.max_hops=.  Delivering the report records that depth, so the agent's reply is pushed back to the bot instead of starting another job.
+- *The task.*  A job sent while the agent works on a task is recorded against it.  A job started by an @ mention, or by the first message in the pair room, is attributed to the speaker's task and passes the same loop guard as the tool, so the tree budget and the room hop limit hold on that path too.  When Grok accepts the job, a progress note goes on the task ("Handed part of this to the Grok bot …"), which also holds off the turn-end completion for that one turn.  The answer arrives under the same task, and that turn's end is what completes it.
+- *Progress notes* go on the record in the room -- seen by people, found by recall -- inside the same kind of fence as a report, and start no turn.  =clawtilla_grok_jobs= shows the latest note inside that fence.
 
 ** The reporting contract
 

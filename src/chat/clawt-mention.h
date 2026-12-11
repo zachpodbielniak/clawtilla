@@ -71,6 +71,21 @@ gboolean clawt_mention_names(const gchar *body,
                              const gchar *display_name);
 
 /**
+ * clawt_mention_at:
+ * @body: (nullable): the message text
+ * @name: the name to look for, without its `@`
+ *
+ * Whether @body addresses @name in the `@` form only.
+ *
+ * The same boundary rules as clawt_mention_names(), and case-insensitive,
+ * because `@Name` is a deliberate address.  A bare word is not: "the
+ * chief risk" does not address a bot called `chief`.
+ *
+ * Returns: %TRUE if @body contains `@name` at a word boundary
+ */
+gboolean clawt_mention_at(const gchar *body, const gchar *name);
+
+/**
  * clawt_mention_is_broadcast:
  * @body: (nullable): the message text
  *

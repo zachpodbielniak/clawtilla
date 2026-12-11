@@ -8426,6 +8426,10 @@ on_bot_reply(const gchar *text, gboolean is_error, gpointer data)
  * or %NULL when it does not -- the caller then says there is no such
  * agent.  A `grok:` prefix that names nothing is the resolver's error,
  * which lists the bots, rather than "no such agent".
+ *
+ * Without that prefix the name is exact, in any case.  The resolver's
+ * unique-prefix rule stays for `grok:` names and for the send path.
+ * A bare "ch" used to prefix-match chief and start an external job.
  */
 static gchar *
 message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
@@ -8489,16 +8493,27 @@ message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
         names[count++] = (gchar *)one;
     }
 
-    index = clawt_grok_resolve_bot((const gchar * const *)names, asked,
-                                   &error);
+    if (!prefixed) {
+        index = -1;
 
-    if (index < 0) {
-        if (!prefixed)
+        for (i = 0; i < count; i++) {
+            if (g_ascii_strcasecmp(names[i], asked) == 0) {
+                index = (gint)i;
+                break;
+            }
+        }
+
+        if (index < 0)
             return NULL;
+    } else {
+        index = clawt_grok_resolve_bot((const gchar * const *)names, asked,
+                                       &error);
 
-        *is_error = TRUE;
-        return g_strdup(error != NULL ? error->message
-                                      : "that names no Grok bot");
+        if (index < 0) {
+            *is_error = TRUE;
+            return g_strdup(error != NULL ? error->message
+                                          : "that names no Grok bot");
+        }
     }
 
     name = names[index];

@@ -199,6 +199,12 @@ clawt_mention_names(const gchar *body,
 }
 
 gboolean
+clawt_mention_at(const gchar *body, const gchar *name)
+{
+    return mentions(body, name, TRUE);
+}
+
+gboolean
 clawt_mention_is_broadcast(const gchar *body)
 {
     return mentions(body, CLAWT_MENTION_ALL, TRUE);
