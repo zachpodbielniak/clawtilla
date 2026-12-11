@@ -187,6 +187,20 @@ sync_roster(ClawtDaemon *self)
             self->waits != NULL ? clawt_wait_manager_count(self->waits,
                                                            clawt_agent_get_id(agent))
                                 : 0);
+        /*
+         * And the roster's waiting, which also counts an open task
+         * (#198/#306): read from memory, as agent.list reads it.
+         */
+        {
+            ClawtDaemonActivity activity;
+
+            clawt_daemon_activity_get(self, agent, &activity);
+            clawt_office_presence_note_roster_waiting(self->office,
+                                                      clawt_agent_get_id(agent),
+                                                      activity.waiting,
+                                                      activity.waiting_reason);
+            clawt_daemon_activity_clear(&activity);
+        }
         clawt_office_presence_set_role(self->office, clawt_agent_get_id(agent),
             clawt_agent_is_chief_of_staff(agent) ? "chief"
             : config != NULL && clawt_team_role_of(config) == CLAWT_TEAM_LEAD ? "lead" : NULL);
@@ -348,6 +362,10 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
         clawt_office_presence_note_background(self->office, subject,
             pending != NULL ? (guint)g_ascii_strtoull(pending, NULL, 10) : 0);
+        /* and an open task, with why, for the hover (#198/#306) */
+        clawt_office_presence_note_roster_waiting(self->office, subject,
+            g_strcmp0(clawt_event_get_detail(event, "waiting"), "true") == 0,
+            clawt_event_get_detail(event, "waiting_reason"));
     } else if (g_strcmp0(seen, "agent.removed") == 0) {
         ClawtOfficeActivity was = clawt_office_presence_resolve(self->office, subject,
                                                                 now, NULL, NULL, NULL);

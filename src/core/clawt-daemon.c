@@ -2260,6 +2260,13 @@ on_task_changed(ClawtTaskManager *manager,
 
     task = clawt_task_manager_get(self->tasks, task_id);
 
+    /*
+     * An open task is half of what makes an agent waiting on the roster
+     * (#198/#306): its holder, and whoever held it before, are read
+     * again.  In-memory, and declined when nothing a row draws moved.
+     */
+    clawt_daemon_activity_task_changed(self, task_id);
+
     {
         g_autoptr(ClawtEvent) event = clawt_event_new("task.changed",
                                                       task_id);

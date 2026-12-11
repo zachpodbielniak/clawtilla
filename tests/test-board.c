@@ -1571,8 +1571,9 @@ test_board_text_matches_json(
 
 	/* A waiting worker is not drawn idle, and says on what (#71). */
 	g_assert_nonnull(strstr(text, "  leopard      running    waiting  queued "));
+	/* with the +N for the second wait, as every surface writes it (#306) */
 	g_assert_nonnull(strstr(text, "\n      waiting: gate g39 in clawt-oxpecker "
-	                              "(12m)\n"));
+	                              "(12m) +1\n"));
 	g_assert_true(g_str_has_suffix(text, "\n"));
 }
 

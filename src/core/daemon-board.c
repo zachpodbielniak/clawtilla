@@ -109,6 +109,10 @@ describe_agent(const gchar *agent_id, ClawtBoardAgent *out, gpointer data)
         out->waits_pending = activity.waits_pending;
         out->wait_label = g_steal_pointer(&activity.wait_label);
         out->waiting_since = activity.waiting_since;
+        /* and its open tasks, for the roster's rule (#198 #306) */
+        out->tasks_open = activity.tasks_open;
+        out->waiting_task = g_steal_pointer(&activity.waiting_task);
+        out->task_since = activity.task_since;
         clawt_daemon_activity_clear(&activity);
     }
 

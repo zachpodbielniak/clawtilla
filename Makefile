@@ -259,6 +259,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/task/clawt-task-manager.h \
 	$(SRCDIR)/task/clawt-task-scope.h \
 	$(SRCDIR)/task/clawt-board.h \
+	$(SRCDIR)/task/clawt-roster.h \
 	$(SRCDIR)/task/clawt-provenance.h \
 	$(SRCDIR)/task/clawt-rehearsal.h \
 	$(SRCDIR)/task/clawt-stuck-watch.h \
@@ -582,6 +583,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/task/clawt-task-manager.c \
 	$(SRCDIR)/task/clawt-task-scope.c \
 	$(SRCDIR)/task/clawt-board.c \
+	$(SRCDIR)/task/clawt-roster.c \
 	$(SRCDIR)/task/clawt-provenance.c \
 	$(SRCDIR)/task/clawt-provenance-git.c \
 	$(SRCDIR)/task/clawt-git-confine.c \

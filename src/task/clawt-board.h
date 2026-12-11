@@ -366,6 +366,10 @@ gchar *clawt_board_duration_label(gint64 seconds);
  *   when it was given one, else its label
  * @waiting_since: since when it has had a wait pending without a break,
  *   a Unix time, or 0 when it has none
+ * @tasks_open: how many tasks assigned to it are running, or blocked on
+ *   its own `waiting_on` (#198 #306)
+ * @waiting_task: (nullable): the newest of those
+ * @task_since: that task's last sign of life, a Unix time, or 0
  *
  * What the board shows of one agent, as a #ClawtBoardSource reports it.
  * The strings are owned by the struct; clawt_board_agent_clear() frees
@@ -385,6 +389,9 @@ typedef struct {
     guint   waits_pending;
     gchar  *wait_label;
     gint64  waiting_since;
+    guint   tasks_open;
+    gchar  *waiting_task;
+    gint64  task_since;
 } ClawtBoardAgent;
 
 /**

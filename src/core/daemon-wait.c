@@ -1127,8 +1127,68 @@ clawt_daemon_activity_get(
 	out->wait_label = g_strdup(summary.label);
 	out->waiting_since = (summary.since > 0)
 		? MAX(summary.since / G_USEC_PER_SEC, 1) : 0;
-	out->activity = clawt_board_agent_activity(clawt_agent_get_busy(agent),
-	                                           summary.pending);
+	out->wait_activity = clawt_board_agent_activity(
+		clawt_agent_get_busy(agent), summary.pending);
+
+	/*
+	 * Its open tasks, from the manager's memory (never the store): a task
+	 * it is running, or one it blocked on a party of its own with
+	 * clawtilla_task_progress `waiting_on`.  A task blocked on blockers
+	 * has not reached it yet, and pending ones are not picked up, so
+	 * neither is work in its hands.  The list is newest first, so the
+	 * first one counted is the one a reason names.
+	 */
+	if (self != NULL && self->tasks != NULL) {
+		g_autoptr(GPtrArray) tasks = clawt_task_manager_list(
+			self->tasks, clawt_agent_get_id(agent), FALSE);
+		guint i;
+
+		for (i = 0; i < tasks->len; i++) {
+			ClawtTask *task = g_ptr_array_index(tasks, i);
+			ClawtTaskState state = clawt_task_get_state(task);
+
+			if (state != CLAWT_TASK_RUNNING &&
+			    !(state == CLAWT_TASK_BLOCKED &&
+			      clawt_task_get_waiting_on(task) != NULL))
+				continue;
+
+			if (out->tasks_open++ == 0) {
+				out->waiting_task = g_strdup(clawt_task_get_id(task));
+				out->task_since = clawt_task_get_last_sign_of_life(task);
+			}
+		}
+	}
+
+	/*
+	 * The roster's rule: a turn, then waiting, then idle -- so `waiting`
+	 * is never true while `busy` is.
+	 */
+	out->activity = clawt_roster_activity(clawt_agent_get_busy(agent),
+	                                      out->waits_pending,
+	                                      out->tasks_open);
+	out->waiting = (out->activity == CLAWT_AGENT_ACTIVITY_WAITING);
+
+	if (out->waiting)
+		out->waiting_reason = clawt_roster_waiting_reason(
+			out->waits_pending, out->wait_label, out->waiting_task);
+}
+
+/*
+ * When a waiting agent began waiting: its oldest pending wait, else the
+ * last sign of life of the task it holds -- which, with no turn running,
+ * is about when its last turn on it ended.
+ */
+static gint64
+activity_since(
+	const ClawtDaemonActivity *activity
+){
+	if (activity->waits_pending > 0)
+		return activity->waiting_since;
+
+	if (activity->waiting)
+		return activity->task_since;
+
+	return 0;
 }
 
 void
@@ -1139,6 +1199,8 @@ clawt_daemon_activity_clear(
 		return;
 
 	g_free(activity->wait_label);
+	g_free(activity->waiting_task);
+	g_free(activity->waiting_reason);
 	memset(activity, 0, sizeof(*activity));
 }
 
@@ -1163,6 +1225,14 @@ clawt_daemon_activity_add_members(
 	json_builder_add_string_value(
 		builder, clawt_board_agent_activity_nick(activity.activity));
 
+	/*
+	 * The sidebar's flag (#198/#306): `activity` is `waiting`, said as a
+	 * boolean so a row need not know the nicknames.  Never true beside
+	 * `busy`.
+	 */
+	json_builder_set_member_name(builder, "waiting");
+	json_builder_add_boolean_value(builder, activity.waiting);
+
 	json_builder_set_member_name(builder, "waits_pending");
 	json_builder_add_int_value(builder, (gint64)activity.waits_pending);
 
@@ -1170,14 +1240,25 @@ clawt_daemon_activity_add_members(
 	 * Whenever a wait is pending, also while it works: a working agent
 	 * with a build running behind it is both, and a client may say so.
 	 */
-	if (activity.waits_pending > 0) {
-		if (activity.wait_label != NULL) {
-			json_builder_set_member_name(builder, "wait_label");
-			json_builder_add_string_value(builder, activity.wait_label);
-		}
+	if (activity.waits_pending > 0 && activity.wait_label != NULL) {
+		json_builder_set_member_name(builder, "wait_label");
+		json_builder_add_string_value(builder, activity.wait_label);
+	}
 
+	if (activity.waiting && activity.waiting_reason != NULL) {
+		json_builder_set_member_name(builder, "waiting_reason");
+		json_builder_add_string_value(builder, activity.waiting_reason);
+	}
+
+	if (activity.waiting && activity.waits_pending == 0 &&
+	    activity.waiting_task != NULL) {
+		json_builder_set_member_name(builder, "waiting_task");
+		json_builder_add_string_value(builder, activity.waiting_task);
+	}
+
+	if (activity_since(&activity) > 0) {
 		json_builder_set_member_name(builder, "waiting_since");
-		json_builder_add_int_value(builder, activity.waiting_since);
+		json_builder_add_int_value(builder, activity_since(&activity));
 	}
 
 	clawt_daemon_activity_clear(&activity);
@@ -1223,11 +1304,20 @@ clawt_daemon_activity_refresh(
 	 * cannot appear in a nickname or a number, and a label holding one
 	 * only makes two signatures differ that might have matched.
 	 */
-	signature = g_strdup_printf("%s\x1f%u\x1f%s\x1f%" G_GINT64_FORMAT,
+	/*
+	 * The task id is a field of its own, between separators, so
+	 * clawt_daemon_activity_task_changed() can find the agents whose
+	 * reason named a task.
+	 */
+	signature = g_strdup_printf("%s\x1f%u\x1f%s\x1f%" G_GINT64_FORMAT
+	                            "\x1f%s\x1f",
 	                            nick, activity.waits_pending,
 	                            activity.wait_label != NULL
 	                                ? activity.wait_label : "",
-	                            activity.waiting_since);
+	                            activity_since(&activity),
+	                            (activity.waiting &&
+	                             activity.waiting_task != NULL)
+	                                ? activity.waiting_task : "");
 	seen = g_hash_table_lookup(self->activity_seen, agent_id);
 
 	if (g_strcmp0(seen, signature) == 0) {
@@ -1248,18 +1338,77 @@ clawt_daemon_activity_refresh(
 	clawt_event_set_detail(event, "agent", agent_id);
 	clawt_event_set_detail(event, "activity", nick);
 	clawt_event_set_detail(event, "waits_pending", count);
+	clawt_event_set_detail(event, "waiting",
+	                       activity.waiting ? "true" : "false");
 
-	if (activity.waits_pending > 0) {
-		since = g_strdup_printf("%" G_GINT64_FORMAT, activity.waiting_since);
+	if (activity.waits_pending > 0 && activity.wait_label != NULL)
+		clawt_event_set_detail(event, "wait_label", activity.wait_label);
 
-		if (activity.wait_label != NULL)
-			clawt_event_set_detail(event, "wait_label", activity.wait_label);
+	if (activity.waiting && activity.waiting_reason != NULL)
+		clawt_event_set_detail(event, "waiting_reason",
+		                       activity.waiting_reason);
+
+	if (activity.waiting && activity.waits_pending == 0 &&
+	    activity.waiting_task != NULL)
+		clawt_event_set_detail(event, "waiting_task", activity.waiting_task);
+
+	if (activity_since(&activity) > 0) {
+		since = g_strdup_printf("%" G_GINT64_FORMAT,
+		                        activity_since(&activity));
 		clawt_event_set_detail(event, "waiting_since", since);
 	}
 
 	clawt_event_bus_publish(self->bus, event);
 	clawt_event_free(event);
 	clawt_daemon_activity_clear(&activity);
+}
+
+void
+clawt_daemon_activity_task_changed(
+	ClawtDaemon *self,
+	const gchar *task_id
+){
+	ClawtTask *task;
+	g_autoptr(GPtrArray) named = NULL;
+	g_autofree gchar *needle = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (task_id == NULL)
+		return;
+
+	/* its assignee now, which may have gained or lost an open task */
+	task = (self->tasks != NULL)
+	       ? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	if (task != NULL && clawt_task_get_assignee(task) != NULL)
+		clawt_daemon_activity_refresh(self, clawt_task_get_assignee(task));
+
+	if (self->activity_seen == NULL)
+		return;
+
+	/*
+	 * And anybody whose last word named it: a task reassigned or pruned
+	 * leaves its old holder waiting on it otherwise.  Collected first,
+	 * because a refresh replaces entries in the table being walked.
+	 */
+	needle = g_strdup_printf("\x1f%s\x1f", task_id);
+	named = g_ptr_array_new_with_free_func(g_free);
+	g_hash_table_iter_init(&iter, self->activity_seen);
+
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		if (strstr((const gchar *)value, needle) != NULL &&
+		    (task == NULL ||
+		     g_strcmp0(key, clawt_task_get_assignee(task)) != 0))
+			g_ptr_array_add(named, g_strdup(key));
+	}
+
+	for (i = 0; i < named->len; i++)
+		clawt_daemon_activity_refresh(self, g_ptr_array_index(named, i));
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────── */

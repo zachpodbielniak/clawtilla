@@ -138,6 +138,7 @@
 #include "task/clawt-task-manager.h"
 #include "task/clawt-task-scope.h"
 #include "task/clawt-board.h"
+#include "task/clawt-roster.h"
 #include "task/clawt-provenance.h"
 #include "task/clawt-rehearsal.h"
 #include "task/clawt-stuck-watch.h"

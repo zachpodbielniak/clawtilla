@@ -36,6 +36,8 @@ typedef struct {
     gint64      delivery_at;
     GHashTable *waiting;        /* decision ids */
     guint       background;     /* clawtilla waits pending */
+    gboolean    roster_waiting; /* agent.activity's waiting (#198/#306) */
+    gchar      *waiting_reason; /* and why, said on hover */
     gchar      *error;
 
     /* what was last reported, for clawt_office_presence_changed_since() */
@@ -71,6 +73,7 @@ participant_free(Participant *p)
     g_free(p->meeting_room);
     g_free(p->delivery_to);
     g_hash_table_unref(p->waiting);
+    g_free(p->waiting_reason);
     g_free(p->error);
     g_free(p->last_peer);
     g_free(p->last_room);
@@ -343,6 +346,33 @@ clawt_office_presence_note_background(ClawtOfficePresence *self,
 }
 
 void
+clawt_office_presence_note_roster_waiting(ClawtOfficePresence *self,
+                                          const gchar         *id,
+                                          gboolean             waiting,
+                                          const gchar         *reason)
+{
+    Participant *p;
+
+    g_return_if_fail(CLAWT_IS_OFFICE_PRESENCE(self));
+
+    p = lookup(self, id);
+    if (p == NULL)
+        return;
+
+    /*
+     * A reason that changed while the pose did not is still a change a
+     * hover shows, so the row is published again.
+     */
+    if (p->roster_waiting != waiting ||
+        g_strcmp0(p->waiting_reason, waiting ? reason : NULL) != 0)
+        p->published = FALSE;
+
+    p->roster_waiting = waiting;
+    g_free(p->waiting_reason);
+    p->waiting_reason = waiting ? g_strdup(reason) : NULL;
+}
+
+void
 clawt_office_presence_note_error(ClawtOfficePresence *self, const gchar *id,
                                  const gchar *reason, gint64 now)
 {
@@ -430,13 +460,15 @@ clawt_office_presence_resolve(ClawtOfficePresence  *self,
 
     /*
      * Below everything above, the one rule agent.list answers with
-     * (clawt_board_agent_activity()): a turn, then a wait the agent set
-     * going, then nothing.  Every value named, no default, so a value
+     * (clawt_roster_activity()): a turn, then a wait the agent set going
+     * or an open task it holds (agent.activity's `waiting`), then
+     * nothing.  Every value named, no default, so a value
      * added to the enum is a -Wswitch warning here rather than an agent
      * drawn in whatever pose a default gave it.
      */
     turns = live_turns(self, p, now);
-    switch (clawt_board_agent_activity(turns > 0, p->background)) {
+    switch (clawt_roster_activity(turns > 0, p->background,
+                                  p->roster_waiting ? 1 : 0)) {
     case CLAWT_AGENT_ACTIVITY_WORKING:
         if (p->station != CLAWT_OFFICE_STATION_NONE &&
             now - p->step_at <= CLAWT_OFFICE_STEP_SECONDS) {
@@ -448,9 +480,10 @@ clawt_office_presence_resolve(ClawtOfficePresence  *self,
 
     case CLAWT_AGENT_ACTIVITY_WAITING:
         /*
-         * Its build is running somewhere and it is waiting to be told:
-         * at its own desk, working, not in the lounge -- an agent drawn
-         * idle is one somebody nudges, and it is not idle.
+         * Its build is running somewhere, or a task it holds is open,
+         * and it is waiting to be told: at its own desk, working, not in
+         * the lounge -- an agent drawn idle is one somebody nudges, and
+         * it is not idle.
          */
         if (out_station != NULL)
             *out_station = CLAWT_OFFICE_STATION_DESK;
@@ -538,6 +571,17 @@ clawt_office_presence_add_participant_json(ClawtOfficePresence *self,
     add_string(builder, "room", room);
     if (activity == CLAWT_OFFICE_ERROR)
         add_string(builder, "detail", p->error);
+    /*
+     * Working at its desk between turns because it is waiting: say so,
+     * and why, for the hover (#198/#306).  A turn running is not this,
+     * and neither is anything that outranks a turn.
+     */
+    if (activity == CLAWT_OFFICE_WORKING && station == CLAWT_OFFICE_STATION_DESK &&
+        live_turns(self, p, now) == 0 && (p->background > 0 || p->roster_waiting)) {
+        json_builder_set_member_name(builder, "waiting");
+        json_builder_add_boolean_value(builder, TRUE);
+        add_string(builder, "waiting_reason", p->waiting_reason);
+    }
     json_builder_set_member_name(builder, "since");
     json_builder_add_int_value(builder, p->published && p->last_activity == activity
                                             ? p->since : now);

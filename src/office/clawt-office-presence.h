@@ -263,6 +263,24 @@ void clawt_office_presence_note_background(ClawtOfficePresence *self,
                                            guint                waits_pending);
 
 /**
+ * clawt_office_presence_note_roster_waiting:
+ * @self: the fold
+ * @id: the participant
+ * @waiting: agent.activity's `waiting`: no turn, and a wait pending or an
+ *   open task in its hands
+ * @reason: (nullable): agent.activity's `waiting_reason`
+ *
+ * The roster's waiting (#198/#306), which beside a wait also counts an
+ * open task: between turns such an agent is drawn working at its desk,
+ * and its participant carries `waiting` and `waiting_reason` for the
+ * office view's hover.
+ */
+void clawt_office_presence_note_roster_waiting(ClawtOfficePresence *self,
+                                               const gchar         *id,
+                                               gboolean             waiting,
+                                               const gchar         *reason);
+
+/**
  * clawt_office_presence_note_error:
  * @self: the fold
  * @id: the participant

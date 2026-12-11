@@ -1810,6 +1810,406 @@ test_an_operator_cancel_moves_the_row(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── The roster's waiting mark (#198 #306) ─────────────────────────── */
+
+/* A fresh agent.list reply; free with json_node_unref(). */
+static JsonNode *
+listed_again(DaemonFixture *fixture)
+{
+	return ipc(fixture, "agent.list", NULL);
+}
+
+/* A row's `waiting`, FALSE when absent. */
+static gboolean
+row_waiting(JsonObject *row)
+{
+	return json_object_has_member(row, "waiting") &&
+	       json_object_get_boolean_member(row, "waiting");
+}
+
+/* A row's `busy`, FALSE when absent. */
+static gboolean
+row_busy(JsonObject *row)
+{
+	return json_object_has_member(row, "busy") &&
+	       json_object_get_boolean_member(row, "busy");
+}
+
+/* A row's string member, or NULL. */
+static const gchar *
+row_string(JsonObject *row, const gchar *name)
+{
+	return json_object_has_member(row, name)
+	       ? json_object_get_string_member(row, name) : NULL;
+}
+
+/*
+ * A pending wait and no turn: agent.list says waiting, true, with the
+ * wait's label as the reason and an age; agent.activity says the same.
+ * When the wait fires, is cancelled or expires, waiting goes false --
+ * on the list and in an event.
+ */
+static void
+test_the_roster_waits_on_a_wait(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *file = NULL;
+	g_autoptr(JsonNode) listed = NULL;
+	g_autoptr(GPtrArray) events = NULL;
+	JsonObject *row;
+	ClawtEvent *event;
+	ClawtWait *wait;
+	gboolean is_error = TRUE;
+	guint64 cursor;
+
+	daemon_setup(&fixture);
+	workspace = workspace_of(&fixture, "kudu");
+
+	/* idle: waiting false, no reason */
+	listed = listed_again(&fixture);
+	row = listed_agent(listed, "kudu");
+	g_assert_false(row_waiting(row));
+	g_assert_true(json_object_has_member(row, "waiting"));
+	g_assert_null(row_string(row, "waiting_reason"));
+	g_clear_pointer(&listed, json_node_unref);
+
+	/* a wait with a job: waiting, "wait: <job>" */
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the gate\",\"kind\":\"file\","
+		"\"path\":\"gate.done\",\"job\":\"gate int6\"}", &is_error);
+	g_assert_false(is_error);
+	id = id_from_reply(reply);
+
+	listed = listed_again(&fixture);
+	row = listed_agent(listed, "kudu");
+	g_assert_true(row_waiting(row));
+	g_assert_false(row_busy(row));
+	g_assert_cmpstr(row_string(row, "activity"), ==, "waiting");
+	g_assert_cmpstr(row_string(row, "waiting_reason"), ==, "wait: gate int6");
+	g_assert_null(row_string(row, "waiting_task"));
+	g_assert_cmpint(json_object_get_int_member(row, "waiting_since"), >, 0);
+	g_clear_pointer(&listed, json_node_unref);
+
+	events = activity_events(&fixture, cursor);
+	g_assert_cmpuint(events->len, ==, 1);
+	event = g_ptr_array_index(events, 0);
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting"), ==, "true");
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting_reason"), ==,
+	                "wait: gate int6");
+	g_clear_pointer(&events, g_ptr_array_unref);
+
+	/* it fires: waiting false, in the list and in the event */
+	wait = clawt_wait_manager_get(fixture.daemon->waits, id);
+	g_assert_nonnull(wait);
+	file = g_build_filename(workspace, "gate.done", NULL);
+	g_assert_true(g_file_set_contents(file, "rc=0", -1, NULL));
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        wait->next_check_at + SECOND);
+	g_assert_null(clawt_wait_manager_get(fixture.daemon->waits, id));
+	events = activity_events(&fixture, cursor);
+	g_assert_cmpuint(events->len, ==, 1);
+	event = g_ptr_array_index(events, 0);
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting"), ==, "false");
+	g_assert_null(clawt_event_get_detail(event, "waiting_reason"));
+	g_clear_pointer(&events, g_ptr_array_unref);
+	listed = listed_again(&fixture);
+	row = listed_agent(listed, "kudu");
+	g_assert_false(row_waiting(row));
+	g_assert_null(row_string(row, "waiting_reason"));
+	g_assert_false(json_object_has_member(row, "waiting_since"));
+	g_clear_pointer(&listed, json_node_unref);
+
+	/* cancelled: waiting false */
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&id, g_free);
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the deploy\",\"kind\":\"file\","
+		"\"path\":\"deployed\"}", &is_error);
+	g_assert_false(is_error);
+	id = id_from_reply(reply);
+	listed = listed_again(&fixture);
+	g_assert_cmpstr(row_string(listed_agent(listed, "kudu"),
+	                           "waiting_reason"), ==, "wait: the deploy");
+	g_clear_pointer(&listed, json_node_unref);
+	{
+		g_autofree gchar *args = g_strdup_printf("{\"wait_id\":\"%s\"}", id);
+		g_autofree gchar *text = call_tool(&fixture, "kudu",
+		                                   "clawtilla_wait_cancel", args,
+		                                   &is_error);
+
+		g_assert_false(is_error);
+	}
+	listed = listed_again(&fixture);
+	g_assert_false(row_waiting(listed_agent(listed, "kudu")));
+	g_clear_pointer(&listed, json_node_unref);
+
+	/* expired, on the manager's clock: waiting false */
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&id, g_free);
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the report\",\"kind\":\"file\","
+		"\"path\":\"report.txt\"}", &is_error);
+	g_assert_false(is_error);
+	id = id_from_reply(reply);
+	listed = listed_again(&fixture);
+	g_assert_true(row_waiting(listed_agent(listed, "kudu")));
+	g_clear_pointer(&listed, json_node_unref);
+	wait = clawt_wait_manager_get(fixture.daemon->waits, id);
+	g_assert_nonnull(wait);
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+	clawt_wait_manager_tick(fixture.daemon->waits, wait->expires_at);
+	g_assert_null(clawt_wait_manager_get(fixture.daemon->waits, id));
+	events = activity_events(&fixture, cursor);
+	g_assert_cmpuint(events->len, ==, 1);
+	g_assert_cmpstr(clawt_event_get_detail(g_ptr_array_index(events, 0),
+	                                       "waiting"), ==, "false");
+	g_clear_pointer(&events, g_ptr_array_unref);
+	listed = listed_again(&fixture);
+	g_assert_false(row_waiting(listed_agent(listed, "kudu")));
+	g_clear_pointer(&listed, json_node_unref);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * An open task and no wait: a running task makes its assignee waiting
+ * with "task: <id>", from the moment it starts and with an event; a turn
+ * over it is working and not waiting; a task blocked on a party of the
+ * agent's own still counts, one blocked on blockers does not; finishing
+ * it is idle.  And the stuck watch's reading stays waits-only.
+ */
+static void
+test_the_roster_waits_on_an_open_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) listed = NULL;
+	g_autoptr(GPtrArray) events = NULL;
+	g_autofree gchar *reason = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *task;
+	ClawtAgent *kudu;
+	ClawtDaemonActivity activity;
+	JsonObject *row;
+	ClawtEvent *event;
+	gchar *task_id;
+	guint64 cursor;
+	guint i;
+
+	daemon_setup(&fixture);
+	tasks = fixture.daemon->tasks;
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "kudu");
+
+	/* pending: not yet in its hands, so idle */
+	task = clawt_task_manager_create(tasks, "ibis", "kudu", "run the gate",
+	                                 NULL, NULL);
+	g_assert_nonnull(task);
+	task_id = g_strdup(clawt_task_get_id(task));
+	listed = listed_again(&fixture);
+	g_assert_false(row_waiting(listed_agent(listed, "kudu")));
+	g_clear_pointer(&listed, json_node_unref);
+
+	/* started: waiting, on the task, with an event saying so */
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+	g_assert_true(clawt_task_manager_start(tasks, task_id));
+	events = activity_events(&fixture, cursor);
+	g_assert_cmpuint(events->len, >=, 1);
+	event = g_ptr_array_index(events, events->len - 1);
+	reason = g_strdup_printf("task: %s", task_id);
+	g_assert_cmpstr(clawt_event_get_subject(event), ==, "kudu");
+	g_assert_cmpstr(clawt_event_get_detail(event, "activity"), ==, "waiting");
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting"), ==, "true");
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting_reason"), ==,
+	                reason);
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting_task"), ==,
+	                task_id);
+	g_assert_nonnull(clawt_event_get_detail(event, "waiting_since"));
+	g_clear_pointer(&events, g_ptr_array_unref);
+
+	listed = listed_again(&fixture);
+	row = listed_agent(listed, "kudu");
+	g_assert_true(row_waiting(row));
+	g_assert_false(row_busy(row));
+	g_assert_cmpstr(row_string(row, "activity"), ==, "waiting");
+	g_assert_cmpstr(row_string(row, "waiting_reason"), ==, reason);
+	g_assert_cmpstr(row_string(row, "waiting_task"), ==, task_id);
+	g_assert_cmpint(json_object_get_int_member(row, "waits_pending"), ==, 0);
+	g_assert_cmpint(json_object_get_int_member(row, "waiting_since"), >, 0);
+	g_clear_pointer(&listed, json_node_unref);
+
+	/* the stuck watch's reading: no wait and no turn is idle there */
+	clawt_daemon_activity_get(fixture.daemon, kudu, &activity);
+	g_assert_cmpint(activity.activity, ==, CLAWT_AGENT_ACTIVITY_WAITING);
+	g_assert_cmpint(activity.wait_activity, ==, CLAWT_AGENT_ACTIVITY_IDLE);
+	g_assert_cmpuint(activity.tasks_open, ==, 1);
+	clawt_daemon_activity_clear(&activity);
+
+	/* a turn over it: working, not waiting */
+	clawt_agent_set_activity(kudu, TRUE, NULL);
+	listed = listed_again(&fixture);
+	row = listed_agent(listed, "kudu");
+	g_assert_true(row_busy(row));
+	g_assert_false(row_waiting(row));
+	g_assert_cmpstr(row_string(row, "activity"), ==, "working");
+	g_assert_null(row_string(row, "waiting_reason"));
+	g_clear_pointer(&listed, json_node_unref);
+	clawt_agent_set_activity(kudu, FALSE, NULL);
+
+	/* blocked on a party of its own: still in its hands, still waiting */
+	g_assert_true(clawt_task_manager_wait_on(tasks, task_id, "external:forge",
+	                                         NULL, NULL, 0, NULL));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+	listed = listed_again(&fixture);
+	g_assert_true(row_waiting(listed_agent(listed, "kudu")));
+	g_clear_pointer(&listed, json_node_unref);
+	clawt_task_manager_resume(tasks, task_id, NULL, NULL);
+
+	/* finished: idle, with an event */
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+	g_assert_true(clawt_task_manager_complete(tasks, task_id, "done"));
+	events = activity_events(&fixture, cursor);
+	g_assert_cmpuint(events->len, >=, 1);
+	event = g_ptr_array_index(events, events->len - 1);
+	g_assert_cmpstr(clawt_event_get_detail(event, "activity"), ==, "idle");
+	g_assert_cmpstr(clawt_event_get_detail(event, "waiting"), ==, "false");
+	g_clear_pointer(&events, g_ptr_array_unref);
+	listed = listed_again(&fixture);
+	row = listed_agent(listed, "kudu");
+	g_assert_false(row_waiting(row));
+	g_assert_cmpstr(row_string(row, "activity"), ==, "idle");
+	g_assert_null(row_string(row, "waiting_task"));
+	g_clear_pointer(&listed, json_node_unref);
+
+	/*
+	 * Blocked on blockers -- not handed over yet -- is not its work: a
+	 * task held behind an open one does not make its assignee waiting.
+	 */
+	{
+		ClawtTask *first = clawt_task_manager_create(tasks, "ibis", "ibis",
+		                                             "first", NULL, NULL);
+		ClawtTask *held = clawt_task_manager_create(tasks, "ibis", "kudu",
+		                                            "after it", NULL, NULL);
+
+		g_assert_true(clawt_task_manager_link(tasks,
+		                                      clawt_task_get_id(held),
+		                                      clawt_task_get_id(first),
+		                                      NULL));
+		g_assert_true(clawt_task_manager_block(tasks,
+		                                       clawt_task_get_id(held)));
+		g_assert_cmpint(clawt_task_get_state(held), ==, CLAWT_TASK_BLOCKED);
+		listed = listed_again(&fixture);
+		g_assert_false(row_waiting(listed_agent(listed, "kudu")));
+		g_clear_pointer(&listed, json_node_unref);
+	}
+
+	/* and nobody else was ever said to be waiting on kudu's task */
+	listed = listed_again(&fixture);
+	for (i = 0; i < json_array_get_length(json_object_get_array_member(
+	                    clawt_ipc_frame_get_payload(listed), "agents"));
+	     i++) {
+		JsonObject *other = json_array_get_object_element(
+			json_object_get_array_member(clawt_ipc_frame_get_payload(listed),
+			                             "agents"), i);
+
+		g_assert_cmpstr(row_string(other, "waiting_task"), !=, task_id);
+	}
+	g_clear_pointer(&listed, json_node_unref);
+
+	g_free(task_id);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Every combination of a turn, a wait and an open task: busy and waiting
+ * are never both true, and the order is a turn, then waiting, then idle.
+ */
+static void
+test_the_roster_precedence(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *wait_id = NULL;
+	g_autofree gchar *task_id = NULL;
+	ClawtTaskManager *tasks;
+	ClawtAgent *kudu;
+	gboolean is_error = TRUE;
+	guint combo;
+
+	daemon_setup(&fixture);
+	g_free(workspace_of(&fixture, "kudu"));
+	tasks = fixture.daemon->tasks;
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "kudu");
+
+	for (combo = 0; combo < 8; combo++) {
+		gboolean turn = (combo & 1) != 0;
+		gboolean waits = (combo & 2) != 0;
+		gboolean task = (combo & 4) != 0;
+		g_autoptr(JsonNode) listed = NULL;
+		ClawtDaemonActivity activity;
+		JsonObject *row;
+		ClawtAgentActivity want;
+
+		/* set the three inputs */
+		if (waits && wait_id == NULL) {
+			reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+				"{\"label\":\"x\",\"kind\":\"file\",\"path\":\"x\"}",
+				&is_error);
+			g_assert_false(is_error);
+			wait_id = id_from_reply(reply);
+			g_clear_pointer(&reply, g_free);
+		} else if (!waits && wait_id != NULL) {
+			g_assert_true(clawt_wait_manager_cancel(fixture.daemon->waits,
+			                                        wait_id, "kudu",
+			                                        g_get_real_time(), NULL));
+			g_clear_pointer(&wait_id, g_free);
+		}
+
+		if (task && task_id == NULL) {
+			ClawtTask *t = clawt_task_manager_create(tasks, "user", "kudu",
+			                                         "work", NULL, NULL);
+
+			task_id = g_strdup(clawt_task_get_id(t));
+			g_assert_true(clawt_task_manager_start(tasks, task_id));
+		} else if (!task && task_id != NULL) {
+			g_assert_true(clawt_task_manager_complete(tasks, task_id, "ok"));
+			g_clear_pointer(&task_id, g_free);
+		}
+
+		clawt_agent_set_activity(kudu, turn, NULL);
+
+		want = turn ? CLAWT_AGENT_ACTIVITY_WORKING
+		     : (waits || task) ? CLAWT_AGENT_ACTIVITY_WAITING
+		     : CLAWT_AGENT_ACTIVITY_IDLE;
+
+		clawt_daemon_activity_get(fixture.daemon, kudu, &activity);
+		g_assert_cmpint(activity.activity, ==, want);
+		g_assert_true(!(turn && activity.waiting));
+		g_assert_cmpint(activity.waiting, ==,
+		                want == CLAWT_AGENT_ACTIVITY_WAITING);
+		clawt_daemon_activity_clear(&activity);
+
+		listed = ipc(&fixture, "agent.list", NULL);
+		row = listed_agent(listed, "kudu");
+		g_assert_false(row_busy(row) && row_waiting(row));
+		g_assert_cmpstr(row_string(row, "activity"), ==,
+		                clawt_board_agent_activity_nick(want));
+		g_assert_cmpint(row_waiting(row), ==,
+		                want == CLAWT_AGENT_ACTIVITY_WAITING);
+		if (want == CLAWT_AGENT_ACTIVITY_WAITING)
+			g_assert_true(g_str_has_prefix(row_string(row, "waiting_reason"),
+			                               waits ? "wait: " : "task: "));
+	}
+
+	clawt_agent_set_activity(kudu, FALSE, NULL);
+	daemon_teardown(&fixture);
+}
+
 /*
  * Waits persist under the state directory and a new daemon picks them
  * up -- listed over IPC, cancellable over IPC, and the cancel told to
@@ -3317,6 +3717,12 @@ main(int argc, char *argv[])
 	                test_the_agent_row_follows_its_waits);
 	g_test_add_func("/waits/daemon/operator-cancel-moves-the-row",
 	                test_an_operator_cancel_moves_the_row);
+	g_test_add_func("/waits/daemon/roster/waiting-on-a-wait",
+	                test_the_roster_waits_on_a_wait);
+	g_test_add_func("/waits/daemon/roster/waiting-on-an-open-task",
+	                test_the_roster_waits_on_an_open_task);
+	g_test_add_func("/waits/daemon/roster/precedence",
+	                test_the_roster_precedence);
 
 	return g_test_run();
 }

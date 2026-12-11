@@ -752,6 +752,7 @@ clawt_board_agent_clear(ClawtBoardAgent *agent)
     g_free(agent->step_tool);
     g_free(agent->turn_task);
     g_free(agent->wait_label);
+    g_free(agent->waiting_task);
     memset(agent, 0, sizeof(*agent));
 }
 
@@ -1341,14 +1342,38 @@ add_agent_live(JsonBuilder *builder, const Build *b, ClawtBoardAgent *info)
      * so a client that shows "and waiting on a build" has it -- and are
      * absent otherwise, the same as agent.list (since 0.78.0).
      */
-    add_string(builder, "activity", clawt_board_agent_activity_nick(
-        clawt_board_agent_activity(info->turn_started > 0,
-                                   info->waits_pending)));
-    add_int(builder, "waits_pending", (gint64)info->waits_pending);
+    /*
+     * The roster's rule since #198/#306: an open task in its hands with
+     * no turn is waiting too, the same as agent.list says.  `waiting`
+     * and `waiting_reason` ride with it.
+     */
+    {
+        ClawtAgentActivity activity = clawt_roster_activity(
+            info->turn_started > 0, info->waits_pending, info->tasks_open);
+        g_autofree gchar *reason = NULL;
 
-    if (info->waits_pending > 0) {
-        add_string(builder, "wait_label", info->wait_label);
-        add_time(builder, "waiting_since", info->waiting_since);
+        add_string(builder, "activity",
+                   clawt_board_agent_activity_nick(activity));
+        add_int(builder, "waits_pending", (gint64)info->waits_pending);
+
+        if (info->waits_pending > 0) {
+            add_string(builder, "wait_label", info->wait_label);
+            add_time(builder, "waiting_since", info->waiting_since);
+        }
+
+        if (activity == CLAWT_AGENT_ACTIVITY_WAITING) {
+            reason = clawt_roster_waiting_reason(info->waits_pending,
+                                                 info->wait_label,
+                                                 info->waiting_task);
+            json_builder_set_member_name(builder, "waiting");
+            json_builder_add_boolean_value(builder, TRUE);
+            add_string(builder, "waiting_reason", reason);
+
+            if (info->waits_pending == 0) {
+                add_string(builder, "waiting_task", info->waiting_task);
+                add_time(builder, "waiting_since", info->task_since);
+            }
+        }
     }
 
     if (info->step_text != NULL || info->step_tool != NULL) {
@@ -1961,14 +1986,19 @@ render_live(GString *out, JsonObject *who, gint64 now, gint indent)
     JsonObject *step = member_object(who, "step");
     JsonObject *current = member_object(who, "current_task");
 
-    /* Not in a turn and waiting on its own background work: say on what. */
-    if (g_strcmp0(member_string(who, "activity"), "waiting") == 0) {
-        g_autofree gchar *raw = clawt_board_waiting_label(
-            member_string(who, "wait_label"), member_int(who, "waiting_since"),
-            now);
-        g_autofree gchar *line = one_line(raw, BOARD_NOTE_BYTES);
+    /*
+     * Not in a turn and waiting on work in flight -- its own wait, or a
+     * task it holds (#198 #306): say on what, in the words every client
+     * uses.
+     */
+    {
+        g_autofree gchar *raw = clawt_roster_agent_waiting_label(who, now);
 
-        g_string_append_printf(out, "%*s%s\n", indent, "", line);
+        if (raw != NULL) {
+            g_autofree gchar *line = one_line(raw, BOARD_NOTE_BYTES);
+
+            g_string_append_printf(out, "%*s%s\n", indent, "", line);
+        }
     }
 
     if (current != NULL) {

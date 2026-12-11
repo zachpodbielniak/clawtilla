@@ -72,9 +72,14 @@ feed_activity(ClawtDaemon *self, ClawtAgent *agent)
 {
     ClawtDaemonActivity activity;
 
+    /*
+     * The waits-only reading: an open task with no wait and no turn is
+     * exactly the orphan the watch looks for, and the roster's `waiting`
+     * (which counts that task) would hide it.
+     */
     clawt_daemon_activity_get(self, agent, &activity);
     clawt_stuck_watch_set_activity(self->stuck, clawt_agent_get_id(agent),
-                                   activity.activity);
+                                   activity.wait_activity);
     clawt_daemon_activity_clear(&activity);
 }
 

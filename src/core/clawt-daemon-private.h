@@ -3137,22 +3137,41 @@ void clawt_daemon_wait_teardown(ClawtDaemon *self);
 
 /**
  * ClawtDaemonActivity:
- * @activity: clawt_board_agent_activity() of the agent's busy flag and
- *   its pending waits
+ * @activity: clawt_roster_activity() of the agent's busy flag, its
+ *   pending waits and its open tasks: what `activity` says on the wire
+ *   (since #198/#306)
+ * @wait_activity: clawt_board_agent_activity() of the busy flag and the
+ *   waits alone -- #71's reading, which the stuck watch keeps, because an
+ *   open task with no wait and no turn is the orphan it looks for
  * @waits_pending: how many waits it has pending
  * @wait_label: (nullable): the newest one's clawt_wait_display_label()
  * @waiting_since: when the oldest pending one was set, a Unix time in
  *   seconds, or 0 for none
+ * @tasks_open: how many tasks assigned to it are running, or blocked on
+ *   its own clawtilla_task_progress `waiting_on`
+ * @waiting_task: (nullable): the newest of those, when there is one
+ * @task_since: that task's clawt_task_get_last_sign_of_life(), or 0
+ * @waiting: @activity is %CLAWT_AGENT_ACTIVITY_WAITING; never TRUE in a
+ *   turn
+ * @waiting_reason: (nullable): clawt_roster_waiting_reason(), while
+ *   @waiting
  *
  * What an agent is doing, as agent.list, agent.activity and the board's
- * source report it (since 0.78.0).  clawt_daemon_activity_clear() frees
- * @wait_label.
+ * source report it (since 0.78.0).  Read from in-memory state only: the
+ * agent's flag, the wait manager and the task manager's open tasks.
+ * clawt_daemon_activity_clear() frees the strings.
  */
 typedef struct {
     ClawtAgentActivity  activity;
+    ClawtAgentActivity  wait_activity;
     guint               waits_pending;
     gchar              *wait_label;
     gint64              waiting_since;
+    guint               tasks_open;
+    gchar              *waiting_task;
+    gint64              task_since;
+    gboolean            waiting;
+    gchar              *waiting_reason;
 } ClawtDaemonActivity;
 
 /**
@@ -3183,8 +3202,11 @@ void clawt_daemon_activity_clear(ClawtDaemonActivity *activity);
  * @builder: inside an agent's object
  * @agent: the agent
  *
- * `activity`, `waits_pending`, and -- while it has a wait pending --
- * `wait_label` and `waiting_since`, on an agent.list / agent.show object.
+ * `activity`, `waiting`, `waits_pending`, and -- while it has a wait
+ * pending -- `wait_label`; while it is waiting, `waiting_reason` and
+ * (for an open task) `waiting_task`; and `waiting_since` whenever either
+ * a wait is pending or it is waiting, on an agent.list / agent.show
+ * object.
  */
 void clawt_daemon_activity_add_members(ClawtDaemon *self,
                                        JsonBuilder *builder,
@@ -3199,10 +3221,23 @@ void clawt_daemon_activity_add_members(ClawtDaemon *self,
  * agent.activity event said, publishes one (docs/ipc-protocol.org,
  * "agent.activity").  Called where those inputs change -- a wait set,
  * held, expired, cancelled or ended; a turn's agent edge; a turn ended
- * by the daemon itself; a run-state change -- and nowhere else: no
- * timer and no polling.  An agent no longer in the fleet is forgotten.
+ * by the daemon itself; a run-state change; one of its tasks changing
+ * (clawt_daemon_activity_task_changed()) -- and nowhere else: no timer
+ * and no polling.  An agent no longer in the fleet is forgotten.
  */
 void clawt_daemon_activity_refresh(ClawtDaemon *self, const gchar *agent_id);
+
+/**
+ * clawt_daemon_activity_task_changed:
+ * @self: a #ClawtDaemon
+ * @task_id: a task that changed
+ *
+ * A task moving can move its assignee between waiting and idle, and a
+ * reassigned one its old assignee too: refreshes the assignee, and every
+ * agent whose last agent.activity named @task_id as its reason.
+ */
+void clawt_daemon_activity_task_changed(ClawtDaemon *self,
+                                        const gchar *task_id);
 
 JsonNode *
 clawt_daemon_handle_wait(
