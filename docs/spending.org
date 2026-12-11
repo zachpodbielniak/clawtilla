@@ -517,7 +517,7 @@ beside them.  Every spend read -- =clawtilla cost= with or without
 ~--by~, ~--chart~ and ~--task~, the Fleet and Spending pages, the daily
 caps, and the task and project budgets -- reads the live database and
 each of these archives, from =clawt_usage_database_paths()=.  A reset
-moves rows and does not copy them, so each turn counts one time.
+moves rows and does not copy them, so each turn counts one time.  Finding the archives lists the agent's state directory, so the task budgets, the project totals and the VENTURE mirror's run cost do it on a worker thread, never on the daemon's main loop; a restart holds autostart until that read has landed, and refuses an agent's message for a restored task with "try again" meanwhile.
 
 It also drops the in-memory watermark for that agent, and that half is
 not optional.  The replacement database numbers its rows from 1 again, so
