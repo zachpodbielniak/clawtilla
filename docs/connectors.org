@@ -1239,7 +1239,7 @@ Only the keys are clawtilla's to hold.  They are written 0600, never returned ov
 |---------------------------+-------------------+--------------|
 | ~clawtilla broker status~ | ~broker.status~   | on or off, which broker, its state, what it is doing, its dashboard and MCP URLs, every gateway server and whether its key is stored |
 | ~clawtilla broker start~  | ~broker.start~    | starts it in the background; refused while =broker.enabled= is off, or for Jentic One while an assigned agent is unconfined |
-| ~clawtilla broker stop~   | ~broker.stop~     | stops the containers; everything under =broker/= stays |
+| ~clawtilla broker stop~   | ~broker.stop~     | stops the containers; everything under =broker/= stays. A broker that never came up, and is not mid-start, is marked stopped without asking the backend |
 | ~clawtilla broker restart~ | ~broker.restart~ | a stop, then a start |
 | ~clawtilla broker logs~   | ~broker.logs~     | each container's last hundred lines, credential-shaped text redacted |
 | ~clawtilla broker key <agent or team:id>~ | ~broker.key~ | stores a gateway server's key from stdin |

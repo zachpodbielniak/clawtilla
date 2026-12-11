@@ -700,7 +700,8 @@ void clawt_broker_start(ClawtBroker *self);
  * @self: a #ClawtBroker
  *
  * Stops the containers in the background, leaving them and everything
- * under `<state_dir>/broker/` in place.
+ * under `<state_dir>/broker/` in place.  A broker that never came up,
+ * and is not mid-start, becomes stopped without asking the backend.
  */
 void clawt_broker_stop(ClawtBroker *self);
 

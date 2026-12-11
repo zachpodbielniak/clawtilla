@@ -1329,10 +1329,29 @@ check_restart(
 	state = settled_state(&fixture, NULL);
 	g_assert_cmpstr(state, ==, reload ? "refused" : "on");
 
-	if (restarts)
+	if (restarts) {
+		gint64 stop_deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+		/*
+		 * Stop returns at once.  A broker that really was up is still
+		 * STOPPING here, and the backend's answer arrives on this
+		 * context.  Drain that before judging, so a refused stop is
+		 * this test's failure rather than one that lands inside a
+		 * later wait on the same context.  A broker that never came
+		 * up is not STOPPING: nothing is iterated, and the assertion
+		 * below is the whole check.
+		 */
+		g_main_context_push_thread_default(fixture.context);
+		while (clawt_broker_get_state(fixture.daemon->broker) ==
+		       CLAWT_BROKER_STATE_STOPPING) {
+			g_assert_cmpint(g_get_monotonic_time(), <, stop_deadline);
+			g_main_context_iteration(fixture.context, FALSE);
+			g_usleep(1000);
+		}
+		g_main_context_pop_thread_default(fixture.context);
 		g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), !=,
 		                CLAWT_BROKER_STATE_RUNNING);
-	else
+	} else
 		g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), ==,
 		                CLAWT_BROKER_STATE_RUNNING);
 

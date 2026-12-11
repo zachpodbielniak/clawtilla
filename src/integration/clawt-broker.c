@@ -2433,8 +2433,17 @@ clawt_broker_stop(
 	 * secrets for a broker nobody turned on, and ask podman about it.  A
 	 * gateway an earlier daemon left behind is replaced, by name, at the
 	 * next start.
+	 *
+	 * A start that failed leaves the computer objects behind, and up
+	 * stays false until a START step succeeds, so those objects never
+	 * had a container.  The synchronous stop already returns in that
+	 * case.  This one used to run the chain anyway, and the warning
+	 * from that request is dispatched by whatever next iterates this
+	 * context.  A stop while STARTING still runs the chain: the worker
+	 * may already have created the container.
 	 */
-	if (self->computers == NULL) {
+	if (self->computers == NULL ||
+	    (!self->up && self->state != CLAWT_BROKER_STATE_STARTING)) {
 		set_state(self,
 		          (self->config != NULL &&
 		           self->flavour->enabled(self->config))
