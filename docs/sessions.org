@@ -259,3 +259,72 @@ running turn is allowed.
   original message yet.
 - A native fork from the main ~dm:~ room: it has no explicit libreclaw
   key, so it always replays.
+
+* Each room's own directory
+:PROPERTIES:
+:CUSTOM_ID: session-dir
+:END:
+
+Since 0.86.0 (VENTURE #213).  Two sessions of one agent can run at the same time -- a forge trigger's room and a task's room, a session and the main ~dm:~ -- and both work in the agent's one workspace.  When both picked the same name for an ad-hoc worktree, one could remove or clean the other's tree in the middle of a build.  Routing cannot prevent that, because the two sessions are intended.  So every room an agent talks in gets a directory that belongs to that room alone, and the turn's CLI is told where it is.
+
+** Where it is
+
+The directory is =<workspace>/<scratch_dir>/<key>/=.
+
+- ~agents.sessions.scratch_dir~ (default ~session-scratch~) is a path *relative to the agent's workspace*.  ~none~ turns the feature off for that agent, and so does an absolute path or a path with a ~..~ component (an empty string reads as no value in YAML, which is the default): then no directory is made and no variable is set.  It must be relative because the workspace is the one directory that every kind of computer already shares (see below).  It is not ~sessions~: that is libreclaw's own state directory, which is in the same place when the workspace is also the state directory.
+- The key is the room id, encoded by =clawt_session_dir_key_for_room()=.  Letters, digits, ~_~ and ~-~ are kept as they are.  ~.~ is kept too, except as the first character.  Every other byte, including ~:~, ~/~, ~%~, a space and a leading ~.~, is written as ~%XX~ in upper-case hex.  So ~task:task-01abc~ becomes ~task%3Atask-01abc~ and ~dm:user:chief~ becomes ~dm%3Auser%3Achief~.  A key never contains a separator, is never ~.~ or ~..~, and never starts with a dot.  It decodes to exactly one room (=clawt_session_dir_room_for_key()= accepts only the one spelling the encoder produces), so two rooms can never share a directory.  A key longer than 200 bytes is refused rather than cut short, and that room gets no directory.
+- The key is the *room*, which is also what ~CLAWTILLA_ROOM_ID~ names.  Under the default routing, one Matrix room can be several libreclaw sessions, one per sender.  Those sessions share the room's directory.
+
+** How the CLI gets it
+
+The daemon names the directory on every ~chat.message_in~ as ~session_dir~.  libreclaw 0.34.0 and later sets ~CLAWT_SESSION_DIR~ to that value for the turn's CLI.  If a message carries no directory, the variable is removed rather than left over from the previous turn, so a session that serves several rooms (~session.routing_mode: agent~) never hands one room's directory to another room's turn.  An older libreclaw ignores the member: the directory is still made and cleaned up, but the variable is not set.
+
+The path is the host's.  Which path to use depends on where the agent's tools run:
+
+| Where the agent works | The path it uses |
+|-----------------------+------------------|
+| On the host, unconfined | ~$CLAWT_SESSION_DIR~ as given |
+| In a bwrap box (~runtime.confine: bwrap~) | The same path: the box binds the workspace at its own path |
+| A container or VM computer with ~computer.workspace~ on | The same name under =/mnt/clawtilla/workspace/<scratch_dir>/=, or under =/mnt/clawtilla/workspaces/<agent>/<scratch_dir>/= on a shared computer.  These are the same rules a task checkout's in-box path follows |
+| A computer that is not given the workspace (ssh, ~computer.workspace: false~) | None.  The directory exists on the host only |
+
+The agent's TOOLS.org says this in the region the daemon rewrites, under "A directory for this conversation".  It names the root relative to the workspace (~session-scratch/~ by default), so the text is the same for every agent with the same setting, and for a container or VM it names the in-box root as well.  ~clawtilla_computer_exec~ does not set the variable inside the computer, because the command runs there as an argument vector and the daemon does not add anything to it.
+
+** Its life
+
+- *Made before the room's first delivery.*  Before each turn is handed over, the router asks for the room's directory (=clawt_mailbox_router_set_session_dir_func()=).  The first time, the daemon makes the directory on a worker thread, and the router holds the leased item, along with everything queued behind it for that agent, so the order is kept.  When the directory exists, the agent is drained again and the turn goes out with ~session_dir~.  The directory is made with mode 0700.  The wait is bounded: if the worker has not answered within 5 seconds (=SESSION_DIR_WAIT_MS=, for a filesystem that hangs), the agent is drained and the turn goes without the directory, which is logged once.  The make carries on, and the room's later turns name the directory once it exists.  If the directory cannot be made (permission denied, a full disk, a read-only workspace), the turn goes without it and the failure is logged once.  A minute later (=SESSION_DIR_RETRY_SECONDS=) the next delivery in that room starts a retry in the background.  That delivery, and every one while the retry runs, goes without the directory rather than waiting for it.  A retry that fails again is not logged again.  An item held longer than 60 seconds (=CLAWT_MAILBOX_ROUTER_HOLD_SECONDS=), or held under a link that has since closed, is let go.  Its lease then runs out and the mailbox hands it over again, so it is never delivered twice.
+- *Cleaned up when the room's session ends.*  These are the endings:
+  - a task finishes, which ends the task's room (~task:<id>~) for its assignee and for any other agent that has a directory for that room;
+  - libreclaw confirms that a session was dropped, which ends that session room.  This covers ~session.reset~, the archive sweep's drop and a deleted session;
+  - ~agent.reset~, which ends every one of the agent's rooms.
+
+  Every other room, such as a direct room, a trigger's room or a channel's room, keeps its directory, because nothing says its conversation ended.
+- *Cleaning up* means checking the directory for work git would lose and, if there is none, moving the directory to the trash with ~g_file_trash()~.  This is the freedesktop trash of the user the daemon runs as, so a removal can always be undone.  It is never a plain unlink: if the filesystem has no trash, the directory is kept and the log says why.  A directory that holds work is kept, and the daemon logs at ~g_message~: =session dir: kept <path> (<agent>'s room <room>, which has ended): <why>=.
+- *Swept at start.*  After the tasks and the sessions are restored, and after the restart's own decisions about the tasks it cut short (=clawt_daemon_tasks_reconcile()=), every agent's =<scratch_dir>= is listed on a worker thread.  A directory whose room is over is cleaned up the same way.  A room is over when it is a ~task:~ room whose task is terminal -- finished, which means it will not change state again, so a task the restart re-queues or will retry is not -- or no longer known (every open task is in memory at that point), or a ~session:~ room of that agent that is no longer in the room manager (it was deleted, or its row is gone).  The daemon decides which rooms are over on its main context, from the managers as they are when the listing returns.  So a restored session or an open task is never swept, and neither is anything created while the listing ran.  Names the scheme did not produce, hidden entries and links are left alone.
+
+Only one operation runs at a time for each room.  A release asked for while the directory is being made waits for the make.  A delivery that arrives during a release waits for the release and then makes the directory again, so a task that is reopened gets its directory back.  Different rooms run side by side.
+
+** What counts as work
+
+=clawt_session_dir_holds_work()= walks the directory without following links.  It looks for git repositories: a ~.git~ directory, or a ~.git~ file such as a worktree or submodule has.  Each repository is asked two questions:
+
+- *Uncommitted work*: does ~git status --porcelain --ignore-submodules=none~ print anything?  An untracked file counts.
+- *Unpushed commits*: is there any commit that no remote-tracking ref reaches (~git rev-list --count ... --not --remotes~)?  For a worktree (a ~.git~ file), only its HEAD is checked.  The branches it can see belong to its repository, not to it, and stay in that repository when the directory goes.  For a repository whose ~.git~ is a directory, HEAD and every local branch are checked, because all of them go with the directory.  So a repository with no remote at all keeps any commit it has, because there is nowhere it was pushed to.  A repository with no commits has nothing to lose.
+
+Anything the check cannot answer counts as work, and the directory is kept:
+
+- git fails, or does not answer within 10 seconds per command;
+- a directory cannot be read;
+- the tree has more than 200,000 entries or is more than 32 levels deep.
+
+Plain files and directories with no repository are not work.  A build tree with no git in it goes to the trash, where it can still be recovered.
+
+The git runs are hardened in the same way as a task checkout's reads (=clawt_task_checkout_read_git_bounded()=): the operator's system configuration is left out, the agent's hooks, fsmonitor and filter drivers are overridden, and Landlock is used where the kernel has it.  This matters because the agent wrote the repository, and its ~.git/config~ must not run anything as the daemon.
+
+** Threading
+
+The directory work never runs on the daemon's main context.  That covers each mkdir, the readdir of the sweep, every git run and the trash.  All of it is done in a GTask's thread function (=daemon-session-dir.c=).  The thread function works on copies and touches nothing of the daemon's.  Results come back through the GTask's callback on the daemon's context.  A git run waits on a private main context of its own on the worker, and is killed when its bound passes.  The router's question is answered from an in-memory table and never waits.  ~tests/test-session-dir.c~ proves this with a ~git~ that takes 300 ms per call: a 50 ms timer on the daemon's context keeps firing throughout, and no disk operation is ever on the main thread.  The shared test harness (=clawt_test_init()= in =tests/clawt-test-util.h=) turns session directories off for every other suite.  Those suites check a delivery straight after sending it, and with the feature on a room's first delivery waits a worker's round trip.  =tests/test-session-dir.c= turns it back on.
+
+** Safety
+
+The agent writes its whole workspace, so a symbolic link planted there must not make the daemon create or trash something elsewhere.  The root is created if it is missing, then resolved and required to be a real directory inside the resolved workspace.  Each entry is required to be a real directory, not a link, and to resolve to a path inside that root.  Anything else is refused and logged, and the directory is kept.  One race remains: a link swapped in between the check and the rename.  It needs an agent that is racing its own daemon inside its own workspace, and what it can reach is a rename into the trash, never a deletion.

@@ -748,6 +748,30 @@ runtime sessions.
 
 Not rendered into libreclaw: the daemon does this.
 
+### `agents.sessions.scratch_dir`
+
+- Type: string
+- Default: `session-scratch`
+- Since: 0.86.0
+
+Where each room's own directory goes, relative to the workspace.
+
+Every room the agent talks in -- a task's, a trigger's, a session's,
+the direct one -- gets <workspace>/<scratch_dir>/<room>/, made before
+the room's first delivery and given to the turn's CLI as
+CLAWT_SESSION_DIR, so two sessions running at once do not build in
+each other's trees. When the room's session ends the directory goes
+to the trash, unless git would lose something in it: uncommitted
+changes or commits no remote has. Those are kept and logged.
+
+Relative, so the directory stays wherever the workspace is shared: a
+bwrap box, or /mnt/clawtilla/workspace in a container or VM. An
+absolute path or one with .. in it turns the feature off for the
+agent; 'none' turns it off on purpose. Not 'sessions': that is libreclaw's
+own state directory.
+
+Not rendered into libreclaw: the daemon does this.
+
 ## `agents.runtime`
 
 How this agent's libreclaw instance is hosted.

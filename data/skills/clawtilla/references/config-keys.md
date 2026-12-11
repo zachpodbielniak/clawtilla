@@ -668,6 +668,7 @@ see security.md).
 | `agents.session.max_parked` | integer | `0` |  | How many parked conversations libreclaw keeps for this agent. |
 | `agents.sessions` | section |  |  | Named conversations with this agent, each its own room and its own libreclaw session. |
 | `agents.sessions.max_open` | integer | `8` |  | How many of this agent's sessions may be open at once. |
+| `agents.sessions.scratch_dir` | string | `session-scratch` |  | Where each room's own directory goes, relative to the workspace. |
 | `agents.runtime` | section |  |  | How this agent's libreclaw instance is hosted. |
 | `agents.runtime.type` | enum | `process` |  | process or embedded. |
 | `agents.runtime.confine` | enum |  |  | Run this agent's own CLI inside a bubblewrap sandbox: none or bwrap. Defaults to defaults.confine. |
