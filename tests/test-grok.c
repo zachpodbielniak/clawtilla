@@ -14,14 +14,17 @@
  * clock would, without a socket.
  *
  * The live tests are the exception, and they stay on loopback.  The
- * parent process never unshares: it re-execs this binary with -p for
- * that one path.  The child enters a user namespace and a network
- * namespace before g_test_init(), builds a tailscale0 with a real
- * tailnet address, and speaks HTTP only to a stub and to the daemon's
- * own listener.  The tailnet check is the same one a fleet uses; the
- * test does not weaken it.  If unshare(CLONE_NEWUSER) fails with
- * EPERM, EINVAL or ENOSYS, the child exits 77 and the parent skips.
- * The other tests keep running in the original namespaces.
+ * parent process never unshares.  It forks, and that child enters a
+ * user namespace and a network namespace before exec, then re-execs
+ * this binary with -p for that one path.  By main(), glib has already
+ * started its pool-spawner thread, and unshare(CLONE_NEWUSER) returns
+ * EINVAL in a multithreaded process, so the enter cannot move later.
+ * The child then builds a tailscale0 with a real tailnet address and
+ * speaks HTTP only to a stub and to the daemon's own listener.  The
+ * tailnet check is the same one a fleet uses; the test does not weaken
+ * it.  If that unshare fails with EPERM, EINVAL or ENOSYS, the child
+ * exits 77 and the parent skips.  The other tests keep running in the
+ * original namespaces.
  */
 
 #include <clawtilla.h>
@@ -1832,6 +1835,14 @@ nl_addr(int fd, unsigned int index, const gchar *text, guint prefix,
     nl_addattr(header, sizeof buf, IFA_ADDRESS, &ip, 4);
 
     if (nl_talk(fd, header) != 0) {
+        /*
+         * NLM_F_EXCL.  A fresh netns on this kernel already has
+         * 127.0.0.1 on lo, so the add is EEXIST and the address we
+         * wanted is already there.
+         */
+        if (errno == EEXIST)
+            return TRUE;
+
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not add %s to interface %u: %s", text, index,
                     g_strerror(errno));
@@ -1842,96 +1853,21 @@ nl_addr(int fd, unsigned int index, const gchar *text, guint prefix,
 }
 
 /*
- * A fresh user and network namespace with lo up and a dummy tailscale0
- * at 100.64.0.2.  The daemon's tailnet check reads the interfaces; this
- * is a real one, not a stub of the check.  Called only in the re-exec'd
- * child: unshare of the process that is already running the suite would
- * take its sockets with it.
+ * lo up and a dummy tailscale0 at 100.64.0.2.  The user and network
+ * namespaces were entered before exec.  This only configures them.
+ * The daemon's tailnet check reads the interfaces; this is a real one,
+ * not a stub of the check.
  */
 static gboolean
-enter_tailnet(GError **error)
+bring_up_tailnet(GError **error)
 {
-    char map[64];
     char buf[1024];
     struct nlmsghdr *header;
     struct ifinfomsg *info;
     struct rtattr *linkinfo;
-    uid_t uid;
-    gid_t gid;
     unsigned int lo;
     unsigned int tail;
-    int fd;
     int nl;
-    gssize wrote;
-
-    /*
-     * Where unprivileged user namespaces work, this is the forced
-     * failure: the syscall is not attempted, and the error is EPERM,
-     * the same result as kernel.unprivileged_userns_clone=0.
-     */
-    if (getenv("CLAWT_GROK_DENY_USERNS") != NULL) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "user namespace: %s", g_strerror(EPERM));
-        return FALSE;
-    }
-
-    uid = getuid();
-    gid = getgid();
-
-    if (syscall(SYS_unshare, CLONE_NEWUSER) != 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "user namespace: %s", g_strerror(errno));
-        return FALSE;
-    }
-
-    fd = (int)open("/proc/self/setgroups", O_WRONLY);
-
-    if (fd >= 0) {
-        (void)write(fd, "deny", 4);
-        close(fd);
-    }
-
-    snprintf(map, sizeof map, "0 %u 1\n", (guint)uid);
-    fd = (int)open("/proc/self/uid_map", O_WRONLY);
-
-    if (fd < 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "uid_map: %s", g_strerror(errno));
-        return FALSE;
-    }
-
-    wrote = write(fd, map, strlen(map));
-    close(fd);
-
-    if (wrote < 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "uid_map write: %s", g_strerror(errno));
-        return FALSE;
-    }
-
-    snprintf(map, sizeof map, "0 %u 1\n", (guint)gid);
-    fd = (int)open("/proc/self/gid_map", O_WRONLY);
-
-    if (fd < 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "gid_map: %s", g_strerror(errno));
-        return FALSE;
-    }
-
-    wrote = write(fd, map, strlen(map));
-    close(fd);
-
-    if (wrote < 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "gid_map write: %s", g_strerror(errno));
-        return FALSE;
-    }
-
-    if (syscall(SYS_unshare, CLONE_NEWNET) != 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "network namespace: %s", g_strerror(errno));
-        return FALSE;
-    }
 
     nl = (int)socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
 
@@ -1981,51 +1917,152 @@ enter_tailnet(GError **error)
     return TRUE;
 }
 
-/*
- * Prints the namespace error before the assert, which would otherwise hide it.
- * The live child already entered in main(), before g_test_init() created
- * threads.  unshare(CLONE_NEWUSER) returns EINVAL in a multithreaded
- * process, so a second enter only checks that the address is still there.
- */
+/* The address was configured before g_test_init().  Do not unshare here. */
 static void
 require_tailnet(void)
 {
     g_autofree gchar *found = NULL;
-    g_autoptr(GError) error = NULL;
 
     found = clawt_tailscale_find_address();
 
     if (g_strcmp0(found, "100.64.0.2") == 0)
         return;
 
-    if (enter_tailnet(&error))
-        return;
+    g_printerr("tailnet address is %s\n",
+               found != NULL ? found : "missing");
+    g_test_fail();
+}
 
-    g_printerr("enter_tailnet: %s\n",
-               error != NULL ? error->message : "it failed");
-    g_assert_no_error(error);
+/*
+ * Async-signal-safe.  Runs in the forked child before exec, while that
+ * child still has one thread.  After exec, glib's pool-spawner thread
+ * exists and unshare(CLONE_NEWUSER) returns EINVAL.
+ */
+static void
+child_die_userns(int err)
+{
+    const char *message = "user namespace: unknown\n";
+
+    if (err == EPERM)
+        message = "user namespace: Operation not permitted\n";
+    else if (err == EINVAL)
+        message = "user namespace: Invalid argument\n";
+    else if (err == ENOSYS)
+        message = "user namespace: Function not implemented\n";
+
+    (void)write(STDERR_FILENO, message, strlen(message));
+    _exit(77);
+}
+
+/* "0 <id> 1\n" into path.  No snprintf: this runs after fork. */
+static int
+write_id_map(const char *path, unsigned int id)
+{
+    char map[64];
+    char digits[16];
+    char *out;
+    unsigned int n;
+    int i;
+    int fd;
+    ssize_t wrote;
+
+    out = map;
+    *out++ = '0';
+    *out++ = ' ';
+    n = id;
+    i = 0;
+
+    if (n == 0)
+        digits[i++] = '0';
+
+    while (n > 0) {
+        digits[i++] = (char)('0' + (n % 10));
+        n /= 10;
+    }
+
+    while (i > 0)
+        *out++ = digits[--i];
+
+    *out++ = ' ';
+    *out++ = '1';
+    *out++ = '\n';
+
+    fd = (int)open(path, O_WRONLY);
+
+    if (fd < 0)
+        return -1;
+
+    wrote = write(fd, map, (size_t)(out - map));
+    close(fd);
+
+    return wrote < 0 ? -1 : 0;
 }
 
 static void
-child_marks_itself(gpointer data)
+child_enter_namespaces(gpointer data)
 {
+    uid_t uid;
+    gid_t gid;
+    int fd;
+
     (void)data;
-    g_setenv("CLAWT_GROK_LIVE_CHILD", "1", TRUE);
+
+    /*
+     * Where unprivileged user namespaces work, this is the forced
+     * failure: the syscall is not attempted, and the error is EPERM,
+     * the same result as kernel.unprivileged_userns_clone=0.
+     */
+    if (getenv("CLAWT_GROK_DENY_USERNS") != NULL)
+        child_die_userns(EPERM);
+
+    uid = getuid();
+    gid = getgid();
+
+    if (syscall(SYS_unshare, CLONE_NEWUSER) != 0)
+        child_die_userns(errno);
+
+    fd = (int)open("/proc/self/setgroups", O_WRONLY);
+
+    if (fd >= 0) {
+        (void)write(fd, "deny", 4);
+        close(fd);
+    }
+
+    if (write_id_map("/proc/self/uid_map", (unsigned int)uid) != 0 ||
+        write_id_map("/proc/self/gid_map", (unsigned int)gid) != 0) {
+        (void)write(STDERR_FILENO, "user namespace: map\n", 20);
+        _exit(77);
+    }
+
+    if (syscall(SYS_unshare, CLONE_NEWNET) != 0) {
+        (void)write(STDERR_FILENO, "network namespace\n", 18);
+        _exit(77);
+    }
+
 }
 
-/* Re-exec this binary for one test path, inside which enter_tailnet() runs. */
+/* Re-exec this binary for one test path.  The child unshares first. */
 static void
 spawn_live(const gchar *path)
 {
     gchar *argv[] = { (gchar *)"/proc/self/exe", (gchar *)"-p",
                       (gchar *)path, NULL };
+    g_auto(GStrv) env = NULL;
     g_autofree gchar *output = NULL;
     g_autofree gchar *errors = NULL;
     g_autoptr(GError) error = NULL;
     gint status = 0;
 
-    g_assert_true(g_spawn_sync(NULL, argv, NULL, (GSpawnFlags)0,
-                               child_marks_itself, NULL, &output, &errors,
+    /*
+     * The mark is put on the child's environment here, in the parent,
+     * so the forked child does not call setenv.  The child setup only
+     * unshares, which is async-signal-safe.
+     */
+    env = g_get_environ();
+    env = g_environ_setenv(env, "CLAWT_GROK_LIVE_CHILD", "1", TRUE);
+
+    g_assert_true(g_spawn_sync(NULL, argv, env, (GSpawnFlags)0,
+                               child_enter_namespaces, NULL, &output, &errors,
                                &status, &error));
     g_assert_no_error(error);
 
@@ -2089,8 +2126,12 @@ on_stub(SoupServer *server, SoupServerMessage *message, const char *path,
     (void)path;
     (void)query;
 
-    g_signal_connect(message, "got-body", G_CALLBACK(on_stub_body),
-                     user_data);
+    /*
+     * soup_server_add_handler() is called with the body already read,
+     * and got-body has already been emitted.  A connect() here never
+     * runs, the message is never paused, and libsoup answers 500.
+     */
+    on_stub_body(message, user_data);
 }
 
 static Stub *
@@ -2175,6 +2216,25 @@ on_tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+/*
+ * g_source_remove() looks only in the default context.  A source attached
+ * to the fixture's context is not there, and the miss is a critical,
+ * which g_test treats as fatal.
+ */
+static void
+source_detach(GMainContext *context, guint id)
+{
+    GSource *source;
+
+    if (id == 0)
+        return;
+
+    source = g_main_context_find_source_by_id(context, id);
+
+    if (source != NULL)
+        g_source_destroy(source);
+}
+
 static gboolean
 on_flag(gpointer data)
 {
@@ -2197,11 +2257,22 @@ pump(Fixture *fixture, gboolean *done, guint max_ms)
     id = g_source_attach(watch, fixture->context);
     g_source_unref(watch);
 
+    /*
+     * libsoup sends a queued message only when the thread-default
+     * context is the one the message was queued on.  Iteration does
+     * not push that context; a GMainLoop does.  Without the push the
+     * queue source runs and then skips the message, so nothing ever
+     * calls connect().
+     */
+    g_main_context_push_thread_default(fixture->context);
+
     while ((done == NULL || !*done) && !fired)
         g_main_context_iteration(fixture->context, TRUE);
 
+    g_main_context_pop_thread_default(fixture->context);
+
     if (!fired)
-        g_source_remove(id);
+        source_detach(fixture->context, id);
 
     g_assert_false(fired);
 }
@@ -2220,11 +2291,16 @@ iterate_until(Fixture *fixture, gboolean (*ready)(gpointer), gpointer data,
     id = g_source_attach(watch, fixture->context);
     g_source_unref(watch);
 
+    /* Same reason as pump(): soup skips the message otherwise. */
+    g_main_context_push_thread_default(fixture->context);
+
     while (!ready(data) && !fired)
         g_main_context_iteration(fixture->context, TRUE);
 
+    g_main_context_pop_thread_default(fixture->context);
+
     if (!fired)
-        g_source_remove(id);
+        source_detach(fixture->context, id);
 
     g_assert_false(fired);
 }
@@ -2437,6 +2513,8 @@ live_setup(Fixture *fixture, guint stub_port)
 {
     g_autofree gchar *yaml = NULL;
     g_autofree gchar *key = NULL;
+    g_autofree gchar *cert = NULL;
+    g_autofree gchar *tls_key = NULL;
     g_autoptr(GError) error = NULL;
 
     fixture->dir = g_dir_make_tmp("clawt-grok-live-XXXXXX", NULL);
@@ -2448,11 +2526,24 @@ live_setup(Fixture *fixture, guint stub_port)
     key = g_build_filename(fixture->dir, "grok.key", NULL);
     g_assert_true(g_file_set_contents(key, "crsr_test", -1, NULL));
 
+    /*
+     * The tailnet address is a real TCP listener.  Binding it with no
+     * certificate makes the IPC server warn, and g_test treats that
+     * warning as fatal.  Same fixture pair the IPC TLS tests load.
+     * The warning stays; this config is what satisfies it.
+     */
+    cert = g_build_filename(CLAWT_TEST_FIXTURES, "tls", "test-cert.pem",
+                            NULL);
+    tls_key = g_build_filename(CLAWT_TEST_FIXTURES, "tls", "test-key.pem",
+                               NULL);
+
     yaml = g_strdup_printf(
         "daemon:\n"
         "  tailscale: true\n"
         "  webhook_enabled: true\n"
         "  webhook_port: 8791\n"
+        "  tls_cert: \"%s\"\n"
+        "  tls_key: \"%s\"\n"
         "  state_dir: \"%s/state\"\n"
         "  socket: \"%s/daemon.sock\"\n"
         "  automation_dir: \"%s/pods\"\n"
@@ -2463,12 +2554,14 @@ live_setup(Fixture *fixture, guint stub_port)
         "  - name: chief\n"
         "    type: grokbot\n"
         "    url: \"http://127.0.0.1:%u/hook\"\n"
-        "    token: \"file:%s\"\n"
+        "    token:\n"
+        "      file: \"%s\"\n"
         "    description: \"Chief of staff\"\n"
         "    scope: selected\n"
         "    agents: [oryx]\n"
         "orchestration:\n  max_hops: 4\n"
         "agents:\n  - id: oryx\n  - id: ibex\n",
+        cert, tls_key,
         fixture->dir, fixture->dir, fixture->dir, fixture->dir,
         fixture->dir, stub_port, key);
 
@@ -2542,15 +2635,24 @@ live_loop_body(void)
     clawt_daemon_grok_send(fixture.daemon, "oryx", NULL, NULL, 1, "chief",
                            "do the thing", NULL, 0, on_sent, &fixture);
 
+    g_main_context_push_thread_default(fixture.context);
+
     while (ticks < 3 && !g_atomic_int_get(&hold.released))
         g_main_context_iteration(fixture.context, TRUE);
 
+    g_main_context_pop_thread_default(fixture.context);
+
     g_assert_cmpuint(ticks, >=, 3);
     g_assert_false(g_atomic_int_get(&hold.released));
+    /*
+     * Still in flight: the callback is the refusal or the settle, and
+     * neither has a reason to have run while the store is locked.
+     */
+    g_assert_cmpstr(fixture.refusal, ==, NULL);
     g_assert_false(fixture.answered);
     hold_release(&hold);
     g_thread_join(backstop);
-    g_source_remove(tick_id);
+    source_detach(fixture.context, tick_id);
     sqlite3_close(hold.db);
     hold.db = NULL;
 
@@ -2559,12 +2661,16 @@ live_loop_body(void)
     ticks = 0;
     tick_id = attach_ticks(&fixture, &ticks);
 
+    g_main_context_push_thread_default(fixture.context);
+
     while (ticks < 3 && stub->held->len > 0)
         g_main_context_iteration(fixture.context, TRUE);
 
+    g_main_context_pop_thread_default(fixture.context);
+
     g_assert_cmpuint(ticks, >=, 3);
     g_assert_cmpuint(stub->held->len, >, 0);
-    g_source_remove(tick_id);
+    source_detach(fixture.context, tick_id);
     stub_release(stub);
     pump(&fixture, &fixture.answered, 3000);
     g_assert_null(fixture.refusal);
@@ -2598,8 +2704,12 @@ live_loop_body(void)
         http_report(&fixture, session, clawt_grok_job_get_id(job), token,
                     "three venues", &http);
 
+        g_main_context_push_thread_default(fixture.context);
+
         while (ticks < 3 && !http.done && !g_atomic_int_get(&hold.released))
             g_main_context_iteration(fixture.context, TRUE);
+
+        g_main_context_pop_thread_default(fixture.context);
 
         g_assert_cmpuint(ticks, >=, 3);
         g_assert_false(http.done);
@@ -2608,7 +2718,7 @@ live_loop_body(void)
         sqlite3_close(hold.db);
         hold.db = NULL;
         pump(&fixture, &http.done, 3000);
-        g_source_remove(tick_id);
+        source_detach(fixture.context, tick_id);
         g_assert_cmpuint(http.status, ==, 200);
         assert_fenced_in_pair(&fixture, "three venues");
     }
@@ -2716,33 +2826,19 @@ int
 main(int argc, char **argv)
 {
     /*
-     * Only the re-exec'd child, and only the -p path it was given.  The
-     * parent suite does not enter a namespace.  unshare(CLONE_NEWUSER)
-     * returns EINVAL once the process has more than one thread, and
-     * g_test_init() starts threads, so the child enters here.
-     * enter_tailnet() uses snprintf on that path: a GLib call can start
-     * the thread that makes the second unshare fail.  A missing user
-     * namespace (EPERM, EINVAL, ENOSYS) is exit 77, which spawn_live()
-     * turns into g_test_skip.  The suite keeps running.  Anything else
-     * (the namespace was entered, then setup failed) is a real failure.
+     * Only the re-exec'd child, and only the -p path it was given.
+     * The namespaces were entered before exec.  This brings the
+     * interfaces up.  A missing user namespace never reaches here:
+     * the forked child exits 77 and spawn_live() skips.
      */
     if (getenv("CLAWT_GROK_LIVE_CHILD") != NULL) {
         GError *error = NULL;
 
-        if (!enter_tailnet(&error)) {
-            const gchar *message;
-            gboolean no_userns;
-
-            message = error != NULL ? error->message : "it failed";
-            no_userns = error != NULL &&
-                g_str_has_prefix(message, "user namespace:");
-            g_printerr("%s\n", message);
+        if (!bring_up_tailnet(&error)) {
+            g_printerr("%s\n",
+                       error != NULL ? error->message : "tailnet failed");
             fflush(stderr);
             g_clear_error(&error);
-
-            if (no_userns)
-                return 77;
-
             return 1;
         }
     }
