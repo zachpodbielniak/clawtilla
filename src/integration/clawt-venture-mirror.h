@@ -210,18 +210,36 @@ void clawt_venture_mirror_set_inbound(ClawtVentureMirror              *self,
 void clawt_venture_mirror_poll(ClawtVentureMirror *self);
 
 /**
+ * ClawtVentureMirrorCostReply:
+ * @micros: what the task cost, in micro-dollars
+ * @reply_data: what the mirror passed with the question
+ *
+ * How a cost func hands its answer back.  Called exactly once per
+ * question, from the mirror's context.
+ */
+typedef void (*ClawtVentureMirrorCostReply)(gint64   micros,
+                                            gpointer reply_data);
+
+/**
  * ClawtVentureMirrorCostFunc:
  * @mirror: the mirror
  * @task_id: a finished task
+ * @reply: where the answer goes
+ * @reply_data: pass to @reply
  * @user_data: data passed to clawt_venture_mirror_set_cost_func()
  *
- * What a task cost, every agent's turns on it together.
+ * What a task cost, every agent's turns on it together.  Reading that
+ * is disk -- every agent's ledgers and their reset archives -- so it
+ * must not block: read elsewhere and call @reply, once, on the mirror's
+ * context.  The mirror holds the task's run open until it does.
  *
- * Returns: micro-dollars
+ * Asynchronous since 0.86.0; it returned the cost before.
  */
-typedef gint64 (*ClawtVentureMirrorCostFunc)(ClawtVentureMirror *mirror,
-                                             const gchar        *task_id,
-                                             gpointer            user_data);
+typedef void (*ClawtVentureMirrorCostFunc)(ClawtVentureMirror         *mirror,
+                                           const gchar                *task_id,
+                                           ClawtVentureMirrorCostReply reply,
+                                           gpointer                    reply_data,
+                                           gpointer                    user_data);
 
 /**
  * clawt_venture_mirror_set_cost_func:

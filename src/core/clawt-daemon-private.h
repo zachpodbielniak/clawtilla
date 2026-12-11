@@ -1640,6 +1640,17 @@ JsonNode *clawt_daemon_venture_mirror_describe(ClawtDaemon *self,
 guint     clawt_daemon_venture_mirror_retry(ClawtDaemon *self,
                                             const gchar *task_id);
 /*
+ * What @task_id cost, every agent's turns on it with their reset
+ * archives: read on a worker thread, and handed to @reply on the
+ * daemon's context.  The venture mirror's cost func; a test calls it
+ * directly.  @reply is always called, once, and never before this
+ * returns.
+ */
+void      clawt_daemon_venture_mirror_cost(ClawtDaemon                *self,
+                                           const gchar                *task_id,
+                                           ClawtVentureMirrorCostReply reply,
+                                           gpointer                    reply_data);
+/*
  * How @agent_id stands for a VENTURE team's ticket: its open tasks, and
  * @leads when it leads a team; -1 when it is no fleet agent.
  */

@@ -457,45 +457,109 @@ static const ClawtVentureMirrorInbound inbound = {
 
 /*
  * What a task cost: every agent's turns tagged with it, from their usage
- * ledgers -- the same reading the project budgets total.  Read when the
- * task's run is closed, once.
+ * ledgers and the reset archives beside them -- the same reading the
+ * project budgets total.  Read when the task's run is closed, once, on a
+ * worker thread: the mirror asks from its step machine on the main
+ * context, and the reading lists directories and opens SQLite files.
  */
-static gint64
-mirror_cost(ClawtVentureMirror *mirror, const gchar *task_id,
-            gpointer user_data)
+typedef struct {
+    GPtrArray                  *state_dirs;  /* gchar *, owned */
+    gchar                      *task_id;
+    gint64                      micros;
+    ClawtVentureMirrorCostReply reply;
+    gpointer                    reply_data;
+} CostRead;
+
+static void
+cost_read_free(CostRead *read)
 {
-    ClawtDaemon *self = user_data;
+    g_ptr_array_unref(read->state_dirs);
+    g_free(read->task_id);
+    g_free(read);
+}
+
+/* On the worker: disk only, no daemon state. */
+static void
+cost_read_thread(GTask *task, gpointer source, gpointer data,
+                 GCancellable *cancellable)
+{
+    CostRead *read = data;
     g_autoptr(GHashTable) ids = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                       g_free, NULL);
     g_autoptr(GHashTable) spend = g_hash_table_new_full(g_str_hash,
                                                         g_str_equal, g_free,
                                                         NULL);
-    GPtrArray *agents;  /* transfer none */
-    gpointer value;
-    guint i;
 
+    (void)source;
+    (void)cancellable;
+
+    g_hash_table_add(ids, g_strdup(read->task_id));
+    clawt_usage_agents_task_spend(read->state_dirs, ids, spend, NULL);
+    read->micros = (gint64)GPOINTER_TO_SIZE(g_hash_table_lookup(
+        spend, read->task_id));
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the daemon's context: the answer goes to whoever asked. */
+static void
+on_cost_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+    CostRead *read = g_task_get_task_data(G_TASK(result));
+
+    (void)source;
+    (void)data;
+
+    read->reply(read->micros, read->reply_data);
+}
+
+void
+clawt_daemon_venture_mirror_cost(
+    ClawtDaemon                *self,
+    const gchar                *task_id,
+    ClawtVentureMirrorCostReply reply,
+    gpointer                    reply_data
+){
+    g_autoptr(GTask) task = NULL;
+    CostRead *read;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(task_id != NULL);
+    g_return_if_fail(reply != NULL);
+
+    /* Which agents, from the config on this thread: no file is touched. */
+    read = g_new0(CostRead, 1);
+    read->state_dirs = clawt_daemon_agent_state_dirs(self);
+    read->task_id = g_strdup(task_id);
+    read->reply = reply;
+    read->reply_data = reply_data;
+
+    /*
+     * The callback lands on the daemon's context, where the mirror runs.
+     * No source object and no daemon reference: the read carries all it
+     * needs, and the reply's own data (the mirror's job) holds the
+     * mirror alive until it is called.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    task = g_task_new(NULL, NULL, on_cost_read, NULL);
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_source_tag(task, clawt_daemon_venture_mirror_cost);
+    g_task_set_task_data(task, read, (GDestroyNotify)cost_read_free);
+    g_task_run_in_thread(task, cost_read_thread);
+}
+
+static void
+mirror_cost(ClawtVentureMirror *mirror, const gchar *task_id,
+            ClawtVentureMirrorCostReply reply, gpointer reply_data,
+            gpointer user_data)
+{
     (void)mirror;
 
-    g_hash_table_add(ids, g_strdup(task_id));
-    agents = clawt_agent_manager_list(self->agents);
-
-    for (i = 0; agents != NULL && i < agents->len; i++) {
-        g_autofree gchar *state_dir = clawt_config_agent_state_dir(
-            self->config, clawt_agent_get_id(g_ptr_array_index(agents, i)));
-        g_autoptr(GPtrArray) paths = NULL;
-        guint p;
-
-        if (state_dir == NULL)
-            continue;
-
-        paths = clawt_usage_database_paths(state_dir, NULL);
-        for (p = 0; paths != NULL && p < paths->len; p++)
-            clawt_usage_task_spend(g_ptr_array_index(paths, p), ids, spend,
-                                   NULL);
-    }
-
-    value = g_hash_table_lookup(spend, task_id);
-    return (gint64)GPOINTER_TO_SIZE(value);
+    clawt_daemon_venture_mirror_cost(user_data, task_id, reply, reply_data);
 }
 
 /*

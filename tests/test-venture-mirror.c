@@ -1437,14 +1437,71 @@ test_venture_notes_not_echoed(Fixture *fixture, gconstpointer data)
 
 /* ── External runs (0.45.0) ──────────────────────────────────────── */
 
-static gint64
-fake_cost(ClawtVentureMirror *mirror, const gchar *task_id, gpointer data)
+/* A cost func's answer, waiting to be given from an idle. */
+typedef struct {
+    ClawtVentureMirrorCostReply reply;
+    gpointer                    reply_data;
+    gint64                      micros;
+} CostAnswer;
+
+static gboolean
+on_cost_answer(gpointer data)
 {
+    CostAnswer *answer = data;
+
+    answer->reply(answer->micros, answer->reply_data);
+    g_free(answer);
+    return G_SOURCE_REMOVE;
+}
+
+/* $0.42, answered later from the main loop, as a real read is. */
+static void
+fake_cost(ClawtVentureMirror *mirror, const gchar *task_id,
+          ClawtVentureMirrorCostReply reply, gpointer reply_data,
+          gpointer data)
+{
+    CostAnswer *answer = g_new0(CostAnswer, 1);
+
     (void)mirror;
     (void)task_id;
     (void)data;
 
-    return 420000;   /* $0.42 */
+    answer->reply = reply;
+    answer->reply_data = reply_data;
+    answer->micros = 420000;
+    g_idle_add(on_cost_answer, answer);
+}
+
+/* A cost func that holds its answer until the test gives it. */
+typedef struct {
+    guint                       asked;
+    ClawtVentureMirrorCostReply reply;
+    gpointer                    reply_data;
+} HeldCost;
+
+static void
+held_cost(ClawtVentureMirror *mirror, const gchar *task_id,
+          ClawtVentureMirrorCostReply reply, gpointer reply_data,
+          gpointer data)
+{
+    HeldCost *held = data;
+
+    (void)mirror;
+    (void)task_id;
+
+    held->asked++;
+    held->reply = reply;
+    held->reply_data = reply_data;
+}
+
+/* Runs the loop until @held has been asked, or a few seconds pass. */
+static void
+wait_for_cost_question(HeldCost *held)
+{
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+    while (held->asked == 0 && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(NULL, FALSE);
 }
 
 /*
@@ -1523,6 +1580,71 @@ test_a_refused_run_is_not_retried(Fixture *fixture, gconstpointer data)
                      ==, 1);
     g_assert_null(find_sent(fixture, "PATCH", "/api/v1/runs/external/"));
     g_assert_nonnull(find_sent(fixture, "PATCH", "/api/v1/ticket/1"));
+}
+
+/*
+ * The cost is read off the main loop now (every agent's ledgers and
+ * their reset archives), so it arrives later than the step that asks.
+ * The run stays open until it does: nothing is closed with a guess, the
+ * mirror holds its one job meanwhile so a second save of the finished
+ * task cannot close the same run, and once the answer is in the run is
+ * closed exactly once, with that figure.
+ */
+static void
+test_a_run_waits_for_its_cost(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autoptr(JsonNode) finish = NULL;
+    HeldCost held = { 0 };
+    Sent *sent;
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_cost_func(fixture->mirror, held_cost, &held,
+                                       NULL);
+    drain(fixture);
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/runs/external"),
+                     ==, 1);
+    g_assert_cmpuint(held.asked, ==, 0);
+
+    clawt_task_set_result(task, "Fixed.");
+    clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    clawt_venture_mirror_kick(fixture->mirror);
+    wait_for_cost_question(&held);
+    g_assert_cmpuint(held.asked, ==, 1);
+
+    /* Asked, not answered: the run is still open, the mirror busy. */
+    g_assert_true(clawt_venture_mirror_is_busy(fixture->mirror));
+    g_assert_null(find_sent(fixture, "PATCH", "/api/v1/runs/external/"));
+
+    /* Saved again while the read is out: no second question, no close. */
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    clawt_venture_mirror_kick(fixture->mirror);
+    for (i = 0; i < 50; i++)
+        g_main_context_iteration(NULL, FALSE);
+    g_assert_cmpuint(held.asked, ==, 1);
+    g_assert_null(find_sent(fixture, "PATCH", "/api/v1/runs/external/"));
+
+    held.reply(1234567, held.reply_data);
+    drain(fixture);
+
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/runs/external/"),
+                     ==, 1);
+    sent = find_sent(fixture, "PATCH", "/api/v1/runs/external/70");
+    g_assert_nonnull(sent);
+    g_assert_cmpstr(json_object_get_string_member(body_of(sent, &finish),
+                                                  "cost"), ==, "1.234567 USD");
+    g_assert_cmpstr(json_object_get_string_member(
+        json_node_get_object(finish), "state"), ==, "succeeded");
+
+    /* The queued second save went through without closing it again. */
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+    g_assert_cmpuint(held.asked, ==, 1);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/runs/external/"),
+                     ==, 1);
 }
 
 /* Without a cost function, no runs at all. */
@@ -3245,6 +3367,7 @@ main(int argc, char *argv[])
     ADD("no-intake-without-the-switch", test_no_intake_without_the_switch);
     ADD("venture-notes-not-echoed", test_venture_notes_not_echoed);
     ADD("a-run-is-opened-and-closed", test_a_run_is_opened_and_closed);
+    ADD("a-run-waits-for-its-cost", test_a_run_waits_for_its_cost);
     ADD("a-refused-run-is-not-retried", test_a_refused_run_is_not_retried);
     ADD("no-runs-without-cost", test_no_runs_without_cost);
     ADD("branch-is-linked-once", test_branch_is_linked_once);

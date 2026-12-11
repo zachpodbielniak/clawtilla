@@ -206,6 +206,7 @@ typedef enum {
     STEP_COMMENT,
     STEP_COMMENT_ADOPT,
     STEP_RUN_START,
+    STEP_RUN_COST,
     STEP_RUN_FINISH,
     STEP_LINK,
     STEP_PULL_REQUEST,
@@ -747,6 +748,7 @@ description_of(ClawtTask *task)
 /* ── The steps ───────────────────────────────────────────────────── */
 
 static void step_run(Job *job);
+static void on_run_cost(gint64 micros, gpointer data);
 static void step_link(Job *job);
 static void written_by(Job *job, Account *account, gint64 organization_id);
 static void job_forbidden(Job *job, const gchar *body, const gchar *what);
@@ -1183,10 +1185,33 @@ step_run(Job *job)
         return;
     }
 
+    /*
+     * What it cost is read off the main loop (every agent's ledgers, and
+     * the reset archives beside them): asked here, and the run is closed
+     * in on_run_cost() once the answer is back.  The job is this mirror's
+     * one job in flight until then (self->busy), so no other row -- not
+     * this task's next one either -- can close the same run meanwhile,
+     * and `_run_done` is written only by the close's answer.
+     */
+    job->step = STEP_RUN_COST;
+    self->cost(self, clawt_task_get_id(job->task), on_run_cost, job,
+               self->cost_data);
+}
+
+/* The cost is in: the run is closed with it, its state and branch. */
+static void
+on_run_cost(gint64 micros, gpointer data)
+{
+    Job *job = data;
+    g_autoptr(JsonNode) node = object_node_new();
+    JsonObject *o = json_node_get_object(node);
+    const gchar *branch = clawt_task_get_checkout_branch(job->task);
+    gint64 run = receipt_int(job, "_run");
+
+    g_return_if_fail(job->step == STEP_RUN_COST);
+
     {
         ClawtTaskState state = clawt_task_get_state(job->task);
-        gint64 micros = self->cost(self, clawt_task_get_id(job->task),
-                                   self->cost_data);
         g_autofree gchar *cost = g_strdup_printf("%" G_GINT64_FORMAT ".%06"
                                                  G_GINT64_FORMAT " USD",
                                                  micros / 1000000,
