@@ -534,6 +534,9 @@ board_card(JsonObject *obj, gint64 now)
 	if (clawt_web_member_bool(obj, "quiet", FALSE))
 		clawt_web_add(meta, clawt_web_badge("quiet", "warn"));
 
+	if (clawt_web_member_int(obj, "stuck_since", 0) > 0)
+		clawt_web_add(meta, clawt_web_badge("stuck", "warn"));
+
 	clawt_web_add(card, meta);
 
 	add_blocks(card, obj);

@@ -819,6 +819,7 @@ card_parse(JsonObject *raw, GPtrArray *bars, gint64 now,
 
     card->blocks_line = blocks_line(array_member(raw, "blocks"));
     card->quiet = clawt_ipc_payload_boolean(raw, "quiet", FALSE);
+    card->stuck = clawt_ipc_payload_int(raw, "stuck_since", 0) > 0;
     card->chips = g_ptr_array_new_with_free_func(chip_free);
     chips = array_member(raw, "chips");
 

@@ -129,6 +129,9 @@ struct _ClawtTask {
     gint64 reported_at;
     gint64 activity_at;
 
+    /* When the reported stall began, 0 for not stuck.  Memory only. */
+    gint64 stuck_since;
+
     /*
      * Everyone who has owned it, oldest first, with the current
      * assignee always last.  One array rather than a "previous owner"
@@ -782,6 +785,7 @@ clawt_task_set_state(ClawtTask *self, ClawtTaskState state)
      */
     if (changed) {
         self->state_at = g_get_real_time() / G_USEC_PER_SEC;
+        self->stuck_since = 0;
 
         if (state == CLAWT_TASK_PENDING &&
             self->phase != CLAWT_TASK_PHASE_NONE) {
@@ -934,9 +938,37 @@ clawt_task_note_activity(ClawtTask *self, gint64 at)
 {
     g_return_if_fail(self != NULL);
 
+    /* A step taken since the stall began is the task moving again. */
+    if (self->stuck_since > 0 && at >= self->stuck_since)
+        self->stuck_since = 0;
+
     /* Steps can arrive out of order; the latest is the one that counts. */
     if (at > self->activity_at)
         self->activity_at = at;
+}
+
+gint64
+clawt_task_get_stuck_since(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->stuck_since;
+}
+
+void
+clawt_task_set_stuck_since(ClawtTask *self, gint64 since)
+{
+    g_return_if_fail(self != NULL);
+    self->stuck_since = since;
+}
+
+gchar *
+clawt_task_stuck_label(gint64 stuck_since, gint64 now)
+{
+    if (stuck_since <= 0)
+        return NULL;
+
+    return g_strdup_printf("stuck %" G_GINT64_FORMAT "m",
+                           MAX(now - stuck_since, 0) / 60);
 }
 
 gint64
@@ -1019,6 +1051,7 @@ clawt_task_transfer_owner(ClawtTask *self, const gchar *new_owner)
 
     g_free(self->assignee);
     self->assignee = g_strdup(new_owner);
+    self->stuck_since = 0;
 
     g_ptr_array_add(self->owners, g_strdup(new_owner));
 

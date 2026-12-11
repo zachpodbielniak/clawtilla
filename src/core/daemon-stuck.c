@@ -18,6 +18,13 @@
  *     the task a hung turn is reported against;
  *   - everything else about an agent or a task is something heard.
  *
+ * The signal also marks the task (`stuck_since`) and tells its
+ * delegator, once per stall.  The mark is the episode: while it is set
+ * nothing more is sent, and it goes when the task moves -- a progress
+ * note, a change of state or owner, a step on it (all in clawt-task.c
+ * and the manager), or its assignee starting a turn or setting a wait
+ * (here).
+ *
  * Seeded once at setup from the task manager and every agent's activity;
  * nothing after that reads the whole fleet, and nothing runs on a clock
  * but the watch's own per-task and per-agent timers.  What the watch has
@@ -128,6 +135,62 @@ forget_cpu_baseline(ClawtDaemon *self, const gchar *agent_id)
     clawt_busy_watch_forget(self->busy_watch, key);
 }
 
+/*
+ * Whether every turn @agent is running is known to be about some other
+ * task than @task_id.  A turn that names no task may be about this one.
+ */
+static gboolean
+turns_are_elsewhere(ClawtAgent *agent, const gchar *task_id)
+{
+    g_autoptr(GPtrArray) rooms = clawt_agent_dup_running_rooms(agent);
+    guint i;
+
+    for (i = 0; i < rooms->len; i++) {
+        const gchar *key = g_ptr_array_index(rooms, i);
+        const gchar *on = clawt_agent_get_turn_task_id_in(
+            agent, (key[0] == '\x01') ? NULL : key);
+
+        if (on == NULL || g_strcmp0(on, task_id) == 0)
+            return FALSE;
+    }
+
+    return rooms->len > 0;
+}
+
+/*
+ * @agent_id started a turn (@working) or set a wait: the stalls of its
+ * marked tasks are over, except those a turn about other work leaves be.
+ */
+static void
+unmark_for_agent(ClawtDaemon *self, const gchar *agent_id, gboolean working)
+{
+    ClawtAgent *agent = (self->agents != NULL)
+        ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    GHashTableIter iter;
+    gpointer key;
+
+    if (agent == NULL || self->tasks == NULL || self->stuck_marked == NULL)
+        return;
+
+    g_hash_table_iter_init(&iter, self->stuck_marked);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        ClawtTask *task = clawt_task_manager_get(self->tasks, key);
+
+        /* already cleared by the task moving, or gone: just forget it */
+        if (task == NULL || clawt_task_get_stuck_since(task) == 0) {
+            g_hash_table_iter_remove(&iter);
+            continue;
+        }
+
+        if (g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0 ||
+            (working && turns_are_elsewhere(agent, key)))
+            continue;
+
+        clawt_task_set_stuck_since(task, 0);
+        g_hash_table_iter_remove(&iter);
+    }
+}
+
 static void
 on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
@@ -155,6 +218,10 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
             clawt_enum_from_nick(CLAWT_TYPE_AGENT_ACTIVITY, nick, &value)) {
             clawt_stuck_watch_set_activity(self->stuck, subject,
                                            (ClawtAgentActivity)value);
+
+            if ((ClawtAgentActivity)value != CLAWT_AGENT_ACTIVITY_IDLE)
+                unmark_for_agent(self, subject,
+                    (ClawtAgentActivity)value == CLAWT_AGENT_ACTIVITY_WORKING);
 
             /* Out of its turn: no hung-turn measurement left to keep. */
             if ((ClawtAgentActivity)value != CLAWT_AGENT_ACTIVITY_WORKING)
@@ -192,8 +259,16 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
         self->tasks != NULL) {
         ClawtTask *task = clawt_task_manager_get(self->tasks, subject);
 
-        if (task != NULL)
+        if (task != NULL) {
             feed_task(self, task);
+
+            /*
+             * Not marked: if the watch had reported it, the task has
+             * moved since, and a later stall is a new one.
+             */
+            if (clawt_task_get_stuck_since(task) == 0)
+                clawt_stuck_watch_rearm(self->stuck, subject);
+        }
     }
 
     /*
@@ -248,6 +323,51 @@ stuck_sentence(ClawtDaemon *self, const gchar *task_id, const gchar *agent_id,
     }
 }
 
+/*
+ * Marks @task_id and tells its delegator, unless this stall was already
+ * said: the watch can report again (its owner took a turn on other work
+ * and went idle) without the task having moved.
+ */
+static void
+mark_and_tell(ClawtDaemon *self, const gchar *task_id, const gchar *agent_id,
+              ClawtStuckSignal signal, gint64 since_us, const gchar *message)
+{
+    ClawtTask *task = (self->tasks != NULL)
+        ? clawt_task_manager_get(self->tasks, task_id) : NULL;
+    g_autofree gchar *clipped = NULL;
+    g_autofree gchar *note = NULL;
+    g_autofree gchar *text = NULL;
+    gint64 minutes = MAX((g_get_real_time() - since_us) / G_USEC_PER_SEC / 60,
+                         0);
+
+    if (task == NULL || clawt_task_get_stuck_since(task) > 0)
+        return;
+
+    clawt_task_set_stuck_since(task, MAX(since_us / G_USEC_PER_SEC, 1));
+    g_hash_table_add(self->stuck_marked, g_strdup(task_id));
+
+    /* the note is an agent's words inside the daemon's own notice */
+    if (clawt_task_get_progress_note(task) != NULL) {
+        clipped = clawt_utf8_truncate(clawt_task_get_progress_note(task), 500,
+                                      FALSE);
+        note = clawt_preamble_escape(clipped);
+    }
+
+    if (signal == CLAWT_STUCK_ORPHANED) {
+        text = g_strdup_printf(
+            "%s has been idle on %s for %" G_GINT64_FORMAT " min with no "
+            "pending wait or turn; last note: %s", agent_id, task_id, minutes,
+            note != NULL ? note : "none");
+    } else {
+        g_autofree gchar *safe = clawt_preamble_escape(message);
+
+        text = g_strdup_printf("%s Last note: %s", safe,
+                               note != NULL ? note : "none");
+    }
+
+    clawt_daemon_send_stuck_notice(self, task, text);
+}
+
 static void
 on_stuck(ClawtStuckWatch *watch, const gchar *task_id, const gchar *agent_id,
          gint signal, gint64 since_us, const gchar *child, gpointer user_data)
@@ -269,6 +389,10 @@ on_stuck(ClawtStuckWatch *watch, const gchar *task_id, const gchar *agent_id,
                             MAX(since_us / G_USEC_PER_SEC, 1));
 
     g_message("stuck: %s (%s)", message, nick);
+
+    /* before the event, so whoever hears it reads a marked task */
+    mark_and_tell(self, task_id, agent_id, (ClawtStuckSignal)signal, since_us,
+                  message);
 
     event = clawt_event_new("task.stuck", task_id);
     clawt_event_set_detail(event, "task", task_id);
@@ -331,6 +455,8 @@ clawt_daemon_stuck_setup(ClawtDaemon *self)
     if (self->stuck != NULL || self->bus == NULL)
         return;
 
+    self->stuck_marked = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
     self->stuck = clawt_stuck_watch_new(self->main_context);
     clawt_stuck_watch_set_cpu_func(self->stuck, stuck_cpu, self, NULL);
     g_signal_connect(self->stuck, "stuck", G_CALLBACK(on_stuck), self);
@@ -370,4 +496,5 @@ clawt_daemon_stuck_teardown(ClawtDaemon *self)
 
     /* the timers go with it: one left armed would fire into a stopped daemon */
     g_clear_object(&self->stuck);
+    g_clear_pointer(&self->stuck_marked, g_hash_table_unref);
 }

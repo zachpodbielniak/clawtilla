@@ -10244,11 +10244,17 @@ append_task_line(GString *out, ClawtTask *task, const gchar *counterpart,
                    : clawt_task_get_created_at(task);
     g_autofree gchar *age = clawt_time_ago_label(stamp * G_USEC_PER_SEC, now);
 
-    g_string_append_printf(out, "  %s  %s  %s  %s  %s\n",
+    g_autofree gchar *stuck = clawt_task_stuck_label(
+        clawt_task_get_stuck_since(task), now / G_USEC_PER_SEC);
+
+    g_string_append_printf(out, "  %s  %s  %s%s%s%s  %s  %s\n",
                            clawt_task_get_id(task),
                            counterpart,
                            clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
                                               clawt_task_get_state(task)),
+                           stuck != NULL ? " (" : "",
+                           stuck != NULL ? stuck : "",
+                           stuck != NULL ? ")" : "",
                            age,
                            summary);
 }
@@ -10844,6 +10850,14 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                            clawt_task_get_assignee(task),
                            clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
                                               clawt_task_get_state(task)));
+
+    if (clawt_task_get_stuck_since(task) > 0) {
+        g_autofree gchar *stuck = clawt_task_stuck_label(
+            clawt_task_get_stuck_since(task),
+            g_get_real_time() / G_USEC_PER_SEC);
+
+        g_string_append_printf(out, " (%s)", stuck);
+    }
 
     /*
      * And which of the delegator's conversations asked for it -- under

@@ -695,6 +695,7 @@ struct _ClawtDaemon {
     /* Stuck tasks: the watch and what feeds it (daemon-stuck.c). */
     ClawtStuckWatch   *stuck;
     gulong             stuck_bus_handler;
+    GHashTable        *stuck_marked;   /* task ids carrying stuck_since */
     /* daemon-task.c: an answer from a waited-on agent ends the wait. */
     gulong             waits_bus_handler;
     GHashTable        *answers_by_pair;
@@ -3527,6 +3528,9 @@ gboolean clawt_daemon_turn_tree_busy(ClawtDaemon *self, const gchar *key,
  * its one signal published as `task.stuck`.
  */
 void clawt_daemon_stuck_setup(ClawtDaemon *self);
+/* @text to @task's delegator, one way, in the task's room (clawt-daemon.c). */
+void clawt_daemon_send_stuck_notice(ClawtDaemon *self, ClawtTask *task,
+                                    const gchar *text);
 void clawt_daemon_stuck_configure(ClawtDaemon *self);
 void clawt_daemon_stuck_teardown(ClawtDaemon *self);
 

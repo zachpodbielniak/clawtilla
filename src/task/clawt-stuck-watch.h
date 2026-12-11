@@ -237,6 +237,18 @@ void clawt_stuck_watch_note_event(ClawtStuckWatch *self,
                                   const gchar     *task_id);
 
 /**
+ * clawt_stuck_watch_rearm:
+ * @self: a #ClawtStuckWatch
+ * @task_id: a task whose reported stall is over
+ *
+ * The task moved while its owner stayed as it was -- a progress note on
+ * its behalf -- so a stall already reported is forgotten and its clock
+ * starts again from now.  Does nothing for a task not reported.
+ */
+void clawt_stuck_watch_rearm(ClawtStuckWatch *self,
+                             const gchar     *task_id);
+
+/**
  * clawt_stuck_watch_count_timers:
  * @self: a #ClawtStuckWatch
  *

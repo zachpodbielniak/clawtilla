@@ -1371,6 +1371,37 @@ void clawt_task_set_reported_at(ClawtTask *self, gint64 at);
 void clawt_task_set_progress_at(ClawtTask *self, gint64 at);
 
 /**
+ * clawt_task_get_stuck_since:
+ * @self: a #ClawtTask
+ *
+ * When the stall the daemon reported (`task.stuck`) began, a Unix time.
+ * Cleared when the task moves: a progress note, a change of state or
+ * owner, a step of its assignee's on it, or the assignee starting a turn
+ * or setting a wait.  In memory only: 0 after a restart.
+ *
+ * Returns: the time, or 0 when it is not stuck
+ */
+gint64 clawt_task_get_stuck_since(ClawtTask *self);
+
+/**
+ * clawt_task_set_stuck_since:
+ * @self: a #ClawtTask
+ * @since: when the stall began, a Unix time, or 0 to clear it
+ */
+void clawt_task_set_stuck_since(ClawtTask *self, gint64 since);
+
+/**
+ * clawt_task_stuck_label:
+ * @stuck_since: a task's `stuck_since`, a Unix time, or 0
+ * @now: the clock, a Unix time
+ *
+ * The marker as the CLI and the agent tools print it: "stuck 7m".
+ *
+ * Returns: (transfer full) (nullable): the label, or %NULL when not stuck
+ */
+gchar *clawt_task_stuck_label(gint64 stuck_since, gint64 now);
+
+/**
  * clawt_task_get_activity_at:
  * @self: a #ClawtTask
  *

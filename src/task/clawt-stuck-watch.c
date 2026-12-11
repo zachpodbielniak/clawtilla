@@ -851,6 +851,24 @@ clawt_stuck_watch_note_event(ClawtStuckWatch *self, const gchar *agent_id,
     }
 }
 
+void
+clawt_stuck_watch_rearm(ClawtStuckWatch *self, const gchar *task_id)
+{
+    TaskRec *rec;
+
+    g_return_if_fail(CLAWT_IS_STUCK_WATCH(self));
+    g_return_if_fail(task_id != NULL);
+
+    rec = task_get(self, task_id, FALSE);
+
+    if (rec == NULL || !rec->reported)
+        return;
+
+    handback_clear(rec);
+    task_clear(rec);
+    task_evaluate(rec);
+}
+
 guint
 clawt_stuck_watch_count_timers(ClawtStuckWatch *self)
 {

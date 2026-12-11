@@ -865,6 +865,239 @@ test_daemon_hung_turn(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── Telling the delegator, and marking the task (VENTURE #207) ──── */
+
+/* The stuck notices waiting in @agent_id's mailbox, oldest first. */
+static GPtrArray *
+stuck_notices(DaemonFixture *fixture, const gchar *agent_id)
+{
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), agent_id);
+	g_autoptr(GPtrArray) items = NULL;
+	GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+	guint i;
+
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(agent), NULL);
+
+	for (i = 0; items != NULL && i < items->len; i++) {
+		const gchar *body = clawt_mailbox_item_get_body(
+			g_ptr_array_index(items, i));
+
+		if (strstr(body, "has been idle on") != NULL)
+			g_ptr_array_add(out, g_strdup(body));
+	}
+
+	return out;
+}
+
+static guint
+count_notices(DaemonFixture *fixture, const gchar *agent_id)
+{
+	g_autoptr(GPtrArray) notices = stuck_notices(fixture, agent_id);
+
+	return notices->len;
+}
+
+/* The reply to the IPC request @kind with the JSON object @payload. */
+static JsonNode *
+ipc(DaemonFixture *fixture, const gchar *kind, const gchar *payload)
+{
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new(kind, "s1");
+	JsonNode *reply;
+
+	clawt_ipc_frame_set_payload(frame, json_from_string(payload, NULL));
+	reply = clawt_daemon_handle_request(fixture->daemon, frame);
+	g_assert_nonnull(reply);
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	return reply;
+}
+
+/* `stuck_since` as task.show says it for @task_id, 0 when absent. */
+static gint64
+shown_stuck_since(DaemonFixture *fixture, const gchar *task_id)
+{
+	g_autofree gchar *payload = g_strdup_printf("{\"task\":\"%s\"}",
+	                                            task_id);
+	g_autoptr(JsonNode) reply = ipc(fixture, "task.show", payload);
+	JsonObject *task = json_object_get_object_member(
+		clawt_ipc_frame_get_payload(reply), "task");
+
+	return json_object_get_int_member_with_default(task, "stuck_since", 0);
+}
+
+/* What the agent tool @name answers @agent_id. */
+static gchar *
+tool_text(DaemonFixture *fixture, const gchar *agent_id, const gchar *name,
+          const gchar *arguments)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *request = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"%s\",\"arguments\":%s}}", name, arguments);
+	JsonObject *result;
+	JsonObject *first;
+
+	g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
+	response = clawt_mcp_tools_call(
+		clawt_daemon_get_mcp_tools(fixture->daemon), agent_id, NULL,
+		json_parser_get_root(parser));
+	result = json_object_get_object_member(json_node_get_object(response),
+	                                       "result");
+	first = json_array_get_object_element(
+		json_object_get_array_member(result, "content"), 0);
+
+	return g_strdup(json_object_get_string_member(first, "text"));
+}
+
+/* A running task of kudu's that oryx delegated, left alone until stuck. */
+static const gchar *
+stuck_task(DaemonFixture *fixture)
+{
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	ClawtTask *task = clawt_task_manager_create(tasks, "oryx", "kudu",
+	                                            "do the thing", NULL, NULL);
+
+	g_assert_nonnull(task);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+	return clawt_task_get_id(task);
+}
+
+/*
+ * One notice per stall: a second report of the same stall says nothing;
+ * a progress note, and separately a new turn, end it, and the next stall
+ * is told again.  Completion clears the mark.
+ */
+static void
+test_daemon_notice_once_per_stall(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) notices = NULL;
+	g_autofree gchar *expect = NULL;
+	ClawtTaskManager *tasks;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	id = stuck_task(&fixture);
+
+	run_for(fixture.context, 900);
+	notices = stuck_notices(&fixture, "oryx");
+	g_assert_cmpuint(notices->len, ==, 1);
+	expect = g_strdup_printf("kudu has been idle on %s for 0 min with no "
+	                         "pending wait or turn; last note: none", id);
+	g_assert_nonnull(strstr(g_ptr_array_index(notices, 0), expect));
+	g_clear_pointer(&notices, g_ptr_array_unref);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
+	/* the assignee is not told */
+	g_assert_cmpuint(count_notices(&fixture, "kudu"), ==, 0);
+
+	/* the detector saying it again, about a task that has not moved */
+	g_signal_emit_by_name(fixture.daemon->stuck, "stuck", id, "kudu",
+	                      (gint)CLAWT_STUCK_ORPHANED, g_get_real_time(), NULL);
+	run_for(fixture.context, 600);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 1);
+
+	/* progress: cleared at once, and told again when it sticks again */
+	g_assert_true(clawt_task_manager_note_progress(tasks, id, "half way"));
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+	run_for(fixture.context, 900);
+	notices = stuck_notices(&fixture, "oryx");
+	g_assert_cmpuint(notices->len, ==, 2);
+	g_assert_nonnull(strstr(g_ptr_array_index(notices, 1),
+	                        "last note: half way"));
+	g_clear_pointer(&notices, g_ptr_array_unref);
+
+	/* a new turn: the same */
+	set_working(&fixture, "kudu", TRUE);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+	set_working(&fixture, "kudu", FALSE);
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 3);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
+
+	g_assert_true(clawt_task_manager_complete(tasks, id, "done"));
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/* A wait set ends the stall, and while it is pending nothing is sent. */
+static void
+test_daemon_notice_not_with_a_wait(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *workspace = NULL;
+	ClawtAgent *kudu;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	kudu = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "kudu");
+	workspace = clawt_agent_config_get_workspace(clawt_agent_get_config(kudu));
+	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+	id = stuck_task(&fixture);
+
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 1);
+
+	set_a_wait(&fixture, "kudu");
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 1);
+
+	/* and one set before the task was ever stuck: no notice at all */
+	id = stuck_task(&fixture);
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 1);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The mark where people and agents look: task.list, the board's reply and
+ * its terminal rendering, and the two agent tools.
+ */
+static void
+test_daemon_stuck_is_shown(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) list = NULL;
+	g_autoptr(JsonNode) board = NULL;
+	g_autofree gchar *rendered = NULL;
+	g_autofree gchar *status = NULL;
+	g_autofree gchar *listed = NULL;
+	g_autofree gchar *arguments = NULL;
+	JsonObject *row;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	id = stuck_task(&fixture);
+	run_for(fixture.context, 900);
+
+	list = ipc(&fixture, "task.list", "{}");
+	row = json_array_get_object_element(json_object_get_array_member(
+		clawt_ipc_frame_get_payload(list), "tasks"), 0);
+	g_assert_cmpint(json_object_get_int_member_with_default(
+		row, "stuck_since", 0), >, 0);
+
+	board = ipc(&fixture, "task.board", "{\"agent\":\"kudu\"}");
+	rendered = clawt_board_render_text(clawt_ipc_frame_get_payload(board));
+	g_assert_nonnull(strstr(rendered, "      stuck 0m\n"));
+
+	arguments = g_strdup_printf("{\"task_id\":\"%s\"}", id);
+	status = tool_text(&fixture, "oryx", "clawtilla_task_status", arguments);
+	g_assert_nonnull(strstr(status, "(stuck 0m)"));
+	listed = tool_text(&fixture, "oryx", "clawtilla_task_list", "{}");
+	g_assert_nonnull(strstr(listed, "(stuck 0m)"));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -889,6 +1122,12 @@ main(int argc, char **argv)
 	g_test_add_func("/stuck/daemon/missed-handback",
 	                test_daemon_missed_handback);
 	g_test_add_func("/stuck/daemon/hung-turn", test_daemon_hung_turn);
+	g_test_add_func("/stuck/daemon/notice-once-per-stall",
+	                test_daemon_notice_once_per_stall);
+	g_test_add_func("/stuck/daemon/notice-not-with-a-wait",
+	                test_daemon_notice_not_with_a_wait);
+	g_test_add_func("/stuck/daemon/stuck-is-shown",
+	                test_daemon_stuck_is_shown);
 
 	return g_test_run();
 }

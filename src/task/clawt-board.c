@@ -1072,6 +1072,7 @@ add_chip(JsonBuilder *builder, const Build *b, Card *card, ClawtTask *child)
     add_string(builder, "waiting_on", clawt_task_get_waiting_on(child));
     json_builder_set_member_name(builder, "quiet");
     json_builder_add_boolean_value(builder, quiet);
+    add_time(builder, "stuck_since", clawt_task_get_stuck_since(child));
     add_time(builder, "last_activity_at",
              clawt_task_get_last_sign_of_life(child));
     if (!quiet)
@@ -1286,6 +1287,7 @@ add_card(JsonBuilder *builder, const Build *b, Card *card)
 
     json_builder_set_member_name(builder, "quiet");
     json_builder_add_boolean_value(builder, card->quiet);
+    add_time(builder, "stuck_since", clawt_task_get_stuck_since(task));
     add_time(builder, "last_activity_at",
              clawt_task_get_last_sign_of_life(task));
     if (!card->quiet)
@@ -1803,14 +1805,16 @@ render_chip(GString *out, JsonObject *chip)
                                        BOARD_TITLE_BYTES);
     JsonArray *after = member_array(chip, "after");
 
-    g_string_append_printf(out, "      > %-12s %-9s %6s  %s  %s%s\n",
+    g_string_append_printf(out, "      > %-12s %-9s %6s  %s  %s%s%s\n",
                            member_string(chip, "worker") != NULL
                                ? member_string(chip, "worker") : "?",
                            member_string(chip, "state") != NULL
                                ? member_string(chip, "state") : "?",
                            elapsed, member_string(chip, "id"), title,
                            json_object_get_boolean_member_with_default(
-                               chip, "quiet", FALSE) ? "  (quiet)" : "");
+                               chip, "quiet", FALSE) ? "  (quiet)" : "",
+                           member_int(chip, "stuck_since") > 0
+                               ? "  (stuck)" : "");
 
     if (after != NULL && json_array_get_length(after) > 0) {
         guint i;
@@ -1872,6 +1876,13 @@ render_card(GString *out, JsonObject *card, gint64 now)
     if (member_string(card, "phase") != NULL)
         g_string_append_printf(out, "      phase: %s\n",
                                member_string(card, "phase"));
+
+    if (member_int(card, "stuck_since") > 0) {
+        g_autofree gchar *stuck = clawt_task_stuck_label(
+            member_int(card, "stuck_since"), now);
+
+        g_string_append_printf(out, "      %s\n", stuck);
+    }
 
     for (i = 0; blocks != NULL && i < json_array_get_length(blocks); i++) {
         JsonObject *block = json_array_get_object_element(blocks, i);

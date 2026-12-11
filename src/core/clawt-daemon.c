@@ -6663,6 +6663,48 @@ send_requeue_notice(ClawtDaemon *self, ClawtTask *task, gint64 hours)
                   clawt_task_get_origin(task), error->message);
 }
 
+/*
+ * Tells @task's delegator it has stopped moving (daemon-stuck.c says
+ * when, once per stall): the same room and audience as the notice above.
+ */
+void
+clawt_daemon_send_stuck_notice(ClawtDaemon *self, ClawtTask *task,
+                               const gchar *text)
+{
+    ClawtAgent *target = settle_notice_target(self, task, CLAWT_TASK_RUNNING);
+    ClawtRoom *room = NULL;
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *body = NULL;
+
+    if (target == NULL || self->router == NULL || self->rooms == NULL)
+        return;
+
+    if (clawt_task_get_room(task) != NULL)
+        room = clawt_room_manager_get(self->rooms, clawt_task_get_room(task));
+    if (room != NULL && !clawt_room_has_member(room, clawt_task_get_origin(task)))
+        room = NULL;
+    if (room == NULL)
+        room = clawt_room_manager_get_direct(self->rooms,
+                                             clawt_task_get_origin(task),
+                                             clawt_task_get_assignee(task));
+    if (room == NULL)
+        return;
+
+    body = g_strdup_printf("[clawtilla] %s", text);
+    message = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
+                                body);
+    clawt_message_set_task_id(message, clawt_task_get_id(task));
+    clawt_message_set_depth(message, 0);
+    clawt_message_set_one_way(message, TRUE);
+    clawt_message_set_only_for(message, clawt_task_get_origin(task));
+
+    if (clawt_mailbox_router_send(self->router, message, &error) < 0)
+        g_warning("daemon: task %s is stuck and its delegator %s could not "
+                  "be told: %s", clawt_task_get_id(task),
+                  clawt_task_get_origin(task), error->message);
+}
+
 static GHashTable *
 stop_requeued(ClawtDaemon *self)
 {
@@ -11811,6 +11853,12 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
     if (clawt_task_get_consult(task)) {
         json_builder_set_member_name(builder, "consult");
         json_builder_add_boolean_value(builder, TRUE);
+    }
+
+    /* Reported stuck and not moved since; absent otherwise. */
+    if (clawt_task_get_stuck_since(task) > 0) {
+        json_builder_set_member_name(builder, "stuck_since");
+        json_builder_add_int_value(builder, clawt_task_get_stuck_since(task));
     }
 
     json_builder_set_member_name(builder, "depth");

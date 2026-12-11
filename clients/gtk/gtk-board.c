@@ -502,6 +502,9 @@ card_widget(ClawtLrgBoardCard *card, gboolean review)
     if (card->quiet)
         gtk_box_append(GTK_BOX(inner), meta_label("quiet", FALSE));
 
+    if (card->stuck)
+        gtk_box_append(GTK_BOX(inner), meta_label("stuck", FALSE));
+
     if (review && card->review_wait_label != NULL) {
         g_autofree gchar *wait = g_strdup_printf(
             "waiting %s%s%s",

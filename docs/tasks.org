@@ -370,6 +370,24 @@ fleet->on_task_stuck where event->signal == "missed_handback" =>
                              body: "{event->message} Read your mailbox.");
 #+end_src
 
+** The delegator is told, and the task is marked
+
+On ~task.stuck~ the daemon does two things besides publishing the event (src/core/daemon-stuck.c).
+
+*One notice to the delegator*, one way, in the conversation the task was delegated from (the delegator-assignee room when it has none), when the delegator is an agent other than the assignee. A task the operator created has no notice, only the mark. For an orphaned task it reads "kudu has been idle on task-... for 5 min with no pending wait or turn; last note: ..." (=none= when there is no progress note); the other two signals send the event's sentence with the last note after it. The assignee is not nudged.
+
+*A mark*, ~stuck_since~ (Unix seconds, when the stall began), on the task: in ~task.list~ and ~task.show~, on ~task.board~ cards and chips, as =stuck 7m= from ~clawtilla task list~, ~show~ and ~board~ and from ~clawtilla_task_list~ and ~clawtilla_task_status~, and as a =stuck= badge on the GTK, web and libregnum board cards.
+
+The mark is the episode: while it is set nothing more is sent. It is cleared when the task moves:
+
+- a progress note (~clawtilla_task_progress~);
+- a change of state (completion, review, cancel, block, re-queue) or of owner;
+- a step of the assignee's turn on the task;
+- the assignee starting a turn, unless every turn it is running is about some other task;
+- the assignee setting a wait.
+
+A later stall is then a new one and is told again. The mark is held in memory, so after a daemon restart a task still stuck is marked and told once more, a budget later.
+
 * What the lists say about themselves
 
 ~task.list~ carries ~kept~ (whether this daemon has a task store), ~retention_days~, and still ~since~, the daemon's start. Every client and the CLI put =clawt_task_list_caption()= over the Tasks and Problems lists: "Tasks still open, and those that finished in the last day. Every task is kept for 180 days with a record of what happened to it, across restarts; older ones are in the history (clawtilla task list --history)."  A daemon whose ~tasks.db~ would not open keeps working in memory, says so once in its log, and its lists carry the old caption instead (=clawt_held_since_caption()=): "Since the daemon started at 09:14. Tasks and problems are held in memory, so a daemon restart clears this list; ...".  Saying "kept" when they are not would be the lie that caption was written to stop.

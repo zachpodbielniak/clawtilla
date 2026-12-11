@@ -234,6 +234,9 @@ add_card(ClawtLrgApp *app, LrgWidget *column, ClawtLrgBoardCard *card,
     if (card->quiet)
         clawt_lrg_take(body, clawt_lrg_badge("quiet", "warn"));
 
+    if (card->stuck)
+        clawt_lrg_take(body, clawt_lrg_badge("stuck", "bad"));
+
     if (review && card->review_wait_label != NULL) {
         g_autofree gchar *wait = g_strdup_printf(
             "waiting %s%s%s",

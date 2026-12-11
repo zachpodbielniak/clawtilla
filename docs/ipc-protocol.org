@@ -1245,6 +1245,8 @@ A task object carries (since 0.35.0) ~title~ (the given title or the first line 
 
 A task object carries ~retries~ and ~retried_by~ once it has been retried, and not before.
 
+A task object carries ~stuck_since~ (Unix seconds, when the stall began) while the task is reported stuck and has not moved since, and not otherwise.  ~task.board~ cards and chips carry the same member under the same rule.  See [[file:tasks.org][tasks.org]], "Stuck tasks".
+
 ~task.create~ (since 0.36.0) takes ~prompt~ (required), ~title~ and ~agent~.  Without ~agent~ the task goes on the backlog as ~unassigned~; with one it is created ~pending~ and sent to that agent as the operator's.  An unknown agent is =NOT_FOUND=; no prompt is =INVALID_ARGUMENT=.  It answers ~task~, the task object.
 
 ~task.assign~ (since 0.36.0) takes ~task~ and ~agent~: an ~unassigned~ task becomes ~pending~ with that assignee and is sent to them.  Any other state is =INVALID_ARGUMENT= (a task somebody has moves with a handoff).  It answers ~task~.
@@ -1370,7 +1372,7 @@ Errors: neither ~agent~ nor ~team~, a ~team~ with no lead and no ~agent~, or a b
 
 *~review~* is the oldest result waiting for a verdict on the card: a child's, with ~waiting_for~ the board's agent -- the bottleneck -- or, when the card itself is in ~review~, its own, with ~waiting_for~ its reviewer (an agent id or =user=).  ~task~ is the task in review, ~worker~ its assignee, ~since~ when it entered review, ~wait~ ~now~ − ~since~.
 
-*A chip* has ~id~, ~title~, ~worker~ (its assignee), ~state~, ~phase~ (when reported), ~created_at~, ~started_at~, ~finished_at~, ~state_at~ (as on a card), ~elapsed~, ~after~ (only the *sibling* chips it waits for: draw these as links between chips), ~review_by~ (its reviewer, while in ~review~), ~waiting_on~, ~quiet~, ~last_activity_at~, ~quiet_at~, ~cost_usd~ and ~timeline~, each present under the same rules as a card's.
+*A chip* has ~id~, ~title~, ~worker~ (its assignee), ~state~, ~phase~ (when reported), ~created_at~, ~started_at~, ~finished_at~, ~state_at~ (as on a card), ~elapsed~, ~after~ (only the *sibling* chips it waits for: draw these as links between chips), ~review_by~ (its reviewer, while in ~review~), ~waiting_on~, ~quiet~, ~stuck_since~, ~last_activity_at~, ~quiet_at~, ~cost_usd~ and ~timeline~, each present under the same rules as a card's.
 
 *~done~*: ~commit~ (the first commit-shaped word of the result -- 7 to 40 hex digits with a digit and a letter), ~branch~ (the task's checkout branch, else a branch the result names), both optional and heuristic (=clawt_board_result_refs()=); ~land~, seconds from creation to finish.
 
@@ -1703,7 +1705,8 @@ owner's turn silent with its processes off the CPU
 details ~task~ (the same), ~agent~ (the owner), ~signal~ (=orphaned=,
 =missed_handback= or =hung_turn=), ~since~ (Unix seconds, when the
 condition began), ~child~ (a missed hand-back's settled child) and
-~message~, a sentence.  A notice.  Each is a timer per task or agent,
+~message~, a sentence.  A notice.  The task then carries ~stuck_since~
+until it moves, and its delegator is sent one message.  Each is a timer per task or agent,
 armed by the events that start its condition: there is no sweep.  See
 [[file:tasks.org][tasks.org]], "Stuck tasks".
 

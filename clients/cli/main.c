@@ -9005,12 +9005,19 @@ cmd_task(int argc, char *argv[])
             g_autofree gchar *stamp = when != NULL
                 ? g_date_time_format(when, "%Y-%m-%d %H:%M") : g_strdup("-");
 
+            g_autofree gchar *stuck = clawt_task_stuck_label(
+                json_object_get_int_member_with_default(task, "stuck_since",
+                                                        0),
+                g_get_real_time() / G_USEC_PER_SEC);
+
             /* The title rather than the whole prompt: one line a row. */
-            g_print("%-26s %-16s %-12s %-12s %-10s %s\n",
+            g_print("%-26s %-16s %-12s %-12s %-10s %s%s%s%s\n",
                     member_or(task, "id", "?"), stamp,
                     member_or(task, "origin", "?"),
                     member_or(task, "assignee", "(backlog)"),
                     member_or(task, "state", "?"),
+                    stuck != NULL ? "[" : "", stuck != NULL ? stuck : "",
+                    stuck != NULL ? "] " : "",
                     member_or(task, "title", member_or(task, "prompt", "")));
         }
 
@@ -9134,6 +9141,16 @@ cmd_task(int argc, char *argv[])
         g_print("from:     %s\n", member_or(task, "origin", "?"));
         g_print("to:       %s\n", member_or(task, "assignee", "?"));
         g_print("state:    %s\n", member_or(task, "state", "?"));
+
+        {
+            g_autofree gchar *stuck = clawt_task_stuck_label(
+                json_object_get_int_member_with_default(task, "stuck_since",
+                                                        0),
+                g_get_real_time() / G_USEC_PER_SEC);
+
+            if (stuck != NULL)
+                g_print("stuck:    %s\n", stuck);
+        }
 
         if (json_object_has_member(task, "tags")) {
             JsonArray *tags = json_object_get_array_member(task, "tags");

@@ -92,6 +92,7 @@ typedef struct {
     gchar     *review_for;
     gchar     *blocks_line;
     gboolean   quiet;
+    gboolean   stuck;           /* the card has a `stuck_since` */
     GPtrArray *chips;
 } ClawtLrgBoardCard;
 

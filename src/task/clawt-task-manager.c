@@ -1350,6 +1350,7 @@ clawt_task_manager_note_progress_in_phase(ClawtTaskManager *self,
         return FALSE;
 
     clawt_task_set_progress_note(task, progress);
+    clawt_task_set_stuck_since(task, 0);
     clawt_task_hold_completion(task);
     note(self, task, clawt_task_get_assignee(task), CLAWT_TASK_NOTE_PROGRESS,
          progress);
