@@ -713,4 +713,33 @@ gchar *clawt_incident_desk_retry(ClawtIncidentDesk  *self,
                                  gboolean           *out_rerun,
                                  GError            **error);
 
+/**
+ * clawt_incident_desk_requeue_cut:
+ * @self: a #ClawtIncidentDesk
+ * @task_id: a task whose turn was cut short under it
+ * @cause: what cut it, finishing "the last one was cut short because"
+ *   -- "the daemon restarted while it ran"
+ * @error: (out) (optional): why it was not re-queued
+ *
+ * Puts a task that was still active when something outside it ended its
+ * turn back in `pending` (clawt_task_manager_requeue_cut()) and queues
+ * it for its assignee again with its original prompt, the way
+ * clawt_incident_desk_retry() does -- but for work that had not ended,
+ * by the daemon rather than by somebody asking, and without the task
+ * ever having read as failed.  Its delegator is not told it failed,
+ * because it did not.
+ *
+ * The daemon calls it once for a task a restart left with nothing
+ * carrying it on (VENTURE #230); stopping an agent can call it for the
+ * tasks the stop cut (VENTURE #219).  Deciding whether a task may be
+ * re-queued at all -- once only, never when its turn acted outward -- is
+ * the caller's.
+ *
+ * Returns: %TRUE when the task is pending and its message is queued
+ */
+gboolean clawt_incident_desk_requeue_cut(ClawtIncidentDesk  *self,
+                                         const gchar        *task_id,
+                                         const gchar        *cause,
+                                         GError            **error);
+
 G_END_DECLS

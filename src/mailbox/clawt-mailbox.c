@@ -107,7 +107,8 @@ static const gchar *SCHEMA_SQL =
 	"  room TEXT,"
 	"  replays INTEGER NOT NULL DEFAULT 0,"
 	"  outward TEXT,"
-	"  opened_at INTEGER NOT NULL"
+	"  opened_at INTEGER NOT NULL,"
+	"  cli_session TEXT"
 	");"
 	"CREATE TABLE IF NOT EXISTS turn_items ("
 	"  turn INTEGER NOT NULL,"
@@ -321,6 +322,19 @@ apply_schema(sqlite3 *db, GError **error)
 			" INTEGER NOT NULL DEFAULT 0",
 			NULL, NULL, NULL) != SQLITE_OK) {
 		set_sqlite_error(error, db, "adding operator_typed to the mailbox");
+		return FALSE;
+	}
+
+	/*
+	 * Since VENTURE #230: the CLI session a turn ran in, as its agent
+	 * reported it, so a restart can resume that session rather than
+	 * hand the message over again.  Absent means unknown, which is a
+	 * replay -- what every turn opened before it got.
+	 */
+	if (!has_column(db, "turns", "cli_session") &&
+		sqlite3_exec(db, "ALTER TABLE turns ADD COLUMN cli_session TEXT",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding cli_session to the turn records");
 		return FALSE;
 	}
 
@@ -732,8 +746,8 @@ clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
             " attempts, created_at, not_before, expires_at, invites_reply,"
 			" request_room, request_origin, request_task, model, composed,"
 			" one_way, consult, room_round, chain, message_id,"
-			" operator_typed)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			" operator_typed, replays)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "queueing a message");
         return NULL;
@@ -783,6 +797,12 @@ clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
 		SQLITE_TRANSIENT);
 	sqlite3_bind_int(stmt, 28,
 		clawt_mailbox_item_get_operator_typed(item) ? 1 : 0);
+	/*
+	 * Kept as the item says (VENTURE #230): a turn the daemon resumes
+	 * after a restart posts its note already counted as a replay, so a
+	 * second cut is not resumed again.  Every other item is new, at 0.
+	 */
+	sqlite3_bind_int(stmt, 29, (gint)clawt_mailbox_item_get_replays(item));
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -1401,6 +1421,7 @@ clawt_turn_record_free(
 	g_free(record->reason);
 	g_free(record->from);
 	g_free(record->body);
+	g_free(record->cli_session);
 	g_free(record);
 }
 
@@ -1740,8 +1761,8 @@ clawt_mailbox_turn_list_open(
 		(GDestroyNotify)clawt_turn_record_free);
 
 	if (sqlite3_prepare_v2(self->db,
-			"SELECT id, room, replays, outward, opened_at FROM turns"
-			" ORDER BY id",
+			"SELECT id, room, replays, outward, opened_at, cli_session"
+			" FROM turns ORDER BY id",
 			-1, &stmt, NULL) != SQLITE_OK)
 		return out;
 
@@ -1753,6 +1774,7 @@ clawt_mailbox_turn_list_open(
 		record->replays = (guint)MAX(sqlite3_column_int(stmt, 2), 0);
 		record->outward = g_strdup(column_text(stmt, 3));
 		record->opened_at = sqlite3_column_int64(stmt, 4);
+		record->cli_session = g_strdup(column_text(stmt, 5));
 		g_ptr_array_add(out, record);
 	}
 
@@ -1855,6 +1877,20 @@ clawt_mailbox_turn_recover(
 	gpointer            veto_data,
 	GError            **error
 ){
+	return clawt_mailbox_turn_recover_full(self, replay, FALSE, reason, veto,
+		veto_data, error);
+}
+
+GPtrArray *
+clawt_mailbox_turn_recover_full(
+	ClawtMailbox       *self,
+	gboolean            replay,
+	gboolean            resume,
+	const gchar        *reason,
+	ClawtTurnVetoFunc   veto,
+	gpointer            veto_data,
+	GError            **error
+){
 	g_autoptr(GPtrArray) open = NULL;
 	guint i;
 	gboolean any_returned = FALSE;
@@ -1905,7 +1941,19 @@ clawt_mailbox_turn_recover(
 		if (why == NULL && veto != NULL)
 			why = veto(self, record, veto_data);
 
-		if (why == NULL) {
+		/*
+		 * Resumed rather than handed back (VENTURE #230), when the
+		 * agent said which CLI session the turn ran in: that session
+		 * already holds the message and whatever the turn did with it,
+		 * so the caller sends a short note carrying it on instead of
+		 * the message again.  Every rule above still applies first --
+		 * a turn that acted outward is not resumed either, since a
+		 * resumed turn can repeat what it was in the middle of.
+		 */
+		if (why == NULL && resume && record->cli_session != NULL &&
+			*record->cli_session != '\0') {
+			record->resumed = TRUE;
+		} else if (why == NULL) {
 			for (j = 0; record->items[j] != NULL; j++)
 				if (!return_item(self, record->items[j], error)) {
 					exec_simple(self, "ROLLBACK", NULL);
@@ -1932,6 +1980,159 @@ clawt_mailbox_turn_recover(
 		emit_depth_changed(self);
 
 	return g_steal_pointer(&open);
+}
+
+/* ── The CLI session a turn ran in (VENTURE #230) ────────────────── */
+
+/*
+ * One UPDATE on a connection of its own, so it can run on a worker
+ * while the daemon's main context goes on using self->db.  The file is
+ * in WAL mode (SCHEMA_SQL), so the two connections do not block each
+ * other's readers, and a writer waits out the other's lock for up to
+ * the busy timeout rather than failing at once.
+ */
+static gboolean
+write_cli_session(
+	const gchar  *db_path,
+	const gchar  *room_id,
+	const gchar  *cli_session,
+	GError      **error
+){
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+	gboolean ok = FALSE;
+
+	if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL)
+		!= SQLITE_OK) {
+		set_sqlite_error(error, db, "opening the mailbox for a turn's session");
+		sqlite3_close(db);
+		return FALSE;
+	}
+
+	sqlite3_busy_timeout(db, 5000);
+
+	if (sqlite3_prepare_v2(db,
+			"UPDATE turns SET cli_session = ?1 WHERE room IS ?2"
+			" AND cli_session IS NOT ?1",
+			-1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "recording a turn's session");
+		sqlite3_close(db);
+		return FALSE;
+	}
+
+	sqlite3_bind_text(stmt, 1, cli_session, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(stmt, 2, room_id, -1, SQLITE_TRANSIENT);
+
+	if (sqlite3_step(stmt) == SQLITE_DONE)
+		ok = TRUE;
+	else
+		set_sqlite_error(error, db, "recording a turn's session");
+
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+
+	return ok;
+}
+
+/* A mailbox with no file of its own has nothing for a second connection. */
+static gboolean
+has_own_file(
+	ClawtMailbox *self
+){
+	return self->db_path != NULL && *self->db_path != '\0' &&
+		g_strcmp0(self->db_path, ":memory:") != 0 &&
+		!g_str_has_prefix(self->db_path, "file::memory:");
+}
+
+gboolean
+clawt_mailbox_turn_set_cli_session(
+	ClawtMailbox  *self,
+	const gchar   *room_id,
+	const gchar   *cli_session,
+	GError       **error
+){
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(cli_session != NULL, FALSE);
+
+	if (!has_own_file(self))
+		return TRUE;
+
+	return write_cli_session(self->db_path, room_id, cli_session, error);
+}
+
+/* What crosses to the worker: copies, owned by the task. */
+typedef struct {
+	gchar *db_path;
+	gchar *room_id;
+	gchar *cli_session;
+} CliSessionWrite;
+
+static void
+cli_session_write_free(
+	CliSessionWrite *write
+){
+	g_free(write->db_path);
+	g_free(write->room_id);
+	g_free(write->cli_session);
+	g_free(write);
+}
+
+/* Runs on the worker; touches nothing of the mailbox but the copies. */
+static void
+cli_session_write_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	CliSessionWrite *write = task_data;
+	GError *error = NULL;
+
+	(void)source_object;
+	(void)cancellable;
+
+	if (write->db_path == NULL ||
+		write_cli_session(write->db_path, write->room_id,
+			write->cli_session, &error))
+		g_task_return_boolean(task, TRUE);
+	else
+		g_task_return_error(task, error);
+}
+
+void
+clawt_mailbox_turn_set_cli_session_async(
+	ClawtMailbox        *self,
+	const gchar         *room_id,
+	const gchar         *cli_session,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GTask) task = NULL;
+	CliSessionWrite *write;
+
+	g_return_if_fail(CLAWT_IS_MAILBOX(self));
+	g_return_if_fail(cli_session != NULL);
+
+	write = g_new0(CliSessionWrite, 1);
+	write->db_path = has_own_file(self) ? g_strdup(self->db_path) : NULL;
+	write->room_id = g_strdup(room_id);
+	write->cli_session = g_strdup(cli_session);
+
+	task = g_task_new(self, NULL, callback, user_data);
+	g_task_set_source_tag(task, clawt_mailbox_turn_set_cli_session_async);
+	g_task_set_task_data(task, write, (GDestroyNotify)cli_session_write_free);
+	g_task_run_in_thread(task, cli_session_write_thread);
+}
+
+gboolean
+clawt_mailbox_turn_set_cli_session_finish(
+	ClawtMailbox  *self,
+	GAsyncResult  *result,
+	GError       **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 guint

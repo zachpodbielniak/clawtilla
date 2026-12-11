@@ -346,6 +346,30 @@ struct _ClawtDaemon {
     guint       spend_seed_serial;
 
     /*
+     * Restart recovery (VENTURE #230, daemon-task.c and daemon-replay.c).
+     * restart_outward_tasks: ids of tasks whose cut turn had acted
+     * outside the fleet, filled while the cut turns are settled and read
+     * by the task reconciliation right after, which does not retry them.
+     * restart_retries: tasks reconciliation re-queues, one per idle tick
+     * from restart_retry_source so a long list does not hold the loop.
+     */
+    GHashTable *restart_outward_tasks;
+    GQueue     *restart_retries;
+    GSource    *restart_retry_source;
+
+    /*
+     * The stop drain (VENTURE #230, daemon-drain.c): on SIGTERM or
+     * control.shutdown the fleet is held in memory, no new turn starts,
+     * and the daemon quits when nothing is busy or the cap runs out.
+     * stop_draining is the hold's flag; drain_cap fires at the cap and
+     * drain_check is the idle that looks again after a turn ends.
+     */
+    gboolean    stop_draining;
+    gint64      drain_started_at;
+    GSource    *drain_cap;
+    GSource    *drain_check;
+
+    /*
      * Designs waiting to be reviewed.
      *
      * design.agent used to run the model, show a preview, and then --
@@ -1141,6 +1165,10 @@ clawt_daemon_purge_agent_files(ClawtDaemon      *self,
 
 gboolean
 clawt_daemon_quit_idle(gpointer user_data);
+
+/* clawt_daemon_request_stop(@user_data, FALSE) from an idle source. */
+gboolean
+clawt_daemon_request_stop_idle(gpointer user_data);
 
 gint
 clawt_daemon_compare_by_order(gconstpointer a, gconstpointer b,
@@ -2792,6 +2820,18 @@ gchar *clawt_daemon_selinux_change_note(const gchar *agent_id,
 GPtrArray *clawt_daemon_selinux_changes(ClawtDaemon *self,
                                         GHashTable  *before);
 
+/* ── Defined in daemon-drain.c: the stop drain (VENTURE #230) ────── */
+
+/*
+ * Looks again, from an idle, whether a draining stop can finish: called
+ * wherever an agent's activity or state changes.  Does nothing unless a
+ * drain is on.
+ */
+void clawt_daemon_drain_poke(ClawtDaemon *self);
+
+/* Takes the drain down without quitting, for clawt_daemon_stop(). */
+void clawt_daemon_drain_cancel(ClawtDaemon *self);
+
 /* ── Defined in daemon-task.c: the task store ─────────────────────── */
 
 /*
@@ -2804,6 +2844,19 @@ void clawt_daemon_tasks_setup(ClawtDaemon *self);
 void clawt_daemon_set_wire_tasks(ClawtTaskManager *tasks);
 void clawt_daemon_tasks_restore_incidents(ClawtDaemon *self);
 guint clawt_daemon_tasks_reconcile(ClawtDaemon *self);
+
+/*
+ * Stops the reconciliation's re-queues still waiting their tick, and
+ * forgets what the settle step left for it (VENTURE #230).
+ */
+void clawt_daemon_tasks_restart_retry_cancel(ClawtDaemon *self);
+
+/*
+ * Remembers that @task_id's turn was cut after it had acted outside the
+ * fleet, so the reconciliation that follows does not retry it.
+ */
+void clawt_daemon_tasks_note_cut_outward(ClawtDaemon *self,
+                                         const gchar *task_id);
 /*
  * Drops a start's spend read that has not landed (clawt_daemon_stop()):
  * its answer is then ignored, and the guard no longer holds the restored

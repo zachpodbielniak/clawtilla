@@ -131,6 +131,32 @@ gint clawt_daemon_run(ClawtDaemon *self);
 void clawt_daemon_quit(ClawtDaemon *self);
 
 /**
+ * clawt_daemon_request_stop:
+ * @self: a #ClawtDaemon
+ * @now: %TRUE to quit at once, cutting whatever is running
+ *
+ * Asks a running daemon to stop the way SIGTERM does (VENTURE #230):
+ * the whole fleet is held -- nothing new is delivered, queued work stays
+ * queued -- and clawt_daemon_run() returns once no agent is in a turn,
+ * or after orchestration.restart_drain_seconds, when a notice names the
+ * agents whose turns were cut.  The hold is in memory only, so the next
+ * start is not held.
+ *
+ * A second request while draining, or @now, quits at once.  With the
+ * key at 0, or on a daemon that is not running, it is clawt_daemon_quit().
+ * Call it on the daemon's own main context.
+ */
+void clawt_daemon_request_stop(ClawtDaemon *self, gboolean now);
+
+/**
+ * clawt_daemon_is_draining:
+ * @self: a #ClawtDaemon
+ *
+ * Returns: %TRUE while a stop is waiting for running turns to finish
+ */
+gboolean clawt_daemon_is_draining(ClawtDaemon *self);
+
+/**
  * clawt_daemon_reload:
  * @self: a #ClawtDaemon
  * @error: (out) (optional): return location for a #GError

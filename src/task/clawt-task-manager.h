@@ -516,6 +516,31 @@ gboolean clawt_task_manager_retry(ClawtTaskManager  *self,
                                   GError           **error);
 
 /**
+ * clawt_task_manager_requeue_cut:
+ * @self: a #ClawtTaskManager
+ * @task_id: the task
+ * @cause: what cut its turn, for its journal
+ * @error: (out) (optional): why it was refused
+ *
+ * Puts a task that is still `pending` or `running` back to `pending` for
+ * another attempt, counted as a retry by "clawtilla", with "re-queued by
+ * clawtilla: @cause" in its journal.  For a turn something outside the
+ * task cut short -- a restart (VENTURE #230), an agent stop (VENTURE
+ * #219) -- where the task never ended, so clawt_task_manager_retry(),
+ * which reopens ended work, does not apply.  Emits ::task-changed; the
+ * delegator is not told the task failed, because it did not.
+ *
+ * Re-queueing alone sends nothing: clawt_incident_desk_requeue_cut()
+ * does both.
+ *
+ * Returns: %TRUE if the task was re-queued
+ */
+gboolean clawt_task_manager_requeue_cut(ClawtTaskManager  *self,
+                                        const gchar       *task_id,
+                                        const gchar       *cause,
+                                        GError           **error);
+
+/**
  * clawt_task_manager_stall:
  * @self: a #ClawtTaskManager
  * @task_id: a task id

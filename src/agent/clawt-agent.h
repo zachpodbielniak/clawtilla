@@ -983,6 +983,22 @@ GPtrArray *clawt_agent_dup_running_rooms(ClawtAgent *self);
 gint64 clawt_agent_get_turn_started_in(ClawtAgent *self, const gchar *room_id);
 
 /**
+ * clawt_agent_note_cli_session:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): the room the running turn is in
+ * @cli_session: the CLI session id the agent said it runs the turn in
+ *
+ * Records @cli_session on the open turn records of @room_id, so a restart
+ * that cuts the turn resumes that session rather than handing the message
+ * over again (VENTURE #230).  The link calls this for every typing frame
+ * that names one; an id already recorded for the room's running turn is
+ * not written again.  The write happens on a worker thread.
+ */
+void clawt_agent_note_cli_session(ClawtAgent  *self,
+                                  const gchar *room_id,
+                                  const gchar *cli_session);
+
+/**
  * clawt_agent_clear_typing:
  * @self: a #ClawtAgent
  *

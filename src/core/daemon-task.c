@@ -1964,12 +1964,123 @@ clawt_daemon_tasks_seed_cancel(
 		clawt_loop_guard_set_spend_pending(self->guard, NULL);
 }
 
+/* ── Retrying what a restart cut (VENTURE #230) ──────────────────── */
+
+void
+clawt_daemon_tasks_note_cut_outward(
+	ClawtDaemon *self,
+	const gchar *task_id
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (task_id == NULL)
+		return;
+
+	if (self->restart_outward_tasks == NULL)
+		self->restart_outward_tasks = g_hash_table_new_full(g_str_hash,
+			g_str_equal, g_free, NULL);
+
+	g_hash_table_add(self->restart_outward_tasks, g_strdup(task_id));
+}
+
+/*
+ * Re-queues one task the reconciliation chose, then lets the loop go
+ * round before the next: each re-queue writes the task and the
+ * assignee's mailbox, and a restart that cut forty tasks should not
+ * spend one long stretch of the main context on all forty.
+ */
+static gboolean
+on_restart_retry(
+	gpointer user_data
+){
+	ClawtDaemon *self = user_data;
+	g_autofree gchar *id = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task;
+
+	id = self->restart_retries != NULL
+		? g_queue_pop_head(self->restart_retries) : NULL;
+
+	if (id == NULL) {
+		g_clear_pointer(&self->restart_retry_source, g_source_unref);
+		return G_SOURCE_REMOVE;
+	}
+
+	task = clawt_task_manager_get(self->tasks, id);
+
+	/*
+	 * Looked at again: between the walk and this tick a task can have
+	 * been cancelled, or picked up by something the walk did not see.
+	 */
+	if (task != NULL && clawt_task_state_is_active(clawt_task_get_state(task))
+	    && !clawt_task_get_retried_after_restart(task)) {
+		/* Set first, so the re-queue's save carries it. */
+		clawt_task_set_retried_after_restart(task, TRUE);
+
+		if (!clawt_incident_desk_requeue_cut(self->incidents, id,
+		        "the daemon restarted while it ran", &error)) {
+			g_message("tasks: %s could not be retried after the restart "
+			          "(%s); failing it", id,
+			          error != NULL ? error->message : "unknown");
+			clawt_task_manager_fail(self->tasks, id,
+			                        "the daemon restarted while this ran, "
+			                        "and retrying it once by itself did "
+			                        "not work. Retry it to run it again.");
+		} else {
+			g_message("tasks: %s is retried once after the restart", id);
+		}
+	}
+
+	if (self->restart_retries == NULL ||
+	    g_queue_is_empty(self->restart_retries)) {
+		g_clear_pointer(&self->restart_retry_source, g_source_unref);
+		return G_SOURCE_REMOVE;
+	}
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+schedule_restart_retry(
+	ClawtDaemon *self
+){
+	if (self->restart_retry_source != NULL)
+		return;
+
+	self->restart_retry_source = g_idle_source_new();
+	g_source_set_name(self->restart_retry_source, "clawt-restart-retry");
+	g_source_set_callback(self->restart_retry_source, on_restart_retry,
+	                      self, NULL);
+	g_source_attach(self->restart_retry_source, self->main_context);
+}
+
+void
+clawt_daemon_tasks_restart_retry_cancel(
+	ClawtDaemon *self
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->restart_retry_source != NULL) {
+		g_source_destroy(self->restart_retry_source);
+		g_clear_pointer(&self->restart_retry_source, g_source_unref);
+	}
+
+	if (self->restart_retries != NULL) {
+		g_queue_free_full(self->restart_retries, g_free);
+		self->restart_retries = NULL;
+	}
+
+	g_clear_pointer(&self->restart_outward_tasks, g_hash_table_unref);
+}
+
 guint
 clawt_daemon_tasks_reconcile(
 	ClawtDaemon *self
 ){
 	g_autoptr(GPtrArray) live = NULL;
 	g_autoptr(GPtrArray) orphans = NULL;
+	guint failed = 0;
+	guint retried = 0;
 	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
@@ -2036,22 +2147,68 @@ clawt_daemon_tasks_reconcile(
 	if (orphans->len > 0 && self->incidents != NULL)
 		clawt_incident_desk_quiet_begin(self->incidents);
 
-	for (i = 0; i < orphans->len; i++)
-		clawt_task_manager_fail(self->tasks, g_ptr_array_index(orphans, i),
-		                        "the daemon restarted while this ran, and "
-		                        "nothing was left to carry it on: no turn, "
-		                        "queued message, wait, handoff or unfinished "
-		                        "task of its own. Retry it to run it again.");
+	/*
+	 * Retried once rather than failed (VENTURE #230), as a delegator
+	 * would have done by hand -- and mostly did not: a November day of
+	 * restarts failed 29 tasks this way and 19 were never retried.  Not
+	 * a task already retried after a restart, which a second restart
+	 * fails as before, and not one whose cut turn had already acted
+	 * outside the fleet, which a rerun could do twice.  A cancelled task
+	 * is not active and never reaches this list.
+	 */
+	for (i = 0; i < orphans->len; i++) {
+		const gchar *id = g_ptr_array_index(orphans, i);
+		ClawtTask *task = clawt_task_manager_get(self->tasks, id);
+		const gchar *why = NULL;
+
+		if (task == NULL)
+			continue;
+
+		if (clawt_task_get_retried_after_restart(task))
+			why = "the daemon restarted while this ran, and nothing was "
+			      "left to carry it on. It had already been retried once "
+			      "after a restart, so it is not retried again. Retry it "
+			      "to run it again.";
+		else if (self->restart_outward_tasks != NULL &&
+		         g_hash_table_contains(self->restart_outward_tasks, id))
+			why = "the daemon restarted while this ran, after its turn "
+			      "had already acted outside the fleet, so it is not "
+			      "retried by itself: a rerun could do that twice. Check "
+			      "what it did, and retry it to run it again.";
+		else if (self->incidents == NULL)
+			why = "the daemon restarted while this ran, and nothing was "
+			      "left to carry it on: no turn, queued message, wait, "
+			      "handoff or unfinished task of its own. Retry it to run "
+			      "it again.";
+
+		if (why != NULL) {
+			clawt_task_manager_fail(self->tasks, id, why);
+			failed++;
+			continue;
+		}
+
+		if (self->restart_retries == NULL)
+			self->restart_retries = g_queue_new();
+		g_queue_push_tail(self->restart_retries, g_strdup(id));
+		retried++;
+	}
 
 	if (orphans->len > 0 && self->incidents != NULL)
 		clawt_incident_desk_quiet_end(self->incidents);
 
-	if (orphans->len > 0)
-		g_message("tasks: %u left with nothing carrying them on after the "
-		          "restart, and failed so their delegators know",
-		          orphans->len);
+	g_clear_pointer(&self->restart_outward_tasks, g_hash_table_unref);
 
-	return orphans->len;
+	if (failed > 0)
+		g_message("tasks: %u left with nothing carrying them on after the "
+		          "restart, and failed so their delegators know", failed);
+
+	if (retried > 0) {
+		g_message("tasks: %u left with nothing carrying them on after the "
+		          "restart are retried once", retried);
+		schedule_restart_retry(self);
+	}
+
+	return failed;
 }
 
 /*

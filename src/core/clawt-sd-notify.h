@@ -30,6 +30,7 @@ void           clawt_sd_notify_ready(ClawtSdNotify *self,
                                      GMainContext *context);
 void           clawt_sd_notify_extend_start(ClawtSdNotify *self);
 void           clawt_sd_notify_stopping(ClawtSdNotify *self);
+void           clawt_sd_notify_draining(ClawtSdNotify *self);
 void           clawt_sd_notify_free(ClawtSdNotify *self);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtSdNotify, clawt_sd_notify_free)

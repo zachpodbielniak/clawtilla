@@ -29,6 +29,16 @@ struct _ClawtAgent {
     gboolean           busy;
     gchar             *activity_peer;
 
+    /*
+     * The CLI session each room's running turn is in, as the link last
+     * said (VENTURE #230): room key -> session id.  Only so a typing
+     * refresh every 25 seconds does not rewrite the same id; the record
+     * itself is the turn's, in the mailbox.  link_session_handler is
+     * the connection to the link's ::turn-session.
+     */
+    GHashTable        *cli_sessions;
+    gulong             link_session_handler;
+
     /* On a fallback backend, or held; see clawt_agent_set_failover(). */
     JsonObject        *failover;
     gint64             held_until;   /* Unix seconds; 0 when not held */
@@ -1362,6 +1372,14 @@ open_turn_record(
 
 	record = clawt_mailbox_turn_open(self->mailbox, room_id, ids, replays,
 		&error);
+
+	/*
+	 * A new record has no session yet, so the next time the link names
+	 * one for this room it is written, even when it is the same id the
+	 * last turn there ran in (VENTURE #230).
+	 */
+	if (self->cli_sessions != NULL)
+		g_hash_table_remove(self->cli_sessions, room_key(room_id));
 
 	if (record <= 0) {
 		g_warning("agent %s: could not record the turn a delivery started, "
@@ -2931,15 +2949,89 @@ clawt_agent_describe_computer(ClawtAgent *self)
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/* ── The CLI session a turn runs in (VENTURE #230) ───────────────── */
+
+/* Logs a write that did not land; nothing else waits on it. */
+static void
+on_cli_session_written(GObject      *source,
+                       GAsyncResult *result,
+                       gpointer      user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *agent_id = user_data;
+
+    if (!clawt_mailbox_turn_set_cli_session_finish(CLAWT_MAILBOX(source),
+                                                   result, &error))
+        g_warning("agent %s: could not record the CLI session a turn runs "
+                  "in, so a restart will hand it back rather than resume "
+                  "it: %s", agent_id,
+                  error != NULL ? error->message : "unknown");
+}
+
+void
+clawt_agent_note_cli_session(ClawtAgent  *self,
+                             const gchar *room_id,
+                             const gchar *cli_session)
+{
+    const gchar *key;
+    const gchar *had;
+
+    g_return_if_fail(CLAWT_IS_AGENT(self));
+
+    if (cli_session == NULL || *cli_session == '\0' || self->mailbox == NULL)
+        return;
+
+    key = room_key(room_id);
+
+    if (self->cli_sessions == NULL)
+        self->cli_sessions = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                   g_free, g_free);
+
+    had = g_hash_table_lookup(self->cli_sessions, key);
+
+    if (g_strcmp0(had, cli_session) == 0)
+        return;
+
+    g_hash_table_replace(self->cli_sessions, g_strdup(key),
+                         g_strdup(cli_session));
+
+    /*
+     * On a worker: the mailbox file is written through a connection of
+     * its own there, never on the daemon's main context.
+     */
+    clawt_mailbox_turn_set_cli_session_async(
+        self->mailbox, room_id, cli_session, on_cli_session_written,
+        g_strdup(clawt_agent_get_id(self)));
+}
+
+static void
+on_link_turn_session(ClawtLink   *link_,
+                     const gchar *room_id,
+                     const gchar *cli_session,
+                     gpointer     user_data)
+{
+    (void)link_;
+
+    clawt_agent_note_cli_session(CLAWT_AGENT(user_data), room_id,
+                                 cli_session);
+}
+
 void
 clawt_agent_set_link(ClawtAgent *self, ClawtLink *link_)
 {
     g_return_if_fail(CLAWT_IS_AGENT(self));
 
+    if (self->link != NULL && self->link_session_handler != 0)
+        g_signal_handler_disconnect(self->link, self->link_session_handler);
+    self->link_session_handler = 0;
+
     g_clear_object(&self->link);
 
     if (link_ != NULL) {
         self->link = g_object_ref(link_);
+        self->link_session_handler =
+            g_signal_connect(self->link, "turn-session",
+                             G_CALLBACK(on_link_turn_session), self);
 
         if (self->state == CLAWT_AGENT_STATE_STARTING ||
             self->state == CLAWT_AGENT_STATE_DEGRADED)
@@ -3077,6 +3169,10 @@ clawt_agent_dispose(GObject *object)
     g_clear_pointer(&self->last_room, g_free);
     g_clear_object(&self->computer);
     g_clear_object(&self->desktop);
+    if (self->link != NULL && self->link_session_handler != 0)
+        g_signal_handler_disconnect(self->link, self->link_session_handler);
+    self->link_session_handler = 0;
+    g_clear_pointer(&self->cli_sessions, g_hash_table_unref);
     g_clear_object(&self->link);
     g_clear_object(&self->mailbox);
     g_clear_object(&self->memory);

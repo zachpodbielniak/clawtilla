@@ -74,8 +74,13 @@ clawt_daemon_hold_reapply(ClawtDaemon *self)
         if (runtime == NULL)
             continue;
 
+        /*
+         * Or the whole fleet, while a stop drains (VENTURE #230): in
+         * memory only, never in the record.
+         */
         clawt_agent_runtime_set_held(
-            runtime, clawt_hold_covers(self->hold,
+            runtime, self->stop_draining ||
+                     clawt_hold_covers(self->hold,
                                        clawt_agent_get_id(agent)));
     }
 }

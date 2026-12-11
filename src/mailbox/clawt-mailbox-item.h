@@ -25,6 +25,26 @@ G_BEGIN_DECLS
 GType clawt_mailbox_item_get_type(void) G_GNUC_CONST;
 
 /**
+ * CLAWT_MAILBOX_RESUME_SUBJECT:
+ *
+ * The subject of the note that carries a turn on after a restart resumed
+ * its CLI session (VENTURE #230).  The note is posted already counted as
+ * a replay, so a second cut is not resumed again; the subject is what
+ * tells the router it is not a message handed over a second time, and
+ * must not open with the rerun warning.
+ */
+#define CLAWT_MAILBOX_RESUME_SUBJECT "clawtilla:turn-resumed"
+
+/**
+ * clawt_mailbox_item_is_resume:
+ * @self: a #ClawtMailboxItem
+ *
+ * Returns: %TRUE when @self is the note a resumed turn is carried on
+ *   with (#CLAWT_MAILBOX_RESUME_SUBJECT)
+ */
+gboolean clawt_mailbox_item_is_resume(ClawtMailboxItem *self);
+
+/**
  * clawt_mailbox_item_new:
  * @from: sender's agent id, or a client identifier for a human
  * @to: recipient's agent id

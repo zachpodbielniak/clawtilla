@@ -423,6 +423,15 @@ clawt_mailbox_item_dup_delivered_body(
 	return clawt_preamble_escape(self->body);
 }
 
+gboolean
+clawt_mailbox_item_is_resume(
+	ClawtMailboxItem *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return g_strcmp0(self->subject, CLAWT_MAILBOX_RESUME_SUBJECT) == 0;
+}
+
 gint64
 clawt_mailbox_item_get_created_at(ClawtMailboxItem *self)
 {

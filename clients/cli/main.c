@@ -218,9 +218,21 @@ print_systemd_service(void)
     g_autoptr(ClawtConfig) config = clawt_config_load(opt_config_path, NULL);
     gint64 watchdog = config != NULL
         ? clawt_config_get_int(config, "daemon.watchdog_seconds") : 60;
+    /*
+     * Long enough for the stop drain and then the agents' own shutdown
+     * (VENTURE #230): systemd kills a service still stopping after
+     * TimeoutStopSec=, which would cut the very turns the drain waits
+     * for.
+     */
+    gint64 drain = config != NULL
+        ? clawt_config_get_int(config, "orchestration.restart_drain_seconds")
+        : 120;
 
     if (watchdog < 0)
         watchdog = 60;
+
+    if (drain < 0)
+        drain = 120;
 
     g_print(
         "# clawtilla.service - the clawtilla agent orchestration daemon\n"
@@ -252,7 +264,9 @@ print_systemd_service(void)
         "Restart=on-failure\n"
         "RestartSec=5\n"
         "KillMode=mixed\n"
-        "TimeoutStopSec=30\n"
+        "# The stop drain (orchestration.restart_drain_seconds) plus 60 s\n"
+        "# for the agents to stop; regenerate after changing the key.\n"
+        "TimeoutStopSec=%" G_GINT64_FORMAT "\n"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"
@@ -260,7 +274,7 @@ print_systemd_service(void)
         "# The agents' sockets live under XDG_RUNTIME_DIR, which systemd\n"
         "# removes when your last session ends.  For a fleet that survives\n"
         "# logout:  loginctl enable-linger $USER\n",
-        watchdog, CLAWT_BINDIR);
+        watchdog, CLAWT_BINDIR, drain + 60);
 }
 
 static void

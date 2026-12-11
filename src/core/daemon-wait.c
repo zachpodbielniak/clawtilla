@@ -1280,6 +1280,12 @@ clawt_daemon_activity_refresh(
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
+	/*
+	 * Every change of an agent's activity or state passes here, so a
+	 * stop that is waiting for turns to end looks again (VENTURE #230).
+	 */
+	clawt_daemon_drain_poke(self);
+
 	if (agent_id == NULL)
 		return;
 

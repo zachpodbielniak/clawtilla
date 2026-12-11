@@ -222,6 +222,24 @@ clawt_sd_notify_stopping(ClawtSdNotify *self)
 }
 
 /*
+ * clawt_sd_notify_draining:
+ * @self: (nullable): a #ClawtSdNotify
+ *
+ * Sends STOPPING=1 and leaves the watchdog pinging (VENTURE #230): a
+ * daemon draining its turns before a stop is still iterating its loop,
+ * and systemd should go on seeing it alive until it really stops.
+ * clawt_sd_notify_stopping() ends the pings when it does.
+ */
+void
+clawt_sd_notify_draining(ClawtSdNotify *self)
+{
+    if (self == NULL)
+        return;
+
+    sd_notify_send(self, "STOPPING=1");
+}
+
+/*
  * clawt_sd_notify_free:
  * @self: (nullable) (transfer full): a #ClawtSdNotify
  *

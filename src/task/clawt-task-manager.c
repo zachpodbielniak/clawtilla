@@ -1984,6 +1984,52 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
     return TRUE;
 }
 
+gboolean
+clawt_task_manager_requeue_cut(ClawtTaskManager  *self,
+                               const gchar       *task_id,
+                               const gchar       *cause,
+                               GError           **error)
+{
+    ClawtTask *task;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+    g_return_val_if_fail(cause != NULL, FALSE);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no task %s",
+                    task_id != NULL ? task_id : "(none)");
+        return FALSE;
+    }
+
+    /*
+     * Only work still with its assignee: anything else either never had
+     * a turn to cut or has ended, and ended work is clawt_task_manager_
+     * retry()'s, which somebody asks for.
+     */
+    if (!clawt_task_state_is_active(clawt_task_get_state(task))) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is %s, not pending or running, so no turn of "
+                    "it was cut", task_id,
+                    clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+                                       clawt_task_get_state(task)));
+        return FALSE;
+    }
+
+    clawt_task_reopen(task, "clawtilla");
+
+    {
+        g_autofree gchar *what = g_strdup_printf(
+            "re-queued by clawtilla: %s", cause);
+
+        emit_changed(self, task, what);
+    }
+
+    return TRUE;
+}
+
 /*
  * A task the loop guard ended.
  *

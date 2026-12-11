@@ -2037,6 +2037,95 @@ record_retry(
 	publish(self, "incident.updated", incident);
 }
 
+/*
+ * Queues one more attempt at @task for @assignee: the original work, the
+ * original contract, and @attempt_line saying this is another attempt
+ * and why -- so the assignee starts from the work rather than from
+ * guessing why it is being asked twice.  The task must already be back
+ * in `pending`.  A send that fails fails the task again rather than
+ * leaving it pending: a task nobody was told about would sit in the
+ * list looking like work in progress.
+ *
+ * Shared by the operator's or an agent's retry and by the daemon's own
+ * after a restart (VENTURE #230), so both read the same to the assignee.
+ */
+static gboolean
+queue_attempt(
+	ClawtIncidentDesk  *self,
+	ClawtTask          *task,
+	const gchar        *assignee,
+	const gchar        *attempt_line,
+	GError            **error
+){
+	g_autoptr(GString) body = NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(GError) local = NULL;
+	g_autofree gchar *guidance = NULL;
+	const gchar *sender;
+
+	guidance = clawt_task_assignment_guidance_for(task);
+	sender = retry_sender(self, task);
+
+	/*
+	 * Composed here, the way deliver_for_tools() composes the first
+	 * attempt: the router escapes an agent's body whole, which would
+	 * defuse the contract and the retry line too, so the delegator's
+	 * words are escaped here and the message is marked as the daemon's.
+	 * The operator's own words are delivered as written, as they were
+	 * the first time.
+	 */
+	if (g_strcmp0(sender, "user") != 0) {
+		g_autofree gchar *work = clawt_preamble_escape(
+			clawt_task_get_prompt(task));
+
+		body = g_string_new(work);
+	} else {
+		body = g_string_new(clawt_task_get_prompt(task));
+	}
+
+	g_string_append(body, guidance);
+	g_string_append_printf(body, "\n\n[clawtilla] %s", attempt_line);
+
+	/*
+	 * Where the first attempt went: the task's own room when it was
+	 * delegated with `thread: new` -- its own session, which a retry
+	 * into the shared room would quietly give up -- and only from the
+	 * delegator, who is that room's other member.  And a consultation
+	 * stays one: the retry is the same question, not a licence to act.
+	 */
+	{
+		const gchar *thread = clawt_task_get_thread_room(task);
+		const gchar *target = assignee;
+
+		if (thread != NULL &&
+		    g_strcmp0(sender, clawt_task_get_origin(task)) == 0 &&
+		    clawt_room_manager_get(self->rooms, thread) != NULL)
+			target = thread;
+
+		message = clawt_message_new(target, sender, body->str);
+	}
+	clawt_message_set_composed(message, TRUE);
+	clawt_message_set_task_id(message, clawt_task_get_id(task));
+	clawt_message_set_model(message, clawt_task_get_model(task));
+	clawt_message_set_depth(message, 0);
+
+	if (clawt_task_get_consult(task))
+		clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
+
+	if (clawt_mailbox_router_send(self->router, message, &local) < 0) {
+		clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
+		                        local != NULL ? local->message
+		                                      : "the retry could not be "
+		                                        "delivered");
+		g_propagate_prefixed_error(error, g_steal_pointer(&local),
+		                           "task %s could not be re-queued: ",
+		                           clawt_task_get_id(task));
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 gchar *
 clawt_incident_desk_retry(
 	ClawtIncidentDesk  *self,
@@ -2051,11 +2140,8 @@ clawt_incident_desk_retry(
 	ClawtTask *task;
 	const gchar *routine = NULL;
 	const gchar *assignee;
-	const gchar *sender;
-	g_autoptr(GString) body = NULL;
-	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(GString) attempt = NULL;
 	g_autoptr(GError) local = NULL;
-	g_autofree gchar *guidance = NULL;
 	g_autofree gchar *escaped_why = NULL;
 	g_autofree gchar *what = NULL;
 	ClawtTaskState was;
@@ -2190,36 +2276,14 @@ clawt_incident_desk_retry(
 		return NULL;
 
 	/*
-	 * The original work, the original contract, and one line saying
-	 * this is another attempt and why -- so the assignee starts from
-	 * the work rather than from guessing why it is being asked twice.
-	 * The retrier's words are an agent's, and this text reaches the
-	 * assignee from its delegator's sender, so they are escaped.
+	 * The attempt line: which attempt, why the last one ended and who
+	 * asked.  The retrier's words are an agent's, and this text reaches
+	 * the assignee from its delegator's sender, so they are escaped.
 	 */
-	guidance = clawt_task_assignment_guidance_for(task);
 	escaped_why = clawt_preamble_escape(why);
-	sender = retry_sender(self, task);
-
-	/*
-	 * Composed here, the way deliver_for_tools() composes the first
-	 * attempt: the router escapes an agent's body whole, which would
-	 * defuse the contract and the retry line too, so the delegator's
-	 * words are escaped here and the message is marked as the daemon's.
-	 * The operator's own words are delivered as written, as they were
-	 * the first time.
-	 */
-	if (g_strcmp0(sender, "user") != 0) {
-		g_autofree gchar *work = clawt_preamble_escape(
-			clawt_task_get_prompt(task));
-
-		body = g_string_new(work);
-	} else {
-		body = g_string_new(clawt_task_get_prompt(task));
-	}
-
-	g_string_append(body, guidance);
-	g_string_append_printf(body,
-		"\n\n[clawtilla] This is attempt %u at task %s: the last one %s. "
+	attempt = g_string_new(NULL);
+	g_string_append_printf(attempt,
+		"This is attempt %u at task %s: the last one %s. "
 		"%s asked for it to be tried again",
 		clawt_task_get_retries(task) + 1, clawt_task_get_id(task),
 		was == CLAWT_TASK_STALLED ? "was stopped before it finished"
@@ -2227,56 +2291,81 @@ clawt_incident_desk_retry(
 		g_strcmp0(who, "user") == 0 ? "Your operator" : who);
 
 	if (escaped_why != NULL && *escaped_why != '\0')
-		g_string_append_printf(body, ": \"%s\"", escaped_why);
+		g_string_append_printf(attempt, ": \"%s\"", escaped_why);
 
-	g_string_append(body, ". Start from the work itself.");
+	g_string_append(attempt, ". Start from the work itself.");
 
-	/*
-	 * Where the first attempt went: the task's own room when it was
-	 * delegated with `thread: new` -- its own session, which a retry
-	 * into the shared room would quietly give up -- and only from the
-	 * delegator, who is that room's other member.  And a consultation
-	 * stays one: the retry is the same question, not a licence to act.
-	 */
-	{
-		const gchar *thread = clawt_task_get_thread_room(task);
-		const gchar *target = assignee;
-
-		if (thread != NULL &&
-		    g_strcmp0(sender, clawt_task_get_origin(task)) == 0 &&
-		    clawt_room_manager_get(self->rooms, thread) != NULL)
-			target = thread;
-
-		message = clawt_message_new(target, sender, body->str);
-	}
-	clawt_message_set_composed(message, TRUE);
-	clawt_message_set_task_id(message, clawt_task_get_id(task));
-	clawt_message_set_model(message, clawt_task_get_model(task));
-	clawt_message_set_depth(message, 0);
-
-	if (clawt_task_get_consult(task))
-		clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
-
-	if (clawt_mailbox_router_send(self->router, message, &local) < 0) {
-		/*
-		 * Failed again rather than left pending: a task nobody was told
-		 * about would sit in the list looking like work in progress.
-		 */
-		clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-		                        local != NULL ? local->message
-		                                      : "the retry could not be "
-		                                        "delivered");
-		g_propagate_prefixed_error(error, g_steal_pointer(&local),
-		                           "task %s could not be re-queued: ",
-		                           clawt_task_get_id(task));
+	if (!queue_attempt(self, task, assignee, attempt->str, error))
 		return NULL;
-	}
 
 	what = g_strdup_printf("task %s is queued for %s again",
 	                       clawt_task_get_id(task), assignee);
 	record_retry(self, incident, who, what);
 
 	return g_strdup(clawt_task_get_id(task));
+}
+
+gboolean
+clawt_incident_desk_requeue_cut(
+	ClawtIncidentDesk  *self,
+	const gchar        *task_id,
+	const gchar        *cause,
+	GError            **error
+){
+	g_autoptr(GString) attempt = NULL;
+	ClawtIncident *incident = NULL;
+	ClawtTask *task = NULL;
+	const gchar *assignee;
+	g_autofree gchar *what = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_INCIDENT_DESK(self), FALSE);
+	g_return_val_if_fail(task_id != NULL, FALSE);
+	g_return_val_if_fail(cause != NULL, FALSE);
+
+	retry_target(self, task_id, NULL, &incident, &task);
+
+	if (task == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "there is no task called %s", task_id);
+		return FALSE;
+	}
+
+	assignee = clawt_task_get_assignee(task);
+
+	if (assignee == NULL ||
+	    clawt_agent_manager_get(self->agents, assignee) == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "task %s's assignee %s is not in the fleet any more",
+		            task_id, assignee != NULL ? assignee : "(none)");
+		return FALSE;
+	}
+
+	/* Back to pending first: queue_attempt() sends for a pending task. */
+	if (!clawt_task_manager_requeue_cut(self->tasks, task_id, cause, error))
+		return FALSE;
+
+	/*
+	 * Not "asked for it to be tried again": nobody did.  The cause says
+	 * what cut it, and the last line is the same one a rerun after a
+	 * restart opens with -- the attempt that was cut may have done part
+	 * of the work already.
+	 */
+	attempt = g_string_new(NULL);
+	g_string_append_printf(attempt,
+		"This is attempt %u at task %s: the last one was cut short because "
+		"%s. clawtilla is trying it once more by itself. Start from the "
+		"work itself, but check what the last attempt already did (files, "
+		"tasks, messages to other agents) before doing any of it again.",
+		clawt_task_get_retries(task) + 1, task_id, cause);
+
+	if (!queue_attempt(self, task, assignee, attempt->str, error))
+		return FALSE;
+
+	what = g_strdup_printf("task %s is queued for %s again after %s",
+	                       task_id, assignee, cause);
+	record_retry(self, incident, "clawtilla", what);
+
+	return TRUE;
 }
 
 /* ── GObject ─────────────────────────────────────────────────────── */

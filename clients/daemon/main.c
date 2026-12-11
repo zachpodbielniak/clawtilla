@@ -190,15 +190,39 @@ describe_defaults(int argc, char *argv[])
 }
 
 /*
- * SIGINT and SIGTERM ask for a clean stop rather than dying where we
- * stand: agents get stopped, transcripts get flushed and the sockets get
+ * SIGTERM asks for a clean stop that does not cut the turns in flight
+ * (VENTURE #230): the fleet is held and the daemon stops once nothing is
+ * running, or after orchestration.restart_drain_seconds.  That is what
+ * `systemctl --user restart clawtilla` sends, so every restart and
+ * upgrade drains.  A second SIGTERM stops at once -- the handler stays
+ * installed for it -- and so does SIGINT, which is somebody at a
+ * terminal pressing Ctrl-C and not wanting to wait two minutes.
+ *
+ * Either way it is a clean stop rather than dying where we stand:
+ * agents get stopped, transcripts get flushed and the sockets get
  * removed, so the next start does not have to clear up after this one.
  */
 static gboolean
-on_signal(gpointer user_data)
+on_term_signal(gpointer user_data)
 {
-    g_info("clawtillad: shutting down");
-    clawt_daemon_quit(CLAWT_DAEMON(user_data));
+    ClawtDaemon *daemon = CLAWT_DAEMON(user_data);
+
+    if (clawt_daemon_is_draining(daemon))
+        g_message("clawtillad: SIGTERM again; stopping now");
+    else
+        g_message("clawtillad: SIGTERM; draining running turns before "
+                  "stopping");
+
+    clawt_daemon_request_stop(daemon, FALSE);
+
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+on_interrupt_signal(gpointer user_data)
+{
+    g_message("clawtillad: SIGINT; stopping now");
+    clawt_daemon_request_stop(CLAWT_DAEMON(user_data), TRUE);
 
     return G_SOURCE_REMOVE;
 }
@@ -383,8 +407,8 @@ main(int argc, char *argv[])
      * that embeds ClawtDaemon owns its own signal handling and would not
      * thank us for installing ours behind its back.
      */
-    g_unix_signal_add(SIGINT, on_signal, daemon);
-    g_unix_signal_add(SIGTERM, on_signal, daemon);
+    g_unix_signal_add(SIGINT, on_interrupt_signal, daemon);
+    g_unix_signal_add(SIGTERM, on_term_signal, daemon);
     g_unix_signal_add(SIGHUP, on_reload_signal, daemon);
 
     if (!opt_foreground) {

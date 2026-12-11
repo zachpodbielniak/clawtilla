@@ -822,6 +822,24 @@ static const ClawtSchemaEntry schema[] = {
   "delegating to a worker that asks a specialist is three hops; anything\n"
   "much beyond that is usually a loop rather than a plan.", "0.1.0" },
 
+{ "orchestration.restart_drain_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "120", NULL,
+  "Seconds a stopping daemon waits for running turns to finish before it\n"
+  "quits anyway. 0 quits at once, cutting them, as before 0.86.0.\n"
+  "\n"
+  "On SIGTERM (`systemctl --user restart clawtilla`, `stop`, an upgrade)\n"
+  "and on control.shutdown, the daemon holds the whole fleet in memory --\n"
+  "nothing new is delivered, queued work stays queued -- and quits as soon\n"
+  "as no agent is in a turn, or when this many seconds have passed. At the\n"
+  "cap it posts a notice naming the agents it cut, and those turns are\n"
+  "resumed or rerun after the restart. A second SIGTERM, SIGINT or\n"
+  "control.shutdown with now: true quits at once.\n"
+  "\n"
+  "systemd kills a service that takes longer than TimeoutStopSec= to stop,\n"
+  "so the unit `clawtilla --generate-systemd-service` prints sets it to\n"
+  "this value plus 60 seconds for the agents' own shutdown. Generate the\n"
+  "unit again after changing it.", "0.86.0" },
+
 { "orchestration.rate_limit_per_minute", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "30", NULL,
   "Messages one agent may send per minute. 0 disables the limit.", "0.1.0" },

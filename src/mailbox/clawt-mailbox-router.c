@@ -2359,7 +2359,8 @@ compose_single(ClawtMailboxRouter  *self,
 	 * read: the agent may already have done part of this, and redoing
 	 * the part that was done is the failure the rerun exists to avoid.
 	 */
-	if (clawt_mailbox_item_get_replays(item) > 0) {
+	if (clawt_mailbox_item_get_replays(item) > 0 &&
+		!clawt_mailbox_item_is_resume(item)) {
 		g_autofree gchar *handed = (body != NULL)
 			? g_steal_pointer(&body) : g_steal_pointer(&text);
 
@@ -3715,7 +3716,8 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 
 	/* A rerun says so once, before the sections, as a single one does. */
 	for (i = 0; i < parts->len; i++)
-		if (clawt_mailbox_item_get_replays(g_ptr_array_index(parts, i)) > 0) {
+		if (clawt_mailbox_item_get_replays(g_ptr_array_index(parts, i)) > 0 &&
+			!clawt_mailbox_item_is_resume(g_ptr_array_index(parts, i))) {
 			g_string_append_printf(body, "\n%s\n", REPLAY_NOTE);
 			break;
 		}

@@ -10989,6 +10989,17 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                              "whatever they last wrote.");
 
     /*
+     * The daemon's own retry after a restart cut it (VENTURE #230): said
+     * so a delegator does not retry it a second time, and knows another
+     * restart fails it rather than retrying again.
+     */
+    if (clawt_task_get_retried_after_restart(task))
+        g_string_append(out, "\nretried_after_restart: true -- a restart "
+                             "cut it and clawtilla re-queued it once by "
+                             "itself; another restart that cuts it fails "
+                             "it.");
+
+    /*
      * The comments on it -- above all the operator's, which is how a
      * person steers work they did not delegate themselves.  The last few
      * only: progress and results are already above, so a long thread

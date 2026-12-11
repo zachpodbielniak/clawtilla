@@ -131,6 +131,108 @@ post_interrupted(
 }
 
 /*
+ * The note a resumed turn is carried on with (VENTURE #230).  Short on
+ * purpose: the session already holds the message and everything the cut
+ * turn did with it, so repeating the request would read as a second
+ * request.  The daemon's voice, so it carries the marker.
+ */
+#define RESUME_NOTE \
+	"[clawtilla] The daemon restarted while you were in the middle of " \
+	"this turn, and your session has been resumed where it stopped. " \
+	"Carry on with what you were doing. Check what you had already done " \
+	"(files, tasks, messages to other agents) before doing any of it " \
+	"again. If it is cut short again it will not be resumed a second time."
+
+/*
+ * Posts the note that carries one resumed turn on, as a copy of the
+ * delivery the turn was answering in everything but its text: the same
+ * sender, room, task and model, so the turn's answer goes where the
+ * first one would have.  Counted as a replay, so a cut of the resumed
+ * turn ends as interrupted rather than being resumed again; marked with
+ * #CLAWT_MAILBOX_RESUME_SUBJECT so it does not open with the rerun
+ * warning a message handed over again gets.
+ *
+ * Returns: %TRUE when it is queued
+ */
+static gboolean
+post_resume_note(
+	ClawtDaemon     *self,
+	ClawtMailbox    *mailbox,
+	const gchar     *agent_id,
+	ClawtTurnRecord *record
+){
+	g_autoptr(ClawtMailboxItem) first = NULL;
+	g_autoptr(ClawtMailboxItem) note = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+
+	(void)self;
+
+	first = record->items != NULL && record->items[0] != NULL
+		? clawt_mailbox_get(mailbox, record->items[0]) : NULL;
+
+	if (first == NULL)
+		return FALSE;
+
+	note = clawt_mailbox_item_new(clawt_mailbox_item_get_from(first),
+		clawt_mailbox_item_get_to(first), RESUME_NOTE);
+	clawt_mailbox_item_set_room(note, clawt_mailbox_item_get_room(first));
+	clawt_mailbox_item_set_task_id(note,
+		clawt_mailbox_item_get_task_id(first));
+	clawt_mailbox_item_set_reply_to(note,
+		clawt_mailbox_item_get_reply_to(first));
+	clawt_mailbox_item_set_model(note, clawt_mailbox_item_get_model(first));
+	clawt_mailbox_item_set_request_context(note,
+		clawt_mailbox_item_get_request_room(first),
+		clawt_mailbox_item_get_request_origin(first),
+		clawt_mailbox_item_get_request_task(first));
+	clawt_mailbox_item_set_priority(note,
+		clawt_mailbox_item_get_priority(first));
+	clawt_mailbox_item_set_depth(note, clawt_mailbox_item_get_depth(first));
+	clawt_mailbox_item_set_invites_reply(note,
+		clawt_mailbox_item_get_invites_reply(first));
+	clawt_mailbox_item_set_consult(note,
+		clawt_mailbox_item_get_consult(first));
+	clawt_mailbox_item_set_round_chain(note,
+		clawt_mailbox_item_get_round(first),
+		clawt_mailbox_item_get_chain(first));
+	clawt_mailbox_item_set_composed(note, TRUE);
+	clawt_mailbox_item_set_subject(note, CLAWT_MAILBOX_RESUME_SUBJECT);
+	clawt_mailbox_item_set_replays(note, record->replays + 1);
+
+	id = clawt_mailbox_post(mailbox, note, &error);
+
+	if (id == NULL) {
+		g_warning("%s: could not queue the note that resumes a cut turn "
+			"(room %s): %s", agent_id,
+			record->room != NULL ? record->room : "unnamed",
+			error != NULL ? error->message : "unknown");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/* Files the tasks of one cut turn that had acted outward. */
+static void
+note_outward_tasks(
+	ClawtDaemon     *self,
+	ClawtMailbox    *mailbox,
+	ClawtTurnRecord *record
+){
+	guint i;
+
+	for (i = 0; record->items != NULL && record->items[i] != NULL; i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(mailbox,
+			record->items[i]);
+
+		if (item != NULL)
+			clawt_daemon_tasks_note_cut_outward(self,
+				clawt_mailbox_item_get_task_id(item));
+	}
+}
+
+/*
  * A turn whose task is over is not rerun.  An agent that crashes
  * mid-run has its running tasks failed and their delegators told
  * (docs/orchestration.org, "Incidents") before this runs, so a rerun
@@ -196,7 +298,7 @@ settle(
 	if (mailbox == NULL || clawt_mailbox_turn_count_open(mailbox) == 0)
 		return 0;
 
-	settled = clawt_mailbox_turn_recover(mailbox, replay, why,
+	settled = clawt_mailbox_turn_recover_full(mailbox, replay, TRUE, why,
 		veto_settled_task, self, &error);
 
 	if (settled == NULL) {
@@ -214,13 +316,36 @@ settle(
 	for (i = 0; i < settled->len; i++) {
 		ClawtTurnRecord *record = g_ptr_array_index(settled, i);
 
-		if (record->redelivered) {
+		if (record->resumed) {
+			/*
+			 * The record is gone by now, so a note that does not
+			 * queue leaves the turn's task with nothing carrying it
+			 * on -- which the task reconciliation then retries once
+			 * (VENTURE #230), so the loss is bounded either way.
+			 */
+			if (post_resume_note(self, mailbox, agent_id, record)) {
+				g_message("%s: a turn cut short by a restart resumes its "
+					"CLI session %s (room %s)", agent_id, record->cli_session,
+					record->room != NULL ? record->room : "unnamed");
+				redelivered++;
+			}
+		} else if (record->redelivered) {
 			g_message("%s: a turn cut short by a restart is handed back "
 				"once (room %s)", agent_id,
 				record->room != NULL ? record->room : "unnamed");
 			redelivered++;
 		} else {
 			post_interrupted(self, agent_id, record);
+
+			/*
+			 * A task whose cut turn had acted outward is not retried
+			 * by the reconciliation that runs next (VENTURE #230): a
+			 * rerun could repeat what the turn already did, the same
+			 * reason the turn itself is not handed back.
+			 */
+			if (replay && record->outward != NULL &&
+				*record->outward != '\0')
+				note_outward_tasks(self, mailbox, record);
 		}
 	}
 

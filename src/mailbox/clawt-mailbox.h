@@ -282,6 +282,13 @@ const gchar *clawt_mailbox_get_agent_id(ClawtMailbox *self);
  *   not: why the turn ends as interrupted instead
  * @from: (nullable): who sent the first item, if it is still queued
  * @body: (nullable): the first item's body, if it is still queued
+ * @cli_session: (nullable): the CLI session the turn ran in, as its
+ *   agent reported it (clawt_mailbox_turn_set_cli_session()), or %NULL
+ *   when it never said.  Since VENTURE #230
+ * @resumed: set by clawt_mailbox_turn_recover_full(): %TRUE when the
+ *   turn is to be resumed in @cli_session rather than handed back.  The
+ *   items stay where they are and the caller posts the note that carries
+ *   the turn on.  Since VENTURE #230
  *
  * One delivery an agent was handed and had not finished, as the
  * mailbox remembers it across a restart.
@@ -297,6 +304,8 @@ typedef struct {
 	gchar    *reason;
 	gchar    *from;
 	gchar    *body;
+	gchar    *cli_session;
+	gboolean  resumed;
 } ClawtTurnRecord;
 
 /**
@@ -463,6 +472,92 @@ GPtrArray *clawt_mailbox_turn_recover(ClawtMailbox       *self,
                                       ClawtTurnVetoFunc   veto,
                                       gpointer            veto_data,
                                       GError            **error);
+
+/**
+ * clawt_mailbox_turn_recover_full: (skip)
+ * @self: a #ClawtMailbox
+ * @replay: as for clawt_mailbox_turn_recover()
+ * @resume: %TRUE to resume a turn that would be handed back, when its
+ *   record names the CLI session it ran in
+ * @reason: (nullable): as for clawt_mailbox_turn_recover()
+ * @veto: (nullable) (scope call): as for clawt_mailbox_turn_recover()
+ * @veto_data: data for @veto
+ * @error: return location for a #GError
+ *
+ * clawt_mailbox_turn_recover(), with one more outcome (VENTURE #230).
+ * A turn that passes every test a hand-back does -- nothing outward, not
+ * itself a rerun, items still there, no veto -- and whose record has a
+ * @cli_session is marked @resumed instead of handed back: its items are
+ * left as they are, because the session already holds them, and the
+ * caller carries the turn on with a short note.  A resumed turn is
+ * decided once, like a hand-back: the record goes in the same
+ * transaction.
+ *
+ * Returns: (transfer full) (element-type ClawtTurnRecord) (nullable):
+ *   the settled records, or %NULL on failure
+ */
+GPtrArray *clawt_mailbox_turn_recover_full(ClawtMailbox       *self,
+                                           gboolean            replay,
+                                           gboolean            resume,
+                                           const gchar        *reason,
+                                           ClawtTurnVetoFunc   veto,
+                                           gpointer            veto_data,
+                                           GError            **error);
+
+/**
+ * clawt_mailbox_turn_set_cli_session:
+ * @self: a #ClawtMailbox
+ * @room_id: the room the turn runs in
+ * @cli_session: the CLI session id the agent reported for it
+ * @error: return location for a #GError
+ *
+ * Records @cli_session on every open turn record in @room_id
+ * (VENTURE #230), so a restart that cuts the turn can resume that
+ * session.  Records that already name it are left alone.
+ *
+ * Safe to call from any thread, and meant to be called from a worker:
+ * it opens a connection of its own to the mailbox file for the one
+ * statement, rather than using the one the daemon's main context reads
+ * through.  A mailbox with no file (an in-memory one) records nothing
+ * and returns %TRUE.
+ *
+ * Returns: %TRUE when the statement ran
+ */
+gboolean clawt_mailbox_turn_set_cli_session(ClawtMailbox  *self,
+                                            const gchar   *room_id,
+                                            const gchar   *cli_session,
+                                            GError       **error);
+
+/**
+ * clawt_mailbox_turn_set_cli_session_async:
+ * @self: a #ClawtMailbox
+ * @room_id: the room the turn runs in
+ * @cli_session: the CLI session id the agent reported for it
+ * @callback: (nullable) (scope async): called on the thread-default
+ *   main context of the caller when the write has landed
+ * @user_data: data for @callback
+ *
+ * clawt_mailbox_turn_set_cli_session() on a worker thread.  A failure is
+ * logged and otherwise ignored: the cost of a missing session id is that
+ * a restart hands the turn back instead of resuming it.
+ */
+void clawt_mailbox_turn_set_cli_session_async(ClawtMailbox        *self,
+                                              const gchar         *room_id,
+                                              const gchar         *cli_session,
+                                              GAsyncReadyCallback  callback,
+                                              gpointer             user_data);
+
+/**
+ * clawt_mailbox_turn_set_cli_session_finish:
+ * @self: a #ClawtMailbox
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the write landed
+ */
+gboolean clawt_mailbox_turn_set_cli_session_finish(ClawtMailbox  *self,
+                                                   GAsyncResult  *result,
+                                                   GError       **error);
 
 /**
  * clawt_mailbox_turn_hand_back_full:

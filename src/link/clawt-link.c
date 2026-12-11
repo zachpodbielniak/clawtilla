@@ -21,6 +21,13 @@
  */
 #define MAX_FRAME_BYTES (8 * 1024 * 1024)
 
+/*
+ * The longest CLI session id a typing frame may name (VENTURE #230).
+ * Real ones are UUIDs; the bound keeps an agent from parking a megabyte
+ * of text in every turn record it has open.
+ */
+#define CLAWT_LINK_CLI_SESSION_MAX (256)
+
 enum {
     SIGNAL_HELLO,
     SIGNAL_MESSAGE,
@@ -31,6 +38,7 @@ enum {
     SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
+    SIGNAL_TURN_SESSION,
     SIGNAL_CLOSED,
     N_SIGNALS
 };
@@ -336,6 +344,30 @@ handle_typing(ClawtLink *self, JsonObject *payload)
         typing = json_object_get_boolean_member(payload, "typing");
 
     g_signal_emit(self, signals[SIGNAL_TYPING], 0, room_id, typing);
+
+    /*
+     * The CLI session the turn runs in, when the agent says (VENTURE
+     * #230).  On the typing frame because that is sent as a turn starts
+     * and refreshed while it runs, so it is there for every turn without
+     * a frame kind an older daemon would have to be taught; an agent
+     * that does not send it costs a restart a resume, nothing more.
+     * Only while typing: a falling edge names a turn that is over.
+     */
+    if (typing && room_id != NULL &&
+        json_object_has_member(payload, "cli_session")) {
+        JsonNode *node = json_object_get_member(payload, "cli_session");
+
+        if (JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING) {
+            const gchar *cli_session = json_node_get_string(node);
+
+            if (cli_session != NULL && *cli_session != '\0' &&
+                strlen(cli_session) <= CLAWT_LINK_CLI_SESSION_MAX &&
+                g_utf8_validate(cli_session, -1, NULL))
+                g_signal_emit(self, signals[SIGNAL_TURN_SESSION], 0,
+                              room_id, cli_session);
+        }
+    }
 }
 
 /*
@@ -1466,6 +1498,21 @@ clawt_link_class_init(ClawtLinkClass *klass)
         g_signal_new("typing", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
                      NULL, NULL, NULL, G_TYPE_NONE, 2,
                      G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLink::turn-session:
+     * @self: the link
+     * @room_id: the room the turn runs in
+     * @cli_session: the CLI session id the agent runs it in
+     *
+     * The agent said which CLI session a running turn is in, on a typing
+     * frame.  Emitted every time it says so, the same id included; the
+     * listener keeps what it already has.  Since: VENTURE #230
+     */
+    signals[SIGNAL_TURN_SESSION] =
+        g_signal_new("turn-session", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
+                     NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING, G_TYPE_STRING);
 
     /**
      * ClawtLink::closed:

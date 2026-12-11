@@ -6070,7 +6070,8 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
          */
         if (self->hold != NULL)
             clawt_agent_runtime_set_held(
-                runtime, clawt_hold_covers(self->hold, agent_id));
+                runtime, self->stop_draining ||
+                         clawt_hold_covers(self->hold, agent_id));
     }
 
     /*
@@ -6994,6 +6995,15 @@ gboolean
 clawt_daemon_quit_idle(gpointer user_data)
 {
     clawt_daemon_quit(CLAWT_DAEMON(user_data));
+
+    return G_SOURCE_REMOVE;
+}
+
+/* The same, for a stop that drains first (VENTURE #230). */
+gboolean
+clawt_daemon_request_stop_idle(gpointer user_data)
+{
+    clawt_daemon_request_stop(CLAWT_DAEMON(user_data), FALSE);
 
     return G_SOURCE_REMOVE;
 }
@@ -10065,6 +10075,13 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_tasks_seed_cancel(self);
 
     /*
+     * The stop drain and the restart's re-queues (VENTURE #230): both
+     * hold sources on the loop that is about to stop being iterated.
+     */
+    clawt_daemon_drain_cancel(self);
+    clawt_daemon_tasks_restart_retry_cancel(self);
+
+    /*
      * The other initiators with it.  Everything here can start new work
      * on its own -- a routine tick, a pod acting on an event, a webhook
      * delivery, a venture poll -- and stop() used to quiesce none of
@@ -11893,6 +11910,16 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
         json_builder_set_member_name(builder, "retried_by");
         json_builder_add_string_value(builder,
                                       clawt_task_get_retried_by(task));
+    }
+
+    /*
+     * Re-queued by the daemon after a restart cut it (VENTURE #230), so
+     * a delegator reading task.status or task.result can tell its own
+     * retry from clawtilla's -- and knows a second restart fails it.
+     */
+    if (clawt_task_get_retried_after_restart(task)) {
+        json_builder_set_member_name(builder, "retried_after_restart");
+        json_builder_add_boolean_value(builder, TRUE);
     }
 
     json_builder_end_object(builder);

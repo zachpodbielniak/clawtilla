@@ -34,7 +34,13 @@ RestartSec=5
 # when the user's last session ends unless lingering is enabled.  If you
 # want the fleet to survive logout: loginctl enable-linger $USER
 KillMode=mixed
-TimeoutStopSec=30
+# A stop drains first: the daemon holds the fleet and waits up to
+# orchestration.restart_drain_seconds (120 by default) for running turns
+# to finish, then stops its agents.  This must be longer than that wait
+# plus the agents' own shutdown, or systemd kills the daemon mid-drain:
+# the drain + 60.  `clawtilla --generate-systemd-service` writes it from
+# the key, so regenerate the unit after changing it.
+TimeoutStopSec=180
 
 [Install]
 WantedBy=default.target

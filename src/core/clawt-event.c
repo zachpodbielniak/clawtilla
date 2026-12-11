@@ -345,6 +345,14 @@ clawt_alert_tier_for_event(ClawtEvent *event)
     if (g_strcmp0(kind, "task.stuck") == 0)
         return CLAWT_ALERT_NOTICE;
 
+    /*
+     * A stop that ran out of time waiting for turns (VENTURE #230): a
+     * notice, because the restart cut work after all and whoever
+     * restarted should hear whose.
+     */
+    if (g_strcmp0(kind, "daemon.drain_timeout") == 0)
+        return CLAWT_ALERT_NOTICE;
+
     /* Two agents out of rounds with each other: the same, for a pair. */
     if (g_strcmp0(kind, "crosstalk.pair_budget") == 0)
         return CLAWT_ALERT_NOTICE;

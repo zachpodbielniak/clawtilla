@@ -105,6 +105,13 @@ struct _ClawtTask {
     guint  retries;
 
     /*
+     * Re-queued once by the daemon after a restart left it with nothing
+     * carrying it on (VENTURE #230).  Never cleared: a second restart
+     * that cuts it fails it, and the flag is what says so.
+     */
+    gboolean retried_after_restart;
+
+    /*
      * Where the assignee says the work has got to (0.78.0), when it said
      * so, and every phase it has reported, oldest first -- the board's
      * timeline draws phase spans from the last.  Cleared (with a NONE
@@ -305,6 +312,7 @@ clawt_task_copy(ClawtTask *self)
     copy->cancelled_by = g_strdup(self->cancelled_by);
     copy->retried_by = g_strdup(self->retried_by);
     copy->retries = self->retries;
+    copy->retried_after_restart = self->retried_after_restart;
     copy->phase = self->phase;
     copy->phase_at = self->phase_at;
     copy->phases = g_array_new(FALSE, TRUE, sizeof(PhaseMark));
@@ -447,6 +455,20 @@ clawt_task_get_retries(ClawtTask *self)
 {
     g_return_val_if_fail(self != NULL, 0);
     return self->retries;
+}
+
+gboolean
+clawt_task_get_retried_after_restart(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    return self->retried_after_restart;
+}
+
+void
+clawt_task_set_retried_after_restart(ClawtTask *self, gboolean retried)
+{
+    g_return_if_fail(self != NULL);
+    self->retried_after_restart = retried;
 }
 
 void
@@ -1402,6 +1424,7 @@ clawt_task_to_json(ClawtTask *self)
     add_bool(builder, "consult", self->consult);
     add_bool(builder, "holds_completion", self->holds_completion);
     add_bool(builder, "result_inferred", self->result_inferred);
+    add_bool(builder, "retried_after_restart", self->retried_after_restart);
 
     add_int(builder, "retries", self->retries);
     add_int(builder, "depth", self->depth);
@@ -1619,6 +1642,8 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->consult = bool_member(object, "consult");
     self->holds_completion = bool_member(object, "holds_completion");
     self->result_inferred = bool_member(object, "result_inferred");
+    self->retried_after_restart = bool_member(object,
+                                              "retried_after_restart");
 
     self->retries = (guint)MAX(int_member(object, "retries"), 0);
     self->depth = (gint)int_member(object, "depth");

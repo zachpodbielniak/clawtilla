@@ -283,6 +283,30 @@ const gchar   *clawt_task_get_retried_by(ClawtTask *self);
 guint          clawt_task_get_retries(ClawtTask *self);
 
 /**
+ * clawt_task_get_retried_after_restart:
+ * @self: a #ClawtTask
+ *
+ * Whether the daemon has already re-queued this task once because a
+ * restart left it with nothing carrying it on (VENTURE #230).  A task
+ * with this set that a restart cuts again is failed rather than retried
+ * a second time.  Written to the store and to task.status and
+ * task.result as `retried_after_restart`.
+ *
+ * Returns: %TRUE once it has been
+ */
+gboolean       clawt_task_get_retried_after_restart(ClawtTask *self);
+
+/**
+ * clawt_task_set_retried_after_restart:
+ * @self: a #ClawtTask
+ * @retried: whether it has been
+ *
+ * See clawt_task_get_retried_after_restart().
+ */
+void           clawt_task_set_retried_after_restart(ClawtTask *self,
+                                                    gboolean   retried);
+
+/**
  * clawt_task_reopen:
  * @self: a #ClawtTask
  * @who: who is retrying it
