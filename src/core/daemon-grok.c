@@ -16,16 +16,19 @@
  *   3. answered, minutes or hours later, by the bot calling this daemon's
  *      webhook listener over the tailnet -- `POST /grok/<job>` with the
  *      token, or the `clawtilla_grok_report` tool on `/mcp/grok`;
- *   4. delivered into the conversation that asked, as a message from
- *      `grok:<bot>`, which starts the agent's next turn.
+ *   4. delivered into the room between the asker and `grok:<bot>`, as a
+ *      message from that bot, which starts the agent's next turn.
  *
  * Or, when nothing comes back by the deadline, the agent is told that
  * instead, with Grok's run id and the usual reason -- an approval card
  * waiting in the bot's own thread.
  *
- * Everything that can wait on the network is asynchronous on the
- * daemon's context; the listener's handlers answer from the store and
- * never wait.
+ * The routine POST is asynchronous.  Recording a job, and recording the
+ * POST's answer, are store writes on a worker; publishing the result
+ * comes back to the daemon's context.  An HTTP report is taken the same
+ * way: the listener pauses, a worker writes the store, and the reply is
+ * applied back on the daemon's context.  The synchronous handle() path
+ * and the MCP route still answer from the store on their caller.
  */
 
 #include "clawtilla.h"
@@ -408,9 +411,156 @@ mcp_url_for(ClawtDaemon *daemon)
                               clawt_webhook_ingress_get_port(daemon->ingress));
 }
 
+/* One configured grokbot, or NULL when @id is not "grok:<name>" of one. */
+static ClawtIntegrationConfig *
+external_bot(ClawtDaemon *daemon, const gchar *id)
+{
+    const gchar *name;
+    GPtrArray *all;
+    guint i;
+
+    if (daemon == NULL || daemon->config == NULL || id == NULL ||
+        !g_str_has_prefix(id, "grok:"))
+        return NULL;
+
+    name = id + strlen("grok:");
+
+    if (*name == '\0')
+        return NULL;
+
+    all = clawt_config_get_integrations(daemon->config);
+
+    for (i = 0; all != NULL && i < all->len; i++) {
+        ClawtIntegrationConfig *one = g_ptr_array_index(all, i);
+
+        if (clawt_integration_config_is_shadow(one) ||
+            !clawt_integration_config_get_enabled(one))
+            continue;
+
+        if (g_strcmp0(clawt_integration_config_get_type_id(one),
+                      "grokbot") != 0)
+            continue;
+
+        if (g_strcmp0(clawt_integration_config_get_name(one), name) == 0)
+            return one;
+    }
+
+    return NULL;
+}
+
+static void
+write_external_object(ClawtDaemon *daemon, JsonBuilder *builder,
+                      ClawtIntegrationConfig *one)
+{
+    const gchar *name = clawt_integration_config_get_name(one);
+    const gchar *description = clawt_integration_config_get_string(
+        one, NULL, "description");
+    g_autofree gchar *id = g_strconcat("grok:", name, NULL);
+    g_autofree gchar *dm = clawt_room_manager_direct_id("user", id);
+
+    json_builder_begin_object(builder);
+
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder, id);
+    json_builder_set_member_name(builder, "name");
+    json_builder_add_string_value(builder, name);
+    json_builder_set_member_name(builder, "description");
+    json_builder_add_string_value(builder,
+                                  description != NULL ? description : "");
+    json_builder_set_member_name(builder, "state");
+    json_builder_add_string_value(builder, "external");
+    json_builder_set_member_name(builder, "external");
+    json_builder_add_boolean_value(builder, TRUE);
+    json_builder_set_member_name(builder, "caps");
+    json_builder_add_string_value(builder, "");
+    json_builder_set_member_name(builder, "chief_of_staff");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "dm_room");
+    json_builder_add_string_value(builder, dm != NULL ? dm : "");
+    json_builder_set_member_name(builder, "has_avatar");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "team");
+    json_builder_add_string_value(builder, "");
+    json_builder_set_member_name(builder, "team_role");
+    json_builder_add_string_value(builder, "member");
+    json_builder_set_member_name(builder, "computer");
+    json_builder_add_string_value(builder, "none");
+    json_builder_set_member_name(builder, "computer_machine");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "computer_screen");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "computer_stop_removes");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "connected");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "manage_fleet");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "mailbox_depth");
+    json_builder_add_int_value(builder, 0);
+
+    (void)daemon;
+
+    json_builder_end_object(builder);
+}
+
+gboolean
+clawt_daemon_grok_is_external(ClawtDaemon *daemon, const gchar *id)
+{
+    return external_bot(daemon, id) != NULL;
+}
+
+gboolean
+clawt_daemon_grok_describe(ClawtDaemon *daemon, JsonBuilder *builder,
+                           const gchar *id)
+{
+    ClawtIntegrationConfig *one = external_bot(daemon, id);
+
+    if (one == NULL)
+        return FALSE;
+
+    write_external_object(daemon, builder, one);
+
+    return TRUE;
+}
+
+void
+clawt_daemon_grok_append_externals(ClawtDaemon *daemon, JsonBuilder *builder)
+{
+    GPtrArray *all;
+    g_autoptr(GHashTable) seen = NULL;
+    guint i;
+
+    if (daemon == NULL || daemon->config == NULL || builder == NULL)
+        return;
+
+    all = clawt_config_get_integrations(daemon->config);
+    seen = g_hash_table_new(g_str_hash, g_str_equal);
+
+    for (i = 0; all != NULL && i < all->len; i++) {
+        ClawtIntegrationConfig *one = g_ptr_array_index(all, i);
+        const gchar *name;
+
+        if (clawt_integration_config_is_shadow(one) ||
+            !clawt_integration_config_get_enabled(one))
+            continue;
+
+        if (g_strcmp0(clawt_integration_config_get_type_id(one),
+                      "grokbot") != 0)
+            continue;
+
+        name = clawt_integration_config_get_name(one);
+
+        if (name == NULL || g_hash_table_contains(seen, name))
+            continue;
+
+        g_hash_table_insert(seen, (gpointer)name, (gpointer)name);
+        write_external_object(daemon, builder, one);
+    }
+}
+
 /* Where a bot's MCP key digest lives: under the state dir, never config. */
 static gchar *
-mcp_key_path(ClawtDaemon *daemon, const gchar *bot)
+mcp_key_path_in(const gchar *state_dir, const gchar *bot)
 {
     g_autofree gchar *file = NULL;
     GString *safe = g_string_new(NULL);
@@ -427,15 +577,28 @@ mcp_key_path(ClawtDaemon *daemon, const gchar *bot)
     file = g_strdup_printf("%s.mcp-key", safe->str);
     g_string_free(safe, TRUE);
 
-    return g_build_filename(daemon->state_dir, "grok", file, NULL);
+    return g_build_filename(state_dir, "grok", file, NULL);
+}
+
+static gchar *
+mcp_key_path(ClawtDaemon *daemon, const gchar *bot)
+{
+    return mcp_key_path_in(daemon->state_dir, bot);
+}
+
+/* File test.  The send path calls this from its worker. */
+static gboolean
+bot_has_mcp_key_in(const gchar *state_dir, const gchar *bot)
+{
+    g_autofree gchar *path = mcp_key_path_in(state_dir, bot);
+
+    return g_file_test(path, G_FILE_TEST_IS_REGULAR);
 }
 
 static gboolean
 bot_has_mcp_key(ClawtDaemon *daemon, const gchar *bot)
 {
-    g_autofree gchar *path = mcp_key_path(daemon, bot);
-
-    return g_file_test(path, G_FILE_TEST_IS_REGULAR);
+    return bot_has_mcp_key_in(daemon->state_dir, bot);
 }
 
 /* ── Telling people ──────────────────────────────────────────────── */
@@ -579,26 +742,42 @@ settled_message(ClawtGrokJob *job, const gchar *extra)
 }
 
 /*
- * The room a job's answer belongs in: the one it was asked from, or --
- * for a job sent with no turn behind it -- the agent's conversation with
- * its operator, which is where dispatch puts it too.  One spelling, so a
- * note and the answer cannot land in two different rooms.
+ * The one room a bot shares with one counterpart.  An agent and
+ * grok:<name> meet there; a person uses the same spelling with "user".
+ * A job sent with no room -- the CLI, a client, clawtilla_grok_dispatch
+ * -- is answered here, never in the operator chat Flow hides.
+ */
+static gchar *
+counterpart_room(ClawtDaemon *daemon, const gchar *agent_id,
+                 const gchar *bot)
+{
+    g_autofree gchar *peer = NULL;
+    ClawtRoom *room;
+
+    if (daemon->rooms == NULL || agent_id == NULL || bot == NULL ||
+        *bot == '\0')
+        return NULL;
+
+    peer = g_strconcat("grok:", bot, NULL);
+    room = clawt_room_manager_get_direct(daemon->rooms, agent_id, peer);
+
+    return room != NULL ? g_strdup(clawt_room_get_id(room)) : NULL;
+}
+
+/*
+ * The room a job's answer belongs in.  The one stored on the job when
+ * the send knew it, otherwise the direct room between the agent and
+ * grok:<bot>.  One spelling, so a note and the answer cannot land in
+ * two different rooms.
  */
 static gchar *
 job_room(ClawtDaemon *daemon, ClawtGrokJob *job)
 {
-    ClawtRoom *room;
-
     if (clawt_grok_job_get_room_id(job) != NULL)
         return g_strdup(clawt_grok_job_get_room_id(job));
 
-    if (daemon->rooms == NULL || clawt_grok_job_get_agent_id(job) == NULL)
-        return NULL;
-
-    room = clawt_room_manager_get_direct(daemon->rooms, "user",
-                                         clawt_grok_job_get_agent_id(job));
-
-    return room != NULL ? g_strdup(clawt_room_get_id(room)) : NULL;
+    return counterpart_room(daemon, clawt_grok_job_get_agent_id(job),
+                            clawt_grok_job_get_bot(job));
 }
 
 /*
@@ -665,10 +844,53 @@ record_progress(ClawtDaemon *daemon, ClawtGrokJob *job, const gchar *note)
 /* ── Reports, by either route ────────────────────────────────────── */
 
 /*
+ * What a report changed, handed to the main thread to publish and
+ * deliver.  The store write that produced it may have run on a worker;
+ * record_progress, deliver_settled and publish must not.
+ */
+typedef struct {
+    ClawtGrokJob *job;
+    gboolean      progress;
+    gchar        *note;
+} ReportApply;
+
+static void
+report_apply_clear(ReportApply *apply)
+{
+    if (apply == NULL)
+        return;
+
+    g_clear_pointer(&apply->job, clawt_grok_job_free);
+    g_clear_pointer(&apply->note, g_free);
+    apply->progress = FALSE;
+}
+
+/* Publishes and, for a settled report, delivers.  Main thread only. */
+static void
+report_apply(ClawtDaemon *daemon, ReportApply *apply)
+{
+    if (apply == NULL || apply->job == NULL)
+        return;
+
+    if (apply->progress)
+        record_progress(daemon, apply->job, apply->note);
+    else
+        deliver_settled(daemon, apply->job, NULL);
+
+    publish(daemon, apply->job);
+}
+
+/*
  * One report about one job.  The HTTP route and the MCP tool both end
  * here, so the token check, the "already settled" answer and the
  * delivery cannot differ between them.  @bot is the bot an MCP key
  * named; NULL on the HTTP route, where the token alone identifies.
+ *
+ * @apply NULL delivers and publishes before returning, which is what
+ * the synchronous callers (the MCP tool, and tests driving handle())
+ * still do on their own thread.  A non-NULL @apply takes the job
+ * instead, and the caller applies it on the main thread after the
+ * store write -- the webhook path, whose write runs on a worker.
  *
  * Returns: the HTTP status the report earns; @out_text says why
  */
@@ -679,7 +901,8 @@ take_report(ClawtDaemon       *daemon,
             const gchar       *bot,
             ClawtGrokJobState  state,
             const gchar       *text,
-            gchar            **out_text)
+            gchar            **out_text,
+            ReportApply       *apply)
 {
     Grok *self = daemon->grok;
     g_autoptr(ClawtGrokJob) job = NULL;
@@ -745,8 +968,14 @@ take_report(ClawtDaemon       *daemon,
             return 500;
         }
 
-        record_progress(daemon, job, note);
-        publish(daemon, job);
+        if (apply != NULL) {
+            apply->job = g_steal_pointer(&job);
+            apply->progress = TRUE;
+            apply->note = g_strdup(note);
+        } else {
+            record_progress(daemon, job, note);
+            publish(daemon, job);
+        }
 
         *out_text = g_strdup("noted; report done, failed or needs_input "
                              "when you stop");
@@ -768,8 +997,13 @@ take_report(ClawtDaemon       *daemon,
             return 410;
         }
 
-        deliver_settled(daemon, settled, NULL);
-        publish(daemon, settled);
+        if (apply != NULL) {
+            apply->job = g_steal_pointer(&settled);
+            apply->progress = FALSE;
+        } else {
+            deliver_settled(daemon, settled, NULL);
+            publish(daemon, settled);
+        }
     }
 
     *out_text = g_strdup("received; thank you");
@@ -1173,19 +1407,142 @@ clawt_daemon_grok_take_agent_reply(ClawtDaemon *daemon,
     push_reply(daemon, binding, bot, from, room_id, text, id);
 }
 
+/* A mention's refusal, said in the room that named the bot. */
+typedef struct {
+    ClawtDaemon *daemon;
+    gchar       *room_id;
+    gchar       *bot;
+} MentionSent;
+
+static void
+on_mention_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
+{
+    MentionSent *sent = user_data;
+    g_autofree gchar *sender = NULL;
+    g_autofree gchar *body = NULL;
+
+    (void)job;
+
+    if (refusal != NULL && sent->daemon->router != NULL &&
+        sent->room_id != NULL) {
+        sender = g_strconcat("grok:", sent->bot, NULL);
+        body = g_strdup_printf("Not sent: %s", refusal);
+        clawt_mailbox_router_send_to(sent->daemon->router, sender,
+                                     sent->room_id, body, NULL, 1, NULL);
+    }
+
+    g_free(sent->room_id);
+    g_free(sent->bot);
+    g_free(sent);
+}
+
+/*
+ * A job from a message, rather than from a tool.  Past max_hops it is
+ * not created: the message itself already passed the guard, and a new
+ * job must not walk past the same ceiling.
+ */
+static void
+start_spoken_job(ClawtDaemon *daemon, const gchar *agent_id,
+                 const gchar *room_id, const gchar *bot,
+                 const gchar *body, gboolean mention)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(daemon->agents, agent_id);
+    gint depth = agent != NULL
+        ? clawt_agent_get_hop_depth_in(agent, room_id) + 1 : 1;
+    guint max_hops = (guint)clawt_config_get_int(daemon->config,
+                                                 "orchestration.max_hops");
+    MentionSent *sent = NULL;
+
+    if (max_hops > 0 && (guint)depth >= max_hops)
+        return;
+
+    if (mention) {
+        sent = g_new0(MentionSent, 1);
+        sent->daemon = daemon;
+        sent->room_id = g_strdup(room_id);
+        sent->bot = g_strdup(bot);
+    }
+
+    /*
+     * A mention is answered in the pair's own room.  A first message
+     * already in that room stays there.
+     */
+    clawt_daemon_grok_send(daemon, agent_id, mention ? NULL : room_id,
+                           NULL, depth, bot, body, NULL, 0,
+                           mention ? on_mention_sent : NULL, sent);
+}
+
+static gboolean
+is_counterpart_room(ClawtDaemon *daemon, const gchar *room_id,
+                    const gchar *agent_id, const gchar *bot)
+{
+    g_autofree gchar *peer = g_strconcat("grok:", bot, NULL);
+    g_autofree gchar *id = clawt_room_manager_direct_id(agent_id, peer);
+
+    return g_strcmp0(room_id, id) == 0;
+}
+
 static void
 on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
+    ClawtDaemon *daemon = user_data;
+    const gchar *room_id;
+    const gchar *from;
+    const gchar *body;
+    const gchar *resident;
+
     (void)bus;
 
     if (g_strcmp0(clawt_event_get_kind(event), "message") != 0 ||
         clawt_event_is_rehearsal(event))
         return;
 
-    clawt_daemon_grok_take_agent_reply(user_data,
-                                       clawt_event_get_subject(event),
-                                       clawt_event_get_detail(event, "from"),
-                                       clawt_event_get_detail(event, "body"));
+    room_id = clawt_event_get_subject(event);
+    from = clawt_event_get_detail(event, "from");
+    body = clawt_event_get_detail(event, "body");
+
+    /*
+     * grok:<bot> is not an agent.  A report and a refusal we just
+     * delivered both arrive as its messages, and neither starts a job.
+     */
+    if (from == NULL || daemon->agents == NULL ||
+        clawt_agent_manager_get(daemon->agents, from) == NULL)
+        return;
+
+    resident = bot_in_room(daemon, room_id);
+
+    if (resident != NULL &&
+        is_counterpart_room(daemon, room_id, from, resident)) {
+        /*
+         * Depth 0 is the counterpart speaking first.  A later leg is
+         * the bot's own conversation, which take_agent_reply already
+         * pushes -- creating a job there as well would ask twice.
+         */
+        if (daemon->grok != NULL &&
+            conversation_depth(daemon->grok, room_id) == 0)
+            start_spoken_job(daemon, from, room_id, resident, body, FALSE);
+        else
+            clawt_daemon_grok_take_agent_reply(daemon, room_id, from, body);
+
+        return;
+    }
+
+    if (body != NULL && daemon->grok != NULL) {
+        g_autoptr(GPtrArray) bots = bots_for_agent(daemon, from);
+        guint i;
+
+        for (i = 0; i < bots->len; i++) {
+            ClawtIntegrationBinding *binding = g_ptr_array_index(bots, i);
+            const gchar *name = clawt_integration_binding_get_name(binding);
+            g_autofree gchar *peer = g_strconcat("grok:", name, NULL);
+
+            if (clawt_mention_names(body, peer, NULL) ||
+                clawt_mention_names(body, name, name))
+                start_spoken_job(daemon, from, room_id, name, body, TRUE);
+        }
+    }
+
+    clawt_daemon_grok_take_agent_reply(daemon, room_id, from, body);
 }
 
 /* ── The MCP endpoint ────────────────────────────────────────────── */
@@ -1376,7 +1733,8 @@ mcp_call(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
             return tool_text("that is larger than 256 KiB; summarise it",
                              TRUE);
 
-        status = take_report(daemon, job_id, token, bot, state, said, &text);
+        status = take_report(daemon, job_id, token, bot, state, said, &text,
+                             NULL);
 
         return tool_text(text, status != 200);
     }
@@ -1557,6 +1915,68 @@ bearer(GHashTable *headers)
     return authorization + 7;
 }
 
+/*
+ * One HTTP report.  @apply NULL delivers on this thread, which is what
+ * clawt_daemon_grok_handle() and the tests that call it still do.  The
+ * webhook path passes a non-NULL @apply from a worker and applies it
+ * back on the main thread.
+ *
+ * Returns: (transfer full): the response body, with its trailing newline
+ */
+static gchar *
+intake_report(ClawtDaemon  *self,
+              const gchar  *job_id,
+              GHashTable   *headers,
+              const guchar *body,
+              gsize         body_length,
+              guint        *out_status,
+              ReportApply  *apply)
+{
+    g_autoptr(GError) error = NULL;
+    ClawtGrokJobState state;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *answer = NULL;
+    const gchar *token = headers != NULL ? bearer(headers) : NULL;
+
+    if (body_length > (gsize)CLAWT_GROK_MAX_REPORT_BYTES) {
+        *out_status = 413;
+        return g_strdup("a report is at most 256 KiB; summarise it\n");
+    }
+
+    if (!clawt_grok_report_parse((const gchar *)body, (gssize)body_length,
+                                 &state, &text, &error)) {
+        *out_status = 400;
+        return g_strconcat(error->message, "\n", NULL);
+    }
+
+    /*
+     * The token in the header, as the envelope says -- or in the body,
+     * for a bot whose HTTP tool cannot set one.  Never in the URL,
+     * which ends up in logs.
+     */
+    if (token == NULL) {
+        g_autoptr(JsonParser) parser = json_parser_new();
+        JsonNode *root;
+
+        if (json_parser_load_from_data(parser, (const gchar *)body,
+                                       (gssize)body_length, NULL) &&
+            (root = json_parser_get_root(parser)) != NULL &&
+            JSON_NODE_HOLDS_OBJECT(root)) {
+            const gchar *in_body = member_string(json_node_get_object(root),
+                                                 "token");
+
+            *out_status = take_report(self, job_id, in_body, NULL, state,
+                                      text, &answer, apply);
+            return g_strconcat(answer, "\n", NULL);
+        }
+    }
+
+    *out_status = take_report(self, job_id, token, NULL, state, text,
+                              &answer, apply);
+
+    return g_strconcat(answer, "\n", NULL);
+}
+
 gchar *
 clawt_daemon_grok_handle(ClawtDaemon        *self,
                          ClawtWebhookRoute   route,
@@ -1589,52 +2009,9 @@ clawt_daemon_grok_handle(ClawtDaemon        *self,
         return mcp_request(self, bot, body, body_length, out_status);
     }
 
-    if (route == CLAWT_WEBHOOK_ROUTE_GROK_REPORT) {
-        g_autoptr(GError) error = NULL;
-        ClawtGrokJobState state;
-        g_autofree gchar *text = NULL;
-        g_autofree gchar *answer = NULL;
-        const gchar *token = bearer(headers);
-
-        if (body_length > (gsize)CLAWT_GROK_MAX_REPORT_BYTES) {
-            *out_status = 413;
-            return g_strdup("a report is at most 256 KiB; summarise it\n");
-        }
-
-        if (!clawt_grok_report_parse((const gchar *)body,
-                                     (gssize)body_length, &state, &text,
-                                     &error)) {
-            *out_status = 400;
-            return g_strconcat(error->message, "\n", NULL);
-        }
-
-        /*
-         * The token in the header, as the envelope says -- or in the body,
-         * for a bot whose HTTP tool cannot set one.  Never in the URL,
-         * which ends up in logs.
-         */
-        if (token == NULL) {
-            g_autoptr(JsonParser) parser = json_parser_new();
-            JsonNode *root;
-
-            if (json_parser_load_from_data(parser, (const gchar *)body,
-                                           (gssize)body_length, NULL) &&
-                (root = json_parser_get_root(parser)) != NULL &&
-                JSON_NODE_HOLDS_OBJECT(root)) {
-                const gchar *in_body = member_string(
-                    json_node_get_object(root), "token");
-
-                *out_status = take_report(self, job_id, in_body, NULL, state,
-                                          text, &answer);
-                return g_strconcat(answer, "\n", NULL);
-            }
-        }
-
-        *out_status = take_report(self, job_id, token, NULL, state, text,
-                                  &answer);
-
-        return g_strconcat(answer, "\n", NULL);
-    }
+    if (route == CLAWT_WEBHOOK_ROUTE_GROK_REPORT)
+        return intake_report(self, job_id, headers, body, body_length,
+                             out_status, NULL);
 
     *out_status = 404;
     return g_strdup("no such endpoint\n");
@@ -1653,6 +2030,176 @@ on_grok_request(ClawtWebhookRoute   route,
     return clawt_daemon_grok_handle(user_data, route, job_id, headers, body,
                                     body_length, out_status,
                                     out_content_type);
+}
+
+/*
+ * One paused report.  The ingress owns nothing after the handoff: the
+ * headers, the body and the soup message are ours until this is freed,
+ * which is after the completion has unpaused.
+ */
+typedef struct {
+    ClawtDaemon *daemon;     /* not owned */
+    Grok        *grok;       /* reffed, nullable */
+    gchar       *job_id;
+    GHashTable  *headers;    /* owned */
+    GBytes      *body;       /* owned */
+    gpointer     message;    /* SoupServerMessage, reffed */
+} ReportIntake;
+
+typedef struct {
+    guint       status;
+    gchar      *text;
+    ReportApply apply;
+} IntakeResult;
+
+static void
+report_intake_free(gpointer data)
+{
+    ReportIntake *work = data;
+
+    if (work == NULL)
+        return;
+
+    grok_unref(work->grok);
+    g_free(work->job_id);
+
+    if (work->headers != NULL)
+        g_hash_table_unref(work->headers);
+
+    if (work->body != NULL)
+        g_bytes_unref(work->body);
+
+    if (work->message != NULL)
+        g_object_unref(work->message);
+
+    g_free(work);
+}
+
+static void
+intake_result_free(gpointer data)
+{
+    IntakeResult *result = data;
+
+    if (result == NULL)
+        return;
+
+    g_free(result->text);
+    report_apply_clear(&result->apply);
+    g_free(result);
+}
+
+/* Parse and store one report.  Worker thread only. */
+static void
+report_worker(GTask        *task,
+              gpointer      source_object,
+              gpointer      task_data,
+              GCancellable *cancellable)
+{
+    ReportIntake *work = task_data;
+    IntakeResult *result;
+    gsize length = 0;
+    const guchar *data = NULL;
+
+    (void)source_object;
+    (void)cancellable;
+
+    result = g_new0(IntakeResult, 1);
+
+    if (work->grok == NULL || work->grok->stopped ||
+        work->daemon->grok == NULL) {
+        result->status = 503;
+        result->text = g_strdup("Grok jobs are not available\n");
+        g_task_return_pointer(task, result, intake_result_free);
+        return;
+    }
+
+    if (work->body != NULL)
+        data = g_bytes_get_data(work->body, &length);
+
+    result->text = intake_report(work->daemon, work->job_id, work->headers,
+                                 data, length, &result->status,
+                                 &result->apply);
+    g_task_return_pointer(task, result, intake_result_free);
+}
+
+/* Deliver, then answer the paused request.  Main thread only. */
+static void
+on_report_applied(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    ReportIntake *work = g_task_get_task_data(task);
+    SoupServerMessage *message = work->message;
+    g_autoptr(GError) error = NULL;
+    IntakeResult *ready;
+    const gchar *text;
+
+    (void)source;
+    (void)user_data;
+
+    ready = g_task_propagate_pointer(task, &error);
+
+    if (ready != NULL && work->grok != NULL && !work->grok->stopped &&
+        work->daemon->grok != NULL)
+        report_apply(work->daemon, &ready->apply);
+    else if (ready != NULL)
+        report_apply_clear(&ready->apply);
+
+    text = ready != NULL && ready->text != NULL ? ready->text : "";
+
+    if (ready == NULL)
+        text = "it failed\n";
+
+    soup_server_message_set_status(
+        message, ready != NULL ? ready->status : 500, NULL);
+
+    if (*text != '\0')
+        soup_server_message_set_response(message, "text/plain",
+                                         SOUP_MEMORY_COPY, text, strlen(text));
+
+    soup_server_message_unpause(message);
+
+    if (ready != NULL)
+        intake_result_free(ready);
+}
+
+static void
+on_grok_report(ClawtWebhookRoute  route,
+               const gchar       *job_id,
+               GHashTable        *headers,
+               GBytes            *body,
+               gpointer           message,
+               gpointer           user_data)
+{
+    ClawtDaemon *daemon = user_data;
+    ReportIntake *work;
+    g_autoptr(GTask) task = NULL;
+    GMainContext *context_main;
+
+    (void)route;
+
+    work = g_new0(ReportIntake, 1);
+    work->daemon = daemon;
+    work->grok = daemon->grok != NULL ? grok_ref(daemon->grok) : NULL;
+    work->job_id = g_strdup(job_id);
+    work->headers = headers;
+    work->body = body;
+    work->message = message;
+
+    /*
+     * Push before the task exists, so the completion that delivers and
+     * unpauses lands on the daemon's context.
+     */
+    context_main = daemon->main_context;
+
+    if (context_main != NULL)
+        g_main_context_push_thread_default(context_main);
+
+    task = g_task_new(NULL, NULL, on_report_applied, NULL);
+    g_task_set_task_data(task, work, report_intake_free);
+    g_task_run_in_thread(task, report_worker);
+
+    if (context_main != NULL)
+        g_main_context_pop_thread_default(context_main);
 }
 
 /* ── Sending ─────────────────────────────────────────────────────── */
@@ -1674,67 +2221,163 @@ send_free(Send *send)
     g_free(send);
 }
 
+/*
+ * The POST's answer, copied off the loop so the store write that records
+ * it does not run there.  The soup callback only copies; the worker
+ * talks to sqlite; the completion publishes and answers the caller.
+ */
+typedef struct {
+    Grok              *grok;       /* reffed */
+    gchar             *job_id;
+    guint              status;
+    gchar             *body;       /* nullable: the response body */
+    gchar             *reach;      /* nullable: why there was no body */
+    ClawtDaemonGrokSent done;
+    gpointer           done_data;
+} PostedWork;
+
+typedef struct {
+    ClawtGrokJob     *job;         /* the row after the write */
+    ClawtGrokJob     *settled;     /* non-NULL when this answer refused it */
+    gchar            *reason;
+    gboolean          accepted;
+    gboolean          missing;
+} PostedResult;
+
 static void
-on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
+posted_work_free(gpointer data)
 {
-    Send *send = user_data;
-    Grok *self = send->grok;
-    g_autoptr(GBytes) body = NULL;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(ClawtGrokJob) job = NULL;
+    PostedWork *work = data;
+
+    if (work == NULL)
+        return;
+
+    grok_unref(work->grok);
+    g_free(work->job_id);
+    g_free(work->body);
+    g_free(work->reach);
+    g_free(work);
+}
+
+static void
+posted_result_free(gpointer data)
+{
+    PostedResult *result = data;
+
+    if (result == NULL)
+        return;
+
+    g_clear_pointer(&result->job, clawt_grok_job_free);
+    g_clear_pointer(&result->settled, clawt_grok_job_free);
+    g_free(result->reason);
+    g_free(result);
+}
+
+/* Store write for one POST answer.  Worker thread only. */
+static void
+posted_worker(GTask        *task,
+              gpointer      source_object,
+              gpointer      task_data,
+              GCancellable *cancellable)
+{
+    PostedWork *work = task_data;
+    Grok *self = work->grok;
+    PostedResult *result;
     g_autofree gchar *run_uuid = NULL;
     g_autofree gchar *reason = NULL;
     ClawtGrokJobState reading;
-    gint64 now = g_get_real_time();
+    gint64 now;
 
-    body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
-                                           &error);
+    (void)source_object;
+    (void)cancellable;
 
-    if (self->stopped) {
-        if (send->done != NULL)
-            send->done(NULL, "the daemon stopped before Grok answered",
-                       send->done_data);
-        send_free(send);
-        return;
-    }
+    result = g_new0(PostedResult, 1);
+    now = g_get_real_time();
 
-    if (body == NULL) {
+    if (work->body == NULL) {
         reading = CLAWT_GROK_JOB_REFUSED;
         reason = g_strdup_printf("Grok could not be reached: %s",
-                                 error->message);
+                                 work->reach != NULL ? work->reach
+                                                     : "no response");
     } else {
-        gsize length = 0;
-        const gchar *data = g_bytes_get_data(body, &length);
-
         reading = clawt_grok_dispatch_reading(
-            soup_message_get_status(send->message), data, (gssize)length,
+            work->status, work->body, (gssize)strlen(work->body),
             &run_uuid, &reason);
     }
 
-    job = clawt_grok_store_get(self->store, send->job_id);
+    result->job = clawt_grok_store_get(self->store, work->job_id);
 
-    if (job == NULL) {
-        if (send->done != NULL)
-            send->done(NULL, "the job vanished from the store",
-                       send->done_data);
-        send_free(send);
+    if (result->job == NULL) {
+        result->missing = TRUE;
+        g_task_return_pointer(task, result, posted_result_free);
         return;
     }
 
     if (reading == CLAWT_GROK_JOB_ACCEPTED) {
-        clawt_grok_job_set_run_uuid(job, run_uuid);
+        clawt_grok_job_set_run_uuid(result->job, run_uuid);
 
         /*
          * Only from `sent`: a bot fast enough to report before Grok's own
          * answer reached us has already moved the job on, and `accepted`
          * must not wind it back.
          */
-        if (clawt_grok_job_get_state(job) == CLAWT_GROK_JOB_SENT)
-            clawt_grok_job_set_state(job, CLAWT_GROK_JOB_ACCEPTED);
+        if (clawt_grok_job_get_state(result->job) == CLAWT_GROK_JOB_SENT)
+            clawt_grok_job_set_state(result->job, CLAWT_GROK_JOB_ACCEPTED);
 
-        clawt_grok_job_set_updated_at(job, now);
-        clawt_grok_store_update(self->store, job, NULL);
-        publish(self->daemon, job);
+        clawt_grok_job_set_updated_at(result->job, now);
+        clawt_grok_store_update(self->store, result->job, NULL);
+        result->accepted = TRUE;
+    } else {
+        result->reason = g_steal_pointer(&reason);
+        result->settled = clawt_grok_store_settle(
+            self->store, work->job_id, CLAWT_GROK_JOB_REFUSED,
+            result->reason, now, NULL);
+    }
+
+    g_task_return_pointer(task, result, posted_result_free);
+}
+
+/* Publish and answer the caller.  Main thread only. */
+static void
+on_posted_applied(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    PostedWork *work = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    PostedResult *posted;
+    Grok *self = work->grok;
+
+    (void)source;
+    (void)user_data;
+
+    posted = g_task_propagate_pointer(task, &error);
+
+    if (self->stopped) {
+        if (work->done != NULL)
+            work->done(NULL, "the daemon stopped before Grok answered",
+                       work->done_data);
+        if (posted != NULL)
+            posted_result_free(posted);
+        return;
+    }
+
+    if (posted == NULL) {
+        if (work->done != NULL)
+            work->done(NULL, error != NULL ? error->message : "it failed",
+                       work->done_data);
+        return;
+    }
+
+    if (posted->missing) {
+        if (work->done != NULL)
+            work->done(NULL, "the job vanished from the store",
+                       work->done_data);
+        posted_result_free(posted);
+        return;
+    }
+
+    if (posted->accepted) {
+        publish(self->daemon, posted->job);
 
         /*
          * The turn that sent this is about to end, and a task's assignee
@@ -1744,39 +2387,433 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
          * this one turn -- the same hold clawtilla_task_progress sets --
          * and tells the delegator where the work went.
          */
-        if (clawt_grok_job_get_task_id(job) != NULL &&
+        if (clawt_grok_job_get_task_id(posted->job) != NULL &&
             self->daemon->tasks != NULL) {
             g_autofree gchar *note = g_strdup_printf(
                 "Handed part of this to the Grok bot \"%s\" as job %s; "
-                "waiting for its answer.", clawt_grok_job_get_bot(job),
-                clawt_grok_job_get_id(job));
+                "waiting for its answer.",
+                clawt_grok_job_get_bot(posted->job),
+                clawt_grok_job_get_id(posted->job));
 
-            clawt_task_manager_note_progress(self->daemon->tasks,
-                                             clawt_grok_job_get_task_id(job),
-                                             note);
+            clawt_task_manager_note_progress(
+                self->daemon->tasks,
+                clawt_grok_job_get_task_id(posted->job), note);
         }
 
-        if (send->done != NULL)
-            send->done(job, NULL, send->done_data);
+        if (work->done != NULL)
+            work->done(posted->job, NULL, work->done_data);
     } else {
-        g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
-            self->store, send->job_id, CLAWT_GROK_JOB_REFUSED, reason, now,
-            NULL);
-
-        if (settled != NULL)
-            publish(self->daemon, settled);
+        if (posted->settled != NULL)
+            publish(self->daemon, posted->settled);
 
         /*
          * Refused jobs are answered to whoever sent them -- the tool call
          * or the client -- and not delivered as a message as well: the
          * agent is still in the turn that asked.
          */
-        if (send->done != NULL)
-            send->done(settled != NULL ? settled : job, reason,
-                       send->done_data);
+        if (work->done != NULL)
+            work->done(posted->settled != NULL ? posted->settled
+                                               : posted->job,
+                       posted->reason, work->done_data);
+    }
+
+    posted_result_free(posted);
+}
+
+static void
+on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    Send *send = user_data;
+    Grok *self = send->grok;
+    g_autoptr(GBytes) body = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) task = NULL;
+    PostedWork *work;
+    GMainContext *context_main;
+    gsize length = 0;
+    const gchar *data;
+
+    body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
+                                           &error);
+
+    work = g_new0(PostedWork, 1);
+    work->grok = grok_ref(self);
+    work->job_id = g_strdup(send->job_id);
+    work->done = send->done;
+    work->done_data = send->done_data;
+
+    if (body == NULL) {
+        work->reach = g_strdup(error != NULL ? error->message : "no response");
+    } else {
+        data = g_bytes_get_data(body, &length);
+        work->status = soup_message_get_status(send->message);
+        work->body = g_strndup(data != NULL ? data : "", length);
     }
 
     send_free(send);
+
+    if (self->stopped) {
+        if (work->done != NULL)
+            work->done(NULL, "the daemon stopped before Grok answered",
+                       work->done_data);
+        posted_work_free(work);
+        return;
+    }
+
+    /*
+     * The session's answer lands on the daemon's context.  Push that
+     * same context before the task exists, so the store write's
+     * completion comes back here and not onto a thread default nobody
+     * iterates.
+     */
+    context_main = self->daemon->main_context;
+
+    if (context_main != NULL)
+        g_main_context_push_thread_default(context_main);
+
+    task = g_task_new(NULL, NULL, on_posted_applied, NULL);
+    g_task_set_task_data(task, work, posted_work_free);
+    g_task_run_in_thread(task, posted_worker);
+
+    if (context_main != NULL)
+        g_main_context_pop_thread_default(context_main);
+}
+
+/*
+ * Everything the worker needs to record a job, copied off the loop.
+ * The room is already the counterpart's: resolving it reads the room
+ * manager, which stays on the main thread.
+ */
+typedef struct {
+    Grok                *grok;       /* reffed */
+    ClawtSecretRef      *ref;        /* owned */
+    gchar               *secrets_dir;
+    guint                command_timeout;
+    gchar               *agent_id;
+    gchar               *room_id;
+    gchar               *task_id;
+    gint                 depth;
+    gchar               *bot;
+    gchar               *instructions;
+    gchar               *context;
+    gchar               *url;
+    gchar               *host;
+    guint16              port;
+    gchar               *state_dir;
+    gint64               ttl_minutes;
+    ClawtDaemonGrokSent  done;
+    gpointer             done_data;
+} PreparedSend;
+
+typedef struct {
+    ClawtGrokJob *job;       /* the stored row, or the settled one */
+    gchar        *url;
+    gchar        *key;       /* the routine key; zeroed on free */
+    gchar        *envelope;
+    gboolean      refused;   /* stored, then settled, because we stopped */
+    gchar        *reason;
+} PreparedResult;
+
+static void
+secret_clear(gchar *text)
+{
+    if (text == NULL || *text == '\0')
+        return;
+
+    memset((void *volatile)text, 0, strlen(text));
+}
+
+static void
+prepared_send_free(gpointer data)
+{
+    PreparedSend *prep = data;
+
+    if (prep == NULL)
+        return;
+
+    grok_unref(prep->grok);
+    g_clear_pointer(&prep->ref, clawt_secret_ref_free);
+    g_free(prep->secrets_dir);
+    g_free(prep->agent_id);
+    g_free(prep->room_id);
+    g_free(prep->task_id);
+    g_free(prep->bot);
+    g_free(prep->instructions);
+    g_free(prep->context);
+    g_free(prep->url);
+    g_free(prep->host);
+    g_free(prep->state_dir);
+    g_free(prep);
+}
+
+static void
+prepared_result_free(gpointer data)
+{
+    PreparedResult *ready = data;
+
+    if (ready == NULL)
+        return;
+
+    g_clear_pointer(&ready->job, clawt_grok_job_free);
+    g_free(ready->url);
+    secret_clear(ready->key);
+    g_free(ready->key);
+    g_free(ready->envelope);
+    g_free(ready->reason);
+    g_free(ready);
+}
+
+/* Secret, token, envelope and the store add.  Worker thread only. */
+static void
+prepared_worker(GTask        *task,
+                gpointer      source_object,
+                gpointer      task_data,
+                GCancellable *cancellable)
+{
+    PreparedSend *prep = task_data;
+    Grok *self = prep->grok;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *raw = NULL;
+    g_autofree gchar *token = NULL;
+    g_autofree gchar *digest = NULL;
+    g_autofree gchar *job_id = NULL;
+    g_autofree gchar *callback = NULL;
+    g_autofree gchar *mcp_url = NULL;
+    g_autofree gchar *envelope = NULL;
+    g_autoptr(ClawtGrokJob) job = NULL;
+    g_autoptr(SoupMessage) probe = NULL;
+    PreparedResult *ready;
+    gint64 now;
+
+    (void)source_object;
+    (void)cancellable;
+
+    key = clawt_secret_ref_resolve(prep->ref, prep->secrets_dir,
+                                   prep->command_timeout, &error);
+
+    if (key == NULL) {
+        g_task_return_new_error(
+            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "the routine key for \"%s\" could not be read: %s",
+            prep->bot, error != NULL ? error->message : "it failed");
+        return;
+    }
+
+    raw = clawt_generate_token(&error);
+
+    if (raw == NULL) {
+        secret_clear(key);
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    job_id = g_strdup_printf("gj-%.12s", raw);
+    token = clawt_generate_token(&error);
+
+    if (token == NULL) {
+        secret_clear(key);
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    digest = clawt_grok_token_digest(token);
+    now = g_get_real_time();
+    job = clawt_grok_job_new(job_id, prep->bot);
+    clawt_grok_job_set_agent_id(job, prep->agent_id);
+    clawt_grok_job_set_room_id(job, prep->room_id);
+    clawt_grok_job_set_task_id(job, prep->task_id);
+    clawt_grok_job_set_depth(job, prep->depth);
+    clawt_grok_job_set_instructions(job, prep->instructions);
+    clawt_grok_job_set_created_at(job, now);
+    clawt_grok_job_set_updated_at(job, now);
+    clawt_grok_job_set_expires_at(
+        job, now + prep->ttl_minutes * 60 * G_USEC_PER_SEC);
+
+    callback = clawt_grok_callback_url(prep->host, prep->port, job_id);
+
+    if (bot_has_mcp_key_in(prep->state_dir, prep->bot))
+        mcp_url = clawt_grok_mcp_url(prep->host, prep->port);
+
+    envelope = clawt_grok_envelope(job, prep->instructions, prep->context,
+                                   callback, token, mcp_url);
+    secret_clear(token);
+
+    if (strlen(envelope) > (gsize)CLAWT_GROK_MAX_ENVELOPE_BYTES) {
+        secret_clear(key);
+        g_task_return_new_error(
+            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "the instructions and context are larger than the 1 MiB "
+            "Grok accepts; send less, or a link to it");
+        return;
+    }
+
+    /*
+     * Parsed here, before the row exists, so a URL clawtilla cannot dial
+     * never lands in the store.  The message is not sent.
+     */
+    probe = soup_message_new("POST", prep->url);
+
+    if (probe == NULL) {
+        secret_clear(key);
+        g_task_return_new_error(
+            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "that bot's routine url is not one clawtilla can dial");
+        return;
+    }
+
+    if (self->stopped) {
+        secret_clear(key);
+        g_task_return_new_error(
+            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "the daemon stopped before the job was sent");
+        return;
+    }
+
+    /* Recorded before it is sent: a fast bot must find its job here. */
+    if (!clawt_grok_store_add(self->store, job, digest, &error)) {
+        secret_clear(key);
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    /*
+     * Stopped after the row exists.  Settle it here, on this thread, so
+     * the completion does not write sqlite to say the POST never left.
+     */
+    if (self->stopped) {
+        g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
+            self->store, job_id, CLAWT_GROK_JOB_REFUSED,
+            "the daemon stopped before the job was sent", now, NULL);
+
+        secret_clear(key);
+        ready = g_new0(PreparedResult, 1);
+        ready->job = settled != NULL ? g_steal_pointer(&settled)
+                                     : g_steal_pointer(&job);
+        ready->refused = TRUE;
+        ready->reason = g_strdup("the daemon stopped before the job was sent");
+        g_task_return_pointer(task, ready, prepared_result_free);
+        return;
+    }
+
+    ready = g_new0(PreparedResult, 1);
+    ready->job = g_steal_pointer(&job);
+    ready->url = g_strdup(prep->url);
+    ready->key = g_steal_pointer(&key);
+    ready->envelope = g_steal_pointer(&envelope);
+    g_task_return_pointer(task, ready, prepared_result_free);
+}
+
+/* Publish, then start the POST.  Main thread only.  No store writes. */
+static void
+on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    PreparedSend *prep = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    PreparedResult *ready;
+    Grok *self = prep->grok;
+    Send *send;
+    GMainContext *context_main;
+
+    (void)source;
+    (void)user_data;
+
+    ready = g_task_propagate_pointer(task, &error);
+
+    if (self->stopped) {
+        if (prep->done != NULL)
+            prep->done(NULL, "the daemon stopped before the job was sent",
+                       prep->done_data);
+
+        if (ready != NULL)
+            prepared_result_free(ready);
+
+        return;
+    }
+
+    if (ready == NULL) {
+        if (prep->done != NULL)
+            prep->done(NULL, error != NULL ? error->message : "it failed",
+                       prep->done_data);
+        return;
+    }
+
+    if (ready->refused || ready->job == NULL) {
+        if (ready->job != NULL)
+            publish(self->daemon, ready->job);
+
+        if (prep->done != NULL)
+            prep->done(NULL,
+                       ready->reason != NULL
+                           ? ready->reason
+                           : "the daemon stopped before the job was sent",
+                       prep->done_data);
+        prepared_result_free(ready);
+        return;
+    }
+
+    publish(self->daemon, ready->job);
+
+    send = g_new0(Send, 1);
+    send->grok = grok_ref(self);
+    send->job_id = g_strdup(clawt_grok_job_get_id(ready->job));
+    send->done = prep->done;
+    send->done_data = prep->done_data;
+    send->message = clawt_http_message_new("POST", ready->url,
+                                           CLAWT_HTTP_CARRIES_CREDENTIALS);
+
+    /*
+     * The worker already refused a URL that does not parse, so this is
+     * the same check a second time.  Settling here would be a store write
+     * on the loop; the row stays `sent` and the sweep expires it.
+     */
+    if (send->message == NULL || self->session == NULL) {
+        send->done = NULL;
+        send_free(send);
+
+        if (prep->done != NULL)
+            prep->done(NULL,
+                       "that bot's routine url is not one clawtilla can dial",
+                       prep->done_data);
+        prepared_result_free(ready);
+        return;
+    }
+
+    {
+        g_autofree gchar *authorization =
+            g_strconcat("Bearer ", ready->key, NULL);
+        g_autoptr(GBytes) bytes =
+            g_bytes_new(ready->envelope, strlen(ready->envelope));
+
+        /* The key goes in a header and nowhere else -- never a log line. */
+        soup_message_headers_replace(
+            soup_message_get_request_headers(send->message), "Authorization",
+            authorization);
+        soup_message_set_request_body_from_bytes(send->message,
+                                                 "application/json", bytes);
+        secret_clear(authorization);
+        secret_clear(ready->key);
+    }
+
+    /*
+     * The session was built under the daemon's context, and the send is
+     * made under it too, so the answer lands on the loop that is running
+     * -- for an embedded daemon, not the process default nobody iterates.
+     */
+    context_main = self->daemon->main_context;
+
+    if (context_main != NULL)
+        g_main_context_push_thread_default(context_main);
+
+    soup_session_send_and_read_async(self->session, send->message,
+                                     G_PRIORITY_DEFAULT, NULL, on_posted,
+                                     send);
+
+    if (context_main != NULL)
+        g_main_context_pop_thread_default(context_main);
+
+    prepared_result_free(ready);
 }
 
 void
@@ -1799,20 +2836,12 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
     ClawtIntegrationBinding *binding;
     g_autofree gchar *reason = NULL;
     g_autofree gchar *host = NULL;
-    g_autofree gchar *key = NULL;
-    g_autofree gchar *token = NULL;
-    g_autofree gchar *digest = NULL;
-    g_autofree gchar *job_id = NULL;
-    g_autofree gchar *callback = NULL;
-    g_autofree gchar *mcp_url = NULL;
-    g_autofree gchar *envelope = NULL;
-    g_autofree gchar *direct_room = NULL;
-    g_autoptr(ClawtGrokJob) job = NULL;
     g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *answer_room = NULL;
     const gchar *url;
     gint index;
-    gint64 now = g_get_real_time();
-    Send *send;
+    PreparedSend *prep;
+    g_autoptr(GTask) task = NULL;
     GMainContext *context_main;
 
     g_return_if_fail(CLAWT_IS_DAEMON(daemon));
@@ -1883,56 +2912,21 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
     if (url == NULL || ref == NULL)
         REFUSE("that bot's integration has no routine url or key");
 
-    {
-        g_autofree gchar *secrets_dir =
-            clawt_config_get_path_value(daemon->config, "secrets.dir");
-
-        key = clawt_secret_ref_resolve(
-            ref, secrets_dir,
-            (guint)clawt_config_get_int(daemon->config,
-                                        "secrets.command_timeout_seconds"),
-            &error);
-
-        if (key == NULL) {
-            g_autofree gchar *text = g_strdup_printf(
-                "the routine key for \"%s\" could not be read: %s",
-                clawt_integration_binding_get_name(binding), error->message);
-
-            REFUSE(text);
-        }
-    }
-
-    /* The id is short enough to read; the token is the secret. */
-    {
-        g_autofree gchar *raw = clawt_generate_token(&error);
-
-        if (raw == NULL)
-            REFUSE(error->message);
-
-        job_id = g_strdup_printf("gj-%.12s", raw);
-    }
-
-    token = clawt_generate_token(&error);
-
-    if (token == NULL)
-        REFUSE(error->message);
-
-    digest = clawt_grok_token_digest(token);
+    if (self->stopped)
+        REFUSE("the daemon stopped before the job was sent");
 
     /*
-     * The conversation the answer comes back into.  The turn's own room
-     * when the tool knew it; otherwise the agent's conversation with its
-     * operator, which is where a person reading the transcript would
-     * look -- never a room of the bot's own, which would be a separate
-     * session that has forgotten why it asked.
+     * The one room this bot shares with this counterpart.  A caller that
+     * already named a room -- a mention inside some other conversation --
+     * keeps that room.  A job with no room, the CLI and
+     * clawtilla_grok_dispatch included, is answered in the bot's own
+     * room, never in the operator chat.
      */
-    if (room_id == NULL && daemon->rooms != NULL) {
-        ClawtRoom *room = clawt_room_manager_get_direct(daemon->rooms,
-                                                        "user", agent_id);
-
-        if (room != NULL)
-            direct_room = g_strdup(clawt_room_get_id(room));
-    }
+    if (room_id != NULL)
+        answer_room = g_strdup(room_id);
+    else
+        answer_room = counterpart_room(
+            daemon, agent_id, clawt_integration_binding_get_name(binding));
 
     if (ttl_minutes <= 0)
         ttl_minutes = clawt_config_get_int(daemon->config,
@@ -1940,87 +2934,44 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
 
     ttl_minutes = CLAMP(ttl_minutes, 1, GROK_MAX_TTL_MINUTES);
 
-    job = clawt_grok_job_new(job_id,
-                             clawt_integration_binding_get_name(binding));
-    clawt_grok_job_set_agent_id(job, agent_id);
-    clawt_grok_job_set_room_id(job, room_id != NULL ? room_id : direct_room);
-    clawt_grok_job_set_task_id(job, task_id);
-    clawt_grok_job_set_depth(job, depth);
-    clawt_grok_job_set_instructions(job, instructions);
-    clawt_grok_job_set_created_at(job, now);
-    clawt_grok_job_set_updated_at(job, now);
-    clawt_grok_job_set_expires_at(job, now + ttl_minutes * 60 * G_USEC_PER_SEC);
-
-    callback = clawt_grok_callback_url(
-        host, clawt_webhook_ingress_get_port(daemon->ingress), job_id);
-
-    if (bot_has_mcp_key(daemon, clawt_grok_job_get_bot(job)))
-        mcp_url = clawt_grok_mcp_url(
-            host, clawt_webhook_ingress_get_port(daemon->ingress));
-
-    envelope = clawt_grok_envelope(job, instructions, context, callback,
-                                   token, mcp_url);
-
-    memset((void *volatile)token, 0, strlen(token));
-
-    if (strlen(envelope) > (gsize)CLAWT_GROK_MAX_ENVELOPE_BYTES)
-        REFUSE("the instructions and context are larger than the 1 MiB "
-               "Grok accepts; send less, or a link to it");
-
-    /* Recorded before it is sent: a fast bot must find its job here. */
-    if (!clawt_grok_store_add(self->store, job, digest, &error))
-        REFUSE(error->message);
-
-    publish(daemon, job);
-
-    send = g_new0(Send, 1);
-    send->grok = grok_ref(self);
-    send->job_id = g_strdup(job_id);
-    send->done = done;
-    send->done_data = done_data;
-    send->message = clawt_http_message_new("POST", url,
-                                           CLAWT_HTTP_CARRIES_CREDENTIALS);
-
-    if (send->message == NULL) {
-        g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
-            self->store, job_id, CLAWT_GROK_JOB_REFUSED,
-            "the routine url is not one clawtilla can dial", now, NULL);
-
-        if (settled != NULL)
-            publish(daemon, settled);
-
-        send->done = NULL;
-        send_free(send);
-        REFUSE("that bot's routine url is not one clawtilla can dial");
-    }
-
-    {
-        g_autofree gchar *authorization = g_strconcat("Bearer ", key, NULL);
-        g_autoptr(GBytes) bytes = g_bytes_new(envelope, strlen(envelope));
-
-        /* The key goes in a header and nowhere else -- never a log line. */
-        soup_message_headers_replace(
-            soup_message_get_request_headers(send->message), "Authorization",
-            authorization);
-        soup_message_set_request_body_from_bytes(send->message,
-                                                 "application/json", bytes);
-        memset((void *volatile)authorization, 0, strlen(authorization));
-        memset((void *volatile)key, 0, strlen(key));
-    }
+    /*
+     * The secret, the token and the store write wait.  Copied here; the
+     * worker does not read the config or the room manager.
+     */
+    prep = g_new0(PreparedSend, 1);
+    prep->grok = grok_ref(self);
+    prep->ref = clawt_secret_ref_copy(ref);
+    prep->secrets_dir = clawt_config_get_path_value(daemon->config,
+                                                    "secrets.dir");
+    prep->command_timeout = (guint)clawt_config_get_int(
+        daemon->config, "secrets.command_timeout_seconds");
+    prep->agent_id = g_strdup(agent_id);
+    prep->room_id = g_steal_pointer(&answer_room);
+    prep->task_id = g_strdup(task_id);
+    prep->depth = depth;
+    prep->bot = g_strdup(clawt_integration_binding_get_name(binding));
+    prep->instructions = g_strdup(instructions);
+    prep->context = g_strdup(context);
+    prep->url = g_strdup(url);
+    prep->host = g_strdup(host);
+    prep->port = clawt_webhook_ingress_get_port(daemon->ingress);
+    prep->state_dir = g_strdup(daemon->state_dir);
+    prep->ttl_minutes = ttl_minutes;
+    prep->done = done;
+    prep->done_data = done_data;
 
     /*
-     * The session was built under the daemon's context, and the send is
-     * made under it too, so the answer lands on the loop that is running
-     * -- for an embedded daemon, not the process default nobody iterates.
+     * Push before the task exists, so the completion that publishes and
+     * starts the POST lands on the daemon's context.
      */
     context_main = daemon->main_context;
 
     if (context_main != NULL)
         g_main_context_push_thread_default(context_main);
 
-    soup_session_send_and_read_async(self->session, send->message,
-                                     G_PRIORITY_DEFAULT, NULL, on_posted,
-                                     send);
+    task = g_task_new(NULL, NULL, on_prepared, NULL);
+    g_task_set_task_data(task, prep, prepared_send_free);
+    g_task_run_in_thread(task, prepared_worker);
 
     if (context_main != NULL)
         g_main_context_pop_thread_default(context_main);
@@ -2267,11 +3218,14 @@ on_hook_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
     } else {
         g_autofree gchar *text = g_strdup_printf(
             "Sent to the Grok bot \"%s\" as job %s. Grok has started it. "
-            "Its answer will arrive as a message in this conversation "
-            "-- it may take minutes or hours -- and starts your next turn, "
-            "so finish this one now rather than waiting. If nothing comes "
-            "back by the deadline you will be told that instead.",
-            clawt_grok_job_get_bot(job), clawt_grok_job_get_id(job));
+            "Its answer arrives from grok:%s in your conversation with "
+            "that bot -- it may take minutes or hours -- and starts your "
+            "next turn, so finish this one now rather than waiting. If "
+            "nothing comes back by the deadline you will be told that "
+            "instead. clawtilla_grok_dispatch is the old name for this "
+            "and goes away next release: message the bot instead.",
+            clawt_grok_job_get_bot(job), clawt_grok_job_get_id(job),
+            clawt_grok_job_get_bot(job));
 
         hook->reply(text, FALSE, hook->reply_data);
     }
@@ -2305,7 +3259,11 @@ hook_dispatch(const gchar       *agent_id,
             ttl = json_node_get_int(node);
     }
 
-    clawt_daemon_grok_send(daemon, agent_id, turn_room, task_id, depth,
+    /*
+     * NULL room: both this alias and a message to the bot are answered
+     * in the direct room the two share, not in the turn that asked.
+     */
+    clawt_daemon_grok_send(daemon, agent_id, NULL, task_id, depth,
                            member_string(arguments, "bot"),
                            member_string(arguments, "instructions"),
                            member_string(arguments, "context"), ttl,
@@ -2428,9 +3386,12 @@ clawt_daemon_grok_start(ClawtDaemon *daemon)
     g_source_set_callback(self->kick, on_kick, daemon, NULL);
     g_source_attach(self->kick, daemon->main_context);
 
-    if (daemon->ingress != NULL)
+    if (daemon->ingress != NULL) {
         clawt_webhook_ingress_set_grok_func(daemon->ingress, on_grok_request,
                                             daemon);
+        clawt_webhook_ingress_set_grok_report_func(daemon->ingress,
+                                                   on_grok_report, daemon);
+    }
 
     if (daemon->mcp_tools != NULL)
         clawt_mcp_tools_set_grok_hooks(daemon->mcp_tools, &hooks, daemon,
@@ -2464,8 +3425,11 @@ clawt_daemon_grok_stop(ClawtDaemon *daemon)
     if (daemon->mcp_tools != NULL)
         clawt_mcp_tools_set_grok_hooks(daemon->mcp_tools, NULL, NULL, NULL);
 
-    if (daemon->ingress != NULL)
+    if (daemon->ingress != NULL) {
         clawt_webhook_ingress_set_grok_func(daemon->ingress, NULL, NULL);
+        clawt_webhook_ingress_set_grok_report_func(daemon->ingress, NULL,
+                                                   NULL);
+    }
 
     if (self->sweep != NULL) {
         g_source_destroy(self->sweep);

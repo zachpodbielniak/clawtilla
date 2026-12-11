@@ -675,6 +675,9 @@ clawt_daemon_handle_agent(
                                               g_ptr_array_index(ordered, i));
         }
 
+        /* Configured Grok bots, with no start or stop. */
+        clawt_daemon_grok_append_externals(self, builder);
+
         json_builder_end_array(builder);
 
         /*
@@ -696,9 +699,20 @@ clawt_daemon_handle_agent(
                             : NULL;
         ClawtComputer *computer;
 
-        if (agent == NULL)
+        if (agent == NULL) {
+            if (clawt_daemon_grok_is_external(self, agent_id)) {
+                json_builder_begin_object(builder);
+                json_builder_set_member_name(builder, "agent");
+                clawt_daemon_grok_describe(self, builder, agent_id);
+                json_builder_end_object(builder);
+
+                return clawt_ipc_response_new(request,
+                                              json_builder_get_root(builder));
+            }
+
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
+        }
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "agent");
@@ -786,6 +800,14 @@ clawt_daemon_handle_agent(
 
     if (g_strcmp0(kind, "agent.start") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+        g_autofree gchar *external = NULL;
+
+        if (clawt_daemon_grok_is_external(self, agent_id)) {
+            external = g_strdup_printf(
+                "%s is an external bot; it has no start or stop", agent_id);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       external);
+        }
 
         if (!clawt_daemon_start_agent(self, agent_id, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -795,6 +817,14 @@ clawt_daemon_handle_agent(
 
     if (g_strcmp0(kind, "agent.stop") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+        g_autofree gchar *external = NULL;
+
+        if (clawt_daemon_grok_is_external(self, agent_id)) {
+            external = g_strdup_printf(
+                "%s is an external bot; it has no start or stop", agent_id);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       external);
+        }
 
         /*
          * A stop somebody asked for is not a crash: the turn it cuts
@@ -817,7 +847,15 @@ clawt_daemon_handle_agent(
 
     if (g_strcmp0(kind, "agent.interrupt") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+        g_autofree gchar *external = NULL;
         guint killed = 0;
+
+        if (clawt_daemon_grok_is_external(self, agent_id)) {
+            external = g_strdup_printf(
+                "%s is an external bot; it has no start or stop", agent_id);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       external);
+        }
 
         if (!clawt_daemon_interrupt_agent(self, agent_id, &killed, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -841,6 +879,14 @@ clawt_daemon_handle_agent(
 
     if (g_strcmp0(kind, "agent.restart") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+        g_autofree gchar *external = NULL;
+
+        if (clawt_daemon_grok_is_external(self, agent_id)) {
+            external = g_strdup_printf(
+                "%s is an external bot; it has no start or stop", agent_id);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       external);
+        }
 
         /*
          * The machine goes down with it and comes back up with the

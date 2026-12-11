@@ -29,6 +29,9 @@ struct _ClawtWebhookIngress {
 
     ClawtWebhookGrokFunc    grok;
     gpointer                grok_data;
+
+    ClawtWebhookGrokReportFunc grok_report;
+    gpointer                   grok_report_data;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtWebhookIngress, clawt_webhook_ingress, G_TYPE_OBJECT)
@@ -169,12 +172,6 @@ on_request(SoupServer        *server,
         gsize flat_length = 0;
         const guchar *flat_data = NULL;
 
-        if (self->grok == NULL) {
-            answer(message, SOUP_STATUS_SERVICE_UNAVAILABLE,
-                   "nothing is wired up to hear from Grok\n");
-            return;
-        }
-
         headers = clawt_trigger_headers_new();
         soup_message_headers_iter_init(
             &iter, soup_server_message_get_request_headers(message));
@@ -193,6 +190,30 @@ on_request(SoupServer        *server,
         if (bounded != NULL) {
             flat = soup_message_body_flatten(bounded);
             flat_data = g_bytes_get_data(flat, &flat_length);
+        }
+
+        /*
+         * A report's store write waits.  Pause and hand the message over;
+         * MCP stays on the synchronous func, which tests call directly.
+         */
+        if (clawt_webhook_route(soup_server_message_get_method(message),
+                                path, NULL) == CLAWT_WEBHOOK_ROUTE_GROK_REPORT
+            && self->grok_report != NULL) {
+            g_object_ref(message);
+            soup_server_message_pause(message);
+            self->grok_report(
+                CLAWT_WEBHOOK_ROUTE_GROK_REPORT, endpoint,
+                g_steal_pointer(&headers),
+                flat != NULL ? g_steal_pointer(&flat)
+                             : g_bytes_new(NULL, 0),
+                message, self->grok_report_data);
+            return;
+        }
+
+        if (self->grok == NULL) {
+            answer(message, SOUP_STATUS_SERVICE_UNAVAILABLE,
+                   "nothing is wired up to hear from Grok\n");
+            return;
         }
 
         grok_reply = self->grok(
@@ -348,6 +369,18 @@ clawt_webhook_ingress_set_grok_func(ClawtWebhookIngress  *self,
 
     self->grok = func;
     self->grok_data = user_data;
+}
+
+void
+clawt_webhook_ingress_set_grok_report_func(
+    ClawtWebhookIngress       *self,
+    ClawtWebhookGrokReportFunc func,
+    gpointer                   user_data)
+{
+    g_return_if_fail(CLAWT_IS_WEBHOOK_INGRESS(self));
+
+    self->grok_report = func;
+    self->grok_report_data = user_data;
 }
 
 gboolean

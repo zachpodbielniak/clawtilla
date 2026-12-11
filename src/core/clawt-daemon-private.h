@@ -1814,11 +1814,21 @@ void clawt_daemon_grok_start(ClawtDaemon *self);
 void clawt_daemon_grok_stop(ClawtDaemon *self);
 
 /*
+ * A configured grokbot, listed beside the agents.  @id is "grok:<name>".
+ * describe writes one agent object; append writes one per configured bot.
+ */
+gboolean clawt_daemon_grok_is_external(ClawtDaemon *self, const gchar *id);
+gboolean clawt_daemon_grok_describe(ClawtDaemon *self, JsonBuilder *builder,
+                                    const gchar *id);
+void clawt_daemon_grok_append_externals(ClawtDaemon *self,
+                                        JsonBuilder *builder);
+
+/*
  * clawt_daemon_grok_send:
  * @self: the daemon
  * @agent_id: whose job it is; the bot must be shared with this agent
  * @room_id: (nullable): the conversation the answer comes back into;
- *   %NULL is the agent's conversation with its operator
+ *   %NULL is the direct room between @agent_id and grok:<bot>
  * @task_id: (nullable): the task the asking turn was working on
  * @depth: the hop depth the answer arrives at
  * @bot_asked: the bot, as the agent named it

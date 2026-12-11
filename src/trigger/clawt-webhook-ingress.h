@@ -149,6 +149,29 @@ typedef gchar *(*ClawtWebhookGrokFunc)(ClawtWebhookRoute   route,
                                        guint              *out_status,
                                        const gchar       **out_content_type);
 
+/**
+ * ClawtWebhookGrokReportFunc:
+ * @route: %CLAWT_WEBHOOK_ROUTE_GROK_REPORT
+ * @job_id: (nullable): the job, for a report
+ * @headers: (transfer full) (element-type utf8 utf8): the request headers
+ * @body: (transfer full) (nullable): the raw body
+ * @message: (transfer full): the paused SoupServerMessage, as a gpointer
+ *   so this header does not depend on libsoup
+ * @user_data: data passed to clawt_webhook_ingress_set_grok_report_func()
+ *
+ * Handles a Grok report off the loop.  The ingress has paused @message.
+ * This func owns @headers, @body and @message: it sets the response and
+ * unpauses.  MCP stays on #ClawtWebhookGrokFunc.
+ *
+ * Since: 0.86
+ */
+typedef void (*ClawtWebhookGrokReportFunc)(ClawtWebhookRoute  route,
+                                           const gchar       *job_id,
+                                           GHashTable        *headers,
+                                           GBytes            *body,
+                                           gpointer           message,
+                                           gpointer           user_data);
+
 #define CLAWT_TYPE_WEBHOOK_INGRESS (clawt_webhook_ingress_get_type())
 
 G_DECLARE_FINAL_TYPE(ClawtWebhookIngress, clawt_webhook_ingress,
@@ -187,6 +210,23 @@ void clawt_webhook_ingress_set_deliver_func(ClawtWebhookIngress     *self,
 void clawt_webhook_ingress_set_grok_func(ClawtWebhookIngress  *self,
                                          ClawtWebhookGrokFunc  func,
                                          gpointer              user_data);
+
+/**
+ * clawt_webhook_ingress_set_grok_report_func:
+ * @self: a #ClawtWebhookIngress
+ * @func: (scope forever) (nullable): what to do with a Grok report
+ * @user_data: data for @func
+ *
+ * When set, `POST /grok/<job>` is paused and handed here instead of
+ * #ClawtWebhookGrokFunc.  Unset, a report uses that synchronous func.
+ * `/mcp/grok` always uses the synchronous func.
+ *
+ * Since: 0.86
+ */
+void clawt_webhook_ingress_set_grok_report_func(
+    ClawtWebhookIngress       *self,
+    ClawtWebhookGrokReportFunc func,
+    gpointer                   user_data);
 
 /**
  * clawt_webhook_ingress_is_on_tailnet:

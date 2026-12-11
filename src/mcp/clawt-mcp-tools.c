@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "mcp/clawt-mcp-tools.h"
+#include "integration/clawt-grok.h"
 #include "chat/clawt-room-manager.h"
 #include "interfaces/clawt-tool-provider.h"
 #include "plugin/clawt-param-info.h"
@@ -1408,8 +1409,10 @@ static const ClawtParamInfo media_job_params[] = {
 static const ToolDefinition tools[] = {
     TOOL("clawtilla_list_agents",
          "List the other agents in this fleet, with what each is for and "
-         "whether it is running. Use this before delegating, so you pick "
-         "someone suited to the work.",
+         "whether it is running. A configured Grok bot is included, with "
+         "external true and state external, and it has no start or stop. "
+         "Use this before delegating, so you pick someone suited to the "
+         "work.",
          NEEDS_NOTHING, no_params, CLAWT_ACTION_READ),
 
     TOOL("clawtilla_agent_options",
@@ -1521,7 +1524,11 @@ static const ToolDefinition tools[] = {
          "need nothing back -- a notice, an FYI, \"done\" -- pass reply: "
          "\"none\": they are told not to answer, and you are not woken by an "
          "acknowledgement. An agent in a linked fleet is AGENT@ALIAS, when "
-         "you may write to other fleets; its answer comes back the same way.",
+         "you may write to other fleets; its answer comes back the same way. "
+         "A grok:<name> target, or a configured Grok bot's name, starts a "
+         "job instead; the report comes back from grok:<name> in your "
+         "conversation with that bot. clawtilla_grok_dispatch is the old "
+         "name for that and goes away next release.",
          NEEDS_PEER_COMMS, message_agent_params, CLAWT_ACTION_MESSAGE),
 
     HOP_TOOL("clawtilla_ask_agent",
@@ -2221,11 +2228,12 @@ static const ToolDefinition tools[] = {
 
     TOOL("clawtilla_grok_dispatch",
          "Hand a piece of work to one of the Grok bots listed in your "
-         "TOOLS.org and return at once with a job id. The bot works on "
-         "its own, elsewhere; its answer arrives later as a message in "
-         "this conversation, which starts your next turn -- so finish "
-         "this one rather than waiting. Write instructions that stand on "
-         "their own.",
+         "TOOLS.org and return at once with a job id. Deprecated for one "
+         "release: message the bot with clawtilla_message_agent instead. "
+         "The bot works on its own, elsewhere; its answer arrives later "
+         "from grok:<bot> in your conversation with that bot, which "
+         "starts your next turn -- so finish this one rather than "
+         "waiting. Write instructions that stand on their own.",
          NEEDS_GROK, grok_dispatch_params, CLAWT_ACTION_EXTERNAL),
 
     TOOL("clawtilla_grok_jobs",
@@ -5736,15 +5744,19 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
         if (bots != NULL) {
             g_string_append(out,
                 "* Grok bots you can hand work to\n\n"
-                "Each is a Grok bot running elsewhere. Hand one a job with\n"
-                "~clawtilla_grok_dispatch~ and its name; the answer comes\n"
-                "back later as a message in the conversation you asked from,\n"
-                "so finish your turn rather than waiting. When somebody asks\n"
-                "for \"our <name> Grok bot\", <name> is the bot's name below.\n\n"
+                "Each is a Grok bot running elsewhere, and a member of the\n"
+                "fleet with an external badge. Message one with\n"
+                "~clawtilla_message_agent~ (grok:<name>, or the name); the\n"
+                "answer comes back from grok:<name> in that conversation,\n"
+                "so finish your turn rather than waiting.\n"
+                "~clawtilla_grok_dispatch~ is the old name for the same\n"
+                "thing and goes away next release. When somebody asks for\n"
+                "\"our <name> Grok bot\", <name> is the bot's name below.\n\n"
                 "A bot may also message you first: it arrives from\n"
                 "~grok:<name>~, and your reply in that conversation is sent\n"
                 "back to that bot -- answer it as you would a person. To\n"
-                "hand it work of your own, use ~clawtilla_grok_dispatch~.\n\n"
+                "hand it work of your own, message it, or use\n"
+                "~clawtilla_grok_dispatch~ while that name still works.\n\n"
                 "| Bot | What it is for |\n"
                 "|-----+----------------|\n");
 
@@ -8381,6 +8393,176 @@ open_tasks_between(ClawtMcpTools *self, const gchar *origin,
     return open;
 }
 
+/*
+ * A message to a Grok bot.  The dispatch answers once: a refusal before
+ * the worker runs arrives before this returns, and a job that was sent
+ * answers later.  The reply struct is on the heap because that later
+ * answer must not touch a stack frame this function has left.
+ */
+typedef struct {
+    gboolean  live;
+    gboolean  called;
+    gboolean  is_error;
+    gchar    *text;
+} BotReply;
+
+static void
+on_bot_reply(const gchar *text, gboolean is_error, gpointer data)
+{
+    BotReply *reply = data;
+
+    if (!reply->live) {
+        g_free(reply);
+        return;
+    }
+
+    reply->called = TRUE;
+    reply->is_error = is_error;
+    reply->text = g_strdup(text);
+}
+
+/*
+ * Returns the tool text when @target names a bot this agent may reach,
+ * or %NULL when it does not -- the caller then says there is no such
+ * agent.  A `grok:` prefix that names nothing is the resolver's error,
+ * which lists the bots, rather than "no such agent".
+ */
+static gchar *
+message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
+                 const gchar *turn_room, const gchar *target,
+                 const gchar *body, JsonObject *arguments,
+                 gboolean *is_error)
+{
+    gboolean prefixed = g_str_has_prefix(target, "grok:");
+    const gchar *asked = prefixed ? target + strlen("grok:") : target;
+    g_autoptr(JsonArray) bots = NULL;
+    g_autofree gchar **names = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *peer = NULL;
+    g_autofree gchar *room_id = NULL;
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(JsonObject) args = NULL;
+    BotReply *reply;
+    ClawtRoom *room = NULL;
+    const gchar *name;
+    const gchar *task_id;
+    guint length;
+    guint i;
+    guint count = 0;
+    guint room_hops = 0;
+    gint index;
+
+    if (self->grok.bots == NULL || self->grok.dispatch == NULL)
+        return NULL;
+
+    bots = self->grok.bots(agent_id, self->grok_data);
+
+    if (bots == NULL) {
+        if (!prefixed)
+            return NULL;
+
+        *is_error = TRUE;
+        return g_strdup("No Grok bot is configured for you.");
+    }
+
+    length = json_array_get_length(bots);
+    names = g_new0(gchar *, length + 1);
+
+    for (i = 0; i < length; i++) {
+        JsonNode *node = json_array_get_element(bots, i);
+        JsonObject *object;
+        const gchar *one;
+
+        if (!JSON_NODE_HOLDS_OBJECT(node))
+            continue;
+
+        object = json_node_get_object(node);
+
+        if (!json_object_has_member(object, "name"))
+            continue;
+
+        one = json_object_get_string_member(object, "name");
+
+        if (one == NULL || *one == '\0')
+            continue;
+
+        names[count++] = (gchar *)one;
+    }
+
+    index = clawt_grok_resolve_bot((const gchar * const *)names, asked,
+                                   &error);
+
+    if (index < 0) {
+        if (!prefixed)
+            return NULL;
+
+        *is_error = TRUE;
+        return g_strdup(error != NULL ? error->message
+                                      : "that names no Grok bot");
+    }
+
+    name = names[index];
+    peer = g_strconcat("grok:", name, NULL);
+
+    if (self->room_manager != NULL)
+        room = clawt_room_manager_get_direct(self->room_manager, agent_id,
+                                             peer);
+
+    if (room != NULL) {
+        room_id = g_strdup(clawt_room_get_id(room));
+        room_hops = clawt_room_get_max_hops(room);
+    } else {
+        room_id = clawt_room_manager_direct_id(agent_id, peer);
+    }
+
+    task_id = argument_string(arguments, "task_id");
+
+    if (task_id == NULL)
+        task_id = delegating_from_task(self, agent_id, turn_room);
+
+    /*
+     * The guard the router would have run, had this been a delivery.
+     * A call with no running turn is still inside the tree budget:
+     * is_permitted only sees a turn that is already going.
+     */
+    message = clawt_message_new(room_id, agent_id, body);
+    clawt_message_set_invites_reply(message, TRUE);
+    clawt_message_set_depth(message,
+                            outbound_depth(self, agent_id, turn_room));
+    clawt_message_set_task_id(message, task_id);
+
+    if (self->guard != NULL &&
+        !clawt_loop_guard_check_in_room(self->guard, message, room_hops,
+                                        TRUE, &error)) {
+        *is_error = TRUE;
+        return g_strdup(error != NULL ? error->message : "refused");
+    }
+
+    args = json_object_new();
+    json_object_set_string_member(args, "bot", name);
+    json_object_set_string_member(args, "instructions", body);
+
+    reply = g_new0(BotReply, 1);
+    reply->live = TRUE;
+    self->grok.dispatch(agent_id, turn_room, task_id,
+                        outbound_depth(self, agent_id, turn_room),
+                        args, on_bot_reply, reply, self->grok_data);
+
+    if (reply->called) {
+        gchar *text = g_steal_pointer(&reply->text);
+
+        *is_error = reply->is_error;
+        g_free(reply);
+        return text != NULL ? text : g_strdup("it failed");
+    }
+
+    reply->live = FALSE;
+    *is_error = FALSE;
+    return g_strdup_printf(
+        "Queued for grok:%s. Its answer arrives in your conversation "
+        "with that bot, not in this one. Finish this turn.", name);
+}
+
 static gchar *
 tool_message_agent(ClawtMcpTools *self,
                    const gchar   *agent_id,
@@ -8472,6 +8654,12 @@ tool_message_agent(ClawtMcpTools *self,
     }
 
     if (clawt_agent_manager_get(self->agents, target) == NULL) {
+        gchar *grok = message_grok_bot(self, agent_id, turn_room, target,
+                                       body, arguments, is_error);
+
+        if (grok != NULL)
+            return grok;
+
         *is_error = TRUE;
         return g_strdup_printf("There is no agent called '%s'. Use "
                                "clawtilla_list_agents to see who is here, "
