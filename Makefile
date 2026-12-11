@@ -834,6 +834,9 @@ DAEMON_SOURCES = $(wildcard $(DAEMON_SRCDIR)/*.c)
 CLI_SOURCES    = $(wildcard $(CLI_SRCDIR)/*.c)
 MCP_SOURCES    = $(wildcard $(MCP_SRCDIR)/*.c)
 GTK_SOURCES    = $(wildcard $(GTK_SRCDIR)/*.c)
+# The zoom table is shared with clawtilla-lrg and is not a library type:
+# gir --warn-error rejects an unregistered record in libclawt.
+GTK_SOURCES   += clients/clawt-zoom.c
 # The Schedule page's rows are the lrg model, compiled in here too so
 # GTK and lrg cannot disagree about a card.  It includes no libregnum.
 GTK_SOURCES   += $(LRG_SRCDIR)/lrg-schedule-model.c
@@ -848,6 +851,8 @@ WEB_SOURCES    = $(wildcard $(WEB_SRCDIR)/*.c)
 # The Schedule page draws the same cards as GTK and lrg: one model.
 WEB_SOURCES   += $(LRG_SRCDIR)/lrg-schedule-model.c
 LRG_SOURCES    = $(wildcard $(LRG_SRCDIR)/*.c)
+# Same zoom table the GTK client links.  See the note on GTK_SOURCES.
+LRG_SOURCES   += clients/clawt-zoom.c
 OFFICE_SRCDIR  = clients/office
 # The scene and the feed are shared with the lrg client's Office view;
 # main.c is clawtilla-office's own.

@@ -61,6 +61,8 @@ GTK, web and lrg put named sessions in the chat header: the open list, new, rena
 
 Appearance is per client machine, not in the fleet config: `$XDG_CONFIG_HOME/clawtilla/appearance.yaml`, shared by gtk and lrg (lrg also reads its own `lrg_*` keys: motion, material, background, accent, scale).
 
+App zoom (GTK and lrg) is a second client file, `$XDG_CONFIG_HOME/clawtilla/ui-zoom.yaml`, steps 50–300%, restored at start. Keys: Ctrl+Shift+= / Ctrl+= / Ctrl+keypad plus zoom in, Ctrl+- / Ctrl+keypad minus zoom out, Ctrl+0 resets. Ctrl+scroll zooms the app, except over the office canvas, where it zooms the office. The web client adds no handler: browser zoom is the app zoom, including over the office. A change toasts the percent. Preferences > Appearance has the slider and Reset.
+
 ## Conditional routines (GTK and lrg)
 
 New routine asks Simple or Conditional. Simple is the existing editor. Conditional is `clients/gtk/gtk-routine-builder.c` and `clients/lrg/lrg-routine-builder.c`. Rows, YAML and the validation line are `clients/lrg/lrg-condition-model.c` (`tests/test-lrg-models-condition.c`). The web builder is separate (`clients/web/web-routine-builder.c`) and its YAML is the `when` tree only; GTK and lrg round-trip the whole routine through `clawt_condition_mapping_to_yaml()` / `clawt_condition_mapping_from_yaml()`.

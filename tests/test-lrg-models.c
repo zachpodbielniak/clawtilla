@@ -168,7 +168,7 @@ test_document_names_every_role_once(void)
         "success", "warning", "danger", "link", "disabled"
     };
     g_autoptr(ClawtAppearance) appearance = clawt_appearance_new();
-    g_autofree gchar *yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0);
+    g_autofree gchar *yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 1.0);
     gsize i;
 
     for (i = 0; i < G_N_ELEMENTS(roles); i++) {
@@ -193,7 +193,7 @@ test_mocha_is_drawn_in_mocha(void)
     g_autofree gchar *accent = NULL;
 
     clawt_appearance_set_theme(appearance, CLAWT_THEME_CATPPUCCIN_MOCHA);
-    yaml = clawt_lrg_theme_yaml(appearance, FALSE, 1.0);
+    yaml = clawt_lrg_theme_yaml(appearance, FALSE, 1.0, 1.0);
 
     /*
      * The value, not the shape: a built-in palette once fell through to
@@ -205,7 +205,7 @@ test_mocha_is_drawn_in_mocha(void)
 
     clawt_appearance_set_lrg_accent(appearance, "#ff7a3d");
     g_free(yaml);
-    yaml = clawt_lrg_theme_yaml(appearance, FALSE, 1.0);
+    yaml = clawt_lrg_theme_yaml(appearance, FALSE, 1.0, 1.0);
     accent = g_strdup(strstr(yaml, "accent: '"));
     g_assert_true(g_str_has_prefix(accent, "accent: '#ff7a3dff'"));
 }
@@ -217,12 +217,12 @@ test_reduced_motion_stills_everything(void)
     g_autofree gchar *moving = NULL;
     g_autofree gchar *still = NULL;
 
-    moving = clawt_lrg_theme_yaml(appearance, TRUE, 1.0);
+    moving = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 1.0);
     g_assert_nonnull(strstr(moving, "effect: aurora"));
     g_assert_nonnull(strstr(moving, "effect: shimmer"));
 
     clawt_appearance_set_lrg_motion(appearance, CLAWT_LRG_MOTION_NONE);
-    still = clawt_lrg_theme_yaml(appearance, TRUE, 1.0);
+    still = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 1.0);
 
     /* the background holds still and the busy shimmer becomes a border */
     g_assert_nonnull(strstr(still, "\nmotion: none\n"));
@@ -239,7 +239,7 @@ test_flat_material_and_no_background(void)
     clawt_appearance_set_lrg_material(appearance, CLAWT_LRG_MATERIAL_FLAT);
     clawt_appearance_set_lrg_background(appearance,
                                         CLAWT_LRG_BACKGROUND_NONE);
-    yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0);
+    yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 1.0);
 
     g_assert_null(strstr(yaml, "material:"));
     g_assert_null(strstr(yaml, "effect: aurora"));
@@ -250,11 +250,22 @@ static void
 test_scale_reaches_the_metrics(void)
 {
     g_autoptr(ClawtAppearance) appearance = clawt_appearance_new();
-    g_autofree gchar *normal = clawt_lrg_theme_yaml(appearance, TRUE, 1.0);
-    g_autofree gchar *large = clawt_lrg_theme_yaml(appearance, TRUE, 2.0);
+    g_autofree gchar *normal = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 1.0);
+    g_autofree gchar *large = clawt_lrg_theme_yaml(appearance, TRUE, 2.0, 1.0);
 
     g_assert_nonnull(strstr(normal, "  control-height: 36.0\n"));
     g_assert_nonnull(strstr(large, "  control-height: 72.0\n"));
+}
+
+static void
+test_zoom_scales_text_and_metrics_once(void)
+{
+    g_autoptr(ClawtAppearance) appearance = clawt_appearance_new();
+    g_autofree gchar *yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 2.0);
+
+    g_assert_nonnull(strstr(yaml, "  font-size: 30.0\n"));
+    g_assert_nonnull(strstr(yaml, "  control-height: 72.0\n"));
+    g_assert_nonnull(strstr(yaml, "  padding-x: 28.0\n"));
 }
 
 static void
@@ -274,7 +285,7 @@ static void
 test_every_task_tone_is_painted(void)
 {
     g_autoptr(ClawtAppearance) appearance = clawt_appearance_new();
-    g_autofree gchar *yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0);
+    g_autofree gchar *yaml = clawt_lrg_theme_yaml(appearance, TRUE, 1.0, 1.0);
     GEnumClass *states = g_type_class_ref(CLAWT_TYPE_TASK_STATE);
     guint i;
 
@@ -454,6 +465,8 @@ main(int argc, char *argv[])
                     test_flat_material_and_no_background);
     g_test_add_func("/lrg-models/theme/scale-reaches-metrics",
                     test_scale_reaches_the_metrics);
+    g_test_add_func("/lrg-models/theme/zoom-scales-once",
+                    test_zoom_scales_text_and_metrics_once);
     g_test_add_func("/lrg-models/theme/tone-classes", test_tone_classes);
     g_test_add_func("/lrg-models/theme/every-task-tone-painted",
                     test_every_task_tone_is_painted);

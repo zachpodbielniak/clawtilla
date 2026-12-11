@@ -1977,6 +1977,7 @@ clawt_gtk_office_view_attach(ClawtWindow *self)
     gtk_widget_set_valign(view->picture, GTK_ALIGN_FILL);
     gtk_widget_add_css_class(view->picture, "card");
     gtk_widget_add_css_class(view->picture, "office-picture");
+    gtk_widget_add_css_class(view->picture, "clawt-office-canvas");
     install_focus_ring();
     gtk_overlay_add_overlay(GTK_OVERLAY(view->stage), view->picture);
     gtk_box_append(GTK_BOX(view->drawing), view->stage);

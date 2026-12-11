@@ -49,6 +49,16 @@ GtkWidget *clawt_gtk_face_new(const gchar *agent_id,
 void clawt_gtk_face_set_shape(ClawtGtkFace *self, gint shape);
 
 /**
+ * clawt_gtk_face_set_size:
+ * @self: a face
+ * @size: width and height, in pixels
+ *
+ * Changes the face's pixel size.  The value stored for zoom is the size
+ * the face was built at; this is the size it is drawn at now.
+ */
+void clawt_gtk_face_set_size(ClawtGtkFace *self, gint size);
+
+/**
  * clawt_gtk_face_get_shape:
  * @self: a face
  *

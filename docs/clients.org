@@ -15,6 +15,35 @@ The two graphical ones -- ~clawtilla-gtk~ and ~clawtilla-web~ -- are held
 to the same feature set by ~make parity~, so a capability added to one is
 a build failure until it exists in the other.
 
+** Zoom
+:PROPERTIES:
+:CUSTOM_ID: client-zoom
+:END:
+
+GTK and lrg zoom the whole app together: text, avatars, icons and spacing.
+The steps are 50, 67, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300
+percent.  The ends clamp with no warning.  A change shows a brief toast of
+the new percent (for example ~125%~).  Preferences → Appearance shows the
+level, a slider and a Reset button.
+
+| Action | Keys |
+|--------+------|
+| Zoom in | Ctrl+Shift+= (Ctrl++), Ctrl+=, Ctrl+keypad plus |
+| Zoom out | Ctrl+-, Ctrl+keypad minus |
+| Reset | Ctrl+0 (and Ctrl+keypad 0) |
+| Mouse | Ctrl+scroll.  Touchpad deltas add up: one step per whole notch |
+
+The keys zoom the app everywhere, including while the pointer is over the
+office canvas.  Ctrl+scroll over that canvas zooms the office (its own
+zoom, VENTURE #43) in the GTK and lrg clients, and zooms the app everywhere
+else.  The web client adds no handler: the browser's Ctrl +/-/0 and
+Ctrl+scroll are the app zoom, including over the office canvas, and nothing
+in the page calls preventDefault on them.
+
+The level is a client preference on this machine,
+~$XDG_CONFIG_HOME/clawtilla/ui-zoom.yaml~, shared by GTK and lrg.  It is
+not a daemon setting.  It is restored when the client starts.
+
 ** The CLI
 
 #+begin_src bash

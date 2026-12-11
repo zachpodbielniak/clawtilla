@@ -537,7 +537,7 @@ rule_material(GString *out, const gchar *material, Rgba tint, gdouble scale)
 
 gchar *
 clawt_lrg_theme_yaml(ClawtAppearance *appearance, gboolean system_dark,
-                     gdouble scale)
+                     gdouble scale, gdouble zoom)
 {
     GString *out;
     PaletteSource source;
@@ -548,11 +548,21 @@ clawt_lrg_theme_yaml(ClawtAppearance *appearance, gboolean system_dark,
     Rgba window, text, panel, surface, input, popup, accent, on_accent, link;
     Rgba danger, success, warning, shade, border, muted, pressed;
     Rgba black = { 0.0, 0.0, 0.0, 1.0 };
+    gdouble ui_scale;
 
     g_return_val_if_fail(appearance != NULL, NULL);
 
     if (!(scale > 0.0))
         scale = 1.0;
+
+    if (!(zoom > 0.0))
+        zoom = 1.0;
+
+    /* ui_scale is the monitor/setting scale.  zoom is applied once, below,
+     * for text and again for every other length.  Callers that already
+     * folded zoom into scale would paint it twice. */
+    ui_scale = scale;
+    scale *= zoom;
 
     dark = clawt_lrg_appearance_is_dark(appearance, system_dark);
     motion = clawt_appearance_get_lrg_motion(appearance);
@@ -661,21 +671,25 @@ clawt_lrg_theme_yaml(ClawtAppearance *appearance, gboolean system_dark,
             { "scrollbar-size",     8.0 }
         };
         gsize i;
-        gdouble font_scale = 1.0;
+        gdouble font_scale = zoom;
         gdouble points = clawt_appearance_get_font_size(appearance);
 
-        /* a font size in appearance.yaml scales text, not layout */
+        /* a font size in appearance.yaml scales text, not layout.
+         * zoom scales both, and it is already inside font_scale, so the
+         * font metrics use ui_scale rather than the zoomed scale. */
         if (points > 0.0)
-            font_scale = points / 11.0;
+            font_scale = (points / 11.0) * zoom;
 
         g_string_append(out, "metrics:\n");
 
         for (i = 0; i < G_N_ELEMENTS(metrics); i++) {
             gchar value[G_ASCII_DTOSTR_BUF_SIZE];
-            gdouble v = metrics[i].value * scale;
+            gdouble v;
 
             if (g_str_has_prefix(metrics[i].nick, "font-size"))
-                v *= font_scale;
+                v = metrics[i].value * ui_scale * font_scale;
+            else
+                v = metrics[i].value * scale;
 
             g_ascii_formatd(value, sizeof(value), "%.1f", v);
             g_string_append_printf(out, "  %s: %s\n", metrics[i].nick, value);

@@ -23,7 +23,7 @@ It is optional.  Nothing else in clawtilla links libregnum, the daemon and ~libc
 |------+-------|
 | Build it | ~make LRG_BACKEND=1~ (libregnum at ~LRG_DIR~, default ~../libregnum~) |
 | Run it | ~build/release/clawtilla-lrg~, same options as ~clawtilla-gtk~ |
-| Its settings | ~$XDG_CONFIG_HOME/clawtilla/appearance.yaml~, shared with GTK; the ~lrg_*~ keys are its own |
+| Its settings | ~$XDG_CONFIG_HOME/clawtilla/appearance.yaml~, shared with GTK; the ~lrg_*~ keys are its own.  App zoom is ~ui-zoom.yaml~ beside it (see [[file:clients.org::#client-zoom][Zoom]]) |
 | Its code | ~clients/lrg/~, one file per GTK file (see [[#lrg-files][the file map]]) |
 | Its tests | ~tests/test-lrg-models*.c~ (always), ~tests/test-lrgui-*.c~ (with ~LRG_BACKEND=1~), ~tests/test-lrg-rooms.sh~ (integration) |
 
@@ -256,6 +256,8 @@ What choosing the connection had to say -- a remembered profile that no longer e
 :END:
 
 The palettes are written in libadwaita's colour vocabulary, because that is what GTK reads.  libregnum reads neither CSS nor that vocabulary: it has twenty-six colour roles and a YAML theme format.  ~clawt_lrg_theme_yaml()~ (~clients/lrg/lrg-theme-model.c~) is the translation.  It reads each colour with ~clawt_palette_color()~ (in ~libclawt~), which understands ~#rgb~, ~#rgba~, ~#rrggbb~, ~#rrggbbaa~, ~rgb()~, ~rgba()~, ~@name~ references and ~alpha(@name, f)~, and writes a complete theme document: the colour roles, the accent, the motion preset, the metrics at the interface scale, and the style rules that give the client its look.
+
+App zoom (see [[file:clients.org::#client-zoom][clients.org]]) multiplies that scale once.  ~clawt_lrg_theme_yaml()~ takes the unzoomed interface scale and the zoom factor separately: text uses the font scale times zoom, and every other metric and style length uses the interface scale times zoom.  ~app->scale~ is the same product, so widget minimum sizes and hit rectangles that already follow ~app->scale~ grow with the text.  Ctrl+scroll while the pointer is over the office viewport zooms the office; the keyboard shortcuts zoom the app even then.  The level is ~ui-zoom.yaml~, not an ~lrg_*~ key of ~appearance.yaml~.  The Appearance page has a slider and a Reset button.
 
 | Palette colour | libregnum role | Used for |
 |----------------+----------------+----------|

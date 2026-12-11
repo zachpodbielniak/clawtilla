@@ -1907,6 +1907,11 @@ clawt_gtk_apply_window_buttons(GdkDisplay *display, ClawtWindowButtons buttons);
 GtkWidget *
 clawt_gtk_build_appearance_page(ClawtWindow *self);
 
+/* gtk-zoom.c: app-wide zoom.  The factor is 1.0 until a window binds it. */
+void clawt_gtk_bind_zoom(ClawtWindow *self);
+gdouble clawt_gtk_zoom_factor(void);
+GtkWidget *clawt_gtk_build_zoom_group(ClawtWindow *self);
+
 void
 clawt_gtk_set_label_markdown(GtkLabel *label, const gchar *body);
 

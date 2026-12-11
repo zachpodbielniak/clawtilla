@@ -559,6 +559,20 @@ clawt_gtk_face_set_shape(ClawtGtkFace *self, gint shape)
     gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
+void
+clawt_gtk_face_set_size(ClawtGtkFace *self, gint size)
+{
+    g_return_if_fail(CLAWT_GTK_IS_FACE(self));
+
+    size = MAX(size, 1);
+
+    if (self->size == size)
+        return;
+
+    self->size = size;
+    gtk_widget_queue_resize(GTK_WIDGET(self));
+}
+
 gint
 clawt_gtk_face_get_shape(ClawtGtkFace *self)
 {

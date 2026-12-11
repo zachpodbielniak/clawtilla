@@ -9,6 +9,7 @@
 
 #include "clawt-gtk.h"
 #include "clawt-gtk-face.h"
+#include "clawt-window-private.h"
 
 #include <gio/gio.h>
 #include <stdarg.h>
@@ -529,6 +530,26 @@ clawt_gtk_combo_row_new(void)
     return row;
 }
 
+/* The unscaled pixel size, so a later zoom multiplies the original
+ * rather than the size it was last drawn at. */
+static void
+remember_zoom_base(GtkWidget *widget, gint size)
+{
+    gint shown;
+
+    g_object_set_data(G_OBJECT(widget), "clawt-zoom-base",
+                      GINT_TO_POINTER(size));
+    shown = (gint)((gdouble)size * clawt_gtk_zoom_factor() + 0.5);
+
+    if (shown < 1)
+        shown = 1;
+
+    if (ADW_IS_AVATAR(widget))
+        adw_avatar_set_size(ADW_AVATAR(widget), shown);
+    else if (CLAWT_GTK_IS_FACE(widget))
+        clawt_gtk_face_set_size(CLAWT_GTK_FACE(widget), shown);
+}
+
 GtkWidget *
 clawt_gtk_build_avatar(
     ClawtClient  *client,
@@ -552,6 +573,7 @@ clawt_gtk_build_avatar(
             gtk_widget_add_css_class(avatar, "clawt-avatar");
             adw_avatar_set_custom_image(ADW_AVATAR(avatar),
                                         GDK_PAINTABLE(texture));
+            remember_zoom_base(avatar, size);
             return avatar;
         }
     }
@@ -577,6 +599,7 @@ clawt_gtk_build_avatar(
                                        GTK_ACCESSIBLE_PROPERTY_LABEL,
                                        name != NULL ? name : "",
                                        -1);
+        remember_zoom_base(drawn, size);
         return drawn;
     }
 
@@ -602,6 +625,7 @@ clawt_gtk_build_avatar(
         gtk_widget_add_css_class(avatar, class_name);
     }
 
+    remember_zoom_base(avatar, size);
     return avatar;
 }
 

@@ -82,12 +82,15 @@ gboolean clawt_lrg_appearance_is_dark(ClawtAppearance *appearance,
  * clawt_lrg_theme_yaml:
  * @appearance: the appearance to draw
  * @system_dark: whether the desktop asks for dark
- * @scale: interface scale; 1.0 is libregnum's own sizes
+ * @scale: interface scale, without app zoom; 1.0 is libregnum's own sizes
+ * @zoom: app zoom factor (1.0 at 100%). Multiplied into text and into
+ *   the layout metrics once each
  *
  * The libregnum theme document for @appearance: colour roles read from
  * its palette (or libadwaita's stock one), the accent, the motion preset,
- * the metrics at @scale, and the style rules that give clawtilla-lrg its
- * look -- materials, glows, the animated background, badge tones.
+ * the metrics at @scale times @zoom, and the style rules that give
+ * clawtilla-lrg its look -- materials, glows, the animated background,
+ * badge tones.
  *
  * A document rather than a sequence of setter calls so the whole look is
  * one inspectable string, checked by tests/test-lrg-models.c with no
@@ -97,7 +100,8 @@ gboolean clawt_lrg_appearance_is_dark(ClawtAppearance *appearance,
  */
 gchar *clawt_lrg_theme_yaml(ClawtAppearance *appearance,
                             gboolean         system_dark,
-                            gdouble          scale);
+                            gdouble          scale,
+                            gdouble          zoom);
 
 /**
  * clawt_lrg_effective_scale:

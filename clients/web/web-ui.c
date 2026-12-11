@@ -2422,6 +2422,10 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "e.preventDefault();"
         "if(q){q.focus();q.select();return;}"
         "if(a){navigation_go(a.href);}}});"
+        /* The browser zooms on Ctrl +/-/0 and Ctrl+scroll.  This name is
+         * the parity marker for that; nothing here calls preventDefault
+         * on those gestures, including over the office canvas. */
+        "function clawt_zoom_native(){return true;}"
         /*
          * Right-click on an agent row, or a notification row, opens its
          * menu -- the `<details class="row-menu">` drawn as the row's

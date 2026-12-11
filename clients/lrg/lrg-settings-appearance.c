@@ -47,6 +47,8 @@ typedef struct {
     LrgWidget       *measure_amount;
     LrgWidget       *scale_line;
     LrgWidget       *scale;
+    LrgWidget       *zoom_slider;
+    LrgWidget       *zoom_label;
     LrgWidget       *accent;
     LrgWidget       *accent_palette;
 } Appearance;
@@ -873,6 +875,100 @@ build_preview_card(ClawtLrgApp *app)
     return card;
 }
 
+/* App zoom is not an appearance.yaml key.  Its file is ui-zoom.yaml
+ * and the write is the shared model's worker, not changed(). */
+static void
+update_zoom_label(void)
+{
+    g_autofree gchar *text = NULL;
+
+    if (looks.zoom_label == NULL || looks.app == NULL || looks.app->zoom == NULL)
+        return;
+
+    text = g_strdup_printf("%d%%", clawt_zoom_get_percent(looks.app->zoom));
+    lrg_label_set_text(LRG_LABEL(looks.zoom_label), text);
+}
+
+void
+clawt_lrg_zoom_settings_sync(ClawtLrgApp *app)
+{
+    if (app == NULL || looks.zoom_slider == NULL || looks.app != app ||
+        app->zoom == NULL)
+        return;
+
+    looks.syncing = TRUE;
+    lrg_slider_set_value(LRG_SLIDER(looks.zoom_slider),
+                         (gdouble)clawt_zoom_get_index(app->zoom));
+    looks.syncing = FALSE;
+    update_zoom_label();
+}
+
+static void
+on_zoom_slider_changed(LrgSlider *slider, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    gint before;
+
+    if (looks.syncing || app->zoom == NULL)
+        return;
+
+    before = clawt_zoom_get_percent(app->zoom);
+    clawt_zoom_set_index(app->zoom, (guint)lrg_slider_get_value(slider));
+    update_zoom_label();
+    clawt_lrg_zoom_changed(app, before);
+}
+
+static void
+on_zoom_reset(LrgButton *button, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    gint before;
+
+    (void)button;
+
+    if (app->zoom == NULL)
+        return;
+
+    before = clawt_zoom_get_percent(app->zoom);
+    clawt_zoom_reset(app->zoom);
+    clawt_lrg_zoom_changed(app, before);
+}
+
+static LrgWidget *
+build_zoom_card(ClawtLrgApp *app)
+{
+    LrgWidget *body;
+    LrgWidget *card = group_card(
+        "Zoom",
+        "Text, avatars, icons and spacing. Ctrl+scroll zooms. Ctrl+0 "
+        "returns to 100%. Kept in ui-zoom.yaml, not appearance.yaml.",
+        &body);
+    LrgWidget *row = clawt_lrg_hbox(8.0f);
+    LrgSlider *slider = lrg_slider_new_with_range(
+        0.0, (gdouble)(clawt_zoom_n_steps() - 1), 1.0);
+    LrgWidget *label = clawt_lrg_label("100%", NULL);
+
+    lrg_slider_set_value(slider,
+        (app->zoom != NULL) ? (gdouble)clawt_zoom_get_index(app->zoom) : 0.0);
+    g_signal_connect(slider, "value-changed",
+                     G_CALLBACK(on_zoom_slider_changed), app);
+    looks.zoom_slider = LRG_WIDGET(slider);
+    lrg_widget_set_fill_weight(looks.zoom_slider, 1.0f);
+    clawt_lrg_add(row, looks.zoom_slider);
+    g_object_unref(looks.zoom_slider);
+
+    looks.zoom_label = label;
+    lrg_widget_set_valign(label, LRG_ALIGN_CENTER);
+    clawt_lrg_add(row, label);
+    g_object_unref(label);
+    update_zoom_label();
+
+    clawt_lrg_take(row, clawt_lrg_button("Reset", "flat",
+                                         G_CALLBACK(on_zoom_reset), app));
+    clawt_lrg_take(body, row);
+    return card;
+}
+
 /* ── The page ─────────────────────────────────────────────────────── */
 
 static LrgWidget *
@@ -924,6 +1020,7 @@ build(ClawtLrgApp *app)
 
     {
         LrgWidget *cards[] = {
+            build_zoom_card(app),
             build_preview_card(app),
             build_lrg_card(),
             build_font_card(0),

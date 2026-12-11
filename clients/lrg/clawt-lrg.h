@@ -37,6 +37,8 @@
 #include <clawtilla.h>
 #include <libregnum.h>
 
+#include "../clawt-zoom.h"
+
 /*
  * 0.8.5 stops recording widgets wholly outside a clip and measures a
  * markdown label through its layout cache.  Before it, every message in
@@ -153,6 +155,8 @@ struct _ClawtLrgApp {
     ClawtAppearance *appearance;
     LrgTheme        *theme;
     gdouble          scale;
+    ClawtZoom       *zoom;         /* app zoom; NULL until bind */
+    gpointer         zoom_load;    /* in-flight load; not touched once dead */
     gboolean         system_dark;
 
     /* ── the window ── */
@@ -303,6 +307,15 @@ void clawt_lrg_app_wake(ClawtLrgApp *app);
 /* Re-reads appearance.yaml (or takes @appearance) and restyles the window. */
 void clawt_lrg_app_apply_appearance(ClawtLrgApp     *app,
                                     ClawtAppearance *appearance);
+
+/* Arms app zoom: the shared step table, restored from ui-zoom.yaml. */
+void clawt_lrg_bind_zoom(ClawtLrgApp *app);
+
+/* Restyles, toasts and saves when the percent moved on from @before. */
+void clawt_lrg_zoom_changed(ClawtLrgApp *app, gint before);
+
+/* Moves the Appearance slider to the current step, if that page exists. */
+void clawt_lrg_zoom_settings_sync(ClawtLrgApp *app);
 
 /* Switches daemons: reconnects the client to @connection. */
 void clawt_lrg_app_switch_connection(ClawtLrgApp     *app,
@@ -465,6 +478,10 @@ const ClawtLrgPage *clawt_lrg_office_page(void);     /* lrg-office.c */
 /* The drawn office on the Office page: native with OFFICE=1, else a note. */
 void clawt_lrg_office_view_add(ClawtLrgApp *app, LrgWidget *parent);
 void clawt_lrg_office_view_event(ClawtLrgApp *app, ClawtEvent *event);
+/* TRUE when the pointer is over the office drawing, so Ctrl+scroll
+ * zooms that canvas instead of the app.  FALSE without OFFICE=1. */
+gboolean clawt_lrg_office_pointer_over_canvas(ClawtLrgApp *app,
+                                              gfloat x, gfloat y);
 /* Open office: clawtilla-office as a window of its own, on app->connection,
  * in @mode; never waited for, a failure a toast, and which daemon it was
  * handed logged and toasted, never the token (lrg-office.c). */

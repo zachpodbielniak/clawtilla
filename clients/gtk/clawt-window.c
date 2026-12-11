@@ -7726,6 +7726,7 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
 
     clawt_gtk_refresh_agents(self);
     clawt_gtk_refresh_routines(self);
+    clawt_gtk_bind_zoom(self);
 
     return self;
 }

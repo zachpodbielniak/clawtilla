@@ -34,7 +34,7 @@ load_and_check(ClawtAppearance *appearance, gboolean system_dark,
     g_autofree gchar *yaml = NULL;
     g_autoptr(LrgTheme) theme = NULL;
 
-    yaml = clawt_lrg_theme_yaml(appearance, system_dark, scale);
+    yaml = clawt_lrg_theme_yaml(appearance, system_dark, scale, 1.0);
     theme = lrg_theme_new_from_data(yaml, -1, &error);
 
     if (theme == NULL)
@@ -128,7 +128,7 @@ test_a_partial_disk_palette_falls_back(void)
     clawt_appearance_set_scheme(appearance, "half");
     g_assert_cmpstr(clawt_appearance_get_scheme(appearance), ==, "half");
 
-    yaml = clawt_lrg_theme_yaml(appearance, FALSE, 1.0);
+    yaml = clawt_lrg_theme_yaml(appearance, FALSE, 1.0, 1.0);
     g_assert_nonnull(strstr(yaml, "  window: '#3a0a2aff'"));
     load_and_check(appearance, FALSE, 1.0, "partial palette");
 }

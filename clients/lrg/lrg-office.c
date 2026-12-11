@@ -352,4 +352,13 @@ clawt_lrg_office_view_event(ClawtLrgApp *app, ClawtEvent *event)
     (void)event;
 }
 
+gboolean
+clawt_lrg_office_pointer_over_canvas(ClawtLrgApp *app, gfloat x, gfloat y)
+{
+    (void)app;
+    (void)x;
+    (void)y;
+    return FALSE;
+}
+
 #endif /* !CLAWT_HAVE_OFFICE */

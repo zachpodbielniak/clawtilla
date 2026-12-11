@@ -305,6 +305,28 @@ on_pointer_release(LrgViewport *viewport, gint button, gfloat u, gfloat v, guint
     clawt_lrg_app_wake(user_data);
 }
 
+gboolean
+clawt_lrg_office_pointer_over_canvas(ClawtLrgApp *app, gfloat x, gfloat y)
+{
+    LrgWidget *at;
+    LrgWidget *canvas;
+
+    if (app == NULL || app->canvas == NULL || view.viewport == NULL)
+        return FALSE;
+
+    at = lrg_canvas_widget_at_point(app->canvas, x, y);
+
+    if (at == NULL)
+        return FALSE;
+
+    canvas = LRG_WIDGET(view.viewport);
+
+    if (at == canvas)
+        return TRUE;
+
+    return lrg_widget_is_ancestor(at, canvas);
+}
+
 static void
 on_pointer_scroll(LrgViewport *viewport, gfloat u, gfloat v, gfloat sx, gfloat sy,
                   gpointer user_data)

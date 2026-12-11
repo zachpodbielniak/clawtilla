@@ -322,8 +322,17 @@ clawt_lrg_app_apply_appearance(ClawtLrgApp *app, ClawtAppearance *appearance)
         monitor_scale = (dpi.x > 0.0f) ? (gdouble)dpi.x : 1.0;
     }
 
-    app->scale = clawt_lrg_effective_scale(app->appearance, monitor_scale);
-    yaml = clawt_lrg_theme_yaml(app->appearance, app->system_dark, app->scale);
+    {
+        gdouble ui = clawt_lrg_effective_scale(app->appearance, monitor_scale);
+        gdouble zoom = (app->zoom != NULL) ? clawt_zoom_get_factor(app->zoom)
+                                           : 1.0;
+
+        /* Theme lengths and widget min-sizes each include zoom once.
+         * Passing the already-zoomed scale into the theme would do it twice. */
+        app->scale = ui * zoom;
+        yaml = clawt_lrg_theme_yaml(app->appearance, app->system_dark,
+                                    ui, zoom);
+    }
     theme = lrg_theme_new_from_data(yaml, -1, &error);
 
     if (theme == NULL) {
@@ -357,6 +366,170 @@ clawt_lrg_app_apply_appearance(ClawtLrgApp *app, ClawtAppearance *appearance)
         lrg_widget_queue_layout(LRG_WIDGET(app->canvas));
 
     clawt_lrg_app_wake(app);
+}
+
+/* ── App zoom ─────────────────────────────────────────────────────── */
+
+typedef struct {
+    ClawtLrgApp *app;
+    gboolean     alive;
+} ZoomLoad;
+
+static gboolean
+lrg_zoom_key(GrlKey key)
+{
+    return key == GRL_KEY_EQUAL || key == GRL_KEY_KP_ADD ||
+           key == GRL_KEY_MINUS || key == GRL_KEY_KP_SUBTRACT ||
+           key == GRL_KEY_ZERO || key == GRL_KEY_KP_0;
+}
+
+void
+clawt_lrg_zoom_changed(ClawtLrgApp *app, gint before)
+{
+    gint after;
+    g_autofree gchar *text = NULL;
+
+    if (app == NULL || app->zoom == NULL)
+        return;
+
+    after = clawt_zoom_get_percent(app->zoom);
+
+    if (after == before)
+        return;
+
+    clawt_lrg_app_apply_appearance(app, NULL);
+    clawt_lrg_zoom_settings_sync(app);
+    text = g_strdup_printf("%d%%", after);
+    clawt_lrg_toast(app, text);
+    clawt_zoom_save_soon(app->zoom);
+}
+
+static void
+lrg_zoom_on_key(ClawtLrgApp *app, GrlKey key)
+{
+    gint before = clawt_zoom_get_percent(app->zoom);
+
+    if (key == GRL_KEY_EQUAL || key == GRL_KEY_KP_ADD)
+        clawt_zoom_zoom_in(app->zoom);
+    else if (key == GRL_KEY_MINUS || key == GRL_KEY_KP_SUBTRACT)
+        clawt_zoom_zoom_out(app->zoom);
+    else if (key == GRL_KEY_ZERO || key == GRL_KEY_KP_0)
+        clawt_zoom_reset(app->zoom);
+
+    clawt_lrg_zoom_changed(app, before);
+}
+
+static void
+lrg_strip_zoom_keys(LrgCanvasInput *input)
+{
+    guint i;
+    guint kept = 0;
+    guint repeat = 0;
+
+    for (i = 0; i < input->n_keys; i++) {
+        if (lrg_zoom_key(input->keys[i]))
+            continue;
+
+        if ((input->keys_repeat & (1u << i)) != 0)
+            repeat |= (1u << kept);
+
+        input->keys[kept++] = input->keys[i];
+    }
+
+    input->n_keys = kept;
+    input->keys_repeat = repeat;
+    kept = 0;
+
+    for (i = 0; i < input->n_chars; i++) {
+        gunichar c = input->chars[i];
+
+        if (c == '+' || c == '=' || c == '-' || c == '0')
+            continue;
+
+        input->chars[kept++] = c;
+    }
+
+    input->n_chars = kept;
+}
+
+/* Ctrl+scroll over the office canvas is left for that canvas.  The
+ * same keys zoom the app wherever the pointer is. */
+static void
+lrg_zoom_handle_input(ClawtLrgApp *app, LrgCanvasInput *input)
+{
+    gboolean ctrl;
+    gboolean alt;
+    guint i;
+
+    if (app->zoom == NULL)
+        return;
+
+    ctrl = (input->modifiers & LRG_INPUT_MODIFIER_CTRL) != 0;
+    alt = (input->modifiers & LRG_INPUT_MODIFIER_ALT) != 0;
+
+    if (!ctrl || alt)
+        return;
+
+    for (i = 0; i < input->n_keys; i++) {
+        if (lrg_zoom_key(input->keys[i]))
+            lrg_zoom_on_key(app, input->keys[i]);
+    }
+
+    lrg_strip_zoom_keys(input);
+
+    if (input->wheel_y != 0.0f &&
+        !clawt_lrg_office_pointer_over_canvas(app, input->pointer_x,
+                                              input->pointer_y)) {
+        gint before = clawt_zoom_get_percent(app->zoom);
+
+        clawt_zoom_scroll(app->zoom, (gdouble)input->wheel_y);
+        input->wheel_y = 0.0f;
+        clawt_lrg_zoom_changed(app, before);
+    }
+}
+
+static void
+on_lrg_zoom_loaded(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ZoomLoad *load = user_data;
+    gint percent;
+
+    (void)source;
+
+    percent = clawt_zoom_load_finish(result, NULL);
+
+    if (!load->alive || load->app->zoom == NULL) {
+        g_free(load);
+        return;
+    }
+
+    load->app->zoom_load = NULL;
+
+    if (percent < 0)
+        percent = 100;
+
+    clawt_zoom_set_percent(load->app->zoom, percent);
+    clawt_lrg_app_apply_appearance(load->app, NULL);
+    clawt_lrg_zoom_settings_sync(load->app);
+    g_free(load);
+}
+
+void
+clawt_lrg_bind_zoom(ClawtLrgApp *app)
+{
+    ZoomLoad *load;
+
+    g_return_if_fail(app != NULL);
+
+    if (app->zoom != NULL)
+        return;
+
+    app->zoom = clawt_zoom_new();
+    load = g_new0(ZoomLoad, 1);
+    load->app = app;
+    load->alive = TRUE;
+    app->zoom_load = load;
+    clawt_zoom_load_async(app->zoom, on_lrg_zoom_loaded, load);
 }
 
 /* ── Events and connection ────────────────────────────────────────── */
@@ -535,6 +708,7 @@ clawt_lrg_app_new(ClawtClient *client, ClawtConnection *connection)
     app->page = CLAWT_PAGE_CHAT;
     app->island.spend_micros = -1;
     app->scale = 1.0;
+    clawt_lrg_bind_zoom(app);
     app->sources = g_ptr_array_new_with_free_func(
         (GDestroyNotify)g_source_unref);
 
@@ -591,6 +765,14 @@ clawt_lrg_app_free(ClawtLrgApp *app)
         g_clear_pointer(&app->sources, g_ptr_array_unref);
     }
 
+    if (app->zoom_load != NULL) {
+        ZoomLoad *load = app->zoom_load;
+
+        load->alive = FALSE;
+        app->zoom_load = NULL;
+    }
+
+    g_clear_pointer(&app->zoom, clawt_zoom_free);
     g_clear_object(&app->canvas);
     g_clear_object(&app->toasts);
     g_clear_object(&app->theme);
@@ -964,6 +1146,7 @@ clawt_lrg_app_run(ClawtLrgApp *app, const gchar *self_test_page)
         active = input_is_active(&input, last_x, last_y);
         last_x = input.pointer_x;
         last_y = input.pointer_y;
+        lrg_zoom_handle_input(app, &input);
         lrg_canvas_process_input(app->canvas, &input);
 
         /* 3. draw */

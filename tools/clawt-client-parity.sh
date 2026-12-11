@@ -137,6 +137,9 @@ declare -A VOCABULARIES=(
 # shellcheck disable=SC2034
 declare -A AFFORDANCES=(
     ["searchable navigation"]="clawt_gtk_build_navigation|navigation-search|navigation_search_changed"
+    # App zoom (VENTURE #277).  Web is the browser's own Ctrl +/-/0 and
+    # Ctrl+scroll; the marker is a name in the page script, not a handler.
+    ["zoom"]="clawt_gtk_bind_zoom|clawt_zoom_native|clawt_lrg_bind_zoom"
     ["named sessions"]="clawt_gtk_fill_session_menu|session_switcher|fill_session_bar"
     ["session events"]="clawt_gtk_on_session_event|on_session_fragment|on_session_event"
     ["session last activity"]="session_activity_label|session_activity_label|session_activity_label"
