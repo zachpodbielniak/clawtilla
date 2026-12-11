@@ -130,6 +130,7 @@ see security.md).
 |---|---|---|---|---|
 | `orchestration` | section |  |  | How agents talk to each other, and what stops them doing it forever. |
 | `orchestration.max_hops` | integer | `8` |  | How far a message may travel agent-to-agent before it is refused. |
+| `orchestration.restart_drain_seconds` | integer | `120` |  | Seconds a stopping daemon waits for running turns to finish before it quits anyway. |
 | `orchestration.rate_limit_per_minute` | integer | `30` |  | Messages one agent may send per minute. |
 | `orchestration.daily_fleet_budget_micros` | integer | `0` |  | Daily fleet admission cap in integer millionths of USD; 0 disables. Uses recorded usage since local midnight, including reset archives. Already running work can overshoot; new deliveries wait until reset. |
 | `orchestration.daily_agent_budget_micros` | integer | `0` | `daily_agent_budget_micros` | Daily admission cap per agent in integer millionths of USD; 0 disables. Override with daily_agent_budget_micros on an agent. Uses local midnight and persisted usage; in-flight work can overshoot. |

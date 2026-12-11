@@ -81,7 +81,7 @@ anyway.
 | ~control.reload~ | | ~refused~ -- see below |
 | ~control.pause~ | ~agent~ (optional) | ~hold~ |
 | ~control.resume~ | ~agent~ (optional) | ~hold~ |
-| ~control.shutdown~ | | answered before the daemon quits |
+| ~control.shutdown~ | ~now~ (bool, since 0.86.0) | answered before the daemon stops.  Since 0.86.0 it drains first, as SIGTERM does: the fleet is held and the daemon stops once no turn is running, or after ~orchestration.restart_drain_seconds~.  ~now: true~, or a second request while draining, stops at once ([[file:maintenance.org::#restart-drain][maintenance.org]]) |
 
 ~control.status~ answers with two counts of agents and they mean
 different things: ~agents~ is how many the configuration declares,
@@ -2878,7 +2878,7 @@ Every kind published, by subject:
 
 | Subject | Kinds |
 |---------+-------|
-| the daemon | ~daemon.started~, ~daemon.stopped~, ~daemon.reloaded~, ~config.changed~, ~hold.changed~ |
+| the daemon | ~daemon.started~, ~daemon.stopped~, ~daemon.reloaded~, ~config.changed~, ~hold.changed~, ~daemon.draining~ (a stop began waiting for turns, since 0.86.0), ~daemon.drain_timeout~ (it stopped at the cap; a notice, with ~message~ and ~agents~) |
 | an agent | ~agent.created~, ~agent.removed~, ~agent.changed~, ~agent.started~, ~agent.stopped~, ~agent.interrupted~, ~agent.state~, ~agent.connected~, ~agent.disconnected~, ~agent.typing~, ~agent.identity~, ~agent.contested~ (~evictions~), ~agent.failover~ (~state~, ~provider~, ~model~, ~primary_provider~, ~primary_model~, ~reason~, ~reset_at~, ~retry_at~, ~context_lost~, ~message~) |
 | a room | ~message~, ~message.refused~, ~exchange.stalled~, ~room.created~, ~room.changed~, ~room.read~ (~room~, ~upto~, ~unread~), ~message.reaction~ (~room~, ~message~, ~from~, ~emoji~, ~added~; since 0.83.0) |
 | an agent's mailbox | ~mailbox.queued~, ~mailbox.delivered~, ~mailbox.fresh_session~ (~agents.session.fresh_on_task~: its session is being dropped for a new task, and its mailbox is held until the next one starts; since 0.82.0) |

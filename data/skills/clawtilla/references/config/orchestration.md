@@ -26,6 +26,28 @@ Every message carries the depth it was sent at. A chief-of-staff
 delegating to a worker that asks a specialist is three hops; anything
 much beyond that is usually a loop rather than a plan.
 
+### `orchestration.restart_drain_seconds`
+
+- Type: integer
+- Default: `120`
+- Since: 0.86.0
+
+Seconds a stopping daemon waits for running turns to finish before it
+quits anyway. 0 quits at once, cutting them, as before 0.86.0.
+
+On SIGTERM (`systemctl --user restart clawtilla`, `stop`, an upgrade)
+and on control.shutdown, the daemon holds the whole fleet in memory --
+nothing new is delivered, queued work stays queued -- and quits as soon
+as no agent is in a turn, or when this many seconds have passed. At the
+cap it posts a notice naming the agents it cut, and those turns are
+resumed or rerun after the restart. A second SIGTERM, SIGINT or
+control.shutdown with now: true quits at once.
+
+systemd kills a service that takes longer than TimeoutStopSec= to stop,
+so the unit `clawtilla --generate-systemd-service` prints sets it to
+this value plus 60 seconds for the agents' own shutdown. Generate the
+unit again after changing it.
+
 ### `orchestration.rate_limit_per_minute`
 
 - Type: integer

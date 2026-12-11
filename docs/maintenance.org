@@ -349,6 +349,59 @@ journalctl --user -u clawtilla --since "1 hour ago"
 journalctl --user -u clawtilla --disk-usage
 #+end_src
 
+** A restart drains by itself
+:PROPERTIES:
+:CUSTOM_ID: restart-drain
+:END:
+
+Since 0.86.0 (VENTURE #230) stopping the daemon no longer cuts the turns
+in flight.  SIGTERM -- what ~systemctl --user restart clawtilla~, ~stop~
+and an upgrade send -- and ~control.shutdown~ start a *drain*:
+
+1. The whole fleet is held, as ~clawtilla pause~ holds it: nothing new is
+   handed to any agent, and queued work stays queued for the next start.
+   The hold is in memory only.  ~hold.yaml~ is the operator's, and
+   writing a drain into it would bring the next daemon up held.
+2. systemd is told ~STOPPING=1~ at once, so the unit shows as
+   deactivating.  The main loop keeps running, and with it the watchdog
+   pings (~daemon.watchdog_seconds~, VENTURE #211): a draining daemon is
+   alive, not hung.
+3. The daemon stops as soon as no agent is in a turn -- looked at again
+   whenever an agent's activity or state changes, never polled.
+4. If turns are still running after ~orchestration.restart_drain_seconds~
+   (default 120), it stops anyway, after a notice -- ~daemon.drain_timeout~,
+   in every client's notification list -- naming the agents it cut.
+
+| You want                          | Do                                                        |
+|-----------------------------------+-----------------------------------------------------------|
+| a restart that waits for turns    | ~systemctl --user restart clawtilla~ (or stop)            |
+| to stop now, cutting the turns    | send SIGTERM a second time, or SIGINT (Ctrl-C in a terminal) |
+| the same over IPC                 | ~control.shutdown~ drains; ~{"now": true}~ stops at once  |
+| the old behaviour everywhere      | ~orchestration.restart_drain_seconds: 0~                  |
+
+*TimeoutStopSec must cover the drain.*  systemd kills a service still
+stopping after ~TimeoutStopSec=~, which would cut exactly the turns the
+drain is waiting for.  The unit sets it to the drain plus 60 seconds for
+the agents' own shutdown: 180 in the shipped ~clawtilla.service~, and
+~restart_drain_seconds + 60~ in what ~clawtilla
+--generate-systemd-service~ prints.  After changing the key, generate the
+unit again and ~systemctl --user daemon-reload~.
+
+*What a cut turn becomes.*  A turn the drain's cap, a crash or a SIGKILL
+cut is settled at the next start ([[file:mailboxes.org][mailboxes.org]], "A turn a restart cut
+short"): resumed in its own CLI session when the agent said which, else
+handed back once, else ended with an interrupted notice.  A task left
+with nothing carrying it on is then retried once by the daemon
+(~retried_after_restart: true~), and failed only if a second restart cuts
+it again ([[file:orchestration.org][orchestration.org]], "A restart retries a task once").  An
+unplanned stop -- a crash, or SIGKILL after the stop timeout -- gets the
+same treatment at the next start; only the drain itself needs a stop
+that was asked for.
+
+What is unchanged: ~clawtilla pause~ before a restart is still the way to
+keep the fleet held across it, and to watch ~draining~ reach zero
+yourself.
+
 ** Holding the fleet before a restart
 :PROPERTIES:
 :CUSTOM_ID: quiesce

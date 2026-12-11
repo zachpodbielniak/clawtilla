@@ -310,6 +310,7 @@ decides what becomes of every record still open.
 | ~replays~  | how many times those items had already been handed back                    |
 | ~outward~  | what the turn did outside the fleet, comma separated, or empty             |
 | ~opened_at~ | when it was handed over                                                   |
+| ~cli_session~ | the CLI session the turn ran in, when the agent said (since 0.86.0, VENTURE #230) |
 
 It is opened by ~clawt_agent_deliver_item()~ and ~_deliver_merged()~ --
 the router's two delivery paths -- and closed on the room's falling
@@ -390,6 +391,7 @@ delivered, ~clawt_daemon_turns_recover()~ settles every open record:
 
 | The record                                   | What happens                                                        |
 |----------------------------------------------+---------------------------------------------------------------------|
+| nothing outward, never rerun, items still there, and its CLI session known | *resumed*: its items stay where they are, and one short note is queued in the same room, for the same task -- "the daemon restarted ... your session has been resumed where it stopped. Carry on" -- counted as a replay |
 | nothing outward, never rerun, items still there | its items go back to ~pending~ with ~replays~ raised; the agent is handed them again, opening with a ~[clawtilla]~ line saying it is a rerun and to check what it already did |
 | marked outward                                | an *interrupted* notice in its room, listing what it had done       |
 | itself a rerun (~replays~ ≥ 1)                | an interrupted notice -- never handed over a third time            |
@@ -402,6 +404,44 @@ notice is the daemon's voice (sender ~clawtilla~, ~invites_reply~ false,
 ~interrupted~ set on the message), quotes the first line of what was
 being answered escaped and fenced, and asks the reader to check and ask
 again.  Every client draws it apart -- see [[file:clients.org][clients.org]].
+
+*** Resuming instead of handing back (since 0.86.0, VENTURE #230)
+
+A rerun hands the agent its message again as a new turn, in a session
+that may already hold that message and half of what the turn did with
+it.  When the agent has said which CLI session the turn runs in, the
+restart resumes that session instead: libreclaw keeps a room's session
+across its own restart, so a note in the same room carries the turn on
+where it stopped, and the note -- not the message -- is what the agent
+reads next.
+
+- *How the daemon learns the session.*  A typing frame may carry
+  ~cli_session~ (=ClawtLink::turn-session=, at most 256 bytes, only on a
+  rising or refreshed indicator).  =clawt_agent_note_cli_session()=
+  writes it onto every open record of the room with
+  =clawt_mailbox_turn_set_cli_session_async()=: one ~UPDATE~ on a
+  connection of its own, on a worker thread, never on the daemon's main
+  context.  A refresh naming the same id is not written again; a new
+  delivery in the room clears what was seen, so its record gets the id
+  too.  A libreclaw that sends nothing (every one before the version that
+  reports it) leaves the column empty, and the turn is handed back as
+  before.
+- *Who decides.*  =clawt_mailbox_turn_recover_full()= with ~resume~: every
+  rule a hand-back obeys is checked first -- an outward mark, a rerun, a
+  missing item or an ended task still end the turn as interrupted, since
+  a resumed turn can repeat what it was in the middle of just as a rerun
+  can.  The record is deleted in the same transaction.
+- *The note.*  Posted by the daemon (=post_resume_note()= in
+  ~daemon-replay.c~) as a copy of the first item in everything but its
+  text: same sender, room, task and model, so the turn's answer -- and a
+  task's result -- goes where the first one would have.  Its subject is
+  ~clawtilla:turn-resumed~ (=CLAWT_MAILBOX_RESUME_SUBJECT=), which keeps
+  the rerun warning off it, and its ~replays~ is one more than the cut
+  turn's, so a resumed turn cut again ends as interrupted rather than
+  being resumed a second time.
+- *If the note cannot be queued* the record is already gone; the task
+  then has nothing carrying it, and the reconciliation that runs next
+  retries it once ([[file:orchestration.org][orchestration.org]], "A restart retries a task once").
 
 *A stop somebody asked for is not a crash.*  ~agent.stop~ ends every open
 turn of the agent as interrupted ("its operator stopped it") before it

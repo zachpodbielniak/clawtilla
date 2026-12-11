@@ -1248,6 +1248,17 @@ The desk listens to ~ClawtTaskManager::task-changed~ itself, from the moment it 
 
 *The turns it cut are settled after that* (~docs/mailboxes.org~, "A turn a restart cut short"). A turn nothing outward is known of is handed back once -- unless its task is one the crash has just failed, which ends as an interrupted notice instead: a rerun would do work for a task its delegator has already been told failed.
 
+*A restart retries a task once* (since 0.86.0, VENTURE #230). At start, after the cut turns are settled, the reconciliation (~clawt_daemon_tasks_reconcile()~) looks at every task still with its assignee. One that nothing carries on -- no turn, queued message, wait, handoff or unfinished child -- used to be failed ("the daemon restarted while this ran"), and its delegator had to retry it; on one November day 19 of 29 never were. Now it is re-queued once, by the daemon:
+
+- back to ~pending~ with its original prompt and contract, from its delegator as a retry would be, with a line saying the last attempt was cut short because the daemon restarted and to check what it already did (~clawt_incident_desk_requeue_cut()~);
+- counted as a retry by ~clawtilla~, journalled "re-queued by clawtilla: the daemon restarted while it ran", and marked ~retried_after_restart: true~ -- in the store, in ~task.show~ and ~task.list~, and in ~clawtilla_task_status~ / ~clawtilla_task_result~;
+- never read as failed, so its delegator is not told it failed;
+- one task per main-loop tick, so a restart that cut forty tasks does not hold the loop while it writes them.
+
+It is failed as before, saying why, when it was already retried after a restart (a second restart that cuts it), when its cut turn had already acted outside the fleet (a rerun could do that twice -- the same rule a turn's own rerun follows), or when there is no incident desk to send it. A cancelled task is not active and is never looked at. An unplanned stop -- a crash, SIGKILL after the stop timeout -- gets this at the next start just as a planned one does.
+
+*For an agent stop (VENTURE #219).* ~clawt_incident_desk_requeue_cut(desk, task_id, cause)~ is the path for any task whose turn something outside it cut while it was still active: it re-queues without a failure in between, and the decision whether it may -- once only, never after an outward act -- stays with the caller. ~agent stop~ can call it for the tasks it now fails, with its own cause and its own once-only mark.
+
 *What is not an incident:* a task somebody cancelled, and the tasks of an agent somebody stopped. ~agent stop~ fails its tasks with "the agent handling this stopped", which is true and is that person's own decision; the desk is quiet for it (~clawt_incident_desk_quiet_begin()~). The delegators are still told, by the settle notice, because they are waiting on the work.
 
 *** One per run, not one per failure
