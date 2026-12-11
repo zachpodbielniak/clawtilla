@@ -603,6 +603,22 @@ and neither is rendered into libreclaw: the daemon acts on them.
   time between two fresh sessions; a task that arrives sooner is
   delivered into the current session.  A task a routine or a trigger
   made, or one such a run delegated, never starts a fresh session.
+- ~session.max_age_minutes~ (since 0.86.0) drops the agent's session
+  once it is that many minutes old, counted from the session's first
+  turn, whatever has happened since.  ~session.timeout_minutes~ cannot
+  do this: it counts from the last activity, so a lead that workers'
+  settles, fired waits and routine runs wake every few minutes never
+  reaches it, and ~fresh_on_task~ never fires for such wakes either.
+  The reset is the same one -- the same stop, clear, start and brief --
+  and happens at the next turn boundary: never during a turn, and
+  before the next delivery, which waits for the new session.
+  ~fresh_min_seconds~ applies to both reasons together, a new task and
+  an old session at the same boundary make one reset, and any fresh
+  session restarts the age.  ~0~ never drops a session for its age.
+  The start time is kept in the agent's state directory
+  (~sessions/started-at~), so a daemon restart, which resumes the same
+  session, does not make it young again.  Each reset by age is logged
+  and published as ~session.aged_out~.
 
 A fresh session clears *every* session the agent has.  With
 ~session.routing_mode: agent~ that is its one conversation.  In ~room~ or
@@ -611,12 +627,17 @@ last message from each room, and the rest of each room's history goes.
 
 The defaults follow the role.  An agent that coordinates -- the chief of
 staff, a team lead, or the agent ~orchestration.chief_of_staff~ names --
-gets ~digest_seconds: 600~.  It also gets ~fresh_on_task: true~ when its
-effective ~session.routing_mode~ is ~agent~, which is the role's own
-default; a coordinator set to ~room~ or ~sender-room~ keeps its rooms'
-sessions unless it sets ~fresh_on_task~ itself.  Every other agent gets
-~0~ and ~false~.  A value you set, on the agent or for the fleet,
-replaces the role default.
+gets ~digest_seconds: 600~.  It also gets ~fresh_on_task: true~ and
+~max_age_minutes: 1440~ (a day) when its effective
+~session.routing_mode~ is ~agent~, which is the role's own default; a
+coordinator set to ~room~ or ~sender-room~ keeps its rooms' sessions
+unless it sets those itself.  Every other agent gets ~0~, ~false~ and
+~0~.  A value you set, on the agent or for the fleet, replaces the
+role default.  A day because ~fresh_on_task~ already resets such an
+agent for every new task a person or an agent hands it; the age is the
+backstop for the wakes that bring no new task, and a day keeps it to
+one extra cache write a day while bounding a context that otherwise
+grew for days.
 
 Tune the two together.  A fresh session writes its prompt cache again,
 which costs 1.25x to 2x of a cached read of the same prompt.  It pays
@@ -627,7 +648,14 @@ window makes notices arrive sooner and costs more turns; a longer one
 costs fewer turns and delays what the agent learns.
 
 There is no reset on context size yet.  libreclaw does not report how
-large a session's context is, so the daemon has nothing to measure.
+large a session's context is, so the daemon has nothing to measure;
+~max_age_minutes~ bounds it by time instead.
+
+The disk work of a reset -- removing the session rows from the agent's
+libreclaw database, ~sessions/sessions.yaml~ and ~sessions/started-at~
+-- runs on one worker thread, never on the daemon's loop, and so does
+keeping and reading back each session's start time.  The agent's
+deliveries wait until it is over.
 
 *** The libreclaw passthrough
 

@@ -157,6 +157,10 @@ An agent with ~mailbox.digest_seconds~ above zero (since 0.82.0; a coordinator g
 
 An agent with ~session.fresh_on_task~ has the first item of a task it has not seen left in the queue while the daemon drops its session (~mailbox.fresh_session~ on the bus), then delivered first thing in the new one, after the session brief.  Nothing is handed over while that runs.  The item also waits while the agent is busy with a turn -- including the moment just after a delivery, before the turn raises its typing indicator -- since dropping the session then would stop the agent in the middle of that turn; the drain at the turn's end asks again.
 
+*** An old session dropped before the next delivery
+
+An agent with ~session.max_age_minutes~ above zero (since 0.86.0; a coordinator in ~routing_mode: agent~ gets 1440 by default) has its session dated from the first delivery that reaches it.  Once the session is that old, whatever the drain would hand over next waits instead: under a running turn until the turn ends -- so nothing more reaches the old session -- and between turns while the daemon drops the session exactly as for a new task (~session.aged_out~, with ~age_minutes~, and then ~mailbox.fresh_session~ on the bus).  The first delivery of the new session opens with the session brief.  Not inside ~session.fresh_min_seconds~ of the last fresh session; and when a new task reaches an old session, that is one fresh session, after which the task is not new again.  Any fresh session restarts the age.  The check is two numbers compared in memory; the start time is kept on disk (~sessions/started-at~ in the agent's state directory) and read back at start by a worker thread, so a restart keeps the age.
+
 ** Retry and dead letters
 
 Exponential backoff with jitter.  The delay is ~backoff_seconds~ shifted

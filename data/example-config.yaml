@@ -4483,6 +4483,40 @@ agents:
       # Not rendered into libreclaw: the daemon does this.
       fresh_min_seconds: 600
 
+      # The oldest this agent's session may get, in minutes, before it is
+      # dropped for a fresh one. 0 never drops a session for its age.
+      #
+      # Age counts from the session's first turn, whatever happened since --
+      # unlike `session.timeout_minutes`, which counts from the last activity
+      # and so never ends a session that something wakes every few minutes: a
+      # lead that workers settle, waits fire on and routines run in keeps one
+      # context that only grows. Past the limit the session is dropped at the
+      # next turn boundary, never during a turn: the next delivery waits while
+      # the daemon stops the agent, clears its saved conversations and starts
+      # it again, and then opens with the same brief a fresh session for a new
+      # task gets (`session.fresh_on_task`) -- every open task with its latest
+      # progress note, and the last thing said in each room. It is the same
+      # reset: every session is cleared, not just one room's.
+      #
+      # Not more often than `session.fresh_min_seconds`, which both reasons
+      # share; when a new task and the age want a fresh session at the same
+      # boundary there is one. Any fresh session restarts the age. The start
+      # time is kept in the agent's state directory (`sessions/started-at`),
+      # so a daemon restart, which resumes the same session, does not make it
+      # young again. Each one is logged and published as `session.aged_out`.
+      #
+      # When unset, 1440 (a day) for an agent that coordinates -- the chief of
+      # staff, or a team's `lead` -- and runs in `routing_mode: agent`, the
+      # same agents `session.fresh_on_task` is on for by default: their
+      # routine and trigger wakes, and wakes with no new task, never reach
+      # that. 0 for every other agent; an explicit value wins.
+      #
+      # A whole number, 0 or more. `clawtilla config validate` rejects a
+      # negative number.
+      #
+      # Not rendered into libreclaw: the daemon does this.
+      max_age_minutes: 0
+
       # How many parked conversations libreclaw keeps for this agent.
       #
       # A conversation is parked when max_sessions makes libreclaw give up its

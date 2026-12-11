@@ -666,6 +666,7 @@ see security.md).
 | `agents.session.max_queue_wait_seconds` | integer | `300` |  | How many seconds a channel message may wait for a session slot. |
 | `agents.session.fresh_on_task` | boolean | `false` |  | Whether a new task starts this agent on a fresh session. |
 | `agents.session.fresh_min_seconds` | integer | `600` |  | The least time between two fresh sessions (`session.fresh_on_task`). |
+| `agents.session.max_age_minutes` | integer | `0` |  | The oldest this agent's session may get, in minutes, before it is dropped for a fresh one. |
 | `agents.session.max_parked` | integer | `0` |  | How many parked conversations libreclaw keeps for this agent. |
 | `agents.sessions` | section |  |  | Named conversations with this agent, each its own room and its own libreclaw session. |
 | `agents.sessions.max_open` | integer | `8` |  | How many of this agent's sessions may be open at once. |
