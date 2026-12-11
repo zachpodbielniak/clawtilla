@@ -248,6 +248,7 @@ A tier is a preset.  Every field below can be changed for one peer (~clawtilla f
 | =delegate= | allow | allow | ask | deny |
 | =see_roster=, =see_presence= | yes | yes | yes | yes (the inbox agent only) |
 | =see_typing=, =see_tasks= | yes | yes | yes | no |
+| =see_details= | yes | no | no | no |
 | =transcripts= | reachable | own_tasks | none | none |
 | ~cap.read~ | allow | allow | allow | ask |
 | ~cap.message~ | allow | allow | ask | deny |
@@ -537,6 +538,26 @@ Since 0.67.0 each side keeps a *roster* of the other: its agents and teams, as t
 
 Every pushed roster is verified like a request (known fleet, key, clock, addressed to us, binding, signature, replay) and then sanitised: ids as an agent id is spelled, strings bounded, at most 500 agents, unknown members dropped.  A grant changed on either side reaches the other's sidebar without a restart.  Health is /degraded/ while requests work and the stream does not.
 
+**** What a roster carries
+:PROPERTIES:
+:CUSTOM_ID: roster-fields
+:END:
+
+Every tier that sees the roster (=see_roster=) gets, for each agent it reaches, =id=, =name=, =team= (when it has one), =color= (when set) and =inbox=; =state= with =see_presence=, =busy= with =see_typing=.  Each team those agents are in is ={id, name}=.
+
+With =see_details= (VENTURE #233) -- on for the /owned/ tier and off for every other, so a link between one person's own fleets shows the other the way it shows itself -- each agent also carries:
+
+| Field | What | Bound |
+|-------+------+-------|
+| =role= | =lead= or =member=, its =agents.team_role= | one of the two words |
+| =description= | its =agents.description=, when set | 280 characters |
+| =model= | its =agents.model.model=, when set | 64 characters |
+| =computer= | its =agents.computer.type= (=none=, =host=, =container=, =vm=, ...) | a type this fleet knows |
+
+and each team carries =lead=: the id of its lead (=team_role: lead=), only when that agent is in the roster and is not a rehearsal's copy.  The sender cuts a longer description or model to the bound; the receiver *drops* one that arrives longer, a =role= that is neither word, a =computer= it does not know, and a =lead= that is not a valid id or names no agent of that team in the roster -- it is never drawn as something the sender did not say.  Turn it on for another tier, or off for an owned link, like any field (~clawtilla federation set ALIAS see_details=true~); the change reaches the other side at the next push.  Rooms are not in the roster.
+
+A roster is built off the main loop (VENTURE #233).  The daemon copies its agents into a snapshot on the main loop -- once per change, shared by every link -- and a worker thread filters it by each link's grant and writes the JSON.  A push sends it when it lands; a hello sends the last one built for that link's grant, or none the first time, and the push follows.  With 500 agents the main loop keeps running while it is built.
+
 *** Rotation
 :PROPERTIES:
 :CUSTOM_ID: rotation
@@ -629,7 +650,9 @@ The GTK, web and libregnum clients each have a Federation page in the Fleet sect
 
 Since 0.67.0 every client's sidebar ends with *Linked fleets*: one section per fleet after your own, each with a fold caret, its health dot, its name, its tier badge (coloured by tier) and how many of its agents you can see.  Under it, those agents, each with a presence dot and word -- /working/, /idle/, /stopped/ or /unknown/ -- and its team.  Hover a heading for the fleet's whole line (tier, owner, tags, health, latency).  Click an agent to write to it ([[#messages][Messages]]).
 
-What is listed is exactly what the other fleet's grant lets you see (=see_roster=, =reach=, =agents=, =see_presence=, =see_typing=), filtered on their side before it is sent.  A fleet that is offline keeps its people listed as /unknown/, never frozen at what they were last doing; one that withholds presence shows them /unknown/ too.
+What is listed is exactly what the other fleet's grant lets you see (=see_roster=, =reach=, =agents=, =see_presence=, =see_typing=, =see_details=), filtered on their side before it is sent.
+
+Over a link whose grant to you has =see_details= -- the other side gave you the owned tier -- each team's lead carries a *LEAD* badge and an agent's team and role, model, computer and description are shown on hover (GTK and web; lrg, which has no hover, puts the model and computer on the row's second line).  ~clawt_fed_agent_is_lead()~ and ~clawt_fed_agent_details()~ decide both, so the clients agree.  Under each fleet's people come the open tasks this fleet handed it, newest first, at most 20: title, state and who has it (~clawt_fed_fleet_tasks()~, ~clawt_fed_task_line()~); the web client links each to its task page.  Finished work leaves the list; it stays in the task list.  A fleet that is offline keeps its people listed as /unknown/, never frozen at what they were last doing; one that withholds presence shows them /unknown/ too.
 
 Above the sections, *filter chips*, offered from what is there (~clawt_fed_filter_chips()~, so the three clients draw the same chips in the same order): /Online/ and each tier present always, each owner and tag behind *More...* -- a chip that is switched on is never folded away -- and *Show hidden* when a fleet is hidden.  Chips of one kind are alternatives and kinds combine: /Trusted/, /Owned/ and /#gpu/ shows a trusted-or-owned fleet tagged gpu (~clawt_fed_filter_matches()~).  The chips and the folds are the person's, not the fleet's: GTK and lrg keep them for the window, the web client in a cookie (=clawt_fed_filter=) per browser.  *Hide* and *Mute* (Federation page or ~clawtilla federation hide~) are the fleet's and every client agrees: a hidden fleet is left out unless Show hidden is on, a muted one is drawn dimmed.
 
@@ -681,7 +704,7 @@ A linked fleet's running agents visit your office (kind /external/, id =ALIAS:AG
 
 Events: ~federation.peer~ (=alias=, =change=: added, changed, health, revoked, removed), ~federation.roster~ (=alias=, since 0.67.0: that fleet's roster changed), ~federation.presence~ (=ref=, =state=) and ~federation.typing~ (=ref=, =typing=) for one agent's change (0.73.0), ~federation.delivery~ (subject the conversation's room; =id=, =state=, =alias=, =detail=; since 0.68.0) and ~federation.audit~ (=direction=, =kind=, =outcome=).  ~federation.task~ (subject the task; =alias=, =side=: =delegated= for a proxy here or =doing= for work taken from them, =state=, =title=; since 0.73.7) once per change of state of a task that crossed fleets -- ~task.changed~ still carries every field of it, since a proxy is an ordinary task; this says which way the work crossed, and ~clawtilla federation log -f~ prints it.
 
-~agent.list~ carries, since 0.67.0, =fleets=: one object per linked fleet that is not revoked, in the registry's order, with =alias=, =label=, =fleet_id=, =tier=, =tier_label=, =tier_tone=, =owner=, =tags=, =health=, =health_label=, =health_tone=, =hidden=, =muted=, =latency_ms= (when known), =teams= (=[{id, name}]=) and =agents= (=[{id, ref, fleet, name, team?, color?, inbox, state?, busy?}]=, =ref= being =AGENT@ALIAS=; =state= is =unknown= for a fleet that is not live).  The tones are the library's words (=success=, =accent=, =warning=, =error=, =neutral=); ~clawt_fed_badge_tone()~ turns them into the web and lrg badge names.
+~agent.list~ carries, since 0.67.0, =fleets=: one object per linked fleet that is not revoked, in the registry's order, with =alias=, =label=, =fleet_id=, =tier=, =tier_label=, =tier_tone=, =owner=, =tags=, =health=, =health_label=, =health_tone=, =hidden=, =muted=, =latency_ms= (when known), =teams= (=[{id, name, lead?}]=), =agents= (=[{id, ref, fleet, name, team?, color?, inbox, state?, busy?, role?, description?, model?, computer?}]=, =ref= being =AGENT@ALIAS=; =state= is =unknown= for a fleet that is not live; =lead=, =role=, =description=, =model= and =computer= only over a link with =see_details=, see [[#roster-fields][What a roster carries]]) and =tasks= (since VENTURE #233: the open tasks this fleet handed that fleet, =[{id, title, state, assignee, origin, created_at}]=, newest first, at most 20, read from the task manager's memory -- never the task store).  The tones are the library's words (=success=, =accent=, =warning=, =error=, =neutral=); ~clawt_fed_badge_tone()~ turns them into the web and lrg badge names.
 
 Between fleets: =GET /fed/v1/hello= (public, signed: who this fleet is), =POST /fed/v1/invite/accept=, =POST /fed/v1/envelope=, =GET /fed/v1/events= (WebSocket, 0.67.0); on the IPC port the frames ~fed.hello~, ~fed.invite~, ~fed.envelope~ and, from the far side, ~fed.push~.  Envelope kinds: =hello=, =ping=, =revoke=, =rotate= (0.66.0), =roster= (0.67.0), =message= (={id, from, to, body, depth, invites}=, answered ={state, detail?}=) and =delivery= (={id, state, detail?}=, what became of a message that was pushed or held) (0.68.0), =task= (={id, from, to, prompt, reason?, depth}=, answered ={task, state: accepted|held|refused|declined, detail?}=), ~task.state~ (={task, state, result?, result_inferred?, detail?}=; =state: amended= replaces a completed proxy's inferred result, 0.83.2) and ~task.cancel~ (={task, reason?}=) (0.69.0), =whois= (answered to anybody; 0.71.0), =transcript= (={task?, agent?, limit}=) and ~room.share~, ~room.unshare~, ~room.post~ (={room, id, from, body}=) (0.70.0), ~room.react~ (={room, id, from, emoji, added}=, 0.83.0); anything else is answered "not understood yet", naming the version.
 
