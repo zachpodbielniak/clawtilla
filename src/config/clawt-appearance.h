@@ -1083,6 +1083,50 @@ ClawtAppearance *clawt_appearance_load_finish(GAsyncResult  *result,
                                               GError       **error);
 
 /**
+ * clawt_appearance_user_css_path:
+ *
+ * Where the person's own stylesheet lives:
+ * `$XDG_CONFIG_HOME/clawtilla/style.css`. Builds the name only; nothing
+ * is opened.
+ *
+ * Returns: (transfer full) (type filename): the path
+ */
+gchar *clawt_appearance_user_css_path(void);
+
+/**
+ * clawt_appearance_load_user_css_async:
+ * @path: (nullable) (type filename): the stylesheet, or %NULL for
+ *   clawt_appearance_user_css_path()
+ * @cancellable: (nullable): a #GCancellable, unused by the read itself
+ * @callback: (scope async) (closure user_data): called on the
+ *   thread-default main context
+ * @user_data: data for @callback
+ *
+ * Reads the person's stylesheet on a worker thread, so a home directory
+ * on a slow or network filesystem stalls the worker and not the window
+ * (VENTURE #414). The calling thread neither stats nor opens the file.
+ */
+void clawt_appearance_load_user_css_async(const gchar         *path,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+
+/**
+ * clawt_appearance_load_user_css_finish:
+ * @result: a #GAsyncResult from clawt_appearance_load_user_css_async()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * A missing file is %NULL with no error: not having a stylesheet is the
+ * normal case, not a misconfiguration. Anything that is not a regular
+ * file -- a directory where the file should be -- is treated the same.
+ *
+ * Returns: (transfer full) (nullable): the stylesheet's text, or %NULL
+ *   when there is none or it could not be read (@error says which)
+ */
+gchar *clawt_appearance_load_user_css_finish(GAsyncResult  *result,
+                                             GError       **error);
+
+/**
  * clawt_appearance_set_from:
  * @dest: the settings a window already holds
  * @src: the settings to copy in

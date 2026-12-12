@@ -1386,6 +1386,18 @@ between releases, which is why the only correct answer is both.
 - ~$XDG_CONFIG_HOME/clawtilla/style.css~ at ~PRIORITY_USER~, when it
   exists
 
+The person's own sheet is read on a worker
+(~clawt_appearance_load_user_css_async()~), never on the UI thread: it
+used to be tested and loaded by path inside
+~clawt_gtk_apply_appearance()~, on every appearance change while it was
+absent, so a home directory on a slow or network filesystem froze the
+window each time a font was picked (VENTURE #414).  The window only
+parses the text it is handed.  The read happens once, at the first
+apply, and again whenever a file monitor on the path reports it
+created, changed, moved or deleted -- so an edit to it now shows
+without restarting the client, and deleting it takes its rules away.
+An unreadable file keeps the last sheet read from it and logs why.
+
 They were one concatenated string before, which re-parsed a constant on
 every settings change and left nowhere for a person to put a rule of
 their own: anything they wrote would have had to out-specify code they
