@@ -2016,6 +2016,9 @@ void clawt_daemon_grok_append_externals(ClawtDaemon *self,
  * @ttl_minutes: how long to wait; 0 is grok.job_ttl_minutes
  * @done: (scope async): called once with the outcome
  * @done_data: for @done
+ * @done_destroy: (nullable): called with @done_data *instead of* @done
+ *   when the send can no longer be answered -- the daemon stopped first.
+ *   It must not use the daemon.  Never called after @done.
  */
 void clawt_daemon_grok_send(ClawtDaemon          *self,
                             const gchar          *agent_id,
@@ -2027,7 +2030,8 @@ void clawt_daemon_grok_send(ClawtDaemon          *self,
                             const gchar          *context,
                             gint64                ttl_minutes,
                             ClawtDaemonGrokSent   done,
-                            gpointer              done_data);
+                            gpointer              done_data,
+                            GDestroyNotify        done_destroy);
 
 /*
  * clawt_daemon_grok_sweep:

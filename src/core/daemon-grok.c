@@ -198,12 +198,36 @@ typedef struct {
     gint64               ttl_minutes;
     ClawtDaemonGrokSent  done;
     gpointer             done_data;
+    GDestroyNotify       done_destroy;  /* instead of done, never with it */
 } HeldSend;
+
+/*
+ * A send that will never be answered: the daemon stopped between the
+ * call and its answer.  @done is not called -- it may use the daemon,
+ * which stop may already have finalized -- but @done_data is not leaked
+ * either, and whoever is waiting on it is let go: @done_destroy is the
+ * caller's own release, written not to need the daemon.  It used to be
+ * nothing, so every send in flight at a stop leaked its MentionSent,
+ * HookSend or SendPending and its caller was never answered (VENTURE
+ * #416).
+ */
+static void
+sent_abandon(GDestroyNotify *destroy, gpointer done_data)
+{
+    GDestroyNotify release = *destroy;
+
+    *destroy = NULL;
+    if (release != NULL)
+        release(done_data);
+}
 
 static void
 held_send_free(gpointer data)
 {
     HeldSend *held = data;
+
+    /* still held at stop: nobody will run it */
+    sent_abandon(&held->done_destroy, held->done_data);
 
     g_free(held->agent_id);
     g_free(held->room_id);
@@ -833,7 +857,9 @@ on_dns_name(GObject *source, GAsyncResult *result, gpointer user_data)
                                    one->task_id, one->depth, one->bot_asked,
                                    one->instructions, one->context,
                                    one->ttl_minutes, one->done,
-                                   one->done_data);
+                                   one->done_data, one->done_destroy);
+            /* handed on with the send: not this entry's to release now */
+            one->done_destroy = NULL;
         }
 
         self->draining = FALSE;
@@ -2490,6 +2516,17 @@ on_mention_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
     g_free(sent);
 }
 
+/* Stopped first: nothing to say, and no daemon to say it with. */
+static void
+mention_sent_release(gpointer user_data)
+{
+    MentionSent *sent = user_data;
+
+    g_free(sent->room_id);
+    g_free(sent->bot);
+    g_free(sent);
+}
+
 /*
  * A job from a message, rather than from a tool.
  *
@@ -2560,7 +2597,8 @@ start_spoken_job(ClawtDaemon *daemon, const gchar *agent_id,
      */
     clawt_daemon_grok_send(daemon, agent_id, mention ? NULL : room_id,
                            task_id, depth, bot, body, NULL, 0,
-                           mention ? on_mention_sent : NULL, sent);
+                           mention ? on_mention_sent : NULL, sent,
+                           mention ? mention_sent_release : NULL);
 }
 
 static gboolean
@@ -3504,6 +3542,7 @@ typedef struct {
     gchar                 *job_id;
     ClawtDaemonGrokSent    done;
     gpointer               done_data;
+    GDestroyNotify         done_destroy;
 } Send;
 
 static void
@@ -3528,6 +3567,7 @@ typedef struct {
     gchar             *reach;      /* nullable: why there was no body */
     ClawtDaemonGrokSent done;
     gpointer           done_data;
+    GDestroyNotify     done_destroy;
 } PostedWork;
 
 typedef struct {
@@ -3683,15 +3723,11 @@ on_posted_applied(GObject *source, GAsyncResult *result, gpointer user_data)
 
     posted = g_task_propagate_pointer(task, &error);
 
-    /*
-     * done would run on_mention_sent, which uses the daemon.  done_data
-     * (a MentionSent, SendPending or HookSend) has no destroy notify, so
-     * this one in-flight send leaks it.  Calling done would use a daemon
-     * stop may already have finalized.
-     */
+    /* done may use the daemon; the caller's release does not */
     if (grok_has_stopped(self)) {
         if (posted != NULL)
             posted_result_free(posted);
+        sent_abandon(&work->done_destroy, work->done_data);
 
         return;
     }
@@ -3775,6 +3811,7 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
     work->job_id = g_strdup(send->job_id);
     work->done = send->done;
     work->done_data = send->done_data;
+    work->done_destroy = send->done_destroy;
 
     if (body == NULL) {
         work->reach = g_strdup(error != NULL ? error->message : "no response");
@@ -3786,11 +3823,9 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
 
     send_free(send);
 
-    /*
-     * Same leak as on_posted_applied.  done_data outlives this callback
-     * only because calling done would touch the daemon.
-     */
+    /* as on_posted_applied: released, never answered through done */
     if (grok_has_stopped(self)) {
+        sent_abandon(&work->done_destroy, work->done_data);
         posted_work_free(work);
         return;
     }
@@ -3835,6 +3870,7 @@ typedef struct {
     gint64               ttl_minutes;
     ClawtDaemonGrokSent  done;
     gpointer             done_data;
+    GDestroyNotify       done_destroy;
 } PreparedSend;
 
 typedef struct {
@@ -4115,10 +4151,11 @@ on_prepared_resolved(GObject *source, GAsyncResult *result,
 
     key = g_task_propagate_pointer(task, &error);
 
-    /* done_data leaks, as on every stopped path: done would use the daemon. */
+    /* done would use the daemon; the caller's release does not */
     if (grok_has_stopped(prep->grok)) {
         secret_clear(key);
         g_free(key);
+        sent_abandon(&prep->done_destroy, prep->done_data);
         return;
     }
 
@@ -4153,12 +4190,13 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
     ready = g_task_propagate_pointer(task, &error);
 
     /*
-     * done_data leaks.  Calling done would use the daemon, which stop
-     * may already have finalized.
+     * Calling done would use the daemon, which stop may already have
+     * finalized; the caller's release is called instead.
      */
     if (grok_has_stopped(self)) {
         if (ready != NULL)
             prepared_result_free(ready);
+        sent_abandon(&prep->done_destroy, prep->done_data);
 
         return;
     }
@@ -4191,6 +4229,7 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
     send->job_id = g_strdup(clawt_grok_job_get_id(ready->job));
     send->done = prep->done;
     send->done_data = prep->done_data;
+    send->done_destroy = prep->done_destroy;
     send->message = clawt_http_message_new("POST", ready->url,
                                            CLAWT_HTTP_CARRIES_CREDENTIALS);
 
@@ -4201,6 +4240,7 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
      */
     if (send->message == NULL || self->session == NULL) {
         send->done = NULL;
+        send->done_destroy = NULL;
         send_free(send);
 
         if (prep->done != NULL)
@@ -4258,7 +4298,8 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
                        const gchar          *context,
                        gint64                ttl_minutes,
                        ClawtDaemonGrokSent   done,
-                       gpointer              done_data)
+                       gpointer              done_data,
+                       GDestroyNotify        done_destroy)
 {
     Grok *self;
     g_autoptr(GPtrArray) bots = NULL;
@@ -4325,6 +4366,7 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
         held->ttl_minutes = ttl_minutes;
         held->done = done;
         held->done_data = done_data;
+        held->done_destroy = done_destroy;
 
         if (self->held == NULL)
             self->held = g_ptr_array_new_with_free_func(held_send_free);
@@ -4389,6 +4431,7 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
     prep->ttl_minutes = ttl_minutes;
     prep->done = done;
     prep->done_data = done_data;
+    prep->done_destroy = done_destroy;
 
     /*
      * The key first, on a pool thread; its completion queues the row for
@@ -4861,6 +4904,21 @@ on_hook_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
     g_free(hook);
 }
 
+/*
+ * Stopped first.  The reply finishes the tool call's own task, which
+ * holds the tools and the link, not the daemon -- so the agent is told
+ * rather than left waiting on an answer nobody will send.
+ */
+static void
+hook_send_release(gpointer user_data)
+{
+    HookSend *hook = user_data;
+
+    hook->reply("Not sent: clawtilla stopped before the job reached the "
+                "bot.", TRUE, hook->reply_data);
+    g_free(hook);
+}
+
 static void
 hook_dispatch(const gchar       *agent_id,
               const gchar       *turn_room,
@@ -4895,7 +4953,7 @@ hook_dispatch(const gchar       *agent_id,
                            member_string(arguments, "bot"),
                            member_string(arguments, "instructions"),
                            member_string(arguments, "context"), ttl,
-                           on_hook_sent, hook);
+                           on_hook_sent, hook, hook_send_release);
 }
 
 /* clawtilla_grok_jobs: whose, and how to answer. */
@@ -5387,6 +5445,20 @@ on_ipc_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
             clawt_ipc_response_new(request, json_builder_get_root(builder)));
     }
 
+    g_free(pending);
+}
+
+/*
+ * Stopped first.  The IPC server may already be gone, so no frame is
+ * sent: the deferred request is let go (a NULL answer frees it without
+ * reading the server), and its client is closing with the daemon.
+ */
+static void
+ipc_send_release(gpointer user_data)
+{
+    SendPending *pending = user_data;
+
+    clawt_ipc_pending_respond(pending->pending, NULL);
     g_free(pending);
 }
 
@@ -6474,7 +6546,7 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
                                clawt_ipc_payload_string(payload, "context"),
                                clawt_ipc_payload_int(payload,
                                                      "timeout_minutes", 0),
-                               on_ipc_sent, pending);
+                               on_ipc_sent, pending, ipc_send_release);
 
         return NULL;
     }
