@@ -46,11 +46,12 @@ There is no API for driving a Grok bot. There is a Grok *routine* with a *webhoo
 | `jobs [--bot B] [--agent A] [--open]` | `grok.jobs` | jobs newest first |
 | `send <bot> <instructions...> --agent A [--context T] [--timeout MIN]` | `grok.send` | dispatch on an agent's behalf; the answer lands in the room between that agent and `grok:<bot>` |
 | `test <bot> --agent A` | `grok.send` | ping job |
+| `setup <bot> --routine-url URL --routine-key KEY [--yes]` | `grok.setup` | one step: store the routine's address and key in the integration (a raw key is written 0600 to `<state_dir>/grok/<bot>.routine-key`; `file:`/`env:`/`command:` references are only named; `-` reads it from stdin), mint the MCP key, print ONE block to paste into Grok (routine prompt + MCP URL and key, shown once). Asks first; `--yes` when stdin is not a terminal. Again = the MCP key rotates, old one refused, output says so |
 | `routine-prompt <bot>` | `grok.routine_prompt` | standing instructions for the routine |
 | `mcp-key <bot>` | `grok.mcp_key` | mint the MCP key (shown once) |
 | `remove <job>` | `grok.remove` | open job: cancel (agent told, late report refused); settled: forget |
 
-Clients: Work -> Grok in GTK, web and lrg.
+Clients: Work -> Grok in GTK, web and lrg; each bot has *Set up* (`grok.setup`: address and key in, one block out), *Routine prompt* and *Mint MCP key*.
 
 ### Agent tools vs bot tools
 

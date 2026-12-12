@@ -100,6 +100,24 @@ The address the bot dials is this machine's MagicDNS name, asked of tailscaled o
 
 In Grok, open the routine the bot should run for clawtilla (or ask the bot to make one), add a *Webhook* trigger, and copy the address under "POST to" and the key beside it (=crsr_…=).  Keep the key in a file, mode 0600 -- it is everything anybody needs to start that bot.
 
+*** In one step: =grok setup=
+
+Once the integration exists (step 3 below), the rest of the setup is one command (VENTURE #349):
+
+#+begin_src bash
+clawtilla grok setup chief \
+    --routine-url https://api2.cursor.sh/automations/webhook/... \
+    --routine-key file:~/.clawtilla/secrets/grok-chief.key
+#+end_src
+
+It stores the routine's address and key in the bot's integration (its =url= and =token=), mints the bot's MCP key, and prints *one* block to paste into Grok: the routine prompt of step 4, naming the MCP route, followed by the MCP connection of step 5 -- its URL and API key.  The key is shown once.  =--routine-key= is either a secret reference (=file:=, =env:=, =command:=), which is named as it is and written nowhere, or the key itself (=crsr_…=), which is written 0600 to =<state_dir>/grok/<bot>.routine-key= (directory 0700) and named as =file:= that path.  =-= reads the key from standard input, so it is never on a command line (from a terminal it asks for it with echo turned off, so it is not left on the screen either): =wl-paste | clawtilla grok setup chief --yes --routine-url … --routine-key -=.  It asks before going ahead, because it mints a new MCP key; =--yes= skips the question and is needed when standard input is not a terminal.
+
+Running it again *rotates* the MCP key: the old key stops working at once, the output says so, and the bot has to be given the new block.  It is refused, with nothing minted, when the bot has no integration an agent can reach, when the address is not an http(s) URL, when the key is empty, and when the daemon's listener is not on the tailnet (the same reason a send gives) -- a key for an endpoint the bot cannot reach would have nothing to connect to.
+
+The graphical clients have the same thing as *Set up* on each bot in Work → Grok: the address and key in, the one block out.  Over IPC it is ~grok.setup~ ([[file:ipc-protocol.org][ipc-protocol.org]]).
+
+*What runs where, in what order.*  The daemon parses the request and changes the integration's =url= and =token= in memory on its main loop, with no I/O; the config's writer thread saves it.  Only once that save has landed are the routine key's file and the MCP key's mint queued on the Grok store worker -- the mint is the function ~grok.mcp_key~ uses, so the digest file, the cache and "the old key stops at once" are one path -- and the answer is sent from that worker's completion.  So a refused save (the file edited by hand since the daemon read it, a full disk) is the answer, nothing is written or minted, and the bot's old MCP key goes on working.  If the key file or the mint fails after the save, the answer says the routine's address was saved and the MCP key was not changed; the config naming the key file is then harmless, and running =setup= again finishes the job.  No secret is logged: neither key appears in a log line, the routine key is never sent back, and an error message passes through the IPC layer's secret redaction like every other.
+
 *** 3. Add the integration
 
 #+begin_src bash
@@ -264,12 +282,12 @@ A =needs_input= job is settled: a job cannot be resumed.  To answer the bot's qu
 
 | Client | Where |
 |--------+-------|
-| CLI | =clawtilla grok bots=, =jobs=, =send=, =test=, =routine-prompt=, =mcp-key=, =remove=; =clawtilla grok help= |
+| CLI | =clawtilla grok bots=, =jobs=, =send=, =test=, =setup=, =routine-prompt=, =mcp-key=, =remove=; =clawtilla grok help= |
 | GTK | Work → Grok |
 | Web | Work → Grok |
 | libregnum | Work → Grok |
 
-All three graphical clients draw the same page: whether a job could be sent now, the bots (who may reach each, whether a key is configured, whether it reports by MCP or HTTP only, with *Routine prompt* and *Mint MCP key*), a composer that hands a bot work on a chosen agent's behalf, and the jobs newest first with their state and, expandable, what the bot reported.
+All three graphical clients draw the same page: whether a job could be sent now, the bots (who may reach each, whether a key is configured, whether it reports by MCP or HTTP only, with *Set up*, *Routine prompt* and *Mint MCP key*), a composer that hands a bot work on a chosen agent's behalf, and the jobs newest first with their state and, expandable, what the bot reported.
 
 ** Configuration
 
