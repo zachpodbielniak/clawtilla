@@ -1434,6 +1434,8 @@ $(OUTDIR)/tests/test-policy-hook: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-daemon-notify: $(CLI_BIN_TARGET)
 # routine set --when runs the real CLI against a fake daemon.
 $(OUTDIR)/tests/test-routine-set-when: $(CLI_BIN_TARGET)
+# grok setup --routine-key - runs the real CLI against the test's daemon.
+$(OUTDIR)/tests/test-grok: $(CLI_BIN_TARGET)
 
 .PHONY: test  ## Build and run the hermetic test suite
 test: $(TEST_BINARIES) test-plugins plugins $(DAEMON_BIN_TARGET)

@@ -4777,6 +4777,331 @@ test_setup_refuses_and_takes_references(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A request over the daemon's socket, as a client sends it.  Returns the
+ * reply's payload, or NULL with @error set.  Takes @payload.
+ */
+static JsonNode *
+request_over_ipc(Fixture *fixture, const gchar *kind, JsonNode *payload,
+                 GError **error)
+{
+    IpcAnswer answer = { FALSE, NULL, NULL };
+    g_autoptr(ClawtClient) client = NULL;
+    g_autofree gchar *socket = NULL;
+
+    g_main_context_push_thread_default(fixture->context);
+    socket = g_build_filename(fixture->dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+    clawt_client_request_async(client, kind, payload, NULL, on_ipc_answer,
+                               &answer);
+    spin_until_flag(fixture, &answer.done);
+    g_clear_object(&client);
+    g_main_context_pop_thread_default(fixture->context);
+
+    g_assert_true(answer.done);
+
+    if (answer.error != NULL) {
+        g_propagate_error(error, answer.error);
+        return NULL;
+    }
+
+    return answer.reply;
+}
+
+/*
+ * Every completion ordering: with the store run inline, a job's
+ * completion -- which frees the ask, and a deferred request's IPC state
+ * with it -- runs before the call that queued it returns.  grok.setup
+ * in-process (queued at once), over the socket (queued from the save
+ * outcome) and grok.jobs both ways must not read either afterwards.
+ * Under ASan a read is a use-after-free; in a plain build it was a
+ * crash in the forced-synchronous variant of round 0's fail-before.
+ */
+static void
+test_setup_completes_inline(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("grok.jobs", "v1");
+    g_autoptr(JsonNode) jobs = NULL;
+    g_autoptr(JsonNode) listed = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *key_file = NULL;
+    g_autofree gchar *stored = NULL;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+    clawt_daemon_grok_test_set_store_inline(TRUE);
+
+    /* In-process: waited for, answered before setup_queue() returns. */
+    reply = setup_in_process(&fixture, "chief", SETUP_ROUTINE_URL,
+                             "crsr_inline_one");
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    g_clear_pointer(&reply, json_node_unref);
+
+    /* Over the socket: deferred, queued once the save lands. */
+    reply = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL,
+                           "crsr_inline_two", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(reply);
+    g_assert_true(json_object_get_boolean_member(
+        json_node_get_object(reply), "rotated"));
+
+    /* grok_ask(): grok.jobs, in-process and deferred. */
+    jobs = clawt_daemon_handle_request(fixture.daemon, frame);
+    g_assert_false(clawt_ipc_frame_is_error(jobs));
+    listed = request_over_ipc(&fixture, "grok.jobs",
+                              json_node_init_object(json_node_alloc(),
+                                                    json_object_new()),
+                              &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(listed);
+
+    clawt_daemon_grok_test_set_store_inline(FALSE);
+
+    key_file = g_build_filename(fixture.daemon->state_dir, "grok",
+                                "chief.routine-key", NULL);
+    g_assert_true(g_file_get_contents(key_file, &stored, NULL, NULL));
+    g_assert_cmpstr(stored, ==, "crsr_inline_two");
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+/* Every log line, whatever its domain or level, from any thread. */
+typedef struct {
+    GMutex   lock;
+    GString *lines;
+    guint    count;
+} LogTap;
+
+static void
+tap_log(const gchar *domain, GLogLevelFlags level, const gchar *message,
+        gpointer data)
+{
+    LogTap *tap = data;
+
+    (void)level;
+
+    g_mutex_lock(&tap->lock);
+    g_string_append_printf(tap->lines, "%s: %s\n",
+                           domain != NULL ? domain : "-", message);
+    tap->count++;
+    g_mutex_unlock(&tap->lock);
+}
+
+/* Whether @text holds @secret, saying where if it does. */
+static gboolean
+holds(const gchar *what, const gchar *text, const gchar *secret)
+{
+    if (text == NULL || strstr(text, secret) == NULL)
+        return FALSE;
+
+    g_test_message("%s holds a secret: %s", what, text);
+    return TRUE;
+}
+
+/*
+ * What grok.setup keeps secret: neither the routine key nor the minted
+ * MCP key is in any log line -- through a setup, a refused save and a
+ * refused request -- the routine key is in no reply, error or not, and
+ * its file is 0600 in a 0700 directory.  The tap is the default log
+ * handler, so it sees every g_log() call at every level and in every
+ * domain, debug included, whether or not G_MESSAGES_DEBUG would show it.
+ */
+static void
+test_setup_keeps_its_keys_out_of_logs(void)
+{
+    Fixture fixture = { 0 };
+    LogTap tap = { 0 };
+    GLogFunc old_handler;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonNode) refused = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *reply_text = NULL;
+    g_autofree gchar *refused_text = NULL;
+    g_autofree gchar *mcp_key = NULL;
+    g_autofree gchar *grok_dir = NULL;
+    g_autofree gchar *key_file = NULL;
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *edited = NULL;
+    g_autofree gchar *logged = NULL;
+    const gchar *routine_key = "crsr_tap_routine_secret_one";
+    const gchar *refused_key = "crsr_tap_routine_secret_two";
+    const gchar *invalid_key = "crsr_tap_routine_secret_three";
+    GStatBuf st;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+
+    g_mutex_init(&tap.lock);
+    tap.lines = g_string_new(NULL);
+    old_handler = g_log_set_default_handler(tap_log, &tap);
+
+    /* A setup that goes through. */
+    reply = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL,
+                           routine_key, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(reply);
+    mcp_key = g_strdup(json_object_get_string_member(
+        json_node_get_object(reply), "key"));
+    g_assert_nonnull(mcp_key);
+
+    /* The whole reply, every member: the MCP key yes, the routine key no. */
+    reply_text = json_to_string(reply, FALSE);
+    g_assert_false(holds("the reply", reply_text, routine_key));
+
+    /* A save refused: the file edited by hand since the daemon read it. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &config, NULL,
+                                      NULL));
+    edited = g_strconcat(config, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+    refused = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL,
+                             refused_key, &error);
+    g_assert_null(refused);
+    g_assert_nonnull(error);
+    g_assert_false(holds("the refusal", error->message, refused_key));
+    g_assert_false(holds("the refusal", error->message, routine_key));
+    g_clear_error(&error);
+
+    /* A request refused before anything is changed: not http(s). */
+    g_clear_pointer(&refused, json_node_unref);
+    refused = setup_in_process(&fixture, "chief", "ftp://grok.invalid/x",
+                               invalid_key);
+    g_assert_true(clawt_ipc_frame_is_error(refused));
+    refused_text = json_to_string(refused, FALSE);
+    g_assert_false(holds("the refusal", refused_text, invalid_key));
+
+    /* Every worker is idle before the tap goes. */
+    clawt_daemon_grok_test_drain(fixture.daemon);
+    g_log_set_default_handler(old_handler, NULL);
+
+    g_mutex_lock(&tap.lock);
+    logged = g_strdup(tap.lines->str);
+    g_test_message("%u log lines tapped", tap.count);
+    g_mutex_unlock(&tap.lock);
+
+    /* The tap saw the daemon at work, and no key in any of it. */
+    g_assert_cmpuint(tap.count, >, 0);
+    g_assert_false(holds("a log line", logged, routine_key));
+    g_assert_false(holds("a log line", logged, refused_key));
+    g_assert_false(holds("a log line", logged, invalid_key));
+    g_assert_false(holds("a log line", logged, mcp_key));
+
+    /* The routine key's file: 0600, in a 0700 directory. */
+    grok_dir = g_build_filename(fixture.daemon->state_dir, "grok", NULL);
+    key_file = g_build_filename(grok_dir, "chief.routine-key", NULL);
+    g_assert_cmpint(g_stat(key_file, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+    g_assert_cmpint(g_stat(grok_dir, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0700);
+
+    g_string_free(tap.lines, TRUE);
+    g_mutex_clear(&tap.lock);
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+typedef struct {
+    gboolean  done;
+    gchar    *out;
+    gchar    *err;
+    gint      status;
+} CliRun;
+
+static void
+on_cli_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    CliRun *run = data;
+    GSubprocess *process = G_SUBPROCESS(source);
+    g_autoptr(GError) error = NULL;
+
+    g_subprocess_communicate_utf8_finish(process, result, &run->out,
+                                         &run->err, &error);
+    g_assert_no_error(error);
+    run->status = g_subprocess_get_if_exited(process)
+        ? g_subprocess_get_exit_status(process) : -1;
+    run->done = TRUE;
+}
+
+/*
+ * `clawtilla grok setup --routine-key -` from a pipe: the real CLI, run
+ * against the test's daemon, with the key only on its standard input.
+ * The key is in none of its arguments, yet it is the key the daemon
+ * stored -- so it was read from stdin -- and the CLI's own output does
+ * not repeat it.
+ */
+static void
+test_setup_cli_reads_the_key_from_stdin(void)
+{
+    Fixture fixture = { 0 };
+    CliRun run = { FALSE, NULL, NULL, -1 };
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) process = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *key_file = NULL;
+    g_autofree gchar *stored = NULL;
+    const gchar *key = "crsr_cli_stdin_secret";
+    const gchar *argv[12];
+    guint i;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+
+    argv[0] = BUILD_OUTDIR "/clawtilla";
+    argv[1] = "-s";
+    argv[2] = socket;
+    argv[3] = "grok";
+    argv[4] = "setup";
+    argv[5] = "chief";
+    argv[6] = "--yes";
+    argv[7] = "--routine-url";
+    argv[8] = SETUP_ROUTINE_URL;
+    argv[9] = "--routine-key";
+    argv[10] = "-";
+    argv[11] = NULL;
+
+    for (i = 0; argv[i] != NULL; i++)
+        g_assert_null(strstr(argv[i], key));
+
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+                                         G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                         G_SUBPROCESS_FLAGS_STDERR_PIPE);
+    g_subprocess_launcher_setenv(launcher, "HOME", fixture.dir, TRUE);
+
+    /* Answered by the daemon on this context: spin it while it runs. */
+    g_main_context_push_thread_default(fixture.context);
+    process = g_subprocess_launcher_spawnv(launcher, argv, &error);
+    g_assert_no_error(error);
+    g_subprocess_communicate_utf8_async(process, "crsr_cli_stdin_secret\n",
+                                        NULL, on_cli_done, &run);
+    g_main_context_pop_thread_default(fixture.context);
+
+    while (!run.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_test_message("cli status %d\nstdout:\n%s\nstderr:\n%s", run.status,
+                   run.out, run.err);
+    g_assert_cmpint(run.status, ==, 0);
+    g_assert_nonnull(strstr(run.out, "-----8<-----"));
+    g_assert_null(strstr(run.out, key));
+    g_assert_null(strstr(run.err, key));
+
+    /* The key the daemon stored is the one that was only on stdin. */
+    key_file = g_build_filename(fixture.daemon->state_dir, "grok",
+                                "chief.routine-key", NULL);
+    g_assert_true(g_file_get_contents(key_file, &stored, NULL, NULL));
+    g_assert_cmpstr(stored, ==, key);
+
+    g_free(run.out);
+    g_free(run.err);
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4907,6 +5232,12 @@ main(int argc, char **argv)
                     test_setup_refused_save_keeps_the_key);
     g_test_add_func("/grok/setup/refuses-and-references",
                     test_setup_refuses_and_takes_references);
+    g_test_add_func("/grok/setup/completes-inline",
+                    test_setup_completes_inline);
+    g_test_add_func("/grok/setup/keys-stay-out-of-logs",
+                    test_setup_keeps_its_keys_out_of_logs);
+    g_test_add_func("/grok/setup/cli-key-from-stdin",
+                    test_setup_cli_reads_the_key_from_stdin);
     g_test_add_func("/grok/stop/drains-queued-keeps",
                     test_stop_drains_the_store_queue);
     g_test_add_func("/grok/ticket235/live-loop",
