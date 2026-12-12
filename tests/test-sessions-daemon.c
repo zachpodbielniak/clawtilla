@@ -42,6 +42,7 @@
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 #define MAX_TURNS (4000)
 
@@ -951,12 +952,65 @@ test_deleted_row_stays_on_busy(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #416: every message in a session's room touched its row and,
+ * for the operator's first words, renamed it -- SQLite on the daemon's
+ * context.  Those are store jobs now: with the writer slowed, a message
+ * is recorded at once and the session still has its default name; after
+ * a flush it is named from what the operator said, and the room with it.
+ */
+static void
+test_session_naming_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(ClawtSessionRow) before = NULL;
+	g_autoptr(ClawtSessionRow) after = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *sid = NULL;
+	g_autofree gchar *room = NULL;
+	gint64 start;
+
+	fixture_setup(&fixture, "agents:\n  - id: alpha\n");
+	sid = session_new_sid(&fixture, "alpha");
+	room = clawt_session_room_id("alpha", sid);
+	clawt_store_writer_flush();
+
+	message = clawt_message_new(room, CLAWT_SESSION_OPERATOR,
+	                            "Plan the quarterly offsite");
+	clawt_store_writer_set_delay(200);
+	start = g_get_monotonic_time();
+	g_assert_true(clawt_mailbox_router_record(fixture.daemon->router, message,
+	                                          &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(g_get_monotonic_time() - start, <, 200 * 1000);
+
+	before = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_nonnull(before);
+	g_assert_cmpstr(before->name, ==, CLAWT_SESSION_DEFAULT_NAME);
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	pump(&fixture, 20);
+
+	after = clawt_session_store_get(fixture.daemon->sessions, "alpha", sid);
+	g_assert_nonnull(after);
+	g_assert_cmpstr(after->name, !=, CLAWT_SESSION_DEFAULT_NAME);
+	g_assert_nonnull(strstr(after->name, "offsite"));
+	g_assert_cmpstr(clawt_room_get_name(clawt_room_manager_get(
+		fixture.daemon->rooms, room)), ==, after->name);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
 	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/sessions/sweep-after-hello", test_sweep_after_hello);
+	g_test_add_func("/sessions/naming-off-the-loop",
+	                test_session_naming_off_the_loop);
 	g_test_add_func("/sessions/delete-drop-after-connect",
 			test_delete_drop_after_connect);
 	g_test_add_func("/sessions/drop-answer-ignores-other-agent",

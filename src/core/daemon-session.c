@@ -20,6 +20,7 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "chat/clawt-session-store.h"
+#include "clawt-store-writer.h"
 
 #define SESSIONS_DATABASE_NAME "sessions.db"
 
@@ -195,6 +196,88 @@ clawt_daemon_session_watch(ClawtDaemon *self, ClawtRoom *room)
 	watch_session_room(self, room);
 }
 
+/*
+ * A message in a session's room: the row's last-used time, and the first
+ * thing the operator says naming a session still called the default.
+ * Both are SQLite, and this ran on the daemon's context for every message
+ * of every session (VENTURE #416).  The title is worked out here; the
+ * touch, the read and the rename run on the store writer, in order; only
+ * a rename comes back, to name the room and say so.
+ */
+typedef struct {
+	GWeakRef           daemon;
+	GMainContext      *context;   /* owned */
+	ClawtSessionStore *sessions;  /* owned */
+	gchar             *room_id;
+	gchar             *agent;
+	gchar             *sid;
+	gint64             timestamp;
+	gchar             *title;     /* nullable: nothing to name it with */
+	gboolean           renamed;
+} SessionTouch;
+
+static void
+session_touch_free(gpointer data)
+{
+	SessionTouch *touch = data;
+
+	g_weak_ref_clear(&touch->daemon);
+	g_clear_pointer(&touch->context, g_main_context_unref);
+	g_clear_object(&touch->sessions);
+	g_free(touch->room_id);
+	g_free(touch->agent);
+	g_free(touch->sid);
+	g_free(touch->title);
+	g_free(touch);
+}
+
+/* Back on the daemon's context, after a rename. */
+static gboolean
+session_touch_landed(gpointer data)
+{
+	SessionTouch *touch = data;
+	g_autoptr(ClawtDaemon) self = g_weak_ref_get(&touch->daemon);
+	ClawtRoom *room;
+
+	if (self == NULL || self->rooms == NULL)
+		return G_SOURCE_REMOVE;
+
+	room = clawt_room_manager_get(self->rooms, touch->room_id);
+	if (room != NULL)
+		clawt_room_set_name(room, touch->title);
+	if (self->bus != NULL)
+		clawt_event_bus_emit(self->bus, "session.changed", touch->room_id);
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+session_touch_run(gpointer data)
+{
+	SessionTouch *touch = data;
+	g_autoptr(ClawtSessionRow) row = NULL;
+
+	clawt_session_store_touch(touch->sessions, touch->agent, touch->sid,
+				  touch->timestamp);
+
+	if (touch->title != NULL) {
+		row = clawt_session_store_get(touch->sessions, touch->agent,
+					      touch->sid);
+		touch->renamed = row != NULL &&
+			g_strcmp0(row->name, CLAWT_SESSION_DEFAULT_NAME) == 0 &&
+			clawt_session_store_rename(touch->sessions, touch->agent,
+						   touch->sid, touch->title, NULL);
+	}
+
+	if (touch->renamed) {
+		clawt_store_writer_return(touch->context, session_touch_landed,
+					  touch, session_touch_free);
+		return;
+	}
+
+	session_touch_free(touch);
+}
+
 static void
 on_session_message(ClawtRoom    *room,
 		   ClawtMessage *message,
@@ -202,9 +285,7 @@ on_session_message(ClawtRoom    *room,
 {
 	g_autofree gchar *agent = NULL;
 	g_autofree gchar *sid = NULL;
-	g_autoptr(ClawtSessionRow) row = NULL;
-	const gchar *body;
-	gchar *title;
+	SessionTouch *touch;
 
 	if (self->sessions == NULL)
 		return;
@@ -212,37 +293,23 @@ on_session_message(ClawtRoom    *room,
 	if (!clawt_session_parse(clawt_room_get_id(room), &agent, &sid))
 		return;
 
-	clawt_session_store_touch(self->sessions, agent, sid,
-				  clawt_message_get_timestamp(message));
+	touch = g_new0(SessionTouch, 1);
+	g_weak_ref_init(&touch->daemon, self);
+	touch->context = g_main_context_ref(self->main_context != NULL
+		? self->main_context : g_main_context_default());
+	touch->sessions = g_object_ref(self->sessions);
+	touch->room_id = g_strdup(clawt_room_get_id(room));
+	touch->agent = g_steal_pointer(&agent);
+	touch->sid = g_steal_pointer(&sid);
+	touch->timestamp = clawt_message_get_timestamp(message);
 
-	row = clawt_session_store_get(self->sessions, agent, sid);
-
-	if (row == NULL)
-		return;
-
-	if (g_strcmp0(row->name, CLAWT_SESSION_DEFAULT_NAME) != 0)
-		return;
-
+	/* Only the operator's words name a session. */
 	if (g_strcmp0(clawt_message_get_sender_id(message),
-		      CLAWT_SESSION_OPERATOR) != 0)
-		return;
+		      CLAWT_SESSION_OPERATOR) == 0)
+		touch->title = session_title(clawt_message_get_body(message));
 
-	body = clawt_message_get_body(message);
-	title = session_title(body);
-
-	if (title == NULL)
-		return;
-
-	if (!clawt_session_store_rename(self->sessions, agent, sid, title,
-					NULL)) {
-		g_free(title);
-		return;
-	}
-
-	clawt_room_set_name(room, title);
-	g_free(title);
-	clawt_event_bus_emit(self->bus, "session.changed",
-			     clawt_room_get_id(room));
+	/* freed by the job, or by the landing a rename hands it to */
+	clawt_store_writer_push(session_touch_run, touch, NULL);
 }
 
 static void
