@@ -29,7 +29,18 @@
  *  - a render's write that fails on the worker still reaches the reply's
  *    `refused` list, as a failure inline did;
  *  - a stopped daemon has written everything it queued, and writes
- *    nothing after.
+ *    nothing after;
+ *  - a persona file written by somebody else while the worker is
+ *    creating it is kept, not replaced by the default;
+ *  - an edit to TOOLS.org landing while the worker rewrites one of its
+ *    regions is kept, and the region is spliced into it.
+ *
+ * The last two land their write at the one moment that matters: when
+ * the worker's new contents are already on disk as a temporary, and
+ * before they replace the real file.  That is the rename that puts the
+ * temporary itself in place (g_file_set_contents() inside
+ * clawt_write_file_atomic()), so the test needs nothing from the code
+ * under test and shows the old writer losing the edit.
  */
 
 #ifndef _GNU_SOURCE
@@ -54,6 +65,63 @@ static GHashTable *renames;           /* target path -> count, under the lock */
 static gchar *rename_scope;           /* only targets under here count */
 
 /*
+ * Somebody else's write, landed while the worker's temporary for @path
+ * is put in place: armed for one path, fired once.
+ */
+static GMutex land_lock;
+static gchar *land_path;              /* under the lock */
+static gchar *land_text;              /* under the lock */
+static gboolean land_append;          /* under the lock */
+static gint land_fired;               /* atomic */
+
+static void
+land_meanwhile(const gchar *path, const gchar *text, gboolean append)
+{
+    g_mutex_lock(&land_lock);
+    g_free(land_path);
+    g_free(land_text);
+    land_path = g_strdup(path);
+    land_text = g_strdup(text);
+    land_append = append;
+    g_mutex_unlock(&land_lock);
+    g_atomic_int_set(&land_fired, 0);
+}
+
+/*
+ * Written with stdio, never through rename(2): it runs inside the
+ * interposed rename, and a second rename from here would recurse.
+ */
+static void
+maybe_land(const char *to)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *prefix = NULL;
+    gboolean append = FALSE;
+    FILE *file;
+
+    g_mutex_lock(&land_lock);
+    if (land_path != NULL) {
+        prefix = g_strconcat(land_path, ".tmp-", NULL);
+        if (g_str_has_prefix(to, prefix)) {
+            path = g_steal_pointer(&land_path);
+            text = g_steal_pointer(&land_text);
+            append = land_append;
+        }
+    }
+    g_mutex_unlock(&land_lock);
+
+    if (path == NULL)
+        return;
+
+    file = fopen(path, append ? "a" : "w");
+    g_assert_nonnull(file);
+    g_assert_cmpint(fputs(text, file), >=, 0);
+    g_assert_cmpint(fclose(file), ==, 0);
+    g_atomic_int_inc(&land_fired);
+}
+
+/*
  * rename(2), as every atomic write in the tree ends.  A rename whose
  * target is a temporary (g_file_set_contents() writing clawtilla's own
  * temporary) is passed straight through: only the rename that replaces
@@ -68,6 +136,9 @@ rename(const char *from, const char *to)
     if (real_rename == NULL)
         real_rename = (int (*)(const char *, const char *))
             dlsym(RTLD_NEXT, "rename");
+
+    if (to != NULL)
+        maybe_land(to);
 
     if (to != NULL && strstr(to, ".tmp-") == NULL) {
         gboolean counted = FALSE;
@@ -663,6 +734,96 @@ test_stop_drains(void)
     fixture_teardown(&fixture);
 }
 
+/* ── Somebody else's write is kept ───────────────────────────────── */
+
+#define USERS_SOUL "The user's own SOUL.org, written while the default was.\n"
+
+/*
+ * SOUL.org is created only when missing.  The worker decides it is
+ * missing, and the user writes it before the worker's file lands: the
+ * user's must survive.  Before the fix, the worker's rename replaced it
+ * with the 1283-byte default -- the race behind test-daemon's
+ * /daemon/agent-show-carries-the-identity-size flake (VENTURE #358 follow-up).
+ */
+static void
+test_scaffold_keeps_a_file_written_meanwhile(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *soul = NULL;
+    g_autofree gchar *text = NULL;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: worker\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n");
+
+    soul = agent_file(&fixture, "worker", "SOUL.org");
+    land_meanwhile(soul, USERS_SOUL, FALSE);
+
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    /* The user's write did land, in the window. */
+    g_assert_cmpint(g_atomic_int_get(&land_fired), ==, 1);
+
+    g_assert_true(g_file_get_contents(soul, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, USERS_SOUL);
+
+    land_meanwhile(NULL, NULL, FALSE);
+    fixture_teardown(&fixture);
+}
+
+#define USERS_LINE "* A note the user added while the region was written\n"
+
+/*
+ * A region is spliced into the file as it is, and written only over that
+ * file: a line the user added between the worker's read and its write is
+ * read back and kept, and the region is still rewritten.
+ */
+static void
+test_region_keeps_an_edit_made_meanwhile(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) refusals = NULL;
+    g_autofree gchar *tools_org = NULL;
+    g_autofree gchar *text = NULL;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: worker\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    /* No regions at all: the next render has every one to put back. */
+    tools_org = agent_file(&fixture, "worker", "TOOLS.org");
+    g_assert_true(g_file_set_contents(tools_org, "#+title: mine\n", -1,
+                                      NULL));
+
+    land_meanwhile(tools_org, USERS_LINE, TRUE);
+
+    refusals = clawt_daemon_render_refusals_new();
+    clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+    settle(&fixture);
+    g_assert_cmpuint(refusals->len, ==, 0);
+
+    g_assert_cmpint(g_atomic_int_get(&land_fired), ==, 1);
+
+    g_assert_true(g_file_get_contents(tools_org, &text, NULL, NULL));
+    g_assert_true(g_str_has_prefix(text, "#+title: mine\n"));
+    g_assert_nonnull(strstr(text, USERS_LINE));
+    g_assert_nonnull(strstr(text, "# BEGIN clawtilla integrations"));
+
+    land_meanwhile(NULL, NULL, FALSE);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -678,6 +839,10 @@ main(int argc, char *argv[])
                     test_a_failed_write_is_refused);
     g_test_add_func("/render-queue/stop-drains",
                     test_stop_drains);
+    g_test_add_func("/render-queue/scaffold-keeps-a-meanwhile-write",
+                    test_scaffold_keeps_a_file_written_meanwhile);
+    g_test_add_func("/render-queue/region-keeps-a-meanwhile-edit",
+                    test_region_keeps_an_edit_made_meanwhile);
 
     return g_test_run();
 }

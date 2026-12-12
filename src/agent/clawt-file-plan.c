@@ -105,6 +105,47 @@ plan_write_file(ClawtFilePlanOutcome *outcome, const gchar *path,
     return clawt_write_file_atomic(path, content, -1, mode, FALSE, error);
 }
 
+/*
+ * Whether @error says the file was not ours to write after all: it
+ * appeared, or changed, between the plan being made (or the file being
+ * read) and the write.  Not a failure -- the other writer wins.
+ */
+static gboolean
+lost_to_another_writer(const GError *error)
+{
+    return g_error_matches(error, G_IO_ERROR, G_IO_ERROR_EXISTS) ||
+           g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+}
+
+/*
+ * Writes @content only where @expected still is: created if @expected is
+ * NULL and nothing is there, replaced if the file still holds @expected.
+ * Sets *@lost (and returns TRUE) when somebody else got there first.
+ */
+static gboolean
+plan_write_guarded(ClawtFilePlanOutcome *outcome, const gchar *path,
+                   const gchar *expected, const gchar *content, gint mode,
+                   gboolean *lost, GError **error)
+{
+    g_autoptr(GError) local = NULL;
+
+    *lost = FALSE;
+
+    if (clawt_replace_file_if_unchanged(path, expected, content, -1, mode,
+                                        &local)) {
+        note_write(outcome, path);
+        return TRUE;
+    }
+
+    if (lost_to_another_writer(local)) {
+        *lost = TRUE;
+        return TRUE;
+    }
+
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+}
+
 /* ── Building ─────────────────────────────────────────────────────── */
 
 static void
@@ -706,37 +747,63 @@ fill_slot(Op *op)
     return section;
 }
 
+/* How often a region is spliced again into a file that kept changing. */
+#define REGION_ATTEMPTS (3)
+
 static gboolean
 apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 {
-    g_autofree gchar *existing = NULL;
     g_autofree gchar *section = NULL;
-    g_autofree gchar *updated = NULL;
-
-    /*
-     * A workspace that has not been scaffolded yet is not an error: the
-     * scaffolder runs first on every path that matters, and refusing
-     * here would turn "this agent has no workspace" into "this agent
-     * will not start".
-     */
-    if (!g_file_get_contents(op->path, &existing, NULL, NULL))
-        return TRUE;
+    guint attempt;
 
     section = fill_slot(op);
 
-    updated = (op->flavour == CLAWT_FILE_PLAN_REGION_PROJECTS)
-        ? splice_projects(existing, op->begin, op->end, section)
-        : splice_append(existing, op->begin, op->end, section);
+    /*
+     * Everything outside the markers is the user's, so the splice is
+     * made into the file as it is now and written only if it is still
+     * that file at the rename (VENTURE #358 follow-up): an edit landing
+     * in between is read back and spliced again, never overwritten.
+     */
+    for (attempt = 0; attempt < REGION_ATTEMPTS; attempt++) {
+        g_autofree gchar *existing = NULL;
+        g_autofree gchar *updated = NULL;
+        gboolean lost;
 
-    if (g_strcmp0(existing, updated) == 0)
-        return TRUE;
+        /*
+         * A workspace that has not been scaffolded yet is not an error:
+         * the scaffolder runs first on every path that matters, and
+         * refusing here would turn "this agent has no workspace" into
+         * "this agent will not start".
+         */
+        if (!g_file_get_contents(op->path, &existing, NULL, NULL))
+            return TRUE;
 
-    return plan_write_file(outcome, op->path, updated, 0600, error);
+        updated = (op->flavour == CLAWT_FILE_PLAN_REGION_PROJECTS)
+            ? splice_projects(existing, op->begin, op->end, section)
+            : splice_append(existing, op->begin, op->end, section);
+
+        if (g_strcmp0(existing, updated) == 0)
+            return TRUE;
+
+        if (!plan_write_guarded(outcome, op->path, existing, updated, 0600,
+                                &lost, error))
+            return FALSE;
+        if (!lost)
+            return TRUE;
+    }
+
+    /* Still moving: left to its writer, and to the next render. */
+    g_message("%s kept changing while its %s region was written; "
+              "left as it is", op->path, op->begin);
+    return TRUE;
 }
 
 static gboolean
 apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 {
+    g_autofree gchar *existing = NULL;
+    gboolean lost;
+
     /*
      * Never overwritten.  These are meant to be edited, and a start that
      * quietly restored the defaults would throw away the exact work this
@@ -744,19 +811,28 @@ apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * a shape it has since given up (see AGENTS_MD in clawt-workspace.c).
      */
     if (g_file_test(op->path, G_FILE_TEST_EXISTS)) {
-        g_autofree gchar *existing = NULL;
-
         if (op->rewrite_if == NULL ||
             !g_file_get_contents(op->path, &existing, NULL, NULL) ||
             !op->rewrite_if(existing))
             return TRUE;
-
-        if (op->note != NULL)
-            g_message("%s", op->note);
     }
 
-    if (!plan_write_file(outcome, op->path, op->content, 0600, error))
+    /*
+     * Created only if it is still missing, and rewritten only if it still
+     * holds the shape that was judged stale: the plan was made on the main
+     * loop and runs here later, and a file written in between -- by the
+     * user, an agent, a test -- is theirs (VENTURE #358 follow-up).  The
+     * existence check above is only the cheap path; this is the one that
+     * decides.
+     */
+    if (!plan_write_guarded(outcome, op->path, existing, op->content, 0600,
+                            &lost, error))
         return FALSE;
+    if (lost)
+        return TRUE;
+
+    if (existing != NULL && op->note != NULL)
+        g_message("%s", op->note);
 
     if (op->mission)
         outcome->mission_written = TRUE;
@@ -789,6 +865,7 @@ static gboolean
 apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 {
     g_autofree gchar *token = NULL;
+    gboolean lost;
 
     /*
      * Created once and then left alone: regenerating it would lock out
@@ -802,7 +879,9 @@ apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     if (token == NULL)
         return FALSE;
 
-    return plan_write_file(outcome, op->path, token, 0600, error);
+    /* Created only if still missing: one written meanwhile is in use. */
+    return plan_write_guarded(outcome, op->path, NULL, token, 0600, &lost,
+                              error);
 }
 
 static gchar *
@@ -933,6 +1012,7 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     g_autoptr(JsonNode) root = NULL;
     g_autoptr(JsonObject) out = NULL;
     g_autofree gchar *existing_text = NULL;
+    gboolean lost;
     g_autofree gchar *text = NULL;
     JsonObject *servers;
     JsonObject *previous = NULL;
@@ -982,6 +1062,7 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 
         g_warning("%s is not valid JSON; keeping it as %s", op->path, aside);
         g_rename(op->path, aside);
+        g_clear_pointer(&existing_text, g_free);
     }
 
     if (out == NULL)
@@ -1079,7 +1160,20 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     if (g_strcmp0(existing_text, text) == 0)
         return TRUE;
 
-    return plan_write_file(outcome, op->path, text, 0600, error);
+    /*
+     * Written only over the file that was merged: the servers that are
+     * not clawtilla's are the user's, and an edit made since the read
+     * above is theirs.  Not merged again -- op->wanted was consumed --
+     * so it waits for the next render, which reads the new file.
+     */
+    if (!plan_write_guarded(outcome, op->path, existing_text, text, 0600,
+                            &lost, error))
+        return FALSE;
+    if (lost)
+        g_message("%s changed while it was being rewritten; left as it "
+                  "is until the next render", op->path);
+
+    return TRUE;
 }
 
 static void

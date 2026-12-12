@@ -82,6 +82,60 @@ gboolean clawt_write_file_atomic(const gchar  *path,
                                  GError      **error);
 
 /**
+ * clawt_create_file_exclusive:
+ * @path: file to create
+ * @contents: data to write
+ * @length: length of @contents, or -1 if NUL-terminated
+ * @mode: permissions for the file
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Creates @path with @contents only if nothing is there, atomically:
+ * the contents go to a temporary alongside it, which is then hard-linked
+ * into place (link(2) refuses an existing name), so the file appears
+ * whole or not at all, and a file somebody else created a moment ago is
+ * never replaced.  On a file system without hard links it falls back to
+ * open(O_CREAT|O_EXCL), which keeps the "never replaced" half.
+ *
+ * Returns: %TRUE when the file was created; %FALSE with
+ *   %G_IO_ERROR_EXISTS when it was already there (nothing is written),
+ *   or another error when the write failed
+ */
+gboolean clawt_create_file_exclusive(const gchar  *path,
+                                     const gchar  *contents,
+                                     gssize        length,
+                                     gint          mode,
+                                     GError      **error);
+
+/**
+ * clawt_replace_file_if_unchanged:
+ * @path: file to replace
+ * @expected: what @path must still hold, or %NULL if it must not exist
+ * @contents: the new contents
+ * @length: length of @contents, or -1 if NUL-terminated
+ * @mode: permissions for the file
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Replaces @path as clawt_write_file_atomic() does, but only if it still
+ * holds @expected: the file is read again after the new contents are on
+ * disk and immediately before the rename, so an edit made since the
+ * caller read it is kept rather than overwritten.  POSIX has no
+ * compare-and-rename, so a write landing between that last read and the
+ * rename itself can still be lost; the window is the length of one
+ * rename(2), not the length of a plan.  With @expected %NULL this is
+ * clawt_create_file_exclusive().
+ *
+ * Returns: %TRUE when replaced; %FALSE with %G_IO_ERROR_WRONG_ETAG when
+ *   the file had changed (nothing is written), %G_IO_ERROR_EXISTS when
+ *   @expected was %NULL and the file exists, or another error
+ */
+gboolean clawt_replace_file_if_unchanged(const gchar  *path,
+                                         const gchar  *expected,
+                                         const gchar  *contents,
+                                         gssize        length,
+                                         gint          mode,
+                                         GError      **error);
+
+/**
  * clawt_copy_tree:
  * @source: the directory to copy
  * @target: where to put it

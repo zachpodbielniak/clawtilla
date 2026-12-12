@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 gchar *
 clawt_expand_path(const gchar *path)
@@ -184,6 +186,193 @@ clawt_write_file_atomic(const gchar  *path,
         if (backup_path != NULL)
             g_rename(backup_path, expanded);
 
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * The contents in a temporary beside @expanded, with @mode set: the
+ * first half of every write below.  Returns the temporary's path.
+ */
+static gchar *
+write_temporary(const gchar *expanded, const gchar *contents, gsize length,
+                gint mode, GError **error)
+{
+    g_autofree gchar *tmp_path = NULL;
+
+    tmp_path = g_strdup_printf("%s.tmp-%d", expanded, (int)getpid());
+
+    if (!g_file_set_contents(tmp_path, contents, (gssize)length, error)) {
+        g_prefix_error(error, "writing %s: ", tmp_path);
+        return NULL;
+    }
+
+    if (g_chmod(tmp_path, mode) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not set mode %o on %s: %s",
+                    (guint)mode, tmp_path, g_strerror(errno));
+        g_unlink(tmp_path);
+        return NULL;
+    }
+
+    return (gchar *)g_steal_pointer(&tmp_path);
+}
+
+/*
+ * open(O_CREAT|O_EXCL) and write: for a file system that refuses hard
+ * links.  Never replaces, but a reader can see the file part-written.
+ */
+static gboolean
+create_exclusive_open(const gchar *expanded, const gchar *contents,
+                      gsize length, gint mode, GError **error)
+{
+    gint fd;
+    gsize done = 0;
+    gint saved;
+
+    fd = g_open(expanded, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    if (fd < 0) {
+        saved = errno;
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+                    "could not create %s: %s", expanded, g_strerror(saved));
+        return FALSE;
+    }
+
+    while (done < length) {
+        gssize n = write(fd, contents + done, length - done);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0) {
+            saved = errno;
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "could not write %s: %s", expanded,
+                        g_strerror(saved));
+            close(fd);
+            g_unlink(expanded);
+            return FALSE;
+        }
+        done += (gsize)n;
+    }
+
+    if (close(fd) != 0) {
+        saved = errno;
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not write %s: %s", expanded, g_strerror(saved));
+        g_unlink(expanded);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
+clawt_create_file_exclusive(const gchar  *path,
+                            const gchar  *contents,
+                            gssize        length,
+                            gint          mode,
+                            GError      **error)
+{
+    g_autofree gchar *expanded = NULL;
+    g_autofree gchar *tmp_path = NULL;
+    gsize to_write;
+    gint saved;
+
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(contents != NULL, FALSE);
+
+    expanded = clawt_expand_path(path);
+    to_write = (length < 0) ? strlen(contents) : (gsize)length;
+
+    /* Cheap and common: nothing to write, and no temporary to make. */
+    if (g_file_test(expanded, G_FILE_TEST_EXISTS)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
+                    "%s already exists", expanded);
+        return FALSE;
+    }
+
+    tmp_path = write_temporary(expanded, contents, to_write, mode, error);
+    if (tmp_path == NULL)
+        return FALSE;
+
+    /*
+     * link(2), not rename(2): rename replaces whatever is at the name,
+     * link refuses it.  That refusal is the whole point -- a file that
+     * appeared since the check above is somebody's, and is left alone.
+     */
+    if (link(tmp_path, expanded) == 0) {
+        g_unlink(tmp_path);
+        return TRUE;
+    }
+
+    saved = errno;
+    g_unlink(tmp_path);
+
+    if (saved == EEXIST) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
+                    "%s already exists", expanded);
+        return FALSE;
+    }
+
+    if (saved == EPERM || saved == EOPNOTSUPP || saved == ENOSYS ||
+        saved == EMLINK)
+        return create_exclusive_open(expanded, contents, to_write, mode,
+                                     error);
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                "could not create %s: %s", expanded, g_strerror(saved));
+    return FALSE;
+}
+
+gboolean
+clawt_replace_file_if_unchanged(const gchar  *path,
+                                const gchar  *expected,
+                                const gchar  *contents,
+                                gssize        length,
+                                gint          mode,
+                                GError      **error)
+{
+    g_autofree gchar *expanded = NULL;
+    g_autofree gchar *tmp_path = NULL;
+    g_autofree gchar *now = NULL;
+    gsize to_write;
+
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(contents != NULL, FALSE);
+
+    if (expected == NULL)
+        return clawt_create_file_exclusive(path, contents, length, mode,
+                                           error);
+
+    expanded = clawt_expand_path(path);
+    to_write = (length < 0) ? strlen(contents) : (gsize)length;
+
+    tmp_path = write_temporary(expanded, contents, to_write, mode, error);
+    if (tmp_path == NULL)
+        return FALSE;
+
+    /*
+     * Read again as late as possible: after the new contents are on disk,
+     * immediately before the rename.  Anything that changed the file
+     * since the caller read it -- a person, an agent -- wins.
+     */
+    if (!g_file_get_contents(expanded, &now, NULL, NULL) ||
+        strcmp(now, expected) != 0) {
+        g_unlink(tmp_path);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG,
+                    "%s changed while it was being rewritten; left as it is",
+                    expanded);
+        return FALSE;
+    }
+
+    if (g_rename(tmp_path, expanded) != 0) {
+        gint saved = errno;
+
+        g_unlink(tmp_path);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not replace %s: %s", expanded, g_strerror(saved));
         return FALSE;
     }
 
