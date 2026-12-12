@@ -1,0 +1,98 @@
+/*
+ * clawt-store-writer.h - The one serial thread the daemon's stores write on
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * Private to the library: not in <clawtilla.h>, not scanned into the GIR.
+ *
+ * The daemon's main context never touches a database file (VENTURE
+ * #361).  What used to run there -- an agent's mailbox writes, the usage
+ * drain after each reply, an office character's media spend -- is a job
+ * pushed here instead, and runs on one thread, in the order it was
+ * pushed.  One thread and not a pool, because order is the point: a
+ * lease written after an acknowledgement of the same item must land
+ * after it, and a read queued after a write must see it.
+ *
+ * A job that has something to say back says it with
+ * clawt_store_writer_return() on the context that pushed it; the writer
+ * itself knows nothing of main contexts.
+ */
+
+#pragma once
+
+#if !defined(CLAWT_INSIDE) && !defined(CLAWT_COMPILATION)
+#error "Only <clawtilla.h> can be included directly."
+#endif
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+/*
+ * ClawtStoreJobFunc:
+ * @data: the job's data
+ *
+ * One job, run on the writer thread.  It owns nothing of the caller's
+ * but @data, and must not touch main-context-only state.
+ */
+typedef void (*ClawtStoreJobFunc)(gpointer data);
+
+/*
+ * clawt_store_writer_push:
+ * @run: what to do on the writer thread
+ * @data: (transfer full): passed to @run
+ * @destroy: (nullable): frees @data after @run, on the writer thread
+ *
+ * Queues @run behind everything pushed before it.  Never blocks.
+ */
+void clawt_store_writer_push(ClawtStoreJobFunc run,
+                             gpointer          data,
+                             GDestroyNotify    destroy);
+
+/*
+ * clawt_store_writer_return:
+ * @context: (nullable): where @func is to run; %NULL for the global default
+ * @func: what to run there
+ * @data: (transfer full): passed to @func
+ * @destroy: (nullable): frees @data after @func, on @context
+ *
+ * How a job hands its answer back: an idle source on @context, always.
+ * Not g_main_context_invoke(), which runs @func on the calling thread
+ * when it can acquire @context -- for a job, the writer thread, whenever
+ * the daemon's context is the global default and is between iterations.
+ */
+void clawt_store_writer_return(GMainContext   *context,
+                               GSourceFunc     func,
+                               gpointer        data,
+                               GDestroyNotify  destroy);
+
+/*
+ * clawt_store_writer_flush:
+ *
+ * Waits until every job pushed before the call has run.  A blocking
+ * wait: for teardown (clawt_daemon_stop(), a mailbox closing its file)
+ * and tests, never for a main context that is still serving.  Calling
+ * it from the writer thread is refused rather than deadlocking.
+ */
+void clawt_store_writer_flush(void);
+
+/*
+ * clawt_store_writer_is_current:
+ *
+ * Returns: whether the calling thread is the writer thread
+ */
+gboolean clawt_store_writer_is_current(void);
+
+/*
+ * clawt_store_writer_set_delay:
+ * @milliseconds: how long each job sleeps before it runs; 0 for none
+ *
+ * A test hook: a slow disk, on the writer and nowhere else, so a test
+ * can show the main context keeps running while the store is slow.
+ */
+void clawt_store_writer_set_delay(guint milliseconds);
+
+G_END_DECLS

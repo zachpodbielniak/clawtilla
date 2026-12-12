@@ -15867,6 +15867,18 @@ test_first_turn_usage_is_charged(gconstpointer data)
 		g_signal_emit_by_name(links, "link-added", "worker");
 	g_signal_emit_by_name(links, "message", "worker", "dm:user:worker",
 		"Done", clawt_task_get_id(task));
+	/*
+	 * The drain reads on the store writer and lands on the daemon's
+	 * context (VENTURE #361): the charge is there once it has.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+		while (clawt_loop_guard_get_task_spend(fixture.daemon->guard,
+		           clawt_task_get_id(task)) < 0.75 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture.context, FALSE);
+	}
 	g_assert_cmpfloat(clawt_loop_guard_get_task_spend(fixture.daemon->guard,
 		clawt_task_get_id(task)), ==, 0.75);
 	next = clawt_message_new("dm:user:worker", "worker", "another turn");

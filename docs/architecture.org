@@ -435,6 +435,30 @@ stop within 5 seconds~, and the zero is the tell:
 ~g_subprocess_get_identifier()~ returns NULL once the child is reaped, so
 the message was reporting a process that had already exited.
 
+*** The store writer (VENTURE #361)
+
+The main context does no file or database I/O on a delivery path.  What
+used to -- an agent's mailbox writes, the usage drain after each reply,
+an office character's media spend -- is a job on the *store writer*
+(~src/clawt-store-writer.c~): one exclusive thread, whose queue order is
+the run order, so a job pushed after another never overtakes it.  A job
+that has an answer hands it back with ~clawt_store_writer_return()~, an
+idle source attached to the context that asked.  Not
+~g_main_context_invoke()~: from the writer thread it runs the callback
+right there whenever it can acquire the context, which for a daemon on
+the global default context is any moment between iterations -- daemon
+state touched from the wrong thread.  A stop lands the usage drains
+that have run but not landed (~clawt_usage_land_pending()~) before the
+ledger is flushed, so their turns are tagged.  ~clawt_store_writer_flush()~ waits for every
+job pushed so far; it is for teardown (~clawt_daemon_stop()~, a mailbox
+closing its file) and tests, and refuses to run on the writer itself.
+~clawt_store_writer_set_delay()~ is a test hook that makes every job
+sleep first: a slow disk, on the writer only, which
+~tests/test-store-offloop.c~ uses to show a 50 ms timeout keeps firing
+while each of those paths waits on it.  The mailbox's own design (an
+in-memory copy whose writes are replayed on the file) is in
+[[file:mailboxes.org::#durability][mailboxes.org]].
+
 The synchronous client (~clawt_client_request~) blocks on a read.  A
 client that also wants to iterate a main loop -- the GTK app, or a test
 -- runs the request on another thread and pumps the loop meanwhile.

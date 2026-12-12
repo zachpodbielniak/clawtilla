@@ -1,0 +1,720 @@
+/*
+ * test-store-offloop.c - The daemon's stores are written off its main
+ * context (VENTURE #361)
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * Three paths used to run SQLite on the daemon's main context on every
+ * turn: the usage drain after each reply, an agent's mailbox leasing and
+ * acknowledging, and an office character's media spend.  Each now goes
+ * to the store writer (src/clawt-store-writer.h).
+ *
+ * The proof is a slow disk: clawt_store_writer_set_delay() makes every
+ * store job sleep 200 ms before it runs, and a 50 ms timeout on the main
+ * context keeps a record of the longest gap between its ticks.  While a
+ * reply is drained, a message is leased and acknowledged, or a media
+ * spend is recorded, the ticks keep coming.  Code that waits on the store
+ * on the main context shows a gap of at least the delay.
+ */
+
+#include <clawtilla.h>
+
+#include <glib/gstdio.h>
+#include <sqlite3.h>
+#include <ai-glib.h>
+
+#include "clawt-test-util.h"
+#include "clawt-store-writer.h"
+
+#include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
+
+/* How slow the disk is made, and how often the main context must answer. */
+#define STORE_DELAY_MS    (200)
+#define TICK_MS           (50)
+
+/*
+ * The longest gap allowed between two ticks.  Three ticks: room for a
+ * loaded test machine, and still well under the one store delay a
+ * blocking call would add (two, for a lease and its acknowledgement).
+ */
+#define MAX_GAP_USEC      (3 * TICK_MS * 1000)
+
+/* ── A ticking main context ──────────────────────────────────────── */
+
+typedef struct {
+	gint64 last;
+	gint64 max_gap;
+	guint  ticks;
+} Ticker;
+
+static gboolean
+on_tick(
+	gpointer data
+){
+	Ticker *ticker = data;
+	gint64 now = g_get_monotonic_time();
+
+	if (ticker->last != 0 && now - ticker->last > ticker->max_gap)
+		ticker->max_gap = now - ticker->last;
+	ticker->last = now;
+	ticker->ticks++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+/* A @TICK_MS timeout on @context, recording into @ticker. */
+static GSource *
+ticker_attach(
+	GMainContext *context,
+	Ticker       *ticker
+){
+	GSource *source = g_timeout_source_new(TICK_MS);
+
+	memset(ticker, 0, sizeof(*ticker));
+	ticker->last = g_get_monotonic_time();
+	g_source_set_callback(source, on_tick, ticker, NULL);
+	g_source_attach(source, context);
+
+	return source;
+}
+
+/* Runs @context until @flag is set (if given) and @usec have passed. */
+static void
+run_for(
+	GMainContext   *context,
+	gint64          usec,
+	const gboolean *flag
+){
+	gint64 deadline = g_get_monotonic_time() + usec;
+	gint64 give_up = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while ((g_get_monotonic_time() < deadline ||
+	        (flag != NULL && !*flag)) &&
+	       g_get_monotonic_time() < give_up)
+		g_main_context_iteration(context, TRUE);
+}
+
+/* ── A daemon to drive ───────────────────────────────────────────── */
+
+typedef struct {
+	gchar        *dir;
+	gchar        *config_path;
+	ClawtDaemon  *daemon;
+	GMainContext *context;
+} Fixture;
+
+static void
+fixture_setup(
+	Fixture     *fixture,
+	const gchar *extra_yaml
+){
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fixture->dir = g_dir_make_tmp("clawt-offloop-XXXXXX", NULL);
+	fixture->config_path = g_build_filename(fixture->dir, "config.yaml", NULL);
+
+	/* hermetic, as test-daemon.c's fixture: nothing outside the temp dir */
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  tailscale: false\n"
+		"  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/daemon.sock\"\n"
+		"  automation_dir: \"%s/pods\"\n"
+		"skills:\n  dir: \"%s/skills\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"%s",
+		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+		fixture->dir, extra_yaml != NULL ? extra_yaml : "");
+	g_file_set_contents(fixture->config_path, yaml, -1, &error);
+	g_assert_no_error(error);
+
+	fixture->context = g_main_context_new();
+	fixture->daemon = clawt_daemon_new(fixture->config_path, fixture->context);
+}
+
+static void
+fixture_teardown(
+	Fixture *fixture
+){
+	clawt_store_writer_set_delay(0);
+
+	if (fixture->daemon != NULL) {
+		clawt_daemon_stop(fixture->daemon);
+		g_clear_object(&fixture->daemon);
+	}
+
+	if (fixture->context != NULL)
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+
+	g_clear_pointer(&fixture->context, g_main_context_unref);
+	if (fixture->dir != NULL)
+		clawt_test_remove_tree(fixture->dir);
+	g_clear_pointer(&fixture->dir, g_free);
+	g_clear_pointer(&fixture->config_path, g_free);
+}
+
+/* ── (a) A reply's usage drain ───────────────────────────────────── */
+
+typedef struct {
+	Fixture     *fixture;
+	const gchar *task_id;
+	gint64       took;
+	gboolean     sent;
+} Reply;
+
+/* On the daemon's context: the agent's reply, as the link delivers it. */
+static gboolean
+send_reply(
+	gpointer data
+){
+	Reply *reply = data;
+	ClawtLinkServer *links = clawt_daemon_get_link_server(reply->fixture->daemon);
+	gint64 start = g_get_monotonic_time();
+
+	g_signal_emit_by_name(links, "message", "worker", "dm:user:worker",
+	                      "Done", reply->task_id);
+	reply->took = g_get_monotonic_time() - start;
+	reply->sent = TRUE;
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+test_reply_drain_keeps_the_loop_running(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *sessions = NULL;
+	ClawtTask *task;
+	Ticker ticker;
+	GSource *tick;
+	Reply reply = { 0 };
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 deadline;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	config = clawt_config_load(fixture.config_path, &error);
+	g_assert_no_error(error);
+	state_dir = clawt_config_agent_state_dir(config, "worker");
+	db_path = clawt_usage_database_path(state_dir);
+	sessions = g_path_get_dirname(db_path);
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
+	                                 "a costly turn", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_task_manager_start(fixture.daemon->tasks,
+	                                       clawt_task_get_id(task)));
+
+	/* the turn the reply ends, as libreclaw records it */
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "turn", "clawtilla", "room",
+		"model", "model", 1, 1, 750000, now, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	tick = ticker_attach(fixture.context, &ticker);
+	reply.fixture = &fixture;
+	reply.task_id = clawt_task_get_id(task);
+	{
+		GSource *idle = g_idle_source_new();
+
+		g_source_set_callback(idle, send_reply, &reply, NULL);
+		g_source_attach(idle, fixture.context);
+		g_source_unref(idle);
+	}
+
+	/* until the charge lands, and a little past the store's delay */
+	run_for(fixture.context, 2 * STORE_DELAY_MS * 1000, &reply.sent);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (clawt_loop_guard_get_task_spend(fixture.daemon->guard,
+	           clawt_task_get_id(task)) < 0.75 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("reply took %" G_GINT64_FORMAT " us, longest gap %"
+	               G_GINT64_FORMAT " us over %u ticks", reply.took,
+	               ticker.max_gap, ticker.ticks);
+	g_assert_cmpfloat(clawt_loop_guard_get_task_spend(fixture.daemon->guard,
+		clawt_task_get_id(task)), ==, 0.75);
+	g_assert_cmpint(reply.took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A drain lands on the thread that asked, never on the writer.  The
+ * caller's context here is the global default, and the main thread is
+ * not iterating it while the drain runs, so the writer could acquire it:
+ * g_main_context_invoke() would then run the landing -- the daemon's
+ * bookkeeping -- on the writer thread.
+ */
+typedef struct {
+	GThread  *thread;
+	gint64    cost;
+	gboolean  landed;
+} Landing;
+
+static void
+on_drained(
+	ClawtUsage  *usage,
+	const gchar *agent_id,
+	gint64       cost_micros,
+	gpointer     user_data
+){
+	Landing *landing = user_data;
+
+	(void)usage;
+	(void)agent_id;
+	landing->thread = g_thread_self();
+	landing->cost = cost_micros;
+	landing->landed = TRUE;
+}
+
+static void
+test_drain_lands_on_the_callers_thread(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-land-XXXXXX", NULL);
+	g_autofree gchar *db_path = g_build_filename(dir, "libreclaw.db", NULL);
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(ClawtUsage) usage = clawt_usage_new();
+	g_autoptr(GError) error = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 give_up;
+	Landing landing = { NULL, 0, FALSE };
+
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+	g_assert_true(clawt_usage_prime(usage, "worker", db_path, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "turn", "clawtilla", "room",
+		"model", "model", 1, 1, 125000, now, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	clawt_usage_drain_tagged_async(usage, "worker", db_path, NULL,
+	                               on_drained, &landing, NULL);
+
+	/* the writer finishes while nobody iterates the default context */
+	clawt_store_writer_flush();
+	g_usleep(50 * 1000);
+
+	give_up = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!landing.landed && g_get_monotonic_time() < give_up)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_true(landing.landed);
+	g_assert_true(landing.thread == g_thread_self());
+	g_assert_cmpint(landing.cost, ==, 125000);
+
+	g_clear_object(&usage);
+	clawt_test_remove_tree(dir);
+}
+
+/* ── (b) A lease and its acknowledgement ─────────────────────────── */
+
+typedef struct {
+	ClawtMailbox *mailbox;
+	gchar        *leased_id;
+	gint64        took;
+	gboolean      done;
+} RoundTrip;
+
+/* On the context: lease the next message and acknowledge it. */
+static gboolean
+lease_and_ack(
+	gpointer data
+){
+	RoundTrip *trip = data;
+	g_autoptr(ClawtMailboxItem) item = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 start = g_get_monotonic_time();
+
+	item = clawt_mailbox_lease(trip->mailbox, 0);
+	g_assert_nonnull(item);
+	trip->leased_id = g_strdup(clawt_mailbox_item_get_id(item));
+	g_assert_true(clawt_mailbox_ack(trip->mailbox, trip->leased_id, &error));
+	g_assert_no_error(error);
+	trip->took = g_get_monotonic_time() - start;
+	trip->done = TRUE;
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+test_lease_ack_keeps_the_loop_running(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-mb-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtMailbox) reopened = NULL;
+	g_autoptr(ClawtMailboxItem) after = NULL;
+	g_autoptr(ClawtMailboxItem) posted = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+	RoundTrip trip = { 0 };
+	Ticker ticker;
+	GSource *tick;
+	GSource *idle;
+
+	trip.mailbox = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+	posted = clawt_mailbox_item_new("user", "worker", "the message");
+	id = clawt_mailbox_post(trip.mailbox, posted, &error);
+	g_assert_no_error(error);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	tick = ticker_attach(context, &ticker);
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, lease_and_ack, &trip, NULL);
+	g_source_attach(idle, context);
+	g_source_unref(idle);
+
+	/* through both writes reaching the file */
+	run_for(context, 3 * STORE_DELAY_MS * 1000, &trip.done);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("lease + ack took %" G_GINT64_FORMAT " us, longest gap %"
+	               G_GINT64_FORMAT " us over %u ticks", trip.took,
+	               ticker.max_gap, ticker.ticks);
+	g_assert_cmpstr(trip.leased_id, ==, id);
+	g_assert_cmpint(trip.took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	/* And the file has both: closing waits for the writer. */
+	clawt_store_writer_set_delay(0);
+	g_clear_object(&trip.mailbox);
+	reopened = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+	after = clawt_mailbox_get(reopened, id);
+	g_assert_nonnull(after);
+	g_assert_cmpint(clawt_mailbox_item_get_state(after), ==,
+	                CLAWT_MAILBOX_ACKED);
+	g_assert_cmpuint(clawt_mailbox_item_get_attempts(after), ==, 1);
+
+	g_clear_object(&reopened);
+	g_free(trip.leased_id);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * The writer keeps the order the calls were made in.  The same item is
+ * leased (attempts 1), put back (0), leased again (1) and acknowledged,
+ * all while the store is slow.  The lease only takes a pending item, so
+ * had the acknowledgement reached the file before the second lease, the
+ * lease would have found nothing to take and the file would say acked
+ * with 0 attempts; it has to say acked with 1.  And every read in
+ * between is answered with every write before it, queued or not.
+ */
+static void
+test_ack_then_lease_in_order(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-order-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(ClawtMailbox) reopened = NULL;
+	g_autoptr(ClawtMailboxItem) first = NULL;
+	g_autoptr(ClawtMailboxItem) second = NULL;
+	g_autoptr(ClawtMailboxItem) again = NULL;
+	g_autoptr(ClawtMailboxItem) other = NULL;
+	g_autoptr(ClawtMailboxItem) none = NULL;
+	g_autoptr(ClawtMailboxItem) a_after = NULL;
+	g_autoptr(ClawtMailboxItem) b_after = NULL;
+	g_autoptr(ClawtMailboxItem) last = NULL;
+	g_autoptr(GPtrArray) acked = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *a = NULL;
+	g_autofree gchar *b = NULL;
+	ClawtMailboxFilter filter = { CLAWT_MAILBOX_ACKED, 50, TRUE };
+	gint64 start;
+
+	mailbox = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+	first = clawt_mailbox_item_new("user", "worker", "first");
+	a = clawt_mailbox_post(mailbox, first, &error);
+	g_assert_no_error(error);
+	second = clawt_mailbox_item_new("user", "worker", "second");
+	b = clawt_mailbox_post(mailbox, second, &error);
+	g_assert_no_error(error);
+
+	clawt_store_writer_set_delay(50);
+	start = g_get_monotonic_time();
+
+	again = clawt_mailbox_lease(mailbox, 0);
+	g_assert_cmpstr(clawt_mailbox_item_get_id(again), ==, a);
+	g_assert_true(clawt_mailbox_unlease(mailbox, a, &error));
+	g_assert_no_error(error);
+	g_clear_pointer(&again, clawt_mailbox_item_free);
+	again = clawt_mailbox_lease_id(mailbox, a, 0);
+	g_assert_nonnull(again);
+	g_assert_true(clawt_mailbox_ack(mailbox, a, &error));
+	g_assert_no_error(error);
+
+	/* the acknowledged item is not leased again; the next one is */
+	other = clawt_mailbox_lease(mailbox, 0);
+	g_assert_nonnull(other);
+	g_assert_cmpstr(clawt_mailbox_item_get_id(other), ==, b);
+	none = clawt_mailbox_lease(mailbox, 0);
+	g_assert_null(none);
+
+	/* a listing reflects the writes still queued for the file */
+	acked = clawt_mailbox_list(mailbox, &filter);
+	g_assert_cmpuint(acked->len, ==, 1);
+	g_assert_cmpstr(clawt_mailbox_item_get_id(g_ptr_array_index(acked, 0)),
+	                ==, a);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+
+	/* none of it waited on the slow store */
+	g_assert_cmpint(g_get_monotonic_time() - start, <, 50 * 1000);
+
+	/* closing waits for every write; the file then says what the calls did */
+	g_clear_object(&mailbox);
+	clawt_store_writer_set_delay(0);
+	reopened = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+	a_after = clawt_mailbox_get(reopened, a);
+	b_after = clawt_mailbox_get(reopened, b);
+	g_assert_cmpint(clawt_mailbox_item_get_state(a_after), ==,
+	                CLAWT_MAILBOX_ACKED);
+	g_assert_cmpuint(clawt_mailbox_item_get_attempts(a_after), ==, 1);
+	g_assert_cmpint(clawt_mailbox_item_get_state(b_after), ==,
+	                CLAWT_MAILBOX_LEASED);
+	last = clawt_mailbox_lease(reopened, 0);
+	g_assert_null(last);
+
+	g_clear_object(&reopened);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * Closing a mailbox with writes queued: the close waits for them, and
+ * nothing reaches the file afterwards -- the file is the same a moment
+ * later as when the close returned.
+ */
+static void
+test_close_drains_then_stops(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-close-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(ClawtMailbox) reopened = NULL;
+	g_autoptr(GError) error = NULL;
+	GStatBuf closed;
+	GStatBuf later;
+	guint i;
+
+	mailbox = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+
+	clawt_store_writer_set_delay(30);
+	for (i = 0; i < 5; i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("user",
+			"worker", "queued behind a slow disk");
+		g_autofree gchar *id = clawt_mailbox_post(mailbox, item, &error);
+
+		g_assert_no_error(error);
+		g_assert_nonnull(id);
+	}
+
+	g_clear_object(&mailbox);
+	g_assert_cmpint(g_stat(path, &closed), ==, 0);
+	g_usleep(150 * 1000);
+	g_assert_cmpint(g_stat(path, &later), ==, 0);
+	g_assert_cmpint((gint64)later.st_size, ==, (gint64)closed.st_size);
+	g_assert_cmpint((gint64)later.st_mtime, ==, (gint64)closed.st_mtime);
+
+	clawt_store_writer_set_delay(0);
+	reopened = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_depth(reopened), ==, 5);
+
+	g_clear_object(&reopened);
+	clawt_test_remove_tree(dir);
+}
+
+/* ── (c) An office character's media spend ───────────────────────── */
+
+typedef struct {
+	Fixture   *fixture;
+	GPtrArray *jobs;
+	gint64     took;
+	gboolean   done;
+} Spend;
+
+static gboolean
+record_spend(
+	gpointer data
+){
+	Spend *spend = data;
+	gint64 start = g_get_monotonic_time();
+
+	clawt_daemon_office_media_record_spend(spend->fixture->daemon, "worker",
+	                                       "meshy", spend->jobs);
+	spend->took = g_get_monotonic_time() - start;
+	spend->done = TRUE;
+
+	return G_SOURCE_REMOVE;
+}
+
+/* What the agent's media spend file says, read on this thread. */
+static gint64
+spent_micros(
+	Fixture *fixture,
+	gint64  *calls
+){
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *path = NULL;
+	gint64 micros = 0;
+
+	config = clawt_config_load(fixture->config_path, &error);
+	g_assert_no_error(error);
+	state_dir = clawt_config_agent_state_dir(config, "worker");
+	path = clawt_media_spend_path(state_dir);
+	clawt_media_spend_since(path, 0, 0, &micros, NULL, calls);
+
+	return micros;
+}
+
+static void
+test_media_spend_keeps_the_loop_running(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) jobs = g_ptr_array_new_with_free_func(g_object_unref);
+	Spend spend = { 0 };
+	Ticker ticker;
+	GSource *tick;
+	GSource *idle;
+	gint64 calls = 0;
+	guint i;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *job_id = g_strdup_printf("job-%u", i);
+		AiMediaJob *job = ai_media_job_new(job_id, AI_MEDIA_JOB_STATE_DONE);
+
+		ai_media_job_set_cost_micro_usd(job, 40000);
+		g_ptr_array_add(jobs, job);
+	}
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	tick = ticker_attach(fixture.context, &ticker);
+	spend.fixture = &fixture;
+	spend.jobs = jobs;
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, record_spend, &spend, NULL);
+	g_source_attach(idle, fixture.context);
+	g_source_unref(idle);
+
+	run_for(fixture.context, 2 * STORE_DELAY_MS * 1000, &spend.done);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("recording took %" G_GINT64_FORMAT " us, longest gap %"
+	               G_GINT64_FORMAT " us over %u ticks", spend.took,
+	               ticker.max_gap, ticker.ticks);
+	g_assert_cmpint(spend.took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	/* the rows are written once the writer has run */
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_cmpint(spent_micros(&fixture, &calls), ==, 80000);
+	g_assert_cmpint(calls, ==, 2);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A daemon stopped with store jobs queued: clawt_daemon_stop() returns
+ * once they have run, so what was queued is on disk, and the daemon is
+ * freed with nothing of it left behind.
+ */
+static void
+test_stop_drains_queued_jobs(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) jobs = g_ptr_array_new_with_free_func(g_object_unref);
+	ClawtDaemon *gone;
+	gint64 calls = 0;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	g_ptr_array_add(jobs, ai_media_job_new("queued", AI_MEDIA_JOB_STATE_DONE));
+	ai_media_job_set_cost_micro_usd(g_ptr_array_index(jobs, 0), 5000);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	clawt_daemon_office_media_record_spend(fixture.daemon, "worker", "meshy",
+	                                       jobs);
+
+	clawt_daemon_stop(fixture.daemon);
+	g_assert_cmpint(spent_micros(&fixture, &calls), ==, 5000);
+	g_assert_cmpint(calls, ==, 1);
+
+	/*
+	 * The landing holds the daemon weakly: it goes with its last ref,
+	 * once the context has let the stopped listeners go (see
+	 * fixture_teardown()), and the landing then charges nothing.
+	 */
+	gone = fixture.daemon;
+	g_object_add_weak_pointer(G_OBJECT(gone), (gpointer *)&gone);
+	g_clear_object(&fixture.daemon);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_null(gone);
+
+	fixture_teardown(&fixture);
+}
+
+int
+main(int argc, char *argv[])
+{
+	clawt_test_init(&argc, &argv);
+
+	g_test_add_func("/store-offloop/usage/reply-drain-keeps-the-loop-running",
+	                test_reply_drain_keeps_the_loop_running);
+	g_test_add_func("/store-offloop/usage/drain-lands-on-the-callers-thread",
+	                test_drain_lands_on_the_callers_thread);
+	g_test_add_func("/store-offloop/mailbox/lease-ack-keeps-the-loop-running",
+	                test_lease_ack_keeps_the_loop_running);
+	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",
+	                test_ack_then_lease_in_order);
+	g_test_add_func("/store-offloop/mailbox/close-drains-then-stops",
+	                test_close_drains_then_stops);
+	g_test_add_func("/store-offloop/media/spend-keeps-the-loop-running",
+	                test_media_spend_keeps_the_loop_running);
+	g_test_add_func("/store-offloop/daemon/stop-drains-queued-jobs",
+	                test_stop_drains_queued_jobs);
+
+	return g_test_run();
+}

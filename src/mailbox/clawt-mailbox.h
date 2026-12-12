@@ -58,6 +58,12 @@ struct _ClawtMailboxFilter {
  * A database that cannot be read is moved aside and recreated rather than
  * failing: a corrupt queue should cost the messages in it, not the agent.
  *
+ * The file is read once, here, into an in-memory copy that every later
+ * call reads and writes; the copy's writes reach the file on the store
+ * writer thread, in order (VENTURE #361).  Dropping the last reference
+ * waits for the writer to finish this mailbox's writes and closes the
+ * file.  A @db_path of ":memory:" has no file and no writer.
+ *
  * Returns: (transfer full) (nullable): the mailbox, or %NULL
  */
 ClawtMailbox *clawt_mailbox_new(const gchar  *agent_id,
@@ -533,11 +539,10 @@ GPtrArray *clawt_mailbox_turn_recover_full(ClawtMailbox       *self,
  * (VENTURE #230), so a restart that cuts the turn can resume that
  * session.  Records that already name it are left alone.
  *
- * Safe to call from any thread, and meant to be called from a worker:
- * it opens a connection of its own to the mailbox file for the one
- * statement, rather than using the one the daemon's main context reads
- * through.  A mailbox with no file (an in-memory one) records nothing
- * and returns %TRUE.
+ * Safe to call from any thread.  It writes the mailbox's in-memory copy
+ * (VENTURE #361), whose connection serializes callers, and the store
+ * writer carries it to the file after every write before it.  A mailbox
+ * with no file (an in-memory one) records nothing and returns %TRUE.
  *
  * Returns: %TRUE when the statement ran
  */

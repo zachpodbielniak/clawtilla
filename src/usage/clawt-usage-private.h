@@ -14,6 +14,8 @@
 
 #include <glib.h>
 
+#include "usage/clawt-usage.h"
+
 G_BEGIN_DECLS
 
 /* 4210 -> "4,210": a column of token counts is read, not parsed */
@@ -30,5 +32,56 @@ typedef void (*ClawtUsageScanHook)(const gchar *state_dir,
                                    gpointer     user_data);
 
 void clawt_usage_set_scan_hook(ClawtUsageScanHook hook, gpointer user_data);
+
+/*
+ * ClawtUsageDrainedFunc:
+ * @usage: the #ClawtUsage drained
+ * @agent_id: whose usage
+ * @cost_micros: what @agent_id spent since the previous drain; 0 on the
+ *   first sight of it, which only sets the watermark
+ * @user_data: as given to clawt_usage_drain_tagged_async()
+ *
+ * Where an asynchronous drain lands, on the context that asked for it.
+ */
+typedef void (*ClawtUsageDrainedFunc)(ClawtUsage  *usage,
+                                      const gchar *agent_id,
+                                      gint64       cost_micros,
+                                      gpointer     user_data);
+
+/*
+ * clawt_usage_drain_tagged_async:
+ * @self: a #ClawtUsage
+ * @agent_id: whose usage to read
+ * @db_path: that agent's libreclaw database
+ * @origin: (nullable): tags each new turn, as for clawt_usage_drain_tagged()
+ * @done: (nullable): called with the cost once the new turns are tagged
+ * @user_data: for @origin and @done
+ * @destroy: (nullable): frees @user_data after @done
+ *
+ * clawt_usage_drain_tagged() with the database read on the store writer
+ * (VENTURE #361) and nothing read on the calling thread.  @origin and
+ * @done run on the calling thread's default main context, in that
+ * order; drains run, and land, in the order they were asked for.
+ */
+void clawt_usage_drain_tagged_async(ClawtUsage            *self,
+                                    const gchar           *agent_id,
+                                    const gchar           *db_path,
+                                    ClawtUsageOriginFunc   origin,
+                                    ClawtUsageDrainedFunc  done,
+                                    gpointer               user_data,
+                                    GDestroyNotify         destroy);
+
+/*
+ * clawt_usage_land_pending:
+ * @self: a #ClawtUsage
+ *
+ * Lands, now and on the calling thread, every drain that has run on the
+ * store writer and not landed yet, oldest first: its turns tagged, its
+ * callback called.  For a stop: after clawt_store_writer_flush() every
+ * drain has run, and after this every one has landed, so the ledger tags
+ * they queue are flushed with the rest.  Call it on the thread the drains
+ * were asked for on.
+ */
+void clawt_usage_land_pending(ClawtUsage *self);
 
 G_END_DECLS

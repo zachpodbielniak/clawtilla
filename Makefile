@@ -320,6 +320,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-git-remote.c \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \
+	$(SRCDIR)/clawt-store-writer.c \
 	$(SRCDIR)/clawt-backup.c \
 	$(SRCDIR)/clawt-qr.c \
 	$(SRCDIR)/config/clawt-config-schema.c \

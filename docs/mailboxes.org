@@ -14,7 +14,11 @@ chief-of-staff can fan work out faster than the workers drain it, and a
 daemon killed mid-turn does not lose anything.
 
 The store is SQLite in WAL mode at
-~<state_dir>/agents/<id>/mailbox.db~, written only by the daemon.
+~<state_dir>/agents/<id>/mailbox.db~, written only by the daemon.  The
+daemon's main context never touches the file after the mailbox opens
+(since 0.86.0, VENTURE #361): it works on an in-memory copy, and the
+file is written behind it on the store writer thread -- see
+[[#durability][Durability]].
 
 ** One message, several mailboxes
 
@@ -276,24 +280,71 @@ relying on it: the guarantee is available to a caller that opts in, not
 a property of the queue.
 
 ** Durability
+:PROPERTIES:
+:CUSTOM_ID: durability
+:END:
 
 WAL journalling with ~synchronous=NORMAL~, one file per agent at 0600,
 and a five-second busy timeout so a lock held by a backup or a
 checkpoint is a short pause rather than an instant failure.
 
-Every write is checked.  ~sqlite3_step()~ returning ~SQLITE_BUSY~ is not
-a rare event once a second connection touches the file, and ignoring the
-return value meant the queue reported success while the row was
-untouched -- which surfaced as the same message being leased twice and
-as acknowledgements that did not stick.  A write that did not complete
-is reported to its caller, never assumed.
+*** The copy and the file (since 0.86.0, VENTURE #361)
 
-What that buys you: an item that was accepted is on disk before the post
-returns, and a daemon killed at any point loses at most the turn in
-flight -- which comes back when its lease expires.  What it does not buy
-you is a record of the conversation.  The queue is a queue, not an
-archive; the transcript and the event log are the durable record of what
-was said.
+Every delivery leases, and every delivered message is acknowledged, so
+the mailbox is written several times per turn -- and those writes used
+to run on the daemon's main context, where a slow disk froze every
+other agent, timer and client behind them.  Now:
+
+- When a mailbox opens (an agent is added, the daemon starts), the file
+  is opened, checked, migrated and loaded once into an in-memory SQLite
+  database.  That load is still on the calling thread; it is not a
+  delivery path.
+- Every call after that -- post, lease, ack, nack, list, depth, the turn
+  records -- runs the same statements it always did, against the
+  in-memory copy.  So priorities, ~not_before~, expiry, leases, retry
+  backoff and dead-lettering are unchanged by construction: it is the
+  same SQL on the same schema.
+- Each statement that writes is captured as it starts, with its bound
+  values written out (~sqlite3_expanded_sql()~).  When the copy commits,
+  what it wrote since the last commit is pushed, as one job, to the
+  *store writer* -- one thread for the whole daemon, which runs its jobs
+  in the order they were pushed -- and replayed on the file in one
+  transaction.  A rollback on the copy discards it.  A transaction the
+  mailbox opens (a turn record and its items) reaches the file whole or
+  not at all.
+- Order is preserved end to end.  The copy changes in the order the
+  calls were made, the jobs are pushed in that order, and the one
+  writer thread runs them in that order -- so an acknowledgement never
+  lands after a later lease of the same item, and the file passes
+  through every state the copy did.  A read is answered by the copy,
+  which already holds every write before it, so a listing never misses
+  a write that is still queued for the file.
+- Dropping a mailbox (an agent removed, the daemon stopping) queues the
+  file's close behind its writes and waits for the writer to reach it:
+  once that returns everything is on disk, a mailbox opened on the same
+  file sees all of it, and nothing is written after the close.  That
+  wait is the one blocking call left, and it only happens when a
+  mailbox goes away.  ~clawt_daemon_stop()~ flushes the writer as well.
+
+A write the file refuses (a full disk, a lock held past the busy
+timeout) is logged as ~mailbox <id>: a write did not reach the file~;
+the copy has already moved on, and the next start reads the file.
+
+What that buys you: nothing a delivery does waits for the disk, and an
+orderly stop leaves the file exactly as the copy was.  What it costs: a
+write is on disk a moment after the call returns, not before.  A daemon
+killed outright -- ~SIGKILL~, a power cut -- loses the writes still
+queued, in practice the last few milliseconds.  A lost lease or
+acknowledgement is a redelivery on the next start, as an expired lease
+always was; a lost post is a message its sender was told was queued.
+Neither buys a record of the conversation: the queue is a queue, not an
+archive, and the transcript and the event log are the durable record of
+what was said.
+
+~clawt_mailbox_turn_set_cli_session()~ may be called from any thread:
+it writes through the copy, whose connection serializes callers
+(~SQLITE_OPEN_FULLMUTEX~), and the writer carries it to the file.  It
+used to open a second connection to the file for its one statement.
 
 ** A turn a restart cut short
 

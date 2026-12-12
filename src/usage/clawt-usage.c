@@ -25,6 +25,7 @@
 
 #include "usage/clawt-usage.h"
 #include "usage/clawt-usage-private.h"
+#include "clawt-store-writer.h"
 
 /*
  * One agent's place in its own history.
@@ -39,11 +40,33 @@ typedef struct {
     gint64      last_recorded_at;
     gint64      last_id;
     gboolean    primed;
+
+    /*
+     * A drain is out on the store writer and is using @db (VENTURE
+     * #361).  Nothing else touches @db or moves the watermark meanwhile;
+     * clawt_usage_forget() leaves the mark @forgotten for the drain to
+     * free when it is done.
+     */
+    gboolean    busy;
+    gboolean    forgotten;
 } AgentWatermark;
 
 struct _ClawtUsage {
     GObject     parent_instance;
-    GHashTable *watermarks;   /* agent id -> AgentWatermark* */
+    GHashTable *watermarks;   /* agent id -> AgentWatermark*, under @lock */
+
+    /*
+     * The watermarks are read and moved by the store writer's drains as
+     * well as by the caller's thread (VENTURE #361).  Held for the
+     * bookkeeping only, never across a query a drain runs.
+     */
+    GMutex      lock;
+
+    /*
+     * Drains that have run on the writer and not yet landed, oldest
+     * first, under @lock: what clawt_usage_land_pending() lands at once.
+     */
+    GQueue      landing;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtUsage, clawt_usage, G_TYPE_OBJECT)
@@ -689,17 +712,34 @@ clawt_usage_fleet_stoppable_count(JsonObject *reply)
 
 /* ── Charging ────────────────────────────────────────────────────── */
 
+/* Frees @mark, closing its database. */
 static void
-agent_watermark_free(gpointer data)
+agent_watermark_close(AgentWatermark *mark)
 {
-    AgentWatermark *mark = data;
-
     if (mark->db != NULL) {
         lc_database_close(mark->db);
         g_object_unref(mark->db);
     }
 
     g_free(mark);
+}
+
+/*
+ * The watermark table's free function.  A mark a drain is still using
+ * is not freed here but marked forgotten; the drain frees it when it
+ * lands on the writer (drain_job_run()).  Called with self->lock held.
+ */
+static void
+agent_watermark_free(gpointer data)
+{
+    AgentWatermark *mark = data;
+
+    if (mark->busy) {
+        mark->forgotten = TRUE;
+        return;
+    }
+
+    agent_watermark_close(mark);
 }
 
 ClawtUsage *
@@ -715,11 +755,14 @@ clawt_usage_prime(ClawtUsage *self, const gchar *agent_id,
 	AgentWatermark *mark;
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GError) local = NULL;
+	g_autoptr(GMutexLocker) locker = NULL;
 	ClawtUsageTotals totals = { 0, 0, 0, 0 };
 
 	g_return_val_if_fail(CLAWT_IS_USAGE(self), FALSE);
 	g_return_val_if_fail(agent_id != NULL, FALSE);
 	g_return_val_if_fail(db_path != NULL, FALSE);
+
+	locker = g_mutex_locker_new(&self->lock);
 
 	mark = g_hash_table_lookup(self->watermarks, agent_id);
 	if (mark == NULL) {
@@ -728,6 +771,12 @@ clawt_usage_prime(ClawtUsage *self, const gchar *agent_id,
 	}
 	/* Reconnects must not consume costs that have not reached a reply yet. */
 	if (mark->primed)
+		return TRUE;
+	/*
+	 * A drain is out (VENTURE #361): an unprimed mark's first drain sets
+	 * the watermark and charges nothing, which is what priming does.
+	 */
+	if (mark->busy)
 		return TRUE;
 	if (mark->db == NULL) {
 		mark->db = open_agent_database(db_path, &local);
@@ -812,6 +861,7 @@ clawt_usage_drain_tagged(ClawtUsage *self, const gchar *agent_id,
     ClawtUsageTotals  totals = { 0, 0, 0, 0 };
     GPtrArray        *rows;
     g_autoptr(GError) error = NULL;
+    g_autoptr(GMutexLocker) locker = NULL;
     gint64            max_id;
     gint64            max_time;
 
@@ -819,10 +869,22 @@ clawt_usage_drain_tagged(ClawtUsage *self, const gchar *agent_id,
     g_return_val_if_fail(agent_id != NULL, 0);
     g_return_val_if_fail(db_path != NULL, 0);
 
+    locker = g_mutex_locker_new(&self->lock);
+
     mark = g_hash_table_lookup(self->watermarks, agent_id);
     if (mark == NULL) {
         mark = g_new0(AgentWatermark, 1);
         g_hash_table_insert(self->watermarks, g_strdup(agent_id), mark);
+    }
+
+    /*
+     * An asynchronous drain owns the handle and the watermark until it
+     * lands (VENTURE #361); what it reads it charges, so this one has
+     * nothing to add.
+     */
+    if (mark->busy) {
+        g_debug("usage: %s is being drained on the writer", agent_id);
+        return 0;
     }
 
     /*
@@ -885,7 +947,234 @@ clawt_usage_forget(ClawtUsage *self, const gchar *agent_id)
     g_return_if_fail(CLAWT_IS_USAGE(self));
     g_return_if_fail(agent_id != NULL);
 
+    /* a mark a drain is using is freed by the drain (agent_watermark_free()) */
+    g_mutex_lock(&self->lock);
     g_hash_table_remove(self->watermarks, agent_id);
+    g_mutex_unlock(&self->lock);
+}
+
+/* ── Draining on the store writer (VENTURE #361) ─────────────────── */
+
+/*
+ * The daemon drains an agent's usage after every reply, and the drain is
+ * a query on that agent's libreclaw database.  It used to run on the
+ * main context.  Now the query runs on the store writer, and only the
+ * bookkeeping that needs the daemon -- which turn each new row was, and
+ * what the cost is charged to -- comes back to the caller's context.
+ *
+ * One drain per agent at a time, and in order: the writer is one thread,
+ * so two drains queued for one agent run one after the other, and the
+ * second reads from where the first moved the watermark.  The watermark
+ * is moved on the writer, under the lock, before the result goes back,
+ * so it never depends on when the caller's context gets round to it.
+ */
+typedef struct {
+	ClawtUsage            *self;       /* owned */
+	gchar                 *agent_id;
+	gchar                 *db_path;
+	ClawtUsageOriginFunc   origin;
+	ClawtUsageDrainedFunc  done;
+	gpointer               user_data;
+	GDestroyNotify         destroy;
+	GMainContext          *context;    /* owned: where it lands */
+
+	/* filled on the writer */
+	GPtrArray             *rows;       /* new rows to tag, or NULL */
+	gint64                 min_id;     /* the watermark the rows are past */
+	gint64                 cost_micros;
+	gboolean               landed;     /* caller's thread only */
+} DrainJob;
+
+static void
+drain_job_free(
+	gpointer data
+){
+	DrainJob *job = data;
+
+	/* a source dropped unrun leaves no pointer behind in the queue */
+	g_mutex_lock(&job->self->lock);
+	g_queue_remove(&job->self->landing, job);
+	g_mutex_unlock(&job->self->lock);
+
+	if (job->destroy != NULL)
+		job->destroy(job->user_data);
+	g_clear_pointer(&job->rows, g_ptr_array_unref);
+	g_clear_pointer(&job->context, g_main_context_unref);
+	g_free(job->agent_id);
+	g_free(job->db_path);
+	g_clear_object(&job->self);
+	g_free(job);
+}
+
+/*
+ * Back on the caller's context: tag the new turns, then say what it cost.
+ * Once, whether its source or clawt_usage_land_pending() gets there first.
+ */
+static void
+drain_job_land_now(
+	DrainJob *job
+){
+	if (job->landed)
+		return;
+	job->landed = TRUE;
+
+	g_mutex_lock(&job->self->lock);
+	g_queue_remove(&job->self->landing, job);
+	g_mutex_unlock(&job->self->lock);
+
+	if (job->rows != NULL)
+		tag_rows(job->rows, job->min_id, job->agent_id, job->db_path,
+		         job->origin, job->user_data);
+
+	if (job->done != NULL)
+		job->done(job->self, job->agent_id, job->cost_micros, job->user_data);
+}
+
+static gboolean
+drain_job_land(
+	gpointer data
+){
+	drain_job_land_now(data);
+
+	return G_SOURCE_REMOVE;
+}
+
+void
+clawt_usage_land_pending(
+	ClawtUsage *self
+){
+	g_return_if_fail(CLAWT_IS_USAGE(self));
+
+	/*
+	 * One at a time, oldest first, the lock dropped around each: landing
+	 * runs the caller's callbacks.  Each job stays owned by its source,
+	 * which finds it landed and does nothing.
+	 */
+	for (;;) {
+		DrainJob *job;
+
+		g_mutex_lock(&self->lock);
+		job = g_queue_peek_head(&self->landing);
+		g_mutex_unlock(&self->lock);
+
+		if (job == NULL)
+			break;
+
+		drain_job_land_now(job);
+	}
+}
+
+/* On the writer: read past the watermark and move it. */
+static void
+drain_job_run(
+	gpointer data
+){
+	DrainJob *job = data;
+	ClawtUsage *self = job->self;
+	ClawtUsageTotals totals = { 0, 0, 0, 0 };
+	g_autoptr(GError) error = NULL;
+	AgentWatermark *mark;
+	LcDatabase *db;
+	GPtrArray *rows = NULL;
+	gint64 last_id;
+	gint64 last_time;
+	gint64 max_id;
+	gint64 max_time;
+	gboolean primed;
+
+	/* Claim the mark: nobody moves it, or uses its handle, until we are done. */
+	g_mutex_lock(&self->lock);
+	mark = g_hash_table_lookup(self->watermarks, job->agent_id);
+	if (mark == NULL) {
+		mark = g_new0(AgentWatermark, 1);
+		g_hash_table_insert(self->watermarks, g_strdup(job->agent_id), mark);
+	}
+	mark->busy = TRUE;
+	db = mark->db;
+	last_id = mark->last_id;
+	last_time = mark->last_recorded_at;
+	primed = mark->primed;
+	g_mutex_unlock(&self->lock);
+
+	/* The query, with no lock held. */
+	if (db == NULL) {
+		db = open_agent_database(job->db_path, &error);
+		if (db == NULL && error != NULL)
+			g_debug("usage: cannot read %s: %s", job->db_path, error->message);
+	}
+
+	max_id = last_id;
+	max_time = last_time;
+
+	if (db != NULL) {
+		rows = lc_database_query_token_usage(db, NULL, NULL, last_time, 0,
+		                                     &error);
+		if (rows == NULL)
+			g_debug("usage: cannot query %s: %s", job->db_path,
+			        error != NULL ? error->message : "unknown error");
+		else
+			accumulate_rows(rows, last_id, &totals, &max_id, &max_time);
+	}
+
+	/* Move the watermark, give the mark back. */
+	g_mutex_lock(&self->lock);
+	mark->db = db;
+	mark->busy = FALSE;
+
+	if (db != NULL && rows != NULL) {
+		mark->last_id = max_id;
+		mark->last_recorded_at = max_time;
+		/*
+		 * The first sight of an agent sets the watermark and charges
+		 * nothing, as clawt_usage_drain_tagged() does.
+		 */
+		mark->primed = TRUE;
+		if (primed) {
+			job->rows = g_ptr_array_ref(rows);
+			job->min_id = last_id;
+			job->cost_micros = totals.cost_micros;
+		}
+	}
+
+	if (mark->forgotten)
+		agent_watermark_close(mark);
+	g_queue_push_tail(&self->landing, job);
+	g_mutex_unlock(&self->lock);
+
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	clawt_store_writer_return(job->context, drain_job_land, job,
+	                          drain_job_free);
+}
+
+void
+clawt_usage_drain_tagged_async(
+	ClawtUsage            *self,
+	const gchar           *agent_id,
+	const gchar           *db_path,
+	ClawtUsageOriginFunc   origin,
+	ClawtUsageDrainedFunc  done,
+	gpointer               user_data,
+	GDestroyNotify         destroy
+){
+	DrainJob *job;
+
+	g_return_if_fail(CLAWT_IS_USAGE(self));
+	g_return_if_fail(agent_id != NULL);
+	g_return_if_fail(db_path != NULL);
+
+	job = g_new0(DrainJob, 1);
+	job->self = g_object_ref(self);
+	job->agent_id = g_strdup(agent_id);
+	job->db_path = g_strdup(db_path);
+	job->origin = origin;
+	job->done = done;
+	job->user_data = user_data;
+	job->destroy = destroy;
+	job->context = g_main_context_ref_thread_default();
+
+	/* freed by drain_job_land()'s source, not by the writer */
+	clawt_store_writer_push(drain_job_run, job, NULL);
 }
 
 /* ── GObject ─────────────────────────────────────────────────────── */
@@ -895,7 +1184,9 @@ clawt_usage_finalize(GObject *object)
 {
     ClawtUsage *self = CLAWT_USAGE(object);
 
+    /* no drain is out: each holds a reference until it has landed */
     g_clear_pointer(&self->watermarks, g_hash_table_unref);
+    g_mutex_clear(&self->lock);
 
     G_OBJECT_CLASS(clawt_usage_parent_class)->finalize(object);
 }
@@ -913,6 +1204,8 @@ clawt_usage_init(ClawtUsage *self)
 {
     self->watermarks = g_hash_table_new_full(g_str_hash, g_str_equal,
                                              g_free, agent_watermark_free);
+    g_mutex_init(&self->lock);
+    g_queue_init(&self->landing);
 }
 
 gboolean

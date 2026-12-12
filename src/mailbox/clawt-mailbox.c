@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "mailbox/clawt-mailbox.h"
+#include "clawt-store-writer.h"
 
 #include <glib/gstdio.h>
 #include <sqlite3.h>
@@ -25,12 +26,35 @@ enum {
 
 static guint signals[N_SIGNALS];
 
+/*
+ * The mailbox file, as the store writer holds it (VENTURE #361).
+ *
+ * Touched only on the writer thread once the mailbox is open: the jobs
+ * that write through it and the one that closes it run there, in the
+ * order they were pushed, so nothing is written after the close.
+ */
+typedef struct {
+    sqlite3 *db;
+    gchar   *agent_id;
+} MailboxFile;
+
 struct _ClawtMailbox {
     GObject parent_instance;
 
     gchar   *agent_id;
     gchar   *db_path;
+
+    /*
+     * What every read and write on the caller's thread goes to.  For a
+     * mailbox with a file of its own, an in-memory copy of it, loaded
+     * when the mailbox opens; the writes made to the copy are replayed
+     * on the file by the store writer (see "The copy and the file"
+     * below).  For an in-memory mailbox, the only database there is.
+     */
     sqlite3 *db;
+
+    MailboxFile *file;    /* NULL for an in-memory mailbox */
+    GPtrArray   *batch;   /* expanded SQL written since the last commit */
 
     guint               max_depth;
     ClawtOverflowPolicy overflow;
@@ -566,6 +590,300 @@ quarantine_and_recreate(ClawtMailbox *self, GError **error)
     return apply_schema(self->db, error);
 }
 
+/* ── The copy and the file (VENTURE #361) ───────────────────────── */
+
+/*
+ * The daemon's main context never waits on the mailbox file.
+ *
+ * A mailbox with a file of its own is loaded, when it opens, into an
+ * in-memory SQLite database, and every read and write the mailbox makes
+ * afterwards goes to that copy: the same statements, against the same
+ * schema, so leasing, acknowledging, dead-lettering, expiry and delivery
+ * order are the statements they always were.  No file, no lock, no
+ * fsync -- a query on the copy is a walk over pages already in memory.
+ *
+ * What the copy is written, the file is written after, on the store
+ * writer (clawt-store-writer.h): one thread, which runs jobs in the
+ * order they were pushed.
+ *
+ *  - Every statement that writes is captured as it starts, as SQL with
+ *    its bound values spelled out (sqlite3_expanded_sql()), by a trace
+ *    callback on the copy.  Reads are not: sqlite3_stmt_readonly() says
+ *    which is which.
+ *  - A commit on the copy pushes what was captured since the last one as
+ *    one job, which runs it on the file in one transaction.  A rollback
+ *    on the copy throws it away.  So a transaction the mailbox opens
+ *    (a turn record and its items) reaches the file whole or not at all,
+ *    exactly as it reached the copy.
+ *
+ * Ordering follows from the one thread.  The copy changes in the order
+ * the caller's thread made the calls; the jobs are pushed in that same
+ * order; the writer runs them in that order.  So an acknowledgement and
+ * a later lease of the same item reach the file in that order and never
+ * the other way round, and the file goes through every state the copy
+ * went through.  A read (a listing, a lease choosing its item) is
+ * answered by the copy, which already holds every write before it -- a
+ * listing never misses a write that was still queued.
+ *
+ * Closing pushes a job that closes the file, behind every write, and
+ * waits for the writer to reach it (clawt_mailbox_finalize()), so a
+ * mailbox opened again on the same file sees all of it, and nothing is
+ * written after the close.
+ *
+ * What it costs: a write the writer has not run yet is not on disk.  A
+ * process killed outright loses the writes still queued -- in practice
+ * the last few milliseconds -- where it used to lose none.  A lost lease
+ * or acknowledgement is a redelivery on the next start, as an expired
+ * lease always was; a lost post is a message the sender was told was
+ * queued.  An orderly stop flushes the writer (clawt_daemon_stop()).
+ */
+
+/* Frees @file, closing its connection.  Writer thread, or before any job. */
+static void
+mailbox_file_free(
+	gpointer data
+){
+	MailboxFile *file = data;
+	gint status;
+
+	if (file == NULL)
+		return;
+
+	if (file->db != NULL) {
+		status = sqlite3_close_v2(file->db);
+		if (status != SQLITE_OK)
+			g_warning("mailbox %s: its file did not close cleanly: %s",
+			          file->agent_id, sqlite3_errstr(status));
+	}
+
+	g_free(file->agent_id);
+	g_free(file);
+}
+
+/* One commit's worth of writes, for the file. */
+typedef struct {
+	MailboxFile *file;      /* not owned: the close job comes after */
+	GPtrArray   *sql;       /* gchar*, expanded statements */
+} MailboxWrite;
+
+static void
+mailbox_write_free(
+	gpointer data
+){
+	MailboxWrite *write = data;
+
+	g_ptr_array_unref(write->sql);
+	g_free(write);
+}
+
+/*
+ * On the writer: one commit of the copy, replayed on the file in one
+ * transaction.
+ *
+ * A statement the file refuses is logged and the rest still run: the
+ * copy has moved on, and the file's best approximation of it is every
+ * other write.  It only happens when the file and the copy have already
+ * parted -- a disk that filled, a lock held past the busy timeout -- and
+ * the next start reads the file, so the warning says what was lost.
+ */
+static void
+mailbox_write_run(
+	gpointer data
+){
+	MailboxWrite *write = data;
+	sqlite3 *db = write->file->db;
+	gchar *message = NULL;
+	guint i;
+
+	if (db == NULL)
+		return;
+
+	if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &message)
+	    != SQLITE_OK) {
+		g_warning("mailbox %s: %u write(s) did not reach the file: %s",
+		          write->file->agent_id, write->sql->len,
+		          message != NULL ? message : "cannot begin");
+		sqlite3_free(message);
+		return;
+	}
+
+	for (i = 0; i < write->sql->len; i++) {
+		const gchar *sql = g_ptr_array_index(write->sql, i);
+
+		if (sqlite3_exec(db, sql, NULL, NULL, &message) != SQLITE_OK) {
+			g_warning("mailbox %s: a write did not reach the file: %s",
+			          write->file->agent_id,
+			          message != NULL ? message : "unknown error");
+			sqlite3_free(message);
+			message = NULL;
+		}
+	}
+
+	if (sqlite3_exec(db, "COMMIT", NULL, NULL, &message) != SQLITE_OK) {
+		g_warning("mailbox %s: %u write(s) did not reach the file: %s",
+		          write->file->agent_id, write->sql->len,
+		          message != NULL ? message : "cannot commit");
+		sqlite3_free(message);
+		sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+	}
+}
+
+/* On the writer: the last job a mailbox file sees. */
+static void
+mailbox_close_run(
+	gpointer data
+){
+	(void)data;
+	/* the destroy notify, mailbox_file_free(), closes it */
+}
+
+/*
+ * The trace callback on the copy: each statement that writes, as it
+ * starts, with its values in place.  Called with the copy's connection
+ * mutex held, so the batch is never touched by two threads at once.
+ */
+static gint
+on_copy_statement(
+	guint    type,
+	gpointer context,
+	gpointer p,
+	gpointer x
+){
+	ClawtMailbox *self = context;
+	sqlite3_stmt *stmt = p;
+	const gchar *text = x;
+	gchar *expanded;
+
+	if (type != SQLITE_TRACE_STMT || stmt == NULL ||
+	    sqlite3_stmt_readonly(stmt))
+		return 0;
+
+	/*
+	 * A trigger's statements are reported again for the same statement,
+	 * as text starting with "--"; replaying the outer one runs them.
+	 * The schema has no triggers today; this keeps one from being sent
+	 * twice if it ever does.
+	 */
+	if (text != NULL && g_str_has_prefix(text, "--"))
+		return 0;
+
+	/*
+	 * BEGIN counts as a write to sqlite3_stmt_readonly(); COMMIT and
+	 * ROLLBACK do not.  The writer opens its own transaction per batch,
+	 * so the caller's BEGIN is not copied.
+	 */
+	if (g_ascii_strncasecmp(sqlite3_sql(stmt), "BEGIN", 5) == 0)
+		return 0;
+
+	expanded = sqlite3_expanded_sql(stmt);
+	if (expanded == NULL) {
+		g_warning("mailbox %s: a write could not be copied for the file",
+		          self->agent_id);
+		return 0;
+	}
+
+	g_ptr_array_add(self->batch, g_strdup(expanded));
+	sqlite3_free(expanded);
+
+	return 0;
+}
+
+/* A commit on the copy: what it wrote goes to the writer, as one job. */
+static gint
+on_copy_commit(
+	gpointer context
+){
+	ClawtMailbox *self = context;
+	MailboxWrite *write;
+
+	if (self->batch->len == 0)
+		return 0;
+
+	write = g_new0(MailboxWrite, 1);
+	write->file = self->file;
+	write->sql = g_steal_pointer(&self->batch);
+	self->batch = g_ptr_array_new_with_free_func(g_free);
+
+	clawt_store_writer_push(mailbox_write_run, write, mailbox_write_free);
+
+	return 0;   /* zero: the commit goes ahead */
+}
+
+/* A rollback on the copy: none of it happened, so none of it is sent. */
+static void
+on_copy_rollback(
+	gpointer context
+){
+	ClawtMailbox *self = context;
+
+	g_ptr_array_set_size(self->batch, 0);
+}
+
+/*
+ * Moves @self onto an in-memory copy of the file it has open.  The file's
+ * connection goes to self->file, for the writer.
+ */
+static gboolean
+open_copy(
+	ClawtMailbox  *self,
+	GError       **error
+){
+	sqlite3 *copy = NULL;
+	sqlite3_backup *backup;
+	gint status;
+
+	/*
+	 * FULLMUTEX: clawt_mailbox_turn_set_cli_session() is documented as
+	 * callable from any thread, and now writes through the copy.
+	 */
+	if (sqlite3_open_v2(":memory:", &copy,
+	                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+	                    SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, copy, "making the mailbox's working copy");
+		sqlite3_close_v2(copy);
+		return FALSE;
+	}
+
+	backup = sqlite3_backup_init(copy, "main", self->db, "main");
+	if (backup == NULL) {
+		set_sqlite_error(error, copy, "loading the mailbox");
+		sqlite3_close_v2(copy);
+		return FALSE;
+	}
+	sqlite3_backup_step(backup, -1);
+	status = sqlite3_backup_finish(backup);
+	if (status != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "loading the mailbox: %s", sqlite3_errstr(status));
+		sqlite3_close_v2(copy);
+		return FALSE;
+	}
+
+	self->file = g_new0(MailboxFile, 1);
+	self->file->db = self->db;
+	self->file->agent_id = g_strdup(self->agent_id);
+	self->db = copy;
+
+	self->batch = g_ptr_array_new_with_free_func(g_free);
+	sqlite3_trace_v2(self->db, SQLITE_TRACE_STMT,
+	                 (gint (*)(guint, gpointer, gpointer, gpointer))
+	                 on_copy_statement, self);
+	sqlite3_commit_hook(self->db, (gint (*)(gpointer))on_copy_commit, self);
+	sqlite3_rollback_hook(self->db, (void (*)(gpointer))on_copy_rollback,
+	                      self);
+
+	return TRUE;
+}
+
+/* A mailbox with no file of its own has nothing to copy or write back. */
+static gboolean
+path_is_memory(
+	const gchar *path
+){
+	return path == NULL || *path == '\0' || g_strcmp0(path, ":memory:") == 0 ||
+	       g_str_has_prefix(path, "file::memory:");
+}
+
 ClawtMailbox *
 clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
 {
@@ -585,6 +903,11 @@ clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
         return NULL;
     }
 
+    /*
+     * Opened, checked and migrated on the calling thread, once, as
+     * before: this is where a mailbox comes into being (an agent added),
+     * not a delivery path.  Everything after reads and writes the copy.
+     */
     if (sqlite3_open(self->db_path, &self->db) == SQLITE_OK)
         set_busy_timeout(self->db);
 
@@ -597,6 +920,11 @@ clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
 
     /* Mailboxes hold conversations, so nobody else gets to read them. */
     g_chmod(self->db_path, 0600);
+
+    if (!path_is_memory(self->db_path) && !open_copy(self, error)) {
+        g_object_unref(self);
+        return NULL;
+    }
 
     return self;
 }
@@ -2025,63 +2353,34 @@ clawt_mailbox_turn_recover_full(
 /* ── The CLI session a turn ran in (VENTURE #230) ────────────────── */
 
 /*
- * One UPDATE on a connection of its own, so it can run on a worker
- * while the daemon's main context goes on using self->db.  The file is
- * in WAL mode (SCHEMA_SQL), so the two connections do not block each
- * other's readers, and a writer waits out the other's lock for up to
- * the busy timeout rather than failing at once.
+ * One UPDATE through self->db.  For a mailbox with a file that is the
+ * in-memory copy (VENTURE #361), opened FULLMUTEX so a call from another
+ * thread is serialized with the owner's, and the commit hook hands the
+ * write to the store writer like any other.  It used to open a second
+ * connection to the file for this one statement, which is what kept it
+ * off the main context; with the copy there is no file on this path.
  */
 static gboolean
 write_cli_session(
-	const gchar  *db_path,
-	const gchar  *room_id,
-	const gchar  *cli_session,
-	GError      **error
+	ClawtMailbox  *self,
+	const gchar   *room_id,
+	const gchar   *cli_session,
+	GError       **error
 ){
-	sqlite3 *db = NULL;
 	sqlite3_stmt *stmt = NULL;
-	gboolean ok = FALSE;
 
-	if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL)
-		!= SQLITE_OK) {
-		set_sqlite_error(error, db, "opening the mailbox for a turn's session");
-		sqlite3_close(db);
-		return FALSE;
-	}
-
-	sqlite3_busy_timeout(db, 5000);
-
-	if (sqlite3_prepare_v2(db,
+	if (sqlite3_prepare_v2(self->db,
 			"UPDATE turns SET cli_session = ?1 WHERE room IS ?2"
 			" AND cli_session IS NOT ?1",
 			-1, &stmt, NULL) != SQLITE_OK) {
-		set_sqlite_error(error, db, "recording a turn's session");
-		sqlite3_close(db);
+		set_sqlite_error(error, self->db, "recording a turn's session");
 		return FALSE;
 	}
 
 	sqlite3_bind_text(stmt, 1, cli_session, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_text(stmt, 2, room_id, -1, SQLITE_TRANSIENT);
 
-	if (sqlite3_step(stmt) == SQLITE_DONE)
-		ok = TRUE;
-	else
-		set_sqlite_error(error, db, "recording a turn's session");
-
-	sqlite3_finalize(stmt);
-	sqlite3_close(db);
-
-	return ok;
-}
-
-/* A mailbox with no file of its own has nothing for a second connection. */
-static gboolean
-has_own_file(
-	ClawtMailbox *self
-){
-	return self->db_path != NULL && *self->db_path != '\0' &&
-		g_strcmp0(self->db_path, ":memory:") != 0 &&
-		!g_str_has_prefix(self->db_path, "file::memory:");
+	return step_write(self, stmt, "recording a turn's session", error);
 }
 
 gboolean
@@ -2094,49 +2393,20 @@ clawt_mailbox_turn_set_cli_session(
 	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
 	g_return_val_if_fail(cli_session != NULL, FALSE);
 
-	if (!has_own_file(self))
+	/* an in-memory mailbox has no next daemon to resume for */
+	if (self->file == NULL)
 		return TRUE;
 
-	return write_cli_session(self->db_path, room_id, cli_session, error);
+	return write_cli_session(self, room_id, cli_session, error);
 }
 
-/* What crosses to the worker: copies, owned by the task. */
-typedef struct {
-	gchar *db_path;
-	gchar *room_id;
-	gchar *cli_session;
-} CliSessionWrite;
-
+/* On the writer, after the session's write: the caller hears back. */
 static void
-cli_session_write_free(
-	CliSessionWrite *write
+cli_session_written_run(
+	gpointer data
 ){
-	g_free(write->db_path);
-	g_free(write->room_id);
-	g_free(write->cli_session);
-	g_free(write);
-}
-
-/* Runs on the worker; touches nothing of the mailbox but the copies. */
-static void
-cli_session_write_thread(
-	GTask        *task,
-	gpointer      source_object,
-	gpointer      task_data,
-	GCancellable *cancellable
-){
-	CliSessionWrite *write = task_data;
-	GError *error = NULL;
-
-	(void)source_object;
-	(void)cancellable;
-
-	if (write->db_path == NULL ||
-		write_cli_session(write->db_path, write->room_id,
-			write->cli_session, &error))
-		g_task_return_boolean(task, TRUE);
-	else
-		g_task_return_error(task, error);
+	/* GTask returns to the context the call was made on */
+	g_task_return_boolean(G_TASK(data), TRUE);
 }
 
 void
@@ -2148,20 +2418,31 @@ clawt_mailbox_turn_set_cli_session_async(
 	gpointer             user_data
 ){
 	g_autoptr(GTask) task = NULL;
-	CliSessionWrite *write;
+	GError *error = NULL;
 
 	g_return_if_fail(CLAWT_IS_MAILBOX(self));
 	g_return_if_fail(cli_session != NULL);
 
-	write = g_new0(CliSessionWrite, 1);
-	write->db_path = has_own_file(self) ? g_strdup(self->db_path) : NULL;
-	write->room_id = g_strdup(room_id);
-	write->cli_session = g_strdup(cli_session);
-
 	task = g_task_new(self, NULL, callback, user_data);
 	g_task_set_source_tag(task, clawt_mailbox_turn_set_cli_session_async);
-	g_task_set_task_data(task, write, (GDestroyNotify)cli_session_write_free);
-	g_task_run_in_thread(task, cli_session_write_thread);
+
+	if (self->file == NULL) {
+		g_task_return_boolean(task, TRUE);
+		return;
+	}
+
+	if (!write_cli_session(self, room_id, cli_session, &error)) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	/*
+	 * Answered once the writer has run everything up to and including
+	 * this write: the same order guarantee a caller had when the write
+	 * itself ran on a worker.
+	 */
+	clawt_store_writer_push(cli_session_written_run,
+	                        g_steal_pointer(&task), g_object_unref);
 }
 
 gboolean
@@ -2318,6 +2599,23 @@ static void
 clawt_mailbox_finalize(GObject *object)
 {
     ClawtMailbox *self = CLAWT_MAILBOX(object);
+
+    /*
+     * The file's last job, behind every write the copy made, then a wait
+     * for the writer to reach it (VENTURE #361).  Deterministic: once
+     * this returns every write is on disk and the file is closed, so a
+     * mailbox opened on it again reads everything, and nothing is
+     * written after the close.  The one blocking wait in the mailbox,
+     * on a mailbox going away -- an agent removed, a daemon stopping --
+     * never on a delivery.
+     */
+    if (self->file != NULL) {
+        clawt_store_writer_push(mailbox_close_run, g_steal_pointer(&self->file),
+                                mailbox_file_free);
+        if (!clawt_store_writer_is_current())
+            clawt_store_writer_flush();
+    }
+    g_clear_pointer(&self->batch, g_ptr_array_unref);
 
     if (self->db != NULL) {
         /*

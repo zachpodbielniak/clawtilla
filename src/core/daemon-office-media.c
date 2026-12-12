@@ -27,6 +27,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 #include "office/clawt-office-pack.h"
 
 #include <ai-glib.h>
@@ -383,20 +384,140 @@ road_failed(
 	road_free(road);
 }
 
-/* What both jobs cost, into the agent's media spend: the caps read it. */
+/*
+ * What both jobs cost, into the agent's media spend: the caps read it.
+ *
+ * Written on the store writer, not here (VENTURE #361): the spend file
+ * is a database.  What crosses is a copy of each job's figures; the
+ * daily caps are told to read again once the rows are written, back on
+ * the daemon's context, so their next read sees them.
+ */
+typedef struct {
+	gchar  *service;
+	gchar  *job_id;
+	gint64  cost_micros;
+	gint64  credits;
+} SpendRow;
+
+typedef struct {
+	GWeakRef      daemon;
+	GMainContext *context;   /* owned */
+	gchar        *agent;
+	gchar        *path;
+	GArray       *rows;      /* SpendRow */
+} SpendWrite;
+
+static void
+spend_row_clear(
+	gpointer data
+){
+	SpendRow *row = data;
+
+	g_free(row->service);
+	g_free(row->job_id);
+}
+
+static void
+spend_write_free(
+	gpointer data
+){
+	SpendWrite *write = data;
+
+	g_weak_ref_clear(&write->daemon);
+	g_clear_pointer(&write->context, g_main_context_unref);
+	g_free(write->agent);
+	g_free(write->path);
+	g_array_unref(write->rows);
+	g_free(write);
+}
+
+/* Back on the daemon's context: the daily caps read the agent again. */
+static gboolean
+spend_written(
+	gpointer data
+){
+	SpendWrite *write = data;
+	g_autoptr(ClawtDaemon) self = g_weak_ref_get(&write->daemon);
+
+	/* the daily caps read it again (VENTURE #311) */
+	if (self != NULL && self->router != NULL)
+		clawt_mailbox_router_note_spend(self->router, write->agent);
+
+	return G_SOURCE_REMOVE;
+}
+
+/* On the store writer: every row, then the caps are told. */
+static void
+spend_write_run(
+	gpointer data
+){
+	SpendWrite *write = data;
+	guint i;
+
+	for (i = 0; i < write->rows->len; i++) {
+		SpendRow *row = &g_array_index(write->rows, SpendRow, i);
+		g_autoptr(GError) error = NULL;
+
+		if (!clawt_media_spend_record(write->path, row->service,
+		                              "office character", row->job_id,
+		                              row->cost_micros, row->credits, &error))
+			g_warning("office: %s: spend not recorded: %s", write->agent,
+			          error->message);
+	}
+
+	clawt_store_writer_return(write->context, spend_written, write,
+	                          spend_write_free);
+}
+
+void
+clawt_daemon_office_media_record_spend(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *service,
+	GPtrArray   *jobs
+){
+	g_autofree gchar *state_dir = NULL;
+	SpendWrite *write;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(agent_id != NULL && service != NULL && jobs != NULL);
+
+	state_dir = clawt_config_agent_state_dir(self->config, agent_id);
+	if (state_dir == NULL)
+		return;
+
+	write = g_new0(SpendWrite, 1);
+	g_weak_ref_init(&write->daemon, self);
+	write->context = (self->main_context != NULL)
+		? g_main_context_ref(self->main_context)
+		: g_main_context_ref_thread_default();
+	write->agent = g_strdup(agent_id);
+	write->path = clawt_media_spend_path(state_dir);
+	write->rows = g_array_sized_new(FALSE, TRUE, sizeof(SpendRow), jobs->len);
+	g_array_set_clear_func(write->rows, spend_row_clear);
+
+	for (i = 0; i < jobs->len; i++) {
+		AiMediaJob *job = g_ptr_array_index(jobs, i);
+		SpendRow row;
+
+		row.service = g_strdup(service);
+		row.job_id = g_strdup(ai_media_job_get_id(job));
+		row.cost_micros = ai_media_job_get_cost_micro_usd(job);
+		row.credits = ai_media_job_get_credits(job);
+		g_array_append_val(write->rows, row);
+	}
+
+	/* freed by spend_written()'s source, once the caps are told */
+	clawt_store_writer_push(spend_write_run, write, NULL);
+}
+
 static void
 record_spend(
 	Road *road
 ){
-	g_autofree gchar *state_dir = clawt_config_agent_state_dir(road->self->config,
-	                                                           road->agent);
-	g_autofree gchar *path = NULL;
 	g_autoptr(GPtrArray) jobs = g_ptr_array_new();
 	guint i;
-
-	if (state_dir == NULL)
-		return;
-	path = clawt_media_spend_path(state_dir);
 
 	/* every call billed: the character, each walk direction, the rig */
 	if (road->first != NULL)
@@ -406,21 +527,8 @@ record_spend(
 	if (road->second != NULL)
 		g_ptr_array_add(jobs, road->second);
 
-	for (i = 0; i < jobs->len; i++) {
-		AiMediaJob *job = g_ptr_array_index(jobs, i);
-		g_autoptr(GError) error = NULL;
-
-		if (!clawt_media_spend_record(path, road->road, "office character",
-		                              ai_media_job_get_id(job),
-		                              ai_media_job_get_cost_micro_usd(job),
-		                              ai_media_job_get_credits(job), &error))
-			g_warning("office: %s: spend not recorded: %s", road->agent,
-			          error->message);
-	}
-
-	/* the daily caps read it again (VENTURE #311) */
-	if (road->self->router != NULL)
-		clawt_mailbox_router_note_spend(road->self->router, road->agent);
+	clawt_daemon_office_media_record_spend(road->self, road->agent, road->road,
+	                                       jobs);
 }
 
 /* Writes @bytes to a temporary file and imports it into the character. */

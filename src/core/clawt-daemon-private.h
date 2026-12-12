@@ -2462,6 +2462,22 @@ gboolean clawt_daemon_office_media_ask(ClawtDaemon  *self,
                                        gboolean      all_roads,
                                        GError      **error);
 void clawt_daemon_office_media_start(ClawtDaemon *self, const gchar *agent_id);
+
+/*
+ * clawt_daemon_office_media_record_spend:
+ * @self: the daemon
+ * @agent_id: whose office character the jobs made
+ * @service: `meshy` or `pixellab`
+ * @jobs: (element-type AiMediaJob): every billed call
+ *
+ * Records what @jobs cost into @agent_id's media spend, on the store
+ * writer (VENTURE #361), and has the daily caps read @agent_id again once
+ * the rows are written.  Never touches the file on the calling thread.
+ */
+void clawt_daemon_office_media_record_spend(ClawtDaemon *self,
+                                            const gchar *agent_id,
+                                            const gchar *service,
+                                            GPtrArray   *jobs);
 gchar *clawt_daemon_office_restyle_ask(ClawtDaemon  *self,
                                        const gchar  *base_id,
                                        const gchar  *name,

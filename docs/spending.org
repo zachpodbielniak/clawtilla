@@ -416,6 +416,22 @@ The spend is charged when the agent answers.  Each reply drains what that
 agent has spent since its previous turn and books it against the task the
 reply is about.
 
+The drain reads the agent's libreclaw database, so it runs on the store
+writer thread and not on the daemon's main context (since 0.86.0,
+VENTURE #361).  The watermark moves on the writer, under a lock, before
+the result comes back, and the writer is one thread, so two replies from
+one agent drain one after the other and nothing is charged twice or
+missed.  The booking -- the task tree's spend, the ~turn.cost~ event,
+the rehearsal's charge, the daily caps' re-read -- happens when the
+result lands back on the main context, a moment after the reply was
+routed rather than before.  The one thing that moves: the guard can
+admit one more message on a task whose last reply has not landed yet;
+the charge still arrives and counts.  Each new turn is tagged for the
+ledger with what the agent said about its turn when the reply came in,
+not when the drain lands, so a turn that started in between is not
+mistaken for it.  A drain that lands after the daemon has gone charges
+nothing.
+
 *** The budget at delivery
 :PROPERTIES:
 :CUSTOM_ID: delivery-check
