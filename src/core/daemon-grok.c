@@ -450,16 +450,29 @@ grok_task_new(Grok                *self,
         g_main_context_pop_thread_default(self->context);
 
     g_task_set_task_data(task, task_data, task_data_free);
+
+    /*
+     * Borrowed, for store_queue()'s inline test path only: GTask keeps
+     * the callback's data with no getter, and the finisher needs it.
+     */
+    g_object_set_data(G_OBJECT(task), "clawt-grok-store-finish", finish);
     self->queued++;
 
     return task;
 }
+
+/* Test only: store jobs run and completed inside store_queue(). */
+static gboolean test_store_inline;
 
 /*
  * Hands @task to the store worker, which runs @func and returns it.
  * Stopped, there is no worker: @func runs nowhere and the task is
  * answered "not available" -- still through its callback, so a caller
  * waiting on it is answered exactly once.
+ *
+ * A caller must not touch what it gave the task after this: the task's
+ * callback may have run before this returns (a test running the store
+ * inline does exactly that, to prove no caller depends on it).
  */
 static void
 store_queue(Grok *self, GTask *task, GTaskThreadFunc func)
@@ -470,6 +483,21 @@ store_queue(Grok *self, GTask *task, GTaskThreadFunc func)
     if (self->queue == NULL || grok_has_stopped(self)) {
         g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
                                 "Grok jobs are not available");
+        return;
+    }
+
+    /*
+     * Test only (clawt_daemon_grok_test_set_store_inline()): the job run
+     * here, and its completion called before returning -- the earliest a
+     * completion can ever come.  g_task_run_in_thread_sync() never calls
+     * the task's callback, so the finisher is called by hand, with the
+     * StoreFinish grok_task_new() kept on the task.
+     */
+    if (test_store_inline) {
+        g_task_run_in_thread_sync(task, func);
+        on_store_job_finished(NULL, G_ASYNC_RESULT(task),
+                              g_object_get_data(G_OBJECT(task),
+                                                "clawt-grok-store-finish"));
         return;
     }
 
@@ -892,6 +920,13 @@ clawt_daemon_grok_test_set_mcp_url(const gchar *url)
 {
     g_free(test_mcp_url);
     test_mcp_url = g_strdup(url);
+}
+
+/* Test only: store jobs completed before store_queue() returns. */
+void
+clawt_daemon_grok_test_set_store_inline(gboolean on)
+{
+    test_store_inline = on;
 }
 
 /* The MCP endpoint, when it can be reached at all. */
@@ -5553,13 +5588,20 @@ grok_ipc_answer(GrokIpc *ipc, JsonNode *reply)
 /*
  * After queueing: NULL for a deferred request, or the answer for an
  * in-process one, waited for on the daemon's context.
+ *
+ * @ipc and @waited are read by the caller *before* it queues: once the
+ * job is queued its completion may already have run -- the store stopped,
+ * a save outcome called at once, a test running the store inline -- and
+ * freed the ask, and a deferred @ipc with it (grok_ipc_answer()).  So
+ * neither is read through the ask here, and a deferred @ipc not at all.
+ * A waited @ipc is only freed here, so it is still ours.
  */
 static JsonNode *
-grok_ipc_finish(ClawtDaemon *daemon, GrokIpc *ipc)
+grok_ipc_finish(ClawtDaemon *daemon, GrokIpc *ipc, gboolean waited)
 {
     JsonNode *reply;
 
-    if (!ipc->waited)
+    if (!waited)
         return NULL;
 
     while (!ipc->answered)
@@ -6045,13 +6087,18 @@ static JsonNode *
 grok_ask(ClawtDaemon *self, JsonNode *request, GrokAsk *ask)
 {
     g_autoptr(GTask) task = NULL;
+    GrokIpc *ipc;
+    gboolean waited;
 
+    /* Read before queueing: the task owns @ask from here on. */
+    ipc = grok_ipc_new(self, request);
+    waited = ipc->waited;
     ask->grok = grok_ref(self->grok);
-    ask->ipc = grok_ipc_new(self, request);
+    ask->ipc = ipc;
     task = grok_task_new(self->grok, on_grok_asked, NULL, ask, grok_ask_free);
     store_queue(self->grok, task, grok_ask_worker);
 
-    return grok_ipc_finish(self, ask->ipc);
+    return grok_ipc_finish(self, ipc, waited);
 }
 
 /*
@@ -6168,6 +6215,8 @@ handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     const gchar *scheme;
     ClawtIntegrationConfig *instance;
     GrokAsk *ask;
+    GrokIpc *ipc;
+    gboolean waited;
 
     if (binding == NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -6269,17 +6318,26 @@ handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         return clawt_ipc_error_new(request, error->code, error->message);
     }
 
+    /*
+     * Read before the ask is handed on: from setup_queue() or
+     * clawt_daemon_after_save() on, @ask belongs to the task or the
+     * save outcome, and either may have answered -- and freed it, and a
+     * deferred @ipc with it -- before the call returns.
+     */
+    ipc = grok_ipc_new(self, request);
+    waited = ipc->waited;
     ask->grok = grok_ref(self->grok);
-    ask->ipc = grok_ipc_new(self, request);
+    ask->ipc = ipc;
 
     /*
      * Then the key file and the mint, once that save has landed: a
      * refused save leaves the bot's MCP key as it was.  A request made
      * in-process cannot be deferred and its saves are only written once
      * it returns, so there the mint is queued at once and the caller's
-     * own request turns a refused save into the refusal.
+     * own request turns a refused save into the refusal -- but the key
+     * has been minted by then (docs/grok.org says so).
      */
-    if (ask->ipc->waited) {
+    if (waited) {
         setup_queue(ask);
     } else {
         SetupWait *wait = g_new0(SetupWait, 1);
@@ -6288,7 +6346,7 @@ handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         clawt_daemon_after_save(self, setup_saved, wait, setup_wait_free);
     }
 
-    return grok_ipc_finish(self, ask->ipc);
+    return grok_ipc_finish(self, ipc, waited);
 }
 
 JsonNode *

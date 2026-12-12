@@ -2048,6 +2048,19 @@ guint clawt_daemon_grok_test_store_closes(void);
  */
 void clawt_daemon_grok_test_set_mcp_url(const gchar *url);
 
+/*
+ * clawt_daemon_grok_test_set_store_inline: (skip)
+ * @on: %TRUE to run store jobs inline
+ *
+ * Test only.  Process-wide: while on, a Grok store job runs on the
+ * calling thread and its completion is called before the queueing call
+ * returns -- the earliest a completion can come.  A caller that read
+ * what it handed the task after queueing it would use freed memory, and
+ * the tests that set this prove none does (VENTURE #349).  Set and
+ * cleared from the test's own thread with no request in flight.
+ */
+void clawt_daemon_grok_test_set_store_inline(gboolean on);
+
 /* How long clawt_daemon_run() waits for the Grok store worker to finish. */
 #define CLAWT_GROK_CLOSE_WAIT_SECONDS (10)
 
