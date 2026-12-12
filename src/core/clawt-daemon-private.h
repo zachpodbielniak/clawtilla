@@ -1935,6 +1935,28 @@ gchar *clawt_daemon_grok_handle(ClawtDaemon        *self,
                                 guint              *out_status,
                                 const gchar       **out_content_type);
 
+/*
+ * clawt_daemon_grok_test_hold_report_worker: (skip)
+ * @hold: %TRUE to block the next report worker, %FALSE to release it
+ *
+ * Test only.  When @hold is %TRUE, a report worker that has already
+ * passed its stopped check waits before it reads anything about the
+ * report.  Stop can finalize the daemon in that window.  %FALSE
+ * releases every worker waiting there.  Production leaves the hold
+ * unset, and the worker does not lock.
+ */
+void clawt_daemon_grok_test_hold_report_worker(gboolean hold);
+
+/*
+ * clawt_daemon_grok_test_report_worker_waiting: (skip)
+ *
+ * Test only.  %TRUE once a report worker is blocked in the hold above,
+ * and %FALSE again once that hold has released it.
+ *
+ * Returns: whether a report worker is waiting in the hold
+ */
+gboolean clawt_daemon_grok_test_report_worker_waiting(void);
+
 JsonNode *clawt_daemon_provider_usage_snapshot(ClawtDaemon *self,
                                                gboolean     refresh);
 JsonNode *clawt_daemon_handle_provider_usage(ClawtDaemon *self,

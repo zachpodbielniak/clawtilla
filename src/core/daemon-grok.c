@@ -26,9 +26,12 @@
  * The routine POST is asynchronous.  Recording a job, and recording the
  * POST's answer, are store writes on a worker; publishing the result
  * comes back to the daemon's context.  An HTTP report is taken the same
- * way: the listener pauses, a worker writes the store, and the reply is
- * applied back on the daemon's context.  The synchronous handle() path
- * and the MCP route still answer from the store on their caller.
+ * way: the listener pauses, a worker writes the store from the Grok
+ * it holds a ref on, and the reply is applied back on the daemon's
+ * context.  That worker does not read the daemon.  Stop may have
+ * finalized it.  The synchronous handle() path and the MCP route still
+ * answer from the store on their caller, and those are the calls that
+ * deliver.
  */
 
 #include "clawtilla.h"
@@ -1012,10 +1015,18 @@ report_apply(ClawtDaemon *daemon, ReportApply *apply)
  * instead, and the caller applies it on the main thread after the
  * store write -- the webhook path, whose write runs on a worker.
  *
+ * @daemon is non-NULL exactly when @apply is NULL.  The worker passes
+ * NULL: stop can finalize the daemon after the worker's stopped check
+ * and before this call, and a read of it on that thread is a
+ * use-after-free.  @self is the Grok the caller already holds.  The
+ * worker's task owns a ref; the synchronous callers pass daemon->grok
+ * while the daemon is still alive.
+ *
  * Returns: the HTTP status the report earns; @out_text says why
  */
 static guint
 take_report(ClawtDaemon       *daemon,
+            Grok              *self,
             const gchar       *job_id,
             const gchar       *token,
             const gchar       *bot,
@@ -1024,9 +1035,15 @@ take_report(ClawtDaemon       *daemon,
             gchar            **out_text,
             ReportApply       *apply)
 {
-    Grok *self = daemon->grok;
     g_autoptr(ClawtGrokJob) job = NULL;
     gint64 now = g_get_real_time();
+
+    if ((apply == NULL) != (daemon != NULL)) {
+        g_critical("take_report: daemon is required exactly when apply "
+                   "is NULL");
+        *out_text = g_strdup("Grok jobs are not available");
+        return 500;
+    }
 
     if (self == NULL || self->store == NULL) {
         *out_text = g_strdup("Grok jobs are not available");
@@ -1946,8 +1963,8 @@ mcp_call(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
             return tool_text("that is larger than 256 KiB; summarise it",
                              TRUE);
 
-        status = take_report(daemon, job_id, token, bot, state, said, &text,
-                             NULL);
+        status = take_report(daemon, daemon->grok, job_id, token, bot, state,
+                             said, &text, NULL);
 
         return tool_text(text, status != 200);
     }
@@ -2134,10 +2151,16 @@ bearer(GHashTable *headers)
  * webhook path passes a non-NULL @apply from a worker and applies it
  * back on the main thread.
  *
+ * @daemon is non-NULL exactly when @apply is NULL, same as
+ * take_report().  The worker passes NULL and the Grok it holds.  Nothing
+ * in this function reads @daemon; the pointer is only forwarded for the
+ * synchronous delivery path.
+ *
  * Returns: (transfer full): the response body, with its trailing newline
  */
 static gchar *
-intake_report(ClawtDaemon  *self,
+intake_report(ClawtDaemon  *daemon,
+              Grok         *grok,
               const gchar  *job_id,
               GHashTable   *headers,
               const guchar *body,
@@ -2150,6 +2173,13 @@ intake_report(ClawtDaemon  *self,
     g_autofree gchar *text = NULL;
     g_autofree gchar *answer = NULL;
     const gchar *token = headers != NULL ? bearer(headers) : NULL;
+
+    if ((apply == NULL) != (daemon != NULL)) {
+        g_critical("intake_report: daemon is required exactly when apply "
+                   "is NULL");
+        *out_status = 500;
+        return g_strdup("Grok jobs are not available\n");
+    }
 
     if (body_length > (gsize)CLAWT_GROK_MAX_REPORT_BYTES) {
         *out_status = 413;
@@ -2178,13 +2208,13 @@ intake_report(ClawtDaemon  *self,
             const gchar *in_body = member_string(json_node_get_object(root),
                                                  "token");
 
-            *out_status = take_report(self, job_id, in_body, NULL, state,
+            *out_status = take_report(daemon, grok, job_id, in_body, NULL, state,
                                       text, &answer, apply);
             return g_strconcat(answer, "\n", NULL);
         }
     }
 
-    *out_status = take_report(self, job_id, token, NULL, state, text,
+    *out_status = take_report(daemon, grok, job_id, token, NULL, state, text,
                               &answer, apply);
 
     return g_strconcat(answer, "\n", NULL);
@@ -2223,8 +2253,8 @@ clawt_daemon_grok_handle(ClawtDaemon        *self,
     }
 
     if (route == CLAWT_WEBHOOK_ROUTE_GROK_REPORT)
-        return intake_report(self, job_id, headers, body, body_length,
-                             out_status, NULL);
+        return intake_report(self, self->grok, job_id, headers, body,
+                             body_length, out_status, NULL);
 
     *out_status = 404;
     return g_strdup("no such endpoint\n");
@@ -2301,6 +2331,56 @@ intake_result_free(gpointer data)
     g_free(result);
 }
 
+/*
+ * A test holds the report worker after the stopped check and before
+ * the store write, then finalizes the daemon.  Zero-initialized: a
+ * production report reads hold as 0 and does not lock.
+ */
+static GMutex report_gate_lock;
+static GCond report_gate_cond;
+static gint report_gate_hold;
+static gint report_gate_waiting;
+
+static void
+report_worker_before_intake(void)
+{
+    if (g_atomic_int_get(&report_gate_hold) == 0)
+        return;
+
+    g_mutex_lock(&report_gate_lock);
+    g_atomic_int_set(&report_gate_waiting, 1);
+
+    while (g_atomic_int_get(&report_gate_hold) != 0)
+        g_cond_wait(&report_gate_cond, &report_gate_lock);
+
+    g_atomic_int_set(&report_gate_waiting, 0);
+    g_mutex_unlock(&report_gate_lock);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+void
+clawt_daemon_grok_test_hold_report_worker(gboolean hold)
+{
+    g_mutex_lock(&report_gate_lock);
+
+    if (hold)
+        g_atomic_int_set(&report_gate_waiting, 0);
+
+    g_atomic_int_set(&report_gate_hold, hold ? 1 : 0);
+
+    if (!hold)
+        g_cond_broadcast(&report_gate_cond);
+
+    g_mutex_unlock(&report_gate_lock);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+gboolean
+clawt_daemon_grok_test_report_worker_waiting(void)
+{
+    return g_atomic_int_get(&report_gate_waiting) != 0;
+}
+
 /* Parse and store one report.  Worker thread only. */
 static void
 report_worker(GTask        *task,
@@ -2320,7 +2400,9 @@ report_worker(GTask        *task,
 
     /*
      * Stop may have finalized the daemon before this worker ran, or
-     * while it was queued.  Do not read work->daemon.
+     * while it was queued.  Do not read work->daemon.  The gate is
+     * where a test parks this thread so stop can finalize the daemon
+     * before the store write.  Production does not park.
      */
     if (work->grok == NULL || grok_has_stopped(work->grok)) {
         result->status = 503;
@@ -2329,10 +2411,17 @@ report_worker(GTask        *task,
         return;
     }
 
+    report_worker_before_intake();
+
+    /*
+     * Stop can land in the gate above and finalize the daemon.  Pass
+     * the Grok this task holds, and no daemon pointer.  intake_report
+     * and take_report must not read work->daemon.
+     */
     if (work->body != NULL)
         data = g_bytes_get_data(work->body, &length);
 
-    result->text = intake_report(work->daemon, work->job_id, work->headers,
+    result->text = intake_report(NULL, work->grok, work->job_id, work->headers,
                                  data, length, &result->status,
                                  &result->apply);
     g_task_return_pointer(task, result, intake_result_free);

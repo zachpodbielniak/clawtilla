@@ -3318,6 +3318,117 @@ test_stop_returns_while_a_report_is_blocked(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * The report worker checks stopped, then used to read the daemon on
+ * its way into the store.  Stop can finalize the daemon in between.
+ * Hold the worker in that window, finalize, then let it continue.
+ * The job stays sent.  The worker's Grok ref is what the store write
+ * uses; the daemon pointer is not.
+ */
+static void
+test_a_report_worker_does_not_read_the_daemon(void)
+{
+    Fixture fixture = { 0 };
+    HttpDone done = { 0 };
+    g_autoptr(SoupSession) session = NULL;
+    GSource *idle = NULL;
+    gint ticks = 0;
+    gint before = 0;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *path = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    gint state = -1;
+    gint rc = 0;
+
+    fixture_setup_loopback(&fixture);
+    add_job(&fixture, "gj-freed", "chief", "tok",
+            g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC);
+
+    clawt_daemon_grok_test_hold_report_worker(TRUE);
+    g_main_context_push_thread_default(fixture.context);
+    session = soup_session_new();
+    g_main_context_pop_thread_default(fixture.context);
+    http_report(&fixture, session, "gj-freed", "tok", "must-not-land",
+                &done);
+
+    /*
+     * The worker parks after its stopped check.  alarm() is the bound
+     * if the request never reaches that park.
+     */
+    alarm(3);
+    g_main_context_push_thread_default(fixture.context);
+
+    while (!clawt_daemon_grok_test_report_worker_waiting()) {
+        if (!g_main_context_iteration(fixture.context, FALSE))
+            g_usleep(1000);
+    }
+
+    g_main_context_pop_thread_default(fixture.context);
+    alarm(0);
+
+    idle = g_idle_source_new();
+    g_source_set_callback(idle, on_idle_tick, &ticks, NULL);
+    g_source_attach(idle, fixture.context);
+    before = ticks;
+
+    alarm(2);
+    clawt_daemon_grok_stop(fixture.daemon);
+    alarm(0);
+
+    g_assert_cmpint(ticks, ==, before);
+    g_source_destroy(idle);
+    g_source_unref(idle);
+    idle = NULL;
+
+    state_dir = g_strdup(fixture.daemon->state_dir);
+    g_signal_handlers_disconnect_by_data(fixture.daemon->bus, &fixture);
+    g_object_unref(fixture.daemon);
+    fixture.daemon = NULL;
+
+    clawt_daemon_grok_test_hold_report_worker(FALSE);
+
+    alarm(3);
+
+    while (clawt_daemon_grok_test_report_worker_waiting())
+        g_usleep(1000);
+
+    alarm(0);
+
+    g_main_context_push_thread_default(fixture.context);
+    pump_for(&fixture, 500);
+    g_clear_object(&session);
+
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+
+    g_main_context_pop_thread_default(fixture.context);
+
+    g_assert_false(clawt_daemon_grok_test_report_worker_waiting());
+    g_assert_false(bodies_contain(&fixture, "must-not-land"));
+    g_assert_false(bodies_contain(&fixture, "untrusted-grok-report"));
+
+    path = g_build_filename(state_dir, "grok-jobs.db", NULL);
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    sqlite3_busy_timeout(db, 2000);
+    g_assert_cmpint(sqlite3_prepare_v2(
+                        db,
+                        "SELECT state, result FROM jobs WHERE id = ?",
+                        -1, &stmt, NULL),
+                    ==, SQLITE_OK);
+    sqlite3_bind_text(stmt, 1, "gj-freed", -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    g_assert_cmpint(rc, ==, SQLITE_ROW);
+    state = sqlite3_column_int(stmt, 0);
+    g_assert_cmpint(state, ==, (gint)CLAWT_GROK_JOB_SENT);
+    g_assert_cmpint(sqlite3_column_type(stmt, 1), ==, SQLITE_NULL);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+
+    fixture_teardown(&fixture);
+    g_free(done.body);
+}
+
 static gchar *
 token_from_envelope(const gchar *body, const gchar *job_id)
 {
@@ -3805,6 +3916,8 @@ main(int argc, char **argv)
                     test_a_fence_holds_a_report_and_a_note);
     g_test_add_func("/grok/sec/stop-returns",
                     test_stop_returns_while_a_report_is_blocked);
+    g_test_add_func("/grok/sec/worker-skips-daemon",
+                    test_a_report_worker_does_not_read_the_daemon);
     g_test_add_func("/grok/sec/bot-name-exact",
                     test_an_unprefixed_bot_name_is_exact);
     g_test_add_func("/grok/ticket235/live-loop",
