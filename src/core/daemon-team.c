@@ -447,11 +447,11 @@ team_saved:
      * the reply waits for it as every config change does.  A ref is on
      * one team, as an agent is: joining one leaves the other.
      *
-     * The agents' TOOLS.org is not rewritten here.  Rendering writes
-     * files on the main loop, and a worker writing TOOLS.org would race
-     * the main loop's writes to its other regions; the lead's roster
-     * picks the member up at its next render, and clawtilla_list_teams
-     * shows it at once.
+     * The chief's and the lead's TOOLS.org are re-rendered with it
+     * (VENTURE #370): every write to an agent's rendered files now goes
+     * through one queue (daemon-render.c), so the roster region can be
+     * rewritten without racing the file's other regions, and the reply
+     * waits for it.
      */
     if (g_strcmp0(kind, "team.member.add") == 0) {
         const gchar *team_id = clawt_ipc_payload_string(payload, "team");
@@ -509,9 +509,12 @@ team_saved:
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (left != NULL)
+        if (left != NULL) {
             clawt_event_bus_emit(self->bus, "team.changed", left);
+            clawt_daemon_render_team_roster(self, left);
+        }
         clawt_event_bus_emit(self->bus, "team.changed", team_id);
+        clawt_daemon_render_team_roster(self, team_id);
 
         json_builder_begin_object(builder);
         clawt_daemon_add_string_member(builder, "team", team_id);
@@ -580,6 +583,9 @@ team_saved:
         for (i = 0; i < from->len; i++) {
             clawt_event_bus_emit(self->bus, "team.changed",
                                  g_ptr_array_index(from, i));
+            /* No longer in the chief's or the lead's table (VENTURE #370). */
+            clawt_daemon_render_team_roster(self,
+                                            g_ptr_array_index(from, i));
             json_builder_add_string_value(builder, g_ptr_array_index(from, i));
         }
         json_builder_end_array(builder);

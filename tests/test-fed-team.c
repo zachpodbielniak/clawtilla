@@ -703,6 +703,99 @@ test_stale(void)
     pair_down(&p);
 }
 
+/* @agent_id's TOOLS.org on A. */
+static gchar *
+a_tools_org(
+    Pair        *p,
+    const gchar *agent_id
+){
+    g_autofree gchar *path = g_build_filename(p->dir, "a-agents", agent_id,
+                                              "TOOLS.org", NULL);
+    gchar *text = NULL;
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    return text;
+}
+
+typedef struct {
+    const gchar *agent;
+    const gchar *needle;
+    gboolean     present;
+} ToolsSays;
+
+static gboolean
+tools_org_says(
+    Pair          *p,
+    gconstpointer  data
+){
+    const ToolsSays *says = data;
+    g_autofree gchar *text = a_tools_org(p, says->agent);
+
+    return (strstr(text, says->needle) != NULL) == says->present;
+}
+
+/*
+ * VENTURE #370: the "Who is here" table in the lead's and the chief's
+ * TOOLS.org follows a remote member being added, going stale and being
+ * removed, without the agents starting again.  Every write to those files
+ * goes through the render queue, so the roster region can be rewritten
+ * as the team changes; a reply to the change waits for it.
+ */
+static void
+test_roster_is_rendered(void)
+{
+    Pair p;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) added = NULL;
+    g_autofree gchar *lead = NULL;
+    g_autofree gchar *chief = NULL;
+    g_autofree gchar *other_lead = NULL;
+    ToolsSays stale = { "a-lead", "STALE, cannot be given work: the link "
+                                  "with bravo-lab is revoked", TRUE };
+    ToolsSays gone = { "a-lead", "b-worker@bravo-lab", FALSE };
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    link_them(&p, "owned");
+    spin_until(&p, a_sees, "b-worker", "an owned link with b-worker on its roster");
+
+    lead = a_tools_org(&p, "a-lead");
+    g_assert_null(strstr(lead, "b-worker@bravo-lab"));
+    g_clear_pointer(&lead, g_free);
+
+    /* Added: in the table as soon as the operator is told it is done. */
+    added = add_member(&p, "b-worker@bravo-lab", "web", FALSE, &error);
+    g_assert_no_error(error);
+    lead = a_tools_org(&p, "a-lead");
+    chief = a_tools_org(&p, "a-chief");
+    other_lead = a_tools_org(&p, "a-ops");
+    g_assert_nonnull(strstr(lead, "~b-worker@bravo-lab~"));
+    g_assert_null(strstr(lead, "STALE"));
+    g_assert_nonnull(strstr(chief, "~b-worker@bravo-lab~"));
+    /* Another team's lead is not told about this team's members. */
+    g_assert_null(strstr(other_lead, "b-worker@bravo-lab"));
+
+    /* Revoked: still listed, and saying why it cannot be given work. */
+    {
+        g_autoptr(JsonObject) revoked = ask(p.ca, "federation.peer.revoke",
+                                            "{\"alias\":\"bravo-lab\"}",
+                                            &error);
+        g_assert_no_error(error);
+    }
+    spin_until(&p, tools_org_says, &stale, "the lead's table to say stale");
+
+    /* Taken off: gone from the table. */
+    {
+        g_autoptr(JsonObject) off = ask(p.ca, "team.member.remove",
+                                        "{\"ref\":\"b-worker@bravo-lab\"}",
+                                        &error);
+        g_assert_no_error(error);
+    }
+    g_assert_true(tools_org_says(&p, &gone));
+
+    pair_down(&p);
+}
+
 /* The pure rules, without a fleet. */
 static void
 test_rules(void)
@@ -759,6 +852,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-team/rules", test_rules);
     g_test_add_func("/fed-team/assign-and-delegate", test_assign_and_delegate);
     g_test_add_func("/fed-team/stale", test_stale);
+    g_test_add_func("/fed-team/roster-is-rendered", test_roster_is_rendered);
 
     return g_test_run();
 }

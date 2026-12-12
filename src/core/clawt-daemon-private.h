@@ -1596,6 +1596,13 @@ JsonNode *clawt_daemon_render_settle_in_process(ClawtDaemon *self,
                                                 guint64      stamp,
                                                 JsonNode    *reply);
 
+/*
+ * Re-renders the "Who is here" table of whoever's table lists @team_id's
+ * remote members -- the chief of staff, and the team's lead -- through
+ * the queue (VENTURE #370).  The tool list region only.
+ */
+void clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id);
+
 /* Drains the worker and releases the queue.  Safe to call twice. */
 void clawt_daemon_render_teardown(ClawtDaemon *self);
 

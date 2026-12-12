@@ -4438,7 +4438,9 @@ clawt_daemon_federation_member_check(
 /*
  * A team with a member at @alias reads differently now -- its link
  * changed, or the roster it is judged against did -- so the clients
- * redraw it.  An event only; nothing is written.
+ * redraw it, and the chief's and the lead's "Who is here" tables are
+ * re-rendered through the render queue to say whether it is stale
+ * (VENTURE #370).
  */
 static void
 remote_members_changed(
@@ -4462,6 +4464,7 @@ remote_members_changed(
         for (r = 0; refs != NULL && refs[r] != NULL; r++)
             if (g_str_has_suffix(refs[r], suffix)) {
                 clawt_event_bus_emit(self->bus, "team.changed", spec->id);
+                clawt_daemon_render_team_roster(self, spec->id);
                 break;
             }
     }

@@ -5874,6 +5874,60 @@ plan_agent_files(ClawtDaemon      *self,
     return TRUE;
 }
 
+void
+clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id)
+{
+    GPtrArray *agents;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (team_id == NULL || self->mcp_tools == NULL || self->agents == NULL)
+        return;
+
+    agents = clawt_agent_manager_list(self->agents);
+
+    /*
+     * Whoever's "Who is here" table lists the team's remote members
+     * (clawt-mcp-tools.c): the chief of staff for every team, a lead for
+     * its own.  Only the tool list region -- the rest of the persona did
+     * not change -- and through the queue, so it cannot race the other
+     * regions of the same file (VENTURE #370).
+     */
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgent *agent = g_ptr_array_index(agents, i);
+        ClawtAgentConfig *config = clawt_agent_get_config(agent);
+        const gchar *agent_id = clawt_agent_get_id(agent);
+        g_autofree gchar *listing = NULL;
+        g_autofree gchar *prefix = NULL;
+        gboolean chief;
+        gboolean leads;
+        ClawtFilePlan *plan;
+
+        if (config == NULL || clawt_agent_config_is_shadow(config))
+            continue;
+
+        chief = clawt_agent_config_get_boolean(config, "chief_of_staff");
+        leads = clawt_team_role_of(config) == CLAWT_TEAM_LEAD &&
+                g_strcmp0(clawt_agent_config_get_string(config, "team"),
+                          team_id) == 0;
+        if (!chief && !leads)
+            continue;
+
+        listing = clawt_mcp_tools_describe_for_agent(self->mcp_tools,
+                                                     agent_id);
+        if (listing == NULL)
+            continue;
+
+        prefix = g_strdup_printf("agent %s: ", agent_id);
+        plan = clawt_file_plan_new(agent_id);
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
+                                    prefix);
+        clawt_workspace_plan_tool_list(config, listing, plan);
+        clawt_daemon_render_enqueue(self, plan, NULL, NULL, NULL);
+    }
+}
+
 /*
  * Would this agent render, as it stands right now?
  *

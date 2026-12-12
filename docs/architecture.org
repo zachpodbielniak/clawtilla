@@ -534,6 +534,8 @@ Now each render has two halves on two threads:
 
 *Shutdown drains.*  =clawt_daemon_stop()= frees the worker's pool waiting for it, so every plan already queued is written and nothing is written after; callbacks are released without being run, so nothing is launched into a stopping daemon, and a held reply is sent as it stands.
 
+*Remote team members in the roster (VENTURE #370).*  The "Who is here" table lists a team's members on other fleets for the chief of staff and that team's lead.  ~team.member.add~, ~team.member.remove~ and a member going stale or coming back (a link revoked, re-tiered or approved, an agent leaving or rejoining its fleet's roster) queue a render of those agents' tool list region (=clawt_daemon_render_team_roster()=), so the table follows the team without the agents starting again; it used to change only at their next render, because a write from a worker would have raced the loop's own writes to the file's other regions.
+
 Still on the main context, and said so: provisioning an agent's skills (the links under =.claude/skills= and its command files, =clawt_skill_provision()=), the agent designer's drafted files on ~design.commit~, an ephemeral agent's scaffold, and the size measurement ~agent.show~ reads.  None is per fleet render.
 
 The tests assert on the loop and on the files: =/render-queue/fleet-render-keeps-the-loop-turning= (50 agents, every write held 200 ms by an interposed ~rename()~, a 50 ms timer firing throughout), =/render-queue/start-waits-for-its-render=, =/render-queue/two-changes-one-write=, =/render-queue/failed-write-is-refused=, =/render-queue/stop-drains= and =/fed-team/roster-is-rendered=.
