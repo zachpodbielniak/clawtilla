@@ -5520,6 +5520,43 @@ any_binding_named(ClawtDaemon *self, const gchar *bot)
 }
 
 /*
+ * Another configured bot whose name folds to the same file name as
+ * @bot's (fold_bot_name() turns "a.b" and "a_b" both into "a_b"), so
+ * the two would share one routine-key and one MCP-key file.  From the
+ * configuration in memory only: the daemon's thread, no I/O.
+ *
+ * Returns: (transfer full) (nullable): the other bot's name, or NULL
+ */
+static gchar *
+bot_sharing_files_with(ClawtDaemon *self, const gchar *bot)
+{
+    GPtrArray *agents = clawt_config_get_agents(self->config);
+    g_autofree gchar *folded = fold_bot_name(bot);
+    guint i;
+
+    for (i = 0; bot != NULL && agents != NULL && i < agents->len; i++) {
+        g_autoptr(GPtrArray) bots = bots_for_agent(
+            self, clawt_agent_config_get_id(g_ptr_array_index(agents, i)));
+        guint b;
+
+        for (b = 0; b < bots->len; b++) {
+            const gchar *name = clawt_integration_binding_get_name(
+                g_ptr_array_index(bots, b));
+            g_autofree gchar *other = NULL;
+
+            if (g_strcmp0(name, bot) == 0)
+                continue;
+
+            other = fold_bot_name(name);
+            if (g_strcmp0(other, folded) == 0)
+                return g_strdup(name);
+        }
+    }
+
+    return NULL;
+}
+
+/*
  * An IPC request answered from a store-worker job (VENTURE #374).  Over
  * a connection it is deferred and answered from the job's completion.
  * A request made in-process -- a test, or an embedder calling
@@ -6255,6 +6292,25 @@ handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
                                    "routine_key must be the routine's key, "
                                    "on one line, or a secret reference "
                                    "(file:, env:, command:)");
+
+    /*
+     * Two bots whose names fold to one file name would share a key
+     * file: setting one up would overwrite the other's routine key and
+     * MCP key.  Refused, before anything is written or minted.
+     */
+    {
+        g_autofree gchar *other = bot_sharing_files_with(self, bot);
+        g_autofree gchar *message = NULL;
+
+        if (other != NULL) {
+            message = g_strdup_printf("the bots \"%s\" and \"%s\" would "
+                                      "share one key file; rename one of "
+                                      "them first", bot, other);
+            return clawt_ipc_error_new(request,
+                                       CLAWT_ERROR_INVALID_ARGUMENT,
+                                       message);
+        }
+    }
 
     /*
      * Refused before anything is minted: a key for an endpoint the bot
