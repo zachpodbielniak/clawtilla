@@ -181,6 +181,14 @@ gboolean clawt_daemon_reload(ClawtDaemon *self, GError **error);
  * Exposed so an embedding host can drive the daemon directly, and so the
  * whole client surface can be tested without a socket.
  *
+ * With no connection to answer later, the reply is not given until what
+ * the request queued has landed: its config saves (VENTURE #243) and its
+ * renders (VENTURE #358).  Called on the thread that runs the daemon's
+ * main context, it waits by iterating that context, so the daemon's
+ * other sources -- timers, links, clients -- keep being dispatched
+ * meanwhile (VENTURE #400); re-entrancy is the caller's to allow for.
+ * Called from another thread, it blocks that thread only.
+ *
  * Returns: (transfer full): the reply frame
  */
 JsonNode *clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request);

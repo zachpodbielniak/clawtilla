@@ -16024,6 +16024,96 @@ test_a_save_does_not_hold_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * The same save made in-process (VENTURE #400): clawt_daemon_handle_request()
+ * with no connection to answer later, called on the thread that runs the
+ * daemon's context -- as every test does, and as an embedder would.  It
+ * used to block in a g_cond_wait() on the writer for the whole 400 ms, so
+ * nothing on the context ran; it now waits by turning the context, and a
+ * 10 ms tick keeps firing.  The reply still says what the save did: the
+ * value on disk, or the refusal of a hand edit made meanwhile.
+ */
+static void
+test_an_in_process_save_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) request = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *saved = NULL;
+    g_autofree gchar *edited = NULL;
+    JsonObject *frame;
+    GSource *timer;
+    guint ticks = 0;
+    gint64 started;
+    gint64 elapsed_ms;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    clawt_daemon_render_flush(fixture.daemon);
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 400);
+
+    timer = g_timeout_source_new(10);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    request = clawt_ipc_request_new("agent.set", "in-process-1");
+    clawt_ipc_frame_set_payload(request,
+        clawt_ipc_payload_new("agent", "chief", "key", "description",
+                              "value", "saved in-process", NULL));
+
+    started = g_get_monotonic_time();
+    reply = clawt_daemon_handle_request(fixture.daemon, request);
+    elapsed_ms = (g_get_monotonic_time() - started) / 1000;
+    g_test_message("answered after %" G_GINT64_FORMAT " ms, %u ticks",
+                   elapsed_ms, ticks);
+
+    g_assert_nonnull(reply);
+    frame = json_node_get_object(reply);
+    g_assert_true(json_object_get_boolean_member(frame, "ok"));
+    g_assert_cmpint(elapsed_ms, >=, 400);
+
+    /*
+     * Forty ticks if nothing else ran; a quarter of that on a loaded
+     * machine.  A blocked context fires its overdue timer once, after.
+     */
+    g_assert_cmpuint(ticks, >=, 10);
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(saved, "saved in-process"));
+
+    /* A hand edit meanwhile: the reply is the refusal, and the edit stands. */
+    edited = g_strconcat(saved, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    g_clear_pointer(&request, json_node_unref);
+    g_clear_pointer(&reply, json_node_unref);
+    request = clawt_ipc_request_new("agent.set", "in-process-2");
+    clawt_ipc_frame_set_payload(request,
+        clawt_ipc_payload_new("agent", "chief", "key", "description",
+                              "value", "set over the edit", NULL));
+    ticks = 0;
+    reply = clawt_daemon_handle_request(fixture.daemon, request);
+    g_assert_nonnull(reply);
+    frame = json_node_get_object(reply);
+    g_assert_false(json_object_get_boolean_member(frame, "ok"));
+    g_assert_nonnull(strstr(json_object_get_string_member(frame, "error"),
+                            "changed on disk"));
+    g_assert_cmpuint(ticks, >=, 10);
+
+    g_clear_pointer(&saved, g_free);
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
+                                      NULL));
+    g_assert_cmpstr(saved, ==, edited);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 /* ── Link tool calls wait for their saves (VENTURE #248) ─────────── */
 
 /* Reads frames off @socket, iterating the loop, until one of @kind. */
@@ -17368,6 +17458,8 @@ main(int argc, char *argv[])
                     test_a_set_over_a_hand_edit_is_refused);
     g_test_add_func("/daemon/a-save-does-not-hold-the-loop",
                     test_a_save_does_not_hold_the_loop);
+    g_test_add_func("/daemon/an-in-process-save-does-not-hold-the-loop",
+                    test_an_in_process_save_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-save-then-reload-does-not-hold-the-loop",
                     test_a_save_then_reload_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-matrix-login-does-not-hold-the-loop",
