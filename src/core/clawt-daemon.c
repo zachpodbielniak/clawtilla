@@ -196,45 +196,93 @@ clawt_daemon_get_mcp_tools(ClawtDaemon *self)
 
 /* ── Link plumbing ───────────────────────────────────────────────── */
 
+/* A token's bytes, wiped before they are freed. */
+static void
+agent_token_free(gpointer data)
+{
+    gchar *token = data;
+
+    if (token == NULL)
+        return;
+
+    explicit_bzero(token, strlen(token));
+    g_free(token);
+}
+
+void
+clawt_daemon_note_agent_token(ClawtDaemon *self, const gchar *agent_id,
+                              const gchar *token)
+{
+    const gchar *known;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (agent_id == NULL || *agent_id == '\0' || token == NULL ||
+        *token == '\0')
+        return;
+
+    if (self->agent_tokens == NULL)
+        self->agent_tokens = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                   g_free, agent_token_free);
+
+    known = g_hash_table_lookup(self->agent_tokens, agent_id);
+    if (known != NULL && g_strcmp0(known, token) == 0)
+        return;
+
+    if (known != NULL)
+        g_info("link: %s's token changed on disk; the old one is refused "
+               "from now on", agent_id);
+
+    g_hash_table_replace(self->agent_tokens, g_strdup(agent_id),
+                         g_strdup(token));
+}
+
+void
+clawt_daemon_forget_agent_token(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->agent_tokens != NULL && agent_id != NULL)
+        g_hash_table_remove(self->agent_tokens, agent_id);
+}
+
 /*
- * Checks an agent's token against the file the daemon wrote for it.
+ * Checks an agent's token against the one the daemon made for it.
  *
  * The socket's permissions already keep other users out; this is what
  * stops one of your own agents claiming to be another and reading its
  * mail.
+ *
+ * From memory only (VENTURE #421).  This runs on the main context for
+ * every link handshake and every tool.rpc -- every tool call an agent
+ * makes -- and it used to open and read the token file each time.  The
+ * render worker reads or mints the file (OP_TOKEN) and hands the token
+ * back with its outcome, and clawt_daemon_note_agent_token() keeps it;
+ * an agent's process is only started once its render has landed, so it
+ * cannot present a token the daemon has not been told.  A token file
+ * edited by hand is believed at the next render of that agent (a config
+ * reload, or anything that re-renders it), not before.
  */
 gboolean
 clawt_daemon_authenticate_agent(const gchar *agent_id, const gchar *token,
                                 gpointer user_data)
 {
     ClawtDaemon *self = user_data;
-    g_autofree gchar *state_dir = NULL;
-    g_autofree gchar *token_path = NULL;
-    g_autofree gchar *expected = NULL;
+    const gchar *expected;
 
-    if (agent_id == NULL)
+    if (agent_id == NULL || token == NULL)
         return FALSE;
 
     if (clawt_agent_manager_get(self->agents, agent_id) == NULL)
         return FALSE;
 
-    state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-    token_path = g_build_filename(state_dir, "token", NULL);
+    expected = (self->agent_tokens != NULL)
+        ? g_hash_table_lookup(self->agent_tokens, agent_id) : NULL;
 
-    if (!g_file_get_contents(token_path, &expected, NULL, NULL))
+    if (expected == NULL)
         return FALSE;
 
-    g_strstrip(expected);
-
-    if (token == NULL)
-        return FALSE;
-
-    /*
-     * Length-independent comparison is not worth reaching for here: both
-     * ends are local, and an attacker who can time this precisely can
-     * already read the token file.
-     */
-    return g_strcmp0(token, expected) == 0;
+    return clawt_secure_equals(token, expected);
 }
 
 static JsonNode *link_call_saving(ClawtDaemon *self, ClawtLink *link,
@@ -4504,6 +4552,9 @@ clawt_daemon_purge_agent_files(ClawtDaemon      *self,
     if (!clawt_remove_tree(state_dir, state_root, error))
         return FALSE;
 
+    /* Its token went with the directory; an agent made again gets a new one. */
+    clawt_daemon_forget_agent_token(self, agent_id);
+
     /*
      * Transcripts are named for the room rather than the agent, so this
      * is the one place a name has to be matched rather than built.
@@ -8110,6 +8161,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_project_drop_pending_spend(self);
     g_clear_pointer(&self->project_spend_reading, g_hash_table_unref);
     g_clear_pointer(&self->project_warned, g_hash_table_unref);
+    g_clear_pointer(&self->agent_tokens, g_hash_table_unref);
     /* by_group does not own the holds.  Free it first. */
     g_clear_pointer(&self->best_of_budget_by_group, g_hash_table_unref);
     g_clear_pointer(&self->best_of_budget_holds, g_hash_table_unref);

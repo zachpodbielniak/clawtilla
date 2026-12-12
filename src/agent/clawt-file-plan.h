@@ -96,6 +96,9 @@ typedef struct {
  * @failures: (element-type ClawtFilePlanFailure): one per failed group
  * @writes: how many files were written or removed
  * @present: (nullable): path -> path, for each probed file that exists
+ * @token: (nullable): the link token a token op found or created, owned;
+ *   read on the worker so the daemon can check agents against memory
+ *   (VENTURE #421).  Zeroed when cleared.
  *
  * What applying a plan did.
  */
@@ -105,6 +108,7 @@ typedef struct {
     GPtrArray         *failures;
     guint              writes;
     GHashTable        *present;
+    gchar             *token;
 } ClawtFilePlanOutcome;
 
 /**
