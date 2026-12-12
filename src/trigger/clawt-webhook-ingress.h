@@ -151,7 +151,7 @@ typedef gchar *(*ClawtWebhookGrokFunc)(ClawtWebhookRoute   route,
 
 /**
  * ClawtWebhookGrokReportFunc:
- * @route: %CLAWT_WEBHOOK_ROUTE_GROK_REPORT
+ * @route: %CLAWT_WEBHOOK_ROUTE_GROK_REPORT or %CLAWT_WEBHOOK_ROUTE_GROK_MCP
  * @job_id: (nullable): the job, for a report
  * @headers: (transfer full) (element-type utf8 utf8): the request headers
  * @body: (transfer full) (nullable): the raw body
@@ -159,9 +159,10 @@ typedef gchar *(*ClawtWebhookGrokFunc)(ClawtWebhookRoute   route,
  *   so this header does not depend on libsoup
  * @user_data: data passed to clawt_webhook_ingress_set_grok_report_func()
  *
- * Handles a Grok report off the loop.  The ingress has paused @message.
+ * Handles a Grok request off the loop.  The ingress has paused @message.
  * This func owns @headers, @body and @message: it sets the response and
- * unpauses.  MCP stays on #ClawtWebhookGrokFunc.
+ * unpauses.  Both routes come here when it is set; since VENTURE #374
+ * that includes `/mcp/grok`, whose key check and store calls wait too.
  *
  * Since: 0.86
  */
@@ -217,9 +218,9 @@ void clawt_webhook_ingress_set_grok_func(ClawtWebhookIngress  *self,
  * @func: (scope forever) (nullable): what to do with a Grok report
  * @user_data: data for @func
  *
- * When set, `POST /grok/<job>` is paused and handed here instead of
- * #ClawtWebhookGrokFunc.  Unset, a report uses that synchronous func.
- * `/mcp/grok` always uses the synchronous func.
+ * When set, `POST /grok/<job>` and `POST /mcp/grok` are paused and
+ * handed here instead of #ClawtWebhookGrokFunc.  Unset, both use that
+ * synchronous func.
  *
  * Since: 0.86
  */

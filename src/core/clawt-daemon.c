@@ -10397,6 +10397,19 @@ clawt_daemon_run(ClawtDaemon *self)
 
     clawt_daemon_stop(self);
 
+    /*
+     * Stop queued the Grok store's close behind whatever was still
+     * queued -- an agent's reply said a moment before the signal -- and
+     * returned without waiting, as it must while a loop runs.  None runs
+     * now: the process exits next, and an exit would kill the worker in
+     * the middle of those writes.  So wait for it here, bounded, since
+     * a store stuck on a lock must not keep a stopping daemon alive.
+     */
+    if (!clawt_daemon_grok_wait_closed(CLAWT_GROK_CLOSE_WAIT_SECONDS *
+                                       G_USEC_PER_SEC))
+        g_message("grok: the store worker had not finished after %d s; "
+                  "exiting anyway", CLAWT_GROK_CLOSE_WAIT_SECONDS);
+
     return 0;
 }
 

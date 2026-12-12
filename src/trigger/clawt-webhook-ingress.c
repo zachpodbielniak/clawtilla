@@ -193,16 +193,18 @@ on_request(SoupServer        *server,
         }
 
         /*
-         * A report's store write waits.  Pause and hand the message over;
-         * MCP stays on the synchronous func, which tests call directly.
+         * Both routes read or write the Grok store, which waits.  Pause
+         * and hand the message over (VENTURE #374: MCP too -- its key
+         * check, its parse and its store calls all run off the loop).
+         * The synchronous func is only for a listener with no paused
+         * func set, as tests that drive the ingress alone do.
          */
-        if (clawt_webhook_route(soup_server_message_get_method(message),
-                                path, NULL) == CLAWT_WEBHOOK_ROUTE_GROK_REPORT
-            && self->grok_report != NULL) {
+        if (self->grok_report != NULL) {
             g_object_ref(message);
             soup_server_message_pause(message);
             self->grok_report(
-                CLAWT_WEBHOOK_ROUTE_GROK_REPORT, endpoint,
+                clawt_webhook_route(soup_server_message_get_method(message),
+                                    path, NULL), endpoint,
                 g_steal_pointer(&headers),
                 flat != NULL ? g_steal_pointer(&flat)
                              : g_bytes_new(NULL, 0),

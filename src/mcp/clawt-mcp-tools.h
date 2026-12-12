@@ -586,7 +586,10 @@ typedef void (*ClawtMcpGrokReply)(const gchar *text,
  * @dispatch: sends one job and answers through the reply exactly once;
  *   the turn's room, parent task and hop depth are worked out by the
  *   tools and handed over
- * @jobs: the agent's jobs, as text for the model (transfer full)
+ * @jobs: lists the agent's jobs, as text for the model, through the
+ *   reply exactly once -- asynchronously, since the listing is read from
+ *   the Grok store off the daemon's loop (changed in VENTURE #374; it
+ *   used to return the text)
  *
  * What the daemon supplies so an agent can use Grok bots.  Unset, the
  * `clawtilla_grok_*` tools are offered to nobody.
@@ -601,7 +604,10 @@ typedef struct {
                            ClawtMcpGrokReply  reply,
                            gpointer           reply_data,
                            gpointer           user_data);
-    gchar     *(*jobs)(const gchar *agent_id, gpointer user_data);
+    void       (*jobs)(const gchar       *agent_id,
+                       ClawtMcpGrokReply  reply,
+                       gpointer           reply_data,
+                       gpointer           user_data);
 } ClawtMcpGrokHooks;
 
 /**

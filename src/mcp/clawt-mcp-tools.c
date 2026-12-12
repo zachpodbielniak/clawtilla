@@ -14242,6 +14242,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
     if (!delegate_git &&
         g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_grok_jobs") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         g_strcmp0(tool_name, "clawtilla_why") != 0 &&
         clawt_media_service_for_tool(tool_name) == NULL &&
@@ -14579,16 +14580,28 @@ why_call_start(ClawtMcpTools *self, const gchar *agent_id,
                          self->provenance_data);
 }
 
-static gchar *
-tool_grok_jobs(ClawtMcpTools *self, const gchar *agent_id,
-               gboolean *is_error)
+/*
+ * clawtilla_grok_jobs, on its way to the daemon (VENTURE #374).  The
+ * listing is read from the Grok store, on the store's own worker, and
+ * answered through the reply a dispatch uses.
+ */
+static void
+grok_jobs_call_start(ClawtMcpTools *self, const gchar *agent_id,
+                     JsonNode *request_id, GTask *outer)
 {
+    GrokAsync *async = g_new0(GrokAsync, 1);
+
+    async->outer = outer;
+    async->request_id = request_id != NULL ? json_node_ref(request_id)
+                                           : NULL;
+
     if (self->grok.jobs == NULL) {
-        *is_error = TRUE;
-        return g_strdup("No Grok bot is configured for you.");
+        on_grok_dispatched("No Grok bot is configured for you.", TRUE,
+                           async);
+        return;
     }
 
-    return self->grok.jobs(agent_id, self->grok_data);
+    self->grok.jobs(agent_id, on_grok_dispatched, async, self->grok_data);
 }
 
 static JsonNode *make_image_response(JsonNode *request_id, GBytes *png,
@@ -16455,6 +16468,11 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    if (g_strcmp0(tool, "clawtilla_grok_jobs") == 0) {
+        grok_jobs_call_start(self, agent_id, request_id, outer);
+        return;
+    }
+
     /*
      * A routine test evaluates leaves that wait on commands, URLs and
      * services.  Answered here it held the daemon's main loop for a
@@ -17144,8 +17162,14 @@ tools_call_run(ClawtMcpTools *self,
         text = tool_secret_ref(self, agent_id, turn_room, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_skill_list") == 0)
         text = tool_skill_list(self, agent_id);
-    else if (g_strcmp0(tool_name, "clawtilla_grok_jobs") == 0)
-        text = tool_grok_jobs(self, agent_id, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_grok_jobs") == 0) {
+        /*
+         * Only from a route that cannot wait: the listing is read from
+         * the Grok store on its worker, never on the caller's thread.
+         */
+        text = g_strdup("clawtilla_grok_jobs is not available to you here.");
+        is_error = TRUE;
+    }
     else if (tool_name != NULL && g_str_has_prefix(tool_name, "clawtilla_inbox_")) {
         /*
          * Only reachable when the deferred path declined it -- a refusal

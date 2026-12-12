@@ -23,15 +23,26 @@
  * instead, with Grok's run id and the usual reason -- an approval card
  * waiting in the bot's own thread.
  *
- * The routine POST is asynchronous.  Recording a job, and recording the
- * POST's answer, are store writes on a worker; publishing the result
- * comes back to the daemon's context.  An HTTP report is taken the same
- * way: the listener pauses, a worker writes the store from the Grok
- * it holds a ref on, and the reply is applied back on the daemon's
- * context.  That worker does not read the daemon.  Stop may have
- * finalized it.  The synchronous handle() path and the MCP route still
- * answer from the store on their caller, and those are the calls that
- * deliver.
+ * No store call runs on the daemon's thread (VENTURE #374).  Every one
+ * -- the open at start, the sweep, a report on either route, an agent's
+ * reply, the IPC listings, the MCP tools -- is a job on one store
+ * worker: a single thread, first in first out, so the calls are serial
+ * and an agent's replies reach the store in the order it said them.  A
+ * job holds a ref on the Grok, never reads the daemon (stop may have
+ * finalized it), and returns a GTask whose completion publishes,
+ * delivers and answers on the daemon's context.  The routine key is a
+ * secret that may run a command, so it is resolved on a pool thread of
+ * its own and never holds the store queue.
+ *
+ * What the daemon's thread still needs without asking the store is kept
+ * in memory: each bot's MCP key digest (read on the worker at start and
+ * at every mint, so a request reads no file), and the jobs whose state
+ * needs attention (kept by publish(), for the badge and notice.list).
+ *
+ * Stop queues the store's close as the worker's last job and returns
+ * without waiting.  Jobs still queued see `stopped` and leave the store
+ * alone; the close then drops it on the worker, and nothing uses it
+ * after.
  */
 
 #include "clawtilla.h"
@@ -99,7 +110,45 @@ struct _ClawtDaemonGrok {
     gint            refs;
     gint            stopped;       /* atomic: set before stop returns */
     ClawtDaemon    *daemon;       /* not owned; NULL after stop */
-    ClawtGrokStore *store;        /* owned */
+
+    /*
+     * Owned, and touched only by the store worker (VENTURE #374): it is
+     * opened by the first job on that queue and dropped by the last, so
+     * no store call runs on the daemon's thread -- and none after close.
+     */
+    ClawtGrokStore *store;
+
+    /*
+     * The store worker: one thread, first in first out, so every store
+     * call is serial and an agent's replies reach the store in the order
+     * the agent said them.  NULL once stop has handed it its last job.
+     */
+    GThreadPool    *queue;
+    GMainContext   *context;      /* reffed: where completions land */
+    guint           queued;       /* main: jobs whose completion has not run */
+    gint            store_state;  /* atomic: STORE_OPENING, _OPEN or _FAILED */
+
+    /*
+     * Each bot's MCP key digest, keyed by the folded name its file has.
+     * Filled on the worker at start and at every mint; read by the MCP
+     * route (on the worker) and by the listing (on the daemon's thread),
+     * so it has a lock of its own and no file is read on a request.
+     */
+    GMutex          keys_lock;
+    GHashTable     *keys;         /* keys_lock: folded bot -> digest */
+
+    /*
+     * The jobs whose state asks for somebody, id -> ClawtGrokJob, for
+     * the badge and notice.list.  Daemon thread only.  Kept current by
+     * publish(), which sees every change, and rebuilt from the store
+     * after a prune; `touched` is what was published while a rebuild
+     * was out, so a rebuild read before those changes cannot undo them.
+     */
+    GHashTable     *attention;
+    GHashTable     *touched;      /* NULL unless a rebuild is out */
+    guint           rebuilds;     /* rebuilds asked for and not landed */
+    gboolean        sweeping;     /* a sweep job is on the queue */
+
     SoupSession    *session;      /* owned: the POSTs to Grok */
     GSource        *sweep;        /* owned */
     GCancellable   *cancellable;  /* owned: the tailscaled lookup */
@@ -184,11 +233,20 @@ grok_unref(Grok *self)
     if (self == NULL || !g_atomic_int_dec_and_test(&self->refs))
         return;
 
+    /*
+     * The store is normally gone already: stop queues its close as the
+     * worker's last job.  This is the start that never got a queue.
+     */
     g_clear_object(&self->store);
     g_clear_object(&self->session);
     g_clear_object(&self->cancellable);
     g_clear_pointer(&self->held, g_ptr_array_unref);
     g_clear_pointer(&self->hops, g_hash_table_unref);
+    g_clear_pointer(&self->keys, g_hash_table_unref);
+    g_mutex_clear(&self->keys_lock);
+    g_clear_pointer(&self->attention, g_hash_table_unref);
+    g_clear_pointer(&self->touched, g_hash_table_unref);
+    g_clear_pointer(&self->context, g_main_context_unref);
     g_free(self->dns_name);
     g_free(self->dns_error);
     g_free(self);
@@ -199,6 +257,412 @@ static gboolean
 grok_has_stopped(Grok *self)
 {
     return g_atomic_int_get(&self->stopped) != 0;
+}
+
+/* ── The store worker (VENTURE #374) ─────────────────────────────── */
+
+/* store_state: the store is being opened, is open, or could not open. */
+#define STORE_OPENING (0)
+#define STORE_OPEN    (1)
+#define STORE_FAILED  (2)
+
+/*
+ * TRUE when the store could not be opened.  While it is still opening
+ * the answer is FALSE: a job queued now runs after the open, and finds
+ * out there.
+ */
+static gboolean
+grok_store_failed(Grok *self)
+{
+    return self == NULL ||
+           g_atomic_int_get(&self->store_state) == STORE_FAILED;
+}
+
+/*
+ * One job for the store worker.  @task is returned from the worker, so
+ * its callback runs on the daemon's context; a NULL @task is the close
+ * that stop queues last.
+ */
+typedef struct {
+    GTask           *task;     /* owned, nullable */
+    GTaskThreadFunc  func;
+    Grok            *grok;     /* reffed: the close's */
+} StoreJob;
+
+/*
+ * A test parks the store worker here, before a job's stopped check, to
+ * stop the daemon while jobs are still queued.  Zero-initialized, so
+ * production reads hold as 0 and never locks.
+ */
+static GMutex store_gate_lock;
+static GCond  store_gate_cond;
+static gint   store_gate_hold;
+static gint   store_gate_waiting;
+
+/* How many stores a close job has dropped: a test's sign the queue ended. */
+static gint   store_closes;
+
+/*
+ * Closes queued by stop and not yet run, process-wide, for the bounded
+ * join clawt_daemon_run() makes after its loop has quit.
+ */
+static GMutex closes_lock;
+static GCond  closes_cond;
+static guint  closes_pending;
+
+static void
+store_gate(void)
+{
+    if (g_atomic_int_get(&store_gate_hold) == 0)
+        return;
+
+    g_mutex_lock(&store_gate_lock);
+    g_atomic_int_set(&store_gate_waiting, 1);
+
+    while (g_atomic_int_get(&store_gate_hold) != 0)
+        g_cond_wait(&store_gate_cond, &store_gate_lock);
+
+    g_atomic_int_set(&store_gate_waiting, 0);
+    g_mutex_unlock(&store_gate_lock);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+void
+clawt_daemon_grok_test_hold_store_worker(gboolean hold)
+{
+    g_mutex_lock(&store_gate_lock);
+
+    if (hold)
+        g_atomic_int_set(&store_gate_waiting, 0);
+
+    g_atomic_int_set(&store_gate_hold, hold ? 1 : 0);
+
+    if (!hold)
+        g_cond_broadcast(&store_gate_cond);
+
+    g_mutex_unlock(&store_gate_lock);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+gboolean
+clawt_daemon_grok_test_store_worker_waiting(void)
+{
+    return g_atomic_int_get(&store_gate_waiting) != 0;
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+guint
+clawt_daemon_grok_test_store_closes(void)
+{
+    return (guint)g_atomic_int_get(&store_closes);
+}
+
+/* The worker thread's whole loop body: one job, then the next. */
+static void
+store_job_run(gpointer data, gpointer user_data)
+{
+    StoreJob *job = data;
+
+    (void)user_data;
+
+    store_gate();
+
+    if (job->task == NULL) {
+        /*
+         * The close.  Every job queued before it has run, and nothing is
+         * queued after it, so this is the store's last use: it is closed
+         * here, on the worker, and not on whichever thread happens to
+         * drop the last Grok ref.
+         */
+        g_clear_object(&job->grok->store);
+        g_atomic_int_inc(&store_closes);
+        grok_unref(job->grok);
+        g_free(job);
+
+        g_mutex_lock(&closes_lock);
+
+        if (closes_pending > 0)
+            closes_pending--;
+
+        g_cond_broadcast(&closes_cond);
+        g_mutex_unlock(&closes_lock);
+        return;
+    }
+
+    job->func(job->task, g_task_get_source_object(job->task),
+              g_task_get_task_data(job->task),
+              g_task_get_cancellable(job->task));
+    g_object_unref(job->task);
+    g_free(job);
+}
+
+/*
+ * What every store job's completion goes through, so `queued` counts
+ * the jobs whose answer has not been applied yet -- the drain a test
+ * waits on, and the reason a completion needs the Grok alive.
+ */
+typedef struct {
+    Grok                *grok;      /* reffed */
+    GAsyncReadyCallback  callback;
+    gpointer             user_data;
+} StoreFinish;
+
+static void
+on_store_job_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    StoreFinish *finish = data;
+
+    finish->callback(source, result, finish->user_data);
+
+    if (finish->grok->queued > 0)
+        finish->grok->queued--;
+
+    grok_unref(finish->grok);
+    g_free(finish);
+}
+
+/*
+ * A task whose callback runs on the daemon's context, owning @task_data.
+ * Call on the daemon's thread; hand it to store_queue() or run it on a
+ * pool thread with g_task_run_in_thread().
+ */
+static GTask *
+grok_task_new(Grok                *self,
+              GAsyncReadyCallback  callback,
+              gpointer             user_data,
+              gpointer             task_data,
+              GDestroyNotify       task_data_free)
+{
+    StoreFinish *finish = g_new0(StoreFinish, 1);
+    GTask *task;
+
+    finish->grok = grok_ref(self);
+    finish->callback = callback;
+    finish->user_data = user_data;
+
+    if (self->context != NULL)
+        g_main_context_push_thread_default(self->context);
+
+    task = g_task_new(NULL, NULL, on_store_job_finished, finish);
+
+    if (self->context != NULL)
+        g_main_context_pop_thread_default(self->context);
+
+    g_task_set_task_data(task, task_data, task_data_free);
+    self->queued++;
+
+    return task;
+}
+
+/*
+ * Hands @task to the store worker, which runs @func and returns it.
+ * Stopped, there is no worker: @func runs nowhere and the task is
+ * answered "not available" -- still through its callback, so a caller
+ * waiting on it is answered exactly once.
+ */
+static void
+store_queue(Grok *self, GTask *task, GTaskThreadFunc func)
+{
+    StoreJob *job;
+    g_autoptr(GError) error = NULL;
+
+    if (self->queue == NULL || grok_has_stopped(self)) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                                "Grok jobs are not available");
+        return;
+    }
+
+    job = g_new0(StoreJob, 1);
+    job->task = g_object_ref(task);
+    job->func = func;
+
+    if (!g_thread_pool_push(self->queue, job, &error)) {
+        g_object_unref(job->task);
+        g_free(job);
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "the Grok store worker refused a job: %s",
+                                error != NULL ? error->message : "unknown");
+    }
+}
+
+/*
+ * On the worker: whether a job whose result must be *delivered* may use
+ * the store -- a report, the sweep's settles, a cancel, a send.  Not
+ * after stop: the daemon may be finalized, and a settle written now
+ * would be a change nobody is left to deliver.  Left alone, the row
+ * stays open, and the next start's sweep or a later report settles and
+ * delivers it (the #235 rule).  Not when the open failed either.
+ */
+static gboolean
+store_usable(Grok *self)
+{
+    return !grok_has_stopped(self) && self->store != NULL;
+}
+
+/*
+ * On the worker: whether a job that only *keeps* something may use the
+ * store -- an agent's reply, a reply marked read.  Yes after stop, when
+ * it was queued before stop: nothing needs delivering, and dropping it
+ * would lose what the agent said.  Nothing can be queued after stop
+ * (store_queue() refuses), and the close runs after every queued job,
+ * so this never sees a closed store.
+ */
+static gboolean
+store_open(Grok *self)
+{
+    return self->store != NULL;
+}
+
+/* Test only, and clawt_daemon_run().  See clawt-daemon-private.h. */
+gboolean
+clawt_daemon_grok_wait_closed(gint64 timeout_usec)
+{
+    gint64 deadline = g_get_monotonic_time() + timeout_usec;
+    gboolean done;
+
+    g_mutex_lock(&closes_lock);
+
+    while (closes_pending > 0 &&
+           g_cond_wait_until(&closes_cond, &closes_lock, deadline))
+        ;
+
+    done = closes_pending == 0;
+    g_mutex_unlock(&closes_lock);
+
+    return done;
+}
+
+/* ── MCP key digests (VENTURE #374) ──────────────────────────────── */
+
+/*
+ * A bot's name as its key file spells it: something that cannot leave
+ * the directory or name a dotfile.  The cache is keyed by the same
+ * string, so a lookup and the file always agree.
+ */
+static gchar *
+fold_bot_name(const gchar *bot)
+{
+    GString *safe = g_string_new(NULL);
+    const gchar *p;
+
+    for (p = bot != NULL ? bot : ""; *p != '\0'; p++)
+        g_string_append_c(safe, g_ascii_isalnum(*p) || *p == '-' || *p == '_'
+                                    ? *p : '_');
+
+    return g_string_free(safe, FALSE);
+}
+
+/* Whether @bot has a key: the cache only.  Any thread. */
+static gboolean
+grok_bot_has_key(Grok *self, const gchar *bot)
+{
+    g_autofree gchar *folded = NULL;
+    gboolean found;
+
+    if (self == NULL || bot == NULL)
+        return FALSE;
+
+    folded = fold_bot_name(bot);
+    g_mutex_lock(&self->keys_lock);
+    found = self->keys != NULL &&
+            g_hash_table_contains(self->keys, folded);
+    g_mutex_unlock(&self->keys_lock);
+
+    return found;
+}
+
+/* Replaces, or with a NULL @digest forgets, one bot's key.  Any thread. */
+static void
+grok_set_key(Grok *self, const gchar *folded, const gchar *digest)
+{
+    g_mutex_lock(&self->keys_lock);
+
+    if (self->keys == NULL)
+        self->keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                           g_free);
+
+    if (digest != NULL)
+        g_hash_table_replace(self->keys, g_strdup(folded), g_strdup(digest));
+    else
+        g_hash_table_remove(self->keys, folded);
+
+    g_mutex_unlock(&self->keys_lock);
+}
+
+/*
+ * Which bot an MCP key belongs to, or NULL -- from the cache, with no
+ * file read.  Every digest is compared, whatever matched first, so how
+ * long a wrong key takes to refuse does not depend on how many bots
+ * there are before the right one; clawt_secure_equals() keeps each
+ * comparison constant-time.
+ */
+static gchar *
+grok_bot_for_key(Grok *self, const gchar *presented)
+{
+    g_autofree gchar *offered = NULL;
+    GHashTableIter iter;
+    gpointer name;
+    gpointer digest;
+    gchar *found = NULL;
+
+    if (self == NULL || presented == NULL || *presented == '\0')
+        return NULL;
+
+    offered = clawt_grok_token_digest(presented);
+    g_mutex_lock(&self->keys_lock);
+
+    if (self->keys != NULL) {
+        g_hash_table_iter_init(&iter, self->keys);
+
+        while (g_hash_table_iter_next(&iter, &name, &digest)) {
+            if (clawt_secure_equals(digest, offered) && found == NULL)
+                found = g_strdup(name);
+        }
+    }
+
+    g_mutex_unlock(&self->keys_lock);
+
+    return found;
+}
+
+/*
+ * Reads every <bot>.mcp-key under @dir into the cache.  Worker only: it
+ * is the directory scan and the file reads the MCP route used to make on
+ * every request.
+ */
+static void
+grok_load_keys(Grok *self, const gchar *dir)
+{
+    g_autoptr(GDir) listing = NULL;
+    g_autoptr(GHashTable) keys = NULL;
+    const gchar *entry;
+
+    keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    listing = g_dir_open(dir, 0, NULL);
+
+    while (listing != NULL && (entry = g_dir_read_name(listing)) != NULL) {
+        g_autofree gchar *path = NULL;
+        g_autofree gchar *digest = NULL;
+
+        if (!g_str_has_suffix(entry, ".mcp-key"))
+            continue;
+
+        path = g_build_filename(dir, entry, NULL);
+
+        if (!g_file_get_contents(path, &digest, NULL, NULL))
+            continue;
+
+        g_strstrip(digest);
+        g_hash_table_replace(keys,
+                             g_strndup(entry,
+                                       strlen(entry) - strlen(".mcp-key")),
+                             g_steal_pointer(&digest));
+    }
+
+    g_mutex_lock(&self->keys_lock);
+    g_clear_pointer(&self->keys, g_hash_table_unref);
+    self->keys = g_steal_pointer(&keys);
+    g_mutex_unlock(&self->keys_lock);
 }
 
 /* ── Which bots ──────────────────────────────────────────────────── */
@@ -584,43 +1048,167 @@ clawt_daemon_grok_append_externals(ClawtDaemon *daemon, JsonBuilder *builder)
 static gchar *
 mcp_key_path_in(const gchar *state_dir, const gchar *bot)
 {
-    g_autofree gchar *file = NULL;
-    GString *safe = g_string_new(NULL);
-    const gchar *p;
+    g_autofree gchar *safe = fold_bot_name(bot);
+    g_autofree gchar *file = g_strdup_printf("%s.mcp-key", safe);
 
     /*
      * A bot's name comes out of a config file; folded to something that
      * cannot leave the directory or name a dotfile.
      */
-    for (p = bot; *p != '\0'; p++)
-        g_string_append_c(safe, g_ascii_isalnum(*p) || *p == '-' || *p == '_'
-                                    ? *p : '_');
-
-    file = g_strdup_printf("%s.mcp-key", safe->str);
-    g_string_free(safe, TRUE);
-
     return g_build_filename(state_dir, "grok", file, NULL);
 }
 
-static gchar *
-mcp_key_path(ClawtDaemon *daemon, const gchar *bot)
-{
-    return mcp_key_path_in(daemon->state_dir, bot);
-}
-
-/* File test.  The send path calls this from its worker. */
-static gboolean
-bot_has_mcp_key_in(const gchar *state_dir, const gchar *bot)
-{
-    g_autofree gchar *path = mcp_key_path_in(state_dir, bot);
-
-    return g_file_test(path, G_FILE_TEST_IS_REGULAR);
-}
-
+/*
+ * Whether a bot has been given an MCP key.  The cache, never the file:
+ * this is asked on the daemon's thread, by the listing and by a push.
+ */
 static gboolean
 bot_has_mcp_key(ClawtDaemon *daemon, const gchar *bot)
 {
-    return bot_has_mcp_key_in(daemon->state_dir, bot);
+    return grok_bot_has_key(daemon->grok, bot);
+}
+
+/* ── The attention cache (VENTURE #374) ──────────────────────────── */
+
+/*
+ * Notes @job as it now is: kept when its state asks for somebody,
+ * dropped when it does not.  Daemon thread only.  Whether it still asks
+ * *today* -- grok.attention_days -- is decided when it is read, with the
+ * clock the reader passes.
+ */
+static void
+attention_note(Grok *self, ClawtGrokJob *job)
+{
+    const gchar *id;
+
+    if (self == NULL || job == NULL)
+        return;
+
+    id = clawt_grok_job_get_id(job);
+
+    if (self->attention == NULL)
+        self->attention = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free,
+            (GDestroyNotify)clawt_grok_job_free);
+
+    if (self->touched != NULL)
+        g_hash_table_add(self->touched, g_strdup(id));
+
+    if (clawt_grok_job_state_needs_attention(clawt_grok_job_get_state(job)))
+        g_hash_table_replace(self->attention, g_strdup(id),
+                             clawt_grok_job_copy(job));
+    else
+        g_hash_table_remove(self->attention, id);
+}
+
+/* A job is gone from the store: it asks for nobody any more. */
+static void
+attention_forget(Grok *self, const gchar *id)
+{
+    if (self == NULL || id == NULL)
+        return;
+
+    if (self->touched != NULL)
+        g_hash_table_add(self->touched, g_strdup(id));
+
+    if (self->attention != NULL)
+        g_hash_table_remove(self->attention, id);
+}
+
+/*
+ * The store's view, read on the worker after a rebuild was asked for,
+ * replaces the cache -- except for the ids published since the rebuild
+ * was asked, whose cached row is newer than anything the worker read.
+ * @rows is every job whose state needs attention.  Daemon thread only.
+ */
+static void
+attention_rebuild(Grok *self, GPtrArray *rows)
+{
+    g_autoptr(GHashTable) fresh = NULL;
+    g_autoptr(GHashTable) touched = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    guint i;
+
+    /*
+     * The ids stay remembered until the last rebuild out has landed: a
+     * second one, read later, must still not undo them.
+     */
+    if (self->rebuilds > 0)
+        self->rebuilds--;
+
+    touched = self->rebuilds == 0
+        ? g_steal_pointer(&self->touched)
+        : (self->touched != NULL ? g_hash_table_ref(self->touched) : NULL);
+    fresh = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                  (GDestroyNotify)clawt_grok_job_free);
+
+    for (i = 0; rows != NULL && i < rows->len; i++) {
+        ClawtGrokJob *job = g_ptr_array_index(rows, i);
+        const gchar *id = clawt_grok_job_get_id(job);
+
+        if (touched != NULL && g_hash_table_contains(touched, id))
+            continue;
+
+        g_hash_table_replace(fresh, g_strdup(id), clawt_grok_job_copy(job));
+    }
+
+    if (touched != NULL && self->attention != NULL) {
+        g_hash_table_iter_init(&iter, touched);
+
+        while (g_hash_table_iter_next(&iter, &key, NULL)) {
+            ClawtGrokJob *kept = g_hash_table_lookup(self->attention, key);
+
+            if (kept != NULL)
+                g_hash_table_replace(fresh, g_strdup(key),
+                                     clawt_grok_job_copy(kept));
+        }
+    }
+
+    g_clear_pointer(&self->attention, g_hash_table_unref);
+    self->attention = g_steal_pointer(&fresh);
+}
+
+/*
+ * On the worker: every job whose state needs attention, for
+ * attention_rebuild().  The store is pruned to the retention, so
+ * "every" is bounded.
+ */
+static GPtrArray *
+attention_read(Grok *self)
+{
+    GPtrArray *all;
+    guint i;
+
+    if (!store_usable(self))
+        return NULL;
+
+    all = clawt_grok_store_list(self->store, NULL, NULL, FALSE,
+                                (guint)G_MAXINT);
+
+    for (i = all->len; i > 0; i--) {
+        ClawtGrokJob *job = g_ptr_array_index(all, i - 1);
+
+        if (!clawt_grok_job_state_needs_attention(
+                clawt_grok_job_get_state(job)))
+            g_ptr_array_remove_index(all, i - 1);
+    }
+
+    return all;
+}
+
+/*
+ * Marks a rebuild as asked for: from here until it lands, every publish
+ * is remembered so the rebuild cannot wind it back.  Daemon thread only.
+ */
+static void
+attention_rebuild_asked(Grok *self)
+{
+    if (self->touched == NULL)
+        self->touched = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                              g_free, NULL);
+
+    self->rebuilds++;
 }
 
 /* ── Telling people ──────────────────────────────────────────────── */
@@ -630,7 +1218,16 @@ publish(ClawtDaemon *daemon, ClawtGrokJob *job)
 {
     g_autoptr(ClawtEvent) event = NULL;
 
-    if (daemon->bus == NULL || job == NULL)
+    if (job == NULL)
+        return;
+
+    /*
+     * Before the event: a client that hears it and asks notice.list
+     * straight away is answered from a cache that already has it.
+     */
+    attention_note(daemon->grok, job);
+
+    if (daemon->bus == NULL)
         return;
 
     /*
@@ -1009,24 +1606,17 @@ report_apply(ClawtDaemon *daemon, ReportApply *apply)
  * delivery cannot differ between them.  @bot is the bot an MCP key
  * named; NULL on the HTTP route, where the token alone identifies.
  *
- * @apply NULL delivers and publishes before returning, which is what
- * the synchronous callers (the MCP tool, and tests driving handle())
- * still do on their own thread.  A non-NULL @apply takes the job
- * instead, and the caller applies it on the main thread after the
- * store write -- the webhook path, whose write runs on a worker.
- *
- * @daemon is non-NULL exactly when @apply is NULL.  The worker passes
- * NULL: stop can finalize the daemon after the worker's stopped check
- * and before this call, and a read of it on that thread is a
- * use-after-free.  @self is the Grok the caller already holds.  The
- * worker's task owns a ref; the synchronous callers pass daemon->grok
- * while the daemon is still alive.
+ * Store worker only (VENTURE #374): both routes now reach it from a job
+ * on that queue.  It never delivers.  @apply takes the job, and the
+ * job's completion applies it -- record, deliver, publish -- on the
+ * daemon's thread.  There is no daemon parameter: stop can finalize the
+ * daemon while this runs, and a read of it here would be a
+ * use-after-free.  @self is the Grok the job holds a ref on.
  *
  * Returns: the HTTP status the report earns; @out_text says why
  */
 static guint
-take_report(ClawtDaemon       *daemon,
-            Grok              *self,
+take_report(Grok              *self,
             const gchar       *job_id,
             const gchar       *token,
             const gchar       *bot,
@@ -1038,14 +1628,7 @@ take_report(ClawtDaemon       *daemon,
     g_autoptr(ClawtGrokJob) job = NULL;
     gint64 now = g_get_real_time();
 
-    if ((apply == NULL) != (daemon != NULL)) {
-        g_critical("take_report: daemon is required exactly when apply "
-                   "is NULL");
-        *out_text = g_strdup("Grok jobs are not available");
-        return 500;
-    }
-
-    if (self == NULL || self->store == NULL) {
+    if (self == NULL || apply == NULL || !store_usable(self)) {
         *out_text = g_strdup("Grok jobs are not available");
         return 503;
     }
@@ -1139,14 +1722,9 @@ take_report(ClawtDaemon       *daemon,
             }
         }
 
-        if (apply != NULL) {
-            apply->job = g_steal_pointer(&job);
-            apply->progress = TRUE;
-            apply->note = g_strdup(note);
-        } else {
-            record_progress(daemon, job, note);
-            publish(daemon, job);
-        }
+        apply->job = g_steal_pointer(&job);
+        apply->progress = TRUE;
+        apply->note = g_strdup(note);
 
         *out_text = g_strdup("noted; report done, failed or needs_input "
                              "when you stop");
@@ -1181,13 +1759,8 @@ take_report(ClawtDaemon       *daemon,
             return 410;
         }
 
-        if (apply != NULL) {
-            apply->job = g_steal_pointer(&settled);
-            apply->progress = FALSE;
-        } else {
-            deliver_settled(daemon, settled, NULL);
-            publish(daemon, settled);
-        }
+        apply->job = g_steal_pointer(&settled);
+        apply->progress = FALSE;
     }
 
     *out_text = g_strdup("received; thank you");
@@ -1379,12 +1952,76 @@ bot_message(ClawtDaemon  *daemon,
     return 200;
 }
 
+/*
+ * A push in the making.  The routine key is a secret ref, and resolving
+ * one can run a command, so it is resolved on a pool thread; the soup
+ * message is built back on the daemon's context, where the session is.
+ */
+typedef struct {
+    Grok           *grok;            /* reffed */
+    ClawtSecretRef *ref;             /* owned */
+    gchar          *secrets_dir;
+    guint           command_timeout;
+    gchar          *url;
+    gchar          *envelope;
+    gchar          *bot;
+    gint64          reply_id;
+} PushPrep;
+
+static void
+push_prep_free(gpointer data)
+{
+    PushPrep *prep = data;
+
+    if (prep == NULL)
+        return;
+
+    grok_unref(prep->grok);
+    g_clear_pointer(&prep->ref, clawt_secret_ref_free);
+    g_free(prep->secrets_dir);
+    g_free(prep->url);
+    g_free(prep->envelope);
+    g_free(prep->bot);
+    g_free(prep);
+}
+
 typedef struct {
     Grok        *grok;       /* reffed */
     SoupMessage *message;    /* owned */
     gint64       reply_id;
     gchar       *bot;
 } Push;
+
+/* Zeroes a secret in place before it is freed. */
+static void secret_clear(gchar *text);
+
+/* Marks a reply read.  Store worker only. */
+static void
+mark_read_worker(GTask        *task,
+                 gpointer      source_object,
+                 gpointer      task_data,
+                 GCancellable *cancellable)
+{
+    PushPrep *prep = task_data;
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (store_open(prep->grok))
+        clawt_grok_store_mark_reply_read(prep->grok->store, prep->reply_id);
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Nothing waits on a mark: it is only applied in its turn. */
+static void
+on_marked_read(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    (void)source;
+    (void)user_data;
+
+    g_task_propagate_boolean(G_TASK(result), NULL);
+}
 
 static void
 on_pushed(GObject *source, GAsyncResult *result, gpointer user_data)
@@ -1398,7 +2035,7 @@ on_pushed(GObject *source, GAsyncResult *result, gpointer user_data)
     body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
                                            &error);
 
-    if (!grok_has_stopped(push->grok) && push->grok->store != NULL) {
+    if (!grok_has_stopped(push->grok)) {
         gsize length = 0;
         const gchar *data = body != NULL ? g_bytes_get_data(body, &length)
                                          : NULL;
@@ -1419,8 +2056,16 @@ on_pushed(GObject *source, GAsyncResult *result, gpointer user_data)
             clawt_grok_dispatch_reading(soup_message_get_status(push->message),
                                         data, (gssize)length, &run_uuid,
                                         &reason) == CLAWT_GROK_JOB_ACCEPTED) {
-            clawt_grok_store_mark_reply_read(push->grok->store,
-                                             push->reply_id);
+            PushPrep *mark = g_new0(PushPrep, 1);
+            g_autoptr(GTask) task = NULL;
+
+            /* The write goes to the store worker, in its turn. */
+            mark->grok = grok_ref(push->grok);
+            mark->reply_id = push->reply_id;
+            task = grok_task_new(push->grok, on_marked_read, NULL, mark,
+                                 push_prep_free);
+            store_queue(push->grok, task, mark_read_worker);
+
             g_message("grok: handed reply %" G_GINT64_FORMAT " to \"%s\" "
                       "as Grok run %s; anything further is the bot's",
                       push->reply_id, push->bot,
@@ -1438,65 +2083,75 @@ on_pushed(GObject *source, GAsyncResult *result, gpointer user_data)
     g_free(push);
 }
 
-static gchar *
-resolve_routine_key(ClawtDaemon *daemon, ClawtIntegrationBinding *binding,
-                    GError **error)
-{
-    g_autoptr(ClawtSecretRef) ref =
-        clawt_integration_binding_get_secret(binding, "token");
-    g_autofree gchar *secrets_dir = NULL;
-
-    if (ref == NULL) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                            "the integration names no routine key");
-        return NULL;
-    }
-
-    secrets_dir = clawt_config_get_path_value(daemon->config, "secrets.dir");
-
-    return clawt_secret_ref_resolve(
-        ref, secrets_dir,
-        (guint)clawt_config_get_int(daemon->config,
-                                    "secrets.command_timeout_seconds"),
-        error);
-}
-
-/* Hands one stored reply to the bot's routine, as a new run. */
+/* The routine key, resolved off the loop.  Pool thread. */
 static void
-push_reply(ClawtDaemon *daemon, ClawtIntegrationBinding *binding,
-           const gchar *bot, const gchar *agent_id, const gchar *room_id,
-           const gchar *text, gint64 reply_id)
+push_resolve_worker(GTask        *task,
+                    gpointer      source_object,
+                    gpointer      task_data,
+                    GCancellable *cancellable)
 {
-    Grok *self = daemon->grok;
+    PushPrep *prep = task_data;
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *key = resolve_routine_key(daemon, binding, &error);
-    g_autofree gchar *mcp_url = NULL;
-    g_autofree gchar *envelope = NULL;
-    g_autofree gchar *authorization = NULL;
-    g_autoptr(GBytes) bytes = NULL;
-    const gchar *url = clawt_integration_binding_get_string(binding, "url");
-    Push *push;
+    gchar *key;
 
-    if (key == NULL || url == NULL) {
-        g_message("grok: a reply for \"%s\" was kept for it to read: %s",
-                  bot, error != NULL ? error->message : "no routine url");
+    (void)source_object;
+    (void)cancellable;
+
+    if (grok_has_stopped(prep->grok)) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "the daemon stopped");
         return;
     }
 
-    if (bot_has_mcp_key(daemon, bot))
-        mcp_url = mcp_url_for(daemon);
+    key = clawt_secret_ref_resolve(prep->ref, prep->secrets_dir,
+                                   prep->command_timeout, &error);
 
-    envelope = clawt_grok_message_envelope(bot, agent_id, room_id, text,
-                                           mcp_url);
+    if (key == NULL) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    g_task_return_pointer(task, key, g_free);
+}
+
+/* The key is here: build and send the push.  Daemon thread only. */
+static void
+on_push_resolved(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    PushPrep *prep = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *authorization = NULL;
+    g_autoptr(GBytes) bytes = NULL;
+    Grok *self = prep->grok;
+    Push *push;
+
+    (void)source;
+    (void)user_data;
+
+    key = g_task_propagate_pointer(task, &error);
+
+    if (grok_has_stopped(self) || self->session == NULL) {
+        secret_clear(key);
+        return;
+    }
+
+    if (key == NULL) {
+        g_message("grok: a reply for \"%s\" was kept for it to read: %s",
+                  prep->bot, error != NULL ? error->message : "no key");
+        return;
+    }
 
     push = g_new0(Push, 1);
     push->grok = grok_ref(self);
-    push->reply_id = reply_id;
-    push->bot = g_strdup(bot);
-    push->message = clawt_http_message_new("POST", url,
+    push->reply_id = prep->reply_id;
+    push->bot = g_strdup(prep->bot);
+    push->message = clawt_http_message_new("POST", prep->url,
                                            CLAWT_HTTP_CARRIES_CREDENTIALS);
 
     if (push->message == NULL) {
+        secret_clear(key);
         grok_unref(push->grok);
         g_free(push->bot);
         g_free(push);
@@ -1507,28 +2162,190 @@ push_reply(ClawtDaemon *daemon, ClawtIntegrationBinding *binding,
     soup_message_headers_replace(
         soup_message_get_request_headers(push->message), "Authorization",
         authorization);
-    bytes = g_bytes_new(envelope, strlen(envelope));
+    bytes = g_bytes_new(prep->envelope, strlen(prep->envelope));
     soup_message_set_request_body_from_bytes(push->message,
                                              "application/json", bytes);
-    memset((void *volatile)authorization, 0, strlen(authorization));
-    memset((void *volatile)key, 0, strlen(key));
+    secret_clear(authorization);
+    secret_clear(key);
 
-    if (daemon->main_context != NULL)
-        g_main_context_push_thread_default(daemon->main_context);
+    if (self->context != NULL)
+        g_main_context_push_thread_default(self->context);
 
     soup_session_send_and_read_async(self->session, push->message,
                                      G_PRIORITY_DEFAULT, NULL, on_pushed,
                                      push);
 
-    if (daemon->main_context != NULL)
-        g_main_context_pop_thread_default(daemon->main_context);
+    if (self->context != NULL)
+        g_main_context_pop_thread_default(self->context);
+}
+
+/*
+ * Hands one stored reply to the bot's routine, as a new run.  The key is
+ * resolved on a pool thread; this only copies what that needs.
+ */
+static void
+push_reply(ClawtDaemon *daemon, ClawtIntegrationBinding *binding,
+           const gchar *bot, const gchar *agent_id, const gchar *room_id,
+           const gchar *text, gint64 reply_id)
+{
+    Grok *self = daemon->grok;
+    g_autoptr(ClawtSecretRef) ref =
+        clawt_integration_binding_get_secret(binding, "token");
+    g_autofree gchar *mcp_url = NULL;
+    g_autoptr(GTask) task = NULL;
+    const gchar *url = clawt_integration_binding_get_string(binding, "url");
+    PushPrep *prep;
+
+    if (ref == NULL || url == NULL) {
+        g_message("grok: a reply for \"%s\" was kept for it to read: %s",
+                  bot, ref == NULL ? "the integration names no routine key"
+                                   : "no routine url");
+        return;
+    }
+
+    if (bot_has_mcp_key(daemon, bot))
+        mcp_url = mcp_url_for(daemon);
+
+    prep = g_new0(PushPrep, 1);
+    prep->grok = grok_ref(self);
+    prep->ref = clawt_secret_ref_copy(ref);
+    prep->secrets_dir = clawt_config_get_path_value(daemon->config,
+                                                    "secrets.dir");
+    prep->command_timeout = (guint)clawt_config_get_int(
+        daemon->config, "secrets.command_timeout_seconds");
+    prep->url = g_strdup(url);
+    prep->envelope = clawt_grok_message_envelope(bot, agent_id, room_id, text,
+                                                 mcp_url);
+    prep->bot = g_strdup(bot);
+    prep->reply_id = reply_id;
+
+    task = grok_task_new(self, on_push_resolved, NULL, prep, push_prep_free);
+    g_task_run_in_thread(task, push_resolve_worker);
+}
+
+/*
+ * One agent reply on its way into the store.  The decision whether to
+ * push is made on the daemon's thread, before the write, from the hop
+ * count and the binding as they were when the agent spoke.
+ */
+typedef struct {
+    Grok   *grok;      /* reffed */
+    gchar  *bot;
+    gchar  *agent_id;
+    gchar  *room_id;
+    gchar  *text;
+    gint    depth;
+    gboolean push;
+} ReplyAdd;
+
+typedef struct {
+    gint64  id;
+    gchar  *error;
+} ReplyAdded;
+
+static void
+reply_add_free(gpointer data)
+{
+    ReplyAdd *add = data;
+
+    if (add == NULL)
+        return;
+
+    grok_unref(add->grok);
+    g_free(add->bot);
+    g_free(add->agent_id);
+    g_free(add->room_id);
+    g_free(add->text);
+    g_free(add);
+}
+
+static void
+reply_added_free(gpointer data)
+{
+    ReplyAdded *added = data;
+
+    if (added == NULL)
+        return;
+
+    g_free(added->error);
+    g_free(added);
+}
+
+/* The INSERT.  Store worker only, so replies keep the order they came. */
+static void
+reply_add_worker(GTask        *task,
+                 gpointer      source_object,
+                 gpointer      task_data,
+                 GCancellable *cancellable)
+{
+    ReplyAdd *add = task_data;
+    ReplyAdded *added = g_new0(ReplyAdded, 1);
+    g_autoptr(GError) error = NULL;
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (!store_open(add->grok)) {
+        added->error = g_strdup("Grok jobs are not available");
+        g_task_return_pointer(task, added, reply_added_free);
+        return;
+    }
+
+    added->id = clawt_grok_store_add_reply(add->grok->store, add->bot,
+                                           add->agent_id, add->room_id,
+                                           add->text, add->depth, &error);
+
+    if (added->id == 0)
+        added->error = g_strdup(error != NULL ? error->message : "unknown");
+
+    g_task_return_pointer(task, added, reply_added_free);
+}
+
+/* Kept: push it, if that was decided.  Daemon thread only. */
+static void
+on_reply_added(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    ReplyAdd *add = g_task_get_task_data(task);
+    ReplyAdded *added;
+    ClawtDaemon *daemon;
+    g_autoptr(ClawtIntegrationBinding) binding = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    added = g_task_propagate_pointer(task, NULL);
+
+    /* Stopped: the daemon may be gone, and there is nothing to push. */
+    if (grok_has_stopped(add->grok) || added == NULL) {
+        reply_added_free(added);
+        return;
+    }
+
+    daemon = add->grok->daemon;
+
+    if (added->id == 0) {
+        g_warning("grok: a reply for \"%s\" could not be kept: %s", add->bot,
+                  added->error != NULL ? added->error : "unknown");
+        reply_added_free(added);
+        return;
+    }
+
+    /* A bot unshared since the agent spoke hears nothing more. */
+    if (add->push && daemon != NULL &&
+        (binding = any_binding_named(daemon, add->bot)) != NULL)
+        push_reply(daemon, binding, add->bot, add->agent_id, add->room_id,
+                   add->text, added->id);
+
+    reply_added_free(added);
 }
 
 /*
  * An agent said something in a conversation a bot is in: keep it for the
  * bot, and push it unless the bot asked not to be pushed or the chain
  * has reached max_hops -- past which the reply still waits to be read,
- * but starts nothing.
+ * but starts nothing.  The write is the store worker's; this returns at
+ * once.
  */
 void
 clawt_daemon_grok_take_agent_reply(ClawtDaemon *daemon,
@@ -1539,12 +2356,12 @@ clawt_daemon_grok_take_agent_reply(ClawtDaemon *daemon,
     Grok *self = daemon->grok;
     const gchar *bot;
     g_autoptr(ClawtIntegrationBinding) binding = NULL;
-    g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) task = NULL;
+    ReplyAdd *add;
     gint depth;
-    gint64 id;
     guint max_hops;
 
-    if (self == NULL || self->store == NULL || text == NULL ||
+    if (self == NULL || grok_store_failed(self) || text == NULL ||
         from == NULL || daemon->agents == NULL ||
         clawt_agent_manager_get(daemon->agents, from) == NULL)
         return;
@@ -1575,25 +2392,22 @@ clawt_daemon_grok_take_agent_reply(ClawtDaemon *daemon,
     depth = conversation_depth(self, room_id) + 1;
     note_conversation_depth(self, room_id, depth);
 
-    id = clawt_grok_store_add_reply(self->store, bot, from, room_id, text,
-                                    depth, &error);
-
-    if (id == 0) {
-        g_warning("grok: a reply for \"%s\" could not be kept: %s", bot,
-                  error != NULL ? error->message : "unknown");
-        return;
-    }
-
     max_hops = (guint)clawt_config_get_int(daemon->config,
                                            "orchestration.max_hops");
 
-    if (max_hops > 0 && (guint)depth >= max_hops)
-        return;
+    add = g_new0(ReplyAdd, 1);
+    add->grok = grok_ref(self);
+    add->bot = g_strdup(bot);
+    add->agent_id = g_strdup(from);
+    add->room_id = g_strdup(room_id);
+    add->text = g_strdup(text);
+    add->depth = depth;
+    add->push = !(max_hops > 0 && (guint)depth >= max_hops) &&
+                clawt_integration_binding_get_boolean(binding,
+                                                      "push_replies");
 
-    if (!clawt_integration_binding_get_boolean(binding, "push_replies"))
-        return;
-
-    push_reply(daemon, binding, bot, from, room_id, text, id);
+    task = grok_task_new(self, on_reply_added, NULL, add, reply_add_free);
+    store_queue(self, task, reply_add_worker);
 }
 
 /* A mention's refusal, said in the room that named the bot. */
@@ -1777,53 +2591,6 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
 /* ── The MCP endpoint ────────────────────────────────────────────── */
 
-/* Which bot an MCP key belongs to, or NULL. */
-static gchar *
-bot_for_mcp_key(ClawtDaemon *daemon, const gchar *presented)
-{
-    g_autofree gchar *dir = NULL;
-    g_autoptr(GDir) listing = NULL;
-    g_autofree gchar *offered = NULL;
-    const gchar *entry;
-    gchar *found = NULL;
-
-    if (presented == NULL || *presented == '\0')
-        return NULL;
-
-    dir = g_build_filename(daemon->state_dir, "grok", NULL);
-    listing = g_dir_open(dir, 0, NULL);
-
-    if (listing == NULL)
-        return NULL;
-
-    offered = clawt_grok_token_digest(presented);
-
-    /*
-     * Every key is compared, whatever matched first, so how long a wrong
-     * key takes to refuse does not depend on how many bots there are
-     * before the right one.
-     */
-    while ((entry = g_dir_read_name(listing)) != NULL) {
-        g_autofree gchar *path = NULL;
-        g_autofree gchar *digest = NULL;
-
-        if (!g_str_has_suffix(entry, ".mcp-key"))
-            continue;
-
-        path = g_build_filename(dir, entry, NULL);
-
-        if (!g_file_get_contents(path, &digest, NULL, NULL))
-            continue;
-
-        g_strstrip(digest);
-
-        if (clawt_secure_equals(digest, offered) && found == NULL)
-            found = g_strndup(entry, strlen(entry) - strlen(".mcp-key"));
-    }
-
-    return found;
-}
-
 static gchar *
 rpc_reply(JsonNode *id, JsonNode *result, gint code, const gchar *message)
 {
@@ -1899,17 +2666,79 @@ member_string(JsonObject *object, const gchar *name)
     return json_node_get_string(node);
 }
 
+static const gchar *
+bearer(GHashTable *headers)
+{
+    const gchar *authorization = headers != NULL
+        ? g_hash_table_lookup(headers, "authorization") : NULL;
+
+    if (authorization == NULL ||
+        g_ascii_strncasecmp(authorization, "Bearer ", 7) != 0)
+        return NULL;
+
+    return authorization + 7;
+}
+
+/*
+ * What a Grok request came to on the worker.  Either it is answered
+ * already -- @status, @text, @content_type -- or it names a tool the
+ * daemon's thread has to run (@main_tool: the two that read the fleet
+ * and send into it), with what it needs.  @apply is a report's change,
+ * delivered and published on the daemon's thread before the answer goes.
+ */
+typedef struct {
+    guint        status;
+    gchar       *text;
+    const gchar *content_type;
+    ReportApply  apply;
+    gchar       *main_tool;
+    gchar       *bot;
+    JsonNode    *rpc_id;       /* owned */
+    JsonObject  *arguments;    /* reffed */
+} GrokAnswer;
+
+static void
+grok_answer_free(gpointer data)
+{
+    GrokAnswer *answer = data;
+
+    if (answer == NULL)
+        return;
+
+    g_free(answer->text);
+    report_apply_clear(&answer->apply);
+    g_free(answer->main_tool);
+    g_free(answer->bot);
+    g_clear_pointer(&answer->rpc_id, json_node_unref);
+    g_clear_pointer(&answer->arguments, json_object_unref);
+    g_free(answer);
+}
+
+/*
+ * One tools/call, on the store worker.  The store's three tools are
+ * answered here; a report goes through take_report() with @apply.  The
+ * two that need the fleet are named back in @answer->main_tool for the
+ * completion.  Returns: the result node, or NULL when the daemon's
+ * thread is to answer it.
+ */
 static JsonNode *
-mcp_call(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
-         JsonObject *arguments)
+mcp_call_worker(Grok        *self,
+                const gchar *bot,
+                const gchar *tool,
+                JsonObject  *arguments,
+                GrokAnswer  *answer)
 {
     g_autofree gchar *text = NULL;
 
     if (g_strcmp0(tool, "clawtilla_grok_assigned") == 0) {
-        g_autoptr(GPtrArray) open = clawt_grok_store_list(
-            daemon->grok->store, bot, NULL, TRUE, 50);
+        g_autoptr(GPtrArray) open = NULL;
         g_autoptr(GString) out = g_string_new(NULL);
         guint i;
+
+        if (!store_usable(self))
+            return tool_text("Grok jobs are not available", TRUE);
+
+        open = clawt_grok_store_list(self->store, bot, NULL, TRUE, 50);
 
         if (open->len == 0)
             return tool_text("No clawtilla jobs are open for you.", FALSE);
@@ -1963,11 +2792,56 @@ mcp_call(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
             return tool_text("that is larger than 256 KiB; summarise it",
                              TRUE);
 
-        status = take_report(daemon, daemon->grok, job_id, token, bot, state,
-                             said, &text, NULL);
+        status = take_report(self, job_id, token, bot, state, said, &text,
+                             &answer->apply);
 
         return tool_text(text, status != 200);
     }
+
+    if (g_strcmp0(tool, "clawtilla_grok_replies") == 0) {
+        g_autoptr(JsonArray) replies = NULL;
+        g_autoptr(JsonNode) node = NULL;
+        g_autofree gchar *json = NULL;
+
+        if (!store_usable(self))
+            return tool_text("Grok jobs are not available", TRUE);
+
+        replies = clawt_grok_store_take_replies(
+            self->store, bot, member_string(arguments, "agent"), 20);
+
+        if (json_array_get_length(replies) == 0)
+            return tool_text("No replies are waiting for you.", FALSE);
+
+        node = json_node_new(JSON_NODE_ARRAY);
+        json_node_set_array(node, replies);
+        json = json_to_string(node, TRUE);
+
+        return tool_text(json, FALSE);
+    }
+
+    if (g_strcmp0(tool, "clawtilla_grok_agents") == 0 ||
+        g_strcmp0(tool, "clawtilla_grok_message") == 0) {
+        answer->main_tool = g_strdup(tool);
+        answer->bot = g_strdup(bot);
+
+        if (arguments != NULL)
+            answer->arguments = json_object_ref(arguments);
+
+        return NULL;
+    }
+
+    return tool_text("no such tool", TRUE);
+}
+
+/*
+ * The two tools that read the fleet or send into it, on the daemon's
+ * thread.  Neither touches the store.
+ */
+static JsonNode *
+mcp_call_main(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
+              JsonObject *arguments)
+{
+    g_autofree gchar *text = NULL;
 
     if (g_strcmp0(tool, "clawtilla_grok_agents") == 0) {
         g_autoptr(GPtrArray) agents = agents_for_bot(daemon, bot);
@@ -1994,7 +2868,7 @@ mcp_call(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
         return tool_text(out->str, FALSE);
     }
 
-    if (g_strcmp0(tool, "clawtilla_grok_message") == 0) {
+    {
         guint status = bot_message(daemon, bot,
                                    member_string(arguments, "agent"),
                                    member_string(arguments, "message"),
@@ -2002,57 +2876,54 @@ mcp_call(ClawtDaemon *daemon, const gchar *bot, const gchar *tool,
 
         return tool_text(text, status != 200);
     }
-
-    if (g_strcmp0(tool, "clawtilla_grok_replies") == 0) {
-        g_autoptr(JsonArray) replies = clawt_grok_store_take_replies(
-            daemon->grok->store, bot, member_string(arguments, "agent"),
-            20);
-        g_autoptr(JsonNode) node = json_node_new(JSON_NODE_ARRAY);
-        g_autofree gchar *json = NULL;
-
-        if (json_array_get_length(replies) == 0)
-            return tool_text("No replies are waiting for you.", FALSE);
-
-        json_node_set_array(node, replies);
-        json = json_to_string(node, TRUE);
-
-        return tool_text(json, FALSE);
-    }
-
-    return tool_text("no such tool", TRUE);
 }
 
 /*
- * One JSON-RPC message on /mcp/grok.
+ * One JSON-RPC message on /mcp/grok, on the store worker: the key check
+ * against the cache, the parse, and every store read or write.
  *
  * Stateless, as VENTURE's own /mcp is: every request carries the bot's
  * key, nothing is remembered between them, and there is no session to
  * expire under a bot that connected yesterday.  A batch is not
  * supported; no client of this endpoint sends one.
  */
-static gchar *
-mcp_request(ClawtDaemon  *daemon,
-            const gchar  *bot,
-            const guchar *body,
-            gsize         body_length,
-            guint        *out_status)
+static void
+mcp_request_worker(Grok         *self,
+                   GHashTable   *headers,
+                   const guchar *body,
+                   gsize         body_length,
+                   GrokAnswer   *answer)
 {
     g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *bot = NULL;
     JsonNode *root;
     JsonObject *object;
     JsonNode *id = NULL;
     const gchar *method;
     JsonObject *params = NULL;
 
-    *out_status = 200;
+    answer->content_type = "text/plain";
+    bot = grok_bot_for_key(self, bearer(headers));
+
+    if (bot == NULL) {
+        answer->status = 401;
+        answer->text = g_strdup("no\n");
+        return;
+    }
+
+    answer->status = 200;
+    answer->content_type = "application/json";
 
     if (body == NULL ||
         !json_parser_load_from_data(parser, (const gchar *)body,
                                     (gssize)body_length, NULL) ||
         (root = json_parser_get_root(parser)) == NULL ||
         !JSON_NODE_HOLDS_OBJECT(root) ||
-        (object = json_node_get_object(root)) == NULL)
-        return rpc_reply(NULL, NULL, -32700, "not a JSON-RPC message");
+        (object = json_node_get_object(root)) == NULL) {
+        answer->text = rpc_reply(NULL, NULL, -32700,
+                                 "not a JSON-RPC message");
+        return;
+    }
 
     if (json_object_has_member(object, "id"))
         id = json_object_get_member(object, "id");
@@ -2065,8 +2936,8 @@ mcp_request(ClawtDaemon  *daemon,
 
     /* A notification is acknowledged and answered with nothing. */
     if (id == NULL) {
-        *out_status = 202;
-        return NULL;
+        answer->status = 202;
+        return;
     }
 
     if (g_strcmp0(method, "initialize") == 0) {
@@ -2100,7 +2971,9 @@ mcp_request(ClawtDaemon  *daemon,
             "job_token from clawtilla.report.mcp.");
         json_builder_end_object(builder);
 
-        return rpc_reply(id, json_builder_get_root(builder), 0, NULL);
+        answer->text = rpc_reply(id, json_builder_get_root(builder), 0,
+                                 NULL);
+        return;
     }
 
     if (g_strcmp0(method, "ping") == 0) {
@@ -2109,87 +2982,72 @@ mcp_request(ClawtDaemon  *daemon,
         json_builder_begin_object(builder);
         json_builder_end_object(builder);
 
-        return rpc_reply(id, json_builder_get_root(builder), 0, NULL);
+        answer->text = rpc_reply(id, json_builder_get_root(builder), 0,
+                                 NULL);
+        return;
     }
 
-    if (g_strcmp0(method, "tools/list") == 0)
-        return rpc_reply(id, clawt_mcp_tools_grok_bot_tools(), 0, NULL);
+    if (g_strcmp0(method, "tools/list") == 0) {
+        answer->text = rpc_reply(id, clawt_mcp_tools_grok_bot_tools(), 0,
+                                 NULL);
+        return;
+    }
 
     if (g_strcmp0(method, "tools/call") == 0) {
         JsonObject *arguments = NULL;
+        JsonNode *result;
 
         if (params != NULL && json_object_has_member(params, "arguments") &&
             JSON_NODE_HOLDS_OBJECT(json_object_get_member(params,
                                                           "arguments")))
             arguments = json_object_get_object_member(params, "arguments");
 
-        return rpc_reply(id,
-                         mcp_call(daemon, bot, member_string(params, "name"),
-                                  arguments),
-                         0, NULL);
+        result = mcp_call_worker(self, bot, member_string(params, "name"),
+                                 arguments, answer);
+
+        if (result == NULL) {
+            answer->rpc_id = json_node_copy(id);
+            return;
+        }
+
+        answer->text = rpc_reply(id, result, 0, NULL);
+        return;
     }
 
-    return rpc_reply(id, NULL, -32601, "no such method");
-}
-
-static const gchar *
-bearer(GHashTable *headers)
-{
-    const gchar *authorization = g_hash_table_lookup(headers,
-                                                     "authorization");
-
-    if (authorization == NULL ||
-        g_ascii_strncasecmp(authorization, "Bearer ", 7) != 0)
-        return NULL;
-
-    return authorization + 7;
+    answer->text = rpc_reply(id, NULL, -32601, "no such method");
 }
 
 /*
- * One HTTP report.  @apply NULL delivers on this thread, which is what
- * clawt_daemon_grok_handle() and the tests that call it still do.  The
- * webhook path passes a non-NULL @apply from a worker and applies it
- * back on the main thread.
- *
- * @daemon is non-NULL exactly when @apply is NULL, same as
- * take_report().  The worker passes NULL and the Grok it holds.  Nothing
- * in this function reads @daemon; the pointer is only forwarded for the
- * synchronous delivery path.
- *
- * Returns: (transfer full): the response body, with its trailing newline
+ * One HTTP report, on the store worker.  Nothing here delivers:
+ * take_report() fills @answer->apply and the completion applies it.
  */
-static gchar *
-intake_report(ClawtDaemon  *daemon,
-              Grok         *grok,
+static void
+intake_report(Grok         *grok,
               const gchar  *job_id,
               GHashTable   *headers,
               const guchar *body,
               gsize         body_length,
-              guint        *out_status,
-              ReportApply  *apply)
+              GrokAnswer   *answer)
 {
     g_autoptr(GError) error = NULL;
     ClawtGrokJobState state;
     g_autofree gchar *text = NULL;
-    g_autofree gchar *answer = NULL;
+    g_autofree gchar *said = NULL;
     const gchar *token = headers != NULL ? bearer(headers) : NULL;
 
-    if ((apply == NULL) != (daemon != NULL)) {
-        g_critical("intake_report: daemon is required exactly when apply "
-                   "is NULL");
-        *out_status = 500;
-        return g_strdup("Grok jobs are not available\n");
-    }
+    answer->content_type = "text/plain";
 
     if (body_length > (gsize)CLAWT_GROK_MAX_REPORT_BYTES) {
-        *out_status = 413;
-        return g_strdup("a report is at most 256 KiB; summarise it\n");
+        answer->status = 413;
+        answer->text = g_strdup("a report is at most 256 KiB; summarise it\n");
+        return;
     }
 
     if (!clawt_grok_report_parse((const gchar *)body, (gssize)body_length,
                                  &state, &text, &error)) {
-        *out_status = 400;
-        return g_strconcat(error->message, "\n", NULL);
+        answer->status = 400;
+        answer->text = g_strconcat(error->message, "\n", NULL);
+        return;
     }
 
     /*
@@ -2208,97 +3066,51 @@ intake_report(ClawtDaemon  *daemon,
             const gchar *in_body = member_string(json_node_get_object(root),
                                                  "token");
 
-            *out_status = take_report(daemon, grok, job_id, in_body, NULL, state,
-                                      text, &answer, apply);
-            return g_strconcat(answer, "\n", NULL);
+            answer->status = take_report(grok, job_id, in_body, NULL, state,
+                                         text, &said, &answer->apply);
+            answer->text = g_strconcat(said, "\n", NULL);
+            return;
         }
     }
 
-    *out_status = take_report(daemon, grok, job_id, token, NULL, state, text,
-                              &answer, apply);
-
-    return g_strconcat(answer, "\n", NULL);
-}
-
-gchar *
-clawt_daemon_grok_handle(ClawtDaemon        *self,
-                         ClawtWebhookRoute   route,
-                         const gchar        *job_id,
-                         GHashTable         *headers,
-                         const guchar       *body,
-                         gsize               body_length,
-                         guint              *out_status,
-                         const gchar       **out_content_type)
-{
-    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
-
-    *out_content_type = "text/plain";
-
-    if (self->grok == NULL || self->grok->store == NULL) {
-        *out_status = 503;
-        return g_strdup("Grok jobs are not available\n");
-    }
-
-    if (route == CLAWT_WEBHOOK_ROUTE_GROK_MCP) {
-        g_autofree gchar *bot = bot_for_mcp_key(self, bearer(headers));
-
-        if (bot == NULL) {
-            *out_status = 401;
-            return g_strdup("no\n");
-        }
-
-        *out_content_type = "application/json";
-
-        return mcp_request(self, bot, body, body_length, out_status);
-    }
-
-    if (route == CLAWT_WEBHOOK_ROUTE_GROK_REPORT)
-        return intake_report(self, self->grok, job_id, headers, body,
-                             body_length, out_status, NULL);
-
-    *out_status = 404;
-    return g_strdup("no such endpoint\n");
-}
-
-static gchar *
-on_grok_request(ClawtWebhookRoute   route,
-                const gchar        *job_id,
-                GHashTable         *headers,
-                const guchar       *body,
-                gsize               body_length,
-                gpointer            user_data,
-                guint              *out_status,
-                const gchar       **out_content_type)
-{
-    return clawt_daemon_grok_handle(user_data, route, job_id, headers, body,
-                                    body_length, out_status,
-                                    out_content_type);
+    answer->status = take_report(grok, job_id, token, NULL, state, text,
+                                 &said, &answer->apply);
+    answer->text = g_strconcat(said, "\n", NULL);
 }
 
 /*
- * One paused report.  The ingress owns nothing after the handoff: the
- * headers, the body and the soup message are ours until this is freed,
- * which is after the completion has unpaused.
+ * Somebody waiting in-process for a Grok request's answer: the
+ * synchronous clawt_daemon_grok_handle() a test drives.  The listener
+ * never uses it.
  */
 typedef struct {
-    ClawtDaemon *daemon;     /* not owned */
-    Grok        *grok;       /* reffed, nullable */
-    gchar       *job_id;
-    GHashTable  *headers;    /* owned */
-    GBytes      *body;       /* owned */
-    gpointer     message;    /* SoupServerMessage, reffed */
-} ReportIntake;
+    gboolean     done;
+    guint        status;
+    gchar       *text;
+    const gchar *content_type;
+} GrokWait;
 
+/*
+ * One request from a bot, either route.  The ingress owns nothing after
+ * the handoff: the headers, the body and the soup message are ours until
+ * this is freed, which is after the completion has unpaused.  @message
+ * is NULL for an in-process request, which answers into @wait instead.
+ */
 typedef struct {
-    guint       status;
-    gchar      *text;
-    ReportApply apply;
-} IntakeResult;
+    ClawtDaemon       *daemon;     /* not owned; read only while !stopped */
+    Grok              *grok;       /* reffed */
+    ClawtWebhookRoute  route;
+    gchar             *job_id;
+    GHashTable        *headers;    /* owned */
+    GBytes            *body;       /* owned */
+    gpointer           message;    /* SoupServerMessage, reffed, nullable */
+    GrokWait          *wait;       /* not owned, nullable */
+} GrokRequest;
 
 static void
-report_intake_free(gpointer data)
+grok_request_free(gpointer data)
 {
-    ReportIntake *work = data;
+    GrokRequest *work = data;
 
     if (work == NULL)
         return;
@@ -2316,19 +3128,6 @@ report_intake_free(gpointer data)
         g_object_unref(work->message);
 
     g_free(work);
-}
-
-static void
-intake_result_free(gpointer data)
-{
-    IntakeResult *result = data;
-
-    if (result == NULL)
-        return;
-
-    g_free(result->text);
-    report_apply_clear(&result->apply);
-    g_free(result);
 }
 
 /*
@@ -2381,61 +3180,97 @@ clawt_daemon_grok_test_report_worker_waiting(void)
     return g_atomic_int_get(&report_gate_waiting) != 0;
 }
 
-/* Parse and store one report.  Worker thread only. */
+/* Parse, check and store one request.  Store worker only. */
 static void
-report_worker(GTask        *task,
-              gpointer      source_object,
-              gpointer      task_data,
-              GCancellable *cancellable)
+grok_request_worker(GTask        *task,
+                    gpointer      source_object,
+                    gpointer      task_data,
+                    GCancellable *cancellable)
 {
-    ReportIntake *work = task_data;
-    IntakeResult *result;
+    GrokRequest *work = task_data;
+    GrokAnswer *answer;
     gsize length = 0;
     const guchar *data = NULL;
 
     (void)source_object;
     (void)cancellable;
 
-    result = g_new0(IntakeResult, 1);
+    answer = g_new0(GrokAnswer, 1);
+    answer->content_type = "text/plain";
 
     /*
-     * Stop may have finalized the daemon before this worker ran, or
-     * while it was queued.  Do not read work->daemon.  The gate is
-     * where a test parks this thread so stop can finalize the daemon
-     * before the store write.  Production does not park.
+     * Stop may have finalized the daemon before this ran, or while it
+     * was queued.  Do not read work->daemon.  The gate is where a test
+     * parks this thread so stop can finalize the daemon before the
+     * store write.  Production does not park.
      */
-    if (work->grok == NULL || grok_has_stopped(work->grok)) {
-        result->status = 503;
-        result->text = g_strdup("Grok jobs are not available\n");
-        g_task_return_pointer(task, result, intake_result_free);
+    if (!store_usable(work->grok)) {
+        answer->status = 503;
+        answer->text = g_strdup("Grok jobs are not available\n");
+        g_task_return_pointer(task, answer, grok_answer_free);
         return;
     }
 
-    report_worker_before_intake();
+    if (work->route == CLAWT_WEBHOOK_ROUTE_GROK_REPORT)
+        report_worker_before_intake();
 
-    /*
-     * Stop can land in the gate above and finalize the daemon.  Pass
-     * the Grok this task holds, and no daemon pointer.  intake_report
-     * and take_report must not read work->daemon.
-     */
     if (work->body != NULL)
         data = g_bytes_get_data(work->body, &length);
 
-    result->text = intake_report(NULL, work->grok, work->job_id, work->headers,
-                                 data, length, &result->status,
-                                 &result->apply);
-    g_task_return_pointer(task, result, intake_result_free);
+    if (work->route == CLAWT_WEBHOOK_ROUTE_GROK_MCP)
+        mcp_request_worker(work->grok, work->headers, data, length, answer);
+    else if (work->route == CLAWT_WEBHOOK_ROUTE_GROK_REPORT)
+        intake_report(work->grok, work->job_id, work->headers, data, length,
+                      answer);
+    else {
+        answer->status = 404;
+        answer->text = g_strdup("no such endpoint\n");
+    }
+
+    g_task_return_pointer(task, answer, grok_answer_free);
 }
 
-/* Deliver, then answer the paused request.  Main thread only. */
+/* Sends the answer: into the paused message, or to the waiter. */
 static void
-on_report_applied(GObject *source, GAsyncResult *result, gpointer user_data)
+grok_request_answer(GrokRequest *work, guint status,
+                    const gchar *content_type, const gchar *text)
+{
+    SoupServerMessage *message = work->message;
+
+    if (work->wait != NULL) {
+        work->wait->status = status;
+        work->wait->content_type = content_type;
+        work->wait->text = g_strdup(text);
+        work->wait->done = TRUE;
+        return;
+    }
+
+    if (message == NULL)
+        return;
+
+    soup_server_message_set_status(message, status, NULL);
+
+    /*
+     * A 202 to an MCP notification carries no body at all; an empty
+     * text/plain one is not what the protocol promises.
+     */
+    if (text != NULL && *text != '\0')
+        soup_server_message_set_response(message, content_type,
+                                         SOUP_MEMORY_COPY, text,
+                                         strlen(text));
+
+    soup_server_message_unpause(message);
+}
+
+/* Deliver, finish what needs the fleet, then answer.  Main thread only. */
+static void
+on_grok_request_done(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     GTask *task = G_TASK(result);
-    ReportIntake *work = g_task_get_task_data(task);
-    SoupServerMessage *message = work->message;
+    GrokRequest *work = g_task_get_task_data(task);
     g_autoptr(GError) error = NULL;
-    IntakeResult *ready;
+    GrokAnswer *ready;
+    g_autofree gchar *rpc = NULL;
     const gchar *text;
 
     (void)source;
@@ -2447,54 +3282,138 @@ on_report_applied(GObject *source, GAsyncResult *result, gpointer user_data)
      * Stop already returned.  The daemon, and the soup server with it,
      * may be finalized.  Drop the result.  The paused message is
      * released with the task data; unpausing it would touch a server
-     * that may already be gone.
+     * that may already be gone.  An in-process waiter is told, so it
+     * stops waiting.
      */
-    if (work->grok == NULL || grok_has_stopped(work->grok)) {
-        if (ready != NULL)
-            intake_result_free(ready);
+    if (grok_has_stopped(work->grok)) {
+        grok_answer_free(ready);
+
+        if (work->wait != NULL)
+            grok_request_answer(work, 503, "text/plain",
+                                "Grok jobs are not available\n");
 
         return;
     }
 
-    if (ready != NULL && work->daemon->grok != NULL)
+    if (ready == NULL) {
+        grok_request_answer(work, 500, "text/plain", "it failed\n");
+        return;
+    }
+
+    if (work->daemon->grok != NULL)
         report_apply(work->daemon, &ready->apply);
-    else if (ready != NULL)
+    else
         report_apply_clear(&ready->apply);
 
-    text = ready != NULL && ready->text != NULL ? ready->text : "";
+    if (ready->main_tool != NULL)
+        rpc = rpc_reply(ready->rpc_id,
+                        mcp_call_main(work->daemon, ready->bot,
+                                      ready->main_tool, ready->arguments),
+                        0, NULL);
 
-    if (ready == NULL)
-        text = "it failed\n";
-
-    soup_server_message_set_status(
-        message, ready != NULL ? ready->status : 500, NULL);
-
-    if (*text != '\0')
-        soup_server_message_set_response(message, "text/plain",
-                                         SOUP_MEMORY_COPY, text, strlen(text));
-
-    soup_server_message_unpause(message);
-
-    if (ready != NULL)
-        intake_result_free(ready);
+    text = rpc != NULL ? rpc : ready->text != NULL ? ready->text : "";
+    grok_request_answer(work, ready->status, ready->content_type, text);
+    grok_answer_free(ready);
 }
 
+/*
+ * Queues one request from a bot.  Takes @headers, @body and @message.
+ * Daemon thread only.
+ */
 static void
-on_grok_report(ClawtWebhookRoute  route,
-               const gchar       *job_id,
-               GHashTable        *headers,
-               GBytes            *body,
-               gpointer           message,
-               gpointer           user_data)
+grok_request_start(ClawtDaemon       *daemon,
+                   ClawtWebhookRoute  route,
+                   const gchar       *job_id,
+                   GHashTable        *headers,
+                   GBytes            *body,
+                   gpointer           message,
+                   GrokWait          *wait)
+{
+    GrokRequest *work;
+    g_autoptr(GTask) task = NULL;
+
+    work = g_new0(GrokRequest, 1);
+    work->daemon = daemon;
+    work->grok = grok_ref(daemon->grok);
+    work->route = route;
+    work->job_id = g_strdup(job_id);
+    work->headers = headers;
+    work->body = body;
+    work->message = message;
+    work->wait = wait;
+
+    task = grok_task_new(daemon->grok, on_grok_request_done, NULL, work,
+                         grok_request_free);
+    store_queue(daemon->grok, task, grok_request_worker);
+}
+
+/*
+ * In-process: the same job the listener queues, waited for on the
+ * daemon's context.  Tests and embedders drive this; the listener never
+ * does, so the daemon's own dispatch never waits here.
+ */
+gchar *
+clawt_daemon_grok_handle(ClawtDaemon        *self,
+                         ClawtWebhookRoute   route,
+                         const gchar        *job_id,
+                         GHashTable         *headers,
+                         const guchar       *body,
+                         gsize               body_length,
+                         guint              *out_status,
+                         const gchar       **out_content_type)
+{
+    GrokWait wait = { FALSE, 0, NULL, "text/plain" };
+    GHashTable *copy;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    *out_content_type = "text/plain";
+
+    if (self->grok == NULL || grok_store_failed(self->grok)) {
+        *out_status = 503;
+        return g_strdup("Grok jobs are not available\n");
+    }
+
+    copy = clawt_trigger_headers_new();
+
+    if (headers != NULL) {
+        g_hash_table_iter_init(&iter, headers);
+
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            clawt_trigger_headers_add(copy, key, value);
+    }
+
+    grok_request_start(self, route, job_id, copy,
+                       g_bytes_new(body, body_length), NULL, &wait);
+
+    while (!wait.done)
+        g_main_context_iteration(self->main_context, TRUE);
+
+    *out_status = wait.status;
+    *out_content_type = wait.content_type;
+
+    return wait.text;
+}
+
+/*
+ * A request from a bot, either route, paused by the listener.  Answered
+ * from the completion of a store-worker job; nothing here reads a file
+ * or the store.
+ */
+static void
+on_grok_request(ClawtWebhookRoute  route,
+                const gchar       *job_id,
+                GHashTable        *headers,
+                GBytes            *body,
+                gpointer           message,
+                gpointer           user_data)
 {
     ClawtDaemon *daemon = user_data;
-    ReportIntake *work;
-    g_autoptr(GTask) task = NULL;
-    GMainContext *context_main;
-    SoupServerMessage *server_message;
+    SoupServerMessage *server_message = message;
     const gchar *unavailable = "Grok jobs are not available\n";
-
-    (void)route;
 
     /*
      * Stop clears this func on the main thread before it returns.  A
@@ -2503,14 +3422,13 @@ on_grok_report(ClawtWebhookRoute  route,
      * paused, and the headers, body and message ref belong to us.
      * Answer here, while the daemon is still alive.
      */
-    if (daemon->grok == NULL || grok_has_stopped(daemon->grok)) {
+    if (daemon->grok == NULL || grok_has_stopped(daemon->grok) ||
+        grok_store_failed(daemon->grok)) {
         if (headers != NULL)
             g_hash_table_unref(headers);
 
         if (body != NULL)
             g_bytes_unref(body);
-
-        server_message = message;
 
         if (server_message != NULL) {
             soup_server_message_set_status(server_message, 503, NULL);
@@ -2524,29 +3442,7 @@ on_grok_report(ClawtWebhookRoute  route,
         return;
     }
 
-    work = g_new0(ReportIntake, 1);
-    work->daemon = daemon;
-    work->grok = daemon->grok != NULL ? grok_ref(daemon->grok) : NULL;
-    work->job_id = g_strdup(job_id);
-    work->headers = headers;
-    work->body = body;
-    work->message = message;
-
-    /*
-     * Push before the task exists, so the completion that delivers and
-     * unpauses lands on the daemon's context.
-     */
-    context_main = daemon->main_context;
-
-    if (context_main != NULL)
-        g_main_context_push_thread_default(context_main);
-
-    task = g_task_new(NULL, NULL, on_report_applied, NULL);
-    g_task_set_task_data(task, work, report_intake_free);
-    g_task_run_in_thread(task, report_worker);
-
-    if (context_main != NULL)
-        g_main_context_pop_thread_default(context_main);
+    grok_request_start(daemon, route, job_id, headers, body, message, NULL);
 }
 
 /* ── Sending ─────────────────────────────────────────────────────── */
@@ -2620,7 +3516,7 @@ posted_result_free(gpointer data)
     g_free(result);
 }
 
-/* Store write for one POST answer.  Worker thread only. */
+/* Store write for one POST answer.  Store worker only. */
 static void
 posted_worker(GTask        *task,
               gpointer      source_object,
@@ -2640,6 +3536,16 @@ posted_worker(GTask        *task,
 
     result = g_new0(PostedResult, 1);
     now = g_get_real_time();
+
+    /*
+     * Stopped while this waited its turn: record nothing.  The completion
+     * drops the result, and the row stays `sent` for the next start.
+     */
+    if (!store_usable(self)) {
+        result->missing = TRUE;
+        g_task_return_pointer(task, result, posted_result_free);
+        return;
+    }
 
     if (work->body == NULL) {
         reading = CLAWT_GROK_JOB_REFUSED;
@@ -2807,7 +3713,6 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autoptr(GError) error = NULL;
     g_autoptr(GTask) task = NULL;
     PostedWork *work;
-    GMainContext *context_main;
     gsize length = 0;
     const gchar *data;
 
@@ -2840,32 +3745,30 @@ on_posted(GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
     /*
-     * The session's answer lands on the daemon's context.  Push that
-     * same context before the task exists, so the store write's
-     * completion comes back here and not onto a thread default nobody
-     * iterates.
+     * The store write is the store worker's.  grok_task_new() makes the
+     * task under the daemon's context, so its completion comes back here
+     * and not onto a thread default nobody iterates.
      */
-    context_main = self->daemon->main_context;
-
-    if (context_main != NULL)
-        g_main_context_push_thread_default(context_main);
-
-    task = g_task_new(NULL, NULL, on_posted_applied, NULL);
-    g_task_set_task_data(task, work, posted_work_free);
-    g_task_run_in_thread(task, posted_worker);
-
-    if (context_main != NULL)
-        g_main_context_pop_thread_default(context_main);
+    task = grok_task_new(self, on_posted_applied, NULL, work,
+                         posted_work_free);
+    store_queue(self, task, posted_worker);
 }
 
 /*
- * Everything the worker needs to record a job, copied off the loop.
+ * Everything the workers need to record a job, copied off the loop.
  * The room is already the counterpart's: resolving it reads the room
  * manager, which stays on the main thread.
+ *
+ * Two jobs share it (VENTURE #374): the routine key is resolved on a
+ * pool thread -- it may run a command -- and the row is written by the
+ * store worker after it, so a slow secret never holds the store queue.
+ * Hence the count: each task holds a ref.
  */
 typedef struct {
+    gint                 refs;       /* atomic */
     Grok                *grok;       /* reffed */
     ClawtSecretRef      *ref;        /* owned */
+    gchar               *key;        /* resolved; owned, zeroed on free */
     gchar               *secrets_dir;
     guint                command_timeout;
     gchar               *agent_id;
@@ -2878,7 +3781,6 @@ typedef struct {
     gchar               *url;
     gchar               *host;
     guint16              port;
-    gchar               *state_dir;
     gint64               ttl_minutes;
     ClawtDaemonGrokSent  done;
     gpointer             done_data;
@@ -2902,16 +3804,26 @@ secret_clear(gchar *text)
     memset((void *volatile)text, 0, strlen(text));
 }
 
+static PreparedSend *
+prepared_send_ref(PreparedSend *prep)
+{
+    g_atomic_int_inc(&prep->refs);
+
+    return prep;
+}
+
 static void
 prepared_send_free(gpointer data)
 {
     PreparedSend *prep = data;
 
-    if (prep == NULL)
+    if (prep == NULL || !g_atomic_int_dec_and_test(&prep->refs))
         return;
 
     grok_unref(prep->grok);
     g_clear_pointer(&prep->ref, clawt_secret_ref_free);
+    secret_clear(prep->key);
+    g_free(prep->key);
     g_free(prep->secrets_dir);
     g_free(prep->agent_id);
     g_free(prep->room_id);
@@ -2921,7 +3833,6 @@ prepared_send_free(gpointer data)
     g_free(prep->context);
     g_free(prep->url);
     g_free(prep->host);
-    g_free(prep->state_dir);
     g_free(prep);
 }
 
@@ -2942,7 +3853,58 @@ prepared_result_free(gpointer data)
     g_free(ready);
 }
 
-/* Secret, token, envelope and the store add.  Worker thread only. */
+/*
+ * The routine key, and whether the routine URL can be dialled at all.
+ * Pool thread: resolving a secret can run a command, which must hold
+ * neither the loop nor the store queue.
+ */
+static void
+prepared_resolve_worker(GTask        *task,
+                        gpointer      source_object,
+                        gpointer      task_data,
+                        GCancellable *cancellable)
+{
+    PreparedSend *prep = task_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(SoupMessage) probe = NULL;
+    gchar *key;
+
+    (void)source_object;
+    (void)cancellable;
+
+    key = clawt_secret_ref_resolve(prep->ref, prep->secrets_dir,
+                                   prep->command_timeout, &error);
+
+    if (key == NULL) {
+        g_task_return_new_error(
+            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "the routine key for \"%s\" could not be read: %s",
+            prep->bot, error != NULL ? error->message : "it failed");
+        return;
+    }
+
+    /*
+     * Parsed here, before the row exists, so a URL clawtilla cannot dial
+     * never lands in the store.  The probe is discarded and carries no
+     * header.  The POST that carries the bearer is built on the loop
+     * with CLAWT_HTTP_CARRIES_CREDENTIALS.
+     */
+    probe = clawt_http_message_new("POST", prep->url,
+                                   CLAWT_HTTP_NO_CREDENTIALS);
+
+    if (probe == NULL) {
+        secret_clear(key);
+        g_free(key);
+        g_task_return_new_error(
+            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "that bot's routine url is not one clawtilla can dial");
+        return;
+    }
+
+    g_task_return_pointer(task, key, g_free);
+}
+
+/* Token, envelope and the store add.  Store worker only. */
 static void
 prepared_worker(GTask        *task,
                 gpointer      source_object,
@@ -2961,21 +3923,21 @@ prepared_worker(GTask        *task,
     g_autofree gchar *mcp_url = NULL;
     g_autofree gchar *envelope = NULL;
     g_autoptr(ClawtGrokJob) job = NULL;
-    g_autoptr(SoupMessage) probe = NULL;
     PreparedResult *ready;
     gint64 now;
 
     (void)source_object;
     (void)cancellable;
 
-    key = clawt_secret_ref_resolve(prep->ref, prep->secrets_dir,
-                                   prep->command_timeout, &error);
+    key = g_steal_pointer(&prep->key);
 
-    if (key == NULL) {
+    if (key == NULL || !store_usable(self)) {
+        secret_clear(key);
         g_task_return_new_error(
             task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-            "the routine key for \"%s\" could not be read: %s",
-            prep->bot, error != NULL ? error->message : "it failed");
+            grok_has_stopped(self)
+                ? "the daemon stopped before the job was sent"
+                : "Grok jobs are not available");
         return;
     }
 
@@ -3011,7 +3973,8 @@ prepared_worker(GTask        *task,
 
     callback = clawt_grok_callback_url(prep->host, prep->port, job_id);
 
-    if (bot_has_mcp_key_in(prep->state_dir, prep->bot))
+    /* The key cache, not the file: VENTURE #374. */
+    if (grok_bot_has_key(self, prep->bot))
         mcp_url = clawt_grok_mcp_url(prep->host, prep->port);
 
     envelope = clawt_grok_envelope(job, prep->instructions, prep->context,
@@ -3024,23 +3987,6 @@ prepared_worker(GTask        *task,
             task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
             "the instructions and context are larger than the 1 MiB "
             "Grok accepts; send less, or a link to it");
-        return;
-    }
-
-    /*
-     * Parsed here, before the row exists, so a URL clawtilla cannot dial
-     * never lands in the store.  The probe is discarded and carries no
-     * header.  The POST that carries the bearer is built on the loop
-     * with CLAWT_HTTP_CARRIES_CREDENTIALS.
-     */
-    probe = clawt_http_message_new("POST", prep->url,
-                                   CLAWT_HTTP_NO_CREDENTIALS);
-
-    if (probe == NULL) {
-        secret_clear(key);
-        g_task_return_new_error(
-            task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-            "that bot's routine url is not one clawtilla can dial");
         return;
     }
 
@@ -3094,6 +4040,48 @@ prepared_worker(GTask        *task,
     ready->key = g_steal_pointer(&key);
     ready->envelope = g_steal_pointer(&envelope);
     g_task_return_pointer(task, ready, prepared_result_free);
+}
+
+static void on_prepared(GObject *source, GAsyncResult *result,
+                        gpointer user_data);
+
+/*
+ * The key is resolved: the row is the store worker's to write, in its
+ * turn.  Main thread only.
+ */
+static void
+on_prepared_resolved(GObject *source, GAsyncResult *result,
+                     gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    PreparedSend *prep = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) add = NULL;
+    gchar *key;
+
+    (void)source;
+    (void)user_data;
+
+    key = g_task_propagate_pointer(task, &error);
+
+    /* done_data leaks, as on every stopped path: done would use the daemon. */
+    if (grok_has_stopped(prep->grok)) {
+        secret_clear(key);
+        g_free(key);
+        return;
+    }
+
+    if (key == NULL) {
+        if (prep->done != NULL)
+            prep->done(NULL, error != NULL ? error->message : "it failed",
+                       prep->done_data);
+        return;
+    }
+
+    prep->key = key;
+    add = grok_task_new(prep->grok, on_prepared, NULL,
+                        prepared_send_ref(prep), prepared_send_free);
+    store_queue(prep->grok, add, prepared_worker);
 }
 
 /* Publish, then start the POST.  Main thread only.  No store writes. */
@@ -3193,7 +4181,7 @@ on_prepared(GObject *source, GAsyncResult *result, gpointer user_data)
      * made under it too, so the answer lands on the loop that is running
      * -- for an embedded daemon, not the process default nobody iterates.
      */
-    context_main = self->daemon->main_context;
+    context_main = self->context;
 
     if (context_main != NULL)
         g_main_context_push_thread_default(context_main);
@@ -3234,7 +4222,6 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
     gint index;
     PreparedSend *prep;
     g_autoptr(GTask) task = NULL;
-    GMainContext *context_main;
 
     g_return_if_fail(CLAWT_IS_DAEMON(daemon));
 
@@ -3243,7 +4230,7 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
 #define REFUSE(text_) \
     do { if (done != NULL) done(NULL, (text_), done_data); return; } while (0)
 
-    if (self == NULL || self->store == NULL)
+    if (self == NULL || grok_store_failed(self))
         REFUSE("Grok jobs are not available in this daemon");
 
     if (instructions == NULL || *instructions == '\0')
@@ -3331,6 +4318,7 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
      * worker does not read the config or the room manager.
      */
     prep = g_new0(PreparedSend, 1);
+    prep->refs = 1;
     prep->grok = grok_ref(self);
     prep->ref = clawt_secret_ref_copy(ref);
     prep->secrets_dir = clawt_config_get_path_value(daemon->config,
@@ -3347,26 +4335,18 @@ clawt_daemon_grok_send(ClawtDaemon          *daemon,
     prep->url = g_strdup(url);
     prep->host = g_strdup(host);
     prep->port = clawt_webhook_ingress_get_port(daemon->ingress);
-    prep->state_dir = g_strdup(daemon->state_dir);
     prep->ttl_minutes = ttl_minutes;
     prep->done = done;
     prep->done_data = done_data;
 
     /*
-     * Push before the task exists, so the completion that publishes and
-     * starts the POST lands on the daemon's context.
+     * The key first, on a pool thread; its completion queues the row for
+     * the store worker, whose completion publishes and starts the POST.
+     * Both land on the daemon's context: grok_task_new() sees to it.
      */
-    context_main = daemon->main_context;
-
-    if (context_main != NULL)
-        g_main_context_push_thread_default(context_main);
-
-    task = g_task_new(NULL, NULL, on_prepared, NULL);
-    g_task_set_task_data(task, prep, prepared_send_free);
-    g_task_run_in_thread(task, prepared_worker);
-
-    if (context_main != NULL)
-        g_main_context_pop_thread_default(context_main);
+    task = grok_task_new(self, on_prepared_resolved, NULL, prep,
+                         prepared_send_free);
+    g_task_run_in_thread(task, prepared_resolve_worker);
 
 #undef REFUSE
 }
@@ -3410,123 +4390,257 @@ job_asks(ClawtGrokJob *job, gint64 attention_days, gint64 now)
                                                       DAY_USEC;
 }
 
+/* Newest first, as the store lists them: by created time, then id. */
+static gint
+job_newest_first(gconstpointer a, gconstpointer b)
+{
+    ClawtGrokJob *one = *(ClawtGrokJob *const *)a;
+    ClawtGrokJob *two = *(ClawtGrokJob *const *)b;
+    gint64 left = clawt_grok_job_get_created_at(one);
+    gint64 right = clawt_grok_job_get_created_at(two);
+
+    if (left != right)
+        return left > right ? -1 : 1;
+
+    return -g_strcmp0(clawt_grok_job_get_id(one), clawt_grok_job_get_id(two));
+}
+
+/*
+ * The cached jobs that ask now, newest first (transfer full).  The
+ * cache, not the store: this is read on the daemon's thread, by
+ * notice.list and the badge (VENTURE #374).
+ */
+static GPtrArray *
+attention_now(ClawtDaemon *daemon, gint64 now)
+{
+    GPtrArray *jobs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_grok_job_free);
+    Grok *self = daemon->grok;
+    GHashTableIter iter;
+    gpointer value;
+    gint64 days;
+
+    if (self == NULL || self->attention == NULL)
+        return jobs;
+
+    days = clawt_daemon_grok_attention_days(daemon);
+    g_hash_table_iter_init(&iter, self->attention);
+
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        if (job_asks(value, days, now))
+            g_ptr_array_add(jobs, clawt_grok_job_copy(value));
+    }
+
+    g_ptr_array_sort(jobs, job_newest_first);
+
+    return jobs;
+}
+
 guint
 clawt_daemon_grok_attention(ClawtDaemon *daemon, gint64 now)
 {
     g_autoptr(GPtrArray) jobs = NULL;
-    gint64 days;
-    guint count = 0;
-    guint i;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(daemon), 0);
 
-    if (daemon->grok == NULL || daemon->grok->store == NULL)
-        return 0;
-
-    days = clawt_daemon_grok_attention_days(daemon);
-
     /*
-     * Every job the store holds, not a page of them: this is a count for
-     * a badge, and a limit here would make the badge stop at whatever
-     * the limit was.  The store is pruned to the retention, so "every"
-     * is bounded.
+     * Every job that asks, not a page of them: this is a count for a
+     * badge, and a limit here would make the badge stop at whatever the
+     * limit was.
      */
-    jobs = clawt_grok_store_list(daemon->grok->store, NULL, NULL, FALSE,
-                                 (guint)G_MAXINT);
+    jobs = attention_now(daemon, now);
 
-    for (i = 0; i < jobs->len; i++) {
-        if (job_asks(g_ptr_array_index(jobs, i), days, now))
-            count++;
-    }
-
-    return count;
+    return jobs->len;
 }
 
 GPtrArray *
 clawt_daemon_grok_attention_jobs(ClawtDaemon *daemon, gint64 now)
 {
-    GPtrArray *jobs;
-    gint64 days;
-    guint i;
-
     g_return_val_if_fail(CLAWT_IS_DAEMON(daemon), NULL);
 
-    if (daemon->grok == NULL || daemon->grok->store == NULL)
-        return g_ptr_array_new();
-
-    days = clawt_daemon_grok_attention_days(daemon);
-
     /*
-     * Every job, filtered in place with job_asks() -- the predicate the
-     * badge counts with -- so the list notice.list draws and the number
-     * on the Grok tab cannot disagree.
+     * Filtered with job_asks() -- the predicate the badge counts with --
+     * so the list notice.list draws and the number on the Grok tab
+     * cannot disagree.
      */
-    jobs = clawt_grok_store_list(daemon->grok->store, NULL, NULL, FALSE,
-                                 (guint)G_MAXINT);
-
-    for (i = jobs->len; i > 0; i--) {
-        if (!job_asks(g_ptr_array_index(jobs, i - 1), days, now))
-            g_ptr_array_remove_index(jobs, i - 1);
-    }
-
-    return jobs;
+    return attention_now(daemon, now);
 }
 
 /*
- * Drops settled jobs older than grok.retention_days.  Open jobs are
- * never pruned -- the store's own rule -- because a job still waiting
- * has an agent waiting on it.
+ * One sweep, as the store worker runs it: the open jobs past their
+ * deadline settled as expired, and -- when @prune_before is non-zero --
+ * the settled ones past the retention dropped, after which the
+ * attention cache is read again, since a prune is the one change that
+ * publishes nothing.
  */
+typedef struct {
+    Grok   *grok;          /* reffed */
+    gint64  now;
+    gint64  prune_before;  /* 0: no prune this time */
+} SweepWork;
+
+typedef struct {
+    GPtrArray *settled;    /* ClawtGrokJob: what this sweep expired */
+    GPtrArray *attention;  /* nullable: the cache's rebuild, after a prune */
+} SweepResult;
+
 static void
-prune_settled(ClawtDaemon *daemon, Grok *self, gint64 now)
+sweep_work_free(gpointer data)
 {
-    if (self == NULL || self->store == NULL)
+    SweepWork *work = data;
+
+    if (work == NULL)
         return;
 
-    clawt_grok_store_prune(self->store,
-                           now - clawt_daemon_grok_retention_days(daemon) *
-                                 DAY_USEC);
-    self->last_prune = now;
+    grok_unref(work->grok);
+    g_free(work);
 }
 
-void
-clawt_daemon_grok_sweep(ClawtDaemon *daemon, gint64 now)
+static void
+sweep_result_free(gpointer data)
 {
-    Grok *self;
+    SweepResult *result = data;
+
+    if (result == NULL)
+        return;
+
+    g_clear_pointer(&result->settled, g_ptr_array_unref);
+    g_clear_pointer(&result->attention, g_ptr_array_unref);
+    g_free(result);
+}
+
+/* Store worker only. */
+static void
+sweep_worker(GTask        *task,
+             gpointer      source_object,
+             gpointer      task_data,
+             GCancellable *cancellable)
+{
+    SweepWork *work = task_data;
+    Grok *self = work->grok;
+    SweepResult *result = g_new0(SweepResult, 1);
     g_autoptr(GPtrArray) due = NULL;
     guint i;
 
-    g_return_if_fail(CLAWT_IS_DAEMON(daemon));
+    (void)source_object;
+    (void)cancellable;
 
-    self = daemon->grok;
+    result->settled = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_grok_job_free);
 
-    if (self == NULL || self->store == NULL)
+    if (!store_usable(self)) {
+        g_task_return_pointer(task, result, sweep_result_free);
         return;
+    }
 
-    due = clawt_grok_store_due(self->store, now);
+    due = clawt_grok_store_due(self->store, work->now);
 
-    for (i = 0; i < due->len; i++) {
+    for (i = 0; i < due->len && !grok_has_stopped(self); i++) {
         ClawtGrokJob *job = g_ptr_array_index(due, i);
-        g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
+        ClawtGrokJob *settled = clawt_grok_store_settle(
             self->store, clawt_grok_job_get_id(job), CLAWT_GROK_JOB_EXPIRED,
-            NULL, now, NULL);
+            NULL, work->now, NULL);
 
         /* A report that arrived in the same instant won; nothing to say. */
-        if (settled == NULL)
-            continue;
+        if (settled != NULL)
+            g_ptr_array_add(result->settled, settled);
+    }
+
+    if (work->prune_before != 0 && store_usable(self)) {
+        clawt_grok_store_prune(self->store, work->prune_before);
+        result->attention = attention_read(self);
+    }
+
+    g_task_return_pointer(task, result, sweep_result_free);
+}
+
+/* Tell the agents, publish, take the rebuild.  Daemon thread only. */
+static void
+on_swept(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    SweepWork *work = g_task_get_task_data(task);
+    SweepResult *swept;
+    ClawtDaemon *daemon;
+    guint i;
+
+    (void)source;
+    (void)user_data;
+
+    swept = g_task_propagate_pointer(task, NULL);
+    work->grok->sweeping = FALSE;
+
+    if (grok_has_stopped(work->grok) || swept == NULL) {
+        sweep_result_free(swept);
+        return;
+    }
+
+    daemon = work->grok->daemon;
+
+    /* Published first, so the rebuild below keeps them as newer. */
+    for (i = 0; i < swept->settled->len; i++) {
+        ClawtGrokJob *settled = g_ptr_array_index(swept->settled, i);
 
         deliver_settled(daemon, settled, NULL);
         publish(daemon, settled);
     }
 
-    /*
-     * And, at most hourly, the settled jobs past their retention.  From
-     * here rather than only at start, so a daemon that stays up for
-     * months still forgets what it was told to.
-     */
+    if (work->prune_before != 0)
+        attention_rebuild(work->grok, swept->attention);
+
+    sweep_result_free(swept);
+}
+
+/*
+ * Queues one sweep.  The deadline check and the prune are the store
+ * worker's; this returns at once.  A sweep still queued answers for the
+ * next tick too, so a slow store does not stack them.
+ *
+ * Settled jobs older than grok.retention_days go at most hourly -- from
+ * here rather than only at start, so a daemon that stays up for months
+ * still forgets what it was told to.  Open jobs are never pruned, the
+ * store's own rule, because a job still waiting has an agent waiting.
+ */
+void
+clawt_daemon_grok_sweep(ClawtDaemon *daemon, gint64 now)
+{
+    Grok *self;
+    SweepWork *work;
+    g_autoptr(GTask) task = NULL;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(daemon));
+
+    self = daemon->grok;
+
+    if (self == NULL || grok_store_failed(self) || self->sweeping)
+        return;
+
+    work = g_new0(SweepWork, 1);
+    work->grok = grok_ref(self);
+    work->now = now;
+
     if (now - self->last_prune >=
-        (gint64)GROK_PRUNE_INTERVAL_SECONDS * G_USEC_PER_SEC)
-        prune_settled(daemon, self, now);
+        (gint64)GROK_PRUNE_INTERVAL_SECONDS * G_USEC_PER_SEC) {
+        work->prune_before = now - clawt_daemon_grok_retention_days(daemon) *
+                                   DAY_USEC;
+        self->last_prune = now;
+        attention_rebuild_asked(self);
+    }
+
+    self->sweeping = TRUE;
+    task = grok_task_new(self, on_swept, NULL, work, sweep_work_free);
+    store_queue(self, task, sweep_worker);
+}
+
+/*
+ * Test only: waits, on the daemon's context, until every store job
+ * queued so far has run and its completion has been applied.
+ */
+static void
+grok_drain(ClawtDaemon *daemon)
+{
+    while (daemon->grok != NULL && daemon->grok->queued > 0)
+        g_main_context_iteration(daemon->main_context, TRUE);
 }
 
 ClawtGrokStore *
@@ -3534,7 +4648,78 @@ clawt_daemon_grok_get_store(ClawtDaemon *daemon)
 {
     g_return_val_if_fail(CLAWT_IS_DAEMON(daemon), NULL);
 
+    /*
+     * Test only (clawt-daemon-private.h): the store is opened by the
+     * worker, so the caller is handed it once that, and everything
+     * queued before this call, has run.  The worker is idle then, and
+     * the test may use the store from its own thread.
+     */
+    grok_drain(daemon);
+
     return daemon->grok != NULL ? daemon->grok->store : NULL;
+}
+
+/* A rebuild for the test drain: the attention rows, read in turn. */
+static void
+rebuild_worker(GTask        *task,
+               gpointer      source_object,
+               gpointer      task_data,
+               GCancellable *cancellable)
+{
+    Grok *self = task_data;
+    GPtrArray *rows;
+
+    (void)source_object;
+    (void)cancellable;
+
+    rows = attention_read(self);
+    g_task_return_pointer(task, rows != NULL ? rows : g_ptr_array_new(),
+                          (GDestroyNotify)g_ptr_array_unref);
+}
+
+static void
+on_rebuilt(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    Grok *self = g_task_get_task_data(task);
+    g_autoptr(GPtrArray) rows = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    rows = g_task_propagate_pointer(task, NULL);
+
+    if (!grok_has_stopped(self))
+        attention_rebuild(self, rows);
+}
+
+/* Queues a rebuild of the attention cache.  Daemon thread only. */
+static void
+grok_rebuild_attention(Grok *self)
+{
+    g_autoptr(GTask) task = NULL;
+
+    attention_rebuild_asked(self);
+    task = grok_task_new(self, on_rebuilt, NULL, grok_ref(self),
+                         (GDestroyNotify)grok_unref);
+    store_queue(self, task, rebuild_worker);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+void
+clawt_daemon_grok_test_drain(ClawtDaemon *daemon)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(daemon));
+
+    /*
+     * A test may have written the store from its own thread, which
+     * publishes nothing: the cache is read again, in the queue's turn,
+     * before the drain ends.
+     */
+    if (daemon->grok != NULL && !grok_has_stopped(daemon->grok))
+        grok_rebuild_attention(daemon->grok);
+
+    grok_drain(daemon);
 }
 
 static gboolean
@@ -3662,19 +4847,39 @@ hook_dispatch(const gchar       *agent_id,
                            on_hook_sent, hook);
 }
 
-static gchar *
-hook_jobs(const gchar *agent_id, gpointer user_data)
+/* clawtilla_grok_jobs: whose, and how to answer. */
+typedef struct {
+    Grok              *grok;        /* reffed */
+    gchar             *agent_id;
+    ClawtMcpGrokReply  reply;
+    gpointer           reply_data;
+} JobsAsk;
+
+static void
+jobs_ask_free(gpointer data)
 {
-    ClawtDaemon *daemon = user_data;
+    JobsAsk *ask = data;
+
+    if (ask == NULL)
+        return;
+
+    grok_unref(ask->grok);
+    g_free(ask->agent_id);
+    g_free(ask);
+}
+
+/* The agent's newest twenty, as text for the model.  Store worker only. */
+static gchar *
+jobs_text(Grok *self, const gchar *agent_id)
+{
     g_autoptr(GPtrArray) jobs = NULL;
     g_autoptr(GString) out = g_string_new(NULL);
     guint i;
 
-    if (daemon->grok == NULL || daemon->grok->store == NULL)
+    if (!store_usable(self))
         return g_strdup("Grok jobs are not available.");
 
-    jobs = clawt_grok_store_list(daemon->grok->store, NULL, agent_id, FALSE,
-                                 20);
+    jobs = clawt_grok_store_list(self->store, NULL, agent_id, FALSE, 20);
 
     if (jobs->len == 0)
         return g_strdup("You have handed no work to a Grok bot.");
@@ -3710,14 +4915,191 @@ hook_jobs(const gchar *agent_id, gpointer user_data)
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+static void
+jobs_worker(GTask        *task,
+            gpointer      source_object,
+            gpointer      task_data,
+            GCancellable *cancellable)
+{
+    JobsAsk *ask = task_data;
+
+    (void)source_object;
+    (void)cancellable;
+
+    g_task_return_pointer(task, jobs_text(ask->grok, ask->agent_id), g_free);
+}
+
+/*
+ * Answers the tool, exactly once -- stopped or not, since an agent's
+ * call is waiting on it.  Daemon thread only.
+ */
+static void
+on_jobs_listed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    JobsAsk *ask = g_task_get_task_data(task);
+    g_autofree gchar *text = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    text = g_task_propagate_pointer(task, NULL);
+    ask->reply(text != NULL ? text : "Grok jobs are not available.",
+               text == NULL, ask->reply_data);
+}
+
+/* The listing is the store worker's to read; this only queues it. */
+static void
+hook_jobs(const gchar       *agent_id,
+          ClawtMcpGrokReply  reply,
+          gpointer           reply_data,
+          gpointer           user_data)
+{
+    ClawtDaemon *daemon = user_data;
+    g_autoptr(GTask) task = NULL;
+    JobsAsk *ask;
+
+    if (daemon->grok == NULL || grok_store_failed(daemon->grok)) {
+        reply("Grok jobs are not available.", FALSE, reply_data);
+        return;
+    }
+
+    ask = g_new0(JobsAsk, 1);
+    ask->grok = grok_ref(daemon->grok);
+    ask->agent_id = g_strdup(agent_id);
+    ask->reply = reply;
+    ask->reply_data = reply_data;
+
+    task = grok_task_new(daemon->grok, on_jobs_listed, NULL, ask,
+                         jobs_ask_free);
+    store_queue(daemon->grok, task, jobs_worker);
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────────── */
+
+/* The store's first job: open it, prune it, read the keys and the badge. */
+typedef struct {
+    Grok   *grok;          /* reffed */
+    gchar  *path;          /* grok-jobs.db */
+    gchar  *keys_dir;      /* where the <bot>.mcp-key files are */
+    gint64  prune_before;
+} OpenWork;
+
+typedef struct {
+    gchar     *error;      /* nullable: why the store did not open */
+    GPtrArray *attention;  /* nullable: the cache's first fill */
+} OpenResult;
+
+static void
+open_work_free(gpointer data)
+{
+    OpenWork *work = data;
+
+    if (work == NULL)
+        return;
+
+    grok_unref(work->grok);
+    g_free(work->path);
+    g_free(work->keys_dir);
+    g_free(work);
+}
+
+static void
+open_result_free(gpointer data)
+{
+    OpenResult *result = data;
+
+    if (result == NULL)
+        return;
+
+    g_free(result->error);
+    g_clear_pointer(&result->attention, g_ptr_array_unref);
+    g_free(result);
+}
+
+/* Store worker only: the first job on the queue, so every other waits. */
+static void
+open_worker(GTask        *task,
+            gpointer      source_object,
+            gpointer      task_data,
+            GCancellable *cancellable)
+{
+    OpenWork *work = task_data;
+    Grok *self = work->grok;
+    OpenResult *result = g_new0(OpenResult, 1);
+    g_autoptr(GError) error = NULL;
+
+    (void)source_object;
+    (void)cancellable;
+
+    /* The keys first: they live in files, whether or not the store opens. */
+    grok_load_keys(self, work->keys_dir);
+
+    if (grok_has_stopped(self)) {
+        g_task_return_pointer(task, result, open_result_free);
+        return;
+    }
+
+    self->store = clawt_grok_store_new(work->path, &error);
+
+    if (self->store == NULL) {
+        result->error = g_strdup(error != NULL ? error->message : "unknown");
+        g_atomic_int_set(&self->store_state, STORE_FAILED);
+        g_task_return_pointer(task, result, open_result_free);
+        return;
+    }
+
+    clawt_grok_store_arm_stop(self->store, &self->stopped);
+
+    /*
+     * Old jobs go at start too -- the one moment nobody is waiting on the
+     * store -- and the sweep takes over hourly from here.
+     */
+    clawt_grok_store_prune(self->store, work->prune_before);
+    result->attention = attention_read(self);
+    g_atomic_int_set(&self->store_state, STORE_OPEN);
+    g_task_return_pointer(task, result, open_result_free);
+}
+
+static void
+on_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    OpenWork *work = g_task_get_task_data(task);
+    OpenResult *opened;
+
+    (void)source;
+    (void)user_data;
+
+    opened = g_task_propagate_pointer(task, NULL);
+
+    if (grok_has_stopped(work->grok) || opened == NULL) {
+        open_result_free(opened);
+        return;
+    }
+
+    /*
+     * A store that cannot open is a warning, as the trigger store's is:
+     * losing Grok must not lose the fleet.  The tools then answer
+     * "not available" rather than vanish, since bots_for_agent still
+     * finds the integrations.
+     */
+    if (opened->error != NULL)
+        g_warning("grok: %s", opened->error);
+    else
+        attention_rebuild(work->grok, opened->attention);
+
+    open_result_free(opened);
+}
 
 void
 clawt_daemon_grok_start(ClawtDaemon *daemon)
 {
     Grok *self;
-    g_autofree gchar *path = NULL;
     g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) task = NULL;
+    OpenWork *open;
+    gint64 now;
     static const ClawtMcpGrokHooks hooks = {
         hook_bots, hook_dispatch, hook_jobs
     };
@@ -3731,26 +5113,41 @@ clawt_daemon_grok_start(ClawtDaemon *daemon)
     self->refs = 1;
     self->daemon = daemon;
     self->cancellable = g_cancellable_new();
-
-    path = g_build_filename(daemon->state_dir, "grok-jobs.db", NULL);
-    self->store = clawt_grok_store_new(path, &error);
-
-    /*
-     * A store that cannot open is a warning, as the trigger store's is:
-     * losing Grok must not lose the fleet.  The tools then answer
-     * "not available" rather than vanish, since bots_for_agent still
-     * finds the integrations.
-     */
-    if (self->store == NULL)
-        g_warning("grok: %s", error->message);
-    else
-        clawt_grok_store_arm_stop(self->store, &self->stopped);
+    g_mutex_init(&self->keys_lock);
+    self->context = g_main_context_ref(daemon->main_context != NULL
+                                           ? daemon->main_context
+                                           : g_main_context_default());
 
     /*
-     * Old jobs go at start too -- the one moment nobody is waiting on the
-     * store -- and the sweep takes over hourly from here.
+     * The store worker (VENTURE #374).  One thread, so store calls are
+     * serial and in the order they were queued; not exclusive, so the
+     * thread goes back to GLib's pool when the queue is empty.
      */
-    prune_settled(daemon, self, g_get_real_time());
+    self->queue = g_thread_pool_new(store_job_run, NULL, 1, FALSE, &error);
+
+    if (self->queue == NULL) {
+        g_warning("grok: no store worker: %s",
+                  error != NULL ? error->message : "unknown");
+        g_atomic_int_set(&self->store_state, STORE_FAILED);
+    }
+
+    /*
+     * The open is the queue's first job: every job queued after it --
+     * a report that arrives in the first millisecond included -- waits
+     * for it, and none of it runs on this thread.
+     */
+    now = g_get_real_time();
+    self->last_prune = now;
+    attention_rebuild_asked(self);
+
+    open = g_new0(OpenWork, 1);
+    open->grok = grok_ref(self);
+    open->path = g_build_filename(daemon->state_dir, "grok-jobs.db", NULL);
+    open->keys_dir = g_build_filename(daemon->state_dir, "grok", NULL);
+    open->prune_before = now - clawt_daemon_grok_retention_days(daemon) *
+                               DAY_USEC;
+    task = grok_task_new(self, on_opened, NULL, open, open_work_free);
+    store_queue(self, task, open_worker);
 
     if (daemon->main_context != NULL)
         g_main_context_push_thread_default(daemon->main_context);
@@ -3782,12 +5179,14 @@ clawt_daemon_grok_start(ClawtDaemon *daemon)
     g_source_set_callback(self->kick, on_kick, daemon, NULL);
     g_source_attach(self->kick, daemon->main_context);
 
-    if (daemon->ingress != NULL) {
-        clawt_webhook_ingress_set_grok_func(daemon->ingress, on_grok_request,
-                                            daemon);
+    /*
+     * Both routes are paused and answered from a store-worker job: the
+     * synchronous func is left unset, so nothing a bot sends is answered
+     * on the listener's callback (VENTURE #374).
+     */
+    if (daemon->ingress != NULL)
         clawt_webhook_ingress_set_grok_report_func(daemon->ingress,
-                                                   on_grok_report, daemon);
-    }
+                                                   on_grok_request, daemon);
 
     if (daemon->mcp_tools != NULL)
         clawt_mcp_tools_set_grok_hooks(daemon->mcp_tools, &hooks, daemon,
@@ -3866,6 +5265,38 @@ clawt_daemon_grok_stop(ClawtDaemon *daemon)
     g_atomic_int_set(&self->stopped, TRUE);
     self->daemon = NULL;
     daemon->grok = NULL;
+
+    /*
+     * The store worker's last job is the close, queued behind everything
+     * already there, so every job queued before stop runs first.  One
+     * that only keeps something -- an agent's reply, a mark -- writes it.
+     * One whose result needs delivering leaves its row open for the next
+     * start (store_usable()).  Nothing new is queued from here: there is
+     * no queue.  The close then drops the store on the worker, and
+     * nothing can use it after.  The pool is freed without waiting --
+     * GLib frees it when the close is done -- so stop does not block the
+     * loop on a store call in progress; clawt_daemon_run() joins it, with
+     * a bound, once its loop has quit.
+     */
+    if (self->queue != NULL) {
+        StoreJob *close = g_new0(StoreJob, 1);
+
+        close->grok = grok_ref(self);
+        g_mutex_lock(&closes_lock);
+        closes_pending++;
+        g_mutex_unlock(&closes_lock);
+
+        if (!g_thread_pool_push(self->queue, close, NULL)) {
+            grok_unref(close->grok);
+            g_free(close);
+            g_mutex_lock(&closes_lock);
+            closes_pending--;
+            g_cond_broadcast(&closes_cond);
+            g_mutex_unlock(&closes_lock);
+        }
+
+        g_thread_pool_free(g_steal_pointer(&self->queue), FALSE, FALSE);
+    }
 
     g_cancellable_cancel(self->cancellable);
 
@@ -4037,6 +5468,429 @@ any_binding_named(ClawtDaemon *self, const gchar *bot)
     return NULL;
 }
 
+/*
+ * An IPC request answered from a store-worker job (VENTURE #374).  Over
+ * a connection it is deferred and answered from the job's completion.
+ * A request made in-process -- a test, or an embedder calling
+ * clawt_daemon_handle_request() -- has no connection to answer later,
+ * so the caller waits for the completion on the daemon's context; the
+ * daemon's own dispatch always has a connection and never waits.
+ */
+typedef struct {
+    ClawtIpcPending *pending;   /* owned, nullable */
+    JsonNode        *request;   /* reffed */
+    JsonNode        *reply;     /* in-process: the answer, once given */
+    gboolean         waited;    /* in-process: the caller is waiting */
+    gboolean         answered;
+} GrokIpc;
+
+static GrokIpc *
+grok_ipc_new(ClawtDaemon *daemon, JsonNode *request)
+{
+    GrokIpc *ipc = g_new0(GrokIpc, 1);
+
+    ipc->request = json_node_ref(request);
+
+    if (daemon->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(daemon->ipc_server))
+        ipc->pending = clawt_ipc_server_defer(daemon->ipc_server, request);
+
+    ipc->waited = ipc->pending == NULL;
+
+    return ipc;
+}
+
+static void
+grok_ipc_free(GrokIpc *ipc)
+{
+    if (ipc == NULL)
+        return;
+
+    g_clear_pointer(&ipc->request, json_node_unref);
+    g_clear_pointer(&ipc->reply, json_node_unref);
+    g_free(ipc);
+}
+
+/*
+ * Answers, exactly once.  Takes @reply.  A deferred request is answered
+ * and freed here; an in-process one is handed back to its waiter.
+ */
+static void
+grok_ipc_answer(GrokIpc *ipc, JsonNode *reply)
+{
+    if (ipc->answered) {
+        json_node_unref(reply);
+        return;
+    }
+
+    ipc->answered = TRUE;
+
+    if (ipc->waited) {
+        ipc->reply = reply;
+        return;
+    }
+
+    clawt_ipc_pending_respond(g_steal_pointer(&ipc->pending), reply);
+    grok_ipc_free(ipc);
+}
+
+/*
+ * After queueing: NULL for a deferred request, or the answer for an
+ * in-process one, waited for on the daemon's context.
+ */
+static JsonNode *
+grok_ipc_finish(ClawtDaemon *daemon, GrokIpc *ipc)
+{
+    JsonNode *reply;
+
+    if (!ipc->waited)
+        return NULL;
+
+    while (!ipc->answered)
+        g_main_context_iteration(daemon->main_context, TRUE);
+
+    reply = g_steal_pointer(&ipc->reply);
+    grok_ipc_free(ipc);
+
+    return reply;
+}
+
+/* One grok.* request on the store worker: what, and for whom. */
+typedef struct {
+    Grok     *grok;          /* reffed */
+    GrokIpc  *ipc;           /* not owned: answered by the completion */
+    gchar    *kind;
+    gchar    *bot;
+    gchar    *agent;
+    gchar    *job;
+    gboolean  open_only;
+    guint     limit;
+    gchar    *key_path;      /* grok.mcp_key: where the digest goes */
+} GrokAsk;
+
+typedef struct {
+    GPtrArray    *jobs;        /* grok.jobs */
+    ClawtGrokJob *removed;     /* grok.remove: the row before it went */
+    ClawtGrokJob *cancelled;   /* grok.remove: settled on the way out */
+    gchar        *key;         /* grok.mcp_key: shown once, zeroed on free */
+    gint          code;        /* a ClawtError, when refused */
+    gchar        *error;
+} GrokAsked;
+
+static void
+grok_ask_free(gpointer data)
+{
+    GrokAsk *ask = data;
+
+    if (ask == NULL)
+        return;
+
+    grok_unref(ask->grok);
+    g_free(ask->kind);
+    g_free(ask->bot);
+    g_free(ask->agent);
+    g_free(ask->job);
+    g_free(ask->key_path);
+    g_free(ask);
+}
+
+static void
+grok_asked_free(gpointer data)
+{
+    GrokAsked *asked = data;
+
+    if (asked == NULL)
+        return;
+
+    g_clear_pointer(&asked->jobs, g_ptr_array_unref);
+    g_clear_pointer(&asked->removed, clawt_grok_job_free);
+    g_clear_pointer(&asked->cancelled, clawt_grok_job_free);
+    secret_clear(asked->key);
+    g_free(asked->key);
+    g_free(asked->error);
+    g_free(asked);
+}
+
+/* Refuses on the worker; the completion turns it into an error frame. */
+static void
+asked_refuse(GrokAsked *asked, gint code, const gchar *message)
+{
+    asked->code = code;
+    g_free(asked->error);
+    asked->error = g_strdup(message);
+}
+
+/*
+ * grok.mcp_key on the worker: mint, write only the digest, cache it.
+ * The key itself crosses IPC once, to the person who asked, to be pasted
+ * into Grok -- the same rule as a trigger's secret.  Minting again
+ * replaces it, in the file and in the cache, so the old key stops
+ * working at once.
+ */
+static void
+ask_mint(Grok *self, GrokAsk *ask, GrokAsked *asked)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *digest = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *folded = NULL;
+    gchar *key;
+
+    key = clawt_generate_token(&error);
+
+    if (key == NULL) {
+        asked_refuse(asked, CLAWT_ERROR_FAILED, error->message);
+        return;
+    }
+
+    digest = clawt_grok_token_digest(key);
+    dir = g_path_get_dirname(ask->key_path);
+
+    if (!clawt_ensure_dir(dir, 0700, &error) ||
+        !clawt_write_file_atomic(ask->key_path, digest, -1, 0600, FALSE,
+                                 &error)) {
+        secret_clear(key);
+        g_free(key);
+        asked_refuse(asked, CLAWT_ERROR_FAILED, error->message);
+        return;
+    }
+
+    folded = fold_bot_name(ask->bot);
+    grok_set_key(self, folded, digest);
+    asked->key = key;
+}
+
+/*
+ * grok.remove on the worker.  An open job is cancelled first: settled
+ * as unanswered, so the one statement that settles refuses the bot's
+ * late report, and the agent told -- by the completion -- rather than
+ * left waiting for an answer that now has nowhere to land.
+ */
+static void
+ask_remove(Grok *self, GrokAsk *ask, GrokAsked *asked)
+{
+    asked->removed = clawt_grok_store_get(self->store, ask->job);
+
+    if (asked->removed == NULL) {
+        asked_refuse(asked, CLAWT_ERROR_NOT_FOUND,
+                     "there is no Grok job by that id");
+        return;
+    }
+
+    if (!clawt_grok_job_state_is_settled(
+            clawt_grok_job_get_state(asked->removed)))
+        asked->cancelled = clawt_grok_store_settle(
+            self->store, ask->job, CLAWT_GROK_JOB_EXPIRED,
+            "cancelled by the operator", g_get_real_time(), NULL);
+
+    if (!clawt_grok_store_remove(self->store, ask->job))
+        asked_refuse(asked, CLAWT_ERROR_FAILED,
+                     "the job could not be removed");
+}
+
+/* Store worker only. */
+static void
+grok_ask_worker(GTask        *task,
+                gpointer      source_object,
+                gpointer      task_data,
+                GCancellable *cancellable)
+{
+    GrokAsk *ask = task_data;
+    Grok *self = ask->grok;
+    GrokAsked *asked = g_new0(GrokAsked, 1);
+
+    (void)source_object;
+    (void)cancellable;
+
+    /* The key is a file of its own: minting needs no store. */
+    if (g_strcmp0(ask->kind, "grok.mcp_key") == 0) {
+        if (grok_has_stopped(self))
+            asked_refuse(asked, CLAWT_ERROR_NOT_SUPPORTED,
+                         "Grok jobs are not available");
+        else
+            ask_mint(self, ask, asked);
+    } else if (!store_usable(self)) {
+        asked_refuse(asked, CLAWT_ERROR_NOT_SUPPORTED,
+                     "Grok jobs are not available");
+    } else if (g_strcmp0(ask->kind, "grok.jobs") == 0) {
+        asked->jobs = clawt_grok_store_list(self->store, ask->bot, ask->agent,
+                                            ask->open_only, ask->limit);
+    } else if (g_strcmp0(ask->kind, "grok.remove") == 0) {
+        ask_remove(self, ask, asked);
+    }
+
+    g_task_return_pointer(task, asked, grok_asked_free);
+}
+
+/* grok.jobs' answer, with the badge counted over what it listed. */
+static JsonNode *
+answer_jobs(ClawtDaemon *self, JsonNode *request, GPtrArray *jobs)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    gint64 now = g_get_real_time();
+    gint64 days = clawt_daemon_grok_attention_days(self);
+    guint attention = 0;
+    guint i;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "jobs");
+    json_builder_begin_array(builder);
+
+    for (i = 0; jobs != NULL && i < jobs->len; i++) {
+        ClawtGrokJob *job = g_ptr_array_index(jobs, i);
+
+        clawt_grok_job_to_json(job, builder);
+
+        /*
+         * Recent ones only (grok.attention_days): a job settled days
+         * ago that nobody removed has been seen, or will not be, and
+         * a badge that cannot go down is one people learn to ignore.
+         * The same predicate clawt_daemon_grok_attention() counts
+         * with, over the jobs this listing returned.
+         */
+        if (job_asks(job, days, now))
+            attention++;
+    }
+
+    json_builder_end_array(builder);
+
+    /*
+     * The badge, counted by the daemon over the jobs it listed, so
+     * every client shows the same number rather than each keeping a
+     * tally of events it may have missed.
+     */
+    json_builder_set_member_name(builder, "attention");
+    json_builder_add_int_value(builder, attention);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/* grok.remove's answer: tell the agent, publish, answer. */
+static JsonNode *
+answer_remove(ClawtDaemon *self, JsonNode *request, GrokAsk *ask,
+              GrokAsked *asked)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    gboolean cancelled = FALSE;
+
+    if (asked->cancelled != NULL) {
+        g_autofree gchar *summary = asked_summary(asked->cancelled);
+        g_autofree gchar *body = g_strdup_printf(
+            "Your operator cancelled Grok job %s, sent to the bot "
+            "\"%s\", before it reported. Stop waiting for it: a "
+            "late report will be refused.\n\nYou asked: %s\n",
+            clawt_grok_job_get_id(asked->cancelled),
+            clawt_grok_job_get_bot(asked->cancelled), summary);
+
+        deliver_body(self, asked->cancelled, body);
+        cancelled = TRUE;
+    }
+
+    /*
+     * Gone from the store, so gone from the badge -- before the event,
+     * which is what makes a client ask again.  publish() would keep a
+     * row that needs attention; this one has been removed.
+     */
+    publish(self, asked->removed);
+    attention_forget(self->grok, ask->job);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "job");
+    json_builder_add_string_value(builder, ask->job);
+    json_builder_set_member_name(builder, "removed");
+    json_builder_add_boolean_value(builder, TRUE);
+    json_builder_set_member_name(builder, "cancelled");
+    json_builder_add_boolean_value(builder, cancelled);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/* grok.mcp_key's answer: the key, once. */
+static JsonNode *
+answer_mint(ClawtDaemon *self, JsonNode *request, GrokAsk *ask,
+            GrokAsked *asked)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autofree gchar *mcp_url = mcp_url_for(self);
+    JsonNode *reply;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "bot");
+    json_builder_add_string_value(builder, ask->bot);
+    json_builder_set_member_name(builder, "key");
+    json_builder_add_string_value(builder, asked->key);
+    json_builder_set_member_name(builder, "secret_shown_once");
+    json_builder_add_boolean_value(builder, TRUE);
+
+    if (mcp_url != NULL) {
+        json_builder_set_member_name(builder, "mcp_url");
+        json_builder_add_string_value(builder, mcp_url);
+    }
+
+    json_builder_end_object(builder);
+    reply = clawt_ipc_response_new(request, json_builder_get_root(builder));
+
+    clawt_event_bus_emit(self->bus, "grok.bots_changed", ask->bot);
+
+    return reply;
+}
+
+/*
+ * The worker's answer, applied and sent.  Daemon thread only.  Always
+ * answers -- stopped or not -- since a client, or an in-process caller,
+ * is waiting on it.
+ */
+static void
+on_grok_asked(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GTask *task = G_TASK(result);
+    GrokAsk *ask = g_task_get_task_data(task);
+    GrokIpc *ipc = ask->ipc;
+    g_autoptr(GError) error = NULL;
+    GrokAsked *asked;
+    ClawtDaemon *daemon;
+    JsonNode *reply;
+
+    (void)source;
+    (void)user_data;
+
+    asked = g_task_propagate_pointer(task, &error);
+    daemon = grok_has_stopped(ask->grok) ? NULL : ask->grok->daemon;
+
+    if (asked == NULL || daemon == NULL)
+        reply = clawt_ipc_error_new(ipc->request, CLAWT_ERROR_NOT_SUPPORTED,
+                                    error != NULL
+                                        ? error->message
+                                        : "Grok jobs are not available");
+    else if (asked->error != NULL)
+        reply = clawt_ipc_error_new(ipc->request, asked->code, asked->error);
+    else if (g_strcmp0(ask->kind, "grok.jobs") == 0)
+        reply = answer_jobs(daemon, ipc->request, asked->jobs);
+    else if (g_strcmp0(ask->kind, "grok.remove") == 0)
+        reply = answer_remove(daemon, ipc->request, ask, asked);
+    else
+        reply = answer_mint(daemon, ipc->request, ask, asked);
+
+    grok_asked_free(asked);
+    grok_ipc_answer(ipc, reply);
+}
+
+/* Queues @ask and answers through the IPC: deferred, or waited for. */
+static JsonNode *
+grok_ask(ClawtDaemon *self, JsonNode *request, GrokAsk *ask)
+{
+    g_autoptr(GTask) task = NULL;
+
+    ask->grok = grok_ref(self->grok);
+    ask->ipc = grok_ipc_new(self, request);
+    task = grok_task_new(self->grok, on_grok_asked, NULL, ask, grok_ask_free);
+    store_queue(self->grok, task, grok_ask_worker);
+
+    return grok_ipc_finish(self, ask->ipc);
+}
+
 JsonNode *
 clawt_daemon_handle_grok(ClawtDaemon *self,
                          const gchar *kind,
@@ -4058,58 +5912,22 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
     }
 
     if (g_strcmp0(kind, "grok.jobs") == 0) {
-        g_autoptr(GPtrArray) jobs = NULL;
-        g_autoptr(GPtrArray) open = NULL;
-        guint attention = 0;
-        guint i;
+        GrokAsk *ask;
 
-        if (self->grok == NULL || self->grok->store == NULL)
+        if (self->grok == NULL || grok_store_failed(self->grok))
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
                                        "Grok jobs are not available");
 
-        gint64 now = g_get_real_time();
-        gint64 days = clawt_daemon_grok_attention_days(self);
+        /* Read by the store worker; answered from its completion. */
+        ask = g_new0(GrokAsk, 1);
+        ask->kind = g_strdup(kind);
+        ask->bot = g_strdup(clawt_ipc_payload_string(payload, "bot"));
+        ask->agent = g_strdup(clawt_ipc_payload_string(payload, "agent"));
+        ask->open_only = clawt_ipc_payload_boolean(payload, "open", FALSE);
+        ask->limit = (guint)CLAMP(clawt_ipc_payload_int(payload, "limit", 50),
+                                  1, 500);
 
-        jobs = clawt_grok_store_list(
-            self->grok->store, clawt_ipc_payload_string(payload, "bot"),
-            clawt_ipc_payload_string(payload, "agent"),
-            clawt_ipc_payload_boolean(payload, "open", FALSE),
-            (guint)CLAMP(clawt_ipc_payload_int(payload, "limit", 50), 1,
-                         500));
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "jobs");
-        json_builder_begin_array(builder);
-
-        for (i = 0; i < jobs->len; i++) {
-            ClawtGrokJob *job = g_ptr_array_index(jobs, i);
-
-            clawt_grok_job_to_json(job, builder);
-
-            /*
-             * Recent ones only (grok.attention_days): a job settled days
-             * ago that nobody removed has been seen, or will not be, and
-             * a badge that cannot go down is one people learn to ignore.
-             * The same predicate clawt_daemon_grok_attention() counts
-             * with, over the jobs this listing returned.
-             */
-            if (job_asks(job, days, now))
-                attention++;
-        }
-
-        json_builder_end_array(builder);
-
-        /*
-         * The badge, counted by the daemon over the jobs it listed, so
-         * every client shows the same number rather than each keeping a
-         * tally of events it may have missed.
-         */
-        json_builder_set_member_name(builder, "attention");
-        json_builder_add_int_value(builder, attention);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request,
-                                      json_builder_get_root(builder));
+        return grok_ask(self, request, ask);
     }
 
     if (g_strcmp0(kind, "grok.send") == 0) {
@@ -4149,10 +5967,9 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
 
     if (g_strcmp0(kind, "grok.remove") == 0) {
         const gchar *id = clawt_ipc_payload_string(payload, "job");
-        g_autoptr(ClawtGrokJob) job = NULL;
-        gboolean cancelled = FALSE;
+        GrokAsk *ask;
 
-        if (self->grok == NULL || self->grok->store == NULL)
+        if (self->grok == NULL || grok_store_failed(self->grok))
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
                                        "Grok jobs are not available");
 
@@ -4160,55 +5977,15 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "say which job: \"job\" is its id");
 
-        job = clawt_grok_store_get(self->grok->store, id);
-
-        if (job == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                       "there is no Grok job by that id");
-
         /*
-         * An open job is cancelled first: settled as unanswered, so the
-         * one statement that settles refuses the bot's late report, and
-         * the agent told -- in words that say a person gave it up, not
-         * the deadline -- rather than left waiting for an answer that
-         * now has nowhere to land.
+         * The read, the cancel and the delete are the store worker's;
+         * the completion tells the agent and answers.
          */
-        if (!clawt_grok_job_state_is_settled(clawt_grok_job_get_state(job))) {
-            g_autoptr(ClawtGrokJob) settled = clawt_grok_store_settle(
-                self->grok->store, id, CLAWT_GROK_JOB_EXPIRED,
-                "cancelled by the operator", g_get_real_time(), NULL);
+        ask = g_new0(GrokAsk, 1);
+        ask->kind = g_strdup(kind);
+        ask->job = g_strdup(id);
 
-            if (settled != NULL) {
-                g_autofree gchar *asked = asked_summary(settled);
-                g_autofree gchar *body = g_strdup_printf(
-                    "Your operator cancelled Grok job %s, sent to the bot "
-                    "\"%s\", before it reported. Stop waiting for it: a "
-                    "late report will be refused.\n\nYou asked: %s\n",
-                    clawt_grok_job_get_id(settled),
-                    clawt_grok_job_get_bot(settled), asked);
-
-                deliver_body(self, settled, body);
-                cancelled = TRUE;
-            }
-        }
-
-        if (!clawt_grok_store_remove(self->grok->store, id))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                       "the job could not be removed");
-
-        publish(self, job);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "job");
-        json_builder_add_string_value(builder, id);
-        json_builder_set_member_name(builder, "removed");
-        json_builder_add_boolean_value(builder, TRUE);
-        json_builder_set_member_name(builder, "cancelled");
-        json_builder_add_boolean_value(builder, cancelled);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request,
-                                      json_builder_get_root(builder));
+        return grok_ask(self, request, ask);
     }
 
     if (g_strcmp0(kind, "grok.routine_prompt") == 0) {
@@ -4245,61 +6022,28 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
         const gchar *bot = clawt_ipc_payload_string(payload, "bot");
         g_autoptr(ClawtIntegrationBinding) binding =
             any_binding_named(self, bot);
-        g_autoptr(GError) error = NULL;
-        g_autofree gchar *key = NULL;
-        g_autofree gchar *digest = NULL;
-        g_autofree gchar *path = NULL;
-        g_autofree gchar *dir = NULL;
-        g_autofree gchar *mcp_url = NULL;
+        GrokAsk *ask;
 
         if (binding == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no agent can reach a Grok bot by "
                                        "that name");
 
-        key = clawt_generate_token(&error);
-
-        if (key == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                       error->message);
+        if (self->grok == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                       "Grok jobs are not available");
 
         /*
-         * Only the digest is written.  The key itself crosses IPC once,
-         * to the person who asked, to be pasted into Grok -- the same
-         * rule as a trigger's secret.  Minting again replaces it.
+         * Minted, written and cached on the store worker, which is also
+         * where the MCP route checks keys -- so a request queued after
+         * this answer can only see the new key.
          */
-        digest = clawt_grok_token_digest(key);
-        path = mcp_key_path(self, bot);
-        dir = g_path_get_dirname(path);
+        ask = g_new0(GrokAsk, 1);
+        ask->kind = g_strdup(kind);
+        ask->bot = g_strdup(bot);
+        ask->key_path = mcp_key_path_in(self->state_dir, bot);
 
-        if (!clawt_ensure_dir(dir, 0700, &error) ||
-            !clawt_write_file_atomic(path, digest, -1, 0600, FALSE, &error))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                       error->message);
-
-        mcp_url = mcp_url_for(self);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "bot");
-        json_builder_add_string_value(builder, bot);
-        json_builder_set_member_name(builder, "key");
-        json_builder_add_string_value(builder, key);
-        json_builder_set_member_name(builder, "secret_shown_once");
-        json_builder_add_boolean_value(builder, TRUE);
-
-        if (mcp_url != NULL) {
-            json_builder_set_member_name(builder, "mcp_url");
-            json_builder_add_string_value(builder, mcp_url);
-        }
-
-        json_builder_end_object(builder);
-
-        memset((void *volatile)key, 0, strlen(key));
-
-        clawt_event_bus_emit(self->bus, "grok.bots_changed", bot);
-
-        return clawt_ipc_response_new(request,
-                                      json_builder_get_root(builder));
+        return grok_ask(self, request, ask);
     }
 
     *handled = FALSE;

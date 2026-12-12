@@ -1889,6 +1889,11 @@ void clawt_daemon_grok_send(ClawtDaemon          *self,
  * -- at most once an hour of @now -- prunes settled jobs older than
  * grok.retention_days.  The timer calls it every thirty seconds; a test
  * calls it with a clock of its own.
+ *
+ * Asynchronous since VENTURE #374: the reads and writes are the Grok
+ * store worker's, and the agents are told from its completion on the
+ * daemon's context.  A sweep still queued answers for this one too.  A
+ * test follows it with clawt_daemon_grok_test_drain().
  */
 void clawt_daemon_grok_sweep(ClawtDaemon *self, gint64 now);
 
@@ -1903,6 +1908,11 @@ void clawt_daemon_grok_sweep(ClawtDaemon *self, gint64 now);
  * 0.  Over the whole store, for a badge or a notification count; the
  * `grok.jobs` reply counts its own listing with the same rule.  @now is
  * a parameter so a test can move the clock.
+ *
+ * Read from an in-memory copy the daemon keeps of the jobs whose state
+ * needs attention (VENTURE #374), never from the store: it is asked on
+ * the daemon's thread.  A test that writes the store directly calls
+ * clawt_daemon_grok_test_drain() first, which reads that copy again.
  *
  * Returns: the count, 0 without a store
  */
@@ -1930,6 +1940,11 @@ gint64 clawt_daemon_grok_retention_days(ClawtDaemon *self);
 /*
  * clawt_daemon_grok_get_store:
  *
+ * Test only.  The store is opened by its worker (VENTURE #374), so this
+ * first waits, on the daemon's context, for every store job queued so
+ * far -- the open included.  The worker is idle when it returns, and
+ * the test may use the store from its own thread until it queues more.
+ *
  * Returns: (transfer none) (nullable): the job store, for a test
  */
 ClawtGrokStore *clawt_daemon_grok_get_store(ClawtDaemon *self);
@@ -1940,6 +1955,8 @@ ClawtGrokStore *clawt_daemon_grok_get_store(ClawtDaemon *self);
  * An agent's message in a room: kept for, and pushed to, the bot whose
  * conversation it is -- or ignored when the room is not one.  The event
  * bus calls it for every `message`; public to the daemon so a test can.
+ * The store write is queued, in order, for the store worker; this
+ * returns at once (VENTURE #374).
  */
 void clawt_daemon_grok_take_agent_reply(ClawtDaemon *self,
                                         const gchar *room_id,
@@ -1950,9 +1967,11 @@ void clawt_daemon_grok_take_agent_reply(ClawtDaemon *self,
  * clawt_daemon_grok_handle:
  *
  * The listener's Grok routes -- a report on /grok/<job>, or one MCP
- * message on /mcp/grok -- answered from the store without waiting on
- * anything.  Public to the daemon so a test can drive it without a
- * socket.
+ * message on /mcp/grok -- run as the listener runs them: one job on the
+ * store worker, applied on the daemon's context.  In-process only: it
+ * waits for that job by iterating the daemon's context, which the
+ * listener never does.  Public to the daemon so a test can drive it
+ * without a socket.
  *
  * Returns: (transfer full) (nullable): the response body
  */
@@ -1986,6 +2005,63 @@ void clawt_daemon_grok_test_hold_report_worker(gboolean hold);
  * Returns: whether a report worker is waiting in the hold
  */
 gboolean clawt_daemon_grok_test_report_worker_waiting(void);
+
+/*
+ * clawt_daemon_grok_test_hold_store_worker: (skip)
+ * @hold: %TRUE to park the store worker before its next job
+ *
+ * Test only.  When @hold is %TRUE the Grok store worker waits before it
+ * starts its next job -- the close stop queues included -- so a test can
+ * stop the daemon with jobs still queued.  %FALSE releases it.
+ */
+void clawt_daemon_grok_test_hold_store_worker(gboolean hold);
+
+/*
+ * clawt_daemon_grok_test_store_worker_waiting: (skip)
+ *
+ * Test only.  %TRUE while the store worker is parked by the hold above.
+ *
+ * Returns: whether the store worker is waiting in the hold
+ */
+gboolean clawt_daemon_grok_test_store_worker_waiting(void);
+
+/*
+ * clawt_daemon_grok_test_store_closes: (skip)
+ *
+ * Test only.  How many Grok stores the worker has closed, process-wide:
+ * the close is the last job stop queues, so a test waits for this to
+ * move to know every job queued before stop has run.
+ *
+ * Returns: the count
+ */
+guint clawt_daemon_grok_test_store_closes(void);
+
+/* How long clawt_daemon_run() waits for the Grok store worker to finish. */
+#define CLAWT_GROK_CLOSE_WAIT_SECONDS (10)
+
+/*
+ * clawt_daemon_grok_wait_closed: (skip)
+ * @timeout_usec: the longest to wait
+ *
+ * Blocks until every Grok store close that stop has queued has run --
+ * and with it every store job queued before that stop.  For
+ * clawt_daemon_run(), after its loop has quit and before the process
+ * exits; never call it while a loop that the worker's completions need
+ * is meant to be running.
+ *
+ * Returns: %TRUE if the worker finished in time
+ */
+gboolean clawt_daemon_grok_wait_closed(gint64 timeout_usec);
+
+/*
+ * clawt_daemon_grok_test_drain: (skip)
+ * @self: the daemon
+ *
+ * Test only.  Reads the attention copy from the store again, in the
+ * queue's turn, then waits on the daemon's context until every Grok
+ * store job queued so far has run and been applied.
+ */
+void clawt_daemon_grok_test_drain(ClawtDaemon *self);
 
 JsonNode *clawt_daemon_provider_usage_snapshot(ClawtDaemon *self,
                                                gboolean     refresh);
