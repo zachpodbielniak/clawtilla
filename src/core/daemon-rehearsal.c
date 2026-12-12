@@ -44,6 +44,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 #define REHEARSAL_DIR       "rehearsals"
 #define REHEARSAL_SENDER    "rehearsal"
@@ -1225,7 +1226,6 @@ copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy)
 	g_autofree gchar *agents_root = g_build_filename(self->state_dir, "agents",
 	                                                 NULL);
 	g_autofree gchar *state = g_build_filename(agents_root, copy->copy, NULL);
-	g_autoptr(GError) error = NULL;
 
 	if (self->agents != NULL &&
 	    clawt_agent_manager_get(self->agents, copy->copy) != NULL)
@@ -1237,14 +1237,17 @@ copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy)
 		clawt_egress_gate_close(self->egress_gate, copy->copy);
 	}
 
-	if (!clawt_remove_tree(copy->workspace, r->dir, &error)) {
-		g_message("rehearsal %s: %s's workspace was not removed: %s",
-		          r->id, copy->copy, error->message);
-		g_clear_error(&error);
+	/* on the store writer, not this loop (VENTURE #416) */
+	{
+		g_autofree gchar *what_workspace = g_strdup_printf(
+			"rehearsal %s: %s's workspace", r->id, copy->copy);
+		g_autofree gchar *what_state = g_strdup_printf(
+			"rehearsal %s: %s's state", r->id, copy->copy);
+
+		clawt_store_writer_remove_tree(copy->workspace, r->dir,
+		                               what_workspace);
+		clawt_store_writer_remove_tree(state, agents_root, what_state);
 	}
-	if (!clawt_remove_tree(state, agents_root, &error))
-		g_message("rehearsal %s: %s's state was not removed: %s", r->id,
-		          copy->copy, error->message);
 
 	if (self->config != NULL &&
 	    clawt_config_remove_scratch_agent(self->config, copy->copy)) {

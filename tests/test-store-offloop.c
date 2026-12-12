@@ -635,6 +635,46 @@ test_launch_credentials_off_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Removing a scratch tree ─────────────────────────────────────── */
+
+/*
+ * VENTURE #416: a skill test's scratch agent and a rehearsal's copy had
+ * their workspace and state removed with clawt_remove_tree() on the
+ * daemon's context.  clawt_store_writer_remove_tree() queues it: with the
+ * writer slowed the call returns at once and the tree is still there;
+ * after a flush it is gone, and a path outside its root is still refused.
+ */
+static void
+test_tree_removal_off_the_loop(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-offloop-tree-XXXXXX", NULL);
+	g_autofree gchar *tree = g_build_filename(root, "scratch-1", "deep", NULL);
+	g_autofree gchar *top = g_build_filename(root, "scratch-1", NULL);
+	g_autofree gchar *file = g_build_filename(tree, "f.txt", NULL);
+	g_autofree gchar *outside = g_dir_make_tmp("clawt-offloop-out-XXXXXX",
+	                                           NULL);
+	gint64 start;
+
+	g_assert_cmpint(g_mkdir_with_parents(tree, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(file, "x", -1, NULL));
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	start = g_get_monotonic_time();
+	clawt_store_writer_remove_tree(top, root, "scratch-1");
+	clawt_store_writer_remove_tree(outside, root, "outside");
+	g_assert_cmpint(g_get_monotonic_time() - start, <, STORE_DELAY_MS * 1000);
+	g_assert_true(g_file_test(file, G_FILE_TEST_EXISTS));
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_false(g_file_test(top, G_FILE_TEST_EXISTS));
+	/* not inside the root: refused there, as clawt_remove_tree() does */
+	g_assert_true(g_file_test(outside, G_FILE_TEST_IS_DIR));
+
+	clawt_test_remove_tree(outside);
+	clawt_test_remove_tree(root);
+}
+
 /* ── (b) A lease and its acknowledgement ─────────────────────────── */
 
 typedef struct {
@@ -1018,6 +1058,8 @@ main(int argc, char *argv[])
 	                test_skill_links_off_the_loop);
 	g_test_add_func("/store-offloop/agent/launch-credentials-off-the-loop",
 	                test_launch_credentials_off_the_loop);
+	g_test_add_func("/store-offloop/scratch/tree-removal-off-the-loop",
+	                test_tree_removal_off_the_loop);
 	g_test_add_func("/store-offloop/mailbox/lease-ack-keeps-the-loop-running",
 	                test_lease_ack_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",
