@@ -141,6 +141,137 @@ on_mint_clicked(LrgButton *button, gpointer user_data)
                       g_free);
 }
 
+/* ── Setting a bot up in one step (VENTURE #349) ────────────────── */
+
+/*
+ * The Set up dialog: the routine's address and key in, one block out.
+ * Its two entries are kept here for the response; the request goes
+ * through clawt_lrg_request(), which never waits in a frame, and the
+ * dialog stays up (weakly held) until the answer says it worked.
+ */
+typedef struct {
+    LrgWidget *url;
+    LrgWidget *key;
+    gchar     *bot;
+} SetupForm;
+
+static void
+setup_form_free(gpointer data)
+{
+    SetupForm *form = data;
+
+    g_object_unref(form->url);
+    g_object_unref(form->key);
+    g_free(form->bot);
+    g_free(form);
+}
+
+static void
+setup_weak_free(gpointer data)
+{
+    LrgDialog **dialog = data;
+
+    g_clear_weak_pointer(dialog);
+    g_free(dialog);
+}
+
+static void
+on_setup_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+              gpointer user_data)
+{
+    LrgDialog **dialog = user_data;
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    g_autofree gchar *lead = NULL;
+
+    /* A refusal is the request's toast; the dialog stays to be fixed. */
+    if (root == NULL || error != NULL)
+        return;
+
+    if (*dialog != NULL)
+        lrg_dialog_close(*dialog);
+
+    /* Said as shown-once, and as replaced, because the daemon said so. */
+    lead = g_strdup_printf(
+        "Paste all of this into Grok, once: the routine's instructions and "
+        "the MCP connection.%s%s%s",
+        clawt_ipc_payload_boolean(root, "secret_shown_once", FALSE)
+            ? " This is the only time the MCP key is shown." : "",
+        clawt_ipc_payload_boolean(root, "rotated", FALSE) ? " " : "",
+        clawt_ipc_payload_boolean(root, "rotated", FALSE) &&
+                clawt_ipc_payload_string(root, "notice") != NULL
+            ? clawt_ipc_payload_string(root, "notice") : "");
+
+    clawt_lrg_show_text(app, "Paste this into Grok", lead,
+                        clawt_ipc_payload_string(root, "text"));
+    request_grok(app);
+}
+
+static gboolean
+on_setup_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
+                  gpointer user_data)
+{
+    SetupForm *form = user_data;
+    g_autofree gchar *url = g_strdup(clawt_lrg_entry_text(form->url));
+    g_autofree gchar *key = g_strdup(clawt_lrg_entry_text(form->key));
+    LrgDialog **weak;
+
+    (void)response;
+
+    if (url == NULL || *g_strstrip(url) == '\0' || key == NULL ||
+        *key == '\0') {
+        clawt_lrg_toast(app, "Give the routine's address and its key");
+        return FALSE;
+    }
+
+    /*
+     * Cleared whether or not it is accepted: a refused key is still a
+     * live one, and a widget keeps whatever it last drew.
+     */
+    lrg_text_input_set_text(LRG_TEXT_INPUT(form->key), "");
+
+    weak = g_new0(LrgDialog *, 1);
+    g_set_weak_pointer(weak, dialog);
+    clawt_lrg_request(app, "grok.setup",
+                      clawt_ipc_payload_new("bot", form->bot,
+                                            "routine_url", url,
+                                            "routine_key", key, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_setup_done, weak,
+                      setup_weak_free);
+    memset(key, 0, strlen(key));
+
+    return FALSE;
+}
+
+static void
+on_setup_clicked(LrgButton *button, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+    const gchar *bot = g_object_get_data(G_OBJECT(button), "bot");
+    g_autofree gchar *title = g_strdup_printf("Set up %s", bot);
+    SetupForm *form = g_new0(SetupForm, 1);
+    LrgWidget *content = clawt_lrg_form_new();
+
+    form->bot = g_strdup(bot);
+    /* One reference for the form (clawt_lrg_form_add() takes it), one
+     * kept here for the response; setup_form_free() drops ours. */
+    form->url = g_object_ref(clawt_lrg_entry(NULL, "https://..."));
+    form->key = g_object_ref(clawt_lrg_entry(NULL, "crsr_..."));
+    lrg_text_input_set_password_mode(LRG_TEXT_INPUT(form->key), TRUE);
+
+    clawt_lrg_form_add(content, "Routine address", form->url,
+                       "The routine's Webhook trigger, \"POST to\"");
+    clawt_lrg_form_add(content, "Routine key", form->key,
+                       "The key beside it; kept 0600, never shown again");
+
+    g_object_unref(clawt_lrg_dialog(
+        app, title,
+        "Stores the routine's address and key in the bot's integration and "
+        "mints a new MCP key: any key the bot already has stops working at "
+        "once.",
+        content, "Set up", FALSE, on_setup_response, form, setup_form_free));
+    g_object_unref(content);
+}
+
 static void
 on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         gpointer user_data)
@@ -233,6 +364,7 @@ bot_row(ClawtLrgApp *app, JsonObject *bot)
     LrgWidget *row;
     LrgWidget *prompt;
     LrgWidget *mint;
+    LrgWidget *setup;
     guint a;
 
     if (subtitle->len > 0)
@@ -261,6 +393,11 @@ bot_row(ClawtLrgApp *app, JsonObject *bot)
                               G_CALLBACK(on_prompt_clicked), app);
     g_object_set_data_full(G_OBJECT(prompt), "bot", g_strdup(name), g_free);
     clawt_lrg_row_add_suffix(row, prompt);
+
+    setup = clawt_lrg_button("Set up", "flat",
+                             G_CALLBACK(on_setup_clicked), app);
+    g_object_set_data_full(G_OBJECT(setup), "bot", g_strdup(name), g_free);
+    clawt_lrg_row_add_suffix(row, setup);
 
     mint = clawt_lrg_button("Mint MCP key", "flat",
                             G_CALLBACK(on_mint_clicked), app);

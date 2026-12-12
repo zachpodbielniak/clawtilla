@@ -175,6 +175,8 @@ bot_element(JsonObject *bot, const gchar *here)
         here != NULL ? here : "", NULL, FALSE);
     g_autofree gchar *mint_url = g_strdup_printf("/grok/%s/mcp-key?here=%s",
                                                  escaped, escaped_here);
+    g_autofree gchar *setup_url = g_strdup_printf("/f/grok/%s/setup",
+                                                  escaped);
     g_autofree gchar *confirm = g_strdup_printf(
         "Mint an MCP key for %s? It is shown once; if the bot already has "
         "one, that one stops working at once.", name);
@@ -224,6 +226,18 @@ bot_element(JsonObject *bot, const gchar *here)
         htmx_element_set_attribute(HTMX_ELEMENT(prompt), "hx-swap",
                                    "innerHTML");
         htmx_node_add_child(HTMX_NODE(actions), HTMX_NODE(prompt));
+    }
+
+    {
+        g_autoptr(HtmxButton) setup = clawt_web_button("Set up", "default");
+
+        htmx_element_set_attribute(HTMX_ELEMENT(setup), "type", "button");
+        htmx_element_set_attribute(HTMX_ELEMENT(setup), "hx-get", setup_url);
+        htmx_element_set_attribute(HTMX_ELEMENT(setup), "hx-target",
+                                   "#grok-prompt");
+        htmx_element_set_attribute(HTMX_ELEMENT(setup), "hx-swap",
+                                   "innerHTML");
+        htmx_node_add_child(HTMX_NODE(actions), HTMX_NODE(setup));
     }
 
     clawt_web_add(actions, clawt_web_post_button("Mint MCP key", mint_url,
@@ -418,6 +432,130 @@ on_prompt_fragment(HtmxRequest *request, GHashTable *params,
     return clawt_web_fragment_response(HTMX_ELEMENT(box));
 }
 
+/* ── Setting a bot up in one step (VENTURE #349) ────────────────── */
+
+/*
+ * The Set up form, drawn into the page's prompt area: the routine's
+ * address and key in.  It posts back to the same fragment route, which
+ * answers with the one block to paste, or with the refusal above the
+ * form again.  The key field is a password input and is never filled
+ * back in.
+ */
+static HtmxElement *
+setup_form(const gchar *bot, const gchar *refusal)
+{
+    g_autoptr(HtmxDiv) box = htmx_div_new();
+    g_autofree gchar *escaped = g_uri_escape_string(bot, NULL, FALSE);
+    g_autofree gchar *action = g_strdup_printf("/f/grok/%s/setup", escaped);
+    g_autofree gchar *lead = g_strdup_printf(
+        "Set up %s: the routine's Webhook trigger address (\"POST to\") and "
+        "the key beside it. The key is kept 0600 and never shown again. "
+        "Setting up mints a new MCP key; any key the bot already has stops "
+        "working at once.", bot);
+    g_autoptr(HtmxForm) form = clawt_web_form(action);
+    g_autoptr(HtmxInput) key = htmx_input_new(HTMX_INPUT_PASSWORD);
+    g_autoptr(HtmxDiv) field = htmx_div_new();
+    g_autoptr(HtmxLabel) label = htmx_label_new_with_text("Routine key");
+    g_autoptr(HtmxDiv) row = htmx_div_new();
+    g_autoptr(HtmxButton) go = clawt_web_button("Set up", "primary");
+
+    /* The answer replaces the form, not the page. */
+    htmx_element_set_hx_target(HTMX_ELEMENT(form), "#grok-prompt");
+    htmx_element_set_attribute(HTMX_ELEMENT(form), "hx-swap", "innerHTML");
+
+    if (refusal != NULL)
+        clawt_web_add(box, clawt_web_text(refusal, "notice notice-bad"));
+
+    clawt_web_add(box, clawt_web_text(lead, "lede"));
+    clawt_web_add(form, clawt_web_field(
+        "Routine address", "routine_url", NULL,
+        "https://api2.cursor.sh/automations/webhook/..."));
+
+    htmx_element_add_class(HTMX_ELEMENT(field), "field");
+    htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(label));
+    htmx_input_set_name(key, "routine_key");
+    htmx_input_set_placeholder(key, "crsr_... or file:/path");
+    htmx_element_set_attribute(HTMX_ELEMENT(key), "autocomplete", "off");
+    htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(key));
+    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(field));
+
+    htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+    htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
+    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
+    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+    htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(form));
+
+    return HTMX_ELEMENT(g_steal_pointer(&box));
+}
+
+static HtmxResponse *
+on_setup_form(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    g_autofree gchar *bot = clawt_web_param(params, "bot");
+    g_autoptr(HtmxElement) form = setup_form(bot, NULL);
+
+    (void)request;
+    (void)user_data;
+
+    return clawt_web_fragment_response(form);
+}
+
+/*
+ * The POST: grok.setup, through the daemon client as every other write
+ * on this page is.  The block is drawn as text in a <pre>, never markup.
+ */
+static HtmxResponse *
+on_setup(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *bot = clawt_web_param(params, "bot");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxDiv) box = htmx_div_new();
+    g_autoptr(HtmxElement) pre = NULL;
+    g_autofree gchar *lead = NULL;
+    JsonObject *root;
+
+    clawt_web_payload_set(payload, "bot", bot);
+    clawt_web_payload_set(payload, "routine_url",
+                          clawt_web_form_value(request, "routine_url"));
+    clawt_web_payload_set(payload, "routine_key",
+                          clawt_web_form_value(request, "routine_key"));
+    reply = clawt_web_app_call(app, "grok.setup",
+                               clawt_web_payload_take(
+                                   g_steal_pointer(&payload)));
+
+    if (reply == NULL) {
+        g_autofree gchar *why = g_strdup(clawt_web_app_last_error(app));
+        g_autoptr(HtmxElement) form = setup_form(bot, why);
+
+        return clawt_web_fragment_response(form);
+    }
+
+    root = clawt_web_root(reply);
+
+    /* Said as shown-once, and as replaced, because the daemon said so. */
+    lead = g_strdup_printf(
+        "Paste all of this into Grok, once: the routine's instructions and "
+        "the MCP connection.%s%s%s",
+        clawt_web_member_bool(root, "secret_shown_once", FALSE)
+            ? " This is the only time the MCP key is shown." : "",
+        clawt_web_member_bool(root, "rotated", FALSE) ? " " : "",
+        clawt_web_member_bool(root, "rotated", FALSE)
+            ? clawt_web_member(root, "notice",
+                               "This replaced the bot's MCP key.")
+            : "");
+
+    clawt_web_add(box, clawt_web_text(lead, "lede"));
+    pre = HTMX_ELEMENT(htmx_pre_new());
+    htmx_node_set_text_content(HTMX_NODE(pre),
+                               clawt_web_member(root, "text", ""));
+    htmx_element_add_class(pre, "grok-report");
+    htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(pre));
+
+    return clawt_web_fragment_response(HTMX_ELEMENT(box));
+}
+
 static HtmxResponse *
 on_send(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -542,6 +680,8 @@ clawt_web_register_grok(HtmxRouter *router, ClawtWebApp *app)
 {
     htmx_router_get(router, "/f/grok/jobs", on_jobs_fragment, app);
     htmx_router_get(router, "/f/grok/:bot/prompt", on_prompt_fragment, app);
+    htmx_router_get(router, "/f/grok/:bot/setup", on_setup_form, app);
+    htmx_router_post(router, "/f/grok/:bot/setup", on_setup, app);
     htmx_router_post(router, "/grok/send", on_send, app);
     htmx_router_post(router, "/grok/:bot/mcp-key", on_mint, app);
     htmx_router_post(router, "/grok/jobs/:job/remove", on_remove, app);

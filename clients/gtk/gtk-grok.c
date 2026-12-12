@@ -160,6 +160,196 @@ on_mint_key(GtkButton *button, gpointer user_data)
     adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
+/* ── Setting a bot up in one step (VENTURE #349) ────────────────── */
+
+/*
+ * The Set up dialog: the routine's address and key in, one block out.
+ * The request is asynchronous -- the reply is waited for by the client's
+ * reader, never by this callback -- and the dialog holds the window and
+ * itself until it comes back, so closing either meanwhile is safe.
+ */
+typedef struct {
+    ClawtWindow *window;     /* reffed */
+    AdwDialog   *dialog;     /* weak: closed by its owner, or by us */
+    GtkWidget   *url_row;    /* AdwEntryRow, owned by the dialog */
+    GtkWidget   *key_row;    /* AdwPasswordEntryRow, owned by the dialog */
+    GtkWidget   *button;
+    gchar       *bot;
+} SetupDialog;
+
+static void
+setup_dialog_free(SetupDialog *setup)
+{
+    g_clear_weak_pointer(&setup->dialog);
+    g_object_unref(setup->window);
+    g_free(setup->bot);
+    g_free(setup);
+}
+
+/* The daemon's answer, on the window's context. */
+static void
+on_setup_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SetupDialog *setup = user_data;
+    ClawtWindow *self = setup->window;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *toast = NULL;
+    g_autofree gchar *lead = NULL;
+    JsonObject *root;
+
+    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+    toast = clawt_ipc_reply_toast_text(error, reply);
+
+    if (toast != NULL)
+        clawt_window_toast(self, toast);
+
+    if (reply == NULL) {
+        /* Refused: the dialog stays, its fields intact, to be fixed. */
+        if (setup->dialog != NULL)
+            gtk_widget_set_sensitive(setup->button, TRUE);
+        setup_dialog_free(setup);
+        return;
+    }
+
+    root = clawt_payload_of(reply);
+
+    if (setup->dialog != NULL)
+        adw_dialog_close(setup->dialog);
+
+    /* Said as shown-once, and as replaced, because the daemon said so. */
+    lead = g_strdup_printf(
+        "Paste all of this into Grok, once: the routine's instructions and "
+        "the MCP connection.%s%s%s",
+        clawt_json_boolean(root, "secret_shown_once", FALSE)
+            ? " This is the only time the MCP key is shown." : "",
+        clawt_json_boolean(root, "rotated", FALSE) ? " " : "",
+        clawt_json_boolean(root, "rotated", FALSE)
+            ? clawt_json_string(root, "notice",
+                                "This replaced the bot's MCP key.")
+            : "");
+
+    adw_dialog_present(text_dialog("Paste this into Grok", lead,
+                                   clawt_json_string(root, "text", "")),
+                       GTK_WIDGET(self));
+    clawt_gtk_refresh_grok(self);
+    setup_dialog_free(setup);
+}
+
+static void
+on_setup_submit(GtkButton *button, gpointer user_data)
+{
+    SetupDialog *setup = user_data;
+    ClawtWindow *self = setup->window;
+    const gchar *url = gtk_editable_get_text(GTK_EDITABLE(setup->url_row));
+    g_autofree gchar *key = g_strdup(
+        gtk_editable_get_text(GTK_EDITABLE(setup->key_row)));
+    SetupDialog *pending;
+
+    (void)button;
+
+    if (self->client == NULL) {
+        clawt_window_toast(self, "Not connected to the daemon");
+        return;
+    }
+
+    if (url == NULL || *url == '\0' || key == NULL || *key == '\0') {
+        clawt_window_toast(self, "Give the routine's address and its key");
+        return;
+    }
+
+    /*
+     * One request in flight per dialog; its own copy of what it needs,
+     * since the dialog can be closed before the answer comes back.
+     */
+    gtk_widget_set_sensitive(setup->button, FALSE);
+    pending = g_new0(SetupDialog, 1);
+    pending->window = g_object_ref(self);
+    g_set_weak_pointer(&pending->dialog, setup->dialog);
+    pending->url_row = setup->url_row;
+    pending->key_row = setup->key_row;
+    pending->button = setup->button;
+    pending->bot = g_strdup(setup->bot);
+
+    clawt_client_request_async(self->client, "grok.setup",
+                               clawt_build_payload("bot", setup->bot,
+                                                   "routine_url", url,
+                                                   "routine_key", key, NULL),
+                               NULL, on_setup_done, pending);
+
+    /* The key stays in no buffer this client keeps. */
+    memset(key, 0, strlen(key));
+    gtk_editable_set_text(GTK_EDITABLE(setup->key_row), "");
+}
+
+static void
+on_setup_dialog_closed(AdwDialog *dialog, gpointer user_data)
+{
+    (void)dialog;
+    setup_dialog_free(user_data);
+}
+
+static void
+on_setup_bot(GtkButton *button, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    const gchar *bot = g_object_get_data(G_OBJECT(button), "bot");
+    SetupDialog *setup = g_new0(SetupDialog, 1);
+    AdwDialog *window = adw_dialog_new();
+    GtkWidget *toolbar = adw_toolbar_view_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    GtkWidget *group = adw_preferences_group_new();
+    g_autofree gchar *title = g_strdup_printf("Set up %s", bot);
+    GtkWidget *label = gtk_label_new(
+        "From the bot's routine in Grok: its Webhook trigger's \"POST to\" "
+        "address and the key beside it. The key is kept 0600 and never "
+        "shown again. Setting up mints a new MCP key: any key the bot "
+        "already has stops working at once.");
+
+    setup->window = g_object_ref(self);
+    setup->bot = g_strdup(bot);
+    g_set_weak_pointer(&setup->dialog, window);
+
+    adw_dialog_set_title(window, title);
+    adw_dialog_set_content_width(window, 560);
+
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_widget_add_css_class(label, "dim-label");
+
+    setup->url_row = adw_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(setup->url_row),
+                                  "Routine address (POST to)");
+    setup->key_row = adw_password_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(setup->key_row),
+                                  "Routine key");
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), setup->url_row);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), setup->key_row);
+
+    setup->button = gtk_button_new_with_label("Set up");
+    gtk_widget_add_css_class(setup->button, "suggested-action");
+    gtk_widget_set_halign(setup->button, GTK_ALIGN_END);
+    g_signal_connect(setup->button, "clicked", G_CALLBACK(on_setup_submit),
+                     setup);
+
+    gtk_widget_set_margin_top(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_box_append(GTK_BOX(box), label);
+    gtk_box_append(GTK_BOX(box), group);
+    gtk_box_append(GTK_BOX(box), setup->button);
+
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar),
+                                 adw_header_bar_new());
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), box);
+    adw_dialog_set_child(window, toolbar);
+
+    g_signal_connect(window, "closed", G_CALLBACK(on_setup_dialog_closed),
+                     setup);
+    adw_dialog_present(window, GTK_WIDGET(self));
+}
+
 /* ── Sending ─────────────────────────────────────────────────────── */
 
 static void
@@ -246,6 +436,7 @@ bot_row(ClawtWindow *self, JsonObject *bot)
     g_autoptr(GString) subtitle = g_string_new(description);
     GtkWidget *prompt = gtk_button_new_with_label("Routine prompt");
     GtkWidget *mint = gtk_button_new_with_label("Mint MCP key");
+    GtkWidget *setup = gtk_button_new_with_label("Set up");
     guint a;
 
     if (subtitle->len > 0)
@@ -273,6 +464,12 @@ bot_row(ClawtWindow *self, JsonObject *bot)
                             clawt_json_boolean(bot, "mcp_key", FALSE)
                                 ? "good" : "neutral"),
                         "How the bot can report back"));
+
+    gtk_widget_set_valign(setup, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(setup, "flat");
+    g_object_set_data_full(G_OBJECT(setup), "bot", g_strdup(name), g_free);
+    g_signal_connect(setup, "clicked", G_CALLBACK(on_setup_bot), self);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), setup);
 
     gtk_widget_set_valign(prompt, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(prompt, "flat");
