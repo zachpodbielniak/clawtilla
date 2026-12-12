@@ -455,7 +455,23 @@ closing its file) and tests, and refuses to run on the writer itself.
 ~clawt_store_writer_set_delay()~ is a test hook that makes every job
 sleep first: a slow disk, on the writer only, which
 ~tests/test-store-offloop.c~ uses to show a 50 ms timeout keeps firing
-while each of those paths waits on it.  The mailbox's own design (an
+while each of those paths waits on it.
+
+Since VENTURE #416 three more paths are store jobs.  The usage baseline
+an agent's link-up and start establish (~clawt_usage_prime_queued()~) is
+pushed ahead of the drains its replies queue, so the order of the one
+writer thread is what keeps a turn from before the link-up out of the
+first charge.  Every message the router records is indexed for search
+by ~clawt_transcript_index_add_queued()~, and the start-time seeding of
+an empty index counts on the writer and gathers the rooms back on the
+daemon's context only when it is empty
+(~clawt_transcript_index_seed_queued()~); a search that runs before the
+writer reaches a message does not find it yet.  A finished media job's
+provenance file, its spend line and the job list are written there
+too, and the daily caps are told to re-read the agent once the spend
+line is on disk.  The room's own JSONL transcript is still appended on
+the daemon's context, and so are the remaining items VENTURE #416
+lists.  The mailbox's own design (an
 in-memory copy whose writes are replayed on the file) is in
 [[file:mailboxes.org::#durability][mailboxes.org]].
 
