@@ -776,10 +776,25 @@ clawt_daemon_render_flush(ClawtDaemon *self)
     target = render->seq;
     g_mutex_unlock(&render->lock);
 
+    /*
+     * Pushed as well as iterated, as the context is when the daemon runs
+     * it.  Iterating does not push, so a callback dispatched here -- a
+     * render's own, a start chained on it, or any source of the loop --
+     * would otherwise see the caller's thread-default, and whatever it
+     * attaches to "the" context (libsoup attaches the sources of a
+     * request in flight from inside its own callbacks; g_task_new() takes
+     * the thread-default) goes to a loop nobody runs.  An in-process
+     * broker.serve lost its tailscaled answer exactly so in the config
+     * save wait (VENTURE #400); this wait had the same shape.
+     */
+    g_main_context_push_thread_default(render->context);
+
     deliver(render);
 
     while (!render_settled(render, target))
         g_main_context_iteration(render->context, TRUE);
+
+    g_main_context_pop_thread_default(render->context);
 }
 
 GPtrArray *
