@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "integration/clawt-grok-store.h"
+#include "integration/clawt-grok-store-private.h"
 
 #include <glib/gstdio.h>
 #include <sqlite3.h>
@@ -105,6 +106,49 @@ struct _ClawtGrokStore {
 };
 
 G_DEFINE_FINAL_TYPE(ClawtGrokStore, clawt_grok_store, G_TYPE_OBJECT)
+
+/*
+ * The test hook (clawt-grok-store-private.h).  Read under its own lock,
+ * so a test that sets it while a worker is between calls hands that
+ * worker either the old pair or the new one, never half of each.
+ */
+static GMutex                  test_hook_lock;
+static ClawtGrokStoreTestHook  test_hook;
+static gpointer                test_hook_data;
+
+void
+clawt_grok_store_set_test_hook(ClawtGrokStoreTestHook hook,
+                               gpointer               user_data)
+{
+    g_mutex_lock(&test_hook_lock);
+    test_hook = hook;
+    test_hook_data = user_data;
+    g_mutex_unlock(&test_hook_lock);
+}
+
+/* Runs the test hook, if any, for @call.  Never holds the store lock. */
+static void
+store_test_hook(const gchar *call)
+{
+    ClawtGrokStoreTestHook hook;
+    gpointer data;
+
+    g_mutex_lock(&test_hook_lock);
+    hook = test_hook;
+    data = test_hook_data;
+    g_mutex_unlock(&test_hook_lock);
+
+    if (hook != NULL)
+        hook(call, data);
+}
+
+/* Enters one public call: the test hook first, then the store lock. */
+static void
+store_enter(ClawtGrokStore *self, const gchar *call)
+{
+    store_test_hook(call);
+    g_mutex_lock(&self->lock);
+}
 
 static void
 set_sqlite_error(GError **error, sqlite3 *db, const gchar *what)
@@ -213,6 +257,7 @@ clawt_grok_store_new(const gchar *path, GError **error)
 
     g_return_val_if_fail(path != NULL, NULL);
 
+    store_test_hook(G_STRFUNC);
     dir = g_path_get_dirname(path);
 
     if (!clawt_ensure_dir(dir, 0700, error))
@@ -307,7 +352,7 @@ clawt_grok_store_add(ClawtGrokStore  *self,
     g_return_val_if_fail(job != NULL, FALSE);
     g_return_val_if_fail(token_digest != NULL, FALSE);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     if (self->db == NULL ||
         sqlite3_prepare_v2(self->db,
@@ -395,7 +440,7 @@ clawt_grok_store_get(ClawtGrokStore *self, const gchar *id)
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
     job = get_in(self, id);
     g_mutex_unlock(&self->lock);
 
@@ -415,7 +460,7 @@ clawt_grok_store_check_token(ClawtGrokStore *self,
     if (id == NULL || presented == NULL)
         return FALSE;
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     if (self->db != NULL &&
         sqlite3_prepare_v2(self->db,
@@ -447,7 +492,7 @@ clawt_grok_store_update(ClawtGrokStore  *self,
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), FALSE);
     g_return_val_if_fail(job != NULL, FALSE);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     /*
      * Settled rows are excluded in the statement, not by the caller
@@ -505,7 +550,7 @@ clawt_grok_store_settle(ClawtGrokStore     *self,
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
     g_return_val_if_fail(clawt_grok_job_state_is_settled(state), NULL);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     /*
      * The not-already-settled condition is in the UPDATE itself.  A read
@@ -563,7 +608,7 @@ clawt_grok_store_accept(ClawtGrokStore *self,
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
     g_return_val_if_fail(id != NULL, NULL);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     /*
      * Compare-and-set, not a lock the caller holds across get and
@@ -634,7 +679,7 @@ clawt_grok_store_list(ClawtGrokStore *self,
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     {
         g_autofree gchar *open_clause = open_only
@@ -674,7 +719,7 @@ clawt_grok_store_due(ClawtGrokStore *self, gint64 now)
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), NULL);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     sql = g_strdup_printf("SELECT " JOB_COLUMNS " FROM jobs"
                           " WHERE state NOT IN (%s) AND expires_at <= ?"
@@ -704,7 +749,7 @@ clawt_grok_store_prune(ClawtGrokStore *self, gint64 before)
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), 0);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     sql = g_strdup_printf("DELETE FROM jobs WHERE state IN (%s)"
                           " AND updated_at < ?", self->settled);
@@ -739,7 +784,7 @@ clawt_grok_store_remove(ClawtGrokStore *self, const gchar *id)
      * UPDATE: a job that is still owed an answer has an agent waiting on
      * it, and dropping its row would leave that agent waiting forever.
      */
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     sql = g_strdup_printf("DELETE FROM jobs WHERE id = ? AND state IN (%s)",
                           self->settled);
@@ -776,7 +821,7 @@ clawt_grok_store_add_reply(ClawtGrokStore  *self,
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), 0);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     if (self->db == NULL ||
         sqlite3_prepare_v2(self->db,
@@ -831,7 +876,7 @@ clawt_grok_store_mark_reply_read(ClawtGrokStore *self, gint64 id)
 {
     g_return_if_fail(CLAWT_IS_GROK_STORE(self));
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
     mark_reply_read_in(self, id);
     g_mutex_unlock(&self->lock);
 }
@@ -849,7 +894,7 @@ clawt_grok_store_take_replies(ClawtGrokStore *self,
 
     g_return_val_if_fail(CLAWT_IS_GROK_STORE(self), out);
 
-    g_mutex_lock(&self->lock);
+    store_enter(self, G_STRFUNC);
 
     if (self->db == NULL ||
         sqlite3_prepare_v2(self->db,
