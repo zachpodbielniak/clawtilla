@@ -174,6 +174,15 @@ fixture_setup_with(
 	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
 	g_assert_no_error(error);
 
+	/*
+	 * The agents' files -- send_tool() reads chief's link token -- are
+	 * written by the render worker after start returns (VENTURE #358).
+	 * An agent the daemon spawns waits for its render; this test reads
+	 * the token itself, so it waits for the same thing: every render
+	 * start queued, landed and delivered.
+	 */
+	clawt_daemon_render_flush(fixture->daemon);
+
 	/* the client shares the daemon's context; connecting pumps it */
 	socket_path = g_build_filename(fixture->dir, "daemon.sock", NULL);
 	fixture->client = clawt_client_new(socket_path);
