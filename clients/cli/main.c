@@ -10983,6 +10983,22 @@ cmd_model(int argc, char *argv[])
  * enough for somebody else on the machine to see it.  There is
  * deliberately no --password flag.
  */
+/* The terminal's settings while read_secret() has echo off. */
+static struct termios secret_saved_termios;
+
+/*
+ * A signal that ends the CLI while echo is off: echo back on, then the
+ * signal's default action, so the shell is not left typing blind.
+ * tcsetattr(), signal() and raise() are async-signal-safe.
+ */
+static void
+on_secret_signal(int signum)
+{
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &secret_saved_termios);
+    signal(signum, SIG_DFL);
+    raise(signum);
+}
+
 static gchar *
 read_secret(const gchar *prompt)
 {
@@ -10990,23 +11006,44 @@ read_secret(const gchar *prompt)
     gsize length = 0;
 
     if (isatty(STDIN_FILENO)) {
-        struct termios original;
+        static const int signals[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+        struct sigaction restore;
+        struct sigaction previous[G_N_ELEMENTS(signals)];
         struct termios quiet;
         gboolean hushed = FALSE;
+        guint i;
 
         g_printerr("%s", prompt);
 
-        if (tcgetattr(STDIN_FILENO, &original) == 0) {
-            quiet = original;
+        if (tcgetattr(STDIN_FILENO, &secret_saved_termios) == 0) {
+            quiet = secret_saved_termios;
             quiet.c_lflag &= ~(tcflag_t)ECHO;
+
+            /*
+             * Handlers first, then echo off: an interrupt at the prompt
+             * then always finds the settings to put back.
+             */
+            memset(&restore, 0, sizeof(restore));
+            restore.sa_handler = on_secret_signal;
+            sigemptyset(&restore.sa_mask);
+            for (i = 0; i < G_N_ELEMENTS(signals); i++)
+                sigaction(signals[i], &restore, &previous[i]);
+
             hushed = tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) == 0;
+
+            if (!hushed)
+                for (i = 0; i < G_N_ELEMENTS(signals); i++)
+                    sigaction(signals[i], &previous[i], NULL);
         }
 
         if (getline(&line, &length, stdin) < 0)
             g_clear_pointer(&line, free);
 
-        if (hushed)
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+        if (hushed) {
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &secret_saved_termios);
+            for (i = 0; i < G_N_ELEMENTS(signals); i++)
+                sigaction(signals[i], &previous[i], NULL);
+        }
 
         g_printerr("\n");
     } else {
@@ -15419,32 +15456,26 @@ cmd_grok(int argc, char *argv[])
         /*
          * "-": the key from stdin, so it is never in argv (and so never
          * in `ps` or the shell's history).  One line; the newline goes.
-         * From a terminal it is asked for with echo off, so it is not
-         * left on the screen or in the scrollback either.
+         * From a terminal it is asked for by read_secret(), with echo
+         * off -- so it is not left on the screen or in the scrollback --
+         * and back on even if the prompt is interrupted.
          */
-        if (g_strcmp0(key, "-") == 0) {
+        if (g_strcmp0(key, "-") == 0 && isatty(STDIN_FILENO)) {
+            read_key = read_secret("Routine key: ");
+
+            if (read_key == NULL || *read_key == '\0') {
+                g_printerr("clawtilla: no routine key on stdin\n");
+                return EXIT_FAILURE;
+            }
+
+            key = read_key;
+        } else if (g_strcmp0(key, "-") == 0) {
             g_autoptr(GIOChannel) in = g_io_channel_unix_new(STDIN_FILENO);
-            gboolean tty = isatty(STDIN_FILENO);
-            struct termios saved;
-            gboolean quiet = FALSE;
             gsize terminator = 0;
             GIOStatus status;
 
-            if (tty && tcgetattr(STDIN_FILENO, &saved) == 0) {
-                struct termios silent = saved;
-
-                silent.c_lflag &= ~(tcflag_t)ECHO;
-                quiet = tcsetattr(STDIN_FILENO, TCSAFLUSH, &silent) == 0;
-                g_printerr("Routine key: ");
-            }
-
             status = g_io_channel_read_line(in, &read_key, NULL, &terminator,
                                             NULL);
-
-            if (quiet) {
-                tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved);
-                g_printerr("\n");
-            }
 
             if (status != G_IO_STATUS_NORMAL || read_key == NULL) {
                 g_printerr("clawtilla: no routine key on stdin\n");
