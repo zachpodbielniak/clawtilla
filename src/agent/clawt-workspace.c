@@ -1355,7 +1355,7 @@ done:
 }
 
 static gchar *
-sibling_binary_path(const gchar *name)
+sibling_binary_path_uncached(const gchar *name)
 {
     g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
 
@@ -1378,6 +1378,45 @@ sibling_binary_path(const gchar *name)
 #endif
 
     return g_strdup(name);
+}
+
+/*
+ * Where a binary beside this one is, asked once per name per process
+ * (VENTURE #416).  Every render of every agent asked it -- a readlink of
+ * /proc/self/exe and a stat or two, on the daemon's context -- and the
+ * answer cannot change while the process runs: /proc/self/exe is the
+ * binary that was executed, and the installed fallback is a build-time
+ * path.  A binary installed later still needs a restart, as it always
+ * did, since the process that would run it is this one's sibling.
+ */
+static gchar *
+sibling_binary_path(const gchar *name)
+{
+    static GHashTable *known = NULL;
+    G_LOCK_DEFINE_STATIC(known);
+    const gchar *cached;
+    gchar *found;
+
+    G_LOCK(known);
+    if (known == NULL)
+        known = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                      g_free);
+    cached = g_hash_table_lookup(known, name);
+    if (cached != NULL) {
+        found = g_strdup(cached);
+        G_UNLOCK(known);
+        return found;
+    }
+    G_UNLOCK(known);
+
+    found = sibling_binary_path_uncached(name);
+
+    G_LOCK(known);
+    if (!g_hash_table_contains(known, name))
+        g_hash_table_insert(known, g_strdup(name), g_strdup(found));
+    G_UNLOCK(known);
+
+    return found;
 }
 
 /*

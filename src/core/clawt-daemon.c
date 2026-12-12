@@ -6484,7 +6484,18 @@ start_agent_prepare(ClawtDaemon    *self,
  * a refusal means" is how one of them ends up reporting a fleet-level
  * failure for a container whose image was not pulled.
  */
+/*
+ * Credentials resolved before the launch, off the daemon's context
+ * (VENTURE #416).  NULL from the synchronous start, which resolves them
+ * where it stands.
+ */
+typedef struct {
+    GHashTable *credentials;   /* resolved, or NULL with @error */
+    GError     *error;
+} LaunchSecrets;
+
 static gboolean start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
+                                   const LaunchSecrets *secrets,
                                    const gchar *config_path, GError **error);
 
 static gboolean
@@ -6530,11 +6541,12 @@ start_agent_computer_failed(ClawtDaemon *self, const gchar *agent_id,
  */
 static gboolean
 start_agent_launch_reporting(ClawtDaemon *self, const gchar *agent_id,
+                             const LaunchSecrets *secrets,
                              const gchar *config_path, GError **error)
 {
     g_autoptr(GError) local = NULL;
 
-    if (start_agent_launch(self, agent_id, config_path, &local))
+    if (start_agent_launch(self, agent_id, secrets, config_path, &local))
         return TRUE;
 
     if (self->incidents != NULL)
@@ -6548,7 +6560,8 @@ start_agent_launch_reporting(ClawtDaemon *self, const gchar *agent_id,
 
 static gboolean
 process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
-                          ClawtProcessRuntime *runtime, GError **error)
+                          ClawtProcessRuntime *runtime,
+                          const LaunchSecrets *secrets, GError **error)
 {
     ClawtAgentConfig *config = clawt_agent_get_config(agent);
     g_autofree gchar *configured = NULL;
@@ -6590,11 +6603,18 @@ process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
         gpointer key;
         gpointer value;
 
-        credentials = clawt_agent_config_resolve_credentials(
-            config, secrets_dir,
-            (guint)clawt_config_get_int(self->config,
-                                        "secrets.command_timeout_seconds"),
-            &secret_error);
+        if (secrets != NULL) {
+            credentials = secrets->credentials != NULL
+                ? g_hash_table_ref(secrets->credentials) : NULL;
+            if (secrets->error != NULL)
+                secret_error = g_error_copy(secrets->error);
+        } else {
+            credentials = clawt_agent_config_resolve_credentials(
+                config, secrets_dir,
+                (guint)clawt_config_get_int(self->config,
+                                            "secrets.command_timeout_seconds"),
+                &secret_error);
+        }
 
         if (credentials == NULL) {
             clawt_agent_mark_shadow(agent, secret_error->message);
@@ -6622,6 +6642,7 @@ process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
  */
 static gboolean
 start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
+                   const LaunchSecrets *secrets,
                    const gchar *config_path, GError **error)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
@@ -6661,7 +6682,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
         if (CLAWT_IS_PROCESS_RUNTIME(runtime) &&
             !process_runtime_configure(self, agent,
                                        CLAWT_PROCESS_RUNTIME(runtime),
-                                       error))
+                                       secrets, error))
             return FALSE;
 
         if (built != NULL)
@@ -6964,7 +6985,8 @@ clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
                                                error);
     }
 
-    return start_agent_launch_reporting(self, agent_id, config_path, error);
+    return start_agent_launch_reporting(self, agent_id, NULL, config_path,
+                                        error);
 }
 
 typedef struct {
@@ -6982,6 +7004,17 @@ typedef struct {
     gpointer                 then_data;
     GDestroyNotify           then_destroy;
     GError                  *error;
+
+    /*
+     * The agent's credentials: references taken on the main thread,
+     * resolved on the worker beside the computer's start (a `command`
+     * backend runs a program), used by the launch (VENTURE #416).
+     */
+    GHashTable              *credential_refs;
+    gchar                   *secrets_dir;
+    guint                    secret_timeout;
+    GHashTable              *credentials;
+    GError                  *credential_error;
 } StartAgentJob;
 
 static void
@@ -6995,6 +7028,10 @@ start_agent_job_free(gpointer data)
     g_free(job->agent_id);
     g_free(job->config_path);
     g_clear_object(&job->computer);
+    g_clear_pointer(&job->credential_refs, g_hash_table_unref);
+    g_free(job->secrets_dir);
+    g_clear_pointer(&job->credentials, g_hash_table_unref);
+    g_clear_error(&job->credential_error);
     g_free(job);
 }
 
@@ -7017,10 +7054,17 @@ start_agent_worker(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
 
-    if (clawt_computer_start(job->computer, &local))
-        g_task_return_boolean(task, TRUE);
-    else
+    if (job->computer != NULL && !clawt_computer_start(job->computer, &local)) {
         g_task_return_error(task, local);
+        return;
+    }
+
+    if (job->credential_refs != NULL)
+        job->credentials = clawt_secret_refs_resolve_credentials(
+            job->credential_refs, job->secrets_dir, job->secret_timeout,
+            &job->credential_error);
+
+    g_task_return_boolean(task, TRUE);
 }
 
 /*
@@ -7069,7 +7113,11 @@ on_agent_computer_started(GObject *source, GAsyncResult *result,
     } else if (job->prepared) {
         GError *launch_error = NULL;
 
+        LaunchSecrets secrets = { job->credentials, job->credential_error };
+
         if (!start_agent_launch_reporting(self, job->agent_id,
+                                          job->credential_refs != NULL
+                                              ? &secrets : NULL,
                                           job->config_path, &launch_error))
             start_agent_job_failed(job, launch_error);
     }
@@ -7130,13 +7178,38 @@ start_agent_on_rendered(ClawtDaemon                *self,
     job->prepared = TRUE;
 
     /*
+     * The credentials a process runtime is given, resolved on the worker
+     * with the computer's start rather than at the launch on this loop.
+     */
+    {
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+        ClawtAgentConfig *config = agent != NULL
+            ? clawt_agent_get_config(agent) : NULL;
+
+        if (config != NULL &&
+            (ClawtRuntimeType)clawt_agent_config_get_enum(
+                config, "runtime.type") != CLAWT_RUNTIME_EMBEDDED) {
+            g_autoptr(GHashTable) refs =
+                clawt_agent_config_get_credentials(config);
+
+            if (g_hash_table_size(refs) > 0) {
+                job->credential_refs = g_steal_pointer(&refs);
+                job->secrets_dir = clawt_config_get_path_value(
+                    self->config, "secrets.dir");
+                job->secret_timeout = (guint)clawt_config_get_int(
+                    self->config, "secrets.command_timeout_seconds");
+            }
+        }
+    }
+
+    /*
      * Nothing to wait on, so nothing to put on a thread.  The completion
      * is still deferred -- g_task_return_boolean() finishes in an idle --
      * because the caller drives one agent per turn and a synchronous
      * answer would run the whole fleet inside one callback, which is the
      * outage this exists to end.
      */
-    if (job->computer == NULL) {
+    if (job->computer == NULL && job->credential_refs == NULL) {
         g_task_return_boolean(task, TRUE);
         return;
     }

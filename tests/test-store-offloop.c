@@ -554,6 +554,87 @@ test_skill_links_off_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── An agent's credentials at launch ────────────────────────────── */
+
+typedef struct {
+	gboolean  done;
+	gchar    *error;
+} Started;
+
+static void
+on_agent_started(ClawtDaemon *self, const gchar *agent_id,
+                 const GError *error, gpointer data)
+{
+	Started *started = data;
+
+	(void)self;
+	(void)agent_id;
+	started->error = error != NULL ? g_strdup(error->message) : NULL;
+	started->done = TRUE;
+}
+
+/*
+ * VENTURE #416: a process runtime's credentials were resolved at launch,
+ * on the daemon's context -- and a `command` backend runs a program, for
+ * up to secrets.command_timeout_seconds.  They are resolved on the start's
+ * worker now, beside the computer.  A credential whose command takes
+ * 600 ms: a 50 ms tick keeps firing through the start.
+ */
+static void
+test_launch_credentials_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	Started started = { FALSE, NULL };
+	Ticker ticker;
+	GSource *tick;
+
+	fixture_setup(&fixture,
+		"  libreclaw_binary: /bin/true\n"
+		"agents:\n  - id: keyed\n"
+		"    runtime:\n      autostart: false\n"
+		"    computer:\n      type: none\n"
+		"    credentials:\n"
+		"      slow_key: {command: \"sh -c 'sleep 0.6; echo k'\"}\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	run_for(fixture.context, 200 * 1000, NULL);
+	{
+		g_autoptr(GHashTable) refs = clawt_agent_config_get_credentials(
+			clawt_config_get_agent(fixture.daemon->config, "keyed"));
+
+		/* the credential is really there, or the test proves nothing */
+		g_assert_cmpuint(g_hash_table_size(refs), ==, 1);
+	}
+
+	tick = ticker_attach(fixture.context, &ticker);
+	/* the start's task lands on the caller's context: make it the daemon's */
+	g_main_context_push_thread_default(fixture.context);
+	clawt_daemon_start_agent_then(fixture.daemon, "keyed", on_agent_started,
+	                              &started, NULL);
+	g_main_context_pop_thread_default(fixture.context);
+	/*
+	 * And a little past the answer: the launch is the start's last step,
+	 * so a stall there is only measured by the tick that follows it.
+	 */
+	run_for(fixture.context, 0, &started.done);
+	run_for(fixture.context, 4 * TICK_MS * 1000, NULL);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("start: %s; longest gap %" G_GINT64_FORMAT " us",
+	               started.error != NULL ? started.error : "ok",
+	               ticker.max_gap);
+	g_assert_true(started.done);
+	/* the credential resolved: any failure is not about it */
+	g_assert_true(started.error == NULL ||
+	              strstr(started.error, "slow_key") == NULL);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	g_free(started.error);
+	fixture_teardown(&fixture);
+}
+
 /* ── (b) A lease and its acknowledgement ─────────────────────────── */
 
 typedef struct {
@@ -935,6 +1016,8 @@ main(int argc, char *argv[])
 	                test_transcript_index_off_the_loop);
 	g_test_add_func("/store-offloop/skills/links-off-the-loop",
 	                test_skill_links_off_the_loop);
+	g_test_add_func("/store-offloop/agent/launch-credentials-off-the-loop",
+	                test_launch_credentials_off_the_loop);
 	g_test_add_func("/store-offloop/mailbox/lease-ack-keeps-the-loop-running",
 	                test_lease_ack_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",
