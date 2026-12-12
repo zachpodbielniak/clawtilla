@@ -20,6 +20,210 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
+
+/* ── recall ──────────────────────────────────────────────────────── */
+
+/*
+ * One memory.recall, waiting for its search on the store writer.  Over a
+ * connection the reply is deferred and @pending answers it; in-process
+ * the caller turns the daemon's context until @done.
+ */
+typedef struct {
+    JsonNode        *request;     /* owned */
+    gboolean         full_text;
+    ClawtIpcPending *pending;     /* over a connection, or NULL */
+    gboolean        *done;        /* in-process: the caller's flag */
+    JsonNode       **reply;       /* in-process: where the answer goes */
+} RecallAsk;
+
+static void
+recall_ask_free(gpointer data)
+{
+    RecallAsk *ask = data;
+
+    /* never answered (the daemon's context went first): let go */
+    if (ask->pending != NULL)
+        clawt_ipc_pending_respond(ask->pending, NULL);
+    g_clear_pointer(&ask->request, json_node_unref);
+    g_free(ask);
+}
+
+/* The reply, from what the search found. */
+static JsonNode *
+recall_reply(JsonNode *request, GPtrArray *hits, gboolean full_text,
+             guint indexed)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    guint i;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "hits");
+    json_builder_begin_array(builder);
+
+    for (i = 0; hits != NULL && i < hits->len; i++) {
+        ClawtTranscriptHit *hit = g_ptr_array_index(hits, i);
+
+        json_builder_begin_object(builder);
+        clawt_daemon_add_string_member(builder, "id", hit->id);
+        clawt_daemon_add_string_member(builder, "room", hit->room_id);
+        clawt_daemon_add_string_member(builder, "from", hit->sender_id);
+        clawt_daemon_add_string_member(builder, "from_name",
+                                       hit->sender_name);
+        clawt_daemon_add_string_member(builder, "body", hit->body);
+        json_builder_set_member_name(builder, "at");
+        json_builder_add_int_value(builder, hit->timestamp);
+        json_builder_end_object(builder);
+    }
+
+    json_builder_end_array(builder);
+
+    /*
+     * Whether the search was ranked or a substring scan, so a result
+     * that looks thin can be told apart from a sqlite without FTS5.
+     */
+    json_builder_set_member_name(builder, "full_text");
+    json_builder_add_boolean_value(builder, full_text);
+
+    json_builder_set_member_name(builder, "indexed");
+    json_builder_add_int_value(builder, indexed);
+
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/* On the daemon's context: the search has run on the writer. */
+static void
+on_recall_searched(GPtrArray *hits, guint indexed, const GError *error,
+                   gpointer user_data)
+{
+    RecallAsk *ask = user_data;
+    JsonNode *reply;
+
+    /* a refused query reads as no matches, as it always has */
+    (void)error;
+
+    reply = recall_reply(ask->request, hits, ask->full_text, indexed);
+
+    if (ask->pending != NULL) {
+        clawt_ipc_pending_respond(g_steal_pointer(&ask->pending), reply);
+        return;
+    }
+
+    if (ask->reply != NULL) {
+        *ask->reply = reply;
+        *ask->done = TRUE;
+        return;
+    }
+
+    json_node_unref(reply);
+}
+
+/*
+ * memory.recall: a search of the whole fleet's conversations.
+ *
+ * Searched on the store writer, never here.  The router indexes each
+ * message it records on that writer (VENTURE #416), so a search on the
+ * daemon's context straight after a send ran before the insert and
+ * missed the message just routed -- /daemon/memory/a-routed-message-can-
+ * be-recalled failed on exactly that.  Queued, the search is ordered
+ * behind every insert pushed before it.  Over a connection the reply is
+ * deferred; in-process the daemon's context is turned until the answer
+ * is back, as an in-process save is waited for, and only a caller on
+ * another thread -- which holds no loop the daemon needs -- blocks on the
+ * writer and searches where it is.
+ */
+static JsonNode *
+recall(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    const gchar *query = clawt_ipc_payload_string(payload, "query");
+    const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+    gint64 days = clawt_ipc_payload_int(payload, "days", 0);
+    guint limit = (guint)clawt_ipc_payload_int(payload, "limit", 50);
+    gint64 since = 0;
+    GMainContext *context;
+    RecallAsk *ask;
+    JsonNode *reply = NULL;
+
+    if (self->transcripts == NULL)
+        return clawt_ipc_error_new(
+            request, CLAWT_ERROR_NOT_SUPPORTED,
+            "this daemon has no transcript index");
+
+    if (query == NULL || *query == '\0')
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "say what to look for");
+
+    if (days > 0)
+        since = (g_get_real_time() / G_USEC_PER_SEC) - (days * 86400);
+
+    ask = g_new0(RecallAsk, 1);
+    ask->request = json_node_ref(request);
+    ask->full_text = clawt_transcript_index_has_full_text(self->transcripts);
+
+    context = self->main_context != NULL ? self->main_context
+                                         : g_main_context_default();
+
+    /*
+     * NULL rooms: every room.  A client speaks for the operator, who can
+     * already open any transcript in the state directory -- the room
+     * filter exists to hold an *agent* to the conversations it was part
+     * of, and applying it here would hide a person's own fleet from them.
+     *
+     * `agent` narrows to what one agent said, which is a different
+     * question from which rooms may be read.
+     */
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server)) {
+        ask->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+        if (ask->pending != NULL) {
+            clawt_transcript_index_search_queued(
+                self->transcripts, query, NULL, agent_id, since, limit,
+                context, on_recall_searched, ask, recall_ask_free);
+            return NULL;
+        }
+    }
+
+    if (g_main_context_acquire(context)) {
+        gboolean done = FALSE;
+
+        /*
+         * The ask is the search's from here, freed by its source once it
+         * has answered into @reply on this stack.  Pushed as well as
+         * iterated, as the context is when the daemon runs it.
+         */
+        ask->done = &done;
+        ask->reply = &reply;
+        g_main_context_push_thread_default(context);
+        clawt_transcript_index_search_queued(
+            self->transcripts, query, NULL, agent_id, since, limit,
+            context, on_recall_searched, ask, recall_ask_free);
+
+        while (!done)
+            g_main_context_iteration(context, TRUE);
+
+        g_main_context_pop_thread_default(context);
+        g_main_context_release(context);
+
+        return reply;
+    }
+
+    {
+        g_autoptr(GPtrArray) hits = NULL;
+
+        clawt_store_writer_flush();
+        hits = clawt_transcript_index_search(self->transcripts, query, NULL,
+                                             agent_id, since, limit, NULL);
+        reply = recall_reply(request, hits, ask->full_text,
+                             clawt_transcript_index_count(self->transcripts));
+    }
+
+    recall_ask_free(ask);
+
+    return reply;
+}
 
 JsonNode *
 clawt_daemon_handle_memory(
@@ -142,78 +346,8 @@ clawt_daemon_handle_memory(
         return clawt_daemon_memory_undo(self, request, payload);
 
     /* ── recall ── */
-    if (g_strcmp0(kind, "memory.recall") == 0) {
-        const gchar *query = clawt_ipc_payload_string(payload, "query");
-        const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
-        g_autoptr(GPtrArray) hits = NULL;
-        g_auto(GStrv) rooms = NULL;
-        gint64 days = clawt_ipc_payload_int(payload, "days", 0);
-        gint64 since = 0;
-        guint i;
-
-        if (self->transcripts == NULL)
-            return clawt_ipc_error_new(
-                request, CLAWT_ERROR_NOT_SUPPORTED,
-                "this daemon has no transcript index");
-
-        if (query == NULL || *query == '\0')
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "say what to look for");
-
-        if (days > 0)
-            since = (g_get_real_time() / G_USEC_PER_SEC) - (days * 86400);
-
-        /*
-         * NULL rooms: every room.  A client speaks for the operator, who
-         * can already open any transcript in the state directory -- the
-         * room filter exists to hold an *agent* to the conversations it
-         * was part of, and applying it here would hide a person's own
-         * fleet from them.
-         *
-         * `agent` narrows to what one agent said, which is a different
-         * question from which rooms may be read.
-         */
-        hits = clawt_transcript_index_search(
-            self->transcripts, query, (const gchar * const *)rooms, agent_id,
-            since, (guint)clawt_ipc_payload_int(payload, "limit", 50), NULL);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "hits");
-        json_builder_begin_array(builder);
-
-        for (i = 0; hits != NULL && i < hits->len; i++) {
-            ClawtTranscriptHit *hit = g_ptr_array_index(hits, i);
-
-            json_builder_begin_object(builder);
-            clawt_daemon_add_string_member(builder, "id", hit->id);
-            clawt_daemon_add_string_member(builder, "room", hit->room_id);
-            clawt_daemon_add_string_member(builder, "from", hit->sender_id);
-            clawt_daemon_add_string_member(builder, "from_name",
-                                           hit->sender_name);
-            clawt_daemon_add_string_member(builder, "body", hit->body);
-            json_builder_set_member_name(builder, "at");
-            json_builder_add_int_value(builder, hit->timestamp);
-            json_builder_end_object(builder);
-        }
-
-        json_builder_end_array(builder);
-
-        /*
-         * Whether the search was ranked or a substring scan, so a result
-         * that looks thin can be told apart from a sqlite without FTS5.
-         */
-        json_builder_set_member_name(builder, "full_text");
-        json_builder_add_boolean_value(
-            builder, clawt_transcript_index_has_full_text(self->transcripts));
-
-        json_builder_set_member_name(builder, "indexed");
-        json_builder_add_int_value(
-            builder, clawt_transcript_index_count(self->transcripts));
-
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
-    }
+    if (g_strcmp0(kind, "memory.recall") == 0)
+        return recall(self, request, payload);
 
     /* ── the operator model ── */
     if (g_strcmp0(kind, "operator.get") == 0) {

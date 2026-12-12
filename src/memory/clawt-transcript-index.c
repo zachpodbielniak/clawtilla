@@ -628,6 +628,104 @@ clawt_transcript_index_search(ClawtTranscriptIndex *self, const gchar *query,
     return g_steal_pointer(&out);
 }
 
+/* ── A search, on the store writer ───────────────────────────────── */
+
+typedef struct {
+    ClawtTranscriptIndex      *self;      /* owned */
+    gchar                     *query;
+    GStrv                      rooms;     /* NULL: every room */
+    gchar                     *sender;
+    gint64                     since;
+    guint                      limit;
+    GMainContext              *context;   /* owned */
+    ClawtTranscriptSearchFunc  func;
+    gpointer                   user_data;
+    GDestroyNotify             destroy;
+
+    /* the answer, filled on the writer */
+    GPtrArray                 *hits;
+    guint                      indexed;
+    GError                    *error;
+} SearchJob;
+
+static void
+search_job_free(gpointer data)
+{
+    SearchJob *job = data;
+
+    if (job->destroy != NULL)
+        job->destroy(job->user_data);
+    g_clear_object(&job->self);
+    g_free(job->query);
+    g_strfreev(job->rooms);
+    g_free(job->sender);
+    g_clear_pointer(&job->context, g_main_context_unref);
+    g_clear_pointer(&job->hits, g_ptr_array_unref);
+    g_clear_error(&job->error);
+    g_free(job);
+}
+
+/* Back on the asker's context: the answer, once. */
+static gboolean
+search_answer(gpointer data)
+{
+    SearchJob *job = data;
+
+    job->func(job->hits, job->indexed, job->error, job->user_data);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* On the writer, after every write pushed before the search. */
+static void
+search_run(gpointer data)
+{
+    SearchJob *job = data;
+
+    job->hits = clawt_transcript_index_search(
+        job->self, job->query, (const gchar * const *)job->rooms,
+        job->sender, job->since, job->limit, &job->error);
+    job->indexed = clawt_transcript_index_count(job->self);
+
+    clawt_store_writer_return(job->context, search_answer, job,
+                              search_job_free);
+}
+
+void
+clawt_transcript_index_search_queued(ClawtTranscriptIndex *self,
+                                     const gchar *query,
+                                     const gchar * const *rooms,
+                                     const gchar *sender,
+                                     gint64 since,
+                                     guint limit,
+                                     GMainContext *context,
+                                     ClawtTranscriptSearchFunc func,
+                                     gpointer user_data,
+                                     GDestroyNotify destroy)
+{
+    SearchJob *job;
+
+    g_return_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self));
+    g_return_if_fail(func != NULL);
+
+    job = g_new0(SearchJob, 1);
+    job->self = g_object_ref(self);
+    job->query = g_strdup(query);
+    /* an empty list is "no room", not "every room": keep it empty */
+    job->rooms = rooms != NULL ? g_strdupv((gchar **)rooms) : NULL;
+    job->sender = g_strdup(sender);
+    job->since = since;
+    job->limit = limit;
+    job->context = context != NULL ? g_main_context_ref(context)
+                                   : g_main_context_ref(g_main_context_default());
+    job->func = func;
+    job->user_data = user_data;
+    job->destroy = destroy;
+
+    /* owned by the job, freed on @context once answered */
+    clawt_store_writer_push(search_run, job, NULL);
+}
+
 guint
 clawt_transcript_index_count(ClawtTranscriptIndex *self)
 {

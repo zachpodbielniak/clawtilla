@@ -131,10 +131,12 @@ gboolean clawt_transcript_index_add(ClawtTranscriptIndex  *self,
  * exists.
  *
  * Queued behind every store job pushed before it and run in order, so a
- * message is indexed after the one recorded before it.  A search that
- * runs before the writer gets there does not see the message yet; that
- * is the whole cost.  A failure is logged on the writer: indexing never
- * failed a send, and there is nobody waiting for it.
+ * message is indexed after the one recorded before it.  A search made on
+ * the calling thread before the writer gets there does not see the
+ * message yet, so a search that must see what was just routed is queued
+ * too: clawt_transcript_index_search_queued().  A failure is logged on
+ * the writer: indexing never failed a send, and there is nobody waiting
+ * for it.
  */
 void clawt_transcript_index_add_queued(ClawtTranscriptIndex *self,
                                        const gchar          *room_id,
@@ -211,6 +213,57 @@ GPtrArray *clawt_transcript_index_search(ClawtTranscriptIndex  *self,
                                          gint64                 since,
                                          guint                  limit,
                                          GError               **error);
+
+/**
+ * ClawtTranscriptSearchFunc:
+ * @hits: (element-type ClawtTranscriptHit) (transfer none): the matches,
+ *   newest first
+ * @indexed: how many messages the index held when it was searched
+ * @error: (nullable): why the search could not run, if it could not
+ * @user_data: data passed to clawt_transcript_index_search_queued()
+ *
+ * The answer to a queued search, on the context it was asked from.
+ */
+typedef void (*ClawtTranscriptSearchFunc)(GPtrArray    *hits,
+                                          guint         indexed,
+                                          const GError *error,
+                                          gpointer      user_data);
+
+/**
+ * clawt_transcript_index_search_queued:
+ * @self: a #ClawtTranscriptIndex
+ * @query: what to look for
+ * @rooms: (nullable) (array zero-terminated=1): as for
+ *   clawt_transcript_index_search(); copied
+ * @sender: (nullable): as for clawt_transcript_index_search()
+ * @since: as for clawt_transcript_index_search()
+ * @limit: as for clawt_transcript_index_search()
+ * @context: (nullable): where @func runs; %NULL for the global default
+ * @func: (scope notified): called once with the answer
+ * @user_data: data for @func
+ * @destroy: (nullable): frees @user_data, on @context after @func
+ *
+ * clawt_transcript_index_search() on the store writer, queued behind
+ * every index write pushed before it.  The router indexes a message with
+ * clawt_transcript_index_add_queued(), so a search made on the calling
+ * thread straight after a send ran before the insert and missed the
+ * message the caller had just routed; queued, it is ordered after it, as
+ * the writer orders a read after every write pushed ahead of it.  It
+ * also keeps the query off the caller's context.  @func runs on
+ * @context, never on the writer; a context destroyed before it gets
+ * there runs only @destroy, so @destroy is where a waiting caller is let
+ * go.
+ */
+void clawt_transcript_index_search_queued(ClawtTranscriptIndex      *self,
+                                          const gchar               *query,
+                                          const gchar * const       *rooms,
+                                          const gchar               *sender,
+                                          gint64                     since,
+                                          guint                      limit,
+                                          GMainContext              *context,
+                                          ClawtTranscriptSearchFunc  func,
+                                          gpointer                   user_data,
+                                          GDestroyNotify             destroy);
 
 /**
  * clawt_transcript_index_count:

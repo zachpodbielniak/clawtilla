@@ -1634,7 +1634,8 @@ JsonNode *clawt_mcp_tools_call(ClawtMcpTools *self,
  * Whether this call must be answered later rather than from the caller's
  * context.
  *
- * True for a tool whose work waits: computer_exec, a routine test, web,
+ * True for a tool whose work waits: computer_exec, a routine test, recall
+ * (its search is queued behind the index writes on the store writer), web,
  * inbox, browser, display, media, grok dispatch, why, and a
  * clawtilla_delegate that names a repository -- its checkout is git, and
  * answering it inline stalls every other client for as long as that

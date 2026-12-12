@@ -32,6 +32,7 @@
  * and the typing edge is exactly the wire between the two.
  */
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 typedef struct {
     gchar        *dir;
@@ -3729,6 +3730,11 @@ test_a_screen_with_no_frame_yet_is_not_an_error(void)
  * end through `memory.recall` for that reason: an assertion against
  * ClawtTranscriptIndex directly would pass with the router never having
  * been given one.
+ *
+ * The router indexes on the store writer (VENTURE #416), and that writer
+ * is slowed here so the insert is still queued when the recall arrives:
+ * a search made on the daemon's context then missed the message just
+ * routed, which the full suite's busy writer showed and an idle one hid.
  */
 static void
 test_a_routed_message_can_be_recalled(void)
@@ -3741,6 +3747,9 @@ test_a_routed_message_can_be_recalled(void)
 
     fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    /* whatever start queued lands first, so the delay is the send's */
+    clawt_store_writer_flush();
+    clawt_store_writer_set_delay(300);
 
     router = clawt_daemon_get_router(fixture.daemon);
     g_assert_cmpint(clawt_mailbox_router_send_to(router, "alpha", "beta",
@@ -3750,6 +3759,44 @@ test_a_routed_message_can_be_recalled(void)
 
     reply = request(&fixture, "memory.recall",
                     "{\"query\": \"deploy key\"}");
+
+    /*
+     * And over a connection, where the reply is deferred rather than
+     * waited for: the same ordering, by the other door.
+     */
+    {
+        g_autoptr(ClawtClient) client = NULL;
+        g_autoptr(JsonNode) payload = NULL;
+        g_autoptr(JsonNode) answer = NULL;
+        g_autoptr(JsonParser) parser = json_parser_new();
+        g_autofree gchar *socket_path = NULL;
+        g_autoptr(GError) error = NULL;
+
+        g_assert_cmpint(clawt_mailbox_router_send_to(router, "beta", "alpha",
+                                                     "the rota key rotated",
+                                                     NULL, 0, NULL),
+                        >=, 0);
+
+        g_main_context_push_thread_default(fixture.context);
+        socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+        client = clawt_client_new(socket_path);
+        g_assert_true(clawt_client_connect(client, &error));
+        g_assert_no_error(error);
+        g_assert_true(json_parser_load_from_data(
+            parser, "{\"query\": \"rota key\"}", -1, NULL));
+        payload = json_node_copy(json_parser_get_root(parser));
+        answer = clawt_client_request(client, "memory.recall",
+                                      g_steal_pointer(&payload), &error);
+        g_assert_no_error(error);
+        g_assert_nonnull(answer);
+        g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+                             json_node_get_object(answer), "hits")),
+                         ==, 1);
+        clawt_client_disconnect(client);
+        g_main_context_pop_thread_default(fixture.context);
+    }
+
+    clawt_store_writer_set_delay(0);
 
     hits = json_object_get_array_member(clawt_ipc_frame_get_payload(reply),
                                         "hits");
