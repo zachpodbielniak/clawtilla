@@ -2333,6 +2333,7 @@ JsonNode *clawt_daemon_handle_ephemeral(ClawtDaemon *self,
                                         JsonNode    *request,
                                         JsonObject  *payload,
                                         gboolean    *handled);
+/* queued on the store writer (VENTURE #416); a failure is logged there */
 gboolean clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error);
 void     clawt_daemon_ephemeral_load(ClawtDaemon *self);
 gboolean clawt_daemon_ephemeral_has_children(ClawtDaemon *self,

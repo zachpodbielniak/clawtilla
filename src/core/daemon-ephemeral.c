@@ -28,6 +28,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -41,21 +42,55 @@ store_path(ClawtDaemon *self)
     return g_build_filename(self->state_dir, "ephemeral.yaml", NULL);
 }
 
+/*
+ * ephemeral.yaml, written on the store writer (VENTURE #416): it was
+ * rewritten here, on the daemon's context, at every spawn, retire and
+ * prune.  Serialised now, so a later change is a later write, and the
+ * writer keeps them in order.
+ */
+typedef struct {
+    gchar *path;
+    gchar *text;
+} EphemeralWrite;
+
+static void
+ephemeral_write_free(gpointer data)
+{
+    EphemeralWrite *write = data;
+
+    g_free(write->path);
+    g_free(write->text);
+    g_free(write);
+}
+
+static void
+ephemeral_write_run(gpointer data)
+{
+    EphemeralWrite *write = data;
+    g_autoptr(GError) error = NULL;
+
+    /* the entries copy their parent's settings, so the file is the operator's alone */
+    if (!g_file_set_contents_full(write->path, write->text, -1,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+                                  &error))
+        g_warning("ephemeral agents: %s not written: %s", write->path,
+                  error->message);
+}
+
 gboolean
 clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error)
 {
-    g_autofree gchar *path = NULL;
-    g_autofree gchar *text = NULL;
+    EphemeralWrite *write;
+
+    (void)error;
 
     if (self->state_dir == NULL || self->config == NULL)
         return TRUE;
 
-    path = store_path(self);
-    text = clawt_config_ephemeral_to_string(self->config);
-    /* the entries copy their parent's settings, so the file is the operator's alone */
-    if (!g_file_set_contents_full(path, text, -1,
-                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600, error))
-        return FALSE;
+    write = g_new0(EphemeralWrite, 1);
+    write->path = store_path(self);
+    write->text = clawt_config_ephemeral_to_string(self->config);
+    clawt_store_writer_push(ephemeral_write_run, write, ephemeral_write_free);
     return TRUE;
 }
 
@@ -346,10 +381,25 @@ clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
     }
 
     /* rolled back, not kept, when it could not work: see create_agent */
-    if (!clawt_agent_config_validate_computer(created, error) ||
-        !clawt_workspace_scaffold_with_mission(created, purpose, NULL, error)) {
+    if (!clawt_agent_config_validate_computer(created, error)) {
         clawt_config_remove_ephemeral_agent(self->config, id);
         return NULL;
+    }
+
+    /*
+     * The workspace with its purpose, planned here and written by the
+     * render worker ahead of the start's own render (VENTURE #416); it
+     * used to be scaffolded on the daemon's context.
+     */
+    {
+        ClawtFilePlan *plan = clawt_file_plan_new(id);
+
+        if (!clawt_workspace_plan_scaffold(created, purpose, plan, error)) {
+            clawt_file_plan_free(plan);
+            clawt_config_remove_ephemeral_agent(self->config, id);
+            return NULL;
+        }
+        clawt_daemon_render_enqueue(self, plan, NULL, NULL, NULL);
     }
     if (!clawt_daemon_ephemeral_save(self, error)) {
         clawt_config_remove_ephemeral_agent(self->config, id);

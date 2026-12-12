@@ -635,6 +635,55 @@ test_an_unpinned_vm_is_refused(void)
                     "container");
 }
 
+/*
+ * VENTURE #416: design.commit wrote the drafted files and the scaffold on
+ * the daemon's context.  clawt_agent_designer_commit_into() only plans
+ * them -- the daemon queues the plan on its render worker -- so after it
+ * the agent exists in the configuration and nothing is on disk; applying
+ * the plan writes the draft and scaffolds the rest.
+ */
+static void
+test_commit_into_plans_and_writes_nothing(void)
+{
+    g_autoptr(ClawtConfig) config = make_config();
+    g_autoptr(ClawtAgentDesigner) designer = clawt_agent_designer_new(config);
+    g_autoptr(AiMockProvider) provider = ai_mock_provider_new();
+    g_autoptr(GError) error = NULL;
+    ClawtFilePlan *plan = clawt_file_plan_new("scribe");
+    ClawtAgentConfig *created;
+    g_autofree gchar *soul_path = NULL;
+    g_autofree gchar *tools_path = NULL;
+    g_autofree gchar *soul = NULL;
+
+    ai_mock_provider_push_tool_use(provider, "set_identity",
+        "{\"id\":\"scribe\",\"name\":\"Scribe\"}");
+    ai_mock_provider_push_tool_use(provider, "write_file",
+        "{\"file\":\"SOUL.org\",\"content\":\"#+title: SOUL\\n\\nYou "
+        "write things down.\\n\"}");
+    ai_mock_provider_push_tool_use(provider, "commit", "{}");
+    ai_mock_provider_push_text(provider, "Designed a scribe.");
+    clawt_agent_designer_set_provider(designer, AI_PROVIDER(provider));
+    g_assert_nonnull(clawt_agent_designer_design(designer, "a scribe", NULL,
+                                                 &error));
+    g_assert_no_error(error);
+
+    created = clawt_agent_designer_commit_into(designer, plan, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(created);
+    g_assert_nonnull(clawt_config_get_agent(config, "scribe"));
+
+    soul_path = clawt_workspace_file_path(created, "SOUL.org");
+    tools_path = clawt_workspace_file_path(created, "TOOLS.org");
+    g_assert_false(g_file_test(soul_path, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(tools_path, G_FILE_TEST_EXISTS));
+
+    g_assert_true(clawt_file_plan_run(plan, NULL, &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_get_contents(soul_path, &soul, NULL, NULL));
+    g_assert_nonnull(strstr(soul, "You write things down."));
+    g_assert_true(g_file_test(tools_path, G_FILE_TEST_EXISTS));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -642,6 +691,8 @@ main(int argc, char *argv[])
 
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/designer/commit-into-plans-only",
+                    test_commit_into_plans_and_writes_nothing);
     g_test_add_func("/designer/designs", test_designs_an_agent);
     g_test_add_func("/designer/commit", test_commit_creates_the_agent);
 
