@@ -14226,6 +14226,9 @@ typedef struct {
     ClawtDaemonSaveOutcome settled;
     gpointer               settled_data;
     GDestroyNotify         settled_destroy;
+
+    /* An in-process request's saves have all landed (VENTURE #400). */
+    gboolean               landed;
 } SaveWait;
 
 typedef struct {
@@ -14708,6 +14711,79 @@ on_save_landed(ClawtConfigSave *save, gpointer data)
         clawt_ipc_pending_respond(g_steal_pointer(&wait->pending),
                                   saves_settled(wait));
     save_wait_free(wait);
+}
+
+/*
+ * One in-process request's saves have all landed (VENTURE #400).  Only
+ * says so: the caller below is turning the loop, and it frees @wait.
+ */
+static void
+on_save_landed_in_process(ClawtConfigSave *save, gpointer data)
+{
+    SaveWait *wait = data;
+
+    (void)save;
+
+    if (--wait->waiting > 0)
+        return;
+
+    wait->landed = TRUE;
+}
+
+/*
+ * An in-process request's answer once its saves are on disk: a test, or
+ * an embedder calling clawt_daemon_handle_request() with no connection
+ * to answer later (the daemon's own dispatch always has one, and defers
+ * instead).
+ *
+ * It used to block in clawt_config_save_wait() -- a g_cond_wait() on the
+ * writer thread's file write, fsync and rename -- and when that caller
+ * was on the daemon's context, nothing else was dispatched until the
+ * disk answered (VENTURE #400).  Now a caller that can own the daemon's
+ * context waits by turning it, as clawt_daemon_render_flush() waits for
+ * the render worker: the save's own completion arrives as a source on
+ * that context, and every other source is dispatched meanwhile.  Only a
+ * caller on another thread, which holds no loop the daemon needs, still
+ * blocks on the writer.  Either way the reply is the same one the
+ * deferred path gives, refusal and all.  Takes @wait.
+ */
+static void wait_for_each_save(SaveWait *wait, ClawtConfigSaveFunc func);
+
+static JsonNode *
+saves_wait_in_process(ClawtDaemon *self, SaveWait *wait)
+{
+    GMainContext *context = self->main_context != NULL
+        ? self->main_context : g_main_context_default();
+    JsonNode *reply;
+    guint i;
+
+    if (g_main_context_acquire(context)) {
+        /*
+         * Pushed as well as iterated, as the context is when the daemon
+         * runs it: iterating does not push, and libsoup attaches the
+         * sources of a request already in flight to the thread-default
+         * from inside its own callbacks -- an in-process broker.serve
+         * started a tailscaled request before its save, and with the
+         * wait unpushed that request's answer went to a context nobody
+         * runs and the serve state stayed pending for ever.
+         */
+        g_main_context_push_thread_default(context);
+        wait_for_each_save(wait, on_save_landed_in_process);
+
+        while (!wait->landed)
+            g_main_context_iteration(context, TRUE);
+
+        g_main_context_pop_thread_default(context);
+        g_main_context_release(context);
+    } else {
+        for (i = 0; i < wait->saves->len; i++)
+            clawt_config_save_wait(g_ptr_array_index(wait->saves, i));
+    }
+
+    reply = saves_settled(wait);
+    save_wait_free(wait);
+
+    return reply;
 }
 
 /*
@@ -15314,7 +15390,6 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
     ClawtMailboxRouterCapture *capture;
     SaveWait *wait;
     gboolean collecting;
-    guint i;
 
     collecting = config != NULL && clawt_config_capture_saves(config);
 
@@ -15377,15 +15452,7 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
     posts_answer_ipc(self, request, NULL, capture);
 
     /* In-process: nobody to answer later, so the writer is waited for. */
-    for (i = 0; i < wait->saves->len; i++)
-        clawt_config_save_wait(g_ptr_array_index(wait->saves, i));
-
-    {
-        JsonNode *reply = saves_settled(wait);
-
-        save_wait_free(wait);
-        return reply;
-    }
+    return saves_wait_in_process(self, wait);
 }
 
 /* A waiting tool called over a link: answered when it finishes. */

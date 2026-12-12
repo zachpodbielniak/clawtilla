@@ -201,7 +201,10 @@ void clawt_config_save_when_done(ClawtConfigSave     *save,
  * @save: a save
  *
  * Waits for the writer and takes the result in: for in-process callers
- * and tests with no loop to come back on.
+ * and tests with no loop to come back on.  It blocks the calling thread
+ * on the writer's file write, so it must never be called on the daemon's
+ * main context; a caller that owns that context waits by iterating it
+ * with clawt_config_save_when_done() instead (VENTURE #400).
  */
 void clawt_config_save_wait(ClawtConfigSave *save);
 
