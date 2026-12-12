@@ -226,6 +226,8 @@ test_room_reaction_survives_a_restart(void)
 		ClawtMessage *back;
 		GPtrArray *reactions;
 
+		/* lines are appended on the store writer (VENTURE #416) */
+		clawt_room_manager_flush(rooms);
 		g_assert_cmpuint(clawt_room_manager_load_direct(rooms), >=, 1);
 		room = clawt_room_manager_get_direct(rooms, "user", "worker");
 		history = clawt_room_get_history(room, 0);
