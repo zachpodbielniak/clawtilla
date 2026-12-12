@@ -598,6 +598,12 @@ test_a_burst_on_the_socket_settles_on_the_answer(void)
     token_path = g_build_filename(state_dir, "token", NULL);
     g_file_set_contents(token_path, "burst-token\n", -1, &error);
     g_assert_no_error(error);
+    /*
+     * The daemon checks its own copy, not the file (VENTURE #421):
+     * after the start's render has landed, so it cannot replace this.
+     */
+    clawt_daemon_render_flush(fixture.daemon);
+    clawt_daemon_note_agent_token(fixture.daemon, "worker", "burst-token");
 
     hello = json_object_new();
     json_object_set_string_member(hello, "agent_id", "worker");

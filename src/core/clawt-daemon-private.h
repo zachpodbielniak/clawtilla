@@ -182,6 +182,13 @@ struct _ClawtDaemon {
     /* task id -> cached diff text.  Memory only: a restart refills it
      * before the ranking consult is sent again. */
     GHashTable         *best_of_diffs;
+    /*
+     * agent id -> its link token, as the render worker last read or
+     * minted it (VENTURE #421).  clawt_daemon_authenticate_agent() checks
+     * against this and never against the file: it runs on every link
+     * handshake and every tool.rpc, on the main context.
+     */
+    GHashTable         *agent_tokens;
     GSource            *rate_held;
     /* every version of the config, the persona files and the skills */
     ClawtRevisions     *revisions;
@@ -1186,6 +1193,31 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
 gboolean
 clawt_daemon_authenticate_agent(const gchar *agent_id, const gchar *token,
                                 gpointer user_data);
+
+/*
+ * clawt_daemon_note_agent_token:
+ * @self: the daemon
+ * @agent_id: whose token
+ * @token: (nullable): the token the render worker read or minted; NULL
+ *   leaves what is known as it is
+ *
+ * Main context only.  What clawt_daemon_authenticate_agent() checks
+ * against from now on: a token replaced on disk and found by a render
+ * replaces the old one, which is refused from then on.
+ */
+void
+clawt_daemon_note_agent_token(ClawtDaemon *self, const gchar *agent_id,
+                              const gchar *token);
+
+/*
+ * clawt_daemon_forget_agent_token:
+ * @self: the daemon
+ * @agent_id: whose token
+ *
+ * Drops an agent's token, for an agent whose files were removed.
+ */
+void
+clawt_daemon_forget_agent_token(ClawtDaemon *self, const gchar *agent_id);
 
 gboolean
 clawt_daemon_purge_agent_files(ClawtDaemon      *self,

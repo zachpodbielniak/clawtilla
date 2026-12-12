@@ -10274,6 +10274,12 @@ test_the_loop_runs_while_an_exec_is_outstanding(void)
 
     token_path = g_build_filename(state_dir, "token", NULL);
     g_assert_true(g_file_set_contents(token_path, "s3cret", -1, NULL));
+    /*
+     * The daemon checks its own copy, not the file (VENTURE #421):
+     * after the start's render has landed, so it cannot replace this.
+     */
+    clawt_daemon_render_flush(fixture.daemon);
+    clawt_daemon_note_agent_token(fixture.daemon, "worker", "s3cret");
 
     socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
     raw = g_socket_client_new();
@@ -16102,6 +16108,12 @@ link_test_connect(Fixture *fixture, const gchar *agent_id)
     g_assert_cmpint(g_mkdir_with_parents(state_dir, 0700), ==, 0);
     token_path = g_build_filename(state_dir, "token", NULL);
     g_assert_true(g_file_set_contents(token_path, "s3cret", -1, NULL));
+    /*
+     * The daemon checks its own copy, not the file (VENTURE #421):
+     * after the start's render has landed, so it cannot replace this.
+     */
+    clawt_daemon_render_flush(fixture->daemon);
+    clawt_daemon_note_agent_token(fixture->daemon, agent_id, "s3cret");
 
     address = g_unix_socket_address_new(
         clawt_link_server_get_socket_path(links));

@@ -156,6 +156,8 @@ States: `stopped`, `starting`, `running`, `degraded` (process up, link down -- o
 
 Start order: validate integrations, resolve secrets and link token, render `config.yaml`, create+start computer (unless `computer.start: on_first_use`), start runtime, wait for link, drain backlog.
 
+Link token (`<state_dir>/agents/<id>/token`): made once by the render, then left alone. The daemon checks links and `tool.rpc` against the copy the render read, not the file (VENTURE #421), so a token replaced or deleted on disk takes effect only at that agent's next render (`clawtilla config reload`); after that the old token is refused. Removing an agent forgets its token.
+
 ```bash
 clawtilla agent list           # STATE, WORK, QUEUE, LINK columns
 clawtilla agent show ID        # state/shadow reason, work, pid, uptime, restarts, identity size, failover

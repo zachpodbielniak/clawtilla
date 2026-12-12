@@ -321,6 +321,8 @@ deliver(ClawtDaemonRender *render)
             break;
 
         report_failures(render, job);
+        clawt_daemon_note_agent_token(render->daemon, job->agent_id,
+                                      job->outcome.token);
         run_callbacks(render, job->agent_id, job->callbacks, &job->outcome);
         job_free(job);
     }
@@ -532,7 +534,7 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
                             GDestroyNotify         destroy)
 {
     ClawtDaemonRender *render;
-    const gchar *agent_id;
+    g_autofree gchar *agent_id = NULL;
     g_autoptr(GPtrArray) callbacks = NULL;
     ClawtFilePlanOutcome outcome;
     gboolean ok;
@@ -542,9 +544,17 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     g_return_val_if_fail(plan != NULL, FALSE);
 
     render = render_get(self);
-    agent_id = clawt_file_plan_get_agent_id(plan);
+
+    /*
+     * A copy: the plan that names the agent is freed below -- absorbed
+     * into a queued one, or once applied -- and the failures, the token
+     * and the callbacks are all reported after that.  Borrowed, the
+     * callbacks were handed freed memory as the agent's id (found by
+     * VENTURE #421, whose token went to no agent at all).
+     */
+    agent_id = g_strdup(clawt_file_plan_get_agent_id(plan));
     if (agent_id == NULL)
-        agent_id = "";
+        agent_id = g_strdup("");
 
     callbacks = g_ptr_array_new_with_free_func(callback_release);
 
@@ -588,11 +598,12 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     {
         Job reported = { 0 };
 
-        reported.agent_id = (gchar *)agent_id;
+        reported.agent_id = agent_id;
         reported.outcome = outcome;
         report_failures(render, &reported);
     }
 
+    clawt_daemon_note_agent_token(self, agent_id, outcome.token);
     run_callbacks(render, agent_id, callbacks, &outcome);
     ok = outcome.failures->len == 0;
     clawt_file_plan_outcome_clear(&outcome);
