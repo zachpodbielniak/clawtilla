@@ -849,6 +849,13 @@ on_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 }
 
 /*
+ * More integration entries for the next fixture_setup_with(), appended
+ * to its integrations list; NULL for none.  A test that sets it clears
+ * it again before it ends.
+ */
+static const gchar *fixture_more_bots = NULL;
+
+/*
  * Three bots: chief and research shared with oryx, ops shared with ibex
  * alone -- two keys, because a scoping rule tested with one agent cannot
  * tell "shared with this agent" from "shared with everyone".
@@ -899,11 +906,13 @@ fixture_setup_with(Fixture *fixture, const gchar *extra_yaml)
         "    token: \"file:%s\"\n"
         "    scope: selected\n"
         "    agents: [ibex]\n"
+        "%s"
         "orchestration:\n  max_hops: 4\n"
         "agents:\n  - id: oryx\n  - id: ibex\n"
         "%s",
         fixture->dir, fixture->dir, fixture->dir, fixture->dir,
         fixture->dir, key, key, key,
+        fixture_more_bots != NULL ? fixture_more_bots : "",
         extra_yaml != NULL ? extra_yaml : "");
 
     g_assert_true(g_file_set_contents(fixture->config_path, yaml, -1,
@@ -5003,6 +5012,183 @@ test_setup_keeps_its_keys_out_of_logs(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Runs git in @dir with @argv after "git -C dir", and returns its exit
+ * status; its standard output in @out when that is not NULL.  The test
+ * thread, not the daemon's loop, so a synchronous spawn is fine here.
+ */
+static gint
+run_git(const gchar *dir, const gchar * const *args, gchar **out)
+{
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    g_autoptr(GError) error = NULL;
+    gint status = -1;
+    guint i;
+
+    g_ptr_array_add(argv, (gpointer)"git");
+    g_ptr_array_add(argv, (gpointer)"-C");
+    g_ptr_array_add(argv, (gpointer)dir);
+    for (i = 0; args[i] != NULL; i++)
+        g_ptr_array_add(argv, (gpointer)args[i]);
+    g_ptr_array_add(argv, NULL);
+
+    g_assert_true(g_spawn_sync(NULL, (gchar **)argv->pdata, NULL,
+                               G_SPAWN_SEARCH_PATH |
+                               (out == NULL ?
+                                G_SPAWN_STDOUT_TO_DEV_NULL : 0) |
+                               G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, out, NULL, &status, &error));
+    g_assert_no_error(error);
+
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/*
+ * VENTURE #417: the state directory is a git repository the fleet
+ * snapshot commits and pushes, so the files grok.setup writes there --
+ * the routine key itself, and the MCP key's digest -- must be ignored
+ * by the block clawtilla keeps in its .gitignore.  The state directory
+ * starts with an older clawtilla's block (no Grok lines) and a line of
+ * the operator's own, as an existing install would: preparing it the
+ * way the daemon does at start must bring the new rules in and keep
+ * the operator's line.  Then a setup writes both files, and git ignores
+ * both and lists neither as untracked.
+ */
+static void
+test_setup_keys_are_git_ignored(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *git = g_find_program_in_path("git");
+    g_autofree gchar *ignore_path = NULL;
+    g_autofree gchar *ignore = NULL;
+    g_autofree gchar *untracked = NULL;
+    g_autofree gchar *routine_file = NULL;
+    g_autofree gchar *mcp_file = NULL;
+    const gchar *state_dir;
+    const gchar *old_ignore =
+        "notes/scratch/\n"
+        "\n"
+        "# >>> clawtilla >>>\n"
+        "credentials/\n"
+        "secrets/\n"
+        "# <<< clawtilla <<<\n";
+    const gchar *routine_args[] = {
+        "check-ignore", "-q", "grok/chief.routine-key", NULL
+    };
+    const gchar *mcp_args[] = {
+        "check-ignore", "-q", "grok/chief.mcp-key", NULL
+    };
+    const gchar *status_args[] = {
+        "status", "--porcelain", "--untracked-files=all", NULL
+    };
+
+    if (git == NULL) {
+        g_test_skip("git is not installed");
+        return;
+    }
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+    state_dir = fixture.daemon->state_dir;
+
+    /* An install from before #417: its block, and the operator's line. */
+    ignore_path = g_build_filename(state_dir, ".gitignore", NULL);
+    g_assert_true(g_file_set_contents(ignore_path, old_ignore, -1, NULL));
+
+    /* What the daemon does at start, with daemon.git on. */
+    g_assert_true(clawt_daemon_prepare_state_git(state_dir, TRUE, NULL,
+                                                 NULL, &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_get_contents(ignore_path, &ignore, NULL, NULL));
+    g_assert_true(g_str_has_prefix(ignore, "notes/scratch/\n"));
+    g_assert_nonnull(strstr(ignore, "grok/*.routine-key\n"));
+
+    reply = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL,
+                           "crsr_git_routine_secret", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(reply);
+    clawt_daemon_grok_test_drain(fixture.daemon);
+
+    /* Both files are there to be ignored... */
+    routine_file = g_build_filename(state_dir, "grok", "chief.routine-key",
+                                    NULL);
+    mcp_file = g_build_filename(state_dir, "grok", "chief.mcp-key", NULL);
+    g_assert_true(g_file_test(routine_file, G_FILE_TEST_IS_REGULAR));
+    g_assert_true(g_file_test(mcp_file, G_FILE_TEST_IS_REGULAR));
+
+    /* ...and are: git ignores each, and lists neither as untracked. */
+    g_assert_cmpint(run_git(state_dir, routine_args, NULL), ==, 0);
+    g_assert_cmpint(run_git(state_dir, mcp_args, NULL), ==, 0);
+    g_assert_cmpint(run_git(state_dir, status_args, &untracked), ==, 0);
+    g_test_message("untracked:\n%s", untracked);
+    g_assert_null(strstr(untracked, "grok/"));
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Two bots whose names fold to one file name ("ops.two" and "ops_two"
+ * are both ops_two.*) would share a routine-key file and an MCP-key
+ * file, so setting either up is refused, naming both, before anything is
+ * written or minted.  A bot whose name is its own is still set up.
+ */
+static void
+test_setup_refuses_bots_sharing_files(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *digest = NULL;
+    g_autofree gchar *key_file = NULL;
+
+    fixture_more_bots =
+        "  - name: ops.two\n"
+        "    type: grokbot\n"
+        "    url: \"https://grok.invalid/automations/webhook/4\"\n"
+        "    scope: selected\n"
+        "    agents: [ibex]\n"
+        "  - name: ops_two\n"
+        "    type: grokbot\n"
+        "    url: \"https://grok.invalid/automations/webhook/5\"\n"
+        "    scope: selected\n"
+        "    agents: [ibex]\n";
+    fixture_setup(&fixture);
+    fixture_more_bots = NULL;
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+
+    digest = g_build_filename(fixture.daemon->state_dir, "grok",
+                              "ops_two.mcp-key", NULL);
+    key_file = g_build_filename(fixture.daemon->state_dir, "grok",
+                                "ops_two.routine-key", NULL);
+
+    reply = setup_in_process(&fixture, "ops.two", SETUP_ROUTINE_URL,
+                             "crsr_ops_two");
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    text = json_to_string(reply, FALSE);
+    g_assert_nonnull(strstr(text, "ops.two"));
+    g_assert_nonnull(strstr(text, "ops_two"));
+    g_clear_pointer(&reply, json_node_unref);
+
+    reply = setup_in_process(&fixture, "ops_two", SETUP_ROUTINE_URL,
+                             "crsr_ops_two");
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    g_clear_pointer(&reply, json_node_unref);
+
+    clawt_daemon_grok_test_drain(fixture.daemon);
+    g_assert_false(g_file_test(digest, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(key_file, G_FILE_TEST_EXISTS));
+
+    /* ops folds to itself alone: still set up. */
+    reply = setup_in_process(&fixture, "ops", SETUP_ROUTINE_URL, "crsr_ops");
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
 typedef struct {
     gboolean  done;
     gchar    *out;
@@ -5236,6 +5422,10 @@ main(int argc, char **argv)
                     test_setup_completes_inline);
     g_test_add_func("/grok/setup/keys-stay-out-of-logs",
                     test_setup_keeps_its_keys_out_of_logs);
+    g_test_add_func("/grok/setup/git-ignores-keys",
+                    test_setup_keys_are_git_ignored);
+    g_test_add_func("/grok/setup/refuses-shared-files",
+                    test_setup_refuses_bots_sharing_files);
     g_test_add_func("/grok/setup/cli-key-from-stdin",
                     test_setup_cli_reads_the_key_from_stdin);
     g_test_add_func("/grok/stop/drains-queued-keeps",
