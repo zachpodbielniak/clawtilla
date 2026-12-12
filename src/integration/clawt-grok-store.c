@@ -142,6 +142,13 @@ store_test_hook(const gchar *call)
         hook(call, data);
 }
 
+/* Test only.  See clawt-grok-store-private.h. */
+void
+clawt_grok_store_test_hook_run(const gchar *call)
+{
+    store_test_hook(call);
+}
+
 /* Enters one public call: the test hook first, then the store lock. */
 static void
 store_enter(ClawtGrokStore *self, const gchar *call)

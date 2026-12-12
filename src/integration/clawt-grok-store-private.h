@@ -50,4 +50,15 @@ typedef void (*ClawtGrokStoreTestHook)(const gchar *call,
 void clawt_grok_store_set_test_hook(ClawtGrokStoreTestHook hook,
                                     gpointer               user_data);
 
+/**
+ * clawt_grok_store_test_hook_run: (skip)
+ * @call: what is being entered, as the hook will be told
+ *
+ * Runs the test hook, if one is set, for something that is not a store
+ * call but runs on the store worker too -- `grok.setup` writing the
+ * routine key and minting the MCP key (VENTURE #349).  Never holds a
+ * store lock.  A no-op when no test set a hook.
+ */
+void clawt_grok_store_test_hook_run(const gchar *call);
+
 G_END_DECLS

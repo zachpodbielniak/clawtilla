@@ -51,6 +51,7 @@
 
 #include "integration/clawt-grok.h"
 #include "integration/clawt-grok-store.h"
+#include "integration/clawt-grok-store-private.h"
 #include "ipc/clawt-tailscale.h"
 
 #include <libsoup/soup.h>
@@ -883,12 +884,27 @@ callback_host(ClawtDaemon *daemon, gchar **out_reason)
     return NULL;
 }
 
+/* Test only: an MCP endpoint taken as reachable.  See the private header. */
+static gchar *test_mcp_url;
+
+void
+clawt_daemon_grok_test_set_mcp_url(const gchar *url)
+{
+    g_free(test_mcp_url);
+    test_mcp_url = g_strdup(url);
+}
+
 /* The MCP endpoint, when it can be reached at all. */
 static gchar *
 mcp_url_for(ClawtDaemon *daemon)
 {
     g_autofree gchar *reason = NULL;
-    g_autofree gchar *host = callback_host(daemon, &reason);
+    g_autofree gchar *host = NULL;
+
+    if (test_mcp_url != NULL)
+        return g_strdup(test_mcp_url);
+
+    host = callback_host(daemon, &reason);
 
     if (host == NULL)
         return NULL;
@@ -5566,6 +5582,17 @@ typedef struct {
     gboolean  open_only;
     guint     limit;
     gchar    *key_path;      /* grok.mcp_key: where the digest goes */
+
+    /* grok.setup (VENTURE #349) */
+    gchar    *integration;   /* the grokbot integration's own name */
+    gchar    *description;   /* what the bot is for, for its prompt */
+    gchar    *mcp_url;       /* the endpoint the bot is told to add */
+    gchar    *routine_url;   /* the routine's webhook address */
+    gchar    *routine_key;   /* a key to write: zeroed on free */
+    gchar    *routine_key_path; /* where it goes; NULL for a reference */
+    gchar    *token_backend; /* "file", "env" or "command" */
+    gchar    *token_locator; /* what the integration's token names */
+    gboolean  rotated;       /* a key was there already */
 } GrokAsk;
 
 typedef struct {
@@ -5591,6 +5618,15 @@ grok_ask_free(gpointer data)
     g_free(ask->agent);
     g_free(ask->job);
     g_free(ask->key_path);
+    g_free(ask->integration);
+    g_free(ask->description);
+    g_free(ask->mcp_url);
+    g_free(ask->routine_url);
+    secret_clear(ask->routine_key);
+    g_free(ask->routine_key);
+    g_free(ask->routine_key_path);
+    g_free(ask->token_backend);
+    g_free(ask->token_locator);
     g_free(ask);
 }
 
@@ -5661,6 +5697,53 @@ ask_mint(Grok *self, GrokAsk *ask, GrokAsked *asked)
 }
 
 /*
+ * grok.setup on the worker (VENTURE #349): the routine key written where
+ * the integration's token will name it, then an MCP key minted exactly as
+ * grok.mcp_key mints one -- the same function, so the digest file, the
+ * cache and "the old key stops at once" are one code path.  The routine
+ * key is written 0600 under a 0700 directory and never logged; a key
+ * given as a secret reference (file:, env:, command:) is not written at
+ * all, only named.  Queued only once the config naming them has been
+ * saved (handle_setup()), so a refused save leaves the old MCP key
+ * working and nothing written.
+ */
+static void
+ask_setup(Grok *self, GrokAsk *ask, GrokAsked *asked)
+{
+    g_autoptr(GError) error = NULL;
+
+    clawt_grok_store_test_hook_run("grok_setup_routine_key");
+
+    if (ask->routine_key_path != NULL) {
+        g_autofree gchar *dir = g_path_get_dirname(ask->routine_key_path);
+
+        if (!clawt_ensure_dir(dir, 0700, &error) ||
+            !clawt_write_file_atomic(ask->routine_key_path, ask->routine_key,
+                                     -1, 0600, FALSE, &error)) {
+            g_autofree gchar *message = g_strdup_printf(
+                "the routine's address was saved, but its key could not be "
+                "written, and the MCP key was not changed: %s",
+                error->message);
+
+            asked_refuse(asked, CLAWT_ERROR_FAILED, message);
+            return;
+        }
+    }
+
+    clawt_grok_store_test_hook_run("grok_setup_mint");
+    ask_mint(self, ask, asked);
+
+    /* ask_mint() refused: say what that leaves. */
+    if (asked->error != NULL) {
+        g_autofree gchar *message = g_strdup_printf(
+            "the routine's address and key were saved, but the MCP key was "
+            "not rotated: %s", asked->error);
+
+        asked_refuse(asked, asked->code, message);
+    }
+}
+
+/*
  * grok.remove on the worker.  An open job is cancelled first: settled
  * as unanswered, so the one statement that settles refuses the bot's
  * late report, and the agent told -- by the completion -- rather than
@@ -5709,6 +5792,12 @@ grok_ask_worker(GTask        *task,
                          "Grok jobs are not available");
         else
             ask_mint(self, ask, asked);
+    } else if (g_strcmp0(ask->kind, "grok.setup") == 0) {
+        if (grok_has_stopped(self))
+            asked_refuse(asked, CLAWT_ERROR_NOT_SUPPORTED,
+                         "Grok jobs are not available");
+        else
+            ask_setup(self, ask, asked);
     } else if (!store_usable(self)) {
         asked_refuse(asked, CLAWT_ERROR_NOT_SUPPORTED,
                      "Grok jobs are not available");
@@ -5838,6 +5927,77 @@ answer_mint(ClawtDaemon *self, JsonNode *request, GrokAsk *ask,
 }
 
 /*
+ * The one block grok.setup hands back: the routine's standing prompt,
+ * naming the MCP route, then the MCP connection itself.  Everything the
+ * operator pastes into Grok, once.
+ */
+static gchar *
+setup_block(GrokAsk *ask, const gchar *key)
+{
+    g_autofree gchar *prompt = clawt_grok_routine_prompt(
+        ask->bot, ask->description, ask->mcp_url);
+
+    return g_strdup_printf(
+        "%s\n"
+        "-- clawtilla MCP connection --\n"
+        "Add a remote MCP connection to yourself with this URL and API key. "
+        "It is how you report with clawtilla_grok_report. The API key is a "
+        "password: never write it anywhere else.\n"
+        "URL:     %s\n"
+        "API key: %s\n",
+        prompt, ask->mcp_url, key);
+}
+
+/* grok.setup's answer: the block, the key once, and what was replaced. */
+static JsonNode *
+setup_reply(JsonNode *request, GrokAsk *ask, GrokAsked *asked)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autofree gchar *text = setup_block(ask, asked->key);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "bot");
+    json_builder_add_string_value(builder, ask->bot);
+    json_builder_set_member_name(builder, "text");
+    json_builder_add_string_value(builder, text);
+    json_builder_set_member_name(builder, "routine_url");
+    json_builder_add_string_value(builder, ask->routine_url);
+    json_builder_set_member_name(builder, "routine_key_ref");
+    {
+        /* The reference, never the key: "file:/path", "env:NAME". */
+        g_autofree gchar *ref = g_strdup_printf("%s:%s", ask->token_backend,
+                                                ask->token_locator);
+
+        json_builder_add_string_value(builder, ref);
+    }
+    json_builder_set_member_name(builder, "mcp_url");
+    json_builder_add_string_value(builder, ask->mcp_url);
+    json_builder_set_member_name(builder, "key");
+    json_builder_add_string_value(builder, asked->key);
+    json_builder_set_member_name(builder, "secret_shown_once");
+    json_builder_add_boolean_value(builder, TRUE);
+    json_builder_set_member_name(builder, "rotated");
+    json_builder_add_boolean_value(builder, ask->rotated);
+
+    if (ask->rotated) {
+        json_builder_set_member_name(builder, "notice");
+        json_builder_add_string_value(builder,
+            "This replaced the bot's MCP key: the old key stopped working "
+            "now, so give the bot this block again.");
+    }
+
+    json_builder_end_object(builder);
+
+    /*
+     * The text holds the key; the frame is built from it and the copy
+     * zeroed here, the way asked->key is zeroed when it is freed.
+     */
+    secret_clear(text);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/*
  * The worker's answer, applied and sent.  Daemon thread only.  Always
  * answers -- stopped or not -- since a client, or an in-process caller,
  * is waiting on it.
@@ -5866,7 +6026,10 @@ on_grok_asked(GObject *source, GAsyncResult *result, gpointer user_data)
                                         : "Grok jobs are not available");
     else if (asked->error != NULL)
         reply = clawt_ipc_error_new(ipc->request, asked->code, asked->error);
-    else if (g_strcmp0(ask->kind, "grok.jobs") == 0)
+    else if (g_strcmp0(ask->kind, "grok.setup") == 0) {
+        reply = setup_reply(ipc->request, ask, asked);
+        clawt_event_bus_emit(daemon->bus, "grok.bots_changed", ask->bot);
+    } else if (g_strcmp0(ask->kind, "grok.jobs") == 0)
         reply = answer_jobs(daemon, ipc->request, asked->jobs);
     else if (g_strcmp0(ask->kind, "grok.remove") == 0)
         reply = answer_remove(daemon, ipc->request, ask, asked);
@@ -5887,6 +6050,243 @@ grok_ask(ClawtDaemon *self, JsonNode *request, GrokAsk *ask)
     ask->ipc = grok_ipc_new(self, request);
     task = grok_task_new(self->grok, on_grok_asked, NULL, ask, grok_ask_free);
     store_queue(self->grok, task, grok_ask_worker);
+
+    return grok_ipc_finish(self, ask->ipc);
+}
+
+/*
+ * A routine key as the operator gave it: a secret reference (file:,
+ * env:, command:) is named as it is; anything else is the key itself,
+ * to be written to @path.  Returns the backend nick and sets @locator.
+ */
+static const gchar *
+routine_key_backend(const gchar *key, const gchar *path, gchar **locator)
+{
+    static const gchar *const backends[] = { "file", "env", "command" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(backends); i++) {
+        gsize n = strlen(backends[i]);
+
+        if (strncmp(key, backends[i], n) == 0 && key[n] == ':' &&
+            key[n + 1] != '\0') {
+            *locator = g_strdup(key + n + 1);
+            return backends[i];
+        }
+    }
+
+    *locator = g_strdup(path);
+    return NULL;
+}
+
+/* Queues grok.setup's key file and mint on the store worker. */
+static void
+setup_queue(GrokAsk *ask)
+{
+    g_autoptr(GTask) task = grok_task_new(ask->grok, on_grok_asked, NULL,
+                                          ask, grok_ask_free);
+
+    store_queue(ask->grok, task, grok_ask_worker);
+}
+
+/* A grok.setup waiting for its request's save to land. */
+typedef struct {
+    GrokAsk *ask;   /* owned until queued or answered */
+} SetupWait;
+
+static void
+setup_wait_free(gpointer data)
+{
+    SetupWait *wait = data;
+
+    /* Never settled -- the daemon went away first: said so. */
+    if (wait->ask != NULL) {
+        grok_ipc_answer(wait->ask->ipc, clawt_ipc_error_new(
+            wait->ask->ipc->request, CLAWT_ERROR_FAILED,
+            "the request ended before its save did; the MCP key was not "
+            "changed"));
+        grok_ask_free(wait->ask);
+    }
+
+    g_free(wait);
+}
+
+/*
+ * Daemon thread: the request's save has landed, or was refused.  Refused,
+ * the answer says so and nothing is written or minted -- the bot's MCP
+ * key goes on working.  Landed, the key file and the mint are queued.
+ */
+static void
+setup_saved(ClawtDaemon *daemon, const GError *refused, gpointer data)
+{
+    SetupWait *wait = data;
+    GrokAsk *ask = g_steal_pointer(&wait->ask);
+
+    (void)daemon;
+
+    if (refused != NULL) {
+        g_autofree gchar *message = g_strdup_printf(
+            "the routine's address and key were not saved, and the MCP key "
+            "was not changed: %s", refused->message);
+
+        grok_ipc_answer(ask->ipc, clawt_ipc_error_new(ask->ipc->request,
+                                                      refused->code,
+                                                      message));
+        grok_ask_free(ask);
+        return;
+    }
+
+    setup_queue(ask);
+}
+
+/*
+ * grok.setup (VENTURE #349): a bot set up in one step.  The routine's
+ * address and key go into its grokbot integration, an MCP key is minted
+ * (replacing any it had), and one block -- the routine prompt and the
+ * MCP connection -- comes back to paste into Grok.  Checked and the
+ * config changed here, on the daemon's thread, with no I/O: the config's
+ * writer thread saves it, and only once that save has landed are the key
+ * file and the mint queued on the store worker (ask_setup()).
+ */
+static JsonNode *
+handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    const gchar *bot = clawt_ipc_payload_string(payload, "bot");
+    const gchar *url = clawt_ipc_payload_string(payload, "routine_url");
+    const gchar *key = clawt_ipc_payload_string(payload, "routine_key");
+    g_autoptr(ClawtIntegrationBinding) binding = any_binding_named(self, bot);
+    g_autoptr(GUri) uri = NULL;
+    g_autofree gchar *reason = NULL;
+    g_autofree gchar *mcp_url = NULL;
+    g_autofree gchar *folded = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *path = NULL;
+    g_autoptr(JsonObject) fields = json_object_new();
+    g_autoptr(GError) error = NULL;
+    const gchar *name;
+    const gchar *backend;
+    const gchar *scheme;
+    ClawtIntegrationConfig *instance;
+    GrokAsk *ask;
+
+    if (binding == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                   "no agent can reach a Grok bot by that "
+                                   "name; add its grokbot integration "
+                                   "first (`clawtilla grok help`)");
+
+    if (self->grok == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                   "Grok jobs are not available");
+
+    name = clawt_integration_binding_get_name(binding);
+    instance = clawt_config_get_integration(self->config, name);
+
+    if (instance == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                   "that bot's integration is not in the "
+                                   "configuration file");
+
+    /* The address the daemon will POST to: parsed only, nothing dialled. */
+    if (url != NULL)
+        uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+
+    scheme = uri != NULL ? g_uri_get_scheme(uri) : NULL;
+
+    if (uri == NULL || g_uri_get_host(uri) == NULL ||
+        *g_uri_get_host(uri) == '\0' ||
+        (g_ascii_strcasecmp(scheme, "https") != 0 &&
+         g_ascii_strcasecmp(scheme, "http") != 0))
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "routine_url must be the routine's "
+                                   "webhook address, an http(s) URL");
+
+    if (key == NULL || *key == '\0' || strpbrk(key, "\r\n") != NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "routine_key must be the routine's key, "
+                                   "on one line, or a secret reference "
+                                   "(file:, env:, command:)");
+
+    /*
+     * Refused before anything is minted: a key for an endpoint the bot
+     * cannot reach would be a key with nothing to connect to, and with
+     * no listener on the tailnet no job could be sent to the bot either.
+     * callback_host() is the same check a send makes, and says why.
+     */
+    mcp_url = mcp_url_for(self);
+
+    if (mcp_url == NULL) {
+        g_autofree gchar *host = callback_host(self, &reason);
+
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                   reason != NULL ? reason
+                                   : "the MCP endpoint cannot be reached");
+    }
+
+    folded = fold_bot_name(bot);
+    file = g_strdup_printf("%s.routine-key", folded);
+    path = g_build_filename(self->state_dir, "grok", file, NULL);
+
+    ask = g_new0(GrokAsk, 1);
+    ask->kind = g_strdup("grok.setup");
+    ask->bot = g_strdup(bot);
+    ask->integration = g_strdup(name);
+    ask->description = g_strdup(
+        clawt_integration_binding_get_string(binding, "description"));
+    ask->mcp_url = g_steal_pointer(&mcp_url);
+    ask->routine_url = g_strdup(url);
+    ask->key_path = mcp_key_path_in(self->state_dir, bot);
+    ask->rotated = bot_has_mcp_key(self, bot);
+
+    backend = routine_key_backend(key, path, &ask->token_locator);
+
+    if (backend != NULL) {
+        ask->token_backend = g_strdup(backend);
+    } else {
+        ask->token_backend = g_strdup("file");
+        ask->routine_key = g_strdup(key);
+        ask->routine_key_path = g_strdup(path);
+    }
+
+    /*
+     * The config first.  Changed here, on the daemon's thread that owns
+     * it, and saved by its writer thread as part of this request's saves
+     * (handle_request_saving()); a save refused at once is answered now,
+     * with nothing minted.
+     */
+    json_object_set_string_member(fields, "url", url);
+    json_object_set_string_member(fields, "secret_key", "token");
+    json_object_set_string_member(fields, "secret_backend",
+                                  ask->token_backend);
+    json_object_set_string_member(fields, "secret_locator",
+                                  ask->token_locator);
+
+    if (!clawt_daemon_apply_integration_fields(instance, fields, &error) ||
+        !clawt_config_save(self->config, &error) ||
+        !clawt_daemon_reload_after_save_emit(self, "integration.changed",
+                                             name, &error)) {
+        grok_ask_free(ask);
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
+
+    ask->grok = grok_ref(self->grok);
+    ask->ipc = grok_ipc_new(self, request);
+
+    /*
+     * Then the key file and the mint, once that save has landed: a
+     * refused save leaves the bot's MCP key as it was.  A request made
+     * in-process cannot be deferred and its saves are only written once
+     * it returns, so there the mint is queued at once and the caller's
+     * own request turns a refused save into the refusal.
+     */
+    if (ask->ipc->waited) {
+        setup_queue(ask);
+    } else {
+        SetupWait *wait = g_new0(SetupWait, 1);
+
+        wait->ask = ask;
+        clawt_daemon_after_save(self, setup_saved, wait, setup_wait_free);
+    }
 
     return grok_ipc_finish(self, ask->ipc);
 }
@@ -6045,6 +6445,9 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
 
         return grok_ask(self, request, ask);
     }
+
+    if (g_strcmp0(kind, "grok.setup") == 0)
+        return handle_setup(self, request, payload);
 
     *handled = FALSE;
 

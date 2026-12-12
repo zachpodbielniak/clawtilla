@@ -2036,6 +2036,18 @@ gboolean clawt_daemon_grok_test_store_worker_waiting(void);
  */
 guint clawt_daemon_grok_test_store_closes(void);
 
+/*
+ * clawt_daemon_grok_test_set_mcp_url: (skip)
+ * @url: (nullable): the MCP endpoint to report, or %NULL to ask again
+ *
+ * Test only.  Process-wide: while set, the daemon takes @url as the MCP
+ * endpoint a bot can reach, as it would on a machine whose listener is
+ * on the tailnet -- which a test daemon's never is.  grok.setup refuses
+ * without an endpoint (VENTURE #349), so its tests set one.  Set and
+ * cleared from the test's own thread with no request in flight.
+ */
+void clawt_daemon_grok_test_set_mcp_url(const gchar *url);
+
 /* How long clawt_daemon_run() waits for the Grok store worker to finish. */
 #define CLAWT_GROK_CLOSE_WAIT_SECONDS (10)
 
