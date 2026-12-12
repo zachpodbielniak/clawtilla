@@ -439,6 +439,28 @@ gboolean clawt_usage_prime(ClawtUsage *self, const gchar *agent_id,
 						  const gchar *db_path, GError **error);
 
 /**
+ * clawt_usage_prime_queued:
+ * @self: a #ClawtUsage
+ * @agent_id: whose baseline to establish
+ * @db_path: that agent's libreclaw database
+ *
+ * clawt_usage_prime(), run on the store writer rather than the calling
+ * thread (VENTURE #416).  The daemon primes when an agent's link comes
+ * up and before it starts, on its main context, and priming opens and
+ * queries the agent's SQLite file.
+ *
+ * Ordering is what keeps it correct: the writer is one thread and every
+ * asynchronous drain (clawt_usage_drain_tagged_async()) is pushed there
+ * too, so a drain queued after this call reads from the primed watermark.
+ * A synchronous drain that overtakes it finds the mark unprimed and
+ * charges nothing, which is what an unprimed drain always did.  A
+ * failure is logged on the writer; there is nobody to hand it back to.
+ */
+void clawt_usage_prime_queued(ClawtUsage  *self,
+                              const gchar *agent_id,
+                              const gchar *db_path);
+
+/**
  * clawt_usage_drain:
  * @self: a #ClawtUsage
  * @agent_id: whose usage to read

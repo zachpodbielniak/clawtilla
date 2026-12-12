@@ -264,6 +264,48 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
     return link_call_saving(self, link, request);
 }
 
+/*
+ * What an empty transcript index is seeded with: every message of every
+ * room, already in memory -- clawt_room_manager_load() read them back
+ * through clawt_room_restore().  On the daemon's context.
+ */
+static void
+gather_transcripts(GPtrArray *room_ids, GPtrArray *messages,
+                   gpointer user_data)
+{
+    g_autoptr(ClawtDaemon) self = g_weak_ref_get(user_data);
+    g_autoptr(GPtrArray) rooms = NULL;
+    guint room_index;
+
+    if (self == NULL || self->rooms == NULL)
+        return;
+
+    rooms = clawt_room_manager_list(self->rooms);
+
+    for (room_index = 0; rooms != NULL && room_index < rooms->len;
+         room_index++) {
+        ClawtRoom *room = g_ptr_array_index(rooms, room_index);
+        g_autoptr(GPtrArray) history = clawt_room_get_history(room, 0);
+        guint message_index;
+
+        for (message_index = 0;
+             history != NULL && message_index < history->len;
+             message_index++) {
+            g_ptr_array_add(room_ids, g_strdup(clawt_room_get_id(room)));
+            g_ptr_array_add(messages, clawt_message_copy(
+                g_ptr_array_index(history, message_index)));
+        }
+    }
+}
+
+/* Any thread: the seed may be dropped on the store writer. */
+static void
+free_weak_daemon(gpointer data)
+{
+    g_weak_ref_clear(data);
+    g_free(data);
+}
+
 /* Snapshot historical costs before any startup hook or mailbox can run work.
  * Priming is idempotent, so a reconnect cannot discard pending current costs. */
 static void
@@ -271,7 +313,6 @@ prime_agent_usage(ClawtDaemon *self, const gchar *agent_id)
 {
 	g_autofree gchar *state_dir = NULL;
 	g_autofree gchar *db_path = NULL;
-	g_autoptr(GError) error = NULL;
 
 	if (self->usage == NULL)
 		return;
@@ -279,9 +320,13 @@ prime_agent_usage(ClawtDaemon *self, const gchar *agent_id)
 	if (state_dir == NULL)
 		return;
 	db_path = clawt_usage_database_path(state_dir);
-	if (!clawt_usage_prime(self->usage, agent_id, db_path, &error))
-		g_warning("usage: cannot establish the baseline for %s: %s", agent_id,
-			error != NULL ? error->message : "unknown database error");
+	/*
+	 * On the store writer, ahead of every drain this agent's replies
+	 * will queue there (VENTURE #416): priming opens and reads the
+	 * agent's SQLite file, and this runs on the daemon's context at
+	 * every link-up and start.
+	 */
+	clawt_usage_prime_queued(self->usage, agent_id, db_path);
 }
 
 static void
@@ -10328,31 +10373,20 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * The transcripts are already in memory: clawt_room_manager_load()
      * has just read every one of them back through clawt_room_restore().
      */
-    if (self->transcripts != NULL &&
-        clawt_transcript_index_count(self->transcripts) == 0) {
-        g_autoptr(GPtrArray) rooms = clawt_room_manager_list(self->rooms);
-        guint indexed = 0;
-        guint room_index;
+    if (self->transcripts != NULL) {
+        GWeakRef *weak = g_new0(GWeakRef, 1);
 
-        for (room_index = 0; rooms != NULL && room_index < rooms->len;
-             room_index++) {
-            ClawtRoom *room = g_ptr_array_index(rooms, room_index);
-            g_autoptr(GPtrArray) history = clawt_room_get_history(room, 0);
-            guint message_index;
-
-            for (message_index = 0;
-                 history != NULL && message_index < history->len;
-                 message_index++) {
-                if (clawt_transcript_index_add(
-                        self->transcripts, clawt_room_get_id(room),
-                        g_ptr_array_index(history, message_index), NULL))
-                    indexed++;
-            }
-        }
-
-        if (indexed > 0)
-            g_message("transcripts: indexed %u message(s) already on disk",
-                      indexed);
+        /*
+         * Counted on the store writer, and gathered back here only when
+         * the index is empty (VENTURE #416): the count is a query, and
+         * this is daemon start on the main context.  Held weakly, since
+         * the gather lands after this returns and the daemon may be gone.
+         */
+        g_weak_ref_init(weak, self);
+        clawt_transcript_index_seed_queued(self->transcripts,
+                                           self->main_context,
+                                           gather_transcripts, weak,
+                                           free_weak_daemon);
     }
 
     self->mcp_tools = clawt_mcp_tools_new(self->agents, self->tasks,

@@ -330,6 +330,176 @@ test_drain_lands_on_the_callers_thread(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── (a') Priming an agent's usage when its link comes up ─────────── */
+
+typedef struct {
+	Fixture  *fixture;
+	gint64    took;
+	gboolean  sent;
+} LinkUp;
+
+/* On the daemon's context: the link server announcing the agent. */
+static gboolean
+announce_link(
+	gpointer data
+){
+	LinkUp *up = data;
+	ClawtLinkServer *links = clawt_daemon_get_link_server(up->fixture->daemon);
+	gint64 start = g_get_monotonic_time();
+
+	g_signal_emit_by_name(links, "link-added", "worker");
+	up->took = g_get_monotonic_time() - start;
+	up->sent = TRUE;
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * VENTURE #416: prime_agent_usage() opened and queried the agent's
+ * libreclaw database on the daemon's context at every link-up and start.
+ * It is queued on the store writer now, ahead of the drains -- so the
+ * link-up returns in less than one slow store job, the ticks keep coming,
+ * and the turn recorded before the link came up is still history: the
+ * first drain afterwards charges only what came after it.
+ */
+static void
+test_link_up_primes_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *sessions = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 give_up;
+	Landing landing = { NULL, 0, FALSE };
+	LinkUp up = { 0 };
+	Ticker ticker;
+	GSource *tick;
+	GSource *idle;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	config = clawt_config_load(fixture.config_path, &error);
+	g_assert_no_error(error);
+	state_dir = clawt_config_agent_state_dir(config, "worker");
+	db_path = clawt_usage_database_path(state_dir);
+	sessions = g_path_get_dirname(db_path);
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+
+	/* a turn from before this daemon: history, never charged */
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "old", "clawtilla", "room",
+		"model", "model", 1, 1, 900000, now - 60, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	clawt_store_writer_flush();
+	/* whatever start primed, so the link-up is the one that primes */
+	clawt_usage_forget(fixture.daemon->usage, "worker");
+	g_assert_false(clawt_usage_is_primed(fixture.daemon->usage, "worker"));
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	tick = ticker_attach(fixture.context, &ticker);
+	up.fixture = &fixture;
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, announce_link, &up, NULL);
+	g_source_attach(idle, fixture.context);
+	g_source_unref(idle);
+
+	/* less than one store delay: the prime is still queued after it */
+	run_for(fixture.context, STORE_DELAY_MS * 1000 / 2, &up.sent);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("link-up took %" G_GINT64_FORMAT " us, longest gap %"
+	               G_GINT64_FORMAT " us over %u ticks", up.took,
+	               ticker.max_gap, ticker.ticks);
+	g_assert_cmpint(up.took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	/*
+	 * Not primed on the caller: the job is still behind the slow writer.
+	 * A link-up that primed synchronously is primed here already.
+	 */
+	g_assert_false(clawt_usage_is_primed(fixture.daemon->usage, "worker"));
+
+	/* the turn after the link came up is the only one charged */
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_true(clawt_usage_is_primed(fixture.daemon->usage, "worker"));
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "new", "clawtilla", "room",
+		"model", "model", 1, 1, 125000, now, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	/* landing where this test iterates */
+	g_main_context_push_thread_default(fixture.context);
+	clawt_usage_drain_tagged_async(fixture.daemon->usage, "worker", db_path,
+	                               NULL, on_drained, &landing, NULL);
+	g_main_context_pop_thread_default(fixture.context);
+	give_up = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!landing.landed && g_get_monotonic_time() < give_up)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_assert_true(landing.landed);
+	g_assert_cmpint(landing.cost, ==, 125000);
+
+	fixture_teardown(&fixture);
+}
+
+/* ── (a'') Indexing a routed message ─────────────────────────────── */
+
+/*
+ * VENTURE #416: the router indexed every message it recorded into the
+ * transcript index on the daemon's context -- an INSERT, two more where
+ * FTS5 exists.  It is a store job now: with the writer slowed the record
+ * returns at once and the row is not there yet; after a flush it is.
+ */
+static void
+test_transcript_index_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	gint64 start;
+	gint64 took;
+	guint before;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(fixture.daemon->transcripts);
+	clawt_store_writer_flush();
+	before = clawt_transcript_index_count(fixture.daemon->transcripts);
+
+	message = clawt_message_new("worker", "user",
+	                            "a line worth finding later");
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	start = g_get_monotonic_time();
+	g_assert_true(clawt_mailbox_router_record(fixture.daemon->router,
+	                                          message, &error));
+	took = g_get_monotonic_time() - start;
+	g_assert_no_error(error);
+
+	g_test_message("record took %" G_GINT64_FORMAT " us", took);
+	g_assert_cmpint(took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpuint(clawt_transcript_index_count(fixture.daemon->transcripts),
+	                 ==, before);
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_cmpuint(clawt_transcript_index_count(fixture.daemon->transcripts),
+	                 ==, before + 1);
+
+	fixture_teardown(&fixture);
+}
+
 /* ── (b) A lease and its acknowledgement ─────────────────────────── */
 
 typedef struct {
@@ -705,6 +875,10 @@ main(int argc, char *argv[])
 	                test_reply_drain_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/usage/drain-lands-on-the-callers-thread",
 	                test_drain_lands_on_the_callers_thread);
+	g_test_add_func("/store-offloop/usage/link-up-primes-off-the-loop",
+	                test_link_up_primes_off_the_loop);
+	g_test_add_func("/store-offloop/transcripts/index-off-the-loop",
+	                test_transcript_index_off_the_loop);
 	g_test_add_func("/store-offloop/mailbox/lease-ack-keeps-the-loop-running",
 	                test_lease_ack_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",
