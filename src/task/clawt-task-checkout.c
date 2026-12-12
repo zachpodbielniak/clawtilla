@@ -1472,6 +1472,276 @@ clawt_task_checkout_open(
 	return TRUE;
 }
 
+/*
+ * What the worker hands back.  The live task is not in here: the caller
+ * looks it up again and applies these with the setters.
+ */
+typedef struct {
+	gchar             *repository;
+	gchar             *path;
+	gchar             *branch;
+	gchar             *base;
+	gchar             *guest;
+	ClawtCheckoutMode  mode;
+} OpenedCheckout;
+
+typedef struct {
+	ClawtTask        *scratch;
+	ClawtAgentConfig *assignee;
+	ClawtConfig      *fleet;
+	gchar            *repository;
+	gchar            *base;
+} OpenJob;
+
+typedef struct {
+	gchar             *repository;
+	gchar             *root;
+	gchar             *destination;
+	gchar             *branch;
+	ClawtCheckoutMode  mode;
+} DiscardJob;
+
+static void
+opened_checkout_free(
+	gpointer data
+){
+	OpenedCheckout *opened = data;
+
+	if (opened == NULL)
+		return;
+
+	g_free(opened->repository);
+	g_free(opened->path);
+	g_free(opened->branch);
+	g_free(opened->base);
+	g_free(opened->guest);
+	g_free(opened);
+}
+
+static void
+open_job_free(
+	gpointer data
+){
+	OpenJob *job = data;
+
+	if (job == NULL)
+		return;
+
+	if (job->scratch != NULL)
+		clawt_task_free(job->scratch);
+
+	/*
+	 * The fleet config first.  An agent config does not own it, but the
+	 * worker reads through that unowned pointer, so the ref has to
+	 * outlive the call and drop only after the agent config is done.
+	 */
+	g_clear_object(&job->fleet);
+	clawt_agent_config_unref(job->assignee);
+	g_free(job->repository);
+	g_free(job->base);
+	g_free(job);
+}
+
+static void
+discard_job_free(
+	gpointer data
+){
+	DiscardJob *job = data;
+
+	if (job == NULL)
+		return;
+
+	g_free(job->repository);
+	g_free(job->root);
+	g_free(job->destination);
+	g_free(job->branch);
+	g_free(job);
+}
+
+/*
+ * The blocking open, on a worker.  CHECKOUT_PLAIN, the same runner
+ * create_full already uses: it writes the worktree and keeps the
+ * operator's hooks.  The time-limited reader is Landlock'd to write
+ * nothing, so it cannot make a checkout, and a deadline would kill a
+ * large clone that is still going.
+ */
+static void
+open_in_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	OpenJob *job = task_data;
+	OpenedCheckout *opened;
+	GError *error = NULL;
+
+	(void)source_object;
+	(void)cancellable;
+
+	if (g_task_return_error_if_cancelled(task))
+		return;
+
+	if (!clawt_task_checkout_open(job->scratch, job->assignee,
+	                              job->repository, job->base, &error)) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	opened = g_new0(OpenedCheckout, 1);
+	opened->repository = g_strdup(clawt_task_get_checkout_repo(job->scratch));
+	opened->path = g_strdup(clawt_task_get_checkout_path(job->scratch));
+	opened->branch = g_strdup(clawt_task_get_checkout_branch(job->scratch));
+	opened->base = g_strdup(clawt_task_get_checkout_base(job->scratch));
+	opened->guest = g_strdup(clawt_task_get_checkout_guest(job->scratch));
+	opened->mode = clawt_task_get_checkout_mode(job->scratch);
+	g_task_return_pointer(task, opened, opened_checkout_free);
+}
+
+void
+clawt_task_checkout_open_async(
+	ClawtTask           *task,
+	ClawtAgentConfig    *assignee,
+	const gchar         *repository,
+	const gchar         *base,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GTask) gtask = NULL;
+	OpenJob *job;
+
+	g_return_if_fail(task != NULL);
+	g_return_if_fail(repository != NULL);
+
+	/*
+	 * Always a worker, including a checkout that will fail at once.
+	 * Returning the error here would run the callback inline, on the
+	 * loop, and the directory test is itself a disk read.
+	 */
+	job = g_new0(OpenJob, 1);
+	job->scratch = clawt_task_copy(task);
+	job->repository = g_strdup(repository);
+	job->base = g_strdup(base);
+
+	if (assignee != NULL) {
+		job->assignee = clawt_agent_config_ref(assignee);
+		job->fleet = clawt_agent_config_get_config(job->assignee);
+
+		if (job->fleet != NULL)
+			g_object_ref(job->fleet);
+	}
+
+	gtask = g_task_new(NULL, cancellable, callback, user_data);
+	g_task_set_source_tag(gtask, clawt_task_checkout_open_async);
+	g_task_set_task_data(gtask, job, open_job_free);
+	g_task_run_in_thread(gtask, open_in_thread);
+}
+
+gboolean
+clawt_task_checkout_open_finish(
+	GAsyncResult       *result,
+	gchar             **out_repository,
+	gchar             **out_path,
+	gchar             **out_branch,
+	gchar             **out_base,
+	gchar             **out_guest,
+	ClawtCheckoutMode  *out_mode,
+	GError            **error
+){
+	OpenedCheckout *opened;
+
+	g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
+
+	opened = g_task_propagate_pointer(G_TASK(result), error);
+
+	if (opened == NULL)
+		return FALSE;
+
+	if (out_repository != NULL)
+		*out_repository = g_steal_pointer(&opened->repository);
+	if (out_path != NULL)
+		*out_path = g_steal_pointer(&opened->path);
+	if (out_branch != NULL)
+		*out_branch = g_steal_pointer(&opened->branch);
+	if (out_base != NULL)
+		*out_base = g_steal_pointer(&opened->base);
+	if (out_guest != NULL)
+		*out_guest = g_steal_pointer(&opened->guest);
+	if (out_mode != NULL)
+		*out_mode = opened->mode;
+
+	opened_checkout_free(opened);
+
+	return TRUE;
+}
+
+static void
+discard_in_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	DiscardJob *job = task_data;
+	GError *error = NULL;
+
+	(void)source_object;
+	(void)cancellable;
+
+	if (g_task_return_error_if_cancelled(task))
+		return;
+
+	if (!clawt_task_checkout_remove(job->repository, job->root,
+	                                job->destination, job->branch,
+	                                job->mode, &error)) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_task_checkout_discard_async(
+	const gchar         *repository,
+	const gchar         *path,
+	const gchar         *branch,
+	ClawtCheckoutMode    mode,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GTask) task = NULL;
+	DiscardJob *job;
+
+	g_return_if_fail(repository != NULL);
+	g_return_if_fail(path != NULL);
+	g_return_if_fail(branch != NULL);
+
+	job = g_new0(DiscardJob, 1);
+	job->repository = g_strdup(repository);
+	job->root = g_path_get_dirname(path);
+	job->destination = g_strdup(path);
+	job->branch = g_strdup(branch);
+	job->mode = mode;
+
+	task = g_task_new(NULL, cancellable, callback, user_data);
+	g_task_set_source_tag(task, clawt_task_checkout_discard_async);
+	g_task_set_task_data(task, job, discard_job_free);
+	g_task_run_in_thread(task, discard_in_thread);
+}
+
+gboolean
+clawt_task_checkout_discard_finish(
+	GAsyncResult  *result,
+	GError       **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
+
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
 /* @key's template from @assignee's fleet, with every `{agent}` its id. */
 static gchar *
 author_template_for(

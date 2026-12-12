@@ -1363,6 +1363,108 @@ routine_agent_withheld(const gchar *agent_id, gpointer user_data)
  * transcript into the task result and the Flow tab, and moving somebody's
  * output is not a thing to do to them silently.
  */
+/*
+ * A worktree routine's delivery, once its checkout exists.
+ *
+ * The run already returned the task id: the runner has recorded it as
+ * started, and the prompt it was given is gone.  Everything here is a
+ * copy taken before that return.  A checkout that cannot be made fails
+ * the task with the same sentence the blocking path used to return.
+ */
+typedef struct {
+    gchar   *routine_id;
+    gchar   *agent_id;
+    gchar   *task_id;
+    gchar   *prompt;
+    gchar   *sender;
+    gchar   *target;
+    gchar   *directory;
+    gboolean by_hand;
+    gint64   run_at_us;
+} RoutineCheckout;
+
+static void
+routine_checkout_free(gpointer data)
+{
+    RoutineCheckout *job = data;
+
+    if (job == NULL)
+        return;
+
+    g_free(job->routine_id);
+    g_free(job->agent_id);
+    g_free(job->task_id);
+    g_free(job->prompt);
+    g_free(job->sender);
+    g_free(job->target);
+    g_free(job->directory);
+    g_free(job);
+}
+
+static void
+on_routine_checkout(ClawtDaemon *self, ClawtTask *task,
+                    ClawtCheckoutThenKind kind, const GError *error,
+                    gpointer data)
+{
+    RoutineCheckout *job = data;
+    g_autoptr(GError) deliver_error = NULL;
+    g_autofree gchar *why = NULL;
+
+    if (kind == CLAWT_CHECKOUT_THEN_DROPPED || self->tasks == NULL)
+        return;
+
+    if (kind == CLAWT_CHECKOUT_THEN_FAILED || task == NULL) {
+        why = g_strdup_printf(
+            "its checkout of %s could not be made: %s", job->directory,
+            (error != NULL && error->message != NULL)
+                ? error->message : "it failed");
+        clawt_task_manager_fail(self->tasks, job->task_id, why);
+        return;
+    }
+
+    if (!clawt_daemon_project_place(self, task, NULL, job->directory,
+                                    FALSE, &deliver_error)) {
+        clawt_task_manager_fail(self->tasks, job->task_id,
+                                deliver_error->message);
+        return;
+    }
+
+    clawt_task_manager_save(self->tasks, task, NULL);
+
+    {
+        g_autofree gchar *where = clawt_task_checkout_guidance(task);
+        g_autofree gchar *body = g_strconcat(job->prompt, where, NULL);
+        g_autoptr(ClawtMessage) message = clawt_message_new(job->target,
+                                                            job->sender,
+                                                            body);
+        const gchar *fail_why;
+
+        clawt_message_set_task_id(message, job->task_id);
+        clawt_message_set_model(message, routine_model(self, job->routine_id));
+        clawt_message_set_by_hand(message, job->by_hand);
+
+        if (clawt_mailbox_router_send(self->router, message,
+                                      &deliver_error) < 0) {
+            fail_why = (deliver_error != NULL) ? deliver_error->message
+                                               : "it could not be delivered";
+
+            if (job->by_hand ||
+                g_error_matches(deliver_error, CLAWT_ERROR,
+                                CLAWT_ERROR_LOOP_LIMIT))
+                clawt_task_manager_cancel(self->tasks, job->task_id, fail_why,
+                                          CLAWT_SYSTEM_SENDER);
+            else
+                clawt_task_manager_fail(self->tasks, job->task_id, fail_why);
+
+            return;
+        }
+    }
+
+    clawt_event_bus_emit(self->bus, "routine.ran", job->routine_id);
+    clawt_daemon_routine_start_watch(self, job->routine_id, job->agent_id,
+                                     job->run_at_us);
+}
+
 static const gchar *
 run_routine(const gchar *routine_id, const gchar *agent_id,
             const gchar *prompt, gboolean by_hand, gpointer user_data,
@@ -1374,7 +1476,6 @@ run_routine(const gchar *routine_id, const gchar *agent_id,
     const gchar *sender = "user";
     const gchar *target = agent_id;
     gboolean read_only = FALSE;
-    g_autofree gchar *checkout_prompt = NULL;
     /* Taken first, so an edit saved while this runs is after it. */
     gint64 run_at_us = g_get_real_time();
 
@@ -1479,42 +1580,28 @@ run_routine(const gchar *routine_id, const gchar *agent_id,
 
         if (routine != NULL && directory != NULL && *directory != '\0' &&
             clawt_routine_get_boolean(routine, "worktree")) {
-            g_autoptr(GError) checkout_error = NULL;
-
-            if (!clawt_task_checkout_open(task,
-                    clawt_config_get_agent(self->config, agent_id),
-                    directory, NULL, &checkout_error)) {
-                g_autofree gchar *why = g_strdup_printf(
-                    "its checkout of %s could not be made: %s", directory,
-                    checkout_error->message);
-
-                clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                        why);
-                g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                                    why);
-                return NULL;
-            }
+            RoutineCheckout *job = g_new0(RoutineCheckout, 1);
+            const gchar *task_id = clawt_task_get_id(task);
 
             /*
-             * Its project, by the directory; a project that has stopped
-             * taking work fails the run, as it refuses a delegation.
+             * The id goes back now, before git.  The runner records the
+             * run as started, and a checkout that cannot be made fails
+             * that task afterwards instead of holding the loop.  Delivery,
+             * the project and routine.ran wait until the checkout exists.
              */
-            if (!clawt_daemon_project_place(self, task, NULL, directory,
-                                            FALSE, &checkout_error)) {
-                clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                        checkout_error->message);
-                g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
-                                    checkout_error->message);
-                return NULL;
-            }
-
-            clawt_task_manager_save(self->tasks, task, NULL);
-            {
-                g_autofree gchar *where = clawt_task_checkout_guidance(task);
-
-                checkout_prompt = g_strconcat(prompt, where, NULL);
-            }
-            prompt = checkout_prompt;
+            job->routine_id = g_strdup(routine_id);
+            job->agent_id = g_strdup(agent_id);
+            job->task_id = g_strdup(task_id);
+            job->prompt = g_strdup(prompt);
+            job->sender = g_strdup(sender);
+            job->target = g_strdup(target);
+            job->directory = g_strdup(directory);
+            job->by_hand = by_hand;
+            job->run_at_us = run_at_us;
+            clawt_daemon_checkout_then(self, task, directory, NULL,
+                                       on_routine_checkout, job,
+                                       routine_checkout_free);
+            return task_id;
         }
     }
 

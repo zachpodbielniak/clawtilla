@@ -5635,7 +5635,8 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
             "Work that changes code goes in a checkout of its own. Give\n"
             "~clawtilla_delegate~ a ~repo~ (the repository's absolute path\n"
             "on the host, and a ~base~ ref if not its HEAD) and the assignee\n"
-            "gets a checkout on a branch of its own, and the operator can\n"
+            "gets a checkout on a branch of its own before the work is\n"
+            "handed over, and the operator can\n"
             "read what changed as a diff. If an assignment names a checkout,\n"
             "work only there, commit on its branch, and do not push, merge\n"
             "or touch the repository itself unless asked.\n"
@@ -9306,6 +9307,167 @@ best_of_add_attempt(GPtrArray *attempts, const gchar *agent, const gchar *model)
 }
 
 /*
+ * A clawtilla_delegate whose repository is checked out off the loop.
+ *
+ * Set only around the synchronous tool_delegate() that arms it.  The
+ * tool returns NULL once armed; the starter then runs git and answers
+ * the outer task from the callback.  A sync clawt_mcp_tools_call() leaves
+ * this NULL and keeps the blocking open.
+ */
+typedef struct {
+	ClawtMcpTools *tools;
+	GTask         *outer;
+	JsonNode      *request_id;
+	GObject       *owner;
+	gboolean       owner_gone;
+	gboolean       armed;
+	gboolean       best_of;
+	gchar         *agent_id;
+	gchar         *turn_room;
+	gchar         *task_id;
+	gchar         *assignee;
+	gchar         *work;
+	gchar         *repo;
+	gchar         *base;
+	gchar         *project;
+	gboolean       review_given;
+	gboolean       consult;
+	gboolean       own_thread;
+	GStrv          after;
+	gchar         *group_id;
+	GPtrArray     *attempts;
+	gchar         *title;
+	gchar         *reviewer;
+	gchar         *reviewer_note;
+	gchar         *pinned;
+	gchar         *child_id;
+	guint          index;
+} DelegateHop;
+
+static DelegateHop *delegate_hop_current = NULL;
+
+static void delegate_hop_free(DelegateHop *hop);
+
+static void
+delegate_hop_owner_gone(gpointer data, GObject *where)
+{
+	DelegateHop *hop = data;
+
+	(void)where;
+	hop->owner_gone = TRUE;
+	hop->owner = NULL;
+}
+
+static void
+delegate_hop_watch(DelegateHop *hop, ClawtMcpTools *self)
+{
+	if (self->project_data != NULL && G_IS_OBJECT(self->project_data)) {
+		hop->owner = G_OBJECT(self->project_data);
+		g_object_weak_ref(hop->owner, delegate_hop_owner_gone, hop);
+	}
+}
+
+static void
+delegate_hop_unwatch(DelegateHop *hop)
+{
+	if (hop->owner == NULL)
+		return;
+
+	g_object_weak_unref(hop->owner, delegate_hop_owner_gone, hop);
+	hop->owner = NULL;
+}
+
+static void
+delegate_hop_free(DelegateHop *hop)
+{
+	if (hop == NULL)
+		return;
+
+	delegate_hop_unwatch(hop);
+
+	if (hop->outer != NULL)
+		g_object_unref(hop->outer);
+	if (hop->request_id != NULL)
+		json_node_unref(hop->request_id);
+	if (hop->tools != NULL)
+		g_object_unref(hop->tools);
+
+	g_free(hop->agent_id);
+	g_free(hop->turn_room);
+	g_free(hop->task_id);
+	g_free(hop->assignee);
+	g_free(hop->work);
+	g_free(hop->repo);
+	g_free(hop->base);
+	g_free(hop->project);
+	g_strfreev(hop->after);
+	g_free(hop->group_id);
+	g_free(hop->title);
+	g_free(hop->reviewer);
+	g_free(hop->reviewer_note);
+	g_free(hop->pinned);
+	g_free(hop->child_id);
+
+	if (hop->attempts != NULL)
+		g_ptr_array_unref(hop->attempts);
+
+	g_free(hop);
+}
+
+static void
+delegate_hop_arm_plain(DelegateHop *hop, const gchar *agent_id,
+                       const gchar *assignee, const gchar *work,
+                       const gchar *turn_room, const gchar *repo,
+                       const gchar *base, const gchar *project,
+                       gboolean review_given, gboolean consult,
+                       gboolean own_thread, GStrv after,
+                       const gchar *task_id)
+{
+	hop->armed = TRUE;
+	hop->best_of = FALSE;
+	hop->agent_id = g_strdup(agent_id);
+	hop->assignee = g_strdup(assignee);
+	hop->work = g_strdup(work);
+	hop->turn_room = g_strdup(turn_room);
+	hop->repo = g_strdup(repo);
+	hop->base = g_strdup(base);
+	hop->project = g_strdup(project);
+	hop->review_given = review_given;
+	hop->consult = consult;
+	hop->own_thread = own_thread;
+	hop->after = g_strdupv(after);
+	hop->task_id = g_strdup(task_id);
+	delegate_hop_current = NULL;
+}
+
+static void
+delegate_hop_arm_best_of(DelegateHop *hop, const gchar *agent_id,
+                         const gchar *turn_room, const gchar *work,
+                         const gchar *title, const gchar *repo,
+                         const gchar *base, const gchar *project,
+                         const gchar *reviewer, const gchar *reviewer_note,
+                         gboolean review_given, const gchar *group_id,
+                         GPtrArray *attempts)
+{
+	hop->armed = TRUE;
+	hop->best_of = TRUE;
+	hop->agent_id = g_strdup(agent_id);
+	hop->turn_room = g_strdup(turn_room);
+	hop->work = g_strdup(work);
+	hop->title = g_strdup(title);
+	hop->repo = g_strdup(repo);
+	hop->base = g_strdup(base);
+	hop->project = g_strdup(project);
+	hop->reviewer = g_strdup(reviewer);
+	hop->reviewer_note = g_strdup(reviewer_note);
+	hop->review_given = review_given;
+	hop->group_id = g_strdup(group_id);
+	hop->attempts = attempts;
+	hop->index = 0;
+	delegate_hop_current = NULL;
+}
+
+/*
  * One brief, N attempts.  Nothing is created until every attempt, the
  * reviewer and the budget can be refused by name.  Thread is always
  * new: a shared conversation would let the attempts read each other.
@@ -9753,6 +9915,20 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		clawt_task_manager_save(self->tasks, group, "best-of opened");
 	}
 
+	/*
+	 * Git for every candidate, one at a time, off the loop.  None is
+	 * delivered until every checkout exists.  The sync path (no hop)
+	 * keeps the blocking open below.
+	 */
+	if (repo != NULL && *repo != '\0' && delegate_hop_current != NULL) {
+		delegate_hop_arm_best_of(delegate_hop_current, agent_id, turn_room,
+		                         work, title, repo, base_arg,
+		                         argument_string(arguments, "project"),
+		                         reviewer, reviewer_note, spec != NULL,
+		                         group_id, g_steal_pointer(&attempts));
+		return NULL;
+	}
+
 	for (i = 0; i < attempts->len; i++) {
 		BestOfAttempt *attempt = g_ptr_array_index(attempts, i);
 		ClawtTask *child;
@@ -9967,6 +10143,148 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
                            id);
 }
 
+/*
+ * Everything after the checkout: project, room, hold, delivery, reply.
+ *
+ * Shared by the blocking delegate and the async callback, so a refusal
+ * is the same sentence either way.  @after is not freed.
+ */
+static gchar *
+delegate_after_checkout(ClawtMcpTools *self, ClawtTask *task,
+                        const gchar *agent_id, const gchar *assignee,
+                        const gchar *work, const gchar *turn_room,
+                        const gchar *project, gboolean review_given,
+                        gboolean consult, gboolean own_thread,
+                        GStrv after, gboolean *is_error)
+{
+    g_autoptr(GError) error = NULL;
+    const gchar *target = assignee;
+    guint i;
+
+    if (self->project != NULL &&
+        !self->project(task, project, review_given, self->project_data,
+                       &error))
+        return refuse_delegation(self, task, agent_id, error->message,
+                                 is_error);
+
+    clawt_task_set_consult(task, consult);
+
+    if (own_thread) {
+        ClawtRoom *room = (self->room_manager != NULL)
+            ? clawt_room_manager_get_task(self->room_manager,
+                                          clawt_task_get_id(task),
+                                          agent_id, assignee)
+            : NULL;
+
+        if (room == NULL)
+            return refuse_delegation(self, task, agent_id,
+                "thread: new is not available here; delegate it without "
+                "thread and it goes into the conversation you share",
+                is_error);
+
+        clawt_task_set_thread_room(task, clawt_room_get_id(room));
+        target = clawt_room_get_id(room);
+    }
+
+    /*
+     * Everything set above was set on the task directly, after the
+     * manager had already saved it as created: written now, or a restart
+     * restores a task with no room to report back to and no model.
+     */
+    clawt_task_manager_save(self->tasks, task, NULL);
+
+    if (after != NULL && after[0] != NULL) {
+        g_autoptr(GPtrArray) open = NULL;
+
+        for (i = 0; after[i] != NULL; i++) {
+            if (!clawt_task_manager_link(self->tasks, clawt_task_get_id(task),
+                                         after[i], &error))
+                return refuse_delegation(self, task, agent_id,
+                                         error->message, is_error);
+        }
+
+        open = clawt_task_manager_waiting_on(self->tasks,
+                                             clawt_task_get_id(task));
+
+        if (open->len > 0) {
+            g_autofree gchar *guidance =
+                clawt_task_assignment_guidance_for(task);
+            g_autofree gchar *delivered = g_strconcat(work, guidance, NULL);
+            g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
+                "tool", agent_id, target, delivered,
+                outbound_depth(self, agent_id, turn_room),
+                CLAWT_PRIORITY_NORMAL, turn_room);
+            g_autoptr(GString) out = g_string_new(NULL);
+
+            if (!clawt_task_manager_hold_delivery(self->tasks,
+                                                  clawt_task_get_id(task),
+                                                  held, &error))
+                return refuse_delegation(self, task, agent_id,
+                                         error->message, is_error);
+
+            clawt_task_manager_block(self->tasks, clawt_task_get_id(task));
+
+            g_string_append_printf(out,
+                "Delegated to %s as task %s, held until ", assignee,
+                clawt_task_get_id(task));
+
+            for (i = 0; i < open->len; i++)
+                g_string_append_printf(out, "%s%s", i > 0 ? ", " : "",
+                                       (const gchar *)g_ptr_array_index(open,
+                                                                        i));
+
+            g_string_append(out,
+                (open->len == 1) ? " completes" : " have all completed");
+            g_string_append(out,
+                ". It is handed over by itself then -- do not wait for it or "
+                "delegate it again. If one of them fails or is cancelled "
+                "you will be told here, and the task keeps waiting until "
+                "you retry it, cancel the task, or take the wait away with "
+                "clawtilla_task_link.");
+            return g_string_free(g_steal_pointer(&out), FALSE);
+        }
+    }
+
+    {
+        g_autofree gchar *guidance =
+            clawt_task_assignment_guidance_for(task);
+        g_autofree gchar *delivered = g_strconcat(work, guidance, NULL);
+
+        if (!dispatch_delivery(self, agent_id, target, delivered,
+                           clawt_task_get_id(task),
+                           outbound_depth(self, agent_id, turn_room),
+                           CLAWT_PRIORITY_NORMAL,
+                           turn_room,
+                           FALSE, &error))
+            return refuse_delegation(self, task, agent_id, error->message,
+                                     is_error);
+    }
+
+    {
+        g_autoptr(GString) out = g_string_new(NULL);
+
+        g_string_append_printf(out, "Delegated to %s as task %s.", assignee,
+                               clawt_task_get_id(task));
+
+        if (consult)
+            g_string_append(out, " It is a consultation: they can answer "
+                                 "and do nothing else, and the answer is the "
+                                 "result.");
+
+        if (own_thread)
+            g_string_append_printf(out, " It runs in a room of its own, "
+                                        "'%s'; read it with "
+                                        "clawtilla_room_history.",
+                                   clawt_task_get_thread_room(task));
+
+        g_string_append(out, " You will be notified here when it settles -- "
+                             "no need to poll clawtilla_task_status or ask "
+                             "them how it is going.");
+
+        return g_string_free(g_steal_pointer(&out), FALSE);
+    }
+}
+
 static gchar *
 tool_delegate(ClawtMcpTools *self,
               const gchar   *agent_id,
@@ -9986,7 +10304,6 @@ tool_delegate(ClawtMcpTools *self,
     g_autofree gchar *tags_refusal = NULL;
     gboolean own_thread = FALSE;
     gboolean consult = FALSE;
-    const gchar *target;
     ClawtTask *task;
     guint i;
 
@@ -10211,13 +10528,25 @@ tool_delegate(ClawtMcpTools *self,
     }
 
     /*
-     * A checkout of its own, when the work names a repository: made now,
-     * in the assignee's workspace, so the assignment can say where it is.
-     * A repository that cannot be checked out refuses the delegation
-     * rather than sending the work off to land on top of somebody else's.
+     * A checkout of its own, when the work names a repository.  With a
+     * hop set, git runs on a worker and the reply waits; nothing is
+     * handed to the assignee until the checkout exists.  Without one
+     * (a synchronous call, or a caller that cannot defer) the blocking
+     * open stays, and the error text is the same either way.
      */
     {
         const gchar *repo = argument_string(arguments, "repo");
+
+        if (repo != NULL && *repo != '\0' && delegate_hop_current != NULL) {
+            delegate_hop_arm_plain(delegate_hop_current, agent_id, assignee,
+                                   work, turn_room, repo,
+                                   argument_string(arguments, "base"),
+                                   argument_string(arguments, "project"),
+                                   argument_string(arguments, "review") != NULL,
+                                   consult, own_thread, after,
+                                   clawt_task_get_id(task));
+            return NULL;
+        }
 
         if (repo != NULL && *repo != '\0') {
             ClawtAgent *to = clawt_agent_manager_get(self->agents, assignee);
@@ -10230,168 +10559,11 @@ tool_delegate(ClawtMcpTools *self,
         }
     }
 
-    /*
-     * Its project: named, inherited, or matched by its repository -- and
-     * refused here, before anything is sent, if the project has spent
-     * its budget and stops there.
-     */
-    if (self->project != NULL &&
-        !self->project(task, argument_string(arguments, "project"),
-                       argument_string(arguments, "review") != NULL,
-                       self->project_data, &error))
-        return refuse_delegation(self, task, agent_id, error->message,
-                                 is_error);
-
-    /* Read by the daemon as it delivers the assignment. */
-    clawt_task_set_consult(task, consult);
-
-    /*
-     * A room of its own, when asked: `task:<id>`, with the two of them
-     * as members.  A room is a session key, so the work gets a context
-     * of its own and does not queue behind whatever the pair is already
-     * doing -- the same machinery routines.isolate uses, for the same
-     * reason.  Recorded on the task, so the delegator and the clients
-     * can follow it; the settle notice still comes back to turn_room.
-     */
-    target = assignee;
-
-    if (own_thread) {
-        ClawtRoom *room = (self->room_manager != NULL)
-            ? clawt_room_manager_get_task(self->room_manager,
-                                          clawt_task_get_id(task),
-                                          agent_id, assignee)
-            : NULL;
-
-        if (room == NULL)
-            return refuse_delegation(self, task, agent_id,
-                "thread: new is not available here; delegate it without "
-                "thread and it goes into the conversation you share",
-                is_error);
-
-        clawt_task_set_thread_room(task, clawt_room_get_id(room));
-        target = clawt_room_get_id(room);
-    }
-
-    /*
-     * Everything set above was set on the task directly, after the
-     * manager had already saved it as created: written now, or a restart
-     * restores a task with no room to report back to and no model.
-     */
-    clawt_task_manager_save(self->tasks, task, NULL);
-
-    /*
-     * Waiting for other work: linked, and if any of it has not completed
-     * the delivery is kept rather than sent -- everything it would have
-     * been sent with, so the daemon hands it over later exactly as this
-     * call would have, as this agent, at this hop depth, into the same
-     * conversation.  It goes by itself when the last blocker completes.
-     */
-    if (after != NULL && after[0] != NULL) {
-        g_autoptr(GPtrArray) open = NULL;
-
-        for (i = 0; after[i] != NULL; i++) {
-            if (!clawt_task_manager_link(self->tasks, clawt_task_get_id(task),
-                                         after[i], &error))
-                return refuse_delegation(self, task, agent_id,
-                                         error->message, is_error);
-        }
-
-        open = clawt_task_manager_waiting_on(self->tasks,
-                                             clawt_task_get_id(task));
-
-        if (open->len > 0) {
-            g_autofree gchar *guidance =
-                clawt_task_assignment_guidance_for(task);
-            g_autofree gchar *delivered = g_strconcat(work, guidance, NULL);
-            g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
-                "tool", agent_id, target, delivered,
-                outbound_depth(self, agent_id, turn_room),
-                CLAWT_PRIORITY_NORMAL, turn_room);
-            g_autoptr(GString) out = g_string_new(NULL);
-
-            if (!clawt_task_manager_hold_delivery(self->tasks,
-                                                  clawt_task_get_id(task),
-                                                  held, &error))
-                return refuse_delegation(self, task, agent_id,
-                                         error->message, is_error);
-
-            clawt_task_manager_block(self->tasks, clawt_task_get_id(task));
-
-            g_string_append_printf(out,
-                "Delegated to %s as task %s, held until ", assignee,
-                clawt_task_get_id(task));
-
-            for (i = 0; i < open->len; i++)
-                g_string_append_printf(out, "%s%s", i > 0 ? ", " : "",
-                                       (const gchar *)g_ptr_array_index(open,
-                                                                        i));
-
-            g_string_append(out,
-                (open->len == 1) ? " completes" : " have all completed");
-            g_string_append(out,
-                ". It is handed over by itself then -- do not wait for it or "
-                "delegate it again. If one of them fails or is cancelled "
-                "you will be told here, and the task keeps waiting until "
-                "you retry it, cancel the task, or take the wait away with "
-                "clawtilla_task_link.");
-            return g_string_free(g_steal_pointer(&out), FALSE);
-        }
-    }
-
-    /*
-     * The delivered text carries the contract; the task's own prompt
-     * stays the bare work.  In the body rather than the drain preamble,
-     * because the router cannot tell an assignment from any other
-     * task-threaded message -- only this call site knows the recipient
-     * is the assignee.
-     */
-    {
-        g_autofree gchar *guidance =
-            clawt_task_assignment_guidance_for(task);
-        g_autofree gchar *delivered = g_strconcat(work, guidance, NULL);
-
-        if (!dispatch_delivery(self, agent_id, target, delivered,
-                           clawt_task_get_id(task),
-                           outbound_depth(self, agent_id, turn_room),
-                           CLAWT_PRIORITY_NORMAL,
-                           turn_room,
-                           FALSE, &error))
-            /*
-             * Ended rather than left pending: a task nobody was ever told
-             * about would sit in the list for ever looking like work in
-             * progress.  Cancelled, not failed: refuse_delegation().
-             */
-            return refuse_delegation(self, task, agent_id, error->message,
-                                     is_error);
-    }
-
-    {
-        g_autoptr(GString) out = g_string_new(NULL);
-
-        g_string_append_printf(out, "Delegated to %s as task %s.", assignee,
-                               clawt_task_get_id(task));
-
-        if (consult)
-            g_string_append(out, " It is a consultation: they can answer "
-                                 "and do nothing else, and the answer is the "
-                                 "result.");
-
-        /*
-         * The room is named because it is the one thing the caller
-         * cannot work out, and the reason to name it is to read it.
-         */
-        if (own_thread)
-            g_string_append_printf(out, " It runs in a room of its own, "
-                                        "'%s'; read it with "
-                                        "clawtilla_room_history.",
-                                   clawt_task_get_thread_room(task));
-
-        g_string_append(out, " You will be notified here when it settles -- "
-                             "no need to poll clawtilla_task_status or ask "
-                             "them how it is going.");
-
-        return g_string_free(g_steal_pointer(&out), FALSE);
-    }
+    return delegate_after_checkout(
+        self, task, agent_id, assignee, work, turn_room,
+        argument_string(arguments, "project"),
+        argument_string(arguments, "review") != NULL,
+        consult, own_thread, after, is_error);
 }
 
 /*
@@ -13959,7 +14131,10 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
 {
     JsonObject *root;
     JsonObject *params;
+    JsonObject *arguments = NULL;
     const gchar *tool_name;
+    const gchar *repo = NULL;
+    gboolean delegate_git = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), FALSE);
 
@@ -13979,7 +14154,20 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
     params = json_object_get_object_member(root, "params");
     tool_name = argument_string(params, "name");
 
-    if (g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
+    if (json_object_has_member(params, "arguments"))
+        arguments = json_object_get_object_member(params, "arguments");
+
+    /*
+     * A repository means git.  Without one the tool answers from memory
+     * and stays synchronous, unless a rule says somebody must look first.
+     */
+    if (g_strcmp0(tool_name, "clawtilla_delegate") == 0) {
+        repo = argument_string(arguments, "repo");
+        delegate_git = repo != NULL && *repo != '\0';
+    }
+
+    if (!delegate_git &&
+        g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         g_strcmp0(tool_name, "clawtilla_why") != 0 &&
@@ -14447,13 +14635,10 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
     g_return_if_fail(request != NULL && JSON_NODE_HOLDS_OBJECT(request));
 
     /*
-     * Taken and not used.  clawt_mcp_tools_call_defers() answers TRUE for
-     * clawtilla_computer_exec, clawtilla_routine_test and the other tools
-     * it names, and none of those reads the turn state.  It is on the
-     * signature so that a deferred tool added later is handed the room
-     * rather than having to discover that this path silently dropped it.
+     * Passed through to the dispatch.  A repository delegation reads it:
+     * the settle notice and the assignee's turn belong to the conversation
+     * that asked, the same room the synchronous path uses.
      */
-    (void)room_id;
 
     /*
      * g_task_new() captures g_main_context_ref_thread_default(), which
@@ -15507,6 +15692,571 @@ browser_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *room
 }
 
 /*
+ * A checkout whose task will not be handed the work.  Logged only: the
+ * tool's answer does not wait on the remove.
+ */
+static void
+on_delegate_discard(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GError) error = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    if (!clawt_task_checkout_discard_finish(result, &error) && error != NULL)
+        g_warning("checkout: an orphan could not be removed: %s",
+                  error->message);
+}
+
+/* Completes @hop's outer task and frees it.  @text is not taken. */
+static void
+delegate_answer(DelegateHop *hop, const gchar *text, gboolean is_error)
+{
+    g_task_return_pointer(hop->outer,
+                          make_response(hop->request_id,
+                                        text != NULL ? text : "Not delegated.",
+                                        is_error),
+                          (GDestroyNotify)json_node_unref);
+    delegate_hop_free(hop);
+}
+
+static void
+delegate_context_push(ClawtMcpTools *self)
+{
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+}
+
+static void
+delegate_context_pop(ClawtMcpTools *self)
+{
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+}
+
+/*
+ * Remove a checkout that must not be applied.  Skipped when the result
+ * has no path: discard_async refuses a NULL path without calling back.
+ */
+static void
+delegate_discard_opened(ClawtMcpTools *self, const gchar *repository,
+                        const gchar *path, const gchar *branch,
+                        ClawtCheckoutMode mode)
+{
+    if (repository == NULL || path == NULL || branch == NULL)
+        return;
+
+    delegate_context_push(self);
+    clawt_task_checkout_discard_async(repository, path, branch, mode,
+                                      NULL, on_delegate_discard, NULL);
+    delegate_context_pop(self);
+}
+
+static gboolean
+delegate_group_live(DelegateHop *hop)
+{
+    ClawtTask *group;
+
+    if (hop->owner_gone || hop->tools->tasks == NULL || hop->group_id == NULL)
+        return FALSE;
+
+    group = clawt_task_manager_get(hop->tools->tasks, hop->group_id);
+
+    return group != NULL && !clawt_task_is_finished(group);
+}
+
+/* Cancel a still-live best-of group, then answer.  Does not double-cancel. */
+static void
+best_of_cancel_answer(DelegateHop *hop, const gchar *cancel_why,
+                      const gchar *text)
+{
+    if (delegate_group_live(hop)) {
+        clawt_change_actor_push(hop->agent_id, NULL);
+        clawt_task_manager_cancel(hop->tools->tasks, hop->group_id,
+                                  cancel_why, hop->agent_id);
+        clawt_change_actor_pop();
+    }
+
+    delegate_answer(hop, text, TRUE);
+}
+
+static void best_of_step(DelegateHop *hop);
+
+static void
+on_plain_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DelegateHop *hop = user_data;
+    ClawtMcpTools *self = hop->tools;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *repository = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *branch = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *guest = NULL;
+    g_autofree gchar *text = NULL;
+    ClawtCheckoutMode mode = CLAWT_CHECKOUT_NONE;
+    ClawtTask *task = NULL;
+    gboolean opened;
+    gboolean is_error = FALSE;
+
+    (void)source;
+
+    opened = clawt_task_checkout_open_finish(result, &repository, &path,
+                                             &branch, &base, &guest, &mode,
+                                             &error);
+
+    if (!hop->owner_gone && self->tasks != NULL)
+        task = clawt_task_manager_get(self->tasks, hop->task_id);
+
+    /*
+     * A cancel or a shutdown during git wins.  The checkout, if it
+     * exists, is removed off this thread, and the assignee is not told.
+     */
+    if (opened &&
+        (hop->owner_gone || task == NULL || clawt_task_is_finished(task))) {
+        delegate_discard_opened(self, repository, path, branch, mode);
+        delegate_answer(hop,
+                        "the task was cancelled while its checkout was "
+                        "being made",
+                        TRUE);
+        return;
+    }
+
+    if (!opened) {
+        const gchar *why = (error != NULL && error->message != NULL)
+            ? error->message : "the checkout could not be made";
+
+        if (task != NULL && !clawt_task_is_finished(task)) {
+            clawt_change_actor_push(hop->agent_id, NULL);
+            text = refuse_delegation(self, task, hop->agent_id, why,
+                                     &is_error);
+            clawt_change_actor_pop();
+        } else {
+            text = g_strdup_printf("Not delegated: %s", why);
+            is_error = TRUE;
+        }
+
+        delegate_answer(hop, text, is_error);
+        return;
+    }
+
+    clawt_change_actor_push(hop->agent_id, NULL);
+    clawt_task_set_checkout(task, repository, path, branch, base, mode);
+    clawt_task_set_checkout_guest(task, guest);
+    text = delegate_after_checkout(self, task, hop->agent_id, hop->assignee,
+                                   hop->work, hop->turn_room, hop->project,
+                                   hop->review_given, hop->consult,
+                                   hop->own_thread, hop->after, &is_error);
+    clawt_change_actor_pop();
+    delegate_answer(hop, text, is_error);
+}
+
+static void
+plain_open(DelegateHop *hop)
+{
+    ClawtMcpTools *self = hop->tools;
+    ClawtTask *task;
+    ClawtAgent *to;
+    ClawtAgentConfig *config = NULL;
+
+    if (hop->owner_gone || self->tasks == NULL) {
+        delegate_answer(hop,
+                        "the daemon stopped while its checkout was being made",
+                        TRUE);
+        return;
+    }
+
+    task = clawt_task_manager_get(self->tasks, hop->task_id);
+
+    if (task == NULL || clawt_task_is_finished(task)) {
+        delegate_answer(hop,
+                        "the task was cancelled while its checkout was "
+                        "being made",
+                        TRUE);
+        return;
+    }
+
+    to = (self->agents != NULL)
+        ? clawt_agent_manager_get(self->agents, hop->assignee) : NULL;
+
+    if (to != NULL)
+        config = clawt_agent_get_config(to);
+
+    /*
+     * call_async pops the tools' context before dispatch.  Push it again
+     * so this task's callback lands on the daemon's loop, not the
+     * process default.
+     */
+    delegate_context_push(self);
+    clawt_task_checkout_open_async(task, config, hop->repo, hop->base,
+                                   NULL, on_plain_opened, hop);
+    delegate_context_pop(self);
+}
+
+static void
+on_best_of_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DelegateHop *hop = user_data;
+    ClawtMcpTools *self = hop->tools;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *repository = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *branch = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *guest = NULL;
+    g_autofree gchar *why = NULL;
+    ClawtCheckoutMode mode = CLAWT_CHECKOUT_NONE;
+    ClawtTask *child = NULL;
+    ClawtRoom *room;
+    gboolean opened;
+    gboolean group_live;
+
+    (void)source;
+
+    opened = clawt_task_checkout_open_finish(result, &repository, &path,
+                                             &branch, &base, &guest, &mode,
+                                             &error);
+    group_live = delegate_group_live(hop);
+
+    if (!hop->owner_gone && self->tasks != NULL && hop->child_id != NULL)
+        child = clawt_task_manager_get(self->tasks, hop->child_id);
+
+    if (opened &&
+        (hop->owner_gone || !group_live || child == NULL ||
+         clawt_task_is_finished(child))) {
+        delegate_discard_opened(self, repository, path, branch, mode);
+
+        if (group_live && !hop->owner_gone)
+            best_of_cancel_answer(hop,
+                                  "the task was cancelled while its checkout "
+                                  "was being made",
+                                  "the task was cancelled while its checkout "
+                                  "was being made");
+        else
+            delegate_answer(hop,
+                            "the task was cancelled while its checkout was "
+                            "being made",
+                            TRUE);
+        return;
+    }
+
+    if (!opened) {
+        why = g_strdup(error != NULL && error->message != NULL
+                       ? error->message : "the checkout could not be made");
+        {
+            g_autofree gchar *text = g_strdup_printf("Not delegated: %s.", why);
+
+            best_of_cancel_answer(hop, why, text);
+        }
+        return;
+    }
+
+    clawt_change_actor_push(hop->agent_id, NULL);
+    clawt_task_set_checkout(child, repository, path, branch, base, mode);
+    clawt_task_set_checkout_guest(child, guest);
+
+    if (hop->pinned == NULL && base != NULL)
+        hop->pinned = g_strdup(base);
+
+    if (self->room_manager == NULL)
+        room = NULL;
+    else
+        room = clawt_room_manager_get_task(self->room_manager,
+                                           clawt_task_get_id(child),
+                                           hop->agent_id,
+                                           clawt_task_get_assignee(child));
+
+    if (room == NULL) {
+        clawt_change_actor_pop();
+        best_of_cancel_answer(hop, "its own room could not be made",
+                              "thread: new is not available, so nothing "
+                              "was delegated.");
+        return;
+    }
+
+    clawt_task_set_thread_room(child, clawt_room_get_id(room));
+
+    if (self->project != NULL &&
+        !self->project(child, hop->project, hop->review_given,
+                       self->project_data, &error)) {
+        why = g_strdup(error->message);
+        clawt_change_actor_pop();
+        {
+            g_autofree gchar *text = g_strdup_printf("Not delegated: %s.", why);
+
+            best_of_cancel_answer(hop, why, text);
+        }
+        return;
+    }
+
+    /*
+     * A candidate with a reviewer never reaches completed: the group's
+     * reviewer is the one who ranks.
+     */
+    clawt_task_set_reviewer(child, NULL);
+    clawt_task_manager_save(self->tasks, child, NULL);
+    clawt_change_actor_pop();
+
+    hop->index++;
+    best_of_step(hop);
+}
+
+/* The second half of a best-of: pin, start, deliver, one settle sentence. */
+static void
+best_of_deliver(DelegateHop *hop)
+{
+    ClawtMcpTools *self = hop->tools;
+    ClawtTask *group;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GString) out = NULL;
+    g_autoptr(GPtrArray) kids = NULL;
+    g_autofree gchar *text = NULL;
+    guint i;
+
+    if (hop->owner_gone || self->tasks == NULL) {
+        delegate_answer(hop,
+                        "the daemon stopped while its checkout was being made",
+                        TRUE);
+        return;
+    }
+
+    group = clawt_task_manager_get(self->tasks, hop->group_id);
+
+    if (group == NULL || clawt_task_is_finished(group)) {
+        delegate_answer(hop,
+                        "the task was cancelled while its checkout was "
+                        "being made",
+                        TRUE);
+        return;
+    }
+
+    clawt_change_actor_push(hop->agent_id, NULL);
+
+    if (hop->pinned != NULL) {
+        clawt_task_set_pinned_base(group, hop->pinned);
+        clawt_task_manager_save(self->tasks, group, "best-of base pinned");
+    }
+
+    clawt_task_manager_start(self->tasks, hop->group_id);
+
+    for (i = 0; i < hop->attempts->len; i++) {
+        BestOfAttempt *attempt = g_ptr_array_index(hop->attempts, i);
+        ClawtTask *child = NULL;
+        g_autofree gchar *guidance = NULL;
+        g_autofree gchar *delivered = NULL;
+        guint k;
+
+        g_clear_error(&error);
+        kids = clawt_task_manager_list_children(self->tasks, hop->group_id);
+
+        for (k = 0; kids != NULL && k < kids->len; k++) {
+            ClawtTask *one = g_ptr_array_index(kids, k);
+
+            if (clawt_task_get_candidate_index(one) == (gint)i)
+                child = one;
+        }
+
+        g_clear_pointer(&kids, g_ptr_array_unref);
+
+        if (child == NULL) {
+            clawt_change_actor_pop();
+            best_of_cancel_answer(hop, "a candidate went missing",
+                                  "Not delegated: a candidate went missing.");
+            return;
+        }
+
+        (void)attempt;
+        guidance = clawt_task_assignment_guidance_for(child);
+        delivered = g_strconcat(hop->work, guidance != NULL ? guidance : "",
+                                NULL);
+
+        if (!dispatch_delivery(self, hop->agent_id,
+                               clawt_task_get_thread_room(child),
+                               delivered, clawt_task_get_id(child),
+                               outbound_depth(self, hop->agent_id,
+                                              hop->turn_room),
+                               CLAWT_PRIORITY_NORMAL, hop->turn_room,
+                               0, &error)) {
+            g_autofree gchar *fail = g_strdup(error != NULL
+                                              ? error->message
+                                              : "delivery failed");
+
+            clawt_change_actor_pop();
+            best_of_cancel_answer(hop, fail, fail);
+            return;
+        }
+    }
+
+    out = g_string_new(NULL);
+    kids = clawt_task_manager_list_children(self->tasks, hop->group_id);
+    g_string_append_printf(out,
+        "Best-of %s opened with %u attempts. You will get exactly "
+        "one settle notice when the pick stands. Each attempt "
+        "runs in a room of its own: thread was forced to new, "
+        "and the attempts are not told they are one of N.\n",
+        hop->group_id, hop->attempts->len);
+
+    if (hop->reviewer_note != NULL)
+        g_string_append_printf(out, "Reviewer: %s (%s).\n",
+                               hop->reviewer != NULL ? hop->reviewer
+                                                     : "the operator",
+                               hop->reviewer_note);
+    else if (hop->reviewer != NULL)
+        g_string_append_printf(out, "Reviewer: %s.\n", hop->reviewer);
+    else
+        g_string_append(out, "Reviewer: the operator.\n");
+
+    for (i = 0; kids != NULL && i < kids->len; i++) {
+        ClawtTask *child = g_ptr_array_index(kids, i);
+
+        g_string_append_printf(out,
+            "Candidate %d: %s as task %s, model %s, room %s.\n",
+            clawt_task_get_candidate_index(child),
+            clawt_task_get_assignee(child) != NULL
+                ? clawt_task_get_assignee(child) : "nobody",
+            clawt_task_get_id(child),
+            clawt_task_get_model(child) != NULL
+                ? clawt_task_get_model(child) : "the assignee's",
+            clawt_task_get_thread_room(child) != NULL
+                ? clawt_task_get_thread_room(child) : "(none)");
+    }
+
+    text = g_string_free(g_steal_pointer(&out), FALSE);
+    clawt_change_actor_pop();
+    delegate_answer(hop, text, FALSE);
+}
+
+/*
+ * One best-of candidate at a time.  The next git starts only after this
+ * one's checkout is on the task, and nothing is delivered until the last
+ * one exists.  A failure cancels the group and leaves a checkout that
+ * already succeeded, as the synchronous path does.
+ */
+static void
+best_of_step(DelegateHop *hop)
+{
+    ClawtMcpTools *self = hop->tools;
+    BestOfAttempt *attempt;
+    ClawtTask *child;
+    ClawtAgent *to;
+    ClawtAgentConfig *config = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *base;
+
+    if (hop->owner_gone || self->tasks == NULL) {
+        delegate_answer(hop,
+                        "the daemon stopped while its checkout was being made",
+                        TRUE);
+        return;
+    }
+
+    if (!delegate_group_live(hop)) {
+        delegate_answer(hop,
+                        "the task was cancelled while its checkout was "
+                        "being made",
+                        TRUE);
+        return;
+    }
+
+    if (hop->index >= hop->attempts->len) {
+        best_of_deliver(hop);
+        return;
+    }
+
+    attempt = g_ptr_array_index(hop->attempts, hop->index);
+    clawt_change_actor_push(hop->agent_id, NULL);
+    child = clawt_task_manager_create(self->tasks, hop->agent_id,
+                                      attempt->agent, hop->work,
+                                      hop->group_id, &error);
+
+    if (child == NULL) {
+        g_autofree gchar *why = g_strdup(error != NULL ? error->message
+                                                       : "it could not be made");
+        g_autofree gchar *text = g_strdup_printf("Not delegated: %s.", why);
+
+        clawt_change_actor_pop();
+        best_of_cancel_answer(hop, why, text);
+        return;
+    }
+
+    clawt_task_set_group_id(child, hop->group_id);
+    clawt_task_set_candidate_index(child, (gint)hop->index);
+    clawt_task_set_title(child, hop->title);
+    clawt_task_set_model(child, attempt->model);
+    clawt_task_set_room(child, hop->turn_room);
+    clawt_task_set_reviewer(child, NULL);
+    g_free(hop->child_id);
+    hop->child_id = g_strdup(clawt_task_get_id(child));
+    clawt_change_actor_pop();
+
+    to = (self->agents != NULL)
+        ? clawt_agent_manager_get(self->agents, attempt->agent) : NULL;
+
+    if (to != NULL)
+        config = clawt_agent_get_config(to);
+
+    base = hop->pinned != NULL ? hop->pinned : hop->base;
+    delegate_context_push(self);
+    clawt_task_checkout_open_async(child, config, hop->repo, base,
+                                   NULL, on_best_of_opened, hop);
+    delegate_context_pop(self);
+}
+
+/*
+ * The deferred clawtilla_delegate.  Returns FALSE when this call should
+ * stay on the synchronous tool path (no repository, or not permitted).
+ * Otherwise the outer task is answered from here: at once, when the tool
+ * refused before any git, or from the checkout callback.
+ */
+static gboolean
+delegate_call_start(ClawtMcpTools *self, const gchar *agent_id,
+                    const gchar *room_id, JsonObject *arguments,
+                    JsonNode *request_id, GTask *outer)
+{
+    const gchar *repo = argument_string(arguments, "repo");
+    DelegateHop *hop;
+    DelegateHop *saved;
+    g_autofree gchar *text = NULL;
+    gboolean is_error = FALSE;
+
+    if (repo == NULL || *repo == '\0' ||
+        !clawt_mcp_tools_is_permitted(self, agent_id, "clawtilla_delegate"))
+        return FALSE;
+
+    hop = g_new0(DelegateHop, 1);
+    hop->tools = g_object_ref(self);
+    hop->outer = outer;
+    hop->request_id = (request_id != NULL) ? json_node_ref(request_id) : NULL;
+    delegate_hop_watch(hop, self);
+
+    saved = delegate_hop_current;
+    delegate_hop_current = hop;
+    clawt_change_actor_push(agent_id, NULL);
+    text = tool_delegate(self, agent_id,
+                         call_room(self, agent_id, room_id, arguments),
+                         arguments, &is_error);
+    clawt_change_actor_pop();
+    delegate_hop_current = saved;
+
+    if (!hop->armed) {
+        if (text == NULL) {
+            text = g_strdup("delegation produced no answer");
+            is_error = TRUE;
+        }
+
+        delegate_answer(hop, text, is_error);
+        return TRUE;
+    }
+
+    if (hop->best_of)
+        best_of_step(hop);
+    else
+        plain_open(hop);
+
+    return TRUE;
+}
+
+/*
  * Runs a call the action rules have let through: a web tool or
  * computer_exec on their own deferred paths, anything else synchronously
  * and answered through @outer, since the caller has already deferred.
@@ -15584,6 +16334,17 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
                                 outer);
         return;
     }
+
+    /*
+     * A repository delegation's git used to run here, on the loop, inside
+     * tools_call.  With a repo the tool arms a hop and returns; the
+     * assignee is told only once the checkout exists.  No repo, or a
+     * caller this function was not meant to defer, falls through.
+     */
+    if (g_strcmp0(tool, "clawtilla_delegate") == 0 &&
+        delegate_call_start(self, agent_id, room_id, arguments, request_id,
+                            outer))
+        return;
 
     if (g_strcmp0(tool, "clawtilla_computer_exec") != 0) {
         g_task_return_pointer(outer, tools_call(self, agent_id, room_id, request, TRUE),

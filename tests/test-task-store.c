@@ -2896,6 +2896,465 @@ test_delegated_checkout(void)
 	daemon_teardown(&fixture);
 }
 
+/* Chief of staff, and one unconfined worker the checkout is made for. */
+static void
+checkout_async_daemon(
+	DaemonFixture *fixture
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+
+	fixture->dir = g_dir_make_tmp("clawt-checkout-async-XXXXXX", NULL);
+	fixture->config = g_build_filename(fixture->dir, "config.yaml", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n"
+		"  - id: worker\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n",
+		fixture->dir, fixture->dir, fixture->dir, fixture->dir);
+	g_assert_true(g_file_set_contents(fixture->config, yaml, -1, &error));
+	daemon_start(fixture);
+}
+
+/*
+ * A git that sleeps two seconds on its first invocation, then runs the
+ * real git.  One sleep, not one per command: the checkout runs several,
+ * and the stall the loop must survive is the slow one.
+ *
+ * Returns the mark file the wrapper touches before it sleeps, and the
+ * PATH to put back in @old_path.
+ */
+static gchar *
+push_slow_git(
+	DaemonFixture *fixture,
+	gchar        **old_path
+){
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *bin = NULL;
+	g_autofree gchar *wrapper = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *new_path = NULL;
+	gchar *mark;
+
+	g_assert_nonnull(git);
+	*old_path = g_strdup(g_getenv("PATH"));
+	bin = g_build_filename(fixture->dir, "slow-bin", NULL);
+	wrapper = g_build_filename(bin, "git", NULL);
+	mark = g_build_filename(fixture->dir, "git-slept", NULL);
+	script = g_strdup_printf(
+		"#!/bin/sh\n"
+		"if [ ! -e '%s' ]; then\n"
+		"  touch '%s'\n"
+		"  sleep 2\n"
+		"fi\n"
+		"exec '%s' \"$@\"\n",
+		mark, mark, git);
+	g_assert_cmpint(g_mkdir_with_parents(bin, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(wrapper, script, -1, NULL));
+	g_assert_cmpint(g_chmod(wrapper, 0755), ==, 0);
+	new_path = g_strdup_printf("%s:%s", bin, *old_path);
+	g_setenv("PATH", new_path, TRUE);
+
+	return mark;
+}
+
+typedef struct {
+	gboolean  arrived;
+	JsonNode *response;
+} DelegateProbe;
+
+static void
+on_delegate_probe(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	DelegateProbe *probe = data;
+
+	probe->response = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source),
+	                                              result);
+	probe->arrived = TRUE;
+}
+
+static JsonNode *
+delegate_request(
+	const gchar *arguments
+){
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *request = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"clawtilla_delegate\",\"arguments\":%s}}",
+		arguments);
+
+	g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
+
+	return json_node_copy(json_parser_get_root(parser));
+}
+
+static void
+start_delegate(
+	DaemonFixture *fixture,
+	JsonNode      *request,
+	DelegateProbe *probe
+){
+	clawt_mcp_tools_call_async(fixture->daemon->mcp_tools, "chief", NULL,
+	                           request, on_delegate_probe, probe);
+}
+
+static gchar *
+probe_text(
+	DelegateProbe *probe,
+	gboolean      *is_error
+){
+	JsonObject *result = json_object_get_object_member(
+		json_node_get_object(probe->response), "result");
+
+	*is_error = json_object_get_boolean_member(result, "isError");
+
+	return g_strdup(json_object_get_string_member(
+		json_array_get_object_element(
+			json_object_get_array_member(result, "content"), 0), "text"));
+}
+
+/* The clause between "Not delegated: " and " Task ", which is the error. */
+static gchar *
+delegation_why(
+	const gchar *text
+){
+	const gchar *start;
+	const gchar *task;
+
+	start = strstr(text, "Not delegated: ");
+	g_assert_nonnull(start);
+	start += strlen("Not delegated: ");
+	task = strstr(start, " Task ");
+	g_assert_nonnull(task);
+
+	return g_strndup(start, (gsize)(task - start));
+}
+
+static ClawtTask *
+worker_open_task(
+	DaemonFixture *fixture
+){
+	g_autoptr(GPtrArray) all = NULL;
+	guint i;
+
+	all = clawt_task_manager_list(fixture->daemon->tasks, "worker", FALSE);
+
+	for (i = 0; all != NULL && i < all->len; i++) {
+		ClawtTask *one = g_ptr_array_index(all, i);
+
+		if (!clawt_task_is_finished(one))
+			return one;
+	}
+
+	return NULL;
+}
+
+static void
+spin_probe(
+	DaemonFixture *fixture,
+	DelegateProbe *probe,
+	gint64         usec
+){
+	gint64 deadline = g_get_monotonic_time() + usec;
+
+	while (!probe->arrived && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, TRUE);
+}
+
+/*
+ * VENTURE #362: creating a delegation's checkout does not hold the loop.
+ * git sleeps two seconds; a 50 ms timer on the daemon's context keeps
+ * firing, and the assignee's mailbox stays empty until the checkout exists.
+ */
+static void
+test_open_does_not_block_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(JsonNode) request = NULL;
+	g_autoptr(JsonNode) bare = NULL;
+	DelegateProbe probe = { FALSE, NULL };
+	GSource *ticker = NULL;
+	ClawtTask *task;
+	gint64 started;
+	gint64 elapsed;
+	guint ticks = 0;
+	gboolean is_error = TRUE;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	args = g_strdup_printf(
+		"{\"agent_id\":\"worker\",\"task\":\"fix it\",\"repo\":\"%s\"}",
+		repo);
+	request = delegate_request(args);
+	mark = push_slow_git(&fixture, &old_path);
+
+	ticker = g_timeout_source_new(50);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	started = g_get_monotonic_time();
+	start_delegate(&fixture, request, &probe);
+	elapsed = g_get_monotonic_time() - started;
+
+	/*
+	 * Restore PATH before an assert that can abort, once the call has
+	 * already taken longer than a checkout on the loop would.  The
+	 * worker has not been asked to spawn yet in that case: the stall
+	 * was the call itself.
+	 */
+	if (elapsed >= 500000)
+		g_setenv("PATH", old_path, TRUE);
+
+	g_assert_cmpint(elapsed, <, 500000);
+	g_assert_true(clawt_mcp_tools_call_defers(fixture.daemon->mcp_tools,
+	                                          "chief", request));
+	bare = delegate_request("{\"agent_id\":\"worker\",\"task\":\"no repo\"}");
+	g_assert_false(clawt_mcp_tools_call_defers(fixture.daemon->mcp_tools,
+	                                           "chief", bare));
+
+	{
+		gint64 deadline = g_get_monotonic_time() + 1500000;
+
+		while (g_get_monotonic_time() < deadline &&
+		       !(ticks >= 3 &&
+		         g_file_test(mark, G_FILE_TEST_EXISTS) &&
+		         !probe.arrived))
+			g_main_context_iteration(fixture.context, TRUE);
+	}
+
+	if (ticks < 3 || probe.arrived ||
+	    !g_file_test(mark, G_FILE_TEST_EXISTS))
+		g_setenv("PATH", old_path, TRUE);
+
+	g_assert_cmpuint(ticks, >=, 3);
+	g_assert_false(probe.arrived);
+	task = worker_open_task(&fixture);
+	g_assert_nonnull(task);
+	g_assert_null(clawt_task_get_checkout_path(task));
+	body = queued_body(&fixture, "worker", clawt_task_get_id(task));
+	g_assert_null(body);
+
+	spin_probe(&fixture, &probe, 15 * G_USEC_PER_SEC);
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(probe.arrived);
+	text = probe_text(&probe, &is_error);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(text, "Delegated to"));
+	g_assert_nonnull(clawt_task_get_checkout_path(task));
+	g_assert_true(g_file_test(clawt_task_get_checkout_path(task),
+	                          G_FILE_TEST_IS_DIR));
+	g_clear_pointer(&body, g_free);
+	body = queued_body(&fixture, "worker", clawt_task_get_id(task));
+	g_assert_nonnull(body);
+
+	json_node_unref(probe.response);
+	daemon_teardown(&fixture);
+}
+
+/* A bad base and a missing repository refuse with the same words. */
+static void
+test_open_refuses_like_before(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *sync_text = NULL;
+	g_autofree gchar *async_text = NULL;
+	g_autofree gchar *sync_why = NULL;
+	g_autofree gchar *async_why = NULL;
+	gboolean sync_error = FALSE;
+	gboolean async_error = FALSE;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+
+	sync_text = call_as(&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"worker\",\"task\":\"fix\","
+		"\"repo\":\"/nowhere/at/all\"}", &sync_error);
+	{
+		DelegateProbe probe = { FALSE, NULL };
+		g_autoptr(JsonNode) request = delegate_request(
+			"{\"agent_id\":\"worker\",\"task\":\"fix\","
+			"\"repo\":\"/nowhere/at/all\"}");
+
+		start_delegate(&fixture, request, &probe);
+		spin_probe(&fixture, &probe, 15 * G_USEC_PER_SEC);
+		g_assert_true(probe.arrived);
+		async_text = probe_text(&probe, &async_error);
+		json_node_unref(probe.response);
+	}
+	g_assert_true(sync_error);
+	g_assert_true(async_error);
+	sync_why = delegation_why(sync_text);
+	async_why = delegation_why(async_text);
+	g_assert_cmpstr(sync_why, ==, async_why);
+
+	g_clear_pointer(&sync_text, g_free);
+	g_clear_pointer(&async_text, g_free);
+	g_clear_pointer(&sync_why, g_free);
+	g_clear_pointer(&async_why, g_free);
+
+	args = g_strdup_printf(
+		"{\"agent_id\":\"worker\",\"task\":\"fix it\","
+		"\"repo\":\"%s\",\"base\":\"does-not-exist\"}", repo);
+	sync_text = call_as(&fixture, "chief", "clawtilla_delegate", args,
+	                    &sync_error);
+	{
+		DelegateProbe probe = { FALSE, NULL };
+		g_autoptr(JsonNode) request = delegate_request(args);
+
+		start_delegate(&fixture, request, &probe);
+		spin_probe(&fixture, &probe, 15 * G_USEC_PER_SEC);
+		g_assert_true(probe.arrived);
+		async_text = probe_text(&probe, &async_error);
+		json_node_unref(probe.response);
+	}
+	g_assert_true(sync_error);
+	g_assert_true(async_error);
+	sync_why = delegation_why(sync_text);
+	async_why = delegation_why(async_text);
+	g_assert_cmpstr(sync_why, ==, async_why);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Cancelled while git is still in the wrapper's sleep: no delivery,
+ * the task stays cancelled, and the callback still runs.
+ */
+static void
+test_cancel_during_open(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autoptr(JsonNode) request = NULL;
+	DelegateProbe probe = { FALSE, NULL };
+	GSource *ticker = NULL;
+	ClawtTask *task;
+	gint64 started;
+	gint64 elapsed;
+	gint64 deadline;
+	guint ticks = 0;
+	const gchar *short_id;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	args = g_strdup_printf(
+		"{\"agent_id\":\"worker\",\"task\":\"fix it\",\"repo\":\"%s\"}",
+		repo);
+	request = delegate_request(args);
+	mark = push_slow_git(&fixture, &old_path);
+
+	ticker = g_timeout_source_new(50);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	started = g_get_monotonic_time();
+	start_delegate(&fixture, request, &probe);
+	elapsed = g_get_monotonic_time() - started;
+
+	if (elapsed >= 500000)
+		g_setenv("PATH", old_path, TRUE);
+
+	g_assert_cmpint(elapsed, <, 500000);
+
+	{
+		gint64 window = g_get_monotonic_time() + 1500000;
+
+		while (g_get_monotonic_time() < window &&
+		       !(ticks >= 3 &&
+		         g_file_test(mark, G_FILE_TEST_EXISTS) &&
+		         !probe.arrived &&
+		         worker_open_task(&fixture) != NULL))
+			g_main_context_iteration(fixture.context, TRUE);
+	}
+
+	if (ticks < 3 || probe.arrived ||
+	    !g_file_test(mark, G_FILE_TEST_EXISTS))
+		g_setenv("PATH", old_path, TRUE);
+
+	g_assert_cmpuint(ticks, >=, 3);
+	g_assert_false(probe.arrived);
+	task = worker_open_task(&fixture);
+	g_assert_nonnull(task);
+	g_assert_null(clawt_task_get_checkout_path(task));
+	id = g_strdup(clawt_task_get_id(task));
+	body = queued_body(&fixture, "worker", id);
+	g_assert_null(body);
+
+	clawt_task_manager_cancel(fixture.daemon->tasks, id,
+	                          "stop", "chief");
+
+	spin_probe(&fixture, &probe, 15 * G_USEC_PER_SEC);
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(probe.arrived);
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_CANCELLED);
+	g_clear_pointer(&body, g_free);
+	body = queued_body(&fixture, "worker", id);
+	g_assert_null(body);
+
+	short_id = g_str_has_prefix(id, "task-") ? id + 5 : id;
+	dest = g_build_filename(fixture.dir, "agents", "worker", "tasks",
+	                        short_id, NULL);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	while (g_file_test(dest, G_FILE_TEST_EXISTS) &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_assert_false(g_file_test(dest, G_FILE_TEST_IS_DIR));
+
+	json_node_unref(probe.response);
+	daemon_teardown(&fixture);
+}
+
 /* ── Projects (C2) ───────────────────────────────────────────────── */
 
 /* A store written before `project` existed gains the column on open. */
@@ -5167,6 +5626,12 @@ main(
 	                test_the_sweep_does_not_block_the_loop);
 	g_test_add_func("/task-store/checkouts/delegated",
 	                test_delegated_checkout);
+	g_test_add_func("/task-store/checkouts/open-does-not-block-the-loop",
+	                test_open_does_not_block_the_loop);
+	g_test_add_func("/task-store/checkouts/open-refuses-like-before",
+	                test_open_refuses_like_before);
+	g_test_add_func("/task-store/checkouts/cancel-during-open",
+	                test_cancel_during_open);
 	g_test_add_func("/task-store/projects/migration",
 	                test_store_project_migration);
 	g_test_add_func("/task-store/projects/operator", test_operator_projects);

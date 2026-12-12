@@ -353,6 +353,8 @@ gchar *clawt_task_checkout_root_for(ClawtAgentConfig *config);
  * is false, the checkout is also given its provenance hooks path and
  * identity (clawt_provenance_install()).
  *
+ * Blocks on git.  A main loop uses clawt_task_checkout_open_async().
+ *
  * Returns: %TRUE when the task has its checkout
  */
 gboolean clawt_task_checkout_open(ClawtTask         *task,
@@ -360,6 +362,90 @@ gboolean clawt_task_checkout_open(ClawtTask         *task,
                                   const gchar       *repository,
                                   const gchar       *base,
                                   GError           **error);
+
+/**
+ * clawt_task_checkout_open_async:
+ * @task: the task, with its id.  Copied; the live task is not touched
+ * @assignee: (nullable): who does it; a task without one cannot have one
+ * @repository: the repository, an absolute host path (`~` is expanded)
+ * @base: (nullable): the ref to start from; %NULL for its `HEAD`
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called on the thread-default main context
+ * @user_data: (closure): passed to @callback
+ *
+ * clawt_task_checkout_open() on a worker thread.  The same git, with no
+ * deadline: making a checkout writes, and the time-limited reader cannot.
+ * The callback applies the result to the live task; this call does not.
+ *
+ * Since: 0.86.0
+ */
+void clawt_task_checkout_open_async(ClawtTask           *task,
+                                    ClawtAgentConfig    *assignee,
+                                    const gchar         *repository,
+                                    const gchar         *base,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_task_checkout_open_finish:
+ * @result: the #GAsyncResult
+ * @out_repository: (out) (transfer full) (optional): the repository, expanded
+ * @out_path: (out) (transfer full) (optional): the checkout
+ * @out_branch: (out) (transfer full) (optional): its branch
+ * @out_base: (out) (transfer full) (optional): the commit it started from
+ * @out_guest: (out) (transfer full) (optional): the path inside the computer
+ * @out_mode: (out) (optional): how it was made
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The outs are set only on success.  An out left %NULL is freed here.
+ *
+ * Returns: %TRUE when a checkout was made
+ * Since: 0.86.0
+ */
+gboolean clawt_task_checkout_open_finish(GAsyncResult       *result,
+                                         gchar             **out_repository,
+                                         gchar             **out_path,
+                                         gchar             **out_branch,
+                                         gchar             **out_base,
+                                         gchar             **out_guest,
+                                         ClawtCheckoutMode  *out_mode,
+                                         GError            **error);
+
+/**
+ * clawt_task_checkout_discard_async:
+ * @repository: the repository it was made from
+ * @path: the checkout.  Its parent directory is the tasks root
+ * @branch: its branch
+ * @mode: how it was made
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async) (nullable): called when the remove finishes
+ * @user_data: (closure): passed to @callback
+ *
+ * clawt_task_checkout_remove() on a worker, for a checkout whose task
+ * was cancelled or whose daemon stopped before the result could be
+ * applied.  The tasks root is the parent of @path.
+ *
+ * Since: 0.86.0
+ */
+void clawt_task_checkout_discard_async(const gchar         *repository,
+                                       const gchar         *path,
+                                       const gchar         *branch,
+                                       ClawtCheckoutMode    mode,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/**
+ * clawt_task_checkout_discard_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: %TRUE when the checkout is gone
+ * Since: 0.86.0
+ */
+gboolean clawt_task_checkout_discard_finish(GAsyncResult  *result,
+                                            GError       **error);
 
 /**
  * clawt_task_checkout_guidance:

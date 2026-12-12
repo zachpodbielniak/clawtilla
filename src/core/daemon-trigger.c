@@ -113,6 +113,88 @@ results_started(JsonNode *results)
  * agent is already doing, reported as a task.  What differs is only the
  * room namespace and the event that is published.
  */
+/*
+ * A worktree trigger's delivery, once its checkout exists.
+ *
+ * dispatch() has already stored the task id as queued and the HTTP
+ * handler has already answered, so a checkout that cannot be made fails
+ * the task with the same sentence instead of changing that status.  The
+ * guidance still goes first, above the payload.
+ */
+typedef struct {
+    gchar *task_id;
+    gchar *prompt;
+    gchar *sender;
+    gchar *target;
+    gchar *directory;
+} TriggerCheckout;
+
+static void
+trigger_checkout_free(gpointer data)
+{
+    TriggerCheckout *job = data;
+
+    if (job == NULL)
+        return;
+
+    g_free(job->task_id);
+    g_free(job->prompt);
+    g_free(job->sender);
+    g_free(job->target);
+    g_free(job->directory);
+    g_free(job);
+}
+
+static void
+on_trigger_checkout(ClawtDaemon *self, ClawtTask *task,
+                    ClawtCheckoutThenKind kind, const GError *error,
+                    gpointer data)
+{
+    TriggerCheckout *job = data;
+    g_autoptr(GError) deliver_error = NULL;
+    g_autofree gchar *why = NULL;
+
+    if (kind == CLAWT_CHECKOUT_THEN_DROPPED || self->tasks == NULL)
+        return;
+
+    if (kind == CLAWT_CHECKOUT_THEN_FAILED || task == NULL) {
+        why = g_strdup_printf(
+            "its checkout of %s could not be made: %s", job->directory,
+            (error != NULL && error->message != NULL)
+                ? error->message : "it failed");
+        clawt_task_manager_fail(self->tasks, job->task_id, why);
+        return;
+    }
+
+    /*
+     * A project that has stopped taking work fails the task.  It can no
+     * longer change the HTTP status: that answer already went out with
+     * the task id.
+     */
+    if (!clawt_daemon_project_place(self, task, NULL, job->directory,
+                                    FALSE, &deliver_error)) {
+        clawt_task_manager_fail(self->tasks, job->task_id,
+                                deliver_error->message);
+        return;
+    }
+
+    clawt_task_manager_save(self->tasks, task, NULL);
+
+    {
+        g_autofree gchar *where = clawt_task_checkout_guidance(task);
+        g_autofree gchar *body = g_strconcat(g_strchug(where), "\n\n",
+                                             job->prompt, NULL);
+
+        if (clawt_mailbox_router_send_to(self->router, job->sender,
+                                         job->target, body, job->task_id, 0,
+                                         &deliver_error) < 0)
+            clawt_task_manager_fail(
+                self->tasks, job->task_id,
+                (deliver_error != NULL) ? deliver_error->message
+                                        : "it could not be delivered");
+    }
+}
+
 static const gchar *
 run_trigger(const gchar *trigger_id, const gchar *agent_id,
             const gchar *prompt, gboolean by_hand, gpointer user_data,
@@ -121,7 +203,6 @@ run_trigger(const gchar *trigger_id, const gchar *agent_id,
     ClawtDaemon *self = user_data;
     ClawtTask *task;
     g_autofree gchar *room_id = NULL;
-    g_autofree gchar *checkout_prompt = NULL;
     const gchar *sender = "user";
     const gchar *target = agent_id;
 
@@ -184,41 +265,25 @@ run_trigger(const gchar *trigger_id, const gchar *agent_id,
 
         if (trigger != NULL && directory != NULL && *directory != '\0' &&
             clawt_trigger_get_boolean(trigger, "worktree")) {
-            g_autoptr(GError) checkout_error = NULL;
-            g_autofree gchar *where = NULL;
-
-            if (!clawt_task_checkout_open(task,
-                    clawt_config_get_agent(self->config, agent_id),
-                    directory, NULL, &checkout_error)) {
-                g_autofree gchar *why = g_strdup_printf(
-                    "its checkout of %s could not be made: %s", directory,
-                    checkout_error->message);
-
-                clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                        why);
-                g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                                    why);
-                return NULL;
-            }
+            TriggerCheckout *job = g_new0(TriggerCheckout, 1);
+            const gchar *task_id = clawt_task_get_id(task);
 
             /*
-             * Its project, by the directory; a project that has stopped
-             * taking work fails the run, as it refuses a delegation.
+             * Same shape as a worktree routine: the id is returned before
+             * git, and the guidance is prepended only once the checkout
+             * exists.  by_hand is unused on this path; the signature is
+             * the routine runner's.
              */
-            if (!clawt_daemon_project_place(self, task, NULL, directory,
-                                            FALSE, &checkout_error)) {
-                clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
-                                        checkout_error->message);
-                g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
-                                    checkout_error->message);
-                return NULL;
-            }
-
-            clawt_task_manager_save(self->tasks, task, NULL);
-            where = clawt_task_checkout_guidance(task);
-            checkout_prompt = g_strconcat(g_strchug(where), "\n\n", prompt,
-                                          NULL);
-            prompt = checkout_prompt;
+            (void)by_hand;
+            job->task_id = g_strdup(task_id);
+            job->prompt = g_strdup(prompt);
+            job->sender = g_strdup(sender);
+            job->target = g_strdup(target);
+            job->directory = g_strdup(directory);
+            clawt_daemon_checkout_then(self, task, directory, NULL,
+                                       on_trigger_checkout, job,
+                                       trigger_checkout_free);
+            return task_id;
         }
     }
 

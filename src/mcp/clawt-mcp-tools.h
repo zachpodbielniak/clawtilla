@@ -1628,13 +1628,16 @@ JsonNode *clawt_mcp_tools_call(ClawtMcpTools *self,
  * Whether this call must be answered later rather than from the caller's
  * context.
  *
- * True for exactly one tool today, and the property is the tool's rather
- * than the caller's: computer_exec waits for a command whose duration the
- * *agent* chooses, so answering it inline stalls every other client for
- * as long as that command takes. Every other tool answers from memory or
- * from a local file.
+ * True for a tool whose work waits: computer_exec, a routine test, web,
+ * inbox, browser, display, media, grok dispatch, why, and a
+ * clawtilla_delegate that names a repository -- its checkout is git, and
+ * answering it inline stalls every other client for as long as that
+ * takes.  A delegate with no repository answers from memory and stays
+ * synchronous, unless an action rule says somebody must look first.
  *
  * A caller that gets %TRUE must use clawt_mcp_tools_call_async().
+ * A tool the agent may not use answers %FALSE, so the refusal is the
+ * synchronous one, in the same words.
  *
  * Returns: %TRUE if the call blocks
  */

@@ -19,8 +19,9 @@
  *   ledger and the room the request was made in.
  *
  * Nothing here waits on git on the main loop: blame runs on a worker
- * thread, and only the join -- which reads the task manager and the
- * rooms, both main-thread objects -- runs here.
+ * thread, the turn's provenance file is written on a worker, and only
+ * the join -- which reads the task manager and the rooms, both
+ * main-thread objects -- runs here.
  */
 
 #include "clawtilla.h"
@@ -193,15 +194,78 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
     clawt_provenance_record(self->provenance, row);
 }
 
+/* Copied inputs for the turn-file write.  The worker never touches the task. */
+typedef struct {
+    gchar *path;
+    gchar *task_id;
+    gchar *agent_id;
+    gchar *turn_id;
+    gchar *request;
+} TurnWrite;
+
+static void
+turn_write_free(gpointer data)
+{
+    TurnWrite *job = data;
+
+    if (job == NULL)
+        return;
+
+    g_free(job->path);
+    g_free(job->task_id);
+    g_free(job->agent_id);
+    g_free(job->turn_id);
+    g_free(job->request);
+    g_free(job);
+}
+
+/*
+ * The provenance file, off the loop.  A missing checkout is the old
+ * quiet return.  A write error is a debug line, as it was when this ran
+ * on the loop: the turn does not wait on it.
+ */
+static void
+turn_write_thread(GTask *task, gpointer source, gpointer task_data,
+                  GCancellable *cancellable)
+{
+    TurnWrite *job = task_data;
+    GError *error = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    if (g_task_return_error_if_cancelled(task))
+        return;
+
+    if (!g_file_test(job->path, G_FILE_TEST_IS_DIR)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    /*
+     * A checkout made before 0.82.0 has no hook and is refused, quietly
+     * -- its commits carry no trailers and `why` says so.
+     */
+    if (!clawt_provenance_write_turn(job->path, job->task_id, job->agent_id,
+                                     job->turn_id, job->request, &error)) {
+        g_debug("provenance: %s: %s", job->task_id, error->message);
+        g_error_free(error);
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
 void
 clawt_daemon_provenance_turn_began(ClawtDaemon *self,
                                    ClawtAgent  *agent,
                                    const gchar *room_id)
 {
-    g_autoptr(GError) error = NULL;
     const gchar *task_id;
     const gchar *request;
+    const gchar *path;
     ClawtTask *task;
+    TurnWrite *job;
+    g_autoptr(GTask) write = NULL;
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
@@ -213,30 +277,39 @@ clawt_daemon_provenance_turn_began(ClawtDaemon *self,
                            : NULL;
 
     if (task == NULL ||
-        clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE ||
-        clawt_task_get_checkout_path(task) == NULL ||
-        !g_file_test(clawt_task_get_checkout_path(task), G_FILE_TEST_IS_DIR))
+        clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE)
+        return;
+
+    path = clawt_task_get_checkout_path(task);
+
+    if (path == NULL)
         return;
 
     /*
      * The request is what asked for the *task*; the turn's own message is
      * the fallback for a task that recorded none (made before 0.82.0).
+     * Copied here: the worker must not read the task or the agent.
      */
     request = clawt_task_get_request_message(task);
+
     if (request == NULL)
         request = clawt_agent_get_turn_message_id_in(agent, room_id);
 
+    job = g_new0(TurnWrite, 1);
+    job->path = g_strdup(path);
+    job->task_id = g_strdup(task_id);
+    job->agent_id = g_strdup(clawt_agent_get_id(agent));
+    job->turn_id = g_strdup(clawt_agent_get_turn_id_in(agent, room_id));
+    job->request = g_strdup(request);
+
     /*
-     * One small file, written without an fsync: on the loop, but no
-     * longer than a log line.  A checkout made before 0.82.0 has no hook
-     * and is refused, quietly -- its commits carry no trailers and `why`
-     * says so.
+     * No callback.  The worker logs and finishes; nothing on the loop
+     * waits, and the task frees itself when the thread drops its ref.
      */
-    if (!clawt_provenance_write_turn(clawt_task_get_checkout_path(task),
-                                     task_id, clawt_agent_get_id(agent),
-                                     clawt_agent_get_turn_id_in(agent, room_id),
-                                     request, &error))
-        g_debug("provenance: %s: %s", task_id, error->message);
+    write = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_source_tag(write, clawt_daemon_provenance_turn_began);
+    g_task_set_task_data(write, job, turn_write_free);
+    g_task_run_in_thread(write, turn_write_thread);
 }
 
 /* ── Answering: one commit ───────────────────────────────────────── */

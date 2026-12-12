@@ -836,6 +836,268 @@ clawt_daemon_task_history_query(
     return TRUE;
 }
 
+/* A checkout_then call.  Holds the daemon until the callback has run. */
+typedef struct {
+    ClawtDaemon           *daemon;
+    gchar                 *task_id;
+    ClawtCheckoutThenFunc  func;
+    gpointer               data;
+    GDestroyNotify         notify;
+} CheckoutThen;
+
+static void
+on_orphan_checkout_removed(GObject *source, GAsyncResult *result,
+                           gpointer user_data)
+{
+    g_autoptr(GError) error = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    if (!clawt_task_checkout_discard_finish(result, &error) && error != NULL)
+        g_warning("checkout: an orphan could not be removed: %s",
+                  error->message);
+}
+
+static void
+on_checkout_then(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    CheckoutThen *job = user_data;
+    ClawtDaemon *self = job->daemon;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *repository = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *branch = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *guest = NULL;
+    ClawtCheckoutMode mode = CLAWT_CHECKOUT_NONE;
+    ClawtCheckoutThenKind kind;
+    ClawtTask *task = NULL;
+    ClawtTask *passed = NULL;
+    gboolean opened;
+
+    (void)source;
+
+    opened = clawt_task_checkout_open_finish(result, &repository, &path,
+                                             &branch, &base, &guest, &mode,
+                                             &error);
+
+    if (self->running && self->tasks != NULL)
+        task = clawt_task_manager_get(self->tasks, job->task_id);
+
+    /*
+     * Apply only onto a task that is still waiting for this checkout.
+     * A cancel or a stop during the git wins: the work is not handed
+     * over, and a checkout that did get made is removed off the loop.
+     */
+    if (opened &&
+        (task == NULL || !self->running ||
+         clawt_task_state_is_finished(clawt_task_get_state(task)))) {
+        if (self->main_context != NULL)
+            g_main_context_push_thread_default(self->main_context);
+
+        clawt_task_checkout_discard_async(repository, path, branch, mode,
+                                          NULL, on_orphan_checkout_removed,
+                                          NULL);
+
+        if (self->main_context != NULL)
+            g_main_context_pop_thread_default(self->main_context);
+
+        if (task != NULL && self->tasks != NULL && self->running == FALSE &&
+            !clawt_task_state_is_finished(clawt_task_get_state(task)))
+            clawt_task_manager_cancel(
+                self->tasks, job->task_id,
+                "the daemon stopped while its checkout was being made",
+                CLAWT_SYSTEM_SENDER);
+
+        kind = CLAWT_CHECKOUT_THEN_DROPPED;
+    } else if (!opened) {
+        if (task != NULL && self->running &&
+            !clawt_task_state_is_finished(clawt_task_get_state(task)))
+            kind = CLAWT_CHECKOUT_THEN_FAILED;
+        else
+            kind = CLAWT_CHECKOUT_THEN_DROPPED;
+    } else {
+        clawt_task_set_checkout(task, repository, path, branch, base, mode);
+        clawt_task_set_checkout_guest(task, guest);
+        kind = CLAWT_CHECKOUT_THEN_READY;
+        passed = task;
+    }
+
+    if (kind != CLAWT_CHECKOUT_THEN_DROPPED)
+        passed = task;
+
+    job->func(self, passed, kind, error, job->data);
+
+    if (job->notify != NULL)
+        job->notify(job->data);
+
+    g_object_unref(self);
+    g_free(job->task_id);
+    g_free(job);
+}
+
+void
+clawt_daemon_checkout_then(ClawtDaemon           *self,
+                           ClawtTask             *task,
+                           const gchar           *repository,
+                           const gchar           *base,
+                           ClawtCheckoutThenFunc  func,
+                           gpointer               data,
+                           GDestroyNotify         notify)
+{
+    const gchar *assignee_id;
+    ClawtAgentConfig *assignee = NULL;
+
+    if (!CLAWT_IS_DAEMON(self) || task == NULL || repository == NULL ||
+        func == NULL) {
+        if (notify != NULL)
+            notify(data);
+        return;
+    }
+
+    assignee_id = clawt_task_get_assignee(task);
+
+    if (assignee_id != NULL && self->config != NULL)
+        assignee = clawt_config_get_agent(self->config, assignee_id);
+
+    /*
+     * The ref keeps dispose behind the callback.  A test that stops and
+     * unrefs the daemon, then iterates, still has a live task manager
+     * when the result is applied or dropped.
+     */
+    g_object_ref(self);
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    {
+        CheckoutThen *job = g_new0(CheckoutThen, 1);
+
+        job->daemon = self;
+        job->task_id = g_strdup(clawt_task_get_id(task));
+        job->func = func;
+        job->data = data;
+        job->notify = notify;
+        clawt_task_checkout_open_async(task, assignee, repository, base,
+                                       NULL, on_checkout_then, job);
+    }
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+}
+
+/*
+ * task.create after its checkout, if it asked for one.
+ *
+ * The synchronous path and the worker's callback share this, so a
+ * refusal is the same node either way.  @request is the client's frame.
+ */
+static JsonNode *
+task_create_finish(ClawtDaemon *self, JsonNode *request, ClawtTask *task,
+                   const gchar *agent, const gchar *project,
+                   const gchar *after, gboolean review_given)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonBuilder) builder = NULL;
+
+    if (!clawt_daemon_project_place(self, task, project, NULL, review_given,
+                                    &error)) {
+        clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
+                                  error->message, "user");
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
+
+    clawt_task_manager_save(self->tasks, task, NULL);
+
+    if (!link_after(self, task, after, &error)) {
+        clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
+                                  "it could not wait as asked", "user");
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
+
+    if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED) {
+        if (agent != NULL) {
+            g_autofree gchar *guidance =
+                clawt_task_assignment_guidance_for(task);
+            g_autofree gchar *body = g_strconcat(
+                clawt_task_get_prompt(task), guidance, NULL);
+            g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
+                "router", "user", agent, body, 0, CLAWT_PRIORITY_NORMAL,
+                NULL);
+
+            if (!clawt_task_manager_hold_delivery(
+                    self->tasks, clawt_task_get_id(task), held, &error))
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+        }
+    } else if (agent != NULL &&
+               !clawt_daemon_deliver_operator_task(self, task, &error)) {
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "task");
+    clawt_daemon_add_task_object(builder, task);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+typedef struct {
+    ClawtIpcPending *pending;
+    gchar           *agent;
+    gchar           *project;
+    gchar           *after;
+    gboolean         review_given;
+} TaskCreateJob;
+
+static void
+task_create_job_free(gpointer data)
+{
+    TaskCreateJob *job = data;
+
+    if (job == NULL)
+        return;
+
+    g_free(job->agent);
+    g_free(job->project);
+    g_free(job->after);
+    g_free(job);
+}
+
+static void
+on_task_create_checkout(ClawtDaemon *self, ClawtTask *task,
+                        ClawtCheckoutThenKind kind, const GError *error,
+                        gpointer data)
+{
+    TaskCreateJob *job = data;
+    JsonNode *request = clawt_ipc_pending_get_request(job->pending);
+    JsonNode *reply;
+
+    if (kind == CLAWT_CHECKOUT_THEN_DROPPED || task == NULL) {
+        reply = clawt_ipc_error_new(
+            request, CLAWT_ERROR_FAILED,
+            "the task was cancelled while its checkout was being made");
+    } else if (kind == CLAWT_CHECKOUT_THEN_FAILED) {
+        const gchar *why = (error != NULL && error->message != NULL)
+            ? error->message : "its checkout could not be made";
+        gint code = error != NULL ? error->code : CLAWT_ERROR_FAILED;
+
+        clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
+                                  why, "user");
+        reply = clawt_ipc_error_new(request, code, why);
+    } else {
+        clawt_task_manager_save(self->tasks, task, NULL);
+        reply = task_create_finish(self, request, task, job->agent,
+                                   job->project, job->after,
+                                   job->review_given);
+    }
+
+    clawt_ipc_pending_respond(job->pending, reply);
+}
+
 JsonNode *
 clawt_daemon_handle_task(
     ClawtDaemon  *self,
@@ -1148,6 +1410,43 @@ clawt_daemon_handle_task(
             }
 
             if (repo != NULL && *repo != '\0' &&
+                clawt_ipc_server_can_defer(self->ipc_server)) {
+                TaskCreateJob *job = g_new0(TaskCreateJob, 1);
+
+                /*
+                 * Git on the worker.  The client is answered from the
+                 * callback, with the same error node a synchronous open
+                 * would have returned.  In-process callers that cannot
+                 * defer stay on the blocking open below.
+                 */
+                job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                                      request);
+
+                if (job->pending == NULL) {
+                    g_free(job);
+                    clawt_task_manager_cancel(
+                        self->tasks, clawt_task_get_id(task),
+                        "this request cannot be answered later", "user");
+                    return clawt_ipc_error_new(
+                        request, CLAWT_ERROR_FAILED,
+                        "this request cannot be answered later");
+                }
+
+                job->agent = g_strdup(agent);
+                job->project = g_strdup(clawt_ipc_payload_string(payload,
+                                                                 "project"));
+                job->after = g_strdup(clawt_ipc_payload_string(payload,
+                                                               "after"));
+                job->review_given =
+                    clawt_ipc_payload_string(payload, "review") != NULL;
+                clawt_daemon_checkout_then(
+                    self, task, repo,
+                    clawt_ipc_payload_string(payload, "base"),
+                    on_task_create_checkout, job, task_create_job_free);
+                return NULL;
+            }
+
+            if (repo != NULL && *repo != '\0' &&
                 !clawt_task_checkout_open(task,
                     clawt_config_get_agent(self->config, agent), repo,
                     clawt_ipc_payload_string(payload, "base"), &error)) {
@@ -1162,61 +1461,11 @@ clawt_daemon_handle_task(
                 clawt_task_manager_save(self->tasks, task, NULL);
         }
 
-        /*
-         * Its project, named or matched by its repository; refused, with
-         * the task cancelled, when the project has stopped taking work.
-         */
-        if (!clawt_daemon_project_place(
-                self, task, clawt_ipc_payload_string(payload, "project"),
-                NULL, clawt_ipc_payload_string(payload, "review") != NULL,
-                &error)) {
-            clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                      error->message, "user");
-            return clawt_ipc_error_new(request, error->code, error->message);
-        }
-
-        clawt_task_manager_save(self->tasks, task, NULL);
-
-        /*
-         * What it waits for: linked, and while any of it is unfinished
-         * the task is held -- with an assignee, its delivery is kept to
-         * be sent as the operator's when the last one completes; without,
-         * it goes back to the backlog then.
-         */
-        if (!link_after(self, task,
-                        clawt_ipc_payload_string(payload, "after"), &error)) {
-            clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                      "it could not wait as asked", "user");
-            return clawt_ipc_error_new(request, error->code, error->message);
-        }
-
-        if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED) {
-            if (agent != NULL) {
-                g_autofree gchar *guidance =
-                    clawt_task_assignment_guidance_for(task);
-                g_autofree gchar *body = g_strconcat(
-                    clawt_task_get_prompt(task), guidance, NULL);
-                g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
-                    "router", "user", agent, body, 0, CLAWT_PRIORITY_NORMAL,
-                    NULL);
-
-                if (!clawt_task_manager_hold_delivery(
-                        self->tasks, clawt_task_get_id(task), held, &error))
-                    return clawt_ipc_error_new(request, error->code,
-                                               error->message);
-            }
-        } else if (agent != NULL &&
-                   !clawt_daemon_deliver_operator_task(self, task, &error)) {
-            /* With an assignee it goes to them now; without, it waits. */
-            return clawt_ipc_error_new(request, error->code, error->message);
-        }
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "task");
-        clawt_daemon_add_task_object(builder, task);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return task_create_finish(
+            self, request, task, agent,
+            clawt_ipc_payload_string(payload, "project"),
+            clawt_ipc_payload_string(payload, "after"),
+            clawt_ipc_payload_string(payload, "review") != NULL);
     }
 
     /*

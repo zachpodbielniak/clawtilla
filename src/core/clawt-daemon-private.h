@@ -1698,6 +1698,36 @@ gint64   clawt_daemon_task_comment(ClawtDaemon *self, const gchar *task_id,
 gboolean clawt_daemon_deliver_operator_task(ClawtDaemon *self,
                                             ClawtTask *task, GError **error);
 
+/*
+ * A checkout made off the loop, then @func on the daemon's context.
+ *
+ * READY: the checkout is already recorded on the live task.  FAILED: the
+ * task is still live, nothing was recorded, and @error is the same text
+ * clawt_task_checkout_open() returns.  DROPPED: the task was cancelled,
+ * finished, or the daemon stopped; @task is NULL, a checkout that did
+ * get made is removed on a worker, and @func must still answer a client
+ * that is waiting.  @notify runs after @func and owns @data.
+ */
+typedef enum {
+    CLAWT_CHECKOUT_THEN_READY = 0,
+    CLAWT_CHECKOUT_THEN_FAILED,
+    CLAWT_CHECKOUT_THEN_DROPPED
+} ClawtCheckoutThenKind;
+
+typedef void (*ClawtCheckoutThenFunc)(ClawtDaemon            *self,
+                                      ClawtTask              *task,
+                                      ClawtCheckoutThenKind   kind,
+                                      const GError           *error,
+                                      gpointer                data);
+
+void clawt_daemon_checkout_then(ClawtDaemon           *self,
+                                ClawtTask             *task,
+                                const gchar           *repository,
+                                const gchar           *base,
+                                ClawtCheckoutThenFunc  func,
+                                gpointer               data,
+                                GDestroyNotify         notify);
+
 /* Every agent's PROJECTS.org region written again (clawt-daemon.c). */
 void clawt_daemon_refresh_projects_regions(ClawtDaemon *self);
 
