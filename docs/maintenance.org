@@ -44,6 +44,8 @@
                                   chat files; screen frames; browser and display sessions
   egress/  broker/                the egress gate's sockets; the integration broker
   .git/ .gitignore                daemon.git; the ignore block is clawtilla's
+  grok/<bot>.routine-key  grok/<bot>.mcp-key
+                                  a Grok bot's routine key (0600, dir 0700) and MCP key digest; git-ignored
   agents/<id>/                    also the workspace, unless agents.workspace moves it
     SOUL.org IDENTITY.org …       the persona; yours to edit
     .mcp.json                     yours, except `clawtilla` and `clawtilla-*`
