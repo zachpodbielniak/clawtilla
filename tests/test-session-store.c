@@ -578,37 +578,63 @@ test_preamble_matches_the_old_search(void)
 }
 
 /*
- * A long history is one pass, not one rebuild per dropped line: 8000
- * lines of 300 bytes under a 32 KiB cap took 5.2 s the old way, on the
- * main loop, on every delivery attempt.
+ * The quickest of three preambles built from @lines lines of 300 bytes
+ * under a 32 KiB cap, in microseconds.  The quickest, because what is
+ * measured is the work, and a scheduler stealing the core once is not.
  */
-static void
-test_preamble_is_one_pass(void)
+static gint64
+preamble_time(guint lines)
 {
 	g_autoptr(GPtrArray) history = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_message_free);
 	g_autofree gchar *body = g_strnfill(300, 'w');
-	g_autofree gchar *built = NULL;
-	gint64 start;
-	gint64 took;
+	gint64 best = G_MAXINT64;
+	guint round;
 	guint i;
 
-	for (i = 0; i < 8000; i++) {
+	for (i = 0; i < lines; i++) {
 		g_autofree gchar *id = g_strdup_printf("l%u", i);
 
 		g_ptr_array_add(history, line(id, i % 2 ? "chief" : "user", body));
 	}
 
-	start = g_get_monotonic_time();
-	built = clawt_session_fork_preamble("Talk", "session:chief:aaaa",
-		history, 32 * 1024);
-	took = g_get_monotonic_time() - start;
+	for (round = 0; round < 3; round++) {
+		g_autofree gchar *built = NULL;
+		gint64 start = g_get_monotonic_time();
 
-	g_assert_nonnull(built);
-	g_assert_cmpuint(strlen(built), <=, 32 * 1024);
-	g_assert_nonnull(strstr(built, "messages omitted ...]"));
-	g_test_message("8000 lines: %" G_GINT64_FORMAT " us", took);
-	g_assert_cmpint(took, <, 100 * 1000);
+		built = clawt_session_fork_preamble("Talk", "session:chief:aaaa",
+			history, 32 * 1024);
+		best = MIN(best, g_get_monotonic_time() - start);
+
+		g_assert_nonnull(built);
+		g_assert_cmpuint(strlen(built), <=, 32 * 1024);
+		g_assert_nonnull(strstr(built, "messages omitted ...]"));
+	}
+
+	return MAX(best, 1);
+}
+
+/*
+ * A long history is one pass, not one rebuild per dropped line: 8000
+ * lines of 300 bytes under a 32 KiB cap took 5.2 s the old way, on the
+ * main loop, on every delivery attempt.
+ *
+ * Asserted as growth, not as a wall-clock bound.  The bound was 100 ms,
+ * which a release build meets in 14 and an ASan -O0 build in 90 -- so
+ * `make DEBUG=1 ASAN=1 test` failed whenever the rest of the suite was
+ * busy beside it, while saying nothing about the shape it exists for.
+ * Four times the lines is about four times the time in one pass and
+ * sixteen in one rebuild per line; eight splits them in any build.
+ */
+static void
+test_preamble_is_one_pass(void)
+{
+	gint64 small = preamble_time(2000);
+	gint64 large = preamble_time(8000);
+
+	g_test_message("2000 lines: %" G_GINT64_FORMAT " us, 8000 lines: %"
+		G_GINT64_FORMAT " us", small, large);
+	g_assert_cmpint(large, <, 8 * small);
 }
 
 /* One wording for the dropdown in every client. */
