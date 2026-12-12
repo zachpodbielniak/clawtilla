@@ -896,7 +896,7 @@ clawt_daemon_venture_mirror_start(ClawtDaemon *self)
 
     transport = g_new0(MirrorTransport, 1);
     transport->daemon = self;
-    transport->session = soup_session_new_with_options(
+    transport->session = clawt_http_session_new_with_options(
         "user-agent", USER_AGENT, "timeout", MIRROR_TIMEOUT_SECONDS, NULL);
 
     clawt_venture_mirror_set_request_func(self->venture_mirror, mirror_send,

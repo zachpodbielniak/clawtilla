@@ -1050,7 +1050,7 @@ clawt_egress_broker_listen(
 	g_main_context_push_thread_default(self->context);
 
 	if (self->session == NULL) {
-		self->session = soup_session_new();
+		self->session = clawt_http_session_new();
 
 		/*
 		 * Bytes pass through as the provider sent them.  libsoup's

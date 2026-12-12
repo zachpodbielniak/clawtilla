@@ -1179,7 +1179,7 @@ run_http(ClawtConnectorPlan *plan, const ClawtMcpRelayPolicy *policy)
      * is nothing else for it to be doing while a request is out, and a
      * main loop would be machinery in the way of reading the code.
      */
-    session = soup_session_new_with_options("user-agent", USER_AGENT,
+    session = clawt_http_session_new_with_options("user-agent", USER_AGENT,
                                             "timeout", 120, NULL);
 
     /*

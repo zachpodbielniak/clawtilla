@@ -129,6 +129,16 @@ pgrep -a clawtillad
 
 More than one line is the answer, and the next section is the damage.
 
+** The daemon aborted in libsoup: ~soup_message_io_get_response_istream~
+
+#+begin_example
+libsoup:ERROR:../libsoup/soup-message.c:2961:soup_message_io_get_response_istream: assertion failed: (io_data != NULL)
+#+end_example
+
+A daemon built before the fix for VENTURE #396 could die with this on an ordinary poll -- the VENTURE confirmations poll is where it was seen.  The cause is in libsoup 3.8, not in the request: a connection's idle timer disconnects it without checking whether a request has just taken it from the pool, and when both fall in one main-loop iteration the request loses its connection.  Usually it then hangs for ever (a poll that is never answered, its request still queued); when its headers had already been read, libsoup asserts and the whole daemon goes, with every agent on it.  A 60-second poll against libsoup's 60-second default idle timeout made the coincidence regular.
+
+Every ~SoupSession~ clawtilla makes now comes from ~clawt_http_session_new()~ or ~clawt_http_session_new_with_options()~ (=src/clawt-http.c=), which switch the idle timer off.  A connection the server has closed is still dropped: libsoup checks a pooled connection is readable-open before it reuses one, and restarts a request that loses the race with a closing server.  =tests/test-http-constructors.sh= refuses a session made any other way, or the timer re-armed, and =tests/test-http-session.c= reproduces the race against a unix-socket server under =CLAWT_TEST_INTEGRATION=1=, with libsoup's own session as the control.
+
 ** Messages are missing from the transcript
 
 Messages that were sent, delivered and answered are not in the chat when

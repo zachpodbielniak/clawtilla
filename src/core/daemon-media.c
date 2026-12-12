@@ -751,7 +751,7 @@ fetch_next(
 	}
 
 	if (self->media_session == NULL)
-		self->media_session = soup_session_new();
+		self->media_session = clawt_http_session_new();
 
 	clawt_mcp_http_send_bounded_async(self->media_session, message,
 	                                  clawt_media_max_bytes_for(file_name),
@@ -1247,7 +1247,7 @@ clawt_daemon_media_fetch_async(
 		g_object_unref(task);
 	} else {
 		if (self->media_session == NULL)
-			self->media_session = soup_session_new();
+			self->media_session = clawt_http_session_new();
 		clawt_mcp_http_send_bounded_async(self->media_session, message,
 		                                  max_bytes, NULL, on_office_fetched,
 		                                  task);

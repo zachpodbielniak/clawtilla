@@ -490,9 +490,8 @@ url_send(
 	if (context != NULL)
 		g_main_context_push_thread_default(context);
 
-	probe->session = soup_session_new_with_options(
+	probe->session = clawt_http_session_new_with_options(
 		"timeout", (guint)WAIT_URL_TIMEOUT_SECONDS,
-		"idle-timeout", (guint)WAIT_URL_TIMEOUT_SECONDS,
 		"user-agent", "clawtilla-wait",
 		"proxy-resolver", NULL,
 		NULL);

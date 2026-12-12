@@ -5203,7 +5203,7 @@ clawt_daemon_grok_start(ClawtDaemon *daemon)
     if (daemon->main_context != NULL)
         g_main_context_push_thread_default(daemon->main_context);
 
-    self->session = soup_session_new_with_options(
+    self->session = clawt_http_session_new_with_options(
         "user-agent", USER_AGENT, "timeout", GROK_POST_TIMEOUT_SECONDS,
         NULL);
 
