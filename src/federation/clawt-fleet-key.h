@@ -116,6 +116,14 @@ gboolean clawt_fleet_key_save(ClawtFleetKey  *key,
                               GError        **error);
 
 /**
+ * clawt_fleet_key_set_save_delay_for_testing: (skip)
+ * @delay_ms: how long every clawt_fleet_key_save() sleeps first; 0 for none
+ *
+ * Tests only: a slow disk under a key rotation, process-wide.
+ */
+void clawt_fleet_key_set_save_delay_for_testing(guint delay_ms);
+
+/**
  * clawt_fleet_key_ref:
  * @key: a #ClawtFleetKey
  *

@@ -601,7 +601,7 @@ A roster is built off the main loop (VENTURE #233).  The daemon copies its agent
 :CUSTOM_ID: rotation
 :END:
 
-~clawtilla federation rotate-key~ makes a new key and tells every linked fleet with an envelope signed by the *old* key, carrying the new one and a signature by the new one over this fleet's id.  The fleet id stays the same.  Peers accept the old key for 24 hours after.  The old seed is kept beside the new one, numbered.  A peer that was unreachable at the rotation and stays so past the 24 hours has to be linked again.
+~clawtilla federation rotate-key~ makes a new key and tells every linked fleet with an envelope signed by the *old* key, carrying the new one and a signature by the new one over this fleet's id.  The fleet id stays the same.  Peers accept the old key for 24 hours after.  The old seed is kept beside the new one, numbered.  A peer that was unreachable at the rotation and stays so past the 24 hours has to be linked again.  The files are written first, on the federation file worker behind any save already queued (VENTURE #406): the old seed is archived, the new one written and fleet metadata file (key index) updated, and only once all three are on disk are the peers told and the daemon switched to the new key; the reply waits for that.  A step that fails is undone on the worker (the old seed put back), nothing is told to anybody, and the reply is the failure.  A second rotation asked for while one is under way is refused.  A rotation that finished on disk while the daemon was stopping, before any peer was told, is rolled back so the next start does not load a key nobody trusts.
 
 ** Storage
 :PROPERTIES:
@@ -655,6 +655,8 @@ Bodies are bounded (=federation.max_body_bytes=) before they are read, unsigned 
 An invite holds a one-use secret and, optionally, a Cloudflare Access token: treat it like a password.  The accepting fleet never sends the secret; it sends an HMAC of it over its own key, the inviter's fleet id and the time, inside a signed accept.  The inviter checks the proof, the signature, and that the accepter's key is the one its fleet id is the fingerprint of; the accepter checks the answer is signed by the key the invite's fingerprint names.  Either mismatch links nothing.  The secret is spent by one accept.
 
 Outstanding invites (with their secrets) live in =<secrets.dir>/federation/invites.yaml=; peers (public keys only) in =<state_dir>/federation/peers.yaml=.
+
+The daemon never writes these files on its main context (VENTURE #406).  A change to the links renders both files to text where the registry lives and hands them to one serial worker, which writes them in the order they were queued, so a save that is slow to reach the disk never holds up a client, a timer or an agent stream; stopping the daemon drains that queue first.  Each link's Cloudflare Access secret (=<alias>.cf-access=) is read once when federation starts and kept in memory -- building or rebuilding a link, which a revoke or any change to the links does for every peer, reads nothing from disk -- and a new or forgotten secret is written or removed by the same worker.  So a =.cf-access= file edited by hand is read at the next daemon start, not before.
 
 *** Revoke
 :PROPERTIES:

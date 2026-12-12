@@ -464,6 +464,15 @@ struct _ClawtDaemon {
     guint                    fed_key_index;
     gchar                   *fed_fleet_id;
     ClawtFedRegistry        *fed_registry;
+    /*
+     * The registry's files and each link's Access secret are written on
+     * one serial worker, never on the main context (VENTURE #406); the
+     * secrets are read once at setup and kept here, alias -> secret.
+     */
+    struct _ClawtFedFiles   *fed_files;
+    /* a federation.rotate_key is on the file worker (VENTURE #406) */
+    gboolean                 fed_rotating;
+    GHashTable              *fed_access;
     ClawtFedReplayGuard     *fed_guard;
     ClawtFedServer          *fed_server;
     GHashTable              *fed_links;       /* alias -> PeerState */
@@ -4565,6 +4574,28 @@ JsonNode *clawt_daemon_handle_federation(ClawtDaemon *self, const gchar *kind,
                                          gboolean *handled);
 void clawt_daemon_federation_setup(ClawtDaemon *self);
 void clawt_daemon_federation_teardown(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_federation_flush_files:
+ * @self: the daemon
+ *
+ * Waits until every registry save and Access-secret write queued so far
+ * is on disk.  For tests and anything that rereads the files: it blocks
+ * the calling thread (the worker never needs the main context, so it
+ * cannot deadlock on it), and nothing on the daemon's loop calls it.
+ */
+void clawt_daemon_federation_flush_files(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_federation_set_file_delay_for_testing:
+ * @self: the daemon
+ * @delay_ms: how long the file worker waits before each write
+ *
+ * Slows the worker so a test can show the main context keeps running
+ * while a registry save is in flight.  Teardown cuts the wait short.
+ */
+void clawt_daemon_federation_set_file_delay_for_testing(ClawtDaemon *self,
+                                                        guint        delay_ms);
 
 /*
  * clawt_daemon_federation_receive_task_state:
