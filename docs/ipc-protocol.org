@@ -2460,6 +2460,8 @@ and =posted=.
 
 ~grok.job_updated~ is published whenever a job changes -- sent, accepted, a progress note, settled or expired -- with ~bot~, ~agent~ and ~state~, so a client's count goes down as well as up.  ~grok.bots_changed~ is published when an MCP key is minted.  See [[file:grok.org][grok.org]].
 
+~grok.jobs~, ~grok.remove~ and ~grok.mcp_key~ are deferred (since VENTURE #374): the store reads and writes, and the key file, are done by the Grok store worker, and the answer is sent from its completion.  Over a connection nothing changes for a client but that other requests are answered meanwhile.
+
 *** skill.*
 
 ~skill.list~ returns every skill in the library, each with its

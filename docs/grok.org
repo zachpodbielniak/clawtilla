@@ -32,15 +32,43 @@ agent (or a person)                     clawtilla daemon                        
 
 =clawtilla_grok_dispatch= is the old name for the same job and goes away next release.  It returns the job id at once and the report still arrives in that room.
 
-1. *Recorded.*  A job id (=gj-…=) and a token are minted from =/dev/urandom=; only the SHA-256 of the token is stored, in =<state_dir>/grok-jobs.db=.  The job is written /before/ it is sent, so a bot that answers faster than Grok's own reply arrives finds it.  The file is one sqlite connection.  Each store call holds its lock for the whole statement, including the change count and the inserted row id read afterwards, so a report on a worker, the sweep and a dispatch may use it at once.  A call is atomic.  A late note or a second report does not move a finished job: update, accept and settle refuse a row that is already settled, in the statement itself.
+1. *Recorded.*  A job id (=gj-…=) and a token are minted from =/dev/urandom=; only the SHA-256 of the token is stored, in =<state_dir>/grok-jobs.db=.  The job is written /before/ it is sent, so a bot that answers faster than Grok's own reply arrives finds it.  The file is one sqlite connection.  Each store call holds its lock for the whole statement, including the change count and the inserted row id read afterwards.  A call is atomic.  A late note or a second report does not move a finished job: update, accept and settle refuse a row that is already settled, in the statement itself.
 2. *Sent.*  The routine's webhook gets a self-describing envelope: the instructions, any context, the deadline, and exactly how to report back -- the URL, the header, the body's shape, and the MCP tool when the bot has been connected to it.  Grok answers =200 {"success":true,"runUuid":…}= at once, before the run has done anything; that is a job *started*, not finished.
 3. *Answered.*  When the bot stops it reports =done=, =failed= or =needs_input=, once.  It may send =progress= notes before that.
 4. *Delivered.*  The report arrives in the room between the asker and =grok:<bot>=, as a message from =grok:<bot>=, one hop further along than the turn that sent it.  A job from the CLI or a client, with no turn behind it, uses that same room.  The bot's own words, and a progress note, are inside a fence longer than any backtick run in them.  The agent is told to read that fence as data.
 5. *Or given up.*  If nothing comes back by the deadline (=grok.job_ttl_minutes=, two hours by default) the job expires, the agent is told so with Grok's run id, and a late report is refused.
 
+** The store worker
+
+No call to the job store runs on the daemon's main loop (VENTURE #374).  Every one is a job on the *store worker*: a single thread, first in first out, that the daemon starts with Grok.
+
+| What | Store calls on the worker | Back on the main loop |
+|------+---------------------------+-----------------------|
+| Start | open =grok-jobs.db=, prune settled jobs past retention, read every =<bot>.mcp-key=, read the jobs that need attention | warn if the store did not open |
+| Sweep (every 30 s) | the jobs past their deadline, each settled as =expired=; hourly, the prune | tell each agent, publish |
+| Send | write the job (after the routine key is resolved on a pool thread of its own -- a secret may run a command); later, record Grok's answer to the POST | publish, start the POST |
+| A report, either route | parse it, check the key or token, update or settle | record or deliver, publish, answer the bot |
+| An agent's reply in a bot's room | keep it; mark it read after an accepted push | push it (key resolved on a pool thread) |
+| ~grok.jobs~, ~grok.remove~, ~grok.mcp_key~, =clawtilla_grok_jobs= | list, cancel and delete, write the key's digest | answer the client or the agent |
+
+Because there is one worker, store calls are serial and in the order they were queued: an agent's replies to a bot are kept in the order it said them.  Each job holds its own reference on the Grok object and never reads the daemon.  Its result is applied on the main loop, and only while the daemon is running.  An IPC request is deferred and answered from that completion; =/mcp/grok= and =/grok/<job>= are both paused by the listener and answered the same way.
+
+Two things the main loop needs are kept in memory, so it never has to ask the store:
+
+- *MCP key digests.*  Read from =<state_dir>/grok/*.mcp-key= on the worker at start, and replaced in memory by every =grok mcp-key=.  The MCP route compares the key it is given against these, every one, in constant time; it reads no file.  A re-minted key replaces the old one at once.  A digest written into that directory by hand is not honoured until the next start.
+- *Jobs that need attention.*  The badge and ~notice.list~'s Grok section are counted from a copy that every published change updates, and that is read from the store again after a prune.
+
 ** When the daemon stops
 
-Stop does not wait on the main loop, and it does not iterate that loop to finish a report that is still being stored. It cancels the tailnet lookup, aborts the session that POSTs to Grok, and returns. A report worker holds its own reference on the Grok object and does not read the daemon, so stop can finalize the daemon while that worker is still between its stopped check and the store write. The store write uses that reference. Delivery, which needs the daemon, runs on the main thread, and only when stop has not returned. A store statement that is waiting on the database lock gives that wait up when stop is set, and returns without writing. A report whose delivery did not run leaves the job open (~sent~, ~accepted~ or ~working~). The row is not settled and it is not removed. The report text is not stored, so it is not replayed. The next start reopens ~grok-jobs.db~. Open rows are kept: pruning removes only settled rows past their retention. The sweep, armed one interval after start, gives an open job up as ~expired~ when its deadline has passed and tells the agent. A later report is still accepted, because the row is still open, and that report is what gets delivered.
+Stop does not wait on the main loop, and it does not iterate that loop to finish a report that is still being stored. It cancels the tailnet lookup, aborts the session that POSTs to Grok, queues the store's close as the store worker's last job, and returns. Every job queued before stop still runs before the close; the close then drops the store on the worker, and nothing uses it after. =clawtillad= waits for that close, at most ten seconds, after its loop has quit and before it exits, so the worker is not killed mid-write. What a queued job does when it runs after stop depends on what it is:
+
+- *A job that only keeps something is written.*  An agent's reply to a bot, and a reply marked read: nothing needs delivering, so nothing an agent said a moment before stop is lost.
+- *A job whose result has to be delivered leaves the row as it was.*  Delivery needs the daemon, which stop may already have finalized; a row settled now would be settled with nobody told, and nothing re-delivers a settled job later.  An open row is recovered instead:
+  - a report, on either route: the bot's request goes unanswered, and its retry is accepted, because the row is still open; if it never retries, the sweep gives the job up at its deadline and tells the agent;
+  - a deadline the sweep had found: the next start's sweep finds it again, one interval after start;
+  - ~grok.remove~: the client, if its connection is still open, is answered "Grok jobs are not available"; the job is unchanged, and still listed after restart -- remove it again;
+  - a send: a job not yet written is never written and never reaches Grok; its caller is not answered, since the daemon it would be answered through is gone.  A job whose POST was already out stays =sent=, without Grok's run id: nothing sends it again, the bot's report on its token is accepted when it comes, and otherwise the sweep expires it at its deadline.
+- *Nothing is queued after stop.*  A report, a reply or a sweep that arrives once stop has begun is not started. A job holds its own reference on the Grok object and does not read the daemon, so stop can finalize the daemon while a job is still between its stopped check and the store write. The store write uses that reference. Delivery, which needs the daemon, runs on the main thread, and only when stop has not returned. A store statement that is waiting on the database lock gives that wait up when stop is set, and returns without writing. A report whose delivery did not run leaves the job open (~sent~, ~accepted~ or ~working~). The row is not settled and it is not removed. The report text is not stored, so it is not replayed. The next start reopens ~grok-jobs.db~. Open rows are kept: pruning removes only settled rows past their retention. The sweep, armed one interval after start, gives an open job up as ~expired~ when its deadline has passed and tells the agent. A later report is still accepted, because the row is still open, and that report is what gets delivered.
 
 ** Setting one up
 
@@ -100,7 +128,7 @@ prints the standing instructions for the routine: the input is a =clawtilla=, do
 clawtilla grok mcp-key chief
 #+end_src
 
-mints a key and prints it *once* with the endpoint's URL (=http://<host>:8788/mcp/grok=).  In Grok, ask the bot to add a remote MCP connection with that URL and API key.  The bot can then report with a tool call -- =clawtilla_grok_report= -- instead of composing an HTTP request, which is less to get wrong.  Minting again replaces the key.  Run =routine-prompt= again afterwards: it now names the MCP route.
+mints a key and prints it *once* with the endpoint's URL (=http://<host>:8788/mcp/grok=).  In Grok, ask the bot to add a remote MCP connection with that URL and API key.  The bot can then report with a tool call -- =clawtilla_grok_report= -- instead of composing an HTTP request, which is less to get wrong.  Minting again replaces the key, and the old one stops working at once.  Only the key's digest is kept, in =<state_dir>/grok/<bot>.mcp-key=; the daemon reads those files when it starts and checks keys from memory after that.  Run =routine-prompt= again afterwards: it now names the MCP route.
 
 *** 6. Check it end to end
 
