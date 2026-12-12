@@ -3388,6 +3388,9 @@ test_stop_returns_while_a_report_is_blocked(void)
         sqlite3_close(hold.db);
 
     fixture_teardown(&fixture);
+    /* the daemon went first, so the report may have come back an error */
+    g_clear_error(&done.error);
+    g_free(done.body);
 }
 
 /*
@@ -3498,6 +3501,7 @@ test_a_report_worker_does_not_read_the_daemon(void)
     sqlite3_close(db);
 
     fixture_teardown(&fixture);
+    g_clear_error(&done.error);
     g_free(done.body);
 }
 
@@ -4936,10 +4940,13 @@ test_setup_completes_inline(void)
     /* grok_ask(): grok.jobs, in-process and deferred. */
     jobs = clawt_daemon_handle_request(fixture.daemon, frame);
     g_assert_false(clawt_ipc_frame_is_error(jobs));
-    listed = request_over_ipc(&fixture, "grok.jobs",
-                              json_node_init_object(json_node_alloc(),
-                                                    json_object_new()),
-                              &error);
+    /* take, not init: init refs the object, and the fresh one leaked */
+    {
+        JsonNode *payload = json_node_new(JSON_NODE_OBJECT);
+
+        json_node_take_object(payload, json_object_new());
+        listed = request_over_ipc(&fixture, "grok.jobs", payload, &error);
+    }
     g_assert_no_error(error);
     g_assert_nonnull(listed);
 
