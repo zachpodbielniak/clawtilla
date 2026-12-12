@@ -500,6 +500,60 @@ test_transcript_index_off_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── An agent's skill links ──────────────────────────────────────── */
+
+/*
+ * VENTURE #416: plan_agent_regions() linked an agent's skills into its
+ * workspace with clawt_skill_provision() on the daemon's context, at every
+ * render and agent start.  The links are made on the store writer now:
+ * with the writer slowed, a render returns and the link is not there yet;
+ * after a flush it is.
+ */
+static void
+test_skill_links_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) refusals = NULL;
+	g_autofree gchar *skill = NULL;
+	g_autofree gchar *md = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *link = NULL;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n    skills: [release]\n"
+	                        "    model:\n      provider: claude-code\n");
+	/* the fixture's skills.dir: one skill in it before the daemon reads it */
+	skill = g_build_filename(fixture.dir, "skills", "release", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(skill, 0700), ==, 0);
+	md = g_build_filename(skill, "SKILL.md", NULL);
+	g_assert_true(g_file_set_contents(md,
+		"---\nname: release\ndescription: Cut a release\n---\n\nDo it.\n",
+		-1, NULL));
+
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	clawt_store_writer_flush();
+
+	workspace = clawt_agent_config_get_workspace(
+		clawt_config_get_agent(fixture.daemon->config, "worker"));
+	link = g_build_filename(workspace, ".claude", "skills", "release", NULL);
+
+	/* made at start; taken away, so the next render has to make it */
+	g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+	g_assert_cmpint(g_unlink(link), ==, 0);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	refusals = g_ptr_array_new();
+	clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+	g_assert_false(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+
+	fixture_teardown(&fixture);
+}
+
 /* ── (b) A lease and its acknowledgement ─────────────────────────── */
 
 typedef struct {
@@ -879,6 +933,8 @@ main(int argc, char *argv[])
 	                test_link_up_primes_off_the_loop);
 	g_test_add_func("/store-offloop/transcripts/index-off-the-loop",
 	                test_transcript_index_off_the_loop);
+	g_test_add_func("/store-offloop/skills/links-off-the-loop",
+	                test_skill_links_off_the_loop);
 	g_test_add_func("/store-offloop/mailbox/lease-ack-keeps-the-loop-running",
 	                test_lease_ack_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",

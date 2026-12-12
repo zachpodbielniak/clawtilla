@@ -88,6 +88,51 @@ gboolean clawt_skill_provision(ClawtConfig        *config,
                                GError            **error);
 
 /**
+ * ClawtSkillProvisionJob: (skip)
+ *
+ * clawt_skill_provision() in two halves (VENTURE #416): what the agent
+ * should have, worked out where the config and the library live, and the
+ * links, commands and manifest written from that alone -- on any thread.
+ */
+typedef struct _ClawtSkillProvisionJob ClawtSkillProvisionJob;
+
+/**
+ * clawt_skill_provision_prepare: (skip)
+ * @config: (nullable): the fleet configuration
+ * @agent: the agent's configuration
+ * @library: the skills on disk
+ *
+ * The first half: resolves the bindings and the directories.  Reads the
+ * configuration and the library, and no file.
+ *
+ * Returns: (transfer full): the job
+ */
+ClawtSkillProvisionJob *clawt_skill_provision_prepare(ClawtConfig       *config,
+                                                      ClawtAgentConfig  *agent,
+                                                      ClawtSkillLibrary *library);
+
+/**
+ * clawt_skill_provision_run: (skip)
+ * @job: what clawt_skill_provision_prepare() made
+ * @warnings: (out) (optional) (element-type utf8) (transfer full): what
+ *   was left alone, and why
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The second half: the filesystem work, touching nothing but @job.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
+                                   GPtrArray              **warnings,
+                                   GError                 **error);
+
+/**
+ * clawt_skill_provision_job_free: (skip)
+ * @self: (nullable) (transfer full): a job
+ */
+void clawt_skill_provision_job_free(ClawtSkillProvisionJob *self);
+
+/**
  * clawt_skill_provision_paths:
  * @agent: the agent's configuration
  * @kind_commands: %TRUE for the commands directory, %FALSE for skills

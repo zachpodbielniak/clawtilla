@@ -306,6 +306,55 @@ free_weak_daemon(gpointer data)
     g_free(data);
 }
 
+/* ── Skill links on the store writer (VENTURE #416) ──────────────── */
+
+typedef struct {
+	gchar                  *agent_id;
+	ClawtSkillProvisionJob *job;
+} ProvisionWork;
+
+static void
+provision_work_free(gpointer data)
+{
+	ProvisionWork *work = data;
+
+	g_free(work->agent_id);
+	clawt_skill_provision_job_free(work->job);
+	g_free(work);
+}
+
+/* On the writer: what clawt_skill_provision() did on the daemon's loop. */
+static void
+provision_work_run(gpointer data)
+{
+	ProvisionWork *work = data;
+	g_autoptr(GPtrArray) warnings = NULL;
+	g_autoptr(GError) error = NULL;
+	guint w;
+
+	if (!clawt_skill_provision_run(work->job, &warnings, &error))
+		g_warning("agent %s: %s", work->agent_id, error->message);
+
+	for (w = 0; warnings != NULL && w < warnings->len; w++)
+		g_warning("skills: %s",
+		          (const gchar *)g_ptr_array_index(warnings, w));
+}
+
+/* Takes @job. */
+static void
+provision_skills_queued(const gchar *agent_id, ClawtSkillProvisionJob *job)
+{
+	ProvisionWork *work;
+
+	if (job == NULL)
+		return;
+
+	work = g_new0(ProvisionWork, 1);
+	work->agent_id = g_strdup(agent_id);
+	work->job = job;
+	clawt_store_writer_push(provision_work_run, work, provision_work_free);
+}
+
 /* Snapshot historical costs before any startup hook or mailbox can run work.
  * Priming is idempotent, so a reconnect cannot discard pending current costs. */
 static void
@@ -5802,20 +5851,17 @@ plan_agent_regions(ClawtDaemon      *self,
      * tool table written at scaffold time and never again.
      */
     if (self->skills != NULL) {
-        g_autoptr(GPtrArray) skill_warnings = NULL;
         g_autoptr(GPtrArray) bindings = NULL;
-        g_autoptr(GError) skill_error = NULL;
-        guint w;
 
-        if (!clawt_skill_provision(self->config, config, self->skills,
-                                   &skill_warnings, &skill_error))
-            g_warning("agent %s: %s", agent_id,
-                      skill_error->message);
-
-        for (w = 0; skill_warnings != NULL && w < skill_warnings->len;
-             w++)
-            g_warning("skills: %s", (const gchar *)
-                      g_ptr_array_index(skill_warnings, w));
+        /*
+         * The links, commands and manifest are written on the store
+         * writer (VENTURE #416): resolved here, where the config and the
+         * library live, and made there, in order with every other
+         * provision of this agent.
+         */
+        provision_skills_queued(agent_id,
+            clawt_skill_provision_prepare(self->config, config,
+                                          self->skills));
 
         bindings = clawt_skill_resolve_for_agent(self->config, config,
                                                  self->skills);
