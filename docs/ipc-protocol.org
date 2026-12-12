@@ -2013,6 +2013,12 @@ button that caused it.
 ~gitignore~.  It makes the daemon's state directory a git repository, so
 the fleet's configuration and transcripts can be versioned; it is
 idempotent, and ~created~ says whether this call is the one that made it.
+The work -- the =.gitignore= read and write, ~git rev-parse~ and ~git
+init~ -- runs on a worker thread and the reply is deferred until it is
+done (VENTURE #419), so a slow disk or a slow git holds this one request
+and nothing else; an in-process caller waits by turning the daemon's
+context.  The same preparation at daemon start still runs inline, before
+the loop serves anything.
 
 *** config.*, plugin.*, integration.*, model.*, design.*
 
