@@ -15,6 +15,7 @@
 
 #include "clawtilla.h"
 #include "agent/clawt-workspace.h"
+#include "agent/clawt-file-plan.h"
 
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
@@ -1205,6 +1206,13 @@ clawt_workspace_agent_needs_claude_settings(ClawtAgentConfig *agent)
     return clawt_policy_agent_needs_hook(agent) || agent_runs_claude_code(agent);
 }
 
+/* A plan for one agent's files, applied here and now. */
+static ClawtFilePlan *
+plan_for(ClawtAgentConfig *agent)
+{
+    return clawt_file_plan_new(clawt_agent_config_get_id(agent));
+}
+
 /*
  * The Claude settings an agent's CLI is started with.  Two parts, each
  * written only for the agent that needs it:
@@ -1233,16 +1241,15 @@ clawt_workspace_agent_needs_claude_settings(ClawtAgentConfig *agent)
  * still find and change this file -- the hook stops mistakes, not an
  * adversary, unless the agent runs under bwrap.
  */
-static gboolean
-write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
-                      const gchar *state_dir, GError **error)
+static void
+plan_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
+                     const gchar *state_dir, ClawtFilePlan *plan)
 {
     g_autofree gchar *path = clawt_workspace_claude_settings_path(state_dir);
     g_autofree gchar *cli = NULL;
     g_autofree gchar *token_file = NULL;
     g_autofree gchar *command = NULL;
     g_autofree gchar *text = NULL;
-    g_autofree gchar *existing = NULL;
     g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(JsonNode) root = NULL;
     gboolean hook = clawt_policy_agent_needs_hook(agent);
@@ -1252,9 +1259,8 @@ write_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
     gint timeout;
 
     if (!hook && !claude) {
-        if (g_file_test(path, G_FILE_TEST_EXISTS))
-            g_unlink(path);
-        return TRUE;
+        clawt_file_plan_remove(plan, path);
+        return;
     }
 
     builder = json_builder_new();
@@ -1344,13 +1350,8 @@ done:
     root = json_builder_get_root(builder);
     text = json_to_string(root, TRUE);
 
-    if (g_file_get_contents(path, &existing, NULL, NULL) && g_strcmp0(existing, text) == 0)
-        return TRUE;
-
-    if (!clawt_ensure_dir(state_dir, 0700, error))
-        return FALSE;
-
-    return clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
+    /* Left alone when it already says this; its directory made if not. */
+    clawt_file_plan_write(plan, path, text, 0600, TRUE, 0700);
 }
 
 static gchar *
@@ -1386,13 +1387,36 @@ sibling_binary_path(const gchar *name)
  * validator has already refused an instance that is both, so exactly one
  * branch here is ever taken.
  */
+/* One entry's `env`, collected for the plan. */
+typedef struct {
+    gchar      *server;
+    GHashTable *literals;
+    GHashTable *refs;
+    gchar      *what;
+    gchar      *base_dir;
+    guint       timeout;
+} PlannedEnv;
+
+static void
+planned_env_free(gpointer data)
+{
+    PlannedEnv *env = data;
+
+    g_free(env->server);
+    g_clear_pointer(&env->literals, g_hash_table_unref);
+    g_clear_pointer(&env->refs, g_hash_table_unref);
+    g_free(env->what);
+    g_free(env->base_dir);
+    g_free(env);
+}
+
 static JsonObject *
 build_integration_server(ClawtIntegrationBinding  *binding,
                          const gchar              *secrets_dir,
+                         PlannedEnv               *env,
                          GError                  **error)
 {
     g_autoptr(JsonObject) entry = json_object_new();
-    g_autoptr(GHashTable) env = NULL;
     g_auto(GStrv) args = NULL;
     const gchar *command =
         clawt_integration_binding_get_string(binding, "command");
@@ -1429,29 +1453,19 @@ build_integration_server(ClawtIntegrationBinding  *binding,
 
     /*
      * The environment holds resolved secrets, which is why this file is
-     * 0600 and why the values are fetched here rather than left as
+     * 0600 and why the values are fetched rather than left as
      * references: the CLI that reads it has never heard of clawtilla's
-     * secret backends.
+     * secret backends.  Fetched by whoever writes the file -- the render
+     * worker -- because a `{command: ...}` reference runs a program
+     * (VENTURE #358); only the references are collected here.
      */
-    env = clawt_integration_binding_resolve_env(binding, "env", secrets_dir,
-                                                error);
+    env->literals = clawt_integration_binding_collect_env(
+        binding, "env", &env->refs, &env->what, &env->timeout, error);
 
-    if (env == NULL)
+    if (env->literals == NULL)
         return NULL;
 
-    if (g_hash_table_size(env) > 0) {
-        JsonObject *object = json_object_new();
-        g_autoptr(GList) names = g_hash_table_get_keys(env);
-        GList *l;
-
-        names = g_list_sort(g_steal_pointer(&names), (GCompareFunc)g_strcmp0);
-
-        for (l = names; l != NULL; l = l->next)
-            json_object_set_string_member(object, l->data,
-                                          g_hash_table_lookup(env, l->data));
-
-        json_object_set_object_member(entry, "env", object);
-    }
+    env->base_dir = g_strdup(secrets_dir);
 
     return g_steal_pointer(&entry);
 }
@@ -1620,41 +1634,35 @@ wants_guest_desktop(ClawtAgentConfig *agent)
 }
 
 gboolean
-clawt_workspace_write_mcp_config(ClawtConfig      *config,
-                                 ClawtAgentConfig *agent,
-                                 const gchar      *daemon_socket,
-                                 const gchar      *state_dir,
-                                 GError          **error)
+clawt_workspace_plan_mcp_config(ClawtConfig      *config,
+                                ClawtAgentConfig *agent,
+                                const gchar      *daemon_socket,
+                                const gchar      *state_dir,
+                                ClawtFilePlan    *plan,
+                                GError          **error)
 {
     g_autoptr(GPtrArray) bindings = NULL;
     g_autoptr(GHashTable) wanted = NULL;   /* key -> JsonObject*, owned */
+    g_autoptr(GPtrArray) envs = NULL;      /* PlannedEnv*, owned */
     g_autofree gchar *secrets_dir = NULL;
-    g_autoptr(JsonParser) parser = json_parser_new();
-    g_autoptr(JsonGenerator) generator = json_generator_new();
-    g_autoptr(JsonNode) root = NULL;
-    g_autoptr(JsonObject) out = NULL;
-    g_autofree gchar *text = NULL;
-    g_autofree gchar *existing_text = NULL;
     g_autofree gchar *path = NULL;
     g_autofree gchar *server = NULL;
     g_autofree gchar *token_file = NULL;
-    JsonObject *clawtilla;
-    JsonObject *desktop = NULL;
-    JsonObject *servers;
-    JsonObject *previous = NULL;
+    g_autoptr(JsonObject) clawtilla = NULL;
+    g_autoptr(JsonObject) desktop = NULL;
     JsonArray *args;
-    GList *members = NULL;
-    GList *l;
-    gboolean replaced = FALSE;
-    gboolean replaced_desktop = FALSE;
     g_autofree gchar *workspace = NULL;
+    guint e;
 
     g_return_val_if_fail(agent != NULL, FALSE);
+    g_return_val_if_fail(plan != NULL, FALSE);
 
     workspace = clawt_agent_config_get_workspace(agent);
 
     if (workspace == NULL)
         return TRUE;
+
+    envs = g_ptr_array_new_with_free_func(planned_env_free);
 
     server = sibling_binary_path("clawtilla-mcp-server");
     token_file = g_build_filename(state_dir, "token", NULL);
@@ -1711,19 +1719,34 @@ clawt_workspace_write_mcp_config(ClawtConfig      *config,
             const gchar *type =
                 clawt_integration_binding_get_info(binding)->id;
 
-            if (g_strcmp0(type, "connector") == 0)
+            PlannedEnv *env = NULL;
+
+            if (g_strcmp0(type, "connector") == 0) {
                 entry = build_connector_server(config, binding,
                                                daemon_socket);
-            else if (g_strcmp0(type, "mcp") == 0)
-                entry = build_integration_server(binding, secrets_dir, error);
-            else
+            } else if (g_strcmp0(type, "mcp") == 0) {
+                env = g_new0(PlannedEnv, 1);
+                entry = build_integration_server(binding, secrets_dir, env,
+                                                 error);
+            } else {
                 continue;
+            }
 
-            if (entry == NULL)
+            if (entry == NULL) {
+                g_clear_pointer(&env, planned_env_free);
                 return FALSE;
+            }
 
             key = g_strdup_printf("clawtilla-%s",
                                   clawt_integration_binding_get_name(binding));
+
+            if (env != NULL && env->literals != NULL) {
+                env->server = g_strdup(key);
+                g_ptr_array_add(envs, env);
+            } else {
+                g_clear_pointer(&env, planned_env_free);
+            }
+
             g_hash_table_insert(wanted, key, entry);
         }
 
@@ -1777,148 +1800,50 @@ clawt_workspace_write_mcp_config(ClawtConfig      *config,
     }
 
     /*
-     * Everything else in the file is the user's, and is read back rather
-     * than regenerated.
-     *
-     * This file is how an agent is given MCP servers, so it is a file
-     * people edit -- and it used to be rewritten wholesale on every
-     * start, which meant a server added by hand survived exactly until
-     * the agent was next restarted. Only the "clawtilla" key is managed;
-     * the rest is carried across untouched, including any top-level key
-     * clawtilla has never heard of.
-     */
-    if (g_file_get_contents(path, &existing_text, NULL, NULL) &&
-        json_parser_load_from_data(parser, existing_text, -1, NULL)) {
-        JsonNode *node = json_parser_get_root(parser);
-
-        if (node != NULL && JSON_NODE_HOLDS_OBJECT(node)) {
-            out = json_object_ref(json_node_get_object(node));
-
-            if (json_object_has_member(out, "mcpServers") &&
-                JSON_NODE_HOLDS_OBJECT(json_object_get_member(out,
-                                                              "mcpServers")))
-                previous = json_object_get_object_member(out, "mcpServers");
-        }
-    } else if (existing_text != NULL) {
-        /*
-         * Unparseable, and moved aside rather than overwritten: it is
-         * something a person wrote, and a stray comma is not a reason to
-         * delete their work without a copy of it.
-         */
-        g_autofree gchar *aside = g_strconcat(path, ".bad", NULL);
-
-        g_warning("%s is not valid JSON; keeping it as %s",
-                  path, aside);
-        g_rename(path, aside);
-    }
-
-    if (out == NULL)
-        out = json_object_new();
-
-    /*
-     * Rebuilt in place rather than appended to, so clawtilla's entry
-     * keeps whatever position it had. Moving it would make the file
-     * differ from itself on the next start and rewrite it under an open
-     * editor for no reason.
-     */
-    servers = json_object_new();
-
-    if (previous != NULL)
-        members = json_object_get_members(previous);
-
-    for (l = members; l != NULL; l = l->next) {
-        const gchar *name = l->data;
-
-        if (g_strcmp0(name, "clawtilla") == 0) {
-            json_object_set_object_member(servers, name, clawtilla);
-            replaced = TRUE;
-            continue;
-        }
-
-        /*
-         * The other keys clawtilla owns.  They are prefixed so they cannot
-         * collide with a `desktop` or a `github` somebody added
-         * themselves, and one that should no longer be there is *dropped*
-         * rather than carried: a stale `clawtilla-desktop` starts an ssh
-         * to a VM that is not there, and a stale integration entry points
-         * at a server the fleet has stopped granting.
-         *
-         * The prefix is therefore reserved. A server of your own called
-         * `clawtilla-anything` will be removed on the next start.
-         */
-        if (g_strcmp0(name, "clawtilla-desktop") == 0) {
-            if (desktop != NULL) {
-                json_object_set_object_member(servers, name, desktop);
-                replaced_desktop = TRUE;
-            }
-            continue;
-        }
-
-        if (g_str_has_prefix(name, "clawtilla-")) {
-            JsonObject *entry = g_hash_table_lookup(wanted, name);
-
-            if (entry != NULL) {
-                json_object_set_object_member(servers, name,
-                                              json_object_ref(entry));
-                g_hash_table_remove(wanted, name);
-            }
-
-            continue;
-        }
-
-        json_object_set_member(servers, name,
-                               json_node_copy(json_object_get_member(previous,
-                                                                     name)));
-    }
-
-    g_list_free(members);
-
-    if (!replaced)
-        json_object_set_object_member(servers, "clawtilla", clawtilla);
-
-    if (desktop != NULL && !replaced_desktop)
-        json_object_set_object_member(servers, "clawtilla-desktop", desktop);
-
-    /* Whatever was not already in the file, in a stable order. */
-    {
-        g_autoptr(GList) fresh = g_hash_table_get_keys(wanted);
-        GList *entry;
-
-        fresh = g_list_sort(g_steal_pointer(&fresh), (GCompareFunc)g_strcmp0);
-
-        for (entry = fresh; entry != NULL; entry = entry->next) {
-            const gchar *key = entry->data;
-
-            json_object_set_object_member(
-                servers, key,
-                json_object_ref(g_hash_table_lookup(wanted, key)));
-        }
-    }
-
-    json_object_set_object_member(out, "mcpServers", servers);
-
-    root = json_node_new(JSON_NODE_OBJECT);
-    json_node_set_object(root, out);
-    json_generator_set_root(generator, root);
-    json_generator_set_pretty(generator, TRUE);
-    text = json_generator_to_data(generator, NULL);
-
-    /*
-     * The CLI's own tools are gated by a different file, written with this
+     * The CLI's own tools are gated by a different file, planned with this
      * one because both are what an agent's CLI is handed at start.
      */
-    if (!write_claude_settings(agent, daemon_socket, state_dir, error))
-        return FALSE;
+    plan_claude_settings(agent, daemon_socket, state_dir, plan);
 
     /*
-     * Not written when nothing changed. An editor with the file open
-     * reloads it on every daemon start otherwise, and the agent's own
-     * workspace is a directory people keep in git.
+     * Everything else in the file is the user's, and is read back by the
+     * worker rather than regenerated: only clawtilla's keys are managed
+     * (clawt-file-plan.c, apply_mcp()).
      */
-    if (g_strcmp0(existing_text, text) == 0)
-        return TRUE;
+    clawt_file_plan_mcp(plan, path, g_steal_pointer(&clawtilla),
+                        g_steal_pointer(&desktop),
+                        g_steal_pointer(&wanted));
 
-    return clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
+    for (e = 0; e < envs->len; e++) {
+        PlannedEnv *env = g_ptr_array_index(envs, e);
+
+        clawt_file_plan_mcp_env(plan, env->server,
+                                g_steal_pointer(&env->literals),
+                                g_steal_pointer(&env->refs),
+                                env->base_dir, env->timeout, env->what);
+    }
+
+    return TRUE;
+}
+
+gboolean
+clawt_workspace_write_mcp_config(ClawtConfig      *config,
+                                 ClawtAgentConfig *agent,
+                                 const gchar      *daemon_socket,
+                                 const gchar      *state_dir,
+                                 GError          **error)
+{
+    g_autoptr(ClawtFilePlan) plan = NULL;
+
+    g_return_val_if_fail(agent != NULL, FALSE);
+
+    plan = plan_for(agent);
+
+    if (!clawt_workspace_plan_mcp_config(config, agent, daemon_socket,
+                                         state_dir, plan, error))
+        return FALSE;
+
+    return clawt_file_plan_run(g_steal_pointer(&plan), NULL, error);
 }
 
 gchar *
@@ -1991,21 +1916,15 @@ by_bytes_descending(gconstpointer a, gconstpointer b)
 }
 
 ClawtIdentitySize *
-clawt_workspace_measure_identity(ClawtAgentConfig *agent)
+clawt_workspace_measure_identity_files(const gchar         *workspace,
+                                       const gchar * const *names)
 {
     ClawtIdentitySize *size;
-    g_autofree gchar *workspace = NULL;
-    g_auto(GStrv) names = NULL;
     guint i;
-
-    g_return_val_if_fail(agent != NULL, NULL);
 
     size = g_new0(ClawtIdentitySize, 1);
     size->limit = CLAWT_ARG_LIMIT;
     size->files = g_ptr_array_new_with_free_func(identity_file_free);
-
-    workspace = clawt_agent_config_get_workspace(agent);
-    names = clawt_workspace_effective_identity_files(agent);
 
     if (workspace == NULL)
         return size;
@@ -2044,6 +1963,21 @@ clawt_workspace_measure_identity(ClawtAgentConfig *agent)
     g_ptr_array_sort(size->files, by_bytes_descending);
 
     return size;
+}
+
+ClawtIdentitySize *
+clawt_workspace_measure_identity(ClawtAgentConfig *agent)
+{
+    g_autofree gchar *workspace = NULL;
+    g_auto(GStrv) names = NULL;
+
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    workspace = clawt_agent_config_get_workspace(agent);
+    names = clawt_workspace_effective_identity_files(agent);
+
+    return clawt_workspace_measure_identity_files(
+        workspace, (const gchar * const *)names);
 }
 
 gsize
@@ -2142,23 +2076,22 @@ clawt_workspace_scaffold(ClawtAgentConfig *agent, GError **error)
 }
 
 gboolean
-clawt_workspace_scaffold_with_mission(ClawtAgentConfig  *agent,
-                                      const gchar       *mission,
-                                      gboolean          *mission_written,
-                                      GError           **error)
+clawt_workspace_plan_scaffold(ClawtAgentConfig  *agent,
+                              const gchar       *mission,
+                              ClawtFilePlan     *plan,
+                              GError           **error)
 {
     g_autoptr(GHashTable) values = NULL;
     g_autofree gchar *workspace = NULL;
+    g_autofree gchar *legacy_note = NULL;
     g_auto(GStrv) identity = NULL;
     gboolean have_mission;
     guint i;
 
     g_return_val_if_fail(agent != NULL, FALSE);
+    g_return_val_if_fail(plan != NULL, FALSE);
 
     have_mission = (mission != NULL && *mission != '\0');
-
-    if (mission_written != NULL)
-        *mission_written = FALSE;
 
     workspace = clawt_agent_config_get_workspace(agent);
 
@@ -2169,8 +2102,7 @@ clawt_workspace_scaffold_with_mission(ClawtAgentConfig  *agent,
         return FALSE;
     }
 
-    if (!clawt_ensure_dir(workspace, 0700, error))
-        return FALSE;
+    clawt_file_plan_ensure_dir(plan, workspace, 0700);
 
     values = build_values(agent);
     identity = clawt_workspace_effective_identity_files(agent);
@@ -2187,10 +2119,15 @@ clawt_workspace_scaffold_with_mission(ClawtAgentConfig  *agent,
         g_hash_table_insert(values, g_strdup("mission_note"), g_strdup(""));
     }
 
+    legacy_note = g_strdup_printf(
+        "workspace: %s's AGENTS.md included its identity files a second "
+        "time; rewritten as a plain list", clawt_agent_config_get_id(agent));
+
     for (i = 0; i < G_N_ELEMENTS(workspace_files); i++) {
         g_autofree gchar *path = NULL;
         g_autofree gchar *content = NULL;
         const gchar *template;
+        gboolean is_loader;
 
         /*
          * An identity file that is not in the effective list will never
@@ -2209,53 +2146,62 @@ clawt_workspace_scaffold_with_mission(ClawtAgentConfig  *agent,
             !strv_contains(identity, workspace_files[i].name))
             continue;
 
-        path = g_build_filename(workspace, workspace_files[i].name, NULL);
-
-        /*
-         * Never overwritten.  These are meant to be edited, and a start
-         * that quietly restored the defaults would throw away the exact
-         * work this exists to make possible.
-         *
-         * Except a loader exactly as an older release wrote it, which
-         * nobody has touched and which `@`-included the whole persona a
-         * second time on every session (see AGENTS_MD).  Rewriting that
-         * one is the only way an existing fleet stops paying for it.
-         */
-        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
-            g_autofree gchar *existing = NULL;
-
-            if (g_strcmp0(workspace_files[i].name, "AGENTS.md") != 0 ||
-                !g_file_get_contents(path, &existing, NULL, NULL) ||
-                !loader_is_legacy(existing))
-                continue;
-
-            g_message("workspace: %s's AGENTS.md included its identity "
-                      "files a second time; rewritten as a plain list",
-                      clawt_agent_config_get_id(agent));
-        }
-
         template = template_for(workspace_files[i].name);
 
         if (template == NULL)
             continue;
 
+        path = g_build_filename(workspace, workspace_files[i].name, NULL);
         content = expand(template, values);
-
-        if (!clawt_write_file_atomic(path, content, -1, 0600, FALSE, error))
-            return FALSE;
+        is_loader = g_strcmp0(workspace_files[i].name, "AGENTS.md") == 0;
 
         /*
-         * Said rather than assumed.  An existing SOUL.org is somebody's
-         * work and is never overwritten, so a caller that was given a
-         * purpose has to be able to tell whether it landed -- silently
-         * losing it is the defect this exists to close.
+         * Never overwritten: the worker writes it only if it is missing.
+         * These are meant to be edited, and a start that quietly
+         * restored the defaults would throw away the exact work this
+         * exists to make possible.
+         *
+         * Except a loader exactly as an older release wrote it, which
+         * nobody has touched and which `@`-included the whole persona a
+         * second time on every session (see AGENTS_MD).  Rewriting that
+         * one is the only way an existing fleet stops paying for it.
+         *
+         * The mission flag is said rather than assumed: an existing
+         * SOUL.org is somebody's work and is never overwritten, so a
+         * caller that was given a purpose has to be able to tell whether
+         * it landed -- silently losing it is the defect this closes.
          */
-        if (have_mission && mission_written != NULL &&
-            g_strcmp0(workspace_files[i].name, "SOUL.org") == 0)
-            *mission_written = TRUE;
+        clawt_file_plan_scaffold(plan, path, content,
+                                 is_loader ? loader_is_legacy : NULL,
+                                 is_loader ? legacy_note : NULL,
+                                 have_mission &&
+                                 g_strcmp0(workspace_files[i].name,
+                                           "SOUL.org") == 0);
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_workspace_scaffold_with_mission(ClawtAgentConfig  *agent,
+                                      const gchar       *mission,
+                                      gboolean          *mission_written,
+                                      GError           **error)
+{
+    g_autoptr(ClawtFilePlan) plan = NULL;
+
+    g_return_val_if_fail(agent != NULL, FALSE);
+
+    if (mission_written != NULL)
+        *mission_written = FALSE;
+
+    plan = clawt_file_plan_new(clawt_agent_config_get_id(agent));
+
+    if (!clawt_workspace_plan_scaffold(agent, mission, plan, error))
+        return FALSE;
+
+    return clawt_file_plan_run(g_steal_pointer(&plan), mission_written,
+                               error);
 }
 
 /* ── The integrations section of TOOLS.org ───────────────────────── */
@@ -2272,6 +2218,19 @@ static const gchar TOOLS_BEGIN[] =
     "# BEGIN clawtilla integrations -- rewritten on every start";
 static const gchar TOOLS_END[] =
     "# END clawtilla integrations";
+
+/*
+ * Where the VENTURE paragraph names the agent's VENTURE user.  The token
+ * cannot occur in anything a person configures (it carries control
+ * characters), and the render worker replaces it with the paragraph
+ * below once it has read the name, or with nothing.
+ */
+#define VENTURE_USER_SLOT "\001clawtilla-venture-user\001"
+#define VENTURE_USER_BEFORE "In VENTURE you are the user ~"
+#define VENTURE_USER_AFTER \
+    "~: everything you do\n" \
+    "there is recorded as that user, and a ticket meant\n" \
+    "for you is assigned to it.\n\n"
 
 /*
  * The second region clawtilla owns, and the one that fixes a lie this
@@ -2460,10 +2419,31 @@ clawt_workspace_set_venture_user(ClawtConfig  *config,
     return clawt_write_file_atomic(path, line, -1, 0600, FALSE, error);
 }
 
+void
+clawt_workspace_plan_venture_user(ClawtConfig   *config,
+                                  const gchar   *agent_id,
+                                  const gchar   *username,
+                                  ClawtFilePlan *plan)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *line = NULL;
+
+    g_return_if_fail(config != NULL);
+    g_return_if_fail(agent_id != NULL);
+    g_return_if_fail(username != NULL);
+    g_return_if_fail(plan != NULL);
+
+    path = venture_user_path(config, agent_id);
+    if (path == NULL)
+        return;
+
+    line = g_strconcat(username, "\n", NULL);
+    clawt_file_plan_write(plan, path, line, 0600, TRUE, 0700);
+}
+
 static void
 describe_integration(GString *out, ClawtIntegrationBinding *binding,
-                     ClawtAgentConfig *agent, GPtrArray *bindings,
-                     const gchar *venture_user)
+                     ClawtAgentConfig *agent, GPtrArray *bindings)
 {
     const ClawtIntegrationInfo *info =
         clawt_integration_binding_get_info(binding);
@@ -2525,11 +2505,13 @@ describe_integration(GString *out, ClawtIntegrationBinding *binding,
              * people see on its tickets and comments, and what a ticket
              * is assigned to when it is meant for this agent.
              */
-            if (venture_user != NULL)
-                g_string_append_printf(out,
-                    "In VENTURE you are the user ~%s~: everything you do\n"
-                    "there is recorded as that user, and a ticket meant\n"
-                    "for you is assigned to it.\n\n", venture_user);
+            /*
+             * A slot rather than the name: the name is kept in a file in
+             * the agent's state directory, and reading it is the render
+             * worker's job (VENTURE #358).  It is filled from that file
+             * with VENTURE_USER_BEFORE and _AFTER, or emptied when there is none.
+             */
+            g_string_append(out, VENTURE_USER_SLOT);
 
             if (level == CLAWT_APPLY_WRITES_ALL)
                 g_string_append(out,
@@ -2956,8 +2938,6 @@ render_integrations_section(ClawtConfig *config, ClawtAgentConfig *agent)
 {
     g_autoptr(GString) out = g_string_new(NULL);
     g_autoptr(GPtrArray) bindings = NULL;
-    g_autofree gchar *venture_user =
-        clawt_workspace_venture_user(config, clawt_agent_config_get_id(agent));
     guint i;
 
     g_string_append_printf(out, "%s\n\n", TOOLS_BEGIN);
@@ -2987,7 +2967,7 @@ render_integrations_section(ClawtConfig *config, ClawtAgentConfig *agent)
 
     for (i = 0; i < bindings->len; i++)
         describe_integration(out, g_ptr_array_index(bindings, i), agent,
-                             bindings, venture_user);
+                             bindings);
 
     g_string_append_printf(out, "%s\n", TOOLS_END);
 
@@ -2995,7 +2975,8 @@ render_integrations_section(ClawtConfig *config, ClawtAgentConfig *agent)
 }
 
 /*
- * Replace one marked region of a workspace file, or append it.
+ * Replace one marked region of a workspace file, or append it -- planned
+ * here and done by whoever applies the plan (clawt-file-plan.c).
  *
  * Shared by every region clawtilla owns -- the integrations, the tool
  * list and the computer in TOOLS.org, and the operator profile in
@@ -3003,65 +2984,39 @@ render_integrations_section(ClawtConfig *config, ClawtAgentConfig *agent)
  * between the markers, and a second copy of this would be a second set
  * of edge cases around somebody's prose.
  */
-static gboolean
-replace_region(ClawtAgentConfig *agent,
-               const gchar      *file_name,
-               const gchar      *begin_marker,
-               const gchar      *end_marker,
-               const gchar      *section,
-               GError          **error)
+static void
+plan_region(ClawtAgentConfig *agent,
+            ClawtFilePlan    *plan,
+            const gchar      *file_name,
+            const gchar      *begin_marker,
+            const gchar      *end_marker,
+            const gchar      *section)
 {
-    g_autofree gchar *path = NULL;
-    g_autofree gchar *existing = NULL;
-    g_autofree gchar *updated = NULL;
-    const gchar *begin;
-    const gchar *end;
-
-    path = clawt_workspace_file_path(agent, file_name);
+    g_autofree gchar *path = clawt_workspace_file_path(agent, file_name);
 
     if (path == NULL)
-        return TRUE;
+        return;
 
-    /*
-     * A workspace that has not been scaffolded yet is not an error: the
-     * scaffolder runs first on every path that matters, and refusing
-     * here would turn "this agent has no workspace" into "this agent
-     * will not start".
-     */
-    if (!g_file_get_contents(path, &existing, NULL, NULL))
-        return TRUE;
+    clawt_file_plan_region(plan, path, begin_marker, end_marker, section,
+                           CLAWT_FILE_PLAN_REGION_APPEND);
+}
 
-    begin = strstr(existing, begin_marker);
-    end = begin != NULL ? strstr(begin, end_marker) : NULL;
+void
+clawt_workspace_plan_tool_list(ClawtAgentConfig *agent,
+                               const gchar      *listing,
+                               ClawtFilePlan    *plan)
+{
+    g_autofree gchar *section = NULL;
 
-    if (begin != NULL && end != NULL) {
-        g_autofree gchar *head = g_strndup(existing, begin - existing);
-        const gchar *tail = end + strlen(end_marker);
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(listing != NULL);
+    g_return_if_fail(plan != NULL);
 
-        /* The newline after the end marker belongs to the marker. */
-        if (*tail == '\n')
-            tail++;
+    section = g_strconcat(TOOL_LIST_BEGIN, "\n\n", listing, "\n",
+                          TOOL_LIST_END, "\n", NULL);
 
-        updated = g_strconcat(head, section, tail, NULL);
-    } else {
-        /*
-         * Appended when the markers are not there -- a file scaffolded
-         * by an older clawtilla, or one somebody edited them out of.
-         * Appending is the only safe move: this file is prose written by
-         * a person, and there is no position in it we could claim to
-         * know is the right one.
-         */
-        gboolean ends_blank = *existing == '\0' ||
-                              g_str_has_suffix(existing, "\n\n");
-
-        updated = g_strconcat(existing, ends_blank ? "" : "\n", section,
-                              NULL);
-    }
-
-    if (g_strcmp0(existing, updated) == 0)
-        return TRUE;
-
-    return clawt_write_file_atomic(path, updated, -1, 0600, FALSE, error);
+    plan_region(agent, plan, "TOOLS.org", TOOL_LIST_BEGIN, TOOL_LIST_END,
+                section);
 }
 
 gboolean
@@ -3069,16 +3024,43 @@ clawt_workspace_update_tool_list(ClawtAgentConfig *agent,
                                  const gchar      *listing,
                                  GError          **error)
 {
-    g_autofree gchar *section = NULL;
+    ClawtFilePlan *plan;
 
     g_return_val_if_fail(agent != NULL, FALSE);
     g_return_val_if_fail(listing != NULL, FALSE);
 
-    section = g_strconcat(TOOL_LIST_BEGIN, "\n\n", listing, "\n",
-                          TOOL_LIST_END, "\n", NULL);
+    plan = plan_for(agent);
+    clawt_workspace_plan_tool_list(agent, listing, plan);
 
-    return replace_region(agent, "TOOLS.org", TOOL_LIST_BEGIN,
-                          TOOL_LIST_END, section, error);
+    return clawt_file_plan_run(plan, NULL, error);
+}
+
+void
+clawt_workspace_plan_tools_org(ClawtConfig      *config,
+                               ClawtAgentConfig *agent,
+                               ClawtFilePlan    *plan)
+{
+    g_autofree gchar *section = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *user_file = NULL;
+
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(plan != NULL);
+
+    path = clawt_workspace_file_path(agent, "TOOLS.org");
+    if (path == NULL)
+        return;
+
+    section = render_integrations_section(config, agent);
+
+    if (config != NULL)
+        user_file = venture_user_path(config,
+                                      clawt_agent_config_get_id(agent));
+
+    clawt_file_plan_region(plan, path, TOOLS_BEGIN, TOOLS_END, section,
+                           CLAWT_FILE_PLAN_REGION_APPEND);
+    clawt_file_plan_region_slot(plan, VENTURE_USER_SLOT, user_file,
+                                VENTURE_USER_BEFORE, VENTURE_USER_AFTER);
 }
 
 gboolean
@@ -3086,14 +3068,14 @@ clawt_workspace_update_tools_org(ClawtConfig      *config,
                                  ClawtAgentConfig *agent,
                                  GError          **error)
 {
-    g_autofree gchar *section = NULL;
+    ClawtFilePlan *plan;
 
     g_return_val_if_fail(agent != NULL, FALSE);
 
-    section = render_integrations_section(config, agent);
+    plan = plan_for(agent);
+    clawt_workspace_plan_tools_org(config, agent, plan);
 
-    return replace_region(agent, "TOOLS.org", TOOLS_BEGIN, TOOLS_END,
-                          section, error);
+    return clawt_file_plan_run(plan, NULL, error);
 }
 
 /*
@@ -3113,14 +3095,15 @@ static const gchar OPERATOR_BEGIN[] =
 static const gchar OPERATOR_END[] =
     "# END clawtilla operator profile";
 
-gboolean
-clawt_workspace_update_operator_profile(ClawtAgentConfig *agent,
-                                        const gchar      *profile,
-                                        GError          **error)
+void
+clawt_workspace_plan_operator_profile(ClawtAgentConfig *agent,
+                                      const gchar      *profile,
+                                      ClawtFilePlan    *plan)
 {
     g_autofree gchar *section = NULL;
 
-    g_return_val_if_fail(agent != NULL, FALSE);
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(plan != NULL);
 
     /*
      * An empty profile removes the region rather than leaving a heading
@@ -3145,21 +3128,37 @@ clawt_workspace_update_operator_profile(ClawtAgentConfig *agent,
             "%s\n",
             OPERATOR_BEGIN, "OPERATOR.org", profile, OPERATOR_END);
 
-    return replace_region(agent, "USER.org", OPERATOR_BEGIN, OPERATOR_END,
-                          section, error);
+    plan_region(agent, plan, "USER.org", OPERATOR_BEGIN, OPERATOR_END,
+                section);
 }
 
 gboolean
-clawt_workspace_update_computer(ClawtAgentConfig *agent,
-                                const gchar      *described,
-                                GError          **error)
+clawt_workspace_update_operator_profile(ClawtAgentConfig *agent,
+                                        const gchar      *profile,
+                                        GError          **error)
 {
-    g_autofree gchar *section = NULL;
+    ClawtFilePlan *plan;
 
     g_return_val_if_fail(agent != NULL, FALSE);
 
+    plan = plan_for(agent);
+    clawt_workspace_plan_operator_profile(agent, profile, plan);
+
+    return clawt_file_plan_run(plan, NULL, error);
+}
+
+void
+clawt_workspace_plan_computer(ClawtAgentConfig *agent,
+                              const gchar      *described,
+                              ClawtFilePlan    *plan)
+{
+    g_autofree gchar *section = NULL;
+
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(plan != NULL);
+
     if (described == NULL || *described == '\0')
-        return TRUE;
+        return;
 
     /*
      * The markers are part of the section.
@@ -3188,21 +3187,37 @@ clawt_workspace_update_computer(ClawtAgentConfig *agent,
         "%s\n",
         COMPUTER_BEGIN, described, COMPUTER_END);
 
-    return replace_region(agent, "TOOLS.org", COMPUTER_BEGIN, COMPUTER_END,
-                          section, error);
+    plan_region(agent, plan, "TOOLS.org", COMPUTER_BEGIN, COMPUTER_END,
+                section);
 }
 
 gboolean
-clawt_workspace_update_skills(ClawtAgentConfig *agent,
-                              const gchar      *described,
-                              GError          **error)
+clawt_workspace_update_computer(ClawtAgentConfig *agent,
+                                const gchar      *described,
+                                GError          **error)
 {
-    g_autofree gchar *section = NULL;
+    ClawtFilePlan *plan;
 
     g_return_val_if_fail(agent != NULL, FALSE);
 
+    plan = plan_for(agent);
+    clawt_workspace_plan_computer(agent, described, plan);
+
+    return clawt_file_plan_run(plan, NULL, error);
+}
+
+void
+clawt_workspace_plan_skills(ClawtAgentConfig *agent,
+                            const gchar      *described,
+                            ClawtFilePlan    *plan)
+{
+    g_autofree gchar *section = NULL;
+
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(plan != NULL);
+
     if (described == NULL)
-        return TRUE;
+        return;
 
     /*
      * Both markers are in the section, exactly as the computer region
@@ -3217,8 +3232,23 @@ clawt_workspace_update_skills(ClawtAgentConfig *agent,
     section = g_strdup_printf("%s\n\n%s\n%s\n",
                               SKILLS_BEGIN, described, SKILLS_END);
 
-    return replace_region(agent, "TOOLS.org", SKILLS_BEGIN, SKILLS_END,
-                          section, error);
+    plan_region(agent, plan, "TOOLS.org", SKILLS_BEGIN, SKILLS_END,
+                section);
+}
+
+gboolean
+clawt_workspace_update_skills(ClawtAgentConfig *agent,
+                              const gchar      *described,
+                              GError          **error)
+{
+    ClawtFilePlan *plan;
+
+    g_return_val_if_fail(agent != NULL, FALSE);
+
+    plan = plan_for(agent);
+    clawt_workspace_plan_skills(agent, described, plan);
+
+    return clawt_file_plan_run(plan, NULL, error);
 }
 
 /* ── Importing an existing workspace ─────────────────────────────── */
@@ -3556,19 +3586,16 @@ static const gchar PROJECTS_END[] =
 /* The most the region may hold; the identity files have a ceiling. */
 #define PROJECTS_REGION_MAX (4 * 1024)
 
-gboolean
-clawt_workspace_update_projects(ClawtAgentConfig *agent,
-                                const gchar      *described,
-                                GError          **error)
+void
+clawt_workspace_plan_projects(ClawtAgentConfig *agent,
+                              const gchar      *described,
+                              ClawtFilePlan    *plan)
 {
     g_autofree gchar *path = NULL;
-    g_autofree gchar *existing = NULL;
     g_autofree gchar *section = NULL;
-    g_autofree gchar *updated = NULL;
-    const gchar *begin;
-    const gchar *end;
 
-    g_return_val_if_fail(agent != NULL, FALSE);
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(plan != NULL);
 
     if (described == NULL || *described == '\0') {
         section = g_strdup("");
@@ -3598,50 +3625,29 @@ clawt_workspace_update_projects(ClawtAgentConfig *agent,
 
     path = clawt_workspace_file_path(agent, "PROJECTS.org");
 
-    if (path == NULL || !g_file_get_contents(path, &existing, NULL, NULL))
-        return TRUE;
+    if (path == NULL)
+        return;
 
-    begin = strstr(existing, PROJECTS_BEGIN);
-    end = (begin != NULL) ? strstr(begin, PROJECTS_END) : NULL;
+    /*
+     * After the header lines when the markers are missing, rather than at
+     * the end like the TOOLS.org regions, and an emptied region takes
+     * its blank line with it (CLAWT_FILE_PLAN_REGION_PROJECTS).
+     */
+    clawt_file_plan_region(plan, path, PROJECTS_BEGIN, PROJECTS_END, section,
+                           CLAWT_FILE_PLAN_REGION_PROJECTS);
+}
 
-    if (begin != NULL && end != NULL) {
-        g_autofree gchar *head = g_strndup(existing, begin - existing);
-        const gchar *tail = end + strlen(PROJECTS_END);
+gboolean
+clawt_workspace_update_projects(ClawtAgentConfig *agent,
+                                const gchar      *described,
+                                GError          **error)
+{
+    ClawtFilePlan *plan;
 
-        if (*tail == '\n')
-            tail++;
-        /* An emptied region takes the blank line it was given with it. */
-        if (*section == '\0' && *tail == '\n')
-            tail++;
+    g_return_val_if_fail(agent != NULL, FALSE);
 
-        updated = g_strconcat(head, section, tail, NULL);
-    } else if (*section == '\0') {
-        return TRUE;
-    } else {
-        /* After the header lines: `#+title:` and its kind, if any. */
-        const gchar *at = existing;
+    plan = plan_for(agent);
+    clawt_workspace_plan_projects(agent, described, plan);
 
-        while (g_str_has_prefix(at, "#+")) {
-            const gchar *newline = strchr(at, '\n');
-
-            if (newline == NULL) {
-                at += strlen(at);
-                break;
-            }
-            at = newline + 1;
-        }
-
-        {
-            g_autofree gchar *head = g_strndup(existing, at - existing);
-            gboolean needs_gap = (at != existing && *at != '\n');
-
-            updated = g_strconcat(head, needs_gap ? "\n" : "", section,
-                                  "\n", at, NULL);
-        }
-    }
-
-    if (g_strcmp0(existing, updated) == 0)
-        return TRUE;
-
-    return clawt_write_file_atomic(path, updated, -1, 0600, FALSE, error);
+    return clawt_file_plan_run(plan, NULL, error);
 }

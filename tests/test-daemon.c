@@ -1010,6 +1010,9 @@ test_token_is_stable_across_renders(void)
     fixture_setup(&fixture, "agents:\n  - id: chief\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
 
+    /* The start's files are written by the render worker (VENTURE #358). */
+    clawt_daemon_render_flush(fixture.daemon);
+
     token_path = g_build_filename(fixture.dir, "state", "agents", "chief",
                                   "token", NULL);
 
@@ -1017,6 +1020,7 @@ test_token_is_stable_across_renders(void)
     g_assert_cmpuint(strlen(first), >=, 32);
 
     g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+    clawt_daemon_render_flush(fixture.daemon);
     g_assert_true(g_file_get_contents(token_path, &second, NULL, NULL));
 
     g_assert_cmpstr(first, ==, second);
@@ -1447,6 +1451,7 @@ test_reload_reports_a_refused_render(void)
     fixture_setup(&fixture, "agents:\n  - id: chief\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
 
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     rendered_path = g_build_filename(fixture.dir, "state", "agents",
                                      "chief", "config.yaml", NULL);
     g_assert_true(g_file_test(rendered_path, G_FILE_TEST_EXISTS));
@@ -2651,6 +2656,7 @@ test_tool_rpc_needs_the_agents_token(void)
     fixture_setup(&fixture, "agents:\n  - id: chief\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
 
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     token_path = g_build_filename(fixture.dir, "state", "agents", "chief",
                                    "token", NULL);
     g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
@@ -2711,6 +2717,7 @@ test_tool_rpc_runs_a_tool(void)
                   "agents:\n  - id: chief\n  - id: worker\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
 
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     token_path = g_build_filename(fixture.dir, "state", "agents", "chief",
                                    "token", NULL);
     g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
@@ -3797,6 +3804,7 @@ test_the_operator_profile_reaches_every_agent(void)
                                       "text"),
         ==, "* Vitals\n- Timezone: UTC-5");
 
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     user_org = g_build_filename(fixture.dir, "agents", "alpha", "USER.org",
                                 NULL);
     g_assert_true(g_file_get_contents(user_org, &contents, NULL, NULL));
@@ -5500,6 +5508,13 @@ test_setting_a_key_rewrites_what_it_affects(void)
                   "    chief_of_staff: true\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
 
+    /*
+     * The start's render is written by the render worker (VENTURE #358):
+     * waited for, so "before" is the file the start wrote, as it was
+     * when the start wrote it inline.
+     */
+    clawt_daemon_render_flush(fixture.daemon);
+
     path = g_build_filename(fixture.dir, "agents", "chief", "TOOLS.org",
                             NULL);
     g_assert_true(g_file_get_contents(path, &before, NULL, NULL));
@@ -5696,6 +5711,7 @@ test_a_refused_render_is_reported(void)
      * And the agent that was fine had its files written, so a refusal
      * for one is not a refusal for the fleet.
      */
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     path = g_build_filename(fixture.dir, "state", "agents", "healthy",
                             "config.yaml", NULL);
     g_assert_true(g_file_get_contents(path, &rendered, NULL, NULL));
@@ -8276,6 +8292,7 @@ test_starting_an_agent_refreshes_its_regions(void)
                                 "scribe"));
     g_assert_nonnull(config);
 
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     path = clawt_workspace_file_path(config, "TOOLS.org");
     g_assert_nonnull(path);
     g_assert_true(g_file_get_contents(path, &before, NULL, NULL));
@@ -9630,6 +9647,7 @@ test_an_inline_decision_names_its_room_at_both_ends(void)
     g_signal_connect(clawt_daemon_get_event_bus(fixture.daemon), "event",
                      G_CALLBACK(on_inline_bus_event), &trail);
 
+    clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     token_path = g_build_filename(fixture.dir, "state", "agents", "chief",
                                   "token", NULL);
     g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
@@ -11657,6 +11675,7 @@ run_one_agent(Fixture *fixture, const gchar *agent_id)
                                            &error));
     g_assert_no_error(error);
 
+    clawt_daemon_render_flush(fixture->daemon);  /* the worker's writes (#358) */
     state_dir = clawt_config_agent_state_dir(
         clawt_daemon_get_config(fixture->daemon), agent_id);
     token_path = g_build_filename(state_dir, "token", NULL);

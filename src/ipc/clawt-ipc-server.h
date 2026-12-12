@@ -119,6 +119,52 @@ ClawtIpcPending *clawt_ipc_server_defer(ClawtIpcServer *self,
                                         JsonNode       *request);
 
 /**
+ * ClawtIpcReplyStamp: (skip)
+ * @user_data: what clawt_ipc_server_set_reply_gate() was given
+ *
+ * Marks where a request starts, for the gate to compare with later.
+ *
+ * Returns: an opaque stamp
+ */
+typedef guint64 (*ClawtIpcReplyStamp)(gpointer user_data);
+
+/**
+ * ClawtIpcReplyGate: (skip)
+ * @pending: (transfer full): the reply's token
+ * @stamp: the stamp taken when its request was dispatched
+ * @response: (transfer full): the reply
+ * @user_data: what clawt_ipc_server_set_reply_gate() was given
+ *
+ * Decides whether a reply may go now.  Returning %TRUE takes both
+ * @pending and @response: the gate sends them later with
+ * clawt_ipc_pending_respond(), which then sends without asking again.
+ * Returning %FALSE takes neither, and the reply goes at once.
+ *
+ * Returns: %TRUE when the gate holds the reply
+ */
+typedef gboolean (*ClawtIpcReplyGate)(ClawtIpcPending *pending,
+                                      guint64          stamp,
+                                      JsonNode        *response,
+                                      gpointer         user_data);
+
+/**
+ * clawt_ipc_server_set_reply_gate: (skip)
+ * @self: a #ClawtIpcServer
+ * @stamp: (nullable): taken as each request is dispatched
+ * @gate: (nullable): asked before each reply is sent
+ * @user_data: (nullable): for both; not owned
+ *
+ * Holds replies back until what they depend on has landed (VENTURE
+ * #358): the daemon writes agents' rendered files on a worker, and a
+ * request that changed one must not be answered before the file says so.
+ * Every reply, direct or deferred, passes the gate once.
+ */
+void clawt_ipc_server_set_reply_gate(ClawtIpcServer     *self,
+                                     ClawtIpcReplyStamp  stamp,
+                                     ClawtIpcReplyGate   gate,
+                                     gpointer            user_data);
+
+/**
  * clawt_ipc_server_can_defer: (skip)
  * @self: (nullable): a #ClawtIpcServer
  *

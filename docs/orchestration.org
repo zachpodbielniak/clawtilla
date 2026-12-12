@@ -1357,6 +1357,8 @@ Two tools come with it:
 | ~clawtilla_agent_options~  | What can actually be chosen                      |
 | ~clawtilla_create_agent~   | Adds one and starts it                           |
 
+*What ~clawtilla_create_agent~ says, and when (VENTURE #358).*  The tool's answer is held until the new agent's start is over and its purpose has been written into =SOUL.org=, both of which happen off the daemon's loop, and then says all of it: "Created NAME.", whether the purpose landed -- an existing =SOUL.org= is never overwritten, and one that could not be written at all is named with the error ("Its purpose could not be written to SOUL.org (...)"), where it used to refuse the create -- and "It is running." or why it did not start.  A create that runs outside any request (no reply to hold) says "It is being started" instead, and a failure of either is then in the daemon's log.  ~agent.create~ and ~design.commit~ hold their reply the same way and fill in ~started~ and ~start_error~.
+
 The first exists because the second is otherwise a guessing game.  An
 agent asked to create another will invent a provider, a model name and a
 disk image path, and each of those produces an agent that looks created

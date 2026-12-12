@@ -207,6 +207,20 @@ name_taken(const gchar *name, gpointer user_data)
            clawt_agent_id_is_reserved(name);
 }
 
+/* An ephemeral agent's start, said when it did not happen. */
+static void
+on_ephemeral_started(ClawtDaemon  *self,
+                     const gchar  *agent_id,
+                     const GError *error,
+                     gpointer      data)
+{
+    (void)self;
+
+    if (error != NULL)
+        g_warning("ephemeral agent %s (for %s) did not start: %s", agent_id,
+                  (const gchar *)data, error->message);
+}
+
 gchar *
 clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
                              const gchar  *parent_id,
@@ -345,15 +359,14 @@ clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
     clawt_agent_manager_load(self->agents, NULL);
     clawt_event_bus_emit(self->bus, "agent.created", id);
 
-    {
-        g_autoptr(GError) start_error = NULL;
-
-        /* it exists either way; a start that failed is said, not undone */
-        if (!self->ephemeral_no_start &&
-            !clawt_daemon_start_agent(self, id, &start_error))
-            g_warning("ephemeral agent %s (for %s) did not start: %s", id,
-                      parent_id, start_error != NULL ? start_error->message : "?");
-    }
+    /*
+     * It exists either way; a start that failed is said, not undone.
+     * Started without holding the loop (VENTURE #358): its files are
+     * written by the render worker and its computer comes up on a thread.
+     */
+    if (!self->ephemeral_no_start)
+        clawt_daemon_start_agent_then(self, id, on_ephemeral_started,
+                                      g_strdup(parent_id), g_free);
     return g_steal_pointer(&id);
 }
 

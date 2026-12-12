@@ -19,6 +19,9 @@
 
 G_BEGIN_DECLS
 
+/* See clawt-file-plan.h; named here by its struct to avoid a second typedef. */
+struct _ClawtFilePlan;
+
 /**
  * ClawtWorkspaceFile:
  * @name: the file's name in the workspace
@@ -753,5 +756,147 @@ gboolean clawt_workspace_set_venture_user(ClawtConfig  *config,
 gboolean clawt_workspace_update_projects(ClawtAgentConfig *agent,
                                          const gchar      *described,
                                          GError          **error);
+
+/* ── Plans (VENTURE #358) ────────────────────────────────────────── */
+
+/*
+ * Each clawt_workspace_plan_*() works out what its clawt_workspace_*()
+ * namesake writes -- the same content, from the same config -- and adds
+ * it to @plan instead of doing it.  They read the config and nothing on
+ * disk, so they belong on the thread that owns the config; the plan is
+ * applied wherever the I/O is allowed (the daemon's render worker).  The
+ * old names remain, as a plan applied on the calling thread, for the CLI
+ * and the tests.
+ */
+
+/**
+ * clawt_workspace_plan_scaffold: (skip)
+ * @agent: the agent
+ * @mission: (nullable): a purpose for SOUL.org
+ * @plan: where the writes go
+ * @error: (out) (optional): when the agent has no workspace
+ *
+ * Returns: %FALSE when there is no workspace to scaffold
+ */
+gboolean clawt_workspace_plan_scaffold(ClawtAgentConfig      *agent,
+                                       const gchar           *mission,
+                                       struct _ClawtFilePlan *plan,
+                                       GError               **error);
+
+/**
+ * clawt_workspace_plan_mcp_config: (skip)
+ * @config: (nullable): the fleet's config
+ * @agent: the agent
+ * @daemon_socket: (nullable): the socket its clients dial
+ * @state_dir: its state directory
+ * @plan: where the writes go
+ * @error: (out) (optional): an integration that cannot be described
+ *
+ * The .mcp.json merge and the CLI settings file beside it.
+ *
+ * Returns: %FALSE when an integration's entry cannot be built
+ */
+gboolean clawt_workspace_plan_mcp_config(ClawtConfig           *config,
+                                         ClawtAgentConfig      *agent,
+                                         const gchar           *daemon_socket,
+                                         const gchar           *state_dir,
+                                         struct _ClawtFilePlan *plan,
+                                         GError               **error);
+
+/**
+ * clawt_workspace_plan_tools_org: (skip)
+ * @config: (nullable): the fleet's config
+ * @agent: the agent
+ * @plan: where the write goes
+ *
+ * The integrations region of TOOLS.org.
+ */
+void clawt_workspace_plan_tools_org(ClawtConfig           *config,
+                                    ClawtAgentConfig      *agent,
+                                    struct _ClawtFilePlan *plan);
+/**
+ * clawt_workspace_plan_tool_list: (skip)
+ * @agent: the agent
+ * @listing: its tools
+ * @plan: where the write goes
+ *
+ * The tool list region of TOOLS.org.
+ */
+void clawt_workspace_plan_tool_list(ClawtAgentConfig      *agent,
+                                    const gchar           *listing,
+                                    struct _ClawtFilePlan *plan);
+/**
+ * clawt_workspace_plan_computer: (skip)
+ * @agent: the agent
+ * @described: (nullable): its computer; nothing is planned without one
+ * @plan: where the write goes
+ *
+ * The computer region of TOOLS.org.
+ */
+void clawt_workspace_plan_computer(ClawtAgentConfig      *agent,
+                                   const gchar           *described,
+                                   struct _ClawtFilePlan *plan);
+/**
+ * clawt_workspace_plan_skills: (skip)
+ * @agent: the agent
+ * @described: (nullable): its skills; nothing is planned without them
+ * @plan: where the write goes
+ *
+ * The skills region of TOOLS.org.
+ */
+void clawt_workspace_plan_skills(ClawtAgentConfig      *agent,
+                                 const gchar           *described,
+                                 struct _ClawtFilePlan *plan);
+/**
+ * clawt_workspace_plan_operator_profile: (skip)
+ * @agent: the agent
+ * @profile: (nullable): the profile; %NULL removes the region
+ * @plan: where the write goes
+ *
+ * The operator profile region of USER.org.
+ */
+void clawt_workspace_plan_operator_profile(ClawtAgentConfig      *agent,
+                                           const gchar           *profile,
+                                           struct _ClawtFilePlan *plan);
+/**
+ * clawt_workspace_plan_projects: (skip)
+ * @agent: the agent
+ * @described: (nullable): its projects; %NULL removes the region
+ * @plan: where the write goes
+ *
+ * The projects region of PROJECTS.org.
+ */
+void clawt_workspace_plan_projects(ClawtAgentConfig      *agent,
+                                   const gchar           *described,
+                                   struct _ClawtFilePlan *plan);
+
+/**
+ * clawt_workspace_plan_venture_user: (skip)
+ * @config: the fleet's config
+ * @agent_id: the agent
+ * @username: its VENTURE user
+ * @plan: where the write goes
+ *
+ * Keeps the name clawt_workspace_venture_user() reads, unless it is
+ * already kept.
+ */
+void clawt_workspace_plan_venture_user(ClawtConfig           *config,
+                                       const gchar           *agent_id,
+                                       const gchar           *username,
+                                       struct _ClawtFilePlan *plan);
+
+/**
+ * clawt_workspace_measure_identity_files: (skip)
+ * @workspace: (nullable): the workspace
+ * @names: the identity files, in load order
+ *
+ * clawt_workspace_measure_identity() from what it reads off the agent's
+ * config, so it can run where the config cannot be read.
+ *
+ * Returns: (transfer full): the measurement; never %NULL
+ */
+ClawtIdentitySize *
+clawt_workspace_measure_identity_files(const gchar         *workspace,
+                                       const gchar * const *names);
 
 G_END_DECLS

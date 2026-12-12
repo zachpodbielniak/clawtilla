@@ -530,6 +530,37 @@ clawt_integration_binding_resolve_env(ClawtIntegrationBinding  *self,
     return g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 }
 
+GHashTable *
+clawt_integration_binding_collect_env(ClawtIntegrationBinding  *self,
+                                      const gchar              *key,
+                                      GHashTable              **refs,
+                                      gchar                   **what,
+                                      guint                    *timeout,
+                                      GError                  **error)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+    g_return_val_if_fail(refs != NULL && what != NULL && timeout != NULL,
+                         NULL);
+
+    if (self->instance != NULL) {
+        *what = clawt_integration_config_describe_env(self->instance, key);
+        *timeout = clawt_integration_config_secret_timeout(self->instance);
+
+        return clawt_integration_config_collect_env(self->instance,
+                                                    self->agent_id, key,
+                                                    refs, error);
+    }
+
+    /* Only `mcp` has an env, and `mcp` is only ever a named instance. */
+    *what = g_strdup(key);
+    *timeout = 0;
+    *refs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                  (GDestroyNotify)clawt_secret_ref_free);
+
+    return g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+}
+
 gboolean
 clawt_integration_binding_has_key(ClawtIntegrationBinding *self,
                                   const gchar             *key)

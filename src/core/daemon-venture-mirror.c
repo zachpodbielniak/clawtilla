@@ -635,26 +635,43 @@ on_mirror_account_learned(ClawtVentureMirror *mirror,
 {
     ClawtDaemon *self = CLAWT_DAEMON(user_data);
     ClawtAgentConfig *agent;
-    g_autoptr(GError) error = NULL;
+    ClawtFilePlan *plan;
 
     (void)mirror;
 
     if (agent_id == NULL || username == NULL)
         return;
 
-    if (!clawt_workspace_set_venture_user(self->config, agent_id, username,
-                                          &error)) {
-        if (error != NULL)
-            g_message("venture mirror: %s's VENTURE user %s was not kept: %s",
-                      agent_id, username, error->message);
-        return;
+    /*
+     * Kept and named, by the render worker (VENTURE #358): the name goes
+     * into the agent's state directory unless it is already there, and
+     * the integrations region is spliced from it after -- one plan, so
+     * the region reads the name just written.  Both are left alone when
+     * nothing changed.
+     */
+    plan = clawt_file_plan_new(agent_id);
+    {
+        g_autofree gchar *prefix = g_strdup_printf(
+            "venture mirror: %s's VENTURE user %s was not kept: ",
+            agent_id, username);
+
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_NOTE,
+                                    prefix);
+        clawt_workspace_plan_venture_user(self->config, agent_id, username,
+                                          plan);
     }
 
     agent = clawt_config_get_agent(self->config, agent_id);
-    if (agent != NULL &&
-        !clawt_workspace_update_tools_org(self->config, agent, &error))
-        g_message("venture mirror: %s's TOOLS.org was not rewritten: %s",
-                  agent_id, error->message);
+    if (agent != NULL) {
+        g_autofree gchar *prefix = g_strdup_printf(
+            "venture mirror: %s's TOOLS.org was not rewritten: ", agent_id);
+
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_NOTE,
+                                    prefix);
+        clawt_workspace_plan_tools_org(self->config, agent, plan);
+    }
+
+    clawt_daemon_render_enqueue(self, plan, NULL, NULL, NULL);
 }
 
 /* Every project's milestone and goal, for the poll to read. */

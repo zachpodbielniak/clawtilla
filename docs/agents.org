@@ -1783,8 +1783,12 @@ right after the introduction, and the narrative below them says when to
 reach for what rather than what exists.
 
 *Every one of them is brought up to date when the agent starts*, by
-~refresh_agent_regions()~, and again on a daemon start, a reload, and
-each verb that changes a fleet.  That was not true for a long time: an
+~plan_agent_regions()~, and again on a daemon start, a reload, and
+each verb that changes a fleet.  Since VENTURE #358 the regions are
+worked out on the main context and written by the daemon's render
+worker, one agent's plan after another; an agent's process is spawned
+only once its own start's writes have landed (see "Agents' rendered
+files are written by one worker" in [[file:architecture.org][architecture.org]]).  That was not true for a long time: an
 agent start refreshed the integrations paragraph and the computer
 paragraph, and the tools, the skills and the operator profile waited for
 ~clawt_daemon_render_all_agents_into()~ -- which a *daemon* start runs

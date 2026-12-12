@@ -967,14 +967,27 @@ pod_action(const gchar *action, GHashTable *params, GHashTable **out_result,
             return FALSE;
         }
 
-        if (g_strcmp0(action, "start_agent") == 0)
-            return clawt_daemon_start_agent(self, agent, error);
-
         if (g_strcmp0(action, "stop_agent") == 0)
             return clawt_daemon_stop_agent(self, agent, TRUE);
 
-        clawt_daemon_stop_agent(self, agent, TRUE);
-        return clawt_daemon_start_agent(self, agent, error);
+        /*
+         * Started without holding the loop (VENTURE #358): a pod runs on
+         * the main context, and a start writes the agent's files and may
+         * wait on its computer.  Only an agent that does not exist is
+         * refused here; anything that stops the start later is warned
+         * about by the start itself, as the fleet's autostart is.
+         */
+        if (clawt_agent_manager_get(self->agents, agent) == NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                        "there is no agent called '%s'", agent);
+            return FALSE;
+        }
+
+        if (g_strcmp0(action, "start_agent") != 0)
+            clawt_daemon_stop_agent(self, agent, TRUE);
+
+        clawt_daemon_start_agent_then(self, agent, NULL, NULL, NULL);
+        return TRUE;
     }
 
     if (g_strcmp0(action, "run_routine") == 0) {
@@ -4874,11 +4887,10 @@ create_room_for_tools(const gchar  *room_id,
 
 /* The tool's answer, made once the agent exists (VENTURE #251). */
 typedef struct {
-    gboolean  start;
-    gboolean  purpose_given;
-    gboolean  purpose_landed;  /* written by create, before the save */
-    gchar    *text;            /* made at once, outside a request */
-    GError   *error;           /* likewise */
+    gboolean            start;
+    ClawtDaemonMission *mission;  /* nullable: no purpose given */
+    gchar              *text;     /* made at once, outside a request */
+    GError             *error;    /* likewise */
 } ToolCreateAnswer;
 
 static void
@@ -4886,6 +4898,7 @@ tool_create_answer_clear(gpointer data)
 {
     ToolCreateAnswer *answer = data;
 
+    clawt_daemon_mission_release(answer->mission);
     g_free(answer->text);
     g_clear_error(&answer->error);
 }
@@ -4894,6 +4907,136 @@ static void
 tool_create_answer_release(gpointer data)
 {
     g_rc_box_release_full(data, tool_create_answer_clear);
+}
+
+static gboolean replace_tool_text(JsonNode *node, const gchar *text);
+
+/*
+ * What the create tool says: created, whether the purpose landed, and
+ * how the start it asked for went (@start_said, nullable).
+ */
+static gchar *
+tool_create_text(const gchar *agent_id, ClawtDaemonMission *mission,
+                 const gchar *start_said)
+{
+    GString *out = g_string_new(NULL);
+
+    g_string_append_printf(out, "Created %s.", agent_id);
+
+    /*
+     * Said rather than swallowed.  The workspace directory outlives the
+     * agent that was removed from it, so creating one under an id that
+     * has been used before finds a SOUL.org already there -- and it is
+     * left alone, because it is somebody's work.  Whoever wrote the
+     * purpose has to be told it is not in the file, or they go on
+     * believing the agent read it.
+     */
+    if (mission != NULL && mission->done && mission->error != NULL)
+        g_string_append_printf(out,
+            " Its purpose could not be written to SOUL.org (%s), so the "
+            "agent has the template there instead -- write SOUL.org before "
+            "it is given work.", mission->error);
+    else if (mission != NULL && mission->done && !mission->written)
+        g_string_append(out,
+            " Its workspace already had a SOUL.org, so that file was left "
+            "alone and the purpose is not in it -- edit SOUL.org if it "
+            "should be.");
+
+    if (start_said != NULL)
+        g_string_append(out, start_said);
+
+    return g_string_free(out, FALSE);
+}
+
+/* What the create tool says about the start it asked for. */
+static gchar *
+tool_create_start_text(const GError *error)
+{
+    if (error == NULL)
+        return g_strdup(" It is running.");
+
+    /*
+     * Said rather than swallowed, and not an error: the agent exists and
+     * its configuration is on disk. Whoever asked for it needs to know it
+     * is not working *and* that it is there, because the second half is
+     * what stops them making it twice.
+     */
+    return g_strdup_printf(
+        " It exists but did not start: %s. It can be started again once "
+        "that is fixed -- do not create it a second time.",
+        error->message);
+}
+
+/*
+ * The tool's answer, held with its request's saves and finished once the
+ * purpose's scaffold and the start have landed (VENTURE #358): neither
+ * is waited for on the loop.
+ */
+typedef struct {
+    ClawtDaemon        *daemon;   /* not owned: the start's task holds it */
+    JsonNode           *reply;    /* owned ref: the held answer */
+    gchar              *agent_id;
+    ClawtDaemonMission *mission;  /* owned ref, nullable */
+    gpointer            hold;     /* nullable */
+} ToolCreateFinish;
+
+static void
+tool_create_finish_free(gpointer data)
+{
+    ToolCreateFinish *finish = data;
+
+    if (finish->hold != NULL)
+        clawt_daemon_render_release(finish->daemon, finish->hold);
+    g_clear_pointer(&finish->reply, json_node_unref);
+    clawt_daemon_mission_release(finish->mission);
+    g_free(finish->agent_id);
+    g_free(finish);
+}
+
+static void
+on_tool_create_started(ClawtDaemon  *self,
+                       const gchar  *agent_id,
+                       const GError *error,
+                       gpointer      data)
+{
+    ToolCreateFinish *finish = data;
+    g_autofree gchar *said = tool_create_start_text(error);
+    g_autofree gchar *text = NULL;
+
+    (void)self;
+    (void)agent_id;
+
+    /*
+     * The purpose's scaffold was queued before the start's render, and
+     * the worker applies them in order: it has landed by now.
+     */
+    text = tool_create_text(finish->agent_id, finish->mission, said);
+    replace_tool_text(finish->reply, text);
+}
+
+/* No answer left to put it in: a purpose that did not land is logged. */
+static void
+on_tool_create_mission_logged(ClawtDaemon *self, gpointer data)
+{
+    ToolCreateFinish *finish = data;
+
+    (void)self;
+
+    if (finish->mission->error != NULL)
+        g_warning("agent %s: its purpose could not be written to SOUL.org: "
+                  "%s", finish->agent_id, finish->mission->error);
+}
+
+static void
+on_tool_create_mission_landed(ClawtDaemon *self, gpointer data)
+{
+    ToolCreateFinish *finish = data;
+    g_autofree gchar *text = tool_create_text(finish->agent_id,
+                                              finish->mission, NULL);
+
+    (void)self;
+
+    replace_tool_text(finish->reply, text);
 }
 
 /*
@@ -4908,7 +5051,7 @@ on_tool_create_settled(ClawtDaemon  *self,
                        gpointer      data)
 {
     ToolCreateAnswer *answer = data;
-    g_autoptr(GString) out = NULL;
+    g_autofree gchar *text = NULL;
 
     if (error != NULL) {
         if (self->settle_reply == NULL)
@@ -4916,46 +5059,69 @@ on_tool_create_settled(ClawtDaemon  *self,
         return;
     }
 
-    out = g_string_new(NULL);
-    g_string_append_printf(out, "Created %s.", agent_id);
-
     /*
-     * Said rather than swallowed.  The workspace directory outlives the
-     * agent that was removed from it, so creating one under an id that
-     * has been used before finds a SOUL.org already there -- and it is
-     * left alone, because it is somebody's work.  Whoever wrote the
-     * purpose has to be told it is not in the file, or they go on
-     * believing the agent read it.
+     * Held with its request's saves: what is still to come -- the start,
+     * the purpose's scaffold -- finishes the held answer when it lands.
+     * The start holds the reply with a render hold; the scaffold is a
+     * render, which a held reply waits for anyway.
      */
-    if (answer->purpose_given && !answer->purpose_landed)
-        g_string_append(out,
-            " Its workspace already had a SOUL.org, so that file was left "
-            "alone and the purpose is not in it -- edit SOUL.org if it "
-            "should be.");
+    if (self->settle_reply != NULL && *self->settle_reply != NULL) {
+        ToolCreateFinish *finish = g_new0(ToolCreateFinish, 1);
 
-    if (answer->start) {
-        g_autoptr(GError) start_error = NULL;
+        finish->daemon = self;
+        finish->reply = json_node_ref(*self->settle_reply);
+        finish->agent_id = g_strdup(agent_id);
+        finish->mission = (answer->mission != NULL)
+            ? g_rc_box_acquire(answer->mission) : NULL;
 
-        if (clawt_daemon_start_agent(self, agent_id, &start_error)) {
-            g_string_append(out, " It is running.");
+        text = tool_create_text(agent_id, answer->mission, NULL);
+        clawt_daemon_settle_tool_text(self, text);
+
+        if (answer->start) {
+            finish->hold = clawt_daemon_render_hold(self);
+            clawt_daemon_start_agent_then(self, agent_id,
+                                          on_tool_create_started, finish,
+                                          tool_create_finish_free);
+        } else if (answer->mission != NULL && !answer->mission->done) {
+            clawt_daemon_render_after(self, answer->mission->seq,
+                                      on_tool_create_mission_landed, finish,
+                                      tool_create_finish_free);
         } else {
-            /*
-             * Said rather than swallowed, and not an error: the agent
-             * exists and its configuration is on disk. Whoever asked for
-             * it needs to know it is not working *and* that it is there,
-             * because the second half is what stops them making it
-             * twice.
-             */
-            g_string_append_printf(out,
-                " It exists but did not start: %s. It can be started "
-                "again once that is fixed -- do not create it a second "
-                "time.",
-                start_error != NULL ? start_error->message : "unknown");
+            tool_create_finish_free(finish);
         }
+        return;
     }
 
-    if (!clawt_daemon_settle_tool_text(self, out->str))
-        answer->text = g_string_free(g_steal_pointer(&out), FALSE);
+    /*
+     * No reply held for it: the create ran outside a request collecting
+     * saves, so this answer is the text create_agent_for_tools() returns
+     * now.  Nothing is waited for here -- this can run on the live loop --
+     * so the start goes on in the background, and what is not known yet
+     * is said to be on its way (a start that fails, or a purpose that
+     * did not land, is logged when it is known).
+     */
+    text = tool_create_text(agent_id, answer->mission,
+                            answer->start
+                                ? " It is being started; a start that fails "
+                                  "is reported in the daemon's log."
+                                : NULL);
+
+    if (answer->start)
+        clawt_daemon_start_agent_then(self, agent_id, NULL, NULL, NULL);
+
+    if (answer->mission != NULL && !answer->mission->done) {
+        ToolCreateFinish *finish = g_new0(ToolCreateFinish, 1);
+
+        finish->daemon = self;
+        finish->agent_id = g_strdup(agent_id);
+        finish->mission = g_rc_box_acquire(answer->mission);
+        clawt_daemon_render_after(self, answer->mission->seq,
+                                  on_tool_create_mission_logged, finish,
+                                  tool_create_finish_free);
+    }
+
+    if (!clawt_daemon_settle_tool_text(self, text))
+        answer->text = g_steal_pointer(&text);
 }
 
 static gchar *
@@ -4972,7 +5138,6 @@ create_agent_for_tools(const gchar  *agent_id,
 
     answer = g_rc_box_new0(ToolCreateAnswer);
     answer->start = start;
-    answer->purpose_given = purpose != NULL && *purpose != '\0';
 
     /*
      * The agent exists, and is started, once its save has landed and the
@@ -4981,7 +5146,7 @@ create_agent_for_tools(const gchar  *agent_id,
      * a request it has all happened before create returns.
      */
     if (!clawt_daemon_create_agent(self, agent_id, settings, purpose,
-                                   &answer->purpose_landed,
+                                   &answer->mission,
                                    on_tool_create_settled,
                                    g_rc_box_acquire(answer),
                                    tool_create_answer_release, error)) {
@@ -5296,11 +5461,6 @@ apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer)
  * agent kept running on its previous config.yaml and the edit looked
  * ignored rather than rejected.  Collected here so the caller can say so.
  */
-typedef struct {
-    gchar *agent_id;
-    gchar *message;
-} RenderRefusal;
-
 static void
 render_refusal_free(gpointer data)
 {
@@ -5441,13 +5601,13 @@ clawt_daemon_reload_skills(ClawtDaemon *self)
  * changes every turn is a prompt that never settles.
  */
 static void
-write_projects_region(ClawtDaemon      *self,
-                      const gchar      *agent_id,
-                      ClawtAgentConfig *config)
+plan_projects_region(ClawtDaemon      *self,
+                     const gchar      *agent_id,
+                     ClawtAgentConfig *config,
+                     ClawtFilePlan    *plan)
 {
     g_autoptr(GPtrArray) projects = clawt_config_get_projects(self->config);
     g_autoptr(GString) described = g_string_new(NULL);
-    g_autoptr(GError) projects_error = NULL;
     guint p;
 
     for (p = 0; p < projects->len; p++) {
@@ -5489,9 +5649,13 @@ write_projects_region(ClawtDaemon      *self,
         g_string_append_c(described, '\n');
     }
 
-    if (!clawt_workspace_update_projects(config, described->str,
-                                         &projects_error))
-        g_warning("agent %s: %s", agent_id, projects_error->message);
+    {
+        g_autofree gchar *prefix = g_strdup_printf("agent %s: ", agent_id);
+
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
+                                    prefix);
+        clawt_workspace_plan_projects(config, described->str, plan);
+    }
 }
 
 void
@@ -5507,9 +5671,15 @@ clawt_daemon_refresh_projects_regions(ClawtDaemon *self)
     for (i = 0; agents != NULL && i < agents->len; i++) {
         ClawtAgent *agent = g_ptr_array_index(agents, i);
         ClawtAgentConfig *config = clawt_agent_get_config(agent);
+        ClawtFilePlan *plan;
 
-        if (!clawt_agent_config_is_shadow(config))
-            write_projects_region(self, clawt_agent_get_id(agent), config);
+        if (clawt_agent_config_is_shadow(config))
+            continue;
+
+        /* Written by the render worker (VENTURE #358). */
+        plan = clawt_file_plan_new(clawt_agent_get_id(agent));
+        plan_projects_region(self, clawt_agent_get_id(agent), config, plan);
+        clawt_daemon_render_enqueue(self, plan, NULL, NULL, NULL);
     }
 }
 
@@ -5535,14 +5705,23 @@ clawt_daemon_refresh_projects_regions(ClawtDaemon *self)
  * not start.
  */
 static void
-refresh_agent_regions(ClawtDaemon      *self,
-                      const gchar      *agent_id,
-                      ClawtAgentConfig *config)
+plan_agent_regions(ClawtDaemon      *self,
+                   const gchar      *agent_id,
+                   ClawtAgentConfig *config,
+                   ClawtFilePlan    *plan)
 {
+    g_autofree gchar *prefix = NULL;
+
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
     if (agent_id == NULL || config == NULL)
         return;
+
+    /*
+     * Each region its own group, as each was its own call: one that
+     * cannot be written is warned about and the others still are.
+     */
+    prefix = g_strdup_printf("agent %s: ", agent_id);
 
     /*
      * ...and the tools it actually has, from the live gate.
@@ -5558,13 +5737,12 @@ refresh_agent_regions(ClawtDaemon      *self,
         g_autofree gchar *listing =
             clawt_mcp_tools_describe_for_agent(self->mcp_tools,
                                                agent_id);
-        g_autoptr(GError) tools_error = NULL;
 
-        if (listing != NULL &&
-            !clawt_workspace_update_tool_list(config, listing,
-                                              &tools_error))
-            g_warning("agent %s: %s", agent_id,
-                      tools_error->message);
+        if (listing != NULL) {
+            clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
+                                        prefix);
+            clawt_workspace_plan_tool_list(config, listing, plan);
+        }
     }
 
     /*
@@ -5600,23 +5778,22 @@ refresh_agent_regions(ClawtDaemon      *self,
         {
             g_autofree gchar *described =
                 clawt_skill_provision_describe(bindings);
-            g_autoptr(GError) region_error = NULL;
 
-            if (!clawt_workspace_update_skills(config, described,
-                                               &region_error))
-                g_warning("agent %s: %s", agent_id,
-                          region_error->message);
+            clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
+                                        prefix);
+            clawt_workspace_plan_skills(config, described, plan);
         }
     }
 
     /*
-     * ...the persona files as they now stand, for their history: a file
-     * the agent or a person edited since the last time is a version.
+     * The persona files as they then stand go to their history once the
+     * plan has landed (record_rendered_persona()): recorded from here,
+     * before the worker has written them, a workspace scaffolded by this
+     * very render had nothing to record (VENTURE #358).
      */
-    clawt_daemon_revisions_record_persona(self, config, NULL, "edit");
 
     /* ...the projects it works in. */
-    write_projects_region(self, agent_id, config);
+    plan_projects_region(self, agent_id, config, plan);
 
     /*
      * ...and what the fleet knows about the person it works for.
@@ -5629,18 +5806,72 @@ refresh_agent_regions(ClawtDaemon      *self,
      */
     if (self->operator_profile != NULL) {
         g_autofree gchar *profile = NULL;
-        g_autoptr(GError) profile_error = NULL;
 
         if (clawt_config_get_boolean(self->config,
                                      "memories.operator_profile"))
             profile = clawt_operator_profile_render(
                 self->operator_profile, 0);
 
-        if (!clawt_workspace_update_operator_profile(config, profile,
-                                                     &profile_error))
-            g_warning("agent %s: %s", agent_id,
-                      profile_error->message);
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
+                                    prefix);
+        clawt_workspace_plan_operator_profile(config, profile, plan);
     }
+}
+
+/*
+ * An agent's render has landed: the persona files as they now stand, for
+ * their history -- a file the agent or a person edited since the last
+ * time is a version.  Read on the history's own thread (VENTURE #247).
+ */
+static void
+record_rendered_persona(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtAgentConfig *config = (self->config != NULL && agent_id != NULL)
+        ? clawt_config_get_agent(self->config, agent_id) : NULL;
+
+    if (config != NULL)
+        clawt_daemon_revisions_record_persona(self, config, NULL, "edit");
+}
+
+static void
+on_agent_rendered(ClawtDaemon                *self,
+                  const gchar                *agent_id,
+                  const ClawtFilePlanOutcome *outcome,
+                  gpointer                    data)
+{
+    (void)outcome;
+    (void)data;
+
+    record_rendered_persona(self, agent_id);
+}
+
+/*
+ * The writes of one agent's render that clawt_config_write_agent_files()
+ * used to make -- scaffold, .mcp.json, integrations region, token,
+ * credentials, config.yaml -- planned into @plan.  A render the config
+ * refuses is refused here, synchronously, and adds nothing: it is
+ * planned into a plan of its own and kept only when it is whole.
+ */
+static gboolean
+plan_agent_files(ClawtDaemon      *self,
+                 ClawtAgentConfig *config,
+                 ClawtFilePlan    *plan,
+                 gchar           **config_path,
+                 GError          **error)
+{
+    ClawtFilePlan *files;
+
+    files = clawt_file_plan_new(clawt_agent_config_get_id(config));
+
+    if (!clawt_config_plan_agent_files(self->config, config,
+                                       self->link_socket, files,
+                                       config_path, error)) {
+        clawt_file_plan_free(files);
+        return FALSE;
+    }
+
+    clawt_file_plan_absorb(plan, files);
+    return TRUE;
 }
 
 /*
@@ -5683,13 +5914,21 @@ clawt_daemon_render_all_agents_into(ClawtDaemon *self, GPtrArray *refusals)
         ClawtAgent *agent = g_ptr_array_index(agents, i);
         ClawtAgentConfig *config = clawt_agent_get_config(agent);
         g_autoptr(GError) error = NULL;
+        ClawtFilePlan *plan;
 
         if (clawt_agent_config_is_shadow(config))
             continue;
 
-        if (!clawt_config_write_agent_files(self->config, config,
-                                            self->link_socket, NULL,
-                                            &error)) {
+        /*
+         * Planned here, from the config; written by the render worker
+         * (VENTURE #358).  A refusal by the config is said now, as it
+         * always was; a write that fails on the worker is logged there
+         * and reaches a waiting reply's `refused` list through the reply
+         * gate (daemon-render.c).
+         */
+        plan = clawt_file_plan_new(clawt_agent_get_id(agent));
+
+        if (!plan_agent_files(self, config, plan, NULL, &error)) {
             g_warning("agent %s: %s", clawt_agent_get_id(agent),
                       error->message);
 
@@ -5702,8 +5941,9 @@ clawt_daemon_render_all_agents_into(ClawtDaemon *self, GPtrArray *refusals)
             }
         }
 
-        refresh_agent_regions(self, clawt_agent_get_id(agent),
-                              config);
+        plan_agent_regions(self, clawt_agent_get_id(agent), config, plan);
+        clawt_daemon_render_enqueue(self, plan, on_agent_rendered, NULL,
+                                    NULL);
 
         /* orchestration.reactions may have changed for it (0.83.0) */
         clawt_daemon_reactions_refresh_link(self, clawt_agent_get_id(agent));
@@ -5758,6 +5998,55 @@ clawt_daemon_add_render_refusals(JsonBuilder *builder, GPtrArray *refusals)
 
 
 /*
+ * How large the persona has become, said out loud before anything tries
+ * to spawn with it.
+ *
+ * An agent whose identity files exceed a single execve argument cannot
+ * start a *fresh* session on a backend that passes the system prompt as
+ * one, and the kernel's own refusal -- "Argument list too long" -- names
+ * neither the files, the size, nor the limit.  It is silent right up to
+ * the cliff, and the scaffolding encourages the growth: the generated
+ * AGENTS.org tells the agent to keep PROJECTS.org current, and
+ * PROJECTS.org is an identity file.
+ *
+ * Said and not refused.  ai-glib spills the prompt to a temporary file
+ * for claude-code, so this is not fatal there and refusing would stop an
+ * agent that works; the diagnosis for the backends that still build an
+ * argument belongs where that argument is built.  What clawtilla can say
+ * -- and nothing below it can -- is *which* file accounts for it.
+ *
+ * Measured by the render worker after the start's files are written
+ * (the plan's last op), so the managed region in TOOLS.org is the one
+ * this start will actually use; reported here, on the main context.
+ */
+static void
+report_identity(ClawtDaemon *self, const gchar *agent_id,
+                ClawtIdentitySize *size)
+{
+    g_autofree gchar *verdict = NULL;
+
+    if (size == NULL)
+        return;
+
+    verdict = clawt_workspace_identity_verdict(size);
+
+    if (verdict != NULL) {
+        ClawtEvent *event = clawt_event_new("agent.identity", agent_id);
+
+        g_warning("%s: %s", agent_id, verdict);
+
+        clawt_event_set_detail(event, "verdict", verdict);
+        clawt_event_set_detail_int(event, "bytes", (gint64)size->total);
+        clawt_event_set_detail_int(event, "limit", (gint64)size->limit);
+        clawt_event_set_detail(event, "over",
+                               (size->total >= size->limit) ? "true"
+                                                            : "false");
+        clawt_event_bus_publish(self->bus, event);
+        clawt_event_free(event);
+    }
+}
+
+/*
  * Everything an agent needs doing before its computer is started.
  *
  * Split out because starting a computer is the one step in here that
@@ -5776,12 +6065,14 @@ start_agent_prepare(ClawtDaemon    *self,
                     const gchar    *agent_id,
                     gchar         **config_path_out,
                     ClawtComputer **pending,
+                    ClawtFilePlan **plan_out,
                     GError        **error)
 {
     ClawtAgent *agent;
     ClawtAgentConfig *config;
     g_autofree gchar *config_path = NULL;
     g_autoptr(GError) local = NULL;
+    g_autoptr(ClawtFilePlan) plan = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
     g_return_val_if_fail(agent_id != NULL, FALSE);
@@ -5823,16 +6114,25 @@ start_agent_prepare(ClawtDaemon    *self,
     if (!clawt_daemon_agent_socket_open(self, agent_id, error))
         return FALSE;
 
-    if (!clawt_config_write_agent_files(self->config, config,
-                                        self->link_socket, &config_path,
-                                        error))
+    /*
+     * Planned, not written: the files go to the render worker, and the
+     * spawn waits for them (VENTURE #358) -- see start_agent_rendered().
+     * A render the config refuses is still refused here and now.
+     */
+    plan = clawt_file_plan_new(agent_id);
+
+    if (!plan_agent_files(self, config, plan, &config_path, error))
         return FALSE;
+
+    /* Its failure is the start's error, said by the start (not twice). */
+    clawt_file_plan_retarget(plan, CLAWT_FILE_PLAN_REPORT_REFUSE,
+                             CLAWT_FILE_PLAN_REPORT_RETURN);
 
     /*
      * And every region clawtilla owns in the persona, before the process
      * that will read it exists.
      *
-     * clawt_config_write_agent_files() above covers the scaffold, the
+     * The agent files above cover the scaffold, the
      * .mcp.json and the integrations paragraph; the tools, the skills
      * and the operator profile were left to
      * clawt_daemon_render_all_agents_into(), which runs on a daemon
@@ -5845,50 +6145,7 @@ start_agent_prepare(ClawtDaemon    *self,
      * Cheap to repeat: each region is compared with what is on disk and
      * written only if it differs, so the common start writes nothing.
      */
-    refresh_agent_regions(self, agent_id, config);
-
-    /*
-     * How large the persona has become, said out loud before anything
-     * tries to spawn with it.
-     *
-     * An agent whose identity files exceed a single execve argument
-     * cannot start a *fresh* session on a backend that passes the system
-     * prompt as one, and the kernel's own refusal -- "Argument list too
-     * long" -- names neither the files, the size, nor the limit.  It is
-     * silent right up to the cliff, and the scaffolding encourages the
-     * growth: the generated AGENTS.org tells the agent to keep
-     * PROJECTS.org current, and PROJECTS.org is an identity file.
-     *
-     * Said and not refused.  ai-glib spills the prompt to a temporary
-     * file for claude-code, so this is not fatal there and refusing would
-     * stop an agent that works; the diagnosis for the backends that still
-     * build an argument belongs where that argument is built.  What
-     * clawtilla can say -- and nothing below it can -- is *which* file
-     * accounts for it.
-     *
-     * Measured after the files are written, so the managed region in
-     * TOOLS.org is the one this start will actually use.
-     */
-    {
-        g_autoptr(ClawtIdentitySize) size =
-            clawt_workspace_measure_identity(config);
-        g_autofree gchar *verdict = clawt_workspace_identity_verdict(size);
-
-        if (verdict != NULL) {
-            ClawtEvent *event = clawt_event_new("agent.identity", agent_id);
-
-            g_warning("%s: %s", agent_id, verdict);
-
-            clawt_event_set_detail(event, "verdict", verdict);
-            clawt_event_set_detail_int(event, "bytes", (gint64)size->total);
-            clawt_event_set_detail_int(event, "limit", (gint64)size->limit);
-            clawt_event_set_detail(event, "over",
-                                   (size->total >= size->limit) ? "true"
-                                                                : "false");
-            clawt_event_bus_publish(self->bus, event);
-            clawt_event_free(event);
-        }
-    }
+    plan_agent_regions(self, agent_id, config, plan);
 
     /*
      * The computer first: an agent that starts before its computer is
@@ -5987,12 +6244,16 @@ start_agent_prepare(ClawtDaemon    *self,
             CLAWT_COMPUTER_NONE) {
             g_autofree gchar *described =
                 clawt_agent_describe_computer(agent);
-            g_autoptr(GError) computer_error = NULL;
 
-            if (described != NULL &&
-                !clawt_workspace_update_computer(config, described,
-                                                 &computer_error))
-                g_warning("agent %s: %s", agent_id, computer_error->message);
+            if (described != NULL) {
+                g_autofree gchar *prefix =
+                    g_strdup_printf("agent %s: ", agent_id);
+
+                clawt_file_plan_begin_group(plan,
+                                            CLAWT_FILE_PLAN_REPORT_WARN,
+                                            prefix);
+                clawt_workspace_plan_computer(config, described, plan);
+            }
         }
 
         /*
@@ -6052,7 +6313,20 @@ start_agent_prepare(ClawtDaemon    *self,
             *pending = g_object_ref(existing);
     }
 
+    /*
+     * Last, so it measures what this start will load: the persona as the
+     * writes above leave it (report_identity()).
+     */
+    {
+        g_autofree gchar *workspace = clawt_agent_config_get_workspace(config);
+        g_auto(GStrv) names = clawt_workspace_effective_identity_files(config);
+
+        clawt_file_plan_measure(plan, workspace,
+                                (const gchar * const *)names);
+    }
+
     *config_path_out = g_steal_pointer(&config_path);
+    *plan_out = g_steal_pointer(&plan);
 
     return TRUE;
 }
@@ -6436,12 +6710,46 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
     return TRUE;
 }
 
+/*
+ * What a start's render did, for the start to act on: the persona's size
+ * reported, and the first refusal kept as the start's own error -- the
+ * agent files are what the process is started from, so a start whose
+ * config.yaml or credentials could not be written does not happen.
+ */
+typedef struct {
+    GError *error;
+} StartRendered;
+
+static void
+start_agent_rendered_note(ClawtDaemon                *self,
+                          const gchar                *agent_id,
+                          const ClawtFilePlanOutcome *outcome,
+                          gpointer                    data)
+{
+    StartRendered *rendered = data;
+    guint i;
+
+    report_identity(self, agent_id, outcome->identity);
+    record_rendered_persona(self, agent_id);
+
+    for (i = 0; outcome->failures != NULL && i < outcome->failures->len;
+         i++) {
+        ClawtFilePlanFailure *failure =
+            g_ptr_array_index(outcome->failures, i);
+
+        if (failure->report == CLAWT_FILE_PLAN_REPORT_RETURN &&
+            rendered->error == NULL)
+            rendered->error = g_error_copy(failure->error);
+    }
+}
+
 gboolean
 clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
                          GError **error)
 {
     g_autofree gchar *config_path = NULL;
     g_autoptr(ClawtComputer) pending = NULL;
+    g_autoptr(ClawtFilePlan) plan = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
@@ -6465,8 +6773,30 @@ clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
         return FALSE;
     }
 
-    if (!start_agent_prepare(self, agent_id, &config_path, &pending, error))
+    if (!start_agent_prepare(self, agent_id, &config_path, &pending, &plan,
+                             error))
         return FALSE;
+
+    /*
+     * The files, on the calling thread: this start blocks anyway (below),
+     * and its caller expects the agent running when it returns, so its
+     * render is applied here -- serialised with the worker and with any
+     * of this agent's renders still queued (VENTURE #358).  Main-loop
+     * I/O, as the computer start below is; the fleet's starts go through
+     * the asynchronous form, which waits for the worker instead.
+     */
+    {
+        StartRendered rendered = { 0 };
+
+        clawt_daemon_render_run_now(self, g_steal_pointer(&plan),
+                                    start_agent_rendered_note, &rendered,
+                                    NULL);
+
+        if (rendered.error != NULL) {
+            g_propagate_error(error, rendered.error);
+            return FALSE;
+        }
+    }
 
     /*
      * Still blocking, deliberately.  Every caller of this one has
@@ -6497,6 +6827,16 @@ typedef struct {
     gchar         *config_path;
     ClawtComputer *computer;   /* NULL when there is nothing to wait on */
     gboolean       prepared;
+    gboolean       rendered;   /* its render landed and was acted on */
+
+    /*
+     * Whoever asked to be told (clawt_daemon_start_agent_then()), with
+     * why it did not start.  Without one, a failure is warned about.
+     */
+    ClawtDaemonAgentStarted  then;
+    gpointer                 then_data;
+    GDestroyNotify           then_destroy;
+    GError                  *error;
 } StartAgentJob;
 
 static void
@@ -6504,6 +6844,9 @@ start_agent_job_free(gpointer data)
 {
     StartAgentJob *job = data;
 
+    if (job->then_destroy != NULL)
+        job->then_destroy(job->then_data);
+    g_clear_error(&job->error);
     g_free(job->agent_id);
     g_free(job->config_path);
     g_clear_object(&job->computer);
@@ -6536,6 +6879,24 @@ start_agent_worker(GTask *task, gpointer source, gpointer data,
 }
 
 /*
+ * A start that did not happen: kept for whoever asked to be told, or
+ * warned about when nobody did -- the fleet's autostart, the routine
+ * guard -- as it always was.  Takes @error.
+ */
+static void
+start_agent_job_failed(StartAgentJob *job, GError *error)
+{
+    if (job->then == NULL)
+        g_warning("agent %s did not start: %s", job->agent_id,
+                  error->message);
+
+    if (job->error == NULL)
+        job->error = error;
+    else
+        g_error_free(error);
+}
+
+/*
  * Back on the main thread, whichever way the computer went.
  */
 static void
@@ -6554,24 +6915,88 @@ on_agent_computer_started(GObject *source, GAsyncResult *result,
          * rest.  Preparation failures have already said their piece.
          */
         if (job->prepared) {
-            g_autoptr(GError) reported = NULL;
+            GError *reported = NULL;
 
             start_agent_computer_failed(self, job->agent_id,
                                         g_steal_pointer(&local), &reported);
-            g_warning("agent %s did not start: %s", job->agent_id,
-                      reported->message);
+            start_agent_job_failed(job, reported);
         }
     } else if (job->prepared) {
-        g_autoptr(GError) launch_error = NULL;
+        GError *launch_error = NULL;
 
         if (!start_agent_launch_reporting(self, job->agent_id,
                                           job->config_path, &launch_error))
-            g_warning("agent %s did not start: %s", job->agent_id,
-                      launch_error->message);
+            start_agent_job_failed(job, launch_error);
     }
+
+    if (job->then != NULL)
+        job->then(self, job->agent_id, job->error, job->then_data);
 
     if (done != NULL)
         done(self);
+}
+
+/*
+ * The render queue let go of the start.  Normally after
+ * start_agent_on_rendered(); at shutdown without it, and then the task is
+ * finished here as not started, so it does not end unreturned.
+ */
+static void
+start_agent_render_release(gpointer data)
+{
+    GTask *task = data;
+    StartAgentJob *job = g_task_get_task_data(task);
+
+    if (!job->rendered) {
+        if (job->error == NULL)
+            job->error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                             "the daemon stopped before the "
+                                             "agent's files were written");
+        g_task_return_boolean(task, TRUE);
+    }
+    g_object_unref(task);
+}
+
+/*
+ * The start's files have landed (or failed to): on to its computer, or
+ * straight to the launch, as before the render moved to the worker.
+ */
+static void
+start_agent_on_rendered(ClawtDaemon                *self,
+                        const gchar                *agent_id,
+                        const ClawtFilePlanOutcome *outcome,
+                        gpointer                    data)
+{
+    GTask *task = data;
+    StartAgentJob *job = g_task_get_task_data(task);
+    StartRendered rendered = { 0 };
+
+    job->rendered = TRUE;
+
+    start_agent_rendered_note(self, agent_id, outcome, &rendered);
+
+    if (rendered.error != NULL) {
+        start_agent_job_failed(job, g_steal_pointer(&rendered.error));
+        clawt_daemon_routine_wake_done(self, job->agent_id);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    job->prepared = TRUE;
+
+    /*
+     * Nothing to wait on, so nothing to put on a thread.  The completion
+     * is still deferred -- g_task_return_boolean() finishes in an idle --
+     * because the caller drives one agent per turn and a synchronous
+     * answer would run the whole fleet inside one callback, which is the
+     * outage this exists to end.
+     */
+    if (job->computer == NULL) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    g_task_run_in_thread(task, start_agent_worker);
 }
 
 /*
@@ -6589,13 +7014,18 @@ on_agent_computer_started(GObject *source, GAsyncResult *result,
  * Three real bugs in this tree came from the other assumption.
  */
 static void
-daemon_start_agent_async(ClawtDaemon *self, const gchar *agent_id,
-                         GSourceFunc done)
+daemon_start_agent_async(ClawtDaemon             *self,
+                         const gchar             *agent_id,
+                         GSourceFunc              done,
+                         ClawtDaemonAgentStarted  then,
+                         gpointer                 then_data,
+                         GDestroyNotify           then_destroy)
 {
     g_autoptr(GTask) task = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *config_path = NULL;
     g_autoptr(ClawtComputer) pending = NULL;
+    g_autoptr(ClawtFilePlan) plan = NULL;
     StartAgentJob *job = g_new0(StartAgentJob, 1);
 
     /*
@@ -6619,11 +7049,14 @@ daemon_start_agent_async(ClawtDaemon *self, const gchar *agent_id,
         g_main_context_pop_thread_default(self->main_context);
 
     job->agent_id = g_strdup(agent_id);
+    job->then = then;
+    job->then_data = then_data;
+    job->then_destroy = then_destroy;
     g_task_set_task_data(task, job, start_agent_job_free);
 
-    if (!start_agent_prepare(self, agent_id, &config_path, &pending,
+    if (!start_agent_prepare(self, agent_id, &config_path, &pending, &plan,
                              &error)) {
-        g_warning("agent %s did not start: %s", agent_id, error->message);
+        start_agent_job_failed(job, g_steal_pointer(&error));
         /*
          * Not a computer failure, so nothing to count -- but a routine
          * that asked for this start must be free to ask again.
@@ -6633,7 +7066,6 @@ daemon_start_agent_async(ClawtDaemon *self, const gchar *agent_id,
         return;
     }
 
-    job->prepared = TRUE;
     job->config_path = g_steal_pointer(&config_path);
 
     /*
@@ -6646,18 +7078,14 @@ daemon_start_agent_async(ClawtDaemon *self, const gchar *agent_id,
                     ? g_object_ref(pending) : NULL;
 
     /*
-     * Nothing to wait on, so nothing to put on a thread.  The completion
-     * is still deferred -- g_task_return_boolean() from this thread
-     * finishes in an idle -- because the caller drives one agent per turn
-     * and a synchronous answer would run the whole fleet inside one
-     * callback, which is the outage this exists to end.
+     * The files go to the render worker, and the rest of the start waits
+     * for them: the process reads TOOLS.org as it starts, so it is
+     * spawned only once this agent's render has landed (VENTURE #358).
+     * start_agent_on_rendered() carries on from here.
      */
-    if (job->computer == NULL) {
-        g_task_return_boolean(task, TRUE);
-        return;
-    }
-
-    g_task_run_in_thread(task, start_agent_worker);
+    clawt_daemon_render_enqueue(self, g_steal_pointer(&plan),
+                                start_agent_on_rendered,
+                                g_object_ref(task), start_agent_render_release);
 }
 
 /*
@@ -6673,7 +7101,178 @@ clawt_daemon_start_agent_background(
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 	g_return_if_fail(agent_id != NULL);
 
-	daemon_start_agent_async(self, agent_id, NULL);
+	daemon_start_agent_async(self, agent_id, NULL, NULL, NULL, NULL);
+}
+
+void
+clawt_daemon_start_agent_then(ClawtDaemon             *self,
+                              const gchar             *agent_id,
+                              ClawtDaemonAgentStarted  func,
+                              gpointer                 data,
+                              GDestroyNotify           destroy)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    /* Said through @func, as every other failure of a start is. */
+    if (agent_id == NULL) {
+        g_autoptr(GError) error = g_error_new_literal(
+            CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+            "starting an agent needs its id");
+
+        if (func != NULL)
+            func(self, NULL, error, data);
+        if (destroy != NULL)
+            destroy(data);
+        return;
+    }
+
+    daemon_start_agent_async(self, agent_id, NULL, func, data, destroy);
+}
+
+/* A request answered once the agent it starts is up (or is not). */
+typedef struct {
+    ClawtIpcPending *pending;
+    JsonNode        *payload;   /* the success reply's payload, nullable */
+} StartAnswer;
+
+static void
+start_answer_free(gpointer data)
+{
+    StartAnswer *answer = data;
+
+    if (answer->pending != NULL) {
+        ClawtIpcPending *pending = g_steal_pointer(&answer->pending);
+
+        clawt_ipc_pending_respond(pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(pending),
+                                CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the agent "
+                                "started"));
+    }
+    g_clear_pointer(&answer->payload, json_node_unref);
+    g_free(answer);
+}
+
+static void
+on_start_answered(ClawtDaemon  *self,
+                  const gchar  *agent_id,
+                  const GError *error,
+                  gpointer      data)
+{
+    StartAnswer *answer = data;
+    JsonNode *request = clawt_ipc_pending_get_request(answer->pending);
+    JsonNode *reply;
+
+    (void)self;
+    (void)agent_id;
+
+    reply = (error != NULL)
+        ? clawt_ipc_error_new(request, error->code, error->message)
+        : clawt_ipc_response_new(request, g_steal_pointer(&answer->payload));
+
+    clawt_ipc_pending_respond(g_steal_pointer(&answer->pending), reply);
+}
+
+JsonNode *
+clawt_daemon_start_agent_answering(ClawtDaemon *self,
+                                   JsonNode    *request,
+                                   const gchar *agent_id,
+                                   JsonNode    *payload)
+{
+    g_autoptr(GError) error = NULL;
+    StartAnswer *answer;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    /*
+     * Over a connection: deferred, and answered from the start's
+     * completion -- the loop is not held while the agent's files are
+     * written or its computer comes up (VENTURE #358).
+     */
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server)) {
+        answer = g_new0(StartAnswer, 1);
+        answer->pending = clawt_ipc_server_defer(self->ipc_server, request);
+        answer->payload = payload;
+        clawt_daemon_start_agent_then(self, agent_id, on_start_answered,
+                                      answer, start_answer_free);
+        return NULL;
+    }
+
+    /*
+     * In-process (a test, or a caller with no connection to answer
+     * later): nobody is served by this loop meanwhile, so it waits.
+     */
+    if (!clawt_daemon_start_agent(self, agent_id, &error)) {
+        if (payload != NULL)
+            json_node_unref(payload);
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
+
+    return clawt_ipc_response_new(request, payload);
+}
+
+/* A start reported into a reply that is held until it is over. */
+typedef struct {
+    ClawtDaemon *daemon;  /* not owned: the start's task holds it */
+    JsonNode    *reply;   /* owned ref */
+    gpointer     hold;
+} StartIntoReply;
+
+static void
+start_into_reply_free(gpointer data)
+{
+    StartIntoReply *start = data;
+
+    clawt_daemon_render_release(start->daemon, start->hold);
+    g_clear_pointer(&start->reply, json_node_unref);
+    g_free(start);
+}
+
+static void
+on_started_into_reply(ClawtDaemon  *self,
+                      const gchar  *agent_id,
+                      const GError *error,
+                      gpointer      data)
+{
+    StartIntoReply *start = data;
+    JsonObject *frame;
+    JsonObject *payload;
+
+    (void)self;
+    (void)agent_id;
+
+    if (start->reply == NULL || !JSON_NODE_HOLDS_OBJECT(start->reply))
+        return;
+
+    frame = json_node_get_object(start->reply);
+    if (!json_object_has_member(frame, "payload") ||
+        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(frame, "payload")))
+        return;
+
+    payload = json_object_get_object_member(frame, "payload");
+    json_object_set_boolean_member(payload, "started", error == NULL);
+    if (error != NULL)
+        json_object_set_string_member(payload, "start_error",
+                                      error->message);
+}
+
+void
+clawt_daemon_start_agent_into_reply(ClawtDaemon *self,
+                                    const gchar *agent_id,
+                                    JsonNode    *reply)
+{
+    StartIntoReply *start;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(reply != NULL);
+
+    start = g_new0(StartIntoReply, 1);
+    start->daemon = self;
+    start->reply = json_node_ref(reply);
+    start->hold = clawt_daemon_render_hold(self);
+    clawt_daemon_start_agent_then(self, agent_id, on_started_into_reply,
+                                  start, start_into_reply_free);
 }
 
 gboolean
@@ -8634,6 +9233,55 @@ on_agent_created_reloaded(ClawtDaemon *self, const GError *error,
         creating->func(self, creating->agent_id, error, creating->data);
 }
 
+static void
+mission_clear(gpointer data)
+{
+    ClawtDaemonMission *mission = data;
+
+    g_free(mission->error);
+}
+
+void
+clawt_daemon_mission_release(ClawtDaemonMission *mission)
+{
+    if (mission != NULL)
+        g_rc_box_release_full(mission, mission_clear);
+}
+
+/* The purpose's scaffold landed: whether SOUL.org now carries it. */
+static void
+on_mission_landed(ClawtDaemon                *self,
+                  const gchar                *agent_id,
+                  const ClawtFilePlanOutcome *outcome,
+                  gpointer                    data)
+{
+    ClawtDaemonMission *mission = data;
+
+    (void)self;
+    (void)agent_id;
+
+    mission->done = TRUE;
+    mission->written = outcome->mission_written;
+
+    if (outcome->failures != NULL && outcome->failures->len > 0 &&
+        mission->error == NULL) {
+        ClawtFilePlanFailure *failure =
+            g_ptr_array_index(outcome->failures, 0);
+
+        mission->error = g_strdup(failure->error->message);
+    }
+}
+
+static void
+mission_release_notify(gpointer data)
+{
+    ClawtDaemonMission *mission = data;
+
+    /* Never applied (the daemon stopped): it did not land. */
+    mission->done = TRUE;
+    clawt_daemon_mission_release(mission);
+}
+
 /*
  * Creating an agent, once.
  *
@@ -8652,7 +9300,7 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
                           const gchar             *agent_id,
                           GHashTable              *fields,
                           const gchar             *purpose,
-                          gboolean                *purpose_landed,
+                          ClawtDaemonMission     **mission_out,
                           ClawtDaemonAgentCreated  created_func,
                           gpointer                 data,
                           GDestroyNotify           destroy,
@@ -8664,8 +9312,8 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
     gpointer key;
     gpointer value;
 
-    if (purpose_landed != NULL)
-        *purpose_landed = FALSE;
+    if (mission_out != NULL)
+        *mission_out = NULL;
 
     created = clawt_config_add_agent(self->config, agent_id, error);
 
@@ -8738,11 +9386,45 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
      * finding out what computer it has.
      */
     if (purpose != NULL && *purpose != '\0') {
-        if (!clawt_workspace_scaffold_with_mission(created, purpose,
-                                                    purpose_landed, error)) {
+        g_autoptr(ClawtFilePlan) plan = clawt_file_plan_new(agent_id);
+        ClawtDaemonMission *mission;
+        g_autofree gchar *prefix = g_strdup_printf(
+            "agent %s: its purpose was not written to SOUL.org: ", agent_id);
+
+        /*
+         * A caller that takes the outcome says it in its own answer; one
+         * that does not leaves it to the log, which is all there is.
+         */
+        clawt_file_plan_begin_group(plan,
+                                    mission_out != NULL
+                                        ? CLAWT_FILE_PLAN_REPORT_RETURN
+                                        : CLAWT_FILE_PLAN_REPORT_WARN,
+                                    prefix);
+
+        if (!clawt_workspace_plan_scaffold(created, purpose, plan, error)) {
             clawt_config_remove_agent(self->config, agent_id);
             goto refused;
         }
+
+        /*
+         * Queued, not written here (VENTURE #358): the render worker
+         * applies plans in order, so this scaffold lands before the
+         * render the save's reload queues -- which is what makes the
+         * purpose the SOUL.org the agent starts from.  Whether it landed
+         * (an existing SOUL.org is never overwritten) is known when it
+         * has, through @mission_out; a SOUL.org that cannot be written at
+         * all is reported in the caller's answer (@mission_out's error)
+         * rather than refusing an agent already on its way to being saved.
+         */
+        mission = g_rc_box_new0(ClawtDaemonMission);
+        mission->seq = clawt_daemon_render_enqueue(
+            self, g_steal_pointer(&plan), on_mission_landed,
+            g_rc_box_acquire(mission), mission_release_notify);
+
+        if (mission_out != NULL)
+            *mission_out = mission;
+        else
+            clawt_daemon_mission_release(mission);
     }
 
     /*
@@ -9060,7 +9742,8 @@ on_autostart_tick(gpointer user_data)
     self->autostart_next++;
 
     clawt_sd_notify_extend_start(self->sd_notify);
-    daemon_start_agent_async(self, agent_id, autostart_next);
+    daemon_start_agent_async(self, agent_id, autostart_next, NULL, NULL,
+                             NULL);
 
     return G_SOURCE_REMOVE;
 }
@@ -9826,6 +10509,14 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
 
     clawt_ipc_server_set_handler(self->ipc_server, on_ipc_request, self,
                                  NULL);
+    /*
+     * A reply waits for the renders its request queued (VENTURE #358):
+     * the files are written on the render worker, and a client told
+     * "done" reads them next.
+     */
+    clawt_ipc_server_set_reply_gate(self->ipc_server,
+                                    clawt_daemon_render_reply_stamp,
+                                    clawt_daemon_render_reply_gate, self);
     clawt_ipc_server_attach_bus(self->ipc_server, self->bus);
 
     /*
@@ -10234,6 +10925,14 @@ clawt_daemon_stop(ClawtDaemon *self)
     autostart_cancel(self);
     self->autostart_after_seed = FALSE;
     clawt_daemon_tasks_seed_cancel(self);
+
+    /*
+     * The render worker drained (VENTURE #358): every file a render
+     * already decided on is written, before anything below tears down
+     * what a reply or a start chained on it would touch.  Its callbacks
+     * are released, not run -- nothing starts into a stopping daemon.
+     */
+    clawt_daemon_render_teardown(self);
 
     /*
      * The stop drain and the restart's re-queues (VENTURE #230): both
@@ -13341,8 +14040,40 @@ static JsonNode *handle_request(ClawtDaemon *self, JsonNode *request);
 static JsonNode *handle_request_reading_ahead(ClawtDaemon *self,
                                               JsonNode    *request);
 
+static JsonNode *handle_request_acting(ClawtDaemon *self,
+                                       JsonNode    *request);
+
+/*
+ * Every request, wherever it came from.
+ *
+ * A request that queued renders (VENTURE #358) is not answered before
+ * they land: its reply would otherwise describe files that do not say it
+ * yet.  Over a connection the IPC server's reply gate holds the reply
+ * (daemon-render.c); a request with no connection to answer later -- a
+ * test, anything in-process -- waits for the worker here, as it already
+ * waits for a config save (handle_request_saving()).
+ */
 JsonNode *
 clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
+{
+    guint64 stamp;
+    JsonNode *reply;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+    stamp = clawt_daemon_render_stamp(self);
+    reply = handle_request_acting(self, request);
+
+    if (reply != NULL &&
+        (self->ipc_server == NULL ||
+         !clawt_ipc_server_can_defer(self->ipc_server)))
+        reply = clawt_daemon_render_settle_in_process(self, stamp, reply);
+
+    return reply;
+}
+
+static JsonNode *
+handle_request_acting(ClawtDaemon *self, JsonNode *request)
 {
     JsonObject *frame;
     const gchar *acting = NULL;
@@ -13810,6 +14541,38 @@ saves_settled(SaveWait *wait)
     return g_steal_pointer(&wait->reply);
 }
 
+/* A link tool call's answer, sent once its renders have landed. */
+typedef struct {
+    ClawtLink *link;
+    gchar     *id;
+    JsonNode  *reply;
+} LinkAnswer;
+
+static void
+link_answer_free(gpointer data)
+{
+    LinkAnswer *answer = data;
+
+    /* Sent as it stands if the daemon stopped first. */
+    if (answer->reply != NULL)
+        clawt_link_answer_mcp(answer->link, answer->id, answer->reply);
+    g_clear_pointer(&answer->reply, json_node_unref);
+    g_object_unref(answer->link);
+    g_free(answer->id);
+    g_free(answer);
+}
+
+static void
+on_link_answer_ready(ClawtDaemon *self, gpointer data)
+{
+    LinkAnswer *answer = data;
+
+    (void)self;
+
+    clawt_link_answer_mcp(answer->link, answer->id, answer->reply);
+    g_clear_pointer(&answer->reply, json_node_unref);
+}
+
 /*
  * A link tool call's saves have landed (VENTURE #248): its answer, or a
  * refused save as the tool's own error, sent down the link now.
@@ -13832,8 +14595,26 @@ link_settled(SaveWait *wait)
         reply = g_steal_pointer(&wait->reply);
     }
 
-    if (reply != NULL)
-        clawt_link_answer_mcp(wait->link, wait->link_id, reply);
+    if (reply == NULL)
+        return;
+
+    /*
+     * After whatever the call queued has landed -- its renders, and an
+     * agent start it reports (VENTURE #358) -- as an operator's reply
+     * waits through the IPC server's reply gate.  At once when nothing
+     * is outstanding.
+     */
+    {
+        LinkAnswer *answer = g_new0(LinkAnswer, 1);
+
+        answer->link = g_object_ref(wait->link);
+        answer->id = g_strdup(wait->link_id);
+        answer->reply = g_steal_pointer(&reply);
+        clawt_daemon_render_after(wait->daemon,
+                                  clawt_daemon_render_stamp(wait->daemon),
+                                  on_link_answer_ready, answer,
+                                  link_answer_free);
+    }
 }
 
 static void
@@ -14829,6 +15610,8 @@ clawt_daemon_finalize(GObject *object)
      */
     if (self->session_io != NULL)
         g_thread_pool_free(self->session_io, FALSE, TRUE);
+    /* Anything rendered after stop (a late reload), drained the same way. */
+    clawt_daemon_render_teardown(self);
     g_clear_pointer(&self->main_context, g_main_context_unref);
 
     G_OBJECT_CLASS(clawt_daemon_parent_class)->finalize(object);

@@ -20,6 +20,8 @@
 
 G_BEGIN_DECLS
 
+struct _ClawtFilePlan;
+
 /**
  * clawt_config_agent_state_dir:
  * @config: the fleet configuration
@@ -159,6 +161,34 @@ gboolean clawt_config_render_agent_check(ClawtConfig       *config,
                                          const gchar       *link_socket,
                                          const gchar       *state_dir,
                                          GError           **error);
+
+/**
+ * clawt_config_plan_agent_files: (skip)
+ * @config: the fleet configuration
+ * @agent: the agent
+ * @link_socket: the daemon's agent socket
+ * @plan: (type gpointer): a #ClawtFilePlan the writes are added to
+ * @out_config_path: (out) (optional) (transfer full): where the rendered
+ *   config will be written
+ * @error: (out) (optional): return location for a #GError
+ *
+ * What clawt_config_write_agent_files() does, planned rather than done
+ * (VENTURE #358): the YAML is rendered and the files worked out here,
+ * from the config alone; the state directory, the scaffold, the
+ * .mcp.json, the TOOLS.org integrations region, the token, the
+ * credentials -- secrets included, which may run a command -- and the
+ * config.yaml are written by whoever applies @plan.
+ *
+ * Returns: %FALSE when the config refuses to render the agent; @plan
+ *   may then hold part of it, so a caller that goes on plans into a plan
+ *   of its own and keeps it only on success
+ */
+gboolean clawt_config_plan_agent_files(ClawtConfig           *config,
+                                       ClawtAgentConfig      *agent,
+                                       const gchar           *link_socket,
+                                       struct _ClawtFilePlan *plan,
+                                       gchar                **out_config_path,
+                                       GError               **error);
 
 /**
  * clawt_config_write_agent_files:

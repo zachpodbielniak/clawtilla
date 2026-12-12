@@ -286,6 +286,24 @@ scratch_remove(
  * started.  Refused for a VM: a machine built and torn down per test is
  * not a test of a skill.
  */
+/* A scratch agent's start: one that did not happen removes it. */
+static void
+on_scratch_started(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	const GError *error,
+	gpointer      data
+){
+	(void)data;
+
+	if (error == NULL)
+		return;
+
+	g_warning("skill test: scratch agent %s did not start: %s", agent_id,
+	          error->message);
+	scratch_remove(self, agent_id);
+}
+
 static gchar *
 scratch_make(
 	ClawtDaemon  *self,
@@ -326,10 +344,12 @@ scratch_make(
 	clawt_agent_manager_load(self->agents, NULL);
 	clawt_event_bus_emit(self->bus, "agent.created", id);
 
-	if (!clawt_daemon_start_agent(self, id, error)) {
-		scratch_remove(self, id);
-		return NULL;
-	}
+	/*
+	 * Without holding the loop (VENTURE #358): the scratch agent's files
+	 * go to the render worker and its computer comes up on a thread.  A
+	 * start that fails removes it then, and says why.
+	 */
+	clawt_daemon_start_agent_then(self, id, on_scratch_started, NULL, NULL);
 
 	return g_steal_pointer(&id);
 }

@@ -666,10 +666,15 @@ test_many_agents_keep_the_loop(void)
     /* A change on A: built again, off the main loop, and pushed. */
     before = g_atomic_int_get(&watch.builds);
     {
+        gint64 asked = g_get_monotonic_time();
         g_autoptr(JsonObject) r = ask(p.ca, "agent.set",
             payload_of("{\"agent\":\"a-many-000\",\"key\":\"description\","
                        "\"value\":\"Changed while the loop ran.\"}"), &error);
         g_assert_no_error(error);
+        /* What the reply costs: it waits for the fleet's re-render. */
+        g_test_message("agent.set on %u agents answered in %" G_GINT64_FORMAT
+                       " ms", (guint)MANY_AGENTS,
+                       (g_get_monotonic_time() - asked) / 1000);
     }
     changed = wait_for_fleet(&p, p.cb, "alpha", many_000_changed,
                              (gpointer)"Changed while the loop ran.", "the change on B");

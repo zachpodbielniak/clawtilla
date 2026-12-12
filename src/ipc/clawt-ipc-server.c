@@ -229,6 +229,16 @@ struct _ClawtIpcServer {
     guint                write_timeout_ms;
 
     /*
+     * What holds a reply back until the work it depends on has landed
+     * (VENTURE #358): stamped when a request is dispatched, consulted
+     * when its reply is sent.  NULL: every reply goes at once.
+     */
+    ClawtIpcReplyStamp   reply_stamp;
+    ClawtIpcReplyGate    reply_gate;
+    gpointer             reply_gate_data;
+    guint64              current_stamp;
+
+    /*
      * Whose request is being handled right now.
      *
      * Set only around the handler call, which is synchronous and on the
@@ -848,6 +858,8 @@ client_send(Client *client, JsonNode *frame)
 struct _ClawtIpcPending {
     Client   *client;    /* owned */
     JsonNode *request;   /* owned */
+    guint64   stamp;     /* the reply gate's stamp at dispatch */
+    gboolean  gated;     /* the gate has seen it: send as it stands */
 };
 
 gboolean
@@ -872,8 +884,22 @@ clawt_ipc_server_defer(ClawtIpcServer *self, JsonNode *request)
     pending = g_new0(ClawtIpcPending, 1);
     pending->client = client_ref(self->current);
     pending->request = json_node_ref(request);
+    pending->stamp = self->current_stamp;
 
     return pending;
+}
+
+void
+clawt_ipc_server_set_reply_gate(ClawtIpcServer     *self,
+                                ClawtIpcReplyStamp  stamp,
+                                ClawtIpcReplyGate   gate,
+                                gpointer            user_data)
+{
+    g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
+
+    self->reply_stamp = stamp;
+    self->reply_gate = gate;
+    self->reply_gate_data = user_data;
 }
 
 JsonNode *
@@ -912,7 +938,23 @@ clawt_ipc_pending_get_request(ClawtIpcPending *self)
 void
 clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response)
 {
+    ClawtIpcServer *server;
+
     g_return_if_fail(self != NULL);
+
+    /*
+     * Past the reply gate once: it may take the reply and hand it back
+     * here later, and then it goes as it stands.
+     */
+    server = self->client->server;
+    if (!self->gated && response != NULL && server != NULL &&
+        server->reply_gate != NULL) {
+        self->gated = TRUE;
+
+        if (server->reply_gate(self, self->stamp, response,
+                               server->reply_gate_data))
+            return;
+    }
 
     if (response != NULL) {
         client_send(self->client, response);
@@ -1226,8 +1268,27 @@ dispatch_line(Client *client, const gchar *line, gsize length)
     if (!handled) {
         if (self->handler != NULL) {
             self->current = client;
+            self->current_stamp = (self->reply_stamp != NULL)
+                ? self->reply_stamp(self->reply_gate_data) : 0;
             reply = self->handler(request, self->handler_data);
             self->current = NULL;
+
+            /*
+             * Through the gate like a deferred reply: a reply that
+             * depends on a render still being written waits for it
+             * (VENTURE #358), rather than telling a client a file says
+             * something it does not say yet.
+             */
+            if (reply != NULL && self->reply_gate != NULL &&
+                !client->closing) {
+                ClawtIpcPending *pending = g_new0(ClawtIpcPending, 1);
+
+                pending->client = client_ref(client);
+                pending->request = json_node_ref(request);
+                pending->stamp = self->current_stamp;
+                clawt_ipc_pending_respond(pending, reply);
+                reply = NULL;
+            }
         } else {
             reply = clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
                                         "this daemon has no handler wired "
@@ -2100,6 +2161,11 @@ static void
 clawt_ipc_server_dispose(GObject *object)
 {
     ClawtIpcServer *self = CLAWT_IPC_SERVER(object);
+
+    /* Its data is the daemon's, which may be going too. */
+    self->reply_stamp = NULL;
+    self->reply_gate = NULL;
+    self->reply_gate_data = NULL;
 
     if (self->bus != NULL && self->bus_handler != 0) {
         g_signal_handler_disconnect(self->bus, self->bus_handler);

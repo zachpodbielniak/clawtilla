@@ -250,6 +250,8 @@ clawt_daemon_handle_design(
         ClawtAgentDesigner *designer = (draft_id != NULL)
             ? g_hash_table_lookup(self->drafts, draft_id) : NULL;
         ClawtAgentConfig *created;
+        gboolean start;
+        JsonNode *reply;
 
         /*
          * Creates the design that was reviewed, rather than asking the
@@ -296,26 +298,25 @@ clawt_daemon_handle_design(
          * and had already stopped being true of the validation around
          * it once before.
          */
-        if (clawt_ipc_payload_boolean(payload, "start", TRUE)) {
-            const gchar *created_id = clawt_agent_config_get_id(created);
-            g_autoptr(GError) start_error = NULL;
-            gboolean started = clawt_daemon_start_agent(self, created_id,
-                                                        &start_error);
-
-            json_builder_set_member_name(builder, "started");
-            json_builder_add_boolean_value(builder, started);
-
-            if (!started && start_error != NULL) {
-                json_builder_set_member_name(builder, "start_error");
-                json_builder_add_string_value(builder, start_error->message);
-            }
-        }
+        start = clawt_ipc_payload_boolean(payload, "start", TRUE);
 
         json_builder_end_object(builder);
 
+        reply = clawt_ipc_response_new(request,
+                                       json_builder_get_root(builder));
+
+        /*
+         * Started without holding the loop, the reply held until the
+         * start is over and its outcome written in then (VENTURE #358,
+         * clawt_daemon_start_agent_into_reply()).
+         */
+        if (start)
+            clawt_daemon_start_agent_into_reply(
+                self, clawt_agent_config_get_id(created), reply);
+
         g_hash_table_remove(self->drafts, draft_id);
 
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return reply;
     }
 
     if (g_strcmp0(kind, "design.discard") == 0) {

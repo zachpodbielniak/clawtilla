@@ -49,7 +49,7 @@
   agents/<id>/                    also the workspace, unless agents.workspace moves it
     SOUL.org IDENTITY.org …       the persona; yours to edit
     .mcp.json                     yours, except `clawtilla` and `clawtilla-*`
-    config.yaml                   GENERATED; rewritten on every start
+    config.yaml                   GENERATED; rendered on every start (written when it changed)
     token                         GENERATED once; 0600
     mailbox.db                    the durable queue
     memory.db                     the searchable memory store

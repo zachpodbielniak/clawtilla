@@ -297,53 +297,33 @@ append_block(GString *out, guint indent, const gchar *yaml)
 }
 
 /*
- * Writes one secret to its own file, 0600.
+ * Plans one secret into its own file, 0600 (VENTURE #358: resolved by
+ * the render worker, since a reference may run a command).
  *
  * The value never goes into the rendered YAML: that file is meant to be
  * readable, copied into bug reports and diffed, and a token in it would
  * leak by the most ordinary possible route.
  */
 static gboolean
-write_secret_file(ClawtConfig             *config,
-                  ClawtIntegrationBinding *binding,
-                  const gchar             *key,
-                  const gchar             *base_dir,
-                  const gchar             *dir,
-                  const gchar             *filename,
-                  const gchar             *json_member,
-                  gchar                  **out_path,
-                  GError                 **error)
+plan_secret_file(ClawtConfig             *config,
+                 ClawtIntegrationBinding *binding,
+                 const gchar             *key,
+                 const gchar             *base_dir,
+                 const gchar             *dir,
+                 const gchar             *filename,
+                 const gchar             *json_member,
+                 ClawtFilePlan           *plan,
+                 GError                 **error)
 {
     g_autoptr(ClawtSecretRef) ref = NULL;
-    g_autofree gchar *value = NULL;
     g_autofree gchar *path = NULL;
-    g_autofree gchar *contents = NULL;
-    g_autoptr(GError) local = NULL;
-    guint timeout;
-
-    *out_path = NULL;
+    g_autofree gchar *what = NULL;
 
     if (binding == NULL)
         return TRUE;
 
     ref = clawt_integration_binding_get_secret(binding, key);
 
-    /*
-     * Absent is only acceptable when nothing depends on it.  The channel
-     * block is rendered pointing at this file regardless, so returning
-     * success here produced an agent whose configuration named a
-     * credential file that was never written -- it started cleanly and
-     * then never authenticated.
-     *
-     * Which of the two it is comes from the integration's own type
-     * table, where the credential keys are already declared, rather
-     * than from a list kept here.  The declaration was checked in
-     * clawt_integration_validate(), and that walks only the
-     * integrations an agent enables in its own block -- so a named
-     * instance bound by scope arrived here unchecked and was rendered
-     * anyway.  Asking the table at the point the file would be written
-     * covers both shapes, because both reach this function.
-     */
     if (ref == NULL) {
         g_autofree gchar *where = NULL;
 
@@ -361,125 +341,56 @@ write_secret_file(ClawtConfig             *config,
         return FALSE;
     }
 
-    timeout = (guint)clawt_config_get_int(config,
-                                          "secrets.command_timeout_seconds");
-
-    value = clawt_secret_ref_resolve(ref, base_dir, timeout, &local);
-    if (value == NULL) {
-        g_autofree gchar *described = clawt_secret_ref_describe(ref);
-
-        /*
-         * Named by reference, never by value, and reported as a failure of
-         * that one credential -- an agent whose Matrix token cannot be
-         * fetched should say so rather than start silently deaf.
-         */
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
-                    "%s (%s): could not resolve %s: %s",
-                    key, clawt_integration_binding_get_name(binding),
-                    described,
-                    local != NULL ? local->message : "unknown reason");
-        return FALSE;
-    }
-
     path = g_build_filename(dir, filename, NULL);
 
-    if (json_member != NULL) {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-        g_autoptr(JsonGenerator) generator = json_generator_new();
-        g_autoptr(JsonNode) root = NULL;
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, json_member);
-        json_builder_add_string_value(builder, value);
-        json_builder_end_object(builder);
-
-        root = json_builder_get_root(builder);
-        json_generator_set_root(generator, root);
-        contents = json_generator_to_data(generator, NULL);
-    } else {
-        contents = g_strdup(value);
-    }
-
     /*
-     * 0600 and no backup: a .bak of a credential file is a second copy of
-     * the secret nobody asked for, and it outlives the rotation that was
-     * supposed to retire it.
+     * Named by reference, never by value, and reported as a failure of
+     * that one credential -- an agent whose Matrix token cannot be
+     * fetched should say so rather than start silently deaf.
      */
-    if (!clawt_write_file_atomic(path, contents, -1, 0600, FALSE, error))
-        return FALSE;
+    what = g_strdup_printf("%s (%s)", key,
+                           clawt_integration_binding_get_name(binding));
 
-    *out_path = g_steal_pointer(&path);
+    clawt_file_plan_secret(plan, path, ref, base_dir,
+                           (guint)clawt_config_get_int(config,
+                               "secrets.command_timeout_seconds"),
+                           what, json_member, NULL);
+
     return TRUE;
 }
 
 /*
- * Writes a two-value credential file, as the email channel expects.
+ * Plans a two-value credential file, as the email channel expects.
  */
-static gboolean
-write_login_file(ClawtConfig             *config,
-                 ClawtIntegrationBinding *binding,
-                 const gchar             *username,
-                 const gchar             *password_key,
-                 const gchar             *base_dir,
-                 const gchar             *dir,
-                 const gchar             *filename,
-                 gchar                  **out_path,
-                 GError                 **error)
+static void
+plan_login_file(ClawtConfig             *config,
+                ClawtIntegrationBinding *binding,
+                const gchar             *username,
+                const gchar             *password_key,
+                const gchar             *base_dir,
+                const gchar             *dir,
+                const gchar             *filename,
+                ClawtFilePlan           *plan)
 {
     g_autoptr(ClawtSecretRef) ref = NULL;
-    g_autofree gchar *password = NULL;
     g_autofree gchar *path = NULL;
-    g_autofree gchar *contents = NULL;
-    g_autoptr(JsonBuilder) builder = NULL;
-    g_autoptr(JsonGenerator) generator = NULL;
-    g_autoptr(JsonNode) root = NULL;
-    g_autoptr(GError) local = NULL;
-
-    *out_path = NULL;
+    g_autofree gchar *what = NULL;
 
     if (binding == NULL)
-        return TRUE;
+        return;
 
     ref = clawt_integration_binding_get_secret(binding, password_key);
     if (ref == NULL || username == NULL)
-        return TRUE;
-
-    password = clawt_secret_ref_resolve(
-        ref, base_dir,
-        (guint)clawt_config_get_int(config, "secrets.command_timeout_seconds"),
-        &local);
-
-    if (password == NULL) {
-        g_autofree gchar *described = clawt_secret_ref_describe(ref);
-
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
-                    "%s (%s): could not resolve %s: %s",
-                    password_key, clawt_integration_binding_get_name(binding),
-                    described,
-                    local != NULL ? local->message : "unknown reason");
-        return FALSE;
-    }
-
-    builder = json_builder_new();
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, "username");
-    json_builder_add_string_value(builder, username);
-    json_builder_set_member_name(builder, "password");
-    json_builder_add_string_value(builder, password);
-    json_builder_end_object(builder);
-
-    root = json_builder_get_root(builder);
-    generator = json_generator_new();
-    json_generator_set_root(generator, root);
-    contents = json_generator_to_data(generator, NULL);
+        return;
 
     path = g_build_filename(dir, filename, NULL);
+    what = g_strdup_printf("%s (%s)", password_key,
+                           clawt_integration_binding_get_name(binding));
 
-    if (!clawt_write_file_atomic(path, contents, -1, 0600, FALSE, error))
-        return FALSE;
-
-    *out_path = g_steal_pointer(&path);
-    return TRUE;
+    clawt_file_plan_secret(plan, path, ref, base_dir,
+                           (guint)clawt_config_get_int(config,
+                               "secrets.command_timeout_seconds"),
+                           what, NULL, username);
 }
 
 /* ── Channel blocks ──────────────────────────────────────────────── */
@@ -1878,25 +1789,24 @@ clawt_config_render_agent_check(ClawtConfig       *config,
 }
 
 gboolean
-clawt_config_write_agent_files(ClawtConfig       *config,
-                               ClawtAgentConfig  *agent,
-                               const gchar       *link_socket,
-                               gchar            **out_config_path,
-                               GError           **error)
+clawt_config_plan_agent_files(ClawtConfig       *config,
+                              ClawtAgentConfig  *agent,
+                              const gchar       *link_socket,
+                              ClawtFilePlan     *plan,
+                              gchar            **out_config_path,
+                              GError           **error)
 {
     g_autofree gchar *state_dir = NULL;
     g_autofree gchar *credentials_dir = NULL;
     g_autofree gchar *secrets_dir = NULL;
     g_autofree gchar *config_path = NULL;
     g_autofree gchar *rendered = NULL;
-    g_autofree gchar *matrix_token = NULL;
-    g_autofree gchar *imap_file = NULL;
-    g_autofree gchar *smtp_file = NULL;
     const gchar *agent_id;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
     g_return_val_if_fail(agent != NULL, FALSE);
     g_return_val_if_fail(link_socket != NULL, FALSE);
+    g_return_val_if_fail(plan != NULL, FALSE);
 
     agent_id = clawt_agent_config_get_id(agent);
     state_dir = clawt_config_agent_state_dir(config, agent_id);
@@ -1908,8 +1818,31 @@ clawt_config_write_agent_files(ClawtConfig       *config,
      */
     secrets_dir = clawt_config_get_path_value(config, "secrets.dir");
 
-    if (!clawt_ensure_dir(state_dir, 0700, error))
+    /*
+     * The YAML first: it is pure, and a render the config refuses (a
+     * passthrough block colliding with a section clawtilla writes) is
+     * refused here, at once, before anything is planned -- the refusal
+     * reaches the caller synchronously, as it always did.  The paths it
+     * names are computed, not read, so it does not need the files below
+     * to exist yet.
+     */
+    rendered = clawt_config_render_agent(config, agent, link_socket,
+                                         state_dir, error);
+    if (rendered == NULL)
         return FALSE;
+
+    /*
+     * One group: as before, the first write that fails stops the rest,
+     * and the agent is reported as refused.
+     */
+    {
+        g_autofree gchar *prefix = g_strdup_printf("agent %s: ", agent_id);
+
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_REFUSE,
+                                    prefix);
+    }
+
+    clawt_file_plan_ensure_dir(plan, state_dir, 0700);
 
     /*
      * The workspace and its identity files, created before anything
@@ -1918,7 +1851,7 @@ clawt_config_write_agent_files(ClawtConfig       *config,
      * agent that was created before a file joined the standard set
      * should get it too rather than staying a version behind.
      */
-    if (!clawt_workspace_scaffold(agent, error))
+    if (!clawt_workspace_plan_scaffold(agent, NULL, plan, error))
         return FALSE;
 
     /*
@@ -1939,8 +1872,8 @@ clawt_config_write_agent_files(ClawtConfig       *config,
         g_autofree gchar *ipc_socket = clawt_config_agent_socket_path(
             config, clawt_agent_config_get_id(agent));
 
-        if (!clawt_workspace_write_mcp_config(config, agent, ipc_socket,
-                                               state_dir, error))
+        if (!clawt_workspace_plan_mcp_config(config, agent, ipc_socket,
+                                             state_dir, plan, error))
             return FALSE;
 
         /*
@@ -1949,13 +1882,11 @@ clawt_config_write_agent_files(ClawtConfig       *config,
          * scaffolder only writes files that are missing, so an agent
          * given a Matrix account today would never be told about it.
          */
-        if (!clawt_workspace_update_tools_org(config, agent, error))
-            return FALSE;
+        clawt_workspace_plan_tools_org(config, agent, plan);
     }
 
     credentials_dir = g_build_filename(state_dir, "credentials", NULL);
-    if (!clawt_ensure_dir(credentials_dir, 0700, error))
-        return FALSE;
+    clawt_file_plan_ensure_dir(plan, credentials_dir, 0700);
 
     /*
      * The link token, created once and then left alone.
@@ -1970,16 +1901,7 @@ clawt_config_write_agent_files(ClawtConfig       *config,
         g_autofree gchar *token_path = g_build_filename(state_dir, "token",
                                                         NULL);
 
-        if (!g_file_test(token_path, G_FILE_TEST_EXISTS)) {
-            g_autofree gchar *token = clawt_generate_token(error);
-
-            if (token == NULL)
-                return FALSE;
-
-            if (!clawt_write_file_atomic(token_path, token, -1, 0600, FALSE,
-                                         error))
-                return FALSE;
-        }
+        clawt_file_plan_token(plan, token_path);
     }
 
     /*
@@ -2010,7 +1932,9 @@ clawt_config_write_agent_files(ClawtConfig       *config,
          */
         g_autoptr(GHashTable) names = g_hash_table_new_full(
             g_str_hash, g_str_equal, g_free, g_free);
-        g_autoptr(ClawtEgressBrokerPlan) plan = NULL;
+        g_autoptr(ClawtEgressBrokerPlan) broker = NULL;
+        guint timeout = (guint)clawt_config_get_int(
+            config, "secrets.command_timeout_seconds");
 
         g_hash_table_iter_init(&iter, credentials);
 
@@ -2018,7 +1942,7 @@ clawt_config_write_agent_files(ClawtConfig       *config,
             g_hash_table_insert(names, g_ascii_strup(key, -1),
                                 g_strdup("x"));
 
-        plan = clawt_egress_broker_plan(
+        broker = clawt_egress_broker_plan(
             names, clawt_agent_config_get_string(agent, "model.provider"),
             clawt_agent_confine_wanted(agent)
             ? (ClawtRuntimeNetwork)clawt_agent_config_get_enum(
@@ -2031,39 +1955,18 @@ clawt_config_write_agent_files(ClawtConfig       *config,
         while (g_hash_table_iter_next(&iter, &key, &value)) {
             g_autofree gchar *path = g_build_filename(credentials_dir, key,
                                                       NULL);
-            g_autofree gchar *resolved = NULL;
-            g_autoptr(GError) local = NULL;
+            g_autofree gchar *upper = g_ascii_strup(key, -1);
+            g_autofree gchar *what = NULL;
 
-            {
-                g_autofree gchar *upper = g_ascii_strup(key, -1);
-
-                if (clawt_egress_broker_plan_is_brokered(plan, upper)) {
-                    g_unlink(path);
-                    continue;
-                }
+            if (clawt_egress_broker_plan_is_brokered(broker, upper)) {
+                clawt_file_plan_remove(plan, path);
+                continue;
             }
 
-            resolved = clawt_secret_ref_resolve(
-                value, secrets_dir,
-                (guint)clawt_config_get_int(config,
-                                            "secrets.command_timeout_seconds"),
-                &local);
-
-            if (resolved == NULL) {
-                g_autofree gchar *described =
-                    clawt_secret_ref_describe(value);
-
-                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
-                            "credentials.%s: could not resolve %s: %s",
-                            (const gchar *)key, described,
-                            local != NULL ? local->message
-                                          : "unknown reason");
-                return FALSE;
-            }
-
-            if (!clawt_write_file_atomic(path, resolved, -1, 0600, FALSE,
-                                         error))
-                return FALSE;
+            /* Resolved by the worker: a reference may run a command. */
+            what = g_strdup_printf("credentials.%s", (const gchar *)key);
+            clawt_file_plan_secret(plan, path, value, secrets_dir, timeout,
+                                   what, NULL, NULL);
         }
     }
 
@@ -2074,50 +1977,65 @@ clawt_config_write_agent_files(ClawtConfig       *config,
             clawt_integration_find_binding(bindings, "matrix");
         ClawtIntegrationBinding *email =
             clawt_integration_find_binding(bindings, "email");
+        const gchar *username = (email != NULL)
+            ? clawt_integration_binding_get_string(email, "username")
+            : NULL;
 
-        if (!write_secret_file(config, matrix, "access_token",
-                               secrets_dir, credentials_dir,
-                               "matrix_credentials.json",
-                               "access_token", &matrix_token, error))
-            return FALSE;
-
-        if (!write_login_file(config, email,
-                              email != NULL
-                                  ? clawt_integration_binding_get_string(
-                                        email, "username")
-                                  : NULL,
-                              "password",
+        if (!plan_secret_file(config, matrix, "access_token",
                               secrets_dir, credentials_dir,
-                              "imap_credentials.json",
-                              &imap_file, error))
+                              "matrix_credentials.json",
+                              "access_token", plan, error))
             return FALSE;
+
+        plan_login_file(config, email, username, "password",
+                        secrets_dir, credentials_dir,
+                        "imap_credentials.json", plan);
 
         /*
          * The same login for both directions unless the config separates
          * them. libreclaw wants two files; making the user say the same
          * password twice would be a worse answer than writing it twice.
          */
-        if (!write_login_file(config, email,
-                              email != NULL
-                                  ? clawt_integration_binding_get_string(
-                                        email, "username")
-                                  : NULL,
-                              "password",
-                              secrets_dir, credentials_dir,
-                              "smtp_credentials.json",
-                              &smtp_file, error))
-            return FALSE;
+        plan_login_file(config, email, username, "password",
+                        secrets_dir, credentials_dir,
+                        "smtp_credentials.json", plan);
     }
 
-    rendered = clawt_config_render_agent(config, agent, link_socket,
-                                         state_dir, error);
-    if (rendered == NULL)
+    /*
+     * Left alone when it already says this: a fleet render rewrote every
+     * agent's config.yaml, unchanged, on every verb that changes the
+     * fleet -- 500 fsyncs on a 500-agent fleet for one agent.set.
+     */
+    config_path = g_build_filename(state_dir, "config.yaml", NULL);
+    clawt_file_plan_write(plan, config_path, rendered, 0600, TRUE, 0);
+
+    if (out_config_path != NULL)
+        *out_config_path = g_steal_pointer(&config_path);
+
+    return TRUE;
+}
+
+gboolean
+clawt_config_write_agent_files(ClawtConfig       *config,
+                               ClawtAgentConfig  *agent,
+                               const gchar       *link_socket,
+                               gchar            **out_config_path,
+                               GError           **error)
+{
+    g_autoptr(ClawtFilePlan) plan = NULL;
+    g_autofree gchar *config_path = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
+    g_return_val_if_fail(agent != NULL, FALSE);
+    g_return_val_if_fail(link_socket != NULL, FALSE);
+
+    plan = clawt_file_plan_new(clawt_agent_config_get_id(agent));
+
+    if (!clawt_config_plan_agent_files(config, agent, link_socket, plan,
+                                       &config_path, error))
         return FALSE;
 
-    config_path = g_build_filename(state_dir, "config.yaml", NULL);
-
-    if (!clawt_write_file_atomic(config_path, rendered, -1, 0600, FALSE,
-                                 error))
+    if (!clawt_file_plan_run(g_steal_pointer(&plan), NULL, error))
         return FALSE;
 
     if (out_config_path != NULL)

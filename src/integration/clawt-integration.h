@@ -235,6 +235,28 @@ clawt_integration_binding_get_secret(ClawtIntegrationBinding *self,
                                      const gchar             *key);
 
 /**
+ * clawt_integration_binding_collect_env: (skip)
+ * @self: a #ClawtIntegrationBinding
+ * @key: the mapping key, in practice "env"
+ * @refs: (out) (transfer full): variable -> #ClawtSecretRef, unresolved
+ * @what: (out) (transfer full): how the block is named in an error
+ * @timeout: (out): `secrets.command_timeout_seconds` for the references
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_integration_binding_resolve_env() with the references left for
+ * whoever writes the file to fetch (VENTURE #358).
+ *
+ * Returns: (transfer full) (nullable): variable -> literal value
+ */
+GHashTable *
+clawt_integration_binding_collect_env(ClawtIntegrationBinding  *self,
+                                      const gchar              *key,
+                                      GHashTable              **refs,
+                                      gchar                   **what,
+                                      guint                    *timeout,
+                                      GError                  **error);
+
+/**
  * clawt_integration_binding_resolve_env:
  * @self: a #ClawtIntegrationBinding
  * @key: the mapping key, in practice "env"

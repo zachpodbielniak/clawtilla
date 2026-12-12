@@ -270,6 +270,7 @@
 #include "agent/clawt-session-clear.h"
 #include "agent/clawt-session-dir.h"
 #include "agent/clawt-workspace.h"
+#include "agent/clawt-file-plan.h"
 #include "agent/clawt-avatar.h"
 #include "agent/clawt-face.h"
 #include "agent/clawt-team.h"

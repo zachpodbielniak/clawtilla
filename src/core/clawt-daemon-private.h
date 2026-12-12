@@ -150,6 +150,12 @@ struct _ClawtDaemon {
     GMainContext *main_context;
     gint          quit_requested;
 
+    /*
+     * The one worker that writes agents' rendered files (VENTURE #358,
+     * daemon-render.c); made on first use.
+     */
+    struct _ClawtDaemonRender *render;
+
     ClawtConfig        *config;
     ClawtAgentManager  *agents;
     ClawtRoomManager   *rooms;
@@ -1263,18 +1269,37 @@ typedef void (*ClawtDaemonAgentCreated)(ClawtDaemon  *self,
                                         gpointer      data);
 
 /*
- * Adds @agent_id with @fields, writes @purpose into its SOUL.org, and
+ * Whether a purpose given to clawt_daemon_create_agent() reached
+ * SOUL.org.  Its scaffold is written by the render worker (VENTURE #358),
+ * so this is known once @done: g_rc_box, released with
+ * clawt_daemon_mission_release().  A SOUL.org that could not be written
+ * is in @error, for the caller's answer to say -- it used to refuse the
+ * create, and a log line alone would tell the person who asked nothing.  @seq is the render to wait for
+ * (clawt_daemon_render_after()).
+ */
+typedef struct {
+    gboolean  done;
+    gboolean  written;
+    gchar    *error;   /* why SOUL.org could not be written, or NULL */
+    guint64   seq;
+} ClawtDaemonMission;
+
+void clawt_daemon_mission_release(ClawtDaemonMission *mission);
+
+/*
+ * Adds @agent_id with @fields, queues @purpose into its SOUL.org, and
  * saves.  FALSE with @error set when it is refused before the save;
  * otherwise TRUE, and @created told once the reload after the save has
  * made the agent (or failed to).  Outside a request that is before this
- * returns.  @destroy is called on @data in every case.
+ * returns.  @destroy is called on @data in every case.  With a purpose,
+ * @mission (optional) gets a reference to how it went.
  */
 gboolean
 clawt_daemon_create_agent(ClawtDaemon             *self,
                           const gchar             *agent_id,
                           GHashTable              *fields,
                           const gchar             *purpose,
-                          gboolean                *purpose_landed,
+                          ClawtDaemonMission     **mission,
                           ClawtDaemonAgentCreated  created,
                           gpointer                 data,
                           GDestroyNotify           destroy,
@@ -1459,6 +1484,120 @@ clawt_daemon_agent_renders(ClawtDaemon      *self,
 
 GPtrArray *
 clawt_daemon_render_refusals_new(void);
+
+/*
+ * One agent the renderer refused, and why.  Collected so a handler that
+ * re-renders the fleet can say so in its reply's `refused` list.
+ */
+typedef struct {
+    gchar *agent_id;
+    gchar *message;
+} RenderRefusal;
+
+/* ── The render queue (VENTURE #358, daemon-render.c) ─────────────── */
+
+/* Defined while agents' files are written by the render worker. */
+#define CLAWT_DAEMON_RENDER_QUEUE 1
+
+typedef struct _ClawtDaemonRender ClawtDaemonRender;
+
+/*
+ * A plan applied: @outcome says what it did (its failures are already
+ * logged).  On the main context.
+ */
+typedef void (*ClawtDaemonRenderDone)(ClawtDaemon                *self,
+                                      const gchar                *agent_id,
+                                      const ClawtFilePlanOutcome *outcome,
+                                      gpointer                    data);
+
+/* Everything queued up to a point has landed.  On the main context. */
+typedef void (*ClawtDaemonRenderAfter)(ClawtDaemon *self, gpointer data);
+
+/*
+ * Queues @plan (taken) for the render worker, folded into this agent's
+ * plan if one is queued and not started.  @done (nullable) runs on the
+ * main context once it is written; @destroy releases @data either way,
+ * including at shutdown, when @done is not run.
+ *
+ * Returns the plan's sequence number, for clawt_daemon_render_after().
+ */
+guint64 clawt_daemon_render_enqueue(ClawtDaemon           *self,
+                                    ClawtFilePlan         *plan,
+                                    ClawtDaemonRenderDone  done,
+                                    gpointer               data,
+                                    GDestroyNotify         destroy);
+
+/*
+ * Applies @plan (taken) on the calling thread, with any plan of the same
+ * agent's still queued, serialised against the worker.  Blocking, so
+ * only for in-process callers with no connection to answer later: the
+ * synchronous clawt_daemon_start_agent() and in-process agent.files and
+ * agent.file_write.  Nothing reached from the loop over a socket calls
+ * it (VENTURE #358).
+ *
+ * Returns %TRUE when every group of the plan finished.
+ */
+gboolean clawt_daemon_render_run_now(ClawtDaemon           *self,
+                                     ClawtFilePlan         *plan,
+                                     ClawtDaemonRenderDone  done,
+                                     gpointer               data,
+                                     GDestroyNotify         destroy);
+
+/*
+ * Something a held reply must wait for that is not a write: an agent
+ * start a reply reports.  Outstanding in the queue until released; the
+ * reply gate and clawt_daemon_render_after() wait for it, the in-process
+ * flush does not (what releases it may need the loop).
+ */
+gpointer clawt_daemon_render_hold(ClawtDaemon *self);
+void clawt_daemon_render_release(ClawtDaemon *self, gpointer hold);
+
+/* The last sequence number handed out (0 before any). */
+guint64 clawt_daemon_render_stamp(ClawtDaemon *self);
+
+/* Whether anything queued after @stamp is still to be written. */
+gboolean clawt_daemon_render_pending_since(ClawtDaemon *self,
+                                           guint64      stamp);
+
+/*
+ * @func once every plan numbered @seq or lower has landed -- at once when
+ * they all have.  @destroy releases @data either way.
+ */
+void clawt_daemon_render_after(ClawtDaemon            *self,
+                               guint64                 seq,
+                               ClawtDaemonRenderAfter  func,
+                               gpointer                data,
+                               GDestroyNotify          destroy);
+
+/*
+ * Runs the daemon's context until everything queued so far -- writes and
+ * holds -- has landed and been delivered.  The in-process request path's
+ * and the tests' way of waiting: reached only with no connection to
+ * answer later, never from a request over a socket.
+ */
+void clawt_daemon_render_flush(ClawtDaemon *self);
+
+/* RenderRefusal* for writes that failed on the worker since @stamp. */
+GPtrArray *clawt_daemon_render_failures_since(ClawtDaemon *self,
+                                              guint64      stamp);
+
+/* The IPC server's reply gate (clawt_ipc_server_set_reply_gate()). */
+guint64 clawt_daemon_render_reply_stamp(gpointer user_data);
+gboolean clawt_daemon_render_reply_gate(ClawtIpcPending *pending,
+                                        guint64          stamp,
+                                        JsonNode        *response,
+                                        gpointer         user_data);
+
+/*
+ * An in-process request's reply, held until what it queued has landed
+ * (blocking: there is nobody to answer later), with late refusals added.
+ */
+JsonNode *clawt_daemon_render_settle_in_process(ClawtDaemon *self,
+                                                guint64      stamp,
+                                                JsonNode    *reply);
+
+/* Drains the worker and releases the queue.  Safe to call twice. */
+void clawt_daemon_render_teardown(ClawtDaemon *self);
 
 gboolean
 clawt_daemon_setting_needs_a_new_session(const gchar *key);
@@ -3401,6 +3540,50 @@ void clawt_daemon_routine_wake_done(
 void clawt_daemon_routine_starts_teardown(
 	ClawtDaemon *self
 );
+
+/*
+ * How a start went: @error is %NULL when the agent is running.  On the
+ * main context.
+ */
+typedef void (*ClawtDaemonAgentStarted)(ClawtDaemon  *self,
+                                        const gchar  *agent_id,
+                                        const GError *error,
+                                        gpointer      data);
+
+/*
+ * Starts @agent_id without blocking the main loop (VENTURE #358): its
+ * files are written by the render worker, its computer is started on a
+ * thread, and @func says how it went once it has.  What every caller on
+ * the main context uses; clawt_daemon_start_agent(), which blocks, is
+ * for callers off the loop -- the CLI's in-process paths and tests.
+ * @destroy releases @data either way, including at shutdown.
+ */
+void clawt_daemon_start_agent_then(ClawtDaemon             *self,
+                                   const gchar             *agent_id,
+                                   ClawtDaemonAgentStarted  func,
+                                   gpointer                 data,
+                                   GDestroyNotify           destroy);
+
+/*
+ * Starts @agent_id without holding the loop and writes "started" (and
+ * "start_error") into @reply's payload when it is over; @reply is held
+ * meanwhile by a render hold, so the reply gate (or a link answer) does
+ * not send it before.  For a reply that reports a start among other
+ * things: agent.create, design.commit.
+ */
+void clawt_daemon_start_agent_into_reply(ClawtDaemon *self,
+                                         const gchar *agent_id,
+                                         JsonNode    *reply);
+
+/*
+ * The answer to @request is "started" (with @payload, taken) or why not,
+ * once the start is over: deferred over a connection, waited for
+ * in-process.  For handlers whose whole job is a start.
+ */
+JsonNode *clawt_daemon_start_agent_answering(ClawtDaemon *self,
+                                             JsonNode    *request,
+                                             const gchar *agent_id,
+                                             JsonNode    *payload);
 
 /* clawt-daemon.c: an agent start that does not hold the main loop. */
 void clawt_daemon_start_agent_background(

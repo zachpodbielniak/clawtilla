@@ -509,11 +509,40 @@ What still runs on the loop, and why it is allowed to: creating a checkout (once
 
 The tests assert on the loop, not on the work: =/task-store/checkouts/sweep-does-not-block-the-loop= (a git that sleeps a second per command, a 50 ms timer that keeps firing, a request answered at once), =/usage-ledger/queued-tags-do-not-block=, =/exchange/sweep-walks-on-a-worker= (ten thousand files, a slowed walk), =/waits/manager/look-written-off-the-loop=, the idle-ping count in =/fed-link/*/rosters-follow-grants=, and =/schema/lookup-is-indexed-and-exact=.
 
+*** Agents' rendered files are written by one worker (VENTURE #358)
+
+Rendering an agent writes a set of files: its state directory, the scaffolded workspace, the =.mcp.json= and the CLI settings beside it, the link token, the credential files (secrets resolved, which may read a file or run a command), config.yaml, and the regions clawtilla owns in =TOOLS.org= (integrations, tool list with the "Who is here" table, computer, skills), =USER.org= (operator profile) and =PROJECTS.org=.  Until 0.86 all of it was read and written on the main context, per agent, in one dispatch: a fleet render at daemon start, on reload and on every verb that changes the fleet (~team.set~, ~team.remove~, ~agent.set~, ...) was dozens of reads, splices and atomic writes with nothing else served, and every agent start repeated its own share.
+
+Now each render has two halves on two threads:
+
+- *Planned on the main context.*  The builders read the config, the tool gate, the skill library and the operator profile -- state that lives on the loop -- and produce a =ClawtFilePlan= (=src/agent/clawt-file-plan.h=): an ordered list of ops (ensure a directory, scaffold a file if it is missing, splice a marked region, write a whole file, remove one, create the token, resolve a secret into a file, merge =.mcp.json=, measure the persona, probe whether a file exists) holding nothing but strings and owned copies.  =clawt_config_plan_agent_files()=, =clawt_workspace_plan_scaffold()=, =clawt_workspace_plan_mcp_config()= and the =clawt_workspace_plan_*()= region builders are the planning halves of the old writers, which remain as a plan applied on the calling thread for the CLI and the tests.
+- *Applied on the render worker* (=src/core/daemon-render.c=): a one-thread pool, so plans are applied in the order they were queued and two writes to one file never interleave.  The worker reads nothing of the daemon's; a region is spliced into the file as the worker reads it, and nothing is written when nothing changed.
+
+*One queue owns every write.*  Nothing else writes these files any more: the fleet render, the agent start (including its computer region and the persona measurement), the projects regions refreshed when the VENTURE mirror reads a milestone, the VENTURE user the mirror learns and the integrations paragraph that names it, ~agent.files~, an agent created with a purpose, and the team rosters below all go through it.  A plan queued for an agent whose earlier plan has not started yet is folded into it (=clawt_file_plan_absorb()=): for a write the newer op wins, for an op that only creates what is missing the older one is kept, so two quick changes to one agent produce one write per file, with the final content.
+
+*Results come back to the loop.*  A plan's failures are logged there exactly as the synchronous renderer logged them -- one ~g_warning~ per region, the agent's config.yaml group refused as a whole -- and whoever queued it is told.  A render the config itself refuses (a =libreclaw:= passthrough colliding with a section clawtilla writes) is still refused synchronously, while planning, so a handler's =refused= list says so at once.
+
+*What waits for a render.*
+
+- An agent start: the process reads =TOOLS.org= as it starts, so the asynchronous start (=daemon_start_agent_async()=, the fleet's autostart and the routine guard) queues the start's plan and carries on -- computer, then launch -- only from its completion (=start_agent_on_rendered()=).  A start whose agent files could not be written does not happen, as before.
+- A reply.  The IPC server's reply gate (=clawt_ipc_server_set_reply_gate()=) stamps each request as it is dispatched; a reply, direct or deferred, to a request after which a render was queued is held until everything queued by the time it would have been sent has landed, and a write that failed on the worker is added to its =refused= list.  So ~clawtilla team set~, ~agent set~ or ~reload~ answer when the files say what the answer implies.  A reply with nothing queued since its request goes at once.
+- An in-process request (a test, anything calling =clawt_daemon_handle_request()= without a connection) has nobody to answer later, so it waits for the worker (=clawt_daemon_render_flush()=), as an in-process request already waits for a config save.
+
+*Starts and creates on the loop do not wait (VENTURE #358).*  Every start reached from the daemon's main context goes through =clawt_daemon_start_agent_then()=: the files on the render worker, the computer on a thread, and a callback with the outcome.  ~agent.start~ and ~agent.restart~ defer their reply and answer from it (=clawt_daemon_start_agent_answering()=); ~agent.reset~ answers from its restart; ~agent.create~ and ~design.commit~ write ~started~ / ~start_error~ into a reply held by a render hold (=clawt_daemon_start_agent_into_reply()=, =clawt_daemon_render_hold()=) until the start is over; the create tool finishes its held answer the same way.  A pod's ~start_agent~ / ~restart_agent~, a held wake, an ephemeral agent, a rehearsal's copy and a skill test's scratch agent start in the background and say a failure when it happens (the copy and the scratch agent are removed then, as they were when the start failed inline).  An agent created with a purpose queues its =SOUL.org= scaffold ahead of the render its save's reload queues; whether the purpose landed (=ClawtDaemonMission=) is known once that render has, and an unwritable =SOUL.org= is warned about rather than refusing an agent that is already being saved.  ~agent.file_write~ goes through the queue too, so an operator's edit and a region splice into the same file cannot lose each other.
+
+*What blocks, and who can reach it.*  =clawt_daemon_render_run_now()= (a plan applied on the calling thread under the worker's lock) and =clawt_daemon_render_flush()= (the daemon's context run until the queue settles) are reached only with no connection to answer later: the synchronous =clawt_daemon_start_agent()=, an in-process ~agent.files~ or ~agent.file_write~, and =clawt_daemon_handle_request()= called without a connection -- in this tree, the tests.  Over a socket, =on_ipc_request()= dispatches with the connection current, so every one of those paths defers instead.
+
+*Shutdown drains.*  =clawt_daemon_stop()= frees the worker's pool waiting for it, so every plan already queued is written and nothing is written after; callbacks are released without being run, so nothing is launched into a stopping daemon, and a held reply is sent as it stands.
+
+Still on the main context, and said so: provisioning an agent's skills (the links under =.claude/skills= and its command files, =clawt_skill_provision()=), the agent designer's drafted files on ~design.commit~, an ephemeral agent's scaffold, and the size measurement ~agent.show~ reads.  None is per fleet render.
+
+The tests assert on the loop and on the files: =/render-queue/fleet-render-keeps-the-loop-turning= (50 agents, every write held 200 ms by an interposed ~rename()~, a 50 ms timer firing throughout), =/render-queue/start-waits-for-its-render=, =/render-queue/two-changes-one-write=, =/render-queue/failed-write-is-refused=, =/render-queue/stop-drains= and =/fed-team/roster-is-rendered=.
+
 *** The one thing the daemon does on another thread
 
 Starting an agent's *computer*.  Everything else -- the agent manager,
-the config, the workspace files, the child process -- stays on the one
-context; only ~clawt_computer_start()~ is handed to a worker, and only
+the config, the child process -- stays on the one context (the
+workspace files went to the render worker in VENTURE #358, above); only ~clawt_computer_start()~ is handed to a worker, and only
 from ~daemon_start_agent_async()~.
 
 It is there because it is the single step that waits on somebody else's

@@ -8866,29 +8866,32 @@ clawt_config_remove_integration(ClawtConfig *self, const gchar *name)
  * thing the secret machinery exists to prevent.
  */
 GHashTable *
-clawt_integration_config_resolve_env(ClawtIntegrationConfig  *self,
+clawt_integration_config_collect_env(ClawtIntegrationConfig  *self,
                                      const gchar             *agent_id,
                                      const gchar             *key,
-                                     const gchar             *secrets_dir,
+                                     GHashTable             **refs,
                                      GError                 **error)
 {
     g_autoptr(GHashTable) out = NULL;
+    g_autoptr(GHashTable) found = NULL;
     ClawtSecretBackend default_backend;
-    guint timeout;
     guint pass;
 
     g_return_val_if_fail(self != NULL, NULL);
     g_return_val_if_fail(key != NULL, NULL);
+    g_return_val_if_fail(refs != NULL, NULL);
 
+    *refs = NULL;
     out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    found = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                  (GDestroyNotify)clawt_secret_ref_free);
     default_backend = (ClawtSecretBackend)
         clawt_config_get_enum(self->config, "secrets.default_backend");
-    timeout = (guint)clawt_config_get_int(self->config,
-                                          "secrets.command_timeout_seconds");
 
     /*
      * The instance's own values first, then the agent's, so an override
-     * replaces one variable without restating the block.
+     * replaces one variable without restating the block -- a literal
+     * replacing a reference as well as the other way round.
      */
     for (pass = 0; pass < 2; pass++) {
         YamlNode *node;
@@ -8923,15 +8926,15 @@ clawt_integration_config_resolve_env(ClawtIntegrationConfig  *self,
                 continue;
 
             if (yaml_node_get_node_type(value) == YAML_NODE_SCALAR) {
+                g_hash_table_remove(found, name);
                 g_hash_table_insert(out, g_strdup(name),
                                     g_strdup(yaml_node_get_string(value)));
                 continue;
             }
 
             {
-                g_autoptr(ClawtSecretRef) ref = NULL;
                 g_autoptr(GError) local = NULL;
-                gchar *resolved;
+                ClawtSecretRef *ref;
 
                 ref = clawt_secret_ref_parse(value, default_backend, &local);
 
@@ -8946,34 +8949,85 @@ clawt_integration_config_resolve_env(ClawtIntegrationConfig  *self,
                     return NULL;
                 }
 
-                resolved = clawt_secret_ref_resolve(ref, secrets_dir, timeout,
-                                                    &local);
-
-                if (resolved == NULL) {
-                    g_autofree gchar *described =
-                        clawt_secret_ref_describe(ref);
-
-                    /*
-                     * Named by reference, never by value.  A failure here
-                     * is one variable's worth of trouble and the message
-                     * has to be enough to fix it without being enough to
-                     * leak it.
-                     */
-                    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
-                                "integration '%s': %s.%s: could not resolve "
-                                "%s: %s",
-                                self->name, key, name, described,
-                                local != NULL ? local->message
-                                              : "unknown reason");
-                    g_list_free(members);
-                    return NULL;
-                }
-
-                g_hash_table_insert(out, g_strdup(name), resolved);
+                g_hash_table_remove(out, name);
+                g_hash_table_insert(found, g_strdup(name), ref);
             }
         }
 
         g_list_free(members);
+    }
+
+    *refs = g_steal_pointer(&found);
+
+    return g_steal_pointer(&out);
+}
+
+gchar *
+clawt_integration_config_describe_env(ClawtIntegrationConfig *self,
+                                      const gchar            *key)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    return g_strdup_printf("integration '%s': %s", self->name, key);
+}
+
+guint
+clawt_integration_config_secret_timeout(ClawtIntegrationConfig *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+
+    return (guint)clawt_config_get_int(self->config,
+                                       "secrets.command_timeout_seconds");
+}
+
+GHashTable *
+clawt_integration_config_resolve_env(ClawtIntegrationConfig  *self,
+                                     const gchar             *agent_id,
+                                     const gchar             *key,
+                                     const gchar             *secrets_dir,
+                                     GError                 **error)
+{
+    g_autoptr(GHashTable) out = NULL;
+    g_autoptr(GHashTable) refs = NULL;
+    GHashTableIter iter;
+    gpointer name;
+    gpointer ref;
+    guint timeout;
+
+    g_return_val_if_fail(self != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    out = clawt_integration_config_collect_env(self, agent_id, key, &refs,
+                                               error);
+    if (out == NULL)
+        return NULL;
+
+    timeout = clawt_integration_config_secret_timeout(self);
+
+    g_hash_table_iter_init(&iter, refs);
+
+    while (g_hash_table_iter_next(&iter, &name, &ref)) {
+        g_autoptr(GError) local = NULL;
+        gchar *resolved = clawt_secret_ref_resolve(ref, secrets_dir, timeout,
+                                                   &local);
+
+        if (resolved == NULL) {
+            g_autofree gchar *described = clawt_secret_ref_describe(ref);
+
+            /*
+             * Named by reference, never by value.  A failure here is one
+             * variable's worth of trouble and the message has to be
+             * enough to fix it without being enough to leak it.
+             */
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+                        "integration '%s': %s.%s: could not resolve %s: %s",
+                        self->name, key, (const gchar *)name, described,
+                        local != NULL ? local->message : "unknown reason");
+            return NULL;
+        }
+
+        g_hash_table_insert(out, g_strdup(name), resolved);
     }
 
     return g_steal_pointer(&out);

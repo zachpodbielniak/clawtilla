@@ -1,0 +1,1225 @@
+/*
+ * clawt-file-plan.c - The writes to an agent's rendered files, as data
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * See clawt-file-plan.h.  Everything here below "Applying" runs on the
+ * render worker (src/core/daemon-render.c), so it reads nothing but the
+ * plan and the files the plan names: no ClawtConfig, no agent object, no
+ * daemon.  Everything above it runs where the plan is built.
+ */
+
+#include "clawtilla.h"
+#include "agent/clawt-file-plan.h"
+
+#include <glib/gstdio.h>
+#include <string.h>
+
+typedef enum {
+    OP_ENSURE_DIR,
+    OP_SCAFFOLD,
+    OP_REGION,
+    OP_WRITE,
+    OP_REMOVE,
+    OP_TOKEN,
+    OP_SECRET,
+    OP_MCP,
+    OP_MEASURE,
+    OP_PROBE
+} OpKind;
+
+/* One integration's `env`, resolved by the worker. */
+typedef struct {
+    gchar      *server;
+    GHashTable *literals;   /* gchar* -> gchar*, owned */
+    GHashTable *refs;       /* gchar* -> ClawtSecretRef*, owned */
+    gchar      *base_dir;
+    guint       timeout;
+    gchar      *what;
+} McpEnv;
+
+typedef struct {
+    OpKind               kind;
+    gchar               *key;       /* what absorb() matches on */
+    gchar               *path;
+    gchar               *content;   /* scaffold/write: contents; region: section */
+    gint                 mode;
+    gint                 parent_mode;
+    gboolean             only_if_changed;
+    gboolean             mission;
+    gboolean           (*rewrite_if)(const gchar *existing);
+    gchar               *note;
+    /* region */
+    gchar               *begin;
+    gchar               *end;
+    ClawtFilePlanRegion  flavour;
+    gchar               *slot_token;
+    gchar               *slot_source;
+    gchar               *slot_before;
+    gchar               *slot_after;
+    /* secret */
+    ClawtSecretRef      *ref;
+    gchar               *base_dir;
+    guint                timeout;
+    gchar               *what;
+    gchar               *json_member;
+    gchar               *username;
+    /* mcp */
+    JsonObject          *clawtilla;
+    JsonObject          *desktop;
+    GHashTable          *wanted;    /* gchar* -> JsonObject*, owned */
+    GPtrArray           *envs;      /* McpEnv*, owned */
+    /* measure */
+    GStrv                names;
+} Op;
+
+typedef struct {
+    ClawtFilePlanReport  report;
+    gchar               *prefix;
+    GPtrArray           *ops;       /* Op*, owned */
+} Group;
+
+struct _ClawtFilePlan {
+    gchar     *agent_id;
+    GPtrArray *groups;              /* Group*, owned */
+};
+
+/* Every write and removal goes through here, so the outcome counts it. */
+static void
+note_write(ClawtFilePlanOutcome *outcome, const gchar *path)
+{
+    (void)path;
+
+    outcome->writes++;
+}
+
+static gboolean
+plan_write_file(ClawtFilePlanOutcome *outcome, const gchar *path,
+                const gchar *content, gint mode, GError **error)
+{
+    note_write(outcome, path);
+
+    return clawt_write_file_atomic(path, content, -1, mode, FALSE, error);
+}
+
+/* ── Building ─────────────────────────────────────────────────────── */
+
+static void
+mcp_env_free(gpointer data)
+{
+    McpEnv *env = data;
+
+    g_free(env->server);
+    g_clear_pointer(&env->literals, g_hash_table_unref);
+    g_clear_pointer(&env->refs, g_hash_table_unref);
+    g_free(env->base_dir);
+    g_free(env->what);
+    g_free(env);
+}
+
+static void
+op_free(gpointer data)
+{
+    Op *op = data;
+
+    g_free(op->key);
+    g_free(op->path);
+    g_free(op->content);
+    g_free(op->note);
+    g_free(op->begin);
+    g_free(op->end);
+    g_free(op->slot_token);
+    g_free(op->slot_source);
+    g_free(op->slot_before);
+    g_free(op->slot_after);
+    g_clear_pointer(&op->ref, clawt_secret_ref_free);
+    g_free(op->base_dir);
+    g_free(op->what);
+    g_free(op->json_member);
+    g_free(op->username);
+    g_clear_pointer(&op->clawtilla, json_object_unref);
+    g_clear_pointer(&op->desktop, json_object_unref);
+    g_clear_pointer(&op->wanted, g_hash_table_unref);
+    g_clear_pointer(&op->envs, g_ptr_array_unref);
+    g_strfreev(op->names);
+    g_free(op);
+}
+
+static void
+group_free(gpointer data)
+{
+    Group *group = data;
+
+    g_free(group->prefix);
+    g_ptr_array_unref(group->ops);
+    g_free(group);
+}
+
+ClawtFilePlan *
+clawt_file_plan_new(const gchar *agent_id)
+{
+    ClawtFilePlan *self = g_new0(ClawtFilePlan, 1);
+
+    self->agent_id = g_strdup(agent_id);
+    self->groups = g_ptr_array_new_with_free_func(group_free);
+
+    return self;
+}
+
+void
+clawt_file_plan_free(ClawtFilePlan *self)
+{
+    if (self == NULL)
+        return;
+
+    g_free(self->agent_id);
+    g_ptr_array_unref(self->groups);
+    g_free(self);
+}
+
+const gchar *
+clawt_file_plan_get_agent_id(ClawtFilePlan *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->agent_id;
+}
+
+gboolean
+clawt_file_plan_is_empty(ClawtFilePlan *self)
+{
+    guint i;
+
+    g_return_val_if_fail(self != NULL, TRUE);
+
+    for (i = 0; i < self->groups->len; i++) {
+        Group *group = g_ptr_array_index(self->groups, i);
+
+        if (group->ops->len > 0)
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+void
+clawt_file_plan_begin_group(ClawtFilePlan       *self,
+                            ClawtFilePlanReport  report,
+                            const gchar         *prefix)
+{
+    Group *group;
+
+    g_return_if_fail(self != NULL);
+
+    group = g_new0(Group, 1);
+    group->report = report;
+    group->prefix = g_strdup(prefix);
+    group->ops = g_ptr_array_new_with_free_func(op_free);
+    g_ptr_array_add(self->groups, group);
+}
+
+void
+clawt_file_plan_retarget(ClawtFilePlan       *self,
+                         ClawtFilePlanReport  from,
+                         ClawtFilePlanReport  to)
+{
+    guint g;
+
+    g_return_if_fail(self != NULL);
+
+    for (g = 0; g < self->groups->len; g++) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        if (group->report == from)
+            group->report = to;
+    }
+}
+
+/* The op is added to the group begun last, or to a fresh WARN group. */
+static Op *
+add_op(ClawtFilePlan *self, OpKind kind, const gchar *key_kind,
+       const gchar *path)
+{
+    Group *group;
+    Op *op;
+
+    if (self->groups->len == 0)
+        clawt_file_plan_begin_group(self, CLAWT_FILE_PLAN_REPORT_WARN, NULL);
+
+    group = g_ptr_array_index(self->groups, self->groups->len - 1);
+
+    op = g_new0(Op, 1);
+    op->kind = kind;
+    op->path = g_strdup(path);
+    op->key = g_strconcat(key_kind, ":", path != NULL ? path : "", NULL);
+    g_ptr_array_add(group->ops, op);
+
+    return op;
+}
+
+/* The op added last, of @kind, or NULL. */
+static Op *
+last_op(ClawtFilePlan *self, OpKind kind)
+{
+    gint g;
+
+    for (g = (gint)self->groups->len - 1; g >= 0; g--) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        if (group->ops->len > 0) {
+            Op *op = g_ptr_array_index(group->ops, group->ops->len - 1);
+
+            return (op->kind == kind) ? op : NULL;
+        }
+    }
+
+    return NULL;
+}
+
+void
+clawt_file_plan_ensure_dir(ClawtFilePlan *self, const gchar *path, gint mode)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL);
+
+    op = add_op(self, OP_ENSURE_DIR, "dir", path);
+    op->mode = mode;
+}
+
+void
+clawt_file_plan_scaffold(ClawtFilePlan *self,
+                         const gchar   *path,
+                         const gchar   *content,
+                         gboolean     (*rewrite_if)(const gchar *existing),
+                         const gchar   *rewrite_note,
+                         gboolean       mission)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL && content != NULL);
+
+    op = add_op(self, OP_SCAFFOLD, "scaffold", path);
+    op->content = g_strdup(content);
+    op->rewrite_if = rewrite_if;
+    op->note = g_strdup(rewrite_note);
+    op->mission = mission;
+}
+
+void
+clawt_file_plan_region(ClawtFilePlan       *self,
+                       const gchar         *path,
+                       const gchar         *begin_marker,
+                       const gchar         *end_marker,
+                       const gchar         *section,
+                       ClawtFilePlanRegion  flavour)
+{
+    Op *op;
+    g_autofree gchar *key = NULL;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL && begin_marker != NULL &&
+                     end_marker != NULL && section != NULL);
+
+    key = g_strconcat("region:", begin_marker, NULL);
+    op = add_op(self, OP_REGION, key, path);
+    op->begin = g_strdup(begin_marker);
+    op->end = g_strdup(end_marker);
+    op->content = g_strdup(section);
+    op->flavour = flavour;
+}
+
+void
+clawt_file_plan_region_slot(ClawtFilePlan *self,
+                            const gchar   *token,
+                            const gchar   *source,
+                            const gchar   *before,
+                            const gchar   *after)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(token != NULL && before != NULL && after != NULL);
+
+    op = last_op(self, OP_REGION);
+    g_return_if_fail(op != NULL);
+
+    g_free(op->slot_token);
+    g_free(op->slot_source);
+    g_free(op->slot_before);
+    g_free(op->slot_after);
+    op->slot_token = g_strdup(token);
+    op->slot_source = g_strdup(source);
+    op->slot_before = g_strdup(before);
+    op->slot_after = g_strdup(after);
+}
+
+void
+clawt_file_plan_write(ClawtFilePlan *self,
+                      const gchar   *path,
+                      const gchar   *content,
+                      gint           mode,
+                      gboolean       only_if_changed,
+                      gint           parent_mode)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL && content != NULL);
+
+    op = add_op(self, OP_WRITE, "file", path);
+    op->content = g_strdup(content);
+    op->mode = mode;
+    op->only_if_changed = only_if_changed;
+    op->parent_mode = parent_mode;
+}
+
+void
+clawt_file_plan_remove(ClawtFilePlan *self, const gchar *path)
+{
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL);
+
+    add_op(self, OP_REMOVE, "file", path);
+}
+
+void
+clawt_file_plan_token(ClawtFilePlan *self, const gchar *path)
+{
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL);
+
+    add_op(self, OP_TOKEN, "token", path);
+}
+
+void
+clawt_file_plan_secret(ClawtFilePlan  *self,
+                       const gchar    *path,
+                       ClawtSecretRef *ref,
+                       const gchar    *base_dir,
+                       guint           timeout_seconds,
+                       const gchar    *what,
+                       const gchar    *json_member,
+                       const gchar    *username)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL && ref != NULL && what != NULL);
+
+    op = add_op(self, OP_SECRET, "file", path);
+    op->ref = clawt_secret_ref_copy(ref);
+    op->base_dir = g_strdup(base_dir);
+    op->timeout = timeout_seconds;
+    op->what = g_strdup(what);
+    op->json_member = g_strdup(json_member);
+    op->username = g_strdup(username);
+}
+
+void
+clawt_file_plan_mcp(ClawtFilePlan *self,
+                    const gchar   *path,
+                    JsonObject    *clawtilla,
+                    JsonObject    *desktop,
+                    GHashTable    *wanted)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL && clawtilla != NULL && wanted != NULL);
+
+    op = add_op(self, OP_MCP, "file", path);
+    op->clawtilla = clawtilla;
+    op->desktop = desktop;
+    op->wanted = wanted;
+    op->envs = g_ptr_array_new_with_free_func(mcp_env_free);
+}
+
+void
+clawt_file_plan_mcp_env(ClawtFilePlan *self,
+                        const gchar   *server,
+                        GHashTable    *literals,
+                        GHashTable    *refs,
+                        const gchar   *base_dir,
+                        guint          timeout_seconds,
+                        const gchar   *what)
+{
+    Op *op;
+    McpEnv *env;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(server != NULL && literals != NULL && refs != NULL);
+
+    op = last_op(self, OP_MCP);
+    g_return_if_fail(op != NULL);
+
+    env = g_new0(McpEnv, 1);
+    env->server = g_strdup(server);
+    env->literals = literals;
+    env->refs = refs;
+    env->base_dir = g_strdup(base_dir);
+    env->timeout = timeout_seconds;
+    env->what = g_strdup(what);
+    g_ptr_array_add(op->envs, env);
+}
+
+void
+clawt_file_plan_measure(ClawtFilePlan       *self,
+                        const gchar         *workspace,
+                        const gchar * const *names)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+
+    op = add_op(self, OP_MEASURE, "measure", workspace);
+    op->names = g_strdupv((gchar **)names);
+}
+
+void
+clawt_file_plan_probe(ClawtFilePlan *self, const gchar *path)
+{
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL);
+
+    add_op(self, OP_PROBE, "probe", path);
+}
+
+/* ── Coalescing ──────────────────────────────────────────────────── */
+
+/* Ops that only create what is missing: the first of two is kept. */
+static gboolean
+op_keeps_first(Op *op)
+{
+    return op->kind == OP_ENSURE_DIR || op->kind == OP_SCAFFOLD ||
+           op->kind == OP_TOKEN;
+}
+
+static Op *
+find_op(ClawtFilePlan *self, const gchar *key)
+{
+    guint g;
+    guint o;
+
+    for (g = 0; g < self->groups->len; g++) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        for (o = 0; o < group->ops->len; o++) {
+            Op *op = g_ptr_array_index(group->ops, o);
+
+            if (g_strcmp0(op->key, key) == 0)
+                return op;
+        }
+    }
+
+    return NULL;
+}
+
+static void
+drop_op(ClawtFilePlan *self, Op *target)
+{
+    guint g;
+
+    for (g = 0; g < self->groups->len; g++) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        if (g_ptr_array_remove(group->ops, target))
+            return;
+    }
+}
+
+void
+clawt_file_plan_absorb(ClawtFilePlan *self, ClawtFilePlan *newer)
+{
+    guint g;
+
+    g_return_if_fail(self != NULL);
+
+    if (newer == NULL)
+        return;
+
+    /*
+     * Each of the newer plan's ops against the older plan: a write
+     * replaces the older write of the same thing, a create-if-missing is
+     * dropped in favour of the older one.
+     */
+    for (g = 0; g < newer->groups->len; g++) {
+        Group *group = g_ptr_array_index(newer->groups, g);
+        guint o = 0;
+
+        while (o < group->ops->len) {
+            Op *op = g_ptr_array_index(group->ops, o);
+            Op *older = find_op(self, op->key);
+
+            if (older == NULL) {
+                o++;
+                continue;
+            }
+
+            /*
+             * Two scaffolds of one file where only the newer carries the
+             * mission (a rare race of create and a render): the mission
+             * is the one to keep, as it would have been had it run first.
+             */
+            if (op_keeps_first(op) &&
+                !(op->kind == OP_SCAFFOLD && op->mission && !older->mission)) {
+                g_ptr_array_remove_index(group->ops, o);
+                continue;
+            }
+
+            drop_op(self, older);
+            o++;
+        }
+    }
+
+    /* The older plan's groups first, then the newer's, emptied ones gone. */
+    while (newer->groups->len > 0) {
+        Group *group = g_ptr_array_steal_index(newer->groups, 0);
+
+        if (group->ops->len == 0)
+            group_free(group);
+        else
+            g_ptr_array_add(self->groups, group);
+    }
+
+    for (g = 0; g < self->groups->len;) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        if (group->ops->len == 0)
+            g_ptr_array_remove_index(self->groups, g);
+        else
+            g++;
+    }
+
+    clawt_file_plan_free(newer);
+}
+
+/* ── Applying ────────────────────────────────────────────────────── */
+
+/* The region splice replace_region() did, on text already read. */
+static gchar *
+splice_append(const gchar *existing, const gchar *begin_marker,
+              const gchar *end_marker, const gchar *section)
+{
+    const gchar *begin = strstr(existing, begin_marker);
+    const gchar *end = (begin != NULL) ? strstr(begin, end_marker) : NULL;
+
+    if (begin != NULL && end != NULL) {
+        g_autofree gchar *head = g_strndup(existing, begin - existing);
+        const gchar *tail = end + strlen(end_marker);
+
+        /* The newline after the end marker belongs to the marker. */
+        if (*tail == '\n')
+            tail++;
+
+        return g_strconcat(head, section, tail, NULL);
+    }
+
+    /*
+     * Appended when the markers are not there -- a file scaffolded by an
+     * older clawtilla, or one somebody edited them out of.  This file is
+     * prose written by a person, and there is no position in it we could
+     * claim to know is the right one.
+     */
+    {
+        gboolean ends_blank = *existing == '\0' ||
+                              g_str_has_suffix(existing, "\n\n");
+
+        return g_strconcat(existing, ends_blank ? "" : "\n", section, NULL);
+    }
+}
+
+/* The PROJECTS.org splice clawt_workspace_update_projects() did. */
+static gchar *
+splice_projects(const gchar *existing, const gchar *begin_marker,
+                const gchar *end_marker, const gchar *section)
+{
+    const gchar *begin = strstr(existing, begin_marker);
+    const gchar *end = (begin != NULL) ? strstr(begin, end_marker) : NULL;
+    const gchar *at = existing;
+
+    if (begin != NULL && end != NULL) {
+        g_autofree gchar *head = g_strndup(existing, begin - existing);
+        const gchar *tail = end + strlen(end_marker);
+
+        if (*tail == '\n')
+            tail++;
+        /* An emptied region takes the blank line it was given with it. */
+        if (*section == '\0' && *tail == '\n')
+            tail++;
+
+        return g_strconcat(head, section, tail, NULL);
+    }
+
+    if (*section == '\0')
+        return g_strdup(existing);
+
+    /* After the header lines: `#+title:` and its kind, if any. */
+    while (g_str_has_prefix(at, "#+")) {
+        const gchar *newline = strchr(at, '\n');
+
+        if (newline == NULL) {
+            at += strlen(at);
+            break;
+        }
+        at = newline + 1;
+    }
+
+    {
+        g_autofree gchar *head = g_strndup(existing, at - existing);
+        gboolean needs_gap = (at != existing && *at != '\n');
+
+        return g_strconcat(head, needs_gap ? "\n" : "", section, "\n", at,
+                           NULL);
+    }
+}
+
+/* The section with its slot filled from the slot's file, or emptied. */
+static gchar *
+fill_slot(Op *op)
+{
+    g_autofree gchar *value = NULL;
+    g_autofree gchar *filled = NULL;
+    gchar **parts;
+    gchar *section;
+
+    if (op->slot_token == NULL)
+        return g_strdup(op->content);
+
+    if (op->slot_source != NULL &&
+        g_file_get_contents(op->slot_source, &value, NULL, NULL)) {
+        g_strstrip(value);
+        if (*value != '\0')
+            filled = g_strconcat(op->slot_before, value, op->slot_after,
+                                 NULL);
+    }
+
+    parts = g_strsplit(op->content, op->slot_token, -1);
+    section = g_strjoinv(filled != NULL ? filled : "", parts);
+    g_strfreev(parts);
+
+    return section;
+}
+
+static gboolean
+apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    g_autofree gchar *existing = NULL;
+    g_autofree gchar *section = NULL;
+    g_autofree gchar *updated = NULL;
+
+    /*
+     * A workspace that has not been scaffolded yet is not an error: the
+     * scaffolder runs first on every path that matters, and refusing
+     * here would turn "this agent has no workspace" into "this agent
+     * will not start".
+     */
+    if (!g_file_get_contents(op->path, &existing, NULL, NULL))
+        return TRUE;
+
+    section = fill_slot(op);
+
+    updated = (op->flavour == CLAWT_FILE_PLAN_REGION_PROJECTS)
+        ? splice_projects(existing, op->begin, op->end, section)
+        : splice_append(existing, op->begin, op->end, section);
+
+    if (g_strcmp0(existing, updated) == 0)
+        return TRUE;
+
+    return plan_write_file(outcome, op->path, updated, 0600, error);
+}
+
+static gboolean
+apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    /*
+     * Never overwritten.  These are meant to be edited, and a start that
+     * quietly restored the defaults would throw away the exact work this
+     * exists to make possible -- except a file clawtilla itself wrote in
+     * a shape it has since given up (see AGENTS_MD in clawt-workspace.c).
+     */
+    if (g_file_test(op->path, G_FILE_TEST_EXISTS)) {
+        g_autofree gchar *existing = NULL;
+
+        if (op->rewrite_if == NULL ||
+            !g_file_get_contents(op->path, &existing, NULL, NULL) ||
+            !op->rewrite_if(existing))
+            return TRUE;
+
+        if (op->note != NULL)
+            g_message("%s", op->note);
+    }
+
+    if (!plan_write_file(outcome, op->path, op->content, 0600, error))
+        return FALSE;
+
+    if (op->mission)
+        outcome->mission_written = TRUE;
+
+    return TRUE;
+}
+
+static gboolean
+apply_write(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    if (op->only_if_changed) {
+        g_autofree gchar *existing = NULL;
+
+        if (g_file_get_contents(op->path, &existing, NULL, NULL) &&
+            g_strcmp0(existing, op->content) == 0)
+            return TRUE;
+    }
+
+    if (op->parent_mode != 0) {
+        g_autofree gchar *parent = g_path_get_dirname(op->path);
+
+        if (!clawt_ensure_dir(parent, op->parent_mode, error))
+            return FALSE;
+    }
+
+    return plan_write_file(outcome, op->path, op->content, op->mode, error);
+}
+
+static gboolean
+apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    g_autofree gchar *token = NULL;
+
+    /*
+     * Created once and then left alone: regenerating it would lock out
+     * an agent that is already connected -- it read the file at start
+     * and has no reason to look again.
+     */
+    if (g_file_test(op->path, G_FILE_TEST_EXISTS))
+        return TRUE;
+
+    token = clawt_generate_token(error);
+    if (token == NULL)
+        return FALSE;
+
+    return plan_write_file(outcome, op->path, token, 0600, error);
+}
+
+static gchar *
+json_text(JsonBuilder *builder)
+{
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    g_autoptr(JsonNode) root = json_builder_get_root(builder);
+
+    json_generator_set_root(generator, root);
+
+    return json_generator_to_data(generator, NULL);
+}
+
+static gboolean
+apply_secret(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    g_autoptr(GError) local = NULL;
+    g_autofree gchar *value = NULL;
+    g_autofree gchar *contents = NULL;
+
+    value = clawt_secret_ref_resolve(op->ref, op->base_dir, op->timeout,
+                                     &local);
+
+    if (value == NULL) {
+        g_autofree gchar *described = clawt_secret_ref_describe(op->ref);
+
+        /* Named by reference, never by value. */
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+                    "%s: could not resolve %s: %s", op->what, described,
+                    local != NULL ? local->message : "unknown reason");
+        return FALSE;
+    }
+
+    if (op->username != NULL) {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "username");
+        json_builder_add_string_value(builder, op->username);
+        json_builder_set_member_name(builder, "password");
+        json_builder_add_string_value(builder, value);
+        json_builder_end_object(builder);
+        contents = json_text(builder);
+    } else if (op->json_member != NULL) {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, op->json_member);
+        json_builder_add_string_value(builder, value);
+        json_builder_end_object(builder);
+        contents = json_text(builder);
+    } else {
+        contents = g_strdup(value);
+    }
+
+    /*
+     * 0600 and no backup: a .bak of a credential file is a second copy of
+     * the secret nobody asked for.
+     */
+    return plan_write_file(outcome, op->path, contents, 0600, error);
+}
+
+/*
+ * One integration's `env`, resolved and set on its entry: literals and
+ * secrets together, in name order, as clawt_integration_binding_resolve_env()
+ * handed them to the old writer.
+ */
+static gboolean
+resolve_mcp_env(McpEnv *env, JsonObject *entry, GError **error)
+{
+    g_autoptr(GHashTable) values = g_hash_table_new_full(g_str_hash,
+                                                         g_str_equal,
+                                                         NULL, g_free);
+    g_autoptr(GList) names = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    GList *l;
+
+    g_hash_table_iter_init(&iter, env->literals);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        g_hash_table_insert(values, key, g_strdup(value));
+
+    g_hash_table_iter_init(&iter, env->refs);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        g_autoptr(GError) local = NULL;
+        gchar *resolved = clawt_secret_ref_resolve(value, env->base_dir,
+                                                   env->timeout, &local);
+
+        if (resolved == NULL) {
+            g_autofree gchar *described = clawt_secret_ref_describe(value);
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+                        "%s.%s: could not resolve %s: %s", env->what,
+                        (const gchar *)key, described,
+                        local != NULL ? local->message : "unknown reason");
+            return FALSE;
+        }
+
+        g_hash_table_insert(values, key, resolved);
+    }
+
+    if (g_hash_table_size(values) == 0)
+        return TRUE;
+
+    {
+        JsonObject *object = json_object_new();
+
+        names = g_hash_table_get_keys(values);
+        names = g_list_sort(g_steal_pointer(&names), (GCompareFunc)g_strcmp0);
+
+        for (l = names; l != NULL; l = l->next)
+            json_object_set_string_member(object, l->data,
+                                          g_hash_table_lookup(values,
+                                                              l->data));
+
+        json_object_set_object_member(entry, "env", object);
+    }
+
+    return TRUE;
+}
+
+static gboolean
+apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    g_autoptr(JsonNode) root = NULL;
+    g_autoptr(JsonObject) out = NULL;
+    g_autofree gchar *existing_text = NULL;
+    g_autofree gchar *text = NULL;
+    JsonObject *servers;
+    JsonObject *previous = NULL;
+    GList *members = NULL;
+    GList *l;
+    gboolean replaced = FALSE;
+    gboolean replaced_desktop = FALSE;
+    guint i;
+
+    /*
+     * The secrets first, so one that cannot be resolved fails the write
+     * outright rather than leaving the agent a server entry whose
+     * credentials are missing -- which starts, and then fails on the
+     * first tool call, a long way from the cause.
+     */
+    for (i = 0; i < op->envs->len; i++) {
+        McpEnv *env = g_ptr_array_index(op->envs, i);
+        JsonObject *entry = g_hash_table_lookup(op->wanted, env->server);
+
+        if (entry != NULL && !resolve_mcp_env(env, entry, error))
+            return FALSE;
+    }
+
+    /*
+     * Everything else in the file is the user's, and is read back rather
+     * than regenerated: only clawtilla's keys are managed.
+     */
+    if (g_file_get_contents(op->path, &existing_text, NULL, NULL) &&
+        json_parser_load_from_data(parser, existing_text, -1, NULL)) {
+        JsonNode *node = json_parser_get_root(parser);
+
+        if (node != NULL && JSON_NODE_HOLDS_OBJECT(node)) {
+            out = json_object_ref(json_node_get_object(node));
+
+            if (json_object_has_member(out, "mcpServers") &&
+                JSON_NODE_HOLDS_OBJECT(json_object_get_member(out,
+                                                              "mcpServers")))
+                previous = json_object_get_object_member(out, "mcpServers");
+        }
+    } else if (existing_text != NULL) {
+        /*
+         * Unparseable, and moved aside rather than overwritten: it is
+         * something a person wrote, and a stray comma is not a reason to
+         * delete their work without a copy of it.
+         */
+        g_autofree gchar *aside = g_strconcat(op->path, ".bad", NULL);
+
+        g_warning("%s is not valid JSON; keeping it as %s", op->path, aside);
+        g_rename(op->path, aside);
+    }
+
+    if (out == NULL)
+        out = json_object_new();
+
+    /*
+     * Rebuilt in place rather than appended to, so clawtilla's entry
+     * keeps whatever position it had: moving it would make the file differ
+     * from itself on the next start and rewrite it under an open editor.
+     */
+    servers = json_object_new();
+
+    if (previous != NULL)
+        members = json_object_get_members(previous);
+
+    for (l = members; l != NULL; l = l->next) {
+        const gchar *name = l->data;
+
+        if (g_strcmp0(name, "clawtilla") == 0) {
+            json_object_set_object_member(servers, name,
+                                          json_object_ref(op->clawtilla));
+            replaced = TRUE;
+            continue;
+        }
+
+        /*
+         * The other keys clawtilla owns are prefixed, and one that should
+         * no longer be there is dropped rather than carried: a stale
+         * `clawtilla-desktop` starts an ssh to a VM that is not there.
+         */
+        if (g_strcmp0(name, "clawtilla-desktop") == 0) {
+            if (op->desktop != NULL) {
+                json_object_set_object_member(servers, name,
+                                              json_object_ref(op->desktop));
+                replaced_desktop = TRUE;
+            }
+            continue;
+        }
+
+        if (g_str_has_prefix(name, "clawtilla-")) {
+            JsonObject *entry = g_hash_table_lookup(op->wanted, name);
+
+            if (entry != NULL) {
+                json_object_set_object_member(servers, name,
+                                              json_object_ref(entry));
+                g_hash_table_remove(op->wanted, name);
+            }
+
+            continue;
+        }
+
+        json_object_set_member(servers, name,
+                               json_node_copy(json_object_get_member(previous,
+                                                                     name)));
+    }
+
+    g_list_free(members);
+
+    if (!replaced)
+        json_object_set_object_member(servers, "clawtilla",
+                                      json_object_ref(op->clawtilla));
+
+    if (op->desktop != NULL && !replaced_desktop)
+        json_object_set_object_member(servers, "clawtilla-desktop",
+                                      json_object_ref(op->desktop));
+
+    /* Whatever was not already in the file, in a stable order. */
+    {
+        g_autoptr(GList) fresh = g_hash_table_get_keys(op->wanted);
+        GList *entry;
+
+        fresh = g_list_sort(g_steal_pointer(&fresh), (GCompareFunc)g_strcmp0);
+
+        for (entry = fresh; entry != NULL; entry = entry->next) {
+            const gchar *key = entry->data;
+
+            json_object_set_object_member(
+                servers, key,
+                json_object_ref(g_hash_table_lookup(op->wanted, key)));
+        }
+    }
+
+    json_object_set_object_member(out, "mcpServers", servers);
+
+    root = json_node_new(JSON_NODE_OBJECT);
+    json_node_set_object(root, out);
+    json_generator_set_root(generator, root);
+    json_generator_set_pretty(generator, TRUE);
+    text = json_generator_to_data(generator, NULL);
+
+    /*
+     * Not written when nothing changed.  An editor with the file open
+     * reloads it on every daemon start otherwise.
+     */
+    if (g_strcmp0(existing_text, text) == 0)
+        return TRUE;
+
+    return plan_write_file(outcome, op->path, text, 0600, error);
+}
+
+static void
+apply_measure(Op *op, ClawtFilePlanOutcome *outcome)
+{
+    g_clear_pointer(&outcome->identity, clawt_identity_size_free);
+    outcome->identity = clawt_workspace_measure_identity_files(
+        op->path != NULL && *op->path != '\0' ? op->path : NULL,
+        (const gchar * const *)op->names);
+}
+
+static gboolean
+apply_op(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+{
+    switch (op->kind) {
+    case OP_ENSURE_DIR:
+        return clawt_ensure_dir(op->path, op->mode, error);
+    case OP_SCAFFOLD:
+        return apply_scaffold(op, outcome, error);
+    case OP_REGION:
+        return apply_region(op, outcome, error);
+    case OP_WRITE:
+        return apply_write(op, outcome, error);
+    case OP_REMOVE:
+        if (!g_file_test(op->path, G_FILE_TEST_EXISTS))
+            return TRUE;
+        note_write(outcome, op->path);
+        g_unlink(op->path);
+        return TRUE;
+    case OP_TOKEN:
+        return apply_token(op, outcome, error);
+    case OP_SECRET:
+        return apply_secret(op, outcome, error);
+    case OP_MCP:
+        return apply_mcp(op, outcome, error);
+    case OP_MEASURE:
+        apply_measure(op, outcome);
+        return TRUE;
+    case OP_PROBE:
+        if (g_file_test(op->path, G_FILE_TEST_EXISTS)) {
+            if (outcome->present == NULL)
+                outcome->present = g_hash_table_new_full(g_str_hash,
+                                                         g_str_equal,
+                                                         g_free, NULL);
+            g_hash_table_add(outcome->present, g_strdup(op->path));
+        }
+        return TRUE;
+    default:
+        g_assert_not_reached();
+    }
+
+    return FALSE;
+}
+
+static void
+failure_free(gpointer data)
+{
+    ClawtFilePlanFailure *failure = data;
+
+    g_free(failure->prefix);
+    g_clear_error(&failure->error);
+    g_free(failure);
+}
+
+void
+clawt_file_plan_apply(ClawtFilePlan *self, ClawtFilePlanOutcome *outcome)
+{
+    guint g;
+    guint o;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(outcome != NULL);
+
+    memset(outcome, 0, sizeof(*outcome));
+    outcome->failures = g_ptr_array_new_with_free_func(failure_free);
+
+    for (g = 0; g < self->groups->len; g++) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        for (o = 0; o < group->ops->len; o++) {
+            GError *error = NULL;
+
+            if (apply_op(g_ptr_array_index(group->ops, o), outcome, &error))
+                continue;
+
+            /* A group stops at its first failure; the next one carries on. */
+            {
+                ClawtFilePlanFailure *failure =
+                    g_new0(ClawtFilePlanFailure, 1);
+
+                failure->report = group->report;
+                failure->prefix = g_strdup(group->prefix);
+                failure->error = (error != NULL)
+                    ? error
+                    : g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                          "unknown failure");
+                g_ptr_array_add(outcome->failures, failure);
+            }
+            break;
+        }
+    }
+}
+
+void
+clawt_file_plan_outcome_clear(ClawtFilePlanOutcome *outcome)
+{
+    if (outcome == NULL)
+        return;
+
+    g_clear_pointer(&outcome->identity, clawt_identity_size_free);
+    g_clear_pointer(&outcome->failures, g_ptr_array_unref);
+    g_clear_pointer(&outcome->present, g_hash_table_unref);
+}
+
+gboolean
+clawt_file_plan_run(ClawtFilePlan  *self,
+                    gboolean       *mission_written,
+                    GError        **error)
+{
+    ClawtFilePlanOutcome outcome;
+    gboolean ok;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    clawt_file_plan_apply(self, &outcome);
+    clawt_file_plan_free(self);
+
+    if (mission_written != NULL)
+        *mission_written = outcome.mission_written;
+
+    ok = outcome.failures->len == 0;
+
+    if (!ok) {
+        ClawtFilePlanFailure *failure =
+            g_ptr_array_index(outcome.failures, 0);
+
+        g_propagate_error(error, g_steal_pointer(&failure->error));
+    }
+
+    clawt_file_plan_outcome_clear(&outcome);
+
+    return ok;
+}

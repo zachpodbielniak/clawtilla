@@ -2307,6 +2307,47 @@ clawt_integration_config_resolve_env(ClawtIntegrationConfig  *self,
                                      GError                 **error);
 
 /**
+ * clawt_integration_config_collect_env: (skip)
+ * @self: an instance
+ * @agent_id: (nullable): whose per-agent overrides apply
+ * @key: the mapping, in practice "env"
+ * @refs: (out) (transfer full): variable -> #ClawtSecretRef, unresolved
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_integration_config_resolve_env() without the fetching: the
+ * literals, and the references for whoever fetches them -- the render
+ * worker, which may run a command to do it (VENTURE #358).
+ *
+ * Returns: (transfer full) (nullable): variable -> literal value
+ */
+GHashTable *
+clawt_integration_config_collect_env(ClawtIntegrationConfig  *self,
+                                     const gchar             *agent_id,
+                                     const gchar             *key,
+                                     GHashTable             **refs,
+                                     GError                 **error);
+
+/**
+ * clawt_integration_config_describe_env: (skip)
+ * @self: an instance
+ * @key: the mapping
+ *
+ * How a variable of @key is named in an error, before ".NAME".
+ *
+ * Returns: (transfer full): e.g. "integration 'gh': env"
+ */
+gchar *clawt_integration_config_describe_env(ClawtIntegrationConfig *self,
+                                             const gchar            *key);
+
+/**
+ * clawt_integration_config_secret_timeout: (skip)
+ * @self: an instance
+ *
+ * Returns: `secrets.command_timeout_seconds` of its config
+ */
+guint clawt_integration_config_secret_timeout(ClawtIntegrationConfig *self);
+
+/**
  * clawt_config_get_integrations:
  * @self: a #ClawtConfig
  *

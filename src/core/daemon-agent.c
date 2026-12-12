@@ -427,25 +427,18 @@ reset_files(ResetJob *job)
     }
 }
 
-/* Back on the main thread: the agent as it was, and the answer. */
+/*
+ * The answer, the agent as it was: @start_error says why a restart did
+ * not happen, when it was asked for.
+ */
 static JsonNode *
-reset_answer(ResetJob *job, JsonNode *request)
+reset_reply(ResetJob *job, JsonNode *request, const GError *start_error)
 {
-    ClawtDaemon *self = job->daemon;
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(GError) error = NULL;
 
-    /*
-     * The database that comes back is a new one, numbering its rows from
-     * 1 again.  A watermark from the old one would suppress every row in
-     * it, so the agent would appear to spend nothing ever again.
-     */
-    if (self->usage != NULL)
-        clawt_usage_forget(self->usage, job->agent_id);
-
-    if (job->was_running &&
-        !clawt_daemon_start_agent(self, job->agent_id, &error))
-        return clawt_ipc_error_new(request, error->code, error->message);
+    if (start_error != NULL)
+        return clawt_ipc_error_new(request, start_error->code,
+                                   start_error->message);
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "sessions_cleared");
@@ -458,6 +451,67 @@ reset_answer(ResetJob *job, JsonNode *request)
     json_builder_end_object(builder);
 
     return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/*
+ * The database that comes back is a new one, numbering its rows from 1
+ * again.  A watermark from the old one would suppress every row in it,
+ * so the agent would appear to spend nothing ever again.
+ */
+static void
+reset_forget_usage(ResetJob *job)
+{
+    if (job->daemon->usage != NULL)
+        clawt_usage_forget(job->daemon->usage, job->agent_id);
+}
+
+/* In-process: the agent restarted here, waited for. */
+static JsonNode *
+reset_answer(ResetJob *job, JsonNode *request)
+{
+    g_autoptr(GError) error = NULL;
+
+    reset_forget_usage(job);
+
+    if (job->was_running &&
+        !clawt_daemon_start_agent(job->daemon, job->agent_id, &error))
+        return reset_reply(job, request, error);
+
+    return reset_reply(job, request, NULL);
+}
+
+/* Over a connection: answered once the restart is over (VENTURE #358). */
+static void
+on_reset_restarted(ClawtDaemon  *self,
+                   const gchar  *agent_id,
+                   const GError *error,
+                   gpointer      data)
+{
+    ResetJob *job = data;
+    JsonNode *request = clawt_ipc_pending_get_request(job->pending);
+
+    (void)self;
+    (void)agent_id;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
+                              reset_reply(job, request, error));
+}
+
+static void
+reset_job_release(gpointer data)
+{
+    ResetJob *job = data;
+
+    if (job->pending != NULL) {
+        ClawtIpcPending *pending = g_steal_pointer(&job->pending);
+
+        clawt_ipc_pending_respond(pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(pending),
+                                CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the agent "
+                                "restarted"));
+    }
+    reset_job_free(job);
 }
 
 static void
@@ -480,9 +534,19 @@ on_reset_done(GObject *source, GAsyncResult *result, gpointer data)
     (void)source;
     (void)result;
 
-    answer = reset_answer(job, clawt_ipc_pending_get_request(job->pending));
-    clawt_ipc_pending_respond(g_steal_pointer(&job->pending), answer);
-    reset_job_free(job);
+    reset_forget_usage(job);
+
+    if (!job->was_running) {
+        answer = reset_reply(job, clawt_ipc_pending_get_request(job->pending),
+                             NULL);
+        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), answer);
+        reset_job_free(job);
+        return;
+    }
+
+    /* Started again without holding the loop, and answered from there. */
+    clawt_daemon_start_agent_then(job->daemon, job->agent_id,
+                                  on_reset_restarted, job, reset_job_release);
 }
 
 /* agent.create's answer, made once the agent exists (VENTURE #251). */
@@ -549,29 +613,19 @@ on_agent_create_settled(
      * different question from whether the thing somebody just asked
      * for exists.
      */
-    if (answer->start) {
-        g_autoptr(GError) start_error = NULL;
-        gboolean started = clawt_daemon_start_agent(self, agent_id,
-                                                    &start_error);
-
-        json_builder_set_member_name(builder, "started");
-        json_builder_add_boolean_value(builder, started);
-
-        /*
-         * Reported, never fatal. The agent exists and its
-         * configuration is on disk; rolling that back because a
-         * hypervisor was busy would throw away everything the person
-         * had just typed.
-         */
-        if (!started && start_error != NULL) {
-            json_builder_set_member_name(builder, "start_error");
-            json_builder_add_string_value(builder, start_error->message);
-        }
-    }
 
     json_builder_end_object(builder);
 
     reply = clawt_ipc_response_new(request, json_builder_get_root(builder));
+
+    /*
+     * The start runs without holding the loop (VENTURE #358): a render
+     * hold keeps the reply from going until the start is over -- over a
+     * connection through the reply gate, in-process through the flush --
+     * and the start's outcome is written into it then.
+     */
+    if (answer->start)
+        clawt_daemon_start_agent_into_reply(self, agent_id, reply);
 
     if (!clawt_daemon_settle_reply(self, reply))
         answer->reply = reply;
@@ -624,6 +678,192 @@ agent_setting_key(const gchar *key, GError **error)
                     "'%s' is not an agent setting", key);
 
     return NULL;
+}
+
+
+/* ── agent.file_write, answered once the file is written ─────────── */
+
+typedef struct {
+    JsonNode        *request;
+    gchar           *agent_id;
+    gchar           *name;
+    gchar           *path;
+    gint64           bytes;
+    ClawtIpcPending *pending;  /* NULL in-process */
+    JsonNode        *reply;    /* in-process: the answer */
+} FileWriteAnswer;
+
+static void
+file_write_answer_free(gpointer data)
+{
+    FileWriteAnswer *answer = data;
+
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+            clawt_ipc_error_new(answer->request, CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the file was "
+                                "written"));
+    g_clear_pointer(&answer->request, json_node_unref);
+    g_clear_pointer(&answer->reply, json_node_unref);
+    g_free(answer->agent_id);
+    g_free(answer->name);
+    g_free(answer->path);
+    g_free(answer);
+}
+
+static void
+on_file_written(ClawtDaemon                *self,
+                const gchar                *agent_id,
+                const ClawtFilePlanOutcome *outcome,
+                gpointer                    data)
+{
+    FileWriteAnswer *answer = data;
+    JsonNode *reply;
+
+    (void)agent_id;
+
+    if (outcome->failures != NULL && outcome->failures->len > 0) {
+        ClawtFilePlanFailure *failure =
+            g_ptr_array_index(outcome->failures, 0);
+
+        reply = clawt_ipc_error_new(answer->request, CLAWT_ERROR_FAILED,
+                                    failure->error->message);
+    } else {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+        ClawtAgentConfig *config = clawt_config_get_agent(self->config,
+                                                          answer->agent_id);
+
+        /* the version the operator just saved, for its history */
+        if (config != NULL)
+            clawt_daemon_revisions_record_persona(self, config, answer->name,
+                                                  "user");
+
+        clawt_event_bus_emit(self->bus, "agent.changed", answer->agent_id);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "path");
+        json_builder_add_string_value(builder, answer->path);
+        json_builder_set_member_name(builder, "bytes");
+        json_builder_add_int_value(builder, answer->bytes);
+        json_builder_end_object(builder);
+
+        reply = clawt_ipc_response_new(answer->request,
+                                       json_builder_get_root(builder));
+    }
+
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&answer->pending), reply);
+    else
+        answer->reply = reply;
+}
+
+/* ── agent.files, answered once its files are written ────────────── */
+
+typedef struct {
+    JsonNode        *request;
+    ClawtConfig     *config;
+    gchar           *agent_id;
+    ClawtIpcPending *pending;  /* NULL in-process */
+    JsonNode        *reply;    /* in-process: the answer, for the caller */
+} AgentFilesAnswer;
+
+static void
+agent_files_answer_free(gpointer data)
+{
+    AgentFilesAnswer *answer = data;
+
+    /* Never answered (the daemon stopped first): said, not dropped. */
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+            clawt_ipc_error_new(answer->request, CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the files were "
+                                "written"));
+    g_clear_pointer(&answer->request, json_node_unref);
+    g_clear_pointer(&answer->reply, json_node_unref);
+    g_clear_object(&answer->config);
+    g_free(answer->agent_id);
+    g_free(answer);
+}
+
+static void
+on_agent_files_rendered(ClawtDaemon                *self,
+                        const gchar                *agent_id,
+                        const ClawtFilePlanOutcome *outcome,
+                        gpointer                    data)
+{
+    AgentFilesAnswer *answer = data;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    ClawtAgentConfig *agent_config;
+    const ClawtWorkspaceFile *files;
+    JsonNode *reply = NULL;
+    guint n_files = 0;
+    guint i;
+
+    (void)self;
+    (void)agent_id;
+
+    agent_config = clawt_config_get_agent(answer->config, answer->agent_id);
+
+    if (outcome->failures != NULL && outcome->failures->len > 0) {
+        ClawtFilePlanFailure *failure =
+            g_ptr_array_index(outcome->failures, 0);
+
+        reply = clawt_ipc_error_new(answer->request, failure->error->code,
+                                    failure->error->message);
+    } else if (agent_config == NULL) {
+        reply = clawt_ipc_error_new(answer->request, CLAWT_ERROR_NOT_FOUND,
+                                    "no such agent");
+    } else {
+        files = clawt_workspace_files(&n_files);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "workspace");
+
+        {
+            g_autofree gchar *workspace =
+                clawt_agent_config_get_workspace(agent_config);
+
+            json_builder_add_string_value(builder, workspace);
+        }
+
+        json_builder_set_member_name(builder, "files");
+        json_builder_begin_array(builder);
+
+        for (i = 0; i < n_files; i++) {
+            g_autofree gchar *path =
+                clawt_workspace_file_path(agent_config, files[i].name);
+
+            json_builder_begin_object(builder);
+            json_builder_set_member_name(builder, "name");
+            json_builder_add_string_value(builder, files[i].name);
+            json_builder_set_member_name(builder, "path");
+            json_builder_add_string_value(builder, path != NULL ? path : "");
+            json_builder_set_member_name(builder, "title");
+            json_builder_add_string_value(builder, files[i].title);
+            json_builder_set_member_name(builder, "identity");
+            json_builder_add_boolean_value(builder, files[i].identity);
+            json_builder_set_member_name(builder, "generated");
+            json_builder_add_boolean_value(builder, files[i].generated);
+            /* Probed by the worker, after the writes. */
+            json_builder_set_member_name(builder, "exists");
+            json_builder_add_boolean_value(
+                builder,
+                path != NULL && outcome->present != NULL &&
+                g_hash_table_contains(outcome->present, path));
+            json_builder_end_object(builder);
+        }
+
+        json_builder_end_array(builder);
+        json_builder_end_object(builder);
+
+        reply = clawt_ipc_response_new(answer->request,
+                                       json_builder_get_root(builder));
+    }
+
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&answer->pending), reply);
+    else
+        answer->reply = reply;
 }
 
 JsonNode *
@@ -809,10 +1049,9 @@ clawt_daemon_handle_agent(
                                        external);
         }
 
-        if (!clawt_daemon_start_agent(self, agent_id, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        return clawt_ipc_response_new(request, NULL);
+        /* Answered once it is up, without holding the loop (#358). */
+        return clawt_daemon_start_agent_answering(self, request, agent_id,
+                                                  NULL);
     }
 
     if (g_strcmp0(kind, "agent.stop") == 0) {
@@ -890,18 +1129,14 @@ clawt_daemon_handle_agent(
 
         /*
          * The machine goes down with it and comes back up with the
-         * start.  Blocking, in the same way clawt_daemon_start_agent()
-         * is and for the reason written there: every caller of this one
-         * has somebody waiting on the answer, and the wait is bounded by
-         * podomation's socket timeout. It is the *fleet* coming up that
-         * must not hold the loop.
+         * start -- answered once it has, without holding the loop while
+         * the agent's files are written or its computer comes up
+         * (VENTURE #358).
          */
         clawt_daemon_stop_agent(self, agent_id, TRUE);
 
-        if (!clawt_daemon_start_agent(self, agent_id, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        return clawt_ipc_response_new(request, NULL);
+        return clawt_daemon_start_agent_answering(self, request, agent_id,
+                                                  NULL);
     }
 
     /*
@@ -949,24 +1184,47 @@ clawt_daemon_handle_agent(
                                            CLAWT_ERROR_INVALID_ARGUMENT,
                                            "content is required");
 
-            if (!g_file_set_contents(path, content, -1, &error))
-                return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                           error->message);
+            /*
+             * Through the render queue like every other write to these
+             * files (VENTURE #358): off the loop, and in order with the
+             * regions clawtilla splices into the same file, so neither
+             * write can lose the other.
+             */
+            {
+                ClawtFilePlan *plan = clawt_file_plan_new(agent_id);
+                FileWriteAnswer *answer = g_new0(FileWriteAnswer, 1);
 
-            /* the version the operator just saved, for its history */
-            clawt_daemon_revisions_record_persona(self, config, name, "user");
+                clawt_file_plan_begin_group(plan,
+                                            CLAWT_FILE_PLAN_REPORT_RETURN,
+                                            NULL);
+                clawt_file_plan_write(plan, path, content, 0600, FALSE, 0);
 
-            clawt_event_bus_emit(self->bus, "agent.changed", agent_id);
+                answer->request = json_node_ref(request);
+                answer->agent_id = g_strdup(agent_id);
+                answer->name = g_strdup(name);
+                answer->path = g_strdup(path);
+                answer->bytes = (gint64)strlen(content);
 
-            json_builder_begin_object(builder);
-            json_builder_set_member_name(builder, "path");
-            json_builder_add_string_value(builder, path);
-            json_builder_set_member_name(builder, "bytes");
-            json_builder_add_int_value(builder, (gint64)strlen(content));
-            json_builder_end_object(builder);
+                if (self->ipc_server != NULL &&
+                    clawt_ipc_server_can_defer(self->ipc_server)) {
+                    answer->pending = clawt_ipc_server_defer(
+                        self->ipc_server, request);
+                    clawt_daemon_render_enqueue(self, plan,
+                                                on_file_written, answer,
+                                                file_write_answer_free);
+                    return NULL;
+                }
 
-            return clawt_ipc_response_new(request,
-                                          json_builder_get_root(builder));
+                /* In-process: nobody to answer later; written here. */
+                clawt_daemon_render_run_now(self, plan, on_file_written,
+                                            answer, NULL);
+                {
+                    JsonNode *reply = g_steal_pointer(&answer->reply);
+
+                    file_write_answer_free(answer);
+                    return reply;
+                }
+            }
         }
 
         {
@@ -1159,29 +1417,36 @@ clawt_daemon_handle_agent(
                             ? clawt_agent_manager_get(self->agents, agent_id)
                             : NULL;
         ClawtAgentConfig *agent_config;
+        g_autoptr(ClawtFilePlan) plan = NULL;
         const ClawtWorkspaceFile *files;
         guint n_files = 0;
         guint i;
+        AgentFilesAnswer *answer;
 
         if (agent == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
         agent_config = clawt_agent_get_config(agent);
+        plan = clawt_file_plan_new(agent_id);
+
+        /* A failure is this request's error, as it always was. */
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_RETURN,
+                                    NULL);
 
         /*
          * Scaffolded on the way out, so `agent edit` works on an agent
          * that has never been started.  Nothing is overwritten.
          */
-        if (!clawt_workspace_scaffold(agent_config, &error))
+        if (!clawt_workspace_plan_scaffold(agent_config, NULL, plan, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         /*
          * .mcp.json too, so `agent edit <id> .mcp.json` opens a real
-         * file on an agent that has never been started.  It is written
-         * here rather than by the full render because that resolves
-         * credentials, which can run a command, and a handler runs on
-         * the daemon's main context while the client waits.
+         * file on an agent that has never been started.  Not the full
+         * render, which writes credentials; this one's secrets (an `mcp`
+         * integration's env) are resolved by the render worker, which
+         * writes the file (VENTURE #358) -- never on the main context.
          */
         {
             g_autofree gchar *state_dir = clawt_config_agent_state_dir(
@@ -1190,54 +1455,52 @@ clawt_daemon_handle_agent(
             g_autofree gchar *socket_path = clawt_config_agent_socket_path(
                 self->config, clawt_agent_config_get_id(agent_config));
 
-            if (!clawt_workspace_write_mcp_config(self->config, agent_config,
-                                                  socket_path, state_dir,
-                                                  &error))
+            if (!clawt_workspace_plan_mcp_config(self->config, agent_config,
+                                                 socket_path, state_dir,
+                                                 plan, &error))
                 return clawt_ipc_error_new(request, error->code,
                                            error->message);
         }
 
+        /* And whether each file is there, asked once the writes are done. */
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN, NULL);
         files = clawt_workspace_files(&n_files);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "workspace");
-
-        {
-            g_autofree gchar *workspace =
-                clawt_agent_config_get_workspace(agent_config);
-
-            json_builder_add_string_value(builder, workspace);
-        }
-
-        json_builder_set_member_name(builder, "files");
-        json_builder_begin_array(builder);
 
         for (i = 0; i < n_files; i++) {
             g_autofree gchar *path =
                 clawt_workspace_file_path(agent_config, files[i].name);
 
-            json_builder_begin_object(builder);
-            json_builder_set_member_name(builder, "name");
-            json_builder_add_string_value(builder, files[i].name);
-            json_builder_set_member_name(builder, "path");
-            json_builder_add_string_value(builder, path != NULL ? path : "");
-            json_builder_set_member_name(builder, "title");
-            json_builder_add_string_value(builder, files[i].title);
-            json_builder_set_member_name(builder, "identity");
-            json_builder_add_boolean_value(builder, files[i].identity);
-            json_builder_set_member_name(builder, "generated");
-            json_builder_add_boolean_value(builder, files[i].generated);
-            json_builder_set_member_name(builder, "exists");
-            json_builder_add_boolean_value(
-                builder,
-                path != NULL && g_file_test(path, G_FILE_TEST_EXISTS));
-            json_builder_end_object(builder);
+            if (path != NULL)
+                clawt_file_plan_probe(plan, path);
         }
 
-        json_builder_end_array(builder);
-        json_builder_end_object(builder);
+        answer = g_new0(AgentFilesAnswer, 1);
+        answer->request = json_node_ref(request);
+        answer->config = g_object_ref(self->config);
+        answer->agent_id = g_strdup(agent_id);
 
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        /*
+         * Answered when the worker has written them.  In-process there is
+         * nobody to answer later, so the plan is applied here instead.
+         */
+        if (self->ipc_server != NULL &&
+            clawt_ipc_server_can_defer(self->ipc_server)) {
+            answer->pending = clawt_ipc_server_defer(self->ipc_server,
+                                                     request);
+            clawt_daemon_render_enqueue(self, g_steal_pointer(&plan),
+                                        on_agent_files_rendered, answer,
+                                        agent_files_answer_free);
+            return NULL;
+        }
+
+        clawt_daemon_render_run_now(self, g_steal_pointer(&plan),
+                                    on_agent_files_rendered, answer, NULL);
+        {
+            JsonNode *reply = g_steal_pointer(&answer->reply);
+
+            agent_files_answer_free(answer);
+            return reply;
+        }
     }
 
     if (g_strcmp0(kind, "agent.logs") == 0) {

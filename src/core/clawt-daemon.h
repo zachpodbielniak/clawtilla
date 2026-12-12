@@ -344,7 +344,13 @@ ClawtMcpTools *clawt_daemon_get_mcp_tools(ClawtDaemon *self);
  * @error: (out) (optional): return location for a #GError
  *
  * Renders the agent's configuration, provisions its computer and starts
- * its runtime.
+ * its runtime -- all on the calling thread, blocking until it is done.
+ *
+ * For callers off the daemon's loop, or with nothing else to serve: an
+ * embedding's own thread, the tests.  Code running on the daemon's main
+ * context uses clawt_daemon_start_agent_then() (clawt-daemon-private.h),
+ * which writes the files on the render worker and starts the computer on
+ * a thread (VENTURE #358).
  *
  * Returns: %TRUE if it was started
  */

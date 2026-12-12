@@ -153,6 +153,9 @@ agent_token(Fixture *fixture, const gchar *agent_id)
 	g_autofree gchar *token_path = NULL;
 	gchar *token = NULL;
 
+	/* Written by the render worker since VENTURE #358: waited for. */
+	clawt_daemon_render_flush(fixture->daemon);
+
 	state_dir = clawt_config_agent_state_dir(
 		clawt_daemon_get_config(fixture->daemon), agent_id);
 	token_path = g_build_filename(state_dir, "token", NULL);

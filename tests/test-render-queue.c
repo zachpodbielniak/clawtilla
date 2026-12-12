@@ -1,0 +1,683 @@
+/*
+ * test-render-queue.c - Agents' rendered files are written off the main loop
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * VENTURE #358.  Rendering the fleet -- each agent's scaffold, .mcp.json,
+ * config.yaml and the regions clawtilla owns in TOOLS.org -- used to read
+ * and write every one of those files on the daemon's main context.  It is
+ * planned there now and written by one serial worker.
+ *
+ * The disk is made slow by interposing rename(2), which every atomic
+ * write ends in (clawt_write_file_atomic(): a temporary, then a rename):
+ * each rename onto a real file name sleeps for as long as the test asks.
+ * That is outside the code under test, so this same file builds against a
+ * daemon that still writes on the main loop and shows it failing there.
+ *
+ * Checked:
+ *
+ *  - a fleet render of 50 agents with every write held 200 ms keeps a
+ *    50 ms timer on the main context firing throughout, and the call that
+ *    starts it returns at once;
+ *  - an agent started in the background is spawned only after its own
+ *    render has rewritten its TOOLS.org, with every write held;
+ *  - two renders of one agent queued behind a slow one are written once,
+ *    with the second's content;
+ *  - a render's write that fails on the worker still reaches the reply's
+ *    `refused` list, as a failure inline did;
+ *  - a stopped daemon has written everything it queued, and writes
+ *    nothing after.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <clawtilla.h>
+
+#include <dlfcn.h>
+#include <glib/gstdio.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "clawt-test-util.h"
+#include "core/clawt-daemon-private.h"
+
+/* ── A slow disk ─────────────────────────────────────────────────── */
+
+static gint rename_delay_ms;          /* atomic */
+static GMutex rename_lock;
+static GHashTable *renames;           /* target path -> count, under the lock */
+static gchar *rename_scope;           /* only targets under here count */
+
+/*
+ * rename(2), as every atomic write in the tree ends.  A rename whose
+ * target is a temporary (g_file_set_contents() writing clawtilla's own
+ * temporary) is passed straight through: only the rename that replaces
+ * the real file is delayed and counted, so one write is one count.
+ */
+int
+rename(const char *from, const char *to)
+{
+    static int (*real_rename)(const char *, const char *) = NULL;
+    gint delay;
+
+    if (real_rename == NULL)
+        real_rename = (int (*)(const char *, const char *))
+            dlsym(RTLD_NEXT, "rename");
+
+    if (to != NULL && strstr(to, ".tmp-") == NULL) {
+        gboolean counted = FALSE;
+
+        g_mutex_lock(&rename_lock);
+        if (rename_scope != NULL && g_str_has_prefix(to, rename_scope)) {
+            if (renames == NULL)
+                renames = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+            g_hash_table_insert(renames, g_strdup(to),
+                GUINT_TO_POINTER(GPOINTER_TO_UINT(
+                    g_hash_table_lookup(renames, to)) + 1));
+            counted = TRUE;
+        }
+        g_mutex_unlock(&rename_lock);
+
+        delay = g_atomic_int_get(&rename_delay_ms);
+        if (counted && delay > 0)
+            g_usleep((gulong)delay * 1000);
+    }
+
+    return real_rename(from, to);
+}
+
+static void
+slow_disk(const gchar *scope, gint delay_ms)
+{
+    g_mutex_lock(&rename_lock);
+    g_clear_pointer(&renames, g_hash_table_unref);
+    g_free(rename_scope);
+    rename_scope = g_strdup(scope);
+    g_mutex_unlock(&rename_lock);
+    g_atomic_int_set(&rename_delay_ms, delay_ms);
+}
+
+static guint
+renames_total(void)
+{
+    GHashTableIter iter;
+    gpointer value;
+    guint total = 0;
+
+    g_mutex_lock(&rename_lock);
+    if (renames != NULL) {
+        g_hash_table_iter_init(&iter, renames);
+        while (g_hash_table_iter_next(&iter, NULL, &value))
+            total += GPOINTER_TO_UINT(value);
+    }
+    g_mutex_unlock(&rename_lock);
+
+    return total;
+}
+
+static guint
+renames_of(const gchar *path)
+{
+    guint count = 0;
+
+    g_mutex_lock(&rename_lock);
+    if (renames != NULL)
+        count = GPOINTER_TO_UINT(g_hash_table_lookup(renames, path));
+    g_mutex_unlock(&rename_lock);
+
+    return count;
+}
+
+/* ── A daemon ────────────────────────────────────────────────────── */
+
+typedef struct {
+    gchar        *dir;
+    gchar        *config_path;
+    ClawtDaemon  *daemon;
+    GMainContext *context;
+} Fixture;
+
+static void
+fixture_setup(Fixture *fixture, const gchar *agents_yaml)
+{
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture->dir = g_dir_make_tmp("clawt-render-XXXXXX", NULL);
+    fixture->config_path = g_build_filename(fixture->dir, "config.yaml",
+                                            NULL);
+
+    /* Everything a daemon would otherwise find under $HOME, pinned here. */
+    yaml = g_strdup_printf(
+        "daemon:\n"
+        "  tailscale: false\n"
+        "  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/daemon.sock\"\n"
+        "  automation_dir: \"%s/pods\"\n"
+        "secrets:\n  dir: \"%s/secrets\"\n"
+        "skills:\n  dir: \"%s/skills\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "%s",
+        fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+        fixture->dir, fixture->dir, agents_yaml);
+
+    g_file_set_contents(fixture->config_path, yaml, -1, &error);
+    g_assert_no_error(error);
+
+    fixture->context = g_main_context_new();
+    g_main_context_push_thread_default(fixture->context);
+    fixture->daemon = clawt_daemon_new(fixture->config_path,
+                                       fixture->context);
+}
+
+static void
+fixture_teardown(Fixture *fixture)
+{
+    slow_disk(NULL, 0);
+
+    if (fixture->daemon != NULL) {
+        clawt_daemon_stop(fixture->daemon);
+        g_clear_object(&fixture->daemon);
+    }
+
+    while (g_main_context_iteration(fixture->context, FALSE))
+        ;
+    g_main_context_pop_thread_default(fixture->context);
+    g_main_context_unref(fixture->context);
+    clawt_test_remove_tree(fixture->dir);
+    g_free(fixture->dir);
+    g_free(fixture->config_path);
+}
+
+/*
+ * Waits for whatever the daemon has queued to be written.  A daemon that
+ * writes on the main loop has nothing queued, so this is nothing there.
+ */
+static void
+settle(Fixture *fixture)
+{
+#ifdef CLAWT_DAEMON_RENDER_QUEUE
+    clawt_daemon_render_flush(fixture->daemon);
+#else
+    (void)fixture;
+#endif
+}
+
+static gchar *
+agent_file(Fixture *fixture, const gchar *agent_id, const gchar *name)
+{
+    return g_build_filename(fixture->dir, "agents", agent_id, name, NULL);
+}
+
+static gchar *
+agent_state_file(Fixture *fixture, const gchar *agent_id, const gchar *name)
+{
+    g_autofree gchar *state_dir = clawt_config_agent_state_dir(
+        clawt_daemon_get_config(fixture->daemon), agent_id);
+
+    return g_build_filename(state_dir, name, NULL);
+}
+
+/* ── A main loop that keeps turning ──────────────────────────────── */
+
+typedef struct {
+    guint  ticks;
+    gint64 last;
+    gint64 longest_gap;
+} Ticker;
+
+static gboolean
+on_tick(gpointer user_data)
+{
+    Ticker *ticker = user_data;
+    gint64 now = g_get_monotonic_time();
+
+    if (ticker->last != 0 && now - ticker->last > ticker->longest_gap)
+        ticker->longest_gap = now - ticker->last;
+    ticker->last = now;
+    ticker->ticks++;
+
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * The fleet re-rendered with every write held 200 ms: 50 agents' renders
+ * take at least ten seconds of disk.  On the main loop that is ten
+ * seconds in which nothing else is dispatched; on the worker, the 50 ms
+ * timer never notices.
+ */
+static void
+test_fleet_render_keeps_the_loop_turning(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GString) agents = g_string_new("agents:\n");
+    g_autoptr(GPtrArray) refusals = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *scope = NULL;
+    GSource *timer;
+    Ticker ticker = { 0 };
+    gint64 started;
+    gint64 returned;
+    gint64 deadline;
+    guint i;
+
+    for (i = 0; i < 50; i++)
+        g_string_append_printf(agents,
+            "  - id: agent%02u\n"
+            "    runtime:\n      autostart: false\n"
+            "    computer:\n      type: none\n", i);
+
+    fixture_setup(&fixture, agents->str);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    /* Each agent's config.yaml is where the change below lands. */
+    scope = g_build_filename(fixture.dir, "state", NULL);
+    slow_disk(scope, 200);
+
+    /*
+     * Something every agent's config.yaml says, changed for all 50: a
+     * file that already says what the render would write is left alone.
+     */
+    for (i = 0; i < 50; i++) {
+        g_autofree gchar *id = g_strdup_printf("agent%02u", i);
+
+        clawt_agent_config_set_from_string(
+            clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                   id),
+            "model.model", "re-rendered-model");
+    }
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, on_tick, &ticker, NULL);
+    g_source_attach(timer, fixture.context);
+
+    refusals = clawt_daemon_render_refusals_new();
+    started = g_get_monotonic_time();
+    clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+    returned = g_get_monotonic_time();
+    g_assert_cmpuint(refusals->len, ==, 0);
+
+    /* Planned, not written: the call itself is quick. */
+    g_test_message("render-all returned after %" G_GINT64_FORMAT " ms",
+                   (returned - started) / 1000);
+    g_assert_cmpint(returned - started, <, 2 * G_USEC_PER_SEC);
+
+    /* And the loop turns while the worker writes. */
+    ticker.last = returned;
+    deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    while (renames_total() < 50) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+    settle(&fixture);
+
+    g_test_message("%u writes in %" G_GINT64_FORMAT " ms, %u ticks, "
+                   "longest gap %" G_GINT64_FORMAT " ms",
+                   renames_total(), (g_get_monotonic_time() - started) / 1000,
+                   ticker.ticks, ticker.longest_gap / 1000);
+
+    /* 50 x 200 ms of disk, and the timer firing all the way through. */
+    g_assert_cmpint(g_get_monotonic_time() - started, >=,
+                    10 * G_USEC_PER_SEC - G_USEC_PER_SEC / 10);
+    g_assert_cmpuint(ticker.ticks, >=, 100);
+    g_assert_cmpint(ticker.longest_gap, <, G_USEC_PER_SEC);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    fixture_teardown(&fixture);
+}
+
+/* ── An agent starts from the files its start wrote ──────────────── */
+
+#define STALE_REGION "STALE-INTEGRATIONS-REGION"
+
+typedef struct {
+    gchar    *tools_org;
+    gboolean  started;
+    gboolean  saw_stale;
+    gboolean  saw_region;
+} StartProbe;
+
+/* agent.started: what TOOLS.org says at the moment the process exists. */
+static void
+on_started(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+    StartProbe *probe = user_data;
+    g_autofree gchar *text = NULL;
+
+    (void)bus;
+
+    if (g_strcmp0(clawt_event_get_kind(event), "agent.started") != 0 ||
+        g_strcmp0(clawt_event_get_subject(event), "worker") != 0)
+        return;
+
+    probe->started = TRUE;
+    g_assert_true(g_file_get_contents(probe->tools_org, &text, NULL, NULL));
+    probe->saw_stale = strstr(text, STALE_REGION) != NULL;
+    probe->saw_region =
+        strstr(text, "# BEGIN clawtilla integrations") != NULL;
+}
+
+static void
+test_start_waits_for_its_render(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+    g_autofree gchar *agents = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *stale = NULL;
+    g_autoptr(GError) error = NULL;
+    StartProbe probe = { 0 };
+    const gchar *begin;
+    const gchar *end;
+    gint64 deadline;
+
+    agents = g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+        "    runtime:\n"
+        "      autostart: false\n"
+        "      restart: never\n"
+        "    computer:\n"
+        "      type: none\n",
+        binary);
+
+    /* libreclaw_binary continues the fixture's `defaults:` block. */
+    fixture_setup(&fixture, agents);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    /*
+     * TOOLS.org's integrations region made stale behind the daemon's
+     * back.  The start rewrites it -- and the process must not exist
+     * until it has.
+     */
+    probe.tools_org = agent_file(&fixture, "worker", "TOOLS.org");
+    g_assert_true(g_file_get_contents(probe.tools_org, &text, NULL, NULL));
+    begin = strstr(text, "# BEGIN clawtilla integrations");
+    g_assert_nonnull(begin);
+    end = strstr(begin, "# END clawtilla integrations");
+    g_assert_nonnull(end);
+    {
+        /* The markers kept, what is between them replaced. */
+        const gchar *line_end = strchr(begin, '\n');
+        g_autofree gchar *head = NULL;
+
+        g_assert_nonnull(line_end);
+        head = g_strndup(text, (gsize)(line_end + 1 - text));
+        stale = g_strconcat(head, "\n", STALE_REGION, "\n\n", end, NULL);
+    }
+    g_assert_true(g_file_set_contents(probe.tools_org, stale, -1, NULL));
+
+    {
+        g_autofree gchar *scope = g_build_filename(fixture.dir, NULL);
+
+        slow_disk(scope, 300);
+    }
+
+    g_signal_connect(clawt_daemon_get_event_bus(fixture.daemon), "event",
+                     G_CALLBACK(on_started), &probe);
+
+    clawt_daemon_start_agent_background(fixture.daemon, "worker");
+
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (!probe.started) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(5000);
+    }
+
+    g_signal_handlers_disconnect_by_data(
+        clawt_daemon_get_event_bus(fixture.daemon), &probe);
+
+    g_assert_true(probe.saw_region);
+    g_assert_false(probe.saw_stale);
+
+    clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE);
+    g_free(probe.tools_org);
+    fixture_teardown(&fixture);
+}
+
+/* ── Two quick changes, one write ────────────────────────────────── */
+
+static void
+test_two_changes_one_write(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) refusals = NULL;
+    g_autofree gchar *config_yaml = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *scope = NULL;
+    ClawtAgentConfig *target;
+    ClawtAgentConfig *blocker;
+
+    /* blocker renders first, and holds the worker while target waits. */
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: blocker\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n"
+        "  - id: target\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    target = clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                    "target");
+    blocker = clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                     "blocker");
+    g_assert_nonnull(target);
+    g_assert_nonnull(blocker);
+    config_yaml = agent_state_file(&fixture, "target", "config.yaml");
+
+    scope = g_build_filename(fixture.dir, "state", NULL);
+    slow_disk(scope, 300);
+
+    refusals = clawt_daemon_render_refusals_new();
+
+    /*
+     * blocker changes too, each time: a config.yaml that already says
+     * what a render would write is left alone, and blocker's slow write
+     * is what keeps target's first plan queued when the second arrives.
+     */
+    clawt_agent_config_set_from_string(blocker, "model.model", "blocker-1");
+    clawt_agent_config_set_from_string(target, "model.model", "first-model");
+    clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+    clawt_agent_config_set_from_string(blocker, "model.model", "blocker-2");
+    clawt_agent_config_set_from_string(target, "model.model", "second-model");
+    clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+    g_assert_cmpuint(refusals->len, ==, 0);
+
+    settle(&fixture);
+
+    g_test_message("target's config.yaml written %u times",
+                   renames_of(config_yaml));
+    g_assert_cmpuint(renames_of(config_yaml), ==, 1);
+    g_assert_true(g_file_get_contents(config_yaml, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "second-model"));
+    g_assert_null(strstr(text, "first-model"));
+
+    fixture_teardown(&fixture);
+}
+
+/* ── A failed write is still a refusal ───────────────────────────── */
+
+typedef struct {
+    guint named;
+    guint other;
+} Warnings;
+
+static void
+count_warnings(const gchar *domain, GLogLevelFlags level,
+               const gchar *message, gpointer user_data)
+{
+    Warnings *warnings = user_data;
+
+    (void)domain;
+    (void)level;
+
+    if (strstr(message, "agent keyed: credentials.api_key") != NULL)
+        warnings->named++;
+    else
+        warnings->other++;
+}
+
+/*
+ * A credential whose secret cannot be resolved: resolving it is the
+ * worker's job now (a reference may run a command), and its failure has
+ * to reach the reply of the request that rendered -- and the log, once
+ * -- as it did when it failed inline.
+ */
+static void
+test_a_failed_write_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) frame = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    Warnings warnings = { 0, 0 };
+    GLogLevelFlags was_fatal;
+    JsonObject *payload;
+    JsonArray *refused;
+    guint handler;
+    guint i;
+    gboolean named = FALSE;
+
+    g_setenv("CLAWT_RENDER_TEST_KEY", "sekrit", TRUE);
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: keyed\n"
+        "    credentials:\n"
+        "      api_key: {env: CLAWT_RENDER_TEST_KEY}\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    /* Gone by the next render. */
+    g_unsetenv("CLAWT_RENDER_TEST_KEY");
+
+    was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla",
+                                G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+                                G_LOG_FLAG_RECURSION,
+                                count_warnings, &warnings);
+
+    frame = clawt_ipc_request_new("control.reload", "t1");
+    reply = clawt_daemon_handle_request(fixture.daemon, frame);
+
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
+
+    g_assert_nonnull(reply);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    g_assert_cmpuint(warnings.named, ==, 1);
+
+    payload = json_object_get_object_member(json_node_get_object(reply),
+                                            "payload");
+    refused = json_object_get_array_member(payload, "refused");
+
+    for (i = 0; i < json_array_get_length(refused); i++) {
+        JsonObject *entry = json_array_get_object_element(refused, i);
+
+        if (g_strcmp0(json_object_get_string_member(entry, "agent"),
+                      "keyed") == 0 &&
+            strstr(json_object_get_string_member(entry, "message"),
+                   "credentials.api_key") != NULL)
+            named = TRUE;
+    }
+    g_assert_true(named);
+
+    fixture_teardown(&fixture);
+}
+
+/* ── Stopping drains ─────────────────────────────────────────────── */
+
+static void
+test_stop_drains(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) refusals = NULL;
+    g_autofree gchar *config_yaml = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *scope = NULL;
+    guint written;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: one\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n"
+        "  - id: two\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    config_yaml = agent_state_file(&fixture, "two", "config.yaml");
+    scope = g_build_filename(fixture.dir, "state", NULL);
+    slow_disk(scope, 200);
+
+    clawt_agent_config_set_from_string(
+        clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon), "two"),
+        "model.model", "decided-before-stop");
+    refusals = clawt_daemon_render_refusals_new();
+    clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+
+    /* Stopped at once, with both renders still queued or in flight. */
+    clawt_daemon_stop(fixture.daemon);
+
+    /* Written before stop returned: what the daemon last decided. */
+    written = renames_total();
+    g_assert_cmpuint(renames_of(config_yaml), ==, 1);
+    g_assert_true(g_file_get_contents(config_yaml, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "decided-before-stop"));
+
+    /* And nothing after it. */
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+    g_usleep(G_USEC_PER_SEC / 2);
+    g_assert_cmpuint(renames_total(), ==, written);
+
+    fixture_teardown(&fixture);
+}
+
+int
+main(int argc, char *argv[])
+{
+    clawt_test_init(&argc, &argv);
+
+    g_test_add_func("/render-queue/fleet-render-keeps-the-loop-turning",
+                    test_fleet_render_keeps_the_loop_turning);
+    g_test_add_func("/render-queue/start-waits-for-its-render",
+                    test_start_waits_for_its_render);
+    g_test_add_func("/render-queue/two-changes-one-write",
+                    test_two_changes_one_write);
+    g_test_add_func("/render-queue/failed-write-is-refused",
+                    test_a_failed_write_is_refused);
+    g_test_add_func("/render-queue/stop-drains",
+                    test_stop_drains);
+
+    return g_test_run();
+}

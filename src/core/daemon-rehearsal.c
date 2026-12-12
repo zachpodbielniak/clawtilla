@@ -828,6 +828,15 @@ clone_workspace(const gchar  *from,
 		if (g_strcmp0(name, "tasks") == 0 || g_strcmp0(name, ".mcp.json") == 0)
 			continue;
 
+		/*
+		 * A write in flight: clawt_write_file_atomic()'s temporary,
+		 * which the render worker may rename away while cp reads it
+		 * (VENTURE #358).  Never part of the persona; the file it
+		 * replaces is copied as it stands.
+		 */
+		if (strstr(name, ".tmp-") != NULL)
+			continue;
+
 		source = g_build_filename(from, name, NULL);
 		cp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE, error,
 		                      "cp", "-a", "--reflink=auto", "--", source,
@@ -1082,6 +1091,28 @@ static void copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy);
  * A copy of @live in @r, cloned, configured and started.  Refused, with
  * the reason, for anything clawt_daemon_rehearsal_can_copy() refuses.
  */
+/* A copy's start: one that did not happen takes the copy with it. */
+static void
+on_copy_started(ClawtDaemon  *self,
+                const gchar  *agent_id,
+                const GError *error,
+                gpointer      data)
+{
+	Rehearsal *r;
+	Copy *copy;
+
+	if (error == NULL)
+		return;
+
+	g_warning("rehearsal %s: the copy %s did not start: %s",
+	          (const gchar *)data, agent_id, error->message);
+
+	r = find(self, data);
+	copy = (r != NULL) ? copy_named(r, agent_id) : NULL;
+	if (copy != NULL)
+		copy_remove(self, r, copy);
+}
+
 static Copy *
 copy_make(ClawtDaemon  *self,
           Rehearsal    *r,
@@ -1171,11 +1202,18 @@ copy_make(ClawtDaemon  *self,
 	 * Started, confined: the start itself refuses an agent that asks
 	 * for bwrap where there is none, and never runs it without.
 	 */
-	if (!clawt_agent_confine_check(copy_config, error) ||
-	    !clawt_daemon_start_agent(self, copy->copy, error)) {
+	if (!clawt_agent_confine_check(copy_config, error)) {
 		copy_remove(self, r, copy);
 		return NULL;
 	}
+
+	/*
+	 * Without holding the loop (VENTURE #358): the copy's files go to
+	 * the render worker and its computer comes up on a thread.  A start
+	 * that fails takes the copy away then, and says why.
+	 */
+	clawt_daemon_start_agent_then(self, copy->copy, on_copy_started,
+	                              g_strdup(r->id), g_free);
 
 	return copy;
 }

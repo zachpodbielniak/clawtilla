@@ -1419,6 +1419,8 @@ test_venture_context_reaches_projects_org(void)
         "context|goal:6",
         "{\"name\":\"Ship\",\"current_value\":4,\"target_value\":12}");
     clawt_daemon_refresh_projects_regions(fixture.daemon);
+    /* Queued for the render worker (VENTURE #358): waited for. */
+    clawt_daemon_render_flush(fixture.daemon);
 
     path = g_build_filename(fixture.dir, "agents", "bookkeeper",
                             "PROJECTS.org", NULL);

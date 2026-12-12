@@ -138,15 +138,33 @@ wake_free(gpointer data)
     g_free(wake);
 }
 
+/* A wake's start, said when it did not happen. */
+static void
+on_woken(ClawtDaemon  *self,
+         const gchar  *agent_id,
+         const GError *error,
+         gpointer      data)
+{
+    (void)self;
+    (void)data;
+
+    if (error != NULL)
+        g_warning("%s: a message arrived but the agent would not start: %s",
+                  agent_id, error->message);
+}
+
+/*
+ * Started without holding the loop (VENTURE #358): the agent's files
+ * are written by the render worker and its computer comes up on a
+ * thread; the message waits in its mailbox meanwhile, as it did.
+ */
 static gboolean
 on_wake(gpointer user_data)
 {
     Wake *wake = user_data;
-    g_autoptr(GError) error = NULL;
 
-    if (!clawt_daemon_start_agent(wake->daemon, wake->agent_id, &error))
-        g_warning("%s: a message arrived but the agent would not start: %s",
-                  wake->agent_id, error != NULL ? error->message : "unknown");
+    clawt_daemon_start_agent_then(wake->daemon, wake->agent_id, on_woken,
+                                  NULL, NULL);
 
     return G_SOURCE_REMOVE;
 }

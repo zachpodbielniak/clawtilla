@@ -3598,6 +3598,13 @@ test_history(void)
 
 	daemon_setup(&fixture);
 
+	/*
+	 * The start's persona files are written by the render worker, and
+	 * their history recorded once they land (VENTURE #358): waited for,
+	 * so the baseline is the start's, as when the start wrote inline.
+	 */
+	clawt_daemon_render_flush(fixture.daemon);
+
 	/* baselines, on start */
 	config_before = newest_revision(&fixture, "config", "config");
 	g_assert_cmpint(config_before, >, 0);
@@ -3882,6 +3889,71 @@ test_skill_history_and_tests(void)
 			                                        NULL);
 
 			g_assert_false(g_file_test(ws, G_FILE_TEST_EXISTS));
+		}
+	}
+
+	/*
+	 * And the runs marked.  A run is marked from the task's end through
+	 * the history's thread and back (VENTURE #253); waiting for the
+	 * scratch agents to go used to be enough time for that, but their
+	 * start is no longer finished inline (VENTURE #358), so their removal
+	 * can come first.  Waited for as the event it is: the runs' state
+	 * polled while the contexts turn, until neither is "running".  The
+	 * 60 s bound is a safety net, and says what it last saw.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+		g_autofree gchar *seen = NULL;
+		gboolean open = TRUE;
+
+		clawt_daemon_render_flush(fixture.daemon);
+
+		while (open) {
+			g_autoptr(JsonNode) peek = ask(&fixture, "skill.tests",
+				clawt_ipc_payload_new("skill", "release", NULL));
+			JsonArray *runs = json_object_get_array_member(
+				clawt_ipc_frame_get_payload(peek), "tests");
+			GString *states = g_string_new(NULL);
+			guint r;
+
+			open = FALSE;
+			for (r = 0; runs != NULL && r < json_array_get_length(runs);
+			     r++) {
+				JsonObject *last = json_object_get_object_member(
+					json_array_get_object_element(runs, r), "last");
+				const gchar *state = (last != NULL)
+					? json_object_get_string_member_with_default(
+						last, "state", "")
+					: "(none)";
+
+				g_string_append_printf(states, "%s%s",
+				                       r > 0 ? ", " : "", state);
+				if (g_strcmp0(state, "running") == 0)
+					open = TRUE;
+			}
+
+			g_free(seen);
+			seen = g_string_free(states, FALSE);
+
+			if (open && g_get_monotonic_time() > deadline) {
+				g_test_message("the skill test runs were still open "
+				               "after 60 s: %s", seen);
+				g_test_fail();
+				daemon_teardown(&fixture);
+				return;
+			}
+			/*
+			 * Both contexts: the history's answers complete on the
+			 * thread-default context of whoever asked, which in this
+			 * fixture is the process default, not the daemon's.  The
+			 * synchronous scratch-agent start used to turn it as a side
+			 * effect; nothing in this test did on purpose.
+			 */
+			if (open) {
+				g_main_context_iteration(fixture.context, FALSE);
+				g_main_context_iteration(NULL, FALSE);
+				g_usleep(10000);
+			}
 		}
 	}
 
