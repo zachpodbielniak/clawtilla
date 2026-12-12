@@ -3062,6 +3062,14 @@ clawt_daemon_handle_provenance(
 gint64 clawt_daemon_notices_now(ClawtDaemon *self);
 
 /*
+ * A test hook: how long notice.list's store reads sleep first, on
+ * whichever thread does them -- a slow disk, so a test can show the
+ * daemon's context keeps running while the bell's list is read (VENTURE
+ * #416).  0 for none.
+ */
+void clawt_daemon_notice_set_read_delay(guint milliseconds);
+
+/*
  * clawt_daemon_notices_record:
  * @self: the daemon
  * @event: an event from the bus

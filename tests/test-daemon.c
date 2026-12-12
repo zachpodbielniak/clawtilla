@@ -10535,6 +10535,55 @@ test_persona_reads_keep_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+
+/*
+ * VENTURE #416: notice.list read the notice and decision stores on the
+ * daemon's context whenever a client opened its bell.  The reads are a
+ * pool thread's now.  Slowed to 1.5 s there, over the real socket a
+ * 50 ms tick keeps firing through the read and the answer still comes.
+ */
+static void
+test_notice_list_keeps_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *reply = NULL;
+    GSource *ticker;
+    guint ticks = 0;
+
+    fixture_setup(&fixture, "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    clawt_daemon_notice_set_read_delay(1500);
+    reply = socket_ask(&fixture, connection, "notice.list", "{}", &ticks);
+    clawt_daemon_notice_set_read_delay(0);
+
+    g_assert_nonnull(strstr(reply, "\"kept\""));
+    g_assert_nonnull(strstr(reply, "\"sources\""));
+
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
 /* ── The operator's own computer.exec ────────────────────────────── */
 
 /*
@@ -17636,6 +17685,8 @@ main(int argc, char *argv[])
                     test_the_loop_runs_while_an_exec_is_outstanding);
     g_test_add_func("/daemon/persona-reads-keep-the-loop",
                     test_persona_reads_keep_the_loop);
+    g_test_add_func("/daemon/notice-list-keeps-the-loop",
+                    test_notice_list_keeps_the_loop);
     g_test_add_func("/daemon/loop-runs-while-an-operator-exec-is-outstanding",
                     test_the_loop_runs_while_an_operator_exec_is_outstanding);
     g_test_add_func("/daemon/operator-exec-is-recorded-once-when-it-ends",

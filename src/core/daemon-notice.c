@@ -492,18 +492,14 @@ add_chats(ClawtDaemon *self, JsonBuilder *builder, GHashTable *muted,
 
 /* Open decisions, less the muted agents'.  Returns: how many. */
 static guint
-add_decisions(ClawtDaemon *self, JsonBuilder *builder, GHashTable *muted,
+add_decisions(JsonBuilder *builder, GPtrArray *decisions, GHashTable *muted,
               const gchar *only_agent)
 {
-    g_autoptr(GPtrArray) decisions = NULL;
     guint count = 0;
     guint i;
 
     json_builder_set_member_name(builder, "decisions");
     json_builder_begin_array(builder);
-
-    if (self->decisions != NULL)
-        decisions = clawt_decision_store_list(self->decisions, TRUE);
 
     for (i = 0; decisions != NULL && i < decisions->len; i++) {
         ClawtDecision *decision = g_ptr_array_index(decisions, i);
@@ -581,31 +577,91 @@ add_grok(ClawtDaemon *self, JsonBuilder *builder, GHashTable *muted,
     return count;
 }
 
+/*
+ * What notice.list reads from its two stores, done apart from building
+ * the reply (VENTURE #416): the notice store and the decision store are
+ * SQLite files, and the list was read on the daemon's context every time
+ * a client opened its bell.  Both stores are one connection each, which
+ * SQLite serialises, so the reads can run on a pool thread.
+ */
+typedef struct {
+    ClawtNoticeStore   *notices_store;    /* owned, nullable */
+    ClawtDecisionStore *decisions_store;  /* owned, nullable */
+    gchar              *agent;
+    gboolean            dismissed;
+    guint               limit;
+    gint64              now;
+
+    GHashTable         *muted;
+    GPtrArray          *notices;
+    GPtrArray          *mutes;
+    GPtrArray          *decisions;
+    guint               unread;
+
+    ClawtIpcPending    *pending;          /* when answered later */
+} NoticeListRead;
+
+static void
+notice_list_read_free(gpointer data)
+{
+    NoticeListRead *read = data;
+
+    /* never answered (the daemon went first): let go, not leaked */
+    if (read->pending != NULL)
+        clawt_ipc_pending_respond(read->pending, NULL);
+    g_clear_object(&read->notices_store);
+    g_clear_object(&read->decisions_store);
+    g_free(read->agent);
+    g_clear_pointer(&read->muted, g_hash_table_unref);
+    g_clear_pointer(&read->notices, g_ptr_array_unref);
+    g_clear_pointer(&read->mutes, g_ptr_array_unref);
+    g_clear_pointer(&read->decisions, g_ptr_array_unref);
+    g_free(read);
+}
+
+static guint notice_read_delay_ms;
+
+void
+clawt_daemon_notice_set_read_delay(guint milliseconds)
+{
+    g_atomic_int_set(&notice_read_delay_ms, milliseconds);
+}
+
+/* Any thread: the store reads, nothing else. */
+static void
+notice_list_read(NoticeListRead *read)
+{
+    if (g_atomic_int_get(&notice_read_delay_ms) > 0)
+        g_usleep((gulong)g_atomic_int_get(&notice_read_delay_ms) * 1000);
+
+    read->muted = (read->notices_store != NULL)
+        ? clawt_notice_store_muted_set(read->notices_store, read->now)
+        : g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    if (read->notices_store != NULL) {
+        read->notices = clawt_notice_store_list(read->notices_store,
+                                                read->agent, read->dismissed,
+                                                read->limit);
+        read->unread = clawt_notice_store_count_unread(read->notices_store,
+                                                       read->muted);
+        read->mutes = clawt_notice_store_list_mutes(read->notices_store,
+                                                    read->now);
+    }
+
+    if (read->decisions_store != NULL)
+        read->decisions = clawt_decision_store_list(read->decisions_store,
+                                                    TRUE);
+}
+
+/* On the daemon's context: the reply, from what was read. */
 static JsonNode *
-handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+notice_list_reply(ClawtDaemon *self, JsonNode *request, NoticeListRead *read)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(GHashTable) muted = NULL;
-    g_autoptr(GPtrArray) notices = NULL;
-    g_autoptr(GPtrArray) mutes = NULL;
-    const gchar *agent = clawt_ipc_payload_string(payload, "agent");
-    gboolean dismissed = clawt_ipc_payload_boolean(payload,
-                                                   "include_dismissed",
-                                                   FALSE);
-    gint64 limit = payload_number(payload, "limit", NOTICES_LIST_DEFAULT);
-    gint64 now = clawt_daemon_notices_now(self);
     guint chats;
     guint decisions;
     guint grok;
-    guint unread = 0;
     guint i;
-
-    if (agent != NULL && *agent == '\0')
-        agent = NULL;
-
-    muted = (self->notices != NULL)
-        ? clawt_notice_store_muted_set(self->notices, now)
-        : g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
     json_builder_begin_object(builder);
 
@@ -614,45 +670,35 @@ handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
      * "nothing has needed you" from "nothing is being kept".
      */
     json_builder_set_member_name(builder, "kept");
-    json_builder_add_boolean_value(builder, self->notices != NULL);
+    json_builder_add_boolean_value(builder, read->notices_store != NULL);
 
     json_builder_set_member_name(builder, "notices");
     json_builder_begin_array(builder);
 
-    if (self->notices != NULL) {
-        notices = clawt_notice_store_list(self->notices, agent, dismissed,
-                                          (guint)CLAMP(limit, 0, G_MAXINT));
-
-        for (i = 0; i < notices->len; i++)
-            add_notice(builder, g_ptr_array_index(notices, i), muted);
-
-        unread = clawt_notice_store_count_unread(self->notices, muted);
-    }
+    for (i = 0; read->notices != NULL && i < read->notices->len; i++)
+        add_notice(builder, g_ptr_array_index(read->notices, i), read->muted);
 
     json_builder_end_array(builder);
 
     json_builder_set_member_name(builder, "mutes");
     json_builder_begin_array(builder);
 
-    if (self->notices != NULL) {
-        mutes = clawt_notice_store_list_mutes(self->notices, now);
+    for (i = 0; read->mutes != NULL && i < read->mutes->len; i++) {
+        ClawtNoticeMute *mute = g_ptr_array_index(read->mutes, i);
 
-        for (i = 0; i < mutes->len; i++) {
-            ClawtNoticeMute *mute = g_ptr_array_index(mutes, i);
-
-            json_builder_begin_object(builder);
-            add_string(builder, "agent", mute->agent);
-            json_builder_set_member_name(builder, "until");
-            json_builder_add_int_value(builder, mute->until);
-            json_builder_end_object(builder);
-        }
+        json_builder_begin_object(builder);
+        add_string(builder, "agent", mute->agent);
+        json_builder_set_member_name(builder, "until");
+        json_builder_add_int_value(builder, mute->until);
+        json_builder_end_object(builder);
     }
 
     json_builder_end_array(builder);
 
-    chats = add_chats(self, builder, muted, agent);
-    decisions = add_decisions(self, builder, muted, agent);
-    grok = add_grok(self, builder, muted, agent, now);
+    chats = add_chats(self, builder, read->muted, read->agent);
+    decisions = add_decisions(builder, read->decisions, read->muted,
+                              read->agent);
+    grok = add_grok(self, builder, read->muted, read->agent, read->now);
 
     /*
      * The three other things that want somebody, counted here so every
@@ -670,14 +716,92 @@ handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     json_builder_end_object(builder);
 
     json_builder_set_member_name(builder, "unread");
-    json_builder_add_int_value(builder, unread);
+    json_builder_add_int_value(builder, read->unread);
     json_builder_set_member_name(builder, "total");
     json_builder_add_int_value(builder,
-                               (gint64)chats + decisions + grok + unread);
+                               (gint64)chats + decisions + grok + read->unread);
 
     json_builder_end_object(builder);
 
     return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+notice_list_thread(GTask *task, gpointer source, gpointer data,
+                   GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    notice_list_read(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_notice_list_read(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ClawtDaemon *self = CLAWT_DAEMON(source);
+    NoticeListRead *read = g_task_get_task_data(G_TASK(result));
+    JsonNode *request = clawt_ipc_pending_get_request(read->pending);
+
+    (void)user_data;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&read->pending),
+                              notice_list_reply(self, request, read));
+}
+
+static JsonNode *
+handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    NoticeListRead *read = g_new0(NoticeListRead, 1);
+    const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+    gint64 limit = payload_number(payload, "limit", NOTICES_LIST_DEFAULT);
+    JsonNode *reply;
+
+    if (agent != NULL && *agent == '\0')
+        agent = NULL;
+
+    read->agent = g_strdup(agent);
+    read->dismissed = clawt_ipc_payload_boolean(payload, "include_dismissed",
+                                                FALSE);
+    read->limit = (guint)CLAMP(limit, 0, G_MAXINT);
+    read->now = clawt_daemon_notices_now(self);
+    if (self->notices != NULL)
+        read->notices_store = g_object_ref(self->notices);
+    if (self->decisions != NULL)
+        read->decisions_store = g_object_ref(self->decisions);
+
+    /*
+     * Read on a pool thread and answered from there, over a connection
+     * that can be answered later; in-process, here.  The task is made
+     * under the daemon's context so the answer is built there: the rooms
+     * and the Grok cache it also reads belong to that context.
+     */
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server)) {
+        g_autoptr(GTask) task = NULL;
+
+        read->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+        if (read->pending != NULL) {
+            if (self->main_context != NULL)
+                g_main_context_push_thread_default(self->main_context);
+            /* the daemon as the source: held until the answer is built */
+            task = g_task_new(self, NULL, on_notice_list_read, NULL);
+            if (self->main_context != NULL)
+                g_main_context_pop_thread_default(self->main_context);
+
+            g_task_set_task_data(task, read, notice_list_read_free);
+            g_task_run_in_thread(task, notice_list_thread);
+            return NULL;
+        }
+    }
+
+    notice_list_read(read);
+    reply = notice_list_reply(self, request, read);
+    notice_list_read_free(read);
+
+    return reply;
 }
 
 /* ── The handler ─────────────────────────────────────────────────── */
