@@ -359,7 +359,7 @@ matrix_session(void)
     static SoupSession *session = NULL;
 
     if (session == NULL)
-        session = soup_session_new_with_options("user-agent", USER_AGENT,
+        session = clawt_http_session_new_with_options("user-agent", USER_AGENT,
                                                 "timeout", 20, NULL);
 
     return session;

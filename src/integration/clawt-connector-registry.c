@@ -937,7 +937,7 @@ clawt_connector_registry_refresh_async(const gchar         *base_url,
     self->cache_path = g_strdup(cache_path);
     self->cancellable = (cancellable != NULL) ? g_object_ref(cancellable)
                                               : NULL;
-    self->session = soup_session_new_with_options(
+    self->session = clawt_http_session_new_with_options(
         "user-agent", USER_AGENT, "timeout", REGISTRY_TIMEOUT_SECONDS, NULL);
     self->merged = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          NULL);

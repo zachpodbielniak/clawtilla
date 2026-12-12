@@ -393,7 +393,7 @@ status_async(GMainContext        *context,
      * is what tailscaled expects to see and names nothing on the network.
      */
     address = g_unix_socket_address_new(clawt_tailscale_get_socket_path());
-    session = soup_session_new_with_options("remote-connectable", address,
+    session = clawt_http_session_new_with_options("remote-connectable", address,
                                             "timeout",
                                             LOCALAPI_TIMEOUT_SECONDS, NULL);
     message = clawt_http_message_new(

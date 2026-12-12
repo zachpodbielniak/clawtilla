@@ -71,6 +71,52 @@ clawt_http_message_new(
 );
 
 /**
+ * clawt_http_session_new_with_options:
+ * @first_property_name: the first #SoupSession property to set
+ * @...: its value, then further name/value pairs, ending with %NULL
+ *
+ * Creates a #SoupSession, as soup_session_new_with_options() does, with
+ * the connection idle timer switched off.  Every session clawtilla makes
+ * comes from here or clawt_http_session_new();
+ * tests/test-http-constructors.sh fails the suite on any other.
+ *
+ * libsoup 3.8's idle timer (soup-connection.c idle_timeout()) calls
+ * soup_connection_disconnect() without asking whether the connection is
+ * idle.  Taking a pooled connection re-arms the timer with
+ * g_source_set_ready_time(-1), but GLib dispatches every source it found
+ * ready in the same iteration regardless, so a request that picks up a
+ * connection in the iteration its timer falls due has the connection
+ * disconnected and finalized under it: the request hangs for ever, or,
+ * when its headers were already read, libsoup aborts the process in
+ * soup_message_io_get_response_istream() (VENTURE #396).  A poll whose
+ * interval equals the 60-second default lands there routinely.
+ *
+ * With no timer the pool is pruned by libsoup's own check instead: a
+ * connection the server closed is found unreadable-open when it is next
+ * wanted and dropped then, and a request that loses the race with a
+ * closing server is restarted by libsoup.  Any "idle-timeout" a caller
+ * passes is overridden.
+ *
+ * Returns: (transfer full): the session
+ */
+SoupSession *
+clawt_http_session_new_with_options(
+	const gchar *first_property_name,
+	...
+) G_GNUC_NULL_TERMINATED;
+
+/**
+ * clawt_http_session_new:
+ *
+ * clawt_http_session_new_with_options() with no properties: libsoup's
+ * defaults, less the idle timer.
+ *
+ * Returns: (transfer full): the session
+ */
+SoupSession *
+clawt_http_session_new(void);
+
+/**
  * clawt_http_redirect_refusal:
  * @requested_url: the URL the request was sent to
  * @status: the status the server answered with

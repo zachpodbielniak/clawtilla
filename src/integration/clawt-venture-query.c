@@ -342,9 +342,8 @@ clawt_venture_query_count(
 	mine = g_main_context_new();
 	g_main_context_push_thread_default(mine);
 
-	session = soup_session_new_with_options(
+	session = clawt_http_session_new_with_options(
 		"timeout", timeout_seconds,
-		"idle-timeout", timeout_seconds,
 		"user-agent", USER_AGENT,
 		NULL);
 	message = clawt_http_message_new("GET", url,

@@ -65,6 +65,37 @@ clawt_http_message_new(
 	return (SoupMessage *)g_steal_pointer(&message);
 }
 
+SoupSession *
+clawt_http_session_new_with_options(
+	const gchar *first_property_name,
+	...
+){
+	g_autoptr(SoupSession) session = NULL;
+	va_list args;
+
+	va_start(args, first_property_name);
+	session = (SoupSession *)g_object_new_valist(SOUP_TYPE_SESSION,
+	                                             first_property_name,
+	                                             args);
+	va_end(args);
+
+	/*
+	 * After construction, so no property list can put the timer back:
+	 * the race it opens is libsoup's, and the abort it ends in takes
+	 * every agent on the daemon with it.  See clawt-http.h.
+	 */
+	soup_session_set_idle_timeout(session, 0);
+
+	return (SoupSession *)g_steal_pointer(&session);
+}
+
+SoupSession *
+clawt_http_session_new(
+	void
+){
+	return clawt_http_session_new_with_options(NULL, NULL);
+}
+
 GError *
 clawt_http_redirect_refusal(
 	const gchar *requested_url,

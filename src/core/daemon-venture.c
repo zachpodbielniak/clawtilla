@@ -935,7 +935,7 @@ venture_replay_start(ClawtDaemon *self)
 
     replay->refs = 1;
     replay->daemon = self;
-    replay->session = soup_session_new_with_options(
+    replay->session = clawt_http_session_new_with_options(
         "user-agent", USER_AGENT, "timeout", VENTURE_TIMEOUT_SECONDS, NULL);
     replay->in_flight = g_hash_table_new_full(g_str_hash, g_str_equal,
                                               g_free, NULL);
@@ -1021,7 +1021,7 @@ clawt_daemon_venture_start(ClawtDaemon *self)
 
     transport = g_new0(VentureTransport, 1);
     transport->daemon = self;
-    transport->session = soup_session_new_with_options(
+    transport->session = clawt_http_session_new_with_options(
         "user-agent", USER_AGENT,
         "timeout", VENTURE_TIMEOUT_SECONDS,
         NULL);

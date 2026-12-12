@@ -109,7 +109,7 @@ clawt_mcp_http_client_get_session(ClawtMcpHttpClient *self)
      * another sends its request and never reads the answer.
      */
     if (self->session == NULL)
-        self->session = soup_session_new();
+        self->session = clawt_http_session_new();
     return self->session;
 }
 

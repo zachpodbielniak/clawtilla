@@ -22,6 +22,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-http.h"
 
 #include <string.h>
 
@@ -101,7 +102,7 @@ admin_session(
 		g_main_context_push_thread_default(self->main_context);
 		self->mailserver_session = self->inbox_session_factory != NULL
 			? self->inbox_session_factory(self)
-			: soup_session_new_with_options("timeout", 60, NULL);
+			: clawt_http_session_new_with_options("timeout", 60, NULL);
 		g_main_context_pop_thread_default(self->main_context);
 	}
 	return self->mailserver_session;
