@@ -446,8 +446,6 @@ clawt_gtk_set_label_markdown(GtkLabel *label, const gchar *body)
 static void
 appearance_changed(ClawtWindow *self)
 {
-    g_autoptr(GError) error = NULL;
-
     clawt_gtk_apply_appearance(self->appearance);
 
     /*
@@ -462,9 +460,7 @@ appearance_changed(ClawtWindow *self)
      * the composer inset exists to fix.
      */
     clawt_gtk_push_chat_measure(self);
-
-    if (!clawt_appearance_save(self->appearance, NULL, &error))
-        clawt_window_toast(self, error->message);
+    clawt_gtk_appearance_save_soon(self);
 }
 
 static void

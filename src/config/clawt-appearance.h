@@ -1028,6 +1028,10 @@ gchar *clawt_appearance_to_data(ClawtAppearance *self);
  * @path: (nullable): the file, or %NULL for the default
  * @error: (out) (optional): return location for a #GError
  *
+ * Blocks while the file is read and parsed. Tests call this, and so does
+ * anything that is not a UI thread. The GTK and libregnum clients use
+ * clawt_appearance_load_async().
+ *
  * A missing file is the defaults rather than an error: never having
  * opened the dialog is the ordinary state.
  *
@@ -1042,13 +1046,165 @@ ClawtAppearance *clawt_appearance_load(const gchar *path, GError **error);
  * @path: (nullable): the file, or %NULL for the default
  * @error: (out) (optional): return location for a #GError
  *
+ * Blocks while the file is written. Tests call this. A UI thread uses
+ * #ClawtAppearanceWriter, which debounces and writes on a worker.
+ *
  * Returns: %TRUE if written
  */
 gboolean clawt_appearance_save(ClawtAppearance *self,
                                const gchar     *path,
                                GError         **error);
 
+/**
+ * clawt_appearance_load_async:
+ * @path: (nullable) (type filename): the file, or %NULL for the default
+ * @cancellable: (nullable): a #GCancellable, unused by the read itself
+ * @callback: (scope async) (closure user_data): called on the
+ *   thread-default main context
+ * @user_data: data for @callback
+ *
+ * Reads and parses the file on a worker thread. The calling thread does
+ * not open it. A missing file yields the defaults, as
+ * clawt_appearance_load().
+ */
+void clawt_appearance_load_async(const gchar         *path,
+                                 GCancellable        *cancellable,
+                                 GAsyncReadyCallback  callback,
+                                 gpointer             user_data);
+
+/**
+ * clawt_appearance_load_finish:
+ * @result: a #GAsyncResult from clawt_appearance_load_async()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the settings
+ */
+ClawtAppearance *clawt_appearance_load_finish(GAsyncResult  *result,
+                                              GError       **error);
+
+/**
+ * clawt_appearance_set_from:
+ * @dest: the settings a window already holds
+ * @src: the settings to copy in
+ *
+ * Replaces @dest's fields with @src's. The pointer stays, so a page that
+ * already holds it keeps a live object when a load lands.
+ */
+void clawt_appearance_set_from(ClawtAppearance *dest,
+                               ClawtAppearance *src);
+
+/**
+ * clawt_appearance_merge_edits:
+ * @base: the loaded settings, modified in place
+ * @baseline: the defaults the window started from
+ * @edited: what the window holds after a local edit
+ *
+ * Copies onto @base each field of @edited that differs from @baseline.
+ * An edit made before the file was read survives the load. A field
+ * nobody touched keeps what the file said.
+ */
+void clawt_appearance_merge_edits(ClawtAppearance *base,
+                                  ClawtAppearance *baseline,
+                                  ClawtAppearance *edited);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtAppearance, clawt_appearance_free)
+
+/**
+ * ClawtAppearanceWriter: (skip)
+ *
+ * Debounced writer for one appearance file. The main thread copies the
+ * latest text and arms a timeout. The timeout hands that text to one
+ * worker. A change that arrives while the worker is in the file replaces
+ * the pending text, and that text is what the next write stores. The
+ * worker never touches a widget.
+ *
+ * clawt_appearance_writer_free() does not wait. Text still pending is
+ * handed to a worker, unless the writer is held for the initial load,
+ * in which case it is dropped so a default snapshot cannot replace the
+ * file the load has not read yet.
+ */
+typedef struct _ClawtAppearanceWriter ClawtAppearanceWriter;
+
+/**
+ * clawt_appearance_writer_new: (skip)
+ * @path: (nullable): the file, or %NULL for the default
+ *
+ * Returns: (transfer full): a writer
+ */
+ClawtAppearanceWriter *clawt_appearance_writer_new(const gchar *path);
+
+/**
+ * clawt_appearance_writer_free: (skip)
+ * @writer: (nullable): a writer
+ */
+void clawt_appearance_writer_free(ClawtAppearanceWriter *writer);
+
+/**
+ * clawt_appearance_writer_set_delay: (skip)
+ * @writer: a writer
+ * @delay_ms: how long after the last change before a write starts
+ */
+void clawt_appearance_writer_set_delay(ClawtAppearanceWriter *writer,
+                                       guint                  delay_ms);
+
+/**
+ * clawt_appearance_writer_set_hold: (skip)
+ * @writer: a writer
+ * @hold: %TRUE to keep pending text from being written
+ *
+ * The initial load holds the writer. Releasing it arms the delay if
+ * text is pending.
+ */
+void clawt_appearance_writer_set_hold(ClawtAppearanceWriter *writer,
+                                      gboolean               hold);
+
+/**
+ * clawt_appearance_writer_save_soon: (skip)
+ * @writer: a writer
+ * @appearance: the settings to copy
+ *
+ * Copies @appearance on this thread. Calls inside the delay collapse
+ * to one write of the latest copy.
+ */
+void clawt_appearance_writer_save_soon(ClawtAppearanceWriter *writer,
+                                       ClawtAppearance       *appearance);
+
+/**
+ * clawt_appearance_writer_active: (skip)
+ *
+ * Returns: non-zero while a worker is inside the write
+ */
+gint clawt_appearance_writer_active(ClawtAppearanceWriter *writer);
+
+/**
+ * clawt_appearance_writer_writes_started: (skip)
+ *
+ * Returns: how many writes have entered the worker
+ */
+gint clawt_appearance_writer_writes_started(ClawtAppearanceWriter *writer);
+
+/**
+ * ClawtAppearanceWriterError: (skip)
+ * @error: why the write failed
+ * @user_data: the pointer given with the func
+ *
+ * Called on the main thread. Not called after the writer is freed.
+ */
+typedef void (*ClawtAppearanceWriterError)(const GError *error,
+                                           gpointer      user_data);
+
+/**
+ * clawt_appearance_writer_set_error_func: (skip)
+ * @writer: a writer
+ * @func: (nullable): called on the main thread when a write fails
+ * @user_data: (nullable): passed to @func
+ */
+void clawt_appearance_writer_set_error_func(ClawtAppearanceWriter      *writer,
+                                            ClawtAppearanceWriterError  func,
+                                            gpointer                    user_data);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtAppearanceWriter,
+                              clawt_appearance_writer_free)
 
 /* ── The libregnum client's own settings ──────────────────────────── */
 

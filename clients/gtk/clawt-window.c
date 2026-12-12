@@ -14,6 +14,145 @@
 #include "clawt-window-private.h"
 #include "clawt-gtk-face.h"
 
+/*
+ * The appearance file is read on a worker. This is what the callback
+ * holds, and dispose clears `alive` so a late read cannot touch the
+ * window.
+ */
+typedef struct {
+    ClawtWindow *window;
+    gboolean     alive;
+    gint         gen;
+} GtkAppearanceLoad;
+
+static void
+on_gtk_appearance_error(const GError *error, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    if (self != NULL && error != NULL)
+        clawt_window_toast(self, error->message);
+}
+
+void
+clawt_gtk_appearance_save_soon(ClawtWindow *self)
+{
+    g_return_if_fail(self != NULL);
+
+    if (self->appearance == NULL || self->appearance_writer == NULL)
+        return;
+
+    self->appearance_gen++;
+    clawt_appearance_writer_save_soon(self->appearance_writer, self->appearance);
+}
+
+static void
+on_gtk_appearance_loaded(GObject *source, GAsyncResult *result,
+                         gpointer user_data)
+{
+    GtkAppearanceLoad *load = user_data;
+    ClawtWindow *self;
+    g_autoptr(ClawtAppearance) loaded = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean edited;
+
+    (void)source;
+
+    loaded = clawt_appearance_load_finish(result, &error);
+
+    if (!load->alive || load->window == NULL) {
+        g_free(load);
+        return;
+    }
+
+    self = load->window;
+    self->appearance_load = NULL;
+    edited = load->gen != self->appearance_gen;
+
+    if (loaded == NULL) {
+        g_warning("appearance: %s",
+                  error != NULL ? error->message : "unreadable");
+        loaded = clawt_appearance_new();
+    }
+
+    if (edited && self->appearance_baseline != NULL && self->appearance != NULL)
+        clawt_appearance_merge_edits(loaded, self->appearance_baseline,
+                                     self->appearance);
+
+    if (self->appearance == NULL)
+        self->appearance = clawt_appearance_new();
+
+    clawt_appearance_set_from(self->appearance, loaded);
+
+    if (edited)
+        clawt_appearance_writer_save_soon(self->appearance_writer,
+                                          self->appearance);
+
+    if (self->appearance_writer != NULL)
+        clawt_appearance_writer_set_hold(self->appearance_writer, FALSE);
+
+    clawt_gtk_apply_appearance(self->appearance);
+
+    /*
+     * Restoring the sidebar is not a choice to save. The transient flag
+     * is what on_sidebar_shown() already uses for that.
+     */
+    if (clawt_appearance_get_sidebar_collapsed(self->appearance) &&
+        self->split != NULL) {
+        self->sidebar_transient = TRUE;
+        adw_overlay_split_view_set_show_sidebar(self->split, FALSE);
+        self->sidebar_transient = FALSE;
+        self->sidebar_open = FALSE;
+    }
+
+    g_free(load);
+}
+
+static void
+gtk_appearance_start(ClawtWindow *self)
+{
+    GtkAppearanceLoad *load;
+
+    self->appearance = clawt_appearance_new();
+    self->appearance_baseline = clawt_appearance_copy(self->appearance);
+    self->appearance_writer = clawt_appearance_writer_new(NULL);
+    clawt_appearance_writer_set_delay(self->appearance_writer, 400);
+    clawt_appearance_writer_set_hold(self->appearance_writer, TRUE);
+    clawt_appearance_writer_set_error_func(self->appearance_writer,
+                                           on_gtk_appearance_error, self);
+    clawt_gtk_apply_appearance(self->appearance);
+
+    load = g_new0(GtkAppearanceLoad, 1);
+    load->window = self;
+    load->alive = TRUE;
+    load->gen = self->appearance_gen;
+    self->appearance_load = load;
+    clawt_appearance_load_async(NULL, NULL, on_gtk_appearance_loaded, load);
+}
+
+static void
+gtk_appearance_shutdown(ClawtWindow *self)
+{
+    GtkAppearanceLoad *load;
+
+    load = self->appearance_load;
+
+    if (load != NULL) {
+        load->alive = FALSE;
+        load->window = NULL;
+        self->appearance_load = NULL;
+    }
+
+    if (self->appearance_writer != NULL) {
+        clawt_appearance_writer_set_error_func(self->appearance_writer,
+                                               NULL, NULL);
+        clawt_appearance_writer_free(self->appearance_writer);
+        self->appearance_writer = NULL;
+    }
+
+    g_clear_pointer(&self->appearance_baseline, clawt_appearance_free);
+}
+
 /* Defined below; the inspector and the create dialog both use them. */
 static JsonObject  *chooser_provider(ModelChooser *chooser);
 static void         refresh_settings_images(ClawtWindow *self);
@@ -1989,11 +2128,8 @@ on_sidebar_shown(GObject *object, GParamSpec *pspec, gpointer user_data)
     if (self->appearance != NULL &&
         !adw_overlay_split_view_get_collapsed(ADW_OVERLAY_SPLIT_VIEW(object)) &&
         clawt_appearance_get_sidebar_collapsed(self->appearance) == self->sidebar_open) {
-        g_autoptr(GError) error = NULL;
-
         clawt_appearance_set_sidebar_collapsed(self->appearance, !self->sidebar_open);
-        if (!clawt_appearance_save(self->appearance, NULL, &error))
-            g_warning("could not save the sidebar's state: %s", error->message);
+        clawt_gtk_appearance_save_soon(self);
     }
 }
 
@@ -7699,29 +7835,10 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
     note_daemon_version(self);
 
     /*
-     * Applied before anything is shown, so the window is drawn once at
-     * the right size rather than redrawn a frame later.
+     * Defaults first, so construction does not read the file. The load
+     * lands on the loop and restyles, including the sidebar, then.
      */
-    {
-        g_autoptr(GError) appearance_error = NULL;
-
-        self->appearance = clawt_appearance_load(NULL, &appearance_error);
-
-        if (self->appearance == NULL) {
-            g_warning("appearance: %s", appearance_error->message);
-            self->appearance = clawt_appearance_new();
-        }
-
-        clawt_gtk_apply_appearance(self->appearance);
-
-        /* the agent list as it was left; restoring it is not a choice to save */
-        if (clawt_appearance_get_sidebar_collapsed(self->appearance)) {
-            self->sidebar_transient = TRUE;
-            adw_overlay_split_view_set_show_sidebar(self->split, FALSE);
-            self->sidebar_transient = FALSE;
-            self->sidebar_open = FALSE;
-        }
-    }
+    gtk_appearance_start(self);
 
     reload_connections(self);
     update_connection_label(self);
@@ -7809,6 +7926,7 @@ clawt_window_dispose(GObject *object)
     g_clear_pointer(&self->menu_agent, g_free);
     g_clear_pointer(&self->teams_seen, json_node_unref);
 
+    gtk_appearance_shutdown(self);
     g_clear_pointer(&self->appearance, clawt_appearance_free);
     g_clear_pointer(&self->connections, g_ptr_array_unref);
     g_clear_pointer(&self->connection_status, g_hash_table_unref);

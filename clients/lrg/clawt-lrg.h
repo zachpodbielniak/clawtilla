@@ -153,11 +153,16 @@ struct _ClawtLrgApp {
 
     /* ── look ── */
     ClawtAppearance *appearance;
+    ClawtAppearance *appearance_baseline; /* defaults, until the file lands */
+    ClawtAppearanceWriter *appearance_writer;
+    gpointer         appearance_load; /* in flight; not touched once dead */
+    gint             appearance_gen;
     LrgTheme        *theme;
     gdouble          scale;
     ClawtZoom       *zoom;         /* app zoom; NULL until bind */
     gpointer         zoom_load;    /* in-flight load; not touched once dead */
     gboolean         system_dark;
+    gpointer         scheme_load;  /* color-scheme read; not touched once dead */
 
     /* ── the window ── */
     LrgCanvas       *canvas;
@@ -304,8 +309,12 @@ guint clawt_lrg_app_attach(ClawtLrgApp *app, GSource *source);
 /* Something changed: draw at full rate for a while. */
 void clawt_lrg_app_wake(ClawtLrgApp *app);
 
-/* Re-reads appearance.yaml (or takes @appearance) and restyles the window. */
+/* Restyles from the appearance in memory, or from @appearance. */
 void clawt_lrg_app_apply_appearance(ClawtLrgApp     *app,
+                                    ClawtAppearance *appearance);
+
+/* Debounced write of @appearance, off the frame thread. */
+void clawt_lrg_appearance_save_soon(ClawtLrgApp     *app,
                                     ClawtAppearance *appearance);
 
 /* Arms app zoom: the shared step table, restored from ui-zoom.yaml. */
@@ -324,6 +333,9 @@ void clawt_lrg_app_switch_connection(ClawtLrgApp     *app,
 /* ── lrg-window.c: the shell ───────────────────────────────────────── */
 
 LrgWidget *clawt_lrg_window_build(ClawtLrgApp *app);
+
+/* Puts the sidebar where appearance.yaml says, without a resize. */
+void       clawt_lrg_window_sync_sidebar(ClawtLrgApp *app);
 
 /* Caps the page column at the width the window leaves it; every frame. */
 void       clawt_lrg_window_resize(ClawtLrgApp *app, gfloat width,

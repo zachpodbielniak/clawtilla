@@ -413,8 +413,6 @@ clawt_lrg_window_sidebar_shown(ClawtLrgApp *app)
 void
 clawt_lrg_window_toggle_sidebar(ClawtLrgApp *app)
 {
-    g_autoptr(GError) error = NULL;
-
     /*
      * Narrow, the toggle opens and closes the drawer and remembers
      * nothing: the window being small is not a decision about the
@@ -428,8 +426,7 @@ clawt_lrg_window_toggle_sidebar(ClawtLrgApp *app)
         clawt_appearance_set_sidebar_collapsed(
             app->appearance,
             !clawt_appearance_get_sidebar_collapsed(app->appearance));
-        if (!clawt_appearance_save(app->appearance, NULL, &error))
-            g_warning("could not save the sidebar's state: %s", error->message);
+        clawt_lrg_appearance_save_soon(app, app->appearance);
     }
 
     place_sidebar(app);
@@ -443,6 +440,12 @@ close_drawer(ClawtLrgApp *app)
         shell.drawer_open = FALSE;
         place_sidebar(app);
     }
+}
+
+void
+clawt_lrg_window_sync_sidebar(ClawtLrgApp *app)
+{
+    place_sidebar(app);
 }
 
 void

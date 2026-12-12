@@ -1779,6 +1779,12 @@ They are per-machine by nature too: the size that is right on a laptop is
 not the size that is right on a 4K panel, and that is often the same
 fleet seen from both.
 
+The write is debounced and runs on a worker thread, so a burst of
+changes is one write and neither client's UI thread opens the file.
+Opening a window applies the defaults until that read finishes, then
+restyles. The libregnum client's sidebar flag is the same file and the
+same writer. Its desktop colour scheme is read on a worker too.
+
 A size outside 6--48pt is clamped rather than refused. This file invites
 hand-editing, and a 2 or a 2000 in it would make the settings dialog
 unreadable and therefore unable to fix itself.

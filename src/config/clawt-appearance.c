@@ -10,6 +10,13 @@
 #include "clawtilla.h"
 #include "config/clawt-appearance.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <glib/gstdio.h>
 #include <yaml-glib.h>
 
 /*
@@ -161,6 +168,109 @@ clawt_appearance_free(ClawtAppearance *self)
     g_free(self->palette);
     g_free(self->lrg_accent);
     g_free(self);
+}
+
+static void
+take_string_if_edited(gchar       **dest,
+                      const gchar  *baseline,
+                      const gchar  *edited)
+{
+    if (g_strcmp0(baseline, edited) == 0)
+        return;
+
+    g_free(*dest);
+    *dest = g_strdup(edited);
+}
+
+void
+clawt_appearance_set_from(ClawtAppearance *dest, ClawtAppearance *src)
+{
+    ClawtAppearance *copy;
+    ClawtAppearance swapped;
+
+    g_return_if_fail(dest != NULL);
+    g_return_if_fail(src != NULL);
+
+    /*
+     * Swap the fields into a temporary and free that, so @dest's address
+     * does not change and its old strings are still released.
+     */
+    copy = clawt_appearance_copy(src);
+    swapped = *dest;
+    *dest = *copy;
+    *copy = swapped;
+    clawt_appearance_free(copy);
+}
+
+void
+clawt_appearance_merge_edits(ClawtAppearance *base,
+                             ClawtAppearance *baseline,
+                             ClawtAppearance *edited)
+{
+    g_return_if_fail(base != NULL);
+    g_return_if_fail(baseline != NULL);
+    g_return_if_fail(edited != NULL);
+
+    if (edited->theme != baseline->theme)
+        base->theme = edited->theme;
+
+    take_string_if_edited(&base->font, baseline->font, edited->font);
+
+    if (edited->font_size != baseline->font_size)
+        base->font_size = edited->font_size;
+
+    take_string_if_edited(&base->monospace_font, baseline->monospace_font,
+                          edited->monospace_font);
+
+    if (edited->monospace_size != baseline->monospace_size)
+        base->monospace_size = edited->monospace_size;
+
+    if (edited->measure_unit != baseline->measure_unit)
+        base->measure_unit = edited->measure_unit;
+
+    if (edited->measure != baseline->measure)
+        base->measure = edited->measure;
+
+    if (edited->run_spacing != baseline->run_spacing)
+        base->run_spacing = edited->run_spacing;
+
+    if (edited->hide_descriptions != baseline->hide_descriptions)
+        base->hide_descriptions = edited->hide_descriptions;
+
+    if (edited->sidebar_collapsed != baseline->sidebar_collapsed)
+        base->sidebar_collapsed = edited->sidebar_collapsed;
+
+    if (edited->still_faces != baseline->still_faces)
+        base->still_faces = edited->still_faces;
+
+    if (edited->window_buttons != baseline->window_buttons)
+        base->window_buttons = edited->window_buttons;
+
+    if (edited->office_mode != baseline->office_mode)
+        base->office_mode = edited->office_mode;
+
+    if (edited->office_zoom != baseline->office_zoom)
+        base->office_zoom = edited->office_zoom;
+
+    if (edited->office_usage != baseline->office_usage)
+        base->office_usage = edited->office_usage;
+
+    take_string_if_edited(&base->palette, baseline->palette, edited->palette);
+
+    if (edited->lrg_motion != baseline->lrg_motion)
+        base->lrg_motion = edited->lrg_motion;
+
+    if (edited->lrg_material != baseline->lrg_material)
+        base->lrg_material = edited->lrg_material;
+
+    if (edited->lrg_background != baseline->lrg_background)
+        base->lrg_background = edited->lrg_background;
+
+    take_string_if_edited(&base->lrg_accent, baseline->lrg_accent,
+                          edited->lrg_accent);
+
+    if (edited->lrg_scale != baseline->lrg_scale)
+        base->lrg_scale = edited->lrg_scale;
 }
 
 ClawtTheme
@@ -2159,6 +2269,467 @@ clawt_appearance_save(ClawtAppearance *self, const gchar *path,
      * person wrote themselves would be an odd thing to lock down.
      */
     return clawt_write_file_atomic(resolved, text, -1, 0644, FALSE, error);
+}
+
+/* ── Async load and the debounced writer ──────────────────────────── */
+
+/*
+ * Shared with every in-flight write so the writer struct can be freed
+ * while a worker is still in the file. Touched from the worker only
+ * through the atomics. Everything else is the main thread.
+ */
+typedef struct {
+    gint                    ref_count;
+    gint                    in_worker;
+    gint                    writes;
+    gboolean                hold;
+    gboolean                starting;
+    gchar                  *path;
+    gchar                  *pending;
+    ClawtAppearanceWriter *writer;
+} ClawtAppearanceIo;
+
+struct _ClawtAppearanceWriter {
+    guint                       delay_ms;
+    guint                       save_id;
+    ClawtAppearanceIo          *io;
+    ClawtAppearanceWriterError  on_error;
+    gpointer                    error_data;
+};
+
+typedef struct {
+    gchar             *path;
+    gchar             *text;
+    ClawtAppearanceIo *io;
+} AppearanceWrite;
+
+static ClawtAppearanceIo *
+io_new(const gchar *path)
+{
+    ClawtAppearanceIo *io = g_new0(ClawtAppearanceIo, 1);
+
+    io->ref_count = 1;
+    io->path = g_strdup(path);
+    return io;
+}
+
+static ClawtAppearanceIo *
+io_ref(ClawtAppearanceIo *io)
+{
+    g_atomic_int_inc(&io->ref_count);
+    return io;
+}
+
+static void
+io_unref(ClawtAppearanceIo *io)
+{
+    if (io == NULL)
+        return;
+
+    if (!g_atomic_int_dec_and_test(&io->ref_count))
+        return;
+
+    g_free(io->path);
+    g_free(io->pending);
+    g_free(io);
+}
+
+static gchar *
+resolve_appearance_path(const gchar *path)
+{
+    if (path != NULL)
+        return clawt_expand_path(path);
+
+    return clawt_appearance_default_path();
+}
+
+static gboolean
+write_all_fd(gint fd, const gchar *text, GError **error)
+{
+    gsize len = strlen(text);
+    gsize off = 0;
+
+    while (off < len) {
+        gssize n = write(fd, text + off, len - off);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "writing appearance: %s", g_strerror(errno));
+            return FALSE;
+        }
+
+        off += (gsize)n;
+    }
+
+    return TRUE;
+}
+
+/*
+ * A FIFO has to be opened directly. clawt_write_file_atomic() writes a
+ * temporary and rename()s it onto the destination, and rename() replaces
+ * a FIFO with a regular file instead of blocking, which would hide a
+ * stalled write from the main loop. Same shape as clients/clawt-zoom.c.
+ */
+static gboolean
+write_appearance_bytes(const gchar *path, const gchar *text, GError **error)
+{
+    gboolean special;
+    gint fd;
+
+    special = g_file_test(path, G_FILE_TEST_EXISTS) &&
+              !g_file_test(path, G_FILE_TEST_IS_REGULAR);
+
+    if (special) {
+        do {
+            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        } while (fd < 0 && errno == EINTR);
+
+        if (fd < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "opening %s: %s", path, g_strerror(errno));
+            return FALSE;
+        }
+
+        if (!write_all_fd(fd, text, error)) {
+            close(fd);
+            return FALSE;
+        }
+
+        if (close(fd) < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "closing %s: %s", path, g_strerror(errno));
+            return FALSE;
+        }
+
+        return TRUE;
+    }
+
+    {
+        g_autofree gchar *tmp = g_strdup_printf("%s.XXXXXX", path);
+        gboolean ok;
+
+        fd = g_mkstemp(tmp);
+
+        if (fd < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "creating %s: %s", tmp, g_strerror(errno));
+            return FALSE;
+        }
+
+        ok = write_all_fd(fd, text, error);
+
+        if (ok && fchmod(fd, 0644) < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "setting mode on %s: %s", tmp, g_strerror(errno));
+            ok = FALSE;
+        }
+
+        if (ok && close(fd) < 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "closing %s: %s", tmp, g_strerror(errno));
+            ok = FALSE;
+        } else if (!ok) {
+            close(fd);
+        }
+
+        if (ok && g_rename(tmp, path) != 0) {
+            g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
+                        "replacing %s: %s", path, g_strerror(errno));
+            ok = FALSE;
+        }
+
+        if (!ok)
+            g_unlink(tmp);
+
+        return ok;
+    }
+}
+
+static void
+appearance_write_thread(GTask *task, gpointer source, gpointer task_data,
+                        GCancellable *cancellable)
+{
+    AppearanceWrite *job = task_data;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    /*
+     * Counted at entry, before the write can block, so a stalled open
+     * is already one write and not zero.
+     */
+    g_atomic_int_inc(&job->io->writes);
+    g_atomic_int_set(&job->io->in_worker, 1);
+
+    dir = g_path_get_dirname(job->path);
+
+    if (!clawt_ensure_dir(dir, 0700, &error)) {
+        /* error set */
+    } else if (!write_appearance_bytes(job->path, job->text, &error)) {
+        /* error set */
+    }
+
+    g_atomic_int_set(&job->io->in_worker, 0);
+
+    if (error != NULL)
+        g_task_return_error(task, g_steal_pointer(&error));
+    else
+        g_task_return_boolean(task, TRUE);
+}
+
+static void
+appearance_write_free(gpointer data)
+{
+    AppearanceWrite *job = data;
+
+    if (job == NULL)
+        return;
+
+    g_free(job->path);
+    g_free(job->text);
+    io_unref(job->io);
+    g_free(job);
+}
+
+static void writer_kick(ClawtAppearanceIo *io);
+
+static void
+on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ClawtAppearanceIo *io = user_data;
+    g_autoptr(GError) error = NULL;
+    ClawtAppearanceWriter *writer;
+
+    (void)source;
+
+    g_task_propagate_boolean(G_TASK(result), &error);
+    io->starting = FALSE;
+    writer = io->writer;
+
+    if (writer != NULL && error != NULL && writer->on_error != NULL)
+        writer->on_error(error, writer->error_data);
+
+    writer_kick(io);
+    io_unref(io);
+}
+
+static void
+writer_kick(ClawtAppearanceIo *io)
+{
+    AppearanceWrite *job;
+    GTask *task;
+
+    if (io->hold)
+        return;
+
+    if (io->starting || g_atomic_int_get(&io->in_worker))
+        return;
+
+    if (io->pending == NULL)
+        return;
+
+    job = g_new0(AppearanceWrite, 1);
+    job->path = g_strdup(io->path);
+    job->text = g_steal_pointer(&io->pending);
+    job->io = io_ref(io);
+    io->starting = TRUE;
+
+    task = g_task_new(NULL, NULL, on_write_done, io_ref(io));
+    g_task_set_source_tag(task, (gpointer)clawt_appearance_writer_save_soon);
+    g_task_set_task_data(task, job, appearance_write_free);
+    g_task_run_in_thread(task, appearance_write_thread);
+    g_object_unref(task);
+}
+
+static gboolean
+on_save_due(gpointer user_data)
+{
+    ClawtAppearanceWriter *self = user_data;
+
+    self->save_id = 0;
+    writer_kick(self->io);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+arm_save(ClawtAppearanceWriter *self)
+{
+    ClawtAppearanceIo *io = self->io;
+
+    if (self->save_id != 0) {
+        g_source_remove(self->save_id);
+        self->save_id = 0;
+    }
+
+    if (io->hold || io->starting || g_atomic_int_get(&io->in_worker))
+        return;
+
+    if (io->pending == NULL)
+        return;
+
+    self->save_id = g_timeout_add(self->delay_ms, on_save_due, self);
+}
+
+ClawtAppearanceWriter *
+clawt_appearance_writer_new(const gchar *path)
+{
+    ClawtAppearanceWriter *self = g_new0(ClawtAppearanceWriter, 1);
+    g_autofree gchar *resolved = resolve_appearance_path(path);
+
+    self->delay_ms = 400;
+    self->io = io_new(resolved);
+    self->io->writer = self;
+    return self;
+}
+
+void
+clawt_appearance_writer_free(ClawtAppearanceWriter *self)
+{
+    ClawtAppearanceIo *io;
+
+    if (self == NULL)
+        return;
+
+    if (self->save_id != 0) {
+        g_source_remove(self->save_id);
+        self->save_id = 0;
+    }
+
+    io = self->io;
+    io->writer = NULL;
+    self->on_error = NULL;
+
+    /*
+     * Held means the initial load has not landed. The pending text is a
+     * snapshot of the defaults, and writing it would replace the file.
+     * After the load, a free flushes on a worker and does not wait.
+     */
+    if (io->hold) {
+        g_free(io->pending);
+        io->pending = NULL;
+    }
+
+    writer_kick(io);
+    io_unref(io);
+    g_free(self);
+}
+
+void
+clawt_appearance_writer_set_delay(ClawtAppearanceWriter *self, guint delay_ms)
+{
+    g_return_if_fail(self != NULL);
+    self->delay_ms = delay_ms;
+}
+
+void
+clawt_appearance_writer_set_hold(ClawtAppearanceWriter *self, gboolean hold)
+{
+    g_return_if_fail(self != NULL);
+    self->io->hold = hold ? TRUE : FALSE;
+
+    if (!self->io->hold)
+        arm_save(self);
+}
+
+void
+clawt_appearance_writer_save_soon(ClawtAppearanceWriter *self,
+                                  ClawtAppearance       *appearance)
+{
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(appearance != NULL);
+
+    g_free(self->io->pending);
+    self->io->pending = clawt_appearance_to_data(appearance);
+    arm_save(self);
+}
+
+void
+clawt_appearance_writer_set_error_func(ClawtAppearanceWriter      *self,
+                                       ClawtAppearanceWriterError  func,
+                                       gpointer                    user_data)
+{
+    g_return_if_fail(self != NULL);
+    self->on_error = func;
+    self->error_data = user_data;
+}
+
+gint
+clawt_appearance_writer_active(ClawtAppearanceWriter *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return g_atomic_int_get(&self->io->in_worker);
+}
+
+gint
+clawt_appearance_writer_writes_started(ClawtAppearanceWriter *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return g_atomic_int_get(&self->io->writes);
+}
+
+static void
+appearance_load_thread(GTask *task, gpointer source, gpointer task_data,
+                       GCancellable *cancellable)
+{
+    const gchar *path = task_data;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtAppearance *appearance;
+
+    (void)source;
+    (void)cancellable;
+
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+        g_task_return_pointer(task, clawt_appearance_new(),
+                              (GDestroyNotify)clawt_appearance_free);
+        return;
+    }
+
+    if (!g_file_get_contents(path, &text, NULL, &error)) {
+        g_prefix_error(&error, "%s: ", path);
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    appearance = clawt_appearance_parse(text, &error);
+
+    if (appearance == NULL) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    g_task_return_pointer(task, appearance,
+                          (GDestroyNotify)clawt_appearance_free);
+}
+
+void
+clawt_appearance_load_async(const gchar *path, GCancellable *cancellable,
+                            GAsyncReadyCallback callback, gpointer user_data)
+{
+    GTask *task;
+    g_autofree gchar *resolved = resolve_appearance_path(path);
+
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(task, (gpointer)clawt_appearance_load_async);
+    g_task_set_task_data(task, g_steal_pointer(&resolved), g_free);
+    g_task_run_in_thread(task, appearance_load_thread);
+    g_object_unref(task);
+}
+
+ClawtAppearance *
+clawt_appearance_load_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+    g_return_val_if_fail(g_task_get_source_tag(G_TASK(result)) ==
+                             (gpointer)clawt_appearance_load_async,
+                         NULL);
+
+    return (ClawtAppearance *)g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /* ── The libregnum client's own settings ──────────────────────────── */

@@ -245,25 +245,17 @@ clawt_lrg_app_wake(ClawtLrgApp *app)
 /* ── Appearance ───────────────────────────────────────────────────── */
 
 /*
- * appearance.yaml, read once.  Its own step because the window needs one
- * answer from it -- whether to draw buttons -- before the window exists,
- * and the rest of the appearance is applied only after.
+ * The appearance object, created once. The file is read on a worker
+ * started from clawt_lrg_app_new(); until it lands the window uses the
+ * defaults this creates.
  */
 static void
 load_appearance_once(ClawtLrgApp *app)
 {
-    g_autoptr(GError) error = NULL;
-
     if (app->appearance != NULL)
         return;
 
-    app->appearance = clawt_appearance_load(NULL, &error);
-
-    if (app->appearance == NULL) {
-        g_warning("%s: appearance.yaml: %s", CLAWT_LRG_BIN_NAME,
-                  error->message);
-        app->appearance = clawt_appearance_new();
-    }
+    app->appearance = clawt_appearance_new();
 }
 
 /*
@@ -691,6 +683,246 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
     clawt_lrg_show_page(app, CLAWT_PAGE_CHAT);
 }
 
+/* ── Appearance file and desktop colour scheme, off this thread ── */
+
+typedef struct {
+    ClawtLrgApp *app;
+    gboolean     alive;
+    gint         gen;
+} LrgAppearanceLoad;
+
+typedef struct {
+    ClawtLrgApp *app;
+    gboolean     alive;
+} LrgSchemeLoad;
+
+static void
+on_lrg_appearance_error(const GError *error, gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+
+    if (app == NULL || app->toasts == NULL || error == NULL)
+        return;
+
+    clawt_lrg_toast(app, error->message);
+}
+
+void
+clawt_lrg_appearance_save_soon(ClawtLrgApp *app, ClawtAppearance *appearance)
+{
+    g_return_if_fail(app != NULL);
+
+    if (appearance == NULL || app->appearance_writer == NULL)
+        return;
+
+    app->appearance_gen++;
+    clawt_appearance_writer_save_soon(app->appearance_writer, appearance);
+}
+
+static void
+on_lrg_appearance_loaded(GObject *source, GAsyncResult *result,
+                         gpointer user_data)
+{
+    LrgAppearanceLoad *load = user_data;
+    ClawtLrgApp *app;
+    g_autoptr(ClawtAppearance) loaded = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean edited;
+
+    (void)source;
+
+    loaded = clawt_appearance_load_finish(result, &error);
+
+    if (!load->alive || load->app == NULL) {
+        g_free(load);
+        return;
+    }
+
+    app = load->app;
+    app->appearance_load = NULL;
+    edited = load->gen != app->appearance_gen;
+
+    if (loaded == NULL) {
+        g_warning("appearance: %s",
+                  error != NULL ? error->message : "unreadable");
+        loaded = clawt_appearance_new();
+    }
+
+    if (edited && app->appearance_baseline != NULL &&
+        app->appearance != NULL)
+        clawt_appearance_merge_edits(loaded, app->appearance_baseline,
+                                     app->appearance);
+
+    if (app->appearance == NULL)
+        app->appearance = clawt_appearance_new();
+
+    clawt_appearance_set_from(app->appearance, loaded);
+
+    /*
+     * Still held, so this replaces the pending text and does not arm a
+     * timer full of the defaults. Releasing the hold is what arms it.
+     * save_soon() on the app would bump the generation again.
+     */
+    if (edited && app->appearance_writer != NULL)
+        clawt_appearance_writer_save_soon(app->appearance_writer,
+                                          app->appearance);
+
+    if (app->appearance_writer != NULL)
+        clawt_appearance_writer_set_hold(app->appearance_writer, FALSE);
+
+    if (app->canvas != NULL)
+        clawt_lrg_app_apply_appearance(app, NULL);
+
+    if (app->root != NULL)
+        clawt_lrg_window_sync_sidebar(app);
+
+    g_free(load);
+}
+
+static void
+lrg_appearance_start(ClawtLrgApp *app)
+{
+    LrgAppearanceLoad *load;
+
+    app->appearance = clawt_appearance_new();
+    app->appearance_baseline = clawt_appearance_copy(app->appearance);
+    app->appearance_writer = clawt_appearance_writer_new(NULL);
+    clawt_appearance_writer_set_delay(app->appearance_writer, 400);
+    clawt_appearance_writer_set_hold(app->appearance_writer, TRUE);
+    clawt_appearance_writer_set_error_func(app->appearance_writer,
+                                           on_lrg_appearance_error, app);
+
+    load = g_new0(LrgAppearanceLoad, 1);
+    load->app = app;
+    load->alive = TRUE;
+    load->gen = app->appearance_gen;
+    app->appearance_load = load;
+
+    g_main_context_push_thread_default(app->context);
+    clawt_appearance_load_async(NULL, NULL, on_lrg_appearance_loaded, load);
+    g_main_context_pop_thread_default(app->context);
+}
+
+/*
+ * GNOME keeps the colour scheme in GSettings. The lookup and the read
+ * both touch the schema files, so they run here and not in app_new().
+ * A missing schema is "dark", which is what the window assumed before
+ * this read existed. The default schema source is not owned.
+ */
+static void
+color_scheme_thread(GTask *task, gpointer source, gpointer task_data,
+                    GCancellable *cancellable)
+{
+    GSettingsSchemaSource *schemas;
+    g_autoptr(GSettingsSchema) schema = NULL;
+    gboolean dark = TRUE;
+
+    (void)source;
+    (void)task_data;
+    (void)cancellable;
+
+    schemas = g_settings_schema_source_get_default();
+
+    if (schemas != NULL)
+        schema = g_settings_schema_source_lookup(
+            schemas, "org.gnome.desktop.interface", TRUE);
+
+    if (schema != NULL &&
+        g_settings_schema_has_key(schema, "color-scheme")) {
+        g_autoptr(GSettings) settings =
+            g_settings_new("org.gnome.desktop.interface");
+        g_autofree gchar *scheme =
+            g_settings_get_string(settings, "color-scheme");
+
+        dark = g_strcmp0(scheme, "prefer-light") != 0 &&
+               g_strcmp0(scheme, "default") != 0;
+    }
+
+    g_task_return_boolean(task, dark);
+}
+
+static void
+on_color_scheme(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    LrgSchemeLoad *load = user_data;
+    gboolean dark;
+
+    (void)source;
+
+    dark = g_task_propagate_boolean(G_TASK(result), NULL);
+
+    if (!load->alive || load->app == NULL) {
+        g_free(load);
+        return;
+    }
+
+    load->app->scheme_load = NULL;
+    load->app->system_dark = dark;
+
+    if (load->app->canvas != NULL)
+        clawt_lrg_app_apply_appearance(load->app, NULL);
+
+    g_free(load);
+}
+
+static void
+lrg_scheme_start(ClawtLrgApp *app)
+{
+    LrgSchemeLoad *load;
+    GTask *task;
+
+    app->system_dark = TRUE;
+    load = g_new0(LrgSchemeLoad, 1);
+    load->app = app;
+    load->alive = TRUE;
+    app->scheme_load = load;
+
+    g_main_context_push_thread_default(app->context);
+    task = g_task_new(NULL, NULL, on_color_scheme, load);
+    g_task_set_source_tag(task, (gpointer)lrg_scheme_start);
+    g_task_run_in_thread(task, color_scheme_thread);
+    g_object_unref(task);
+    g_main_context_pop_thread_default(app->context);
+}
+
+/*
+ * Marks in-flight reads dead and drops the writer. Free does not join
+ * a worker: after the load has landed, pending text is flushed onto a
+ * worker; while the load is still held, pending text is dropped so a
+ * default snapshot cannot replace the file.
+ */
+static void
+lrg_appearance_shutdown(ClawtLrgApp *app)
+{
+    LrgAppearanceLoad *load;
+    LrgSchemeLoad *scheme;
+
+    load = app->appearance_load;
+
+    if (load != NULL) {
+        load->alive = FALSE;
+        load->app = NULL;
+        app->appearance_load = NULL;
+    }
+
+    scheme = app->scheme_load;
+
+    if (scheme != NULL) {
+        scheme->alive = FALSE;
+        scheme->app = NULL;
+        app->scheme_load = NULL;
+    }
+
+    if (app->appearance_writer != NULL) {
+        clawt_appearance_writer_set_error_func(app->appearance_writer,
+                                               NULL, NULL);
+        clawt_appearance_writer_free(app->appearance_writer);
+        app->appearance_writer = NULL;
+    }
+
+    g_clear_pointer(&app->appearance_baseline, clawt_appearance_free);
+}
+
 /* ── Lifecycle ────────────────────────────────────────────────────── */
 
 ClawtLrgApp *
@@ -713,31 +945,11 @@ clawt_lrg_app_new(ClawtClient *client, ClawtConnection *connection)
         (GDestroyNotify)g_source_unref);
 
     /*
-     * There is no portable way to ask the desktop for its colour scheme
-     * from raylib; GNOME's answer is in GSettings, and it is only read if
-     * the schema is installed (a missing schema aborts the process).
+     * Defaults now. The file and the desktop colour scheme are read on
+     * workers; the callbacks restyle when they land.
      */
-    {
-        GSettingsSchemaSource *source = g_settings_schema_source_get_default();
-        g_autoptr(GSettingsSchema) schema = (source != NULL)
-            ? g_settings_schema_source_lookup(source,
-                                              "org.gnome.desktop.interface",
-                                              TRUE)
-            : NULL;
-
-        app->system_dark = TRUE;
-
-        if (schema != NULL && g_settings_schema_has_key(schema,
-                                                        "color-scheme")) {
-            g_autoptr(GSettings) settings =
-                g_settings_new("org.gnome.desktop.interface");
-            g_autofree gchar *scheme =
-                g_settings_get_string(settings, "color-scheme");
-
-            app->system_dark = g_strcmp0(scheme, "prefer-light") != 0 &&
-                               g_strcmp0(scheme, "default") != 0;
-        }
-    }
+    lrg_appearance_start(app);
+    lrg_scheme_start(app);
 
     return app;
 }
@@ -772,6 +984,7 @@ clawt_lrg_app_free(ClawtLrgApp *app)
         app->zoom_load = NULL;
     }
 
+    lrg_appearance_shutdown(app);
     g_clear_pointer(&app->zoom, clawt_zoom_free);
     g_clear_object(&app->canvas);
     g_clear_object(&app->toasts);
@@ -1061,9 +1274,10 @@ clawt_lrg_app_run(ClawtLrgApp *app, const gchar *self_test_page)
                       FLAG_WINDOW_HIGHDPI | FLAG_VSYNC_HINT;
 
         /*
-         * Undecorated from the first frame under a tiling window manager,
-         * rather than decorated and then stripped once the appearance is
-         * applied -- which would flash a title bar on every start.
+         * The first frame uses whatever is already in memory: the
+         * defaults, unless the worker has already landed. The loaded
+         * choice is applied when the read finishes, including the
+         * title-bar buttons.
          */
         load_appearance_once(app);
 

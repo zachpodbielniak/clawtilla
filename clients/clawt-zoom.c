@@ -8,10 +8,10 @@
  *
  * The step table, the clamp and the scroll accumulator live here so a
  * test can move them with no display.  The preference file is
- * ui-zoom.yaml beside appearance.yaml.  appearance.yaml's own save is
- * synchronous on the main loop in both clients; this file does not call
- * it.  A change arms a timeout, and the timeout hands the bytes to a
- * GTask worker, so the loop never writes the file itself.
+ * ui-zoom.yaml beside appearance.yaml.  appearance.yaml is written the
+ * same way, by ClawtAppearanceWriter: a change arms a timeout, and the
+ * timeout hands the bytes to a GTask worker.  This file does not call
+ * that writer.
  */
 
 #include "clawt-zoom.h"

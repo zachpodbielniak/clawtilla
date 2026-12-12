@@ -338,6 +338,10 @@ struct _ClawtWindow {
      * controls edit this and every edit is applied and saved at once.
      */
     ClawtAppearance   *appearance;
+    ClawtAppearance   *appearance_baseline; /* defaults, for a load that lands late */
+    ClawtAppearanceWriter *appearance_writer;
+    gpointer           appearance_load; /* in flight; not touched once dead */
+    gint               appearance_gen;
     GtkWidget         *settings_images;
     GtkWidget         *settings_integrations;
     GtkWidget         *settings_teams;
@@ -1906,6 +1910,10 @@ clawt_gtk_refresh_mailbox(ClawtWindow *self);
 
 void
 clawt_gtk_apply_appearance(ClawtAppearance *appearance);
+
+/* Debounced write of the window's appearance, off the UI thread. */
+void
+clawt_gtk_appearance_save_soon(ClawtWindow *self);
 
 void
 clawt_gtk_apply_window_buttons(GdkDisplay *display, ClawtWindowButtons buttons);

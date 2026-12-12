@@ -29,14 +29,10 @@
 #include "clawt-lrg.h"
 #include "clawt-lrg-settings-model.h"
 
-/* How long after the last change appearance.yaml is written. */
-#define SAVE_DELAY_MS (400)
-
 typedef struct {
     ClawtLrgApp     *app;
     ClawtAppearance *edited;          /* what the controls describe */
     gboolean         syncing;         /* a control is being set by us */
-    GSource         *save_source;
 
     LrgWidget       *scheme_slot;
     LrgWidget       *palette_note;
@@ -57,24 +53,10 @@ static Appearance looks;
 
 /* ── Applying and saving ──────────────────────────────────────────── */
 
-static gboolean
-on_save_due(gpointer user_data)
-{
-    ClawtLrgApp *app = user_data;
-    g_autoptr(GError) error = NULL;
-
-    g_clear_pointer(&looks.save_source, g_source_unref);
-
-    if (!clawt_appearance_save(looks.edited, NULL, &error))
-        clawt_lrg_toast(app, error->message);
-
-    return G_SOURCE_REMOVE;
-}
-
 /*
- * Applies now, saves shortly.  The timer is attached to the app's own
- * context, by name: g_timeout_add() takes the ambient one, which is the
- * mistake AGENTS.md lists six APIs for.
+ * Applies now, saves shortly. The writer debounces (400 ms) and the
+ * write itself runs on a worker, so a colour wheel scrubbing sixty
+ * times a second is still one write, and it is not this thread's.
  */
 static void
 changed(void)
@@ -85,15 +67,7 @@ changed(void)
         return;
 
     clawt_lrg_app_apply_appearance(app, looks.edited);
-
-    if (looks.save_source != NULL) {
-        g_source_destroy(looks.save_source);
-        g_clear_pointer(&looks.save_source, g_source_unref);
-    }
-
-    looks.save_source = g_timeout_source_new(SAVE_DELAY_MS);
-    g_source_set_callback(looks.save_source, on_save_due, app, NULL);
-    clawt_lrg_app_attach(app, looks.save_source);
+    clawt_lrg_appearance_save_soon(app, app->appearance);
 }
 
 /* ── Colour scheme ────────────────────────────────────────────────── */

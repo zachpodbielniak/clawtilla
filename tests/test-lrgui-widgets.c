@@ -263,6 +263,41 @@ test_every_page_fits_the_window(Fixture *fixture, gconstpointer data)
  * window is not a decision about the sidebar.  Choosing a room from the
  * drawer closes it.
  */
+static gboolean
+sidebar_pump_tick(gpointer user_data)
+{
+    (void)user_data;
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * The wide toggle saves through the debounced writer. The file matches
+ * only after the main context has run that write. A 50 ms tick keeps
+ * the blocking iteration from sitting forever if nothing else is armed.
+ */
+static void
+pump_sidebar_saved(gboolean collapsed)
+{
+    gint64 start = g_get_monotonic_time();
+    gboolean matched = FALSE;
+    guint tick = g_timeout_add(50, sidebar_pump_tick, NULL);
+
+    while (g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC) {
+        g_autoptr(ClawtAppearance) saved = clawt_appearance_load(NULL, NULL);
+
+        if (saved != NULL &&
+            clawt_appearance_get_sidebar_collapsed(saved) == collapsed) {
+            matched = TRUE;
+            break;
+        }
+
+        g_main_context_iteration(NULL, TRUE);
+    }
+
+    g_source_remove(tick);
+    g_assert_true(matched);
+}
+
 static void
 test_sidebar_toggles_and_drawers(Fixture *fixture, gconstpointer data)
 {
@@ -281,6 +316,7 @@ test_sidebar_toggles_and_drawers(Fixture *fixture, gconstpointer data)
     g_assert_false(clawt_lrg_window_sidebar_shown(app));
     /* its width went to the page */
     g_assert_cmpfloat(lrg_widget_get_width(app->switcher), >, wide_column);
+    pump_sidebar_saved(TRUE);
     saved = clawt_appearance_load(NULL, NULL);
     g_assert_nonnull(saved);
     g_assert_true(clawt_appearance_get_sidebar_collapsed(saved));
@@ -288,6 +324,7 @@ test_sidebar_toggles_and_drawers(Fixture *fixture, gconstpointer data)
     clawt_lrg_window_toggle_sidebar(app);
     resize_to(app, 1600.0f, 900.0f);
     g_assert_true(clawt_lrg_window_sidebar_shown(app));
+    pump_sidebar_saved(FALSE);
 
     /* narrow: hidden whatever was saved, and the toggle opens a drawer */
     resize_to(app, 700.0f, 600.0f);

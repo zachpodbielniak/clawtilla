@@ -1529,7 +1529,6 @@ static void
 save_prefs(OfficeView *view)
 {
     ClawtWindow *self = view->window;
-    g_autoptr(GError) error = NULL;
 
     if (self == NULL || self->appearance == NULL)
         return;
@@ -1540,8 +1539,7 @@ save_prefs(OfficeView *view)
     clawt_appearance_set_office_mode(self->appearance, view->mode);
     clawt_appearance_set_office_zoom(self->appearance, view->zoom);
     clawt_appearance_set_office_usage(self->appearance, view->usage_placement);
-    if (!clawt_appearance_save(self->appearance, NULL, &error))
-        g_warning("could not save the office view: %s", error->message);
+    clawt_gtk_appearance_save_soon(self);
 }
 
 static void
