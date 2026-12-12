@@ -593,26 +593,31 @@ load_yaml_object(
     return json_object_ref(json_node_get_object(root));
 }
 
-static gboolean
-save_yaml_object(
-    const gchar  *path,
-    JsonObject   *object,
-    GError      **error
+/* @object as YAML text. */
+static gchar *
+yaml_text(
+    JsonObject  *object,
+    GError     **error
 ){
     g_autoptr(JsonNode) root = json_node_new(JSON_NODE_OBJECT);
     g_autoptr(YamlNode) yaml = NULL;
     g_autoptr(YamlGenerator) generator = NULL;
-    g_autofree gchar *text = NULL;
-    g_autofree gchar *dir = NULL;
 
     json_node_set_object(root, object);
     yaml = yaml_node_from_json_node(root);
     generator = yaml_generator_new();
     yaml_generator_set_root(generator, yaml);
-    text = yaml_generator_to_data(generator, NULL, error);
-    if (text == NULL)
-        return FALSE;
-    dir = g_path_get_dirname(path);
+    return yaml_generator_to_data(generator, NULL, error);
+}
+
+static gboolean
+write_yaml_text(
+    const gchar  *path,
+    const gchar  *text,
+    GError      **error
+){
+    g_autofree gchar *dir = g_path_get_dirname(path);
+
     if (!clawt_ensure_dir(dir, 0700, error))
         return FALSE;
     return clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
@@ -704,8 +709,30 @@ by_alias(
     return g_strcmp0(pa->alias, pb->alias);
 }
 
-gboolean
-clawt_fed_registry_save(
+struct _ClawtFedRegistrySnapshot {
+    gchar *peers_path;
+    gchar *peers_text;
+    gchar *invites_path;
+    gchar *invites_text;
+};
+
+void
+clawt_fed_registry_snapshot_free(
+    ClawtFedRegistrySnapshot *snapshot
+){
+    if (snapshot == NULL)
+        return;
+    g_free(snapshot->peers_path);
+    g_free(snapshot->peers_text);
+    g_free(snapshot->invites_path);
+    if (snapshot->invites_text != NULL)
+        explicit_bzero(snapshot->invites_text, strlen(snapshot->invites_text));
+    g_free(snapshot->invites_text);
+    g_free(snapshot);
+}
+
+ClawtFedRegistrySnapshot *
+clawt_fed_registry_snapshot(
     ClawtFedRegistry  *self,
     GError           **error
 ){
@@ -714,6 +741,7 @@ clawt_fed_registry_save(
     g_autoptr(JsonObject) invites_doc = json_object_new();
     JsonArray *list = json_array_new();
     JsonArray *invites = json_array_new();
+    ClawtFedRegistrySnapshot *snapshot;
     GHashTableIter iter;
     gpointer value;
     guint i;
@@ -721,10 +749,6 @@ clawt_fed_registry_save(
     for (i = 0; i < peers->len; i++)
         json_array_add_object_element(list, peer_to_json(g_ptr_array_index(peers, i)));
     json_object_set_array_member(doc, "peers", list);
-    if (!save_yaml_object(self->peers_path, doc, error)) {
-        json_array_unref(invites);
-        return FALSE;
-    }
 
     g_hash_table_iter_init(&iter, self->invites);
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
@@ -741,7 +765,45 @@ clawt_fed_registry_save(
         json_array_add_object_element(invites, o);
     }
     json_object_set_array_member(invites_doc, "invites", invites);
-    return save_yaml_object(self->invites_path, invites_doc, error);
+
+    snapshot = g_new0(ClawtFedRegistrySnapshot, 1);
+    snapshot->peers_path = g_strdup(self->peers_path);
+    snapshot->invites_path = g_strdup(self->invites_path);
+    snapshot->peers_text = yaml_text(doc, error);
+    if (snapshot->peers_text != NULL)
+        snapshot->invites_text = yaml_text(invites_doc, error);
+    if (snapshot->peers_text == NULL || snapshot->invites_text == NULL) {
+        clawt_fed_registry_snapshot_free(snapshot);
+        return NULL;
+    }
+    return snapshot;
+}
+
+gboolean
+clawt_fed_registry_snapshot_write(
+    ClawtFedRegistrySnapshot  *snapshot,
+    GError                   **error
+){
+    g_return_val_if_fail(snapshot != NULL, FALSE);
+
+    if (!write_yaml_text(snapshot->peers_path, snapshot->peers_text, error))
+        return FALSE;
+    return write_yaml_text(snapshot->invites_path, snapshot->invites_text, error);
+}
+
+gboolean
+clawt_fed_registry_save(
+    ClawtFedRegistry  *self,
+    GError           **error
+){
+    ClawtFedRegistrySnapshot *snapshot = clawt_fed_registry_snapshot(self, error);
+    gboolean ok;
+
+    if (snapshot == NULL)
+        return FALSE;
+    ok = clawt_fed_registry_snapshot_write(snapshot, error);
+    clawt_fed_registry_snapshot_free(snapshot);
+    return ok;
 }
 
 GPtrArray *

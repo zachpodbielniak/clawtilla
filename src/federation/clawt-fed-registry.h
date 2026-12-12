@@ -287,6 +287,50 @@ gboolean clawt_fed_registry_save(ClawtFedRegistry  *self,
                                  GError           **error);
 
 /**
+ * ClawtFedRegistrySnapshot: (skip)
+ *
+ * What clawt_fed_registry_save() would write, rendered to text and
+ * owning no reference to the registry: taken where the registry lives
+ * (the daemon's main context) and written anywhere, so the write can be
+ * done on a worker (VENTURE #406).
+ */
+typedef struct _ClawtFedRegistrySnapshot ClawtFedRegistrySnapshot;
+
+/**
+ * clawt_fed_registry_snapshot: (skip)
+ * @self: a #ClawtFedRegistry
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Renders both files to text without touching the disk.
+ *
+ * Returns: (transfer full) (nullable): the snapshot, or %NULL when the
+ *   YAML could not be generated
+ */
+ClawtFedRegistrySnapshot *clawt_fed_registry_snapshot(ClawtFedRegistry  *self,
+                                                      GError           **error);
+
+/**
+ * clawt_fed_registry_snapshot_write: (skip)
+ * @snapshot: a snapshot
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Writes the snapshot's two files, each atomically.  Safe on any thread:
+ * it reads only the snapshot.
+ *
+ * Returns: %TRUE when both files were written
+ */
+gboolean clawt_fed_registry_snapshot_write(ClawtFedRegistrySnapshot  *snapshot,
+                                           GError                   **error);
+
+/**
+ * clawt_fed_registry_snapshot_free: (skip)
+ * @snapshot: (nullable) (transfer full): a snapshot
+ *
+ * Frees a snapshot, wiping the invites text (it holds invite secrets).
+ */
+void clawt_fed_registry_snapshot_free(ClawtFedRegistrySnapshot *snapshot);
+
+/**
  * clawt_fed_registry_list:
  * @self: a #ClawtFedRegistry
  *

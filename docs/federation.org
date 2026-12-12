@@ -656,6 +656,8 @@ An invite holds a one-use secret and, optionally, a Cloudflare Access token: tre
 
 Outstanding invites (with their secrets) live in =<secrets.dir>/federation/invites.yaml=; peers (public keys only) in =<state_dir>/federation/peers.yaml=.
 
+The daemon never writes these files on its main context (VENTURE #406).  A change to the links renders both files to text where the registry lives and hands them to one serial worker, which writes them in the order they were queued, so a save that is slow to reach the disk never holds up a client, a timer or an agent stream; stopping the daemon drains that queue first.  Each link's Cloudflare Access secret (=<alias>.cf-access=) is read once when federation starts and kept in memory -- building or rebuilding a link, which a revoke or any change to the links does for every peer, reads nothing from disk -- and a new or forgotten secret is written or removed by the same worker.  So a =.cf-access= file edited by hand is read at the next daemon start, not before.
+
 *** Revoke
 :PROPERTIES:
 :CUSTOM_ID: revoke

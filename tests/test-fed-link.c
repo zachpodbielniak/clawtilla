@@ -247,7 +247,12 @@ link_them(
         g_assert_null(no);
         g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
         g_clear_error(&error);
-        /* Put A's record back for the rest of the test. */
+        /*
+         * Put A's record back for the rest of the test.  The registry is
+         * saved on a worker (VENTURE #406): what was queued is on disk
+         * before it is read back.
+         */
+        clawt_daemon_federation_flush_files(p->a);
         clawt_fed_registry_load(p->a->fed_registry, NULL);
         clawt_daemon_federation_refresh_links(p->a);
     }
@@ -2385,6 +2390,98 @@ test_grant_override_and_explain(void)
     pair_down(&p);
 }
 
+/*
+ * VENTURE #406: a revoke saves the peer list, and that save used to be a
+ * file write on the daemon's main context.  With the file worker slowed
+ * to SLOW_SAVE_MS, a 50 ms tick on the shared context must keep firing
+ * from the revoke until the file says "revoked"; the longest gap between
+ * ticks stays well under the save's length.  Before the fix the write
+ * ran inside the handler, the whole delay was one gap, and the file
+ * already said "revoked" by the time the reply came back.
+ */
+#define SLOW_SAVE_MS (600)
+
+typedef struct {
+    guint  ticks;
+    gint64 last;
+    gint64 longest;
+} Liveness;
+
+static gboolean
+liveness_tick(
+    gpointer user_data
+){
+    Liveness *l = user_data;
+    gint64 now = g_get_monotonic_time();
+
+    if (l->last != 0 && now - l->last > l->longest)
+        l->longest = now - l->last;
+    l->last = now;
+    l->ticks++;
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+peers_file_says(
+    Pair        *p,
+    const gchar *needle
+){
+    g_autofree gchar *path = g_build_filename(p->dir, "a", "federation", "peers.yaml", NULL);
+    g_autofree gchar *text = NULL;
+
+    return g_file_get_contents(path, &text, NULL, NULL) && strstr(text, needle) != NULL;
+}
+
+static void
+test_revoke_save_off_loop(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(GError) error = NULL;
+    Liveness live = { 0 };
+    GSource *ticker;
+    gint64 deadline;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    clawt_daemon_federation_flush_files(p.a);
+    g_assert_false(peers_file_says(&p, "revoked"));
+
+    clawt_daemon_federation_set_file_delay_for_testing(p.a, SLOW_SAVE_MS);
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, liveness_tick, &live, NULL);
+    g_source_attach(ticker, p.context);
+    live.last = g_get_monotonic_time();
+
+    {
+        g_autofree gchar *req = g_strdup_printf("{\"alias\":\"%s\"}", alias);
+        g_autoptr(JsonObject) gone = ask(p.ca, "federation.peer.revoke", payload_of(req), &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(json_object_get_string_member(gone, "status"), ==, "revoked");
+    }
+
+    /* The loop runs while the slowed save is still on its way to disk. */
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (!peers_file_says(&p, "revoked") && g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(p.context, FALSE);
+        g_usleep(1000);
+    }
+    /* one last turn, so a tick due at the landing is counted */
+    g_main_context_iteration(p.context, FALSE);
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+
+    g_assert_true(peers_file_says(&p, "revoked"));
+    g_test_message("ticks %u, longest gap %" G_GINT64_FORMAT " ms",
+                   live.ticks, live.longest / 1000);
+    g_assert_cmpuint(live.ticks, >=, 4);
+    g_assert_cmpint(live.longest / 1000, <, SLOW_SAVE_MS / 2);
+
+    clawt_daemon_federation_set_file_delay_for_testing(p.a, 0);
+    pair_down(&p);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2447,6 +2544,7 @@ main(int argc, char *argv[])
     }
     g_test_add_func("/fed-link/fleet-connection-is-fenced", test_fleet_connection_is_fenced);
     g_test_add_func("/fed-link/revoked-hello-answer", test_revoked_hello_answer);
+    g_test_add_func("/fed-link/revoke-save-off-loop", test_revoke_save_off_loop);
     g_test_add_func("/fed-link/grant-override-and-explain", test_grant_override_and_explain);
     g_test_add_func("/fed-link/delegation-names-its-task", test_delegation_names_its_task);
     g_test_add_func("/fed-link/agent-tools", test_agent_tools);

@@ -200,6 +200,17 @@ secrets_path(
     return g_build_filename(secrets, "federation", name, NULL);
 }
 
+/* <secrets.dir>/federation/ALIAS.cf-access, or NULL with no secrets.dir. */
+static gchar *
+access_path(
+    ClawtDaemon *self,
+    const gchar *alias
+){
+    g_autofree gchar *base = secrets_path(self, alias);
+
+    return base != NULL ? g_strconcat(base, ".cf-access", NULL) : NULL;
+}
+
 static gchar *
 state_path(
     ClawtDaemon *self,
@@ -462,14 +473,244 @@ publish_task(
         g_hash_table_remove(self->fed_task_seen, id);
 }
 
+/* ---- the file worker (VENTURE #406) ------------------------------------ */
+
+/*
+ * peers.yaml, invites.yaml and the `.cf-access` files used to be written
+ * on the daemon's main context, by every verb and every pushed revoke
+ * that changed a link -- a file write (and its fsync) with every client,
+ * timer and agent stream waiting.  Now the main context renders what is
+ * to be written (clawt_fed_registry_snapshot(): string work only) and
+ * hands it to one worker thread, which writes the jobs in the order they
+ * were queued: two saves can never land out of order, and the file says
+ * what the latest save said.  Teardown drains the queue, so nothing
+ * queued is lost to a stop.
+ */
+typedef enum {
+    FED_FILE_REGISTRY,
+    FED_FILE_WRITE,
+    FED_FILE_UNLINK
+} FedFileKind;
+
+typedef struct {
+    FedFileKind               kind;
+    ClawtFedRegistrySnapshot *snapshot;  /* FED_FILE_REGISTRY */
+    gchar                    *path;      /* FED_FILE_WRITE, FED_FILE_UNLINK */
+    gchar                    *text;      /* FED_FILE_WRITE: a secret, wiped */
+} FedFileJob;
+
+struct _ClawtFedFiles {
+    GThreadPool *pool;      /* one thread: the order is the queue's */
+    GMutex       lock;
+    GCond        cond;
+    guint        pending;   /* queued and not yet written */
+    guint        delay_ms;  /* tests only */
+    gboolean     stopping;  /* cuts a test delay short */
+};
+
+static void
+fed_file_job_free(
+    FedFileJob *job
+){
+    clawt_fed_registry_snapshot_free(job->snapshot);
+    g_free(job->path);
+    if (job->text != NULL)
+        explicit_bzero(job->text, strlen(job->text));
+    g_free(job->text);
+    g_free(job);
+}
+
+static void
+fed_files_worker(
+    gpointer data,
+    gpointer user_data
+){
+    FedFileJob *job = data;
+    struct _ClawtFedFiles *files = user_data;
+    g_autoptr(GError) error = NULL;
+
+    /* A test's slow disk; interruptible, since teardown joins this thread. */
+    g_mutex_lock(&files->lock);
+    if (files->delay_ms > 0 && !files->stopping) {
+        gint64 until = g_get_monotonic_time() + (gint64)files->delay_ms * 1000;
+
+        while (!files->stopping && g_cond_wait_until(&files->cond, &files->lock, until))
+            ;
+    }
+    g_mutex_unlock(&files->lock);
+
+    switch (job->kind) {
+    case FED_FILE_REGISTRY:
+        if (!clawt_fed_registry_snapshot_write(job->snapshot, &error))
+            g_warning("federation: the peer list was not saved: %s", error->message);
+        break;
+    case FED_FILE_WRITE:
+        if (!clawt_write_file_atomic(job->path, job->text, -1, 0600, FALSE, &error))
+            g_warning("federation: %s was not written: %s", job->path, error->message);
+        break;
+    case FED_FILE_UNLINK:
+        if (g_unlink(job->path) != 0 && errno != ENOENT)
+            g_warning("federation: %s was not removed: %s", job->path, g_strerror(errno));
+        break;
+    }
+    fed_file_job_free(job);
+
+    g_mutex_lock(&files->lock);
+    files->pending--;
+    g_cond_broadcast(&files->cond);
+    g_mutex_unlock(&files->lock);
+}
+
+static struct _ClawtFedFiles *
+fed_files_new(void)
+{
+    struct _ClawtFedFiles *files = g_new0(struct _ClawtFedFiles, 1);
+
+    g_mutex_init(&files->lock);
+    g_cond_init(&files->cond);
+    files->pool = g_thread_pool_new(fed_files_worker, files, 1, FALSE, NULL);
+    return files;
+}
+
+/* Drained, not dropped: everything queued is written before this returns. */
+static void
+fed_files_free(
+    struct _ClawtFedFiles *files
+){
+    if (files == NULL)
+        return;
+    g_mutex_lock(&files->lock);
+    files->stopping = TRUE;
+    g_cond_broadcast(&files->cond);
+    g_mutex_unlock(&files->lock);
+    g_thread_pool_free(files->pool, FALSE, TRUE);
+    g_cond_clear(&files->cond);
+    g_mutex_clear(&files->lock);
+    g_free(files);
+}
+
+static void
+fed_files_push(
+    ClawtDaemon *self,
+    FedFileJob  *job
+){
+    struct _ClawtFedFiles *files = self->fed_files;
+
+    if (files == NULL) {
+        fed_file_job_free(job);
+        return;
+    }
+    g_mutex_lock(&files->lock);
+    files->pending++;
+    g_mutex_unlock(&files->lock);
+    g_thread_pool_push(files->pool, job, NULL);
+}
+
+void
+clawt_daemon_federation_flush_files(
+    ClawtDaemon *self
+){
+    struct _ClawtFedFiles *files;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    files = self->fed_files;
+    if (files == NULL)
+        return;
+    g_mutex_lock(&files->lock);
+    while (files->pending > 0)
+        g_cond_wait(&files->cond, &files->lock);
+    g_mutex_unlock(&files->lock);
+}
+
+void
+clawt_daemon_federation_set_file_delay_for_testing(
+    ClawtDaemon *self,
+    guint        delay_ms
+){
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->fed_files == NULL)
+        return;
+    g_mutex_lock(&self->fed_files->lock);
+    self->fed_files->delay_ms = delay_ms;
+    g_mutex_unlock(&self->fed_files->lock);
+}
+
+/*
+ * The registry as it stands now, queued for the worker.  The snapshot is
+ * taken here, on the main context where the registry lives, so a later
+ * change cannot reach a write already queued.
+ */
 static void
 save_registry(
     ClawtDaemon *self
 ){
     g_autoptr(GError) error = NULL;
+    FedFileJob *job;
+    ClawtFedRegistrySnapshot *snapshot;
 
-    if (!clawt_fed_registry_save(self->fed_registry, &error))
+    snapshot = clawt_fed_registry_snapshot(self->fed_registry, &error);
+    if (snapshot == NULL) {
         g_warning("federation: the peer list was not saved: %s", error->message);
+        return;
+    }
+    job = g_new0(FedFileJob, 1);
+    job->kind = FED_FILE_REGISTRY;
+    job->snapshot = snapshot;
+    fed_files_push(self, job);
+}
+
+/* A secret's bytes, wiped before they are freed. */
+static void
+access_secret_free(
+    gpointer data
+){
+    gchar *secret = data;
+
+    if (secret == NULL)
+        return;
+    explicit_bzero(secret, strlen(secret));
+    g_free(secret);
+}
+
+/* A link's Access secret: kept for make_link(), written on the worker. */
+static void
+set_access_secret(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *secret
+){
+    g_autofree gchar *path = access_path(self, alias);
+    FedFileJob *job;
+
+    if (secret == NULL)
+        return;
+    g_hash_table_replace(self->fed_access, g_strdup(alias), g_strdup(secret));
+    if (path == NULL)
+        return;
+    job = g_new0(FedFileJob, 1);
+    job->kind = FED_FILE_WRITE;
+    job->path = g_steal_pointer(&path);
+    job->text = g_strdup(secret);
+    fed_files_push(self, job);
+}
+
+static void
+forget_access_secret(
+    ClawtDaemon *self,
+    const gchar *alias
+){
+    g_autofree gchar *path = access_path(self, alias);
+    FedFileJob *job;
+
+    g_hash_table_remove(self->fed_access, alias);
+    if (path == NULL)
+        return;
+    job = g_new0(FedFileJob, 1);
+    job->kind = FED_FILE_UNLINK;
+    job->path = g_steal_pointer(&path);
+    fed_files_push(self, job);
 }
 
 /* ---- JSON helpers ------------------------------------------------------ */
@@ -2720,8 +2961,7 @@ make_link(
     ClawtFedPath path;
     /* A pinned certificate means the peer's IPC port speaks TLS. */
     gboolean tls_ipc = peer->cert_pin != NULL;
-    g_autofree gchar *access_file = NULL;
-    g_autofree gchar *access_secret = NULL;
+    const gchar *access_secret;
 
     if (!clawt_fed_transport_check(peer->endpoint,
                                    clawt_config_get_boolean(self->config,
@@ -2738,14 +2978,16 @@ make_link(
                             && clawt_fed_should_seal(
                                 (ClawtFedSeal)clawt_config_get_enum(self->config, "federation.seal"),
                                 path));
-    access_file = secrets_path(self, peer->alias);
-    if (access_file != NULL && peer->access_id != NULL) {
-        g_autofree gchar *file = g_strconcat(access_file, ".cf-access", NULL);
-        if (g_file_get_contents(file, &access_secret, NULL, NULL)) {
-            g_strstrip(access_secret);
+    /*
+     * From memory: read once at setup, kept when an invite brings one
+     * (VENTURE #406).  This runs on the main context for every link
+     * rebuild -- refresh_links() rebuilds them all, revokes included --
+     * and it used to read the file each time.
+     */
+    if (peer->access_id != NULL) {
+        access_secret = g_hash_table_lookup(self->fed_access, peer->alias);
+        if (access_secret != NULL)
             clawt_fed_link_set_access(link, peer->access_id, access_secret);
-            memset(access_secret, 0, strlen(access_secret));
-        }
     }
     return link;
 }
@@ -3149,6 +3391,31 @@ clawt_daemon_federation_setup(
         g_clear_pointer(&self->fed_key, clawt_fleet_key_unref);
         return;
     }
+    self->fed_files = fed_files_new();
+    self->fed_access = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                             access_secret_free);
+    /*
+     * Each link's Access secret, read once here -- at start, before the
+     * loop serves anything -- and kept in memory, so building a link
+     * never reads a file on the main context (VENTURE #406).
+     */
+    {
+        g_autoptr(GPtrArray) peers = clawt_fed_registry_list(self->fed_registry);
+
+        for (i = 0; i < peers->len; i++) {
+            ClawtFedPeer *peer = g_ptr_array_index(peers, i);
+            g_autofree gchar *file = NULL;
+            gchar *secret = NULL;
+
+            if (peer->access_id == NULL)
+                continue;
+            file = access_path(self, peer->alias);
+            if (file == NULL || !g_file_get_contents(file, &secret, NULL, NULL))
+                continue;
+            g_strstrip(secret);
+            g_hash_table_replace(self->fed_access, g_strdup(peer->alias), secret);
+        }
+    }
     self->fed_guard = clawt_fed_replay_guard_new(
         (guint)clawt_config_get_int(self->config, "federation.clock_skew_seconds"));
     /*
@@ -3311,6 +3578,9 @@ clawt_daemon_federation_teardown(
         clawt_fed_server_stop(self->fed_server);
     g_clear_object(&self->fed_server);
     g_clear_pointer(&self->fed_guard, clawt_fed_replay_guard_unref);
+    /* Drained: every save queued before the stop is on disk. */
+    g_clear_pointer(&self->fed_files, fed_files_free);
+    g_clear_pointer(&self->fed_access, g_hash_table_unref);
     g_clear_object(&self->fed_registry);
     g_clear_pointer(&self->fed_key, clawt_fleet_key_unref);
     g_clear_pointer(&self->fed_fleet_id, g_free);
@@ -7223,10 +7493,8 @@ on_accepted(
         peer->tags = g_strdupv(a->tags);
     }
     if (a->invite->access_id != NULL) {
-        g_autofree gchar *base = secrets_path(self, a->alias);
-        g_autofree gchar *file = g_strconcat(base, ".cf-access", NULL);
         peer->access_id = g_strdup(a->invite->access_id);
-        clawt_write_file_atomic(file, a->invite->access_secret, -1, 0600, FALSE, NULL);
+        set_access_secret(self, a->alias, a->invite->access_secret);
     }
     {
         ClawtFedPeer *old = clawt_fed_registry_by_fleet(self->fed_registry, peer->fleet_id);
@@ -7873,8 +8141,6 @@ handle_peer_forget(
     JsonNode *error_reply = NULL;
     ClawtFedPeer *peer = peer_from_payload(self, payload, request, &error_reply);
     g_autofree gchar *alias = NULL;
-    g_autofree gchar *base = NULL;
-    g_autofree gchar *access = NULL;
 
     if (peer == NULL)
         return error_reply;
@@ -7882,9 +8148,7 @@ handle_peer_forget(
         return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                    "revoke the link first (clawtilla federation revoke ALIAS)");
     alias = g_strdup(peer->alias);
-    base = secrets_path(self, alias);
-    access = g_strconcat(base, ".cf-access", NULL);
-    g_unlink(access);
+    forget_access_secret(self, alias);
     clawt_fed_registry_remove(self->fed_registry, alias);
     save_registry(self);
     clawt_daemon_federation_refresh_links(self);
