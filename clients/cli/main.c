@@ -14912,6 +14912,13 @@ print_grok_usage(gboolean asked_for)
         "       [--timeout MINUTES]       hand a job to a bot on an agent's\n"
         "                                 behalf; its answer goes to that agent\n"
         "  test <bot> --agent A           a ping job; the bot should answer pong\n"
+        "  setup <bot> --routine-url URL --routine-key KEY [--yes]\n"
+        "                                 one step: store the routine's address\n"
+        "                                 and key in the bot's integration, mint\n"
+        "                                 its MCP key (replacing any), and print\n"
+        "                                 ONE block to paste into Grok; KEY may\n"
+        "                                 be - (read from stdin) or a secret\n"
+        "                                 reference (file:, env:, command:)\n"
         "  routine-prompt <bot>           the instructions to paste into the\n"
         "                                 bot's routine in Grok, once\n"
         "  mcp-key <bot>                  mint the key that connects the bot to\n"
@@ -14930,6 +14937,12 @@ print_grok_usage(gboolean asked_for)
         "      token=file:~/.clawtilla/secrets/grok-chief.key \\\n"
         "      description=\"Chief of staff: calendar, mail, errands\" \\\n"
         "      scope=all\n"
+        "  clawtilla grok setup chief \\\n"
+        "      --routine-url https://api2.cursor.sh/automations/webhook/... \\\n"
+        "      --routine-key file:~/.clawtilla/secrets/grok-chief.key\n"
+        "  wl-paste | clawtilla grok setup chief --yes \\\n"
+        "      --routine-url https://api2.cursor.sh/automations/webhook/... \\\n"
+        "      --routine-key -\n"
         "  clawtilla grok routine-prompt chief | wl-copy\n"
         "  clawtilla grok mcp-key chief\n"
         "  clawtilla grok test chief --agent oryx\n"
@@ -15388,6 +15401,109 @@ cmd_grok(int argc, char *argv[])
             return EXIT_FAILURE;
 
         g_print("%s", member_or(json_node_get_object(reply), "text", ""));
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "setup") == 0) {
+        const gchar *url = flag_value(argc, argv, "--routine-url", used);
+        const gchar *key = flag_value(argc, argv, "--routine-key", used);
+        gboolean yes = flag_present(argc, argv, "--yes", used);
+        g_autofree gchar *read_key = NULL;
+        JsonObject *root;
+
+        if (bot == NULL || url == NULL || key == NULL) {
+            print_grok_usage(FALSE);
+            return EXIT_FAILURE;
+        }
+
+        /*
+         * "-": the key from stdin, so it is never in argv (and so never
+         * in `ps` or the shell's history).  One line; the newline goes.
+         * From a terminal it is asked for with echo off, so it is not
+         * left on the screen or in the scrollback either.
+         */
+        if (g_strcmp0(key, "-") == 0) {
+            g_autoptr(GIOChannel) in = g_io_channel_unix_new(STDIN_FILENO);
+            gboolean tty = isatty(STDIN_FILENO);
+            struct termios saved;
+            gboolean quiet = FALSE;
+            gsize terminator = 0;
+            GIOStatus status;
+
+            if (tty && tcgetattr(STDIN_FILENO, &saved) == 0) {
+                struct termios silent = saved;
+
+                silent.c_lflag &= ~(tcflag_t)ECHO;
+                quiet = tcsetattr(STDIN_FILENO, TCSAFLUSH, &silent) == 0;
+                g_printerr("Routine key: ");
+            }
+
+            status = g_io_channel_read_line(in, &read_key, NULL, &terminator,
+                                            NULL);
+
+            if (quiet) {
+                tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved);
+                g_printerr("\n");
+            }
+
+            if (status != G_IO_STATUS_NORMAL || read_key == NULL) {
+                g_printerr("clawtilla: no routine key on stdin\n");
+                return EXIT_FAILURE;
+            }
+
+            read_key[terminator] = '\0';
+            key = read_key;
+        }
+
+        /*
+         * Asked first, as the clients ask before minting: setting up
+         * mints an MCP key, which replaces any the bot already has.
+         */
+        if (!yes) {
+            gchar line[16];
+
+            if (!isatty(STDIN_FILENO)) {
+                g_printerr("clawtilla: setting up %s mints a new MCP key, "
+                           "and any key it has stops working; pass --yes "
+                           "to go ahead\n", bot);
+                return EXIT_FAILURE;
+            }
+
+            g_print("Set up %s? This stores the routine's address and key, "
+                    "and mints a new MCP key: any key the bot already has "
+                    "stops working. [y/N] ", bot);
+
+            if (fgets(line, sizeof(line), stdin) == NULL ||
+                (g_ascii_strcasecmp(g_strstrip(line), "y") != 0 &&
+                 g_ascii_strcasecmp(line, "yes") != 0)) {
+                g_print("Nothing was changed.\n");
+                return EXIT_SUCCESS;
+            }
+        }
+
+        reply = call(client, "grok.setup",
+                     build_payload("bot", bot, "routine_url", url,
+                                   "routine_key", key, NULL));
+
+        if (read_key != NULL)
+            memset(read_key, 0, strlen(read_key));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        root = json_node_get_object(reply);
+
+        g_print("%s is set up: the routine's key is %s.\n", bot,
+                member_or(root, "routine_key_ref", "?"));
+
+        if (member_flag(root, "rotated", FALSE))
+            g_print("%s\n", member_or(root, "notice",
+                                      "This replaced the bot's MCP key."));
+
+        g_print("Paste everything between the lines into Grok, once. This "
+                "is the only time the MCP key is shown.\n\n"
+                "-----8<-----\n%s-----8<-----\n",
+                member_or(root, "text", ""));
         return EXIT_SUCCESS;
     }
 
