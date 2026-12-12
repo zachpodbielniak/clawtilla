@@ -16,6 +16,7 @@
 #include <glib/gstdio.h>
 
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 
 /* ── Loop safety ─────────────────────────────────────────────────── */
 
@@ -508,6 +509,8 @@ test_transcript_redacts_on_write(void)
     g_assert_true(clawt_room_append(room, message, &error));
     g_assert_no_error(error);
 
+    /* the line is appended on the store writer (VENTURE #416) */
+    clawt_store_writer_flush();
     g_assert_true(g_file_get_contents(path, &contents, NULL, &error));
     g_assert_null(strstr(contents, "abcdefghijklmnopqrstuvwx"));
     g_assert_nonnull(strstr(contents, "REDACTED"));

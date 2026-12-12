@@ -26,6 +26,7 @@
 
 #include "clawtilla.h"
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 #include "core/clawt-daemon-private.h"
 #include "usage/clawt-usage-private.h"
 
@@ -4313,6 +4314,8 @@ test_skill_history_and_tests(void)
 		                                          "scratch", scratch, NULL);
 
 		clawt_daemon_skill_tests_sweep(fixture.daemon);
+		/* the tree is removed on the store writer (VENTURE #416) */
+		clawt_store_writer_flush();
 		g_assert_false(g_file_test(dead, G_FILE_TEST_EXISTS));
 		g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
 		g_assert_true(g_file_test(live, G_FILE_TEST_IS_DIR));
