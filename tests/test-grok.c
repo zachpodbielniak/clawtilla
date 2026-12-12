@@ -11,7 +11,9 @@
  * clawt_daemon_grok_handle() and clawt_daemon_grok_sweep() directly,
  * which is the whole of what the listener and the timer call -- so a
  * report, an MCP call and an expiry are exercised exactly as a bot and a
- * clock would, without a socket.
+ * clock would, without a socket.  Since VENTURE #374 the store is used
+ * only by its own worker: a sweep or an agent reply returns at once, and
+ * clawt_daemon_grok_test_drain() waits for what it queued.
  *
  * The live tests are the exception, and they stay on loopback.  The
  * parent process never unshares.  It forks, and that child enters a
@@ -58,6 +60,7 @@
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "integration/clawt-grok-store-private.h"
 
 /* ── Which bot ───────────────────────────────────────────────────── */
 
@@ -1305,14 +1308,17 @@ test_an_unanswered_job_expires_once(void)
     add_job(&fixture, "gj-x", "chief", "tok", now + G_USEC_PER_SEC);
 
     clawt_daemon_grok_sweep(fixture.daemon, now);
+    clawt_daemon_grok_test_drain(fixture.daemon);
     g_assert_cmpuint(fixture.messages->len, ==, 0);
 
     clawt_daemon_grok_sweep(fixture.daemon, now + 2 * G_USEC_PER_SEC);
+    clawt_daemon_grok_test_drain(fixture.daemon);
     g_assert_cmpuint(fixture.messages->len, ==, 1);
     g_assert_cmpstr(g_ptr_array_index(fixture.messages, 0), ==,
                     "grok:chief");
 
     clawt_daemon_grok_sweep(fixture.daemon, now + 3 * G_USEC_PER_SEC);
+    clawt_daemon_grok_test_drain(fixture.daemon);
     g_assert_cmpuint(fixture.messages->len, ==, 1);
 
     g_assert_cmpuint(report(&fixture, "gj-x", "tok",
@@ -1361,6 +1367,7 @@ test_remove_cancels_or_forgets(void)
     /* settled: forgotten, and nobody told */
     add_job(&fixture, "gj-old", "chief", "tok1", now + G_USEC_PER_SEC);
     clawt_daemon_grok_sweep(fixture.daemon, now + 2 * G_USEC_PER_SEC);
+    clawt_daemon_grok_test_drain(fixture.daemon);
     g_assert_cmpuint(fixture.messages->len, ==, 1);
 
     answer = remove_job(&fixture, "gj-old", &removed);
@@ -1387,6 +1394,7 @@ test_remove_cancels_or_forgets(void)
     /* and the sweep has nothing left to expire */
     clawt_daemon_grok_sweep(fixture.daemon,
                             now + (gint64)7200 * G_USEC_PER_SEC);
+    clawt_daemon_grok_test_drain(fixture.daemon);
     g_assert_cmpuint(fixture.messages->len, ==, 2);
 
     g_assert_null(remove_job(&fixture, "gj-nope", &missing));
@@ -1456,6 +1464,9 @@ add_two_settled(Fixture *fixture, gint64 now)
                                      NULL, now, NULL);
     g_assert_nonnull(old);
     g_assert_nonnull(recent);
+
+    /* Written from this thread, so published nowhere: read them again. */
+    clawt_daemon_grok_test_drain(fixture->daemon);
 }
 
 /*
@@ -1519,6 +1530,7 @@ test_attention_days_zero_means_until_removed(void)
                      ==, 2);
     g_assert_true(clawt_grok_store_remove(
         clawt_daemon_grok_get_store(fixture.daemon), "gj-old"));
+    clawt_daemon_grok_test_drain(fixture.daemon);
     g_assert_cmpuint(clawt_daemon_grok_attention(fixture.daemon, now), ==, 1);
 
     fixture_teardown(&fixture);
@@ -1551,6 +1563,7 @@ test_retention_prunes_from_the_sweep(void)
         g_autoptr(ClawtGrokJob) old = NULL;
 
         clawt_daemon_grok_sweep(fixture.daemon, now + 60 * G_USEC_PER_SEC);
+        clawt_daemon_grok_test_drain(fixture.daemon);
         old = clawt_grok_store_get(store, "gj-old");
         g_assert_nonnull(old);
     }
@@ -1558,6 +1571,7 @@ test_retention_prunes_from_the_sweep(void)
     /* three hours on, past the hour: the five-day-old job goes */
     later = now + (gint64)3 * 3600 * G_USEC_PER_SEC;
     clawt_daemon_grok_sweep(fixture.daemon, later);
+    clawt_daemon_grok_test_drain(fixture.daemon);
 
     {
         g_autoptr(ClawtGrokJob) old = clawt_grok_store_get(store, "gj-old");
@@ -1758,12 +1772,15 @@ test_a_bot_can_start_a_conversation(void)
     clawt_daemon_grok_take_agent_reply(fixture.daemon,
                                        clawt_room_get_id(room),
                                        "grok:chief", "echo");
+    clawt_daemon_grok_test_drain(fixture.daemon);
     clawt_daemon_grok_take_agent_reply(fixture.daemon, "dm:ibex:oryx",
                                        "oryx", "elsewhere");
+    clawt_daemon_grok_test_drain(fixture.daemon);
 
     clawt_daemon_grok_take_agent_reply(fixture.daemon,
                                        clawt_room_get_id(room), "oryx",
                                        "hi back");
+    clawt_daemon_grok_test_drain(fixture.daemon);
 
     g_free(g_steal_pointer(&reply));
     reply = call_tool(&fixture, key, "clawtilla_grok_replies", "{}");
@@ -1806,6 +1823,7 @@ test_a_conversation_stops_at_max_hops(void)
     clawt_daemon_grok_take_agent_reply(fixture.daemon,
                                        clawt_room_get_id(room), "oryx",
                                        "two");
+    clawt_daemon_grok_test_drain(fixture.daemon);
 
     /* 3: the bot again -- still within the limit. */
     g_free(g_steal_pointer(&reply));
@@ -1817,6 +1835,7 @@ test_a_conversation_stops_at_max_hops(void)
     clawt_daemon_grok_take_agent_reply(fixture.daemon,
                                        clawt_room_get_id(room), "oryx",
                                        "four");
+    clawt_daemon_grok_test_drain(fixture.daemon);
 
     /* 5: refused, naming the setting. */
     g_free(g_steal_pointer(&reply));
@@ -1847,6 +1866,22 @@ ipc(Fixture *fixture, const gchar *kind, const gchar *payload_json)
     return clawt_daemon_handle_request(fixture->daemon, frame);
 }
 
+/* A deferred tool call's answer, for agent_tool(). */
+typedef struct {
+    gboolean  done;
+    JsonNode *response;
+} ToolWait;
+
+static void
+on_tool_answered(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ToolWait *wait = data;
+
+    wait->response = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source),
+                                                 result);
+    wait->done = TRUE;
+}
+
 static gchar *
 agent_tool(Fixture *fixture, const gchar *agent_id, const gchar *tool,
            const gchar *arguments_json, gboolean *is_error)
@@ -1865,8 +1900,29 @@ agent_tool(Fixture *fixture, const gchar *agent_id, const gchar *tool,
         tool, arguments_json != NULL ? arguments_json : "{}");
     g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
 
-    response = clawt_mcp_tools_call(fixture->daemon->mcp_tools, agent_id,
-                                    NULL, json_parser_get_root(parser));
+    /*
+     * A tool that waits -- clawtilla_grok_jobs reads the store on its
+     * worker since VENTURE #374 -- takes the deferred route, as the
+     * daemon's own dispatch does, and is waited for here.
+     */
+    if (clawt_mcp_tools_call_defers(fixture->daemon->mcp_tools, agent_id,
+                                    json_parser_get_root(parser))) {
+        ToolWait wait = { FALSE, NULL };
+        gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+        clawt_mcp_tools_call_async(fixture->daemon->mcp_tools, agent_id,
+                                   NULL, json_parser_get_root(parser),
+                                   on_tool_answered, &wait);
+
+        while (!wait.done && g_get_monotonic_time() < deadline)
+            g_main_context_iteration(fixture->context, FALSE);
+
+        g_assert_true(wait.done);
+        response = g_steal_pointer(&wait.response);
+    } else
+        response = clawt_mcp_tools_call(fixture->daemon->mcp_tools, agent_id,
+                                        NULL, json_parser_get_root(parser));
+
     root = json_node_get_object(response);
     result = json_object_get_object_member(root, "result");
     content = json_object_get_array_member(result, "content");
@@ -3121,6 +3177,13 @@ hold_open(DbHold *hold, Fixture *fixture)
     g_autofree gchar *path = NULL;
     char *message = NULL;
 
+    /*
+     * The store is opened by its worker (VENTURE #374), right after
+     * start: wait until that worker is idle, so this lock is taken
+     * against a quiet store and not raced against the open.
+     */
+    g_assert_nonnull(clawt_daemon_grok_get_store(fixture->daemon));
+
     path = g_build_filename(fixture->daemon->state_dir, "grok-jobs.db", NULL);
     g_assert_cmpint(sqlite3_open(path, &hold->db), ==, SQLITE_OK);
     sqlite3_busy_timeout(hold->db, 0);
@@ -3809,6 +3872,526 @@ test_message_agent_lands_the_report_in_the_bot_room(void)
     live_message_body();
 }
 
+/* ── The store stays off the loop (VENTURE #374) ────────────────── */
+
+/*
+ * A store that is slow, and that says which thread asked.  Installed
+ * through the store's own test hook, so it slows every store call --
+ * wherever the daemon makes it -- by @delay_ms, and counts the calls
+ * made on the daemon's thread.  The tick source counts how often the
+ * daemon's context ran while a call was in progress: a call on that
+ * thread holds the context, so it cannot tick at all.
+ *
+ * The same tests run on the code before #374 with only the hook added,
+ * which is the fail-before: there every one of these calls is on the
+ * daemon's thread, and the context never ticks while it sleeps.
+ */
+typedef struct {
+    GThread     *daemon_thread;
+    const gchar *only;          /* nullable: count calls naming this */
+    guint        delay_ms;
+    gint         calls;         /* atomic */
+    gint         on_daemon;     /* atomic */
+    gint         busy;          /* atomic: inside the delay now */
+    gint         finished;      /* atomic */
+    guint        ticks_busy;    /* daemon thread: ticks seen while busy */
+    GSource     *tick;
+} SlowStore;
+
+static void
+slow_store_hook(const gchar *call, gpointer data)
+{
+    SlowStore *slow = data;
+
+    if (slow->only != NULL && strstr(call, slow->only) == NULL)
+        return;
+
+    g_atomic_int_inc(&slow->calls);
+
+    if (g_thread_self() == slow->daemon_thread)
+        g_atomic_int_inc(&slow->on_daemon);
+
+    g_atomic_int_inc(&slow->busy);
+    g_usleep((gulong)slow->delay_ms * 1000);
+    g_atomic_int_add(&slow->busy, -1);
+    g_atomic_int_inc(&slow->finished);
+}
+
+static gboolean
+on_slow_tick(gpointer data)
+{
+    SlowStore *slow = data;
+
+    if (g_atomic_int_get(&slow->busy) > 0)
+        slow->ticks_busy++;
+
+    return G_SOURCE_CONTINUE;
+}
+
+/* From here, every matching store call is slow and watched. */
+static void
+slow_store_install(SlowStore *slow, Fixture *fixture, const gchar *only)
+{
+    memset(slow, 0, sizeof *slow);
+    slow->daemon_thread = g_thread_self();
+    slow->only = only;
+    slow->delay_ms = 200;
+    slow->tick = g_timeout_source_new(10);
+    g_source_set_callback(slow->tick, on_slow_tick, slow, NULL);
+    g_source_attach(slow->tick, fixture->context);
+    clawt_grok_store_set_test_hook(slow_store_hook, slow);
+}
+
+static void
+slow_store_remove(SlowStore *slow)
+{
+    clawt_grok_store_set_test_hook(NULL, NULL);
+    g_source_destroy(slow->tick);
+    g_source_unref(slow->tick);
+    slow->tick = NULL;
+}
+
+/*
+ * Runs the daemon's context until @flag is set, or five seconds pass.
+ * Thread-default while it runs, as pump_for() does: the test's own soup
+ * session completes on whatever context is thread-default.
+ */
+static void
+spin_until_flag(Fixture *fixture, const gboolean *flag)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+    g_main_context_push_thread_default(fixture->context);
+
+    while (!*flag && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture->context, FALSE);
+
+    g_main_context_pop_thread_default(fixture->context);
+}
+
+/* Runs the daemon's context until @counter reaches @want. */
+static void
+spin_until_count(Fixture *fixture, gint *counter, gint want)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+    g_main_context_push_thread_default(fixture->context);
+
+    while (g_atomic_int_get(counter) < want &&
+           g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture->context, FALSE);
+
+    g_main_context_pop_thread_default(fixture->context);
+}
+
+/* The calls ran, none on the daemon's thread, and the loop kept going. */
+static void
+slow_store_assert_off_loop(SlowStore *slow, const gchar *what)
+{
+    g_test_message("%s: %d store calls, %d on the daemon thread, "
+                   "%u ticks while one ran", what,
+                   g_atomic_int_get(&slow->calls),
+                   g_atomic_int_get(&slow->on_daemon), slow->ticks_busy);
+    g_assert_cmpint(g_atomic_int_get(&slow->calls), >, 0);
+    g_assert_cmpint(g_atomic_int_get(&slow->on_daemon), ==, 0);
+    g_assert_cmpuint(slow->ticks_busy, >=, 3);
+}
+
+/*
+ * (a) The sweep: the deadline check and the settle are the store
+ * worker's, and the agent is told from its completion -- the loop ticks
+ * meanwhile.
+ */
+static void
+test_the_sweep_runs_off_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    SlowStore slow;
+    gint64 now = g_get_real_time();
+
+    fixture_setup(&fixture);
+    add_job(&fixture, "gj-slow-sweep", "chief", "tok", now + G_USEC_PER_SEC);
+
+    slow_store_install(&slow, &fixture, NULL);
+    clawt_daemon_grok_sweep(fixture.daemon, now + 2 * G_USEC_PER_SEC);
+
+    {
+        gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+        while (fixture.messages->len == 0 &&
+               g_get_monotonic_time() < deadline)
+            g_main_context_iteration(fixture.context, FALSE);
+    }
+
+    slow_store_remove(&slow);
+    g_assert_cmpuint(fixture.messages->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(fixture.messages, 0), ==,
+                    "grok:chief");
+    slow_store_assert_off_loop(&slow, "sweep");
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * (b) An agent's reply in a bot's room: kept by the store worker, in
+ * the order the agent said them, while the loop ticks.
+ */
+static void
+test_an_agent_reply_is_kept_off_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    SlowStore slow;
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *reply = NULL;
+    ClawtRoom *room;
+    const gchar *one;
+    const gchar *two;
+    const gchar *three;
+
+    fixture_setup(&fixture);
+    key = mint(&fixture, "chief");
+    room = clawt_room_manager_get_direct(fixture.daemon->rooms,
+                                         "grok:chief", "oryx");
+
+    slow_store_install(&slow, &fixture, "add_reply");
+    clawt_daemon_grok_take_agent_reply(fixture.daemon,
+                                       clawt_room_get_id(room), "oryx",
+                                       "reply-one");
+    clawt_daemon_grok_take_agent_reply(fixture.daemon,
+                                       clawt_room_get_id(room), "oryx",
+                                       "reply-two");
+    clawt_daemon_grok_take_agent_reply(fixture.daemon,
+                                       clawt_room_get_id(room), "oryx",
+                                       "reply-three");
+    spin_until_count(&fixture, &slow.finished, 3);
+    slow_store_remove(&slow);
+    slow_store_assert_off_loop(&slow, "agent reply");
+
+    /* Kept, and in the order they were said. */
+    reply = call_tool(&fixture, key, "clawtilla_grok_replies", "{}");
+    one = strstr(reply, "reply-one");
+    two = strstr(reply, "reply-two");
+    three = strstr(reply, "reply-three");
+    g_assert_nonnull(one);
+    g_assert_nonnull(two);
+    g_assert_nonnull(three);
+    g_assert_true(one < two);
+    g_assert_true(two < three);
+
+    fixture_teardown(&fixture);
+}
+
+typedef struct {
+    gboolean  done;
+    JsonNode *reply;
+    GError   *error;
+} IpcAnswer;
+
+static void
+on_ipc_answer(GObject *source, GAsyncResult *result, gpointer data)
+{
+    IpcAnswer *answer = data;
+
+    answer->reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+                                                &answer->error);
+    answer->done = TRUE;
+}
+
+/*
+ * (c) grok.jobs over the daemon's socket: deferred, read by the store
+ * worker, answered from the completion -- the loop ticks meanwhile.
+ */
+static void
+test_grok_jobs_is_read_off_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    SlowStore slow;
+    IpcAnswer answer = { FALSE, NULL, NULL };
+    g_autoptr(ClawtClient) client = NULL;
+    g_autofree gchar *socket = NULL;
+    JsonArray *jobs;
+
+    fixture_setup(&fixture);
+    add_job(&fixture, "gj-listed", "chief", "tok",
+            g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC);
+
+    g_main_context_push_thread_default(fixture.context);
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    slow_store_install(&slow, &fixture, "clawt_grok_store_list");
+    clawt_client_request_async(client, "grok.jobs", NULL, NULL,
+                               on_ipc_answer, &answer);
+    spin_until_flag(&fixture, &answer.done);
+    slow_store_remove(&slow);
+
+    g_assert_true(answer.done);
+    g_assert_no_error(answer.error);
+    g_assert_nonnull(answer.reply);
+    jobs = json_object_get_array_member(json_node_get_object(answer.reply),
+                                        "jobs");
+    g_assert_cmpuint(json_array_get_length(jobs), ==, 1);
+    json_node_unref(answer.reply);
+    slow_store_assert_off_loop(&slow, "grok.jobs");
+
+    g_clear_object(&client);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/* A tools/call on /mcp/grok over loopback, as a bot sends it. */
+static void
+http_mcp(Fixture *fixture, SoupSession *session, const gchar *key,
+         const gchar *body, HttpDone *done)
+{
+    g_autofree gchar *url = NULL;
+    g_autofree gchar *bearer = NULL;
+    g_autoptr(GBytes) bytes = NULL;
+    SoupMessage *message;
+    HttpWait *wait;
+
+    url = g_strdup_printf(
+        "http://127.0.0.1:%u/mcp/grok",
+        (guint)clawt_webhook_ingress_get_port(fixture->daemon->ingress));
+    bearer = g_strconcat("Bearer ", key, NULL);
+    bytes = g_bytes_new(body, strlen(body));
+    message = soup_message_new("POST", url);
+    g_assert_nonnull(message);
+    soup_message_headers_replace(soup_message_get_request_headers(message),
+                                 "Authorization", bearer);
+    soup_message_set_request_body_from_bytes(message, "application/json",
+                                             bytes);
+
+    wait = g_new0(HttpWait, 1);
+    wait->done = done;
+    wait->message = g_object_ref(message);
+
+    g_main_context_push_thread_default(fixture->context);
+    soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT,
+                                     NULL, on_http_ready, wait);
+    g_main_context_pop_thread_default(fixture->context);
+    g_object_unref(message);
+}
+
+/*
+ * (d) An MCP report over the listener: the key check, the parse and the
+ * settle are the store worker's; the agent is told from the completion,
+ * and the loop ticks meanwhile.
+ */
+static void
+test_an_mcp_report_is_taken_off_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    SlowStore slow;
+    HttpDone done = { 0 };
+    g_autoptr(SoupSession) session = NULL;
+    g_autofree gchar *key = NULL;
+
+    fixture_setup_loopback(&fixture);
+    key = mint(&fixture, "chief");
+    add_job(&fixture, "gj-mcp-slow", "chief", "tok",
+            g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC);
+
+    g_main_context_push_thread_default(fixture.context);
+    session = soup_session_new();
+    g_main_context_pop_thread_default(fixture.context);
+
+    slow_store_install(&slow, &fixture, NULL);
+    http_mcp(&fixture, session, key,
+             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"clawtilla_grok_report\","
+             "\"arguments\":{\"job_id\":\"gj-mcp-slow\","
+             "\"job_token\":\"tok\",\"status\":\"done\","
+             "\"result\":\"slow-mcp-result\"}}}", &done);
+    spin_until_flag(&fixture, &done.done);
+    slow_store_remove(&slow);
+
+    g_assert_true(done.done);
+    g_assert_no_error(done.error);
+    g_assert_cmpuint(done.status, ==, 200);
+    g_assert_nonnull(strstr(done.body, "\"isError\":false"));
+    g_assert_true(bodies_contain(&fixture, "slow-mcp-result"));
+    slow_store_assert_off_loop(&slow, "MCP report");
+
+    g_free(done.body);
+    g_clear_object(&session);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The MCP key is checked against the digests the daemon holds, never a
+ * file: a key whose file is gone still works, a digest planted on disk
+ * is not honoured until a start reads it, and a re-minted key replaces
+ * the old one at once.
+ */
+static void
+test_the_mcp_key_is_checked_from_memory(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *planted = NULL;
+    g_autofree gchar *digest = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *list = "{\"jsonrpc\":\"2.0\",\"id\":1,"
+                        "\"method\":\"tools/list\"}";
+    guint status = 0;
+
+    fixture_setup(&fixture);
+    first = mint(&fixture, "chief");
+
+    reply = mcp(&fixture, first, list, &status);
+    g_assert_cmpuint(status, ==, 200);
+    g_clear_pointer(&reply, g_free);
+
+    /* A wrong key is refused. */
+    reply = mcp(&fixture, "not-a-key", list, &status);
+    g_assert_cmpuint(status, ==, 401);
+    g_clear_pointer(&reply, g_free);
+
+    /* The file gone: still accepted -- no file is read on a request. */
+    path = g_build_filename(fixture.daemon->state_dir, "grok",
+                            "chief.mcp-key", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    reply = mcp(&fixture, first, list, &status);
+    g_assert_cmpuint(status, ==, 200);
+    g_clear_pointer(&reply, g_free);
+
+    /* A digest planted on disk: not honoured -- nothing scans for it. */
+    digest = clawt_grok_token_digest("planted-key");
+    planted = g_build_filename(fixture.daemon->state_dir, "grok",
+                               "ops.mcp-key", NULL);
+    g_assert_true(g_file_set_contents(planted, digest, -1, &error));
+    g_assert_no_error(error);
+    reply = mcp(&fixture, "planted-key", list, &status);
+    g_assert_cmpuint(status, ==, 401);
+    g_clear_pointer(&reply, g_free);
+
+    /* Re-minted: the new key works, the old one no longer does. */
+    second = mint(&fixture, "chief");
+    g_assert_cmpstr(first, !=, second);
+    reply = mcp(&fixture, second, list, &status);
+    g_assert_cmpuint(status, ==, 200);
+    g_clear_pointer(&reply, g_free);
+    reply = mcp(&fixture, first, list, &status);
+    g_assert_cmpuint(status, ==, 401);
+    g_clear_pointer(&reply, g_free);
+
+    /* A start reads the files: the planted digest now names "ops". */
+    g_signal_handlers_disconnect_by_data(fixture.daemon->bus, &fixture);
+    clawt_daemon_stop(fixture.daemon);
+    g_clear_object(&fixture.daemon);
+    fixture.daemon = clawt_daemon_new(fixture.config_path, fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_signal_connect(fixture.daemon->bus, "event", G_CALLBACK(on_event),
+                     &fixture);
+
+    reply = mcp(&fixture, "planted-key", list, &status);
+    g_assert_cmpuint(status, ==, 200);
+    g_clear_pointer(&reply, g_free);
+    reply = mcp(&fixture, second, list, &status);
+    g_assert_cmpuint(status, ==, 200);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Stop with store jobs queued: it returns at once, without waiting on the
+ * worker; every reply queued before it is still written, in order; the
+ * close runs after them; and nothing is written after stop -- a reply
+ * the agent says once the daemon has stopped is not queued at all.
+ */
+static void
+test_stop_drains_the_store_queue(void)
+{
+    Fixture fixture = { 0 };
+    SlowStore slow;
+    ClawtRoom *room;
+    g_autofree gchar *state_dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *room_id = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    const gchar *queued[] = { "queued-one", "queued-two", "queued-three" };
+    guint closes;
+    guint i;
+    gint64 started;
+    gint64 deadline;
+
+    fixture_setup(&fixture);
+    room = clawt_room_manager_get_direct(fixture.daemon->rooms,
+                                         "grok:chief", "oryx");
+    room_id = g_strdup(clawt_room_get_id(room));
+
+    /* Parked before its next job: what follows is only queued. */
+    clawt_daemon_grok_test_hold_store_worker(TRUE);
+
+    for (i = 0; i < G_N_ELEMENTS(queued); i++)
+        clawt_daemon_grok_take_agent_reply(fixture.daemon, room_id, "oryx",
+                                           queued[i]);
+
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+    while (!clawt_daemon_grok_test_store_worker_waiting() &&
+           g_get_monotonic_time() < deadline)
+        g_usleep(1000);
+
+    g_assert_true(clawt_daemon_grok_test_store_worker_waiting());
+
+    slow_store_install(&slow, &fixture, "add_reply");
+    slow.delay_ms = 20;
+    closes = clawt_daemon_grok_test_store_closes();
+
+    /* Stop does not wait on the worker, parked as it is. */
+    started = g_get_monotonic_time();
+    clawt_daemon_grok_stop(fixture.daemon);
+    g_assert_cmpint(g_get_monotonic_time() - started, <, G_USEC_PER_SEC);
+
+    /* Said after stop: nowhere to queue it. */
+    clawt_daemon_grok_take_agent_reply(fixture.daemon, room_id, "oryx",
+                                       "after-stop");
+
+    state_dir = g_strdup(fixture.daemon->state_dir);
+    clawt_daemon_grok_test_hold_store_worker(FALSE);
+
+    /* The bounded join clawt_daemon_run() makes once its loop has quit. */
+    g_assert_true(clawt_daemon_grok_wait_closed(5 * G_USEC_PER_SEC));
+    g_assert_cmpuint(clawt_daemon_grok_test_store_closes(), ==, closes + 1);
+
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+
+    slow_store_remove(&slow);
+
+    /* Every queued reply was written, and only those. */
+    g_assert_cmpint(g_atomic_int_get(&slow.calls), ==,
+                    (gint)G_N_ELEMENTS(queued));
+
+    path = g_build_filename(state_dir, "grok-jobs.db", NULL);
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    sqlite3_busy_timeout(db, 2000);
+    g_assert_cmpint(sqlite3_prepare_v2(db,
+                                       "SELECT body FROM replies ORDER BY id",
+                                       -1, &stmt, NULL),
+                    ==, SQLITE_OK);
+
+    for (i = 0; i < G_N_ELEMENTS(queued); i++) {
+        g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+        g_assert_cmpstr((const gchar *)sqlite3_column_text(stmt, 0), ==,
+                        queued[i]);
+    }
+
+    g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3920,6 +4503,18 @@ main(int argc, char **argv)
                     test_a_report_worker_does_not_read_the_daemon);
     g_test_add_func("/grok/sec/bot-name-exact",
                     test_an_unprefixed_bot_name_is_exact);
+    g_test_add_func("/grok/offloop/sweep",
+                    test_the_sweep_runs_off_the_loop);
+    g_test_add_func("/grok/offloop/agent-reply",
+                    test_an_agent_reply_is_kept_off_the_loop);
+    g_test_add_func("/grok/offloop/jobs-ipc",
+                    test_grok_jobs_is_read_off_the_loop);
+    g_test_add_func("/grok/offloop/mcp-report",
+                    test_an_mcp_report_is_taken_off_the_loop);
+    g_test_add_func("/grok/keycache/remint",
+                    test_the_mcp_key_is_checked_from_memory);
+    g_test_add_func("/grok/stop/drains-queued-keeps",
+                    test_stop_drains_the_store_queue);
     g_test_add_func("/grok/ticket235/live-loop",
                     test_a_cli_job_keeps_the_loop_and_lands_in_the_bot_room);
     g_test_add_func("/grok/ticket235/live-message",
