@@ -1045,8 +1045,20 @@ task_create_finish(ClawtDaemon *self, JsonNode *request, ClawtTask *task,
     return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
+/*
+ * An in-process task.create waiting for its checkout (VENTURE #411): the
+ * caller's own frame, filled in by the callback while the caller runs
+ * the daemon's context.
+ */
 typedef struct {
-    ClawtIpcPending *pending;
+    JsonNode *reply;     /* the answer, once given */
+    gboolean  done;      /* the job is over, answered or not */
+} TaskCreateWait;
+
+typedef struct {
+    ClawtIpcPending *pending;   /* over a connection */
+    TaskCreateWait  *wait;      /* in-process: not owned */
+    JsonNode        *request;   /* in-process: reffed */
     gchar           *agent;
     gchar           *project;
     gchar           *after;
@@ -1061,6 +1073,14 @@ task_create_job_free(gpointer data)
     if (job == NULL)
         return;
 
+    /*
+     * Released without its callback (clawt_daemon_checkout_then() refused
+     * the arguments): the waiter must still stop waiting.
+     */
+    if (job->wait != NULL)
+        job->wait->done = TRUE;
+
+    g_clear_pointer(&job->request, json_node_unref);
     g_free(job->agent);
     g_free(job->project);
     g_free(job->after);
@@ -1073,7 +1093,8 @@ on_task_create_checkout(ClawtDaemon *self, ClawtTask *task,
                         gpointer data)
 {
     TaskCreateJob *job = data;
-    JsonNode *request = clawt_ipc_pending_get_request(job->pending);
+    JsonNode *request = (job->pending != NULL)
+        ? clawt_ipc_pending_get_request(job->pending) : job->request;
     JsonNode *reply;
 
     if (kind == CLAWT_CHECKOUT_THEN_DROPPED || task == NULL) {
@@ -1093,6 +1114,12 @@ on_task_create_checkout(ClawtDaemon *self, ClawtTask *task,
         reply = task_create_finish(self, request, task, job->agent,
                                    job->project, job->after,
                                    job->review_given);
+    }
+
+    if (job->wait != NULL) {
+        job->wait->reply = reply;
+        job->wait->done = TRUE;
+        return;
     }
 
     clawt_ipc_pending_respond(job->pending, reply);
@@ -1409,28 +1436,11 @@ clawt_daemon_handle_task(
                     "assign the task, or leave the repository out");
             }
 
-            if (repo != NULL && *repo != '\0' &&
-                clawt_ipc_server_can_defer(self->ipc_server)) {
+            if (repo != NULL && *repo != '\0') {
                 TaskCreateJob *job = g_new0(TaskCreateJob, 1);
-
-                /*
-                 * Git on the worker.  The client is answered from the
-                 * callback, with the same error node a synchronous open
-                 * would have returned.  In-process callers that cannot
-                 * defer stay on the blocking open below.
-                 */
-                job->pending = clawt_ipc_server_defer(self->ipc_server,
-                                                      request);
-
-                if (job->pending == NULL) {
-                    g_free(job);
-                    clawt_task_manager_cancel(
-                        self->tasks, clawt_task_get_id(task),
-                        "this request cannot be answered later", "user");
-                    return clawt_ipc_error_new(
-                        request, CLAWT_ERROR_FAILED,
-                        "this request cannot be answered later");
-                }
+                TaskCreateWait wait = { NULL, FALSE };
+                GMainContext *context;
+                gboolean deferred;
 
                 job->agent = g_strdup(agent);
                 job->project = g_strdup(clawt_ipc_payload_string(payload,
@@ -1439,26 +1449,50 @@ clawt_daemon_handle_task(
                                                                "after"));
                 job->review_given =
                     clawt_ipc_payload_string(payload, "review") != NULL;
+
+                /*
+                 * Git on the worker, always.  Over a connection the client
+                 * is answered from the callback.  A request with nobody
+                 * to answer later -- a test, an embedder calling
+                 * clawt_daemon_handle_request() -- used to run the same
+                 * git on the calling thread, which is the daemon's
+                 * context (VENTURE #411); it now waits for the worker by
+                 * running that context, so timers, links and other
+                 * clients are still served while git works.
+                 */
+                if (self->ipc_server != NULL &&
+                    clawt_ipc_server_can_defer(self->ipc_server))
+                    job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                                          request);
+
+                deferred = job->pending != NULL;
+                if (!deferred) {
+                    job->wait = &wait;
+                    job->request = json_node_ref(request);
+                }
+
                 clawt_daemon_checkout_then(
                     self, task, repo,
                     clawt_ipc_payload_string(payload, "base"),
                     on_task_create_checkout, job, task_create_job_free);
-                return NULL;
-            }
 
-            if (repo != NULL && *repo != '\0' &&
-                !clawt_task_checkout_open(task,
-                    clawt_config_get_agent(self->config, agent), repo,
-                    clawt_ipc_payload_string(payload, "base"), &error)) {
-                clawt_task_manager_cancel(self->tasks,
-                                          clawt_task_get_id(task),
-                                          error->message, "user");
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-            }
+                /* @job is not read again: the callback may have freed it */
+                if (deferred)
+                    return NULL;
 
-            if (repo != NULL && *repo != '\0')
-                clawt_task_manager_save(self->tasks, task, NULL);
+                context = (self->main_context != NULL)
+                    ? self->main_context : g_main_context_default();
+
+                while (!wait.done)
+                    g_main_context_iteration(context, TRUE);
+
+                if (wait.reply != NULL)
+                    return wait.reply;
+
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_FAILED,
+                    "the checkout ended without an answer");
+            }
         }
 
         return task_create_finish(
@@ -2767,6 +2801,8 @@ on_diffed(
 
 	(void)source;
 
+	job->from_branch = clawt_task_checkout_diff_was_from_branch(result);
+
 	if (diff == NULL) {
 		clawt_ipc_pending_respond(job->pending,
 			clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
@@ -2819,13 +2855,7 @@ handle_checkout_request(
 
 	if (g_strcmp0(kind, "task.diff") == 0) {
 		DiffJob *job = g_new0(DiffJob, 1);
-		const gchar *path = clawt_task_get_checkout_path(task);
 
-		/*
-		 * The checkout as it stands, uncommitted work included; or, once
-		 * it has been removed, the branch it left in the repository.
-		 */
-		job->from_branch = !g_file_test(path, G_FILE_TEST_IS_DIR);
 		job->task_id = g_strdup(task_id);
 		job->pending = clawt_ipc_server_defer(self->ipc_server, request);
 
@@ -2837,11 +2867,26 @@ handle_checkout_request(
 			                           "later");
 		}
 
-		clawt_task_checkout_diff_async(
-			job->from_branch ? clawt_task_get_checkout_repo(task) : path,
+		/*
+		 * The checkout as it stands, uncommitted work included; or, once
+		 * it has been removed, the branch it left in the repository.
+		 * Which is asked on the worker: the stat that decided it used to
+		 * run here, on the loop (VENTURE #411).  The daemon's context is
+		 * pushed so the answer comes back to it.
+		 */
+		if (self->main_context != NULL)
+			g_main_context_push_thread_default(self->main_context);
+
+		clawt_task_checkout_diff_either_async(
+			clawt_task_get_checkout_path(task) != NULL
+			    ? clawt_task_get_checkout_path(task) : "",
+			clawt_task_get_checkout_repo(task),
 			clawt_task_get_checkout_base(task),
-			job->from_branch ? clawt_task_get_checkout_branch(task) : NULL,
+			clawt_task_get_checkout_branch(task),
 			CLAWT_DAEMON_DIFF_MAX_BYTES, NULL, on_diffed, job);
+
+		if (self->main_context != NULL)
+			g_main_context_pop_thread_default(self->main_context);
 
 		return NULL;
 	}

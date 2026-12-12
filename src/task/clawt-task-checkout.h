@@ -147,6 +147,41 @@ void clawt_task_checkout_diff_async(const gchar         *destination,
                                     gpointer             user_data);
 
 /**
+ * clawt_task_checkout_diff_either_async:
+ * @checkout: the checkout
+ * @repository: (nullable): the repository its branch lives in
+ * @base: the commit it started from
+ * @branch: (nullable): the checkout's branch
+ * @max_bytes: how much diff to return at most
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with the diff
+ * @user_data: (closure): passed to @callback
+ *
+ * clawt_task_checkout_diff_async() on @checkout as it stands, or, when
+ * it is no longer a directory and @repository is given, on `<base>
+ * <branch>` in @repository.  Which one is decided on the worker, so the
+ * caller does no file I/O at all; ask
+ * clawt_task_checkout_diff_was_from_branch() which it was.  Finish with
+ * clawt_task_checkout_diff_finish().
+ */
+void clawt_task_checkout_diff_either_async(const gchar         *checkout,
+                                           const gchar         *repository,
+                                           const gchar         *base,
+                                           const gchar         *branch,
+                                           gsize                max_bytes,
+                                           GCancellable        *cancellable,
+                                           GAsyncReadyCallback  callback,
+                                           gpointer             user_data);
+
+/**
+ * clawt_task_checkout_diff_was_from_branch:
+ * @result: the #GAsyncResult of clawt_task_checkout_diff_either_async()
+ *
+ * Returns: whether the checkout was gone and the branch was diffed
+ */
+gboolean clawt_task_checkout_diff_was_from_branch(GAsyncResult *result);
+
+/**
  * clawt_task_checkout_diff_finish:
  * @result: the #GAsyncResult
  * @out_truncated: (out) (optional): whether the diff was cut at max_bytes
@@ -411,6 +446,34 @@ gboolean clawt_task_checkout_open_finish(GAsyncResult       *result,
                                          gchar             **out_guest,
                                          ClawtCheckoutMode  *out_mode,
                                          GError            **error);
+
+/**
+ * clawt_task_checkout_open_waiting:
+ * @task: the live task; given its checkout on success
+ * @assignee: (nullable): who does it
+ * @repository: the repository, an absolute host path (`~` is expanded)
+ * @base: (nullable): the ref to start from; %NULL for its `HEAD`
+ * @context: (nullable): the main context to run while git works; %NULL
+ *   for the global default
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_task_checkout_open() for a caller that must answer now but runs
+ * on a main context (VENTURE #411): the git goes to a worker through
+ * clawt_task_checkout_open_async(), and @context is iterated until it
+ * finishes, so its timers and sockets are still served meanwhile.  The
+ * result is applied to @task as the synchronous open applies it, and an
+ * error has the same words.  Only for callers that cannot defer their
+ * answer -- an in-process request, a synchronous tool call -- and never
+ * from a thread that does not own @context.
+ *
+ * Returns: %TRUE when the task has its checkout
+ */
+gboolean clawt_task_checkout_open_waiting(ClawtTask         *task,
+                                          ClawtAgentConfig  *assignee,
+                                          const gchar       *repository,
+                                          const gchar       *base,
+                                          GMainContext      *context,
+                                          GError           **error);
 
 /**
  * clawt_task_checkout_discard_async:

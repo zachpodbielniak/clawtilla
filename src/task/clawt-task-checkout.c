@@ -953,10 +953,18 @@ clawt_task_checkout_read_git_bounded(
 /* ── Diff ────────────────────────────────────────────────────────── */
 
 typedef struct {
-	gchar *destination;
-	gchar *base;
-	gchar *head;
-	gsize  max_bytes;
+	gchar    *destination;
+	gchar    *base;
+	gchar    *head;
+	gsize     max_bytes;
+
+	/*
+	 * clawt_task_checkout_diff_either_async(): where to look instead when
+	 * @destination is not a directory, decided on the worker.
+	 */
+	gchar    *fallback_repository;
+	gchar    *fallback_branch;
+	gboolean  from_branch;   /* set by the worker */
 } DiffJob;
 
 typedef struct {
@@ -974,6 +982,8 @@ diff_job_free(
 	g_free(job->destination);
 	g_free(job->base);
 	g_free(job->head);
+	g_free(job->fallback_repository);
+	g_free(job->fallback_branch);
 	g_free(job);
 }
 
@@ -1015,6 +1025,23 @@ diff_in_thread(
 
 	(void)source;
 	(void)cancellable;
+
+	/*
+	 * The checkout as it stands, or -- once it has been removed -- the
+	 * branch it left in the repository.  Asked here and not by the
+	 * caller: even one stat is file I/O, and the caller is the daemon's
+	 * main context (VENTURE #411).
+	 */
+	if (job->fallback_repository != NULL &&
+	    !g_file_test(job->destination, G_FILE_TEST_IS_DIR)) {
+		g_free(job->destination);
+		job->destination = g_strdup(job->fallback_repository);
+		g_free(job->head);
+		job->head = g_strdup(job->fallback_branch);
+		job->from_branch = TRUE;
+		diff_args[5] = job->head;
+		stat_args[6] = job->head;
+	}
 
 	/*
 	 * The message keeps job->max_bytes.  The held copy stops at 64 MiB,
@@ -1075,6 +1102,49 @@ clawt_task_checkout_diff_async(
 	g_task_set_source_tag(task, clawt_task_checkout_diff_async);
 	g_task_set_task_data(task, job, (GDestroyNotify)diff_job_free);
 	g_task_run_in_thread(task, diff_in_thread);
+}
+
+void
+clawt_task_checkout_diff_either_async(
+	const gchar         *checkout,
+	const gchar         *repository,
+	const gchar         *base,
+	const gchar         *branch,
+	gsize                max_bytes,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GTask) task = NULL;
+	DiffJob *job;
+
+	g_return_if_fail(checkout != NULL);
+	g_return_if_fail(base != NULL);
+
+	job = g_new0(DiffJob, 1);
+	job->destination = g_strdup(checkout);
+	job->base = g_strdup(base);
+	job->max_bytes = MAX(max_bytes, 1024);
+	job->fallback_repository = g_strdup(repository);
+	job->fallback_branch = g_strdup(branch);
+
+	task = g_task_new(NULL, cancellable, callback, user_data);
+	g_task_set_source_tag(task, clawt_task_checkout_diff_async);
+	g_task_set_task_data(task, job, (GDestroyNotify)diff_job_free);
+	g_task_run_in_thread(task, diff_in_thread);
+}
+
+gboolean
+clawt_task_checkout_diff_was_from_branch(
+	GAsyncResult *result
+){
+	DiffJob *job;
+
+	g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
+
+	job = g_task_get_task_data(G_TASK(result));
+
+	return job != NULL && job->from_branch;
 }
 
 gchar *
@@ -1636,6 +1706,77 @@ clawt_task_checkout_open_async(
 	g_task_set_source_tag(gtask, clawt_task_checkout_open_async);
 	g_task_set_task_data(gtask, job, open_job_free);
 	g_task_run_in_thread(gtask, open_in_thread);
+}
+
+typedef struct {
+	gboolean      done;
+	GAsyncResult *result;   /* reffed */
+} OpenWait;
+
+static void
+on_open_waited(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	OpenWait *wait = user_data;
+
+	(void)source;
+
+	wait->result = g_object_ref(result);
+	wait->done = TRUE;
+}
+
+gboolean
+clawt_task_checkout_open_waiting(
+	ClawtTask         *task,
+	ClawtAgentConfig  *assignee,
+	const gchar       *repository,
+	const gchar       *base,
+	GMainContext      *context,
+	GError           **error
+){
+	OpenWait wait = { FALSE, NULL };
+	g_autofree gchar *out_repository = NULL;
+	g_autofree gchar *out_path = NULL;
+	g_autofree gchar *out_branch = NULL;
+	g_autofree gchar *out_base = NULL;
+	g_autofree gchar *out_guest = NULL;
+	ClawtCheckoutMode mode = CLAWT_CHECKOUT_NONE;
+	gboolean opened;
+
+	g_return_val_if_fail(task != NULL, FALSE);
+	g_return_val_if_fail(repository != NULL, FALSE);
+
+	if (context == NULL)
+		context = g_main_context_default();
+
+	/*
+	 * Pushed so the callback is dispatched on @context, which is the
+	 * one iterated below: g_task_new() takes the thread-default.
+	 */
+	g_main_context_push_thread_default(context);
+	clawt_task_checkout_open_async(task, assignee, repository, base, NULL,
+	                               on_open_waited, &wait);
+	g_main_context_pop_thread_default(context);
+
+	while (!wait.done)
+		g_main_context_iteration(context, TRUE);
+
+	opened = clawt_task_checkout_open_finish(wait.result, &out_repository,
+	                                         &out_path, &out_branch,
+	                                         &out_base, &out_guest, &mode,
+	                                         error);
+	g_object_unref(wait.result);
+
+	if (!opened)
+		return FALSE;
+
+	clawt_task_set_checkout(task, out_repository, out_path, out_branch,
+	                        out_base, mode);
+	clawt_task_set_checkout_guest(task, out_guest);
+
+	return TRUE;
 }
 
 gboolean

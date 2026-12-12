@@ -9377,6 +9377,52 @@ typedef struct {
 
 static DelegateHop *delegate_hop_current = NULL;
 
+static void delegate_discard_opened(ClawtMcpTools *self,
+                                    const gchar *repository,
+                                    const gchar *path, const gchar *branch,
+                                    ClawtCheckoutMode mode);
+
+/*
+ * A checkout for a synchronous tool call -- one made with
+ * clawt_mcp_tools_call(), which has no hop and must answer now
+ * (VENTURE #411).  The git used to run right here, on the calling
+ * thread, which is the daemon's context; it runs on a worker now and the
+ * context is run until it is done, so the loop is never held by it.
+ *
+ * Running the context means the task can be cancelled meanwhile, which
+ * the blocking open never allowed: then the checkout is removed again
+ * and the call refused in the words the deferred path uses.
+ */
+static gboolean
+checkout_open_now(ClawtMcpTools *self, ClawtTask *task,
+                  ClawtAgentConfig *assignee, const gchar *repository,
+                  const gchar *base, const gchar *watched_id,
+                  GError **error)
+{
+    g_autofree gchar *id = g_strdup(watched_id != NULL
+                                    ? watched_id : clawt_task_get_id(task));
+    ClawtTask *watched;
+
+    if (!clawt_task_checkout_open_waiting(task, assignee, repository, base,
+                                          self->main_context, error))
+        return FALSE;
+
+    watched = (self->tasks != NULL)
+        ? clawt_task_manager_get(self->tasks, id) : NULL;
+
+    if (watched != NULL && !clawt_task_is_finished(watched))
+        return TRUE;
+
+    delegate_discard_opened(self, clawt_task_get_checkout_repo(task),
+                            clawt_task_get_checkout_path(task),
+                            clawt_task_get_checkout_branch(task),
+                            clawt_task_get_checkout_mode(task));
+    g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "the task was cancelled while its checkout was "
+                        "being made");
+    return FALSE;
+}
+
 static void delegate_hop_free(DelegateHop *hop);
 
 static void
@@ -9991,7 +10037,8 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	/*
 	 * Git for every candidate, one at a time, off the loop.  None is
 	 * delivered until every checkout exists.  The sync path (no hop)
-	 * keeps the blocking open below.
+	 * opens each below with checkout_open_now(): still on a worker, with
+	 * the loop run while it waits (VENTURE #411).
 	 */
 	if (repo != NULL && *repo != '\0' && delegate_hop_current != NULL) {
 		delegate_hop_arm_best_of(delegate_hop_current, agent_id, turn_room,
@@ -10030,9 +10077,10 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		to = clawt_agent_manager_get(self->agents, attempt->agent);
 
 		if (repo != NULL &&
-		    !clawt_task_checkout_open(
-		        child, to != NULL ? clawt_agent_get_config(to) : NULL,
-		        repo, pinned != NULL ? pinned : base_arg, &error)) {
+		    !checkout_open_now(
+		        self, child, to != NULL ? clawt_agent_get_config(to) : NULL,
+		        repo, pinned != NULL ? pinned : base_arg, group_id,
+		        &error)) {
 			g_autofree gchar *why = g_strdup(error->message);
 
 			clawt_task_manager_cancel(self->tasks, group_id, why,
@@ -10604,8 +10652,10 @@ tool_delegate(ClawtMcpTools *self,
      * A checkout of its own, when the work names a repository.  With a
      * hop set, git runs on a worker and the reply waits; nothing is
      * handed to the assignee until the checkout exists.  Without one
-     * (a synchronous call, or a caller that cannot defer) the blocking
-     * open stays, and the error text is the same either way.
+     * (a synchronous call, or a caller that cannot defer) the git still
+     * runs on a worker and the loop is run while the call waits for it
+     * (checkout_open_now(), VENTURE #411); the error text is the same
+     * either way.
      */
     {
         const gchar *repo = argument_string(arguments, "repo");
@@ -10624,9 +10674,9 @@ tool_delegate(ClawtMcpTools *self,
         if (repo != NULL && *repo != '\0') {
             ClawtAgent *to = clawt_agent_manager_get(self->agents, assignee);
 
-            if (!clawt_task_checkout_open(task,
+            if (!checkout_open_now(self, task,
                     to != NULL ? clawt_agent_get_config(to) : NULL, repo,
-                    argument_string(arguments, "base"), &error))
+                    argument_string(arguments, "base"), NULL, &error))
                 return refuse_delegation(self, task, agent_id,
                                          error->message, is_error);
         }
