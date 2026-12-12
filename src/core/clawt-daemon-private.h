@@ -470,6 +470,8 @@ struct _ClawtDaemon {
      * secrets are read once at setup and kept here, alias -> secret.
      */
     struct _ClawtFedFiles   *fed_files;
+    /* a federation.rotate_key is on the file worker (VENTURE #406) */
+    gboolean                 fed_rotating;
     GHashTable              *fed_access;
     ClawtFedReplayGuard     *fed_guard;
     ClawtFedServer          *fed_server;

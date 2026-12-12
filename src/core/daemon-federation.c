@@ -489,23 +489,48 @@ publish_task(
 typedef enum {
     FED_FILE_REGISTRY,
     FED_FILE_WRITE,
-    FED_FILE_UNLINK
+    FED_FILE_UNLINK,
+    FED_FILE_ROTATE
 } FedFileKind;
+
+/* An in-process federation.rotate_key's caller, turning the loop. */
+typedef struct {
+    gboolean  done;
+    JsonNode *reply;
+} RotateWait;
 
 typedef struct {
     FedFileKind               kind;
     ClawtFedRegistrySnapshot *snapshot;  /* FED_FILE_REGISTRY */
-    gchar                    *path;      /* FED_FILE_WRITE, FED_FILE_UNLINK */
-    gchar                    *text;      /* FED_FILE_WRITE: a secret, wiped */
+    gchar                    *path;      /* FED_FILE_WRITE, FED_FILE_UNLINK;
+                                            FED_FILE_ROTATE: the key */
+    gchar                    *text;      /* FED_FILE_WRITE: a secret, wiped;
+                                            FED_FILE_ROTATE: the new fleet.meta */
+
+    /* FED_FILE_ROTATE only: answered on the main context once done */
+    gchar                    *archived;  /* where the old seed goes */
+    gchar                    *meta_path; /* fleet.meta */
+    gchar                    *old_meta;  /* fleet.meta as it was, to put back */
+    ClawtFleetKey            *fresh;     /* made on the worker */
+    GError                   *error;     /* the worker's failure, if any */
+    JsonNode                 *request;
+    ClawtIpcPending          *pending;   /* NULL: in-process, see @wait */
+    RotateWait               *wait;
 } FedFileJob;
 
 struct _ClawtFedFiles {
-    GThreadPool *pool;      /* one thread: the order is the queue's */
-    GMutex       lock;
-    GCond        cond;
-    guint        pending;   /* queued and not yet written */
-    guint        delay_ms;  /* tests only */
-    gboolean     stopping;  /* cuts a test delay short */
+    GThreadPool  *pool;      /* one thread: the order is the queue's */
+    GMutex        lock;
+    GCond         cond;
+    guint         pending;   /* queued and not yet written */
+    guint         delay_ms;  /* tests only */
+    gboolean      stopping;  /* cuts a test delay short */
+
+    /* Rotations the worker finished, for the main context (under lock). */
+    ClawtDaemon  *daemon;    /* not owned: the daemon owns this */
+    GMainContext *context;   /* owned */
+    GQueue        finished;
+    GSource      *deliver;
 };
 
 static void
@@ -517,7 +542,106 @@ fed_file_job_free(
     if (job->text != NULL)
         explicit_bzero(job->text, strlen(job->text));
     g_free(job->text);
+    g_free(job->archived);
+    g_free(job->meta_path);
+    g_free(job->old_meta);
+    g_clear_pointer(&job->fresh, clawt_fleet_key_unref);
+    g_clear_error(&job->error);
+    g_clear_pointer(&job->request, json_node_unref);
     g_free(job);
+}
+
+/*
+ * Puts the old seed and fleet.meta back: a rotation that wrote the new
+ * key and then could not record it, or that finished on disk while the
+ * daemon was stopping and so was never told to the peers.  Either way the
+ * key in use stays the one every peer trusts.
+ */
+static void
+rotate_roll_back(
+    FedFileJob *job
+){
+    if (g_rename(job->archived, job->path) != 0)
+        g_warning("federation: could not put the old fleet key back from %s: %s",
+                  job->archived, g_strerror(errno));
+    if (job->old_meta != NULL &&
+        !clawt_write_file_atomic(job->meta_path, job->old_meta, -1, 0600, FALSE, NULL))
+        g_warning("federation: could not put %s back", job->meta_path);
+}
+
+/*
+ * On the worker: a new key, the old seed archived beside it, the new one
+ * written, and fleet.meta recording the new index -- or, at the first
+ * step that fails, everything before it undone.
+ */
+static void
+rotate_files(
+    FedFileJob *job
+){
+    GError *error = NULL;
+
+    job->fresh = clawt_fleet_key_generate(&error);
+    if (job->fresh == NULL) {
+        job->error = error;
+        return;
+    }
+    if (g_rename(job->path, job->archived) != 0) {
+        g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "cannot archive the old key: %s", g_strerror(errno));
+        return;
+    }
+    if (!clawt_fleet_key_save(job->fresh, job->path, &error)) {
+        g_rename(job->archived, job->path);
+        job->error = error;
+        return;
+    }
+    if (!clawt_write_file_atomic(job->meta_path, job->text, -1, 0600, FALSE, &error)) {
+        rotate_roll_back(job);
+        job->error = error;
+    }
+}
+
+static void rotate_finish(ClawtDaemon *self, FedFileJob *job);
+
+/* Takes @reply: to the deferred client, or to the in-process caller. */
+static void
+rotate_answer(
+    FedFileJob *job,
+    JsonNode   *reply
+){
+    if (job->pending != NULL) {
+        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
+        return;
+    }
+    if (job->wait != NULL) {
+        job->wait->reply = reply;
+        job->wait->done = TRUE;
+        job->wait = NULL;
+        return;
+    }
+    json_node_unref(reply);
+}
+
+/* Finished rotations, on the main context. */
+static gboolean
+fed_files_deliver(
+    gpointer user_data
+){
+    struct _ClawtFedFiles *files = user_data;
+
+    for (;;) {
+        FedFileJob *job;
+
+        g_mutex_lock(&files->lock);
+        if (files->deliver != NULL && g_queue_is_empty(&files->finished))
+            g_clear_pointer(&files->deliver, g_source_unref);
+        job = g_queue_pop_head(&files->finished);
+        g_mutex_unlock(&files->lock);
+        if (job == NULL)
+            break;
+        rotate_finish(files->daemon, job);
+    }
+    return G_SOURCE_REMOVE;
 }
 
 static void
@@ -552,27 +676,54 @@ fed_files_worker(
         if (g_unlink(job->path) != 0 && errno != ENOENT)
             g_warning("federation: %s was not removed: %s", job->path, g_strerror(errno));
         break;
+    case FED_FILE_ROTATE:
+        rotate_files(job);
+        break;
     }
-    fed_file_job_free(job);
 
     g_mutex_lock(&files->lock);
+    if (job->kind == FED_FILE_ROTATE) {
+        /* answered on the main context, which takes the job */
+        g_queue_push_tail(&files->finished, job);
+        job = NULL;
+        if (files->deliver == NULL && files->context != NULL) {
+            files->deliver = g_idle_source_new();
+            g_source_set_callback(files->deliver, fed_files_deliver, files, NULL);
+            g_source_set_static_name(files->deliver, "clawtilla federation files");
+            g_source_attach(files->deliver, files->context);
+        }
+    }
     files->pending--;
     g_cond_broadcast(&files->cond);
     g_mutex_unlock(&files->lock);
+
+    if (job != NULL)
+        fed_file_job_free(job);
 }
 
 static struct _ClawtFedFiles *
-fed_files_new(void)
-{
+fed_files_new(
+    ClawtDaemon *self
+){
     struct _ClawtFedFiles *files = g_new0(struct _ClawtFedFiles, 1);
 
     g_mutex_init(&files->lock);
     g_cond_init(&files->cond);
+    g_queue_init(&files->finished);
+    files->daemon = self;
+    files->context = g_main_context_ref(self->main_context != NULL
+                                        ? self->main_context
+                                        : g_main_context_default());
     files->pool = g_thread_pool_new(fed_files_worker, files, 1, FALSE, NULL);
     return files;
 }
 
-/* Drained, not dropped: everything queued is written before this returns. */
+/*
+ * Drained, not dropped: everything queued is written before this returns.
+ * A rotation the worker finished but the main context never applied is
+ * rolled back on disk -- its peers were never told the new key, so it
+ * must not be the one the next start loads -- and its caller is told.
+ */
 static void
 fed_files_free(
     struct _ClawtFedFiles *files
@@ -584,6 +735,26 @@ fed_files_free(
     g_cond_broadcast(&files->cond);
     g_mutex_unlock(&files->lock);
     g_thread_pool_free(files->pool, FALSE, TRUE);
+
+    if (files->deliver != NULL) {
+        g_source_destroy(files->deliver);
+        g_clear_pointer(&files->deliver, g_source_unref);
+    }
+    for (;;) {
+        FedFileJob *job = g_queue_pop_head(&files->finished);
+
+        if (job == NULL)
+            break;
+        if (job->error == NULL)
+            rotate_roll_back(job);
+        files->daemon->fed_rotating = FALSE;
+        rotate_answer(job, clawt_ipc_error_new(job->request, CLAWT_ERROR_FAILED,
+                      "the daemon stopped before the new key was told to the "
+                      "peers; the key was not rotated"));
+        fed_file_job_free(job);
+    }
+
+    g_main_context_unref(files->context);
     g_cond_clear(&files->cond);
     g_mutex_clear(&files->lock);
     g_free(files);
@@ -3391,7 +3562,7 @@ clawt_daemon_federation_setup(
         g_clear_pointer(&self->fed_key, clawt_fleet_key_unref);
         return;
     }
-    self->fed_files = fed_files_new();
+    self->fed_files = fed_files_new(self);
     self->fed_access = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                              access_secret_free);
     /*
@@ -8234,32 +8405,47 @@ handle_audit(
     return reply_object(request, o);
 }
 
-static JsonNode *
-handle_rotate(
+/*
+ * federation.rotate_key, once the files are on disk (VENTURE #406).
+ *
+ * The rename of the old seed, the new seed and fleet.meta are written on
+ * the federation file worker, behind every save queued before them; only
+ * then is the new key told to the peers -- signed, through links built
+ * with the old key, which is the one they trust -- and switched to.  A
+ * failure on the worker was undone there, so the key in memory and the
+ * key on disk are still the old one, and the reply is the failure.
+ */
+static void
+rotate_finish(
     ClawtDaemon *self,
-    JsonNode    *request
+    FedFileJob  *job
 ){
-    g_autoptr(GError) error = NULL;
-    g_autoptr(ClawtFleetKey) fresh = clawt_fleet_key_generate(&error);
     g_autoptr(GPtrArray) peers = NULL;
-    g_autofree gchar *key_path = secrets_path(self, "fleet.ed25519");
-    g_autofree gchar *archived = NULL;
+    g_autoptr(JsonObject) body = NULL;
     g_autofree gchar *pub = NULL;
     g_autofree gchar *seal = NULL;
     g_autofree gchar *proof_text = NULL;
     g_autofree gchar *proof = NULL;
-    g_autoptr(JsonObject) body = json_object_new();
     g_autofree gchar *text = NULL;
     JsonObject *o;
     guint i;
 
-    if (fresh == NULL)
-        return clawt_ipc_error_new(request, error->code, error->message);
-    pub = clawt_fleet_key_public_text(fresh);
-    seal = clawt_fleet_key_seal_public_text(fresh);
+    self->fed_rotating = FALSE;
+
+    if (job->error != NULL) {
+        audit(self, "local", NULL, "rotate", "failed", job->error->message);
+        rotate_answer(job, clawt_ipc_error_new(job->request, CLAWT_ERROR_FAILED,
+                                               job->error->message));
+        fed_file_job_free(job);
+        return;
+    }
+
+    pub = clawt_fleet_key_public_text(job->fresh);
+    seal = clawt_fleet_key_seal_public_text(job->fresh);
     /* The new key signs that it belongs to this fleet... */
     proof_text = g_strdup_printf("rotate|%s|%s", self->fed_fleet_id, pub);
-    proof = clawt_fleet_key_sign_text(fresh, proof_text);
+    proof = clawt_fleet_key_sign_text(job->fresh, proof_text);
+    body = json_object_new();
     json_object_set_string_member(body, "key", pub);
     json_object_set_string_member(body, "seal_key", seal);
     json_object_set_string_member(body, "proof", proof);
@@ -8273,18 +8459,9 @@ handle_rotate(
             notify_peer(self, peer, "rotate", text);
     }
 
-    /* The old seed is kept, numbered, beside the new one. */
-    archived = g_strdup_printf("%s.%u", key_path, self->fed_key_index);
-    if (g_rename(key_path, archived) != 0)
-        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, "cannot archive the old key");
-    if (!clawt_fleet_key_save(fresh, key_path, &error)) {
-        g_rename(archived, key_path);
-        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, error->message);
-    }
     clawt_fleet_key_unref(self->fed_key);
-    self->fed_key = clawt_fleet_key_ref(fresh);
+    self->fed_key = g_steal_pointer(&job->fresh);
     self->fed_key_index++;
-    save_identity(self, NULL);
     clawt_daemon_federation_refresh_links(self);
     audit(self, "local", NULL, "rotate", "ok", NULL);
 
@@ -8292,7 +8469,76 @@ handle_rotate(
     json_object_set_int_member(o, "key_index", self->fed_key_index);
     json_object_set_string_member(o, "fleet_id", self->fed_fleet_id);
     json_object_set_int_member(o, "told", peers->len);
-    return reply_object(request, o);
+    rotate_answer(job, reply_object(job->request, o));
+    fed_file_job_free(job);
+}
+
+static JsonNode *
+handle_rotate(
+    ClawtDaemon *self,
+    JsonNode    *request
+){
+    FedFileJob *job;
+    RotateWait wait = { 0 };
+    GMainContext *context;
+    gboolean deferred;
+
+    if (self->fed_files == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                   "federation is not set up");
+    if (self->fed_rotating)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                   "a key rotation is already under way");
+
+    job = g_new0(FedFileJob, 1);
+    job->kind = FED_FILE_ROTATE;
+    job->path = secrets_path(self, "fleet.ed25519");
+    job->meta_path = secrets_path(self, "fleet.meta");
+    if (job->path == NULL || job->meta_path == NULL) {
+        fed_file_job_free(job);
+        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                   "there is no secrets directory");
+    }
+    /* The old seed is kept, numbered, beside the new one. */
+    job->archived = g_strdup_printf("%s.%u", job->path, self->fed_key_index);
+    job->text = g_strdup_printf("fleet_id=%s\nkey_index=%u\n", self->fed_fleet_id,
+                                self->fed_key_index + 1);
+    job->old_meta = g_strdup_printf("fleet_id=%s\nkey_index=%u\n", self->fed_fleet_id,
+                                    self->fed_key_index);
+    job->request = json_node_ref(request);
+
+    if (self->ipc_server != NULL && clawt_ipc_server_can_defer(self->ipc_server)) {
+        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+        if (job->pending == NULL) {
+            fed_file_job_free(job);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "this request cannot be answered later");
+        }
+    } else {
+        job->wait = &wait;
+    }
+
+    deferred = job->pending != NULL;
+    self->fed_rotating = TRUE;
+    /* The job is the worker's, then rotate_finish()'s: not read after this. */
+    fed_files_push(self, job);
+
+    if (deferred)
+        return NULL;
+
+    /*
+     * In-process (a test, an embedder): nobody to answer later, so the
+     * caller turns the daemon's context -- pushed, as when the daemon
+     * runs it -- until the worker's answer is delivered.
+     */
+    context = self->main_context != NULL ? self->main_context
+                                         : g_main_context_default();
+    g_main_context_push_thread_default(context);
+    while (!wait.done)
+        g_main_context_iteration(context, TRUE);
+    g_main_context_pop_thread_default(context);
+
+    return wait.reply;
 }
 
 static JsonNode *

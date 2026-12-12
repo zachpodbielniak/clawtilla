@@ -601,7 +601,7 @@ A roster is built off the main loop (VENTURE #233).  The daemon copies its agent
 :CUSTOM_ID: rotation
 :END:
 
-~clawtilla federation rotate-key~ makes a new key and tells every linked fleet with an envelope signed by the *old* key, carrying the new one and a signature by the new one over this fleet's id.  The fleet id stays the same.  Peers accept the old key for 24 hours after.  The old seed is kept beside the new one, numbered.  A peer that was unreachable at the rotation and stays so past the 24 hours has to be linked again.
+~clawtilla federation rotate-key~ makes a new key and tells every linked fleet with an envelope signed by the *old* key, carrying the new one and a signature by the new one over this fleet's id.  The fleet id stays the same.  Peers accept the old key for 24 hours after.  The old seed is kept beside the new one, numbered.  A peer that was unreachable at the rotation and stays so past the 24 hours has to be linked again.  The files are written first, on the federation file worker behind any save already queued (VENTURE #406): the old seed is archived, the new one written and =fleet.meta= updated, and only once all three are on disk are the peers told and the daemon switched to the new key; the reply waits for that.  A step that fails is undone on the worker (the old seed put back), nothing is told to anybody, and the reply is the failure.  A second rotation asked for while one is under way is refused.  A rotation that finished on disk while the daemon was stopping, before any peer was told, is rolled back so the next start does not load a key nobody trusts.
 
 ** Storage
 :PROPERTIES:

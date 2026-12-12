@@ -2482,6 +2482,155 @@ test_revoke_save_off_loop(void)
     pair_down(&p);
 }
 
+/* A's federation secrets directory, where the fleet key lives. */
+static gchar *
+a_secret(
+    Pair        *p,
+    const gchar *name
+){
+    g_autofree gchar *secrets = clawt_config_get_path_value(
+        clawt_daemon_get_config(p->a), "secrets.dir");
+
+    return g_build_filename(secrets, "federation", name, NULL);
+}
+
+/*
+ * VENTURE #406: federation.rotate_key archived the old seed, wrote the new
+ * one and fleet.meta on the daemon's main context.  With the seed's write
+ * slowed to SLOW_SAVE_MS, a 50 ms tick keeps firing while the rotation is
+ * on its way to disk; the reply comes once the files are written, the
+ * new key is in use, and B -- told with the old key -- still answers.
+ */
+static void
+test_rotate_off_loop(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *meta = NULL;
+    g_autofree gchar *meta_path = NULL;
+    g_autofree gchar *archived = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) rotated = NULL;
+    ClawtFleetKey *old_key;
+    Liveness live = { 0 };
+    GSource *ticker;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    clawt_daemon_federation_flush_files(p.a);
+    old_key = p.a->fed_key;
+
+    /*
+     * The seed's own write is slowed, wherever it runs: a rotation that
+     * writes it on the main context holds the loop for all of it.
+     */
+    clawt_fleet_key_set_save_delay_for_testing(SLOW_SAVE_MS);
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, liveness_tick, &live, NULL);
+    g_source_attach(ticker, p.context);
+    live.last = g_get_monotonic_time();
+
+    rotated = ask(p.ca, "federation.rotate_key", NULL, &error);
+    g_main_context_iteration(p.context, FALSE);
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    clawt_fleet_key_set_save_delay_for_testing(0);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(rotated);
+    g_assert_cmpint(json_object_get_int_member(rotated, "key_index"), ==, 1);
+    g_test_message("ticks %u, longest gap %" G_GINT64_FORMAT " ms",
+                   live.ticks, live.longest / 1000);
+    g_assert_cmpuint(live.ticks, >=, 4);
+    g_assert_cmpint(live.longest / 1000, <, SLOW_SAVE_MS / 2);
+
+    /* On disk before the answer: the archive, and the new index. */
+    g_assert_true(p.a->fed_key != old_key);
+    g_assert_cmpuint(p.a->fed_key_index, ==, 1);
+    archived = a_secret(&p, "fleet.ed25519.0");
+    g_assert_true(g_file_test(archived, G_FILE_TEST_IS_REGULAR));
+    meta_path = a_secret(&p, "fleet.meta");
+    g_assert_true(g_file_get_contents(meta_path, &meta, NULL, NULL));
+    g_assert_nonnull(strstr(meta, "key_index=1"));
+
+    /* B was told with the old key, and now trusts the new one. */
+    {
+        g_autofree gchar *req = g_strdup_printf("{\"alias\":\"%s\"}", alias);
+        g_autoptr(JsonObject) pong = NULL;
+        gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+        do {
+            g_clear_pointer(&pong, json_object_unref);
+            g_clear_error(&error);
+            pong = ask(p.ca, "federation.peer.ping", payload_of(req), &error);
+            if (pong != NULL && json_object_has_member(pong, "ms"))
+                break;
+            g_main_context_iteration(p.context, FALSE);
+            g_usleep(10 * 1000);
+        } while (g_get_monotonic_time() < deadline);
+        g_assert_no_error(error);
+        g_assert_true(json_object_has_member(pong, "ms"));
+    }
+
+    pair_down(&p);
+}
+
+/*
+ * A rotation whose files cannot be written changes nothing: the old key
+ * stays in memory and on disk, fleet.meta keeps its index, and the reply
+ * is the failure.  The archive name is taken by a directory, so the
+ * worker's rename of the old seed is refused.
+ */
+static void
+test_rotate_failure_changes_nothing(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *archived = NULL;
+    g_autofree gchar *blocker = NULL;
+    g_autofree gchar *key_path = NULL;
+    g_autofree gchar *meta_path = NULL;
+    g_autofree gchar *meta = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) rotated = NULL;
+    ClawtFleetKey *old_key;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    clawt_daemon_federation_flush_files(p.a);
+    old_key = p.a->fed_key;
+
+    archived = a_secret(&p, "fleet.ed25519.0");
+    g_assert_cmpint(g_mkdir_with_parents(archived, 0700), ==, 0);
+    blocker = g_build_filename(archived, "occupied", NULL);
+    g_assert_true(g_file_set_contents(blocker, "x", -1, NULL));
+
+    rotated = ask(p.ca, "federation.rotate_key", NULL, &error);
+    g_assert_null(rotated);
+    g_assert_nonnull(error);
+    g_assert_nonnull(strstr(error->message, "archive"));
+
+    g_assert_true(p.a->fed_key == old_key);
+    g_assert_cmpuint(p.a->fed_key_index, ==, 0);
+    key_path = a_secret(&p, "fleet.ed25519");
+    g_assert_true(g_file_test(key_path, G_FILE_TEST_IS_REGULAR));
+    meta_path = a_secret(&p, "fleet.meta");
+    g_assert_true(g_file_get_contents(meta_path, &meta, NULL, NULL));
+    g_assert_nonnull(strstr(meta, "key_index=0"));
+
+    /* and a second try, once the way is clear, is not refused as busy */
+    g_assert_cmpint(g_unlink(blocker), ==, 0);
+    g_assert_cmpint(g_rmdir(archived), ==, 0);
+    g_clear_error(&error);
+    rotated = ask(p.ca, "federation.rotate_key", NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(json_object_get_int_member(rotated, "key_index"), ==, 1);
+
+    pair_down(&p);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2545,6 +2694,9 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/fleet-connection-is-fenced", test_fleet_connection_is_fenced);
     g_test_add_func("/fed-link/revoked-hello-answer", test_revoked_hello_answer);
     g_test_add_func("/fed-link/revoke-save-off-loop", test_revoke_save_off_loop);
+    g_test_add_func("/fed-link/rotate-off-loop", test_rotate_off_loop);
+    g_test_add_func("/fed-link/rotate-failure-changes-nothing",
+                    test_rotate_failure_changes_nothing);
     g_test_add_func("/fed-link/grant-override-and-explain", test_grant_override_and_explain);
     g_test_add_func("/fed-link/delegation-names-its-task", test_delegation_names_its_task);
     g_test_add_func("/fed-link/agent-tools", test_agent_tools);

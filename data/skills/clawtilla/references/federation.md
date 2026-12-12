@@ -118,7 +118,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 
 **End a link:** `clawtilla federation revoke ALIAS` tells the other fleet and closes its connections. Then `forget ALIAS` removes the record.
 
-**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h. A peer unreachable longer than that must be linked again.
+**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h. A peer unreachable longer than that must be linked again. The new key is written to disk first (off the daemon loop) and peers are told only once it is; a failed write is undone and nothing is announced. One rotation at a time: a second is refused while the first runs.
 
 ## Sidebar and office (0.67.0)
 
