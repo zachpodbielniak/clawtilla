@@ -414,6 +414,31 @@ wait_for_character(Fixture *fixture, gboolean (*done)(ClawtOfficeCharacter *))
 	return made;
 }
 
+/*
+ * The road ends on the daemon's context after the import, which runs on
+ * a pool thread (VENTURE #416): the files can be on disk a moment before
+ * the spend is recorded.  Waits for the spend to reach @micros.
+ */
+static gint64
+wait_for_spend(Fixture *fixture, gint64 micros)
+{
+	g_autofree gchar *state = clawt_config_agent_state_dir(fixture->daemon->config,
+	                                                       "kudu");
+	g_autofree gchar *spend = clawt_media_spend_path(state);
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	gint64 got = 0;
+
+	while (g_get_monotonic_time() < deadline) {
+		got = 0;
+		clawt_media_spend_since(spend, 0, 0, &got, NULL, NULL);
+		if (got >= micros)
+			break;
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(1000);
+	}
+	return got;
+}
+
 /* The row called @name, or NULL. */
 static ClawtOfficeAnimation *
 animation(ClawtOfficeCharacter *made, const gchar *name)
@@ -491,16 +516,8 @@ test_pixellab_road(void)
 	}
 
 	/* what it cost is where the daily caps read it */
-	{
-		g_autofree gchar *state = clawt_config_agent_state_dir(fixture.daemon->config,
-		                                                       "kudu");
-		g_autofree gchar *spend = clawt_media_spend_path(state);
-		gint64 micros = 0;
-
-		clawt_media_spend_since(spend, 0, 0, &micros, NULL, NULL);
-		/* every walk call is billed, not only the last: four at $0.03 */
-		g_assert_cmpint(micros, ==, 4 * 30000);
-	}
+	/* every walk call is billed, not only the last: four at $0.03 */
+	g_assert_cmpint(wait_for_spend(&fixture, 4 * 30000), ==, 4 * 30000);
 
 	teardown(&fixture);
 	g_clear_object(&the_mock);
@@ -533,6 +550,67 @@ test_both_roads(void)
 	g_assert_nonnull(made);
 	g_assert_cmpstr(made->mesh, ==, "generated/model.glb");
 	g_assert_cmpstr(the_mock->rig_input, ==, "task5");
+	/* both roads ended, back on the daemon's context, before the stop */
+	g_assert_cmpint(wait_for_spend(&fixture, 1), >, 0);
+
+	teardown(&fixture);
+	g_clear_object(&the_mock);
+}
+
+/*
+ * VENTURE #416: the finished character's import -- a temporary file, the
+ * copy into the character, its manifest -- ran on the daemon's context.
+ * It runs on a pool thread now: slowed to 400 ms there, a 50 ms tick
+ * keeps firing until the sheet is on disk.
+ */
+static gboolean
+note_gap(gpointer data)
+{
+	gint64 *last_and_gap = data;
+	gint64 now = g_get_monotonic_time();
+
+	if (now - last_and_gap[0] > last_and_gap[1])
+		last_and_gap[1] = now - last_and_gap[0];
+	last_and_gap[0] = now;
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+test_import_is_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtDecision) card = NULL;
+	g_autoptr(ClawtOfficeCharacter) made = NULL;
+	gint64 last_and_gap[2] = { 0, 0 };
+	GSource *tick;
+
+	the_mock = g_object_new(mock_media_get_type(), NULL);
+	setup(&fixture, "  asset_api: pixellab\n  pixel_size: 32\n");
+	g_assert_true(clawt_daemon_office_generate_ask(fixture.daemon, "kudu", NULL,
+	                                               &error));
+	g_assert_no_error(error);
+	card = media_card(&fixture);
+	g_assert_nonnull(card);
+
+	clawt_daemon_office_media_set_import_delay(400);
+	tick = g_timeout_source_new(50);
+	g_source_set_callback(tick, note_gap, last_and_gap, NULL);
+	g_source_attach(tick, fixture.context);
+	/* counted from here: a stall before the first tick is a gap too */
+	last_and_gap[0] = g_get_monotonic_time();
+
+	approve(&fixture, card);
+	made = wait_for_character(&fixture, has_sheet);
+	g_assert_nonnull(made);
+	g_assert_cmpint(wait_for_spend(&fixture, 4 * 30000), ==, 4 * 30000);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+	clawt_daemon_office_media_set_import_delay(0);
+
+	g_test_message("longest gap %" G_GINT64_FORMAT " us", last_and_gap[1]);
+	g_assert_cmpint(last_and_gap[1], <, 3 * 50 * 1000);
 
 	teardown(&fixture);
 	g_clear_object(&the_mock);
@@ -568,6 +646,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-media/pixellab", test_pixellab_road);
 	g_test_add_func("/office-media/both", test_both_roads);
 	g_test_add_func("/office-media/no-key", test_no_key);
+	g_test_add_func("/office-media/import-off-the-loop",
+	                test_import_is_off_the_loop);
 
 	return g_test_run();
 }

@@ -2716,6 +2716,12 @@ gboolean clawt_daemon_office_media_ask(ClawtDaemon  *self,
                                        gboolean      all_roads,
                                        GError      **error);
 void clawt_daemon_office_media_start(ClawtDaemon *self, const gchar *agent_id);
+/*
+ * A test hook: how long a finished character's import sleeps on its pool
+ * thread before it writes, so a test can show the daemon's context keeps
+ * running while the import is slow (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_office_media_set_import_delay(guint milliseconds);
 
 /*
  * clawt_daemon_office_media_record_spend:
