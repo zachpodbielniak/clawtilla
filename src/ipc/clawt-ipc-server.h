@@ -239,7 +239,11 @@ guint clawt_ipc_server_push_to_fleet(ClawtIpcServer *self,
  * @fleet: a fleet id
  *
  * Closes every connection from @fleet: a revoked link stops talking at
- * once, not at its next request.
+ * once, not at its next request.  Each stops being @fleet's at once --
+ * nothing more is pushed to it and nothing it sends is served -- and is
+ * closed once what was already queued for it has been written, so a
+ * revoke pushed just before is not dropped with the queue.  A peer that
+ * stops reading is dropped after the write timeout, as for any write.
  *
  * Returns: how many were closed
  */

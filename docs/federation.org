@@ -539,7 +539,7 @@ While =office.peers= has entries, ~federation.status~ says so (=deprecated=) and
 | ~clawtilla federation mute/unmute ALIAS~ | quiet its alerts |
 | ~clawtilla federation approve ALIAS~ | let in a fleet that accepted a =--confirm= invite |
 | ~clawtilla federation invites~ / ~uninvite ID~ | open invites; withdraw one |
-| ~clawtilla federation revoke ALIAS~ | end the link; the other fleet is told, and its connections are closed |
+| ~clawtilla federation revoke ALIAS~ | end the link; the other fleet is told, and its connections are closed once what was queued for them is sent ([[#revoke][Revoke]]) |
 | ~clawtilla federation forget ALIAS~ | remove a revoked fleet's record |
 | ~clawtilla federation rotate-key~ | a new fleet key ([[#rotation][rotation]]) |
 | ~clawtilla federation log [ALIAS] [-f]~ | the audit, newest first; ~-f~ follows it, with a task line as delegated work changes state |
@@ -656,6 +656,24 @@ An invite holds a one-use secret and, optionally, a Cloudflare Access token: tre
 
 Outstanding invites (with their secrets) live in =<secrets.dir>/federation/invites.yaml=; peers (public keys only) in =<state_dir>/federation/peers.yaml=.
 
+*** Revoke
+:PROPERTIES:
+:CUSTOM_ID: revoke
+:END:
+
+A revoke reaches the other fleet one of two ways, and the second covers what the first can miss.
+
+- *Told at once.*  A fleet with an endpoint for the other sends it a signed =revoke= envelope.  A fleet without one (the other dials in) pushes the envelope down whatever connections the other has open to it at that moment -- its IPC connection (~fed.push~) and its WebSockets -- and then closes those connections.  The close waits until what was already queued for each connection is written (bounded by the write timeout for a peer that has stopped reading), so the revoke is not dropped with the queue when an earlier write to it was still in flight.
+- *Told on its next hello* (VENTURE #363).  A push reaches only the connections open at that moment.  A fleet that was reconnecting then -- which every link rebuild makes it do -- heard nothing, and went on saying hello into a 403.  A refusal is never acted on, because it is not signed on every door and is never checked, so it never learned.  Now a hello from a fleet that has been revoked is answered with the revoke: a 200 answer, signed like every answer, whose body is ={"status":"revoked"}=.  The dialling fleet applies it exactly as it applies a pushed revoke: the link is marked revoked, the rooms shared over it are forgotten, ~federation.peer~ says =revoked=, and it stops dialling.
+
+Why the second is safe to act on:
+
+- The revoking fleet answers this way only after the hello's stamp has passed every check in [[#envelope][The envelope]] -- a linked fleet, a key it holds, addressed here, fresh, the right route, the signed digest, a good signature, a nonce not seen before.  Anybody who cannot sign as that fleet gets the refusal they always got, and learns nothing.
+- Only a =hello= is answered this way, and only one whose body carries =hears_revoked: true=.  Every release from this one on sends it; an older fleet reads any 200 to its hello as a live link, so it is still sent the 403 rather than something it would misread.
+- The dialling fleet acts only on an answer the link has already checked: signed by the key it holds for that fleet, addressed to it, inside the clock window, and bound to =re:NONCE= of the hello it just sent -- the same checks a pushed revoke passes, and the nonce on top, so an answer replayed from another request does not count.  Anything that is not a 200 is turned into an error without its body being read, so an unsigned or forged "you are revoked" -- from a proxy, a tunnel, or anybody in between -- cannot end a link.
+
+Both sides audit it: the revoking fleet =out revoke ok answering its hello=, the dialling fleet =in revoke ok the answer to our hello=.
+
 *** Another fleet is never the operator
 :PROPERTIES:
 :CUSTOM_ID: not-operator
@@ -744,7 +762,7 @@ Events: ~federation.peer~ (=alias=, =change=: added, changed, health, revoked, r
 
 ~agent.list~ carries, since 0.67.0, =fleets=: one object per linked fleet that is not revoked, in the registry's order, with =alias=, =label=, =fleet_id=, =tier=, =tier_label=, =tier_tone=, =owner=, =tags=, =health=, =health_label=, =health_tone=, =hidden=, =muted=, =latency_ms= (when known), =teams= (=[{id, name, lead?}]=), =agents= (=[{id, ref, fleet, name, team?, color?, inbox, state?, busy?, role?, description?, model?, computer?}]=, =ref= being =AGENT@ALIAS=; =state= is =unknown= for a fleet that is not live; =lead=, =role=, =description=, =model= and =computer= only over a link with =see_details=, see [[#roster-fields][What a roster carries]]) and =tasks= (since VENTURE #233: the open tasks this fleet handed that fleet, =[{id, title, state, assignee, origin, created_at}]=, newest first, at most 20, read from the task manager's memory -- never the task store).  The tones are the library's words (=success=, =accent=, =warning=, =error=, =neutral=); ~clawt_fed_badge_tone()~ turns them into the web and lrg badge names.
 
-Between fleets: =GET /fed/v1/hello= (public, signed: who this fleet is), =POST /fed/v1/invite/accept=, =POST /fed/v1/envelope=, =GET /fed/v1/events= (WebSocket, 0.67.0); on the IPC port the frames ~fed.hello~, ~fed.invite~, ~fed.envelope~ and, from the far side, ~fed.push~.  Envelope kinds: =hello=, =ping=, =revoke=, =rotate= (0.66.0), =roster= (0.67.0), =message= (={id, from, to, body, depth, invites}=, answered ={state, detail?}=) and =delivery= (={id, state, detail?}=, what became of a message that was pushed or held) (0.68.0), =task= (={id, from, to, prompt, reason?, depth}=, answered ={task, state: accepted|held|refused|declined, detail?}=), ~task.state~ (={task, state, result?, result_inferred?, detail?}=; =state: amended= replaces a completed proxy's inferred result, 0.83.2) and ~task.cancel~ (={task, reason?}=) (0.69.0), =whois= (answered to anybody; 0.71.0), =transcript= (={task?, agent?, limit}=) and ~room.share~, ~room.unshare~, ~room.post~ (={room, id, from, body}=) (0.70.0), ~room.react~ (={room, id, from, emoji, added}=, 0.83.0); anything else is answered "not understood yet", naming the version.
+Between fleets: =GET /fed/v1/hello= (public, signed: who this fleet is), =POST /fed/v1/invite/accept=, =POST /fed/v1/envelope=, =GET /fed/v1/events= (WebSocket, 0.67.0); on the IPC port the frames ~fed.hello~, ~fed.invite~, ~fed.envelope~ and, from the far side, ~fed.push~.  Envelope kinds: =hello=, =ping=, =revoke=, =rotate= (0.66.0), =roster= (0.67.0), =message= (={id, from, to, body, depth, invites}=, answered ={state, detail?}=) and =delivery= (={id, state, detail?}=, what became of a message that was pushed or held) (0.68.0), =task= (={id, from, to, prompt, reason?, depth}=, answered ={task, state: accepted|held|refused|declined, detail?}=), ~task.state~ (={task, state, result?, result_inferred?, detail?}=; =state: amended= replaces a completed proxy's inferred result, 0.83.2) and ~task.cancel~ (={task, reason?}=) (0.69.0), =whois= (answered to anybody; 0.71.0), =transcript= (={task?, agent?, limit}=) and ~room.share~, ~room.unshare~, ~room.post~ (={room, id, from, body}=) (0.70.0), ~room.react~ (={room, id, from, emoji, added}=, 0.83.0); anything else is answered "not understood yet", naming the version.  A =hello= body may carry =hears_revoked: true= (VENTURE #363); from a fleet that has been revoked, such a hello is answered ={"status":"revoked"}= with a 200, signed, instead of the 403 every other request gets ([[#revoke][Revoke]]).
 
 ** Configuration
 :PROPERTIES:
@@ -781,7 +799,7 @@ Every key is in [[file:configuration-options.org][configuration-options.org]]; t
 - "the fleet that answered is not the one that made the invite" :: the address in the invite reached a different fleet.  Nothing was linked.  Check the address, and the safety words with the inviter.
 - "that invite was used, revoked or has expired" :: ask for a new one; an invite is single-use.
 - a peer stays offline :: ~clawtilla federation show ALIAS~ prints the last error.  For a tunnel: is cloudflared running, and does =curl https://HOST/fed/v1/hello= answer?  For a tailnet: does the ACL allow the port?  For =clawtilla://=: is =daemon.tcp_address= or the tailnet listener bound on the other side?
-- the other side says "this link was revoked" but this side still lists it as offline :: before 0.73.2 a revoke sent to a fleet that dials in (no endpoint on the revoking side) was logged and not applied.  Upgrade both; the revoked side then shows it as revoked and stops calling.
+- the other side says "this link was revoked" but this side still lists it as offline :: before 0.73.2 a revoke sent to a fleet that dials in (no endpoint on the revoking side) was logged and not applied.  Upgrade both; the revoked side then shows it as revoked and stops calling.  Since VENTURE #363 the same holds for a revoke sent while the other side was reconnecting: it learns at its next hello.  If the dialling side is older than that, it still learns nothing until it is upgraded.
 - a quick tunnel answers 502 :: a ~trycloudflare.com~ tunnel cannot reach a unix socket; see [[#recipe-cloudflare][the quick tunnel recipe]].
 - cloudflared answers 502 :: it cannot reach the socket: the =service: unix:...= path must be the daemon's =<state_dir>/federation.sock=, and the daemon must be running with federation on.
 - "Not delivered to X: there is no agent here you may reach by that name" :: their grant's =reach=/=agents=, or the agent's own =federation_reach=, does not include it; ~clawtilla federation show ALIAS~ prints what they allow you.  Write to their inbox agent instead (=user@ALIAS= is reachable only in a conversation their operator started).

@@ -126,6 +126,15 @@ typedef struct {
     gboolean          writing;
 
     /*
+     * Closing, but only once what is queued has been written: set by
+     * clawt_ipc_server_close_fleet(), whose fleet was usually just pushed
+     * the revoke that is the reason for the close (VENTURE #363).  It is
+     * read from and ignored, and sent nothing new; the write timer still
+     * bounds a peer that has stopped reading.
+     */
+    gboolean          draining;
+
+    /*
      * Armed for every write call and re-armed whenever one makes
      * progress, so the bound is on a peer taking nothing rather than on
      * the size of a frame.  Holds a reference to the client.
@@ -662,7 +671,7 @@ on_write_timeout(gpointer user_data)
 
     g_warning("ipc: a write to a %s made no progress for %u ms; it has "
               "stopped reading, so its connection is dropped",
-              client->peer_fleet != NULL ? "federated fleet" : "client",
+              client->peer_fleet != NULL || client->draining ? "federated fleet" : "client",
               client->server->write_timeout_ms);
 
     client_close(client);
@@ -750,6 +759,9 @@ on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
     /* Anything queued while that write was in flight goes next. */
     if (client->pending->len > 0)
         flush_pending(client);
+    else if (client->draining)
+        /* The last of it is written: the close it was waiting for. */
+        client_close(client);
 }
 
 static void
@@ -780,12 +792,40 @@ flush_pending(Client *client)
     write_rest(client);
 }
 
+/*
+ * Closes @client once everything already queued for it is written.
+ *
+ * clawt_ipc_server_close_fleet() used to close at once, and a close
+ * cancels the write in flight and drops the queue behind it: a revoke
+ * pushed to a fleet just before its connections were closed was lost
+ * whenever an earlier write to that connection -- a roster, say -- had
+ * not finished (VENTURE #363).  The connection stops being the fleet's
+ * at once, so no push and no request reaches it, and goes when the last
+ * write completes, fails, or makes no progress for the write timeout.
+ */
+static void
+client_close_when_written(Client *client)
+{
+    if (client->closing || client->draining)
+        return;
+
+    g_clear_pointer(&client->peer_fleet, g_free);
+    client->draining = TRUE;
+
+    if (client->writing)
+        return;
+    if (client->pending->len > 0)
+        flush_pending(client);
+    else
+        client_close(client);
+}
+
 static void
 client_send(Client *client, JsonNode *frame)
 {
     g_autofree gchar *line = NULL;
 
-    if (client->closing || frame == NULL)
+    if (client->closing || client->draining || frame == NULL)
         return;
 
     line = clawt_ipc_frame_to_line(frame);
@@ -1070,6 +1110,10 @@ dispatch_line(Client *client, const gchar *line, gsize length)
         /* A blank line is a keepalive, not a malformed frame. */
         return TRUE;
     }
+
+    /* Being closed: still read, so its socket drains, but never served. */
+    if (client->draining)
+        return TRUE;
 
     request = clawt_ipc_frame_from_line(line, &error);
 
@@ -1511,7 +1555,7 @@ clawt_ipc_server_close_fleet(ClawtIpcServer *self, const gchar *fleet)
         Client *client = g_ptr_array_index(self->clients, i - 1);
 
         if (client->peer_fleet != NULL && g_strcmp0(client->peer_fleet, fleet) == 0) {
-            client_close(client);
+            client_close_when_written(client);
             closed++;
         }
     }

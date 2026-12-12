@@ -2235,6 +2235,44 @@ peer_unusable(
                     peer->status != NULL ? peer->status : "unknown");
 }
 
+/*
+ * Whether a hello from @peer, a fleet we revoked, says it can be told so
+ * in a signed answer (VENTURE #363): its body carries
+ * `"hears_revoked": true`.  @body is the body as it came, sealed or not;
+ * the stamp over it has already been checked by the caller.
+ *
+ * A fleet older than this answer reads any 200 to its hello as a live
+ * link, so it keeps the old refusal (a 403) rather than being told
+ * something it would misread.
+ */
+static gboolean
+hello_hears_revoked(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    const gchar  *body
+){
+    g_autofree gchar *opened = NULL;
+    g_autoptr(JsonObject) o = NULL;
+    JsonNode *member;
+
+    if (clawt_fed_body_is_sealed(body)) {
+        guint8 seal[CLAWT_FLEET_KEY_SIZE];
+
+        if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal))
+            return FALSE;
+        opened = clawt_fed_unseal(self->fed_key, seal, body, NULL);
+        if (opened == NULL)
+            return FALSE;
+    } else {
+        opened = g_strdup(body);
+    }
+    o = parse_object(opened);
+    member = o != NULL ? json_object_get_member(o, "hears_revoked") : NULL;
+    return member != NULL && JSON_NODE_HOLDS_VALUE(member)
+        && json_node_get_value_type(member) == G_TYPE_BOOLEAN
+        && json_node_get_boolean(member);
+}
+
 static void
 receive(
     ClawtDaemon   *self,
@@ -2293,6 +2331,23 @@ receive(
     if (self->fed_store != NULL)
         clawt_fed_store_nonce_add(self->fed_store, stamp->from, stamp->nonce, stamp->time);
     if (g_strcmp0(peer->status, "revoked") == 0) {
+        /*
+         * VENTURE #363: the revoke itself is best effort -- pushed once,
+         * down whatever connection the fleet had open at that moment.  A
+         * fleet that was reconnecting then heard nothing, and went on
+         * saying hello into a 403 it cannot trust (a refusal is not
+         * signed on every door, and is never checked).  So its next hello
+         * is answered with the revoke: a 200 signed as every answer is,
+         * bound to that hello's nonce, saying "revoked".  Only a hello,
+         * and only after the stamp, the key and the replay guard above
+         * have passed: the answer tells nothing to anybody who cannot
+         * sign as that fleet.
+         */
+        if (g_strcmp0(stamp->kind, "hello") == 0 && hello_hears_revoked(self, peer, body)) {
+            answer_set(answer, 200, g_strdup("{\"status\":\"revoked\"}"));
+            audit(self, "out", peer->alias, "revoke", "ok", "answering its hello");
+            return;
+        }
         answer_error(answer, 403, "this link was revoked");
         return;
     }
@@ -2770,6 +2825,32 @@ on_ping(
     PeerState *ps = fed_on(self) ? state_of(self, call->alias) : NULL;
     ClawtFedPeer *peer = fed_on(self) ? clawt_fed_registry_get(self->fed_registry, call->alias) : NULL;
     gint64 now = now_s();
+    gboolean revoked = FALSE;
+
+    /*
+     * VENTURE #363: the answer to our hello says the other fleet revoked
+     * us.  It is acted on only because it is an answer at all: @body is
+     * non-NULL only when clawt_fed_link_request_finish() found it signed
+     * by the key we hold for this fleet, addressed to us, fresh, and bound
+     * to this very hello's nonce -- the same checks a pushed revoke
+     * passes, and the nonce on top.  A refusal, signed or not, never gets
+     * here: the link turns every non-200 into an error without reading
+     * it, so a forged "you are revoked" from anybody between us cannot
+     * end the link.  Applied the way a pushed revoke is.
+     */
+    if (ps != NULL && body != NULL && peer != NULL
+        && g_strcmp0(peer->status, "revoked") != 0) {
+        g_autoptr(JsonObject) o = parse_object(body);
+
+        revoked = g_strcmp0(obj_str(o, "status"), "revoked") == 0;
+    }
+    if (revoked) {
+        ps->in_flight = FALSE;
+        audit(self, "in", call->alias, "revoke", "ok", "the answer to our hello");
+        /* refresh_links() closes the link this answer came on; ps stays. */
+        apply_revoke(self, peer);
+        ps = NULL;
+    }
 
     if (ps != NULL) {
         ps->in_flight = FALSE;
@@ -2831,7 +2912,13 @@ on_ping(
 
     if (call->pending != NULL) {
         JsonNode *request = clawt_ipc_pending_get_request(call->pending);
-        if (body != NULL) {
+        if (revoked) {
+            g_autofree gchar *message = g_strdup_printf(
+                "\"%s\" revoked the link; a new invite links the fleets again", call->alias);
+            clawt_ipc_pending_respond(call->pending,
+                                      clawt_ipc_error_new(request, CLAWT_ERROR_PERMISSION_DENIED,
+                                                          message));
+        } else if (body != NULL) {
             g_autoptr(JsonBuilder) b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "alias");
@@ -2888,6 +2975,8 @@ ping_peer(
         if (roster != NULL)
             json_object_set_object_member(me, "roster", roster);
     }
+    /* If it has revoked us, it may say so in its answer (VENTURE #363). */
+    json_object_set_boolean_member(me, "hears_revoked", TRUE);
     body = object_text(me);
     clawt_fed_link_request_async(ps->link, "hello", body, NULL, on_ping, call);
 }
