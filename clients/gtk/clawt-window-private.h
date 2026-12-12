@@ -341,6 +341,7 @@ struct _ClawtWindow {
     ClawtAppearance   *appearance_baseline; /* defaults, for a load that lands late */
     ClawtAppearanceWriter *appearance_writer;
     gpointer           appearance_load; /* in flight; not touched once dead */
+    gpointer           appearance_gate; /* GApplication hold; owned by the io */
     gint               appearance_gen;
     GtkWidget         *settings_images;
     GtkWidget         *settings_integrations;

@@ -2287,6 +2287,9 @@ typedef struct {
     gchar                  *path;
     gchar                  *pending;
     ClawtAppearanceWriter *writer;
+    ClawtAppearanceWriterSettled settled;
+    gpointer                 settled_data;
+    GDestroyNotify           settled_destroy;
 } ClawtAppearanceIo;
 
 struct _ClawtAppearanceWriter {
@@ -2328,6 +2331,9 @@ io_unref(ClawtAppearanceIo *io)
 
     if (!g_atomic_int_dec_and_test(&io->ref_count))
         return;
+
+    if (io->settled_destroy != NULL)
+        io->settled_destroy(io->settled_data);
 
     g_free(io->path);
     g_free(io->pending);
@@ -2498,6 +2504,26 @@ appearance_write_free(gpointer data)
 
 static void writer_kick(ClawtAppearanceIo *io);
 
+static gboolean
+io_busy(ClawtAppearanceIo *io)
+{
+    return io->pending != NULL || io->starting ||
+           g_atomic_int_get(&io->in_worker) != 0;
+}
+
+/*
+ * The GTK client releases its GApplication hold here. A second save
+ * holds again, so this stays installed for the life of the io.
+ */
+static void
+io_settle(ClawtAppearanceIo *io)
+{
+    if (io->settled == NULL || io_busy(io) || io->hold)
+        return;
+
+    io->settled(io->settled_data);
+}
+
 static void
 on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -2515,6 +2541,7 @@ on_write_done(GObject *source, GAsyncResult *result, gpointer user_data)
         writer->on_error(error, writer->error_data);
 
     writer_kick(io);
+    io_settle(io);
     io_unref(io);
 }
 
@@ -2606,8 +2633,13 @@ clawt_appearance_writer_free(ClawtAppearanceWriter *self)
 
     /*
      * Held means the initial load has not landed. The pending text is a
-     * snapshot of the defaults, and writing it would replace the file.
-     * After the load, a free flushes on a worker and does not wait.
+     * snapshot that would replace the file, so it is dropped. A real
+     * edit is merged onto the loaded settings when that read lands, and
+     * that merged text is what gets written. After the load, a free
+     * flushes on a worker and does not wait: the GTK client has an
+     * application hold, taken when the save was queued, and releases it
+     * from the completion. clawt_appearance_writer_finish() is the other
+     * caller, for a loop that has already returned.
      */
     if (io->hold) {
         g_free(io->pending);
@@ -2615,8 +2647,64 @@ clawt_appearance_writer_free(ClawtAppearanceWriter *self)
     }
 
     writer_kick(io);
+    io_settle(io);
     io_unref(io);
     g_free(self);
+}
+
+static gboolean
+finish_ceiling(gpointer user_data)
+{
+    (void)user_data;
+    return G_SOURCE_REMOVE;
+}
+
+void
+clawt_appearance_writer_finish(ClawtAppearanceWriter *self, guint timeout_ms)
+{
+    ClawtAppearanceIo *io;
+    GMainContext *context;
+    gint64 end;
+
+    if (self == NULL)
+        return;
+
+    if (self->save_id != 0) {
+        g_source_remove(self->save_id);
+        self->save_id = 0;
+    }
+
+    io = self->io;
+
+    if (io->hold) {
+        g_free(io->pending);
+        io->pending = NULL;
+    } else {
+        writer_kick(io);
+    }
+
+    /*
+     * The frame loop that used to dispatch this context has returned.
+     * Pumping it here is that teardown, bounded, not a frame of the
+     * loop. The worker writes the file; this only waits until the
+     * completion has been delivered and a follow-up kick has gone idle.
+     */
+    context = g_main_context_get_thread_default();
+    end = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
+
+    while (io_busy(io) && g_get_monotonic_time() < end) {
+        gint64 left = end - g_get_monotonic_time();
+        guint ms = (left > 1000) ? (guint)(left / 1000) : 1;
+        GSource *ceiling = g_timeout_source_new(ms);
+
+        g_source_set_callback(ceiling, finish_ceiling, NULL, NULL);
+        g_source_attach(ceiling, context);
+        g_main_context_iteration(context, TRUE);
+        g_source_destroy(ceiling);
+        g_source_unref(ceiling);
+    }
+
+    clawt_appearance_writer_free(self);
 }
 
 void
@@ -2656,6 +2744,26 @@ clawt_appearance_writer_set_error_func(ClawtAppearanceWriter      *self,
     g_return_if_fail(self != NULL);
     self->on_error = func;
     self->error_data = user_data;
+}
+
+void
+clawt_appearance_writer_set_settled_func(ClawtAppearanceWriter        *self,
+                                        ClawtAppearanceWriterSettled  func,
+                                        gpointer                      user_data,
+                                        GDestroyNotify                destroy)
+{
+    ClawtAppearanceIo *io;
+
+    g_return_if_fail(self != NULL);
+
+    io = self->io;
+
+    if (io->settled_destroy != NULL)
+        io->settled_destroy(io->settled_data);
+
+    io->settled = func;
+    io->settled_data = user_data;
+    io->settled_destroy = destroy;
 }
 
 gint

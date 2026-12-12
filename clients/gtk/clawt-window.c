@@ -25,6 +25,79 @@ typedef struct {
     gint         gen;
 } GtkAppearanceLoad;
 
+/*
+ * Keeps the process alive across the debounce and the worker. The io
+ * owns this and frees it when the last write is done, which may be
+ * after the window is gone. `held` is the one g_application_hold()
+ * that a later completion releases.
+ */
+typedef struct {
+    GApplication *app;
+    gboolean      held;
+} GtkAppearanceGate;
+
+static void
+gtk_appearance_settled(gpointer user_data)
+{
+    GtkAppearanceGate *gate = user_data;
+
+    if (gate == NULL || !gate->held || gate->app == NULL)
+        return;
+
+    gate->held = FALSE;
+    g_application_release(gate->app);
+}
+
+static void
+gtk_appearance_gate_free(gpointer user_data)
+{
+    GtkAppearanceGate *gate = user_data;
+
+    if (gate == NULL)
+        return;
+
+    if (gate->held && gate->app != NULL) {
+        gate->held = FALSE;
+        g_application_release(gate->app);
+    }
+
+    g_clear_object(&gate->app);
+    g_free(gate);
+}
+
+static void
+gtk_appearance_hold(ClawtWindow *self)
+{
+    GtkAppearanceGate *gate;
+    GApplication *app;
+
+    if (self->appearance_writer == NULL)
+        return;
+
+    app = G_APPLICATION(gtk_window_get_application(GTK_WINDOW(self)));
+
+    if (app == NULL)
+        return;
+
+    gate = self->appearance_gate;
+
+    if (gate == NULL) {
+        gate = g_new0(GtkAppearanceGate, 1);
+        gate->app = g_object_ref(app);
+        self->appearance_gate = gate;
+        clawt_appearance_writer_set_settled_func(self->appearance_writer,
+                                                gtk_appearance_settled,
+                                                gate,
+                                                gtk_appearance_gate_free);
+    }
+
+    if (gate->held)
+        return;
+
+    g_application_hold(gate->app);
+    gate->held = TRUE;
+}
+
 static void
 on_gtk_appearance_error(const GError *error, gpointer user_data)
 {
@@ -43,6 +116,7 @@ clawt_gtk_appearance_save_soon(ClawtWindow *self)
         return;
 
     self->appearance_gen++;
+    gtk_appearance_hold(self);
     clawt_appearance_writer_save_soon(self->appearance_writer, self->appearance);
 }
 
@@ -84,9 +158,11 @@ on_gtk_appearance_loaded(GObject *source, GAsyncResult *result,
 
     clawt_appearance_set_from(self->appearance, loaded);
 
-    if (edited)
+    if (edited) {
+        gtk_appearance_hold(self);
         clawt_appearance_writer_save_soon(self->appearance_writer,
                                           self->appearance);
+    }
 
     if (self->appearance_writer != NULL)
         clawt_appearance_writer_set_hold(self->appearance_writer, FALSE);
@@ -149,6 +225,9 @@ gtk_appearance_shutdown(ClawtWindow *self)
         clawt_appearance_writer_free(self->appearance_writer);
         self->appearance_writer = NULL;
     }
+
+    /* The io frees the gate, possibly after this window is gone. */
+    self->appearance_gate = NULL;
 
     g_clear_pointer(&self->appearance_baseline, clawt_appearance_free);
 }

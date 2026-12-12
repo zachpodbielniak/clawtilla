@@ -1121,7 +1121,12 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtAppearance, clawt_appearance_free)
  * clawt_appearance_writer_free() does not wait. Text still pending is
  * handed to a worker, unless the writer is held for the initial load,
  * in which case it is dropped so a default snapshot cannot replace the
- * file the load has not read yet.
+ * file the load has not read yet. An edit made while held is merged
+ * onto the loaded settings by the client when that read lands, and
+ * that merged text is written. A caller whose process would exit
+ * before the worker finishes either holds its GApplication until
+ * clawt_appearance_writer_set_settled_func() runs, or calls
+ * clawt_appearance_writer_finish() after its main loop has returned.
  */
 typedef struct _ClawtAppearanceWriter ClawtAppearanceWriter;
 
@@ -1138,6 +1143,22 @@ ClawtAppearanceWriter *clawt_appearance_writer_new(const gchar *path);
  * @writer: (nullable): a writer
  */
 void clawt_appearance_writer_free(ClawtAppearanceWriter *writer);
+
+/**
+ * clawt_appearance_writer_finish: (skip)
+ * @writer: (nullable): a writer
+ * @timeout_ms: how long to pump before giving up
+ *
+ * Drops the delay, starts a pending write the way free() does, and
+ * pumps this thread's main context until that write is idle or
+ * @timeout_ms passes. Then frees @writer.
+ *
+ * Only after the caller's main loop has returned. The pump is the
+ * teardown drain, not a frame of that loop. The GTK client does not
+ * call this; it holds its GApplication instead.
+ */
+void clawt_appearance_writer_finish(ClawtAppearanceWriter *writer,
+                                    guint                  timeout_ms);
 
 /**
  * clawt_appearance_writer_set_delay: (skip)
@@ -1202,6 +1223,31 @@ typedef void (*ClawtAppearanceWriterError)(const GError *error,
 void clawt_appearance_writer_set_error_func(ClawtAppearanceWriter      *writer,
                                             ClawtAppearanceWriterError  func,
                                             gpointer                    user_data);
+
+/**
+ * ClawtAppearanceWriterSettled: (skip)
+ * @user_data: the pointer given with the func
+ *
+ * Called on the main thread when a write has finished and nothing
+ * further is pending or in flight. Also called from free() when free
+ * left nothing to write, so a hold taken for a dropped save is released.
+ * Survives clawt_appearance_writer_free(); the io keeps it until the
+ * last write completes.
+ */
+typedef void (*ClawtAppearanceWriterSettled)(gpointer user_data);
+
+/**
+ * clawt_appearance_writer_set_settled_func: (skip)
+ * @writer: a writer
+ * @func: (nullable): called when the writer goes idle
+ * @user_data: (nullable): passed to @func
+ * @destroy: (nullable): frees @user_data with the io
+ */
+void clawt_appearance_writer_set_settled_func(
+    ClawtAppearanceWriter        *writer,
+    ClawtAppearanceWriterSettled  func,
+    gpointer                      user_data,
+    GDestroyNotify                destroy);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtAppearanceWriter,
                               clawt_appearance_writer_free)

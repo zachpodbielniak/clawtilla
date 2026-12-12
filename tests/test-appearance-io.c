@@ -290,6 +290,188 @@ test_sidebar_load_keeps_the_loop(void)
     clawt_appearance_free(seed);
 }
 
+/*
+ * Teardown join. save_soon leaves the text pending for the delay, and
+ * finish() is what lrg calls after its frame loop has returned: drop
+ * the delay, pump until the worker has written, then free. This thread
+ * is the test thread, not a UI loop.
+ */
+static void
+test_quit_finish_writes(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-appearance-XXXXXX", &error);
+    g_autofree gchar *path = NULL;
+    ClawtAppearance *appearance;
+    ClawtAppearance *loaded;
+    ClawtAppearanceWriter *writer;
+
+    g_assert_no_error(error);
+    path = g_build_filename(dir, "appearance.yaml", NULL);
+    appearance = clawt_appearance_new();
+    clawt_appearance_set_font(appearance, "Quit Face");
+    writer = clawt_appearance_writer_new(path);
+    clawt_appearance_writer_set_delay(writer, 5000);
+    clawt_appearance_writer_save_soon(writer, appearance);
+    clawt_appearance_writer_finish(writer, 2000);
+
+    loaded = clawt_appearance_load(path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(loaded);
+    g_assert_cmpstr(clawt_appearance_get_font(loaded), ==, "Quit Face");
+
+    clawt_appearance_free(loaded);
+    clawt_appearance_free(appearance);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+typedef struct {
+    GApplication *app;
+    gboolean      released;
+} QuitGate;
+
+static void
+on_quit_settled(gpointer user_data)
+{
+    QuitGate *gate = user_data;
+
+    if (gate->released || gate->app == NULL)
+        return;
+
+    gate->released = TRUE;
+    g_application_release(gate->app);
+}
+
+/*
+ * GTK quit. free() kicks the worker and returns, the same as the window
+ * dispose path. The GApplication hold is what keeps a real process up;
+ * here the settled callback releases it, and the file has the new font
+ * once that has run. The delay is long so only the free-time kick writes.
+ */
+static void
+test_quit_hold_releases(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-appearance-XXXXXX", &error);
+    g_autofree gchar *path = NULL;
+    ClawtAppearance *appearance;
+    ClawtAppearance *loaded;
+    ClawtAppearanceWriter *writer;
+    GApplication *app;
+    QuitGate gate;
+    gint beats = 0;
+    gint64 start;
+    guint tick;
+
+    g_assert_no_error(error);
+    path = g_build_filename(dir, "appearance.yaml", NULL);
+    app = g_application_new("org.clawtilla.test.AppearanceQuit",
+                            G_APPLICATION_NON_UNIQUE);
+    gate.app = app;
+    gate.released = FALSE;
+
+    appearance = clawt_appearance_new();
+    clawt_appearance_set_font(appearance, "Quit Face");
+    writer = clawt_appearance_writer_new(path);
+    clawt_appearance_writer_set_delay(writer, 5000);
+    clawt_appearance_writer_set_settled_func(writer, on_quit_settled,
+                                            &gate, NULL);
+    clawt_appearance_writer_save_soon(writer, appearance);
+    g_application_hold(app);
+    clawt_appearance_writer_free(writer);
+
+    tick = g_timeout_add(50, beat, &beats);
+    start = g_get_monotonic_time();
+
+    while (!gate.released) {
+        g_main_context_iteration(NULL, TRUE);
+
+        if (g_get_monotonic_time() - start > 2 * G_USEC_PER_SEC)
+            break;
+    }
+
+    g_source_remove(tick);
+    (void)beats;
+    g_assert_true(gate.released);
+
+    loaded = clawt_appearance_load(path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(loaded);
+    g_assert_cmpstr(clawt_appearance_get_font(loaded), ==, "Quit Face");
+
+    clawt_appearance_free(loaded);
+    clawt_appearance_free(appearance);
+    g_object_unref(app);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+/*
+ * An edit while the initial load is held must not be written as the
+ * defaults, and must not be discarded. The clients do this in
+ * on_gtk_appearance_loaded and on_lrg_appearance_loaded: merge the edit
+ * onto the loaded settings, save_soon while still held, then release.
+ */
+static void
+test_edit_during_load_is_saved(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-appearance-XXXXXX", &error);
+    g_autofree gchar *path = NULL;
+    ClawtAppearance *seed;
+    ClawtAppearance *baseline;
+    ClawtAppearance *user;
+    ClawtAppearance *loaded;
+    ClawtAppearance *back;
+    ClawtAppearanceWriter *writer;
+
+    g_assert_no_error(error);
+    path = g_build_filename(dir, "appearance.yaml", NULL);
+
+    seed = clawt_appearance_new();
+    clawt_appearance_set_font(seed, "From File");
+    clawt_appearance_set_sidebar_collapsed(seed, TRUE);
+    g_assert_true(clawt_appearance_save(seed, path, &error));
+    g_assert_no_error(error);
+
+    baseline = clawt_appearance_new();
+    user = clawt_appearance_new();
+    clawt_appearance_set_font(user, "User Face");
+
+    writer = clawt_appearance_writer_new(path);
+    clawt_appearance_writer_set_delay(writer, 40);
+    clawt_appearance_writer_set_hold(writer, TRUE);
+    clawt_appearance_writer_save_soon(writer, user);
+
+    loaded = clawt_appearance_load(path, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(clawt_appearance_get_font(loaded), ==, "From File");
+    g_assert_true(clawt_appearance_get_sidebar_collapsed(loaded));
+
+    clawt_appearance_merge_edits(loaded, baseline, user);
+    g_assert_cmpstr(clawt_appearance_get_font(loaded), ==, "User Face");
+    g_assert_true(clawt_appearance_get_sidebar_collapsed(loaded));
+
+    clawt_appearance_writer_save_soon(writer, loaded);
+    clawt_appearance_writer_set_hold(writer, FALSE);
+    clawt_appearance_writer_finish(writer, 2000);
+
+    back = clawt_appearance_load(path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(back);
+    g_assert_cmpstr(clawt_appearance_get_font(back), ==, "User Face");
+    g_assert_true(clawt_appearance_get_sidebar_collapsed(back));
+
+    clawt_appearance_free(back);
+    clawt_appearance_free(loaded);
+    clawt_appearance_free(user);
+    clawt_appearance_free(baseline);
+    clawt_appearance_free(seed);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -302,5 +484,11 @@ main(int argc, char **argv)
                     test_sidebar_one_write_off_the_loop);
     g_test_add_func("/appearance/sidebar/load-keeps-the-loop",
                     test_sidebar_load_keeps_the_loop);
+    g_test_add_func("/appearance/io/quit-finish-writes",
+                    test_quit_finish_writes);
+    g_test_add_func("/appearance/io/quit-hold-releases",
+                    test_quit_hold_releases);
+    g_test_add_func("/appearance/io/edit-during-load-is-saved",
+                    test_edit_during_load_is_saved);
     return g_test_run();
 }

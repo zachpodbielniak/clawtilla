@@ -886,10 +886,15 @@ lrg_scheme_start(ClawtLrgApp *app)
 }
 
 /*
- * Marks in-flight reads dead and drops the writer. Free does not join
- * a worker: after the load has landed, pending text is flushed onto a
- * worker; while the load is still held, pending text is dropped so a
- * default snapshot cannot replace the file.
+ * Marks in-flight reads dead and finishes the writer.
+ *
+ * clawt_lrg_app_free() runs only after clawt_lrg_app_run() has returned,
+ * so the frame loop is not running. finish() pumps this context until
+ * the pending save is on disk, bounded at 2s. That wait is the teardown
+ * drain, not a frame, and it is not the GTK path: GTK holds its
+ * GApplication instead and never blocks here. While the initial load is
+ * still held, pending text is dropped so a default snapshot cannot
+ * replace the file.
  */
 static void
 lrg_appearance_shutdown(ClawtLrgApp *app)
@@ -916,7 +921,7 @@ lrg_appearance_shutdown(ClawtLrgApp *app)
     if (app->appearance_writer != NULL) {
         clawt_appearance_writer_set_error_func(app->appearance_writer,
                                                NULL, NULL);
-        clawt_appearance_writer_free(app->appearance_writer);
+        clawt_appearance_writer_finish(app->appearance_writer, 2000);
         app->appearance_writer = NULL;
     }
 

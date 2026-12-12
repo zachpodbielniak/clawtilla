@@ -1785,6 +1785,15 @@ Opening a window applies the defaults until that read finishes, then
 restyles. The libregnum client's sidebar flag is the same file and the
 same writer. Its desktop colour scheme is read on a worker too.
 
+Quitting does not drop a change still inside that delay. The GTK client
+holds its GApplication from the moment a save is queued until the worker
+finishes, so the process stays up for the write. The libregnum client
+has no GApplication; after its frame loop has returned, teardown waits
+up to two seconds for the same write. An edit made while the first read
+is in flight is merged onto what the file contained, then saved. A
+snapshot that is only the defaults is dropped, so it cannot replace the
+file.
+
 A size outside 6--48pt is clamped rather than refused. This file invites
 hand-editing, and a 2 or a 2000 in it would make the settings dialog
 unreadable and therefore unable to fix itself.
