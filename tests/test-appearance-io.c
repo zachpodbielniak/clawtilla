@@ -472,6 +472,135 @@ test_edit_during_load_is_saved(void)
     g_rmdir(dir);
 }
 
+/*
+ * VENTURE #414: the GTK client read style.css on its UI thread, once per
+ * appearance change.  The read is a worker's now, and the window only
+ * parses the text it is handed.  A FIFO stands in for a filesystem that
+ * does not answer: the worker blocks in open, and a 10 ms tick on this
+ * thread keeps firing until the other end is fed.
+ */
+typedef struct {
+    gboolean  done;
+    gchar    *text;
+    GError   *error;
+} CssGot;
+
+static void
+on_css_loaded(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    CssGot *got = user_data;
+
+    (void)source;
+    got->text = clawt_appearance_load_user_css_finish(result, &got->error);
+    got->done = TRUE;
+}
+
+static void
+wait_css(CssGot *got)
+{
+    gint64 start = g_get_monotonic_time();
+
+    while (!got->done) {
+        g_main_context_iteration(NULL, TRUE);
+
+        if (g_get_monotonic_time() - start > 2 * G_USEC_PER_SEC)
+            break;
+    }
+}
+
+static void
+test_user_css_keeps_the_loop(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-appearance-XXXXXX", &error);
+    g_autofree gchar *path = NULL;
+    const gchar *sheet = ".clawt-badge { font-weight: 900; }\n";
+    CssGot got = { FALSE, NULL, NULL };
+    Feed *feed;
+    GThread *thread;
+    gint beats = 0;
+    guint beat_id;
+    gint64 start;
+
+    g_assert_no_error(error);
+    path = g_build_filename(dir, "style.css", NULL);
+    g_assert_cmpint(mkfifo(path, 0600), ==, 0);
+
+    beat_id = g_timeout_add(10, beat, &beats);
+    clawt_appearance_load_user_css_async(path, NULL, on_css_loaded, &got);
+
+    /* Twenty ticks while the read is stuck: a stalled loop gets none. */
+    start = g_get_monotonic_time();
+
+    while (beats < 20 && !got.done) {
+        g_main_context_iteration(NULL, TRUE);
+
+        if (g_get_monotonic_time() - start > 2 * G_USEC_PER_SEC)
+            break;
+    }
+
+    g_assert_false(got.done);
+    g_assert_cmpint(beats, >=, 20);
+
+    feed = g_new0(Feed, 1);
+    feed->path = g_strdup(path);
+    feed->text = g_strdup(sheet);
+    thread = g_thread_new("appearance-css-feed", feed_fifo, feed);
+    g_thread_join(thread);
+
+    wait_css(&got);
+    g_assert_true(got.done);
+    g_assert_no_error(got.error);
+    g_assert_cmpstr(got.text, ==, sheet);
+
+    g_source_remove(beat_id);
+    g_free(got.text);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+/* No stylesheet is the ordinary case: nothing, and no error either. */
+static void
+test_user_css_absent_is_nothing(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-appearance-XXXXXX", &error);
+    g_autofree gchar *missing = NULL;
+    CssGot got = { FALSE, NULL, NULL };
+    CssGot dir_got = { FALSE, NULL, NULL };
+
+    g_assert_no_error(error);
+    missing = g_build_filename(dir, "style.css", NULL);
+
+    clawt_appearance_load_user_css_async(missing, NULL, on_css_loaded, &got);
+    wait_css(&got);
+    g_assert_true(got.done);
+    g_assert_no_error(got.error);
+    g_assert_null(got.text);
+
+    /* A directory where the file should be reads as no file. */
+    clawt_appearance_load_user_css_async(dir, NULL, on_css_loaded,
+                                         &dir_got);
+    wait_css(&dir_got);
+    g_assert_true(dir_got.done);
+    g_assert_no_error(dir_got.error);
+    g_assert_null(dir_got.text);
+
+    g_rmdir(dir);
+}
+
+/* The default name is under the config directory and opens nothing. */
+static void
+test_user_css_path(void)
+{
+    g_autofree gchar *path = clawt_appearance_user_css_path();
+    g_autofree gchar *want = g_build_filename(g_get_user_config_dir(),
+                                              "clawtilla", "style.css",
+                                              NULL);
+
+    g_assert_cmpstr(path, ==, want);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -488,6 +617,11 @@ main(int argc, char **argv)
                     test_quit_finish_writes);
     g_test_add_func("/appearance/io/quit-hold-releases",
                     test_quit_hold_releases);
+    g_test_add_func("/appearance/io/user-css-keeps-the-loop",
+                    test_user_css_keeps_the_loop);
+    g_test_add_func("/appearance/io/user-css-absent-is-nothing",
+                    test_user_css_absent_is_nothing);
+    g_test_add_func("/appearance/io/user-css-path", test_user_css_path);
     g_test_add_func("/appearance/io/edit-during-load-is-saved",
                     test_edit_during_load_is_saved);
     return g_test_run();
