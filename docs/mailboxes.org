@@ -328,18 +328,110 @@ other agent, timer and client behind them.  Now:
 
 A write the file refuses (a full disk, a lock held past the busy
 timeout) is logged as ~mailbox <id>: a write did not reach the file~;
-the copy has already moved on, and the next start reads the file.
+the copy has already moved on, and the next start reads the file.  A
+post somebody is waiting to hear about is the exception: see below.
 
-What that buys you: nothing a delivery does waits for the disk, and an
-orderly stop leaves the file exactly as the copy was.  What it costs: a
-write is on disk a moment after the call returns, not before.  A daemon
-killed outright -- ~SIGKILL~, a power cut -- loses the writes still
-queued, in practice the last few milliseconds.  A lost lease or
-acknowledgement is a redelivery on the next start, as an expired lease
-always was; a lost post is a message its sender was told was queued.
-Neither buys a record of the conversation: the queue is a queue, not an
-archive, and the transcript and the event log are the durable record of
-what was said.
+*Posts are on disk before they are confirmed.*  The mailbox's promise is
+that a queued message survives a stop or a crash, so a sender is told
+"queued" only once the store writer has committed the post to the
+recipient's file.  Leases and acknowledgements land a few milliseconds
+after the call that made them; a crash in that window means a
+redelivery, never a lost message.
+
+*** A post is confirmed once it is on disk (VENTURE #361)
+
+Every request that can tell a sender "queued" goes through one door:
+the daemon's request dispatch (~handle_request_posting()~ in
+~clawt-daemon.c~), which covers the operator's ~msg.send~, every
+~tool.rpc~ an agent's MCP server sends -- ~clawtilla_message_agent~,
+~clawtilla_ask_agent~, ~clawtilla_delegate~ and its notices,
+~clawtilla_post_room~, and anything else a tool posts -- and the same
+tools called over an agent's link.  For each request:
+
+1. The router opens a /capture/ (~clawt_mailbox_router_capture_begin()~)
+   before the handler runs.  While it is open every post the router
+   makes is a /held/ post (~clawt_mailbox_post_held()~): written to the
+   in-memory copy like any other -- listed, counted in the depth, found
+   by its idempotency key -- and also named in the copy's own
+   ~temp.held~ table, which a lease skips.  So nothing is delivered of
+   a post the file does not have yet.
+2. The handler's answer is held back (~clawt_ipc_server_defer()~).  The
+   main context goes on serving: nothing waits on the disk there.
+3. The post's commit is one job on the store writer, like every other
+   write.  When it has run, the writer reports how it went and the main
+   context hears it (~clawt_store_writer_return()~): a post the file has
+   is released from ~temp.held~, ~item-added~ is emitted for it, and the
+   router drains the recipient's queue, since the delivery it tried at
+   the post found the item held.
+4. Once every post of the request has landed, the answer goes out as the
+   handler wrote it.
+
+If the file refuses a held post -- the write job cannot begin, a
+statement fails, or the commit does -- the job rolls back on the file,
+and the post is *rolled back* in the copy too: deleted, never having
+been leasable, so it was never delivered.  The sender gets a failure in
+place of the confirmation: an IPC error for ~msg.send~ and the other
+verbs, and a tool result with ~isError~ for a tool call, saying the
+message was not queued and that nothing was delivered.  For a room post
+with several recipients one refusal fails the answer, though the other
+recipients have theirs; the room's transcript records the message as
+before.
+
+A request made in-process -- a test, the daemon calling its own handler
+-- has nobody to answer later, so it is answered at once and its posts
+are plain, as before.  So are the posts nobody is waiting on: the
+notices the daemon sends on its own (a task's result, a routine's run,
+a wait ending), whose loss in a crash is the same few milliseconds a
+lease is.
+
+*A message an action rule held.*  A ~message_agent~, ~ask_agent~ or
+~delegate~ that an action rule makes wait for a person's (or a
+model's) yes is not answered at all while it waits: the call is
+pending, and nothing is queued.  When the yes comes the tool runs, and
+its posts are captured around that run (~clawt_mcp_tools_set_capture_funcs()~,
+installed by the daemon: begin, end and finish hooks), held, and the answer -- "queued" -- goes out
+only once they are on disk, exactly as for a call that never waited.  A
+no is answered as the refusal, and nothing was queued.
+
+*A delegation with a repository* (~clawtilla_delegate~ with ~repo~)
+makes its checkout off the loop and hands the work over from git's
+callback, after its request has returned (VENTURE #362).  The same hooks
+capture the hand-over's posts there -- every step's, for a best-of -- and
+the answer, "delegated", goes out once they are on disk.
+
+*A request that both queues a message and saves the configuration*
+waits for both before it answers (~wait_for_each_save()~ counts the
+posts as one more save), and its answer carries both outcomes.  A
+refused save is still the answer, as it always was, and it says what
+became of the messages: ~(The message it sent was queued.)~, or the
+reason it was not.  Saves that landed beside a refused post answer as
+the refused post.
+
+Where a confirmation still goes out without waiting for the file:
+
+- A tool that waits on a command, a page or a service
+  (~computer_exec~, ~grok_dispatch~, ~routine_test~, ~why~, the web,
+  inbox, browser, display and media tools) runs on its own path and
+  answers from there; none of them queues a mailbox message.
+- A request made in-process, which has nobody to answer later, and the
+  daemon's own notices, which have no sender waiting -- as above.
+- A message to another fleet's agent (~AGENT@ALIAS~) goes to the
+  federation outbox, not a mailbox, and a Grok bot's job to the Grok
+  service; neither is a mailbox post.
+
+What that buys you: nothing a delivery does waits for the disk, an
+orderly stop leaves the file exactly as the copy was, and a message a
+sender was told is queued is in the file.  What it costs: a write other
+than a confirmed post is on disk a moment after the call returns, not
+before, and a confirmed post's sender waits for that moment.  A daemon
+killed outright -- ~SIGKILL~ -- loses the writes still queued, in
+practice the last few milliseconds: leases and acknowledgements, which
+come back as redeliveries, and the daemon's own unconfirmed notices.
+A power cut can lose more: the file is WAL with ~synchronous=NORMAL~,
+so a commit survives the process being killed but not necessarily the
+machine losing power.  Neither buys a record of the conversation: the
+queue is a queue, not an archive, and the transcript and the event log
+are the durable record of what was said.
 
 ~clawt_mailbox_turn_set_cli_session()~ may be called from any thread:
 it writes through the copy, whose connection serializes callers

@@ -1,0 +1,200 @@
+/*
+ * clawt-mailbox-private.h - A post confirmed only once it is on disk
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * Private to the library: not in <clawtilla.h>, not scanned into the GIR.
+ *
+ * A mailbox with a file writes its in-memory copy first and the file
+ * after, on the store writer (VENTURE #361).  That is fine for a lease
+ * or an acknowledgement, whose loss in a crash is a redelivery, and not
+ * for a post: a sender told "queued" has been promised the message
+ * survives a crash.  So a post somebody is waiting to hear about is
+ * *held* -- in the copy, counted, listed, but not leased -- until the
+ * writer has committed it to the file, and only then confirmed.  A post
+ * the file refused is taken out of the copy again, never having been
+ * delivered, and the sender is told it failed.
+ *
+ * The router captures the posts a request makes
+ * (clawt_mailbox_router_capture_begin()) and the daemon's request
+ * dispatch holds the reply until every one of them has landed
+ * (clawt-daemon.c, handle_request_posting()).
+ */
+
+#pragma once
+
+#if !defined(CLAWT_INSIDE) && !defined(CLAWT_COMPILATION)
+#error "Only <clawtilla.h> can be included directly."
+#endif
+
+#include <gio/gio.h>
+
+#include "mailbox/clawt-mailbox.h"
+#include "mailbox/clawt-mailbox-router.h"
+
+G_BEGIN_DECLS
+
+/*
+ * clawt_mailbox_post_held:
+ * @self: a #ClawtMailbox
+ * @item: (transfer none): the message
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_mailbox_post(), held until the file has it.  The item is in the
+ * copy at once -- listed, counted in the depth, found by its idempotency
+ * key -- but no lease takes it until the store writer has committed the
+ * INSERT to the file.  Then "item-added" is emitted for it, as a plain
+ * post emits it at once.  clawt_mailbox_landed_async() says when.
+ *
+ * A mailbox with no file (":memory:") has nothing to wait for: this is
+ * clawt_mailbox_post().  A post answered from its idempotency key holds
+ * nothing new; the item it names may itself still be held.
+ *
+ * Returns: (transfer full) (nullable): the item's id, or %NULL if it was
+ *   refused
+ */
+gchar *clawt_mailbox_post_held(ClawtMailbox      *self,
+                               ClawtMailboxItem  *item,
+                               GError           **error);
+
+/*
+ * clawt_mailbox_landed_async:
+ * @self: a #ClawtMailbox
+ * @id: an item's id
+ * @callback: (scope async): called on the caller's thread-default
+ *   context once the item's post has reached the file, or failed to
+ * @user_data: data for @callback
+ *
+ * Waits, without blocking, for a held post (clawt_mailbox_post_held())
+ * to land.  An id that is not held -- posted plainly, landed already,
+ * or never posted -- answers %TRUE straight away: there is nothing of it
+ * still on its way.  Never blocks; the answer always comes back through
+ * the main context, after the mailbox has released or rolled back the
+ * item.
+ */
+void clawt_mailbox_landed_async(ClawtMailbox        *self,
+                                const gchar         *id,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data);
+
+/*
+ * clawt_mailbox_landed_finish:
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError: set when the file refused the
+ *   post, which is then no longer in the mailbox
+ *
+ * Returns: %TRUE when the post is on disk
+ */
+gboolean clawt_mailbox_landed_finish(GAsyncResult  *result,
+                                     GError       **error);
+
+/*
+ * clawt_mailbox_is_held:
+ * @self: a #ClawtMailbox
+ * @id: an item's id
+ *
+ * Returns: whether @id is a post still waiting for the file
+ */
+gboolean clawt_mailbox_is_held(ClawtMailbox *self,
+                               const gchar  *id);
+
+/*
+ * clawt_mailbox_test_fail_writes:
+ * @self: a #ClawtMailbox with a file
+ * @count: how many of the next file writes to refuse
+ *
+ * A test hook: the next @count write jobs for this mailbox's file fail
+ * as a full disk would, before they touch it.
+ */
+void clawt_mailbox_test_fail_writes(ClawtMailbox *self,
+                                    guint         count);
+
+/*
+ * ClawtMailboxRouterCapture:
+ *
+ * The posts the router made while a capture was open: each one held
+ * (clawt_mailbox_post_held()), with the mailbox and the member it went
+ * to.
+ */
+typedef struct _ClawtMailboxRouterCapture ClawtMailboxRouterCapture;
+
+/*
+ * ClawtMailboxRouterLanded:
+ * @error: (nullable): the first post the file refused, or %NULL when
+ *   every post is on disk
+ * @user_data: as supplied
+ *
+ * Called once, on the main context, when every captured post has landed.
+ */
+typedef void (*ClawtMailboxRouterLanded)(const GError *error,
+                                         gpointer      user_data);
+
+/*
+ * clawt_mailbox_router_capture_begin:
+ * @self: a #ClawtMailboxRouter
+ *
+ * From now until clawt_mailbox_router_capture_end(), every post the
+ * router makes is held until its file has it, and remembered.  Captures
+ * nest: the inner one takes only the posts made inside it.
+ *
+ * Returns: (transfer full): the capture, to end
+ */
+ClawtMailboxRouterCapture *
+clawt_mailbox_router_capture_begin(ClawtMailboxRouter *self);
+
+/*
+ * clawt_mailbox_router_capture_end:
+ * @self: a #ClawtMailboxRouter
+ * @capture: (transfer full): from clawt_mailbox_router_capture_begin()
+ *
+ * Stops capturing.
+ *
+ * Returns: (transfer full) (nullable): the capture, or %NULL (freed)
+ *   when it held no post
+ */
+ClawtMailboxRouterCapture *
+clawt_mailbox_router_capture_end(ClawtMailboxRouter        *self,
+                                 ClawtMailboxRouterCapture *capture);
+
+/*
+ * clawt_mailbox_router_capture_wait:
+ * @self: a #ClawtMailboxRouter
+ * @capture: (transfer full): an ended capture
+ * @landed: (nullable): told when every post has landed
+ * @user_data: data for @landed
+ * @destroy: (nullable): frees @user_data after @landed
+ *
+ * Waits, without blocking, for each captured post to reach its file.
+ * As each lands its member's queue is drained, since the delivery the
+ * router tried at the post found it held.
+ */
+void clawt_mailbox_router_capture_wait(ClawtMailboxRouter        *self,
+                                       ClawtMailboxRouterCapture *capture,
+                                       ClawtMailboxRouterLanded   landed,
+                                       gpointer                   user_data,
+                                       GDestroyNotify             destroy);
+
+/*
+ * clawt_mailbox_router_capture_merge:
+ * @into: (transfer full) (nullable): an ended capture
+ * @from: (transfer full) (nullable): another ended capture
+ *
+ * One capture holding both sets of posts, for an answer that waits on
+ * posts made at different times (a delegation's checkouts).
+ *
+ * Returns: (transfer full) (nullable): the merged capture
+ */
+ClawtMailboxRouterCapture *
+clawt_mailbox_router_capture_merge(ClawtMailboxRouterCapture *into,
+                                   ClawtMailboxRouterCapture *from);
+
+/*
+ * clawt_mailbox_router_capture_free:
+ * @capture: (nullable): a capture
+ */
+void clawt_mailbox_router_capture_free(ClawtMailboxRouterCapture *capture);
+
+G_END_DECLS

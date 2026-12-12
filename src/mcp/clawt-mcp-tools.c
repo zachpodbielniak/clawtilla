@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "mcp/clawt-mcp-tools.h"
+#include "mcp/clawt-mcp-tools-private.h"
 #include "integration/clawt-grok.h"
 #include "chat/clawt-room-manager.h"
 #include "interfaces/clawt-tool-provider.h"
@@ -2444,6 +2445,12 @@ struct _ClawtMcpTools {
     gpointer                policy_data;
     GDestroyNotify          policy_destroy;
 
+    /* Around a deferred tool's run (VENTURE #361): its posts captured. */
+    ClawtMcpToolsCaptureBegin  capture_begin;
+    ClawtMcpToolsCaptureEnd    capture_end;
+    ClawtMcpToolsCaptureFinish capture_finish;
+    gpointer                   capture_data;
+
     /*
      * room id -> GINT_TO_POINTER(read-only), the decision made for it.
      * Writable rooms are kept too, not just removed: a routine room
@@ -2646,6 +2653,24 @@ clawt_mcp_tools_turn_is_read_only(ClawtMcpTools *self, const gchar *agent_id,
     }
 
     return FALSE;
+}
+
+void
+clawt_mcp_tools_set_capture_funcs(ClawtMcpTools              *self,
+                                  ClawtMcpToolsCaptureBegin   begin,
+                                  ClawtMcpToolsCaptureEnd     end,
+                                  ClawtMcpToolsCaptureFinish  finish,
+                                  gpointer                    user_data)
+{
+    gboolean all = begin != NULL && end != NULL && finish != NULL;
+
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    /* all three or none: a capture begun must be ended and finished */
+    self->capture_begin = all ? begin : NULL;
+    self->capture_end = all ? end : NULL;
+    self->capture_finish = all ? finish : NULL;
+    self->capture_data = all ? user_data : NULL;
 }
 
 void
@@ -9342,6 +9367,12 @@ typedef struct {
 	gchar         *pinned;
 	gchar         *child_id;
 	guint          index;
+
+	/*
+	 * The posts its callbacks made, held until they are on disk (VENTURE
+	 * #361); the answer waits for them.  Owned by the capture hooks.
+	 */
+	gpointer       held;
 } DelegateHop;
 
 static DelegateHop *delegate_hop_current = NULL;
@@ -9377,6 +9408,42 @@ delegate_hop_unwatch(DelegateHop *hop)
 	hop->owner = NULL;
 }
 
+/*
+ * The capture open around one delegation callback (VENTURE #361), and the
+ * hop it is for.  Main context only, and never two at once: a callback
+ * runs to completion before the next.
+ */
+static gpointer     delegate_capture_open = NULL;
+static DelegateHop *delegate_capture_hop = NULL;
+
+/* Opens a capture around a callback of @hop's, if the daemon wants one. */
+static void
+delegate_capture_start(DelegateHop *hop)
+{
+	ClawtMcpTools *self = hop->tools;
+
+	if (self == NULL || self->capture_begin == NULL ||
+	    delegate_capture_open != NULL)
+		return;
+
+	delegate_capture_open = self->capture_begin(self->capture_data);
+	delegate_capture_hop = (delegate_capture_open != NULL) ? hop : NULL;
+}
+
+/* Closes @hop's open capture, if any, adding its posts to hop->held. */
+static void
+delegate_capture_close(DelegateHop *hop)
+{
+	ClawtMcpTools *self = hop->tools;
+
+	if (delegate_capture_hop != hop || delegate_capture_open == NULL)
+		return;
+
+	hop->held = self->capture_end(g_steal_pointer(&delegate_capture_open),
+	                              hop->held, self->capture_data);
+	delegate_capture_hop = NULL;
+}
+
 static void
 delegate_hop_free(DelegateHop *hop)
 {
@@ -9384,6 +9451,12 @@ delegate_hop_free(DelegateHop *hop)
 		return;
 
 	delegate_hop_unwatch(hop);
+
+	/* freed unanswered: whatever it posted still lands, unwaited */
+	delegate_capture_close(hop);
+	if (hop->held != NULL)
+		hop->tools->capture_finish(g_steal_pointer(&hop->held), NULL, NULL,
+		                           NULL, hop->tools->capture_data);
 
 	if (hop->outer != NULL)
 		g_object_unref(hop->outer);
@@ -15712,10 +15785,37 @@ on_delegate_discard(GObject *source, GAsyncResult *result, gpointer user_data)
 static void
 delegate_answer(DelegateHop *hop, const gchar *text, gboolean is_error)
 {
-    g_task_return_pointer(hop->outer,
-                          make_response(hop->request_id,
-                                        text != NULL ? text : "Not delegated.",
-                                        is_error),
+    JsonNode *response = make_response(hop->request_id,
+                                       text != NULL ? text : "Not delegated.",
+                                       is_error);
+
+    /*
+     * Handed over with posts still on their way to disk (VENTURE #361):
+     * answered once they land, or as a refusal if one did not.
+     */
+    delegate_capture_close(hop);
+    if (hop->held != NULL) {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+        g_autoptr(JsonNode) request = NULL;
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "jsonrpc");
+        json_builder_add_string_value(builder, "2.0");
+        if (hop->request_id != NULL) {
+            json_builder_set_member_name(builder, "id");
+            json_builder_add_value(builder, json_node_copy(hop->request_id));
+        }
+        json_builder_end_object(builder);
+        request = json_builder_get_root(builder);
+
+        hop->tools->capture_finish(g_steal_pointer(&hop->held), request,
+                                   response, g_steal_pointer(&hop->outer),
+                                   hop->tools->capture_data);
+        delegate_hop_free(hop);
+        return;
+    }
+
+    g_task_return_pointer(hop->outer, response,
                           (GDestroyNotify)json_node_unref);
     delegate_hop_free(hop);
 }
@@ -15783,7 +15883,7 @@ best_of_cancel_answer(DelegateHop *hop, const gchar *cancel_why,
 static void best_of_step(DelegateHop *hop);
 
 static void
-on_plain_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+on_plain_opened_run(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     DelegateHop *hop = user_data;
     ClawtMcpTools *self = hop->tools;
@@ -15851,6 +15951,22 @@ on_plain_opened(GObject *source, GAsyncResult *result, gpointer user_data)
     delegate_answer(hop, text, is_error);
 }
 
+/*
+ * on_plain_opened_run(), with the posts it makes captured (VENTURE #361): the
+ * delegation answers once they are on disk.  A hop the run answered (and
+ * freed) has its capture closed already; one still waiting keeps them.
+ */
+static void
+on_plain_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	DelegateHop *hop = user_data;
+
+	delegate_capture_start(hop);
+	on_plain_opened_run(source, result, user_data);
+	if (delegate_capture_hop == hop)
+		delegate_capture_close(hop);
+}
+
 static void
 plain_open(DelegateHop *hop)
 {
@@ -15894,7 +16010,7 @@ plain_open(DelegateHop *hop)
 }
 
 static void
-on_best_of_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+on_best_of_opened_run(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     DelegateHop *hop = user_data;
     ClawtMcpTools *self = hop->tools;
@@ -15999,6 +16115,22 @@ on_best_of_opened(GObject *source, GAsyncResult *result, gpointer user_data)
 
     hop->index++;
     best_of_step(hop);
+}
+
+/*
+ * on_best_of_opened_run(), with the posts it makes captured (VENTURE #361): the
+ * delegation answers once they are on disk.  A hop the run answered (and
+ * freed) has its capture closed already; one still waiting keeps them.
+ */
+static void
+on_best_of_opened(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	DelegateHop *hop = user_data;
+
+	delegate_capture_start(hop);
+	on_best_of_opened_run(source, result, user_data);
+	if (delegate_capture_hop == hop)
+		delegate_capture_close(hop);
 }
 
 /* The second half of a best-of: pin, start, deliver, one settle sentence. */
@@ -16347,7 +16479,25 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
 
     if (g_strcmp0(tool, "clawtilla_computer_exec") != 0) {
-        g_task_return_pointer(outer, tools_call(self, agent_id, room_id, request, TRUE),
+        gpointer capture = (self->capture_begin != NULL)
+            ? self->capture_begin(self->capture_data) : NULL;
+        JsonNode *response = tools_call(self, agent_id, room_id, request, TRUE);
+
+        /*
+         * Posts made just now -- a message an action rule held until
+         * somebody said yes -- answer once they are on disk (VENTURE
+         * #361): the finish hook returns @outer when they land.
+         */
+        if (capture != NULL) {
+            gpointer held = self->capture_end(capture, NULL,
+                                              self->capture_data);
+
+            self->capture_finish(held, request, response, outer,
+                                 self->capture_data);
+            return;
+        }
+
+        g_task_return_pointer(outer, response,
                               (GDestroyNotify)json_node_unref);
         g_object_unref(outer);
         return;

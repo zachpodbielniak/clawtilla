@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "mailbox/clawt-mailbox-router.h"
+#include "mailbox/clawt-mailbox-private.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -73,6 +74,13 @@ struct _ClawtMailboxRouter {
 	gboolean task_scope_defer;
 	ClawtMailboxRouterSessionDirFunc session_dir_func;  /* VENTURE #213 */
 	gpointer session_dir_data;
+
+	/*
+	 * The innermost open capture (clawt-mailbox-private.h), or NULL.
+	 * While one is open every post is held until its file has it, and
+	 * remembered, so the request that made it can answer once it has.
+	 */
+	ClawtMailboxRouterCapture *capture;
 	GHashTable *held;           /* agent -> HeldItem, waiting on its dir */
 	ClawtMailboxRouterPrefaceFunc preface_func;
 	gpointer preface_data;
@@ -775,6 +783,213 @@ clawt_mailbox_router_check_daily_budget(ClawtMailboxRouter *self,
 	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), FALSE);
 
 	return daily_verdict(self, agent_id, now, TRUE, error) == DAILY_ADMIT;
+}
+
+/* ── Captured posts (VENTURE #361) ──────────────────────────────── */
+
+typedef struct {
+	ClawtMailbox *mailbox;
+	gchar        *id;
+	gchar        *member;
+} CapturedPost;
+
+struct _ClawtMailboxRouterCapture {
+	ClawtMailboxRouterCapture *outer;
+	GPtrArray                 *posts;   /* CapturedPost * */
+};
+
+static void
+captured_post_free(
+	gpointer data
+){
+	CapturedPost *post = data;
+
+	g_clear_object(&post->mailbox);
+	g_free(post->id);
+	g_free(post->member);
+	g_free(post);
+}
+
+static void
+capture_add(
+	ClawtMailboxRouterCapture *capture,
+	ClawtMailbox              *mailbox,
+	const gchar               *id,
+	const gchar               *member
+){
+	CapturedPost *post = g_new0(CapturedPost, 1);
+
+	post->mailbox = g_object_ref(mailbox);
+	post->id = g_strdup(id);
+	post->member = g_strdup(member);
+	g_ptr_array_add(capture->posts, post);
+}
+
+void
+clawt_mailbox_router_capture_free(ClawtMailboxRouterCapture *capture)
+{
+	if (capture == NULL)
+		return;
+
+	g_ptr_array_unref(capture->posts);
+	g_free(capture);
+}
+
+ClawtMailboxRouterCapture *
+clawt_mailbox_router_capture_merge(ClawtMailboxRouterCapture *into,
+                                   ClawtMailboxRouterCapture *from)
+{
+	guint i;
+
+	if (into == NULL)
+		return from;
+	if (from == NULL)
+		return into;
+
+	for (i = 0; i < from->posts->len; i++)
+		g_ptr_array_add(into->posts,
+		                g_steal_pointer(&g_ptr_array_index(from->posts, i)));
+	g_ptr_array_set_free_func(from->posts, NULL);
+	clawt_mailbox_router_capture_free(from);
+
+	return into;
+}
+
+ClawtMailboxRouterCapture *
+clawt_mailbox_router_capture_begin(ClawtMailboxRouter *self)
+{
+	ClawtMailboxRouterCapture *capture;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), NULL);
+
+	capture = g_new0(ClawtMailboxRouterCapture, 1);
+	capture->posts = g_ptr_array_new_with_free_func(captured_post_free);
+	capture->outer = self->capture;
+	self->capture = capture;
+
+	return capture;
+}
+
+ClawtMailboxRouterCapture *
+clawt_mailbox_router_capture_end(ClawtMailboxRouter        *self,
+                                 ClawtMailboxRouterCapture *capture)
+{
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), NULL);
+	g_return_val_if_fail(capture != NULL, NULL);
+
+	/* Ended innermost first; anything else is a caller's bug, said so. */
+	if (self->capture != capture)
+		g_warning("mailbox router: a post capture ended out of order");
+	self->capture = capture->outer;
+	capture->outer = NULL;
+
+	if (capture->posts->len == 0) {
+		clawt_mailbox_router_capture_free(capture);
+		return NULL;
+	}
+
+	return capture;
+}
+
+/* One wait over a capture's posts. */
+typedef struct {
+	ClawtMailboxRouter       *router;     /* owned */
+	ClawtMailboxRouterCapture *capture;
+	guint                     pending;
+	GError                   *first;
+	ClawtMailboxRouterLanded  landed;
+	gpointer                  user_data;
+	GDestroyNotify            destroy;
+} CaptureWait;
+
+typedef struct {
+	CaptureWait *wait;
+	gchar       *member;
+} CaptureWaitPost;
+
+static void
+capture_wait_finish(
+	CaptureWait *wait
+){
+	if (wait->landed != NULL)
+		wait->landed(wait->first, wait->user_data);
+	if (wait->destroy != NULL)
+		wait->destroy(wait->user_data);
+
+	g_clear_error(&wait->first);
+	clawt_mailbox_router_capture_free(wait->capture);
+	g_object_unref(wait->router);
+	g_free(wait);
+}
+
+/*
+ * One captured post has landed (or was refused).  A landed post is
+ * delivered now if its member is connected: the drain the router tried
+ * when it posted found it held.
+ */
+static void
+on_captured_landed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	CaptureWaitPost *post = user_data;
+	CaptureWait *wait = post->wait;
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+
+	if (clawt_mailbox_landed_finish(result, &error)) {
+		/* not after dispose: a router going away delivers nothing */
+		if (wait->router->agents != NULL)
+			clawt_mailbox_router_drain(wait->router, post->member);
+	}
+	else if (wait->first == NULL)
+		wait->first = g_steal_pointer(&error);
+
+	g_free(post->member);
+	g_free(post);
+
+	if (--wait->pending == 0)
+		capture_wait_finish(wait);
+}
+
+void
+clawt_mailbox_router_capture_wait(ClawtMailboxRouter        *self,
+                                  ClawtMailboxRouterCapture *capture,
+                                  ClawtMailboxRouterLanded   landed,
+                                  gpointer                   user_data,
+                                  GDestroyNotify             destroy)
+{
+	CaptureWait *wait;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+	g_return_if_fail(capture != NULL);
+
+	wait = g_new0(CaptureWait, 1);
+	wait->router = g_object_ref(self);
+	wait->capture = capture;
+	wait->landed = landed;
+	wait->user_data = user_data;
+	wait->destroy = destroy;
+
+	if (capture->posts->len == 0) {
+		capture_wait_finish(wait);
+		return;
+	}
+
+	/* every answer comes back from an idle, so this loop finishes first */
+	wait->pending = capture->posts->len;
+	for (i = 0; i < capture->posts->len; i++) {
+		CapturedPost *captured = g_ptr_array_index(capture->posts, i);
+		CaptureWaitPost *post = g_new0(CaptureWaitPost, 1);
+
+		post->wait = wait;
+		post->member = g_strdup(captured->member);
+		clawt_mailbox_landed_async(captured->mailbox, captured->id,
+		                           on_captured_landed, post);
+	}
 }
 
 ClawtMailboxRouter *
@@ -1883,7 +2098,21 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 			clawt_message_get_round(message),
 			clawt_message_get_chain(message));
 
-        item_id = clawt_mailbox_post(mailbox, item, &local);
+        /*
+         * Held while a request is waiting to tell its sender "queued"
+         * (VENTURE #361): a lease cannot take it, and the request's
+         * answer waits, until the store writer has put it in the file.
+         * The drain below finds it held; capture_wait() drains again
+         * when it lands.
+         */
+        if (self->capture != NULL)
+            item_id = clawt_mailbox_post_held(mailbox, item, &local);
+        else
+            item_id = clawt_mailbox_post(mailbox, item, &local);
+
+        if (item_id != NULL && self->capture != NULL &&
+            clawt_mailbox_is_held(mailbox, item_id))
+            capture_add(self->capture, mailbox, item_id, member);
 
         if (item_id == NULL) {
             /*

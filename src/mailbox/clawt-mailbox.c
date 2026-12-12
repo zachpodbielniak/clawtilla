@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "mailbox/clawt-mailbox.h"
+#include "mailbox/clawt-mailbox-private.h"
 #include "clawt-store-writer.h"
 
 #include <glib/gstdio.h>
@@ -32,11 +33,42 @@ static guint signals[N_SIGNALS];
  * Touched only on the writer thread once the mailbox is open: the jobs
  * that write through it and the one that closes it run there, in the
  * order they were pushed, so nothing is written after the close.
+ * @fail_writes is the one exception: a test hook, set from the caller's
+ * thread and read atomically on the writer.
  */
 typedef struct {
     sqlite3 *db;
     gchar   *agent_id;
+    gint     fail_writes;
 } MailboxFile;
+
+/*
+ * Held posts (VENTURE #361 follow-up): see clawt-mailbox-private.h.
+ *
+ * One entry per post the file does not have yet.  The writer thread sets
+ * @state when the post's write job has run; the main context, when that
+ * news arrives, takes the entry out, releases or rolls back the item and
+ * answers @waiters.  Shared by the mailbox and the jobs in flight, with
+ * its own lock and reference count, so a job that lands after the
+ * mailbox has gone still has somewhere to say how it went.
+ */
+typedef enum {
+	HELD_WAITING,
+	HELD_LANDED,
+	HELD_REFUSED
+} HeldState;
+
+typedef struct {
+	HeldState  state;
+	gchar     *error;     /* why the file refused it, when it did */
+	GSList    *waiters;   /* GTask *, owned; answered on the main context */
+} HeldPost;
+
+typedef struct {
+	gint        ref_count;
+	GMutex      lock;
+	GHashTable *posts;    /* item id -> HeldPost * */
+} HeldTable;
 
 struct _ClawtMailbox {
     GObject parent_instance;
@@ -55,6 +87,13 @@ struct _ClawtMailbox {
 
     MailboxFile *file;    /* NULL for an in-memory mailbox */
     GPtrArray   *batch;   /* expanded SQL written since the last commit */
+
+    /*
+     * Posts the file does not have yet, and the context their news comes
+     * back to: the one the mailbox was opened on (the daemon's).
+     */
+    HeldTable    *held;
+    GMainContext *context;
 
     guint               max_depth;
     ClawtOverflowPolicy overflow;
@@ -634,8 +673,10 @@ quarantine_and_recreate(ClawtMailbox *self, GError **error)
  * process killed outright loses the writes still queued -- in practice
  * the last few milliseconds -- where it used to lose none.  A lost lease
  * or acknowledgement is a redelivery on the next start, as an expired
- * lease always was; a lost post is a message the sender was told was
- * queued.  An orderly stop flushes the writer (clawt_daemon_stop()).
+ * lease always was.  A lost post would be a message the sender was told
+ * was queued, so a post somebody is told about is held until the file
+ * has it (clawt_mailbox_post_held(), "Held posts" below) and confirmed
+ * only then.  An orderly stop flushes the writer (clawt_daemon_stop()).
  */
 
 /* Frees @file, closing its connection.  Writer thread, or before any job. */
@@ -660,10 +701,173 @@ mailbox_file_free(
 	g_free(file);
 }
 
+/* ── Held posts: the shared table ──────────────────────────────────── */
+
+static HeldTable *
+held_table_new(void)
+{
+	HeldTable *held = g_new0(HeldTable, 1);
+
+	held->ref_count = 1;
+	g_mutex_init(&held->lock);
+	held->posts = g_hash_table_new(g_str_hash, g_str_equal);
+
+	return held;
+}
+
+static HeldTable *
+held_table_ref(
+	HeldTable *held
+){
+	g_atomic_int_inc(&held->ref_count);
+	return held;
+}
+
+/*
+ * Frees one entry.  Its waiters must have been answered or handed on:
+ * an entry freed with a waiter still on it would leave a sender with no
+ * answer at all, which is the one outcome worse than a failure.
+ */
+static void
+held_post_free(
+	HeldPost *post
+){
+	if (post == NULL)
+		return;
+
+	g_warn_if_fail(post->waiters == NULL);
+	g_slist_free_full(post->waiters, g_object_unref);
+	g_free(post->error);
+	g_free(post);
+}
+
+static void
+held_table_unref(
+	HeldTable *held
+){
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	if (held == NULL || !g_atomic_int_dec_and_test(&held->ref_count))
+		return;
+
+	g_hash_table_iter_init(&iter, held->posts);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		g_free(key);
+		held_post_free(value);
+	}
+	g_hash_table_unref(held->posts);
+	g_mutex_clear(&held->lock);
+	g_free(held);
+}
+
+/* Answers each of @waiters (GTask *, consumed) with how its post went. */
+static void
+held_answer(
+	GSList      *waiters,
+	HeldState    state,
+	const gchar *error
+){
+	GSList *l;
+
+	for (l = waiters; l != NULL; l = l->next) {
+		GTask *task = l->data;
+
+		if (state == HELD_LANDED)
+			g_task_return_boolean(task, TRUE);
+		else
+			g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			                        "%s", error != NULL ? error
+			                        : "the mailbox closed before the post "
+			                          "was written to its file");
+		g_object_unref(task);
+	}
+	g_slist_free(waiters);
+}
+
+/* held_answer(), from an idle on @context: for a mailbox going away. */
+typedef struct {
+	GSList    *waiters;
+	HeldState  state;
+	gchar     *error;
+} HeldAnswer;
+
+static void
+held_answer_free(
+	gpointer data
+){
+	HeldAnswer *answer = data;
+
+	/* never ran (the context went first): answered as refused */
+	held_answer(g_steal_pointer(&answer->waiters), HELD_REFUSED,
+	            answer->error);
+	g_free(answer->error);
+	g_free(answer);
+}
+
+static gboolean
+held_answer_run(
+	gpointer data
+){
+	HeldAnswer *answer = data;
+
+	held_answer(g_steal_pointer(&answer->waiters), answer->state,
+	            answer->error);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+held_answer_later(
+	GMainContext *context,
+	HeldPost     *post
+){
+	HeldAnswer *answer = g_new0(HeldAnswer, 1);
+
+	answer->waiters = g_steal_pointer(&post->waiters);
+	/* still waiting after the flush: the writer never ran its job */
+	answer->state = post->state == HELD_WAITING ? HELD_REFUSED : post->state;
+	answer->error = g_strdup(post->error);
+	clawt_store_writer_return(context, held_answer_run, answer,
+	                          held_answer_free);
+}
+
+/*
+ * What a held post's write job sends back to the main context.  Built on
+ * the caller's thread when the commit is pushed, so the writer never
+ * takes a reference on the mailbox (and can never drop its last one).
+ */
+typedef struct {
+	GPtrArray *ids;         /* gchar * */
+	HeldTable *held;
+	GWeakRef   mailbox;
+} HeldLanding;
+
+static void
+held_landing_free(
+	gpointer data
+){
+	HeldLanding *landing = data;
+
+	if (landing == NULL)
+		return;
+	g_ptr_array_unref(landing->ids);
+	held_table_unref(landing->held);
+	g_weak_ref_clear(&landing->mailbox);
+	g_free(landing);
+}
+
 /* One commit's worth of writes, for the file. */
 typedef struct {
 	MailboxFile *file;      /* not owned: the close job comes after */
 	GPtrArray   *sql;       /* gchar*, expanded statements */
+
+	/*
+	 * Set when the commit carried a held post: the news to send, and the
+	 * mailbox's context to send it to.
+	 */
+	HeldLanding  *landing;
+	GMainContext *context;
 } MailboxWrite;
 
 static void
@@ -673,7 +877,120 @@ mailbox_write_free(
 	MailboxWrite *write = data;
 
 	g_ptr_array_unref(write->sql);
+	g_clear_pointer(&write->landing, held_landing_free);
+	g_clear_pointer(&write->context, g_main_context_unref);
 	g_free(write);
+}
+
+static void held_release_row(ClawtMailbox *self, const gchar *id);
+static void held_forget(ClawtMailbox *self, const gchar *id);
+
+/*
+ * On the main context: the file has answered for some held posts.
+ *
+ * Each entry is taken out of the table here and nowhere else, so a
+ * lease never sees a post as released before the main context has
+ * acted on the news.  A post the file has is released -- out of
+ * temp.held, so a lease can take it -- and "item-added" says so.  A post
+ * it refused is deleted from the copy: it was never leased, because a
+ * held post cannot be, so nothing has been delivered of it, and nothing
+ * will be.  Then its senders hear.
+ */
+static gboolean
+held_landed(
+	gpointer data
+){
+	HeldLanding *landing = data;
+	g_autoptr(ClawtMailbox) self = g_weak_ref_get(&landing->mailbox);
+	guint i;
+
+	for (i = 0; i < landing->ids->len; i++) {
+		const gchar *id = g_ptr_array_index(landing->ids, i);
+		gpointer key = NULL;
+		gpointer value = NULL;
+		HeldPost *post;
+		GSList *waiters;
+
+		g_mutex_lock(&landing->held->lock);
+		if (!g_hash_table_steal_extended(landing->held->posts, id,
+		                                 &key, &value)) {
+			/* the mailbox closed and answered for it already */
+			g_mutex_unlock(&landing->held->lock);
+			continue;
+		}
+		g_mutex_unlock(&landing->held->lock);
+
+		post = value;
+		waiters = g_steal_pointer(&post->waiters);
+
+		if (self != NULL) {
+			held_release_row(self, id);
+
+			if (post->state == HELD_LANDED) {
+				g_signal_emit(self, signals[SIGNAL_ITEM_ADDED], 0, id);
+			} else {
+				sqlite3_stmt *stmt = NULL;
+
+				/* the refusal itself was warned of on the writer */
+				g_message("mailbox %s: message %s was not written to the "
+				          "mailbox file and is withdrawn: %s",
+				          self->agent_id, id,
+				          post->error != NULL ? post->error : "unknown");
+
+				if (sqlite3_prepare_v2(self->db,
+				        "DELETE FROM items WHERE id = ?", -1, &stmt,
+				        NULL) == SQLITE_OK) {
+					sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+					sqlite3_step(stmt);
+				}
+				sqlite3_finalize(stmt);
+				emit_depth_changed(self);
+			}
+		}
+
+		held_answer(waiters, post->state, post->error);
+		g_free(key);
+		held_post_free(post);
+	}
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * On the writer, after a job that carried held posts: record how it went
+ * on each entry and send the news to the main context.
+ */
+static void
+held_report(
+	MailboxWrite *write,
+	gboolean      ok,
+	const gchar  *why
+){
+	HeldLanding *landing = write->landing;
+	guint i;
+
+	if (landing == NULL)
+		return;
+
+	g_mutex_lock(&landing->held->lock);
+	for (i = 0; i < landing->ids->len; i++) {
+		HeldPost *post = g_hash_table_lookup(landing->held->posts,
+		                     g_ptr_array_index(landing->ids, i));
+
+		if (post == NULL)
+			continue;
+		post->state = ok ? HELD_LANDED : HELD_REFUSED;
+		if (!ok)
+			post->error = g_strdup_printf("the message was not written to "
+			                              "%s's mailbox file: %s",
+			                              write->file->agent_id,
+			                              why != NULL ? why : "unknown error");
+	}
+	g_mutex_unlock(&landing->held->lock);
+
+	clawt_store_writer_return(write->context, held_landed,
+	                          g_steal_pointer(&write->landing),
+	                          held_landing_free);
 }
 
 /*
@@ -685,6 +1002,11 @@ mailbox_write_free(
  * other write.  It only happens when the file and the copy have already
  * parted -- a disk that filled, a lock held past the busy timeout -- and
  * the next start reads the file, so the warning says what was lost.
+ *
+ * A commit that carried a held post is stricter: all or nothing.  Its
+ * sender is waiting to be told the post is on disk, so any statement
+ * the file refuses rolls the whole commit back and the post is reported
+ * refused (held_report()), rather than confirmed when it is not there.
  */
 static void
 mailbox_write_run(
@@ -692,18 +1014,33 @@ mailbox_write_run(
 ){
 	MailboxWrite *write = data;
 	sqlite3 *db = write->file->db;
+	gboolean strict = write->landing != NULL;
+	gboolean ok = TRUE;
+	g_autofree gchar *why = NULL;
 	gchar *message = NULL;
 	guint i;
 
-	if (db == NULL)
+	if (db == NULL) {
+		held_report(write, FALSE, "the file is closed");
 		return;
+	}
+
+	/* the test hook: a disk that refuses this write before it starts */
+	if (g_atomic_int_get(&write->file->fail_writes) > 0) {
+		g_atomic_int_add(&write->file->fail_writes, -1);
+		g_message("mailbox %s: %u write(s) refused by the test hook",
+		          write->file->agent_id, write->sql->len);
+		held_report(write, FALSE, "refused by the test hook");
+		return;
+	}
 
 	if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &message)
 	    != SQLITE_OK) {
+		why = g_strdup(message != NULL ? message : "cannot begin");
 		g_warning("mailbox %s: %u write(s) did not reach the file: %s",
-		          write->file->agent_id, write->sql->len,
-		          message != NULL ? message : "cannot begin");
+		          write->file->agent_id, write->sql->len, why);
 		sqlite3_free(message);
+		held_report(write, FALSE, why);
 		return;
 	}
 
@@ -714,18 +1051,34 @@ mailbox_write_run(
 			g_warning("mailbox %s: a write did not reach the file: %s",
 			          write->file->agent_id,
 			          message != NULL ? message : "unknown error");
+			if (why == NULL)
+				why = g_strdup(message != NULL ? message : "unknown error");
 			sqlite3_free(message);
 			message = NULL;
+			ok = FALSE;
+			if (strict)
+				break;
 		}
 	}
 
+	if (strict && !ok) {
+		sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+		held_report(write, FALSE, why);
+		return;
+	}
+
 	if (sqlite3_exec(db, "COMMIT", NULL, NULL, &message) != SQLITE_OK) {
+		g_clear_pointer(&why, g_free);
+		why = g_strdup(message != NULL ? message : "cannot commit");
 		g_warning("mailbox %s: %u write(s) did not reach the file: %s",
-		          write->file->agent_id, write->sql->len,
-		          message != NULL ? message : "cannot commit");
+		          write->file->agent_id, write->sql->len, why);
 		sqlite3_free(message);
 		sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+		held_report(write, FALSE, why);
+		return;
 	}
+
+	held_report(write, TRUE, NULL);
 }
 
 /* On the writer: the last job a mailbox file sees. */
@@ -775,6 +1128,14 @@ on_copy_statement(
 	if (g_ascii_strncasecmp(sqlite3_sql(stmt), "BEGIN", 5) == 0)
 		return 0;
 
+	/*
+	 * temp.held is the copy's own: which posts the file does not have
+	 * yet.  It means nothing on the file, and every statement that
+	 * touches it names it so.
+	 */
+	if (strstr(sqlite3_sql(stmt), "temp.held") != NULL)
+		return 0;
+
 	expanded = sqlite3_expanded_sql(stmt);
 	if (expanded == NULL) {
 		g_warning("mailbox %s: a write could not be copied for the file",
@@ -788,12 +1149,28 @@ on_copy_statement(
 	return 0;
 }
 
+/*
+ * The held post being written on this thread, if any: set by
+ * post_item() around the INSERT's step, so the commit hook that step
+ * runs knows the commit carries it.  Per thread, because the copy is
+ * FULLMUTEX and another thread's commit (a turn's CLI session) must not
+ * pick it up.
+ */
+typedef struct {
+	ClawtMailbox *self;
+	const gchar  *id;
+	gboolean      taken;
+} PostingHeld;
+
+static GPrivate posting_held = G_PRIVATE_INIT(NULL);
+
 /* A commit on the copy: what it wrote goes to the writer, as one job. */
 static gint
 on_copy_commit(
 	gpointer context
 ){
 	ClawtMailbox *self = context;
+	PostingHeld *posting = g_private_get(&posting_held);
 	MailboxWrite *write;
 
 	if (self->batch->len == 0)
@@ -803,6 +1180,20 @@ on_copy_commit(
 	write->file = self->file;
 	write->sql = g_steal_pointer(&self->batch);
 	self->batch = g_ptr_array_new_with_free_func(g_free);
+
+	/* This commit is a held post's: the job says how it went. */
+	if (posting != NULL && posting->self == self && !posting->taken) {
+		HeldLanding *landing = g_new0(HeldLanding, 1);
+
+		landing->ids = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(landing->ids, g_strdup(posting->id));
+		landing->held = held_table_ref(self->held);
+		g_weak_ref_init(&landing->mailbox, self);
+
+		write->landing = landing;
+		write->context = g_main_context_ref(self->context);
+		posting->taken = TRUE;
+	}
 
 	clawt_store_writer_push(mailbox_write_run, write, mailbox_write_free);
 
@@ -817,6 +1208,60 @@ on_copy_rollback(
 	ClawtMailbox *self = context;
 
 	g_ptr_array_set_size(self->batch, 0);
+}
+
+/*
+ * temp.held: the posts the file does not have yet, which a lease skips
+ * (select_deliverable()).  On the connection every read goes to, and in
+ * its temp schema, so it is never part of the file or of a backup of it.
+ */
+static gboolean
+create_held_table(
+	sqlite3  *db,
+	GError  **error
+){
+	if (sqlite3_exec(db,
+	        "CREATE TABLE IF NOT EXISTS temp.held (id TEXT PRIMARY KEY)",
+	        NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "making the mailbox's held list");
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/* Adds or removes @id in temp.held.  Never copied to the file. */
+static gboolean
+held_row(
+	ClawtMailbox *self,
+	const gchar  *id,
+	gboolean      add
+){
+	sqlite3_stmt *stmt = NULL;
+	gboolean ok;
+
+	if (sqlite3_prepare_v2(self->db,
+	        add ? "INSERT INTO temp.held (id) VALUES (?)"
+	            : "DELETE FROM temp.held WHERE id = ?",
+	        -1, &stmt, NULL) != SQLITE_OK)
+		return FALSE;
+
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+	ok = sqlite3_step(stmt) == SQLITE_DONE;
+	sqlite3_finalize(stmt);
+
+	return ok;
+}
+
+/* A held post released, landed or withdrawn: leasable from now, if there. */
+static void
+held_release_row(
+	ClawtMailbox *self,
+	const gchar  *id
+){
+	if (!held_row(self, id, FALSE))
+		g_warning("mailbox %s: message %s could not be released for "
+		          "delivery: %s", self->agent_id, id, sqlite3_errmsg(self->db));
 }
 
 /*
@@ -863,6 +1308,10 @@ open_copy(
 	self->file->db = self->db;
 	self->file->agent_id = g_strdup(self->agent_id);
 	self->db = copy;
+
+	/* before the trace goes on, though the trace would skip it anyway */
+	if (!create_held_table(self->db, error))
+		return FALSE;
 
 	self->batch = g_ptr_array_new_with_free_func(g_free);
 	sqlite3_trace_v2(self->db, SQLITE_TRACE_STMT,
@@ -922,6 +1371,12 @@ clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
     g_chmod(self->db_path, 0600);
 
     if (!path_is_memory(self->db_path) && !open_copy(self, error)) {
+        g_object_unref(self);
+        return NULL;
+    }
+
+    /* A mailbox with no file never holds a post, but leases still ask. */
+    if (self->file == NULL && !create_held_table(self->db, error)) {
         g_object_unref(self);
         return NULL;
     }
@@ -1023,18 +1478,31 @@ enforce_capacity(ClawtMailbox *self, GError **error)
     return FALSE;
 }
 
-gchar *
-clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
+/*
+ * A post, plain or held (clawt-mailbox-private.h).
+ *
+ * Held, the item goes into temp.held before its INSERT, so there is no
+ * moment a lease could take it, and the entry the writer reports on is
+ * in the table before the commit that pushes the job.  "item-added" then
+ * waits for the file (held_landed()); the depth changes now, because the
+ * item is in the queue now -- counted against the mailbox's limit like
+ * any other.
+ */
+static gchar *
+post_item(ClawtMailbox      *self,
+          ClawtMailboxItem  *item,
+          gboolean           hold,
+          GError           **error)
 {
     sqlite3_stmt *stmt = NULL;
     const gchar *key;
+    const gchar *id;
     gint64 expires_at;
     gint rc;
-
-    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), NULL);
-    g_return_val_if_fail(item != NULL, NULL);
+    PostingHeld posting = { 0 };
 
     key = clawt_mailbox_item_get_idempotency_key(item);
+    id = clawt_mailbox_item_get_id(item);
 
     /*
      * An idempotency key makes posting at-most-once.  A tool call that
@@ -1132,19 +1600,180 @@ clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
 	 */
 	sqlite3_bind_int(stmt, 29, (gint)clawt_mailbox_item_get_replays(item));
 
+	/*
+	 * Held: in temp.held and in the table first.  An id already held is
+	 * a second post of the same item, which the INSERT refuses anyway,
+	 * and must not disturb the first one's entry.
+	 */
+	if (hold) {
+		gboolean fresh;
+
+		g_mutex_lock(&self->held->lock);
+		fresh = !g_hash_table_contains(self->held->posts, id);
+		if (fresh)
+			g_hash_table_insert(self->held->posts, g_strdup(id),
+			                    g_new0(HeldPost, 1));
+		g_mutex_unlock(&self->held->lock);
+
+		if (fresh && !held_row(self, id, TRUE)) {
+			held_forget(self, id);
+			fresh = FALSE;
+		}
+		hold = fresh;
+	}
+
+	if (hold) {
+		posting.self = self;
+		posting.id = id;
+		g_private_set(&posting_held, &posting);
+	}
+
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 
+	if (hold)
+		g_private_set(&posting_held, NULL);
+
     if (rc != SQLITE_DONE) {
         set_sqlite_error(error, self->db, "queueing a message");
+		if (hold) {
+			held_release_row(self, id);
+			held_forget(self, id);
+		}
         return NULL;
     }
 
-    g_signal_emit(self, signals[SIGNAL_ITEM_ADDED], 0,
-                  clawt_mailbox_item_get_id(item));
+	/*
+	 * Held, but no job carries it: the INSERT ran inside a transaction
+	 * somebody else opened, and its commit comes later.  Nothing would
+	 * report on it, so it is released now rather than held for ever;
+	 * the caller is told it is on disk only when that commit is.
+	 */
+	if (hold && !posting.taken) {
+		g_warning("mailbox %s: message %s was posted inside a transaction "
+		          "and is not held for its file", self->agent_id, id);
+		held_release_row(self, id);
+		held_forget(self, id);
+		hold = FALSE;
+	}
+
+	if (!hold)
+		g_signal_emit(self, signals[SIGNAL_ITEM_ADDED], 0, id);
     emit_depth_changed(self);
 
-    return g_strdup(clawt_mailbox_item_get_id(item));
+    return g_strdup(id);
+}
+
+gchar *
+clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
+{
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), NULL);
+    g_return_val_if_fail(item != NULL, NULL);
+
+    return post_item(self, item, FALSE, error);
+}
+
+gchar *
+clawt_mailbox_post_held(ClawtMailbox      *self,
+                        ClawtMailboxItem  *item,
+                        GError           **error)
+{
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), NULL);
+	g_return_val_if_fail(item != NULL, NULL);
+
+	/* no file, nothing to wait for */
+	return post_item(self, item, self->file != NULL, error);
+}
+
+/* Drops @id's entry, answering nobody: only before anyone can wait on it. */
+static void
+held_forget(
+	ClawtMailbox *self,
+	const gchar  *id
+){
+	gpointer key = NULL;
+	gpointer value = NULL;
+
+	g_mutex_lock(&self->held->lock);
+	if (g_hash_table_steal_extended(self->held->posts, id, &key, &value)) {
+		g_free(key);
+		held_post_free(value);
+	}
+	g_mutex_unlock(&self->held->lock);
+}
+
+gboolean
+clawt_mailbox_is_held(ClawtMailbox *self,
+                      const gchar  *id)
+{
+	gboolean held;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+
+	if (id == NULL)
+		return FALSE;
+
+	g_mutex_lock(&self->held->lock);
+	held = g_hash_table_contains(self->held->posts, id);
+	g_mutex_unlock(&self->held->lock);
+
+	return held;
+}
+
+void
+clawt_mailbox_landed_async(ClawtMailbox        *self,
+                           const gchar         *id,
+                           GAsyncReadyCallback  callback,
+                           gpointer             user_data)
+{
+	g_autoptr(GTask) task = NULL;
+	HeldPost *post;
+
+	g_return_if_fail(CLAWT_IS_MAILBOX(self));
+
+	/*
+	 * No source object: a sender waiting on a post must not keep the
+	 * mailbox alive, and finalize answers whoever is still waiting.
+	 */
+	task = g_task_new(NULL, NULL, callback, user_data);
+	g_task_set_source_tag(task, clawt_mailbox_landed_async);
+
+	g_mutex_lock(&self->held->lock);
+	post = (id != NULL) ? g_hash_table_lookup(self->held->posts, id) : NULL;
+	if (post != NULL) {
+		/*
+		 * Answered by held_landed(), even when the writer has already
+		 * reported: the item is released or withdrawn there first, so a
+		 * sender never hears "queued" for an item a lease cannot take.
+		 */
+		post->waiters = g_slist_prepend(post->waiters,
+		                                g_steal_pointer(&task));
+		g_mutex_unlock(&self->held->lock);
+		return;
+	}
+	g_mutex_unlock(&self->held->lock);
+
+	/* not held: plain, landed, or unknown; nothing of it on its way */
+	g_task_return_boolean(task, TRUE);
+}
+
+gboolean
+clawt_mailbox_landed_finish(GAsyncResult  *result,
+                            GError       **error)
+{
+	g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
+
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+void
+clawt_mailbox_test_fail_writes(ClawtMailbox *self,
+                               guint         count)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX(self));
+
+	if (self->file != NULL)
+		g_atomic_int_set(&self->file->fail_writes, (gint)count);
 }
 
 /* ── Leasing ─────────────────────────────────────────────────────── */
@@ -1211,6 +1840,8 @@ mark_leased(ClawtMailbox *self, ClawtMailboxItem *item, guint lease_seconds)
  * "deliver this later" and the retry backoff are expressed, so there is
  * one mechanism rather than two -- and a lease by id asks the same
  * question, so an item in backoff cannot be taken early by naming it.
+ * Nor a held post (temp.held), whose file does not have it yet: its
+ * sender has not been told it is queued, and it may yet be withdrawn.
  */
 static ClawtMailboxItem *
 select_deliverable(ClawtMailbox *self, const gchar *id)
@@ -1224,10 +1855,12 @@ select_deliverable(ClawtMailbox *self, const gchar *id)
             ? "SELECT " SELECT_COLUMNS " FROM items"
               " WHERE state = ? AND (not_before = 0 OR not_before <= ?)"
               "   AND (expires_at = 0 OR expires_at > ?)"
+              "   AND id NOT IN (SELECT id FROM temp.held)"
               " ORDER BY priority DESC, created_at ASC LIMIT 1"
             : "SELECT " SELECT_COLUMNS " FROM items"
               " WHERE state = ? AND (not_before = 0 OR not_before <= ?)"
-              "   AND (expires_at = 0 OR expires_at > ?) AND id = ?",
+              "   AND (expires_at = 0 OR expires_at > ?)"
+              "   AND id NOT IN (SELECT id FROM temp.held) AND id = ?",
             -1, &stmt, NULL) != SQLITE_OK)
         return NULL;
 
@@ -2617,6 +3250,34 @@ clawt_mailbox_finalize(GObject *object)
     }
     g_clear_pointer(&self->batch, g_ptr_array_unref);
 
+    /*
+     * Held posts whose news has not reached the main context yet.  After
+     * the flush every one has its answer (or never will, if the writer
+     * is this thread), so the senders hear it now -- from an idle, not
+     * from inside a finalize -- and the landing that arrives later finds
+     * nothing left to do.
+     */
+    if (self->held != NULL) {
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+
+        g_mutex_lock(&self->held->lock);
+        g_hash_table_iter_init(&iter, self->held->posts);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            HeldPost *post = value;
+
+            if (post->waiters != NULL)
+                held_answer_later(self->context, post);
+            g_hash_table_iter_steal(&iter);
+            g_free(key);
+            held_post_free(post);
+        }
+        g_mutex_unlock(&self->held->lock);
+    }
+    g_clear_pointer(&self->held, held_table_unref);
+    g_clear_pointer(&self->context, g_main_context_unref);
+
     if (self->db != NULL) {
         /*
          * close_v2, not close.  Plain sqlite3_close() refuses with
@@ -2678,4 +3339,7 @@ clawt_mailbox_init(ClawtMailbox *self)
     self->lease_seconds = 300;
     self->backoff_seconds = 30;
     self->default_ttl_seconds = 604800;
+
+    self->held = held_table_new();
+    self->context = g_main_context_ref_thread_default();
 }

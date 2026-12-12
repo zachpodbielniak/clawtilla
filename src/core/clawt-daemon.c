@@ -18,6 +18,16 @@
 #include "core/clawt-daemon-private.h"
 #include "usage/clawt-usage-private.h"
 #include "clawt-store-writer.h"
+#include "mailbox/clawt-mailbox-private.h"
+#include "mcp/clawt-mcp-tools-private.h"
+
+/* a tool's deferred work: its posts captured (VENTURE #361) */
+static gpointer deferred_tool_capture_begin(gpointer user_data);
+static gpointer deferred_tool_capture_end(gpointer capture, gpointer held,
+                                          gpointer user_data);
+static void deferred_tool_capture_finish(gpointer held, JsonNode *request,
+                                         JsonNode *response, GTask *outer,
+                                         gpointer user_data);
 
 #include <string.h>
 
@@ -7404,6 +7414,9 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->observer);
     g_clear_object(&self->takeover);
 
+    if (self->mcp_tools != NULL)
+        clawt_mcp_tools_set_capture_funcs(self->mcp_tools, NULL, NULL, NULL,
+                                          NULL);
     g_clear_object(&self->mcp_tools);
 
     /* After the tools, which hold it, and before the router it sends through. */
@@ -9604,6 +9617,12 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
 
     self->mcp_tools = clawt_mcp_tools_new(self->agents, self->tasks,
                                           self->guard);
+
+    /* a tool an action rule held posts durably too (VENTURE #361) */
+    clawt_mcp_tools_set_capture_funcs(self->mcp_tools,
+                                      deferred_tool_capture_begin,
+                                      deferred_tool_capture_end,
+                                      deferred_tool_capture_finish, self);
 
     /*
      * Every routine room decided from the configuration as soon as the
@@ -13371,6 +13390,11 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
 /* ── A request's saves (VENTURE #243) ─────────────────────────────── */
 
+/* posts confirmed once on disk, below (VENTURE #361) */
+static gchar *post_failure_text(const GError *error);
+static JsonNode *ipc_failure_reply(JsonNode *request, gint code,
+                                   const gchar *text);
+
 typedef struct {
     ClawtDaemon     *daemon;     /* owned */
     JsonNode        *request;    /* owned */
@@ -13382,6 +13406,16 @@ typedef struct {
     GPtrArray       *outcomes;   /* SaveOutcome *, owned */
     GError          *late_error; /* an outcome's failure: the answer */
     guint            waiting;
+
+    /*
+     * The posts the request made (VENTURE #361), held until they land:
+     * waited for with the saves, one count of @waiting between them.
+     * @posted once they have; @post_error when the file refused one.
+     */
+    ClawtMailboxRouterCapture *capture;
+    ClawtConfigSaveFunc        posts_func;
+    gboolean                   posted;
+    GError                    *post_error;
 
     /* A save scope outside a request (VENTURE #250): told when settled. */
     ClawtDaemonSaveOutcome settled;
@@ -13710,19 +13744,50 @@ settle_outcomes(SaveWait *wait)
     return refused != NULL ? refused : wait->late_error;
 }
 
+/*
+ * What a refused save says, with what became of the request's messages
+ * (VENTURE #361): a request that posted and saved hears both.
+ */
+static gchar *
+refusal_text(SaveWait *wait, const GError *refused)
+{
+    g_autofree gchar *posts = NULL;
+
+    if (!wait->posted)
+        return g_strdup(refused->message);
+
+    if (wait->post_error == NULL)
+        return g_strconcat(refused->message,
+                           " (The message it sent was queued.)", NULL);
+
+    posts = post_failure_text(wait->post_error);
+    return g_strdup_printf("%s (%s)", refused->message, posts);
+}
+
 static JsonNode *
 saves_settled(SaveWait *wait)
 {
     const GError *refused = settle_outcomes(wait);
     JsonNode *reply;
 
-    if (refused == NULL)
-        return g_steal_pointer(&wait->reply);
+    if (refused != NULL) {
+        g_autofree gchar *text = refusal_text(wait, refused);
 
-    reply = clawt_ipc_error_new(wait->request, refused->code,
-                                refused->message);
-    g_clear_pointer(&wait->reply, json_node_unref);
-    return reply;
+        reply = clawt_ipc_error_new(wait->request, refused->code, text);
+        g_clear_pointer(&wait->reply, json_node_unref);
+        return reply;
+    }
+
+    /* the saves landed; a post did not */
+    if (wait->post_error != NULL) {
+        g_autofree gchar *text = post_failure_text(wait->post_error);
+
+        reply = ipc_failure_reply(wait->request, CLAWT_ERROR_FAILED, text);
+        g_clear_pointer(&wait->reply, json_node_unref);
+        return reply;
+    }
+
+    return g_steal_pointer(&wait->reply);
 }
 
 /*
@@ -13735,9 +13800,17 @@ link_settled(SaveWait *wait)
     const GError *refused = settle_outcomes(wait);
     g_autoptr(JsonNode) reply = NULL;
 
-    reply = (refused != NULL)
-        ? clawt_mcp_tools_refusal(wait->request, refused->message)
-        : g_steal_pointer(&wait->reply);
+    if (refused != NULL) {
+        g_autofree gchar *text = refusal_text(wait, refused);
+
+        reply = clawt_mcp_tools_refusal(wait->request, text);
+    } else if (wait->post_error != NULL) {
+        g_autofree gchar *text = post_failure_text(wait->post_error);
+
+        reply = clawt_mcp_tools_refusal(wait->request, text);
+    } else {
+        reply = g_steal_pointer(&wait->reply);
+    }
 
     if (reply != NULL)
         clawt_link_answer_mcp(wait->link, wait->link_id, reply);
@@ -13754,6 +13827,8 @@ save_wait_free(SaveWait *wait)
     g_clear_object(&wait->link);
     g_free(wait->link_id);
     g_clear_error(&wait->late_error);
+    g_clear_error(&wait->post_error);
+    clawt_mailbox_router_capture_free(wait->capture);
     g_ptr_array_unref(wait->saves);
     g_ptr_array_unref(wait->outcomes);
     g_free(wait);
@@ -13813,6 +13888,18 @@ on_save_landed_quietly(ClawtConfigSave *save, gpointer data)
  * a save already applied calls back at once, and the last callback frees
  * @wait, which the loop must not then read.
  */
+/* The request's posts have landed: one more of @wait's counts. */
+static void
+on_save_wait_posts_landed(const GError *error, gpointer data)
+{
+    SaveWait *wait = data;
+
+    wait->posted = TRUE;
+    if (error != NULL)
+        wait->post_error = g_error_copy(error);
+    wait->posts_func(NULL, wait);
+}
+
 static void
 wait_for_each_save(SaveWait *wait, ClawtConfigSaveFunc func)
 {
@@ -13820,6 +13907,19 @@ wait_for_each_save(SaveWait *wait, ClawtConfigSaveFunc func)
     guint i;
 
     wait->waiting = n + 1;
+
+    /*
+     * The posts count as one more save: their news comes from an idle,
+     * so never before the count held across this loop is given back.
+     */
+    if (wait->capture != NULL) {
+        wait->waiting++;
+        wait->posts_func = func;
+        clawt_mailbox_router_capture_wait(wait->daemon->router,
+                                          g_steal_pointer(&wait->capture),
+                                          on_save_wait_posts_landed, wait,
+                                          NULL);
+    }
 
     for (i = 0; i < n; i++)
         clawt_config_save_when_done(g_ptr_array_index(wait->saves, i), func,
@@ -14026,20 +14126,351 @@ clawt_daemon_saving_end_respond(ClawtDaemon       *self,
                             settled_reply_free);
 }
 
+/* ── Posts confirmed once on disk (VENTURE #361) ───────────────────── */
+
+/*
+ * A request that queued a message answers only once the message is in
+ * its recipient's mailbox file.
+ *
+ * The mailbox writes its in-memory copy first and the file after, on the
+ * store writer, so the main context never waits on the disk.  For a
+ * lease or an acknowledgement that is fine: a crash in between costs a
+ * redelivery.  For a post it is not: the sender was told "queued", and a
+ * queued message survives a crash.  So every post a request makes is
+ * captured by the router and held -- no lease takes it -- and the reply
+ * is deferred until the writer has committed each one to its file.  If
+ * the file refuses one, the post is withdrawn from the copy (it was
+ * never delivered, being held) and the sender is told it failed instead.
+ *
+ * A request that also saves the configuration waits for both in one
+ * SaveWait (wait_for_each_save()), and its answer carries both outcomes:
+ * a refused save is still the answer, saying whether the messages were
+ * queued, and a refused post is the answer otherwise.
+ *
+ * Only when the reply can be deferred: an in-process call (a test, the
+ * daemon talking to itself) has nobody to answer later, and is answered
+ * as it always was, its posts plain.
+ */
+
+/* The capture for one request, if its answer can wait for its posts. */
+static ClawtMailboxRouterCapture *
+posts_capture_begin(ClawtDaemon *self, gboolean can_answer_later)
+{
+	if (self->router == NULL || !can_answer_later)
+		return NULL;
+
+	return clawt_mailbox_router_capture_begin(self->router);
+}
+
+static ClawtMailboxRouterCapture *
+posts_capture_end(ClawtDaemon *self, ClawtMailboxRouterCapture *capture)
+{
+	if (capture == NULL)
+		return NULL;
+
+	return clawt_mailbox_router_capture_end(self->router, capture);
+}
+
+/* Whether a request on the daemon's own socket can be answered later. */
+static gboolean
+ipc_can_defer(ClawtDaemon *self)
+{
+	return self->ipc_server != NULL &&
+	       clawt_ipc_server_can_defer(self->ipc_server);
+}
+
+/* What the sender is told when a post did not reach the disk. */
+static gchar *
+post_failure_text(const GError *error)
+{
+	return g_strdup_printf("The message was not queued: %s. Nothing was "
+	                       "delivered; it is safe to send it again.",
+	                       error->message);
+}
+
+/* The tool call a tool.rpc frame carries, if it is one. */
+static JsonNode *
+tool_rpc_of(JsonNode *request)
+{
+	JsonObject *payload;
+
+	if (g_strcmp0(clawt_ipc_frame_get_kind(request), "tool.rpc") != 0)
+		return NULL;
+
+	payload = clawt_ipc_frame_get_payload(request);
+	if (payload == NULL || !json_object_has_member(payload, "request"))
+		return NULL;
+
+	return json_object_get_member(payload, "request");
+}
+
+/*
+ * The IPC answer to @request when @text is a failure: for a tool.rpc, a
+ * tool result with isError -- as every refusal a tool makes, so the model
+ * reads the reason and does not take it for a broken tool -- and an IPC
+ * error for anything else.
+ */
+static JsonNode *
+ipc_failure_reply(JsonNode *request, gint code, const gchar *text)
+{
+	JsonNode *rpc = tool_rpc_of(request);
+	g_autoptr(JsonBuilder) builder = NULL;
+
+	if (rpc == NULL)
+		return clawt_ipc_error_new(request, code, text);
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "response");
+	json_builder_add_value(builder, clawt_mcp_tools_refusal(rpc, text));
+	json_builder_end_object(builder);
+
+	return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/* One request's answer, held until its posts land. */
+typedef struct {
+	ClawtIpcPending *pending;    /* the IPC request, or NULL */
+	ClawtLink       *link;       /* or the link's tool call, owned */
+	gchar           *link_id;
+	JsonNode        *rpc;        /* the link's JSON-RPC request */
+	JsonNode        *reply;      /* what the handler answered */
+} PostedReply;
+
+static void
+posted_reply_free(gpointer data)
+{
+	PostedReply *posted = data;
+
+	/* answered in on_posts_landed(); anything left is a bug, said so */
+	if (posted->pending != NULL) {
+		ClawtIpcPending *pending = g_steal_pointer(&posted->pending);
+
+		clawt_ipc_pending_respond(pending,
+			clawt_ipc_error_new(clawt_ipc_pending_get_request(pending),
+				CLAWT_ERROR_FAILED,
+				"the request ended before its message was written"));
+	}
+	g_clear_object(&posted->link);
+	g_free(posted->link_id);
+	g_clear_pointer(&posted->rpc, json_node_unref);
+	g_clear_pointer(&posted->reply, json_node_unref);
+	g_free(posted);
+}
+
+/* Every post the request made is on disk, or one was refused. */
+static void
+on_posts_landed(const GError *error, gpointer data)
+{
+	PostedReply *posted = data;
+	g_autofree gchar *text = NULL;
+
+	if (error != NULL)
+		text = post_failure_text(error);
+
+	/* a tool call over the agent's link */
+	if (posted->link != NULL) {
+		g_autoptr(JsonNode) answer = (error == NULL)
+			? g_steal_pointer(&posted->reply)
+			: clawt_mcp_tools_refusal(posted->rpc, text);
+
+		if (answer != NULL)
+			clawt_link_answer_mcp(posted->link, posted->link_id, answer);
+		return;
+	}
+
+	if (posted->pending == NULL)
+		return;
+
+	{
+		ClawtIpcPending *pending = g_steal_pointer(&posted->pending);
+		JsonNode *answer = (error == NULL)
+			? g_steal_pointer(&posted->reply)
+			: ipc_failure_reply(clawt_ipc_pending_get_request(pending),
+			                    CLAWT_ERROR_FAILED, text);
+
+		clawt_ipc_pending_respond(pending, answer);
+	}
+}
+
+/*
+ * @reply to @request, sent once @capture's posts land.  %NULL when the
+ * answer is deferred; @reply itself when there is nothing to wait for or
+ * the request cannot be deferred (its posts are still held until they
+ * land, so none is delivered before it is on disk).
+ */
+static JsonNode *
+posts_answer_ipc(ClawtDaemon *self, JsonNode *request, JsonNode *reply,
+                 ClawtMailboxRouterCapture *capture)
+{
+	PostedReply *posted;
+	ClawtIpcPending *pending;
+
+	if (capture == NULL)
+		return reply;
+
+	/* a handler that deferred its own answer answers when it is ready */
+	pending = (reply != NULL)
+		? clawt_ipc_server_defer(self->ipc_server, request) : NULL;
+
+	if (pending == NULL) {
+		clawt_mailbox_router_capture_wait(self->router, capture, NULL, NULL,
+		                                  NULL);
+		return reply;
+	}
+
+	posted = g_new0(PostedReply, 1);
+	posted->pending = pending;
+	posted->reply = reply;
+	clawt_mailbox_router_capture_wait(self->router, capture, on_posts_landed,
+	                                  posted, posted_reply_free);
+	return NULL;
+}
+
+/* posts_answer_ipc() for a tool call over an agent's link. */
+static JsonNode *
+posts_answer_link(ClawtDaemon *self, ClawtLink *link, const gchar *id,
+                  JsonNode *request, JsonNode *reply,
+                  ClawtMailboxRouterCapture *capture)
+{
+	PostedReply *posted;
+
+	if (capture == NULL)
+		return reply;
+
+	if (reply == NULL) {
+		clawt_mailbox_router_capture_wait(self->router, capture, NULL, NULL,
+		                                  NULL);
+		return NULL;
+	}
+
+	posted = g_new0(PostedReply, 1);
+	posted->reply = reply;
+	posted->rpc = json_node_ref(request);
+	posted->link = g_object_ref(link);
+	posted->link_id = g_strdup(id);
+	clawt_mailbox_router_capture_wait(self->router, capture, on_posts_landed,
+	                                  posted, posted_reply_free);
+	return NULL;
+}
+
+/*
+ * A tool's work that runs after its request returned -- one an action
+ * rule held, a delegation once its checkout exists: its posts captured.
+ */
+static gpointer
+deferred_tool_capture_begin(gpointer user_data)
+{
+	return posts_capture_begin(CLAWT_DAEMON(user_data), TRUE);
+}
+
+/* ...closed straight after, its posts added to what the answer waits on */
+static gpointer
+deferred_tool_capture_end(gpointer capture, gpointer held, gpointer user_data)
+{
+	ClawtMailboxRouterCapture *ended =
+		posts_capture_end(CLAWT_DAEMON(user_data), capture);
+
+	return clawt_mailbox_router_capture_merge(held, ended);
+}
+
+typedef struct {
+	GTask    *outer;      /* owned */
+	JsonNode *request;    /* owned */
+	JsonNode *response;   /* owned */
+} DeferredToolAnswer;
+
+static void
+deferred_tool_answer_free(gpointer data)
+{
+	DeferredToolAnswer *answer = data;
+
+	/* never answered: said so rather than leaving the call hanging */
+	if (answer->outer != NULL) {
+		g_task_return_pointer(answer->outer,
+			clawt_mcp_tools_refusal(answer->request,
+				"The tool ended before its message was written."),
+			(GDestroyNotify)json_node_unref);
+		g_clear_object(&answer->outer);
+	}
+	g_clear_pointer(&answer->request, json_node_unref);
+	g_clear_pointer(&answer->response, json_node_unref);
+	g_free(answer);
+}
+
+static void
+on_deferred_tool_posts_landed(const GError *error, gpointer data)
+{
+	DeferredToolAnswer *answer = data;
+	JsonNode *response;
+
+	if (answer->outer == NULL)
+		return;
+
+	if (error != NULL) {
+		g_autofree gchar *text = post_failure_text(error);
+
+		response = clawt_mcp_tools_refusal(answer->request, text);
+	} else {
+		response = g_steal_pointer(&answer->response);
+	}
+
+	g_task_return_pointer(answer->outer, response,
+	                      (GDestroyNotify)json_node_unref);
+	g_clear_object(&answer->outer);
+}
+
+/* ...and its answer, returned once every post it held is on disk. */
+static void
+deferred_tool_capture_finish(gpointer held, JsonNode *request,
+                             JsonNode *response, GTask *outer,
+                             gpointer user_data)
+{
+	ClawtDaemon *self = CLAWT_DAEMON(user_data);
+	DeferredToolAnswer *answer;
+
+	if (held == NULL || self->router == NULL) {
+		clawt_mailbox_router_capture_free(held);
+		if (outer != NULL) {
+			g_task_return_pointer(outer, response,
+			                      (GDestroyNotify)json_node_unref);
+			g_object_unref(outer);
+		} else if (response != NULL) {
+			json_node_unref(response);
+		}
+		return;
+	}
+
+	answer = g_new0(DeferredToolAnswer, 1);
+	answer->outer = outer;
+	answer->request = (request != NULL) ? json_node_ref(request) : NULL;
+	answer->response = response;
+	clawt_mailbox_router_capture_wait(self->router, held,
+	                                  on_deferred_tool_posts_landed, answer,
+	                                  deferred_tool_answer_free);
+}
+
 static JsonNode *
 handle_request_saving(ClawtDaemon *self, JsonNode *request)
 {
     g_autoptr(ClawtConfig) config = (self->config != NULL)
         ? g_object_ref(self->config) : NULL;
     GPtrArray *outer_outcomes = self->save_outcomes;
+    ClawtMailboxRouterCapture *capture;
     SaveWait *wait;
     gboolean collecting;
     guint i;
 
     collecting = config != NULL && clawt_config_capture_saves(config);
 
-    if (!collecting)
-        return handle_request(self, request);
+    if (!collecting) {
+        JsonNode *reply;
+
+        capture = posts_capture_begin(self, ipc_can_defer(self));
+        reply = handle_request(self, request);
+        capture = posts_capture_end(self, capture);
+        return posts_answer_ipc(self, request, reply, capture);
+    }
 
     self->save_outcomes = g_ptr_array_new_with_free_func(
         (GDestroyNotify)save_outcome_free);
@@ -14047,7 +14478,9 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
     wait = g_new0(SaveWait, 1);
     wait->daemon = g_object_ref(self);
     wait->request = json_node_ref(request);
+    capture = posts_capture_begin(self, ipc_can_defer(self));
     wait->reply = handle_request(self, request);
+    capture = posts_capture_end(self, capture);
     wait->saves = clawt_config_take_captured_saves(config);
     wait->outcomes = g_steal_pointer(&self->save_outcomes);
     self->save_outcomes = outer_outcomes;
@@ -14055,32 +14488,38 @@ handle_request_saving(ClawtDaemon *self, JsonNode *request)
     if (wait->saves == NULL)
         wait->saves = g_ptr_array_new();
 
-    /* Nothing saved: answered as it always was. */
+    /* Nothing saved: answered as it always was, once its posts land. */
     if (wait->saves->len == 0) {
         JsonNode *reply = saves_settled(wait);
 
         save_wait_free(wait);
-        return reply;
+        return posts_answer_ipc(self, request, reply, capture);
     }
 
     /*
      * A handler that deferred its own answer answers when it is ready;
-     * its undo still runs if the save is refused.
+     * its undo still runs if the save is refused, and its posts are held
+     * until they land.
      */
     if (wait->reply == NULL) {
         wait->pending = NULL;
         wait_for_each_save(wait, on_save_landed_quietly);
+        posts_answer_ipc(self, request, NULL, capture);
         return NULL;
     }
 
-    if (self->ipc_server != NULL &&
-        clawt_ipc_server_can_defer(self->ipc_server))
+    if (ipc_can_defer(self))
         wait->pending = clawt_ipc_server_defer(self->ipc_server, request);
 
+    /* the saves and the posts, one answer when both have landed */
     if (wait->pending != NULL) {
+        wait->capture = capture;
         wait_for_each_save(wait, on_save_landed);
         return NULL;
     }
+
+    /* could not defer after all: the posts land on their own */
+    posts_answer_ipc(self, request, NULL, capture);
 
     /* In-process: nobody to answer later, so the writer is waited for. */
     for (i = 0; i < wait->saves->len; i++)
@@ -14119,9 +14558,9 @@ on_link_tool_finished(GObject *source, GAsyncResult *result,
 
 /*
  * One tool call from an agent's link, dispatched as handle_request_saving()
- * dispatches an IPC request: its saves captured, and the answer held
- * until they land (VENTURE #248).  %NULL when the answer is sent later
- * with clawt_link_answer_mcp().
+ * dispatches an IPC request: its saves and posts captured, and the answer
+ * held until they land (VENTURE #248, #361).  %NULL when the answer is
+ * sent later with clawt_link_answer_mcp().
  */
 static JsonNode *
 link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
@@ -14131,6 +14570,7 @@ link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
     GPtrArray *outer_outcomes = self->save_outcomes;
     const gchar *agent_id = clawt_link_get_agent_id(link);
     const gchar *id = clawt_link_get_mcp_request_id(link);
+    ClawtMailboxRouterCapture *capture = NULL;
     JsonNode *reply = NULL;
     SaveWait *wait;
     gboolean collecting;
@@ -14150,12 +14590,15 @@ link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
         clawt_mcp_tools_call_async(self->mcp_tools, agent_id, NULL, request,
                                    on_link_tool_finished, call);
     } else {
+        /* a link call is always answered later, with clawt_link_answer_mcp() */
+        capture = posts_capture_begin(self, TRUE);
         reply = clawt_mcp_tools_call(self->mcp_tools, agent_id, NULL,
                                      request);
+        capture = posts_capture_end(self, capture);
     }
 
     if (!collecting)
-        return reply;
+        return posts_answer_link(self, link, id, request, reply, capture);
 
     wait = g_new0(SaveWait, 1);
     wait->daemon = g_object_ref(self);
@@ -14168,22 +14611,24 @@ link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
     if (wait->saves == NULL)
         wait->saves = g_ptr_array_new();
 
-    /* Nothing saved: answered as it always was. */
+    /* Nothing saved: answered as it always was, once its posts land. */
     if (wait->saves->len == 0) {
         settle_outcomes(wait);
         reply = g_steal_pointer(&wait->reply);
         save_wait_free(wait);
-        return reply;
+        return posts_answer_link(self, link, id, request, reply, capture);
     }
 
     /* A waiting tool answers itself; only its undo waits for the saves. */
     if (wait->reply == NULL) {
         wait_for_each_save(wait, on_save_landed_quietly);
+        posts_answer_link(self, link, id, request, NULL, capture);
         return NULL;
     }
 
     wait->link = g_object_ref(link);
     wait->link_id = g_strdup(id);
+    wait->capture = capture;
     wait_for_each_save(wait, on_save_landed);
     return NULL;
 }
