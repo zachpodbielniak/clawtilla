@@ -455,7 +455,11 @@ closing its file) and tests, and refuses to run on the writer itself.
 ~clawt_store_writer_set_delay()~ is a test hook that makes every job
 sleep first: a slow disk, on the writer only, which
 ~tests/test-store-offloop.c~ uses to show a 50 ms timeout keeps firing
-while each of those paths waits on it.  The mailbox's own design (an
+while each of those paths waits on it.
+
+Since VENTURE #416 more paths are store jobs.  The usage baseline an agent's link-up and start establish (~clawt_usage_prime_queued()~) is pushed ahead of the drains its replies queue, so the order of the one writer thread is what keeps a turn from before the link-up out of the first charge.  Every message the router records has its transcript line appended (~clawt_room_append()~, annotations too) and is indexed for search (~clawt_transcript_index_add_queued()~) there; the start-time seeding of an empty index counts on the writer and gathers the rooms back on the daemon's context only when it is empty (~clawt_transcript_index_seed_queued()~).  A search, or a read of the ~.ndjson~ file, that runs before the writer reaches a message does not see it yet; ~clawt_room_manager_flush()~ waits for the queued lines.  A session's row is touched, and a default-named session named from the operator's first words, there too.  A finished media job's provenance file, its spend line and the job list; ~ephemeral.yaml~; an agent's skill links, commands and manifest (~clawt_skill_provision_prepare()~ on the daemon's context, ~clawt_skill_provision_run()~ on the writer); and the removal of a skill test's scratch agent or a rehearsal's copy (~clawt_store_writer_remove_tree()~).
+
+Other reads and writes moved to pool threads rather than the writer, because nothing else orders them: a generated office character's import, the persona reads behind ~agent.show~ and ~agent.file_read~, ~notice.list~'s store reads, and an agent's credentials at launch (resolved on the start's worker, beside its computer -- a =command= backend runs a program).  A designed agent's files and an ephemeral helper's scaffold are plans on the render worker.  What VENTURE #416 still lists -- an agent's mailbox open at creation, a rehearsal copy's clone, and the stores without a worker of their own -- is on the daemon's context.  The mailbox's own design (an
 in-memory copy whose writes are replayed on the file) is in
 [[file:mailboxes.org::#durability][mailboxes.org]].
 

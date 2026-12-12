@@ -531,16 +531,16 @@ record_spend(
 	                                       jobs);
 }
 
-/* Writes @bytes to a temporary file and imports it into the character. */
+/* Pool thread: writes @bytes to a temporary file and imports it. */
 static gboolean
 import_bytes(
-	Road         *road,
+	const gchar  *root,
+	const gchar  *agent,
 	GBytes       *bytes,
 	const gchar  *relative,
 	const gchar  *provenance,
 	GError      **error
 ){
-	g_autofree gchar *root = clawt_daemon_office_characters_dir(road->self);
 	g_autofree gchar *tmp = NULL;
 	gsize size = 0;
 	gconstpointer data = g_bytes_get_data(bytes, &size);
@@ -554,10 +554,166 @@ import_bytes(
 		g_unlink(tmp);
 		return FALSE;
 	}
-	done = clawt_office_character_import_asset(root, road->agent, tmp, relative,
+	done = clawt_office_character_import_asset(root, agent, tmp, relative,
 	                                           NULL, provenance, NULL, error);
 	g_unlink(tmp);
 	return done;
+}
+
+/*
+ * The finished character into the office, off the daemon's context
+ * (VENTURE #416).  import_bytes() used to write a temporary file, copy it
+ * into the character and rewrite the character's manifest right here,
+ * from the fetch that brought the last frame.  The work is copied into an
+ * ImportWork and done on a pool thread; the road is finished -- done or
+ * failed -- back on the daemon's context.
+ */
+typedef struct {
+	gchar      *root;
+	gchar      *agent;
+	GBytes     *bytes;
+	gchar      *relative;
+	gchar      *provenance;
+	gboolean    mesh;        /* a model, not a sheet */
+	guint       fw;          /* a sheet's frame size; 0 = measure @bytes */
+	guint       fh;
+	JsonObject *animations;  /* a sheet's, owned */
+	gchar      *made;        /* what road_done() says on success */
+	gboolean    unreadable;  /* the picture's size could not be read */
+} ImportWork;
+
+static void
+import_work_free(
+	gpointer data
+){
+	ImportWork *work = data;
+
+	g_free(work->root);
+	g_free(work->agent);
+	g_clear_pointer(&work->bytes, g_bytes_unref);
+	g_free(work->relative);
+	g_free(work->provenance);
+	g_clear_pointer(&work->animations, json_object_unref);
+	g_free(work->made);
+	g_free(work);
+}
+
+/* Pool thread: the front view's size, read from a temporary PNG. */
+static void
+measure_png(
+	GBytes *bytes,
+	guint  *fw,
+	guint  *fh
+){
+	g_autofree gchar *tmp = NULL;
+	gint fd = g_file_open_tmp("clawt-front-XXXXXX.png", &tmp, NULL);
+
+	if (fd < 0)
+		return;
+	close(fd);
+	if (g_file_set_contents(tmp, g_bytes_get_data(bytes, NULL),
+	                        (gssize)g_bytes_get_size(bytes), NULL))
+		(void)clawt_office_png_size(tmp, fw, fh);
+	g_unlink(tmp);
+}
+
+static guint import_delay_ms;
+
+void
+clawt_daemon_office_media_set_import_delay(
+	guint milliseconds
+){
+	g_atomic_int_set(&import_delay_ms, milliseconds);
+}
+
+static void
+import_thread(
+	GTask        *task,
+	gpointer      source,
+	gpointer      data,
+	GCancellable *cancellable
+){
+	ImportWork *work = data;
+	GError *error = NULL;
+
+	(void)source;
+	(void)cancellable;
+
+	if (g_atomic_int_get(&import_delay_ms) > 0)
+		g_usleep((gulong)g_atomic_int_get(&import_delay_ms) * 1000);
+
+	if (!work->mesh && (work->fw == 0 || work->fh == 0))
+		measure_png(work->bytes, &work->fw, &work->fh);
+
+	if (!work->mesh && (work->fw == 0 || work->fh == 0)) {
+		work->unreadable = TRUE;
+		g_task_return_boolean(task, FALSE);
+		return;
+	}
+
+	if (!import_bytes(work->root, work->agent, work->bytes, work->relative,
+	                  work->provenance, &error) ||
+	    (work->mesh
+	     ? !clawt_office_character_set_mesh(work->root, work->agent,
+	                                        work->relative, &error)
+	     : !clawt_office_character_set_sheet(work->root, work->agent,
+	                                         work->relative, work->fw,
+	                                         work->fh, work->animations,
+	                                         &error))) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	g_task_return_boolean(task, TRUE);
+}
+
+static void road_done(Road *road, const gchar *made);
+
+/* Back on the daemon's context: the road ends here, either way. */
+static void
+on_imported(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Road *road = user_data;
+	ImportWork *work = g_task_get_task_data(G_TASK(result));
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+
+	if (g_task_propagate_boolean(G_TASK(result), &error)) {
+		road_done(road, work->made);
+		return;
+	}
+
+	if (work->unreadable)
+		road_failed(road, "its picture could not be read", NULL);
+	else
+		road_failed(road, "it could not be imported", error);
+}
+
+/* Takes @work; the road is finished by on_imported(). */
+static void
+import_start(
+	Road       *road,
+	ImportWork *work
+){
+	GMainContext *context = road->self->main_context;
+	g_autoptr(GTask) task = NULL;
+
+	work->root = clawt_daemon_office_characters_dir(road->self);
+	work->agent = g_strdup(road->agent);
+
+	/* lands on the daemon's context, wherever this was reached from */
+	if (context != NULL)
+		g_main_context_push_thread_default(context);
+	task = g_task_new(NULL, NULL, on_imported, road);
+	if (context != NULL)
+		g_main_context_pop_thread_default(context);
+
+	g_task_set_task_data(task, work, import_work_free);
+	g_task_run_in_thread(task, import_thread);
 }
 
 static void
@@ -602,7 +758,6 @@ pixellab_finish(
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonObject) animations = NULL;
 	g_autofree gchar *provenance = provenance_for(road);
-	g_autofree gchar *root = clawt_daemon_office_characters_dir(road->self);
 	GBytes *front = g_hash_table_lookup(road->fetched, "south");
 	guint fw = 0;
 	guint fh = 0;
@@ -649,35 +804,23 @@ pixellab_finish(
 		g_ptr_array_set_size(rows, 1);
 		sheet = clawt_office_sheet_compose(rows, &fw, &fh, NULL);
 		animations = clawt_office_sheet_walk_layout(rows, 8);
-		if (sheet == NULL) {
-			g_autofree gchar *tmp = NULL;
-			gint fd = g_file_open_tmp("clawt-front-XXXXXX.png", &tmp, NULL);
-
-			sheet = g_bytes_ref(front);
-			if (fd >= 0) {
-				close(fd);
-				if (g_file_set_contents(tmp, g_bytes_get_data(front, NULL),
-				                        (gssize)g_bytes_get_size(front), NULL))
-					(void)clawt_office_png_size(tmp, &fw, &fh);
-				g_unlink(tmp);
-			}
-		}
+		if (sheet == NULL)
+			sheet = g_bytes_ref(front);   /* measured on the pool thread */
 	}
 
-	if (fw == 0 || fh == 0) {
-		road_failed(road, "its picture could not be read", NULL);
-		return;
-	}
+	{
+		ImportWork *work = g_new0(ImportWork, 1);
 
-	if (!import_bytes(road, sheet, "generated/sheet.png", provenance, &error) ||
-	    !clawt_office_character_set_sheet(root, road->agent, "generated/sheet.png",
-	                                      fw, fh, animations, &error)) {
-		road_failed(road, "it could not be imported", error);
-		return;
+		work->bytes = g_steal_pointer(&sheet);
+		work->relative = g_strdup("generated/sheet.png");
+		work->provenance = g_steal_pointer(&provenance);
+		work->fw = fw;
+		work->fh = fh;
+		work->made = g_strdup(json_object_has_member(animations, "walk_down")
+		                      ? "a walking sprite sheet" : "a standing sprite");
+		work->animations = g_steal_pointer(&animations);
+		import_start(road, work);
 	}
-
-	road_done(road, json_object_has_member(animations, "walk_down")
-	                ? "a walking sprite sheet" : "a standing sprite");
 }
 
 /* Meshy: the walking model fetched and attached. */
@@ -685,9 +828,7 @@ static void
 meshy_finish(
 	Road *road
 ){
-	g_autoptr(GError) error = NULL;
 	g_autofree gchar *provenance = provenance_for(road);
-	g_autofree gchar *root = clawt_daemon_office_characters_dir(road->self);
 	GBytes *model = g_hash_table_lookup(road->fetched, "anim:walking");
 	gboolean walks = model != NULL;
 
@@ -698,15 +839,17 @@ meshy_finish(
 		return;
 	}
 
-	if (!import_bytes(road, model, "generated/model.glb", provenance, &error) ||
-	    !clawt_office_character_set_mesh(root, road->agent, "generated/model.glb",
-	                                     &error)) {
-		road_failed(road, "it could not be imported", error);
-		return;
-	}
+	{
+		ImportWork *work = g_new0(ImportWork, 1);
 
-	road_done(road, walks ? "a rigged 3D model that walks"
-	                      : "a rigged 3D model (Meshy gave no walk)");
+		work->bytes = g_bytes_ref(model);
+		work->relative = g_strdup("generated/model.glb");
+		work->provenance = g_steal_pointer(&provenance);
+		work->mesh = TRUE;
+		work->made = g_strdup(walks ? "a rigged 3D model that walks"
+		                            : "a rigged 3D model (Meshy gave no walk)");
+		import_start(road, work);
+	}
 }
 
 static void fetch_next(Road *road);

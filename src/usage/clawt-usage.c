@@ -1177,6 +1177,133 @@ clawt_usage_drain_tagged_async(
 	clawt_store_writer_push(drain_job_run, job, NULL);
 }
 
+/* ── Priming on the store writer (VENTURE #416) ──────────────────── */
+
+gboolean
+clawt_usage_is_primed(
+	ClawtUsage  *self,
+	const gchar *agent_id
+){
+	AgentWatermark *mark;
+	gboolean primed;
+
+	g_return_val_if_fail(CLAWT_IS_USAGE(self), FALSE);
+	g_return_val_if_fail(agent_id != NULL, FALSE);
+
+	g_mutex_lock(&self->lock);
+	mark = g_hash_table_lookup(self->watermarks, agent_id);
+	primed = mark != NULL && mark->primed;
+	g_mutex_unlock(&self->lock);
+
+	return primed;
+}
+
+typedef struct {
+	ClawtUsage *self;      /* owned */
+	gchar      *agent_id;
+	gchar      *db_path;
+} PrimeJob;
+
+static void
+prime_job_free(
+	gpointer data
+){
+	PrimeJob *job = data;
+
+	g_clear_object(&job->self);
+	g_free(job->agent_id);
+	g_free(job->db_path);
+	g_free(job);
+}
+
+/*
+ * On the writer: what clawt_usage_prime() does, with the mark claimed
+ * the way drain_job_run() claims it, so the query runs with no lock held
+ * -- a synchronous caller on the daemon's context takes that lock, and
+ * must not wait behind a disk.
+ */
+static void
+prime_job_run(
+	gpointer data
+){
+	PrimeJob *job = data;
+	ClawtUsage *self = job->self;
+	ClawtUsageTotals totals = { 0, 0, 0, 0 };
+	g_autoptr(GError) error = NULL;
+	AgentWatermark *mark;
+	LcDatabase *db;
+	GPtrArray *rows = NULL;
+	gint64 last_id = 0;
+	gint64 last_time = 0;
+
+	g_mutex_lock(&self->lock);
+	mark = g_hash_table_lookup(self->watermarks, job->agent_id);
+	if (mark == NULL) {
+		mark = g_new0(AgentWatermark, 1);
+		g_hash_table_insert(self->watermarks, g_strdup(job->agent_id), mark);
+	}
+	/* Primed already, or a drain is out: as clawt_usage_prime(). */
+	if (mark->primed || mark->busy) {
+		g_mutex_unlock(&self->lock);
+		return;
+	}
+	mark->busy = TRUE;
+	db = mark->db;
+	g_mutex_unlock(&self->lock);
+
+	if (db == NULL)
+		db = open_agent_database(job->db_path, &error);
+
+	if (db != NULL) {
+		rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
+		if (rows != NULL)
+			accumulate_rows(rows, 0, &totals, &last_id, &last_time);
+	}
+
+	g_mutex_lock(&self->lock);
+	mark->busy = FALSE;
+	mark->db = db;
+
+	if (db == NULL && error == NULL) {
+		/* Known empty; the handle stays retryable, as in the sync form. */
+		mark->primed = TRUE;
+	} else if (rows != NULL) {
+		mark->last_id = last_id;
+		mark->last_recorded_at = last_time;
+		mark->primed = TRUE;
+	}
+
+	if (mark->forgotten)
+		agent_watermark_close(mark);
+	g_mutex_unlock(&self->lock);
+
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	if (error != NULL)
+		g_warning("usage: cannot establish the baseline for %s: %s",
+		          job->agent_id, error->message);
+}
+
+void
+clawt_usage_prime_queued(
+	ClawtUsage  *self,
+	const gchar *agent_id,
+	const gchar *db_path
+){
+	PrimeJob *job;
+
+	g_return_if_fail(CLAWT_IS_USAGE(self));
+	g_return_if_fail(agent_id != NULL);
+	g_return_if_fail(db_path != NULL);
+
+	job = g_new0(PrimeJob, 1);
+	job->self = g_object_ref(self);
+	job->agent_id = g_strdup(agent_id);
+	job->db_path = g_strdup(db_path);
+
+	clawt_store_writer_push(prime_job_run, job, prime_job_free);
+}
+
 /* ── GObject ─────────────────────────────────────────────────────── */
 
 static void

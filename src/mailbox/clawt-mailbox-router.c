@@ -1143,19 +1143,16 @@ record_in_room(ClawtMailboxRouter *self, ClawtRoom *room,
 
     /*
      * Indexed here, beside the append, because this is where the room is
-     * known.  A failure is warned about and nothing else: a search that
+     * known -- on the store writer, since this runs for every routed
+     * message on the daemon's context (VENTURE #416).  A failure is
+     * warned about there and nothing else: a search that
      * has lost a line is worse than nothing to search, but a message
      * that was not delivered because it could not be indexed is worse
      * than both.
      */
-    if (self->transcripts != NULL) {
-        g_autoptr(GError) indexing = NULL;
-
-        if (!clawt_transcript_index_add(self->transcripts,
-                                        clawt_room_get_id(room), message,
-                                        &indexing))
-            g_warning("transcript index: %s", indexing->message);
-    }
+    if (self->transcripts != NULL)
+        clawt_transcript_index_add_queued(self->transcripts,
+                                          clawt_room_get_id(room), message);
 
     /*
      * One event per message, published here because this is the only

@@ -866,6 +866,210 @@ on_agent_files_rendered(ClawtDaemon                *self,
         answer->reply = reply;
 }
 
+/* ── Reads answered later (VENTURE #416) ─────────────────────────── */
+
+/* What agent.show says about the persona's size, as one member. */
+static void
+add_identity(JsonBuilder *builder, ClawtIdentitySize *size)
+{
+    g_autofree gchar *verdict = clawt_workspace_identity_verdict(size);
+    guint i;
+
+    json_builder_set_member_name(builder, "identity");
+    json_builder_begin_object(builder);
+
+    json_builder_set_member_name(builder, "bytes");
+    json_builder_add_int_value(builder, (gint64)size->total);
+    json_builder_set_member_name(builder, "limit");
+    json_builder_add_int_value(builder, (gint64)size->limit);
+
+    if (verdict != NULL) {
+        json_builder_set_member_name(builder, "verdict");
+        json_builder_add_string_value(builder, verdict);
+    }
+
+    json_builder_set_member_name(builder, "files");
+    json_builder_begin_array(builder);
+
+    for (i = 0; i < size->files->len; i++) {
+        ClawtIdentityFile *file = g_ptr_array_index(size->files, i);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "name");
+        json_builder_add_string_value(builder, file->name);
+        json_builder_set_member_name(builder, "bytes");
+        json_builder_add_int_value(builder, (gint64)file->bytes);
+        json_builder_set_member_name(builder, "present");
+        json_builder_add_boolean_value(builder, file->present);
+        json_builder_end_object(builder);
+    }
+
+    json_builder_end_array(builder);
+    json_builder_end_object(builder);
+}
+
+/*
+ * A read whose answer goes out once a pool thread has done it.  The
+ * paths are copied here, on the daemon's context; the thread touches
+ * nothing else.
+ */
+typedef struct {
+    ClawtIpcPending *pending;
+    JsonNode        *reply;      /* agent.show: the rest of the answer */
+    gchar           *name;       /* agent.file_read */
+    gchar           *path;
+    gchar           *workspace;  /* agent.show */
+    GStrv            names;
+} DeferredRead;
+
+static void
+deferred_read_free(gpointer data)
+{
+    DeferredRead *read = data;
+
+    /* never answered (the daemon went first): released, not leaked */
+    if (read->pending != NULL)
+        clawt_ipc_pending_respond(read->pending, NULL);
+    g_clear_pointer(&read->reply, json_node_unref);
+    g_free(read->name);
+    g_free(read->path);
+    g_free(read->workspace);
+    g_strfreev(read->names);
+    g_free(read);
+}
+
+/* Takes @read; runs @thread and lands @done on the daemon's context. */
+static void
+deferred_read_start(ClawtDaemon *self, DeferredRead *read,
+                    GTaskThreadFunc thread, GAsyncReadyCallback done)
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, done, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, read, deferred_read_free);
+    g_task_run_in_thread(task, thread);
+}
+
+static void
+measure_thread(GTask *task, gpointer source, gpointer data,
+               GCancellable *cancellable)
+{
+    DeferredRead *read = data;
+
+    (void)source;
+    (void)cancellable;
+
+    g_task_return_pointer(task,
+        clawt_workspace_measure_identity_files(
+            read->workspace, (const gchar * const *)read->names),
+        (GDestroyNotify)clawt_identity_size_free);
+}
+
+static void
+on_measured(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DeferredRead *read = g_task_get_task_data(G_TASK(result));
+    g_autoptr(ClawtIdentitySize) size = NULL;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonNode) built = NULL;
+    JsonObject *payload;
+
+    (void)source;
+    (void)user_data;
+
+    size = g_task_propagate_pointer(G_TASK(result), NULL);
+    payload = clawt_ipc_frame_get_payload(read->reply);
+
+    if (size != NULL && payload != NULL) {
+        JsonObject *object;
+
+        json_builder_begin_object(builder);
+        add_identity(builder, size);
+        json_builder_end_object(builder);
+        built = json_builder_get_root(builder);
+        object = json_node_get_object(built);
+        json_object_set_member(payload, "identity",
+                               json_node_ref(json_object_get_member(object,
+                                                                    "identity")));
+    }
+
+    clawt_ipc_pending_respond(g_steal_pointer(&read->pending),
+                              g_steal_pointer(&read->reply));
+}
+
+static void
+measure_identity_into_reply(ClawtDaemon *self, JsonNode *request,
+                            JsonNode *reply, ClawtAgentConfig *config)
+{
+    DeferredRead *read = g_new0(DeferredRead, 1);
+
+    read->reply = reply;
+    read->workspace = clawt_agent_config_get_workspace(config);
+    read->names = clawt_workspace_effective_identity_files(config);
+    read->pending = clawt_ipc_server_defer(self->ipc_server, request);
+    deferred_read_start(self, read, measure_thread, on_measured);
+}
+
+static void
+file_read_thread(GTask *task, gpointer source, gpointer data,
+                 GCancellable *cancellable)
+{
+    DeferredRead *read = data;
+    gchar *content = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    /* not there yet is empty, as the synchronous form says */
+    if (!g_file_get_contents(read->path, &content, NULL, NULL))
+        content = g_strdup("");
+
+    g_task_return_pointer(task, content, g_free);
+}
+
+static void
+on_file_read(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DeferredRead *read = g_task_get_task_data(G_TASK(result));
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autofree gchar *content = NULL;
+    JsonNode *request = clawt_ipc_pending_get_request(read->pending);
+
+    (void)source;
+    (void)user_data;
+
+    content = g_task_propagate_pointer(G_TASK(result), NULL);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "name");
+    json_builder_add_string_value(builder, read->name);
+    json_builder_set_member_name(builder, "path");
+    json_builder_add_string_value(builder, read->path);
+    json_builder_set_member_name(builder, "content");
+    json_builder_add_string_value(builder, content != NULL ? content : "");
+    json_builder_end_object(builder);
+
+    clawt_ipc_pending_respond(g_steal_pointer(&read->pending),
+        clawt_ipc_response_new(request, json_builder_get_root(builder)));
+}
+
+static void
+read_file_into_reply(ClawtDaemon *self, JsonNode *request,
+                     const gchar *name, const gchar *path)
+{
+    DeferredRead *read = g_new0(DeferredRead, 1);
+
+    read->name = g_strdup(name);
+    read->path = g_strdup(path);
+    read->pending = clawt_ipc_server_defer(self->ipc_server, request);
+    deferred_read_start(self, read, file_read_thread, on_file_read);
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -993,44 +1197,28 @@ clawt_daemon_handle_agent(
          * every agent is noise, and noise is what stops the one that
          * matters from being read.
          */
+        if (self->ipc_server != NULL &&
+            clawt_ipc_server_can_defer(self->ipc_server)) {
+            JsonNode *reply;
+
+            /*
+             * Measured on a thread and added to the reply there
+             * (VENTURE #416): it reads every identity file, and this is
+             * the daemon's context answering a client's click.
+             */
+            json_builder_end_object(builder);
+            reply = clawt_ipc_response_new(request,
+                                           json_builder_get_root(builder));
+            measure_identity_into_reply(self, request, reply,
+                                        clawt_agent_get_config(agent));
+            return NULL;
+        }
+
         {
             g_autoptr(ClawtIdentitySize) size =
                 clawt_workspace_measure_identity(clawt_agent_get_config(agent));
-            g_autofree gchar *verdict =
-                clawt_workspace_identity_verdict(size);
-            guint i;
 
-            json_builder_set_member_name(builder, "identity");
-            json_builder_begin_object(builder);
-
-            json_builder_set_member_name(builder, "bytes");
-            json_builder_add_int_value(builder, (gint64)size->total);
-            json_builder_set_member_name(builder, "limit");
-            json_builder_add_int_value(builder, (gint64)size->limit);
-
-            if (verdict != NULL) {
-                json_builder_set_member_name(builder, "verdict");
-                json_builder_add_string_value(builder, verdict);
-            }
-
-            json_builder_set_member_name(builder, "files");
-            json_builder_begin_array(builder);
-
-            for (i = 0; i < size->files->len; i++) {
-                ClawtIdentityFile *file = g_ptr_array_index(size->files, i);
-
-                json_builder_begin_object(builder);
-                json_builder_set_member_name(builder, "name");
-                json_builder_add_string_value(builder, file->name);
-                json_builder_set_member_name(builder, "bytes");
-                json_builder_add_int_value(builder, (gint64)file->bytes);
-                json_builder_set_member_name(builder, "present");
-                json_builder_add_boolean_value(builder, file->present);
-                json_builder_end_object(builder);
-            }
-
-            json_builder_end_array(builder);
-            json_builder_end_object(builder);
+            add_identity(builder, size);
         }
 
         json_builder_end_object(builder);
@@ -1225,6 +1413,12 @@ clawt_daemon_handle_agent(
                     return reply;
                 }
             }
+        }
+
+        if (self->ipc_server != NULL &&
+            clawt_ipc_server_can_defer(self->ipc_server)) {
+            read_file_into_reply(self, request, name, path);
+            return NULL;
         }
 
         {

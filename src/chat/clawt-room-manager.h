@@ -415,9 +415,11 @@ guint clawt_room_manager_load_direct(ClawtRoomManager *self);
  * clawt_room_manager_flush:
  * @self: a #ClawtRoomManager
  *
- * Writes every transcript to disk.
+ * Waits until every transcript line already appended is on disk: lines
+ * are appended on the store writer (VENTURE #416).  Blocks; for teardown
+ * and tests.
  *
- * Returns: how many rooms were written
+ * Returns: how many rooms had to be rewritten -- always 0
  */
 guint clawt_room_manager_flush(ClawtRoomManager *self);
 

@@ -638,89 +638,127 @@ write_manifest(const gchar        *directory,
 
 /* ── The whole pass ──────────────────────────────────────────────── */
 
-gboolean
-clawt_skill_provision(ClawtConfig        *config,
-                      ClawtAgentConfig   *agent,
-                      ClawtSkillLibrary  *library,
-                      GPtrArray         **warnings,
-                      GError            **error)
+struct _ClawtSkillProvisionJob {
+    gchar     *workspace;     /* NULL: nothing to do */
+    gchar     *roots[3];      /* the library's two directories, NULL-ended */
+    gboolean   manifest;      /* the provider reads a manifest, not links */
+    GStrv      skill_dirs;
+    GStrv      command_dirs;
+    GPtrArray *bindings;      /* ClawtSkillBinding, reffed */
+    GPtrArray *found;         /* warnings so far, owned */
+};
+
+void
+clawt_skill_provision_job_free(ClawtSkillProvisionJob *self)
 {
-    g_autoptr(GPtrArray) bindings = NULL;
-    g_autoptr(GPtrArray) found = NULL;
-    g_autoptr(GHashTable) wanted = NULL;
-    g_auto(GStrv) skill_dirs = NULL;
-    g_auto(GStrv) command_dirs = NULL;
-    g_autofree gchar *workspace = NULL;
+    if (self == NULL)
+        return;
+
+    g_free(self->workspace);
+    g_free(self->roots[0]);
+    g_free(self->roots[1]);
+    g_strfreev(self->skill_dirs);
+    g_strfreev(self->command_dirs);
+    g_clear_pointer(&self->bindings, g_ptr_array_unref);
+    g_clear_pointer(&self->found, g_ptr_array_unref);
+    g_free(self);
+}
+
+ClawtSkillProvisionJob *
+clawt_skill_provision_prepare(ClawtConfig        *config,
+                              ClawtAgentConfig   *agent,
+                              ClawtSkillLibrary  *library)
+{
+    ClawtSkillProvisionJob *job;
     const gchar *skills_dir;
-    const gchar *roots[3] = { NULL, NULL, NULL };
     const gchar *origin;
     guint i;
 
-    g_return_val_if_fail(agent != NULL, FALSE);
-    g_return_val_if_fail(CLAWT_IS_SKILL_LIBRARY(library), FALSE);
+    g_return_val_if_fail(agent != NULL, NULL);
+    g_return_val_if_fail(CLAWT_IS_SKILL_LIBRARY(library), NULL);
 
-    found = g_ptr_array_new_with_free_func(g_free);
-    workspace = clawt_agent_config_get_workspace(agent);
+    job = g_new0(ClawtSkillProvisionJob, 1);
+    job->found = g_ptr_array_new_with_free_func(g_free);
+
     skills_dir = clawt_skill_library_get_directory(library);
-    roots[0] = skills_dir;
-    roots[1] = clawt_skill_library_get_bundled_directory(library);
+    job->workspace = clawt_agent_config_get_workspace(agent);
+    job->roots[0] = g_strdup(skills_dir);
+    job->roots[1] = g_strdup(clawt_skill_library_get_bundled_directory(library));
 
-    if (workspace == NULL || skills_dir == NULL) {
-        if (warnings != NULL)
-            *warnings = g_steal_pointer(&found);
-
-        return TRUE;
+    if (job->workspace == NULL || skills_dir == NULL) {
+        g_clear_pointer(&job->workspace, g_free);
+        return job;
     }
 
-    bindings = clawt_skill_resolve_for_agent(config, agent, library);
+    /*
+     * The bindings hold the skills by reference; nothing below reads the
+     * library, the config or the agent's configuration again, so the
+     * rest is safe on any thread.
+     */
+    job->bindings = clawt_skill_resolve_for_agent(config, agent, library);
 
     {
         g_autoptr(GPtrArray) resolution =
             clawt_skill_bindings_warnings(
-                bindings, clawt_agent_config_get_id(agent));
+                job->bindings, clawt_agent_config_get_id(agent));
 
         for (i = 0; i < resolution->len; i++)
-            g_ptr_array_add(found,
+            g_ptr_array_add(job->found,
                             g_strdup(g_ptr_array_index(resolution, i)));
     }
 
     origin = clawt_skill_provider_origin(
         clawt_agent_config_get_string(agent, "model.provider"));
+    job->manifest = origin_uses_manifest(origin);
+    job->skill_dirs = clawt_skill_provision_paths(agent, FALSE);
+    job->command_dirs = clawt_skill_provision_paths(agent, TRUE);
 
-    skill_dirs = clawt_skill_provision_paths(agent, FALSE);
+    if (job->skill_dirs == NULL || job->skill_dirs[0] == NULL)
+        g_clear_pointer(&job->workspace, g_free);
 
-    if (skill_dirs == NULL || skill_dirs[0] == NULL) {
-        if (warnings != NULL)
-            *warnings = g_steal_pointer(&found);
+    return job;
+}
 
-        return TRUE;
-    }
+gboolean
+clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
+                          GPtrArray              **warnings,
+                          GError                 **error)
+{
+    g_autoptr(GHashTable) wanted = NULL;
+    const gchar *roots[3];
+    guint i;
 
-    if (origin_uses_manifest(origin)) {
+    g_return_val_if_fail(job != NULL, FALSE);
+
+    roots[0] = job->roots[0];
+    roots[1] = job->roots[1];
+    roots[2] = NULL;
+
+    if (job->workspace == NULL)
+        goto done;
+
+    if (job->manifest) {
         /*
          * The manifest lives beside the directory the registry named,
          * derived from it rather than written down: `.agents/skills`
          * is the search path, `.agents/skills.json` is the file.  One
          * source of truth for both.
          */
-        g_autofree gchar *parent = g_path_get_dirname(skill_dirs[0]);
+        g_autofree gchar *parent = g_path_get_dirname(job->skill_dirs[0]);
 
-        if (!write_manifest(parent, roots, bindings, error))
+        if (!write_manifest(parent, roots, job->bindings, error))
             return FALSE;
 
-        if (warnings != NULL)
-            *warnings = g_steal_pointer(&found);
-
-        return TRUE;
+        goto done;
     }
 
-    if (!clawt_ensure_dir(skill_dirs[0], 0700, error))
+    if (!clawt_ensure_dir(job->skill_dirs[0], 0700, error))
         return FALSE;
 
     wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
-    for (i = 0; i < bindings->len; i++) {
-        ClawtSkillBinding *binding = g_ptr_array_index(bindings, i);
+    for (i = 0; i < job->bindings->len; i++) {
+        ClawtSkillBinding *binding = g_ptr_array_index(job->bindings, i);
         g_autofree gchar *path = NULL;
         const gchar *name;
 
@@ -729,7 +767,7 @@ clawt_skill_provision(ClawtConfig        *config,
 
         name = clawt_skill_binding_get_name(binding);
         g_hash_table_add(wanted, g_strdup(name));
-        path = g_build_filename(skill_dirs[0], name, NULL);
+        path = g_build_filename(job->skill_dirs[0], name, NULL);
 
         /*
          * A real directory here is somebody's work and is never
@@ -747,19 +785,41 @@ clawt_skill_provision(ClawtConfig        *config,
             return FALSE;
     }
 
-    prune_links(skill_dirs[0], roots, wanted, found);
+    prune_links(job->skill_dirs[0], roots, wanted, job->found);
 
-    command_dirs = clawt_skill_provision_paths(agent, TRUE);
-
-    if (command_dirs != NULL && command_dirs[0] != NULL) {
-        if (!write_commands(command_dirs[0], bindings, found, error))
+    if (job->command_dirs != NULL && job->command_dirs[0] != NULL) {
+        if (!write_commands(job->command_dirs[0], job->bindings, job->found,
+                            error))
             return FALSE;
     }
 
-    if (warnings != NULL)
-        *warnings = g_steal_pointer(&found);
+done:
+    if (warnings != NULL) {
+        *warnings = g_steal_pointer(&job->found);
+        job->found = g_ptr_array_new_with_free_func(g_free);
+    }
 
     return TRUE;
+}
+
+gboolean
+clawt_skill_provision(ClawtConfig        *config,
+                      ClawtAgentConfig   *agent,
+                      ClawtSkillLibrary  *library,
+                      GPtrArray         **warnings,
+                      GError            **error)
+{
+    ClawtSkillProvisionJob *job;
+    gboolean done;
+
+    g_return_val_if_fail(agent != NULL, FALSE);
+    g_return_val_if_fail(CLAWT_IS_SKILL_LIBRARY(library), FALSE);
+
+    job = clawt_skill_provision_prepare(config, agent, library);
+    done = clawt_skill_provision_run(job, warnings, error);
+    clawt_skill_provision_job_free(job);
+
+    return done;
 }
 
 gchar *

@@ -2057,6 +2057,9 @@ void clawt_daemon_grok_append_externals(ClawtDaemon *self,
  * @ttl_minutes: how long to wait; 0 is grok.job_ttl_minutes
  * @done: (scope async): called once with the outcome
  * @done_data: for @done
+ * @done_destroy: (nullable): called with @done_data *instead of* @done
+ *   when the send can no longer be answered -- the daemon stopped first.
+ *   It must not use the daemon.  Never called after @done.
  */
 void clawt_daemon_grok_send(ClawtDaemon          *self,
                             const gchar          *agent_id,
@@ -2068,7 +2071,8 @@ void clawt_daemon_grok_send(ClawtDaemon          *self,
                             const gchar          *context,
                             gint64                ttl_minutes,
                             ClawtDaemonGrokSent   done,
-                            gpointer              done_data);
+                            gpointer              done_data,
+                            GDestroyNotify        done_destroy);
 
 /*
  * clawt_daemon_grok_sweep:
@@ -2370,6 +2374,7 @@ JsonNode *clawt_daemon_handle_ephemeral(ClawtDaemon *self,
                                         JsonNode    *request,
                                         JsonObject  *payload,
                                         gboolean    *handled);
+/* queued on the store writer (VENTURE #416); a failure is logged there */
 gboolean clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error);
 void     clawt_daemon_ephemeral_load(ClawtDaemon *self);
 gboolean clawt_daemon_ephemeral_has_children(ClawtDaemon *self,
@@ -2753,6 +2758,12 @@ gboolean clawt_daemon_office_media_ask(ClawtDaemon  *self,
                                        gboolean      all_roads,
                                        GError      **error);
 void clawt_daemon_office_media_start(ClawtDaemon *self, const gchar *agent_id);
+/*
+ * A test hook: how long a finished character's import sleeps on its pool
+ * thread before it writes, so a test can show the daemon's context keeps
+ * running while the import is slow (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_office_media_set_import_delay(guint milliseconds);
 
 /*
  * clawt_daemon_office_media_record_spend:
@@ -3090,6 +3101,14 @@ clawt_daemon_handle_provenance(
  * Returns: now in seconds -- the test's clock when `notices_clock` is set
  */
 gint64 clawt_daemon_notices_now(ClawtDaemon *self);
+
+/*
+ * A test hook: how long notice.list's store reads sleep first, on
+ * whichever thread does them -- a slow disk, so a test can show the
+ * daemon's context keeps running while the bell's list is read (VENTURE
+ * #416).  0 for none.
+ */
+void clawt_daemon_notice_set_read_delay(guint milliseconds);
 
 /*
  * clawt_daemon_notices_record:

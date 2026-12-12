@@ -312,6 +312,97 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
     return link_call_saving(self, link, request);
 }
 
+/*
+ * What an empty transcript index is seeded with: every message of every
+ * room, already in memory -- clawt_room_manager_load() read them back
+ * through clawt_room_restore().  On the daemon's context.
+ */
+static void
+gather_transcripts(GPtrArray *room_ids, GPtrArray *messages,
+                   gpointer user_data)
+{
+    g_autoptr(ClawtDaemon) self = g_weak_ref_get(user_data);
+    g_autoptr(GPtrArray) rooms = NULL;
+    guint room_index;
+
+    if (self == NULL || self->rooms == NULL)
+        return;
+
+    rooms = clawt_room_manager_list(self->rooms);
+
+    for (room_index = 0; rooms != NULL && room_index < rooms->len;
+         room_index++) {
+        ClawtRoom *room = g_ptr_array_index(rooms, room_index);
+        g_autoptr(GPtrArray) history = clawt_room_get_history(room, 0);
+        guint message_index;
+
+        for (message_index = 0;
+             history != NULL && message_index < history->len;
+             message_index++) {
+            g_ptr_array_add(room_ids, g_strdup(clawt_room_get_id(room)));
+            g_ptr_array_add(messages, clawt_message_copy(
+                g_ptr_array_index(history, message_index)));
+        }
+    }
+}
+
+/* Any thread: the seed may be dropped on the store writer. */
+static void
+free_weak_daemon(gpointer data)
+{
+    g_weak_ref_clear(data);
+    g_free(data);
+}
+
+/* ── Skill links on the store writer (VENTURE #416) ──────────────── */
+
+typedef struct {
+	gchar                  *agent_id;
+	ClawtSkillProvisionJob *job;
+} ProvisionWork;
+
+static void
+provision_work_free(gpointer data)
+{
+	ProvisionWork *work = data;
+
+	g_free(work->agent_id);
+	clawt_skill_provision_job_free(work->job);
+	g_free(work);
+}
+
+/* On the writer: what clawt_skill_provision() did on the daemon's loop. */
+static void
+provision_work_run(gpointer data)
+{
+	ProvisionWork *work = data;
+	g_autoptr(GPtrArray) warnings = NULL;
+	g_autoptr(GError) error = NULL;
+	guint w;
+
+	if (!clawt_skill_provision_run(work->job, &warnings, &error))
+		g_warning("agent %s: %s", work->agent_id, error->message);
+
+	for (w = 0; warnings != NULL && w < warnings->len; w++)
+		g_warning("skills: %s",
+		          (const gchar *)g_ptr_array_index(warnings, w));
+}
+
+/* Takes @job. */
+static void
+provision_skills_queued(const gchar *agent_id, ClawtSkillProvisionJob *job)
+{
+	ProvisionWork *work;
+
+	if (job == NULL)
+		return;
+
+	work = g_new0(ProvisionWork, 1);
+	work->agent_id = g_strdup(agent_id);
+	work->job = job;
+	clawt_store_writer_push(provision_work_run, work, provision_work_free);
+}
+
 /* Snapshot historical costs before any startup hook or mailbox can run work.
  * Priming is idempotent, so a reconnect cannot discard pending current costs. */
 static void
@@ -319,7 +410,6 @@ prime_agent_usage(ClawtDaemon *self, const gchar *agent_id)
 {
 	g_autofree gchar *state_dir = NULL;
 	g_autofree gchar *db_path = NULL;
-	g_autoptr(GError) error = NULL;
 
 	if (self->usage == NULL)
 		return;
@@ -327,9 +417,13 @@ prime_agent_usage(ClawtDaemon *self, const gchar *agent_id)
 	if (state_dir == NULL)
 		return;
 	db_path = clawt_usage_database_path(state_dir);
-	if (!clawt_usage_prime(self->usage, agent_id, db_path, &error))
-		g_warning("usage: cannot establish the baseline for %s: %s", agent_id,
-			error != NULL ? error->message : "unknown database error");
+	/*
+	 * On the store writer, ahead of every drain this agent's replies
+	 * will queue there (VENTURE #416): priming opens and reads the
+	 * agent's SQLite file, and this runs on the daemon's context at
+	 * every link-up and start.
+	 */
+	clawt_usage_prime_queued(self->usage, agent_id, db_path);
 }
 
 static void
@@ -5808,20 +5902,17 @@ plan_agent_regions(ClawtDaemon      *self,
      * tool table written at scaffold time and never again.
      */
     if (self->skills != NULL) {
-        g_autoptr(GPtrArray) skill_warnings = NULL;
         g_autoptr(GPtrArray) bindings = NULL;
-        g_autoptr(GError) skill_error = NULL;
-        guint w;
 
-        if (!clawt_skill_provision(self->config, config, self->skills,
-                                   &skill_warnings, &skill_error))
-            g_warning("agent %s: %s", agent_id,
-                      skill_error->message);
-
-        for (w = 0; skill_warnings != NULL && w < skill_warnings->len;
-             w++)
-            g_warning("skills: %s", (const gchar *)
-                      g_ptr_array_index(skill_warnings, w));
+        /*
+         * The links, commands and manifest are written on the store
+         * writer (VENTURE #416): resolved here, where the config and the
+         * library live, and made there, in order with every other
+         * provision of this agent.
+         */
+        provision_skills_queued(agent_id,
+            clawt_skill_provision_prepare(self->config, config,
+                                          self->skills));
 
         bindings = clawt_skill_resolve_for_agent(self->config, config,
                                                  self->skills);
@@ -6444,7 +6535,18 @@ start_agent_prepare(ClawtDaemon    *self,
  * a refusal means" is how one of them ends up reporting a fleet-level
  * failure for a container whose image was not pulled.
  */
+/*
+ * Credentials resolved before the launch, off the daemon's context
+ * (VENTURE #416).  NULL from the synchronous start, which resolves them
+ * where it stands.
+ */
+typedef struct {
+    GHashTable *credentials;   /* resolved, or NULL with @error */
+    GError     *error;
+} LaunchSecrets;
+
 static gboolean start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
+                                   const LaunchSecrets *secrets,
                                    const gchar *config_path, GError **error);
 
 static gboolean
@@ -6490,11 +6592,12 @@ start_agent_computer_failed(ClawtDaemon *self, const gchar *agent_id,
  */
 static gboolean
 start_agent_launch_reporting(ClawtDaemon *self, const gchar *agent_id,
+                             const LaunchSecrets *secrets,
                              const gchar *config_path, GError **error)
 {
     g_autoptr(GError) local = NULL;
 
-    if (start_agent_launch(self, agent_id, config_path, &local))
+    if (start_agent_launch(self, agent_id, secrets, config_path, &local))
         return TRUE;
 
     if (self->incidents != NULL)
@@ -6508,7 +6611,8 @@ start_agent_launch_reporting(ClawtDaemon *self, const gchar *agent_id,
 
 static gboolean
 process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
-                          ClawtProcessRuntime *runtime, GError **error)
+                          ClawtProcessRuntime *runtime,
+                          const LaunchSecrets *secrets, GError **error)
 {
     ClawtAgentConfig *config = clawt_agent_get_config(agent);
     g_autofree gchar *configured = NULL;
@@ -6550,11 +6654,18 @@ process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
         gpointer key;
         gpointer value;
 
-        credentials = clawt_agent_config_resolve_credentials(
-            config, secrets_dir,
-            (guint)clawt_config_get_int(self->config,
-                                        "secrets.command_timeout_seconds"),
-            &secret_error);
+        if (secrets != NULL) {
+            credentials = secrets->credentials != NULL
+                ? g_hash_table_ref(secrets->credentials) : NULL;
+            if (secrets->error != NULL)
+                secret_error = g_error_copy(secrets->error);
+        } else {
+            credentials = clawt_agent_config_resolve_credentials(
+                config, secrets_dir,
+                (guint)clawt_config_get_int(self->config,
+                                            "secrets.command_timeout_seconds"),
+                &secret_error);
+        }
 
         if (credentials == NULL) {
             clawt_agent_mark_shadow(agent, secret_error->message);
@@ -6582,6 +6693,7 @@ process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
  */
 static gboolean
 start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
+                   const LaunchSecrets *secrets,
                    const gchar *config_path, GError **error)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
@@ -6621,7 +6733,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
         if (CLAWT_IS_PROCESS_RUNTIME(runtime) &&
             !process_runtime_configure(self, agent,
                                        CLAWT_PROCESS_RUNTIME(runtime),
-                                       error))
+                                       secrets, error))
             return FALSE;
 
         if (built != NULL)
@@ -6924,7 +7036,8 @@ clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
                                                error);
     }
 
-    return start_agent_launch_reporting(self, agent_id, config_path, error);
+    return start_agent_launch_reporting(self, agent_id, NULL, config_path,
+                                        error);
 }
 
 typedef struct {
@@ -6942,6 +7055,17 @@ typedef struct {
     gpointer                 then_data;
     GDestroyNotify           then_destroy;
     GError                  *error;
+
+    /*
+     * The agent's credentials: references taken on the main thread,
+     * resolved on the worker beside the computer's start (a `command`
+     * backend runs a program), used by the launch (VENTURE #416).
+     */
+    GHashTable              *credential_refs;
+    gchar                   *secrets_dir;
+    guint                    secret_timeout;
+    GHashTable              *credentials;
+    GError                  *credential_error;
 } StartAgentJob;
 
 static void
@@ -6955,6 +7079,10 @@ start_agent_job_free(gpointer data)
     g_free(job->agent_id);
     g_free(job->config_path);
     g_clear_object(&job->computer);
+    g_clear_pointer(&job->credential_refs, g_hash_table_unref);
+    g_free(job->secrets_dir);
+    g_clear_pointer(&job->credentials, g_hash_table_unref);
+    g_clear_error(&job->credential_error);
     g_free(job);
 }
 
@@ -6977,10 +7105,17 @@ start_agent_worker(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
 
-    if (clawt_computer_start(job->computer, &local))
-        g_task_return_boolean(task, TRUE);
-    else
+    if (job->computer != NULL && !clawt_computer_start(job->computer, &local)) {
         g_task_return_error(task, local);
+        return;
+    }
+
+    if (job->credential_refs != NULL)
+        job->credentials = clawt_secret_refs_resolve_credentials(
+            job->credential_refs, job->secrets_dir, job->secret_timeout,
+            &job->credential_error);
+
+    g_task_return_boolean(task, TRUE);
 }
 
 /*
@@ -7029,7 +7164,11 @@ on_agent_computer_started(GObject *source, GAsyncResult *result,
     } else if (job->prepared) {
         GError *launch_error = NULL;
 
+        LaunchSecrets secrets = { job->credentials, job->credential_error };
+
         if (!start_agent_launch_reporting(self, job->agent_id,
+                                          job->credential_refs != NULL
+                                              ? &secrets : NULL,
                                           job->config_path, &launch_error))
             start_agent_job_failed(job, launch_error);
     }
@@ -7090,13 +7229,38 @@ start_agent_on_rendered(ClawtDaemon                *self,
     job->prepared = TRUE;
 
     /*
+     * The credentials a process runtime is given, resolved on the worker
+     * with the computer's start rather than at the launch on this loop.
+     */
+    {
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+        ClawtAgentConfig *config = agent != NULL
+            ? clawt_agent_get_config(agent) : NULL;
+
+        if (config != NULL &&
+            (ClawtRuntimeType)clawt_agent_config_get_enum(
+                config, "runtime.type") != CLAWT_RUNTIME_EMBEDDED) {
+            g_autoptr(GHashTable) refs =
+                clawt_agent_config_get_credentials(config);
+
+            if (g_hash_table_size(refs) > 0) {
+                job->credential_refs = g_steal_pointer(&refs);
+                job->secrets_dir = clawt_config_get_path_value(
+                    self->config, "secrets.dir");
+                job->secret_timeout = (guint)clawt_config_get_int(
+                    self->config, "secrets.command_timeout_seconds");
+            }
+        }
+    }
+
+    /*
      * Nothing to wait on, so nothing to put on a thread.  The completion
      * is still deferred -- g_task_return_boolean() finishes in an idle --
      * because the caller drives one agent per turn and a synchronous
      * answer would run the whole fleet inside one callback, which is the
      * outage this exists to end.
      */
-    if (job->computer == NULL) {
+    if (job->computer == NULL && job->credential_refs == NULL) {
         g_task_return_boolean(task, TRUE);
         return;
     }
@@ -10380,31 +10544,20 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * The transcripts are already in memory: clawt_room_manager_load()
      * has just read every one of them back through clawt_room_restore().
      */
-    if (self->transcripts != NULL &&
-        clawt_transcript_index_count(self->transcripts) == 0) {
-        g_autoptr(GPtrArray) rooms = clawt_room_manager_list(self->rooms);
-        guint indexed = 0;
-        guint room_index;
+    if (self->transcripts != NULL) {
+        GWeakRef *weak = g_new0(GWeakRef, 1);
 
-        for (room_index = 0; rooms != NULL && room_index < rooms->len;
-             room_index++) {
-            ClawtRoom *room = g_ptr_array_index(rooms, room_index);
-            g_autoptr(GPtrArray) history = clawt_room_get_history(room, 0);
-            guint message_index;
-
-            for (message_index = 0;
-                 history != NULL && message_index < history->len;
-                 message_index++) {
-                if (clawt_transcript_index_add(
-                        self->transcripts, clawt_room_get_id(room),
-                        g_ptr_array_index(history, message_index), NULL))
-                    indexed++;
-            }
-        }
-
-        if (indexed > 0)
-            g_message("transcripts: indexed %u message(s) already on disk",
-                      indexed);
+        /*
+         * Counted on the store writer, and gathered back here only when
+         * the index is empty (VENTURE #416): the count is a query, and
+         * this is daemon start on the main context.  Held weakly, since
+         * the gather lands after this returns and the daemon may be gone.
+         */
+        g_weak_ref_init(weak, self);
+        clawt_transcript_index_seed_queued(self->transcripts,
+                                           self->main_context,
+                                           gather_transcripts, weak,
+                                           free_weak_daemon);
     }
 
     self->mcp_tools = clawt_mcp_tools_new(self->agents, self->tasks,

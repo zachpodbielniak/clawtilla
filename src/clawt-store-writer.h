@@ -95,4 +95,20 @@ gboolean clawt_store_writer_is_current(void);
  */
 void clawt_store_writer_set_delay(guint milliseconds);
 
+/*
+ * clawt_store_writer_remove_tree:
+ * @path: the directory to remove
+ * @root: the directory it must be inside
+ * @what: (nullable): named in the log when it cannot be removed
+ *
+ * clawt_remove_tree() on the writer thread, behind everything pushed
+ * before it (VENTURE #416): a scratch agent's or a rehearsal copy's
+ * workspace and state went synchronously, on the daemon's context, when
+ * the test or the rehearsal ended.  Never blocks; a failure is logged
+ * with g_message() there.
+ */
+void clawt_store_writer_remove_tree(const gchar *path,
+                                    const gchar *root,
+                                    const gchar *what);
+
 G_END_DECLS

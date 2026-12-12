@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "chat/clawt-room-manager.h"
+#include "clawt-store-writer.h"
 
 #include <string.h>
 
@@ -1020,19 +1021,19 @@ clawt_room_manager_flush(ClawtRoomManager *self)
     g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), 0);
 
     /*
-     * Nothing to do, and that is the point.
+     * Every line is appended by clawt_room_append() -- on the store
+     * writer since VENTURE #416 -- so there is no in-memory copy for a
+     * shutdown to write out, only lines still queued, and this waits for
+     * them.  It used to rewrite every transcript from memory, which is
+     * what made a stale copy destructive: two daemons on one state
+     * directory each flushed their own partial history over the other's,
+     * and four messages of a real conversation were deleted that way.
      *
-     * Every message is on disk by the time clawt_room_append() returns,
-     * so there is no in-memory copy for a shutdown to write out.  This
-     * used to rewrite every transcript from memory, which is what made a
-     * stale copy destructive: two daemons on one state directory each
-     * flushed their own partial history over the other's, and four
-     * messages of a real conversation were deleted that way.
-     *
-     * Kept rather than removed because a caller asking "is everything
-     * persisted" deserves an answer, and the answer is yes.  It returns 0
-     * because zero rooms needed writing.
+     * Returns 0 because zero rooms needed writing.  A blocking wait: for
+     * teardown and tests, never a context that is still serving.
      */
+    clawt_store_writer_flush();
+
     return 0;
 }
 

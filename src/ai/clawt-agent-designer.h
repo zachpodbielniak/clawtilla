@@ -17,6 +17,7 @@
 
 #include "clawt-types.h"
 #include "config/clawt-config.h"
+#include "agent/clawt-file-plan.h"
 
 G_BEGIN_DECLS
 
@@ -216,6 +217,24 @@ GHashTable *clawt_agent_designer_get_files(ClawtAgentDesigner *self);
  */
 ClawtAgentConfig *clawt_agent_designer_commit(ClawtAgentDesigner  *self,
                                               GError             **error);
+
+/**
+ * clawt_agent_designer_commit_into: (skip)
+ * @self: a #ClawtAgentDesigner
+ * @plan: where the agent's files go
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_agent_designer_commit() with the drafted files and the scaffold
+ * added to @plan rather than written: the daemon queues the plan for its
+ * render worker, off the main context (VENTURE #416).  Validation and the
+ * configuration change happen here, as in clawt_agent_designer_commit();
+ * a file the worker cannot write is reported there.
+ *
+ * Returns: (transfer none) (nullable): the new agent's configuration
+ */
+ClawtAgentConfig *clawt_agent_designer_commit_into(ClawtAgentDesigner  *self,
+                                                   ClawtFilePlan       *plan,
+                                                   GError             **error);
 
 /**
  * clawt_agent_designer_get_transcript:

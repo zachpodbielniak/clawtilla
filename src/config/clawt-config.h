@@ -1869,6 +1869,28 @@ GHashTable *clawt_agent_config_resolve_credentials(
     GError           **error);
 
 /**
+ * clawt_secret_refs_resolve_credentials:
+ * @credentials: (element-type utf8 ClawtSecretRef): what
+ *   clawt_agent_config_get_credentials() returned
+ * @secrets_dir: (nullable): directory a bare file reference resolves against
+ * @timeout_seconds: how long a command backend may take
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The second half of clawt_agent_config_resolve_credentials(): resolves
+ * references already taken from the configuration, touching nothing
+ * else, so it may run on a worker thread -- a `command` backend runs a
+ * program, and the daemon starts agents on its main context (VENTURE
+ * #416).
+ *
+ * Returns: (transfer full) (element-type utf8 utf8) (nullable): the
+ *   variables, or %NULL if a reference could not be resolved
+ */
+GHashTable *clawt_secret_refs_resolve_credentials(GHashTable   *credentials,
+                                                  const gchar  *secrets_dir,
+                                                  guint         timeout_seconds,
+                                                  GError      **error);
+
+/**
  * clawt_agent_config_get_secret:
  * @self: a #ClawtAgentConfig
  * @key: a dotted path within the agent, e.g. `integrations.matrix.access_token`

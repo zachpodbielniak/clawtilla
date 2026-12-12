@@ -283,7 +283,10 @@ gboolean clawt_room_message_is_for(ClawtRoom    *self,
  * @message: (transfer none): the message
  * @error: (out) (optional): return location for a #GError
  *
- * Adds a message to the transcript.
+ * Adds a message to the room, and queues its line for the transcript
+ * file on the store writer (VENTURE #416), behind every line pushed
+ * before it.  A line the file refuses is logged on the writer; the
+ * message stays in the room either way.
  *
  * Returns: %TRUE if it was recorded
  */
