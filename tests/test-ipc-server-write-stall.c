@@ -25,6 +25,10 @@
  * not wait on the network").  Every test arms alarm() as its outer
  * bound, so a regression fails instead of hanging the suite.  The TLS
  * test needs a loopback socket, so it runs under CLAWT_TEST_INTEGRATION.
+ *
+ * And the other side of the same queue: closing a fleet's connections
+ * (a revoke) sends what was already queued for them first, rather than
+ * dropping it with the write in flight (VENTURE #363).
  */
 
 #include "clawtilla.h"
@@ -557,6 +561,214 @@ test_slow_peer_is_not_dropped(void)
     daemon_down(&d);
 }
 
+/* ── A fleet closed with a write in flight (VENTURE #363) ─────────── */
+
+#define FLEET_ID           "fleet-under-test"
+#define FLEET_FRAMES       (8)
+#define FLEET_FRAME_BYTES  (512 * 1024)
+
+/*
+ * A fleet's end of the simple daemon connection: says fed.hello, then
+ * reads nothing until the test has closed the fleet, then reads to the
+ * end.  Everything under @lock.
+ */
+typedef struct {
+    gchar    *path;
+    GThread  *thread;
+    GMutex    lock;
+    GCond     cond;
+    gboolean  hello_done;   /* it has the answer to its fed.hello */
+    gboolean  may_read;     /* the test closed the fleet: read now */
+    gboolean  finished;     /* read to the end of the stream */
+    guint     lines;        /* frames read after the hello's answer */
+    gboolean  saw_last;     /* the frame pushed last arrived */
+} FleetPeer;
+
+/* Makes every connection that says fed.hello the fleet FLEET_ID. */
+static JsonNode *
+answer_fed(ClawtIpcServer  *server,
+           JsonNode        *request,
+           const gchar     *peer_fleet,
+           gchar          **out_peer_fleet,
+           gpointer         user_data)
+{
+    (void)server;
+    (void)peer_fleet;
+    (void)user_data;
+
+    if (g_strcmp0(clawt_ipc_frame_get_kind(request), "fed.hello") == 0 &&
+        out_peer_fleet != NULL)
+        *out_peer_fleet = g_strdup(FLEET_ID);
+
+    return clawt_ipc_response_new(request, NULL);
+}
+
+static gpointer
+fleet_peer_thread(gpointer data)
+{
+    FleetPeer *peer = data;
+    g_autoptr(GSocketClient) client = g_socket_client_new();
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(peer->path);
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(JsonNode) hello = clawt_ipc_request_new("fed.hello", "h");
+    g_autoptr(GString) all = g_string_new(NULL);
+    g_autofree gchar *chunk = g_malloc(64 * 1024);
+    GInputStream *in;
+    gchar byte;
+    const gchar *last_line;
+    guint i;
+
+    connection = g_socket_client_connect(client, G_SOCKET_CONNECTABLE(address),
+                                         NULL, NULL);
+    if (connection == NULL || !peer_send(g_io_stream_get_output_stream(
+                                             G_IO_STREAM(connection)), hello))
+        goto done;
+    in = g_io_stream_get_input_stream(G_IO_STREAM(connection));
+
+    /* The hello's answer, a byte at a time so nothing after it is read. */
+    do {
+        if (g_input_stream_read(in, &byte, 1, NULL, NULL) != 1)
+            goto done;
+    } while (byte != '\n');
+
+    g_mutex_lock(&peer->lock);
+    peer->hello_done = TRUE;
+    g_cond_broadcast(&peer->cond);
+    while (!peer->may_read)
+        g_cond_wait(&peer->cond, &peer->lock);
+    g_mutex_unlock(&peer->lock);
+
+    /* Everything that was queued for it, to the end of the stream. */
+    for (;;) {
+        gssize n = g_input_stream_read(in, chunk, 64 * 1024, NULL, NULL);
+
+        if (n <= 0)
+            break;
+        g_string_append_len(all, chunk, n);
+    }
+
+    g_mutex_lock(&peer->lock);
+    for (i = 0; i < all->len; i++)
+        if (all->str[i] == '\n')
+            peer->lines++;
+    /* The last complete line: the one before the final newline. */
+    if (all->len > 1 && all->str[all->len - 1] == '\n') {
+        all->str[all->len - 1] = '\0';
+        last_line = strrchr(all->str, '\n');
+        last_line = last_line != NULL ? last_line + 1 : all->str;
+        peer->saw_last = strstr(last_line, "\"last\"") != NULL;
+    }
+    g_mutex_unlock(&peer->lock);
+
+done:
+    g_mutex_lock(&peer->lock);
+    peer->finished = TRUE;
+    g_cond_broadcast(&peer->cond);
+    g_mutex_unlock(&peer->lock);
+
+    return NULL;
+}
+
+/* Iterates the default context until @flag (read under @peer's lock) is set. */
+static gboolean
+iterate_until_peer(FleetPeer *peer, gboolean *flag, guint ms)
+{
+    gint64 until = g_get_monotonic_time() + (gint64)ms * G_TIME_SPAN_MILLISECOND;
+
+    for (;;) {
+        gboolean set;
+
+        g_mutex_lock(&peer->lock);
+        set = *flag;
+        g_mutex_unlock(&peer->lock);
+        if (set)
+            return TRUE;
+        if (g_get_monotonic_time() > until)
+            return FALSE;
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * clawt_ipc_server_close_fleet() after a push the fleet has not read
+ * yet: every frame already queued for it, the last one included, still
+ * reaches it before the connection goes.  It used to close at once,
+ * cancelling the write in flight and dropping the queue -- and the frame
+ * pushed last before the close of a revoked fleet is the revoke.
+ */
+static void
+test_close_fleet_sends_what_is_queued(void)
+{
+    Daemon d;
+    FleetPeer peer;
+    g_autofree gchar *blob = g_malloc(FLEET_FRAME_BYTES + 1);
+    guint i;
+
+    memset(&d, 0, sizeof(d));
+    memset(&peer, 0, sizeof(peer));
+    if (!daemon_up(&d, 16, FALSE)) {
+        clawt_test_remove_tree(d.dir);
+        g_free(d.path);
+        g_free(d.dir);
+        g_clear_object(&d.server);
+        return;
+    }
+    clawt_ipc_server_set_federation_handler(d.server, answer_fed, NULL);
+    /* The bound under test is the queue, not the write timer. */
+    clawt_ipc_server_set_write_timeout(d.server, 30000);
+
+    alarm(60);
+
+    peer.path = d.path;
+    g_mutex_init(&peer.lock);
+    g_cond_init(&peer.cond);
+    peer.thread = g_thread_new("fleet-peer", fleet_peer_thread, &peer);
+    g_assert_true(iterate_until_peer(&peer, &peer.hello_done, 10000));
+
+    /* More than any socket buffer holds: the first write stays in flight. */
+    memset(blob, 'x', FLEET_FRAME_BYTES);
+    blob[FLEET_FRAME_BYTES] = '\0';
+    for (i = 0; i < FLEET_FRAMES; i++) {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("fed.push", NULL);
+
+        clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new("blob", blob, NULL));
+        g_assert_cmpuint(clawt_ipc_server_push_to_fleet(d.server, FLEET_ID, frame), ==, 1);
+    }
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("fed.push", NULL);
+
+        clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new("last", "revoke", NULL));
+        g_assert_cmpuint(clawt_ipc_server_push_to_fleet(d.server, FLEET_ID, frame), ==, 1);
+    }
+
+    g_assert_cmpuint(clawt_ipc_server_close_fleet(d.server, FLEET_ID), ==, 1);
+    /* No longer the fleet's: nothing more is pushed to it. */
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("fed.push", NULL);
+        g_assert_cmpuint(clawt_ipc_server_push_to_fleet(d.server, FLEET_ID, frame), ==, 0);
+    }
+
+    g_mutex_lock(&peer.lock);
+    peer.may_read = TRUE;
+    g_cond_broadcast(&peer.cond);
+    g_mutex_unlock(&peer.lock);
+
+    g_assert_true(iterate_until_peer(&peer, &peer.finished, 20000));
+    g_thread_join(peer.thread);
+
+    g_test_message("the closed fleet read %u frames; the last %s", peer.lines,
+                   peer.saw_last ? "arrived" : "was lost");
+    g_assert_cmpuint(peer.lines, ==, FLEET_FRAMES + 1);
+    g_assert_true(peer.saw_last);
+    g_assert_true(iterate_until_clients(d.server, 0, 10000));
+
+    g_mutex_clear(&peer.lock);
+    g_cond_clear(&peer.cond);
+    alarm(0);
+    daemon_down(&d);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -568,6 +780,8 @@ main(gint argc, gchar *argv[])
                     test_stalled_tls_peer_never_blocks_the_close);
     g_test_add_func("/ipc-server-write-stall/slow-peer-is-not-dropped",
                     test_slow_peer_is_not_dropped);
+    g_test_add_func("/ipc-server-write-stall/close-fleet-sends-what-is-queued",
+                    test_close_fleet_sends_what_is_queued);
 
     return g_test_run();
 }
