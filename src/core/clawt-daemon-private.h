@@ -752,6 +752,9 @@ struct _ClawtDaemon {
     ClawtStuckWatch   *stuck;
     gulong             stuck_bus_handler;
     GHashTable        *stuck_marked;   /* task ids carrying stuck_since */
+    /* tests: whether an agent counts as running for a nudge; NULL reads it */
+    gboolean         (*stuck_running_func)(ClawtDaemon *self,
+                                           const gchar *agent_id);
     /* daemon-task.c: an answer from a waited-on agent ends the wait. */
     gulong             waits_bus_handler;
     GHashTable        *answers_by_pair;
@@ -3879,6 +3882,15 @@ void clawt_daemon_send_stuck_notice(ClawtDaemon *self, ClawtTask *task,
                                     const gchar *text);
 void clawt_daemon_stuck_configure(ClawtDaemon *self);
 void clawt_daemon_stuck_teardown(ClawtDaemon *self);
+
+/*
+ * Tests: replaces the "is the assignee running" reading a nudge asks
+ * (VENTURE #377), so a fixture without a linked agent can be nudged.
+ * NULL restores the agent's own state.
+ */
+void clawt_daemon_stuck_set_running_func(ClawtDaemon *self,
+                                         gboolean (*func)(ClawtDaemon *self,
+                                                          const gchar *agent_id));
 
 void clawt_daemon_turn_settle_room(ClawtDaemon *self, const gchar *agent_id,
                                    const gchar *room_id);

@@ -963,3 +963,47 @@ test run) is not hung, and is measured again every sixth until it
 says something or goes still. Only reported. Nothing is stopped:
 agents.runtime.turn_timeout_seconds is the limit that stops a turn.
 0 turns the signal off.
+
+### `orchestration.stuck.nudge_assignee`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.87.0
+
+Whether a stuck task's assignee is nudged as well as marked.
+
+The nudge is one message from clawtilla, to the assignee alone, in
+the conversation the work is in: the task's own room, or the one its
+assignment arrived in. A separate room would start a second session
+of the agent on the same work. It names the task, how long the agent
+has been idle with it and its last note, and says what to do: carry
+it on, set a wait, report progress or finish it. One nudge per stall,
+sent when the task is marked. Only a running agent is nudged, never
+one that is stopped, disabled or paused, and never about a blocked,
+unassigned or in-review task. false keeps only the mark and the
+delegator's notice.
+
+### `orchestration.stuck.nudge_signals`
+
+- Type: list of strings
+- Default: `orphaned,missed_handback`
+- Since: 0.87.0
+
+The stuck signals that nudge the assignee.
+
+orphaned, missed_handback, or both. hung_turn is refused: that
+turn is still running, and agents.runtime.turn_timeout_seconds is
+what deals with it. An empty list nudges nobody.
+
+### `orchestration.stuck.max_nudges`
+
+- Type: integer
+- Default: `3`
+- Since: 0.87.0
+
+How many times one task's assignee may be nudged over the task's
+life.
+
+The count is stored with the task, so a daemon restart does not
+reset it. Past it the task is still marked and its delegator still
+told; the assignee is not nudged again. 0 nudges nobody.

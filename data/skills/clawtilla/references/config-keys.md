@@ -187,6 +187,9 @@ see security.md).
 | `orchestration.stuck.orphaned_minutes` | integer | `5` |  | How long an agent may be idle while it still owns an open task. |
 | `orchestration.stuck.missed_handback_minutes` | integer | `5` |  | How long a task's owner may go without starting a turn after one of its children settled. |
 | `orchestration.stuck.hung_turn_minutes` | integer | `30` |  | How long a working agent may go with nothing heard of it or its task before its turn is called hung. |
+| `orchestration.stuck.nudge_assignee` | boolean | `true` |  | Whether a stuck task's assignee is nudged as well as marked. |
+| `orchestration.stuck.nudge_signals` | list of strings | `orphaned,missed_handback` |  | The stuck signals that nudge the assignee. |
+| `orchestration.stuck.max_nudges` | integer | `3` |  | How many times one task's assignee may be nudged over the task's life. |
 
 ## `cost` ([config/cost.md](config/cost.md))
 

@@ -1262,7 +1262,7 @@ A task object carries (since 0.35.0) ~title~ (the given title or the first line 
 
 A task object carries ~retries~ and ~retried_by~ once it has been retried, and not before.
 
-A task object carries ~stuck_since~ (Unix seconds, when the stall began) while the task is reported stuck and has not moved since, and not otherwise.  ~task.board~ cards and chips carry the same member under the same rule.  See [[file:tasks.org][tasks.org]], "Stuck tasks".
+A task object carries ~stuck_since~ (Unix seconds, when the stall began) while the task is reported stuck and has not moved since, and not otherwise.  It carries ~stuck_nudges~ (since 0.87.0), how many times the daemon has nudged its assignee about a stall, when that is above 0.  ~task.board~ cards and chips carry the same member under the same rule.  See [[file:tasks.org][tasks.org]], "Stuck tasks".
 
 ~task.create~ (since 0.36.0) takes ~prompt~ (required), ~title~ and ~agent~.  Without ~agent~ the task goes on the backlog as ~unassigned~; with one it is created ~pending~ and sent to that agent as the operator's.  An unknown agent is =NOT_FOUND=; no prompt is =INVALID_ARGUMENT=.  It answers ~task~, the task object.
 
@@ -1721,9 +1721,11 @@ owner's turn silent with its processes off the CPU
 (=orchestration.stuck.hung_turn_minutes=).  Subject the task's id;
 details ~task~ (the same), ~agent~ (the owner), ~signal~ (=orphaned=,
 =missed_handback= or =hung_turn=), ~since~ (Unix seconds, when the
-condition began), ~child~ (a missed hand-back's settled child) and
+condition began), ~child~ (a missed hand-back's settled child),
+~nudge_sent~ (=true= when the assignee was nudged; since 0.87.0) and
 ~message~, a sentence.  A notice.  The task then carries ~stuck_since~
-until it moves, and its delegator is sent one message.  Each is a timer per task or agent,
+until it moves, its delegator is sent one message, and its assignee one
+nudge (=orchestration.stuck.nudge_assignee=).  Each is a timer per task or agent,
 armed by the events that start its condition: there is no sweep.  See
 [[file:tasks.org][tasks.org]], "Stuck tasks".
 

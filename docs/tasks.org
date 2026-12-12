@@ -362,25 +362,39 @@ Each fires once per stall.  A reported orphan or hand-back is not said again unt
 
 ** The event
 
-~task.stuck~: subject the task; details ~task~ (the same id), ~agent~ (the owner: idle, owed a turn, or in the hung turn), ~signal~ (=orphaned=, =missed_handback= or =hung_turn=), ~since~ (Unix seconds: when the owner went idle with it, when the child settled, or the last thing heard), ~child~ (for a missed hand-back, the child that settled) and ~message~, a sentence -- "Task task-... (title) is stuck: kudu has been idle for 5 min with it still open."  It is a notice (=clawt_alert_tier_for_event()=), so the clients' notification list carries it with that sentence, and the daemon log says it once.  A pod binds it as ~on_task_stuck~ ([[file:automation.org][automation.org]]):
+~task.stuck~: subject the task; details ~task~ (the same id), ~agent~ (the owner: idle, owed a turn, or in the hung turn), ~signal~ (=orphaned=, =missed_handback= or =hung_turn=), ~since~ (Unix seconds: when the owner went idle with it, when the child settled, or the last thing heard), ~child~ (for a missed hand-back, the child that settled), ~nudge_sent~ (=true= when the assignee was nudged about this stall, absent otherwise; since 0.87.0) and ~message~, a sentence -- "Task task-... (title) is stuck: kudu has been idle for 5 min with it still open."  It is a notice (=clawt_alert_tier_for_event()=), so the clients' notification list carries it with that sentence, and the daemon log says it once.  A pod binds it as ~on_task_stuck~ ([[file:automation.org][automation.org]]):
 
 #+begin_src
 pod fleet = clawtilla->new();
 
-fleet->on_task_stuck where event->signal == "missed_handback" =>
-    clawtilla->message_agent(agent: "{event->agent}",
-                             body: "{event->message} Read your mailbox.");
+fleet->on_task_stuck where event->signal == "hung_turn" =>
+    clawtilla->notify(title: "{event->agent} looks hung",
+                      body: "{event->message}");
 #+end_src
 
-** The delegator is told, and the task is marked
+A pod should not message the assignee about an orphan or a missed hand-back: the daemon nudges it itself (below), in the conversation the work is in, and ~message_agent~ would land in a direct room instead -- a second session of the agent, starting the same work over beside the first.
 
-On ~task.stuck~ the daemon does two things besides publishing the event (src/core/daemon-stuck.c).
+** The delegator is told, the assignee nudged, and the task is marked
 
-*One notice to the delegator*, one way, in the conversation the task was delegated from (the delegator-assignee room when it has none), when the delegator is an agent other than the assignee. A task the operator created has no notice, only the mark. For an orphaned task it reads "kudu has been idle on task-... for 5 min with no pending wait or turn; last note: ..." (=none= when there is no progress note); the other two signals send the event's sentence with the last note after it. The assignee is not nudged.
+On ~task.stuck~ the daemon does three things besides publishing the event (src/core/daemon-stuck.c).
+
+*One notice to the delegator*, one way, in the conversation the task was delegated from (the delegator-assignee room when it has none), when the delegator is an agent other than the assignee. A task the operator created has no notice, only the mark and the nudge. For an orphaned task it reads "kudu has been idle on task-... for 5 min with no pending wait or turn; last note: ..." (=none= when there is no progress note); the other two signals send the event's sentence with the last note after it.
+
+*One nudge to the assignee* (since 0.87.0, VENTURE #377), so that a stall nobody is watching -- the operator's own task, typically -- starts a turn instead of sitting marked.  It is a message from clawtilla (=CLAWT_SYSTEM_SENDER=) to the assignee alone (=only_for=), carrying the task's id, and it goes through the router and the mailbox like any other: a nudge turn is a turn, and ends the stall the way any turn does.  The mailbox write is the store writer's, not the daemon thread's.
+
+- *Where.*  The conversation the work is already in: the task's own room (~task:ID~, its ~thread_room~), or, for a task without one, the room its delegator and assignee share, where its assignment arrived.  Never a room made for the purpose and never a direct message from elsewhere: a room is a session key, and a new one would start a second session of the agent on the same work.
+- *What it says.*  For an orphan, "Task task-... (title) is still open and you have been idle on it for 5 min with no wait set. Last note: ...". For a missed hand-back, which child settled and how long ago, and to read its result with ~clawtilla_task_result~.  Then what to do: carry it on, set a wait (~clawtilla_wait_until~), report progress (~clawtilla_task_progress~), or finish it (~clawtilla_task_complete~) -- and that a turn that simply ends is taken as the task finishing, so one stopping with the work open calls ~clawtilla_task_progress~ last.
+- *Once per stall.*  Sent when the mark is set, never again while it stays set; whatever clears the mark (below) ends the episode, and the next stall is nudged again.
+- *A cap per task.*  =orchestration.stuck.max_nudges= (default 3) over the task's life.  The count is stored with the task (~stuck_nudges~ in its record, and on ~task.show~ when above 0), so a daemon restart does not hand it back.  Past the cap the task is still marked and its delegator still told; the assignee hears nothing more.
+- *Which signals.*  =orchestration.stuck.nudge_signals=, by default ~orphaned~ and ~missed_handback~.  Never ~hung_turn~: that turn is still running, a message cannot reach it before it ends, and =agents.runtime.turn_timeout_seconds= is what deals with it.  The configuration check refuses the name, and the daemon skips it if it is there anyway.
+- *Who.*  Only an assignee this daemon runs that is running (or starting, or running with a sick link), enabled and not paused on its session allowance.  A stopped agent is not nudged: nothing in clawtilla starts an agent somebody stopped, and its work is handed back to it with a line saying so when it starts.  An agent over its daily spending cap is refused by the router, and a refused nudge is not counted.  ~blocked~, ~unassigned~ and ~review~ tasks are not watched, so never nudged.
+- *Off.*  =orchestration.stuck.nudge_assignee: false= keeps the mark and the delegator's notice only.
+
+The event says when it was sent: ~nudge_sent~ is =true= on that ~task.stuck~.
 
 *A mark*, ~stuck_since~ (Unix seconds, when the stall began), on the task: in ~task.list~ and ~task.show~, on ~task.board~ cards and chips, as =stuck 7m= from ~clawtilla task list~, ~show~ and ~board~ and from ~clawtilla_task_list~ and ~clawtilla_task_status~, and as a =stuck= badge on the GTK, web and libregnum board cards.
 
-The mark is the episode: while it is set nothing more is sent. It is cleared when the task moves:
+The mark is the episode: while it is set nothing more is sent, neither notice nor nudge. It is cleared when the task moves:
 
 - a progress note (~clawtilla_task_progress~);
 - a change of state (completion, review, cancel, block, re-queue) or of owner;
@@ -388,7 +402,7 @@ The mark is the episode: while it is set nothing more is sent. It is cleared whe
 - the assignee starting a turn, unless every turn it is running is about some other task;
 - the assignee setting a wait.
 
-A later stall is then a new one and is told again. The mark is held in memory, so after a daemon restart a task still stuck is marked and told once more, a budget later.
+A later stall is then a new one and is told, and nudged, again. The mark is held in memory, so after a daemon restart a task still stuck is marked and told once more, a budget later, and nudged once more if its stored count is under the cap.
 
 * What the lists say about themselves
 

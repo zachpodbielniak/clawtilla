@@ -1537,6 +1537,38 @@ static const ClawtSchemaEntry schema[] = {
   "agents.runtime.turn_timeout_seconds is the limit that stops a turn.\n"
   "0 turns the signal off.", "0.82.0" },
 
+{ "orchestration.stuck.nudge_assignee", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "true", NULL,
+  "Whether a stuck task's assignee is nudged as well as marked.\n"
+  "\n"
+  "The nudge is one message from clawtilla, to the assignee alone, in\n"
+  "the conversation the work is in: the task's own room, or the one its\n"
+  "assignment arrived in. A separate room would start a second session\n"
+  "of the agent on the same work. It names the task, how long the agent\n"
+  "has been idle with it and its last note, and says what to do: carry\n"
+  "it on, set a wait, report progress or finish it. One nudge per stall,\n"
+  "sent when the task is marked. Only a running agent is nudged, never\n"
+  "one that is stopped, disabled or paused, and never about a blocked,\n"
+  "unassigned or in-review task. false keeps only the mark and the\n"
+  "delegator's notice.", "0.87.0" },
+
+{ "orchestration.stuck.nudge_signals", CLAWT_SCHEMA_STRING_LIST,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "orphaned,missed_handback", NULL,
+  "The stuck signals that nudge the assignee.\n"
+  "\n"
+  "orphaned, missed_handback, or both. hung_turn is refused: that\n"
+  "turn is still running, and agents.runtime.turn_timeout_seconds is\n"
+  "what deals with it. An empty list nudges nobody.", "0.87.0" },
+
+{ "orchestration.stuck.max_nudges", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "3", NULL,
+  "How many times one task's assignee may be nudged over the task's\n"
+  "life.\n"
+  "\n"
+  "The count is stored with the task, so a daemon restart does not\n"
+  "reset it. Past it the task is still marked and its delegator still\n"
+  "told; the assignee is not nudged again. 0 nudges nobody.", "0.87.0" },
+
 { "cost", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "What kind of work the fleet's spend went on.\n"
   "\n"

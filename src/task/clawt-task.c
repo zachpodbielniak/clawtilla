@@ -140,6 +140,14 @@ struct _ClawtTask {
     gint64 stuck_since;
 
     /*
+     * How many times the daemon has nudged the assignee about a stall
+     * (VENTURE #377).  Stored, unlike the mark: orchestration.stuck.
+     * max_nudges caps it over the task's life, and a restart must not
+     * hand the task its whole allowance back.
+     */
+    guint stuck_nudges;
+
+    /*
      * Everyone who has owned it, oldest first, with the current
      * assignee always last.  One array rather than a "previous owner"
      * field: a task can be handed on twice, and the second handoff would
@@ -323,6 +331,7 @@ clawt_task_copy(ClawtTask *self)
     copy->progress_at = self->progress_at;
     copy->reported_at = self->reported_at;
     copy->activity_at = self->activity_at;
+    copy->stuck_nudges = self->stuck_nudges;
 
     /*
      * Deep, because g_ptr_array_copy() carries the source's element-free
@@ -983,6 +992,20 @@ clawt_task_set_stuck_since(ClawtTask *self, gint64 since)
     self->stuck_since = since;
 }
 
+guint
+clawt_task_get_stuck_nudges(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->stuck_nudges;
+}
+
+void
+clawt_task_set_stuck_nudges(ClawtTask *self, guint nudges)
+{
+    g_return_if_fail(self != NULL);
+    self->stuck_nudges = nudges;
+}
+
 gchar *
 clawt_task_stuck_label(gint64 stuck_since, gint64 now)
 {
@@ -1435,6 +1458,8 @@ clawt_task_to_json(ClawtTask *self)
     add_int(builder, "progress_at", self->progress_at);
     add_int(builder, "reported_at", self->reported_at);
     add_int(builder, "kept_open_at", self->kept_open_at);
+    if (self->stuck_nudges > 0)
+        add_int(builder, "stuck_nudges", self->stuck_nudges);
 
     /* By nickname, so the file survives the enum being reordered. */
     json_builder_set_member_name(builder, "state");
@@ -1653,6 +1678,8 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->progress_at = int_member(object, "progress_at");
     self->reported_at = int_member(object, "reported_at");
     self->kept_open_at = int_member(object, "kept_open_at");
+    self->stuck_nudges = (guint)CLAMP(int_member(object, "stuck_nudges"), 0,
+                                      (gint64)G_MAXUINT);
 
     /*
      * When the state last moved.  A task saved before 0.78.0 has none:

@@ -1415,6 +1415,32 @@ gint64 clawt_task_get_stuck_since(ClawtTask *self);
 void clawt_task_set_stuck_since(ClawtTask *self, gint64 since);
 
 /**
+ * clawt_task_get_stuck_nudges:
+ * @self: a #ClawtTask
+ *
+ * How many times the daemon has nudged this task's assignee about a
+ * stall (`orchestration.stuck.nudge_assignee`).  Stored with the task,
+ * so `orchestration.stuck.max_nudges` holds across a daemon restart.
+ *
+ * Returns: the number of nudges sent, 0 for none
+ *
+ * Since: 0.87.0
+ */
+guint clawt_task_get_stuck_nudges(ClawtTask *self);
+
+/**
+ * clawt_task_set_stuck_nudges:
+ * @self: a #ClawtTask
+ * @nudges: the number of nudges sent so far
+ *
+ * Records how many times the assignee has been nudged.  The caller
+ * saves the task.
+ *
+ * Since: 0.87.0
+ */
+void clawt_task_set_stuck_nudges(ClawtTask *self, guint nudges);
+
+/**
  * clawt_task_stuck_label:
  * @stuck_since: a task's `stuck_since`, a Unix time, or 0
  * @now: the clock, a Unix time

@@ -990,7 +990,10 @@ test_daemon_notice_once_per_stall(void)
 	g_assert_nonnull(strstr(g_ptr_array_index(notices, 0), expect));
 	g_clear_pointer(&notices, g_ptr_array_unref);
 	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
-	/* the assignee is not told */
+	/*
+	 * the assignee gets no notice; and, stopped, no nudge either
+	 * (VENTURE #377: only a running agent is nudged)
+	 */
 	g_assert_cmpuint(count_notices(&fixture, "kudu"), ==, 0);
 
 	/* the detector saying it again, about a task that has not moved */
@@ -1098,6 +1101,489 @@ test_daemon_stuck_is_shown(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── Nudging the assignee (VENTURE #377) ─────────────────────────── */
+
+/* The fixture's agents are never linked: this says they are running. */
+static gboolean
+fake_running(ClawtDaemon *self, const gchar *agent_id)
+{
+	(void)self;
+	(void)agent_id;
+
+	return TRUE;
+}
+
+/* The nudges waiting in @agent_id's mailbox, oldest first, as items. */
+static GPtrArray *
+nudges(DaemonFixture *fixture, const gchar *agent_id)
+{
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), agent_id);
+	g_autoptr(GPtrArray) items = NULL;
+	GPtrArray *out = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
+	guint i;
+
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(agent), NULL);
+
+	for (i = 0; items != NULL && i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (g_strcmp0(clawt_mailbox_item_get_from(item),
+		              CLAWT_SYSTEM_SENDER) == 0 &&
+		    strstr(clawt_mailbox_item_get_body(item), " is still open") !=
+		        NULL)
+			g_ptr_array_add(out, clawt_mailbox_item_copy(item));
+	}
+
+	return out;
+}
+
+static guint
+count_nudges(DaemonFixture *fixture, const gchar *agent_id)
+{
+	g_autoptr(GPtrArray) found = nudges(fixture, agent_id);
+
+	return found->len;
+}
+
+/* How many task.stuck events since @cursor say a nudge was sent. */
+static guint
+nudge_events(DaemonFixture *fixture, guint64 cursor)
+{
+	g_autoptr(GPtrArray) all = clawt_event_bus_replay(fixture->daemon->bus,
+	                                                  cursor, NULL);
+	guint found = 0;
+	guint i;
+
+	for (i = 0; all != NULL && i < all->len; i++) {
+		ClawtEvent *event = g_ptr_array_index(all, i);
+
+		if (g_strcmp0(clawt_event_get_kind(event), "task.stuck") == 0 &&
+		    g_strcmp0(clawt_event_get_detail(event, "nudge_sent"),
+		              "true") == 0)
+			found++;
+	}
+
+	return found;
+}
+
+/*
+ * A running task the operator gave kudu, in a room of its own when
+ * @own_room (`task:<id>`, as `thread: new` and a checkout make one).
+ */
+static const gchar *
+operator_task(DaemonFixture *fixture, gboolean own_room)
+{
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	ClawtTask *task = clawt_task_manager_create(tasks, "user", "kudu",
+	                                            "do the thing", NULL, NULL);
+
+	g_assert_nonnull(task);
+
+	if (own_room) {
+		ClawtRoom *room = clawt_room_manager_get_task(
+			fixture->daemon->rooms, clawt_task_get_id(task), "user", "kudu");
+
+		clawt_task_set_thread_room(task, clawt_room_get_id(room));
+		clawt_task_manager_save(tasks, task, NULL);
+	}
+
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+	return clawt_task_get_id(task);
+}
+
+/* `stuck_nudges` as task.show says it for @task_id, 0 when absent. */
+static gint64
+shown_nudges(DaemonFixture *fixture, const gchar *task_id)
+{
+	g_autofree gchar *payload = g_strdup_printf("{\"task\":\"%s\"}",
+	                                            task_id);
+	g_autoptr(JsonNode) reply = ipc(fixture, "task.show", payload);
+	JsonObject *task = json_object_get_object_member(
+		clawt_ipc_frame_get_payload(reply), "task");
+
+	return json_object_get_int_member_with_default(task, "stuck_nudges", 0);
+}
+
+/*
+ * The operator's task, its assignee idle with no wait: one nudge, to
+ * kudu alone, from clawtilla, in the task's own room.  Another budget
+ * with nothing changed, or the detector saying it again: nothing more.
+ * A progress note and, separately, a turn and idle again each start a
+ * new episode and nudge again; past max_nudges (3) the task is still
+ * marked and nobody is nudged.
+ */
+static void
+test_daemon_nudge_once_per_episode(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) found = NULL;
+	g_autofree gchar *room = NULL;
+	ClawtMailboxItem *item;
+	ClawtTaskManager *tasks;
+	const gchar *id;
+	guint64 cursor;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+	id = operator_task(&fixture, TRUE);
+
+	run_for(fixture.context, 900);
+	found = nudges(&fixture, "kudu");
+	g_assert_cmpuint(found->len, ==, 1);
+	item = g_ptr_array_index(found, 0);
+	room = g_strconcat("task:", id, NULL);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(item), ==, room);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(item), ==, id);
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(item),
+	                        "you have been idle on it for 0 min with no "
+	                        "wait set. Last note: none."));
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(item),
+	                        "clawtilla_wait_until"));
+	g_clear_pointer(&found, g_ptr_array_unref);
+	g_assert_cmpuint(count_nudges(&fixture, "oryx"), ==, 0);
+	g_assert_cmpuint(nudge_events(&fixture, cursor), ==, 1);
+	g_assert_cmpint(shown_nudges(&fixture, id), ==, 1);
+
+	/* another budget, nothing changed; and the detector again */
+	run_for(fixture.context, 900);
+	g_signal_emit_by_name(fixture.daemon->stuck, "stuck", id, "kudu",
+	                      (gint)CLAWT_STUCK_ORPHANED, g_get_real_time(), NULL);
+	run_for(fixture.context, 100);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 1);
+
+	/* progress: a new episode, nudged again, with the note */
+	g_assert_true(clawt_task_manager_note_progress(tasks, id, "half way"));
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+	run_for(fixture.context, 900);
+	found = nudges(&fixture, "kudu");
+	g_assert_cmpuint(found->len, ==, 2);
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(
+		g_ptr_array_index(found, 1)), "Last note: half way."));
+	g_clear_pointer(&found, g_ptr_array_unref);
+
+	/* a turn and idle again: the third */
+	set_working(&fixture, "kudu", TRUE);
+	set_working(&fixture, "kudu", FALSE);
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 3);
+
+	/* past max_nudges: marked, not nudged */
+	set_working(&fixture, "kudu", TRUE);
+	set_working(&fixture, "kudu", FALSE);
+	run_for(fixture.context, 900);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 3);
+	g_assert_cmpuint(nudge_events(&fixture, cursor), ==, 3);
+	g_assert_cmpint(shown_nudges(&fixture, id), ==, 3);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The count is the task's and is stored: a daemon that restarts after
+ * the third nudge marks the task again and does not nudge a fourth time.
+ */
+static void
+test_daemon_nudge_cap_survives_a_restart(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *path = NULL;
+	ClawtTask *task;
+	g_autofree gchar *id = NULL;
+	guint i;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	id = g_strdup(operator_task(&fixture, TRUE));
+
+	for (i = 0; i < 3; i++) {
+		if (i > 0) {
+			set_working(&fixture, "kudu", TRUE);
+			set_working(&fixture, "kudu", FALSE);
+		}
+		run_for(fixture.context, 900);
+	}
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 3);
+
+	/* the same state directory, a new daemon */
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	clawt_daemon_stop(fixture.daemon);
+	g_clear_object(&fixture.daemon);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	fixture.daemon = clawt_daemon_new(path, fixture.context);
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+	clawt_daemon_turn_set_pid_func(fixture.daemon, fake_pid);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+
+	task = clawt_task_manager_get(clawt_daemon_get_tasks(fixture.daemon), id);
+	g_assert_nonnull(task);
+	g_assert_cmpuint(clawt_task_get_stuck_nudges(task), ==, 3);
+	g_assert_true(clawt_task_state_is_active(clawt_task_get_state(task)));
+
+	run_for(fixture.context, 900);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 3);
+
+	daemon_teardown(&fixture);
+}
+
+/* A missed hand-back nudges the owner, names the child, says read it. */
+static void
+test_daemon_nudge_missed_handback(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) found = NULL;
+	g_autofree gchar *expect = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *child;
+	const gchar *parent;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 300, 0);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+
+	parent = operator_task(&fixture, TRUE);
+	child = clawt_task_manager_create(tasks, "kudu", "oryx", "build it",
+	                                  parent, NULL);
+	g_assert_nonnull(child);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(child)));
+	set_working(&fixture, "oryx", TRUE);
+	run_for(fixture.context, 100);
+	g_assert_true(clawt_task_manager_complete(tasks, clawt_task_get_id(child),
+	                                          "built"));
+	set_working(&fixture, "oryx", FALSE);
+
+	run_for(fixture.context, 1200);
+	found = nudges(&fixture, "kudu");
+	g_assert_cmpuint(found->len, ==, 1);
+	expect = g_strdup_printf("Its child %s settled", clawt_task_get_id(child));
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(
+		g_ptr_array_index(found, 0)), expect));
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(
+		g_ptr_array_index(found, 0)), "clawtilla_task_result"));
+	g_assert_cmpuint(count_nudges(&fixture, "oryx"), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A hung turn is reported and marked, and never nudges -- not even with
+ * hung_turn written into nudge_signals behind the validator's back.
+ */
+static void
+test_daemon_nudge_never_for_a_hung_turn(void)
+{
+	DaemonFixture fixture = { 0 };
+	static const gchar *const every[] = {
+		"orphaned", "missed_handback", "hung_turn", NULL
+	};
+	g_autoptr(GPtrArray) lines = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *task;
+	guint64 cursor;
+	guint i;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	g_assert_true(clawt_config_set_string_list(fixture.daemon->config,
+		"orchestration.stuck.nudge_signals", every));
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 0, 0, 600);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+
+	task = clawt_task_manager_create(tasks, "user", "kudu", "test it",
+	                                 NULL, NULL);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+	set_working(&fixture, "kudu", TRUE);
+
+	for (i = 0; i < 15; i++) {
+		publish_typing(&fixture, "kudu", clawt_task_get_id(task));
+		run_for(fixture.context, 100);
+	}
+	lines = stuck_events(&fixture, cursor);
+	g_assert_cmpuint(lines->len, ==, 1);
+	g_assert_nonnull(strstr(g_ptr_array_index(lines, 0), "hung_turn"));
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 0);
+	g_assert_cmpuint(nudge_events(&fixture, cursor), ==, 0);
+
+	set_working(&fixture, "kudu", FALSE);
+	daemon_teardown(&fixture);
+}
+
+/* nudge_assignee false: the mark and the delegator's notice, as before. */
+static void
+test_daemon_nudge_off(void)
+{
+	DaemonFixture fixture = { 0 };
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	g_assert_true(clawt_config_set_boolean(fixture.daemon->config,
+		"orchestration.stuck.nudge_assignee", FALSE));
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+
+	id = stuck_task(&fixture);
+	run_for(fixture.context, 900);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 1);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A pending wait, or a child still open, is not a stall: nobody is
+ * marked and nobody nudged.
+ */
+static void
+test_daemon_nudge_not_with_a_wait_or_an_open_child(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *workspace = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *parent;
+	ClawtTask *child;
+	ClawtAgent *oryx;
+	const gchar *id;
+	guint64 cursor;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 300, 0);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+
+	/* oryx on a wait, with a task of its own */
+	oryx = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "oryx");
+	workspace = clawt_agent_config_get_workspace(clawt_agent_get_config(oryx));
+	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+	set_a_wait(&fixture, "oryx");
+
+	/* kudu, idle, with its task handed on to oryx and still open */
+	id = operator_task(&fixture, TRUE);
+	parent = clawt_task_manager_get(tasks, id);
+	child = clawt_task_manager_create(tasks, "kudu", "oryx", "build it",
+	                                  clawt_task_get_id(parent), NULL);
+	g_assert_nonnull(child);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(child)));
+
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 0);
+	g_assert_cmpuint(count_nudges(&fixture, "oryx"), ==, 0);
+	g_assert_cmpuint(nudge_events(&fixture, cursor), ==, 0);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), ==, 0);
+	g_assert_cmpint(shown_stuck_since(&fixture, clawt_task_get_id(child)), ==,
+	                0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A stopped assignee is marked and not nudged: nothing starts an agent
+ * somebody stopped, and its work is handed back to it when it starts.
+ */
+static void
+test_daemon_nudge_not_a_stopped_agent(void)
+{
+	DaemonFixture fixture = { 0 };
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	id = operator_task(&fixture, TRUE);
+
+	run_for(fixture.context, 900);
+	g_assert_cmpint(shown_stuck_since(&fixture, id), >, 0);
+	g_assert_cmpuint(count_nudges(&fixture, "kudu"), ==, 0);
+	g_assert_cmpint(shown_nudges(&fixture, id), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A task with no room of its own is nudged in the room its delegator and
+ * assignee share, where its assignment arrived -- not in a `task:` room
+ * made for the purpose, which would be a second session on the work.
+ */
+static void
+test_daemon_nudge_in_the_shared_room(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) found = NULL;
+	ClawtRoom *shared;
+	g_autofree gchar *own = NULL;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	clawt_daemon_stuck_set_running_func(fixture.daemon, fake_running);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	id = operator_task(&fixture, FALSE);
+
+	run_for(fixture.context, 900);
+	found = nudges(&fixture, "kudu");
+	g_assert_cmpuint(found->len, ==, 1);
+	shared = clawt_room_manager_get_direct(fixture.daemon->rooms, "user",
+	                                       "kudu");
+	g_assert_cmpstr(clawt_mailbox_item_get_room(g_ptr_array_index(found, 0)),
+	                ==, clawt_room_get_id(shared));
+	own = g_strconcat("task:", id, NULL);
+	g_assert_null(clawt_room_manager_get(fixture.daemon->rooms, own));
+
+	daemon_teardown(&fixture);
+}
+
+/* The configuration check refuses hung_turn and names it; defaults hold. */
+static void
+test_config_nudge_signals(void)
+{
+	g_autoptr(ClawtConfig) plain = NULL;
+	g_autoptr(ClawtConfig) hung = NULL;
+	g_autoptr(ClawtConfig) bogus = NULL;
+	g_autoptr(GError) error = NULL;
+	g_auto(GStrv) signals = NULL;
+
+	plain = clawt_config_load_from_string("agents: []\n", &error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_config_validate(plain, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_config_get_boolean(plain,
+		"orchestration.stuck.nudge_assignee"));
+	g_assert_cmpint(clawt_config_get_int(plain,
+		"orchestration.stuck.max_nudges"), ==, 3);
+	signals = clawt_config_get_string_list(plain,
+		"orchestration.stuck.nudge_signals");
+	g_assert_cmpuint(g_strv_length(signals), ==, 2);
+	g_assert_cmpstr(signals[0], ==, "orphaned");
+	g_assert_cmpstr(signals[1], ==, "missed_handback");
+
+	hung = clawt_config_load_from_string(
+		"orchestration:\n  stuck:\n"
+		"    nudge_signals: [orphaned, hung_turn]\n", &error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_config_validate(hung, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, "may not name hung_turn"));
+	g_clear_error(&error);
+
+	bogus = clawt_config_load_from_string(
+		"orchestration:\n  stuck:\n"
+		"    nudge_signals: [orphan]\n", &error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_config_validate(bogus, &error));
+	g_assert_nonnull(strstr(error->message, "'orphan'"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1128,6 +1614,22 @@ main(int argc, char **argv)
 	                test_daemon_notice_not_with_a_wait);
 	g_test_add_func("/stuck/daemon/stuck-is-shown",
 	                test_daemon_stuck_is_shown);
+	g_test_add_func("/stuck/daemon/nudge/once-per-episode",
+	                test_daemon_nudge_once_per_episode);
+	g_test_add_func("/stuck/daemon/nudge/cap-survives-a-restart",
+	                test_daemon_nudge_cap_survives_a_restart);
+	g_test_add_func("/stuck/daemon/nudge/missed-handback",
+	                test_daemon_nudge_missed_handback);
+	g_test_add_func("/stuck/daemon/nudge/never-for-a-hung-turn",
+	                test_daemon_nudge_never_for_a_hung_turn);
+	g_test_add_func("/stuck/daemon/nudge/off", test_daemon_nudge_off);
+	g_test_add_func("/stuck/daemon/nudge/not-with-a-wait-or-an-open-child",
+	                test_daemon_nudge_not_with_a_wait_or_an_open_child);
+	g_test_add_func("/stuck/daemon/nudge/not-a-stopped-agent",
+	                test_daemon_nudge_not_a_stopped_agent);
+	g_test_add_func("/stuck/daemon/nudge/in-the-shared-room",
+	                test_daemon_nudge_in_the_shared_room);
+	g_test_add_func("/stuck/config/nudge-signals", test_config_nudge_signals);
 
 	return g_test_run();
 }

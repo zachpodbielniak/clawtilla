@@ -6055,6 +6055,53 @@ validate_conditional_routines(ClawtConfig *self, GError **error)
     return TRUE;
 }
 
+/*
+ * orchestration.stuck.nudge_signals names stuck signals, and not every
+ * one: a hung turn is a turn still running, which a message cannot
+ * reach until it ends, and agents.runtime.turn_timeout_seconds is what
+ * ends it.  Said here, where somebody asked whether the file is right;
+ * the daemon also skips such an entry (daemon-stuck.c), so a file that
+ * was never validated still nudges nobody about one.
+ */
+static gboolean
+validate_stuck_nudges(ClawtConfig *self, GError **error)
+{
+    g_auto(GStrv) signals = clawt_config_get_string_list(
+        self, "orchestration.stuck.nudge_signals");
+    guint i;
+
+    for (i = 0; signals != NULL && signals[i] != NULL; i++) {
+        const gchar *nick = g_strstrip(signals[i]);
+
+        if (g_strcmp0(nick, "hung_turn") == 0) {
+            g_set_error_literal(error, CLAWT_ERROR,
+                CLAWT_ERROR_CONFIG_INVALID,
+                "orchestration.stuck.nudge_signals may not name hung_turn: "
+                "that turn is still running, and "
+                "agents.runtime.turn_timeout_seconds is what stops it");
+            return FALSE;
+        }
+
+        if (g_strcmp0(nick, "orphaned") != 0 &&
+            g_strcmp0(nick, "missed_handback") != 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "orchestration.stuck.nudge_signals: '%s' is not a "
+                        "signal that nudges; use orphaned or "
+                        "missed_handback", nick);
+            return FALSE;
+        }
+    }
+
+    if (clawt_config_get_int(self, "orchestration.stuck.max_nudges") < 0) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "orchestration.stuck.max_nudges must be 0 or "
+                            "more");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 gboolean
 clawt_config_validate_file(const gchar *path,
                           gboolean strict,
@@ -6272,6 +6319,9 @@ clawt_config_validate(ClawtConfig *self, GError **error)
         return FALSE;
 
     if (!validate_cost_tags(self, error))
+        return FALSE;
+
+    if (!validate_stuck_nudges(self, error))
         return FALSE;
 
     return TRUE;

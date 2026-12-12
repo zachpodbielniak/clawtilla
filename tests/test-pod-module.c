@@ -697,7 +697,8 @@ test_failure_events_reach_the_pod(void)
     static const gchar *const on_dropped[] = { "reason", "delivery",
                                                "max_pending", NULL };
     static const gchar *const on_stuck[] = { "task", "signal", "since",
-                                             "child", "message", NULL };
+                                             "child", "nudge_sent",
+                                             "message", NULL };
     guint i;
 
     g_signal_connect(instance, "event-fired", G_CALLBACK(on_fired), &fired);

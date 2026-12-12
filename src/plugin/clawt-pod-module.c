@@ -66,8 +66,9 @@ static const EventName events[] = {
     { "on_task_stuck", "task.stuck",
       "An open task stopped moving with nothing failing; `signal` says how "
       "(orphaned, missed_handback or hung_turn), `task`, `agent`, `since` "
-      "and `message` say which, and `child` names the child that settled "
-      "for a missed hand-back" },
+      "and `message` say which, `child` names the child that settled "
+      "for a missed hand-back, and `nudge_sent` is true when the assignee "
+      "was nudged" },
     { "on_wait_changed", "wait.changed",
       "One of an agent's waits held, expired, was cancelled or ended; "
       "`wait` and `state` say which" },
@@ -486,7 +487,8 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
      * `occurrences` from incident.opened; `delivery` and `max_pending`
      * from trigger.dropped; `waiting_on` and `question` from a
      * task.changed whose task waits on somebody; `base` from
-     * integration.health; `signal`, `since` and `child` from task.stuck.
+     * integration.health; `signal`, `since`, `child` and `nudge_sent`
+     * from task.stuck.
      */
     {
         static const gchar *const carried[] = {
@@ -498,7 +500,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
             "message", "wait", "decision", "how", "answer", "via",
             "kind", "team", "routine", "recipient", "occurrences",
             "delivery", "max_pending", "waiting_on", "question", "base",
-            "signal", "since", "child",
+            "signal", "since", "child", "nudge_sent",
             NULL
         };
         gsize k;

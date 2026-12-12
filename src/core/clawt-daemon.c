@@ -12080,6 +12080,10 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
         json_builder_set_member_name(builder, "stuck_since");
         json_builder_add_int_value(builder, clawt_task_get_stuck_since(task));
     }
+    if (clawt_task_get_stuck_nudges(task) > 0) {
+        json_builder_set_member_name(builder, "stuck_nudges");
+        json_builder_add_int_value(builder, clawt_task_get_stuck_nudges(task));
+    }
 
     json_builder_set_member_name(builder, "depth");
     json_builder_add_int_value(builder, clawt_task_get_depth(task));
