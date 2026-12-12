@@ -85,7 +85,7 @@ typedef struct {
 
 typedef struct {
     gint              ref_count;
-    ClawtIpcServer   *server;      /* unowned */
+    ClawtIpcServer   *server;      /* unowned; NULL once closed */
     GSocketConnection *connection;
     GIOStream        *tls;         /* the TLS layer over a TCP connection, or NULL */
     GInputStream     *input;
@@ -648,6 +648,7 @@ static void
 client_close(Client *client)
 {
     GSocket *socket = NULL;
+    ClawtIpcServer *server;
 
     if (client->closing)
         return;
@@ -669,7 +670,17 @@ client_close(Client *client)
     if (client->connection != NULL)
         g_io_stream_close(G_IO_STREAM(client->connection), NULL, NULL);
 
-    g_ptr_array_remove(client->server->clients, client);
+    /*
+     * The client can outlive the server: a deferred reply holds it, and
+     * a check still running when the daemon went answers into it later.
+     * Its server pointer is unowned, so it is cleared here, before the
+     * array drops what may be the server's last say in the matter --
+     * routine.test answering after the daemon was disposed read the
+     * freed server's reply gate through it.
+     */
+    server = client->server;
+    client->server = NULL;
+    g_ptr_array_remove(server->clients, client);
 }
 
 static gboolean
