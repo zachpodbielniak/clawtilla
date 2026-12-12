@@ -24,6 +24,14 @@ make parity             # the two graphical clients cover the same daemon
 make help               # every target, with a line each
 #+end_src
 
+Several goals on one command line run one after another, each in its own
+sub-make with the full ~-j~: ~make -j clean all test~ is ~clean~, then
+~all~, then ~test~.  Run together in one make, ~all~ and ~test~ each
+built =deps/libreclaw= on a fresh checkout -- ~all~ from its recipe and
+~test~ through the archive its binaries link -- and the two copies of
+libreclaw's module step collided on the same =.so.tmp= files, failing
+the build with ~mv: cannot stat~ and no compiler message (VENTURE #410).
+
 ~make tests~ builds the suite without running it, which is what the
 zero-warnings check wants: ~make clean tests~ compiles every test binary
 and says nothing else.  It is worth knowing that this target did not
