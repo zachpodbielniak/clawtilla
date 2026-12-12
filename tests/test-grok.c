@@ -4392,6 +4392,391 @@ test_stop_drains_the_store_queue(void)
     fixture_teardown(&fixture);
 }
 
+/* ── grok.setup: a bot set up in one step (VENTURE #349) ───────── */
+
+#define SETUP_MCP_URL "http://box.test:8788/mcp/grok"
+#define SETUP_ROUTINE_URL "https://grok.invalid/automations/webhook/new"
+
+/*
+ * grok.setup over the daemon's socket, as a client sends it: deferred,
+ * and answered once the store worker has written and minted and the
+ * config's writer thread has saved.  Returns the reply's payload, or
+ * NULL with @error set.
+ */
+static JsonNode *
+setup_over_ipc(Fixture *fixture, const gchar *bot, const gchar *url,
+               const gchar *key, GError **error)
+{
+    IpcAnswer answer = { FALSE, NULL, NULL };
+    g_autoptr(ClawtClient) client = NULL;
+    g_autofree gchar *socket = NULL;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "bot");
+    json_builder_add_string_value(builder, bot);
+    json_builder_set_member_name(builder, "routine_url");
+    json_builder_add_string_value(builder, url);
+    json_builder_set_member_name(builder, "routine_key");
+    json_builder_add_string_value(builder, key);
+    json_builder_end_object(builder);
+
+    g_main_context_push_thread_default(fixture->context);
+    socket = g_build_filename(fixture->dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+    clawt_client_request_async(client, "grok.setup",
+                               json_builder_get_root(builder), NULL,
+                               on_ipc_answer, &answer);
+    spin_until_flag(fixture, &answer.done);
+    g_clear_object(&client);
+    g_main_context_pop_thread_default(fixture->context);
+
+    g_assert_true(answer.done);
+
+    if (answer.error != NULL) {
+        g_propagate_error(error, answer.error);
+        return NULL;
+    }
+
+    return answer.reply;
+}
+
+/* Counts the hook calls naming @only; no delay. */
+static void
+count_hook(const gchar *call, gpointer data)
+{
+    if (strstr(call, "grok_setup_mint") != NULL)
+        g_atomic_int_inc((gint *)data);
+}
+
+/*
+ * One step: the routine's address and key stored -- the key in a 0600
+ * file the integration's token names, both in the config on disk -- one
+ * MCP key minted, and one block back that holds the routine prompt, the
+ * MCP URL and the key, the key working on the MCP route.
+ */
+static void
+test_setup_stores_mints_and_answers_one_block(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *key_file = NULL;
+    g_autofree gchar *stored = NULL;
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *listed = NULL;
+    g_autofree gchar *grok_dir = NULL;
+    g_autoptr(GDir) dir = NULL;
+    const gchar *entry;
+    JsonObject *root;
+    const gchar *text;
+    const gchar *key;
+    GStatBuf st;
+    gint mints = 0;
+    guint key_files = 0;
+    guint status = 0;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+    clawt_grok_store_set_test_hook(count_hook, &mints);
+
+    reply = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL,
+                           "crsr_routine_secret", &error);
+    clawt_grok_store_set_test_hook(NULL, NULL);
+    g_assert_no_error(error);
+    g_assert_nonnull(reply);
+    root = json_node_get_object(reply);
+
+    /* One block: the routine prompt, then the MCP URL and the key. */
+    text = json_object_get_string_member(root, "text");
+    key = json_object_get_string_member(root, "key");
+    g_assert_nonnull(key);
+    g_assert_cmpuint(strlen(key), >, 16);
+    g_assert_nonnull(strstr(text, "You are \"chief\""));
+    g_assert_nonnull(strstr(text, "Chief of staff"));
+    g_assert_nonnull(strstr(text, "clawtilla_grok_report"));
+    g_assert_nonnull(strstr(text, SETUP_MCP_URL));
+    g_assert_nonnull(strstr(text, key));
+    g_assert_true(strstr(text, "You are") < strstr(text, "API key: "));
+    g_assert_cmpstr(json_object_get_string_member(root, "mcp_url"), ==,
+                    SETUP_MCP_URL);
+    g_assert_true(json_object_get_boolean_member(root, "secret_shown_once"));
+    g_assert_false(json_object_get_boolean_member(root, "rotated"));
+
+    /* The routine key: 0600, under the state dir, never in the block. */
+    g_assert_null(strstr(text, "crsr_routine_secret"));
+    key_file = g_build_filename(fixture.daemon->state_dir, "grok",
+                                "chief.routine-key", NULL);
+    g_assert_true(g_file_get_contents(key_file, &stored, NULL, NULL));
+    g_assert_cmpstr(stored, ==, "crsr_routine_secret");
+    g_assert_cmpint(g_stat(key_file, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+
+    /* Saved before the answer: the file on disk names both. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &config, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(config, SETUP_ROUTINE_URL));
+    g_assert_nonnull(strstr(config, key_file));
+    g_assert_null(strstr(config, "crsr_routine_secret"));
+
+    /* Exactly one key minted: one mint, one digest file. */
+    g_assert_cmpint(mints, ==, 1);
+    grok_dir = g_build_filename(fixture.daemon->state_dir, "grok", NULL);
+    dir = g_dir_open(grok_dir, 0, NULL);
+    g_assert_nonnull(dir);
+
+    while ((entry = g_dir_read_name(dir)) != NULL)
+        if (g_str_has_suffix(entry, ".mcp-key"))
+            key_files++;
+
+    g_assert_cmpuint(key_files, ==, 1);
+
+    /* And it is the key the MCP route takes. */
+    listed = mcp(&fixture, key, "{\"jsonrpc\":\"2.0\",\"id\":1,"
+                                "\"method\":\"tools/list\"}", &status);
+    g_assert_cmpuint(status, ==, 200);
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Setting up again rotates the MCP key: the answer says so, the new key
+ * works and the old one is refused at once.
+ */
+static void
+test_setup_again_rotates_the_key(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) first = NULL;
+    g_autoptr(JsonNode) second = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *reply = NULL;
+    const gchar *list = "{\"jsonrpc\":\"2.0\",\"id\":1,"
+                        "\"method\":\"tools/list\"}";
+    const gchar *old_key;
+    const gchar *new_key;
+    JsonObject *root;
+    guint status = 0;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+
+    first = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL, "crsr_one",
+                           &error);
+    g_assert_no_error(error);
+    old_key = json_object_get_string_member(json_node_get_object(first),
+                                            "key");
+
+    second = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL, "crsr_two",
+                            &error);
+    g_assert_no_error(error);
+    root = json_node_get_object(second);
+    new_key = json_object_get_string_member(root, "key");
+
+    /* Says so. */
+    g_assert_true(json_object_get_boolean_member(root, "rotated"));
+    g_assert_nonnull(strstr(json_object_get_string_member(root, "notice"),
+                            "old key stopped working"));
+    g_assert_cmpstr(old_key, !=, new_key);
+    g_assert_nonnull(strstr(json_object_get_string_member(root, "text"),
+                            new_key));
+
+    /* The new key works; the old one no longer does. */
+    reply = mcp(&fixture, new_key, list, &status);
+    g_assert_cmpuint(status, ==, 200);
+    g_clear_pointer(&reply, g_free);
+    reply = mcp(&fixture, old_key, list, &status);
+    g_assert_cmpuint(status, ==, 401);
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The routine key written and the MCP key minted while a 10 ms timeout
+ * on the daemon's context keeps firing: both are slowed by the store
+ * hook, and neither runs on the daemon's thread.
+ */
+static void
+test_setup_runs_off_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    SlowStore slow;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+
+    /* The config save is the writer thread's: slow it too. */
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 200);
+    slow_store_install(&slow, &fixture, "grok_setup_");
+    reply = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL,
+                           "crsr_slow", &error);
+    slow_store_remove(&slow);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(reply);
+    /* The key file and the mint: two slowed steps, both off the loop. */
+    g_assert_cmpint(g_atomic_int_get(&slow.calls), ==, 2);
+    slow_store_assert_off_loop(&slow, "grok.setup");
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A save refused -- the config file edited by hand since the daemon read
+ * it -- is the answer, and nothing after it happens: no key file written,
+ * nothing minted, and the bot's MCP key goes on working.
+ */
+static void
+test_setup_refused_save_keeps_the_key(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) first = NULL;
+    g_autoptr(JsonNode) second = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *edited = NULL;
+    g_autofree gchar *key_file = NULL;
+    g_autofree gchar *stored = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autofree gchar *old_key = NULL;
+    guint status = 0;
+    gint mints = 0;
+
+    fixture_setup(&fixture);
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+
+    first = setup_over_ipc(&fixture, "chief", SETUP_ROUTINE_URL, "crsr_one",
+                           &error);
+    g_assert_no_error(error);
+    old_key = g_strdup(json_object_get_string_member(
+        json_node_get_object(first), "key"));
+
+    /* Somebody edits the file by hand: the daemon's next save is refused. */
+    g_assert_true(g_file_get_contents(fixture.config_path, &config, NULL,
+                                      NULL));
+    edited = g_strconcat(config, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    clawt_grok_store_set_test_hook(count_hook, &mints);
+    second = setup_over_ipc(&fixture, "chief",
+                            "https://grok.invalid/automations/webhook/other",
+                            "crsr_two", &error);
+    clawt_grok_store_set_test_hook(NULL, NULL);
+
+    g_assert_null(second);
+    g_assert_nonnull(error);
+    g_test_message("refused: %s", error->message);
+    g_assert_nonnull(strstr(error->message, "MCP key was not changed"));
+
+    /* Nothing minted, nothing written. */
+    g_assert_cmpint(mints, ==, 0);
+    key_file = g_build_filename(fixture.daemon->state_dir, "grok",
+                                "chief.routine-key", NULL);
+    g_assert_true(g_file_get_contents(key_file, &stored, NULL, NULL));
+    g_assert_cmpstr(stored, ==, "crsr_one");
+
+    /* The old MCP key still authenticates. */
+    reply = mcp(&fixture, old_key, "{\"jsonrpc\":\"2.0\",\"id\":1,"
+                                   "\"method\":\"tools/list\"}", &status);
+    g_assert_cmpuint(status, ==, 200);
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
+/* A setup frame, answered in-process. */
+static JsonNode *
+setup_in_process(Fixture *fixture, const gchar *bot, const gchar *url,
+                 const gchar *key)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("grok.setup", "v1");
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "bot");
+    json_builder_add_string_value(builder, bot);
+    json_builder_set_member_name(builder, "routine_url");
+    json_builder_add_string_value(builder, url);
+    json_builder_set_member_name(builder, "routine_key");
+    json_builder_add_string_value(builder, key);
+    json_builder_end_object(builder);
+    clawt_ipc_frame_set_payload(frame, json_builder_get_root(builder));
+
+    return clawt_daemon_handle_request(fixture->daemon, frame);
+}
+
+/*
+ * What is refused before anything is minted -- no endpoint a bot could
+ * reach, an address that is not http(s), no key -- and a key given as a
+ * secret reference, which is named in the config and written nowhere.
+ * In-process, so the caller-waits path is the one exercised.
+ */
+static void
+test_setup_refuses_and_takes_references(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *digest = NULL;
+    g_autofree gchar *key_file = NULL;
+    g_autofree gchar *config = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    digest = g_build_filename(fixture.daemon->state_dir, "grok",
+                              "chief.mcp-key", NULL);
+    key_file = g_build_filename(fixture.daemon->state_dir, "grok",
+                                "chief.routine-key", NULL);
+
+    /* No listener on the tailnet: refused, and nothing minted. */
+    reply = setup_in_process(&fixture, "chief", SETUP_ROUTINE_URL, "crsr_x");
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    g_assert_false(g_file_test(digest, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(key_file, G_FILE_TEST_EXISTS));
+    g_clear_pointer(&reply, json_node_unref);
+
+    clawt_daemon_grok_test_set_mcp_url(SETUP_MCP_URL);
+
+    reply = setup_in_process(&fixture, "chief", "ftp://grok.invalid/x",
+                             "crsr_x");
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    g_clear_pointer(&reply, json_node_unref);
+
+    reply = setup_in_process(&fixture, "chief", SETUP_ROUTINE_URL, "");
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    g_clear_pointer(&reply, json_node_unref);
+
+    reply = setup_in_process(&fixture, "nobody", SETUP_ROUTINE_URL, "crsr_x");
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    g_clear_pointer(&reply, json_node_unref);
+
+    g_assert_false(g_file_test(digest, G_FILE_TEST_EXISTS));
+
+    /* A reference: named, not written. */
+    reply = setup_in_process(&fixture, "chief", SETUP_ROUTINE_URL,
+                             "env:GROK_CHIEF_KEY");
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    payload = clawt_ipc_frame_get_payload(reply);
+    g_assert_cmpstr(json_object_get_string_member(payload,
+                                                  "routine_key_ref"),
+                    ==, "env:GROK_CHIEF_KEY");
+    g_assert_true(g_file_test(digest, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(key_file, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_get_contents(fixture.config_path, &config, NULL,
+                                      NULL));
+    g_assert_nonnull(strstr(config, "GROK_CHIEF_KEY"));
+    g_assert_nonnull(strstr(config, SETUP_ROUTINE_URL));
+
+    clawt_daemon_grok_test_set_mcp_url(NULL);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4513,6 +4898,15 @@ main(int argc, char **argv)
                     test_an_mcp_report_is_taken_off_the_loop);
     g_test_add_func("/grok/keycache/remint",
                     test_the_mcp_key_is_checked_from_memory);
+    g_test_add_func("/grok/setup/one-block",
+                    test_setup_stores_mints_and_answers_one_block);
+    g_test_add_func("/grok/setup/again-rotates",
+                    test_setup_again_rotates_the_key);
+    g_test_add_func("/grok/setup/off-loop", test_setup_runs_off_the_loop);
+    g_test_add_func("/grok/setup/refused-save-keeps-key",
+                    test_setup_refused_save_keeps_the_key);
+    g_test_add_func("/grok/setup/refuses-and-references",
+                    test_setup_refuses_and_takes_references);
     g_test_add_func("/grok/stop/drains-queued-keeps",
                     test_stop_drains_the_store_queue);
     g_test_add_func("/grok/ticket235/live-loop",
