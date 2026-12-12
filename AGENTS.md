@@ -1642,7 +1642,8 @@ versions apart.
   checkout fields it reads are stored on the task, so the text matches
   across a hold and a restart. Git for checkouts goes through
   `clawt-task-checkout.c` (non-interactive, one `safe.directory`), and
-  removal through `clawt_daemon_tasks_remove_checkout()`, which refuses
+  removal through `clawt_daemon_tasks_remove_checkout_start()` (git on a
+  worker, VENTURE #411), which refuses
   active and dirty checkouts and keeps the branch. A trigger's checkout
   paragraph goes above its payload fence, never after it.
 - **Ask a reviewer on `review-requested`, never on the `review` state.**

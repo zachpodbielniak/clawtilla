@@ -3592,6 +3592,153 @@ test_delegate_sync_keeps_the_loop(void)
 }
 
 /*
+ * A finished task with a checkout, made with the ordinary git, for the
+ * removal tests below.  Returns its id; *@path is the checkout.
+ */
+static gchar *
+finished_task_with_checkout(
+	DaemonFixture *fixture,
+	const gchar   *repo,
+	gchar        **path
+){
+	g_autoptr(JsonNode) made = NULL;
+	JsonObject *object;
+	gchar *id;
+
+	made = ask(fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Fix the build", "agent", "worker",
+		                      "repo", repo, NULL));
+	*path = created_checkout_path(made);
+	object = json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+	                                       "task");
+	id = g_strdup(json_object_get_string_member(object, "id"));
+	clawt_task_manager_complete(fixture->daemon->tasks, id, "fixed");
+
+	return id;
+}
+
+/* What every successful removal answers, however it arrived. */
+static void
+assert_checkout_removed(
+	JsonNode    *removed,
+	const gchar *path
+){
+	if (clawt_ipc_frame_is_error(removed))
+		g_test_message("refused: %s", json_object_get_string_member(
+			json_node_get_object(removed), "error"));
+	g_assert_false(clawt_ipc_frame_is_error(removed));
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+	g_assert_false(json_object_get_boolean_member(
+		json_object_get_object_member(
+			json_object_get_object_member(
+				clawt_ipc_frame_get_payload(removed), "task"),
+			"checkout"), "present"));
+}
+
+/*
+ * VENTURE #411: task.checkout_remove ran git -- the dirty check, the
+ * removal, a clone's fetch-back -- inside the request, on the daemon's
+ * loop.  It is on a worker now: over the socket the request is deferred,
+ * in-process the caller runs the context while it waits, and either way
+ * a 20 ms timer keeps firing through git's two-second sleep.
+ */
+static void
+test_checkout_remove_keeps_the_loop(
+	gconstpointer data
+){
+	gboolean over_socket = GPOINTER_TO_INT(data);
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+	GSource *ticker;
+	guint ticks = 0;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	mark = push_slow_git(&fixture, &old_path);
+	ticker = g_timeout_source_new(20);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	/*
+	 * With force: the dirty check runs a confined git, which may only
+	 * execute what the box allows -- not a wrapper in the test's own
+	 * directory -- so the slow git is the removal's.  The dirty check is
+	 * on the same worker, and remove-refuses-dirty covers it.
+	 */
+	if (over_socket)
+		removed = socket_ask(&fixture, "task.checkout_remove",
+			clawt_ipc_payload_new("task", id, "force", "true", NULL));
+	else
+		removed = ask(&fixture, "task.checkout_remove",
+			clawt_ipc_payload_new("task", id, "force", "true", NULL));
+
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(ticks, >=, 20);
+	assert_checkout_removed(removed, path);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The refusals are unchanged by the move: uncommitted work is kept
+ * without force (decided on the worker now) and removed with it.
+ */
+static void
+test_checkout_remove_refuses_dirty(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *scratch = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+	scratch = g_build_filename(path, "uncommitted.txt", NULL);
+	g_assert_true(g_file_set_contents(scratch, "work\n", -1, NULL));
+
+	refused = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_node_get_object(refused), "error"), "uncommitted changes"));
+	g_assert_true(g_file_test(scratch, G_FILE_TEST_EXISTS));
+
+	removed = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, "force", "true", NULL));
+	assert_checkout_removed(removed, path);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * task.diff decides on its worker whether the checkout is still there
  * (VENTURE #411; the stat used to be on the loop): a live checkout is
  * diffed as it stands, uncommitted work included, and a removed one
@@ -6014,6 +6161,14 @@ main(
 	                test_create_over_socket_keeps_the_loop);
 	g_test_add_func("/task-store/checkouts/delegate-sync-keeps-the-loop",
 	                test_delegate_sync_keeps_the_loop);
+	g_test_add_data_func("/task-store/checkouts/remove-in-process-keeps-the-loop",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_checkout_remove_keeps_the_loop);
+	g_test_add_data_func("/task-store/checkouts/remove-over-socket-keeps-the-loop",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_checkout_remove_keeps_the_loop);
+	g_test_add_func("/task-store/checkouts/remove-refuses-dirty",
+	                test_checkout_remove_refuses_dirty);
 	g_test_add_func("/task-store/checkouts/diff-checkout-and-branch",
 	                test_diff_checkout_and_branch);
 	g_test_add_func("/task-store/checkouts/cancel-during-open",

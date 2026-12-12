@@ -3233,11 +3233,30 @@ gboolean clawt_daemon_tasks_hold_for_rate(ClawtDaemon  *self,
 gint64 clawt_daemon_tasks_send_rate_held(ClawtDaemon *self);
 void clawt_daemon_tasks_blocker_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_tasks_review_requested(ClawtDaemon *self, ClawtTask *task);
-gboolean clawt_daemon_tasks_remove_checkout(ClawtDaemon  *self,
-                                            ClawtTask    *task,
-                                            gboolean      force,
-                                            const gchar  *who,
-                                            GError      **error);
+/*
+ * ClawtDaemonCheckoutRemoved:
+ * Told on the daemon's context when a checkout removal ends: @error is
+ * NULL when it was removed (and its history line written).
+ */
+typedef void (*ClawtDaemonCheckoutRemoved)(ClawtDaemon  *self,
+                                           const gchar  *task_id,
+                                           const GError *error,
+                                           gpointer      data);
+/*
+ * clawt_daemon_tasks_remove_checkout_start:
+ * Refuses at once, returning FALSE with @error and never calling @done,
+ * for no checkout, an active task or an assignee no longer configured;
+ * otherwise runs git's dirty check and the removal on a worker and calls
+ * @done on the daemon's context (VENTURE #411).
+ */
+gboolean clawt_daemon_tasks_remove_checkout_start(
+	ClawtDaemon                 *self,
+	ClawtTask                   *task,
+	gboolean                     force,
+	const gchar                 *who,
+	ClawtDaemonCheckoutRemoved   done,
+	gpointer                     data,
+	GError                     **error);
 /*
  * clawt_daemon_tasks_sweep_checkouts:
  * Starts the sweep of old, clean checkouts and returns at once: which

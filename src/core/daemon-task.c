@@ -1483,8 +1483,11 @@ clawt_daemon_handle_task(
                 context = (self->main_context != NULL)
                     ? self->main_context : g_main_context_default();
 
+                /* Pushed as well as run, as the daemon's own loop has it. */
+                g_main_context_push_thread_default(context);
                 while (!wait.done)
                     g_main_context_iteration(context, TRUE);
+                g_main_context_pop_thread_default(context);
 
                 if (wait.reply != NULL)
                     return wait.reply;
@@ -2504,25 +2507,128 @@ clawt_daemon_tasks_reconcile(
 /* The largest diff answered; the rest is cut at a line, and said so. */
 #define CLAWT_DAEMON_DIFF_MAX_BYTES (512 * 1024)
 
+/* One task.checkout_remove, copied off the task for the worker. */
+typedef struct {
+	ClawtDaemon                *daemon;    /* reffed */
+	gchar                      *task_id;
+	gchar                      *repo;
+	gchar                      *root;
+	gchar                      *path;
+	gchar                      *branch;
+	gchar                      *who;
+	ClawtCheckoutMode           mode;
+	gboolean                    force;
+	ClawtDaemonCheckoutRemoved  done;
+	gpointer                    data;
+} RemoveJob;
+
+static void
+remove_job_free(
+	gpointer data
+){
+	RemoveJob *job = data;
+
+	g_object_unref(job->daemon);
+	g_free(job->task_id);
+	g_free(job->repo);
+	g_free(job->root);
+	g_free(job->path);
+	g_free(job->branch);
+	g_free(job->who);
+	g_free(job);
+}
+
+/*
+ * On a worker: the dirty check and the removal, each a git subprocess
+ * (and, for a clone, a fetch of its branch back into the repository).
+ * Only the job's copies are touched.
+ */
+static void
+remove_in_thread(
+	GTask        *task,
+	gpointer      source,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	RemoveJob *job = task_data;
+	GError *error = NULL;
+
+	(void)source;
+	(void)cancellable;
+
+	if (!job->force && g_file_test(job->path, G_FILE_TEST_IS_DIR) &&
+	    clawt_task_checkout_is_dirty(job->path)) {
+		g_task_return_new_error(task, CLAWT_ERROR,
+			CLAWT_ERROR_INVALID_ARGUMENT,
+			"the checkout of task %s has uncommitted changes, which "
+			"removing it would lose; remove it with force to do so "
+			"anyway", job->task_id);
+		return;
+	}
+
+	if (!clawt_task_checkout_remove(job->repo, job->root, job->path,
+	                                job->branch, job->mode, &error)) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the loop: the history line, then whoever asked. */
+static void
+on_remove_done(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	RemoveJob *job = g_task_get_task_data(G_TASK(result));
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+	(void)user_data;
+
+	if (g_task_propagate_boolean(G_TASK(result), &error) &&
+	    job->daemon->tasks != NULL) {
+		g_autofree gchar *what = g_strdup_printf(
+			"checkout removed by %s; branch %s kept in %s",
+			job->who, job->branch, job->repo);
+
+		clawt_task_manager_record(job->daemon->tasks, job->task_id, what);
+	}
+
+	job->done(job->daemon, job->task_id, error, job->data);
+}
+
 /*
  * Removes a task's checkout, keeping its branch, and says so in its
  * history.  Refused for work still under way, and -- unless @force --
  * for a checkout with uncommitted changes, which would go with it.
+ *
+ * The refusals that need only memory are made here, and FALSE returned
+ * with @error set and @done never called.  Otherwise git -- the dirty
+ * check, the removal and a clone's fetch-back -- runs on a worker and
+ * @done is called on the daemon's context when it ends (VENTURE #411:
+ * all of it used to run on the loop, inside the IPC request).
  */
 gboolean
-clawt_daemon_tasks_remove_checkout(
-	ClawtDaemon  *self,
-	ClawtTask    *task,
-	gboolean      force,
-	const gchar  *who,
-	GError      **error
+clawt_daemon_tasks_remove_checkout_start(
+	ClawtDaemon                 *self,
+	ClawtTask                   *task,
+	gboolean                     force,
+	const gchar                 *who,
+	ClawtDaemonCheckoutRemoved   done,
+	gpointer                     data,
+	GError                     **error
 ){
 	ClawtAgentConfig *config;
 	g_autofree gchar *root = NULL;
-	g_autofree gchar *what = NULL;
+	GMainContext *context;
+	RemoveJob *job;
 	const gchar *path;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+	g_return_val_if_fail(done != NULL, FALSE);
 
 	path = clawt_task_get_checkout_path(task);
 
@@ -2540,15 +2646,6 @@ clawt_daemon_tasks_remove_checkout(
 		return FALSE;
 	}
 
-	if (!force && g_file_test(path, G_FILE_TEST_IS_DIR) &&
-	    clawt_task_checkout_is_dirty(path)) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-		            "the checkout of task %s has uncommitted changes, "
-		            "which removing it would lose; remove it with force "
-		            "to do so anyway", clawt_task_get_id(task));
-		return FALSE;
-	}
-
 	config = clawt_config_get_agent(self->config,
 	                                clawt_task_get_assignee(task));
 	root = (config != NULL) ? clawt_task_checkout_root_for(config) : NULL;
@@ -2561,17 +2658,32 @@ clawt_daemon_tasks_remove_checkout(
 		return FALSE;
 	}
 
-	if (!clawt_task_checkout_remove(clawt_task_get_checkout_repo(task),
-	                                root, path,
-	                                clawt_task_get_checkout_branch(task),
-	                                clawt_task_get_checkout_mode(task),
-	                                error))
-		return FALSE;
+	job = g_new0(RemoveJob, 1);
+	job->daemon = g_object_ref(self);
+	job->task_id = g_strdup(clawt_task_get_id(task));
+	job->repo = g_strdup(clawt_task_get_checkout_repo(task));
+	job->root = g_steal_pointer(&root);
+	job->path = g_strdup(path);
+	job->branch = g_strdup(clawt_task_get_checkout_branch(task));
+	job->who = g_strdup(who != NULL ? who : "user");
+	job->mode = clawt_task_get_checkout_mode(task);
+	job->force = force;
+	job->done = done;
+	job->data = data;
 
-	what = g_strdup_printf("checkout removed by %s; branch %s kept in %s",
-	                       who, clawt_task_get_checkout_branch(task),
-	                       clawt_task_get_checkout_repo(task));
-	clawt_task_manager_record(self->tasks, clawt_task_get_id(task), what);
+	/* g_task_new() takes the thread-default: the daemon's, pushed. */
+	context = (self->main_context != NULL) ? self->main_context
+	                                       : g_main_context_default();
+	g_main_context_push_thread_default(context);
+	{
+		g_autoptr(GTask) gtask = g_task_new(NULL, NULL, on_remove_done,
+		                                    NULL);
+
+		g_task_set_source_tag(gtask, clawt_daemon_tasks_remove_checkout_start);
+		g_task_set_task_data(gtask, job, remove_job_free);
+		g_task_run_in_thread(gtask, remove_in_thread);
+	}
+	g_main_context_pop_thread_default(context);
 
 	return TRUE;
 }
@@ -2833,6 +2945,64 @@ on_diffed(
 	g_free(job);
 }
 
+/* A task.checkout_remove waiting for its worker. */
+typedef struct {
+	JsonNode        *request;   /* reffed */
+	ClawtIpcPending *pending;   /* nullable: in-process when NULL */
+	JsonNode        *reply;     /* in-process: the answer */
+	gboolean         done;
+} RemoveAnswer;
+
+static void
+remove_answer_free(
+	RemoveAnswer *answer
+){
+	g_clear_pointer(&answer->request, json_node_unref);
+	g_clear_pointer(&answer->reply, json_node_unref);
+	g_free(answer);
+}
+
+/* The reply task.checkout_remove always gave: the task, or the error. */
+static void
+on_checkout_removed(
+	ClawtDaemon  *self,
+	const gchar  *task_id,
+	const GError *error,
+	gpointer      data
+){
+	RemoveAnswer *answer = data;
+	ClawtTask *task = (self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+	JsonNode *reply;
+
+	if (error != NULL) {
+		reply = clawt_ipc_error_new(answer->request, error->code,
+		                            error->message);
+	} else if (task == NULL) {
+		reply = clawt_ipc_error_new(answer->request, CLAWT_ERROR_NOT_FOUND,
+		                            "the checkout was removed, and the "
+		                            "task is no longer known");
+	} else {
+		g_autoptr(JsonBuilder) builder = json_builder_new();
+
+		json_builder_begin_object(builder);
+		json_builder_set_member_name(builder, "task");
+		clawt_daemon_add_task_object(builder, task);
+		json_builder_end_object(builder);
+		reply = clawt_ipc_response_new(answer->request,
+		                               json_builder_get_root(builder));
+	}
+
+	if (answer->pending != NULL) {
+		clawt_ipc_pending_respond(g_steal_pointer(&answer->pending), reply);
+		remove_answer_free(answer);
+		return;
+	}
+
+	answer->reply = reply;
+	answer->done = TRUE;
+}
+
 /* task.diff and task.checkout_remove. */
 static JsonNode *
 handle_checkout_request(
@@ -2893,19 +3063,50 @@ handle_checkout_request(
 
 	{
 		g_autoptr(GError) error = NULL;
-		g_autoptr(JsonBuilder) builder = json_builder_new();
+		RemoveAnswer *answer = g_new0(RemoveAnswer, 1);
+		GMainContext *context;
+		JsonNode *reply;
 
-		if (!clawt_daemon_tasks_remove_checkout(
+		answer->request = json_node_ref(request);
+
+		/*
+		 * The refusals that need only memory come back at once.  The
+		 * worker's answer never does -- a GTask completes from the
+		 * context, not inside the call -- so the request is deferred
+		 * after it is started.
+		 */
+		if (!clawt_daemon_tasks_remove_checkout_start(
 		        self, task, clawt_ipc_payload_boolean(payload, "force", FALSE),
-		        "user", &error))
-			return clawt_ipc_error_new(request, error->code, error->message);
+		        "user", on_checkout_removed, answer, &error)) {
+			remove_answer_free(answer);
+			return clawt_ipc_error_new(request, error->code,
+			                           error->message);
+		}
 
-		json_builder_begin_object(builder);
-		json_builder_set_member_name(builder, "task");
-		clawt_daemon_add_task_object(builder, task);
-		json_builder_end_object(builder);
+		if (self->ipc_server != NULL &&
+		    clawt_ipc_server_can_defer(self->ipc_server))
+			answer->pending = clawt_ipc_server_defer(self->ipc_server,
+			                                         request);
 
-		return clawt_ipc_response_new(request, json_builder_get_root(builder));
+		if (answer->pending != NULL)
+			return NULL;
+
+		/*
+		 * In-process (a test, an embedder): nobody to answer later, so
+		 * the caller waits -- by running the daemon's context, pushed
+		 * as its own run has it, so the loop's other sources go on.
+		 */
+		context = (self->main_context != NULL) ? self->main_context
+		                                       : g_main_context_default();
+		g_main_context_push_thread_default(context);
+		while (!answer->done)
+			g_main_context_iteration(context, TRUE);
+		g_main_context_pop_thread_default(context);
+
+		reply = g_steal_pointer(&answer->reply);
+		remove_answer_free(answer);
+
+		return reply;
 	}
 }
 

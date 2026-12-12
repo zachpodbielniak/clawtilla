@@ -1758,10 +1758,15 @@ clawt_task_checkout_open_waiting(
 	g_main_context_push_thread_default(context);
 	clawt_task_checkout_open_async(task, assignee, repository, base, NULL,
 	                               on_open_waited, &wait);
-	g_main_context_pop_thread_default(context);
 
+	/*
+	 * And pushed while it turns, as the daemon's own run has it: a
+	 * source attached from inside a callback (libsoup does that) goes
+	 * to the thread-default, which must be the context being run.
+	 */
 	while (!wait.done)
 		g_main_context_iteration(context, TRUE);
+	g_main_context_pop_thread_default(context);
 
 	opened = clawt_task_checkout_open_finish(wait.result, &out_repository,
 	                                         &out_path, &out_branch,
