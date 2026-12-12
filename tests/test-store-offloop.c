@@ -330,6 +330,351 @@ test_drain_lands_on_the_callers_thread(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── (a') Priming an agent's usage when its link comes up ─────────── */
+
+typedef struct {
+	Fixture  *fixture;
+	gint64    took;
+	gboolean  sent;
+} LinkUp;
+
+/* On the daemon's context: the link server announcing the agent. */
+static gboolean
+announce_link(
+	gpointer data
+){
+	LinkUp *up = data;
+	ClawtLinkServer *links = clawt_daemon_get_link_server(up->fixture->daemon);
+	gint64 start = g_get_monotonic_time();
+
+	g_signal_emit_by_name(links, "link-added", "worker");
+	up->took = g_get_monotonic_time() - start;
+	up->sent = TRUE;
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * VENTURE #416: prime_agent_usage() opened and queried the agent's
+ * libreclaw database on the daemon's context at every link-up and start.
+ * It is queued on the store writer now, ahead of the drains -- so the
+ * link-up returns in less than one slow store job, the ticks keep coming,
+ * and the turn recorded before the link came up is still history: the
+ * first drain afterwards charges only what came after it.
+ */
+static void
+test_link_up_primes_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *sessions = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 give_up;
+	Landing landing = { NULL, 0, FALSE };
+	LinkUp up = { 0 };
+	Ticker ticker;
+	GSource *tick;
+	GSource *idle;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	config = clawt_config_load(fixture.config_path, &error);
+	g_assert_no_error(error);
+	state_dir = clawt_config_agent_state_dir(config, "worker");
+	db_path = clawt_usage_database_path(state_dir);
+	sessions = g_path_get_dirname(db_path);
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+
+	/* a turn from before this daemon: history, never charged */
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "old", "clawtilla", "room",
+		"model", "model", 1, 1, 900000, now - 60, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	clawt_store_writer_flush();
+	/* whatever start primed, so the link-up is the one that primes */
+	clawt_usage_forget(fixture.daemon->usage, "worker");
+	g_assert_false(clawt_usage_is_primed(fixture.daemon->usage, "worker"));
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	tick = ticker_attach(fixture.context, &ticker);
+	up.fixture = &fixture;
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, announce_link, &up, NULL);
+	g_source_attach(idle, fixture.context);
+	g_source_unref(idle);
+
+	/* less than one store delay: the prime is still queued after it */
+	run_for(fixture.context, STORE_DELAY_MS * 1000 / 2, &up.sent);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("link-up took %" G_GINT64_FORMAT " us, longest gap %"
+	               G_GINT64_FORMAT " us over %u ticks", up.took,
+	               ticker.max_gap, ticker.ticks);
+	g_assert_cmpint(up.took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	/*
+	 * Not primed on the caller: the job is still behind the slow writer.
+	 * A link-up that primed synchronously is primed here already.
+	 */
+	g_assert_false(clawt_usage_is_primed(fixture.daemon->usage, "worker"));
+
+	/* the turn after the link came up is the only one charged */
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_true(clawt_usage_is_primed(fixture.daemon->usage, "worker"));
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "new", "clawtilla", "room",
+		"model", "model", 1, 1, 125000, now, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+
+	/* landing where this test iterates */
+	g_main_context_push_thread_default(fixture.context);
+	clawt_usage_drain_tagged_async(fixture.daemon->usage, "worker", db_path,
+	                               NULL, on_drained, &landing, NULL);
+	g_main_context_pop_thread_default(fixture.context);
+	give_up = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!landing.landed && g_get_monotonic_time() < give_up)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_assert_true(landing.landed);
+	g_assert_cmpint(landing.cost, ==, 125000);
+
+	fixture_teardown(&fixture);
+}
+
+/* ── (a'') Indexing a routed message ─────────────────────────────── */
+
+/*
+ * VENTURE #416: the router indexed every message it recorded into the
+ * transcript index on the daemon's context -- an INSERT, two more where
+ * FTS5 exists.  It is a store job now: with the writer slowed the record
+ * returns at once and the row is not there yet; after a flush it is.
+ */
+static void
+test_transcript_index_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	gint64 start;
+	gint64 took;
+	guint before;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(fixture.daemon->transcripts);
+	clawt_store_writer_flush();
+	before = clawt_transcript_index_count(fixture.daemon->transcripts);
+
+	message = clawt_message_new("worker", "user",
+	                            "a line worth finding later");
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	start = g_get_monotonic_time();
+	g_assert_true(clawt_mailbox_router_record(fixture.daemon->router,
+	                                          message, &error));
+	took = g_get_monotonic_time() - start;
+	g_assert_no_error(error);
+
+	g_test_message("record took %" G_GINT64_FORMAT " us", took);
+	g_assert_cmpint(took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpuint(clawt_transcript_index_count(fixture.daemon->transcripts),
+	                 ==, before);
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_cmpuint(clawt_transcript_index_count(fixture.daemon->transcripts),
+	                 ==, before + 1);
+
+	fixture_teardown(&fixture);
+}
+
+/* ── An agent's skill links ──────────────────────────────────────── */
+
+/*
+ * VENTURE #416: plan_agent_regions() linked an agent's skills into its
+ * workspace with clawt_skill_provision() on the daemon's context, at every
+ * render and agent start.  The links are made on the store writer now:
+ * with the writer slowed, a render returns and the link is not there yet;
+ * after a flush it is.
+ */
+static void
+test_skill_links_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) refusals = NULL;
+	g_autofree gchar *skill = NULL;
+	g_autofree gchar *md = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *link = NULL;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n    skills: [release]\n"
+	                        "    model:\n      provider: claude-code\n");
+	/* the fixture's skills.dir: one skill in it before the daemon reads it */
+	skill = g_build_filename(fixture.dir, "skills", "release", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(skill, 0700), ==, 0);
+	md = g_build_filename(skill, "SKILL.md", NULL);
+	g_assert_true(g_file_set_contents(md,
+		"---\nname: release\ndescription: Cut a release\n---\n\nDo it.\n",
+		-1, NULL));
+
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	clawt_store_writer_flush();
+
+	workspace = clawt_agent_config_get_workspace(
+		clawt_config_get_agent(fixture.daemon->config, "worker"));
+	link = g_build_filename(workspace, ".claude", "skills", "release", NULL);
+
+	/* made at start; taken away, so the next render has to make it */
+	g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+	g_assert_cmpint(g_unlink(link), ==, 0);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	refusals = g_ptr_array_new();
+	clawt_daemon_render_all_agents_into(fixture.daemon, refusals);
+	g_assert_false(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+
+	fixture_teardown(&fixture);
+}
+
+/* ── An agent's credentials at launch ────────────────────────────── */
+
+typedef struct {
+	gboolean  done;
+	gchar    *error;
+} Started;
+
+static void
+on_agent_started(ClawtDaemon *self, const gchar *agent_id,
+                 const GError *error, gpointer data)
+{
+	Started *started = data;
+
+	(void)self;
+	(void)agent_id;
+	started->error = error != NULL ? g_strdup(error->message) : NULL;
+	started->done = TRUE;
+}
+
+/*
+ * VENTURE #416: a process runtime's credentials were resolved at launch,
+ * on the daemon's context -- and a `command` backend runs a program, for
+ * up to secrets.command_timeout_seconds.  They are resolved on the start's
+ * worker now, beside the computer.  A credential whose command takes
+ * 600 ms: a 50 ms tick keeps firing through the start.
+ */
+static void
+test_launch_credentials_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	Started started = { FALSE, NULL };
+	Ticker ticker;
+	GSource *tick;
+
+	fixture_setup(&fixture,
+		"  libreclaw_binary: /bin/true\n"
+		"agents:\n  - id: keyed\n"
+		"    runtime:\n      autostart: false\n"
+		"    computer:\n      type: none\n"
+		"    credentials:\n"
+		"      slow_key: {command: \"sh -c 'sleep 0.6; echo k'\"}\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	run_for(fixture.context, 200 * 1000, NULL);
+	{
+		g_autoptr(GHashTable) refs = clawt_agent_config_get_credentials(
+			clawt_config_get_agent(fixture.daemon->config, "keyed"));
+
+		/* the credential is really there, or the test proves nothing */
+		g_assert_cmpuint(g_hash_table_size(refs), ==, 1);
+	}
+
+	tick = ticker_attach(fixture.context, &ticker);
+	/* the start's task lands on the caller's context: make it the daemon's */
+	g_main_context_push_thread_default(fixture.context);
+	clawt_daemon_start_agent_then(fixture.daemon, "keyed", on_agent_started,
+	                              &started, NULL);
+	g_main_context_pop_thread_default(fixture.context);
+	/*
+	 * And a little past the answer: the launch is the start's last step,
+	 * so a stall there is only measured by the tick that follows it.
+	 */
+	run_for(fixture.context, 0, &started.done);
+	run_for(fixture.context, 4 * TICK_MS * 1000, NULL);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("start: %s; longest gap %" G_GINT64_FORMAT " us",
+	               started.error != NULL ? started.error : "ok",
+	               ticker.max_gap);
+	g_assert_true(started.done);
+	/* the credential resolved: any failure is not about it */
+	g_assert_true(started.error == NULL ||
+	              strstr(started.error, "slow_key") == NULL);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	g_free(started.error);
+	fixture_teardown(&fixture);
+}
+
+/* ── Removing a scratch tree ─────────────────────────────────────── */
+
+/*
+ * VENTURE #416: a skill test's scratch agent and a rehearsal's copy had
+ * their workspace and state removed with clawt_remove_tree() on the
+ * daemon's context.  clawt_store_writer_remove_tree() queues it: with the
+ * writer slowed the call returns at once and the tree is still there;
+ * after a flush it is gone, and a path outside its root is still refused.
+ */
+static void
+test_tree_removal_off_the_loop(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-offloop-tree-XXXXXX", NULL);
+	g_autofree gchar *tree = g_build_filename(root, "scratch-1", "deep", NULL);
+	g_autofree gchar *top = g_build_filename(root, "scratch-1", NULL);
+	g_autofree gchar *file = g_build_filename(tree, "f.txt", NULL);
+	g_autofree gchar *outside = g_dir_make_tmp("clawt-offloop-out-XXXXXX",
+	                                           NULL);
+	gint64 start;
+
+	g_assert_cmpint(g_mkdir_with_parents(tree, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(file, "x", -1, NULL));
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	start = g_get_monotonic_time();
+	clawt_store_writer_remove_tree(top, root, "scratch-1");
+	clawt_store_writer_remove_tree(outside, root, "outside");
+	g_assert_cmpint(g_get_monotonic_time() - start, <, STORE_DELAY_MS * 1000);
+	g_assert_true(g_file_test(file, G_FILE_TEST_EXISTS));
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_false(g_file_test(top, G_FILE_TEST_EXISTS));
+	/* not inside the root: refused there, as clawt_remove_tree() does */
+	g_assert_true(g_file_test(outside, G_FILE_TEST_IS_DIR));
+
+	clawt_test_remove_tree(outside);
+	clawt_test_remove_tree(root);
+}
+
 /* ── (b) A lease and its acknowledgement ─────────────────────────── */
 
 typedef struct {
@@ -705,6 +1050,16 @@ main(int argc, char *argv[])
 	                test_reply_drain_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/usage/drain-lands-on-the-callers-thread",
 	                test_drain_lands_on_the_callers_thread);
+	g_test_add_func("/store-offloop/usage/link-up-primes-off-the-loop",
+	                test_link_up_primes_off_the_loop);
+	g_test_add_func("/store-offloop/transcripts/index-off-the-loop",
+	                test_transcript_index_off_the_loop);
+	g_test_add_func("/store-offloop/skills/links-off-the-loop",
+	                test_skill_links_off_the_loop);
+	g_test_add_func("/store-offloop/agent/launch-credentials-off-the-loop",
+	                test_launch_credentials_off_the_loop);
+	g_test_add_func("/store-offloop/scratch/tree-removal-off-the-loop",
+	                test_tree_removal_off_the_loop);
 	g_test_add_func("/store-offloop/mailbox/lease-ack-keeps-the-loop-running",
 	                test_lease_ack_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",

@@ -988,7 +988,7 @@ clawt_vm_image_store_init(ClawtVmImageStore *self)
      * User-Agent at all, and the 403 page then looks like a directory
      * with no images in it.
      */
-    self->session = soup_session_new_with_options(
+    self->session = clawt_http_session_new_with_options(
         "user-agent",
         "clawtilla/" G_STRINGIFY(CLAWT_VERSION_MAJOR) "."
         G_STRINGIFY(CLAWT_VERSION_MINOR) "."
@@ -999,8 +999,9 @@ clawt_vm_image_store_init(ClawtVmImageStore *self)
     /*
      * A mirror that has stopped sending must not hold a download open for
      * ever; the transfer itself is unbounded, only the wait for the next
-     * byte is capped.
+     * byte is capped.  The idle timer stays off, as the constructor left
+     * it: it is not a stall limit, and re-arming it brings back the race
+     * that aborted the daemon in libsoup (VENTURE #396).
      */
     soup_session_set_timeout(self->session, 60);
-    soup_session_set_idle_timeout(self->session, 60);
 }

@@ -861,6 +861,45 @@ apply_write(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     return plan_write_file(outcome, op->path, op->content, op->mode, error);
 }
 
+/* Takes @token as the outcome's, wiping any earlier one. */
+static void
+set_token(ClawtFilePlanOutcome *outcome, gchar *token)
+{
+    if (outcome->token != NULL) {
+        explicit_bzero(outcome->token, strlen(outcome->token));
+        g_free(outcome->token);
+    }
+    outcome->token = token;
+}
+
+/* The token already at @path, into the outcome. */
+static gboolean
+read_token(ClawtFilePlanOutcome *outcome, const gchar *path, GError **error)
+{
+    gchar *contents = NULL;
+
+    if (!g_file_get_contents(path, &contents, NULL, error))
+        return FALSE;
+
+    g_strstrip(contents);
+
+    /*
+     * An empty file is no token: an agent cannot present one, and
+     * nothing should match it.  Reported as a failure so the render's
+     * log says why every link from this agent is refused.
+     */
+    if (*contents == '\0') {
+        g_free(contents);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the link token %s is empty; remove it and reload to "
+                    "have a new one made", path);
+        return FALSE;
+    }
+
+    set_token(outcome, contents);
+    return TRUE;
+}
+
 static gboolean
 apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 {
@@ -871,17 +910,30 @@ apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * Created once and then left alone: regenerating it would lock out
      * an agent that is already connected -- it read the file at start
      * and has no reason to look again.
+     *
+     * Either way the token goes back in the outcome.  The daemon checks
+     * every link handshake and every tool.rpc against it, and it reads
+     * it from memory, not from this file (VENTURE #421): this worker is
+     * the only place the file is read, so a token minted or replaced on
+     * disk reaches the daemon with the render that found it.
      */
     if (g_file_test(op->path, G_FILE_TEST_EXISTS))
-        return TRUE;
+        return read_token(outcome, op->path, error);
 
     token = clawt_generate_token(error);
     if (token == NULL)
         return FALSE;
 
     /* Created only if still missing: one written meanwhile is in use. */
-    return plan_write_guarded(outcome, op->path, NULL, token, 0600, &lost,
-                              error);
+    if (!plan_write_guarded(outcome, op->path, NULL, token, 0600, &lost,
+                            error))
+        return FALSE;
+
+    if (lost)
+        return read_token(outcome, op->path, error);
+
+    set_token(outcome, g_steal_pointer(&token));
+    return TRUE;
 }
 
 static gchar *
@@ -1286,6 +1338,7 @@ clawt_file_plan_outcome_clear(ClawtFilePlanOutcome *outcome)
     g_clear_pointer(&outcome->identity, clawt_identity_size_free);
     g_clear_pointer(&outcome->failures, g_ptr_array_unref);
     g_clear_pointer(&outcome->present, g_hash_table_unref);
+    set_token(outcome, NULL);
 }
 
 gboolean

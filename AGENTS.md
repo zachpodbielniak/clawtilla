@@ -614,6 +614,20 @@ before it was believed. `web_call_start()` pushes the tools' context
 *before* it asks the search hook for a client, and the web-research test
 pushes the context for the whole wait, as a running daemon does.
 
+**libsoup's connection idle timer disconnects a connection that is in
+use.** `idle_timeout()` (soup-connection.c, 3.8.1) calls
+`soup_connection_disconnect()` without checking the state, and taking a
+pooled connection disarms the timer with `g_source_set_ready_time(-1)` --
+which does nothing to a source `g_main_dispatch()` already collected as
+ready in that iteration. A request that picks a connection up in the
+iteration its timer falls due loses it: it hangs for ever, or, with its
+headers already read, the process aborts in
+`soup_message_io_get_response_istream()` (VENTURE #396; a 60-second poll
+against the 60-second default made it routine). Every session is made by
+`clawt_http_session_new()` / `_with_options()`, which switch the timer
+off; `tests/test-http-constructors.sh` refuses any other, and refuses
+re-arming it.
+
 **A blocking API taken onto a worker thread must bring its own context.** A
 worker started by `g_task_run_in_thread()` has no thread-default, so anything
 that reaches for one gets the **global default** -- the loop the window is
@@ -1642,7 +1656,8 @@ versions apart.
   checkout fields it reads are stored on the task, so the text matches
   across a hold and a restart. Git for checkouts goes through
   `clawt-task-checkout.c` (non-interactive, one `safe.directory`), and
-  removal through `clawt_daemon_tasks_remove_checkout()`, which refuses
+  removal through `clawt_daemon_tasks_remove_checkout_start()` (git on a
+  worker, VENTURE #411), which refuses
   active and dirty checkouts and keeps the branch. A trigger's checkout
   paragraph goes above its payload fence, never after it.
 - **Ask a reviewer on `review-requested`, never on the `review` state.**

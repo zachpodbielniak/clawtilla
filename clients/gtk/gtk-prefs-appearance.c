@@ -321,6 +321,149 @@ apply_face_motion(ClawtAppearance *appearance)
     update_face_motion();
 }
 
+/*
+ * The person's own stylesheet, ~/.config/clawtilla/style.css.
+ *
+ * PRIORITY_USER is what makes it worth having: a bare `.clawt-thing`
+ * there beats an `#id.clawt-thing` in either sheet above, so a rule can
+ * be overridden without having to out-specify code somebody else wrote.
+ * Absent file, nothing loaded and nothing said -- not having one is the
+ * normal case, not a misconfiguration.
+ *
+ * It used to be tested and loaded by path inside
+ * clawt_gtk_apply_appearance(), on the UI thread, on every appearance
+ * change while it was absent: a home directory on a slow or network
+ * filesystem froze the window each time a font was picked (VENTURE
+ * #414).  Now a worker reads it and the UI thread only parses the text it
+ * is handed.  It is re-read when the monitor says the file changed, so an
+ * edit is picked up live instead of at the next start.
+ */
+static gboolean      user_css_started = FALSE;
+static gboolean      user_css_loading = FALSE;
+static gboolean      user_css_again   = FALSE;
+static GFileMonitor *user_css_monitor = NULL;
+
+static void user_css_reload(void);
+
+static void
+user_css_apply(const gchar *text)
+{
+    GdkDisplay *display = gdk_display_get_default();
+
+    if (display == NULL)
+        return;
+
+    if (text == NULL) {
+        /* Deleted since it was loaded: take its rules away with it. */
+        if (user_provider != NULL) {
+            gtk_style_context_remove_provider_for_display(
+                display, GTK_STYLE_PROVIDER(user_provider));
+            g_clear_object(&user_provider);
+        }
+
+        return;
+    }
+
+    if (user_provider == NULL) {
+        user_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_display(
+            display, GTK_STYLE_PROVIDER(user_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER);
+    }
+
+    gtk_css_provider_load_from_string(user_provider, text);
+}
+
+static void
+on_user_css_changed(GFileMonitor      *monitor,
+                    GFile             *file,
+                    GFile             *other,
+                    GFileMonitorEvent  event,
+                    gpointer           data)
+{
+    (void)monitor;
+    (void)file;
+    (void)other;
+    (void)data;
+
+    switch (event) {
+    case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
+    case G_FILE_MONITOR_EVENT_CREATED:
+    case G_FILE_MONITOR_EVENT_DELETED:
+    case G_FILE_MONITOR_EVENT_MOVED_IN:
+    case G_FILE_MONITOR_EVENT_MOVED_OUT:
+    case G_FILE_MONITOR_EVENT_RENAMED:
+        user_css_reload();
+        break;
+    case G_FILE_MONITOR_EVENT_CHANGED:
+    case G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED:
+    case G_FILE_MONITOR_EVENT_PRE_UNMOUNT:
+    case G_FILE_MONITOR_EVENT_UNMOUNTED:
+    case G_FILE_MONITOR_EVENT_MOVED:
+        /* CHANGED comes per write; CHANGES_DONE_HINT closes the burst. */
+        break;
+    }
+}
+
+static void
+on_user_css_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_autofree gchar *text = NULL;
+    g_autoptr(GError) error = NULL;
+
+    (void)source;
+    (void)data;
+
+    text = clawt_appearance_load_user_css_finish(result, &error);
+    user_css_loading = FALSE;
+
+    /* An unreadable file keeps whatever sheet was last read from it. */
+    if (error != NULL)
+        g_warning("style.css: %s", error->message);
+    else
+        user_css_apply(text);
+
+    /*
+     * Watched only after the first read has come back, so a window never
+     * waits on the filesystem to open: the watch is registered once, and
+     * by then the worker has already been through the same directory.
+     */
+    if (user_css_monitor == NULL) {
+        g_autofree gchar *path = clawt_appearance_user_css_path();
+        g_autoptr(GFile) file = g_file_new_for_path(path);
+        g_autoptr(GError) watch_error = NULL;
+
+        user_css_monitor = g_file_monitor_file(file,
+                                               G_FILE_MONITOR_WATCH_MOVES,
+                                               NULL, &watch_error);
+
+        if (user_css_monitor != NULL)
+            g_signal_connect(user_css_monitor, "changed",
+                             G_CALLBACK(on_user_css_changed), NULL);
+        else
+            g_debug("style.css: not watched: %s", watch_error->message);
+    }
+
+    /* A change that arrived mid-read is read again, once. */
+    if (user_css_again) {
+        user_css_again = FALSE;
+        user_css_reload();
+    }
+}
+
+static void
+user_css_reload(void)
+{
+    if (user_css_loading) {
+        user_css_again = TRUE;
+        return;
+    }
+
+    user_css_loading = TRUE;
+    clawt_appearance_load_user_css_async(NULL, NULL, on_user_css_loaded,
+                                         NULL);
+}
+
 void
 clawt_gtk_apply_appearance(ClawtAppearance *appearance)
 {
@@ -394,26 +537,12 @@ clawt_gtk_apply_appearance(ClawtAppearance *appearance)
 
     /*
      * And whatever the person running this wrote, above everything the
-     * client has an opinion about.
-     *
-     * PRIORITY_USER is what makes it worth having: a bare `.clawt-thing`
-     * there beats an `#id.clawt-thing` in either sheet above, so a rule
-     * can be overridden without having to out-specify code somebody else
-     * wrote.  Absent file, nothing loaded and nothing said -- not having
-     * one is the normal case, not a misconfiguration.
+     * client has an opinion about.  Read once, on a worker, and again only
+     * when the file changes -- see user_css_reload().
      */
-    if (user_provider == NULL) {
-        g_autofree gchar *path =
-            g_build_filename(g_get_user_config_dir(), "clawtilla",
-                             "style.css", NULL);
-
-        if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-            user_provider = gtk_css_provider_new();
-            gtk_style_context_add_provider_for_display(
-                display, GTK_STYLE_PROVIDER(user_provider),
-                GTK_STYLE_PROVIDER_PRIORITY_USER);
-            gtk_css_provider_load_from_path(user_provider, path);
-        }
+    if (!user_css_started) {
+        user_css_started = TRUE;
+        user_css_reload();
     }
 }
 

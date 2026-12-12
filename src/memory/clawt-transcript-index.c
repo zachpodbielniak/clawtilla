@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "memory/clawt-transcript-index.h"
+#include "clawt-store-writer.h"
 
 #include <sqlite3.h>
 #include <string.h>
@@ -336,6 +337,163 @@ clawt_transcript_index_add(ClawtTranscriptIndex *self, const gchar *room_id,
     return TRUE;
 }
 
+/* ── On the store writer (VENTURE #416) ──────────────────────────── */
+
+typedef struct {
+    ClawtTranscriptIndex *self;       /* owned */
+    gchar                *room_id;    /* one message */
+    ClawtMessage         *message;
+    GPtrArray            *room_ids;   /* or a seed */
+    GPtrArray            *messages;
+} IndexJob;
+
+static void
+index_job_free(gpointer data)
+{
+    IndexJob *job = data;
+
+    g_clear_object(&job->self);
+    g_free(job->room_id);
+    g_clear_pointer(&job->message, clawt_message_free);
+    g_clear_pointer(&job->room_ids, g_ptr_array_unref);
+    g_clear_pointer(&job->messages, g_ptr_array_unref);
+    g_free(job);
+}
+
+static void
+index_job_run(gpointer data)
+{
+    IndexJob *job = data;
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_transcript_index_add(job->self, job->room_id, job->message,
+                                    &error))
+        g_warning("transcript index: %s", error->message);
+}
+
+void
+clawt_transcript_index_add_queued(ClawtTranscriptIndex *self,
+                                  const gchar *room_id,
+                                  ClawtMessage *message)
+{
+    IndexJob *job;
+
+    g_return_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self));
+    g_return_if_fail(room_id != NULL);
+    g_return_if_fail(message != NULL);
+
+    job = g_new0(IndexJob, 1);
+    job->self = g_object_ref(self);
+    job->room_id = g_strdup(room_id);
+    job->message = clawt_message_copy(message);
+
+    clawt_store_writer_push(index_job_run, job, index_job_free);
+}
+
+typedef struct {
+    ClawtTranscriptIndex      *self;      /* owned */
+    GMainContext              *context;   /* owned */
+    ClawtTranscriptGatherFunc  gather;
+    gpointer                   user_data;
+    GDestroyNotify             destroy;
+} SeedJob;
+
+static void
+seed_job_free(gpointer data)
+{
+    SeedJob *job = data;
+
+    if (job->destroy != NULL)
+        job->destroy(job->user_data);
+    g_clear_object(&job->self);
+    g_clear_pointer(&job->context, g_main_context_unref);
+    g_free(job);
+}
+
+/* On the writer: the messages gathered on the context, inserted. */
+static void
+seed_insert_run(gpointer data)
+{
+    IndexJob *job = data;
+    guint indexed = 0;
+    guint i;
+
+    for (i = 0; i < job->messages->len; i++)
+        if (clawt_transcript_index_add(job->self,
+                                       g_ptr_array_index(job->room_ids, i),
+                                       g_ptr_array_index(job->messages, i),
+                                       NULL))
+            indexed++;
+
+    if (indexed > 0)
+        g_message("transcripts: indexed %u message(s) already on disk",
+                  indexed);
+}
+
+/* Back on the context: the index was empty, so gather and send it over. */
+static gboolean
+seed_gather(gpointer data)
+{
+    SeedJob *job = data;
+    IndexJob *insert;
+
+    insert = g_new0(IndexJob, 1);
+    insert->self = g_object_ref(job->self);
+    insert->room_ids = g_ptr_array_new_with_free_func(g_free);
+    insert->messages =
+        g_ptr_array_new_with_free_func((GDestroyNotify)clawt_message_free);
+
+    job->gather(insert->room_ids, insert->messages, job->user_data);
+
+    if (insert->messages->len == 0 ||
+        insert->messages->len != insert->room_ids->len) {
+        index_job_free(insert);
+        return G_SOURCE_REMOVE;
+    }
+
+    clawt_store_writer_push(seed_insert_run, insert, index_job_free);
+    return G_SOURCE_REMOVE;
+}
+
+/* On the writer: only an empty index is seeded. */
+static void
+seed_count_run(gpointer data)
+{
+    SeedJob *job = data;
+
+    if (clawt_transcript_index_count(job->self) != 0) {
+        /* freed here, on the writer: @destroy must not need the context */
+        seed_job_free(job);
+        return;
+    }
+
+    clawt_store_writer_return(job->context, seed_gather, job, seed_job_free);
+}
+
+void
+clawt_transcript_index_seed_queued(ClawtTranscriptIndex *self,
+                                   GMainContext *context,
+                                   ClawtTranscriptGatherFunc gather,
+                                   gpointer user_data,
+                                   GDestroyNotify destroy)
+{
+    SeedJob *job;
+
+    g_return_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self));
+    g_return_if_fail(gather != NULL);
+
+    job = g_new0(SeedJob, 1);
+    job->self = g_object_ref(self);
+    job->context = context != NULL ? g_main_context_ref(context)
+                                   : g_main_context_ref(g_main_context_default());
+    job->gather = gather;
+    job->user_data = user_data;
+    job->destroy = destroy;
+
+    /* owned by the job, freed where it ends: here or on @context */
+    clawt_store_writer_push(seed_count_run, job, NULL);
+}
+
 static ClawtTranscriptHit *
 hit_from_row(sqlite3_stmt *stmt)
 {
@@ -468,6 +626,104 @@ clawt_transcript_index_search(ClawtTranscriptIndex *self, const gchar *query,
     sqlite3_finalize(stmt);
 
     return g_steal_pointer(&out);
+}
+
+/* ── A search, on the store writer ───────────────────────────────── */
+
+typedef struct {
+    ClawtTranscriptIndex      *self;      /* owned */
+    gchar                     *query;
+    GStrv                      rooms;     /* NULL: every room */
+    gchar                     *sender;
+    gint64                     since;
+    guint                      limit;
+    GMainContext              *context;   /* owned */
+    ClawtTranscriptSearchFunc  func;
+    gpointer                   user_data;
+    GDestroyNotify             destroy;
+
+    /* the answer, filled on the writer */
+    GPtrArray                 *hits;
+    guint                      indexed;
+    GError                    *error;
+} SearchJob;
+
+static void
+search_job_free(gpointer data)
+{
+    SearchJob *job = data;
+
+    if (job->destroy != NULL)
+        job->destroy(job->user_data);
+    g_clear_object(&job->self);
+    g_free(job->query);
+    g_strfreev(job->rooms);
+    g_free(job->sender);
+    g_clear_pointer(&job->context, g_main_context_unref);
+    g_clear_pointer(&job->hits, g_ptr_array_unref);
+    g_clear_error(&job->error);
+    g_free(job);
+}
+
+/* Back on the asker's context: the answer, once. */
+static gboolean
+search_answer(gpointer data)
+{
+    SearchJob *job = data;
+
+    job->func(job->hits, job->indexed, job->error, job->user_data);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* On the writer, after every write pushed before the search. */
+static void
+search_run(gpointer data)
+{
+    SearchJob *job = data;
+
+    job->hits = clawt_transcript_index_search(
+        job->self, job->query, (const gchar * const *)job->rooms,
+        job->sender, job->since, job->limit, &job->error);
+    job->indexed = clawt_transcript_index_count(job->self);
+
+    clawt_store_writer_return(job->context, search_answer, job,
+                              search_job_free);
+}
+
+void
+clawt_transcript_index_search_queued(ClawtTranscriptIndex *self,
+                                     const gchar *query,
+                                     const gchar * const *rooms,
+                                     const gchar *sender,
+                                     gint64 since,
+                                     guint limit,
+                                     GMainContext *context,
+                                     ClawtTranscriptSearchFunc func,
+                                     gpointer user_data,
+                                     GDestroyNotify destroy)
+{
+    SearchJob *job;
+
+    g_return_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self));
+    g_return_if_fail(func != NULL);
+
+    job = g_new0(SearchJob, 1);
+    job->self = g_object_ref(self);
+    job->query = g_strdup(query);
+    /* an empty list is "no room", not "every room": keep it empty */
+    job->rooms = rooms != NULL ? g_strdupv((gchar **)rooms) : NULL;
+    job->sender = g_strdup(sender);
+    job->since = since;
+    job->limit = limit;
+    job->context = context != NULL ? g_main_context_ref(context)
+                                   : g_main_context_ref(g_main_context_default());
+    job->func = func;
+    job->user_data = user_data;
+    job->destroy = destroy;
+
+    /* owned by the job, freed on @context once answered */
+    clawt_store_writer_push(search_run, job, NULL);
 }
 
 guint

@@ -910,9 +910,8 @@ query_url(
 		return NULL;
 	}
 
-	session = soup_session_new_with_options(
+	session = clawt_http_session_new_with_options(
 		"timeout", timeout,
-		"idle-timeout", timeout,
 		"user-agent", "clawtilla-wait",
 		"proxy-resolver", NULL,
 		NULL);

@@ -182,6 +182,13 @@ struct _ClawtDaemon {
     /* task id -> cached diff text.  Memory only: a restart refills it
      * before the ranking consult is sent again. */
     GHashTable         *best_of_diffs;
+    /*
+     * agent id -> its link token, as the render worker last read or
+     * minted it (VENTURE #421).  clawt_daemon_authenticate_agent() checks
+     * against this and never against the file: it runs on every link
+     * handshake and every tool.rpc, on the main context.
+     */
+    GHashTable         *agent_tokens;
     GSource            *rate_held;
     /* every version of the config, the persona files and the skills */
     ClawtRevisions     *revisions;
@@ -464,6 +471,15 @@ struct _ClawtDaemon {
     guint                    fed_key_index;
     gchar                   *fed_fleet_id;
     ClawtFedRegistry        *fed_registry;
+    /*
+     * The registry's files and each link's Access secret are written on
+     * one serial worker, never on the main context (VENTURE #406); the
+     * secrets are read once at setup and kept here, alias -> secret.
+     */
+    struct _ClawtFedFiles   *fed_files;
+    /* a federation.rotate_key is on the file worker (VENTURE #406) */
+    gboolean                 fed_rotating;
+    GHashTable              *fed_access;
     ClawtFedReplayGuard     *fed_guard;
     ClawtFedServer          *fed_server;
     GHashTable              *fed_links;       /* alias -> PeerState */
@@ -1186,6 +1202,31 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
 gboolean
 clawt_daemon_authenticate_agent(const gchar *agent_id, const gchar *token,
                                 gpointer user_data);
+
+/*
+ * clawt_daemon_note_agent_token:
+ * @self: the daemon
+ * @agent_id: whose token
+ * @token: (nullable): the token the render worker read or minted; NULL
+ *   leaves what is known as it is
+ *
+ * Main context only.  What clawt_daemon_authenticate_agent() checks
+ * against from now on: a token replaced on disk and found by a render
+ * replaces the old one, which is refused from then on.
+ */
+void
+clawt_daemon_note_agent_token(ClawtDaemon *self, const gchar *agent_id,
+                              const gchar *token);
+
+/*
+ * clawt_daemon_forget_agent_token:
+ * @self: the daemon
+ * @agent_id: whose token
+ *
+ * Drops an agent's token, for an agent whose files were removed.
+ */
+void
+clawt_daemon_forget_agent_token(ClawtDaemon *self, const gchar *agent_id);
 
 gboolean
 clawt_daemon_purge_agent_files(ClawtDaemon      *self,
@@ -2016,6 +2057,9 @@ void clawt_daemon_grok_append_externals(ClawtDaemon *self,
  * @ttl_minutes: how long to wait; 0 is grok.job_ttl_minutes
  * @done: (scope async): called once with the outcome
  * @done_data: for @done
+ * @done_destroy: (nullable): called with @done_data *instead of* @done
+ *   when the send can no longer be answered -- the daemon stopped first.
+ *   It must not use the daemon.  Never called after @done.
  */
 void clawt_daemon_grok_send(ClawtDaemon          *self,
                             const gchar          *agent_id,
@@ -2027,7 +2071,8 @@ void clawt_daemon_grok_send(ClawtDaemon          *self,
                             const gchar          *context,
                             gint64                ttl_minutes,
                             ClawtDaemonGrokSent   done,
-                            gpointer              done_data);
+                            gpointer              done_data,
+                            GDestroyNotify        done_destroy);
 
 /*
  * clawt_daemon_grok_sweep:
@@ -2329,6 +2374,7 @@ JsonNode *clawt_daemon_handle_ephemeral(ClawtDaemon *self,
                                         JsonNode    *request,
                                         JsonObject  *payload,
                                         gboolean    *handled);
+/* queued on the store writer (VENTURE #416); a failure is logged there */
 gboolean clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error);
 void     clawt_daemon_ephemeral_load(ClawtDaemon *self);
 gboolean clawt_daemon_ephemeral_has_children(ClawtDaemon *self,
@@ -2712,6 +2758,12 @@ gboolean clawt_daemon_office_media_ask(ClawtDaemon  *self,
                                        gboolean      all_roads,
                                        GError      **error);
 void clawt_daemon_office_media_start(ClawtDaemon *self, const gchar *agent_id);
+/*
+ * A test hook: how long a finished character's import sleeps on its pool
+ * thread before it writes, so a test can show the daemon's context keeps
+ * running while the import is slow (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_office_media_set_import_delay(guint milliseconds);
 
 /*
  * clawt_daemon_office_media_record_spend:
@@ -3051,6 +3103,14 @@ clawt_daemon_handle_provenance(
 gint64 clawt_daemon_notices_now(ClawtDaemon *self);
 
 /*
+ * A test hook: how long notice.list's store reads sleep first, on
+ * whichever thread does them -- a slow disk, so a test can show the
+ * daemon's context keeps running while the bell's list is read (VENTURE
+ * #416).  0 for none.
+ */
+void clawt_daemon_notice_set_read_delay(guint milliseconds);
+
+/*
  * clawt_daemon_notices_record:
  * @self: the daemon
  * @event: an event from the bus
@@ -3233,11 +3293,30 @@ gboolean clawt_daemon_tasks_hold_for_rate(ClawtDaemon  *self,
 gint64 clawt_daemon_tasks_send_rate_held(ClawtDaemon *self);
 void clawt_daemon_tasks_blocker_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_tasks_review_requested(ClawtDaemon *self, ClawtTask *task);
-gboolean clawt_daemon_tasks_remove_checkout(ClawtDaemon  *self,
-                                            ClawtTask    *task,
-                                            gboolean      force,
-                                            const gchar  *who,
-                                            GError      **error);
+/*
+ * ClawtDaemonCheckoutRemoved:
+ * Told on the daemon's context when a checkout removal ends: @error is
+ * NULL when it was removed (and its history line written).
+ */
+typedef void (*ClawtDaemonCheckoutRemoved)(ClawtDaemon  *self,
+                                           const gchar  *task_id,
+                                           const GError *error,
+                                           gpointer      data);
+/*
+ * clawt_daemon_tasks_remove_checkout_start:
+ * Refuses at once, returning FALSE with @error and never calling @done,
+ * for no checkout, an active task or an assignee no longer configured;
+ * otherwise runs git's dirty check and the removal on a worker and calls
+ * @done on the daemon's context (VENTURE #411).
+ */
+gboolean clawt_daemon_tasks_remove_checkout_start(
+	ClawtDaemon                 *self,
+	ClawtTask                   *task,
+	gboolean                     force,
+	const gchar                 *who,
+	ClawtDaemonCheckoutRemoved   done,
+	gpointer                     data,
+	GError                     **error);
 /*
  * clawt_daemon_tasks_sweep_checkouts:
  * Starts the sweep of old, clean checkouts and returns at once: which
@@ -4565,6 +4644,28 @@ JsonNode *clawt_daemon_handle_federation(ClawtDaemon *self, const gchar *kind,
                                          gboolean *handled);
 void clawt_daemon_federation_setup(ClawtDaemon *self);
 void clawt_daemon_federation_teardown(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_federation_flush_files:
+ * @self: the daemon
+ *
+ * Waits until every registry save and Access-secret write queued so far
+ * is on disk.  For tests and anything that rereads the files: it blocks
+ * the calling thread (the worker never needs the main context, so it
+ * cannot deadlock on it), and nothing on the daemon's loop calls it.
+ */
+void clawt_daemon_federation_flush_files(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_federation_set_file_delay_for_testing:
+ * @self: the daemon
+ * @delay_ms: how long the file worker waits before each write
+ *
+ * Slows the worker so a test can show the main context keeps running
+ * while a registry save is in flight.  Teardown cuts the wait short.
+ */
+void clawt_daemon_federation_set_file_delay_for_testing(ClawtDaemon *self,
+                                                        guint        delay_ms);
 
 /*
  * clawt_daemon_federation_receive_task_state:

@@ -35,6 +35,8 @@
 
 #include "clawt-test-util.h"
 
+#include "core/clawt-daemon-private.h"
+
 typedef struct {
     gchar        *dir;
     gchar        *config_path;
@@ -212,6 +214,11 @@ agent_token(Fixture *fixture, const gchar *agent_id)
                                               NULL);
     gchar *token = NULL;
 
+    /*
+     * Read once the render that minted it has landed: the daemon checks
+     * the token it was handed then, not the file (VENTURE #421).
+     */
+    clawt_daemon_render_flush(fixture->daemon);
     g_assert_true(g_file_get_contents(path, &token, NULL, NULL));
 
     return g_strstrip(token);

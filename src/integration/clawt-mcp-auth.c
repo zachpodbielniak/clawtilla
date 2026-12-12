@@ -1199,7 +1199,7 @@ auth_session(
 		return auth_session_override;
 
 	if (session == NULL)
-		session = soup_session_new_with_options(
+		session = clawt_http_session_new_with_options(
 			"user-agent", USER_AGENT,
 			"timeout", DISCOVERY_TIMEOUT_SECONDS, NULL);
 

@@ -118,7 +118,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 
 **End a link:** `clawtilla federation revoke ALIAS` tells the other fleet and closes its connections. Then `forget ALIAS` removes the record.
 
-**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h. A peer unreachable longer than that must be linked again.
+**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h. A peer unreachable longer than that must be linked again. The new key is written to disk first (off the daemon loop) and peers are told only once it is; a failed write is undone and nothing is announced. One rotation at a time: a second is refused while the first runs.
 
 ## Sidebar and office (0.67.0)
 
@@ -214,7 +214,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 
 - Another fleet's agent is never the operator here. Only the operator, clawtilla itself and integrations (`grok:`, `venture:`) may post into a room they are not a member of.
 - A `fed.hello` IPC connection is a *fleet*: `fed.*` frames only, no event stream, whatever socket it used.
-- Invites (with secrets) are in `<secrets.dir>/federation/invites.yaml`. Peers (public keys only) are in `<state_dir>/federation/peers.yaml`.
+- Invites (with secrets) are in `<secrets.dir>/federation/invites.yaml`. Peers (public keys only) are in `<state_dir>/federation/peers.yaml`. Both are written by a serial worker, not the daemon's main loop, so right after a verb returns the file can lag the reply by a moment; the daemon's own view (`clawtilla federation list`) is the truth. A `<alias>.cf-access` secret is read once at daemon start and kept in memory: a hand edit to that file needs a daemon restart.
 - Since 0.66.0 `daemon.tls_cert` really makes the IPC TCP listener speak TLS. A plain-text client profile to such a daemon stops working; give the profile `tls` (or a pin).
 
 - Shared rooms carry emoji reactions both ways (0.83.0, envelope `room.react` `{room, id, from, emoji, added}`), named by the id the receiving fleet knows the message by; a reaction from another fleet never wakes a local agent.

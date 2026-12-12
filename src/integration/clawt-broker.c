@@ -2549,7 +2549,7 @@ probe_health(
 
 	g_main_context_push_thread_default(context);
 
-	session = soup_session_new_with_options("timeout", 5, NULL);
+	session = clawt_http_session_new_with_options("timeout", 5, NULL);
 	message = clawt_http_message_new("GET", url, CLAWT_HTTP_NO_CREDENTIALS);
 
 	if (message != NULL) {

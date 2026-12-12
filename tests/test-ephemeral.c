@@ -17,6 +17,7 @@
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -491,6 +492,7 @@ test_spawn_records_and_lists(void)
 
     /* the store holds it; clawtilla.yaml never does */
     store = g_build_filename(fixture.dir, "state", "ephemeral.yaml", NULL);
+    clawt_store_writer_flush();   /* written there (VENTURE #416) */
     g_assert_true(g_file_get_contents(store, &saved, NULL, NULL));
     g_assert_nonnull(strstr(saved, "wobbly-yak"));
     g_assert_true(g_file_get_contents(fixture.config_path, &file, NULL, NULL));
@@ -512,6 +514,48 @@ test_spawn_records_and_lists(void)
     child = spawn(&fixture, "chief", "{\"description\":\"x\",\"name\":\"oryx\"}", &error);
     g_assert_null(child);
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS);
+
+    daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #416: a spawn rewrote ephemeral.yaml and scaffolded the
+ * helper's workspace on the daemon's context.  With the store writer
+ * slowed, the spawn returns in less than one slow job and the file does
+ * not name the helper yet; after a flush it does.
+ */
+static void
+test_spawn_writes_off_the_loop(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *child = NULL;
+    g_autofree gchar *store = NULL;
+    g_autofree gchar *saved = NULL;
+    gint64 start;
+    gint64 took;
+
+    daemon_setup(&fixture, 5);
+    store = g_build_filename(fixture.dir, "state", "ephemeral.yaml", NULL);
+    clawt_store_writer_flush();
+
+    clawt_store_writer_set_delay(200);
+    start = g_get_monotonic_time();
+    child = spawn(&fixture, "kudu",
+                  "{\"description\":\"slow disk\",\"name\":\"patient-yak\"}",
+                  &error);
+    took = g_get_monotonic_time() - start;
+    g_assert_no_error(error);
+    g_assert_cmpstr(child, ==, "patient-yak");
+    g_assert_cmpint(took, <, 200 * 1000);
+    if (g_file_get_contents(store, &saved, NULL, NULL))
+        g_assert_null(strstr(saved, "patient-yak"));
+    g_clear_pointer(&saved, g_free);
+
+    clawt_store_writer_set_delay(0);
+    clawt_store_writer_flush();
+    g_assert_true(g_file_get_contents(store, &saved, NULL, NULL));
+    g_assert_nonnull(strstr(saved, "patient-yak"));
 
     daemon_teardown(&fixture);
 }
@@ -767,6 +811,8 @@ main(gint argc, gchar *argv[])
                     test_scratch_copy_never_autostarts);
     g_test_add_func("/ephemeral/permission-defaults", test_permission_defaults);
     g_test_add_func("/ephemeral/spawn-records-and-lists", test_spawn_records_and_lists);
+    g_test_add_func("/ephemeral/spawn-writes-off-the-loop",
+                    test_spawn_writes_off_the_loop);
     g_test_add_func("/ephemeral/limits-and-computer", test_limits_and_computer);
     g_test_add_func("/ephemeral/shared-machine-is-not-inherited",
                     test_shared_machine_is_not_inherited);

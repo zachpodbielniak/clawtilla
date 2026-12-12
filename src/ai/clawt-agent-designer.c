@@ -876,7 +876,9 @@ clawt_agent_designer_design(ClawtAgentDesigner *self,
 }
 
 ClawtAgentConfig *
-clawt_agent_designer_commit(ClawtAgentDesigner *self, GError **error)
+clawt_agent_designer_commit_into(ClawtAgentDesigner  *self,
+                                 ClawtFilePlan       *plan,
+                                 GError             **error)
 {
     ClawtAgentConfig *agent;
     g_autoptr(GList) keys = NULL;
@@ -884,6 +886,7 @@ clawt_agent_designer_commit(ClawtAgentDesigner *self, GError **error)
     GList *l;
 
     g_return_val_if_fail(CLAWT_IS_AGENT_DESIGNER(self), NULL);
+    g_return_val_if_fail(plan != NULL, NULL);
 
     id = g_hash_table_lookup(self->draft, "id");
 
@@ -916,36 +919,7 @@ clawt_agent_designer_commit(ClawtAgentDesigner *self, GError **error)
                                       g_hash_table_lookup(self->draft, key));
     }
 
-    /*
-     * The drafted files, written before validation so a rollback takes
-     * them with it.  Scaffolding fills in whatever the model did not
-     * write, so a partial draft still produces a complete workspace.
-     */
-    if (!clawt_workspace_scaffold(agent, error)) {
-        clawt_config_remove_agent(self->config, id);
-        return NULL;
-    }
-
-    {
-        g_autoptr(GList) file_names = g_hash_table_get_keys(self->files);
-        GList *f;
-
-        for (f = file_names; f != NULL; f = f->next) {
-            g_autofree gchar *path =
-                clawt_workspace_file_path(agent, f->data);
-            const gchar *content = g_hash_table_lookup(self->files, f->data);
-
-            if (path == NULL)
-                continue;
-
-            if (!clawt_write_file_atomic(path, content, -1, 0600, FALSE,
-                                          error)) {
-                clawt_config_remove_agent(self->config, id);
-                return NULL;
-            }
-        }
-    }
-
+    /* Validated before anything is planned, so a refusal plans nothing. */
     if (!clawt_agent_config_validate_computer(agent, error)) {
         clawt_config_remove_agent(self->config, id);
         return NULL;
@@ -957,6 +931,65 @@ clawt_agent_designer_commit(ClawtAgentDesigner *self, GError **error)
          * but cannot start is worse than one that was never added: it
          * shows up in every listing looking real.
          */
+        clawt_config_remove_agent(self->config, id);
+        return NULL;
+    }
+
+    /*
+     * The drafted files, then the scaffold for whatever the model did not
+     * write, so a partial draft still produces a complete workspace.  As a
+     * plan (VENTURE #416): this ran on the daemon's context, and the
+     * daemon writes plans on its render worker.  The drafts go first and
+     * the scaffold only creates what is missing, so the order is the one
+     * the synchronous form had.
+     */
+    {
+        g_autoptr(GList) file_names = g_hash_table_get_keys(self->files);
+        GList *f;
+
+        clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_REFUSE,
+                                    NULL);
+
+        for (f = file_names; f != NULL; f = f->next) {
+            g_autofree gchar *path =
+                clawt_workspace_file_path(agent, f->data);
+
+            if (path == NULL)
+                continue;
+
+            clawt_file_plan_write(plan, path,
+                                  g_hash_table_lookup(self->files, f->data),
+                                  0600, FALSE, 0700);
+        }
+    }
+
+    if (!clawt_workspace_plan_scaffold(agent, NULL, plan, error)) {
+        clawt_config_remove_agent(self->config, id);
+        return NULL;
+    }
+
+    return agent;
+}
+
+ClawtAgentConfig *
+clawt_agent_designer_commit(ClawtAgentDesigner *self, GError **error)
+{
+    g_autoptr(ClawtFilePlan) plan = NULL;
+    ClawtAgentConfig *agent;
+    g_autofree gchar *id = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT_DESIGNER(self), NULL);
+
+    plan = clawt_file_plan_new(g_hash_table_lookup(self->draft, "id"));
+    agent = clawt_agent_designer_commit_into(self, plan, error);
+
+    if (agent == NULL)
+        return NULL;
+
+    id = g_strdup(clawt_agent_config_get_id(agent));
+
+    /* Here and now, and rolled back if the files could not be written. */
+    if (!clawt_file_plan_run(g_steal_pointer(&plan), NULL, error)) {
         clawt_config_remove_agent(self->config, id);
         return NULL;
     }

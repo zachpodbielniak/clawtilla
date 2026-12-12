@@ -170,3 +170,54 @@ clawt_store_writer_set_delay(
 	store_delay_ms = milliseconds;
 	g_mutex_unlock(&store_lock);
 }
+
+/* ── Removing a tree ─────────────────────────────────────────────── */
+
+typedef struct {
+	gchar *path;
+	gchar *root;
+	gchar *what;
+} RemoveTree;
+
+static void
+remove_tree_free(
+	gpointer data
+){
+	RemoveTree *job = data;
+
+	g_free(job->path);
+	g_free(job->root);
+	g_free(job->what);
+	g_free(job);
+}
+
+static void
+remove_tree_run(
+	gpointer data
+){
+	RemoveTree *job = data;
+	g_autoptr(GError) error = NULL;
+
+	if (!clawt_remove_tree(job->path, job->root, &error))
+		g_message("%s was not removed: %s",
+		          job->what != NULL ? job->what : job->path,
+		          error->message);
+}
+
+void
+clawt_store_writer_remove_tree(
+	const gchar *path,
+	const gchar *root,
+	const gchar *what
+){
+	RemoveTree *job;
+
+	g_return_if_fail(path != NULL);
+	g_return_if_fail(root != NULL);
+
+	job = g_new0(RemoveTree, 1);
+	job->path = g_strdup(path);
+	job->root = g_strdup(root);
+	job->what = g_strdup(what);
+	clawt_store_writer_push(remove_tree_run, job, remove_tree_free);
+}

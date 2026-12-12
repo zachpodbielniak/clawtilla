@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "chat/clawt-room.h"
+#include "clawt-store-writer.h"
 
 #include <json-glib/json-glib.h>
 #include <string.h>
@@ -491,6 +492,74 @@ clawt_room_message_is_for(ClawtRoom    *self,
     return clawt_mention_names(body, agent_id, display_name);
 }
 
+/* ── Lines appended on the store writer (VENTURE #416) ──────────── */
+
+/*
+ * A line of a room's transcript used to be appended here, on the
+ * daemon's context, for every message routed and every annotation.  The
+ * line is built here -- it reads the message -- and appended on the store
+ * writer, whose one thread keeps lines in the order they were pushed, so
+ * a room's file reads exactly as it did.  A line that cannot be written is
+ * logged there; the message stays in memory, as it always did when the
+ * file refused it.
+ */
+typedef struct {
+	gchar *path;
+	gchar *line;
+} TranscriptLine;
+
+static void
+transcript_line_free(
+	gpointer data
+){
+	TranscriptLine *job = data;
+
+	g_free(job->path);
+	g_free(job->line);
+	g_free(job);
+}
+
+static void
+transcript_line_run(
+	gpointer data
+){
+	TranscriptLine *job = data;
+	g_autofree gchar *dir = g_path_get_dirname(job->path);
+	g_autoptr(GFile) file = NULL;
+	g_autoptr(GFileOutputStream) stream = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!clawt_ensure_dir(dir, 0700, &error)) {
+		g_warning("room: %s: %s", job->path, error->message);
+		return;
+	}
+
+	file = g_file_new_for_path(job->path);
+	stream = g_file_append_to(file, G_FILE_CREATE_PRIVATE, NULL, &error);
+
+	if (stream == NULL ||
+	    !g_output_stream_write_all(G_OUTPUT_STREAM(stream), job->line,
+	                               strlen(job->line), NULL, NULL, &error))
+		g_warning("room: a line was not written to %s: %s", job->path,
+		          error != NULL ? error->message : "unknown error");
+}
+
+/* Queues @line (taken) as the next line of @path. */
+static void
+queue_transcript_line(
+	const gchar *path,
+	gchar       *line
+){
+	TranscriptLine *job = g_new0(TranscriptLine, 1);
+
+	job->path = g_strdup(path);
+	/* the newline rides with the line: one write, never half a pair */
+	job->line = g_strconcat(line, "\n", NULL);
+	g_free(line);
+
+	clawt_store_writer_push(transcript_line_run, job, transcript_line_free);
+}
+
 /*
  * Transcripts are JSON lines: one message per line, appended.
  *
@@ -509,16 +578,11 @@ append_to_transcript(ClawtRoom     *self,
     g_autoptr(JsonNode) root = NULL;
     g_autofree gchar *line = NULL;
     g_autofree gchar *redacted = NULL;
-    g_autoptr(GFile) file = NULL;
-    g_autoptr(GFileOutputStream) stream = NULL;
-    g_autofree gchar *dir = NULL;
+
+    (void)error;
 
     if (self->transcript_path == NULL)
         return TRUE;
-
-    dir = g_path_get_dirname(self->transcript_path);
-    if (!clawt_ensure_dir(dir, 0700, error))
-        return FALSE;
 
     /*
      * Redacted on the way in.  A transcript gets replayed into every
@@ -682,18 +746,8 @@ append_to_transcript(ClawtRoom     *self,
     json_generator_set_root(generator, root);
     line = json_generator_to_data(generator, NULL);
 
-    file = g_file_new_for_path(self->transcript_path);
-    stream = g_file_append_to(file, G_FILE_CREATE_PRIVATE, NULL, error);
-
-    if (stream == NULL)
-        return FALSE;
-
-    if (!g_output_stream_write_all(G_OUTPUT_STREAM(stream), line,
-                                   strlen(line), NULL, NULL, error))
-        return FALSE;
-
-    return g_output_stream_write_all(G_OUTPUT_STREAM(stream), "\n", 1, NULL,
-                                     NULL, error);
+    queue_transcript_line(self->transcript_path, g_steal_pointer(&line));
+    return TRUE;
 }
 
 /**
@@ -823,32 +877,18 @@ write_annotation_line(
 ){
 	g_autoptr(JsonGenerator) generator = NULL;
 	g_autofree gchar *line = NULL;
-	g_autoptr(GFile) file = NULL;
-	g_autoptr(GFileOutputStream) stream = NULL;
-	g_autofree gchar *dir = NULL;
+
+	(void)error;
 
 	if (self->transcript_path == NULL)
 		return TRUE;
-
-	dir = g_path_get_dirname(self->transcript_path);
-	if (!clawt_ensure_dir(dir, 0700, error))
-		return FALSE;
 
 	generator = json_generator_new();
 	json_generator_set_root(generator, root);
 	line = json_generator_to_data(generator, NULL);
 
-	file = g_file_new_for_path(self->transcript_path);
-	stream = g_file_append_to(file, G_FILE_CREATE_PRIVATE, NULL, error);
-	if (stream == NULL)
-		return FALSE;
-
-	if (!g_output_stream_write_all(G_OUTPUT_STREAM(stream), line,
-			strlen(line), NULL, NULL, error))
-		return FALSE;
-
-	return g_output_stream_write_all(G_OUTPUT_STREAM(stream), "\n", 1, NULL,
-		NULL, error);
+	queue_transcript_line(self->transcript_path, g_steal_pointer(&line));
+	return TRUE;
 }
 
 /* The message with @message_id, newest first since that is where it is. */

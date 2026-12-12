@@ -9377,6 +9377,52 @@ typedef struct {
 
 static DelegateHop *delegate_hop_current = NULL;
 
+static void delegate_discard_opened(ClawtMcpTools *self,
+                                    const gchar *repository,
+                                    const gchar *path, const gchar *branch,
+                                    ClawtCheckoutMode mode);
+
+/*
+ * A checkout for a synchronous tool call -- one made with
+ * clawt_mcp_tools_call(), which has no hop and must answer now
+ * (VENTURE #411).  The git used to run right here, on the calling
+ * thread, which is the daemon's context; it runs on a worker now and the
+ * context is run until it is done, so the loop is never held by it.
+ *
+ * Running the context means the task can be cancelled meanwhile, which
+ * the blocking open never allowed: then the checkout is removed again
+ * and the call refused in the words the deferred path uses.
+ */
+static gboolean
+checkout_open_now(ClawtMcpTools *self, ClawtTask *task,
+                  ClawtAgentConfig *assignee, const gchar *repository,
+                  const gchar *base, const gchar *watched_id,
+                  GError **error)
+{
+    g_autofree gchar *id = g_strdup(watched_id != NULL
+                                    ? watched_id : clawt_task_get_id(task));
+    ClawtTask *watched;
+
+    if (!clawt_task_checkout_open_waiting(task, assignee, repository, base,
+                                          self->main_context, error))
+        return FALSE;
+
+    watched = (self->tasks != NULL)
+        ? clawt_task_manager_get(self->tasks, id) : NULL;
+
+    if (watched != NULL && !clawt_task_is_finished(watched))
+        return TRUE;
+
+    delegate_discard_opened(self, clawt_task_get_checkout_repo(task),
+                            clawt_task_get_checkout_path(task),
+                            clawt_task_get_checkout_branch(task),
+                            clawt_task_get_checkout_mode(task));
+    g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "the task was cancelled while its checkout was "
+                        "being made");
+    return FALSE;
+}
+
 static void delegate_hop_free(DelegateHop *hop);
 
 static void
@@ -9991,7 +10037,8 @@ tool_delegate_best_of(ClawtMcpTools *self,
 	/*
 	 * Git for every candidate, one at a time, off the loop.  None is
 	 * delivered until every checkout exists.  The sync path (no hop)
-	 * keeps the blocking open below.
+	 * opens each below with checkout_open_now(): still on a worker, with
+	 * the loop run while it waits (VENTURE #411).
 	 */
 	if (repo != NULL && *repo != '\0' && delegate_hop_current != NULL) {
 		delegate_hop_arm_best_of(delegate_hop_current, agent_id, turn_room,
@@ -10030,9 +10077,10 @@ tool_delegate_best_of(ClawtMcpTools *self,
 		to = clawt_agent_manager_get(self->agents, attempt->agent);
 
 		if (repo != NULL &&
-		    !clawt_task_checkout_open(
-		        child, to != NULL ? clawt_agent_get_config(to) : NULL,
-		        repo, pinned != NULL ? pinned : base_arg, &error)) {
+		    !checkout_open_now(
+		        self, child, to != NULL ? clawt_agent_get_config(to) : NULL,
+		        repo, pinned != NULL ? pinned : base_arg, group_id,
+		        &error)) {
 			g_autofree gchar *why = g_strdup(error->message);
 
 			clawt_task_manager_cancel(self->tasks, group_id, why,
@@ -10604,8 +10652,10 @@ tool_delegate(ClawtMcpTools *self,
      * A checkout of its own, when the work names a repository.  With a
      * hop set, git runs on a worker and the reply waits; nothing is
      * handed to the assignee until the checkout exists.  Without one
-     * (a synchronous call, or a caller that cannot defer) the blocking
-     * open stays, and the error text is the same either way.
+     * (a synchronous call, or a caller that cannot defer) the git still
+     * runs on a worker and the loop is run while the call waits for it
+     * (checkout_open_now(), VENTURE #411); the error text is the same
+     * either way.
      */
     {
         const gchar *repo = argument_string(arguments, "repo");
@@ -10624,9 +10674,9 @@ tool_delegate(ClawtMcpTools *self,
         if (repo != NULL && *repo != '\0') {
             ClawtAgent *to = clawt_agent_manager_get(self->agents, assignee);
 
-            if (!clawt_task_checkout_open(task,
+            if (!checkout_open_now(self, task,
                     to != NULL ? clawt_agent_get_config(to) : NULL, repo,
-                    argument_string(arguments, "base"), &error))
+                    argument_string(arguments, "base"), NULL, &error))
                 return refuse_delegation(self, task, agent_id,
                                          error->message, is_error);
         }
@@ -12998,38 +13048,15 @@ rooms_visible_to(ClawtMcpTools *self, const gchar *agent_id)
     return (GStrv)g_ptr_array_free(ids, FALSE);
 }
 
+/*
+ * What a recall found, as the agent reads it.  @rooms is what was
+ * searched, so an empty answer can say why it is empty.
+ */
 static gchar *
-tool_recall(ClawtMcpTools *self, const gchar *agent_id,
-            JsonObject *arguments, gboolean *is_error)
+recall_text(GPtrArray *hits, const gchar * const *rooms)
 {
-    g_auto(GStrv) rooms = NULL;
-    g_autoptr(GPtrArray) hits = NULL;
-    g_autoptr(GError) error = NULL;
     g_autoptr(GString) out = NULL;
-    const gchar *query = argument_string(arguments, "query");
-    gint64 days = argument_int(arguments, "days", 0);
-    gint64 since = 0;
     guint i;
-
-    if (self->transcripts == NULL || self->room_manager == NULL) {
-        *is_error = TRUE;
-        return g_strdup("There is no transcript to search here.");
-    }
-
-    if (query == NULL || *query == '\0') {
-        *is_error = TRUE;
-        return g_strdup("Say what to look for.");
-    }
-
-    if (days > 0)
-        since = (g_get_real_time() / G_USEC_PER_SEC) - (days * 86400);
-
-    rooms = rooms_visible_to(self, agent_id);
-
-    hits = clawt_transcript_index_search(
-        self->transcripts, query, (const gchar * const *)rooms,
-        argument_string(arguments, "agent"), since,
-        memory_limit(self, agent_id, arguments), &error);
 
     if (hits == NULL || hits->len == 0) {
         /*
@@ -13066,6 +13093,143 @@ tool_recall(ClawtMcpTools *self, const gchar *agent_id,
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/*
+ * The checks a recall makes before it searches.  Returns: a refusal for
+ * the agent, or %NULL with @rooms and @since filled in.
+ */
+static gchar *
+recall_prepare(ClawtMcpTools *self, const gchar *agent_id,
+               JsonObject *arguments, GStrv *rooms, gint64 *since)
+{
+    const gchar *query = argument_string(arguments, "query");
+    gint64 days = argument_int(arguments, "days", 0);
+
+    if (self->transcripts == NULL || self->room_manager == NULL)
+        return g_strdup("There is no transcript to search here.");
+
+    if (query == NULL || *query == '\0')
+        return g_strdup("Say what to look for.");
+
+    *since = (days > 0)
+        ? (g_get_real_time() / G_USEC_PER_SEC) - (days * 86400) : 0;
+    *rooms = rooms_visible_to(self, agent_id);
+
+    return NULL;
+}
+
+/*
+ * The synchronous recall, for a route that cannot wait.  The deferred
+ * one (recall_call_start()) searches on the store writer instead, behind
+ * the index inserts the router queued there, so it sees a message routed
+ * a moment before; this one may not.
+ */
+static gchar *
+tool_recall(ClawtMcpTools *self, const gchar *agent_id,
+            JsonObject *arguments, gboolean *is_error)
+{
+    g_auto(GStrv) rooms = NULL;
+    g_autoptr(GPtrArray) hits = NULL;
+    gint64 since = 0;
+    gchar *refusal;
+
+    refusal = recall_prepare(self, agent_id, arguments, &rooms, &since);
+
+    if (refusal != NULL) {
+        *is_error = TRUE;
+        return refusal;
+    }
+
+    hits = clawt_transcript_index_search(
+        self->transcripts, argument_string(arguments, "query"),
+        (const gchar * const *)rooms, argument_string(arguments, "agent"),
+        since, memory_limit(self, agent_id, arguments), NULL);
+
+    return recall_text(hits, (const gchar * const *)rooms);
+}
+
+/* A recall waiting for its search on the store writer. */
+typedef struct {
+    GTask    *outer;        /* owned */
+    JsonNode *request_id;   /* owned, nullable */
+    GStrv     rooms;        /* what was searched */
+} RecallAsync;
+
+static void
+recall_async_free(gpointer data)
+{
+    RecallAsync *async = data;
+
+    /* never answered (the context went first): the caller still is */
+    if (async->outer != NULL)
+        g_task_return_pointer(async->outer,
+                              make_response(async->request_id,
+                                            "The recall was cut short.",
+                                            TRUE),
+                              (GDestroyNotify)json_node_unref);
+    g_clear_object(&async->outer);
+    g_clear_pointer(&async->request_id, json_node_unref);
+    g_strfreev(async->rooms);
+    g_free(async);
+}
+
+static void
+on_recall_searched(GPtrArray *hits, guint indexed, const GError *error,
+                   gpointer data)
+{
+    RecallAsync *async = data;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GTask) outer = g_steal_pointer(&async->outer);
+
+    (void)indexed;
+    /* a refused query reads as no matches, as the synchronous one does */
+    (void)error;
+
+    text = recall_text(hits, (const gchar * const *)async->rooms);
+    g_task_return_pointer(outer,
+                          make_response(async->request_id, text, FALSE),
+                          (GDestroyNotify)json_node_unref);
+}
+
+/*
+ * clawtilla_recall, searched on the store writer.  The router indexes
+ * every message there (VENTURE #416), so a search here, on the daemon's
+ * context, could run before the insert and miss what had just been
+ * said; queued behind it, it cannot.  Answers through @outer in every
+ * case, a refusal included, because the caller has already deferred.
+ */
+static void
+recall_call_start(ClawtMcpTools *self, const gchar *agent_id,
+                  JsonObject *arguments, JsonNode *request_id, GTask *outer)
+{
+    RecallAsync *async = g_new0(RecallAsync, 1);
+    gint64 since = 0;
+    g_autofree gchar *refusal = NULL;
+
+    async->outer = outer;
+    async->request_id = request_id != NULL ? json_node_ref(request_id)
+                                           : NULL;
+
+    refusal = recall_prepare(self, agent_id, arguments, &async->rooms,
+                             &since);
+
+    if (refusal != NULL) {
+        g_task_return_pointer(async->outer,
+                              make_response(async->request_id, refusal,
+                                            TRUE),
+                              (GDestroyNotify)json_node_unref);
+        g_clear_object(&async->outer);
+        recall_async_free(async);
+        return;
+    }
+
+    clawt_transcript_index_search_queued(
+        self->transcripts, argument_string(arguments, "query"),
+        (const gchar * const *)async->rooms,
+        argument_string(arguments, "agent"), since,
+        memory_limit(self, agent_id, arguments), self->main_context,
+        on_recall_searched, async, recall_async_free);
 }
 
 /* ── Rooms ───────────────────────────────────────────────────────── */
@@ -14243,6 +14407,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
         g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_jobs") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_recall") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         g_strcmp0(tool_name, "clawtilla_why") != 0 &&
         clawt_media_service_for_tool(tool_name) == NULL &&
@@ -16470,6 +16635,11 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
 
     if (g_strcmp0(tool, "clawtilla_grok_jobs") == 0) {
         grok_jobs_call_start(self, agent_id, request_id, outer);
+        return;
+    }
+
+    if (g_strcmp0(tool, "clawtilla_recall") == 0) {
+        recall_call_start(self, agent_id, arguments, request_id, outer);
         return;
     }
 

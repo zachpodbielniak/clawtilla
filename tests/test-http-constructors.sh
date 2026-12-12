@@ -29,4 +29,24 @@ fi
 # The helper itself must still be the one place that sets the flag.
 grep -q 'SOUP_MESSAGE_NO_REDIRECT' src/clawt-http.c
 
+# Every SoupSession goes through clawt_http_session_new() or _with_options(), which switch
+# off libsoup's connection idle timer: that timer disconnects a connection
+# a request has just taken from the pool when both land in one main-loop
+# iteration, and libsoup then hangs the request or aborts the process
+# (VENTURE #396).  Re-arming it with soup_session_set_idle_timeout() or an
+# "idle-timeout" property is the same session made by hand.
+pattern='soup_session_new(_with_options)?[[:space:]]*\(|soup_session_set_idle_timeout[[:space:]]*\(|"idle-timeout"'
+offenders="$(grep -rnE --include='*.c' --include='*.h' "${pattern}" src clients plugins \
+	| grep -v '^src/clawt-http\.[ch]:' || true)"
+
+if [ -n "${offenders}" ]
+then
+	echo 'http-constructors: a SoupSession made outside clawt_http_session_new*(), or its idle timer re-armed:' >&2
+	echo "${offenders}" >&2
+	echo 'Use clawt_http_session_new() or clawt_http_session_new_with_options(); see clawt-http.h for why the timer is off.' >&2
+	exit 1
+fi
+
+grep -q 'soup_session_set_idle_timeout(session, 0)' src/clawt-http.c
+
 echo 'http-constructors: OK'

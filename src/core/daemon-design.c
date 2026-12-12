@@ -263,11 +263,25 @@ clawt_daemon_handle_design(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such draft; design it again");
 
-        created = clawt_agent_designer_commit(designer, &error);
+        {
+            ClawtFilePlan *files = clawt_file_plan_new(NULL);
 
-        if (created == NULL) {
-            g_hash_table_remove(self->drafts, draft_id);
-            return clawt_ipc_error_new(request, error->code, error->message);
+            /*
+             * The drafted files and the scaffold, queued for the render
+             * worker ahead of the render below rather than written here
+             * on the loop (VENTURE #416).
+             */
+            created = clawt_agent_designer_commit_into(designer, files,
+                                                       &error);
+
+            if (created == NULL) {
+                clawt_file_plan_free(files);
+                g_hash_table_remove(self->drafts, draft_id);
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+            }
+
+            clawt_daemon_render_enqueue(self, files, NULL, NULL, NULL);
         }
 
         if (!clawt_config_save(self->config, &error))

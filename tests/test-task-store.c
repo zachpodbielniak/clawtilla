@@ -26,6 +26,7 @@
 
 #include "clawtilla.h"
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 #include "core/clawt-daemon-private.h"
 #include "usage/clawt-usage-private.h"
 
@@ -3355,6 +3356,459 @@ test_cancel_during_open(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * One request over the daemon's real socket, answered while this thread
+ * runs the daemon's context: the answer is produced by that context, so
+ * the read is non-blocking and the loop is iterated between reads.
+ */
+static JsonNode *
+socket_ask(
+	DaemonFixture *fixture,
+	const gchar   *kind,
+	JsonNode      *payload
+){
+	g_autoptr(GSocketClient) raw = g_socket_client_new();
+	g_autofree gchar *socket_path = g_build_filename(fixture->dir, "d.sock",
+	                                                 NULL);
+	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(
+		socket_path);
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new(kind, "s1");
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *wire = NULL;
+	GString *reply = g_string_new(NULL);
+	gint64 wait_until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	GSocket *socket;
+	JsonNode *answer;
+
+	connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+	                                     NULL, &error);
+	g_assert_no_error(error);
+
+	clawt_ipc_frame_set_payload(frame, payload);
+	line = clawt_ipc_frame_to_line(frame);
+	wire = g_strconcat(line, "\n", NULL);
+	g_assert_true(g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(connection)), wire,
+		strlen(wire), NULL, NULL, &error));
+	g_assert_no_error(error);
+
+	socket = g_socket_connection_get_socket(connection);
+	g_socket_set_blocking(socket, FALSE);
+
+	while (strchr(reply->str, '\n') == NULL &&
+	       g_get_monotonic_time() < wait_until) {
+		gchar buffer[4096];
+		gssize got;
+
+		g_main_context_iteration(fixture->context, FALSE);
+		got = g_socket_receive(socket, buffer, sizeof buffer, NULL, NULL);
+
+		if (got > 0)
+			g_string_append_len(reply, buffer, got);
+		else
+			g_usleep(5 * 1000);
+	}
+
+	g_assert_nonnull(strchr(reply->str, '\n'));
+	*strchr(reply->str, '\n') = '\0';
+	g_assert_true(json_parser_load_from_data(parser, reply->str, -1, NULL));
+	answer = json_node_copy(json_parser_get_root(parser));
+	g_string_free(reply, TRUE);
+	g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+	return answer;
+}
+
+/* A task.create reply's checkout path, asserting there is one. */
+static gchar *
+created_checkout_path(
+	JsonNode *made
+){
+	JsonObject *object;
+	JsonObject *checkout;
+
+	g_assert_false(clawt_ipc_frame_is_error(made));
+	object = json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+	                                       "task");
+	checkout = json_object_get_object_member(object, "checkout");
+	g_assert_nonnull(checkout);
+	g_assert_true(json_object_get_boolean_member(checkout, "present"));
+
+	return g_strdup(json_object_get_string_member(checkout, "path"));
+}
+
+/*
+ * VENTURE #411: task.create with a repository, from a caller that cannot
+ * defer (in-process: a test, an embedder).  It used to run git on the
+ * calling thread -- the daemon's context -- so nothing else was served
+ * for as long as git took.  Now git is on a worker and the context runs
+ * while the request waits: a 20 ms timer keeps firing through git's
+ * two-second sleep, and the reply still carries the checkout.
+ */
+static void
+test_create_in_process_keeps_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *path = NULL;
+	g_autoptr(JsonNode) made = NULL;
+	GSource *ticker;
+	guint ticks = 0;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	mark = push_slow_git(&fixture, &old_path);
+
+	ticker = g_timeout_source_new(20);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	made = ask(&fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Fix the build", "agent", "worker",
+		                      "repo", repo, NULL));
+
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(ticks, >=, 20);
+	path = created_checkout_path(made);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The same over the daemon's socket, which defers (VENTURE #362): the
+ * loop runs through git's sleep and the client is answered after it,
+ * with the checkout made.
+ */
+static void
+test_create_over_socket_keeps_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *path = NULL;
+	g_autoptr(JsonNode) made = NULL;
+	GSource *ticker;
+	guint ticks = 0;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	mark = push_slow_git(&fixture, &old_path);
+
+	ticker = g_timeout_source_new(20);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	made = socket_ask(&fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Fix the build", "agent", "worker",
+		                      "repo", repo, NULL));
+
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(ticks, >=, 20);
+	path = created_checkout_path(made);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #411: a synchronous clawtilla_delegate with a repository
+ * (clawt_mcp_tools_call(), no hop to defer through) ran its git on the
+ * calling thread.  The git is on a worker now and the loop runs while
+ * the call waits; the delegation still lands with its checkout.
+ */
+static void
+test_delegate_sync_keeps_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *text = NULL;
+	gboolean is_error = TRUE;
+	GSource *ticker;
+	ClawtTask *task;
+	guint ticks = 0;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	args = g_strdup_printf(
+		"{\"agent_id\":\"worker\",\"task\":\"fix it\",\"repo\":\"%s\"}",
+		repo);
+	mark = push_slow_git(&fixture, &old_path);
+
+	ticker = g_timeout_source_new(20);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	text = call_as(&fixture, "chief", "clawtilla_delegate", args, &is_error);
+
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(ticks, >=, 20);
+	g_assert_false(is_error);
+	g_assert_nonnull(strstr(text, "Delegated to"));
+	task = worker_open_task(&fixture);
+	g_assert_nonnull(task);
+	g_assert_true(g_file_test(clawt_task_get_checkout_path(task),
+	                          G_FILE_TEST_IS_DIR));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A finished task with a checkout, made with the ordinary git, for the
+ * removal tests below.  Returns its id; *@path is the checkout.
+ */
+static gchar *
+finished_task_with_checkout(
+	DaemonFixture *fixture,
+	const gchar   *repo,
+	gchar        **path
+){
+	g_autoptr(JsonNode) made = NULL;
+	JsonObject *object;
+	gchar *id;
+
+	made = ask(fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Fix the build", "agent", "worker",
+		                      "repo", repo, NULL));
+	*path = created_checkout_path(made);
+	object = json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+	                                       "task");
+	id = g_strdup(json_object_get_string_member(object, "id"));
+	clawt_task_manager_complete(fixture->daemon->tasks, id, "fixed");
+
+	return id;
+}
+
+/* What every successful removal answers, however it arrived. */
+static void
+assert_checkout_removed(
+	JsonNode    *removed,
+	const gchar *path
+){
+	if (clawt_ipc_frame_is_error(removed))
+		g_test_message("refused: %s", json_object_get_string_member(
+			json_node_get_object(removed), "error"));
+	g_assert_false(clawt_ipc_frame_is_error(removed));
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+	g_assert_false(json_object_get_boolean_member(
+		json_object_get_object_member(
+			json_object_get_object_member(
+				clawt_ipc_frame_get_payload(removed), "task"),
+			"checkout"), "present"));
+}
+
+/*
+ * VENTURE #411: task.checkout_remove ran git -- the dirty check, the
+ * removal, a clone's fetch-back -- inside the request, on the daemon's
+ * loop.  It is on a worker now: over the socket the request is deferred,
+ * in-process the caller runs the context while it waits, and either way
+ * a 20 ms timer keeps firing through git's two-second sleep.
+ */
+static void
+test_checkout_remove_keeps_the_loop(
+	gconstpointer data
+){
+	gboolean over_socket = GPOINTER_TO_INT(data);
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+	GSource *ticker;
+	guint ticks = 0;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	mark = push_slow_git(&fixture, &old_path);
+	ticker = g_timeout_source_new(20);
+	g_source_set_callback(ticker, count_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	/*
+	 * With force: the dirty check runs a confined git, which may only
+	 * execute what the box allows -- not a wrapper in the test's own
+	 * directory -- so the slow git is the removal's.  The dirty check is
+	 * on the same worker, and remove-refuses-dirty covers it.
+	 */
+	if (over_socket)
+		removed = socket_ask(&fixture, "task.checkout_remove",
+			clawt_ipc_payload_new("task", id, "force", "true", NULL));
+	else
+		removed = ask(&fixture, "task.checkout_remove",
+			clawt_ipc_payload_new("task", id, "force", "true", NULL));
+
+	g_setenv("PATH", old_path, TRUE);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(ticks, >=, 20);
+	assert_checkout_removed(removed, path);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The refusals are unchanged by the move: uncommitted work is kept
+ * without force (decided on the worker now) and removed with it.
+ */
+static void
+test_checkout_remove_refuses_dirty(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *scratch = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+	scratch = g_build_filename(path, "uncommitted.txt", NULL);
+	g_assert_true(g_file_set_contents(scratch, "work\n", -1, NULL));
+
+	refused = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_node_get_object(refused), "error"), "uncommitted changes"));
+	g_assert_true(g_file_test(scratch, G_FILE_TEST_EXISTS));
+
+	removed = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, "force", "true", NULL));
+	assert_checkout_removed(removed, path);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * task.diff decides on its worker whether the checkout is still there
+ * (VENTURE #411; the stat used to be on the loop): a live checkout is
+ * diffed as it stands, uncommitted work included, and a removed one
+ * through the branch it left behind.
+ */
+static void
+test_diff_checkout_and_branch(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *edited = NULL;
+	g_autoptr(JsonNode) made = NULL;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	made = ask(&fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Fix the build", "agent", "worker",
+		                      "repo", repo, NULL));
+	path = created_checkout_path(made);
+	id = g_strdup(json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+		                              "task"), "id"));
+
+	edited = g_build_filename(path, "README", NULL);
+	g_assert_true(g_file_set_contents(edited, "two\n", -1, NULL));
+
+	{
+		g_autoptr(JsonNode) diff = socket_ask(&fixture, "task.diff",
+			clawt_ipc_payload_new("task", id, NULL));
+		JsonObject *payload;
+
+		g_assert_false(clawt_ipc_frame_is_error(diff));
+		payload = clawt_ipc_frame_get_payload(diff);
+		g_assert_false(json_object_get_boolean_member(payload,
+		                                              "from_branch"));
+		g_assert_nonnull(strstr(json_object_get_string_member(payload,
+		                                                      "diff"),
+		                        "+two"));
+	}
+
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "fixed");
+	{
+		g_autoptr(JsonNode) removed = ask(&fixture, "task.checkout_remove",
+			clawt_ipc_payload_new("task", id, "force", "true", NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(removed));
+		g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+	}
+
+	{
+		g_autoptr(JsonNode) diff = socket_ask(&fixture, "task.diff",
+			clawt_ipc_payload_new("task", id, NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(diff));
+		g_assert_true(json_object_get_boolean_member(
+			clawt_ipc_frame_get_payload(diff), "from_branch"));
+	}
+
+	daemon_teardown(&fixture);
+}
+
 /* ── Projects (C2) ───────────────────────────────────────────────── */
 
 /* A store written before `project` existed gains the column on open. */
@@ -3860,6 +4314,8 @@ test_skill_history_and_tests(void)
 		                                          "scratch", scratch, NULL);
 
 		clawt_daemon_skill_tests_sweep(fixture.daemon);
+		/* the tree is removed on the store writer (VENTURE #416) */
+		clawt_store_writer_flush();
 		g_assert_false(g_file_test(dead, G_FILE_TEST_EXISTS));
 		g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
 		g_assert_true(g_file_test(live, G_FILE_TEST_IS_DIR));
@@ -5702,6 +6158,22 @@ main(
 	                test_open_does_not_block_the_loop);
 	g_test_add_func("/task-store/checkouts/open-refuses-like-before",
 	                test_open_refuses_like_before);
+	g_test_add_func("/task-store/checkouts/create-in-process-keeps-the-loop",
+	                test_create_in_process_keeps_the_loop);
+	g_test_add_func("/task-store/checkouts/create-over-socket-keeps-the-loop",
+	                test_create_over_socket_keeps_the_loop);
+	g_test_add_func("/task-store/checkouts/delegate-sync-keeps-the-loop",
+	                test_delegate_sync_keeps_the_loop);
+	g_test_add_data_func("/task-store/checkouts/remove-in-process-keeps-the-loop",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_checkout_remove_keeps_the_loop);
+	g_test_add_data_func("/task-store/checkouts/remove-over-socket-keeps-the-loop",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_checkout_remove_keeps_the_loop);
+	g_test_add_func("/task-store/checkouts/remove-refuses-dirty",
+	                test_checkout_remove_refuses_dirty);
+	g_test_add_func("/task-store/checkouts/diff-checkout-and-branch",
+	                test_diff_checkout_and_branch);
 	g_test_add_func("/task-store/checkouts/cancel-during-open",
 	                test_cancel_during_open);
 	g_test_add_func("/task-store/projects/migration",

@@ -22,6 +22,9 @@
 #include <nettle/eddsa.h>
 #include <nettle/curve25519.h>
 
+/* clawt_fleet_key_set_save_delay_for_testing(): 0 outside the tests. */
+static gint save_delay_ms = 0;
+
 struct _ClawtFleetKey {
     gint   ref_count;
     guint8 seed[CLAWT_FLEET_KEY_SIZE];
@@ -318,6 +321,11 @@ clawt_fleet_key_save(
     g_autofree gchar *text = NULL;
     g_autofree gchar *dir = NULL;
     gboolean ok;
+    guint delay = (guint)g_atomic_int_get(&save_delay_ms);
+
+    /* A test's slow disk, wherever the save runs (VENTURE #406). */
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
 
     dir = g_path_get_dirname(path);
     if (g_mkdir_with_parents(dir, 0700) != 0) {
@@ -329,6 +337,13 @@ clawt_fleet_key_save(
     ok = g_file_set_contents_full(path, text, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
     memset(text, 0, strlen(text));
     return ok;
+}
+
+void
+clawt_fleet_key_set_save_delay_for_testing(
+    guint delay_ms
+){
+    g_atomic_int_set(&save_delay_ms, (gint)delay_ms);
 }
 
 ClawtFleetKey *

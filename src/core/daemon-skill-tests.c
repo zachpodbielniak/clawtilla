@@ -34,6 +34,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 /* For g_ptr_array_sort(): the array holds gchar *, handed as gchar **. */
 static gint
@@ -258,21 +259,22 @@ scratch_remove(
 	g_autofree gchar *agents_root = g_build_filename(self->state_dir,
 	                                                 "agents", NULL);
 	g_autofree gchar *state = g_build_filename(agents_root, agent_id, NULL);
-	g_autoptr(GError) error = NULL;
 
 	if (clawt_agent_manager_get(self->agents, agent_id) != NULL)
 		clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
 		                                 "the skill test's scratch agent "
 		                                 "was removed");
 
-	if (!clawt_remove_tree(workspace, root, &error)) {
-		g_message("skill test: scratch agent %s's workspace was not "
-		          "removed: %s", agent_id, error->message);
-		g_clear_error(&error);
+	/* on the store writer, not this loop (VENTURE #416) */
+	{
+		g_autofree gchar *what_workspace = g_strdup_printf(
+			"skill test: scratch agent %s's workspace", agent_id);
+		g_autofree gchar *what_state = g_strdup_printf(
+			"skill test: scratch agent %s's state", agent_id);
+
+		clawt_store_writer_remove_tree(workspace, root, what_workspace);
+		clawt_store_writer_remove_tree(state, agents_root, what_state);
 	}
-	if (!clawt_remove_tree(state, agents_root, &error))
-		g_message("skill test: scratch agent %s's state was not removed: "
-		          "%s", agent_id, error->message);
 
 	if (self->config != NULL &&
 	    clawt_config_remove_scratch_agent(self->config, agent_id)) {
@@ -446,8 +448,8 @@ clawt_daemon_skill_tests_sweep(ClawtDaemon *self)
 
 		workspace = g_build_filename(root, entry, NULL);
 		state = g_build_filename(agents_root, entry, NULL);
-		clawt_remove_tree(workspace, root, NULL);
-		clawt_remove_tree(state, agents_root, NULL);
+		clawt_store_writer_remove_tree(workspace, root, NULL);
+		clawt_store_writer_remove_tree(state, agents_root, NULL);
 	}
 }
 

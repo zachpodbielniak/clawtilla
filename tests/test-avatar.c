@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "clawt-test-util.h"
+#include "core/clawt-daemon-private.h"
 
 /*
  * Magic numbers only -- clawt_avatar_sniff_mime_type() reads nothing
@@ -568,6 +569,13 @@ daemon_fixture_setup(DaemonFixture *fixture, const gchar *extra_yaml)
     fixture->daemon = clawt_daemon_new(fixture->config_path,
                                        fixture->context);
     g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+
+    /*
+     * Workspaces are scaffolded on the render worker (VENTURE #358), so
+     * a test that writes into one must wait for it: writing first lost
+     * the race about one run in five.
+     */
+    clawt_daemon_render_flush(fixture->daemon);
 }
 
 static void

@@ -31,6 +31,7 @@
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-http.h"
+#include "clawt-store-writer.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -181,23 +182,149 @@ jobs_path(
 	return g_build_filename(self->state_dir, "media", "jobs.json", NULL);
 }
 
+/* ── Writes on the store writer (VENTURE #416) ──────────────────── */
+
+/*
+ * A finished job used to write its provenance file, append its spend and
+ * rewrite the job list on the daemon's context, from the poll that saw it
+ * finish.  Each is a store job now: serialised here, written on the
+ * writer, in the order they were pushed.
+ */
+typedef struct {
+	gchar *path;
+	gchar *text;
+	gchar *what;      /* for the warning: "provenance", "the job list" */
+	gchar *agent_id;  /* nullable */
+} FileJob;
+
+static void
+file_job_free(
+	gpointer data
+){
+	FileJob *job = data;
+
+	g_free(job->path);
+	g_free(job->text);
+	g_free(job->what);
+	g_free(job->agent_id);
+	g_free(job);
+}
+
+static void
+file_job_run(
+	gpointer data
+){
+	FileJob *job = data;
+	g_autofree gchar *dir = g_path_get_dirname(job->path);
+	g_autoptr(GError) error = NULL;
+
+	if (g_mkdir_with_parents(dir, 0700) != 0) {
+		g_warning("media: %s%s%s not written: cannot make %s: %s",
+		          job->agent_id != NULL ? job->agent_id : "",
+		          job->agent_id != NULL ? ": " : "", job->what, dir,
+		          g_strerror(errno));
+		return;
+	}
+
+	if (!clawt_write_file_atomic(job->path, job->text, -1, 0600, FALSE,
+	                             &error))
+		g_warning("media: %s%s%s not written: %s",
+		          job->agent_id != NULL ? job->agent_id : "",
+		          job->agent_id != NULL ? ": " : "", job->what,
+		          error->message);
+}
+
+/* Queues @text to replace @path, atomically, on the store writer. */
+static void
+write_file_queued(
+	const gchar *path,
+	gchar       *text,
+	const gchar *what,
+	const gchar *agent_id
+){
+	FileJob *job = g_new0(FileJob, 1);
+
+	job->path = g_strdup(path);
+	job->text = text;
+	job->what = g_strdup(what);
+	job->agent_id = g_strdup(agent_id);
+
+	clawt_store_writer_push(file_job_run, job, file_job_free);
+}
+
+typedef struct {
+	GWeakRef      daemon;
+	GMainContext *context;   /* owned: where the daily caps are told */
+	gchar        *agent_id;
+	gchar        *path;
+	gchar        *service;
+	gchar        *operation;
+	gchar        *job_id;
+	gint64        micro_usd;
+	gint64        credits;
+} SpendJob;
+
+static void
+spend_job_free(
+	gpointer data
+){
+	SpendJob *job = data;
+
+	g_weak_ref_clear(&job->daemon);
+	g_clear_pointer(&job->context, g_main_context_unref);
+	g_free(job->agent_id);
+	g_free(job->path);
+	g_free(job->service);
+	g_free(job->operation);
+	g_free(job->job_id);
+	g_free(job);
+}
+
+/* Back on the daemon's context, once the line is on disk. */
+static gboolean
+spend_job_landed(
+	gpointer data
+){
+	SpendJob *job = data;
+	g_autoptr(ClawtDaemon) self = g_weak_ref_get(&job->daemon);
+
+	/* the daily caps read it again (VENTURE #311), now that it is there */
+	if (self != NULL && self->router != NULL)
+		clawt_mailbox_router_note_spend(self->router, job->agent_id);
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+spend_job_run(
+	gpointer data
+){
+	SpendJob *job = data;
+	g_autoptr(GError) error = NULL;
+
+	if (!clawt_media_spend_record(job->path, job->service, job->operation,
+	                              job->job_id, job->micro_usd, job->credits,
+	                              &error))
+		g_warning("media: %s: spend not recorded: %s", job->agent_id,
+		          error->message);
+
+	clawt_store_writer_return(job->context, spend_job_landed, job,
+	                          spend_job_free);
+}
+
 static void
 jobs_save(
 	ClawtDaemon *self
 ){
 	g_autofree gchar *path = jobs_path(self);
-	g_autofree gchar *dir = g_path_get_dirname(path);
 	g_autofree gchar *text = NULL;
-	g_autoptr(GError) error = NULL;
 
 	if (self->media_jobs == NULL)
 		return;
 
+	/* serialised now, so a later change is a later write (VENTURE #416) */
 	text = json_to_string(self->media_jobs, TRUE);
-	if (g_mkdir_with_parents(dir, 0700) != 0 ||
-	    !clawt_write_file_atomic(path, text, -1, 0600, FALSE, &error))
-		g_warning("media: the job list was not saved: %s",
-		          error != NULL ? error->message : g_strerror(errno));
+	write_file_queued(path, g_steal_pointer(&text), "the job list", NULL);
 }
 
 static void
@@ -513,7 +640,6 @@ finish_saving(
 	g_autofree gchar *prov_path = NULL;
 	g_autofree gchar *state_dir = NULL;
 	g_autoptr(GString) text = g_string_new(NULL);
-	g_autoptr(GError) error = NULL;
 	JsonObject *record;
 	guint i;
 
@@ -521,29 +647,29 @@ finish_saving(
 	                                    call->prompt, call->job_id, cost,
 	                                    call->files);
 	prov_path = g_build_filename(call->dir, "provenance.yaml", NULL);
-	if (!clawt_write_file_atomic(prov_path, provenance, -1, 0600, FALSE,
-	                             &error))
-		g_warning("media: %s: provenance not written: %s", call->agent_id,
-		          error->message);
+	write_file_queued(prov_path, g_steal_pointer(&provenance), "provenance",
+	                  call->agent_id);
 
 	/* What it cost, where the daily caps read it, once per job. */
 	record = job_record(self, call->service, call->job_id);
 	state_dir = clawt_config_agent_state_dir(self->config, call->agent_id);
 	if (record != NULL && !json_object_has_member(record, "saved") &&
 	    state_dir != NULL) {
-		g_autofree gchar *spend = clawt_media_spend_path(state_dir);
-		g_autoptr(GError) spend_error = NULL;
+		SpendJob *job = g_new0(SpendJob, 1);
 
-		if (!clawt_media_spend_record(spend, call->service, call->operation,
-		                              call->job_id,
-		                              ai_media_job_get_cost_micro_usd(call->job),
-		                              ai_media_job_get_credits(call->job),
-		                              &spend_error))
-			g_warning("media: %s: spend not recorded: %s", call->agent_id,
-			          spend_error->message);
-		/* the daily caps read it again (VENTURE #311) */
-		if (self->router != NULL)
-			clawt_mailbox_router_note_spend(self->router, call->agent_id);
+		g_weak_ref_init(&job->daemon, self);
+		job->context = g_main_context_ref(self->main_context != NULL
+			? self->main_context : g_main_context_default());
+		job->agent_id = g_strdup(call->agent_id);
+		job->path = clawt_media_spend_path(state_dir);
+		job->service = g_strdup(call->service);
+		job->operation = g_strdup(call->operation);
+		job->job_id = g_strdup(call->job_id);
+		job->micro_usd = ai_media_job_get_cost_micro_usd(call->job);
+		job->credits = ai_media_job_get_credits(call->job);
+
+		/* appended on the writer; the caps are told once it is there */
+		clawt_store_writer_push(spend_job_run, job, NULL);
 	}
 	if (record != NULL) {
 		json_object_set_string_member(record, "saved", call->dir);
@@ -751,7 +877,7 @@ fetch_next(
 	}
 
 	if (self->media_session == NULL)
-		self->media_session = soup_session_new();
+		self->media_session = clawt_http_session_new();
 
 	clawt_mcp_http_send_bounded_async(self->media_session, message,
 	                                  clawt_media_max_bytes_for(file_name),
@@ -1247,7 +1373,7 @@ clawt_daemon_media_fetch_async(
 		g_object_unref(task);
 	} else {
 		if (self->media_session == NULL)
-			self->media_session = soup_session_new();
+			self->media_session = clawt_http_session_new();
 		clawt_mcp_http_send_bounded_async(self->media_session, message,
 		                                  max_bytes, NULL, on_office_fetched,
 		                                  task);

@@ -77,6 +77,169 @@ clawt_daemon_updates_start(ClawtDaemon *self)
     clawt_update_check_start(self->updates);
 }
 
+/* ── state.git_init, off the loop (VENTURE #419) ─────────────────── */
+
+/*
+ * state.git_init reads and writes the state directory's .gitignore and
+ * runs git twice (rev-parse, then init) -- file I/O and two child
+ * processes, and the handler used to do all of it on the daemon's main
+ * context, so every client, timer and agent stream waited on git.  The
+ * work is clawt_daemon_prepare_state_git(), unchanged, on a worker; the
+ * request is deferred and answered from the completion, back on the
+ * daemon's context.
+ */
+typedef struct {
+    ClawtDaemon     *daemon;     /* owned */
+    JsonNode        *request;    /* owned */
+    ClawtIpcPending *pending;    /* nullable: in-process when NULL */
+    gchar           *state_dir;
+    gboolean         created;
+    gchar           *ignore_path;
+
+    /* In-process only: the answer, for the caller iterating the loop. */
+    JsonNode        *reply;
+    gboolean         done;
+} GitInitJob;
+
+static void
+git_init_job_free(GitInitJob *job)
+{
+    g_object_unref(job->daemon);
+    json_node_unref(job->request);
+    g_free(job->state_dir);
+    g_free(job->ignore_path);
+    g_clear_pointer(&job->reply, json_node_unref);
+    g_free(job);
+}
+
+/* On the worker: only the job's own copies are touched. */
+static void
+git_init_thread(GTask        *task,
+                gpointer      source_object,
+                gpointer      task_data,
+                GCancellable *cancellable)
+{
+    GitInitJob *job = task_data;
+    GError *error = NULL;
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (!clawt_daemon_prepare_state_git(job->state_dir, TRUE, &job->created,
+                                        &job->ignore_path, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/* On the daemon's context: the reply the synchronous handler gave. */
+static void
+on_git_init_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GitInitJob *job = user_data;
+    g_autoptr(GError) error = NULL;
+    JsonNode *reply;
+
+    (void)source;
+
+    if (!g_task_propagate_boolean(G_TASK(result), &error)) {
+        reply = clawt_ipc_error_new(job->request, error->code,
+                                    error->message);
+    } else {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "path");
+        json_builder_add_string_value(builder, job->state_dir);
+        json_builder_set_member_name(builder, "created");
+        json_builder_add_boolean_value(builder, job->created);
+        json_builder_set_member_name(builder, "gitignore");
+        json_builder_add_string_value(builder, job->ignore_path);
+        json_builder_end_object(builder);
+
+        reply = clawt_ipc_response_new(job->request,
+                                       json_builder_get_root(builder));
+    }
+
+    if (job->pending != NULL) {
+        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
+        git_init_job_free(job);
+        return;
+    }
+
+    /* In-process: handed back to the caller turning the loop below. */
+    job->reply = reply;
+    job->done = TRUE;
+}
+
+static JsonNode *
+state_git_init_start(ClawtDaemon *self, JsonNode *request)
+{
+    GitInitJob *job;
+    GMainContext *context;
+    JsonNode *reply;
+
+    job = g_new0(GitInitJob, 1);
+    job->daemon = g_object_ref(self);
+    job->request = json_node_ref(request);
+    job->state_dir = g_strdup(self->state_dir);
+
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server)) {
+        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+        if (job->pending == NULL) {
+            git_init_job_free(job);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "this request cannot be answered "
+                                       "later");
+        }
+    }
+
+    /*
+     * g_task_new() takes the thread-default context for the callback,
+     * so the daemon's is pushed around it (an embedded daemon's loop is
+     * not the process default).
+     */
+    context = self->main_context != NULL ? self->main_context
+                                          : g_main_context_default();
+    g_main_context_push_thread_default(context);
+    {
+        g_autoptr(GTask) task = g_task_new(NULL, NULL, on_git_init_done, job);
+
+        g_task_set_source_tag(task, state_git_init_start);
+        g_task_set_task_data(task, job, NULL);
+        g_task_run_in_thread(task, git_init_thread);
+    }
+    g_main_context_pop_thread_default(context);
+
+    if (job->pending != NULL)
+        return NULL;
+
+    /*
+     * In-process -- a test, or an embedder calling
+     * clawt_daemon_handle_request() with no connection to answer later.
+     * It waits by turning the daemon's own context, as
+     * clawt_daemon_render_flush() does, so the loop's other sources are
+     * still dispatched while git runs; nothing is held.
+     */
+    /*
+     * Pushed while it turns, as the daemon's own run has it: a source
+     * attached from inside a callback (libsoup does) must land here.
+     */
+    g_main_context_push_thread_default(context);
+    while (!job->done)
+        g_main_context_iteration(context, TRUE);
+    g_main_context_pop_thread_default(context);
+
+    reply = g_steal_pointer(&job->reply);
+    git_init_job_free(job);
+
+    return reply;
+}
+
 JsonNode *
 clawt_daemon_handle_control(
     ClawtDaemon  *self,
@@ -231,27 +394,11 @@ clawt_daemon_handle_control(
     }
 
     if (g_strcmp0(kind, "state.git_init") == 0) {
-        g_autofree gchar *ignore_path = NULL;
-        gboolean created = FALSE;
-
         if (self->state_dir == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                        "there is no state directory yet");
 
-        if (!clawt_daemon_prepare_state_git(self->state_dir, TRUE, &created,
-                                            &ignore_path, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "path");
-        json_builder_add_string_value(builder, self->state_dir);
-        json_builder_set_member_name(builder, "created");
-        json_builder_add_boolean_value(builder, created);
-        json_builder_set_member_name(builder, "gitignore");
-        json_builder_add_string_value(builder, ignore_path);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return state_git_init_start(self, request);
     }
 
     if (g_strcmp0(kind, "plugin.list") == 0) {

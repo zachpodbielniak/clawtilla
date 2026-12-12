@@ -17,6 +17,7 @@
 #include <glib/gstdio.h>
 
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 
 typedef struct {
     gchar             *dir;
@@ -1483,6 +1484,77 @@ test_an_async_exec_answers_on_the_named_context(void)
     fixture_teardown(&fixture);
 }
 
+
+/*
+ * clawtilla_recall finds a message indexed a moment before it was
+ * called.  The router indexes on the store writer (VENTURE #416), and a
+ * recall searched on the daemon's context ran before the insert; it is
+ * a deferred call now, its search queued behind every insert pushed
+ * ahead of it.  The writer is slowed so the insert is certainly still
+ * waiting when the call arrives.
+ */
+static void
+test_a_recall_sees_what_was_just_indexed(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autoptr(ClawtTranscriptIndex) index = NULL;
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autofree gchar *path = NULL;
+    g_autoptr(GError) error = NULL;
+    AsyncProbe probe = { FALSE, NULL };
+    ClawtRoom *room;
+    gint64 deadline;
+    gboolean is_error = TRUE;
+    const gchar *text;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n  - id: scribe\n");
+    clawt_mcp_tools_set_main_context(fixture.tools, context);
+
+    path = g_build_filename(fixture.dir, "transcripts.db", NULL);
+    index = clawt_transcript_index_new(path, &error);
+    g_assert_no_error(error);
+    clawt_mcp_tools_set_transcript_index(fixture.tools, index);
+
+    room = clawt_room_manager_create(fixture.rooms, "standup", NULL, NULL);
+    clawt_room_add_member(room, "chief");
+    clawt_room_add_member(room, "scribe");
+
+    g_assert_true(json_parser_load_from_data(
+        parser,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_recall\","
+        "\"arguments\":{\"query\":\"rota\"}}}",
+        -1, NULL));
+    g_assert_true(clawt_mcp_tools_call_defers(fixture.tools, "chief",
+                                              json_parser_get_root(parser)));
+
+    clawt_store_writer_set_delay(300);
+    message = clawt_message_new("standup", "scribe", "the rota moved");
+    clawt_message_set_id(message, "msg-rota");
+    clawt_transcript_index_add_queued(index, "standup", message);
+
+    clawt_mcp_tools_call_async(fixture.tools, "chief", NULL,
+                               json_parser_get_root(parser),
+                               on_async_exec_done, &probe);
+
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+    while (!probe.arrived && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(context, FALSE);
+
+    clawt_store_writer_set_delay(0);
+
+    g_assert_true(probe.arrived);
+    g_assert_nonnull(probe.response);
+    text = response_text(probe.response, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(strstr(text, "the rota moved"));
+
+    json_node_unref(probe.response);
+    fixture_teardown(&fixture);
+}
 
 
 static void
@@ -5943,6 +6015,8 @@ main(int argc, char *argv[])
     g_test_add_func("/mcp/computer-exec", test_computer_exec_through_the_tool);
     g_test_add_func("/mcp/async-exec-answers-on-the-named-context",
                     test_an_async_exec_answers_on_the_named_context);
+    g_test_add_func("/mcp/recall-sees-what-was-just-indexed",
+                    test_a_recall_sees_what_was_just_indexed);
     g_test_add_func("/mcp/audit/an-agents-exec-is-recorded",
                     test_an_agents_exec_is_audited);
     g_test_add_func("/mcp/audit/a-refused-exec-is-recorded",

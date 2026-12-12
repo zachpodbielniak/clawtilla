@@ -84,4 +84,13 @@ void clawt_usage_drain_tagged_async(ClawtUsage            *self,
  */
 void clawt_usage_land_pending(ClawtUsage *self);
 
+/*
+ * clawt_usage_is_primed:
+ * Whether @agent_id's baseline has been established.  For tests: it is
+ * how one shows the prime ran on the store writer and not on the caller
+ * (VENTURE #416) -- a delayed writer leaves it FALSE until a flush.
+ */
+gboolean clawt_usage_is_primed(ClawtUsage  *self,
+                               const gchar *agent_id);
+
 G_END_DECLS

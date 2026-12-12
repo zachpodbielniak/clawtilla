@@ -997,7 +997,7 @@ job_start(
 	if (g_file_test(clawt_tailscale_get_socket_path(), G_FILE_TEST_EXISTS)) {
 		address = g_unix_socket_address_new(
 			clawt_tailscale_get_socket_path());
-		job->session = soup_session_new_with_options(
+		job->session = clawt_http_session_new_with_options(
 			"remote-connectable", address,
 			"timeout", LOCALAPI_TIMEOUT_SECONDS, NULL);
 	}

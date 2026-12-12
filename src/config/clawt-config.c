@@ -4094,20 +4094,18 @@ clawt_config_get_rooms(ClawtConfig *self)
 }
 
 GHashTable *
-clawt_agent_config_resolve_credentials(ClawtAgentConfig  *self,
-                                       const gchar       *secrets_dir,
-                                       guint              timeout_seconds,
-                                       GError           **error)
+clawt_secret_refs_resolve_credentials(GHashTable   *credentials,
+                                      const gchar  *secrets_dir,
+                                      guint         timeout_seconds,
+                                      GError      **error)
 {
-    g_autoptr(GHashTable) credentials = NULL;
     GHashTable *out;
     GHashTableIter iter;
     gpointer key;
     gpointer value;
 
-    g_return_val_if_fail(self != NULL, NULL);
+    g_return_val_if_fail(credentials != NULL, NULL);
 
-    credentials = clawt_agent_config_get_credentials(self);
     out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
     g_hash_table_iter_init(&iter, credentials);
@@ -4139,6 +4137,22 @@ clawt_agent_config_resolve_credentials(ClawtAgentConfig  *self,
     }
 
     return out;
+}
+
+GHashTable *
+clawt_agent_config_resolve_credentials(ClawtAgentConfig  *self,
+                                       const gchar       *secrets_dir,
+                                       guint              timeout_seconds,
+                                       GError           **error)
+{
+    g_autoptr(GHashTable) credentials = NULL;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    credentials = clawt_agent_config_get_credentials(self);
+
+    return clawt_secret_refs_resolve_credentials(credentials, secrets_dir,
+                                                 timeout_seconds, error);
 }
 
 ClawtSecretRef *

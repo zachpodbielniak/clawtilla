@@ -18,6 +18,7 @@
 #include <glib/gstdio.h>
 
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 
 /* Reads a transcript back as raw text; NULL if it was never written. */
 static gchar *
@@ -29,6 +30,9 @@ read_transcript(const gchar *dir, const gchar *room_id)
 
     g_strdelimit(name, "/\\", '_');
     path = g_build_filename(dir, name, NULL);
+
+    /* lines are appended on the store writer (VENTURE #416) */
+    clawt_store_writer_flush();
 
     if (!g_file_get_contents(path, &contents, NULL, NULL))
         return NULL;
@@ -305,11 +309,61 @@ test_an_old_format_line_still_loads(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * VENTURE #416: a routed message's transcript line was appended on the
+ * daemon's context.  It is a store job now.  With the writer slowed, the
+ * append returns at once and the file does not have the line yet; once
+ * the writer runs it does, in order.
+ */
+static void
+test_append_is_off_the_loop(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-transcript-XXXXXX", NULL);
+    g_autoptr(ClawtRoomManager) rooms = clawt_room_manager_new(dir);
+    g_autofree gchar *room_id = clawt_room_manager_direct_id("chief", "user");
+    g_autofree gchar *name = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *written = NULL;
+    g_autoptr(ClawtMessage) first = NULL;
+    g_autoptr(ClawtMessage) second = NULL;
+    ClawtRoom *room;
+    gint64 start;
+    gint64 took;
+
+    room = clawt_room_manager_get_direct(rooms, "chief", "user");
+    first = clawt_message_new(room_id, "user", "first line");
+    second = clawt_message_new(room_id, "chief", "second line");
+    name = g_strdup_printf("%s.ndjson", room_id);
+    g_strdelimit(name, "/\\", '_');
+    path = g_build_filename(dir, name, NULL);
+
+    clawt_store_writer_set_delay(200);
+    start = g_get_monotonic_time();
+    g_assert_true(clawt_room_append(room, first, NULL));
+    g_assert_true(clawt_room_append(room, second, NULL));
+    took = g_get_monotonic_time() - start;
+
+    g_assert_cmpint(took, <, 200 * 1000);
+    /* queued, not written: a synchronous append would have made the file */
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    g_assert_cmpuint(clawt_room_get_message_count(room), ==, 2);
+
+    clawt_store_writer_set_delay(0);
+    written = read_transcript(dir, room_id);
+    g_assert_nonnull(written);
+    g_assert_nonnull(strstr(written, "first line"));
+    g_assert_true(strstr(written, "first line") < strstr(written, "second line"));
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/transcript/append-is-off-the-loop",
+                    test_append_is_off_the_loop);
     g_test_add_func("/transcript/secret-does-not-reach-the-file",
                     test_a_secret_does_not_reach_the_transcript);
     g_test_add_func("/transcript/ordinary-message-is-whole",

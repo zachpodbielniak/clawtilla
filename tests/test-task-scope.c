@@ -15,6 +15,7 @@
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -399,6 +400,29 @@ removed_within(Fixture *fixture, const gchar *path, guint ms)
 	return !g_file_test(path, G_FILE_TEST_EXISTS);
 }
 
+/*
+ * Whether the task's end has reached its scope: the ended mark set, or
+ * the directory already gone.  Either is what libreclaw reads when a
+ * turn of the task comes off its queue.  Since VENTURE #308 both are
+ * the scope worker's, queued by the cancel and done a moment later, so
+ * a test that hands libreclaw a turn straight after the cancel races
+ * the worker -- it lost five runs in six when run alone.
+ */
+static gboolean
+end_marked_within(Fixture *fixture, const gchar *path, guint ms)
+{
+	gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < until) {
+		if (getxattr(path, LC_TASK_CGROUP_ENDED_XATTR, NULL, 0) >= 0 ||
+		    !g_file_test(path, G_FILE_TEST_EXISTS))
+			return TRUE;
+		pump(fixture, 1);
+	}
+	return getxattr(path, LC_TASK_CGROUP_ENDED_XATTR, NULL, 0) >= 0 ||
+	       !g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
 static void
 stop_sleep(GPid pid)
 {
@@ -625,9 +649,18 @@ test_a_queued_turn_of_a_cancelled_task_does_not_run(Fixture *fixture,
 		first.task_cgroup);
 	runs = cli_runs(fixture);
 
+	g_assert_true(g_file_test(first.task_cgroup, G_FILE_TEST_IS_DIR));
 	g_assert_cmpuint(clawt_task_manager_cancel(tasks, task_id,
 		"not wanted", "user"), >, 0);
-	g_assert_true(g_file_test(first.task_cgroup, G_FILE_TEST_IS_DIR));
+
+	/*
+	 * The cancel queues the end on the scope worker; the turn is
+	 * taken off the queue once it has landed, as in a running fleet,
+	 * where the running turn ends because of the kill that follows
+	 * the mark in the same job.
+	 */
+	g_assert_true(end_marked_within(fixture, first.task_cgroup,
+		GONE_WITHIN_MS));
 
 	lc_channel_set_typing(LC_CHANNEL(fixture->channel),
 		lc_inbound_message_get_room_id(queued), TRUE);

@@ -15,6 +15,7 @@
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -536,6 +537,8 @@ test_generate_saves(void)
 
 	image = g_build_filename(saved, "image.png", NULL);
 	provenance = g_build_filename(saved, "provenance.yaml", NULL);
+	/* provenance and spend are store jobs (VENTURE #416) */
+	clawt_store_writer_flush();
 	g_assert_true(g_file_test(image, G_FILE_TEST_IS_REGULAR));
 	g_assert_true(g_file_test(provenance, G_FILE_TEST_IS_REGULAR));
 
@@ -566,6 +569,59 @@ test_generate_saves(void)
 		g_assert_nonnull(strstr(with_computer, "(clawtilla_computer_exec) sees it as "
 		                                       "/mnt/clawtilla/exchange/alpha/media/"));
 	}
+
+	teardown(&fixture);
+}
+
+/*
+ * VENTURE #416: a finished job's provenance file, its spend line and the
+ * job list were written on the daemon's context, in the poll that saw it
+ * finish.  They are store jobs now.  With the writer slowed, the answer
+ * comes back while none of them is on disk yet -- a synchronous write
+ * would already be there -- and a flush puts them all there, the spend
+ * read back by the daily caps' own reader.
+ */
+static void
+test_finish_writes_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *spend = NULL;
+	g_autofree gchar *saved = NULL;
+	g_autofree gchar *provenance = NULL;
+	gint64 micros = 0;
+	const gchar *at;
+	gchar *line_end;
+
+	setup(&fixture, "    policy:\n      rules: [\"clawtilla_pixellab_*=allow\"]\n");
+	state_dir = clawt_config_agent_state_dir(fixture.daemon->config, "alpha");
+	spend = clawt_media_spend_path(state_dir);
+
+	clawt_store_writer_set_delay(300);
+	response = call_async(&fixture, "alpha", "clawtilla_pixellab_generate",
+	                      "{\"operation\":\"image\",\"prompt\":\"a lamp\"}");
+	text = response_text(response);
+
+	at = strstr(text, "Saved to ");
+	g_assert_nonnull(at);
+	saved = g_strdup(at + strlen("Saved to "));
+	line_end = strchr(saved, ':');
+	g_assert_nonnull(line_end);
+	*line_end = '\0';
+	provenance = g_build_filename(saved, "provenance.yaml", NULL);
+
+	/* answered; the writes are still queued behind the slow writer */
+	g_assert_false(g_file_test(provenance, G_FILE_TEST_EXISTS));
+	clawt_media_spend_since(spend, 0, 0, &micros, NULL, NULL);
+	g_assert_cmpint(micros, ==, 0);
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	g_assert_true(g_file_test(provenance, G_FILE_TEST_IS_REGULAR));
+	clawt_media_spend_since(spend, 0, 0, &micros, NULL, NULL);
+	g_assert_cmpint(micros, ==, 40000);
 
 	teardown(&fixture);
 }
@@ -664,6 +720,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/media/cost-line", test_cost_line);
 	g_test_add_func("/media/file-names", test_file_names);
 	g_test_add_func("/media/spend", test_spend);
+	g_test_add_func("/media/finish-writes-off-the-loop",
+	                test_finish_writes_off_the_loop);
 	g_test_add_func("/media/cost-in-the-question", test_cost_in_the_question);
 	g_test_add_func("/media/daemon/gate", test_gate);
 	g_test_add_func("/media/daemon/asks-by-default", test_asks_by_default);

@@ -321,6 +321,8 @@ deliver(ClawtDaemonRender *render)
             break;
 
         report_failures(render, job);
+        clawt_daemon_note_agent_token(render->daemon, job->agent_id,
+                                      job->outcome.token);
         run_callbacks(render, job->agent_id, job->callbacks, &job->outcome);
         job_free(job);
     }
@@ -532,7 +534,7 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
                             GDestroyNotify         destroy)
 {
     ClawtDaemonRender *render;
-    const gchar *agent_id;
+    g_autofree gchar *agent_id = NULL;
     g_autoptr(GPtrArray) callbacks = NULL;
     ClawtFilePlanOutcome outcome;
     gboolean ok;
@@ -542,9 +544,17 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     g_return_val_if_fail(plan != NULL, FALSE);
 
     render = render_get(self);
-    agent_id = clawt_file_plan_get_agent_id(plan);
+
+    /*
+     * A copy: the plan that names the agent is freed below -- absorbed
+     * into a queued one, or once applied -- and the failures, the token
+     * and the callbacks are all reported after that.  Borrowed, the
+     * callbacks were handed freed memory as the agent's id (found by
+     * VENTURE #421, whose token went to no agent at all).
+     */
+    agent_id = g_strdup(clawt_file_plan_get_agent_id(plan));
     if (agent_id == NULL)
-        agent_id = "";
+        agent_id = g_strdup("");
 
     callbacks = g_ptr_array_new_with_free_func(callback_release);
 
@@ -588,11 +598,12 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     {
         Job reported = { 0 };
 
-        reported.agent_id = (gchar *)agent_id;
+        reported.agent_id = agent_id;
         reported.outcome = outcome;
         report_failures(render, &reported);
     }
 
+    clawt_daemon_note_agent_token(self, agent_id, outcome.token);
     run_callbacks(render, agent_id, callbacks, &outcome);
     ok = outcome.failures->len == 0;
     clawt_file_plan_outcome_clear(&outcome);
@@ -765,10 +776,25 @@ clawt_daemon_render_flush(ClawtDaemon *self)
     target = render->seq;
     g_mutex_unlock(&render->lock);
 
+    /*
+     * Pushed as well as iterated, as the context is when the daemon runs
+     * it.  Iterating does not push, so a callback dispatched here -- a
+     * render's own, a start chained on it, or any source of the loop --
+     * would otherwise see the caller's thread-default, and whatever it
+     * attaches to "the" context (libsoup attaches the sources of a
+     * request in flight from inside its own callbacks; g_task_new() takes
+     * the thread-default) goes to a loop nobody runs.  An in-process
+     * broker.serve lost its tailscaled answer exactly so in the config
+     * save wait (VENTURE #400); this wait had the same shape.
+     */
+    g_main_context_push_thread_default(render->context);
+
     deliver(render);
 
     while (!render_settled(render, target))
         g_main_context_iteration(render->context, TRUE);
+
+    g_main_context_pop_thread_default(render->context);
 }
 
 GPtrArray *

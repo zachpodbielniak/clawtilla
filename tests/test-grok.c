@@ -1045,7 +1045,7 @@ send_dispatch(Fixture *fixture, const gchar *agent, const gchar *bot)
     g_clear_pointer(&fixture->refusal, g_free);
 
     clawt_daemon_grok_send(fixture->daemon, agent, NULL, NULL, 1, bot,
-                           "do the thing", NULL, 0, on_sent, fixture);
+                           "do the thing", NULL, 0, on_sent, fixture, NULL);
 
     /* Every refusal below is answered before any network: synchronously. */
     g_assert_true(fixture->answered);
@@ -3388,6 +3388,9 @@ test_stop_returns_while_a_report_is_blocked(void)
         sqlite3_close(hold.db);
 
     fixture_teardown(&fixture);
+    /* the daemon went first, so the report may have come back an error */
+    g_clear_error(&done.error);
+    g_free(done.body);
 }
 
 /*
@@ -3498,6 +3501,7 @@ test_a_report_worker_does_not_read_the_daemon(void)
     sqlite3_close(db);
 
     fixture_teardown(&fixture);
+    g_clear_error(&done.error);
     g_free(done.body);
 }
 
@@ -3692,7 +3696,7 @@ live_loop_body(void)
     tick_id = attach_ticks(&fixture, &ticks);
     fixture.answered = FALSE;
     clawt_daemon_grok_send(fixture.daemon, "oryx", NULL, NULL, 1, "chief",
-                           "do the thing", NULL, 0, on_sent, &fixture);
+                           "do the thing", NULL, 0, on_sent, &fixture, NULL);
 
     g_main_context_push_thread_default(fixture.context);
 
@@ -3796,6 +3800,82 @@ test_a_cli_job_keeps_the_loop_and_lands_in_the_bot_room(void)
     }
 
     live_loop_body();
+}
+
+/*
+ * VENTURE #416: a send still in flight when the daemon stops.  done may
+ * use the daemon, so it is never called after the stop -- and its data
+ * used to be leaked and its caller never answered.  The caller's release
+ * runs instead, exactly once, and done does not.
+ */
+static guint releases;
+
+static void
+count_release(gpointer user_data)
+{
+    (void)user_data;
+    releases++;
+}
+
+static gboolean
+released_once(gpointer data)
+{
+    (void)data;
+    return releases > 0;
+}
+
+static void
+live_stop_body(void)
+{
+    Fixture fixture = { 0 };
+    Stub *stub;
+    gint64 deadline;
+
+    require_tailnet();
+
+    fixture.context = g_main_context_new();
+    stub = stub_start(fixture.context);
+    live_setup(&fixture, stub_port(stub));
+
+    /* Parked before the job's row: the send is in flight, not refused. */
+    clawt_daemon_grok_test_hold_store_worker(TRUE);
+    releases = 0;
+    fixture.answered = FALSE;
+    clawt_daemon_grok_send(fixture.daemon, "oryx", NULL, NULL, 1, "chief",
+                           "do the thing", NULL, 0, on_sent, &fixture,
+                           count_release);
+    g_assert_false(fixture.answered);
+
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (!clawt_daemon_grok_test_store_worker_waiting() &&
+           g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture.context, FALSE);
+    g_assert_true(clawt_daemon_grok_test_store_worker_waiting());
+
+    clawt_daemon_grok_stop(fixture.daemon);
+    clawt_daemon_grok_test_hold_store_worker(FALSE);
+    g_assert_true(clawt_daemon_grok_wait_closed(5 * G_USEC_PER_SEC));
+
+    iterate_until(&fixture, released_once, NULL, 3000);
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+
+    g_assert_cmpuint(releases, ==, 1);
+    g_assert_false(fixture.answered);
+
+    stub_free(stub);
+    fixture_teardown(&fixture);
+}
+
+static void
+test_a_send_in_flight_at_stop_is_released(void)
+{
+    if (g_getenv("CLAWT_GROK_LIVE_CHILD") == NULL) {
+        spawn_live("/grok/stop/in-flight-send-released");
+        return;
+    }
+
+    live_stop_body();
 }
 
 /*
@@ -4860,10 +4940,13 @@ test_setup_completes_inline(void)
     /* grok_ask(): grok.jobs, in-process and deferred. */
     jobs = clawt_daemon_handle_request(fixture.daemon, frame);
     g_assert_false(clawt_ipc_frame_is_error(jobs));
-    listed = request_over_ipc(&fixture, "grok.jobs",
-                              json_node_init_object(json_node_alloc(),
-                                                    json_object_new()),
-                              &error);
+    /* take, not init: init refs the object, and the fresh one leaked */
+    {
+        JsonNode *payload = json_node_new(JSON_NODE_OBJECT);
+
+        json_node_take_object(payload, json_object_new());
+        listed = request_over_ipc(&fixture, "grok.jobs", payload, &error);
+    }
     g_assert_no_error(error);
     g_assert_nonnull(listed);
 
@@ -5430,6 +5513,8 @@ main(int argc, char **argv)
                     test_setup_cli_reads_the_key_from_stdin);
     g_test_add_func("/grok/stop/drains-queued-keeps",
                     test_stop_drains_the_store_queue);
+    g_test_add_func("/grok/stop/in-flight-send-released",
+                    test_a_send_in_flight_at_stop_is_released);
     g_test_add_func("/grok/ticket235/live-loop",
                     test_a_cli_job_keeps_the_loop_and_lands_in_the_bot_room);
     g_test_add_func("/grok/ticket235/live-message",

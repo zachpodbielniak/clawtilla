@@ -119,7 +119,7 @@ on_drain_cap(
 	g_autoptr(GPtrArray) busy = busy_agents(self);
 	g_autofree gchar *names = NULL;
 	g_autofree gchar *line = NULL;
-	ClawtEvent *event;
+	g_autoptr(ClawtEvent) event = NULL;
 
 	g_clear_pointer(&self->drain_cap, g_source_unref);
 

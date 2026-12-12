@@ -15,8 +15,22 @@
 
 # When clean and build targets appear together (e.g. make clean all -j),
 # serialize them via sub-make so clean finishes before the build starts.
-ifneq ($(filter clean clean-all clean-deps distclean,$(MAKECMDGOALS)),)
-ifneq ($(filter-out clean clean-all clean-deps distclean,$(MAKECMDGOALS)),)
+#
+# Two or more *build* goals are serialized the same way, one sub-make per
+# goal, in the order given (VENTURE #410).  `make -j all test` used to run
+# both in one make: `all`'s recipe builds deps/libreclaw in a sub-make
+# while `test`'s prerequisites reach $(LIBRECLAW_STATIC), whose recipe --
+# on a fresh checkout, where the archive is not there yet -- builds
+# deps/libreclaw in a second sub-make at the same time.  Two copies of
+# libreclaw's module step then wrote the same `.so.tmp` files and the
+# build failed with `mv: cannot stat ...so.tmp` and no compiler message.
+# The documented gate, `make DEBUG=1 ASAN=1 clean all test`, is exactly
+# that shape after its clean.  Each goal is still built with the full -j
+# inside its own sub-make; only the goals themselves wait for each other.
+CLAWT_CLEAN_GOALS := $(filter clean clean-all clean-deps distclean,$(MAKECMDGOALS))
+CLAWT_BUILD_GOALS := $(filter-out clean clean-all clean-deps distclean,$(MAKECMDGOALS))
+
+ifneq ($(or $(and $(CLAWT_CLEAN_GOALS),$(CLAWT_BUILD_GOALS)),$(word 2,$(CLAWT_BUILD_GOALS))),)
 
 .PHONY: $(MAKECMDGOALS) __serialize
 #
@@ -31,11 +45,14 @@ ifneq ($(filter-out clean clean-all clean-deps distclean,$(MAKECMDGOALS)),)
 $(MAKECMDGOALS): __serialize
 	@:
 __serialize:
-	$(MAKE) --no-print-directory $(filter clean clean-all clean-deps distclean,$(MAKECMDGOALS))
-	$(MAKE) --no-print-directory $(filter-out clean clean-all clean-deps distclean,$(MAKECMDGOALS))
+ifneq ($(CLAWT_CLEAN_GOALS),)
+	$(MAKE) --no-print-directory $(CLAWT_CLEAN_GOALS)
+endif
+	@set -e; for goal in $(CLAWT_BUILD_GOALS); do \
+		$(MAKE) --no-print-directory "$$goal"; \
+	done
 
 __MIXED := 1
-endif
 endif
 
 # The distribution's packages, not the vendored ones: Fedora, Debian/Ubuntu

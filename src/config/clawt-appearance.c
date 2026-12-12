@@ -2840,6 +2840,80 @@ clawt_appearance_load_finish(GAsyncResult *result, GError **error)
     return (ClawtAppearance *)g_task_propagate_pointer(G_TASK(result), error);
 }
 
+/* ── The person's own stylesheet ─────────────────────────────────── */
+
+gchar *
+clawt_appearance_user_css_path(void)
+{
+    return g_build_filename(g_get_user_config_dir(), "clawtilla",
+                            "style.css", NULL);
+}
+
+static void
+user_css_load_thread(GTask *task, gpointer source, gpointer task_data,
+                     GCancellable *cancellable)
+{
+    const gchar *path = task_data;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GError) error = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    /*
+     * Read first and classify the failure after, rather than testing for
+     * a regular file and then reading: one trip to a slow filesystem
+     * instead of two, and no window between the test and the open.  A
+     * FIFO reads like a file here, which is what lets the test stand one
+     * in for a filesystem that does not answer.
+     */
+    if (!g_file_get_contents(path, &text, NULL, &error)) {
+        if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT) ||
+            g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOTDIR) ||
+            g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_ISDIR)) {
+            g_task_return_pointer(task, NULL, NULL);
+            return;
+        }
+
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    g_task_return_pointer(task, g_steal_pointer(&text), g_free);
+}
+
+void
+clawt_appearance_load_user_css_async(const gchar *path,
+                                     GCancellable *cancellable,
+                                     GAsyncReadyCallback callback,
+                                     gpointer user_data)
+{
+    GTask *task;
+    gchar *resolved;
+
+    resolved = path != NULL ? g_strdup(path)
+                            : clawt_appearance_user_css_path();
+
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(task,
+                          (gpointer)clawt_appearance_load_user_css_async);
+    g_task_set_task_data(task, resolved, g_free);
+    g_task_run_in_thread(task, user_css_load_thread);
+    g_object_unref(task);
+}
+
+gchar *
+clawt_appearance_load_user_css_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+    g_return_val_if_fail(
+        g_task_get_source_tag(G_TASK(result)) ==
+            (gpointer)clawt_appearance_load_user_css_async,
+        NULL);
+
+    return (gchar *)g_task_propagate_pointer(G_TASK(result), error);
+}
+
 /* ── The libregnum client's own settings ──────────────────────────── */
 
 typedef struct {

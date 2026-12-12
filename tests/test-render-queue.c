@@ -824,6 +824,64 @@ test_region_keeps_an_edit_made_meanwhile(void)
     fixture_teardown(&fixture);
 }
 
+/* ── A flush runs the daemon's context as the daemon would ────────── */
+
+static void
+on_rendered_note_context(ClawtDaemon                *self,
+                         const gchar                *agent_id,
+                         const ClawtFilePlanOutcome *outcome,
+                         gpointer                    data)
+{
+    GMainContext **seen = data;
+
+    (void)self;
+    (void)agent_id;
+    (void)outcome;
+    *seen = g_main_context_get_thread_default();
+}
+
+/*
+ * clawt_daemon_render_flush() turns the daemon's context until the
+ * queue settles, and what it dispatches must find that context as the
+ * thread-default -- as it is when the daemon's own loop runs it -- or a
+ * source attached from inside a callback (libsoup does this; so does
+ * g_task_new()) lands on a loop nobody runs.  The caller here has not
+ * pushed the daemon's context, as an embedder need not.
+ */
+static void
+test_flush_pushes_the_context(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    GMainContext *seen = NULL;
+    ClawtFilePlan *plan;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: plain\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    path = g_build_filename(fixture.dir, "flush-probe.txt", NULL);
+    plan = clawt_file_plan_new("plain");
+    clawt_file_plan_write(plan, path, "probe", 0600, FALSE, 0);
+    clawt_daemon_render_enqueue(fixture.daemon, plan,
+                                on_rendered_note_context, &seen, NULL);
+
+    g_main_context_pop_thread_default(fixture.context);
+    clawt_daemon_render_flush(fixture.daemon);
+    g_main_context_push_thread_default(fixture.context);
+
+    g_assert_true(seen == fixture.context);
+    g_assert_true(g_file_test(path, G_FILE_TEST_IS_REGULAR));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -841,6 +899,8 @@ main(int argc, char *argv[])
                     test_stop_drains);
     g_test_add_func("/render-queue/scaffold-keeps-a-meanwhile-write",
                     test_scaffold_keeps_a_file_written_meanwhile);
+    g_test_add_func("/render-queue/flush-pushes-the-context",
+                    test_flush_pushes_the_context);
     g_test_add_func("/render-queue/region-keeps-a-meanwhile-edit",
                     test_region_keeps_an_edit_made_meanwhile);
 

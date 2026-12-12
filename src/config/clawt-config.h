@@ -201,7 +201,10 @@ void clawt_config_save_when_done(ClawtConfigSave     *save,
  * @save: a save
  *
  * Waits for the writer and takes the result in: for in-process callers
- * and tests with no loop to come back on.
+ * and tests with no loop to come back on.  It blocks the calling thread
+ * on the writer's file write, so it must never be called on the daemon's
+ * main context; a caller that owns that context waits by iterating it
+ * with clawt_config_save_when_done() instead (VENTURE #400).
  */
 void clawt_config_save_wait(ClawtConfigSave *save);
 
@@ -1864,6 +1867,28 @@ GHashTable *clawt_agent_config_resolve_credentials(
     const gchar       *secrets_dir,
     guint              timeout_seconds,
     GError           **error);
+
+/**
+ * clawt_secret_refs_resolve_credentials:
+ * @credentials: (element-type utf8 ClawtSecretRef): what
+ *   clawt_agent_config_get_credentials() returned
+ * @secrets_dir: (nullable): directory a bare file reference resolves against
+ * @timeout_seconds: how long a command backend may take
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The second half of clawt_agent_config_resolve_credentials(): resolves
+ * references already taken from the configuration, touching nothing
+ * else, so it may run on a worker thread -- a `command` backend runs a
+ * program, and the daemon starts agents on its main context (VENTURE
+ * #416).
+ *
+ * Returns: (transfer full) (element-type utf8 utf8) (nullable): the
+ *   variables, or %NULL if a reference could not be resolved
+ */
+GHashTable *clawt_secret_refs_resolve_credentials(GHashTable   *credentials,
+                                                  const gchar  *secrets_dir,
+                                                  guint         timeout_seconds,
+                                                  GError      **error);
 
 /**
  * clawt_agent_config_get_secret:

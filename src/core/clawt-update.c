@@ -547,7 +547,7 @@ clawt_update_check_start(ClawtUpdateCheck *self)
     self->context = g_main_context_ref_thread_default();
 
     if (self->session == NULL)
-        self->session = soup_session_new_with_options(
+        self->session = clawt_http_session_new_with_options(
             "user-agent", UPDATE_USER_AGENT, NULL);
 
     if (self->cancellable == NULL)

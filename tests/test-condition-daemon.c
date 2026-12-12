@@ -1057,6 +1057,12 @@ write_agent_token(
 	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
 	g_assert_true(g_file_set_contents(path, token, -1, NULL));
 	g_chmod(path, 0600);
+	/*
+	 * The daemon checks its own copy, not the file (VENTURE #421):
+	 * after the start's render has landed, so it cannot replace this.
+	 */
+	clawt_daemon_render_flush(fixture->daemon);
+	clawt_daemon_note_agent_token(fixture->daemon, agent_id, token);
 
 	return token;
 }
