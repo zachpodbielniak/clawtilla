@@ -948,9 +948,20 @@ daemon's context once it is done (VENTURE #416): a picture is up to
 ~defaults.avatar_max_bytes~, and a client asks for it whenever it draws
 a list, so reading it on the daemon's context held every agent, timer
 and client behind the disk.  An in-process caller still does the work
-where it calls.  The ~has_avatar~ member of an agent listing is still a
-handful of ~stat()~ calls on the daemon's context; no bytes are read
-there.
+where it calls.
+
+The ~has_avatar~ member of an agent listing is an answer the daemon
+keeps rather than a handful of ~stat()~ calls made on its context per
+agent per listing (VENTURE #416).  A set or a clear records it as it
+writes; otherwise a probe on a pool thread finds it -- at daemon start
+for every agent, for an agent the daemon has no answer for yet, after
+its ~agents.avatar~ or workspace changes, and after a reload.  Until the
+probe answers, a listing gives the last answer (=false= for an agent
+never probed), and ~agent.changed~ goes out when the probe finds
+something different, so a client draws the picture as soon as it is
+known.  A picture dropped into a workspace by hand is therefore seen
+after the next reload (=clawtilla config reload=) or daemon start, not
+at the next listing.
 
 Both clients decode the picture once per agent, at a fixed size well
 above anything either draws it at, and cache the result -- the

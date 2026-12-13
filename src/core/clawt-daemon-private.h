@@ -693,6 +693,14 @@ struct _ClawtDaemon {
     GHashTable        *why_running;
 
     /*
+     * Whether each agent has a profile picture (daemon-agent.c, VENTURE
+     * #416): agent id -> what clawt_avatar_resolve_path() last said, and
+     * what it was said about, so an agent listing does no stat() on the
+     * daemon's context.  Main loop only.  NULL until first used.
+     */
+    GHashTable        *avatar_known;
+
+    /*
      * Where clawt_daemon_notify() sends a notification instead of the
      * notifiers: a test's recorder, since a hermetic suite has nobody to
      * buzz.  NULL is the operator's path.
@@ -3125,6 +3133,56 @@ void clawt_daemon_notice_set_read_delay(guint milliseconds);
  * while a picture is read or written (VENTURE #416).  0 for none.
  */
 void clawt_daemon_avatar_set_io_delay(guint milliseconds);
+
+/*
+ * clawt_daemon_avatar_known:
+ * @self: the daemon
+ * @agent_id: the agent
+ * @config: its configuration
+ *
+ * Whether @agent_id has a profile picture, as an agent listing's
+ * has_avatar says it, from what the daemon already knows -- never a
+ * stat() here (VENTURE #416).  An agent it has no answer for, or whose
+ * agents.avatar or workspace changed, is probed on a pool thread; the
+ * last answer (FALSE when there is none) stands meanwhile, and
+ * agent.changed goes out if the probe finds otherwise.
+ *
+ * Returns: whether a picture is known to be there
+ */
+gboolean clawt_daemon_avatar_known(ClawtDaemon *self, const gchar *agent_id,
+                                   ClawtAgentConfig *config);
+
+/*
+ * clawt_daemon_avatar_note:
+ * @self: the daemon
+ * @agent_id: the agent
+ * @configured: (nullable): agents.avatar as it was when the picture
+ *   was written or cleared
+ * @workspace: the agent's workspace
+ * @present: whether a picture is there now
+ *
+ * Records the answer the daemon has just made true itself, by writing
+ * or clearing a picture, so the next listing says it without a probe.
+ */
+void clawt_daemon_avatar_note(ClawtDaemon *self, const gchar *agent_id,
+                              const gchar *configured,
+                              const gchar *workspace, gboolean present);
+
+/*
+ * Marks every recorded answer to be probed again at its next listing,
+ * keeping it until the probe answers: a reload, after which a picture
+ * may have been put in a workspace by hand.
+ */
+void clawt_daemon_avatar_forget_all(ClawtDaemon *self);
+
+/* Probes every configured agent's picture, off the loop: daemon start. */
+void clawt_daemon_avatar_prime(ClawtDaemon *self);
+
+/*
+ * A test hook: how long each has_avatar probe sleeps first on its pool
+ * thread -- a slow disk (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_avatar_set_probe_delay(guint milliseconds);
 
 /*
  * A test hook: how long a rehearsal copy's clone (cp, VACUUM INTO, the

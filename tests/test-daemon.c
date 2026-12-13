@@ -10720,6 +10720,87 @@ test_avatar_io_keeps_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #416: an agent listing worked out each agent's has_avatar with
+ * a handful of stat()s in its workspace, on the daemon's context, every
+ * time a client drew a list.  The answer is kept now and found by a
+ * probe on a pool thread.  A picture is put in the workspace by hand and
+ * each probe slowed to 1.5 s: over the real socket a 50 ms tick keeps
+ * firing through agent.list, which gives the last answer meanwhile; once
+ * the probe has answered, agent.changed is out and the listing says so.
+ */
+static void
+test_has_avatar_keeps_the_loop(void)
+{
+    static const guchar png[16] = {
+        0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+        0, 0, 0, 13, 'I', 'H', 'D', 'R'
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *after = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *picture = NULL;
+    GSource *ticker;
+    guint ticks = 0;
+    gint64 deadline;
+
+    fixture_setup(&fixture, "agents:\n  - id: worker\n");
+
+    /*
+     * The start's probe is slowed too: it must not hold the start.  The
+     * picture is put there by hand inside that delay, so the probe the
+     * start began is the one that finds it.
+     */
+    clawt_daemon_avatar_set_probe_delay(1500);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    workspace = clawt_agent_config_get_workspace(
+        clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                               "worker"));
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    picture = g_build_filename(workspace, "profile-picture.png", NULL);
+    g_assert_true(g_file_set_contents(picture, (const gchar *)png,
+                                      sizeof png, NULL));
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    before = socket_ask(&fixture, connection, "agent.list", "{}", &ticks);
+    g_assert_nonnull(strstr(before, "\"id\":\"worker\""));
+    /* the probe has not answered yet: the last answer, none */
+    g_assert_nonnull(strstr(before, "\"has_avatar\":false"));
+
+    /* past the probe: the listing knows */
+    deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture.context, FALSE);
+    clawt_daemon_avatar_set_probe_delay(0);
+
+    after = socket_ask(&fixture, connection, "agent.list", "{}", &ticks);
+    g_assert_nonnull(strstr(after, "\"has_avatar\":true"));
+
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
 /* ── The operator's own computer.exec ────────────────────────────── */
 
 /*
@@ -17923,6 +18004,8 @@ main(int argc, char *argv[])
                     test_notice_list_keeps_the_loop);
     g_test_add_func("/daemon/avatar-io-keeps-the-loop",
                     test_avatar_io_keeps_the_loop);
+    g_test_add_func("/daemon/has-avatar-keeps-the-loop",
+                    test_has_avatar_keeps_the_loop);
     g_test_add_func("/daemon/loop-runs-while-an-operator-exec-is-outstanding",
                     test_the_loop_runs_while_an_operator_exec_is_outstanding);
     g_test_add_func("/daemon/operator-exec-is-recorded-once-when-it-ends",

@@ -1100,6 +1100,7 @@ typedef struct {
     gchar           *mime;
     gchar           *etag;
     gboolean         removed;
+    gboolean         present;    /* after the work: is there a picture */
     GError          *error;
 } AvatarJob;
 
@@ -1157,9 +1158,16 @@ avatar_run(AvatarJob *job)
         clawt_avatar_write(job->workspace, job->bytes, job->length,
                            &job->mime, &job->error);
         break;
-    case AVATAR_CLEAR:
+    case AVATAR_CLEAR: {
+        g_autofree gchar *left = NULL;
+
         job->removed = clawt_avatar_clear(job->workspace);
+
+        /* agents.avatar can still name a picture the clear left alone */
+        left = clawt_avatar_resolve_path(job->configured, job->workspace);
+        job->present = left != NULL;
         break;
+    }
     }
 }
 
@@ -1200,6 +1208,9 @@ avatar_reply(ClawtDaemon *self, AvatarJob *job, JsonNode *request)
         break;
     }
     case AVATAR_WRITE:
+        /* the listing's has_avatar, before anybody is told to redraw */
+        clawt_daemon_avatar_note(self, job->agent_id, job->configured,
+                                 job->workspace, TRUE);
         clawt_event_bus_emit(self->bus, "agent.changed", job->agent_id);
         json_builder_set_member_name(builder, "mime");
         json_builder_add_string_value(builder, job->mime);
@@ -1207,6 +1218,8 @@ avatar_reply(ClawtDaemon *self, AvatarJob *job, JsonNode *request)
         json_builder_add_int_value(builder, (gint64)job->length);
         break;
     case AVATAR_CLEAR:
+        clawt_daemon_avatar_note(self, job->agent_id, job->configured,
+                                 job->workspace, job->present);
         if (job->removed)
             clawt_event_bus_emit(self->bus, "agent.changed",
                                  job->agent_id);
@@ -1264,6 +1277,263 @@ avatar_answer(ClawtDaemon *self, JsonNode *request, AvatarJob *job)
     g_task_set_task_data(task, job, avatar_job_free);
     g_task_run_in_thread(task, avatar_thread);
     return NULL;
+}
+
+/* ── Whether an agent has a picture, without a stat on the loop ─── */
+
+/*
+ * An agent listing says has_avatar for every agent, and answering it is
+ * clawt_avatar_resolve_path() -- a handful of stat()s and an access() in
+ * the workspace, per agent, every time a client draws a list.  On the
+ * daemon's context that is every other agent and client waiting on the
+ * disk (VENTURE #416).  So the answer is kept here, keyed on what it was
+ * worked out from (agents.avatar and the workspace): set where the
+ * daemon itself writes or clears a picture, and otherwise found by a
+ * probe on a pool thread -- at daemon start for every agent, and for an
+ * agent the cache has no answer for, a changed agents.avatar or
+ * workspace, or after a reload.  Until a probe answers, a listing gives
+ * the last answer (FALSE for an agent never probed), and agent.changed
+ * goes out when the probe says something different, so a client draws
+ * the picture as soon as it is known.
+ */
+typedef struct {
+    gchar    *key;       /* agents.avatar "\n" workspace */
+    gboolean  present;
+    gboolean  probing;
+    gboolean  stale;     /* a reload: probe again, keep the answer */
+} AvatarKnown;
+
+typedef struct {
+    ClawtDaemon *daemon;  /* owned */
+    gchar       *agent_id;
+    gchar       *key;
+    gchar       *configured;
+    gchar       *workspace;
+    gboolean     present;
+} AvatarProbe;
+
+static guint avatar_probe_delay_ms;
+
+void
+clawt_daemon_avatar_set_probe_delay(guint milliseconds)
+{
+    g_atomic_int_set(&avatar_probe_delay_ms, milliseconds);
+}
+
+static void
+avatar_known_free(gpointer data)
+{
+    AvatarKnown *known = data;
+
+    g_free(known->key);
+    g_free(known);
+}
+
+static void
+avatar_probe_free(gpointer data)
+{
+    AvatarProbe *probe = data;
+
+    g_clear_object(&probe->daemon);
+    g_free(probe->agent_id);
+    g_free(probe->key);
+    g_free(probe->configured);
+    g_free(probe->workspace);
+    g_free(probe);
+}
+
+static gchar *
+avatar_key(const gchar *configured, const gchar *workspace)
+{
+    return g_strconcat(configured != NULL ? configured : "", "\n",
+                       workspace != NULL ? workspace : "", NULL);
+}
+
+/* The table, made on first use.  The daemon's context only. */
+static GHashTable *
+avatar_table(ClawtDaemon *self)
+{
+    if (self->avatar_known == NULL)
+        self->avatar_known = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                   g_free, avatar_known_free);
+    return self->avatar_known;
+}
+
+void
+clawt_daemon_avatar_note(ClawtDaemon *self, const gchar *agent_id,
+                         const gchar *configured, const gchar *workspace,
+                         gboolean present)
+{
+    AvatarKnown *known;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (agent_id == NULL || workspace == NULL)
+        return;
+
+    known = g_new0(AvatarKnown, 1);
+    known->key = avatar_key(configured, workspace);
+    known->present = present;
+    g_hash_table_replace(avatar_table(self), g_strdup(agent_id), known);
+}
+
+void
+clawt_daemon_avatar_forget_all(ClawtDaemon *self)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->avatar_known == NULL)
+        return;
+
+    g_hash_table_iter_init(&iter, self->avatar_known);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        ((AvatarKnown *)value)->stale = TRUE;
+}
+
+static void
+avatar_probe_thread(GTask *task, gpointer source, gpointer data,
+                    GCancellable *cancellable)
+{
+    AvatarProbe *probe = data;
+    g_autofree gchar *resolved = NULL;
+    guint delay = (guint)g_atomic_int_get(&avatar_probe_delay_ms);
+
+    (void)source;
+    (void)cancellable;
+
+    /* the test hook's slow disk */
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+
+    resolved = clawt_avatar_resolve_path(probe->configured, probe->workspace);
+    probe->present = resolved != NULL;
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * Back on the daemon's context.  Kept only when the entry still describes
+ * what was probed: a picture set meanwhile, or agents.avatar changed, has
+ * already put a newer answer there.
+ */
+static void
+on_avatar_probed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    AvatarProbe *probe = g_task_get_task_data(G_TASK(result));
+    ClawtDaemon *self = probe->daemon;
+    AvatarKnown *known;
+    gboolean was;
+
+    (void)source;
+    (void)user_data;
+
+    known = (self->avatar_known != NULL)
+        ? g_hash_table_lookup(self->avatar_known, probe->agent_id) : NULL;
+
+    if (known == NULL || !known->probing ||
+        g_strcmp0(known->key, probe->key) != 0)
+        return;
+
+    was = known->present;
+    known->present = probe->present;
+    known->probing = FALSE;
+
+    /* a listing has said otherwise: tell the clients to ask again */
+    if (was != probe->present && self->bus != NULL)
+        clawt_event_bus_emit(self->bus, "agent.changed", probe->agent_id);
+}
+
+static void
+avatar_probe_start(ClawtDaemon *self, const gchar *agent_id,
+                   AvatarKnown *known, const gchar *configured,
+                   const gchar *workspace)
+{
+    g_autoptr(GTask) task = NULL;
+    AvatarProbe *probe = g_new0(AvatarProbe, 1);
+
+    known->probing = TRUE;
+    known->stale = FALSE;
+
+    probe->daemon = g_object_ref(self);
+    probe->agent_id = g_strdup(agent_id);
+    probe->key = g_strdup(known->key);
+    probe->configured = g_strdup(configured);
+    probe->workspace = g_strdup(workspace);
+
+    /* under the daemon's context, where the answer is wanted */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_avatar_probed, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, probe, avatar_probe_free);
+    g_task_run_in_thread(task, avatar_probe_thread);
+}
+
+gboolean
+clawt_daemon_avatar_known(ClawtDaemon *self, const gchar *agent_id,
+                          ClawtAgentConfig *config)
+{
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *key = NULL;
+    const gchar *configured;
+    AvatarKnown *known;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (agent_id == NULL || config == NULL)
+        return FALSE;
+
+    workspace = clawt_agent_config_get_workspace(config);
+    if (workspace == NULL)
+        return FALSE;
+
+    configured = clawt_agent_config_get_string(config, "avatar");
+    key = avatar_key(configured, workspace);
+    known = g_hash_table_lookup(avatar_table(self), agent_id);
+
+    if (known != NULL && g_strcmp0(known->key, key) == 0) {
+        if (known->stale && !known->probing)
+            avatar_probe_start(self, agent_id, known, configured, workspace);
+        return known->present;
+    }
+
+    /*
+     * Never asked, or asked about another setting or workspace: the
+     * last answer stands until the probe says otherwise.
+     */
+    if (known == NULL) {
+        known = g_new0(AvatarKnown, 1);
+        g_hash_table_replace(self->avatar_known, g_strdup(agent_id), known);
+    }
+    g_free(known->key);
+    known->key = g_steal_pointer(&key);
+    avatar_probe_start(self, agent_id, known, configured, workspace);
+
+    return known->present;
+}
+
+void
+clawt_daemon_avatar_prime(ClawtDaemon *self)
+{
+    GPtrArray *agents;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    agents = (self->config != NULL)
+        ? clawt_config_get_agents(self->config) : NULL;
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *config = g_ptr_array_index(agents, i);
+
+        (void)clawt_daemon_avatar_known(self,
+                                        clawt_agent_config_get_id(config),
+                                        config);
+    }
 }
 
 JsonNode *
@@ -1745,6 +2015,8 @@ clawt_daemon_handle_agent(
         job = g_new0(AvatarJob, 1);
         job->op = AVATAR_WRITE;
         job->agent_id = g_strdup(agent_id);
+        job->configured = g_strdup(
+            clawt_agent_config_get_string(config, "avatar"));
         job->workspace = g_steal_pointer(&workspace);
         job->bytes = g_steal_pointer(&bytes);
         job->length = length;
@@ -1764,6 +2036,8 @@ clawt_daemon_handle_agent(
         job = g_new0(AvatarJob, 1);
         job->op = AVATAR_CLEAR;
         job->agent_id = g_strdup(agent_id);
+        job->configured = g_strdup(
+            clawt_agent_config_get_string(config, "avatar"));
         job->workspace = clawt_agent_config_get_workspace(config);
 
         if (job->workspace == NULL) {
