@@ -81,7 +81,7 @@ for cli in ${CLIS}
 do
 	case "${cli}" in
 		claude) provider=claude-code; model="model: haiku" ;;
-		grok)   provider=grok-build;  model="" ;;
+		grok)   provider=grok-build;  model="model: ${CLAWT_TEST_LIVE_GROK_MODEL:-grok-4.7}" ;;
 		*) echo "unknown CLI ${cli}"; exit 2 ;;
 	esac
 	agents_yaml+="  - id: smoke-${cli}
@@ -195,15 +195,9 @@ do
 	cli agent stop "${agent}" >/dev/null 2>&1 || true
 done
 
-# The event log says which tools each turn reached for: a CLI tool that
-# was hidden never appears; one that was refused appears with a refusal.
-for log in "${RUN}"/state/events/*.ndjson
-do
-	[[ -e "${log}" ]] || continue
-	note "--- tool steps in $(basename "${log}")"
-	grep -o '"tool":"[^"]*"' "${log}" | sort | uniq -c | tee -a "${REPORT}" || true
-done
-
+# Hidden or refused: turn 1 asks the model for its own tool list, which
+# names no shell or file tool of its own when they are hidden; the CLI's
+# own session log (outside clawtilla) is where a refused call would show.
 if [[ "${CLAWT_TEST_LIVE_REPORT:-}" != "" ]]
 then
 	cp "${REPORT}" "${CLAWT_TEST_LIVE_REPORT}"
