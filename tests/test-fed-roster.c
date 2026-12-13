@@ -578,6 +578,8 @@ test_fleet_lead_and_tasks(void)
 
 typedef struct {
     GThread *main_thread;
+    gint64   last_tick;        /* main thread only */
+    gint64   longest_gap;      /* main thread only */
     gint     ticks;            /* atomic */
     gint     builds;           /* atomic */
     gint     on_main;          /* atomic: builds that ran on the main thread */
@@ -589,7 +591,11 @@ watch_tick(
     gpointer user_data
 ){
     BuildWatch *w = user_data;
+    gint64 now = g_get_monotonic_time();
 
+    if (w->last_tick != 0 && now - w->last_tick > w->longest_gap)
+        w->longest_gap = now - w->last_tick;
+    w->last_tick = now;
     g_atomic_int_inc(&w->ticks);
     return G_SOURCE_CONTINUE;
 }
@@ -666,15 +672,27 @@ test_many_agents_keep_the_loop(void)
     /* A change on A: built again, off the main loop, and pushed. */
     before = g_atomic_int_get(&watch.builds);
     {
-        gint64 asked = g_get_monotonic_time();
-        g_autoptr(JsonObject) r = ask(p.ca, "agent.set",
+        gint64 asked;
+        g_autoptr(JsonObject) r = NULL;
+
+        watch.last_tick = 0;
+        watch.longest_gap = 0;
+        asked = g_get_monotonic_time();
+        r = ask(p.ca, "agent.set",
             payload_of("{\"agent\":\"a-many-000\",\"key\":\"description\","
                        "\"value\":\"Changed while the loop ran.\"}"), &error);
         g_assert_no_error(error);
-        /* What the reply costs: it waits for the fleet's re-render. */
+        /*
+         * What the reply costs: it waits for the fleet's re-render.  The
+         * loop does not: the fleet is planned a slice at a time (VENTURE
+         * #370), so the longest the 2 ms timer waited is a slice, not the
+         * whole fleet's planning (about 400 ms in a release build).
+         */
         g_test_message("agent.set on %u agents answered in %" G_GINT64_FORMAT
-                       " ms", (guint)MANY_AGENTS,
-                       (g_get_monotonic_time() - asked) / 1000);
+                       " ms; the loop's longest gap %" G_GINT64_FORMAT " ms",
+                       (guint)MANY_AGENTS,
+                       (g_get_monotonic_time() - asked) / 1000,
+                       watch.longest_gap / 1000);
     }
     changed = wait_for_fleet(&p, p.cb, "alpha", many_000_changed,
                              (gpointer)"Changed while the loop ran.", "the change on B");

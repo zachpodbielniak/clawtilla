@@ -78,15 +78,14 @@ clawt_daemon_handle_mount(
         clawt_agent_manager_load(self->agents, NULL);
 
         {
-            g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "agent.changed", agent_id);
 
             json_builder_begin_object(builder);
             json_builder_set_member_name(builder, "target");
             json_builder_add_string_value(builder, target);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
@@ -143,9 +142,8 @@ clawt_daemon_handle_mount(
         clawt_agent_manager_load(self->agents, NULL);
 
         {
-            g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "config.changed", NULL);
 
             json_builder_begin_object(builder);
@@ -160,7 +158,7 @@ clawt_daemon_handle_mount(
              */
             json_builder_set_member_name(builder, "restart_required");
             json_builder_add_boolean_value(builder, TRUE);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 

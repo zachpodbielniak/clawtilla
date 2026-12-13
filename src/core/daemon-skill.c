@@ -382,10 +382,8 @@ clawt_daemon_handle_skill(
          * silence as a skill assigned and not linked.
          */
         {
-            g_autoptr(GPtrArray) refusals =
-                clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "skill.changed", name);
 
             skill = clawt_skill_library_lookup(library, name);
@@ -395,7 +393,7 @@ clawt_daemon_handle_skill(
             json_builder_set_member_name(builder, "enabled");
             json_builder_add_boolean_value(
                 builder, skill != NULL && clawt_skill_get_enabled(skill));
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
@@ -427,15 +425,13 @@ clawt_daemon_handle_skill(
          * agent looking healthy and loading nothing.
          */
         {
-            g_autoptr(GPtrArray) refusals =
-                clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "skill.changed", name);
 
             json_builder_begin_object(builder);
             clawt_daemon_add_string_member(builder, "name", name);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
@@ -510,11 +506,9 @@ clawt_daemon_handle_skill(
             return clawt_ipc_error_new(request, error->code, error->message);
 
         {
-            g_autoptr(GPtrArray) refusals =
-                clawt_daemon_render_refusals_new();
 
             if (changed)
-                clawt_daemon_render_all_agents_into(self, refusals);
+                clawt_daemon_render_fleet_queue(self);
 
             clawt_event_bus_emit(self->bus, "skill.changed", name);
 
@@ -522,7 +516,7 @@ clawt_daemon_handle_skill(
             clawt_daemon_add_string_member(builder, "name", name);
             json_builder_set_member_name(builder, "changed");
             json_builder_add_boolean_value(builder, changed);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
@@ -535,10 +529,8 @@ clawt_daemon_handle_skill(
         clawt_daemon_reload_skills(self);
 
         {
-            g_autoptr(GPtrArray) refusals =
-                clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "skill.changed", NULL);
 
             if (self->skills != NULL) {
@@ -551,7 +543,7 @@ clawt_daemon_handle_skill(
             json_builder_begin_object(builder);
             json_builder_set_member_name(builder, "count");
             json_builder_add_int_value(builder, count);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
