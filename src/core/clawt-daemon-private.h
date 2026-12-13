@@ -3143,7 +3143,7 @@ void clawt_daemon_avatar_set_io_delay(guint milliseconds);
  * Whether @agent_id has a profile picture, as an agent listing's
  * has_avatar says it, from what the daemon already knows -- never a
  * stat() here (VENTURE #416).  An agent it has no answer for, or whose
- * agents.avatar or workspace changed, is probed on a pool thread; the
+ * agents.avatar or workspace changed, is probed on the store writer; the
  * last answer (FALSE when there is none) stands meanwhile, and
  * agent.changed goes out if the probe finds otherwise.
  *

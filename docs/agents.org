@@ -963,7 +963,9 @@ where it calls.
 The ~has_avatar~ member of an agent listing is an answer the daemon
 keeps rather than a handful of ~stat()~ calls made on its context per
 agent per listing (VENTURE #416).  A set or a clear records it as it
-writes; otherwise a probe on a pool thread finds it -- at daemon start
+writes; otherwise a probe on the store writer finds it (the writer,
+because ~clawt_daemon_stop()~ flushes it, so no probe outlives the
+daemon) -- at daemon start
 for every agent, for an agent the daemon has no answer for yet, after
 its ~agents.avatar~ or workspace changes, and after a reload.  Until the
 probe answers, a listing gives the last answer (=false= for an agent

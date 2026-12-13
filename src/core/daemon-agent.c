@@ -14,6 +14,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 gboolean
 clawt_daemon_is_limit_key(
@@ -1289,7 +1290,7 @@ avatar_answer(ClawtDaemon *self, JsonNode *request, AvatarJob *job)
  * disk (VENTURE #416).  So the answer is kept here, keyed on what it was
  * worked out from (agents.avatar and the workspace): set where the
  * daemon itself writes or clears a picture, and otherwise found by a
- * probe on a pool thread -- at daemon start for every agent, and for an
+ * probe on the store writer -- at daemon start for every agent, and for an
  * agent the cache has no answer for, a changed agents.avatar or
  * workspace, or after a reload.  Until a probe answers, a listing gives
  * the last answer (FALSE for an agent never probed), and agent.changed
@@ -1304,12 +1305,13 @@ typedef struct {
 } AvatarKnown;
 
 typedef struct {
-    ClawtDaemon *daemon;  /* owned */
-    gchar       *agent_id;
-    gchar       *key;
-    gchar       *configured;
-    gchar       *workspace;
-    gboolean     present;
+    GWeakRef      daemon;   /* resolved only back on its context */
+    GMainContext *context;  /* owned: where the answer goes */
+    gchar        *agent_id;
+    gchar        *key;
+    gchar        *configured;
+    gchar        *workspace;
+    gboolean      present;
 } AvatarProbe;
 
 static guint avatar_probe_delay_ms;
@@ -1334,7 +1336,8 @@ avatar_probe_free(gpointer data)
 {
     AvatarProbe *probe = data;
 
-    g_clear_object(&probe->daemon);
+    g_weak_ref_clear(&probe->daemon);
+    g_clear_pointer(&probe->context, g_main_context_unref);
     g_free(probe->agent_id);
     g_free(probe->key);
     g_free(probe->configured);
@@ -1393,48 +1396,28 @@ clawt_daemon_avatar_forget_all(ClawtDaemon *self)
         ((AvatarKnown *)value)->stale = TRUE;
 }
 
-static void
-avatar_probe_thread(GTask *task, gpointer source, gpointer data,
-                    GCancellable *cancellable)
-{
-    AvatarProbe *probe = data;
-    g_autofree gchar *resolved = NULL;
-    guint delay = (guint)g_atomic_int_get(&avatar_probe_delay_ms);
-
-    (void)source;
-    (void)cancellable;
-
-    /* the test hook's slow disk */
-    if (delay > 0)
-        g_usleep((gulong)delay * 1000);
-
-    resolved = clawt_avatar_resolve_path(probe->configured, probe->workspace);
-    probe->present = resolved != NULL;
-    g_task_return_boolean(task, TRUE);
-}
-
 /*
  * Back on the daemon's context.  Kept only when the entry still describes
  * what was probed: a picture set meanwhile, or agents.avatar changed, has
- * already put a newer answer there.
+ * already put a newer answer there.  The daemon is looked up here, on its
+ * own thread, so the last reference is never dropped on the writer.
  */
-static void
-on_avatar_probed(GObject *source, GAsyncResult *result, gpointer user_data)
+static gboolean
+on_avatar_probed(gpointer data)
 {
-    AvatarProbe *probe = g_task_get_task_data(G_TASK(result));
-    ClawtDaemon *self = probe->daemon;
+    AvatarProbe *probe = data;
+    g_autoptr(ClawtDaemon) self = g_weak_ref_get(&probe->daemon);
     AvatarKnown *known;
     gboolean was;
 
-    (void)source;
-    (void)user_data;
+    if (self == NULL || self->avatar_known == NULL)
+        return G_SOURCE_REMOVE;
 
-    known = (self->avatar_known != NULL)
-        ? g_hash_table_lookup(self->avatar_known, probe->agent_id) : NULL;
+    known = g_hash_table_lookup(self->avatar_known, probe->agent_id);
 
     if (known == NULL || !known->probing ||
         g_strcmp0(known->key, probe->key) != 0)
-        return;
+        return G_SOURCE_REMOVE;
 
     was = known->present;
     known->present = probe->present;
@@ -1443,6 +1426,32 @@ on_avatar_probed(GObject *source, GAsyncResult *result, gpointer user_data)
     /* a listing has said otherwise: tell the clients to ask again */
     if (was != probe->present && self->bus != NULL)
         clawt_event_bus_emit(self->bus, "agent.changed", probe->agent_id);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * On the store writer: a handful of stat()s.  The writer rather than a
+ * pool thread because clawt_daemon_stop() flushes it -- every probe the
+ * daemon started has handed its answer to the context by then, so a
+ * stopped daemon leaves no probe running behind it.
+ */
+static void
+avatar_probe_run(gpointer data)
+{
+    AvatarProbe *probe = data;
+    g_autofree gchar *resolved = NULL;
+    guint delay = (guint)g_atomic_int_get(&avatar_probe_delay_ms);
+
+    /* the test hook's slow disk */
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+
+    resolved = clawt_avatar_resolve_path(probe->configured, probe->workspace);
+    probe->present = resolved != NULL;
+
+    clawt_store_writer_return(probe->context, on_avatar_probed, probe,
+                              avatar_probe_free);
 }
 
 static void
@@ -1450,27 +1459,21 @@ avatar_probe_start(ClawtDaemon *self, const gchar *agent_id,
                    AvatarKnown *known, const gchar *configured,
                    const gchar *workspace)
 {
-    g_autoptr(GTask) task = NULL;
     AvatarProbe *probe = g_new0(AvatarProbe, 1);
 
     known->probing = TRUE;
     known->stale = FALSE;
 
-    probe->daemon = g_object_ref(self);
+    g_weak_ref_init(&probe->daemon, self);
+    probe->context = (self->main_context != NULL)
+        ? g_main_context_ref(self->main_context)
+        : g_main_context_ref_thread_default();
     probe->agent_id = g_strdup(agent_id);
     probe->key = g_strdup(known->key);
     probe->configured = g_strdup(configured);
     probe->workspace = g_strdup(workspace);
 
-    /* under the daemon's context, where the answer is wanted */
-    if (self->main_context != NULL)
-        g_main_context_push_thread_default(self->main_context);
-    task = g_task_new(NULL, NULL, on_avatar_probed, NULL);
-    if (self->main_context != NULL)
-        g_main_context_pop_thread_default(self->main_context);
-
-    g_task_set_task_data(task, probe, avatar_probe_free);
-    g_task_run_in_thread(task, avatar_probe_thread);
+    clawt_store_writer_push(avatar_probe_run, probe, NULL);
 }
 
 gboolean
