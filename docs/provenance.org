@@ -20,7 +20,7 @@ Any line an agent wrote answers "who, in which turn, asked by whom, saying what"
 The chain is four records joined:
 
 1. *git* -- =git blame -w -M -C= to the commit (whitespace rewrites, moves and copies, including a merge that rewrote a line, are followed back to the commit that wrote it).
-2. *The commit's trailers* -- =Clawtilla-Task=, =Clawtilla-Agent=, =Clawtilla-Turn=, =Clawtilla-Request= -- or, for a commit with none, the =clawtilla/<id>= branch that contains it.
+2. *The commit's trailers* -- =Clawtilla-Task=, =Clawtilla-Agent=, =Clawtilla-Turn=, =Clawtilla-Request= -- or, for a commit with none, the daemon's record of the turn that made it ("The commit record", below), or else the =clawtilla/<id>= branch that contains it.
 3. *The provenance ledger* -- =<state_dir>/provenance.db=, one row per step a turn took that can change something -- narrowed to the commit's turn and the file, and the nearest file step before the commit is "the step".
 4. *The task tree* -- the task, its parents up to the root, each one's =request_message=, and the room that message is in.
 
@@ -172,11 +172,11 @@ The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the 
 
 * Resolution, and the answers that are not confident
 
-=why= resolves in this order: =git blame=; the commit's trailers; with none, the =clawtilla/<id>= branch that contains the commit -- but only one whose task's base is *not* an ancestor of the commit, since a branch also contains everything it started from; with neither, "not written in a clawtilla checkout".  It never guesses:
+=why= resolves in this order: =git blame=; the commit's trailers; with none, the daemon's commit record (=source= =record=); with neither, the =clawtilla/<id>= branch that contains the commit -- but only one whose task's base is *not* an ancestor of the commit, since a branch also contains everything it started from; with neither, "not written in a clawtilla checkout".  It never guesses:
 
 - *A line no agent wrote* says so (=verdict= =not_agent=), and adds that a task whose branch was deleted would look the same.
 - *An agent's commit whose branch is gone and that has no trailers* (anything committed before 0.82.0, with =checkout.trailers: false=, or with the hook bypassed) is recognised by its author address -- anything ending in what follows ={agent}= in =checkout.author_email= -- and answered =unknown=: an agent wrote it, and the task, turn and request cannot be seen.  A commit made under =checkout.identity: operator= has no such address, so with its branch gone it reads =not_agent=.
-- *A commit from a checkout made with* =checkout.provenance: false= carries no trailers and the host's identity.  While its branch exists the answer is =agent= with =source= =branch=, naming the task and its assignee, with the turn =not recorded=; once the branch is deleted it reads =not_agent=.
+- *A commit from a checkout made with* =checkout.provenance: false= carries no trailers and the host's identity.  When the turn that made it ended, the daemon recorded it, and the answer is =agent= with =source= =record=: task, agent, turn and request as a trailer would have named them, the step hop read from that turn's ledger rows, and a =checks= entry saying the answer stands on the record.  A commit the record does not have (made before the daemon kept one, in a turn whose end the daemon did not see, or pruned) falls back to the branch: =agent= with =source= =branch= while the branch exists, naming the task and its assignee with the turn =not recorded=, and =not_agent= once it is deleted.
 - *Several* =clawtilla/= branches containing a commit with no trailers: =unknown=, listing them.
 - *A task the daemon no longer knows* (pruned after =orchestration.task_retention_days=, or another fleet's): only what the commit says.
 - *Not committed yet*: =uncommitted=.
@@ -186,7 +186,23 @@ The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the 
 - *Cost* is what the loop guard has seen spent since the daemon started; it is not stored, so a daemon restart forgets it.
 - *A commit with very many trailers* is read as its first 64 trailer lines, and at most 64 of its =Clawtilla-Turn= values are followed; one answer reads at most 256 turns and tasks from the ledger.  Each cut is a =checks= entry.  A commit is anybody's to write, and one with a hundred thousand turn trailers stalled the daemon for over 30 seconds before the cap.
 
-*Where the work runs.*  Blame, and each commit's trailer and branch reads, run on a worker; the candidates' tasks are looked up on the main loop; the ancestry checks of the branch fallback, every ledger read and each commit's turn cost (the agent's usage ledger and libreclaw's database, VENTURE #416) run on a worker again; only the join -- the task manager and the rooms -- runs on the main loop.
+*Where the work runs.*  Blame, and each commit's trailer and branch reads, run on a worker; the commit record of each commit with no trailers is read on a worker; the candidates' tasks are looked up on the main loop; the ancestry checks of the branch fallback, every ledger read and each commit's turn cost (the agent's usage ledger and libreclaw's database, VENTURE #416) run on a worker again; only the join -- the task manager and the rooms -- runs on the main loop.
+
+* The commit record
+:PROPERTIES:
+:CUSTOM_ID: commit-record
+:END:
+
+A commit made with =checkout.provenance: false= (docs/tasks.org, "Provenance in a checkout") carries no trailers, so the commit cannot say which turn made it.  The daemon says it instead (VENTURE #366): when a turn that worked on a task with a checkout ends -- its typing indicator's falling edge in that room -- it reads the commits between the checkout's base and its HEAD and records, for each one the turn made, the sha with the task, the agent, the turn and the request (the task's =request_message=, or the turn's own message for a task that recorded none).  =why= reads that record for any commit whose trailers name no task, agent or turn; a commit with trailers is answered from its trailers, as before, so with provenance on nothing changes.
+
+- *Where.*  =<state_dir>/provenance.db=, table =commits(sha, task, agent, turn, request, at, recorded)=, beside the steps.  =at= is the commit's committer time; =recorded= is when the daemon saw it, which the prune compares: =provenance.keep_days= removes records with the steps of the same age.
+- *Which commits are the turn's.*  =git rev-list --timestamp <base>..HEAD --not --exclude=clawtilla/<id> --branches=, at most 256, newest first: the commits on the checkout's HEAD that its base and every other local branch do not have, so the operator's master merged or rebased in is not claimed.  Of those, only a commit whose committer time is no more than 60 seconds before the turn began; an older one was made before the turn -- in a turn whose end the daemon did not see (a restart, a process that died mid-turn), or brought in from elsewhere -- and is left unrecorded rather than named as this turn's.
+- *The first turn to see a commit keeps it.*  A later turn's end sees every commit since the base again; a sha recorded already is not rewritten.  An amend or a rebase makes a new sha, recorded by the turn that made it.
+- *The task record.*  Each commit recorded adds a journal row to the task -- =commit <sha, 12 characters> in turn <id>= -- at most 20 per turn, then one =and N more commits in turn <id>=.  A journal row alone, as a later turn's: no ~task.changed~, no VENTURE mirror sync.
+- *Off the loop.*  The git read and the ledger write run on a worker (=clawt_daemon_provenance_turn_ending()=); the loop copies what it needs from the task and the agent on the edge and touches nothing else until the journal rows.  git runs as =why='s does (hardened, confined to the checkout and, for a worktree, the repository it was added from, from the daemon's record of it), because the checkout is the agent's to write.  =/provenance/daemon/commit-record-off-the-loop= holds git back for 1.5 seconds and proves a 10 ms timer on the daemon's context keeps firing meanwhile.
+- *What it cannot see.*  A commit made outside a turn (by the operator, or by an agent's process after its turn ended) is recorded by the next turn's end only if its time falls in that turn's window -- otherwise not at all.  A commit on a detached HEAD the branch does not reach is recorded while HEAD points at it.  The record is only as true as the turn's boundaries: an agent that commits in another agent's checkout is named as the checkout's assignee, as the branch fallback names it.
+
+Tests: =/provenance/daemon/provenance-off-records-each-commit= (two commits, two turns: =why= on each names the task, the agent and its own turn, from the record; the journal names both) and =/provenance/daemon/provenance-on-by-default-and-when-true= (trailers stay the source); =/provenance/ledger/commit-record-first-turn-keeps-it= and =/provenance/git/commits-between-leaves-other-branches-out= in the library.
 
 * Turn ids
 

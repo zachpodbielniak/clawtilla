@@ -3544,7 +3544,9 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Pruned at start and then hourly. A commit older than this still names\n"
   "its task and turn in its trailers; `why` then says the ledger has no\n"
-  "step of that turn. 0 keeps every row.", "0.82.0" },
+  "step of that turn. The daemon's record of which turn made a commit\n"
+  "(for a commit with no trailers) is pruned by the same age, counted\n"
+  "from when it was recorded. 0 keeps every row.", "0.82.0" },
 
 { "provenance.agent_repos", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -3614,11 +3616,13 @@ static const ClawtSchemaEntry schema[] = {
   "checkout, so git uses the host's own configuration and hooks, and\n"
   "checkout.identity, trailers, author_name and author_email do nothing.\n"
   "Use it where a global hook refuses an agent's identity or trailers.\n"
-  "`why` then finds a commit's task and agent through the clawtilla/\n"
-  "branch that holds it; the turn is not recorded, and once the branch is\n"
-  "deleted the commit reads as no agent's. A value other than true or\n"
-  "false stops the config loading. Applies to checkouts made after the\n"
-  "change.",
+  "`why` then answers from what the daemon records when each turn ends:\n"
+  "the sha of every commit the turn made in the checkout, with its task,\n"
+  "agent, turn and request, kept for provenance.keep_days. A commit the\n"
+  "record missed is found through the clawtilla/ branch that holds it,\n"
+  "without the turn, and once that branch is deleted it reads as no\n"
+  "agent's. A value other than true or false stops the config loading.\n"
+  "Applies to checkouts made after the change.",
   "0.86.0" },
 
 { "checkout.identity", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,

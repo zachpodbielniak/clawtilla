@@ -379,6 +379,49 @@ trailer_last(JsonObject *trailers, const gchar *key, guint *count)
                       : NULL;
 }
 
+/*
+ * The member a commit's daemon record (VENTURE #366) is put under, in
+ * the trailers' own shape, by the record stage of a `why`.  Never read
+ * from what a client sent: the stage removes it first.
+ */
+#define WHY_RECORDED_MEMBER "recorded_trailers"
+
+/* Whether @trailers names a task, an agent or a turn. */
+static gboolean
+trailers_say_anything(JsonObject *trailers)
+{
+    return trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_TASK, NULL) != NULL ||
+           trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_AGENT, NULL) != NULL ||
+           trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_TURN, NULL) != NULL;
+}
+
+/*
+ * What names @commit's task, agent and turn: its own trailers when they
+ * say anything, else the daemon's record of the turn that made it, else
+ * NULL.  @out_recorded says it was the record.  Trailers win whenever a
+ * commit has them, so with checkout.provenance on nothing changes.
+ */
+static JsonObject *
+commit_said_by(JsonObject *commit, gboolean *out_recorded)
+{
+    JsonObject *trailers = json_object_has_member(commit, "trailers")
+        ? json_object_get_object_member(commit, "trailers") : NULL;
+
+    if (out_recorded != NULL)
+        *out_recorded = FALSE;
+
+    if (trailers_say_anything(trailers))
+        return trailers;
+
+    if (json_object_has_member(commit, WHY_RECORDED_MEMBER)) {
+        if (out_recorded != NULL)
+            *out_recorded = TRUE;
+        return json_object_get_object_member(commit, WHY_RECORDED_MEMBER);
+    }
+
+    return trailers;
+}
+
 /* A reference on @task: the boxed copy of a ClawtTask is a ref. */
 static ClawtTask *
 task_ref(ClawtTask *task)
@@ -1040,8 +1083,10 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
     g_autoptr(GPtrArray) checks = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(ClawtTask) task = NULL;
     g_autofree gchar *said = NULL;
-    JsonObject *trailers = json_object_has_member(commit, "trailers")
+    JsonObject *carried = json_object_has_member(commit, "trailers")
         ? json_object_get_object_member(commit, "trailers") : NULL;
+    gboolean recorded = FALSE;
+    JsonObject *trailers = commit_said_by(commit, &recorded);
     JsonArray *branch_tasks = json_object_has_member(commit, "branch_tasks")
         ? json_object_get_array_member(commit, "branch_tasks") : NULL;
     const gchar *verdict;
@@ -1092,14 +1137,30 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
     agent_id = trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_AGENT, NULL);
     turn_id = trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_TURN, NULL);
 
+    /*
+     * `trailers` is what the commit itself carries, and `recorded` what
+     * the daemon saw when the turn that made it ended: two members, so a
+     * reader can always tell which one an answer stands on.
+     */
     json_builder_set_member_name(builder, "trailers");
     json_builder_begin_object(builder);
-    add_string(builder, "task", task_id);
-    add_string(builder, "agent", agent_id);
-    add_string(builder, "turn", turn_id);
+    add_string(builder, "task", recorded ? NULL : task_id);
+    add_string(builder, "agent", recorded ? NULL : agent_id);
+    add_string(builder, "turn", recorded ? NULL : turn_id);
     add_string(builder, "request",
-               trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_REQUEST, NULL));
+               trailer_last(carried, CLAWT_PROVENANCE_TRAILER_REQUEST, NULL));
     json_builder_end_object(builder);
+
+    if (recorded) {
+        json_builder_set_member_name(builder, "recorded");
+        json_builder_begin_object(builder);
+        add_string(builder, "task", task_id);
+        add_string(builder, "agent", agent_id);
+        add_string(builder, "turn", turn_id);
+        add_string(builder, "request", trailer_last(
+            trailers, CLAWT_PROVENANCE_TRAILER_REQUEST, NULL));
+        json_builder_end_object(builder);
+    }
 
     /* the turn's cost, looked up on the worker (why_prepare_thread()) */
     if (turn_id != NULL && agent_id != NULL) {
@@ -1115,7 +1176,13 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
         }
     }
 
-    if (task_id != NULL || agent_id != NULL || turn_id != NULL) {
+    if (recorded) {
+        source = "record";
+        g_ptr_array_add(checks, g_strdup(
+            "The commit carries no Clawtilla trailers; its task, agent and "
+            "turn are what the daemon recorded when the turn that made it "
+            "ended."));
+    } else if (task_id != NULL || agent_id != NULL || turn_id != NULL) {
         source = "trailers";
         if (n_tasks > 1)
             g_ptr_array_add(checks, g_strdup_printf(
@@ -1681,13 +1748,170 @@ want(GPtrArray *want, GHashTable *seen, const gchar *key)
 }
 
 /*
+ * The record stage (VENTURE #366): for each commit whose trailers name
+ * nothing, the daemon's record of the turn that made it, read on a
+ * worker, then put on the commit in the trailers' shape under
+ * WHY_RECORDED_MEMBER on the main loop.
+ */
+static void why_after_records(WhyJob *job);
+
+typedef struct {
+    JsonObject            *commit;  /* in job->blame */
+    gchar                 *sha;
+    ClawtProvenanceCommit *found;
+} RecordLookup;
+
+static void
+record_lookup_free(gpointer data)
+{
+    RecordLookup *lookup = data;
+
+    g_free(lookup->sha);
+    clawt_provenance_commit_free(lookup->found);
+    g_free(lookup);
+}
+
+static void
+why_records_thread(GTask        *task,
+                   gpointer      source,
+                   gpointer      data,
+                   GCancellable *cancellable)
+{
+    ClawtProvenance *ledger = g_object_get_data(G_OBJECT(task), "ledger");
+    GPtrArray *lookups = data;
+    guint i;
+
+    (void)source;
+    (void)cancellable;
+
+    for (i = 0; i < lookups->len; i++) {
+        RecordLookup *lookup = g_ptr_array_index(lookups, i);
+
+        lookup->found = clawt_provenance_commit_lookup(ledger, lookup->sha,
+                                                       NULL);
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/* One trailer value, as an array the way the commit's trailers hold it. */
+static void
+add_recorded(JsonObject *trailers, const gchar *key, const gchar *value)
+{
+    JsonArray *values;
+
+    if (value == NULL || *value == '\0')
+        return;
+
+    values = json_array_new();
+    json_array_add_string_element(values, value);
+    json_object_set_array_member(trailers, key, values);
+}
+
+static void
+on_why_records(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    WhyJob *job = user_data;
+    GPtrArray *lookups = g_task_get_task_data(G_TASK(result));
+    guint i;
+
+    (void)source;
+    (void)g_task_propagate_boolean(G_TASK(result), NULL);
+
+    for (i = 0; i < lookups->len; i++) {
+        RecordLookup *lookup = g_ptr_array_index(lookups, i);
+        JsonObject *said;
+
+        if (lookup->found == NULL)
+            continue;
+
+        said = json_object_new();
+        add_recorded(said, CLAWT_PROVENANCE_TRAILER_TASK, lookup->found->task);
+        add_recorded(said, CLAWT_PROVENANCE_TRAILER_AGENT,
+                     lookup->found->agent);
+        add_recorded(said, CLAWT_PROVENANCE_TRAILER_TURN, lookup->found->turn);
+        add_recorded(said, CLAWT_PROVENANCE_TRAILER_REQUEST,
+                     lookup->found->request);
+        json_object_set_object_member(lookup->commit, WHY_RECORDED_MEMBER,
+                                      said);
+    }
+
+    why_after_records(job);
+}
+
+/*
+ * After blame, on the main loop: the commits with no trailers are looked
+ * up in the daemon's record first (on a worker), then the rest of the
+ * answer is prepared from whichever names each commit's turn.
+ */
+static void
+why_after_blame(WhyJob *job)
+{
+    JsonObject *blame = json_node_get_object(job->blame);
+    JsonArray *commits = json_object_has_member(blame, "commits")
+        ? json_object_get_array_member(blame, "commits") : NULL;
+    g_autoptr(GPtrArray) lookups = g_ptr_array_new_with_free_func(
+        record_lookup_free);
+    GTask *task;
+    guint i;
+
+    for (i = 0; commits != NULL && i < json_array_get_length(commits); i++) {
+        JsonNode *node = json_array_get_element(commits, i);
+        JsonObject *commit = (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+            ? json_node_get_object(node) : NULL;
+        RecordLookup *lookup;
+
+        if (commit == NULL)
+            continue;
+
+        /* A blame a client sent may not bring a record of its own. */
+        if (json_object_has_member(commit, WHY_RECORDED_MEMBER))
+            json_object_remove_member(commit, WHY_RECORDED_MEMBER);
+
+        if (job->daemon->provenance == NULL ||
+            obj_string(commit, "sha") == NULL ||
+            json_object_get_boolean_member_with_default(commit, "uncommitted",
+                                                        FALSE) ||
+            trailers_say_anything(json_object_has_member(commit, "trailers")
+                ? json_object_get_object_member(commit, "trailers") : NULL) ||
+            lookups->len >= WHY_LEDGER_LOOKUPS_MAX)
+            continue;
+
+        lookup = g_new0(RecordLookup, 1);
+        lookup->commit = commit;
+        lookup->sha = g_strdup(obj_string(commit, "sha"));
+        g_ptr_array_add(lookups, lookup);
+    }
+
+    if (lookups->len == 0) {
+        why_after_records(job);
+        return;
+    }
+
+    if (job->daemon->main_context != NULL)
+        g_main_context_push_thread_default(job->daemon->main_context);
+
+    task = g_task_new(NULL, NULL, on_why_records, job);
+    g_object_set_data_full(G_OBJECT(task), "ledger",
+                           g_object_ref(job->daemon->provenance),
+                           g_object_unref);
+    g_task_set_task_data(task, g_steal_pointer(&lookups),
+                         (GDestroyNotify)g_ptr_array_unref);
+    g_task_run_in_thread(task, why_records_thread);
+    g_object_unref(task);
+
+    if (job->daemon->main_context != NULL)
+        g_main_context_pop_thread_default(job->daemon->main_context);
+}
+
+/*
  * After blame, on the main loop: the branch fallback's candidates are
  * looked up (their bases are the task store's), and the turns and tasks
  * the answer will ask the ledger about are listed; then the checks and
  * the ledger reads run on a worker before the join.
  */
 static void
-why_after_blame(WhyJob *job)
+why_after_records(WhyJob *job)
 {
     JsonObject *blame = json_node_get_object(job->blame);
     JsonArray *commits = json_object_has_member(blame, "commits")
@@ -1717,9 +1941,11 @@ why_after_blame(WhyJob *job)
         if (commit == NULL)
             continue;
 
-        /* The ledger keys: the commit's turns, else its task(s). */
-        trailers = json_object_has_member(commit, "trailers")
-            ? json_object_get_object_member(commit, "trailers") : NULL;
+        /*
+         * The ledger keys: the commit's turns, else its task(s) -- from
+         * its trailers, or from the daemon's record when it has none.
+         */
+        trailers = commit_said_by(commit, NULL);
 
         /*
          * The turn add_answer() prices: the last turn trailer, with the
@@ -2131,6 +2357,270 @@ on_tool_why(const gchar       *agent_id,
     }
 
     why_start(job);
+}
+
+/* ── Recording what a turn committed (VENTURE #366) ──────────────── */
+
+/*
+ * How many commits one turn's end reads from the checkout, newest
+ * first.  A turn that made more than this is not the case being kept.
+ */
+#define RECORD_COMMITS_MAX (256)
+
+/*
+ * How far before the turn began a commit's own time may be and still be
+ * the turn's: the clock git stamps with is not the daemon's (a guest's,
+ * a container's), and a commit made in the turn's first second would
+ * otherwise round below the start.  A commit older than this was made
+ * before the turn -- an earlier turn whose end was never seen, or the
+ * base branch's work brought in by a rebase -- and is not this turn's to
+ * claim, so it is left unrecorded rather than misnamed.
+ */
+#define RECORD_CLOCK_SLACK_SECONDS (60)
+
+/* How many journal rows one turn's commits add to its task. */
+#define RECORD_JOURNAL_ROWS (20)
+
+static guint record_delay_ms;
+
+void
+clawt_daemon_provenance_set_record_delay(guint milliseconds)
+{
+    g_atomic_int_set(&record_delay_ms, (gint)milliseconds);
+}
+
+/* Copied inputs for one turn's record.  The worker never reads the task. */
+typedef struct {
+    ClawtDaemon     *daemon;    /* ref */
+    ClawtProvenance *ledger;    /* ref */
+    gchar           *checkout;
+    gchar           *base;
+    gchar           *branch;
+    GStrv            read_roots;
+    gchar           *task_id;
+    gchar           *agent_id;
+    gchar           *turn_id;
+    gchar           *request;
+    gint64           started;   /* seconds */
+    GPtrArray       *fresh;     /* gchar*: the shas recorded now */
+} TurnRecord;
+
+static void
+turn_record_free(gpointer data)
+{
+    TurnRecord *job = data;
+
+    if (job == NULL)
+        return;
+
+    g_clear_object(&job->daemon);
+    g_clear_object(&job->ledger);
+    g_free(job->checkout);
+    g_free(job->base);
+    g_free(job->branch);
+    g_strfreev(job->read_roots);
+    g_free(job->task_id);
+    g_free(job->agent_id);
+    g_free(job->turn_id);
+    g_free(job->request);
+    g_clear_pointer(&job->fresh, g_ptr_array_unref);
+    g_free(job);
+}
+
+/*
+ * git and the ledger, off the loop.  Every failure is a debug line: the
+ * record is a convenience for `why`, and a checkout that has gone, or a
+ * git that will not run confined, costs the turn nothing.
+ */
+static void
+turn_record_thread(GTask *task, gpointer source, gpointer task_data,
+                   GCancellable *cancellable)
+{
+    TurnRecord *job = task_data;
+    g_autoptr(GPtrArray) commits = NULL;
+    g_autoptr(GPtrArray) made = NULL;
+    g_autoptr(GError) error = NULL;
+    guint delay = (guint)g_atomic_int_get(&record_delay_ms);
+    guint i;
+
+    (void)source;
+    (void)cancellable;
+
+    /* the test hook's slow repository */
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+
+    if (!g_file_test(job->checkout, G_FILE_TEST_IS_DIR)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    commits = clawt_provenance_commits_between(
+        job->checkout, job->base, job->branch,
+        (const gchar * const *)job->read_roots, RECORD_COMMITS_MAX, &error);
+
+    if (commits == NULL) {
+        g_debug("provenance: %s: the commits of turn %s were not read: %s",
+                job->task_id, job->turn_id, error->message);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    made = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_provenance_commit_free);
+
+    for (i = 0; i < commits->len; i++) {
+        ClawtProvenanceCommit *commit = g_ptr_array_index(commits, i);
+
+        if (commit->at < job->started - RECORD_CLOCK_SLACK_SECONDS)
+            continue;
+
+        commit->task = g_strdup(job->task_id);
+        commit->agent = g_strdup(job->agent_id);
+        commit->turn = g_strdup(job->turn_id);
+        commit->request = g_strdup(job->request);
+        g_ptr_array_add(made, clawt_provenance_commit_copy(commit));
+    }
+
+    if (made->len > 0 &&
+        !clawt_provenance_record_commits(job->ledger, made, &job->fresh,
+                                         &error))
+        g_debug("provenance: %s: the commits of turn %s were not recorded: "
+                "%s", job->task_id, job->turn_id, error->message);
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * Back on the loop: the task's journal names each commit the turn made,
+ * which is what the task record reads back.  A journal row alone, as
+ * for a later turn: nothing a client draws has changed.
+ */
+static void
+on_turn_recorded(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    TurnRecord *job = g_task_get_task_data(G_TASK(result));
+    ClawtDaemon *self = job->daemon;
+    ClawtTaskStore *store;
+    ClawtTask *task;
+    guint i;
+
+    (void)source;
+    (void)user_data;
+    (void)g_task_propagate_boolean(G_TASK(result), NULL);
+
+    if (self->provenance_records_running > 0)
+        self->provenance_records_running--;
+
+    if (job->fresh == NULL || job->fresh->len == 0 || self->tasks == NULL)
+        return;
+
+    task = clawt_task_manager_get(self->tasks, job->task_id);
+    store = clawt_task_manager_get_store(self->tasks);
+
+    if (task == NULL || store == NULL)
+        return;
+
+    /* Oldest first, as they were made: rev-list gave newest first. */
+    for (i = job->fresh->len; i > 0; i--) {
+        const gchar *sha = g_ptr_array_index(job->fresh, i - 1);
+        g_autofree gchar *what = NULL;
+
+        if (job->fresh->len - i >= RECORD_JOURNAL_ROWS) {
+            what = g_strdup_printf("and %u more commits in turn %s",
+                                   i, job->turn_id);
+            (void)clawt_task_store_add_journal(store, job->task_id,
+                                               clawt_task_get_state(task),
+                                               what, NULL);
+            break;
+        }
+
+        what = g_strdup_printf("commit %.12s in turn %s", sha, job->turn_id);
+        (void)clawt_task_store_add_journal(store, job->task_id,
+                                           clawt_task_get_state(task), what,
+                                           NULL);
+    }
+}
+
+void
+clawt_daemon_provenance_turn_ending(ClawtDaemon *self,
+                                    ClawtAgent  *agent,
+                                    const gchar *room_id)
+{
+    g_autofree gchar *git_root = NULL;
+    g_autoptr(GStrvBuilder) roots = NULL;
+    const gchar *task_id;
+    const gchar *turn_id;
+    const gchar *request;
+    ClawtTask *task;
+    TurnRecord *job;
+    GTask *record;
+    gint64 started;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (agent == NULL || self->tasks == NULL || self->provenance == NULL)
+        return;
+
+    task_id = clawt_agent_get_turn_task_id_in(agent, room_id);
+    turn_id = clawt_agent_get_turn_id_in(agent, room_id);
+    started = clawt_agent_get_turn_started_in(agent, room_id);
+    task = task_id != NULL ? clawt_task_manager_get(self->tasks, task_id)
+                           : NULL;
+
+    /*
+     * No turn start, no window to judge a commit by: recording nothing
+     * is the honest answer, and `why` falls back to the branch.
+     */
+    if (task == NULL || turn_id == NULL || started <= 0 ||
+        clawt_task_get_checkout_mode(task) == CLAWT_CHECKOUT_NONE ||
+        clawt_task_get_checkout_path(task) == NULL ||
+        clawt_task_get_checkout_base(task) == NULL)
+        return;
+
+    request = clawt_task_get_request_message(task);
+
+    if (request == NULL)
+        request = clawt_agent_get_turn_message_id_in(agent, room_id);
+
+    /*
+     * What git may read: the checkout, and for a worktree the repository
+     * it was added from -- the daemon's record of it, never the
+     * checkout's own `.git` file, which the agent can rewrite.
+     */
+    git_root = task_git_root(task);
+    roots = g_strv_builder_new();
+    g_strv_builder_add(roots, clawt_task_get_checkout_path(task));
+    if (git_root != NULL)
+        g_strv_builder_add(roots, git_root);
+
+    job = g_new0(TurnRecord, 1);
+    job->daemon = g_object_ref(self);
+    job->ledger = g_object_ref(self->provenance);
+    job->checkout = g_strdup(clawt_task_get_checkout_path(task));
+    job->base = g_strdup(clawt_task_get_checkout_base(task));
+    job->branch = g_strdup(clawt_task_get_checkout_branch(task));
+    job->read_roots = g_strv_builder_end(roots);
+    job->task_id = g_strdup(task_id);
+    job->agent_id = g_strdup(clawt_agent_get_id(agent));
+    job->turn_id = g_strdup(turn_id);
+    job->request = g_strdup(request);
+    job->started = started / G_USEC_PER_SEC;
+
+    self->provenance_records_running++;
+
+    /* The daemon's own context, pushed so the callback lands on it. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    record = g_task_new(NULL, NULL, on_turn_recorded, NULL);
+    g_task_set_source_tag(record, clawt_daemon_provenance_turn_ending);
+    g_task_set_task_data(record, job, turn_record_free);
+    g_task_run_in_thread(record, turn_record_thread);
+    g_object_unref(record);
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
 }
 
 /* ── IPC ─────────────────────────────────────────────────────────── */
