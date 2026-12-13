@@ -257,6 +257,43 @@ gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
                                      GError      **error);
 
 /**
+ * ClawtCheckoutStatus:
+ * @CLAWT_CHECKOUT_STATUS_CLEAN: git ran and reported nothing uncommitted
+ * @CLAWT_CHECKOUT_STATUS_DIRTY: git ran and reported changed or new files
+ * @CLAWT_CHECKOUT_STATUS_UNKNOWN: git did not answer; the error says why
+ *
+ * What clawt_task_checkout_status() found.  "It has changes" and "git
+ * failed" are different answers (VENTURE #430): both keep a checkout,
+ * but only the first is the agent's work.
+ *
+ * Since: 0.89.0
+ */
+typedef enum {
+	CLAWT_CHECKOUT_STATUS_CLEAN = 0,
+	CLAWT_CHECKOUT_STATUS_DIRTY,
+	CLAWT_CHECKOUT_STATUS_UNKNOWN
+} ClawtCheckoutStatus;
+
+/**
+ * clawt_task_checkout_status:
+ * @destination: the checkout
+ * @error: (out) (optional): set when the answer is
+ *   %CLAWT_CHECKOUT_STATUS_UNKNOWN, with what git said
+ *
+ * Whether the checkout holds work that is not committed: changed or new
+ * files, in it or in a populated submodule, as `git status --porcelain
+ * --ignore-submodules=none` sees them with the operator's own excludes
+ * file.  Hardened and confined like every read of an agent's checkout.
+ * Blocks on git: call it from a worker.
+ *
+ * Returns: clean, dirty, or unknown with @error set
+ *
+ * Since: 0.89.0
+ */
+ClawtCheckoutStatus clawt_task_checkout_status(const gchar  *destination,
+                                               GError      **error);
+
+/**
  * clawt_task_checkout_is_dirty:
  * @destination: the checkout
  *
@@ -264,9 +301,12 @@ gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
  * files.  Committed work survives clawt_task_checkout_remove() on the
  * branch; this does not, so cleaning up after
  * `orchestration.checkout_keep_days` leaves a dirty checkout to the
- * operator.  An unreadable checkout counts as dirty.
+ * operator.  A checkout git cannot read counts as dirty, and the failure
+ * is logged with its path; clawt_task_checkout_status() tells the two
+ * apart.
  *
- * Returns: %TRUE when removing it would lose something
+ * Returns: %TRUE when removing it would lose something, or that cannot
+ *   be told
  */
 gboolean clawt_task_checkout_is_dirty(const gchar *destination);
 

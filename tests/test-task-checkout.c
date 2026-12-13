@@ -526,6 +526,117 @@ test_base_ref(void)
 	clawt_remove_tree(root, g_get_tmp_dir(), NULL);
 }
 
+/*
+ * VENTURE #430: a clean checkout read as dirty.  The dirty check runs
+ * git confined to the checkout, and git's default excludes file -- the
+ * operator's ~/.config/git/ignore -- was outside the box; git 2.56 makes
+ * an unreadable excludes file fatal, and the failure read as "has
+ * uncommitted changes", so the sweep never removed anything.  Here the
+ * file exists (under XDG_CONFIG_HOME, which `make test` would otherwise
+ * point nowhere), the checkout has a submodule nobody initialised, and
+ * the answer must be clean; a name the operator's own list ignores stays
+ * clean, a new file is dirty, and git failing is unknown -- not dirty.
+ */
+static void
+test_status_reads_operator_excludes(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *sub = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *config_dir = NULL;
+	g_autofree gchar *ignore = NULL;
+	g_autofree gchar *saved = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-status-XXXXXX", NULL);
+	config_dir = g_build_filename(root, "config", "git", NULL);
+	ignore = g_build_filename(config_dir, "ignore", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(ignore, "*.scratch\n", -1, NULL));
+
+	/* A repository with a submodule, cloned without initialising it. */
+	sub = g_build_filename(root, "sub", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	git_in(sub, "init -q");
+	{
+		g_autofree gchar *file = g_build_filename(sub, "f", NULL);
+		g_autofree gchar *add = g_strdup_printf(
+			"-c protocol.file.allow=always submodule add -q '%s' deps/sub",
+			sub);
+
+		g_assert_true(g_file_set_contents(file, "s\n", -1, NULL));
+		git_in(sub, "add f");
+		git_in(sub, "commit -q -m s");
+		repo = scratch_repository(root);
+		git_in(repo, add);
+		git_in(repo, "commit -q -m sub");
+	}
+
+	dest = g_build_filename(root, "ws", "tasks", "01st", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01st",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	g_setenv("XDG_CONFIG_HOME", root, TRUE);
+	{
+		g_autofree gchar *moved = g_build_filename(root, "git", NULL);
+
+		/* XDG_CONFIG_HOME/git/ignore */
+		g_assert_cmpint(g_rename(config_dir, moved), ==, 0);
+		g_free(ignore);
+		ignore = g_build_filename(moved, "ignore", NULL);
+	}
+
+	g_assert_cmpint(clawt_task_checkout_status(dest, &error), ==,
+	                CLAWT_CHECKOUT_STATUS_CLEAN);
+	g_assert_no_error(error);
+	g_assert_false(clawt_task_checkout_is_dirty(dest));
+
+	/* ignored by the operator's own list: still clean */
+	{
+		g_autofree gchar *notes = g_build_filename(dest, "notes.scratch",
+		                                           NULL);
+
+		g_assert_true(g_file_set_contents(notes, "n\n", -1, NULL));
+		g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+		                CLAWT_CHECKOUT_STATUS_CLEAN);
+	}
+
+	/* a new file is work */
+	{
+		g_autofree gchar *added = g_build_filename(dest, "NEW", NULL);
+
+		g_assert_true(g_file_set_contents(added, "n\n", -1, NULL));
+		g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+		                CLAWT_CHECKOUT_STATUS_DIRTY);
+	}
+
+	/* git failing is not "dirty": it is unknown, with git's words */
+	{
+		g_autofree gchar *plain = g_build_filename(root, "not-a-repo",
+		                                           NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(plain, 0700), ==, 0);
+		g_assert_cmpint(clawt_task_checkout_status(plain, &error), ==,
+		                CLAWT_CHECKOUT_STATUS_UNKNOWN);
+		g_assert_nonnull(error);
+		g_assert_nonnull(strstr(error->message, "git status"));
+		g_clear_error(&error);
+	}
+
+	if (saved != NULL)
+		g_setenv("XDG_CONFIG_HOME", saved, TRUE);
+	else
+		g_unsetenv("XDG_CONFIG_HOME");
+	clawt_test_remove_tree(root);
+}
+
 /* ── On the task ─────────────────────────────────────────────────── */
 
 static void
@@ -645,6 +756,8 @@ main(
 	g_test_add_func("/task-checkout/base-ref", test_base_ref);
 	g_test_add_func("/task-checkout/task", test_task_fields_and_guidance);
 	g_test_add_func("/task-checkout/sync-untracked", test_sync_untracked);
+	g_test_add_func("/task-checkout/status-reads-operator-excludes",
+	                test_status_reads_operator_excludes);
 
 	return g_test_run();
 }

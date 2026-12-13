@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <gio/gunixinputstream.h>
@@ -84,10 +85,16 @@ static const gchar *const SCRUBBED_ENV[] = {
 	"GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", NULL
 };
 
-/* How a command is run: one that reads the agent's work tree, or not. */
+/*
+ * How a command is run: one that does not touch the agent's work tree,
+ * one that reads it, or one that changes it (`git clean`, VENTURE #430)
+ * -- hardened and confined like a read, and allowed to write beneath the
+ * directory it runs in and nowhere else.
+ */
 typedef enum {
 	CHECKOUT_PLAIN = 0,
-	CHECKOUT_READ  = 1
+	CHECKOUT_READ  = 1,
+	CHECKOUT_WRITE = 2
 } CheckoutRun;
 
 /* The launcher every git here starts from, without the per-run parts. */
@@ -346,8 +353,10 @@ checkout_filters(
  */
 static ClawtGitConfine *
 checkout_confine(
-	const gchar *directory,
-	gint64       deadline
+	const gchar         *directory,
+	const gchar * const *extra_reads,
+	gboolean             writes,
+	gint64               deadline
 ){
 	const gchar *args[] = { "rev-parse", "--path-format=absolute",
 	                        "--git-dir", "--git-common-dir", NULL };
@@ -368,10 +377,17 @@ checkout_confine(
 				g_strv_builder_add(builder, lines[i]);
 		}
 	}
+	for (i = 0; extra_reads != NULL && extra_reads[i] != NULL; i++)
+		g_strv_builder_add(builder, extra_reads[i]);
 	roots = g_strv_builder_end(builder);
 
-	confine = clawt_git_confine_new((const gchar * const *)roots, NULL,
-	                                &local);
+	{
+		const gchar *write_roots[] = { directory, NULL };
+
+		confine = clawt_git_confine_new((const gchar * const *)roots,
+		                                writes ? write_roots : NULL,
+		                                &local);
+	}
 	if (confine == NULL && g_once_init_enter(&warned)) {
 		g_message("task checkout: git in an agent's checkout runs "
 		          "unconfined here (%s); its drivers are overridden by "
@@ -380,6 +396,66 @@ checkout_confine(
 	}
 
 	return confine;
+}
+
+/*
+ * One of the operator's own git files that git reads for every work
+ * tree: core.excludesFile or core.attributesFile from the operator's
+ * global configuration, or git's default for it under
+ * $XDG_CONFIG_HOME/git (else ~/.config/git).  The file itself, symlinks
+ * resolved, or %NULL when there is none.
+ *
+ * VENTURE #430: a confined git reads only beneath the checkout, so it
+ * was refused ~/.config/git/ignore, and git 2.56 makes an unreadable
+ * excludes file fatal ("cannot use ... as an exclude file").  Every
+ * `git status` in every checkout failed on a machine that has the file,
+ * and a failure read as "uncommitted changes": nothing was ever swept.
+ * The tests never saw it because `make test` runs with a HOME that does
+ * not exist.  So the file is named on the command line and granted to
+ * the confinement by its real path -- read-only, and it is the
+ * operator's own file, not the agent's.
+ */
+static gchar *
+operator_git_file(
+	const gchar *key,
+	const gchar *xdg_name,
+	gint64       deadline
+){
+	const gchar *args[] = { "config", "--global", "--type=path", "--get",
+	                        key, NULL };
+	g_autofree gchar *configured = ask_git("/", args, deadline);
+	g_autofree gchar *candidate = NULL;
+	gchar *real;
+
+	if (configured != NULL && *g_strstrip(configured) != '\0') {
+		candidate = g_steal_pointer(&configured);
+	} else {
+		const gchar *xdg = g_getenv("XDG_CONFIG_HOME");
+		const gchar *home = g_getenv("HOME");
+
+		if (xdg != NULL && *xdg != '\0')
+			candidate = g_build_filename(xdg, "git", xdg_name, NULL);
+		else if (home != NULL && *home != '\0')
+			candidate = g_build_filename(home, ".config", "git", xdg_name,
+			                             NULL);
+	}
+
+	if (candidate == NULL || !g_path_is_absolute(candidate))
+		return NULL;
+
+	real = realpath(candidate, NULL);
+
+	if (real == NULL || !g_file_test(real, G_FILE_TEST_IS_REGULAR)) {
+		free(real);
+		return NULL;
+	}
+
+	{
+		gchar *copy = g_strdup(real);
+
+		free(real);
+		return copy;
+	}
 }
 
 /*
@@ -411,18 +487,43 @@ prepare_git(
 		g_ptr_array_add(argv, (gpointer)args[i]);
 	g_ptr_array_add(argv, NULL);
 
-	launcher = base_launcher(flags, how == CHECKOUT_READ);
+	launcher = base_launcher(flags, how != CHECKOUT_PLAIN);
 
-	if (how == CHECKOUT_READ) {
+	if (how != CHECKOUT_PLAIN) {
 		for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
 			g_ptr_array_add(config, g_strdup(HARDENED_CONFIG[i]));
 	}
 
-	if (how == CHECKOUT_READ) {
+	if (how != CHECKOUT_PLAIN) {
 		g_autoptr(GPtrArray) filters = checkout_filters(directory,
 			deadline);
 		static const gchar *const parts[] = { "clean", "smudge",
 		                                      "process", NULL };
+		/*
+		 * The operator's excludes and attributes (operator_git_file()).
+		 * A changing run -- `git clean -X` -- does not take the
+		 * operator's excludes: what it removes is what the repository
+		 * itself calls build output, never a file only the operator's
+		 * own list happens to hide.
+		 */
+		g_autofree gchar *excludes = (how == CHECKOUT_READ)
+			? operator_git_file("core.excludesFile", "ignore", deadline)
+			: NULL;
+		g_autofree gchar *attributes = operator_git_file(
+			"core.attributesFile", "attributes", deadline);
+		const gchar *reads[3] = { NULL, NULL, NULL };
+		guint n = 0;
+
+		g_ptr_array_add(config, g_strdup("core.excludesFile"));
+		g_ptr_array_add(config, g_strdup(excludes != NULL ? excludes
+		                                                  : "/dev/null"));
+		g_ptr_array_add(config, g_strdup("core.attributesFile"));
+		g_ptr_array_add(config, g_strdup(attributes != NULL ? attributes
+		                                                    : "/dev/null"));
+		if (excludes != NULL)
+			reads[n++] = excludes;
+		if (attributes != NULL)
+			reads[n++] = attributes;
 
 		for (i = 0; i < filters->len; i++) {
 			guint j;
@@ -435,7 +536,9 @@ prepare_git(
 			}
 		}
 
-		*out_confine = checkout_confine(directory, deadline);
+		*out_confine = checkout_confine(directory,
+		                                (const gchar * const *)reads,
+		                                how == CHECKOUT_WRITE, deadline);
 		if (*out_confine != NULL) {
 			/* The operator's global configuration is outside the box. */
 			g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
@@ -913,17 +1016,50 @@ clawt_task_checkout_remove(
 	}
 }
 
+ClawtCheckoutStatus
+clawt_task_checkout_status(
+	const gchar  *destination,
+	GError      **error
+){
+	/*
+	 * --ignore-submodules=none: a submodule's own uncommitted work is
+	 * work too, whatever the repository's .gitmodules says to hide.  An
+	 * uninitialised submodule is an empty directory and says nothing.
+	 */
+	const gchar *args[] = { "status", "--porcelain",
+	                        "--ignore-submodules=none", NULL };
+	g_autofree gchar *out = NULL;
+
+	g_return_val_if_fail(destination != NULL, CLAWT_CHECKOUT_STATUS_UNKNOWN);
+
+	if (!read_git(destination, args, &out, error))
+		return CLAWT_CHECKOUT_STATUS_UNKNOWN;
+
+	return (*g_strstrip(out) != '\0') ? CLAWT_CHECKOUT_STATUS_DIRTY
+	                                   : CLAWT_CHECKOUT_STATUS_CLEAN;
+}
+
 gboolean
 clawt_task_checkout_is_dirty(
 	const gchar *destination
 ){
-	const gchar *args[] = { "status", "--porcelain", NULL };
-	g_autofree gchar *out = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtCheckoutStatus status;
 
-	if (!read_git(destination, args, &out, NULL))
-		return TRUE;
+	status = clawt_task_checkout_status(destination, &error);
 
-	return *g_strstrip(out) != '\0';
+	/*
+	 * Still TRUE, the safe answer for a caller deciding whether to
+	 * delete -- but said, with git's own words and the path.  Before
+	 * VENTURE #430 the failure was dropped here, and a checkout git
+	 * could not read stayed on disk for ever as "uncommitted changes".
+	 */
+	if (status == CLAWT_CHECKOUT_STATUS_UNKNOWN)
+		g_warning("task checkout %s: could not tell whether it is clean: "
+		          "%s", destination,
+		          error != NULL ? error->message : "no reason given");
+
+	return status != CLAWT_CHECKOUT_STATUS_CLEAN;
 }
 
 gboolean
