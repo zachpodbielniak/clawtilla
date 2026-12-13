@@ -749,7 +749,7 @@ main(int argc, char **argv)
 {
     main_tid = (pid_t)syscall(SYS_gettid);
 
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/agent-start-io/socket-bind-keeps-the-loop-turning",
                     test_socket_bind);
