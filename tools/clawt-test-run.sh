@@ -391,6 +391,12 @@ summarise () {
 		do
 			# shellcheck disable=SC2086
 			printf '    %-50s %-18s %s\n' ${line}
+			# The first line that says what went wrong, when the
+			# log has one: a GTest `not ok`, an assertion, a
+			# sanitizer report or litter.
+			grep -a -m 1 -E '^not ok|ERROR|Sanitizer|^test-litter:' \
+				"${line##* }" 2> /dev/null | cut -c1-200 | \
+				sed 's/^/        /'
 		done
 	fi
 	echo "${ran}" > "${log_dir}/ran"

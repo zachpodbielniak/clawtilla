@@ -89,6 +89,10 @@ then
 fi
 grep -q '^not ok 1 /bad/case' "${logs}/test-bad.log" ||
 	fail "the failing binary's own output is not in its log"
+grep -qx '        not ok 1 /bad/case' out.log ||
+	fail 'the summary does not quote what failed'
+grep -q '        test-litter: the suite passed but left' out.log ||
+	fail 'the summary does not say why litter failed'
 grep -q '1 passed, 0 skipped, 4 failed' out.log ||
 	fail 'the counts are wrong'
 

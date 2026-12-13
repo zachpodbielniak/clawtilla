@@ -120,12 +120,14 @@ per test, default 1800), through ~tools/clawt-test-run.sh~.  Each test
 writes to its own log, ~build/<type>/test-logs/<name>.log~, and has a
 private ~TMPDIR~ of its own under the run's (~/tmp/clawt-run-*/<n>~).
 The run ends with a summary: how many passed, the five slowest, and
-every test that did not pass with its verdict and the path of its log.
+every test that did not pass with its verdict, the path of its log and
+the first line of that log saying what went wrong.
 
 #+begin_example
-Test summary: 276 passed, 1 skipped, 1 failed (logs: build/release/test-logs)
+Test summary: 287 passed, 1 skipped, 1 failed (logs: build/debug/test-logs)
   did not pass:
-    test-room-rounds          LITTER             build/release/test-logs/test-room-rounds.log
+    test-fed-roster           CRASH(signal-6)    build/debug/test-logs/test-fed-roster.log
+        not ok /fed-roster/many-agents-keep-the-loop - Clawtilla:ERROR:...
 #+end_example
 
 The verdicts are ~PASS~, ~SKIP~ (a shell test's exit 77), ~FAIL(exit-N)~,
