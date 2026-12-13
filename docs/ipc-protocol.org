@@ -1172,6 +1172,8 @@ The fleet's notification list, held by the daemon (=src/core/daemon-notice.c=, =
 | ~notice.mute~ | ~agent~, ~until~? (Unix seconds; absent or 0 for "until unmuted") | ~agent~, ~muted~ |
 | ~notice.unmute~ | ~agent~ | ~agent~, ~muted~ |
 
+Every write to ~notices.db~ runs on the daemon's store writer and not on its context (since 0.87.2, VENTURE #369).  That covers a recorded event's row, the five verbs above that change the list, the hourly prune and a lapsing mute.  The answer to a verb comes once its write is committed, and so does ~notice.changed~, so a client that asks again on either reads what it was told.  The mutes are also held in the daemon's memory, changed once their write is committed, because every recorded event and every notification asks about them.
+
 An ~id~ or ~until~ may be a JSON number or a numeric string: the GTK and libregnum clients build payloads of strings.  ~notice.mute~ refuses an agent the config does not have (~not-found~) and an ~until~ already past (~invalid-argument~).  A daemon whose ~notices.db~ would not open answers every verb but ~notice.list~ with ~not-supported~, and ~notice.list~ with ~kept: false~.
 
 #+begin_src json

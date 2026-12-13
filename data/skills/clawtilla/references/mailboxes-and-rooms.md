@@ -128,6 +128,8 @@ clawtilla notices read ID|--all ; clawtilla notices dismiss ID ; clawtilla notic
 clawtilla mute AGENT [--for 90s|30m|2h|3d] ; clawtilla unmute AGENT
 ```
 
+Writes to `notices.db` run on the daemon's store writer. A `notice` verb answers, and `notice.changed` fires, only after the write is committed.
+
 Mute: alerts arrive already read, the agent leaves every count, push/desktop notifiers skip it. It does not stop the agent or hold its messages. Stored in `notices.db` (survives restart).
 
 ## Daemon notices in a room
