@@ -845,6 +845,13 @@ print_container_limits(JsonObject *agent)
                  json_object_get_boolean_member(usage, "at_memory_limit"))
                     ? " -- AT ITS MEMORY LIMIT" : "");
     }
+
+    if (json_object_has_member(agent, "computer_disk")) {
+        g_autofree gchar *disk = clawt_container_disk_summary(
+            json_object_get_object_member(agent, "computer_disk"));
+
+        g_print("disk:        %s\n", disk);
+    }
 }
 
 static void
@@ -10248,8 +10255,20 @@ cmd_computer(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("state: %s\n\n%s\n",
-                member_or(json_node_get_object(reply), "state", "?"),
+        g_print("state: %s\n",
+                member_or(json_node_get_object(reply), "state", "?"));
+
+        /* What /tmp and the writable layer hold, once measured (#430). */
+        if (json_object_has_member(json_node_get_object(reply),
+                                   "computer_disk")) {
+            g_autofree gchar *disk = clawt_container_disk_summary(
+                json_object_get_object_member(json_node_get_object(reply),
+                                              "computer_disk"));
+
+            g_print("disk:  %s\n", disk);
+        }
+
+        g_print("\n%s\n",
                 member_or(json_node_get_object(reply), "description", ""));
 
         return EXIT_SUCCESS;

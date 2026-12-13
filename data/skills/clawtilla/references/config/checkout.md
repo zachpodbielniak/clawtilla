@@ -91,3 +91,24 @@ The default's .invalid domain can never be anybody's real address, and
 `why` reads an author ending in what follows `{agent}` here as an
 agent's even when the commit's trailers and branch are gone. Applies to
 checkouts made after the change.
+
+### `checkout.submodules_from_repository`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.89.0
+
+Whether a cloned checkout's submodules are cloned from the
+repository's own copies when it is made.
+
+A clone is the checkout of an agent in a container, VM, distrobox or
+bwrap box. For each top-level submodule whose git directory the
+repository has under .git/modules, holding the commit the checkout
+needs, the checkout's copy is a local clone of it -- hard-linked, no
+network -- and its url is then set back to the one in .gitmodules, so
+the agent's own fetches go to the real remote. Others, and nested
+submodules, are left uninitialised for the agent, as before. false
+leaves all of them to the agent. A worktree never has its submodules
+populated by clawtilla: in a worktree `git submodule init` writes to
+the configuration it shares with the repository. Applies to checkouts
+made after the change.

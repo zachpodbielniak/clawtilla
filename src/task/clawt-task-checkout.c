@@ -9,9 +9,11 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <gio/gunixinputstream.h>
+#include <glib/gstdio.h>
 
 #include "clawtilla.h"
 #include "task/clawt-task-checkout.h"
@@ -84,10 +86,16 @@ static const gchar *const SCRUBBED_ENV[] = {
 	"GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", NULL
 };
 
-/* How a command is run: one that reads the agent's work tree, or not. */
+/*
+ * How a command is run: one that does not touch the agent's work tree,
+ * one that reads it, or one that changes it (`git clean`, VENTURE #430)
+ * -- hardened and confined like a read, and allowed to write beneath the
+ * directory it runs in and nowhere else.
+ */
 typedef enum {
 	CHECKOUT_PLAIN = 0,
-	CHECKOUT_READ  = 1
+	CHECKOUT_READ  = 1,
+	CHECKOUT_WRITE = 2
 } CheckoutRun;
 
 /* The launcher every git here starts from, without the per-run parts. */
@@ -346,8 +354,10 @@ checkout_filters(
  */
 static ClawtGitConfine *
 checkout_confine(
-	const gchar *directory,
-	gint64       deadline
+	const gchar         *directory,
+	const gchar * const *extra_reads,
+	gboolean             writes,
+	gint64               deadline
 ){
 	const gchar *args[] = { "rev-parse", "--path-format=absolute",
 	                        "--git-dir", "--git-common-dir", NULL };
@@ -368,10 +378,17 @@ checkout_confine(
 				g_strv_builder_add(builder, lines[i]);
 		}
 	}
+	for (i = 0; extra_reads != NULL && extra_reads[i] != NULL; i++)
+		g_strv_builder_add(builder, extra_reads[i]);
 	roots = g_strv_builder_end(builder);
 
-	confine = clawt_git_confine_new((const gchar * const *)roots, NULL,
-	                                &local);
+	{
+		const gchar *write_roots[] = { directory, NULL };
+
+		confine = clawt_git_confine_new((const gchar * const *)roots,
+		                                writes ? write_roots : NULL,
+		                                &local);
+	}
 	if (confine == NULL && g_once_init_enter(&warned)) {
 		g_message("task checkout: git in an agent's checkout runs "
 		          "unconfined here (%s); its drivers are overridden by "
@@ -380,6 +397,66 @@ checkout_confine(
 	}
 
 	return confine;
+}
+
+/*
+ * One of the operator's own git files that git reads for every work
+ * tree: core.excludesFile or core.attributesFile from the operator's
+ * global configuration, or git's default for it under
+ * $XDG_CONFIG_HOME/git (else ~/.config/git).  The file itself, symlinks
+ * resolved, or %NULL when there is none.
+ *
+ * VENTURE #430: a confined git reads only beneath the checkout, so it
+ * was refused ~/.config/git/ignore, and git 2.56 makes an unreadable
+ * excludes file fatal ("cannot use ... as an exclude file").  Every
+ * `git status` in every checkout failed on a machine that has the file,
+ * and a failure read as "uncommitted changes": nothing was ever swept.
+ * The tests never saw it because `make test` runs with a HOME that does
+ * not exist.  So the file is named on the command line and granted to
+ * the confinement by its real path -- read-only, and it is the
+ * operator's own file, not the agent's.
+ */
+static gchar *
+operator_git_file(
+	const gchar *key,
+	const gchar *xdg_name,
+	gint64       deadline
+){
+	const gchar *args[] = { "config", "--global", "--type=path", "--get",
+	                        key, NULL };
+	g_autofree gchar *configured = ask_git("/", args, deadline);
+	g_autofree gchar *candidate = NULL;
+	gchar *real;
+
+	if (configured != NULL && *g_strstrip(configured) != '\0') {
+		candidate = g_steal_pointer(&configured);
+	} else {
+		const gchar *xdg = g_getenv("XDG_CONFIG_HOME");
+		const gchar *home = g_getenv("HOME");
+
+		if (xdg != NULL && *xdg != '\0')
+			candidate = g_build_filename(xdg, "git", xdg_name, NULL);
+		else if (home != NULL && *home != '\0')
+			candidate = g_build_filename(home, ".config", "git", xdg_name,
+			                             NULL);
+	}
+
+	if (candidate == NULL || !g_path_is_absolute(candidate))
+		return NULL;
+
+	real = realpath(candidate, NULL);
+
+	if (real == NULL || !g_file_test(real, G_FILE_TEST_IS_REGULAR)) {
+		free(real);
+		return NULL;
+	}
+
+	{
+		gchar *copy = g_strdup(real);
+
+		free(real);
+		return copy;
+	}
 }
 
 /*
@@ -411,18 +488,43 @@ prepare_git(
 		g_ptr_array_add(argv, (gpointer)args[i]);
 	g_ptr_array_add(argv, NULL);
 
-	launcher = base_launcher(flags, how == CHECKOUT_READ);
+	launcher = base_launcher(flags, how != CHECKOUT_PLAIN);
 
-	if (how == CHECKOUT_READ) {
+	if (how != CHECKOUT_PLAIN) {
 		for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
 			g_ptr_array_add(config, g_strdup(HARDENED_CONFIG[i]));
 	}
 
-	if (how == CHECKOUT_READ) {
+	if (how != CHECKOUT_PLAIN) {
 		g_autoptr(GPtrArray) filters = checkout_filters(directory,
 			deadline);
 		static const gchar *const parts[] = { "clean", "smudge",
 		                                      "process", NULL };
+		/*
+		 * The operator's excludes and attributes (operator_git_file()).
+		 * A changing run -- `git clean -X` -- does not take the
+		 * operator's excludes: what it removes is what the repository
+		 * itself calls build output, never a file only the operator's
+		 * own list happens to hide.
+		 */
+		g_autofree gchar *excludes = (how == CHECKOUT_READ)
+			? operator_git_file("core.excludesFile", "ignore", deadline)
+			: NULL;
+		g_autofree gchar *attributes = operator_git_file(
+			"core.attributesFile", "attributes", deadline);
+		const gchar *reads[3] = { NULL, NULL, NULL };
+		guint n = 0;
+
+		g_ptr_array_add(config, g_strdup("core.excludesFile"));
+		g_ptr_array_add(config, g_strdup(excludes != NULL ? excludes
+		                                                  : "/dev/null"));
+		g_ptr_array_add(config, g_strdup("core.attributesFile"));
+		g_ptr_array_add(config, g_strdup(attributes != NULL ? attributes
+		                                                    : "/dev/null"));
+		if (excludes != NULL)
+			reads[n++] = excludes;
+		if (attributes != NULL)
+			reads[n++] = attributes;
 
 		for (i = 0; i < filters->len; i++) {
 			guint j;
@@ -435,7 +537,9 @@ prepare_git(
 			}
 		}
 
-		*out_confine = checkout_confine(directory, deadline);
+		*out_confine = checkout_confine(directory,
+		                                (const gchar * const *)reads,
+		                                how == CHECKOUT_WRITE, deadline);
 		if (*out_confine != NULL) {
 			/* The operator's global configuration is outside the box. */
 			g_subprocess_launcher_setenv(launcher, "GIT_CONFIG_GLOBAL",
@@ -529,6 +633,7 @@ read_git(
 }
 
 static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
+static gchar *unquote_git_path(const gchar *text);
 
 /* One non-blocking read.  0 is "nothing ready" or, with @done, EOF. */
 static gssize
@@ -735,6 +840,133 @@ resolve_commit(
 	return g_strstrip(g_steal_pointer(&out));
 }
 
+/*
+ * The submodules of a fresh clone, cloned from the operator's own copies
+ * rather than from the network (VENTURE #430: up to 850 MiB of deps/ per
+ * checkout, fetched again for every task).  For each top-level submodule
+ * the operator's repository has a git directory for, holding the commit
+ * the clone's gitlink names: point the clone's submodule url at that
+ * directory, `git submodule update --init` it -- a local clone, which
+ * hard-links the objects -- and `git submodule sync` the url back to the
+ * one in .gitmodules, so the agent's own fetches inside its computer
+ * reach the real remote and never a host path it cannot see.  Nested
+ * submodules, and any whose commit the operator does not have, are left
+ * for the agent to initialise as before.  Failures are logged and leave
+ * that submodule uninitialised, never the checkout unmade.
+ *
+ * Only for a clone: in a worktree, `submodule init` writes the url into
+ * the configuration shared with the operator's repository.
+ */
+static void
+populate_submodules_from(
+	const gchar *top,
+	const gchar *destination
+){
+	const gchar *where[] = { "rev-parse", "--absolute-git-dir", NULL };
+	const gchar *names[] = { "config", "-f", ".gitmodules", "--get-regexp",
+	                         "^submodule\\..*\\.path$", NULL };
+	const gchar *stage[] = { "ls-files", "--stage", NULL };
+	g_autofree gchar *operator_git = NULL;
+	g_autofree gchar *listed = NULL;
+	g_autofree gchar *staged = NULL;
+	g_autoptr(GHashTable) commits = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint populated = 0;
+	guint i;
+
+	if (!run_git(top, where, &operator_git, NULL) ||
+	    !run_git(destination, names, &listed, NULL) ||
+	    !run_git(destination, stage, &staged, NULL))
+		return;
+	g_strstrip(operator_git);
+
+	/* path -> the commit the clone's gitlink names */
+	commits = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	lines = g_strsplit(staged, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		g_auto(GStrv) fields = NULL;
+		const gchar *tab = strchr(lines[i], '\t');
+
+		if (!g_str_has_prefix(lines[i], "160000 ") || tab == NULL)
+			continue;
+		fields = g_strsplit(lines[i], " ", 3);
+		if (g_strv_length(fields) >= 2)
+			g_hash_table_replace(commits, unquote_git_path(tab + 1),
+			                     g_strdup(fields[1]));
+	}
+	g_clear_pointer(&lines, g_strfreev);
+
+	lines = g_strsplit(listed, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		const gchar *space = strchr(lines[i], ' ');
+		g_autofree gchar *name = NULL;
+		g_autofree gchar *module = NULL;
+		g_autofree gchar *objects = NULL;
+		g_autofree gchar *url_key = NULL;
+		g_autofree gchar *spec = NULL;
+		g_autoptr(GError) error = NULL;
+		const gchar *path;
+		const gchar *commit;
+
+		if (!g_str_has_prefix(lines[i], "submodule.") || space == NULL ||
+		    space - lines[i] <= (gssize)strlen("submodule..path"))
+			continue;
+
+		name = g_strndup(lines[i] + strlen("submodule."),
+		                 (gsize)(space - lines[i]) - strlen("submodule.") -
+		                 strlen(".path"));
+		path = space + 1;
+		commit = g_hash_table_lookup(commits, path);
+		module = g_build_filename(operator_git, "modules", name, NULL);
+		objects = g_build_filename(module, "objects", NULL);
+
+		/* A name like ../../x must not lead out of .git/modules. */
+		if (commit == NULL || strstr(name, "..") != NULL ||
+		    !g_file_test(objects, G_FILE_TEST_IS_DIR))
+			continue;
+
+		spec = g_strconcat(commit, "^{commit}", NULL);
+		{
+			const gchar *has[] = { "cat-file", "-e", spec, NULL };
+
+			if (!run_git(module, has, NULL, NULL))
+				continue;
+		}
+
+		url_key = g_strconcat("submodule.", name, ".url", NULL);
+		{
+			const gchar *set_url[] = { "config", url_key, module, NULL };
+			const gchar *update[] = { "-c", "protocol.file.allow=always",
+			                          "submodule", "--quiet", "update",
+			                          "--init", "--", path, NULL };
+			const gchar *sync[] = { "submodule", "--quiet", "sync", "--",
+			                        path, NULL };
+
+			if (!run_git(destination, set_url, NULL, &error) ||
+			    !run_git(destination, update, NULL, &error)) {
+				const gchar *deinit[] = { "submodule", "--quiet", "deinit",
+				                          "-f", "--", path, NULL };
+
+				g_message("checkout %s: submodule %s left for the agent "
+				          "to initialise: %s", destination, path,
+				          error != NULL ? error->message : "no reason");
+				run_git(destination, deinit, NULL, NULL);
+				continue;
+			}
+
+			if (!run_git(destination, sync, NULL, &error))
+				g_warning("checkout %s: submodule %s still names the "
+				          "operator's copy as its url: %s", destination,
+				          path, error->message);
+			populated++;
+		}
+	}
+
+	if (populated > 0)
+		g_debug("checkout %s: %u submodules cloned from %s", destination,
+		        populated, operator_git);
+}
+
 gboolean
 clawt_task_checkout_create(
 	const gchar        *repository,
@@ -750,6 +982,12 @@ clawt_task_checkout_create(
 	                                       error);
 }
 
+static gboolean create_checkout(const gchar *repository, const gchar *base,
+                                const gchar *destination, const gchar *branch,
+                                ClawtCheckoutMode mode, gboolean share_objects,
+                                gboolean populate_submodules,
+                                gchar **out_base, GError **error);
+
 gboolean
 clawt_task_checkout_create_full(
 	const gchar        *repository,
@@ -758,6 +996,22 @@ clawt_task_checkout_create_full(
 	const gchar        *branch,
 	ClawtCheckoutMode   mode,
 	gboolean            share_objects,
+	gchar             **out_base,
+	GError            **error
+){
+	return create_checkout(repository, base, destination, branch, mode,
+	                       share_objects, TRUE, out_base, error);
+}
+
+static gboolean
+create_checkout(
+	const gchar        *repository,
+	const gchar        *base,
+	const gchar        *destination,
+	const gchar        *branch,
+	ClawtCheckoutMode   mode,
+	gboolean            share_objects,
+	gboolean            populate_submodules,
 	gchar             **out_base,
 	GError            **error
 ){
@@ -804,8 +1058,41 @@ clawt_task_checkout_create_full(
 
 	switch (mode) {
 	case CLAWT_CHECKOUT_WORKTREE: {
+		/*
+		 * A worktree is recorded in the operator's repository (its
+		 * .git/worktrees, and the branch in its refs), so it is made
+		 * only where it cannot reach the operator's own checkout: a new
+		 * branch, never one that exists -- which would also be one
+		 * checked out somewhere, perhaps in the operator's own tree --
+		 * never --force, and never inside the operator's work tree.
+		 * `git worktree add -b` alone refuses an existing branch; this
+		 * says so before git is asked, in words about the task.
+		 */
+		g_autofree gchar *ref = g_strconcat("refs/heads/", branch, NULL);
+		const gchar *exists[] = { "rev-parse", "--verify", "--quiet", ref,
+		                          NULL };
 		const gchar *args[] = { "worktree", "add", "-b", branch,
 		                        destination, commit, NULL };
+		g_autofree gchar *real_parent = realpath(parent, NULL);
+		g_autofree gchar *real_top = realpath(top, NULL);
+
+		if (real_parent != NULL && real_top != NULL &&
+		    clawt_path_is_within(real_parent, real_top)) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is inside the repository's own work tree %s; "
+			            "a task's worktree is never made there",
+			            destination, real_top);
+			return FALSE;
+		}
+
+		if (run_git(top, exists, NULL, NULL)) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "branch %s already exists in %s; a task's worktree "
+			            "is only ever made on a new branch of its own, so "
+			            "it can never be one somebody has checked out",
+			            branch, top);
+			return FALSE;
+		}
 
 		if (!run_git(top, args, NULL, error))
 			return FALSE;
@@ -840,6 +1127,10 @@ clawt_task_checkout_create_full(
 
 		if (!run_git(destination, checkout, NULL, error))
 			return FALSE;
+
+		/* Never for a rehearsal's copy, which shares no file. */
+		if (share_objects && populate_submodules)
+			populate_submodules_from(top, destination);
 		break;
 	}
 
@@ -855,6 +1146,72 @@ clawt_task_checkout_create_full(
 		*out_base = g_steal_pointer(&commit);
 
 	return TRUE;
+}
+
+/*
+ * Whether @destination is a linked worktree of @repository: its git
+ * common directory is the repository's, and its git directory is not
+ * (that is the repository's own work tree).  Asked of the checkout with
+ * a hardened read, since the agent writes it.
+ */
+static gboolean
+checkout_is_linked_worktree(
+	const gchar  *repository,
+	const gchar  *destination,
+	GError      **error
+){
+	const gchar *args[] = { "rev-parse", "--path-format=absolute",
+	                        "--git-common-dir", "--git-dir", NULL };
+	g_autofree gchar *theirs = NULL;
+	g_autofree gchar *ours = NULL;
+	g_auto(GStrv) their_lines = NULL;
+	g_auto(GStrv) our_lines = NULL;
+	gchar *a;
+	gchar *b;
+	gchar *c;
+	gboolean linked;
+
+	/*
+	 * The checkout is asked with ask_git(): hardened, and like the two
+	 * questions every reading run asks first, it reads no work tree and
+	 * starts no driver.
+	 */
+	if (!run_git(repository, args, &ours, error))
+		return FALSE;
+
+	theirs = ask_git(destination, args, 0);
+	if (theirs == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git could not say where %s keeps its repository; "
+		            "refusing to remove it", destination);
+		return FALSE;
+	}
+
+	our_lines = g_strsplit(g_strstrip(ours), "\n", -1);
+	their_lines = g_strsplit(g_strstrip(theirs), "\n", -1);
+
+	if (g_strv_length(our_lines) < 1 || g_strv_length(their_lines) < 2) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git did not say where %s keeps its repository",
+		            destination);
+		return FALSE;
+	}
+
+	a = realpath(our_lines[0], NULL);
+	b = realpath(their_lines[0], NULL);
+	c = realpath(their_lines[1], NULL);
+	linked = a != NULL && b != NULL && c != NULL && strcmp(a, b) == 0 &&
+	         strcmp(b, c) != 0;
+	free(a);
+	free(b);
+	free(c);
+
+	if (!linked)
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is not a linked worktree of %s; refusing to remove "
+		            "it with git worktree remove", destination, repository);
+
+	return linked;
 }
 
 gboolean
@@ -892,8 +1249,24 @@ clawt_task_checkout_remove(
 	if (mode == CLAWT_CHECKOUT_WORKTREE) {
 		const gchar *args[] = { "worktree", "remove", "--force",
 		                        destination, NULL };
+		const gchar *prune[] = { "worktree", "prune", NULL };
 
-		return run_git(repository, args, NULL, error);
+		/*
+		 * Only a linked worktree of this repository is removed with
+		 * `git worktree remove`, which also takes its record out of the
+		 * repository's .git/worktrees -- never a deletion of the
+		 * directory, which would leave the record behind.  And never the
+		 * repository's own work tree: --force would take its
+		 * uncommitted work with it.  The branch stays.
+		 */
+		if (!checkout_is_linked_worktree(repository, destination, error))
+			return FALSE;
+
+		if (!run_git(repository, args, NULL, error))
+			return FALSE;
+
+		run_git(repository, prune, NULL, NULL);
+		return TRUE;
 	}
 
 	/*
@@ -913,17 +1286,389 @@ clawt_task_checkout_remove(
 	}
 }
 
+ClawtCheckoutStatus
+clawt_task_checkout_status(
+	const gchar  *destination,
+	GError      **error
+){
+	/*
+	 * --ignore-submodules=none: a submodule's own uncommitted work is
+	 * work too, whatever the repository's .gitmodules says to hide.  An
+	 * uninitialised submodule is an empty directory and says nothing.
+	 */
+	const gchar *args[] = { "status", "--porcelain",
+	                        "--ignore-submodules=none", NULL };
+	g_autofree gchar *out = NULL;
+
+	g_return_val_if_fail(destination != NULL, CLAWT_CHECKOUT_STATUS_UNKNOWN);
+
+	if (!read_git(destination, args, &out, error))
+		return CLAWT_CHECKOUT_STATUS_UNKNOWN;
+
+	return (*g_strstrip(out) != '\0') ? CLAWT_CHECKOUT_STATUS_DIRTY
+	                                   : CLAWT_CHECKOUT_STATUS_CLEAN;
+}
+
 gboolean
 clawt_task_checkout_is_dirty(
 	const gchar *destination
 ){
-	const gchar *args[] = { "status", "--porcelain", NULL };
+	g_autoptr(GError) error = NULL;
+	ClawtCheckoutStatus status;
+
+	status = clawt_task_checkout_status(destination, &error);
+
+	/*
+	 * Still TRUE, the safe answer for a caller deciding whether to
+	 * delete -- but said, with git's own words and the path.  Before
+	 * VENTURE #430 the failure was dropped here, and a checkout git
+	 * could not read stayed on disk for ever as "uncommitted changes".
+	 */
+	if (status == CLAWT_CHECKOUT_STATUS_UNKNOWN)
+		g_warning("task checkout %s: could not tell whether it is clean: "
+		          "%s", destination,
+		          error != NULL ? error->message : "no reason given");
+
+	return status != CLAWT_CHECKOUT_STATUS_CLEAN;
+}
+
+/* ── Tidying a finished checkout (VENTURE #430) ─────────────────── */
+
+/* A changing command in @directory, confined to write only beneath it. */
+static gboolean
+write_git(
+	const gchar         *directory,
+	const gchar * const *args,
+	gchar              **out_stdout,
+	GError             **error
+){
+	return run_git_how(directory, CHECKOUT_WRITE, args, 0, out_stdout,
+	                   error);
+}
+
+/*
+ * A path as git prints it: bare, or -- for a name with unusual bytes,
+ * under core.quotePath -- in double quotes with C escapes.
+ */
+static gchar *
+unquote_git_path(
+	const gchar *text
+){
+	gsize length = strlen(text);
+
+	if (length >= 2 && text[0] == '"' && text[length - 1] == '"') {
+		g_autofree gchar *inner = g_strndup(text + 1, length - 2);
+
+		return g_strcompress(inner);
+	}
+
+	return g_strdup(text);
+}
+
+/*
+ * The submodule paths of the repository at @directory -- its gitlinks,
+ * mode 160000 in the index -- that are populated: something there has a
+ * .git of its own.
+ */
+static GPtrArray *
+populated_submodules(
+	const gchar  *directory,
+	GError      **error
+){
+	const gchar *args[] = { "ls-files", "--stage", NULL };
+	g_autofree gchar *out = NULL;
+	g_autoptr(GPtrArray) paths = g_ptr_array_new_with_free_func(g_free);
+	g_auto(GStrv) lines = NULL;
+	guint i;
+
+	if (!read_git(directory, args, &out, error))
+		return NULL;
+
+	lines = g_strsplit(out, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		const gchar *tab = strchr(lines[i], '\t');
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *dotgit = NULL;
+
+		if (!g_str_has_prefix(lines[i], "160000 ") || tab == NULL)
+			continue;
+
+		path = unquote_git_path(tab + 1);
+		dotgit = g_build_filename(directory, path, ".git", NULL);
+
+		if (g_file_test(dotgit, G_FILE_TEST_EXISTS))
+			g_ptr_array_add(paths, g_steal_pointer(&path));
+	}
+
+	return g_steal_pointer(&paths);
+}
+
+/*
+ * `git clean -fdX` in @directory and, recursively, in every populated
+ * submodule: a nested repository's ignored build output is not reached
+ * by the outer clean.  The dry run first, so the size of what goes is
+ * measured on what git named rather than on two walks of the whole
+ * tree, and nothing runs at all where nothing is ignored.
+ */
+static gboolean
+clean_level(
+	const gchar  *directory,
+	guint64      *freed,
+	guint        *paths,
+	GError      **error
+){
+	const gchar *dry[] = { "clean", "-ndX", NULL };
+	const gchar *real[] = { "clean", "-fdX", NULL };
+	g_autofree gchar *listed = NULL;
+	g_autoptr(GPtrArray) submodules = NULL;
+	g_auto(GStrv) lines = NULL;
+	gboolean any = FALSE;
+	guint i;
+
+	if (!write_git(directory, dry, &listed, error))
+		return FALSE;
+
+	lines = g_strsplit(listed != NULL ? listed : "", "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		g_autofree gchar *name = NULL;
+		g_autofree gchar *path = NULL;
+
+		if (!g_str_has_prefix(lines[i], "Would remove "))
+			continue;
+
+		name = unquote_git_path(lines[i] + strlen("Would remove "));
+		path = g_build_filename(directory, name, NULL);
+		*freed += clawt_disk_usage(path, NULL);
+		(*paths)++;
+		any = TRUE;
+	}
+
+	if (any && !write_git(directory, real, NULL, error))
+		return FALSE;
+
+	submodules = populated_submodules(directory, error);
+	if (submodules == NULL)
+		return FALSE;
+
+	for (i = 0; i < submodules->len; i++) {
+		g_autofree gchar *inner = g_build_filename(directory,
+			(const gchar *)g_ptr_array_index(submodules, i), NULL);
+
+		if (!clean_level(inner, freed, paths, error))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+gboolean
+clawt_task_checkout_clean_ignored(
+	const gchar  *destination,
+	guint64      *out_freed,
+	guint        *out_paths,
+	GError      **error
+){
+	guint64 freed = 0;
+	guint paths = 0;
+	gboolean ok;
+
+	g_return_val_if_fail(destination != NULL, FALSE);
+
+	ok = clean_level(destination, &freed, &paths, error);
+
+	if (out_freed != NULL)
+		*out_freed = freed;
+	if (out_paths != NULL)
+		*out_paths = paths;
+
+	return ok;
+}
+
+/* @directory's own git directory, absolute and canonical; %NULL on failure. */
+static gchar *
+absolute_git_dir(
+	const gchar  *directory,
+	GError      **error
+){
+	const gchar *args[] = { "rev-parse", "--absolute-git-dir", NULL };
+	g_autofree gchar *out = NULL;
+	gchar *real;
+	gchar *copy;
+
+	if (!read_git(directory, args, &out, error))
+		return NULL;
+
+	g_strstrip(out);
+	real = realpath(out, NULL);
+	if (real == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "git directory %s of %s: %s", out, directory,
+		            g_strerror(errno));
+		return NULL;
+	}
+
+	copy = g_strdup(real);
+	free(real);
+
+	return copy;
+}
+
+/*
+ * Whether the submodule checked out at @path has its HEAD on some
+ * remote-tracking ref -- so the commit exists somewhere besides this
+ * checkout.  A commit an agent made inside a submodule and nowhere else
+ * lives only in the checkout's modules directory, and releasing it would
+ * be the only copy going.
+ */
+static gboolean
+submodule_head_is_elsewhere(
+	const gchar *path
+){
+	const gchar *args[] = { "for-each-ref", "--count=1", "--contains",
+	                        "HEAD", "refs/remotes", NULL };
 	g_autofree gchar *out = NULL;
 
-	if (!read_git(destination, args, &out, NULL))
-		return TRUE;
+	if (!read_git(path, args, &out, NULL))
+		return FALSE;
 
 	return *g_strstrip(out) != '\0';
+}
+
+gboolean
+clawt_task_checkout_release_submodules(
+	const gchar  *destination,
+	guint64      *out_freed,
+	guint        *out_released,
+	guint        *out_kept,
+	GError      **error
+){
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *modules = NULL;
+	g_autofree gchar *top = NULL;
+	g_autoptr(GPtrArray) submodules = NULL;
+	guint64 freed = 0;
+	guint released = 0;
+	guint kept = 0;
+	guint i;
+
+	if (out_freed != NULL)
+		*out_freed = 0;
+	if (out_released != NULL)
+		*out_released = 0;
+	if (out_kept != NULL)
+		*out_kept = 0;
+
+	g_return_val_if_fail(destination != NULL, FALSE);
+
+	{
+		gchar *real = realpath(destination, NULL);
+
+		if (real == NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			            "%s: %s", destination, g_strerror(errno));
+			return FALSE;
+		}
+		top = g_strdup(real);
+		free(real);
+	}
+
+	/*
+	 * Not `git submodule deinit`: in a worktree it unsets the submodule's
+	 * url in the configuration the worktree shares with the operator's
+	 * own repository, so the operator's next `git submodule update`
+	 * would skip a submodule they never touched.  What deinit does to
+	 * the work tree is done here by hand instead -- each populated
+	 * submodule emptied, its directory kept, so the gitlink reads as an
+	 * uninitialised submodule and the checkout stays clean -- and then
+	 * the checkout's own modules directory goes: .git/modules for a
+	 * clone, .git/worktrees/<name>/modules for a worktree.  Never the
+	 * operator's .git/modules: a submodule git directory outside the
+	 * checkout's own is left alone.
+	 */
+	git_dir = absolute_git_dir(top, error);
+	if (git_dir == NULL)
+		return FALSE;
+	modules = g_build_filename(git_dir, "modules", NULL);
+
+	submodules = populated_submodules(top, error);
+	if (submodules == NULL)
+		return FALSE;
+
+	for (i = 0; i < submodules->len; i++) {
+		const gchar *relative = g_ptr_array_index(submodules, i);
+		g_autofree gchar *path = g_build_filename(top, relative, NULL);
+		g_autofree gchar *its_git = NULL;
+		g_autoptr(GError) local = NULL;
+
+		if (!submodule_head_is_elsewhere(path)) {
+			g_message("checkout %s: kept submodule %s, whose commit is on "
+			          "no remote it knows", top, relative);
+			kept++;
+			continue;
+		}
+
+		its_git = absolute_git_dir(path, &local);
+		freed += clawt_disk_usage(path, NULL);
+
+		if (!clawt_remove_tree(path, top, error))
+			return FALSE;
+		if (g_mkdir(path, 0755) != 0 && errno != EEXIST) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "could not leave %s as an empty directory: %s",
+			            path, g_strerror(errno));
+			return FALSE;
+		}
+
+		if (its_git != NULL && clawt_path_is_within(its_git, modules) &&
+		    g_strcmp0(its_git, modules) != 0) {
+			freed += clawt_disk_usage(its_git, NULL);
+			if (!clawt_remove_tree(its_git, modules, error))
+				return FALSE;
+		}
+
+		released++;
+	}
+
+	/*
+	 * What is left of the modules directory: unpopulated ones, nested
+	 * ones -- unless a submodule was kept, whose git directory is in it.
+	 */
+	if (kept == 0 && g_file_test(modules, G_FILE_TEST_IS_DIR)) {
+		freed += clawt_disk_usage(modules, NULL);
+		if (!clawt_remove_tree(modules, git_dir, error))
+			return FALSE;
+	}
+
+	if (out_freed != NULL)
+		*out_freed = freed;
+	if (out_released != NULL)
+		*out_released = released;
+	if (out_kept != NULL)
+		*out_kept = kept;
+
+	return TRUE;
+}
+
+gboolean
+clawt_task_checkout_holds_submodules(
+	const gchar *destination
+){
+	g_autoptr(GPtrArray) submodules = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *modules = NULL;
+
+	g_return_val_if_fail(destination != NULL, FALSE);
+
+	submodules = populated_submodules(destination, NULL);
+	if (submodules != NULL && submodules->len > 0)
+		return TRUE;
+
+	git_dir = absolute_git_dir(destination, NULL);
+	if (git_dir == NULL)
+		return FALSE;
+	modules = g_build_filename(git_dir, "modules", NULL);
+
+	return g_file_test(modules, G_FILE_TEST_IS_DIR);
 }
 
 gboolean
@@ -1493,11 +2238,16 @@ clawt_task_checkout_open(
 	branch = clawt_task_checkout_branch_for(clawt_task_get_id(task));
 	destination = g_build_filename(root, short_id, NULL);
 
+	fleet = clawt_agent_config_get_config(assignee);
+
 	/* A rehearsal's copy shares no file with the live repository. */
-	if (!clawt_task_checkout_create_full(
+	if (!create_checkout(
 	        expanded, base, destination, branch, mode,
-	        clawt_agent_config_get_rehearsal_id(assignee) == NULL, &commit,
-	        error))
+	        clawt_agent_config_get_rehearsal_id(assignee) == NULL,
+	        fleet == NULL ||
+	        clawt_config_get_boolean(fleet,
+	                                 "checkout.submodules_from_repository"),
+	        &commit, error))
 		return FALSE;
 
 	guest = guest_path_for(assignee, short_id);
@@ -1512,8 +2262,6 @@ clawt_task_checkout_open(
 	 * so the host's own identity and hooks apply and `why` finds the task
 	 * by its branch.
 	 */
-	fleet = clawt_agent_config_get_config(assignee);
-
 	if (fleet == NULL ||
 	    clawt_config_get_boolean(fleet, "checkout.provenance")) {
 		g_autoptr(GError) provenance_error = NULL;
@@ -1977,7 +2725,11 @@ clawt_task_checkout_guidance(
 		", on branch %s, started from %.12s of %s. Work only there and "
 		"commit on that branch; do not push, merge or touch %s itself "
 		"unless you are asked to. What you changed is read from the "
-		"checkout as a diff against where it started.",
+		"checkout as a diff against where it started. For a before/after "
+		"comparison use `git worktree add` from this checkout into "
+		"$CLAWT_SESSION_DIR, never a fresh full clone; when the task "
+		"finishes its ignored build output and its submodules are "
+		"cleaned away.",
 		clawt_task_get_checkout_branch(task),
 		base != NULL ? base : "",
 		clawt_task_get_checkout_repo(task),

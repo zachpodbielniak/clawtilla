@@ -368,11 +368,30 @@ clawt_container_usage_summary(
 );
 
 /**
+ * clawt_container_disk_summary:
+ * @disk: (nullable): agent.list's `computer_disk` for an agent
+ *
+ * What a computer's /tmp and writable layer hold, as one line:
+ * "/tmp 3.2 GiB, writable layer 1.4 GiB", with " -- tmp not mounted,
+ * rebuild to apply" for a container made before its /tmp mount and
+ * " -- over computer.tmp_warn_gb" past the warning (VENTURE #430).
+ *
+ * Returns: (transfer full): the line, "" without a measurement
+ *
+ * Since: 0.89.0
+ */
+gchar *
+clawt_container_disk_summary(
+	JsonObject *disk
+);
+
+/**
  * clawt_container_agent_detail:
  * @agent: (nullable): an agent.list or agent.show object
  *
- * The limits line and the usage line, separated by a newline. %NULL
- * when the agent has neither, so a state line without a sample stays
+ * The limits line, the usage line and the disk line
+ * (clawt_container_disk_summary()), separated by newlines. %NULL
+ * when the agent has none of them, so a state line without a sample stays
  * the sentence it was.
  *
  * Returns: (transfer full) (nullable): the text

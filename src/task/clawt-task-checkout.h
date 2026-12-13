@@ -257,6 +257,43 @@ gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
                                      GError      **error);
 
 /**
+ * ClawtCheckoutStatus:
+ * @CLAWT_CHECKOUT_STATUS_CLEAN: git ran and reported nothing uncommitted
+ * @CLAWT_CHECKOUT_STATUS_DIRTY: git ran and reported changed or new files
+ * @CLAWT_CHECKOUT_STATUS_UNKNOWN: git did not answer; the error says why
+ *
+ * What clawt_task_checkout_status() found.  "It has changes" and "git
+ * failed" are different answers (VENTURE #430): both keep a checkout,
+ * but only the first is the agent's work.
+ *
+ * Since: 0.89.0
+ */
+typedef enum {
+	CLAWT_CHECKOUT_STATUS_CLEAN = 0,
+	CLAWT_CHECKOUT_STATUS_DIRTY,
+	CLAWT_CHECKOUT_STATUS_UNKNOWN
+} ClawtCheckoutStatus;
+
+/**
+ * clawt_task_checkout_status:
+ * @destination: the checkout
+ * @error: (out) (optional): set when the answer is
+ *   %CLAWT_CHECKOUT_STATUS_UNKNOWN, with what git said
+ *
+ * Whether the checkout holds work that is not committed: changed or new
+ * files, in it or in a populated submodule, as `git status --porcelain
+ * --ignore-submodules=none` sees them with the operator's own excludes
+ * file.  Hardened and confined like every read of an agent's checkout.
+ * Blocks on git: call it from a worker.
+ *
+ * Returns: clean, dirty, or unknown with @error set
+ *
+ * Since: 0.89.0
+ */
+ClawtCheckoutStatus clawt_task_checkout_status(const gchar  *destination,
+                                               GError      **error);
+
+/**
  * clawt_task_checkout_is_dirty:
  * @destination: the checkout
  *
@@ -264,11 +301,86 @@ gchar *clawt_task_checkout_diff_sync(const gchar  *destination,
  * files.  Committed work survives clawt_task_checkout_remove() on the
  * branch; this does not, so cleaning up after
  * `orchestration.checkout_keep_days` leaves a dirty checkout to the
- * operator.  An unreadable checkout counts as dirty.
+ * operator.  A checkout git cannot read counts as dirty, and the failure
+ * is logged with its path; clawt_task_checkout_status() tells the two
+ * apart.
  *
- * Returns: %TRUE when removing it would lose something
+ * Returns: %TRUE when removing it would lose something, or that cannot
+ *   be told
  */
 gboolean clawt_task_checkout_is_dirty(const gchar *destination);
+
+/**
+ * clawt_task_checkout_clean_ignored:
+ * @destination: the checkout
+ * @out_freed: (out) (optional): bytes the removed files held
+ * @out_paths: (out) (optional): how many paths git removed
+ * @error: (out) (optional): return location for a #GError
+ *
+ * `git clean -fdX` in the checkout and in every populated submodule,
+ * recursively: only files the repository itself ignores (its
+ * .gitignore files and .git/info/exclude, never the operator's own
+ * excludes file) -- build output.  Commits, the branch, changes to
+ * tracked files and untracked files that are not ignored all stay.  The
+ * git is hardened like a read of the checkout and confined to write only
+ * beneath the directory it cleans.  Blocks: call it from a worker.
+ *
+ * Returns: %TRUE when every level was cleaned
+ *
+ * Since: 0.89.0
+ */
+gboolean clawt_task_checkout_clean_ignored(const gchar  *destination,
+                                           guint64      *out_freed,
+                                           guint        *out_paths,
+                                           GError      **error);
+
+/**
+ * clawt_task_checkout_release_submodules:
+ * @destination: the checkout
+ * @out_freed: (out) (optional): bytes released
+ * @out_released: (out) (optional): how many populated submodules were
+ *   emptied
+ * @out_kept: (out) (optional): how many were kept because their HEAD is
+ *   on no remote-tracking ref -- a commit made there and nowhere else
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Gives back what the checkout's submodules hold: each populated one is
+ * emptied (its directory kept, so the gitlink reads as uninitialised and
+ * the checkout stays clean), and the checkout's own modules directory --
+ * `.git/modules` of a clone, `.git/worktrees/<name>/modules` of a
+ * worktree -- is removed.  Done by hand rather than with `git submodule
+ * deinit`, which in a worktree would unset the submodule in the
+ * configuration it shares with the operator's repository.  A submodule
+ * whose git directory is not inside the checkout's own is emptied but
+ * its git directory is left alone, and one whose checked-out commit is
+ * on no remote it knows is kept whole (counted in @out_kept): that
+ * commit would otherwise go with it.  The superproject's gitlinks, the
+ * branch and every commit are untouched; `git submodule update --init`
+ * brings them back.  Blocks: call it from a worker.
+ *
+ * Returns: %TRUE when the release ran; @out_kept says what it left
+ *
+ * Since: 0.89.0
+ */
+gboolean clawt_task_checkout_release_submodules(const gchar  *destination,
+                                                guint64      *out_freed,
+                                                guint        *out_released,
+                                                guint        *out_kept,
+                                                GError      **error);
+
+/**
+ * clawt_task_checkout_holds_submodules:
+ * @destination: the checkout
+ *
+ * Whether clawt_task_checkout_release_submodules() has anything to do:
+ * a populated submodule, or a modules directory in the checkout's own
+ * git directory.  Blocks: call it from a worker.
+ *
+ * Returns: %TRUE when there is something to release
+ *
+ * Since: 0.89.0
+ */
+gboolean clawt_task_checkout_holds_submodules(const gchar *destination);
 
 /**
  * clawt_task_checkout_read_git_bounded: (skip)

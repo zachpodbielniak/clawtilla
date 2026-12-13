@@ -176,6 +176,9 @@ see security.md).
 | `orchestration.board_quiet_minutes` | integer | `20` |  | How long a running card on the agent board may go without a sign of life before it is flagged quiet, in minutes. |
 | `orchestration.board_window` | string | `today` |  | How far back the agent board's done column reaches, when task.board does not say. |
 | `orchestration.checkout_keep_days` | integer | `14` |  | How long a finished task's checkout is kept, in days. |
+| `orchestration.checkout_clean_on_finish` | boolean | `true` |  | Whether a finished task's checkout loses its build output. |
+| `orchestration.checkout_release_submodules` | boolean | `true` |  | Whether a finished task's checkout gives back its submodules. |
+| `orchestration.checkout_max_total_gb` | integer | `0` |  | A ceiling on the disk all task checkouts take together, in GiB. |
 | `orchestration.stopped_assignee_hours` | integer | `24` |  | How long a task waits for an agent that was stopped, in hours. |
 | `orchestration.task_retention_days` | integer | `180` |  | How long a finished task is kept, in days. |
 | `orchestration.task_amend_minutes` | integer | `60` |  | How long after a task was closed by its assignee's turn ending the assignee may still replace the result, in minutes. |
@@ -511,6 +514,7 @@ see security.md).
 | `checkout.trailers` | boolean | `true` |  | Whether a checkout's commits carry the Clawtilla-* trailers. |
 | `checkout.author_name` | string | `{agent}` |  | The name a checkout commits as when checkout.identity is agent. `{agent}` is replaced by the assignee's id. |
 | `checkout.author_email` | string | `{agent}@clawtilla.invalid` |  | The e-mail address a checkout commits as when checkout.identity is agent. |
+| `checkout.submodules_from_repository` | boolean | `true` |  | Whether a cloned checkout's submodules are cloned from the repository's own copies when it is made. |
 
 ## `office` ([config/office.md](config/office.md))
 
@@ -703,6 +707,8 @@ see security.md).
 | `agents.computer.start` | enum | `on_agent_start` |  | When the machine is started: with the agent, or the first time something runs in it. |
 | `agents.computer.exchange` | boolean | `true` |  | Whether the shared exchange directory is visible to this agent. |
 | `agents.computer.workspace` | boolean | `true` |  | Whether the agent's own workspace is mounted into its computer at /mnt/clawtilla/workspace. |
+| `agents.computer.tmp_keep_days` | integer | `2` |  | How long scratch in the computer's /tmp is kept, in days. |
+| `agents.computer.tmp_warn_gb` | integer | `20` |  | Past this many GiB in its /tmp, an agent's computer status warns. |
 | `agents.computer.default_mounts` | boolean | `true` |  | Whether this agent gets the fleet's shared folders from defaults.mounts. |
 | `agents.computer.mounts` | list of mappings |  |  | Host paths shared into the computer. |
 | `agents.computer.mounts.source` | path |  |  | Host path to share. |

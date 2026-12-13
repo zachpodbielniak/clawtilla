@@ -665,11 +665,59 @@ clawt_container_usage_summary(
 }
 
 gchar *
+clawt_container_disk_summary(
+	JsonObject *disk
+){
+	g_autoptr(GString) out = NULL;
+	gint64 tmp;
+	gint64 layer;
+	gint64 warn;
+	JsonNode *mounted;
+
+	if (disk == NULL)
+		return g_strdup("");
+
+	tmp = usage_json_int(disk, "tmp_bytes");
+	layer = usage_json_int(disk, "layer_bytes");
+	warn = usage_json_int(disk, "warn_bytes");
+	mounted = json_object_has_member(disk, "tmp_mounted")
+		? json_object_get_member(disk, "tmp_mounted") : NULL;
+	out = g_string_new(NULL);
+
+	if (tmp >= 0) {
+		g_autofree gchar *shown = clawt_disk_format_mib((guint64)tmp);
+
+		g_string_append_printf(out, "/tmp %s", shown);
+	} else {
+		g_string_append(out, "/tmp not measured");
+	}
+
+	if (layer >= 0) {
+		g_autofree gchar *shown = clawt_disk_format_mib((guint64)layer);
+
+		g_string_append_printf(out, ", writable layer %s", shown);
+	}
+
+	/* Only a JSON false: null is "not a container, or could not tell". */
+	if (mounted != NULL && JSON_NODE_HOLDS_VALUE(mounted) &&
+	    json_node_get_value_type(mounted) == G_TYPE_BOOLEAN &&
+	    !json_node_get_boolean(mounted))
+		g_string_append(out, " -- tmp not mounted, rebuild to apply");
+
+	if (warn > 0 && tmp > warn)
+		g_string_append(out, " -- over computer.tmp_warn_gb");
+
+	return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+gchar *
 clawt_container_agent_detail(
 	JsonObject *agent
 ){
 	g_autofree gchar *limits = NULL;
 	g_autofree gchar *usage = NULL;
+	g_autofree gchar *disk = NULL;
+	g_autoptr(GString) out = NULL;
 
 	if (agent == NULL)
 		return NULL;
@@ -678,17 +726,21 @@ clawt_container_agent_detail(
 		usage_json_object(agent, "container_limits"));
 	usage = clawt_container_usage_summary(
 		usage_json_object(agent, "container_usage"));
+	disk = clawt_container_disk_summary(
+		usage_json_object(agent, "computer_disk"));
 
-	if (*limits == '\0' && *usage == '\0')
+	out = g_string_new(NULL);
+	if (*limits != '\0')
+		g_string_append(out, limits);
+	if (*usage != '\0')
+		g_string_append_printf(out, "%s%s", out->len > 0 ? "\n" : "", usage);
+	if (*disk != '\0')
+		g_string_append_printf(out, "%s%s", out->len > 0 ? "\n" : "", disk);
+
+	if (out->len == 0)
 		return NULL;
 
-	if (*usage == '\0')
-		return g_steal_pointer(&limits);
-
-	if (*limits == '\0')
-		return g_steal_pointer(&usage);
-
-	return g_strdup_printf("%s\n%s", limits, usage);
+	return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
 gchar *

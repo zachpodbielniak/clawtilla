@@ -1,0 +1,431 @@
+/*
+ * clawt-disk.c - How much disk a directory holds, and aging out scratch
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ */
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "clawtilla.h"
+
+/* A name fit for a log line: escaped, whatever bytes it holds. */
+static gchar *
+printable(
+	const gchar *name
+){
+	return g_strescape(name != NULL ? name : "", NULL);
+}
+
+/* (device, inode) of a file with several links, as one hash key. */
+typedef struct {
+	dev_t dev;
+	ino_t ino;
+} InodeKey;
+
+static guint
+inode_hash(
+	gconstpointer key
+){
+	const InodeKey *k = key;
+
+	return (guint)(k->ino ^ (k->ino >> 32) ^ k->dev);
+}
+
+static gboolean
+inode_equal(
+	gconstpointer a,
+	gconstpointer b
+){
+	const InodeKey *x = a;
+	const InodeKey *y = b;
+
+	return x->dev == y->dev && x->ino == y->ino;
+}
+
+/*
+ * One directory, by file descriptor: openat()/fstatat() on the raw
+ * names readdir() gives, so nothing is ever decoded, and no path is
+ * rebuilt that a name with a newline or invalid bytes could confuse.
+ */
+static guint64
+usage_at(
+	gint         dirfd,
+	dev_t        device,
+	GHashTable  *seen,
+	guint       *skipped,
+	const gchar *where
+){
+	DIR *dir;
+	struct dirent *entry;
+	guint64 total = 0;
+
+	dir = fdopendir(dirfd);
+	if (dir == NULL) {
+		close(dirfd);
+		(*skipped)++;
+		return 0;
+	}
+
+	while ((entry = readdir(dir)) != NULL) {
+		struct stat st;
+
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+
+		if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			g_autofree gchar *shown = printable(entry->d_name);
+
+			g_debug("disk usage: skipped %s/%s: %s", where, shown,
+			        g_strerror(errno));
+			(*skipped)++;
+			continue;
+		}
+
+		if (st.st_dev != device)
+			continue;
+
+		if (S_ISDIR(st.st_mode)) {
+			gint child = openat(dirfd, entry->d_name,
+			                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+			                    O_CLOEXEC);
+
+			total += (guint64)st.st_blocks * 512;
+
+			if (child < 0) {
+				g_autofree gchar *shown = printable(entry->d_name);
+
+				g_debug("disk usage: could not enter %s/%s: %s", where,
+				        shown, g_strerror(errno));
+				(*skipped)++;
+				continue;
+			}
+
+			total += usage_at(child, device, seen, skipped, where);
+			continue;
+		}
+
+		/* A file with several links is counted once per walk. */
+		if (st.st_nlink > 1) {
+			InodeKey *key = g_new(InodeKey, 1);
+
+			key->dev = st.st_dev;
+			key->ino = st.st_ino;
+
+			if (!g_hash_table_add(seen, key))
+				continue;
+		}
+
+		total += (guint64)st.st_blocks * 512;
+	}
+
+	closedir(dir);
+
+	return total;
+}
+
+guint64
+clawt_disk_usage(
+	const gchar *path,
+	guint       *out_skipped
+){
+	g_autoptr(GHashTable) seen = NULL;
+	struct stat st;
+	guint skipped = 0;
+	guint64 total;
+	gint fd;
+
+	if (out_skipped != NULL)
+		*out_skipped = 0;
+
+	g_return_val_if_fail(path != NULL, 0);
+
+	if (lstat(path, &st) != 0)
+		return 0;
+
+	if (!S_ISDIR(st.st_mode))
+		return (guint64)st.st_blocks * 512;
+
+	fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		if (out_skipped != NULL)
+			*out_skipped = 1;
+		return (guint64)st.st_blocks * 512;
+	}
+
+	seen = g_hash_table_new_full(inode_hash, inode_equal, g_free, NULL);
+	total = (guint64)st.st_blocks * 512 +
+	        usage_at(fd, st.st_dev, seen, &skipped, path);
+
+	if (out_skipped != NULL)
+		*out_skipped = skipped;
+
+	return total;
+}
+
+/* The newest mtime under one directory, stopping once past @stop_after. */
+static gint64
+newest_at(
+	gint   dirfd,
+	gint64 newest,
+	gint64 stop_after
+){
+	DIR *dir;
+	struct dirent *entry;
+
+	dir = fdopendir(dirfd);
+	if (dir == NULL) {
+		close(dirfd);
+		return newest;
+	}
+
+	while ((entry = readdir(dir)) != NULL) {
+		struct stat st;
+
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+
+		if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+			continue;
+
+		if ((gint64)st.st_mtime > newest)
+			newest = (gint64)st.st_mtime;
+
+		if (stop_after > 0 && newest > stop_after)
+			break;
+
+		if (S_ISDIR(st.st_mode)) {
+			gint child = openat(dirfd, entry->d_name,
+			                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+			                    O_CLOEXEC);
+
+			if (child >= 0)
+				newest = newest_at(child, newest, stop_after);
+
+			if (stop_after > 0 && newest > stop_after)
+				break;
+		}
+	}
+
+	closedir(dir);
+
+	return newest;
+}
+
+gint64
+clawt_disk_newest_mtime(
+	const gchar *path,
+	gint64       stop_after
+){
+	struct stat st;
+	gint fd;
+
+	g_return_val_if_fail(path != NULL, 0);
+
+	if (lstat(path, &st) != 0)
+		return 0;
+
+	if (!S_ISDIR(st.st_mode) ||
+	    (stop_after > 0 && (gint64)st.st_mtime > stop_after))
+		return (gint64)st.st_mtime;
+
+	fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return (gint64)st.st_mtime;
+
+	return newest_at(fd, (gint64)st.st_mtime, stop_after);
+}
+
+gboolean
+clawt_disk_age_out(
+	const gchar *dir,
+	gint64       cutoff,
+	guint64     *out_freed,
+	guint       *out_removed,
+	guint       *out_skipped
+){
+	g_autofree gchar *canonical = NULL;
+	DIR *handle;
+	struct dirent *entry;
+	guint64 freed = 0;
+	guint removed = 0;
+	guint skipped = 0;
+
+	if (out_freed != NULL)
+		*out_freed = 0;
+	if (out_removed != NULL)
+		*out_removed = 0;
+	if (out_skipped != NULL)
+		*out_skipped = 0;
+
+	g_return_val_if_fail(dir != NULL, FALSE);
+
+	/*
+	 * The canonical spelling: clawt_remove_tree() compares canonical
+	 * paths with the root, and /home -> /var/home would otherwise make
+	 * every entry look like it was outside.
+	 */
+	{
+		gchar *real = realpath(dir, NULL);
+
+		if (real == NULL)
+			return FALSE;
+		canonical = g_strdup(real);
+		free(real);
+	}
+	dir = canonical;
+
+	handle = opendir(dir);
+	if (handle == NULL)
+		return FALSE;
+
+	while ((entry = readdir(handle)) != NULL) {
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *shown = NULL;
+		g_autoptr(GError) error = NULL;
+		guint64 size;
+		guint unread = 0;
+
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+
+		path = g_build_filename(dir, entry->d_name, NULL);
+
+		/* Anything touched since the cutoff keeps the whole entry. */
+		if (clawt_disk_newest_mtime(path, cutoff) > cutoff)
+			continue;
+
+		size = clawt_disk_usage(path, &unread);
+
+		if (!clawt_remove_tree(path, dir, &error)) {
+			shown = printable(entry->d_name);
+			g_message("tmp sweep: kept %s/%s: %s", dir, shown,
+			          error != NULL ? error->message : "no reason given");
+			skipped++;
+
+			/* Some of it may have gone; what is left is measured. */
+			{
+				guint64 left = clawt_disk_usage(path, NULL);
+
+				if (left < size)
+					freed += size - left;
+			}
+			continue;
+		}
+
+		freed += size;
+		removed++;
+	}
+
+	closedir(handle);
+
+	if (out_freed != NULL)
+		*out_freed = freed;
+	if (out_removed != NULL)
+		*out_removed = removed;
+	if (out_skipped != NULL)
+		*out_skipped = skipped;
+
+	return TRUE;
+}
+
+gchar *
+clawt_disk_format_mib(
+	guint64 bytes
+){
+	const guint64 mib = 1024 * 1024;
+
+	if (bytes >= 1024 * mib)
+		return g_strdup_printf("%.1f GiB",
+		                       (gdouble)bytes / (gdouble)(1024 * mib));
+
+	return g_strdup_printf("%" G_GUINT64_FORMAT " MiB",
+	                       (bytes + mib / 2) / mib);
+}
+
+/*
+ * The in-machine sweep, in POSIX sh so it runs in any image: no -quit,
+ * no -newermt, no bash.  $1 is the age in minutes.  The X11 and ICE
+ * directories hold sockets a desktop needs and are never touched.
+ */
+static const gchar GUEST_AGE_OUT_SCRIPT[] =
+	"cd /tmp 2>/dev/null || { echo 'freed 0 0 0'; exit 0; }\n"
+	"freed=0; n=0; failed=0\n"
+	"for e in * .[!.]* ..?*; do\n"
+	"  [ -e \"$e\" ] || [ -L \"$e\" ] || continue\n"
+	"  case \"$e\" in\n"
+	"    .X11-unix|.ICE-unix|.XIM-unix|.font-unix|.Test-unix) continue ;;\n"
+	"  esac\n"
+	"  recent=$(find \"$e\" -mmin -\"$1\" 2>/dev/null | head -n 1)\n"
+	"  [ -n \"$recent\" ] && continue\n"
+	"  kb=$(du -sk -- \"$e\" 2>/dev/null | cut -f1)\n"
+	"  if rm -rf -- \"$e\" 2>/dev/null; then\n"
+	"    freed=$((freed + ${kb:-0})); n=$((n + 1))\n"
+	"  else\n"
+	"    failed=$((failed + 1))\n"
+	"  fi\n"
+	"done\n"
+	"echo \"freed $freed $n $failed\"\n";
+
+GStrv
+clawt_disk_guest_age_out_argv(
+	gint64 cutoff_minutes
+){
+	GStrvBuilder *builder = g_strv_builder_new();
+	g_autofree gchar *minutes = g_strdup_printf(
+		"%" G_GINT64_FORMAT, MAX(cutoff_minutes, 1));
+	GStrv argv;
+
+	g_strv_builder_add(builder, "sh");
+	g_strv_builder_add(builder, "-c");
+	g_strv_builder_add(builder, GUEST_AGE_OUT_SCRIPT);
+	g_strv_builder_add(builder, "clawtilla-tmp-sweep");
+	g_strv_builder_add(builder, minutes);
+	argv = g_strv_builder_end(builder);
+	g_strv_builder_unref(builder);
+
+	return argv;
+}
+
+gboolean
+clawt_disk_parse_guest_age_out(
+	const gchar *output,
+	guint64     *out_freed,
+	guint       *out_removed,
+	guint       *out_failed
+){
+	const gchar *line;
+	guint64 kib = 0;
+	guint removed = 0;
+	guint failed = 0;
+
+	if (output == NULL)
+		return FALSE;
+
+	line = strstr(output, "freed ");
+	if (line == NULL ||
+	    sscanf(line, "freed %" G_GUINT64_FORMAT " %u %u", &kib, &removed,
+	           &failed) != 3)
+		return FALSE;
+
+	if (out_freed != NULL)
+		*out_freed = kib * 1024;
+	if (out_removed != NULL)
+		*out_removed = removed;
+	if (out_failed != NULL)
+		*out_failed = failed;
+
+	return TRUE;
+}
