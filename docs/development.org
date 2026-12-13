@@ -656,6 +656,20 @@ gitlink -- the failure that prevents is building against one version and
 shipping a gitlink to another.  Being ahead is silent, because that is
 what upgrading looks like from inside.
 
+Moving the pin also rebuilds the deps, which ~make clean all~ alone did
+not do.  libreclaw builds each bundled dep's archive with a rule that has
+no prerequisites, so an archive already on disk is never revisited: after
+the move to libreclaw v0.39.3 (htmx-glib v1.0.1) the v1.0.0 archive was
+linked and two web tests failed until somebody ran ~make clean-deps~.
+~make deps~ now records the commit of ~deps/libreclaw~ and of every
+submodule under it in ~deps/libreclaw/build/release/clawtilla-deps.stamp~
+(~tools/clawt-deps-stamp.sh~), and when that list differs -- or there is
+no record yet -- it runs ~clean-deps~ first and says which submodules
+moved.  The record is written only after the build succeeds, and lives in
+libreclaw's own build tree so that cleaning that tree takes it too.  It
+compares commits, not uncommitted edits inside a dep: a dep under
+development is rebuilt by hand in its own tree.
+
 ** Commits
 
 Conventional Commits.  ~feat~, ~fix~, ~docs~, ~refactor~, ~perf~,

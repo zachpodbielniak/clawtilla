@@ -758,10 +758,22 @@ check-submodules:
 # scanner, which runs a binary it has just linked: "ASan runtime does not
 # come first in initial library list".  One documented command left the
 # tree unable to build until somebody worked out to clean the dep.
+#
+# The dep archives are file targets with no prerequisites in libreclaw's
+# Makefile, so an archive that exists is never rebuilt -- moving the pin
+# to libreclaw v0.39.3 (htmx-glib v1.0.1) linked the v1.0.0 archive
+# still on disk, and two web tests failed until `make clean-deps`.
+# DEPS_STAMP records the commit of deps/libreclaw and of every
+# submodule under it that the archives were built from; when that list
+# changes, every dep is cleaned first.  Written only after the build
+# succeeded.  See tools/clawt-deps-stamp.sh.
 .PHONY: deps  ## Build deps/libreclaw and its five bundled dependencies
 deps:
 	@echo "Building libreclaw and its dependencies..."
+	@bash $(TOOLSDIR)/clawt-deps-stamp.sh check $(LIBRECLAW_DIR) $(DEPS_STAMP) || \
+		$(MAKE) --no-print-directory clean-deps
 	$(MAKE) -C $(LIBRECLAW_DIR) all DEBUG=0 ASAN=0 UBSAN=0
+	@bash $(TOOLSDIR)/clawt-deps-stamp.sh write $(LIBRECLAW_DIR) $(DEPS_STAMP)
 
 $(LIBRECLAW_STATIC):
 	@$(MAKE) --no-print-directory deps
