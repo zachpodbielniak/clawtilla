@@ -186,7 +186,7 @@ The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the 
 - *Cost* is what the loop guard has seen spent since the daemon started; it is not stored, so a daemon restart forgets it.
 - *A commit with very many trailers* is read as its first 64 trailer lines, and at most 64 of its =Clawtilla-Turn= values are followed; one answer reads at most 256 turns and tasks from the ledger.  Each cut is a =checks= entry.  A commit is anybody's to write, and one with a hundred thousand turn trailers stalled the daemon for over 30 seconds before the cap.
 
-*Where the work runs.*  Blame, and each commit's trailer and branch reads, run on a worker; the candidates' tasks are looked up on the main loop; the ancestry checks of the branch fallback and every ledger read run on a worker again; only the join -- the task manager and the rooms -- runs on the main loop.
+*Where the work runs.*  Blame, and each commit's trailer and branch reads, run on a worker; the candidates' tasks are looked up on the main loop; the ancestry checks of the branch fallback, every ledger read and each commit's turn cost (the agent's usage ledger and libreclaw's database, VENTURE #416) run on a worker again; only the join -- the task manager and the rooms -- runs on the main loop.
 
 * Turn ids
 

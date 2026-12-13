@@ -1697,6 +1697,59 @@ test_many_trailers_do_not_stall(void)
 }
 
 /*
+ * VENTURE #416: a why answer looked up each commit's turn cost
+ * (clawt_usage_turn_cost(), the agent's usage ledger and libreclaw's
+ * database) on the daemon's context while it built the answer.  The
+ * lookup is the worker's now.  Slowed to 1.5 s there, a 20 ms tick never
+ * waits 300 ms, and the answer still names the commit's turn.
+ */
+static void
+test_turn_cost_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(GSource) ticker = NULL;
+	g_autofree gchar *payload = NULL;
+	JsonObject *answer;
+	Gap gap = { 0 };
+
+	fixture_setup(&fixture);
+
+	write_file(fixture.repo, "src/bar.c", "priced\n");
+	GIT(fixture.repo, "add", "-A");
+	GIT(fixture.repo, "-c", "core.hooksPath=/dev/null", "commit", "-q",
+	    "-m", "feat: a priced turn",
+	    "--trailer", "Clawtilla-Agent: worker",
+	    "--trailer", "Clawtilla-Turn: turn-priced-1");
+
+	ticker = g_timeout_source_new(20);
+	g_source_set_callback(ticker, on_tick, &gap, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	clawt_daemon_provenance_set_cost_delay(1500);
+	payload = g_strdup_printf("{\"repo\":\"%s\",\"path\":\"src/bar.c\","
+	                          "\"line\":1}", fixture.repo);
+	gap.last = g_get_monotonic_time();
+	reply = ask_why(&fixture, payload);
+	clawt_daemon_provenance_set_cost_delay(0);
+	g_source_destroy(ticker);
+
+	g_test_message("longest gap in the loop: %" G_GINT64_FORMAT " ms",
+	               gap.longest / 1000);
+	g_assert_cmpint(gap.longest, <, 300 * 1000);
+
+	answer = first_answer(reply);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_object_get_object_member(answer, "trailers"), "turn"), ==,
+		"turn-priced-1");
+	g_assert_cmpstr(json_object_get_string_member(
+		json_object_get_object_member(answer, "trailers"), "agent"), ==,
+		"worker");
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * Finding 6: a later turn of a running task leaves a journal row and no
  * VENTURE mirror sync.
  */
@@ -1841,6 +1894,8 @@ main(int argc, char *argv[])
 	                test_ledger_keeps_no_cut_secrets);
 	g_test_add_func("/provenance/daemon/many-trailers-do-not-stall",
 	                test_many_trailers_do_not_stall);
+	g_test_add_func("/provenance/daemon/turn-cost-off-the-loop",
+	                test_turn_cost_off_the_loop);
 	g_test_add_func("/provenance/daemon/later-turn-queues-no-mirror-sync",
 	                test_later_turn_queues_no_mirror_sync);
 	g_test_add_func("/provenance/daemon/checkout-commits-as-the-configured-author",

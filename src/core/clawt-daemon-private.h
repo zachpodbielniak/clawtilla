@@ -3067,6 +3067,14 @@ void clawt_daemon_notices_teardown(ClawtDaemon *self);
 void clawt_daemon_provenance_setup(ClawtDaemon *self);
 void clawt_daemon_provenance_teardown(ClawtDaemon *self);
 
+/*
+ * A test hook: how long each commit's turn-cost lookup in a `why` answer
+ * sleeps first on its worker -- a slow disk, so a test can show the
+ * daemon's context keeps running while the usage files are read
+ * (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_provenance_set_cost_delay(guint milliseconds);
+
 /* provenance.keep_days, queued for the ledger's own thread. */
 void clawt_daemon_provenance_prune(ClawtDaemon *self);
 
