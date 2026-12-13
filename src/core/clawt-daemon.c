@@ -11767,6 +11767,25 @@ clawt_daemon_stop(ClawtDaemon *self)
      */
     clawt_usage_ledger_flush();
 
+    /*
+     * A checkout tidy still on its worker (VENTURE #430) writes its
+     * history line from the loop: waited for, with a bound, so the line
+     * is written by this daemon rather than lost with the process.  No
+     * new one starts once the daemon is stopping; the next start's sweep
+     * finishes what was left.
+     */
+    {
+        GMainContext *context = (self->main_context != NULL)
+            ? self->main_context : g_main_context_default();
+        gint64 deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+
+        while (clawt_daemon_tasks_checkout_tidying(self) &&
+               g_get_monotonic_time() < deadline) {
+            if (!g_main_context_iteration(context, FALSE))
+                g_usleep(10 * 1000);
+        }
+    }
+
     if (self->bus != NULL)
         clawt_event_bus_emit(self->bus, "daemon.stopped", NULL);
 

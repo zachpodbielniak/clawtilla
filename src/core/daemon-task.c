@@ -3049,6 +3049,27 @@ checkout_release_claim(
 
 /* ── When a task finishes ── */
 
+/*
+ * The finish tidy holds the daemon weakly: a daemon stopped and dropped
+ * while git still runs (a test's teardown, a shutdown) must not be kept
+ * alive by a callback that will never be dispatched.
+ */
+typedef struct {
+	GWeakRef   daemon;
+	SweepItem *item;
+} FinishJob;
+
+static void
+finish_job_free(
+	gpointer data
+){
+	FinishJob *job = data;
+
+	g_weak_ref_clear(&job->daemon);
+	sweep_item_free(job->item);
+	g_free(job);
+}
+
 static void
 finish_in_thread(
 	GTask        *task,
@@ -3056,10 +3077,12 @@ finish_in_thread(
 	gpointer      task_data,
 	GCancellable *cancellable
 ){
+	FinishJob *job = task_data;
+
 	(void)source;
 	(void)cancellable;
 
-	tidy_item(task_data);
+	tidy_item(job->item);
 	g_task_return_boolean(task, TRUE);
 }
 
@@ -3069,13 +3092,17 @@ on_finish_tidied(
 	GAsyncResult *result,
 	gpointer      user_data
 ){
-	ClawtDaemon *self = CLAWT_DAEMON(source);
-	SweepItem *item = g_task_get_task_data(G_TASK(result));
+	FinishJob *job = g_task_get_task_data(G_TASK(result));
+	g_autoptr(ClawtDaemon) self = g_weak_ref_get(&job->daemon);
 
+	(void)source;
 	(void)user_data;
 
-	apply_item(self, item);
-	checkout_release_claim(self, item->path);
+	if (self == NULL)
+		return;
+
+	apply_item(self, job->item);
+	checkout_release_claim(self, job->item->path);
 	if (self->checkout_tidies > 0)
 		self->checkout_tidies--;
 }
@@ -3087,11 +3114,13 @@ clawt_daemon_tasks_checkout_finished(
 ){
 	ClawtTask *task;
 	SweepItem *item;
+	FinishJob *job;
 	GMainContext *context;
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-	if (self->tasks == NULL || task_id == NULL)
+	/* Not while stopping: clawt_daemon_stop() waits for these. */
+	if (self->tasks == NULL || task_id == NULL || !self->running)
 		return;
 
 	task = clawt_task_manager_get(self->tasks, task_id);
@@ -3106,16 +3135,19 @@ clawt_daemon_tasks_checkout_finished(
 	}
 
 	self->checkout_tidies++;
+	job = g_new0(FinishJob, 1);
+	g_weak_ref_init(&job->daemon, self);
+	job->item = item;
 
 	context = (self->main_context != NULL) ? self->main_context
 	                                       : g_main_context_default();
 	g_main_context_push_thread_default(context);
 	{
-		g_autoptr(GTask) gtask = g_task_new(self, NULL, on_finish_tidied,
+		g_autoptr(GTask) gtask = g_task_new(NULL, NULL, on_finish_tidied,
 		                                    NULL);
 
 		g_task_set_source_tag(gtask, clawt_daemon_tasks_checkout_finished);
-		g_task_set_task_data(gtask, item, sweep_item_free);
+		g_task_set_task_data(gtask, job, finish_job_free);
 		g_task_run_in_thread(gtask, finish_in_thread);
 	}
 	g_main_context_pop_thread_default(context);
