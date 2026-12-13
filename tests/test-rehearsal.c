@@ -718,6 +718,154 @@ test_nothing_leaves(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A copy is cloned off the loop (VENTURE #416) ────────────────── */
+
+static gboolean
+count_a_tick(gpointer data)
+{
+	guint *ticks = data;
+
+	(*ticks)++;
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * A second of the context, counting a 50 ms tick, while @probe is still
+ * waiting on a clone slowed to 1.5 s: the loop must keep turning.
+ */
+static void
+assert_loop_turns_while(Fixture *fixture, Probe *probe, guint *ticks)
+{
+	gint64 until = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+	guint at_start = *ticks;
+
+	while (g_get_monotonic_time() < until)
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_assert_cmpuint(*ticks - at_start, >=, 10);
+	g_assert_false(probe->done);
+}
+
+/*
+ * VENTURE #416: a copy's clone -- cp of the live workspace, VACUUM INTO
+ * of its memories, its login -- ran on the daemon's context, for the
+ * first copy of every rehearsal and for each peer a copy named.  It is a
+ * pool thread's now, on each route that can wait: a routed delegation,
+ * clawtilla_rehearse and rehearsal.start.  Slowed to 1.5 s there, a
+ * 50 ms tick keeps firing through each, and each answer is the one the
+ * synchronous route gives.
+ */
+static void
+test_copies_cloned_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *worker_copy = NULL;
+	g_autofree gchar *wire = NULL;
+	g_autoptr(JsonNode) request = NULL;
+	g_autoptr(JsonNode) started = NULL;
+	const gchar *rid = NULL;
+	JsonObject *result;
+	Probe probe = { 0 };
+	GSource *ticker;
+	guint ticks = 0;
+
+	fixture_worker_extra = (gchar *)
+		"    tools:\n      manage_fleet: true\n"
+		"    policy:\n      rules: [\"clawtilla_rehearse=allow\"]\n";
+	fixture_setup(&fixture);
+	fixture_worker_extra = NULL;
+
+	copy = begin(&fixture, "chief", NULL, &rid);
+
+	ticker = g_timeout_source_new(50);
+	g_source_set_callback(ticker, count_a_tick, &ticks, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	clawt_daemon_rehearsal_set_clone_delay(1500);
+
+	/* A peer delegation from the copy: the peer's copy is made first. */
+	wire = g_strdup(
+		"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"clawtilla_delegate\",\"arguments\":"
+		"{\"agent_id\":\"worker\",\"task\":\"Draft the plan.\","
+		"\"reason\":\"it drafts\"}}}");
+	request = parse_json(wire);
+	g_assert_true(clawt_mcp_tools_call_defers(fixture.daemon->mcp_tools,
+	                                          copy, request));
+	clawt_mcp_tools_call_async(fixture.daemon->mcp_tools, copy, NULL,
+	                           request, on_tool_answer, &probe);
+	assert_loop_turns_while(&fixture, &probe, &ticks);
+	wait_for(&fixture, &probe);
+	result = json_object_get_object_member(json_node_get_object(probe.reply),
+	                                       "result");
+	g_assert_false(json_object_get_boolean_member(result, "isError"));
+	g_clear_pointer(&probe.reply, json_node_unref);
+
+	worker_copy = g_strdup_printf("%s-worker", rid);
+	g_assert_cmpstr(clawt_daemon_rehearsal_of(fixture.daemon, worker_copy),
+	                ==, rid);
+	g_assert_cmpuint(mailbox_items(&fixture, worker_copy), ==, 1);
+	g_assert_cmpuint(mailbox_items(&fixture, "worker"), ==, 0);
+
+	/* Named again: the copy is there, so the call does not wait. */
+	g_assert_false(clawt_mcp_tools_call_defers(fixture.daemon->mcp_tools,
+	                                           copy, request));
+
+	/* clawtilla_rehearse, by a live agent allowed to. */
+	memset(&probe, 0, sizeof probe);
+	g_clear_pointer(&request, json_node_unref);
+	request = parse_json(
+		"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"clawtilla_rehearse\",\"arguments\":"
+		"{\"agent_id\":\"other\",\"brief\":\"Tidy up.\"}}}");
+	g_assert_true(clawt_mcp_tools_call_defers(fixture.daemon->mcp_tools,
+	                                          "worker", request));
+	clawt_mcp_tools_call_async(fixture.daemon->mcp_tools, "worker", NULL,
+	                           request, on_tool_answer, &probe);
+	assert_loop_turns_while(&fixture, &probe, &ticks);
+	wait_for(&fixture, &probe);
+	result = json_object_get_object_member(json_node_get_object(probe.reply),
+	                                       "result");
+	g_test_message("clawtilla_rehearse: %s", json_object_get_string_member(
+		json_array_get_object_element(
+			json_object_get_array_member(result, "content"), 0), "text"));
+	g_assert_false(json_object_get_boolean_member(result, "isError"));
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_array_get_object_element(
+			json_object_get_array_member(result, "content"), 0), "text"),
+		"'s copy has the work"));
+	g_clear_pointer(&probe.reply, json_node_unref);
+
+	/* rehearsal.start over the daemon's socket. */
+	{
+		g_autofree gchar *socket = g_build_filename(fixture.dir,
+		                                            "daemon.sock", NULL);
+		g_autoptr(ClawtClient) client = clawt_client_new(socket);
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(clawt_client_connect(client, &error));
+		g_assert_no_error(error);
+		memset(&probe, 0, sizeof probe);
+		clawt_client_request_async(client, "rehearsal.start",
+			parse_json("{\"agent_id\":\"worker\","
+			           "\"brief\":\"Plan the month.\"}"),
+			NULL, on_client_answer, &probe);
+		assert_loop_turns_while(&fixture, &probe, &ticks);
+		wait_for(&fixture, &probe);
+		g_assert_no_error(probe.error);
+		started = g_steal_pointer(&probe.reply);
+		g_assert_cmpstr(json_object_get_string_member(
+			json_node_get_object(started), "state"), ==, "running");
+	}
+
+	clawt_daemon_rehearsal_set_clone_delay(0);
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+
+	fixture_teardown(&fixture);
+}
+
 /* ── R3: never the live agent's files ────────────────────────────── */
 
 static void
@@ -2998,6 +3146,8 @@ main(int argc, char *argv[])
 	                test_stub_equals_outward);
 	g_test_add_func("/rehearsal/r2/dispositions", test_dispositions);
 	g_test_add_func("/rehearsal/r1/nothing-leaves", test_nothing_leaves);
+	g_test_add_func("/rehearsal/copies-cloned-off-the-loop",
+	                test_copies_cloned_off_the_loop);
 	g_test_add_func("/rehearsal/r3/never-the-live-files",
 	                test_never_the_live_files);
 	g_test_add_func("/rehearsal/r4/refusals", test_refusals);

@@ -4158,6 +4158,73 @@ rehearsal_answer_text(const gchar               *tool,
  * Returns: (transfer full) (nullable): what was contained, for the
  *   report, or %NULL when nothing was
  */
+/* The live lead a `review: lead` names for @target, or %NULL for none. */
+static const gchar *
+rehearsal_lead_of(ClawtMcpTools *self, const gchar *target)
+{
+    ClawtConfig *fleet = (self->agents != NULL)
+        ? clawt_agent_manager_get_config(self->agents) : NULL;
+    const gchar *named = (fleet != NULL && target != NULL)
+        ? clawt_incident_resolve_recipient(fleet, target,
+                                           CLAWT_INCIDENT_TO_LEAD, NULL)
+        : NULL;
+
+    return g_strcmp0(named, target) == 0 ? NULL : named;
+}
+
+/*
+ * The live agents a copy's routed call would have copied: the one it
+ * names and, for a delegation, the reviewer rehearsal_review() would
+ * map -- each only when the daemon says naming it clones a copy.
+ * %NULL when there are none, which is the usual case.
+ */
+static GStrv
+rehearsal_copies_wanted(ClawtMcpTools *self,
+                        const gchar   *agent_id,
+                        const gchar   *tool,
+                        JsonObject    *arguments)
+{
+    g_autoptr(GStrvBuilder) wanted = NULL;
+    const gchar *candidates[2] = { NULL, NULL };
+    guint n = 0;
+    guint i;
+
+    if (self->rehearsal.wants_copy == NULL ||
+        self->rehearsal.make_copies == NULL ||
+        self->rehearsal.of_agent == NULL || agent_id == NULL ||
+        !in_list(REHEARSAL_ROUTES, tool) ||
+        self->rehearsal.of_agent(agent_id, self->rehearsal_data) == NULL)
+        return NULL;
+
+    candidates[0] = argument_string(arguments, "agent_id");
+
+    if (g_strcmp0(tool, "clawtilla_delegate") == 0) {
+        const gchar *spec = argument_string(arguments, "review");
+
+        if (g_strcmp0(spec, "lead") == 0)
+            candidates[1] = rehearsal_lead_of(self, candidates[0]);
+        else if (spec != NULL && *spec != '\0' &&
+                 g_strcmp0(spec, "none") != 0 &&
+                 g_strcmp0(spec, "delegator") != 0 &&
+                 g_strcmp0(spec, "operator") != 0 &&
+                 g_strcmp0(spec, "user") != 0)
+            candidates[1] = spec;
+    }
+
+    wanted = g_strv_builder_new();
+    for (i = 0; i < G_N_ELEMENTS(candidates); i++) {
+        if (candidates[i] == NULL ||
+            (i == 1 && g_strcmp0(candidates[1], candidates[0]) == 0) ||
+            !self->rehearsal.wants_copy(agent_id, candidates[i],
+                                        self->rehearsal_data))
+            continue;
+        g_strv_builder_add(wanted, candidates[i]);
+        n++;
+    }
+
+    return n > 0 ? g_strv_builder_end(wanted) : NULL;
+}
+
 static gchar *
 rehearsal_review(ClawtMcpTools *self,
                  const gchar   *agent_id,
@@ -4179,16 +4246,10 @@ rehearsal_review(ClawtMcpTools *self,
     }
 
     if (g_strcmp0(spec, "lead") == 0) {
-        ClawtConfig *fleet = (self->agents != NULL)
-            ? clawt_agent_manager_get_config(self->agents) : NULL;
-
-        named = (fleet != NULL && target != NULL)
-            ? clawt_incident_resolve_recipient(fleet, target,
-                                               CLAWT_INCIDENT_TO_LEAD, NULL)
-            : NULL;
+        named = rehearsal_lead_of(self, target);
 
         /* No lead, or the assignee is its own: no review, as live. */
-        if (named == NULL || g_strcmp0(named, target) == 0) {
+        if (named == NULL) {
             json_object_set_string_member(rewritten, "review", "none");
             return NULL;
         }
@@ -14403,6 +14464,23 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
         delegate_git = repo != NULL && *repo != '\0';
     }
 
+    /*
+     * A rehearsal's copy is a clone of a workspace (VENTURE #416): a
+     * call that would make one, and clawtilla_rehearse, which always
+     * does, wait for it on the deferred route rather than here.
+     */
+    if (g_strcmp0(tool_name, "clawtilla_rehearse") == 0 &&
+        self->rehearsal.rehearse_async != NULL)
+        return clawt_mcp_tools_is_permitted(self, agent_id, tool_name);
+
+    {
+        g_auto(GStrv) wanted = rehearsal_copies_wanted(self, agent_id,
+                                                       tool_name, arguments);
+
+        if (wanted != NULL)
+            return clawt_mcp_tools_is_permitted(self, agent_id, tool_name);
+    }
+
     if (!delegate_git &&
         g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
@@ -14863,6 +14941,20 @@ static JsonNode *tools_call(ClawtMcpTools *self, const gchar *agent_id,
                             const gchar *room_id, JsonNode *request,
                             gboolean policy_done);
 
+/* A routed call waiting for the rehearsal copies it names (VENTURE #416). */
+typedef struct {
+    ClawtMcpTools *tools;     /* owned */
+    gchar         *agent_id;
+    gchar         *room_id;
+    JsonNode      *request;   /* owned */
+    GTask         *outer;     /* owned: handed on */
+} RehearsalPrep;
+
+static void on_rehearsal_copies_ready(gpointer data);
+static void call_async_judge(ClawtMcpTools *self, const gchar *agent_id,
+                             const gchar *room_id, JsonNode *request,
+                             GTask *outer);
+
 /*
  * Handles one tool call without holding the calling context while the
  * command runs.  Only valid for a request clawt_mcp_tools_call_defers()
@@ -14879,7 +14971,6 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
     JsonObject *root;
     JsonObject *params;
     JsonObject *arguments = NULL;
-    JsonNode *request_id = NULL;
     GTask *outer;
 
     g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
@@ -14916,6 +15007,79 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
         g_main_context_push_thread_default(self->main_context);
 
     outer = g_task_new(self, NULL, callback, user_data);
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    root = json_node_get_object(request);
+    params = json_object_get_object_member(root, "params");
+
+    if (json_object_has_member(params, "arguments"))
+        arguments = json_object_get_object_member(params, "arguments");
+
+    /*
+     * A rehearsal's copy this call would make is cloned first, on a
+     * thread (VENTURE #416); the call is judged once it is there, and
+     * the resolve then finds it -- or the reason it was refused --
+     * without cloning on this context.
+     */
+    {
+        g_auto(GStrv) wanted = rehearsal_copies_wanted(
+            self, agent_id, argument_string(params, "name"), arguments);
+
+        if (wanted != NULL) {
+            RehearsalPrep *prep = g_new0(RehearsalPrep, 1);
+
+            prep->tools = g_object_ref(self);
+            prep->agent_id = g_strdup(agent_id);
+            prep->room_id = g_strdup(room_id);
+            prep->request = json_node_ref(request);
+            prep->outer = outer;
+            self->rehearsal.make_copies(agent_id,
+                                        (const gchar * const *)wanted,
+                                        on_rehearsal_copies_ready, prep,
+                                        self->rehearsal_data);
+            return;
+        }
+    }
+
+    call_async_judge(self, agent_id, room_id, request, outer);
+}
+
+/* The copies a routed call needed are made: the call goes on. */
+static void
+on_rehearsal_copies_ready(gpointer data)
+{
+    RehearsalPrep *prep = data;
+
+    call_async_judge(prep->tools, prep->agent_id, prep->room_id,
+                     prep->request, prep->outer);
+    g_object_unref(prep->tools);
+    g_free(prep->agent_id);
+    g_free(prep->room_id);
+    json_node_unref(prep->request);
+    g_free(prep);
+}
+
+/*
+ * clawt_mcp_tools_call_async(), past any copy it had to wait for: the
+ * action rules and the rehearsal's judgement, then the dispatch.  Takes
+ * @outer.
+ */
+static void
+call_async_judge(ClawtMcpTools *self,
+                 const gchar   *agent_id,
+                 const gchar   *room_id,
+                 JsonNode      *request,
+                 GTask         *outer)
+{
+    JsonObject *root;
+    JsonObject *params;
+    JsonObject *arguments = NULL;
+    JsonNode *request_id = NULL;
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
 
     root = json_node_get_object(request);
 
@@ -16571,6 +16735,36 @@ delegate_call_start(ClawtMcpTools *self, const gchar *agent_id,
  * computer_exec on their own deferred paths, anything else synchronously
  * and answered through @outer, since the caller has already deferred.
  */
+/* clawtilla_rehearse, waiting for the rehearsal's first copy. */
+typedef struct {
+    ClawtMcpTools *tools;       /* owned */
+    gchar         *agent_id;
+    gchar         *turn_room;
+    JsonNode      *request_id;  /* owned, nullable */
+    GTask         *outer;       /* owned */
+} RehearseAsync;
+
+static void
+on_rehearse_done(const gchar *text, gboolean is_error, gpointer data)
+{
+    RehearseAsync *async = data;
+
+    /* as tools_call() marks any call that succeeded */
+    if (!is_error)
+        mark_turn_outward(async->tools, async->agent_id, async->turn_room,
+                          "clawtilla_rehearse");
+
+    g_task_return_pointer(async->outer,
+                          make_response(async->request_id, text, is_error),
+                          (GDestroyNotify)json_node_unref);
+    g_object_unref(async->outer);
+    g_object_unref(async->tools);
+    g_free(async->agent_id);
+    g_free(async->turn_room);
+    g_clear_pointer(&async->request_id, json_node_unref);
+    g_free(async);
+}
+
 static void
 call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
                     const gchar *room_id, JsonNode *request, GTask *outer)
@@ -16640,6 +16834,27 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
 
     if (g_strcmp0(tool, "clawtilla_recall") == 0) {
         recall_call_start(self, agent_id, arguments, request_id, outer);
+        return;
+    }
+
+    /*
+     * A rehearsal starts with its first copy, a clone of the live
+     * workspace (VENTURE #416): made on a thread, answered once it is.
+     */
+    if (g_strcmp0(tool, "clawtilla_rehearse") == 0 &&
+        self->rehearsal.rehearse_async != NULL) {
+        RehearseAsync *rehearse = g_new0(RehearseAsync, 1);
+
+        rehearse->tools = g_object_ref(self);
+        rehearse->agent_id = g_strdup(agent_id);
+        rehearse->turn_room = g_strdup(call_room(self, agent_id, room_id,
+                                                 arguments));
+        rehearse->request_id = (request_id != NULL)
+            ? json_node_ref(request_id) : NULL;
+        rehearse->outer = outer;
+        self->rehearsal.rehearse_async(agent_id, rehearse->turn_room,
+                                       arguments, on_rehearse_done, rehearse,
+                                       self->rehearsal_data);
         return;
     }
 
