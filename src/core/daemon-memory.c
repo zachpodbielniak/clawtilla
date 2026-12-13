@@ -629,7 +629,6 @@ clawt_daemon_handle_memory(
     if (g_strcmp0(kind, "operator.set") == 0) {
         const gchar *text = clawt_ipc_payload_string(payload, "text");
         g_autoptr(GError) write_error = NULL;
-        g_autoptr(GPtrArray) refusals = NULL;
 
         if (self->operator_profile == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
@@ -649,14 +648,13 @@ clawt_daemon_handle_memory(
          * person has just corrected and that reaches no agent until the
          * next daemon start is a correction they will make twice.
          */
-        refusals = clawt_daemon_render_refusals_new();
-        clawt_daemon_render_all_agents_into(self, refusals);
+        clawt_daemon_render_fleet_queue(self);
 
         json_builder_begin_object(builder);
         clawt_daemon_add_string_member(
             builder, "path",
             clawt_operator_profile_path(self->operator_profile));
-        clawt_daemon_add_render_refusals(builder, refusals);
+        clawt_daemon_add_render_refusals(builder, NULL);
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));

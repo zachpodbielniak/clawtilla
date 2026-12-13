@@ -1789,9 +1789,14 @@ versions apart.
   in the wrong list) are **warnings**, not errors. A fleet is edited by hand
   and half-built states are ordinary. But a selector that matches nothing must
   still say so when the entry then reaches nobody.
-- Every caller of `render_all_agents()` passes a refusal array; there is no
-  wrapper that discards one. `agent.set` wrote to clawtilla.yaml and left the
-  agent on its old config.yaml, reporting success.
+- A fleet re-render's refusals reach the reply that asked for it. From the
+  loop that is `clawt_daemon_render_fleet_queue()`: it plans the fleet a slice
+  at a time off the loop's back (VENTURE #370) and its refusals arrive late,
+  through the reply gate, into the `refused` array the handler wrote empty --
+  so every such handler still writes one. Only the daemon's start calls
+  `clawt_daemon_render_all_agents_into()`, with an array it reports itself.
+  `agent.set` once wrote to clawtilla.yaml and left the agent on its old
+  config.yaml, reporting success.
 - An identity change needs the session **cleared**, not a restart: an AI CLI is
   not handed a system prompt when it resumes. A tool list is read at session
   start, so `tools.*` needs only a restart. `agent.set` reports

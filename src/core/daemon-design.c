@@ -290,12 +290,11 @@ clawt_daemon_handle_design(
         clawt_agent_manager_load(self->agents, NULL);
 
         {
-            g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
 
             json_builder_begin_object(builder);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
         }
 
         json_builder_set_member_name(builder, "id");
