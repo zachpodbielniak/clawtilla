@@ -824,10 +824,13 @@ test_untaken_goes_back_when_the_link_drops(void)
 	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 1);
 	g_assert_true(clawt_agent_get_busy(beta));
 
-	/* The link goes -- what on_link_removed() does -- with no typing seen. */
-	clawt_agent_set_link(beta, NULL);
-	g_assert_cmpuint(clawt_daemon_untaken_link_lost(fixture.daemon, "beta"),
-		==, 1);
+	/*
+	 * The link goes, with no typing seen: the link server's own signal,
+	 * so the daemon's handler is what is tested, not a helper it calls.
+	 */
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+		"link-removed", "beta");
+	g_assert_null(clawt_agent_get_link(beta));
 	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
 	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
 	g_assert_false(clawt_agent_get_busy(beta));
