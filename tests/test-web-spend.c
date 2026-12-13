@@ -293,7 +293,7 @@ test_agent_tags_view(void)
 	assert_has(html, ">Agents by tag<");
 	assert_has(html, "class=\"spend-stack-part\"");
 	assert_has(html, "width:80.0%;background:#4e79a7");
-	assert_has(html, "title=\"feature: $2.00 (80% of chief's)\"");
+	assert_has(html, "title=\"feature: $2.00 (80% of chief&#39;s)\"");
 	assert_has(html, "agent=chief");
 	/* one series, the day's total: no legend chip under the trend */
 	assert_has(html, "fill=\"#5e81ac\"");

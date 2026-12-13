@@ -430,8 +430,9 @@ test_hostile_text_is_escaped_everywhere_it_is_drawn(void)
 	g_assert_false(has(bare, "<svg"));
 	g_assert_false(has(bare, "<b>x"));
 	g_assert_false(has(bare, "</textarea><script"));
-	/* A quote in a value is the entity, so it cannot end the value. */
-	g_assert_true(has(html, "value=\"&quot;><script>alert(1)"));
+	/* A quote in a value is the entity, so it cannot end the value, and
+	 * since htmx-glib 1.0.1 an angle bracket is one too. */
+	g_assert_true(has(html, "value=\"&quot;&gt;&lt;script&gt;alert(1)"));
 	g_assert_false(has(html, "value=\"\"><script"));
 	g_assert_true(has(html, "a&quot;b"));
 	/* Text content is escaped, and still shown. */
@@ -636,7 +637,7 @@ test_an_invalid_regex_is_shown_on_its_row(void)
 		notice = strstr(row, want);
 		g_assert_nonnull(notice);
 		g_assert_true(notice < strstr(row, "name=\"w.1.f.path\""));
-		g_assert_true(has(html, "value=\"(<unclosed&amp;&quot;\""));
+		g_assert_true(has(html, "value=\"(&lt;unclosed&amp;&quot;\""));
 	}
 
 	/* A field error on a negated row names the same path. */
@@ -668,7 +669,7 @@ test_a_regex_with_markup_characters_is_escaped(void)
 
 	g_assert_false(has(bare, "<script"));
 	g_assert_true(has(html,
-	                  "value=\"<script>&amp;&quot;quoted&quot;>\""));
+	                  "value=\"&lt;script&gt;&amp;&quot;quoted&quot;&gt;\""));
 	g_assert_false(has(html, "value=\"<script>&\""));
 }
 
