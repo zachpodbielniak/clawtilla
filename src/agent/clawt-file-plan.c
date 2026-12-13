@@ -60,6 +60,9 @@ typedef struct {
     gchar               *slot_source;
     gchar               *slot_before;
     gchar               *slot_after;
+    ClawtFilePlanSectionFunc section_func;   /* deferred region */
+    gpointer             section_data;
+    GDestroyNotify       section_destroy;
     /* secret */
     ClawtSecretRef      *ref;
     gchar               *base_dir;
@@ -176,6 +179,8 @@ op_free(gpointer data)
     g_free(op->slot_source);
     g_free(op->slot_before);
     g_free(op->slot_after);
+    if (op->section_destroy != NULL && op->section_data != NULL)
+        op->section_destroy(op->section_data);
     g_clear_pointer(&op->ref, clawt_secret_ref_free);
     g_free(op->base_dir);
     g_free(op->what);
@@ -373,6 +378,39 @@ clawt_file_plan_region(ClawtFilePlan       *self,
     op->end = g_strdup(end_marker);
     op->content = g_strdup(section);
     op->flavour = flavour;
+}
+
+void
+clawt_file_plan_region_deferred(ClawtFilePlan            *self,
+                                const gchar              *path,
+                                const gchar              *begin_marker,
+                                const gchar              *end_marker,
+                                ClawtFilePlanSectionFunc  func,
+                                gpointer                  data,
+                                GDestroyNotify            destroy,
+                                ClawtFilePlanRegion       flavour)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(func != NULL);
+    g_return_if_fail(path != NULL && begin_marker != NULL &&
+                     end_marker != NULL);
+
+    /*
+     * Made as an ordinary region with an empty section, so the key, the
+     * absorb rule and the splice are the same op's: a newer plan's
+     * deferred region replaces an older literal one and the other way
+     * round.
+     */
+    clawt_file_plan_region(self, path, begin_marker, end_marker, "",
+                           flavour);
+    op = last_op(self, OP_REGION);
+    g_return_if_fail(op != NULL);
+
+    op->section_func = func;
+    op->section_data = data;
+    op->section_destroy = destroy;
 }
 
 void
@@ -756,7 +794,14 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     g_autofree gchar *section = NULL;
     guint attempt;
 
-    section = fill_slot(op);
+    /* A deferred section is worked out here, on the worker. */
+    if (op->section_func != NULL) {
+        section = op->section_func(op->section_data);
+        if (section == NULL)
+            section = g_strdup("");
+    } else {
+        section = fill_slot(op);
+    }
 
     /*
      * Everything outside the markers is the user's, so the splice is

@@ -2011,41 +2011,20 @@ clawt_ipc_server_set_agent_filter(ClawtIpcServer      *self,
     self->agent_filter_destroy = destroy;
 }
 
-gboolean
-clawt_ipc_server_add_agent_socket(ClawtIpcServer  *self,
-                                  const gchar     *agent_id,
-                                  const gchar     *path,
-                                  GError         **error)
+GSocket *
+clawt_ipc_agent_socket_bind(const gchar *path, GError **error)
 {
     g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocket) socket = NULL;
     g_autofree gchar *expanded = NULL;
     g_autofree gchar *dir = NULL;
-    AgentSocket *agent_socket;
-    AgentSocket *existing;
 
-    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
-    g_return_val_if_fail(agent_id != NULL && *agent_id != '\0', FALSE);
-    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(path != NULL, NULL);
 
     expanded = clawt_expand_path(path);
 
-    /*
-     * Already listening there for this agent: nothing to do.  A start
-     * after a crash, or a second start racing the first, must not take
-     * the socket away from a box that has it bound.
-     */
-    existing = g_hash_table_lookup(self->agent_sockets, agent_id);
-
-    if (existing != NULL) {
-        if (g_strcmp0(existing->path, expanded) == 0)
-            return TRUE;
-
-        /* Somewhere else now (daemon.socket moved): the old one goes. */
-        clawt_ipc_server_remove_agent_socket(self, agent_id);
-    }
-
     if (!clawt_check_socket_path(expanded, error))
-        return FALSE;
+        return NULL;
 
     /*
      * 0700 on the directory, as on the operator socket's: the socket's
@@ -2055,33 +2034,114 @@ clawt_ipc_server_add_agent_socket(ClawtIpcServer  *self,
     dir = g_path_get_dirname(expanded);
 
     if (!clawt_ensure_dir(dir, 0700, error))
-        return FALSE;
+        return NULL;
 
+    /*
+     * A connect probe, which is the reason this is not on the main
+     * context: a stale path is answered at once, and a live one whose
+     * owner is not accepting can keep connect() waiting.
+     */
     if (!clear_stale_socket(expanded, error))
-        return FALSE;
+        return NULL;
 
-    agent_socket = g_new0(AgentSocket, 1);
-    agent_socket->server = self;
-    agent_socket->agent_id = g_strdup(agent_id);
-    agent_socket->service = g_socket_service_new();
-    address = g_unix_socket_address_new(expanded);
-
-    if (!g_socket_listener_add_address(
-            G_SOCKET_LISTENER(agent_socket->service), address,
-            G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
-            error)) {
+    socket = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+                          G_SOCKET_PROTOCOL_DEFAULT, error);
+    if (socket == NULL) {
         g_prefix_error(error, "listening on %s: ", expanded);
-        agent_socket_free(agent_socket);
-        return FALSE;
+        return NULL;
     }
 
-    /* Set only once it is ours to unlink: a failed bind leaves no path. */
-    agent_socket->path = g_strdup(expanded);
+    address = g_unix_socket_address_new(expanded);
+
+    if (!g_socket_bind(socket, address, TRUE, error)) {
+        g_prefix_error(error, "listening on %s: ", expanded);
+        return NULL;
+    }
+
+    /* Bound, so the path is ours to unlink from here on a failure. */
+    if (!g_socket_listen(socket, error)) {
+        g_prefix_error(error, "listening on %s: ", expanded);
+        g_socket_close(socket, NULL);
+        g_unlink(expanded);
+        return NULL;
+    }
 
     if (g_chmod(expanded, 0600) != 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not restrict %s to the owner: %s",
                     expanded, g_strerror(errno));
+        g_socket_close(socket, NULL);
+        g_unlink(expanded);
+        return NULL;
+    }
+
+    return g_steal_pointer(&socket);
+}
+
+gboolean
+clawt_ipc_server_has_agent_socket(ClawtIpcServer *self,
+                                  const gchar    *agent_id,
+                                  const gchar    *path)
+{
+    g_autofree gchar *expanded = NULL;
+    AgentSocket *existing;
+
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+
+    if (agent_id == NULL || path == NULL)
+        return FALSE;
+
+    existing = g_hash_table_lookup(self->agent_sockets, agent_id);
+    if (existing == NULL)
+        return FALSE;
+
+    expanded = clawt_expand_path(path);
+
+    return g_strcmp0(existing->path, expanded) == 0;
+}
+
+gboolean
+clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
+                                    const gchar     *agent_id,
+                                    const gchar     *path,
+                                    GSocket         *socket,
+                                    GError         **error)
+{
+    g_autofree gchar *expanded = NULL;
+    AgentSocket *agent_socket;
+    AgentSocket *existing;
+
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL && *agent_id != '\0', FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(G_IS_SOCKET(socket), FALSE);
+
+    expanded = clawt_expand_path(path);
+
+    /*
+     * Anything this agent was listening on before goes.  At the same
+     * path it is the stale listener whose file this socket replaced, so
+     * it is dropped without unlinking -- the path is the new socket's.
+     */
+    existing = g_hash_table_lookup(self->agent_sockets, agent_id);
+
+    if (existing != NULL) {
+        if (g_strcmp0(existing->path, expanded) == 0)
+            g_clear_pointer(&existing->path, g_free);
+        clawt_ipc_server_remove_agent_socket(self, agent_id);
+    }
+
+    agent_socket = g_new0(AgentSocket, 1);
+    agent_socket->server = self;
+    agent_socket->agent_id = g_strdup(agent_id);
+    agent_socket->service = g_socket_service_new();
+
+    /* The path is ours to unlink from here on, whatever happens next. */
+    agent_socket->path = g_strdup(expanded);
+
+    if (!g_socket_listener_add_socket(
+            G_SOCKET_LISTENER(agent_socket->service), socket, NULL, error)) {
+        g_prefix_error(error, "listening on %s: ", expanded);
         agent_socket_free(agent_socket);
         return FALSE;
     }
@@ -2094,6 +2154,40 @@ clawt_ipc_server_add_agent_socket(ClawtIpcServer  *self,
                         agent_socket);
 
     return TRUE;
+}
+
+gboolean
+clawt_ipc_server_add_agent_socket(ClawtIpcServer  *self,
+                                  const gchar     *agent_id,
+                                  const gchar     *path,
+                                  GError         **error)
+{
+    g_autoptr(GSocket) socket = NULL;
+    AgentSocket *existing;
+
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL && *agent_id != '\0', FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    /*
+     * Already listening there for this agent: nothing to do.  A start
+     * after a crash, or a second start racing the first, must not take
+     * the socket away from a box that has it bound.
+     */
+    if (clawt_ipc_server_has_agent_socket(self, agent_id, path))
+        return TRUE;
+
+    /* Somewhere else now (daemon.socket moved): the old one goes. */
+    existing = g_hash_table_lookup(self->agent_sockets, agent_id);
+    if (existing != NULL)
+        clawt_ipc_server_remove_agent_socket(self, agent_id);
+
+    socket = clawt_ipc_agent_socket_bind(path, error);
+    if (socket == NULL)
+        return FALSE;
+
+    return clawt_ipc_server_adopt_agent_socket(self, agent_id, path, socket,
+                                               error);
 }
 
 guint

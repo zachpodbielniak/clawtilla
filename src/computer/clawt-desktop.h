@@ -131,6 +131,22 @@ void clawt_desktop_set_allow_recording(ClawtDesktop *self, gboolean allow);
 gboolean clawt_desktop_get_allow_recording(ClawtDesktop *self);
 
 /**
+ * clawt_desktop_probe_backend:
+ * @self: a #ClawtDesktop
+ *
+ * The backend clawt_desktop_resolve_backend() would choose, worked out
+ * without changing @self: the configured one, the guest when there is
+ * one, else gowl if its socket answers a connect, else GNOME if
+ * gnome-desktop-mcp is installed.  Safe on a worker thread, which is
+ * where an agent start asks it, because the gowl probe is a connect()
+ * the daemon's main context must not wait on.
+ *
+ * Returns: the backend, or %CLAWT_DESKTOP_BACKEND_AUTO when none is
+ *   reachable
+ */
+ClawtDesktopBackend clawt_desktop_probe_backend(ClawtDesktop *self);
+
+/**
  * clawt_desktop_resolve_backend:
  * @self: a #ClawtDesktop
  * @error: (out) (optional): return location for a #GError
@@ -218,6 +234,19 @@ gboolean clawt_desktop_tool_is_acting(const gchar *tool_name);
  * Returns: %TRUE if it records input
  */
 gboolean clawt_desktop_tool_is_recording(const gchar *tool_name);
+
+/**
+ * clawt_desktop_describe_probed:
+ * @self: a #ClawtDesktop
+ * @probed: what clawt_desktop_probe_backend() answered
+ *
+ * clawt_desktop_describe() for a backend already probed elsewhere, so
+ * describing does no I/O of its own.
+ *
+ * Returns: (transfer full): the description
+ */
+gchar *clawt_desktop_describe_probed(ClawtDesktop        *self,
+                                     ClawtDesktopBackend  probed);
 
 /**
  * clawt_desktop_describe:

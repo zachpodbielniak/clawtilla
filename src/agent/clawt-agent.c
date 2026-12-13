@@ -3064,13 +3064,35 @@ clawt_agent_computer_text_for_operator(const gchar  *computer_type,
     return detail;
 }
 
+static gchar *describe_computer(ClawtAgent          *self,
+                                gboolean             probed,
+                                ClawtDesktopBackend  backend);
+
 gchar *
 clawt_agent_describe_computer(ClawtAgent *self)
 {
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+    return describe_computer(self, FALSE, CLAWT_DESKTOP_BACKEND_AUTO);
+}
+
+gchar *
+clawt_agent_describe_computer_probed(ClawtAgent          *self,
+                                     ClawtDesktopBackend  desktop_backend)
+{
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+    return describe_computer(self, TRUE, desktop_backend);
+}
+
+/* Probes the desktop itself unless @probed says it was done. */
+static gchar *
+describe_computer(ClawtAgent          *self,
+                  gboolean             probed,
+                  ClawtDesktopBackend  backend)
+{
     g_autoptr(GString) out = NULL;
     g_autofree gchar *computer_text = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
 
     if (self->computer == NULL && self->desktop == NULL)
         return g_strdup("You have no computer.");
@@ -3099,8 +3121,9 @@ clawt_agent_describe_computer(ClawtAgent *self)
      * guessing wrong in the confident direction is the bad one.
      */
     if (self->desktop != NULL) {
-        g_autofree gchar *desktop_text =
-            clawt_desktop_describe(self->desktop);
+        g_autofree gchar *desktop_text = probed
+            ? clawt_desktop_describe_probed(self->desktop, backend)
+            : clawt_desktop_describe(self->desktop);
 
         if (desktop_text != NULL) {
             if (out->len > 0)

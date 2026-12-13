@@ -595,6 +595,57 @@ gboolean clawt_ipc_server_add_agent_socket(ClawtIpcServer  *self,
                                            GError         **error);
 
 /**
+ * clawt_ipc_agent_socket_bind:
+ * @path: where the socket goes
+ *
+ * The half of clawt_ipc_server_add_agent_socket() that waits on the
+ * filesystem, safe on any thread: refuses a path too long for a unix
+ * socket, makes its directory 0700, clears a stale socket after a
+ * connect probe says nothing is listening, binds, listens and restricts
+ * it to the owner.  An agent start runs it on a worker, because the
+ * probe is a connect() and the daemon's main context must not wait on
+ * one; clawt_ipc_server_adopt_agent_socket() then serves it.
+ *
+ * Returns: (transfer full) (nullable): the listening socket, or %NULL
+ *   with @error set
+ */
+GSocket *clawt_ipc_agent_socket_bind(const gchar  *path,
+                                     GError      **error);
+
+/**
+ * clawt_ipc_server_has_agent_socket:
+ * @self: a #ClawtIpcServer
+ * @agent_id: (nullable): an agent id
+ * @path: (nullable): where it should be listening
+ *
+ * Returns: %TRUE when @agent_id already has its socket at @path, so a
+ *   start has nothing to bind
+ */
+gboolean clawt_ipc_server_has_agent_socket(ClawtIpcServer *self,
+                                           const gchar    *agent_id,
+                                           const gchar    *path);
+
+/**
+ * clawt_ipc_server_adopt_agent_socket:
+ * @self: a #ClawtIpcServer
+ * @agent_id: the agent the socket belongs to
+ * @path: where it was bound
+ * @socket: what clawt_ipc_agent_socket_bind() returned
+ * @error: return location for a #GError, or %NULL
+ *
+ * Serves @socket as @agent_id's own socket, on the main context, and
+ * takes over unlinking @path.  Whatever the agent was listening on
+ * before is closed first.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
+                                             const gchar     *agent_id,
+                                             const gchar     *path,
+                                             GSocket         *socket,
+                                             GError         **error);
+
+/**
  * clawt_ipc_server_remove_agent_socket:
  * @self: a #ClawtIpcServer
  * @agent_id: an agent id

@@ -673,31 +673,6 @@ clawt_daemon_agent_sockets_setup(ClawtDaemon *self)
     }
 }
 
-gboolean
-clawt_daemon_agent_socket_open(ClawtDaemon  *self,
-                               const gchar  *agent_id,
-                               GError      **error)
-{
-    g_autofree gchar *path = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
-    g_return_val_if_fail(agent_id != NULL, FALSE);
-
-    /* An embedded daemon with no IPC has no clients to give a socket to. */
-    if (self->ipc_server == NULL)
-        return TRUE;
-
-    path = clawt_config_agent_socket_path(self->config, agent_id);
-
-    if (!clawt_ipc_server_add_agent_socket(self->ipc_server, agent_id, path,
-                                           error)) {
-        g_prefix_error(error, "agent %s: its own daemon socket: ", agent_id);
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
 void
 clawt_daemon_agent_socket_close(ClawtDaemon *self, const gchar *agent_id)
 {
