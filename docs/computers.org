@@ -849,6 +849,20 @@ For a container or distrobox agent, ~agent.list~ (and ~agent.show~) carry:
 
 The same keys apply to a [[#distrobox-limits][distrobox]], which is a podman container underneath; its usage is not sampled.
 
+*** /tmp: a host directory, measured and aged out (since 0.89.0)
+:PROPERTIES:
+:CUSTOM_ID: container-tmp
+:END:
+
+A container's /tmp used to be in its writable layer.  It is not a tmpfs in a =clawt-*= container and the containers live for weeks, so the full clones and builds agents made there for comparisons grew without bound -- 72 GiB in one machine, 140 GiB across a fleet -- where nothing on the host could see them (VENTURE #430).
+
+- *The mount.*  A container is created with =<workspace>/tmp= on the host bound rw at /tmp, with the shared SELinux relabel the other mounts get, made mode 1777 so a non-root user in the image writes there too.  =TMPDIR= stays /tmp, which is now that directory.  A mount the agent declares at /tmp itself wins.  Its size shows from the host (=du=), and it survives a recreate only as long as clawtilla keeps it.
+- *Existing containers get it at their next rebuild* (=clawtilla computer rebuild=), never by being recreated behind the agent's back: the adoption's comparison counts the /tmp mount neither as added nor as removed.  Until then the status says "tmp not mounted, rebuild to apply", and the sweep reaches their /tmp through =podman exec=.
+- *The sweep.*  Hourly, for every container and VM computer, while the agent has no task pending or running: each top-level entry of /tmp with nothing in it modified for ~computer.tmp_keep_days~ (default 2) is removed -- from the host when /tmp is mounted (=clawt_disk_age_out()=, confined to that directory with =clawt_remove_tree()=), through =podman exec= in a running container that has no mount yet, and over the VM's own exec (ssh) in a running VM.  A stopped machine is never started for it.  The X11 and ICE socket directories are never touched.  A name that is not valid UTF-8 is handled like any other, and an entry that cannot be read or removed is logged and skipped, never a reason to stop.  0 turns it off.  A distrobox's /tmp is the host's own and is not swept.
+- *Scratch that belongs to a conversation* goes in =$CLAWT_SESSION_DIR=, which goes to the trash when the conversation ends, as before; agents are told so in =TOOLS.org=, and the checkout paragraph tells them to use =git worktree add= from the task's checkout for a before/after comparison, never a fresh full clone and build per variant.
+- *Status.*  The same pass measures /tmp (on the host, or =du -skx /tmp= inside a running machine) and a container's writable layer (=podman ps --size=, which can fail on an undecodable name; then it is left out rather than wrong).  ~agent.list~ and ~computer.status~ carry ~computer_disk~: ~tmp_bytes~ and ~layer_bytes~ (-1 when not measured), ~tmp_mounted~ (null for a VM or when podman could not say), ~warn_bytes~ and ~measured_at~.  =clawt_container_disk_summary()= words it -- "/tmp 3.2 GiB, writable layer 1.4 GiB -- tmp not mounted, rebuild to apply" -- and =clawt_container_agent_detail()= adds that line, so ~clawtilla computer status~, ~clawtilla agent show~, the Fleet page and the Computer tab in all three clients show it.  Past ~computer.tmp_warn_gb~ (default 20) it adds "over computer.tmp_warn_gb" and the daemon logs a warning.
+- On btrfs the space a sweep frees shows up later, and smaller, than =du= suggests: compression, and snapshots that still hold the blocks.
+
 *** Across daemon restarts: adopted, not recreated
 :PROPERTIES:
 :CUSTOM_ID: container-restarts

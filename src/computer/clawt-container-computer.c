@@ -8,6 +8,8 @@
  */
 
 #include "clawtilla.h"
+
+#include <glib/gstdio.h>
 #include "computer/clawt-container-computer.h"
 
 #include <json-glib/json-glib.h>
@@ -56,6 +58,9 @@ struct _ClawtContainerComputer {
 
     /* podman's init as PID 1; see clawt_container_computer_set_init(). */
     gboolean        init;
+
+    /* The host directory bound at /tmp, or NULL; see ..._set_tmp_dir(). */
+    gchar          *tmp_dir;
 
     /*
      * @lock guards what a worker thread writes and the main loop reads:
@@ -644,6 +649,44 @@ clawt_container_computer_get_init(ClawtContainerComputer *self)
     return self->init;
 }
 
+void
+clawt_container_computer_set_tmp_dir(ClawtContainerComputer *self,
+                                      const gchar            *tmp_dir)
+{
+    g_return_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self));
+
+    g_free(self->tmp_dir);
+    self->tmp_dir = (tmp_dir != NULL && *tmp_dir != '\0') ? g_strdup(tmp_dir)
+                                                          : NULL;
+}
+
+const gchar *
+clawt_container_computer_get_tmp_dir(ClawtContainerComputer *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self), NULL);
+
+    return self->tmp_dir;
+}
+
+/* Whether a mount the agent declared already claims @target. */
+static gboolean
+mounts_claim(GPtrArray *mounts, const gchar *target)
+{
+    guint i;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++) {
+        const gchar *have = clawt_mount_get_target(g_ptr_array_index(mounts,
+                                                                     i));
+        g_autofree gchar *clean = (have != NULL)
+            ? g_canonicalize_filename(have, NULL) : NULL;
+
+        if (g_strcmp0(clean, target) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 GHashTable *
 clawt_container_computer_build_create_params(ClawtContainerComputer *self)
 {
@@ -657,8 +700,39 @@ clawt_container_computer_build_create_params(ClawtContainerComputer *self)
     g_hash_table_insert(params, g_strdup("image"), g_strdup(self->image));
     g_hash_table_insert(params, g_strdup("name"), g_strdup(self->name));
 
-    mounts_json = clawt_container_computer_build_mount_json(
-        clawt_computer_get_mounts(CLAWT_COMPUTER(self)));
+    /*
+     * /tmp as a directory clawtilla owns on the host (VENTURE #430):
+     * scratch in the writable layer grew to 72 GiB in one container,
+     * where nothing on the host could see it.  Added here, at create,
+     * and not to the computer's mounts, which the adoption compares: an
+     * existing container gets it at its next rebuild rather than being
+     * recreated for it (mounts_changed() does not count it either way).
+     * A /tmp the agent declared itself wins.
+     */
+    if (self->tmp_dir != NULL &&
+        !mounts_claim(clawt_computer_get_mounts(CLAWT_COMPUTER(self)),
+                      "/tmp")) {
+        g_autoptr(GPtrArray) with_tmp =
+            g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+        GPtrArray *mounts = clawt_computer_get_mounts(CLAWT_COMPUTER(self));
+        ClawtMount *tmp = clawt_mount_new(self->tmp_dir, "/tmp");
+        guint i;
+
+        for (i = 0; mounts != NULL && i < mounts->len; i++)
+            g_ptr_array_add(with_tmp,
+                            clawt_mount_copy(g_ptr_array_index(mounts, i)));
+
+        clawt_mount_set_mode(tmp, CLAWT_MOUNT_MODE_RW);
+        clawt_mount_set_create(tmp, TRUE);
+        clawt_mount_set_relabel(tmp, CLAWT_RELABEL_SHARED);
+        clawt_mount_set_mount_type(tmp, CLAWT_MOUNT_BIND);
+        g_ptr_array_add(with_tmp, tmp);
+
+        mounts_json = clawt_container_computer_build_mount_json(with_tmp);
+    } else {
+        mounts_json = clawt_container_computer_build_mount_json(
+            clawt_computer_get_mounts(CLAWT_COMPUTER(self)));
+    }
     g_hash_table_insert(params, g_strdup("mounts"),
                         g_steal_pointer(&mounts_json));
 
@@ -912,6 +986,10 @@ mounts_changed(ClawtContainerComputer *self, JsonObject *inspected)
             continue;
 
         clean = g_canonicalize_filename(destination, NULL);
+
+        /* clawtilla's own /tmp (..._set_tmp_dir()), never a reason. */
+        if (self->tmp_dir != NULL && strcmp(clean, "/tmp") == 0)
+            continue;
 
         if (!g_hash_table_contains(wanted, clean))
             g_string_append_printf(changes, "%s-%s",
@@ -1209,6 +1287,15 @@ container_provision(ClawtComputer *computer, GError **error)
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_PROVISIONING,
                              NULL);
+
+    /*
+     * The host side of /tmp, made here rather than in the params, which
+     * a test builds without creating anything: 1777 as /tmp is, so a
+     * non-root user in the image writes there too.
+     */
+    if (self->tmp_dir != NULL &&
+        g_mkdir_with_parents(self->tmp_dir, 0700) == 0)
+        g_chmod(self->tmp_dir, 01777);
 
     /* Built where it can be tested; see ..._build_create_params(). */
     params = clawt_container_computer_build_create_params(self);
@@ -2027,6 +2114,7 @@ clawt_container_computer_finalize(GObject *object)
     g_clear_pointer(&self->connection, g_free);
     g_clear_pointer(&self->command, g_free);
     g_clear_pointer(&self->env, g_free);
+    g_clear_pointer(&self->tmp_dir, g_free);
     g_clear_pointer(&self->ports, g_free);
     g_clear_pointer(&self->selinux_level, g_free);
     g_clear_pointer(&self->limits, clawt_container_limits_free);

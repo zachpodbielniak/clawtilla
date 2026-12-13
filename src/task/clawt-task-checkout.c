@@ -2725,7 +2725,11 @@ clawt_task_checkout_guidance(
 		", on branch %s, started from %.12s of %s. Work only there and "
 		"commit on that branch; do not push, merge or touch %s itself "
 		"unless you are asked to. What you changed is read from the "
-		"checkout as a diff against where it started.",
+		"checkout as a diff against where it started. For a before/after "
+		"comparison use `git worktree add` from this checkout into "
+		"$CLAWT_SESSION_DIR, never a fresh full clone; when the task "
+		"finishes its ignored build output and its submodules are "
+		"cleaned away.",
 		clawt_task_get_checkout_branch(task),
 		base != NULL ? base : "",
 		clawt_task_get_checkout_repo(task),

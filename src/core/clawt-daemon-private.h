@@ -177,6 +177,9 @@ struct _ClawtDaemon {
     guint               checkout_tidies;
     /* tests only: a cap in bytes, since the key's unit is a GiB (#430) */
     guint64             checkout_cap_bytes_override;
+    /* agent id -> what its computer's /tmp holds (daemon-disk.c, #430) */
+    GHashTable         *computer_disk;
+    gboolean            tmp_sweep_running;
     /* task id -> gint64*: when its stopped assignee left it (#219) */
     GHashTable         *stop_requeued;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
@@ -1475,6 +1478,39 @@ clawt_daemon_add_container_limits(
 	JsonBuilder *builder,
 	ClawtAgent  *agent
 );
+
+/*
+ * clawt_daemon_computers_sweep_tmp:
+ * The hourly /tmp pass over container and VM computers (daemon-disk.c,
+ * VENTURE #430): measured, and aged out per computer.tmp_keep_days while
+ * the agent has no task pending or running, all on a worker.
+ */
+void clawt_daemon_computers_sweep_tmp(ClawtDaemon *self, gint64 now);
+
+/*
+ * clawt_daemon_computer_tmp_may_sweep:
+ * Whether @agent_id's /tmp may be aged out now: a keep set, and no task
+ * of its pending or running.  Memory only.
+ */
+gboolean clawt_daemon_computer_tmp_may_sweep(ClawtDaemon *self,
+                                             const gchar *agent_id,
+                                             gint64       keep_days);
+
+/*
+ * clawt_daemon_computers_tmp_sweep_running:
+ * Whether that pass is still out on its worker.
+ */
+gboolean clawt_daemon_computers_tmp_sweep_running(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_add_computer_disk:
+ * agent.list's `computer_disk` for @agent_id -- tmp_bytes, layer_bytes
+ * (-1 for unknown), tmp_mounted (null when not a container or unknown),
+ * warn_bytes and measured_at -- once a pass has measured it; nothing
+ * before.
+ */
+void clawt_daemon_add_computer_disk(ClawtDaemon *self, JsonBuilder *builder,
+                                    const gchar *agent_id);
 
 /*
  * team.list's warnings about limits: a value refused and not applied, a

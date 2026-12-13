@@ -631,6 +631,17 @@ create_for(ClawtAgentConfig  *agent_config,
             clawt_agent_config_get_boolean(agent_config,
                                            CLAWT_CONTAINER_INIT_KEY));
 
+        /* /tmp on the host, where its size shows (VENTURE #430). */
+        {
+            g_autofree gchar *workspace =
+                clawt_agent_config_get_workspace(agent_config);
+            g_autofree gchar *tmp = (workspace != NULL)
+                ? g_build_filename(workspace, "tmp", NULL) : NULL;
+
+            clawt_container_computer_set_tmp_dir(
+                CLAWT_CONTAINER_COMPUTER(computer), tmp);
+        }
+
         /*
          * The SELinux level, decided when the object is built because
          * that is the only moment it can matter: podman takes it at

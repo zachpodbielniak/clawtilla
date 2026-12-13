@@ -397,6 +397,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-fleet.c \
 	$(SRCDIR)/core/daemon-computer.c \
 	$(SRCDIR)/core/daemon-usage.c \
+	$(SRCDIR)/core/daemon-disk.c \
 	$(SRCDIR)/core/daemon-screen.c \
 	$(SRCDIR)/core/daemon-design.c \
 	$(SRCDIR)/core/daemon-connector.c \

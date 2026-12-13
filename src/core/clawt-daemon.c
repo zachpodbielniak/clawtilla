@@ -12943,6 +12943,8 @@ clawt_daemon_add_agent_object(ClawtDaemon *self, JsonBuilder *builder,
          * using now. See clawt_daemon_add_container_limits().
          */
         clawt_daemon_add_container_limits(builder, agent);
+        clawt_daemon_add_computer_disk(self, builder,
+                                       clawt_agent_get_id(agent));
     }
 
     /*
@@ -16365,6 +16367,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     g_clear_pointer(&self->checkout_busy, g_hash_table_unref);
     g_clear_pointer(&self->checkout_kept, g_hash_table_unref);
+    g_clear_pointer(&self->computer_disk, g_hash_table_unref);
     /*
      * Stop freed these, but agents and links that end during dispose
      * still signal the daemon, and both tables are made on first use, so

@@ -6521,6 +6521,65 @@ test_checkout_tidy_keeps_the_loop(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * The /tmp sweep (VENTURE #430) never runs under a task: with one
+ * pending or running the agent's scratch may be the work.  Finished, it
+ * may -- unless computer.tmp_keep_days is 0.  And the line every client
+ * shows says what the sweep measured, and when a container needs a
+ * rebuild to get its mount.
+ */
+static void
+test_tmp_sweep_waits_for_tasks(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) made = NULL;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	g_assert_true(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                  "watcher", 2));
+
+	made = ask(&fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Compare", "agent", "watcher",
+		                      NULL));
+	id = json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+		                              "task"), "id");
+	g_assert_false(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                   "watcher", 2));
+
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "compared");
+	g_assert_true(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                  "watcher", 2));
+	g_assert_false(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                   "watcher", 0));
+
+	{
+		g_autoptr(JsonParser) parser = json_parser_new();
+		g_autofree gchar *line = NULL;
+		g_autofree gchar *mounted = NULL;
+
+		g_assert_true(json_parser_load_from_data(parser,
+			"{\"tmp_bytes\": 3221225472, \"layer_bytes\": 1048576,"
+			" \"tmp_mounted\": false, \"warn_bytes\": 1073741824}",
+			-1, NULL));
+		line = clawt_container_disk_summary(
+			json_node_get_object(json_parser_get_root(parser)));
+		g_assert_cmpstr(line, ==, "/tmp 3.0 GiB, writable layer 1 MiB -- "
+		                "tmp not mounted, rebuild to apply -- over "
+		                "computer.tmp_warn_gb");
+
+		g_assert_true(json_parser_load_from_data(parser,
+			"{\"tmp_bytes\": 0, \"layer_bytes\": -1,"
+			" \"tmp_mounted\": null, \"warn_bytes\": 0}", -1, NULL));
+		mounted = clawt_container_disk_summary(
+			json_node_get_object(json_parser_get_root(parser)));
+		g_assert_cmpstr(mounted, ==, "/tmp 0 MiB");
+	}
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -6658,6 +6717,8 @@ main(
 	                test_checkout_cap_oldest_first);
 	g_test_add_func("/task-store/checkouts/tidy-keeps-the-loop",
 	                test_checkout_tidy_keeps_the_loop);
+	g_test_add_func("/task-store/computers/tmp-sweep-waits-for-tasks",
+	                test_tmp_sweep_waits_for_tasks);
 	g_test_add_func("/task-store/checkouts/cancel-during-open",
 	                test_cancel_during_open);
 	g_test_add_func("/task-store/projects/migration",

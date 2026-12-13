@@ -820,6 +820,8 @@ clawt_daemon_handle_computer(
                                         clawt_computer_get_state(computer)));
         json_builder_set_member_name(builder, "description");
         json_builder_add_string_value(builder, described);
+        /* What /tmp and the writable layer hold (VENTURE #430). */
+        clawt_daemon_add_computer_disk(self, builder, agent_id);
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));

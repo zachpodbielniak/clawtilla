@@ -3782,6 +3782,7 @@ on_task_prune_tick(
 	                                   now - CLAWT_DAEMON_TASK_LIVE_SECONDS);
 
 	clawt_daemon_tasks_sweep_checkouts(self, now);
+	clawt_daemon_computers_sweep_tmp(self, now);
 
 	days = clawt_config_get_int(self->config,
 	                            "orchestration.task_retention_days");

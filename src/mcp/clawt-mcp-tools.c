@@ -5797,6 +5797,22 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
                     ", and inside your computer\nthe same name under ~%s~",
                     guest);
             g_string_append(out, ".\n\n");
+
+            /*
+             * VENTURE #430: comparison trees in a container's bare /tmp
+             * -- a full clone and a full build per variant -- reached
+             * 72 GiB in one machine, where the host could not see it.
+             */
+            g_string_append(out,
+                "Scratch goes there, not in bare ~/tmp~: /tmp is aged "
+                "out after\n"
+                "~computer.tmp_keep_days~ and is measured against your "
+                "machine. For a\n"
+                "before/after comparison, ~git worktree add~ from the "
+                "task's checkout\n"
+                "(or ~git clone --shared~) into that directory -- never "
+                "a fresh full\n"
+                "clone and a full build per variant.\n\n");
         }
     }
 

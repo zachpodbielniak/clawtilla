@@ -85,6 +85,7 @@ Limits have three levels, most specific wins key by key: the agent's `computer.c
 - `keep: false`: a stop destroys the container; `computer stop|restart` then require `--remove`.
 - `podman rm -f clawt-<agent>` is recoverable: next `agent start` provisions anew. Only a podman 404 means "gone". `computer status` reports remembered state until a start reconciles.
 - `clawtilla image` lists suggested images; add your own under `defaults.container_images` (`"ref -- note"`).
+- `/tmp` (0.89.0): a new container binds `<workspace>/tmp` on the host at `/tmp` (rw, shared relabel, 1777). An older container gets it only at `clawtilla computer rebuild AGENT` -- never recreated for it; until then `computer status` / `agent show` print `disk: /tmp N GiB, writable layer M GiB -- tmp not mounted, rebuild to apply`. Hourly, while the agent has no pending/running task, top-level `/tmp` entries untouched for `computer.tmp_keep_days` (2; 0 off) are removed: from the host when mounted, via `podman exec` when not, over ssh in a running VM (a stopped machine is never started for it). Past `computer.tmp_warn_gb` (20) the line says `over computer.tmp_warn_gb`. Agents: scratch in `$CLAWT_SESSION_DIR`, comparisons with `git worktree add` from the task checkout, never a fresh clone + build per variant. A distrobox's `/tmp` is the host's and is not swept. On btrfs freed space appears later than `du` says.
 
 ## distrobox
 

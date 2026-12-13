@@ -22,7 +22,7 @@ See [spending-and-usage.md](spending-and-usage.md).
 | Command | What it does |
 |---|---|
 | `clawtilla computer exec <agent> [--] COMMAND...` | run a command (an argv, not a shell line; use `bash -c '...'` for pipes) |
-| `clawtilla computer status <agent>` | the machine's state |
+| `clawtilla computer status <agent>` | the machine's state, and (0.89.0) a `disk:` line: `/tmp` and writable-layer size, "tmp not mounted, rebuild to apply", over `computer.tmp_warn_gb` |
 | `clawtilla computer start <agent>` | power it on |
 | `clawtilla computer stop <agent> [--remove]` / `restart <agent> [--remove]` | `--remove` is required when stopping destroys it (a container's default) |
 | `clawtilla computer rebuild <agent>` | rebuild the machine (refused while the agent runs) |
