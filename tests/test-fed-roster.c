@@ -573,6 +573,14 @@ test_fleet_lead_and_tasks(void)
  * there for the main context's timer to fire BUILD_TICKS more times: on a
  * worker it does, and the build goes on; on the main thread the timer
  * cannot fire, and the hook gives up after a second and says so.
+ *
+ * The timer also stands still while the main thread is busy with
+ * something else, and agent.set is: its reply waits for the fleet's
+ * re-render, which for 500 agents took 6.5 seconds under ASan at a load
+ * of 20 -- and the build it triggers ran on its worker inside that
+ * window, so the gate counted a build that was off the loop as one that
+ * stopped it.  A build whose window overlaps that request is excused
+ * rather than judged, and at least one build must still be judged.
  */
 #define BUILD_TICKS (10)
 
@@ -582,6 +590,8 @@ typedef struct {
     gint     builds;           /* atomic */
     gint     on_main;          /* atomic: builds that ran on the main thread */
     gint     starved;          /* atomic: builds during which the timer stood still */
+    gint     main_busy;        /* atomic: the main thread is inside a request of its own */
+    gint     excused;          /* atomic: builds that stalled while main_busy was set */
 } BuildWatch;
 
 static gboolean
@@ -601,13 +611,17 @@ watch_build(
     BuildWatch *w = user_data;
     gint start = g_atomic_int_get(&w->ticks);
     gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+    gboolean busy_at_start = g_atomic_int_get(&w->main_busy);
 
     g_atomic_int_inc(&w->builds);
     if (g_thread_self() == w->main_thread)
         g_atomic_int_inc(&w->on_main);
     while (g_atomic_int_get(&w->ticks) - start < BUILD_TICKS) {
         if (g_get_monotonic_time() > deadline) {
-            g_atomic_int_inc(&w->starved);
+            if (busy_at_start || g_atomic_int_get(&w->main_busy))
+                g_atomic_int_inc(&w->excused);
+            else
+                g_atomic_int_inc(&w->starved);
             return;
         }
         g_usleep(1000);
@@ -667,9 +681,13 @@ test_many_agents_keep_the_loop(void)
     before = g_atomic_int_get(&watch.builds);
     {
         gint64 asked = g_get_monotonic_time();
-        g_autoptr(JsonObject) r = ask(p.ca, "agent.set",
+        g_autoptr(JsonObject) r = NULL;
+
+        g_atomic_int_set(&watch.main_busy, 1);
+        r = ask(p.ca, "agent.set",
             payload_of("{\"agent\":\"a-many-000\",\"key\":\"description\","
                        "\"value\":\"Changed while the loop ran.\"}"), &error);
+        g_atomic_int_set(&watch.main_busy, 0);
         g_assert_no_error(error);
         /* What the reply costs: it waits for the fleet's re-render. */
         g_test_message("agent.set on %u agents answered in %" G_GINT64_FORMAT
@@ -679,10 +697,10 @@ test_many_agents_keep_the_loop(void)
     changed = wait_for_fleet(&p, p.cb, "alpha", many_000_changed,
                              (gpointer)"Changed while the loop ran.", "the change on B");
     g_test_message("roster builds %d (%d after the change), on the main thread %d, "
-                   "with the timer stopped %d, ticks %d",
+                   "with the timer stopped %d (excused %d), ticks %d",
                    g_atomic_int_get(&watch.builds), g_atomic_int_get(&watch.builds) - before,
                    g_atomic_int_get(&watch.on_main), g_atomic_int_get(&watch.starved),
-                   g_atomic_int_get(&watch.ticks));
+                   g_atomic_int_get(&watch.excused), g_atomic_int_get(&watch.ticks));
     clawt_daemon_federation_set_roster_build_hook(NULL, NULL);
     g_source_destroy(ticker);
     g_source_unref(ticker);
@@ -690,6 +708,7 @@ test_many_agents_keep_the_loop(void)
     g_assert_cmpint(g_atomic_int_get(&watch.builds) - before, >=, 1);
     g_assert_cmpint(g_atomic_int_get(&watch.on_main), ==, 0);
     g_assert_cmpint(g_atomic_int_get(&watch.starved), ==, 0);
+    g_assert_cmpint(g_atomic_int_get(&watch.builds) - g_atomic_int_get(&watch.excused), >=, 1);
 
     /* The roster is the 500, capped there. */
     built = clawt_daemon_federation_build_roster(p.a, "bravo-lab");
