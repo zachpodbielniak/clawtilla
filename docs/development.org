@@ -119,6 +119,13 @@ side, one per core (~TEST_JOBS=N~ to change it; ~TEST_TIMEOUT~ seconds
 per test, default 1800), through ~tools/clawt-test-run.sh~.  Each test
 writes to its own log, ~build/<type>/test-logs/<name>.log~, and has a
 private ~TMPDIR~ of its own under the run's (~/tmp/clawt-run-*/<n>~).
+~HOME~ is ~<run>/no-home~, which does not exist when the run starts but
+is written to during it (crispy's compile cache and ccache's land under
+~~/.cache~).  A green run removes the whole ~clawt-run-*~ directory --
+each passing test's directory as it passes, then ~no-home~ and the
+listing directory the serial markers are read under -- and fails if
+anything else is left in it.  A failing run keeps all of it, as
+evidence.
 The run ends with a summary: how many passed, the five slowest, and
 every test that did not pass with its verdict, the path of its log and
 the first line of that log saying what went wrong.

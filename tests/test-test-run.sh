@@ -146,4 +146,52 @@ grep -q 'marks /timed/renamed-away serial, and test-timed has no such test' out.
 [[ ! -e "${bin}/test-timed.calls" ]] ||
 	fail 'a test ran before the stale marker was refused'
 
+# ── A green run leaves nothing; a failing one keeps its evidence ──────
+#
+# HOME is a path that does not exist when the run starts, but crispy and
+# ccache write under it, so the run's directory outlived every green run
+# as clawt-run-*/no-home.  And a binary listed for its markers (-l) may
+# leave the fixtures its main() made before g_test_run().  The floor is
+# stubbed here: it is checked above, and a green run of three fakes is
+# what this part needs.
+
+printf '#!/bin/sh\nexit 0\n' > tools/clawt-test-floor.sh
+# shellcheck disable=SC2016 # expanded by the fake, not here
+fake test-home 'mkdir -p "${HOME}/.cache/crispy" && : > "${HOME}/.cache/crispy/x.so"; exit 0'
+cat > "${bin}/test-listed" << 'EOF'
+#!/bin/sh
+# Leaves a directory when listed, as a main() that makes fixtures does.
+if [ "${1:-}" = "-l" ]
+then
+	mkdir "${TMPDIR}/clawt-fixture-made-early"
+	printf '# /listed/wall-clock\n'
+	exit 0
+fi
+exit 0
+EOF
+chmod +x "${bin}/test-listed"
+printf '%s\n' '/* clawt-test: serial /listed/wall-clock */' \
+	> "${fixture}/tests/test-listed.c"
+
+clear_runs () {
+	find runs -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+}
+
+clear_runs
+bash tools/clawt-test-run.sh -b build/fake "${bin}/test-good" \
+	"${bin}/test-home" "${bin}/test-listed" > out.log 2>&1 ||
+	fail 'a run of three passing binaries failed'
+grep -q 'All tests passed.' out.log || fail 'the green run did not say so'
+left="$(find runs -mindepth 1 | head -n 5)"
+[[ -z "${left}" ]] || fail "a green run left ${left}"
+
+clear_runs
+if bash tools/clawt-test-run.sh -b build/fake "${bin}/test-bad" \
+	"${bin}/test-home" > out.log 2>&1
+then
+	fail 'a run with a failure passed'
+fi
+compgen -G 'runs/clawt-run-*/no-home/.cache/crispy/x.so' > /dev/null ||
+	fail 'a failing run did not keep its HOME'
+
 echo 'test-test-run: OK'
