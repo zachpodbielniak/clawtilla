@@ -33,6 +33,8 @@ typedef enum {
     NEEDS_DECISION_INBOX,
     NEEDS_PEER_COMMS,
     NEEDS_COMPUTER,
+    /* A computer, and computer.confine_tools on (VENTURE #431). */
+    NEEDS_CONFINED_COMPUTER,
     NEEDS_MEMORY,
     NEEDS_RECALL,
     NEEDS_FLEET_ADMIN,
@@ -569,6 +571,66 @@ static const ClawtParamInfo computer_exec_params[] = {
     { "timeout",     "integer",
       "Seconds before giving up. Defaults to 120. Always set one for "
       "anything that might wait for input.", FALSE }
+};
+
+/*
+ * The computer's file tools (VENTURE #431), for an agent whose own Read,
+ * Write, Edit, Glob and Grep were taken away.  Shaped like those, so an
+ * agent that knows them reaches for these without being taught.
+ */
+static const ClawtParamInfo computer_read_params[] = {
+    { "path",   "string",
+      "The file, as your computer spells it. A relative path starts at your "
+      "workspace in the computer.", TRUE },
+    { "offset", "integer", "The first line to show, from 1. Defaults to 1.",
+      FALSE },
+    { "limit",  "integer", "How many lines. Defaults to 2000.", FALSE }
+};
+
+static const ClawtParamInfo computer_write_params[] = {
+    { "path",    "string",
+      "The file, as your computer spells it; its directory is made if "
+      "missing. A relative path starts at your workspace in the computer.",
+      TRUE },
+    { "content", "string", "Everything the file is to hold.", TRUE }
+};
+
+static const ClawtParamInfo computer_edit_params[] = {
+    { "path",        "string", "The file, as your computer spells it.", TRUE },
+    { "old_string",  "string",
+      "The exact text to replace, whitespace included. It must occur once "
+      "unless replace_all is set.", TRUE },
+    { "new_string",  "string", "What to put in its place.", TRUE },
+    { "replace_all", "boolean", "Replace every occurrence.", FALSE }
+};
+
+static const ClawtParamInfo computer_glob_params[] = {
+    { "pattern", "string",
+      "A glob, such as src/**/*.c; ** crosses directories.", TRUE },
+    { "path",    "string",
+      "The directory to match it in. Defaults to your workspace in the "
+      "computer.", FALSE },
+    { "offset",  "integer", "Listing lines to skip, for the next page.",
+      FALSE },
+    { "limit",   "integer", "Listing lines to show. Defaults to 250.", FALSE }
+};
+
+static const ClawtParamInfo computer_grep_params[] = {
+    { "pattern",     "string", "A regular expression.", TRUE },
+    { "path",        "string",
+      "The file or directory to search. Defaults to your workspace in the "
+      "computer.", FALSE },
+    { "glob",        "string", "Only files whose names match this, such as "
+      "*.c.", FALSE },
+    { "ignore_case", "boolean", "Match regardless of case.", FALSE },
+    { "files_only",  "boolean",
+      "List the files that match rather than the lines.", FALSE },
+    { "context",     "integer", "Lines of context around each match.",
+      FALSE },
+    { "offset",      "integer", "Listing lines to skip, for the next page.",
+      FALSE },
+    { "limit",       "integer", "Listing lines to show. Defaults to 250.",
+      FALSE }
 };
 
 /* The display tools (0.51.0): a virtual screen's own pixels. */
@@ -1955,6 +2017,31 @@ static const ToolDefinition tools[] = {
     TOOL("clawtilla_computer_state",
          "Describe your computer: what it is and what you can reach from it.",
          NEEDS_COMPUTER, no_params, CLAWT_ACTION_READ),
+
+    TOOL("clawtilla_computer_read",
+         "Read a file in your computer, with line numbers. Long files come "
+         "a page at a time: the last line says the offset for the next.",
+         NEEDS_CONFINED_COMPUTER, computer_read_params, CLAWT_ACTION_READ),
+
+    TOOL("clawtilla_computer_write",
+         "Write a whole file in your computer, replacing what is there. "
+         "For a change to part of a file, use clawtilla_computer_edit.",
+         NEEDS_CONFINED_COMPUTER, computer_write_params, CLAWT_ACTION_WRITE),
+
+    TOOL("clawtilla_computer_edit",
+         "Replace exact text in a file in your computer. old_string must "
+         "occur once unless replace_all is set; read the file first and "
+         "copy the text exactly.",
+         NEEDS_CONFINED_COMPUTER, computer_edit_params, CLAWT_ACTION_WRITE),
+
+    TOOL("clawtilla_computer_glob",
+         "Find files in your computer by name pattern.",
+         NEEDS_CONFINED_COMPUTER, computer_glob_params, CLAWT_ACTION_READ),
+
+    TOOL("clawtilla_computer_grep",
+         "Search file contents in your computer with a regular expression "
+         "(ripgrep when the computer has it, grep otherwise).",
+         NEEDS_CONFINED_COMPUTER, computer_grep_params, CLAWT_ACTION_READ),
 
     TOOL("clawtilla_display_screenshot",
          "A picture of your virtual display. Positions in it are the "
@@ -3845,7 +3932,9 @@ clawt_mcp_tools_outward_label(
 	if (g_strcmp0(tool, "clawtilla_message_user") == 0)
 		return g_strdup("sent the operator a message");
 
-	if (g_strcmp0(tool, "clawtilla_computer_exec") == 0) {
+	if (g_strcmp0(tool, "clawtilla_computer_exec") == 0 ||
+		g_strcmp0(tool, "clawtilla_computer_write") == 0 ||
+		g_strcmp0(tool, "clawtilla_computer_edit") == 0) {
 		/*
 		 * A command is outward unless the machine is a sandbox the
 		 * fleet owns -- a container or a VM, whose filesystem is its
@@ -3856,7 +3945,9 @@ clawt_mcp_tools_outward_label(
 		if (computer == CLAWT_COMPUTER_CONTAINER ||
 			computer == CLAWT_COMPUTER_VM)
 			return NULL;
-		return g_strdup_printf("ran a command on its %s",
+		return g_strdup_printf("%s on its %s",
+			g_strcmp0(tool, "clawtilla_computer_exec") == 0
+				? "ran a command" : "changed a file",
 			computer == CLAWT_COMPUTER_HOST ? "host machine"
 			: clawt_enum_to_nick(CLAWT_TYPE_COMPUTER_TYPE, computer) != NULL
 				? clawt_enum_to_nick(CLAWT_TYPE_COMPUTER_TYPE, computer)
@@ -4733,6 +4824,17 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
     switch (tool != NULL ? tool->requirement : NEEDS_NOTHING) {
     case NEEDS_COMPUTER:
         if ((clawt_agent_get_caps(agent) & CLAWT_AGENT_CAPS_COMPUTER) == 0)
+            return FALSE;
+        break;
+
+    case NEEDS_CONFINED_COMPUTER:
+        /*
+         * Only for an agent whose own file tools were taken away.  The
+         * rest still have theirs, and two of every tool is a choice the
+         * model gets wrong half the time.
+         */
+        if ((clawt_agent_get_caps(agent) & CLAWT_AGENT_CAPS_COMPUTER) == 0 ||
+            !clawt_agent_confine_tools_wanted(clawt_agent_get_config(agent)))
             return FALSE;
         break;
 
@@ -5797,6 +5899,22 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
                     ", and inside your computer\nthe same name under ~%s~",
                     guest);
             g_string_append(out, ".\n\n");
+
+            /*
+             * VENTURE #430: comparison trees in a container's bare /tmp
+             * -- a full clone and a full build per variant -- reached
+             * 72 GiB in one machine, where the host could not see it.
+             */
+            g_string_append(out,
+                "Scratch goes there, not in bare ~/tmp~: /tmp is aged "
+                "out after\n"
+                "~computer.tmp_keep_days~ and is measured against your "
+                "machine. For a\n"
+                "before/after comparison, ~git worktree add~ from the "
+                "task's checkout\n"
+                "(or ~git clone --shared~) into that directory -- never "
+                "a fresh full\n"
+                "clone and a full build per variant.\n\n");
         }
     }
 
@@ -6102,6 +6220,9 @@ response_text(const gchar *text)
 {
     return clawt_preamble_escape_all(text != NULL ? text : "");
 }
+
+/* The computer's file tools (VENTURE #431); defined with them below. */
+static gboolean is_computer_file_tool(const gchar *tool);
 
 static JsonNode *
 make_response(JsonNode *request_id, const gchar *text, gboolean is_error)
@@ -14722,6 +14843,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
 
     if (!delegate_git &&
         g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
+        !is_computer_file_tool(tool_name) &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_jobs") != 0 &&
         g_strcmp0(tool_name, "clawtilla_recall") != 0 &&
@@ -14791,6 +14913,321 @@ on_exec_call_finished(GObject *source, GAsyncResult *result,
                                                       is_error),
                           (GDestroyNotify)json_node_unref);
     exec_async_free(async);
+}
+
+/* ── The computer's file tools (VENTURE #431) ──────────────────────── */
+
+/*
+ * One file tool call: what it is, on which computer, and its answer.
+ *
+ * The same division as ExecCall: looked up and checked on the main
+ * thread, run on a worker -- every one of these is at least one command
+ * in a container, a VM or over ssh -- and answered back on the main
+ * context.  The worker touches nothing but the computer it was handed
+ * and the copies it was given.
+ */
+typedef struct {
+    gchar          *tool;
+    JsonObject     *arguments;   /* owned ref */
+    gchar          *home;        /* where relative paths start, inside */
+    ClawtComputer  *computer;    /* owned ref */
+    gchar          *text;
+    gboolean        is_error;
+    JsonNode       *request_id;  /* owned, nullable */
+    GTask          *outer;       /* owned: the answer this call waits on */
+} FileCall;
+
+static gboolean
+is_computer_file_tool(const gchar *tool)
+{
+    return g_strcmp0(tool, "clawtilla_computer_read") == 0 ||
+           g_strcmp0(tool, "clawtilla_computer_write") == 0 ||
+           g_strcmp0(tool, "clawtilla_computer_edit") == 0 ||
+           g_strcmp0(tool, "clawtilla_computer_glob") == 0 ||
+           g_strcmp0(tool, "clawtilla_computer_grep") == 0;
+}
+
+static void
+file_call_free(FileCall *call)
+{
+    if (call == NULL)
+        return;
+    g_free(call->tool);
+    g_clear_pointer(&call->arguments, json_object_unref);
+    g_free(call->home);
+    g_clear_object(&call->computer);
+    g_free(call->text);
+    g_clear_pointer(&call->request_id, json_node_unref);
+    g_clear_object(&call->outer);
+    g_free(call);
+}
+
+/*
+ * Where a relative path starts inside @config's computer: its workspace
+ * as the computer sees it.  The same rule as a task checkout's and a
+ * session directory's in-computer paths -- the workspace mount on a
+ * container or VM of its own, its directory under the shared root on a
+ * shared one, the workspace itself on the host.  "." when there is no
+ * such place, which leaves it to the computer's own working directory.
+ */
+static gchar *
+file_home_for(ClawtAgentConfig *config)
+{
+    ClawtComputerType type = (ClawtComputerType)
+        clawt_agent_config_get_enum(config, "computer.type");
+    const gchar *shared = clawt_agent_config_get_string(config, "computer.use");
+
+    if (type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY) {
+        gchar *workspace = clawt_agent_config_get_workspace(config);
+
+        return workspace != NULL ? workspace : g_strdup(".");
+    }
+
+    if ((type == CLAWT_COMPUTER_CONTAINER || type == CLAWT_COMPUTER_VM) &&
+        clawt_agent_config_get_boolean(config, "computer.workspace")) {
+        if (shared != NULL && *shared != '\0')
+            return clawt_computer_shared_workspace_path(
+                clawt_agent_config_get_id(config));
+        return g_strdup(CLAWT_WORKSPACE_MOUNT_POINT);
+    }
+
+    return g_strdup(".");
+}
+
+/*
+ * The looking-up half, on the main thread: the agent's computer and
+ * where its paths start.  NULL with @refusal set when there is nothing
+ * to run on.
+ */
+static FileCall *
+file_call_prepare(ClawtMcpTools *self, const gchar *agent_id,
+                  const gchar *tool, JsonObject *arguments, gchar **refusal)
+{
+    ClawtAgent *agent;
+    ClawtComputer *computer;
+    FileCall *call;
+
+    agent = (self->agents != NULL)
+            ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    computer = (agent != NULL) ? clawt_agent_get_computer(agent) : NULL;
+
+    if (computer == NULL) {
+        *refusal = g_strdup("You have no computer to work in.");
+        return NULL;
+    }
+
+    call = g_new0(FileCall, 1);
+    call->tool = g_strdup(tool);
+    call->arguments = (arguments != NULL) ? json_object_ref(arguments)
+                                          : json_object_new();
+    call->home = file_home_for(clawt_agent_get_config(agent));
+    call->computer = g_object_ref(computer);
+
+    return call;
+}
+
+/* A path argument made whole: relative ones start at the call's home. */
+static gchar *
+file_call_path(FileCall *call, const gchar *name, gboolean required,
+               GError **error)
+{
+    const gchar *path = argument_string(call->arguments, name);
+
+    if (path == NULL || *path == '\0') {
+        if (required) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "%s is required", name);
+            return NULL;
+        }
+        return g_strdup(call->home);
+    }
+
+    if (g_path_is_absolute(path))
+        return g_strdup(path);
+
+    return g_build_filename(call->home, path, NULL);
+}
+
+/* A count from the model, bounded below at zero. */
+static guint
+file_call_count(FileCall *call, const gchar *name)
+{
+    gint64 value = argument_int(call->arguments, name, 0);
+
+    return (value <= 0) ? 0 : (guint)MIN(value, (gint64)G_MAXINT);
+}
+
+/*
+ * The waiting half.  Safe on a worker: it reads the call's own copies
+ * and runs commands on the computer it holds a reference to.
+ */
+static void
+file_call_run(FileCall *call)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    const gchar *tool = call->tool;
+    JsonObject *args = call->arguments;
+
+    if (g_strcmp0(tool, "clawtilla_computer_read") == 0) {
+        path = file_call_path(call, "path", TRUE, &error);
+        if (path != NULL)
+            call->text = clawt_computer_file_read(call->computer, path,
+                                                  file_call_count(call, "offset"),
+                                                  file_call_count(call, "limit"),
+                                                  NULL, &error);
+    } else if (g_strcmp0(tool, "clawtilla_computer_write") == 0) {
+        const gchar *content = argument_string(args, "content");
+
+        path = file_call_path(call, "path", TRUE, &error);
+        if (path != NULL && content == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "content is required");
+        else if (path != NULL)
+            call->text = clawt_computer_file_write(call->computer, path,
+                                                   content, NULL, &error);
+    } else if (g_strcmp0(tool, "clawtilla_computer_edit") == 0) {
+        path = file_call_path(call, "path", TRUE, &error);
+        if (path != NULL)
+            call->text = clawt_computer_file_edit(
+                call->computer, path, argument_string(args, "old_string"),
+                argument_string(args, "new_string"),
+                argument_boolean(args, "replace_all", FALSE), NULL, &error);
+    } else if (g_strcmp0(tool, "clawtilla_computer_glob") == 0) {
+        const gchar *pattern = argument_string(args, "pattern");
+
+        path = file_call_path(call, "path", FALSE, &error);
+        if (pattern == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "pattern is required");
+        else
+            call->text = clawt_computer_file_glob(call->computer, pattern,
+                                                  path,
+                                                  file_call_count(call, "offset"),
+                                                  file_call_count(call, "limit"),
+                                                  NULL, &error);
+    } else if (g_strcmp0(tool, "clawtilla_computer_grep") == 0) {
+        const gchar *pattern = argument_string(args, "pattern");
+
+        path = file_call_path(call, "path", FALSE, &error);
+        if (pattern == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "pattern is required");
+        else
+            call->text = clawt_computer_file_grep(
+                call->computer, pattern, path, argument_string(args, "glob"),
+                argument_boolean(args, "ignore_case", FALSE),
+                argument_boolean(args, "files_only", FALSE),
+                file_call_count(call, "context"),
+                file_call_count(call, "offset"),
+                file_call_count(call, "limit"), NULL, &error);
+    }
+
+    if (call->text == NULL) {
+        call->is_error = TRUE;
+        call->text = g_strdup(error != NULL ? error->message
+                                            : "That did not work, and "
+                                              "nothing said why.");
+    }
+}
+
+static void
+file_call_worker(GTask *task, gpointer source, gpointer data,
+                 GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    file_call_run(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the main context: the answer goes to whoever is waiting. */
+static void
+on_file_call_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    FileCall *call = g_task_get_task_data(G_TASK(result));
+    GTask *outer = g_steal_pointer(&call->outer);
+
+    (void)source;
+    (void)user_data;
+
+    g_task_return_pointer(outer, make_response(call->request_id, call->text,
+                                               call->is_error),
+                          (GDestroyNotify)json_node_unref);
+    g_object_unref(outer);
+}
+
+/*
+ * Deferred: the call runs on a worker and @outer is answered when it is
+ * done.  Refused without a thread when there is no computer, and still
+ * answered through @outer, as clawtilla_computer_exec's refusal is.
+ */
+static void
+file_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *tool,
+                JsonObject *arguments, JsonNode *request_id, GTask *outer)
+{
+    g_autofree gchar *refusal = NULL;
+    FileCall *call;
+    GTask *task;
+
+    call = file_call_prepare(self, agent_id, tool, arguments, &refusal);
+    if (call == NULL) {
+        g_task_return_pointer(outer, make_response(request_id, refusal, TRUE),
+                              (GDestroyNotify)json_node_unref);
+        g_object_unref(outer);
+        return;
+    }
+
+    call->request_id = (request_id != NULL) ? json_node_ref(request_id) : NULL;
+    call->outer = outer;
+
+    /*
+     * Pushed around g_task_new() and nothing else: that is the call that
+     * captures the context the answer is dispatched on, and an embedded
+     * daemon's context is not the global default.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_file_call_done, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_source_tag(task, file_call_start);
+    g_task_set_task_data(task, call, (GDestroyNotify)file_call_free);
+    g_task_run_in_thread(task, file_call_worker);
+    g_object_unref(task);
+}
+
+/*
+ * The synchronous form, for callers with no way to wait.  Holds the
+ * calling thread for the length of the command, which is why the
+ * daemon's tool.rpc path takes file_call_start() instead.
+ */
+static gchar *
+tool_computer_file(ClawtMcpTools *self, const gchar *agent_id,
+                   const gchar *tool, JsonObject *arguments,
+                   gboolean *is_error)
+{
+    g_autofree gchar *refusal = NULL;
+    FileCall *call;
+    gchar *text;
+
+    call = file_call_prepare(self, agent_id, tool, arguments, &refusal);
+    if (call == NULL) {
+        *is_error = TRUE;
+        return g_steal_pointer(&refusal);
+    }
+
+    file_call_run(call);
+    *is_error = call->is_error;
+    text = g_steal_pointer(&call->text);
+    file_call_free(call);
+
+    return text;
 }
 
 /* ── Web research, through a libresearch server ─────────────────── */
@@ -17127,6 +17564,13 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
                             outer))
         return;
 
+    /* A file tool runs commands in the computer: on a worker (#431). */
+    if (is_computer_file_tool(tool) &&
+        clawt_mcp_tools_is_permitted(self, agent_id, tool)) {
+        file_call_start(self, agent_id, tool, arguments, request_id, outer);
+        return;
+    }
+
     if (g_strcmp0(tool, "clawtilla_computer_exec") != 0) {
         gpointer capture = (self->capture_begin != NULL)
             ? self->capture_begin(self->capture_data) : NULL;
@@ -17779,6 +18223,9 @@ tools_call_run(ClawtMcpTools *self,
         text = tool_computer_exec(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_computer_state") == 0)
         text = tool_computer_state(self, agent_id);
+    else if (is_computer_file_tool(tool_name))
+        text = tool_computer_file(self, agent_id, tool_name, arguments,
+                                  &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_secret_ref") == 0)
         text = tool_secret_ref(self, agent_id, turn_room, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_skill_list") == 0)

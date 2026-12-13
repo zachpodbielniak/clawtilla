@@ -567,6 +567,14 @@ defaults:
   # Values: none, bwrap
   confine: "none"
 
+  # Whether agents' own CLI tools are taken away, so they work only
+  # through their computer.
+  #
+  # The fleet-wide answer for agents.computer.confine_tools, which an
+  # agent may override either way. Off by default: turning it on changes
+  # what every agent that says nothing itself can do.
+  confine_tools: false
+
   # Largest profile picture the daemon will read and serve.
   #
   # A picture crosses IPC as bytes rather than as a path, because a
@@ -1237,6 +1245,43 @@ orchestration:
   # never removed this way -- that is the operator's call, from the
   # task's Changes. 0 keeps every checkout.
   checkout_keep_days: 14
+
+  # Whether a finished task's checkout loses its build output.
+  #
+  # When a task with a checkout is completed (or accepted), cancelled or
+  # failed, `git clean -fdX` runs in it and in every populated submodule:
+  # only files the repository's own .gitignore files and
+  # .git/info/exclude ignore -- build/, objects, caches. Commits, the
+  # branch, changes to tracked files and untracked files that are not
+  # ignored all stay, so the diff and a review are unchanged. Never while
+  # the task is pending, running or in review. The hourly sweep cleans
+  # any finished checkout this missed. The task's history says how much
+  # went ("ignored files cleaned: N MiB"). false leaves the build output
+  # until the checkout is removed.
+  checkout_clean_on_finish: true
+
+  # Whether a finished task's checkout gives back its submodules.
+  #
+  # When a task with a checkout finishes, and at each hourly sweep, every
+  # populated submodule in its checkout is emptied (its directory stays,
+  # so it reads as uninitialised and the checkout stays clean) and the
+  # checkout's own modules directory is removed. The gitlinks, the branch
+  # and every commit are untouched; `git submodule update --init` brings
+  # them back for rework. The operator's own .git/modules is never
+  # touched. The task's history says how much went ("submodules
+  # released: N MiB"). false keeps them until the checkout is removed.
+  checkout_release_submodules: true
+
+  # A ceiling on the disk all task checkouts take together, in GiB.
+  #
+  # At the hourly sweep, when the agents' tasks/ directories together hold
+  # more than this, finished tasks' checkouts are removed oldest finish
+  # first -- before orchestration.checkout_keep_days is up -- until they
+  # fit. Only clean ones: a checkout with uncommitted changes, or one git
+  # cannot read, is never removed this way. Branches are kept, as with
+  # every removal, and each removal is logged and said in the task's
+  # history. 0 sets no ceiling.
+  checkout_max_total_gb: 0
 
   # How long a task waits for an agent that was stopped, in hours.
   #
@@ -3351,6 +3396,22 @@ checkout:
   # checkouts made after the change.
   author_email: "{agent}@clawtilla.invalid"
 
+  # Whether a cloned checkout's submodules are cloned from the
+  # repository's own copies when it is made.
+  #
+  # A clone is the checkout of an agent in a container, VM, distrobox or
+  # bwrap box. For each top-level submodule whose git directory the
+  # repository has under .git/modules, holding the commit the checkout
+  # needs, the checkout's copy is a local clone of it -- hard-linked, no
+  # network -- and its url is then set back to the one in .gitmodules, so
+  # the agent's own fetches go to the real remote. Others, and nested
+  # submodules, are left uninitialised for the agent, as before. false
+  # leaves all of them to the agent. A worktree never has its submodules
+  # populated by clawtilla: in a worktree `git submodule init` writes to
+  # the configuration it shares with the repository. Applies to checkouts
+  # made after the change.
+  submodules_from_repository: true
+
 # The office: the fleet drawn as people in a building.
 #
 # The daemon folds what it sees -- turn edges, tool steps, messages,
@@ -4892,6 +4953,31 @@ agents:
       # Values: none, host, container, vm, distrobox, ssh, display
       type: null
 
+      # Take the agent's own shell and file tools away, so it works only
+      # inside its computer. Defaults to defaults.confine_tools.
+      #
+      # An agent is a CLI process on the host: its own Bash, Read, Write,
+      # Edit, Glob, Grep and Task act on the host as the daemon's user,
+      # whatever the computer is. With this on, the CLI is started without
+      # them -- removed from its tool list by its own flags, with deny rules
+      # as a second layer -- and the agent gets clawtilla_computer_read,
+      # _write, _edit, _glob and _grep, which run inside the computer under
+      # the same confinement, mounts and action rules as
+      # clawtilla_computer_exec.
+      #
+      # Fails closed. A provider whose CLI cannot be confined (codex-cli,
+      # cursor, antigravity, acp), a fallback on one, an agent with no
+      # computer, a distrobox computer -- which shares the home directory
+      # with the host, so confining to it confines nothing -- an ssh computer
+      # and a container or VM with computer.workspace off -- neither can see
+      # the agent's task checkouts -- are refused: the agent is disabled with
+      # the reason, never run with its tools.
+      #
+      # The CLI's flags and the agent's prompt change, so it takes effect at
+      # the agent's next reset. The agent's own, not the shared machine's,
+      # when computer.use is set.
+      confine_tools: null
+
       # When the machine is started: with the agent, or the first time
       # something runs in it.
       #
@@ -4936,6 +5022,30 @@ agents:
       # Turn it off for an agent whose computer should hold nothing of
       # clawtilla's.
       workspace: true
+
+      # How long scratch in the computer's /tmp is kept, in days.
+      #
+      # A container computer's /tmp is a directory clawtilla owns,
+      # <workspace>/tmp on the host, bind-mounted with the SELinux relabel the
+      # other mounts get -- so its size shows from the host and it does not
+      # grow unseen in the container's writable layer. A container made before
+      # 0.89.0 gets the mount at its next `computer rebuild`, never by being
+      # recreated behind the agent's back; until then its status says "tmp
+      # not mounted, rebuild to apply". At the hourly sweep, each top-level
+      # entry of /tmp with nothing in it modified for this many days is
+      # removed: from the host when it is mounted, through `podman exec` in a
+      # running container that is not, and over the VM's own exec (ssh) in a
+      # running VM. Never while the agent has a task pending or running.
+      # Prefer $CLAWT_SESSION_DIR for scratch that belongs to a conversation:
+      # it goes when the conversation ends. 0 never ages /tmp out.
+      tmp_keep_days: 2
+
+      # Past this many GiB in its /tmp, an agent's computer status warns.
+      #
+      # The size is measured at the hourly sweep and shown with the computer's
+      # status in `clawtilla computer` and every client, with the container's
+      # writable layer where podman can say. 0 never warns.
+      tmp_warn_gb: 20
 
       # Whether this agent gets the fleet's shared folders from
       # defaults.mounts.

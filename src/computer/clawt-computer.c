@@ -370,6 +370,46 @@ clawt_computer_exec(ClawtComputer        *self,
                        error);
 }
 
+ClawtExecResult *
+clawt_computer_exec_input(ClawtComputer        *self,
+                          const gchar * const  *argv,
+                          const gchar          *working_dir,
+                          const gchar          *input,
+                          guint                 timeout_seconds,
+                          GCancellable         *cancellable,
+                          GError              **error)
+{
+    ClawtComputerClass *klass;
+
+    g_return_val_if_fail(CLAWT_IS_COMPUTER(self), NULL);
+    g_return_val_if_fail(argv != NULL && argv[0] != NULL, NULL);
+
+    klass = CLAWT_COMPUTER_GET_CLASS(self);
+
+    /*
+     * Refused, never run without its input: a write whose content went
+     * nowhere would truncate the file and report success.
+     */
+    if (klass->exec_input == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                    "a %s computer cannot pass input to a command, so "
+                    "files cannot be written into it this way",
+                    clawt_enum_to_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                                       clawt_computer_get_computer_type(self)));
+        return NULL;
+    }
+
+    /* The same door as clawt_computer_exec(): a lazy machine is started. */
+    if (!clawt_computer_ensure_started(self, error)) {
+        g_prefix_error(error, "this computer starts on first use, and it "
+                              "did not start for this command: ");
+        return NULL;
+    }
+
+    return klass->exec_input(self, argv, working_dir, input, timeout_seconds,
+                             cancellable, error);
+}
+
 /*
  * One command, on its way to a thread.
  *

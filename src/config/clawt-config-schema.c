@@ -641,6 +641,15 @@ static const ClawtSchemaEntry schema[] = {
   "disabled with that reason rather than run unconfined; give it\n"
   "runtime.confine: none of its own to keep it embedded.", "0.14.0" },
 
+{ "defaults.confine_tools", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Whether agents' own CLI tools are taken away, so they work only\n"
+  "through their computer.\n"
+  "\n"
+  "The fleet-wide answer for agents.computer.confine_tools, which an\n"
+  "agent may override either way. Off by default: turning it on changes\n"
+  "what every agent that says nothing itself can do.", "0.89.0" },
+
 /* ── ai_assist ───────────────────────────────────────────────────── */
 { "defaults.avatar_max_bytes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "4194304", NULL,
@@ -1386,6 +1395,47 @@ static const ClawtSchemaEntry schema[] = {
   "fetched back into it first. A checkout with uncommitted changes is\n"
   "never removed this way -- that is the operator's call, from the\n"
   "task's Changes. 0 keeps every checkout.", "0.39.0" },
+
+{ "orchestration.checkout_clean_on_finish", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "true", NULL,
+  "Whether a finished task's checkout loses its build output.\n"
+  "\n"
+  "When a task with a checkout is completed (or accepted), cancelled or\n"
+  "failed, `git clean -fdX` runs in it and in every populated submodule:\n"
+  "only files the repository's own .gitignore files and\n"
+  ".git/info/exclude ignore -- build/, objects, caches. Commits, the\n"
+  "branch, changes to tracked files and untracked files that are not\n"
+  "ignored all stay, so the diff and a review are unchanged. Never while\n"
+  "the task is pending, running or in review. The hourly sweep cleans\n"
+  "any finished checkout this missed. The task's history says how much\n"
+  "went (\"ignored files cleaned: N MiB\"). false leaves the build output\n"
+  "until the checkout is removed.", "0.89.0" },
+
+{ "orchestration.checkout_release_submodules", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "true", NULL,
+  "Whether a finished task's checkout gives back its submodules.\n"
+  "\n"
+  "When a task with a checkout finishes, and at each hourly sweep, every\n"
+  "populated submodule in its checkout is emptied (its directory stays,\n"
+  "so it reads as uninitialised and the checkout stays clean) and the\n"
+  "checkout's own modules directory is removed. The gitlinks, the branch\n"
+  "and every commit are untouched; `git submodule update --init` brings\n"
+  "them back for rework. The operator's own .git/modules is never\n"
+  "touched. The task's history says how much went (\"submodules\n"
+  "released: N MiB\"). false keeps them until the checkout is removed.",
+  "0.89.0" },
+
+{ "orchestration.checkout_max_total_gb", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "0", NULL,
+  "A ceiling on the disk all task checkouts take together, in GiB.\n"
+  "\n"
+  "At the hourly sweep, when the agents' tasks/ directories together hold\n"
+  "more than this, finished tasks' checkouts are removed oldest finish\n"
+  "first -- before orchestration.checkout_keep_days is up -- until they\n"
+  "fit. Only clean ones: a checkout with uncommitted changes, or one git\n"
+  "cannot read, is never removed this way. Branches are kept, as with\n"
+  "every removal, and each removal is logged and said in the task's\n"
+  "history. 0 sets no ceiling.", "0.89.0" },
 
 { "orchestration.stopped_assignee_hours", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "24", NULL,
@@ -3684,6 +3734,23 @@ static const ClawtSchemaEntry schema[] = {
   "agent's even when the commit's trailers and branch are gone. Applies to\n"
   "checkouts made after the change.", "0.82.0" },
 
+{ "checkout.submodules_from_repository", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
+  "Whether a cloned checkout's submodules are cloned from the\n"
+  "repository's own copies when it is made.\n"
+  "\n"
+  "A clone is the checkout of an agent in a container, VM, distrobox or\n"
+  "bwrap box. For each top-level submodule whose git directory the\n"
+  "repository has under .git/modules, holding the commit the checkout\n"
+  "needs, the checkout's copy is a local clone of it -- hard-linked, no\n"
+  "network -- and its url is then set back to the one in .gitmodules, so\n"
+  "the agent's own fetches go to the real remote. Others, and nested\n"
+  "submodules, are left uninitialised for the agent, as before. false\n"
+  "leaves all of them to the agent. A worktree never has its submodules\n"
+  "populated by clawtilla: in a worktree `git submodule init` writes to\n"
+  "the configuration it shares with the repository. Applies to checkouts\n"
+  "made after the change.", "0.89.0" },
+
 /* ── office (0.56.0) ─────────────────────────────────────────────── */
 { "office", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "The office: the fleet drawn as people in a building.\n"
@@ -5327,6 +5394,32 @@ static const ClawtSchemaEntry schema[] = {
   "Desktop control is not a type -- it is the desktop block below, and\n"
   "works alongside any of these.", "0.1.0" },
 
+{ "agents.computer.confine_tools", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Take the agent's own shell and file tools away, so it works only\n"
+  "inside its computer. Defaults to defaults.confine_tools.\n"
+  "\n"
+  "An agent is a CLI process on the host: its own Bash, Read, Write,\n"
+  "Edit, Glob, Grep and Task act on the host as the daemon's user,\n"
+  "whatever the computer is. With this on, the CLI is started without\n"
+  "them -- removed from its tool list by its own flags, with deny rules\n"
+  "as a second layer -- and the agent gets clawtilla_computer_read,\n"
+  "_write, _edit, _glob and _grep, which run inside the computer under\n"
+  "the same confinement, mounts and action rules as\n"
+  "clawtilla_computer_exec.\n"
+  "\n"
+  "Fails closed. A provider whose CLI cannot be confined (codex-cli,\n"
+  "cursor, antigravity, acp), a fallback on one, an agent with no\n"
+  "computer, a distrobox computer -- which shares the home directory\n"
+  "with the host, so confining to it confines nothing -- an ssh computer\n"
+  "and a container or VM with computer.workspace off -- neither can see\n"
+  "the agent's task checkouts -- are refused: the agent is disabled with\n"
+  "the reason, never run with its tools.\n"
+  "\n"
+  "The CLI's flags and the agent's prompt change, so it takes effect at\n"
+  "the agent's next reset. The agent's own, not the shared machine's,\n"
+  "when computer.use is set.", "0.89.0" },
+
 { "agents.computer.start", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "on_agent_start", clawt_computer_start_get_type,
   "When the machine is started: with the agent, or the first time\n"
@@ -5375,6 +5468,33 @@ static const ClawtSchemaEntry schema[] = {
   "Turn it off for an agent whose computer should hold nothing of\n"
   "clawtilla's.",
   "0.1.0" },
+
+{ "agents.computer.tmp_keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "2", NULL,
+  "How long scratch in the computer's /tmp is kept, in days.\n"
+  "\n"
+  "A container computer's /tmp is a directory clawtilla owns,\n"
+  "<workspace>/tmp on the host, bind-mounted with the SELinux relabel the\n"
+  "other mounts get -- so its size shows from the host and it does not\n"
+  "grow unseen in the container's writable layer. A container made before\n"
+  "0.89.0 gets the mount at its next `computer rebuild`, never by being\n"
+  "recreated behind the agent's back; until then its status says \"tmp\n"
+  "not mounted, rebuild to apply\". At the hourly sweep, each top-level\n"
+  "entry of /tmp with nothing in it modified for this many days is\n"
+  "removed: from the host when it is mounted, through `podman exec` in a\n"
+  "running container that is not, and over the VM's own exec (ssh) in a\n"
+  "running VM. Never while the agent has a task pending or running.\n"
+  "Prefer $CLAWT_SESSION_DIR for scratch that belongs to a conversation:\n"
+  "it goes when the conversation ends. 0 never ages /tmp out.",
+  "0.89.0" },
+
+{ "agents.computer.tmp_warn_gb", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "20", NULL,
+  "Past this many GiB in its /tmp, an agent's computer status warns.\n"
+  "\n"
+  "The size is measured at the hourly sweep and shown with the computer's\n"
+  "status in `clawtilla computer` and every client, with the container's\n"
+  "writable layer where podman can say. 0 never warns.", "0.89.0" },
 
 { "agents.computer.default_mounts", CLAWT_SCHEMA_BOOLEAN,
   CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
@@ -6890,6 +7010,7 @@ static const ClawtSchemaAgentKey agent_keys[] = {
     { "runtime.stream_steps",       "defaults.stream_steps" },
     { "runtime.restart",            "defaults.restart" },
     { "runtime.confine",            "defaults.confine" },
+    { "computer.confine_tools",     "defaults.confine_tools" },
     { "computer.container.image",   "defaults.container_image" }
 };
 

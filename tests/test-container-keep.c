@@ -1274,6 +1274,70 @@ test_level_of_label(
 	g_assert_null(clawt_selinux_level_of_label("unconfined_t"));
 }
 
+/*
+ * VENTURE #430: /tmp is a host directory clawtilla owns, bound rw with
+ * the shared relabel at create -- and only at create.  A container made
+ * before it (no /tmp bind) is not a reason to recreate, nor is one that
+ * has it; it arrives at the next rebuild.  A /tmp the agent declared
+ * wins.
+ */
+static void
+test_tmp_mount_at_create_only(
+	void
+){
+	g_autoptr(ClawtPodBridge) bridge = clawt_pod_bridge_new(NULL);
+	g_autoptr(ClawtComputer) computer = NULL;
+	g_autoptr(ClawtComputer) declared = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(ClawtMount) own = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
+	g_autofree gchar *tmp = g_build_filename(dir, "tmp", NULL);
+	g_autofree gchar *inspected = NULL;
+	g_autofree gchar *reason = NULL;
+	const gchar *image = "registry.fedoraproject.org/fedora:44";
+	const gchar *mounts;
+
+	computer = keeper_new(bridge, dir);
+	clawt_container_computer_set_tmp_dir(CLAWT_CONTAINER_COMPUTER(computer),
+	                                     tmp);
+	params = clawt_container_computer_build_create_params(
+		CLAWT_CONTAINER_COMPUTER(computer));
+	mounts = g_hash_table_lookup(params, "mounts");
+	g_assert_nonnull(strstr(mounts, "\"destination\":\"/tmp\""));
+	g_assert_nonnull(strstr(mounts, tmp));
+	g_assert_nonnull(strstr(mounts, "\"relabel\":\"shared\""));
+	g_assert_false(g_file_test(tmp, G_FILE_TEST_EXISTS));
+	g_clear_pointer(&params, g_hash_table_unref);
+
+	/* made before the mount existed: kept, not recreated */
+	inspected = inspect_json(image, "", dir, "/data/source", TRUE);
+	reason = reason_for(computer, inspected);
+	g_assert_null(reason);
+	g_clear_pointer(&inspected, g_free);
+
+	/* made with it: kept too */
+	inspected = g_strdup_printf(
+		"[{\"ImageName\":\"%s\",\"Mounts\":["
+		"{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/data/source\","
+		"\"RW\":true},"
+		"{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/tmp\","
+		"\"RW\":true}]}]", image, dir, tmp);
+	reason = reason_for(computer, inspected);
+	g_assert_null(reason);
+
+	/* the agent's own /tmp wins */
+	declared = keeper_new(bridge, NULL);
+	own = rw_mount(dir, "/tmp");
+	clawt_computer_add_mount(declared, own);
+	clawt_container_computer_set_tmp_dir(CLAWT_CONTAINER_COMPUTER(declared),
+	                                     tmp);
+	params = clawt_container_computer_build_create_params(
+		CLAWT_CONTAINER_COMPUTER(declared));
+	g_assert_null(strstr(g_hash_table_lookup(params, "mounts"), tmp));
+
+	clawt_test_remove_tree(dir);
+}
+
 gint
 main(
 	gint    argc,
@@ -1298,6 +1362,8 @@ main(
 	g_test_add_func("/container-keep/compare/image-names",
 	                test_compare_image_names);
 	g_test_add_func("/container-keep/compare/mounts", test_compare_mounts);
+	g_test_add_func("/container-keep/tmp-mount-at-create-only",
+	                test_tmp_mount_at_create_only);
 	g_test_add_func("/container-keep/compare/level-and-command",
 	                test_compare_level_and_command);
 	g_test_add_func("/container-keep/compare/unreadable",

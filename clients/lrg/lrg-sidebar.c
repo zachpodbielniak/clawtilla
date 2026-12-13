@@ -1273,6 +1273,11 @@ agent_row(ClawtLrgApp *app, const ClawtLrgSidebarEntry *entry)
         break;
     }
 
+    /* its own tools taken away: it cannot touch the host (VENTURE #431) */
+    if (clawt_ipc_payload_boolean(entry->object, "confine_tools", FALSE))
+        clawt_lrg_take(badges, clawt_lrg_badge(
+            clawt_agent_confine_tools_badge(), "good"));
+
     /* an ephemeral helper, amber once its work is done and it awaits reaping */
     if (agent->helper)
         clawt_lrg_take(badges, clawt_lrg_badge("HELPER", agent->helper_tone));

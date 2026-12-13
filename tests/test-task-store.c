@@ -2508,6 +2508,32 @@ count_tick(
 	return G_SOURCE_CONTINUE;
 }
 
+/* A 50 ms tick on the daemon's own context, where its workers finish. */
+static GSource *
+tick_on(
+	GMainContext *context,
+	guint        *ticks
+){
+	GSource *source = g_timeout_source_new(50);
+
+	g_source_set_callback(source, count_tick, ticks, NULL);
+	g_source_attach(source, context);
+
+	return source;
+}
+
+/*
+ * Waits out the clean a task's finish starts on a worker (VENTURE #430),
+ * so a sweep that follows is not refused the checkout it holds.
+ */
+static void
+wait_for_tidies(
+	DaemonFixture *fixture
+){
+	while (clawt_daemon_tasks_checkout_tidying(fixture->daemon))
+		g_main_context_iteration(fixture->context, TRUE);
+}
+
 static void
 sweep_and_wait(
 	DaemonFixture *fixture,
@@ -2515,12 +2541,15 @@ sweep_and_wait(
 	guint         *out_ticks
 ){
 	guint ticks = 0;
-	guint source = g_timeout_add(50, count_tick, &ticks);
+	GSource *source;
 
+	wait_for_tidies(fixture);
+	source = tick_on(fixture->context, &ticks);
 	clawt_daemon_tasks_sweep_checkouts(fixture->daemon, now);
 	while (clawt_daemon_tasks_sweep_running(fixture->daemon))
-		g_main_context_iteration(NULL, TRUE);
-	g_source_remove(source);
+		g_main_context_iteration(fixture->context, TRUE);
+	g_source_destroy(source);
+	g_source_unref(source);
 
 	if (out_ticks != NULL)
 		*out_ticks = ticks;
@@ -2729,7 +2758,8 @@ test_the_sweep_does_not_block_the_loop(void)
 	gint64 started;
 	gint64 answered;
 	guint ticks = 0;
-	guint source;
+	GSource *source;
+	GLogLevelFlags fatal;
 
 	if (git == NULL) {
 		g_test_skip("git is not installed");
@@ -2761,9 +2791,16 @@ test_the_sweep_does_not_block_the_loop(void)
 	g_assert_true(g_file_set_contents(wrapper, script, -1, NULL));
 	g_assert_cmpint(g_chmod(wrapper, 0755), ==, 0);
 	new_path = g_strdup_printf("%s:%s", bin, old_path);
+	wait_for_tidies(&fixture);
 	g_setenv("PATH", new_path, TRUE);
 
-	source = g_timeout_add(50, count_tick, &ticks);
+	/*
+	 * The wrapper cannot run under the dirty check's confinement, and
+	 * since VENTURE #430 that is said as a warning rather than taken
+	 * silently for "uncommitted changes"; not fatal here.
+	 */
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	source = tick_on(fixture.context, &ticks);
 	started = g_get_monotonic_time();
 	clawt_daemon_tasks_sweep_checkouts(fixture.daemon,
 		g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60);
@@ -2780,8 +2817,10 @@ test_the_sweep_does_not_block_the_loop(void)
 	}
 
 	while (clawt_daemon_tasks_sweep_running(fixture.daemon))
-		g_main_context_iteration(NULL, TRUE);
-	g_source_remove(source);
+		g_main_context_iteration(fixture.context, TRUE);
+	g_source_destroy(source);
+	g_source_unref(source);
+	g_log_set_always_fatal(fatal);
 	g_setenv("PATH", old_path, TRUE);
 
 	/* The sweep took seconds, and the loop ran all through them. */
@@ -2949,6 +2988,9 @@ push_slow_git(
 	gchar *mark;
 
 	g_assert_nonnull(git);
+
+	/* A finished task's clean (VENTURE #430) must not meet the slow git. */
+	wait_for_tidies(fixture);
 	*old_path = g_strdup(g_getenv("PATH"));
 	bin = g_build_filename(fixture->dir, "slow-bin", NULL);
 	wrapper = g_build_filename(bin, "git", NULL);
@@ -6089,6 +6131,455 @@ test_an_undelivered_message_is_said(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── Tidying finished checkouts (VENTURE #430) ───────────────────── */
+
+/* `git ...` in @dir, which must succeed; nothing of the user's config. */
+static void
+tidy_git(
+	const gchar *dir,
+	const gchar *args
+){
+	g_autofree gchar *command = g_strdup_printf(
+		"env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "
+		"git -C '%s' -c user.name=t -c user.email=t@example.org "
+		"-c init.defaultBranch=main -c commit.gpgsign=false "
+		"-c protocol.file.allow=always %s", dir, args);
+	g_autofree gchar *err = NULL;
+	gint status = 1;
+
+	g_assert_true(g_spawn_command_line_sync(command, NULL, &err, &status,
+	                                        NULL));
+	if (status != 0)
+		g_error("%s: %s", command, err);
+}
+
+static void
+tidy_write(
+	const gchar *dir,
+	const gchar *name,
+	const gchar *text
+){
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *parent = g_path_get_dirname(path);
+
+	g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+static gboolean
+tidy_exists(
+	const gchar *dir,
+	const gchar *name
+){
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+	return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+/*
+ * A repository that ignores build/, with a submodule at deps/sub that
+ * ignores build/ too.
+ */
+static gchar *
+tidy_repository(
+	const gchar *dir
+){
+	g_autofree gchar *sub = g_build_filename(dir, "src", "sub", NULL);
+	gchar *repo = g_build_filename(dir, "src", "proj", NULL);
+	g_autofree gchar *add = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(repo, 0700), ==, 0);
+	tidy_git(sub, "init -q");
+	tidy_write(sub, ".gitignore", "build/\n");
+	tidy_write(sub, "f", "s\n");
+	tidy_git(sub, "add .");
+	tidy_git(sub, "commit -q -m s");
+
+	tidy_git(repo, "init -q");
+	tidy_write(repo, ".gitignore", "build/\n");
+	tidy_write(repo, "README", "one\n");
+	tidy_git(repo, "add .");
+	tidy_git(repo, "commit -q -m first");
+	add = g_strdup_printf("submodule add -q '%s' deps/sub", sub);
+	tidy_git(repo, add);
+	tidy_git(repo, "commit -q -m sub");
+
+	return repo;
+}
+
+/* A task for watcher on @repo; its id, and its checkout in @path. */
+static gchar *
+tidy_task(
+	DaemonFixture *fixture,
+	const gchar   *repo,
+	gchar        **path
+){
+	g_autoptr(JsonNode) made = ask(fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Build it", "agent", "watcher",
+		                      "repo", repo, NULL));
+	JsonObject *task;
+
+	g_assert_false(clawt_ipc_frame_is_error(made));
+	task = json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+	                                     "task");
+	*path = g_strdup(json_object_get_string_member(
+		json_object_get_object_member(task, "checkout"), "path"));
+
+	return g_strdup(json_object_get_string_member(task, "id"));
+}
+
+/* Whether @task_id's history has a line containing @needle. */
+static gboolean
+history_says(
+	DaemonFixture *fixture,
+	const gchar   *task_id,
+	const gchar   *needle
+){
+	g_autoptr(JsonNode) journal = clawt_task_manager_journal(
+		fixture->daemon->tasks, task_id, NULL);
+	JsonArray *rows = json_node_get_array(journal);
+	guint i;
+
+	for (i = 0; i < json_array_get_length(rows); i++) {
+		JsonObject *row = json_array_get_object_element(rows, i);
+
+		if (json_object_has_member(row, "what") &&
+		    strstr(json_object_get_string_member(row, "what"),
+		           needle) != NULL)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * On finish, a checkout loses only what the repository ignores -- in it
+ * and in its submodule -- and keeps untracked work and uncommitted
+ * changes; nothing is cleaned while the task is still running.  Its
+ * submodules go once nothing in it is uncommitted, leaving it clean and
+ * its branch where it was.
+ */
+static void
+test_checkout_tidy_on_finish(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *branch = NULL;
+	ClawtTask *task;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	daemon_setup(&fixture);
+	repo = tidy_repository(fixture.dir);
+	id = tidy_task(&fixture, repo, &path);
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_cmpint(clawt_task_get_checkout_mode(task), ==,
+	                CLAWT_CHECKOUT_WORKTREE);
+
+	tidy_git(path, "submodule update --init -q");
+	tidy_write(path, "build/out.o", "object\n");
+	tidy_write(path, "deps/sub/build/inner.o", "object\n");
+	tidy_write(path, "NOTES", "mine\n");
+	tidy_write(path, "README", "one\ntwo\n");
+
+	/* not while it is being worked on: neither the finish hook nor a sweep */
+	clawt_daemon_tasks_checkout_finished(fixture.daemon, id);
+	g_assert_false(clawt_daemon_tasks_checkout_tidying(fixture.daemon));
+	sweep_and_wait(&fixture, g_get_real_time() / G_USEC_PER_SEC, NULL);
+	g_assert_true(tidy_exists(path, "build/out.o"));
+
+	/* finished: build output gone, at both levels; the work stays */
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "built");
+	g_assert_true(clawt_daemon_tasks_checkout_tidying(fixture.daemon));
+	wait_for_tidies(&fixture);
+	g_assert_false(tidy_exists(path, "build/out.o"));
+	g_assert_false(tidy_exists(path, "deps/sub/build/inner.o"));
+	g_assert_true(tidy_exists(path, "NOTES"));
+	g_assert_true(tidy_exists(path, "README"));
+	{
+		g_autofree gchar *readme = g_build_filename(path, "README", NULL);
+		g_autofree gchar *text = NULL;
+
+		g_assert_true(g_file_get_contents(readme, &text, NULL, NULL));
+		g_assert_cmpstr(text, ==, "one\ntwo\n");
+	}
+	g_assert_true(history_says(&fixture, id, "ignored files cleaned"));
+
+	/* uncommitted work keeps the submodule */
+	g_assert_true(tidy_exists(path, "deps/sub/.git"));
+
+	/* committed and tidy: the next sweep releases it */
+	tidy_git(path, "commit -q -am two");
+	{
+		g_autofree gchar *notes = g_build_filename(path, "NOTES", NULL);
+
+		g_assert_cmpint(g_remove(notes), ==, 0);
+	}
+	sweep_and_wait(&fixture, g_get_real_time() / G_USEC_PER_SEC, NULL);
+	g_assert_false(tidy_exists(path, "deps/sub/.git"));
+	g_assert_true(tidy_exists(path, "deps/sub"));
+	g_assert_true(history_says(&fixture, id, "submodules released"));
+	g_assert_cmpint(clawt_task_checkout_status(path, NULL), ==,
+	                CLAWT_CHECKOUT_STATUS_CLEAN);
+
+	/* the branch is where the work left it, in the repository */
+	branch = g_strdup_printf("rev-parse --verify -q %s",
+	                         clawt_task_get_checkout_branch(task));
+	tidy_git(repo, branch);
+
+	daemon_teardown(&fixture);
+}
+
+/* Each step has its key, and each key turns its step off. */
+static void
+test_checkout_tidy_keys_off(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	daemon_setup_with(&fixture,
+		"orchestration:\n"
+		"  checkout_clean_on_finish: false\n"
+		"  checkout_release_submodules: false\n"
+		"  checkout_keep_days: 0\n");
+	repo = tidy_repository(fixture.dir);
+	id = tidy_task(&fixture, repo, &path);
+	tidy_git(path, "submodule update --init -q");
+	tidy_write(path, "build/out.o", "object\n");
+
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "built");
+	g_assert_false(clawt_daemon_tasks_checkout_tidying(fixture.daemon));
+
+	/* with every step off the sweep does not even start */
+	clawt_daemon_tasks_sweep_checkouts(fixture.daemon,
+		g_get_real_time() / G_USEC_PER_SEC + 30 * 24 * 60 * 60);
+	g_assert_false(clawt_daemon_tasks_sweep_running(fixture.daemon));
+
+	g_assert_true(tidy_exists(path, "build/out.o"));
+	g_assert_true(tidy_exists(path, "deps/sub/.git"));
+	g_assert_false(history_says(&fixture, id, "cleaned"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Over the ceiling, the oldest finished clean checkout goes first, its
+ * branch kept and its history saying why; the newer one stays.  And a
+ * task that has left memory (finished over a day ago) is still swept:
+ * before VENTURE #430 the sweep asked memory only and found none.
+ */
+static void
+test_checkout_cap_oldest_first(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *new_path = NULL;
+	g_autofree gchar *old_id = NULL;
+	g_autofree gchar *new_id = NULL;
+	g_autofree gchar *verify = NULL;
+	g_autofree gchar *root = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gchar blob[64 * 1024];
+	guint64 total;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	daemon_setup_with(&fixture,
+		"orchestration:\n"
+		"  checkout_clean_on_finish: false\n"
+		"  checkout_release_submodules: false\n");
+	repo = checkout_repository(fixture.dir);
+	old_id = tidy_task(&fixture, repo, &old_path);
+	new_id = tidy_task(&fixture, repo, &new_path);
+
+	/* the same weight in each, kept out of git's sight */
+	memset(blob, 'x', sizeof blob);
+	blob[sizeof blob - 1] = '\0';
+	tidy_write(old_path, ".git-weight", blob);
+	tidy_write(new_path, ".git-weight", blob);
+	{
+		g_autofree gchar *exclude = NULL;
+		g_autofree gchar *common = NULL;
+
+		/* the shared info/exclude: both worktrees hide the weight */
+		common = g_build_filename(repo, ".git", "info", NULL);
+		g_assert_cmpint(g_mkdir_with_parents(common, 0700), ==, 0);
+		exclude = g_build_filename(common, "exclude", NULL);
+		g_assert_true(g_file_set_contents(exclude, ".git-weight\n", -1,
+		                                  NULL));
+	}
+
+	clawt_task_manager_complete(fixture.daemon->tasks, old_id, "first");
+	clawt_task_manager_complete(fixture.daemon->tasks, new_id, "second");
+	{
+		ClawtTask *older = clawt_task_manager_get(fixture.daemon->tasks,
+		                                          old_id);
+		ClawtTask *newer = clawt_task_manager_get(fixture.daemon->tasks,
+		                                          new_id);
+
+		clawt_task_set_finished_at(older, now - 7200);
+		clawt_task_manager_save(fixture.daemon->tasks, older, NULL);
+		clawt_task_set_finished_at(newer, now - 3600);
+		clawt_task_manager_save(fixture.daemon->tasks, newer, NULL);
+	}
+	wait_for_tidies(&fixture);
+
+	/* both leave memory, as a day later they would */
+	clawt_task_manager_forget_finished(fixture.daemon->tasks, now);
+	g_assert_null(clawt_task_manager_get(fixture.daemon->tasks, old_id));
+
+	/* a ceiling one checkout under what they hold together */
+	root = g_path_get_dirname(old_path);
+	total = clawt_disk_usage(root, NULL);
+	clawt_daemon_tasks_set_checkout_cap_bytes(fixture.daemon, total - 1);
+	sweep_and_wait(&fixture, now, NULL);
+
+	g_assert_false(g_file_test(old_path, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(new_path, G_FILE_TEST_IS_DIR));
+	g_assert_true(history_says(&fixture, old_id,
+	                           "checkout_max_total_gb"));
+	verify = g_strdup_printf("rev-parse --verify -q clawtilla/%s",
+	                         old_id + strlen("task-"));
+	tidy_git(repo, verify);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The clean a finish starts is on a worker: with a git that takes a
+ * second over everything, a 20 ms timer on the daemon's context keeps
+ * firing while it runs.
+ *
+ * clawt-test: serial /task-store/checkouts/tidy-keeps-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks.
+ */
+static void
+test_checkout_tidy_keeps_the_loop(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	GLogLevelFlags fatal;
+	GSource *ticker;
+	guint ticks = 0;
+	gint64 started;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	daemon_setup(&fixture);
+	repo = tidy_repository(fixture.dir);
+	id = tidy_task(&fixture, repo, &path);
+	tidy_write(path, "build/out.o", "object\n");
+
+	mark = push_slow_git(&fixture, &old_path);
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	ticker = tick_on(fixture.context, &ticks);
+	started = g_get_monotonic_time();
+
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "built");
+	g_assert_true(clawt_daemon_tasks_checkout_tidying(fixture.daemon));
+	wait_for_tidies(&fixture);
+
+	g_source_destroy(ticker);
+	g_source_unref(ticker);
+	g_log_set_always_fatal(fatal);
+	g_setenv("PATH", old_path, TRUE);
+
+	g_test_message("tidy: %" G_GINT64_FORMAT " ms, %u ticks",
+	               (g_get_monotonic_time() - started) / 1000, ticks);
+	g_assert_true(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpint(g_get_monotonic_time() - started, >=, G_USEC_PER_SEC);
+	g_assert_cmpuint(ticks, >=, 20);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The /tmp sweep (VENTURE #430) never runs under a task: with one
+ * pending or running the agent's scratch may be the work.  Finished, it
+ * may -- unless computer.tmp_keep_days is 0.  And the line every client
+ * shows says what the sweep measured, and when a container needs a
+ * rebuild to get its mount.
+ */
+static void
+test_tmp_sweep_waits_for_tasks(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) made = NULL;
+	const gchar *id;
+
+	daemon_setup(&fixture);
+	g_assert_true(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                  "watcher", 2));
+
+	made = ask(&fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Compare", "agent", "watcher",
+		                      NULL));
+	id = json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+		                              "task"), "id");
+	g_assert_false(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                   "watcher", 2));
+
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "compared");
+	g_assert_true(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                  "watcher", 2));
+	g_assert_false(clawt_daemon_computer_tmp_may_sweep(fixture.daemon,
+	                                                   "watcher", 0));
+
+	{
+		g_autoptr(JsonParser) parser = json_parser_new();
+		g_autofree gchar *line = NULL;
+		g_autofree gchar *mounted = NULL;
+
+		g_assert_true(json_parser_load_from_data(parser,
+			"{\"tmp_bytes\": 3221225472, \"layer_bytes\": 1048576,"
+			" \"tmp_mounted\": false, \"warn_bytes\": 1073741824}",
+			-1, NULL));
+		line = clawt_container_disk_summary(
+			json_node_get_object(json_parser_get_root(parser)));
+		g_assert_cmpstr(line, ==, "/tmp 3.0 GiB, writable layer 1 MiB -- "
+		                "tmp not mounted, rebuild to apply -- over "
+		                "computer.tmp_warn_gb");
+
+		g_assert_true(json_parser_load_from_data(parser,
+			"{\"tmp_bytes\": 0, \"layer_bytes\": -1,"
+			" \"tmp_mounted\": null, \"warn_bytes\": 0}", -1, NULL));
+		mounted = clawt_container_disk_summary(
+			json_node_get_object(json_parser_get_root(parser)));
+		g_assert_cmpstr(mounted, ==, "/tmp 0 MiB");
+	}
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -6218,6 +6709,16 @@ main(
 	                test_checkout_remove_refuses_dirty);
 	g_test_add_func("/task-store/checkouts/diff-checkout-and-branch",
 	                test_diff_checkout_and_branch);
+	g_test_add_func("/task-store/checkouts/tidy-on-finish",
+	                test_checkout_tidy_on_finish);
+	g_test_add_func("/task-store/checkouts/tidy-keys-off",
+	                test_checkout_tidy_keys_off);
+	g_test_add_func("/task-store/checkouts/cap-oldest-first",
+	                test_checkout_cap_oldest_first);
+	g_test_add_func("/task-store/checkouts/tidy-keeps-the-loop",
+	                test_checkout_tidy_keeps_the_loop);
+	g_test_add_func("/task-store/computers/tmp-sweep-waits-for-tasks",
+	                test_tmp_sweep_waits_for_tasks);
 	g_test_add_func("/task-store/checkouts/cancel-during-open",
 	                test_cancel_during_open);
 	g_test_add_func("/task-store/projects/migration",

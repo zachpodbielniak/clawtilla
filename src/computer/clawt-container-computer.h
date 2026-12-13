@@ -436,6 +436,35 @@ void clawt_container_computer_set_init(ClawtContainerComputer *self,
 gboolean clawt_container_computer_get_init(ClawtContainerComputer *self);
 
 /**
+ * clawt_container_computer_set_tmp_dir:
+ * @self: a #ClawtContainerComputer
+ * @tmp_dir: (nullable): a host directory, or %NULL for /tmp in the
+ *   container's writable layer
+ *
+ * The host directory bound at the container's /tmp, rw with the shared
+ * SELinux relabel, made (mode 1777) when the container is created.  It
+ * takes effect at create only: an existing container keeps the /tmp it
+ * has until `computer rebuild`, and its absence is never a reason to
+ * recreate one (see clawt_container_computer_compare()).  A mount the
+ * agent declares at /tmp wins.  The computer factory sets
+ * `<workspace>/tmp` (VENTURE #430).
+ *
+ * Since: 0.89.0
+ */
+void clawt_container_computer_set_tmp_dir(ClawtContainerComputer *self,
+                                          const gchar            *tmp_dir);
+
+/**
+ * clawt_container_computer_get_tmp_dir:
+ * @self: a #ClawtContainerComputer
+ *
+ * Returns: (transfer none) (nullable): the host directory for /tmp
+ *
+ * Since: 0.89.0
+ */
+const gchar *clawt_container_computer_get_tmp_dir(ClawtContainerComputer *self);
+
+/**
  * clawt_container_computer_build_create_params:
  * @self: a #ClawtContainerComputer
  *

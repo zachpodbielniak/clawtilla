@@ -1148,6 +1148,36 @@ already gone stale by omitting distrobox.
 Desktop control is not a type -- it is the desktop block below, and
 works alongside any of these.
 
+### `agents.computer.confine_tools`
+
+- Type: boolean
+- Default: unset
+- Since: 0.89.0
+
+Take the agent's own shell and file tools away, so it works only
+inside its computer. Defaults to defaults.confine_tools.
+
+An agent is a CLI process on the host: its own Bash, Read, Write,
+Edit, Glob, Grep and Task act on the host as the daemon's user,
+whatever the computer is. With this on, the CLI is started without
+them -- removed from its tool list by its own flags, with deny rules
+as a second layer -- and the agent gets clawtilla_computer_read,
+_write, _edit, _glob and _grep, which run inside the computer under
+the same confinement, mounts and action rules as
+clawtilla_computer_exec.
+
+Fails closed. A provider whose CLI cannot be confined (codex-cli,
+cursor, antigravity, acp), a fallback on one, an agent with no
+computer, a distrobox computer -- which shares the home directory
+with the host, so confining to it confines nothing -- an ssh computer
+and a container or VM with computer.workspace off -- neither can see
+the agent's task checkouts -- are refused: the agent is disabled with
+the reason, never run with its tools.
+
+The CLI's flags and the agent's prompt change, so it takes effect at
+the agent's next reset. The agent's own, not the shared machine's,
+when computer.use is set.
+
 ### `agents.computer.start`
 
 - Type: enum
@@ -1207,6 +1237,40 @@ from inside goes somewhere the host never looks.
 
 Turn it off for an agent whose computer should hold nothing of
 clawtilla's.
+
+### `agents.computer.tmp_keep_days`
+
+- Type: integer
+- Default: `2`
+- Since: 0.89.0
+
+How long scratch in the computer's /tmp is kept, in days.
+
+A container computer's /tmp is a directory clawtilla owns,
+<workspace>/tmp on the host, bind-mounted with the SELinux relabel the
+other mounts get -- so its size shows from the host and it does not
+grow unseen in the container's writable layer. A container made before
+0.89.0 gets the mount at its next `computer rebuild`, never by being
+recreated behind the agent's back; until then its status says "tmp
+not mounted, rebuild to apply". At the hourly sweep, each top-level
+entry of /tmp with nothing in it modified for this many days is
+removed: from the host when it is mounted, through `podman exec` in a
+running container that is not, and over the VM's own exec (ssh) in a
+running VM. Never while the agent has a task pending or running.
+Prefer $CLAWT_SESSION_DIR for scratch that belongs to a conversation:
+it goes when the conversation ends. 0 never ages /tmp out.
+
+### `agents.computer.tmp_warn_gb`
+
+- Type: integer
+- Default: `20`
+- Since: 0.89.0
+
+Past this many GiB in its /tmp, an agent's computer status warns.
+
+The size is measured at the hourly sweep and shown with the computer's
+status in `clawtilla computer` and every client, with the container's
+writable layer where podman can say. 0 never warns.
 
 ### `agents.computer.default_mounts`
 

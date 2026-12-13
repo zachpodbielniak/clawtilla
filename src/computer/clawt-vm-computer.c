@@ -3880,12 +3880,13 @@ vm_teardown(ClawtComputer *computer, GError **error)
  * already there in anything that boots.
  */
 static ClawtExecResult *
-vm_exec(ClawtComputer        *computer,
-        const gchar * const  *argv,
-        const gchar          *working_dir,
-        guint                 timeout_seconds,
-        GCancellable         *cancellable,
-        GError              **error)
+vm_exec_full(ClawtComputer        *computer,
+             const gchar * const  *argv,
+             const gchar          *working_dir,
+             const gchar          *input,
+             guint                 timeout_seconds,
+             GCancellable         *cancellable,
+             GError              **error)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
     g_autoptr(GSubprocess) process = NULL;
@@ -3917,15 +3918,18 @@ vm_exec(ClawtComputer        *computer,
         return NULL;
     }
 
+    /* ssh runs with -T, so input crosses on its stdin as plain bytes. */
     process = g_subprocess_newv((const gchar * const *)ssh_argv,
                                 G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                G_SUBPROCESS_FLAGS_STDERR_PIPE,
+                                G_SUBPROCESS_FLAGS_STDERR_PIPE |
+                                (input != NULL ? G_SUBPROCESS_FLAGS_STDIN_PIPE
+                                               : G_SUBPROCESS_FLAGS_NONE),
                                 error);
 
     if (process == NULL)
         return NULL;
 
-    if (!g_subprocess_communicate_utf8(process, NULL, cancellable,
+    if (!g_subprocess_communicate_utf8(process, input, cancellable,
                                        &stdout_text, &stderr_text, error))
         return NULL;
 
@@ -3953,6 +3957,32 @@ vm_exec(ClawtComputer        *computer,
     }
 
     return result;
+}
+
+static ClawtExecResult *
+vm_exec(ClawtComputer        *computer,
+        const gchar * const  *argv,
+        const gchar          *working_dir,
+        guint                 timeout_seconds,
+        GCancellable         *cancellable,
+        GError              **error)
+{
+    return vm_exec_full(computer, argv, working_dir, NULL, timeout_seconds,
+                        cancellable, error);
+}
+
+static ClawtExecResult *
+vm_exec_input(ClawtComputer        *computer,
+              const gchar * const  *argv,
+              const gchar          *working_dir,
+              const gchar          *input,
+              guint                 timeout_seconds,
+              GCancellable         *cancellable,
+              GError              **error)
+{
+    return vm_exec_full(computer, argv, working_dir,
+                        input != NULL ? input : "", timeout_seconds,
+                        cancellable, error);
 }
 
 static gchar *
@@ -4051,6 +4081,7 @@ clawt_vm_computer_class_init(ClawtVmComputerClass *klass)
     computer_class->stop = vm_stop;
     computer_class->teardown = vm_teardown;
     computer_class->exec = vm_exec;
+    computer_class->exec_input = vm_exec_input;
     computer_class->describe = vm_describe;
     computer_class->get_computer_type = vm_get_computer_type;
 }

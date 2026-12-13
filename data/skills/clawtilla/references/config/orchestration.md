@@ -771,6 +771,58 @@ fetched back into it first. A checkout with uncommitted changes is
 never removed this way -- that is the operator's call, from the
 task's Changes. 0 keeps every checkout.
 
+### `orchestration.checkout_clean_on_finish`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.89.0
+
+Whether a finished task's checkout loses its build output.
+
+When a task with a checkout is completed (or accepted), cancelled or
+failed, `git clean -fdX` runs in it and in every populated submodule:
+only files the repository's own .gitignore files and
+.git/info/exclude ignore -- build/, objects, caches. Commits, the
+branch, changes to tracked files and untracked files that are not
+ignored all stay, so the diff and a review are unchanged. Never while
+the task is pending, running or in review. The hourly sweep cleans
+any finished checkout this missed. The task's history says how much
+went ("ignored files cleaned: N MiB"). false leaves the build output
+until the checkout is removed.
+
+### `orchestration.checkout_release_submodules`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.89.0
+
+Whether a finished task's checkout gives back its submodules.
+
+When a task with a checkout finishes, and at each hourly sweep, every
+populated submodule in its checkout is emptied (its directory stays,
+so it reads as uninitialised and the checkout stays clean) and the
+checkout's own modules directory is removed. The gitlinks, the branch
+and every commit are untouched; `git submodule update --init` brings
+them back for rework. The operator's own .git/modules is never
+touched. The task's history says how much went ("submodules
+released: N MiB"). false keeps them until the checkout is removed.
+
+### `orchestration.checkout_max_total_gb`
+
+- Type: integer
+- Default: `0`
+- Since: 0.89.0
+
+A ceiling on the disk all task checkouts take together, in GiB.
+
+At the hourly sweep, when the agents' tasks/ directories together hold
+more than this, finished tasks' checkouts are removed oldest finish
+first -- before orchestration.checkout_keep_days is up -- until they
+fit. Only clean ones: a checkout with uncommitted changes, or one git
+cannot read, is never removed this way. Branches are kept, as with
+every removal, and each removal is logged and said in the task's
+history. 0 sets no ceiling.
+
 ### `orchestration.stopped_assignee_hours`
 
 - Type: integer

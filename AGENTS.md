@@ -1104,6 +1104,29 @@ program unchanged, which is sometimes the point. The check runs on the tool
 and on `computer.exec`'s **string** form only; a client that sends an `argv`
 already means every word literally.
 
+### A confined agent's file tools are commands, and their scripts have no slash
+
+`computer.confine_tools` (VENTURE #431) takes the CLI's own shell and file
+tools away -- by the CLI's flags, through libreclaw `ai.confine_tools` and
+ai-glib `confine-tools` -- and gives the agent
+`clawtilla_computer_read/_write/_edit/_glob/_grep`
+(`src/computer/clawt-computer-files.c`). Each is `sh -c SCRIPT sh ARG...`
+run by the backend, so it gets exec's confinement, mounts and `deny_paths`
+by the same code; write and edit send the contents through
+`clawt_computer_exec_input()` (stdin), never argv. Three rules:
+
+- **No `/` in a script.** The host backend's argument scan reads any word
+  with a slash as a path to check, and the script is a word; a path goes
+  in as a positional argument, where the scan checks it. A glob pattern is
+  made absolute under its directory for the same reason.
+- **A backend without `exec_input` refuses**, never runs the write with an
+  empty stdin (that truncates the file and reports success). distrobox has
+  none and cannot be confined anyway.
+- **One refusal function.** `clawt_agent_confine_tools_refusal()` decides
+  the shadow, `agent.set`'s refusal and the clients' disabled switch; the
+  CLI half is asked of ai-glib (`ai_cli_client_can_confine_tools()`),
+  cached per CLI.
+
 ### A virtual display is a host computer with a screen
 
 `computer.type: display` (`ClawtDisplayComputer`) wraps a `ClawtHostComputer`

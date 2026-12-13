@@ -25,7 +25,9 @@
 #include "clawt-test-util.h"
 
 #include <glib/gstdio.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ── The canonical key ───────────────────────────────────────────── */
 
@@ -526,6 +528,485 @@ test_base_ref(void)
 	clawt_remove_tree(root, g_get_tmp_dir(), NULL);
 }
 
+/*
+ * VENTURE #430: a clean checkout read as dirty.  The dirty check runs
+ * git confined to the checkout, and git's default excludes file -- the
+ * operator's ~/.config/git/ignore -- was outside the box; git 2.56 makes
+ * an unreadable excludes file fatal, and the failure read as "has
+ * uncommitted changes", so the sweep never removed anything.  Here the
+ * file exists (under XDG_CONFIG_HOME, which `make test` would otherwise
+ * point nowhere), the checkout has a submodule nobody initialised, and
+ * the answer must be clean; a name the operator's own list ignores stays
+ * clean, a new file is dirty, and git failing is unknown -- not dirty.
+ */
+static void
+test_status_reads_operator_excludes(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *sub = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *config_dir = NULL;
+	g_autofree gchar *ignore = NULL;
+	g_autofree gchar *saved = g_strdup(g_getenv("XDG_CONFIG_HOME"));
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-status-XXXXXX", NULL);
+	config_dir = g_build_filename(root, "config", "git", NULL);
+	ignore = g_build_filename(config_dir, "ignore", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(config_dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(ignore, "*.scratch\n", -1, NULL));
+
+	/* A repository with a submodule, cloned without initialising it. */
+	sub = g_build_filename(root, "sub", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	git_in(sub, "init -q");
+	{
+		g_autofree gchar *file = g_build_filename(sub, "f", NULL);
+		g_autofree gchar *add = g_strdup_printf(
+			"-c protocol.file.allow=always submodule add -q '%s' deps/sub",
+			sub);
+
+		g_assert_true(g_file_set_contents(file, "s\n", -1, NULL));
+		git_in(sub, "add f");
+		git_in(sub, "commit -q -m s");
+		repo = scratch_repository(root);
+		git_in(repo, add);
+		git_in(repo, "commit -q -m sub");
+	}
+
+	dest = g_build_filename(root, "ws", "tasks", "01st", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01st",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	g_setenv("XDG_CONFIG_HOME", root, TRUE);
+	{
+		g_autofree gchar *moved = g_build_filename(root, "git", NULL);
+
+		/* XDG_CONFIG_HOME/git/ignore */
+		g_assert_cmpint(g_rename(config_dir, moved), ==, 0);
+		g_free(ignore);
+		ignore = g_build_filename(moved, "ignore", NULL);
+	}
+
+	g_assert_cmpint(clawt_task_checkout_status(dest, &error), ==,
+	                CLAWT_CHECKOUT_STATUS_CLEAN);
+	g_assert_no_error(error);
+	g_assert_false(clawt_task_checkout_is_dirty(dest));
+
+	/* ignored by the operator's own list: still clean */
+	{
+		g_autofree gchar *notes = g_build_filename(dest, "notes.scratch",
+		                                           NULL);
+
+		g_assert_true(g_file_set_contents(notes, "n\n", -1, NULL));
+		g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+		                CLAWT_CHECKOUT_STATUS_CLEAN);
+	}
+
+	/* a new file is work */
+	{
+		g_autofree gchar *added = g_build_filename(dest, "NEW", NULL);
+
+		g_assert_true(g_file_set_contents(added, "n\n", -1, NULL));
+		g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+		                CLAWT_CHECKOUT_STATUS_DIRTY);
+	}
+
+	/* git failing is not "dirty": it is unknown, with git's words */
+	{
+		g_autofree gchar *plain = g_build_filename(root, "not-a-repo",
+		                                           NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(plain, 0700), ==, 0);
+		g_assert_cmpint(clawt_task_checkout_status(plain, &error), ==,
+		                CLAWT_CHECKOUT_STATUS_UNKNOWN);
+		g_assert_nonnull(error);
+		g_assert_nonnull(strstr(error->message, "git status"));
+		g_clear_error(&error);
+	}
+
+	if (saved != NULL)
+		g_setenv("XDG_CONFIG_HOME", saved, TRUE);
+	else
+		g_unsetenv("XDG_CONFIG_HOME");
+	clawt_test_remove_tree(root);
+}
+
+/* ── Tidying a checkout (VENTURE #430) ───────────────────────────── */
+
+static void
+write_in(
+	const gchar *dir,
+	const gchar *name,
+	const gchar *text
+){
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *parent = g_path_get_dirname(path);
+
+	g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+static gboolean
+exists_in(
+	const gchar *dir,
+	const gchar *name
+){
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+	return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+/* A repository ignoring build/, with a submodule at deps/sub doing the same. */
+static gchar *
+repository_with_submodule(
+	const gchar *root
+){
+	g_autofree gchar *sub = g_build_filename(root, "sub", NULL);
+	g_autofree gchar *add = NULL;
+	gchar *repo;
+
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	git_in(sub, "init -q");
+	write_in(sub, ".gitignore", "build/\n");
+	write_in(sub, "f", "s\n");
+	git_in(sub, "add .");
+	git_in(sub, "commit -q -m s");
+
+	repo = scratch_repository(root);
+	write_in(repo, ".gitignore", "build/\n");
+	git_in(repo, "add .gitignore");
+	git_in(repo, "commit -q -m ignore");
+	add = g_strdup_printf("-c protocol.file.allow=always submodule add -q "
+	                      "'%s' deps/sub", sub);
+	git_in(repo, add);
+	git_in(repo, "commit -q -m sub");
+	/* the operator's own copy of the submodule, as most have */
+	git_in(repo, "-c protocol.file.allow=always submodule update -q --init");
+
+	return repo;
+}
+
+/*
+ * A clone's submodules come from the repository's own .git/modules,
+ * with no network, and their url is put back to the one .gitmodules
+ * names, so a fetch inside the agent's computer goes to the real remote.
+ * Then: clean -X takes ignored files at both levels and nothing else,
+ * and releasing the submodules leaves the checkout clean, the gitlink
+ * and the branch as they were.
+ */
+static void
+test_clean_and_release_clone(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *head_before = NULL;
+	g_autoptr(GError) error = NULL;
+	guint64 freed = 0;
+	guint paths = 0;
+	guint released = 0;
+	guint kept = 9;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-tidy-XXXXXX", NULL);
+	repo = repository_with_submodule(root);
+	dest = g_build_filename(root, "ws", "tasks", "01td", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01td",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	/* populated from the operator's copy, url back to .gitmodules' */
+	g_assert_true(exists_in(dest, "deps/sub/f"));
+	{
+		g_autofree gchar *sub_dir = g_build_filename(dest, "deps", "sub",
+		                                             NULL);
+		g_autofree gchar *expected = g_build_filename(root, "sub", NULL);
+		g_autofree gchar *url = NULL;
+		gchar *argv[] = { "git", "-C", sub_dir, "config", "remote.origin.url",
+		                  NULL };
+
+		g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
+		                           NULL, NULL, &url, NULL, NULL, NULL));
+		g_assert_cmpstr(g_strstrip(url), ==, expected);
+	}
+	g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+	                CLAWT_CHECKOUT_STATUS_CLEAN);
+
+	write_in(dest, "build/out.o", "object\n");
+	write_in(dest, "deps/sub/build/inner.o", "object\n");
+	write_in(dest, "NOTES", "mine\n");
+	write_in(dest, "README", "one\nchanged\n");
+
+	g_assert_true(clawt_task_checkout_clean_ignored(dest, &freed, &paths,
+	                                                &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(paths, ==, 2);
+	g_assert_cmpuint(freed, >, 0);
+	g_assert_false(exists_in(dest, "build/out.o"));
+	g_assert_false(exists_in(dest, "deps/sub/build/inner.o"));
+	g_assert_true(exists_in(dest, "NOTES"));
+	g_assert_true(exists_in(dest, "README"));
+
+	/* tidy again, then release: clean, and the branch untouched */
+	git_in(dest, "checkout -q -- README");
+	{
+		g_autofree gchar *notes = g_build_filename(dest, "NOTES", NULL);
+
+		g_assert_cmpint(g_remove(notes), ==, 0);
+	}
+	{
+		gchar *argv[] = { "git", "-C", dest, "rev-parse", "HEAD", NULL };
+
+		g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
+		                           NULL, NULL, &head_before, NULL, NULL,
+		                           NULL));
+	}
+	g_assert_true(clawt_task_checkout_holds_submodules(dest));
+	g_assert_true(clawt_task_checkout_release_submodules(dest, &freed,
+	                                                     &released, &kept,
+	                                                     &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(released, ==, 1);
+	g_assert_cmpuint(kept, ==, 0);
+	g_assert_false(exists_in(dest, "deps/sub/f"));
+	g_assert_true(exists_in(dest, "deps/sub"));
+	g_assert_false(exists_in(dest, ".git/modules"));
+	g_assert_false(clawt_task_checkout_holds_submodules(dest));
+	g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+	                CLAWT_CHECKOUT_STATUS_CLEAN);
+	{
+		g_autofree gchar *head_after = NULL;
+		gchar *argv[] = { "git", "-C", dest, "rev-parse",
+		                  "clawtilla/01td", NULL };
+
+		g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
+		                           NULL, NULL, &head_after, NULL, NULL,
+		                           NULL));
+		g_assert_cmpstr(head_after, ==, head_before);
+	}
+
+	clawt_test_remove_tree(root);
+}
+
+/* A commit made in a submodule and on no remote keeps that submodule. */
+static void
+test_release_keeps_local_commits(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *inner = NULL;
+	g_autoptr(GError) error = NULL;
+	guint released = 9;
+	guint kept = 0;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-local-XXXXXX", NULL);
+	repo = repository_with_submodule(root);
+	dest = g_build_filename(root, "ws", "tasks", "01lc", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01lc",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	inner = g_build_filename(dest, "deps", "sub", NULL);
+	write_in(inner, "f", "local\n");
+	git_in(inner, "commit -q -am local");
+	git_in(dest, "commit -q -am bump");
+
+	g_assert_true(clawt_task_checkout_release_submodules(dest, NULL,
+	                                                     &released, &kept,
+	                                                     &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(released, ==, 0);
+	g_assert_cmpuint(kept, ==, 1);
+	g_assert_true(exists_in(dest, "deps/sub/.git"));
+	g_assert_true(exists_in(dest, ".git/modules"));
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * A worktree is recorded in the operator's repository, so it is made
+ * only on a new branch and outside the operator's tree, and removed only
+ * if it really is one of that repository's linked worktrees -- never the
+ * operator's own tree.  Releasing its submodules never touches the
+ * configuration it shares with the operator.
+ */
+static void
+test_worktree_guardrails(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *tasks = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *inside = NULL;
+	g_autofree gchar *config_before = NULL;
+	g_autofree gchar *config_after = NULL;
+	g_autofree gchar *config_path = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-guard-XXXXXX", NULL);
+	repo = repository_with_submodule(root);
+	tasks = g_build_filename(root, "ws", "tasks", NULL);
+	dest = g_build_filename(tasks, "01gr", NULL);
+
+	/* an existing branch is never taken */
+	git_in(repo, "branch clawtilla/taken");
+	g_assert_false(clawt_task_checkout_create(repo, NULL, dest,
+	                                          "clawtilla/taken",
+	                                          CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                          &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(g_file_test(dest, G_FILE_TEST_EXISTS));
+
+	/* nor a place inside the operator's tree */
+	inside = g_build_filename(repo, "tasks", "01in", NULL);
+	g_assert_false(clawt_task_checkout_create(repo, NULL, inside,
+	                                          "clawtilla/01in",
+	                                          CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                          &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01gr",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+	git_in(dest, "-c protocol.file.allow=always submodule update -q --init");
+
+	/* release, and the operator's config is byte for byte the same */
+	config_path = g_build_filename(repo, ".git", "config", NULL);
+	g_assert_true(g_file_get_contents(config_path, &config_before, NULL,
+	                                  NULL));
+	g_assert_true(clawt_task_checkout_release_submodules(dest, NULL, NULL,
+	                                                     NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_get_contents(config_path, &config_after, NULL,
+	                                  NULL));
+	g_assert_cmpstr(config_before, ==, config_after);
+	g_assert_true(exists_in(repo, "deps/sub/f"));
+	g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+	                CLAWT_CHECKOUT_STATUS_CLEAN);
+
+	/* the operator's own tree is not a task's worktree to remove */
+	g_assert_false(clawt_task_checkout_remove(repo, root, repo,
+	                                          "clawtilla/01gr",
+	                                          CLAWT_CHECKOUT_WORKTREE,
+	                                          &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_true(exists_in(repo, "README"));
+
+	/* the real one goes with its record; the branch stays */
+	g_assert_true(clawt_task_checkout_remove(repo, tasks, dest,
+	                                         "clawtilla/01gr",
+	                                         CLAWT_CHECKOUT_WORKTREE,
+	                                         &error));
+	g_assert_no_error(error);
+	g_assert_false(g_file_test(dest, G_FILE_TEST_EXISTS));
+	g_assert_false(exists_in(repo, ".git/worktrees/01gr"));
+	git_in(repo, "rev-parse --verify -q clawtilla/01gr");
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * The /tmp age-out: an entry with nothing newer than the cutoff goes,
+ * one with something newer anywhere inside stays, and a name that is not
+ * valid UTF-8 is measured and removed like any other, never a failure.
+ */
+static void
+test_tmp_age_out(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-tmp-sweep-XXXXXX", NULL);
+	g_autofree gchar *old_dir = g_build_filename(root, "rp-before", NULL);
+	g_autofree gchar *busy = g_build_filename(root, "rp-now", NULL);
+	g_autofree gchar *odd = g_build_filename(root, "v0.9.0", "bad\xff\xfe",
+	                                         NULL);
+	g_autofree gchar *odd_top = g_build_filename(root, "v0.9.0", NULL);
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	guint64 freed = 0;
+	guint removed = 0;
+	guint skipped = 9;
+	gint fd;
+
+	write_in(old_dir, "build/big", "0123456789\n");
+	write_in(busy, "old", "x\n");
+	write_in(busy, "deep/fresh", "y\n");
+	g_assert_cmpint(g_mkdir_with_parents(odd_top, 0700), ==, 0);
+	fd = g_open(odd, O_CREAT | O_WRONLY, 0600);
+	g_assert_cmpint(fd, >=, 0);
+	g_assert_cmpint(write(fd, "z\n", 2), ==, 2);
+	close(fd);
+	g_assert_cmpuint(clawt_disk_usage(odd_top, NULL), >, 0);
+
+	/* everything three days old, but for one file in rp-now */
+	{
+		g_autofree gchar *touch = g_strdup_printf(
+			"sh -c 'find \"%s\" -exec touch -h -d @%" G_GINT64_FORMAT
+			" {} +'", root, now - 3 * 24 * 60 * 60);
+		g_autofree gchar *fresh = g_build_filename(busy, "deep", "fresh",
+		                                           NULL);
+		g_autofree gchar *again = g_strdup_printf("touch '%s'", fresh);
+
+		g_assert_true(g_spawn_command_line_sync(touch, NULL, NULL, NULL,
+		                                        NULL));
+		g_assert_true(g_spawn_command_line_sync(again, NULL, NULL, NULL,
+		                                        NULL));
+	}
+
+	g_assert_true(clawt_disk_age_out(root, now - 2 * 24 * 60 * 60, &freed,
+	                                 &removed, &skipped));
+	g_assert_cmpuint(removed, ==, 2);
+	g_assert_cmpuint(skipped, ==, 0);
+	g_assert_cmpuint(freed, >, 0);
+	g_assert_false(g_file_test(old_dir, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(odd_top, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(busy, G_FILE_TEST_IS_DIR));
+	g_assert_true(g_file_test(root, G_FILE_TEST_IS_DIR));
+
+	/* the in-machine sweep's own summary line */
+	{
+		guint64 bytes = 0;
+		guint n = 0;
+		guint failed = 0;
+		g_auto(GStrv) argv = clawt_disk_guest_age_out_argv(2880);
+
+		g_assert_cmpstr(argv[0], ==, "sh");
+		g_assert_cmpstr(argv[4], ==, "2880");
+		g_assert_true(clawt_disk_parse_guest_age_out(
+			"noise\nfreed 2048 3 1\n", &bytes, &n, &failed));
+		g_assert_cmpuint(bytes, ==, 2048 * 1024);
+		g_assert_cmpuint(n, ==, 3);
+		g_assert_cmpuint(failed, ==, 1);
+		g_assert_false(clawt_disk_parse_guest_age_out("nothing", NULL,
+		                                              NULL, NULL));
+	}
+
+	clawt_test_remove_tree(root);
+}
+
 /* ── On the task ─────────────────────────────────────────────────── */
 
 static void
@@ -645,6 +1126,15 @@ main(
 	g_test_add_func("/task-checkout/base-ref", test_base_ref);
 	g_test_add_func("/task-checkout/task", test_task_fields_and_guidance);
 	g_test_add_func("/task-checkout/sync-untracked", test_sync_untracked);
+	g_test_add_func("/task-checkout/status-reads-operator-excludes",
+	                test_status_reads_operator_excludes);
+	g_test_add_func("/task-checkout/clean-and-release-clone",
+	                test_clean_and_release_clone);
+	g_test_add_func("/task-checkout/release-keeps-local-commits",
+	                test_release_keeps_local_commits);
+	g_test_add_func("/task-checkout/worktree-guardrails",
+	                test_worktree_guardrails);
+	g_test_add_func("/task-checkout/tmp-age-out", test_tmp_age_out);
 
 	return g_test_run();
 }

@@ -7,6 +7,9 @@
  * This file is part of clawtilla.
  */
 
+/* memfd_create(), for a command's standard input. */
+#define _GNU_SOURCE
+
 #include "clawtilla.h"
 #include "computer/clawt-host-computer.h"
 #include "computer/clawt-observable.h"
@@ -21,6 +24,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <sys/pidfd.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 
@@ -1574,15 +1578,73 @@ host_child_setup(gpointer user_data)
     }
 }
 
+/*
+ * A command's standard input, as a file descriptor holding @input from
+ * offset 0: an anonymous memory file, so the text is never on a disk and
+ * never in a pipe somebody has to keep feeding while the child's output
+ * is read.  The child reads it like any file.
+ *
+ * Returns: the descriptor, or -1 with @error set
+ */
+static gint
+host_input_fd(const gchar *input, GError **error)
+{
+    gsize length = strlen(input);
+    gsize done = 0;
+    gint fd;
+
+    fd = memfd_create("clawtilla-stdin", MFD_CLOEXEC);
+    if (fd < 0) {
+        gint saved = errno;
+
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+                    "could not make the command's input: %s",
+                    g_strerror(saved));
+        return -1;
+    }
+
+    while (done < length) {
+        gssize wrote = write(fd, input + done, length - done);
+
+        if (wrote < 0 && errno == EINTR)
+            continue;
+        if (wrote <= 0) {
+            gint saved = errno;
+
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+                        "could not write the command's input: %s",
+                        g_strerror(saved));
+            close(fd);
+            return -1;
+        }
+        done += (gsize)wrote;
+    }
+
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        gint saved = errno;
+
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
+                    "could not rewind the command's input: %s",
+                    g_strerror(saved));
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
 static ClawtExecResult *
-host_exec(ClawtComputer        *computer,
-          const gchar * const  *argv,
-          const gchar          *working_dir,
-          guint                 timeout_seconds,
-          GCancellable         *cancellable,
-          GError              **error)
+host_exec_full(ClawtComputer        *computer,
+               const gchar * const  *argv,
+               const gchar          *working_dir,
+               const gchar          *input,
+               guint                 timeout_seconds,
+               GCancellable         *cancellable,
+               GError              **error)
 {
     ClawtHostComputer *self = CLAWT_HOST_COMPUTER(computer);
+    gint input_fd = -1;
+    gboolean spawned;
     g_auto(GStrv) wrapped = NULL;
     g_auto(GStrv) translated = NULL;
     g_auto(GStrv) environment = NULL;
@@ -1690,12 +1752,30 @@ host_exec(ClawtComputer        *computer,
     if (wrapped[0] != NULL && strchr(wrapped[0], '/') == NULL)
         flags |= G_SPAWN_SEARCH_PATH;
 
-    if (!g_spawn_async_with_pipes_and_fds(
+    /*
+     * Input, when there is any, is a file the child reads from the start
+     * (host_input_fd()); without it stdin stays /dev/null as above.
+     */
+    if (input != NULL) {
+        input_fd = host_input_fd(input, error);
+        if (input_fd < 0) {
+            host_exec_clear_text(&wait);
+            return NULL;
+        }
+    }
+
+    spawned = g_spawn_async_with_pipes_and_fds(
             cwd, (const gchar * const *)wrapped,
             (const gchar * const *)boxed, flags, host_child_setup, self,
-            -1, -1, -1, NULL, NULL, 0,
+            input_fd, -1, -1, NULL, NULL, 0,
             &wait.pid, NULL, &stdout_fd, &stderr_fd,
-            error)) {
+            error);
+
+    /* The child has its own copy now, or there is no child. */
+    if (input_fd >= 0)
+        close(input_fd);
+
+    if (!spawned) {
         g_prefix_error(error, "running %s: ", argv[0]);
         host_exec_clear_text(&wait);
         return NULL;
@@ -1777,6 +1857,33 @@ host_exec(ClawtComputer        *computer,
     return result;
 }
 
+
+static ClawtExecResult *
+host_exec(ClawtComputer        *computer,
+          const gchar * const  *argv,
+          const gchar          *working_dir,
+          guint                 timeout_seconds,
+          GCancellable         *cancellable,
+          GError              **error)
+{
+    return host_exec_full(computer, argv, working_dir, NULL, timeout_seconds,
+                          cancellable, error);
+}
+
+/* The same command with text on its stdin: checked and boxed identically. */
+static ClawtExecResult *
+host_exec_input(ClawtComputer        *computer,
+                const gchar * const  *argv,
+                const gchar          *working_dir,
+                const gchar          *input,
+                guint                 timeout_seconds,
+                GCancellable         *cancellable,
+                GError              **error)
+{
+    return host_exec_full(computer, argv, working_dir,
+                          input != NULL ? input : "", timeout_seconds,
+                          cancellable, error);
+}
 
 /*
  * Copying on the host is a copy, not a transfer -- but it still goes
@@ -1926,6 +2033,7 @@ clawt_host_computer_class_init(ClawtHostComputerClass *klass)
     computer_class->stop = host_stop;
     computer_class->teardown = host_teardown;
     computer_class->exec = host_exec;
+    computer_class->exec_input = host_exec_input;
     computer_class->put_file = host_put_file;
     computer_class->get_file = host_get_file;
     computer_class->describe = host_describe;

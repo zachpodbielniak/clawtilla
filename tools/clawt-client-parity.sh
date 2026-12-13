@@ -721,6 +721,13 @@ declare -A AFFORDANCES=(
     #
     ["sandbox an agent's own tools"]="clawt_agent_confine_label|clawt_agent_confine_label|clawt_agent_confine_label"
     ["why a sandboxed agent cannot start"]="clawt_agent_confine_notice|clawt_agent_confine_notice|clawt_agent_confine_notice"
+    # Confining an agent's own tools to its computer (VENTURE #431): the
+    # switch in Computer settings, the daemon's reason it cannot be turned
+    # on, the reset that applies it, and the badge on a confined agent.
+    ["confine an agent's own tools to its computer"]="clawt_agent_confine_tools_label|clawt_agent_confine_tools_label|clawt_agent_confine_tools_label"
+    ["why confined tools cannot be turned on"]="\"confine_tools_refusal\"|\"confine_tools_refusal\"|\"confine_tools_refusal\""
+    ["reset after confining an agent's tools"]="clawt_agent_confine_tools_reset_note|clawt_agent_confine_tools_reset_note|clawt_agent_confine_tools_reset_note"
+    ["confined badge"]="clawt_agent_confine_tools_badge|clawt_agent_confine_tools_badge|clawt_agent_confine_tools_badge"
     #
     # The egress gate (runtime.network, egress.allow).
     #

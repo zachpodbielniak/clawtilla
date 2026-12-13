@@ -3152,7 +3152,8 @@ clawt_daemon_handle_agent(
          * the machine's: it is read from computers:, so writing it onto
          * the agent would be saved, echoed, and never read.
          */
-        if (g_str_has_prefix(key, "computer.") && g_strcmp0(key, "computer.use") != 0) {
+        if (g_str_has_prefix(key, "computer.") && g_strcmp0(key, "computer.use") != 0 &&
+            g_strcmp0(key, "computer.confine_tools") != 0) {
             const gchar *use = clawt_agent_config_get_string(config, "computer.use");
 
             if (use != NULL && *use != '\0') {
@@ -3199,6 +3200,51 @@ clawt_daemon_handle_agent(
                     return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                                message);
                 }
+            }
+        }
+
+        /*
+         * Confined tools are refused where they arrive (VENTURE #431):
+         * turned on for an agent whose provider, fallbacks or computer
+         * cannot carry them, or a provider or computer type set under one
+         * that is confined.  The validator would shadow the agent, and
+         * the client would have heard "saved" for an agent that can no
+         * longer start.  Asked of the one function the shadow decision
+         * and the clients' disabled toggle ask.
+         */
+        if (g_strcmp0(key, "computer.confine_tools") == 0 && value != NULL &&
+            (g_ascii_strcasecmp(value, "true") == 0 ||
+             g_ascii_strcasecmp(value, "yes") == 0 ||
+             g_ascii_strcasecmp(value, "on") == 0 ||
+             g_strcmp0(value, "1") == 0)) {
+            g_autofree gchar *why = clawt_agent_confine_tools_refusal(config);
+
+            if (why != NULL)
+                return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                           why);
+        }
+        if (clawt_agent_confine_tools_wanted(config) &&
+            (g_strcmp0(key, "model.provider") == 0 ||
+             g_strcmp0(key, "computer.type") == 0) &&
+            value != NULL && *value != '\0') {
+            g_autofree gchar *why = NULL;
+
+            if (g_strcmp0(key, "model.provider") == 0) {
+                why = clawt_confine_tools_provider_refusal(value);
+            } else {
+                gint type = 0;
+
+                if (clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE, value, &type))
+                    why = g_strdup(clawt_confine_tools_computer_refusal(
+                        (ClawtComputerType)type));
+            }
+            if (why != NULL) {
+                g_autofree gchar *message = g_strdup_printf(
+                    "this agent has computer.confine_tools on, and %s; turn "
+                    "computer.confine_tools off first", why);
+
+                return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                           message);
             }
         }
 

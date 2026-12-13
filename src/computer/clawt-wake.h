@@ -68,6 +68,37 @@ clawt_run_argv_bounded(
 	GError              **error
 );
 
+/**
+ * clawt_run_argv_bounded_input:
+ * @argv: (array zero-terminated=1): the program and its arguments
+ * @input: (nullable): UTF-8 text written to its standard input, which is
+ *   then closed; %NULL for an empty one
+ * @timeout_seconds: kill it after this long; 0 for no limit
+ * @exit_status: (out) (optional): its exit status, when it exited
+ * @stdout_text: (out) (optional) (transfer full): what it printed
+ * @stderr_text: (out) (optional) (transfer full): what it complained
+ * @error: return location for a #GError
+ *
+ * clawt_run_argv_bounded() with something to say on stdin.  The same
+ * process group, deadline and environment; the input is written while
+ * the output is read, so a program that answers before reading all of
+ * it cannot deadlock the two pipes.
+ *
+ * Returns: as clawt_run_argv_bounded()
+ *
+ * Since: 0.89.0
+ */
+gboolean
+clawt_run_argv_bounded_input(
+	const gchar * const  *argv,
+	const gchar          *input,
+	guint                 timeout_seconds,
+	gint                 *exit_status,
+	gchar               **stdout_text,
+	gchar               **stderr_text,
+	GError              **error
+);
+
 #define CLAWT_TYPE_WAKER (clawt_waker_get_type())
 
 G_DECLARE_FINAL_TYPE(ClawtWaker, clawt_waker, CLAWT, WAKER, GObject)

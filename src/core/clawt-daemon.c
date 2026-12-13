@@ -2543,6 +2543,14 @@ on_task_changed(ClawtTaskManager *manager,
      */
     clawt_daemon_activity_task_changed(self, task_id);
 
+    /*
+     * A finished task's checkout gives back its build output and its
+     * submodules, on a worker (VENTURE #430).  Never pending, running or
+     * in review: none of those is finished.
+     */
+    if (clawt_task_state_is_finished((ClawtTaskState)state))
+        clawt_daemon_tasks_checkout_finished(self, task_id);
+
     {
         g_autoptr(ClawtEvent) event = clawt_event_new("task.changed",
                                                       task_id);
@@ -11759,6 +11767,25 @@ clawt_daemon_stop(ClawtDaemon *self)
      */
     clawt_usage_ledger_flush();
 
+    /*
+     * A checkout tidy still on its worker (VENTURE #430) writes its
+     * history line from the loop: waited for, with a bound, so the line
+     * is written by this daemon rather than lost with the process.  No
+     * new one starts once the daemon is stopping; the next start's sweep
+     * finishes what was left.
+     */
+    {
+        GMainContext *context = (self->main_context != NULL)
+            ? self->main_context : g_main_context_default();
+        gint64 deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+
+        while (clawt_daemon_tasks_checkout_tidying(self) &&
+               g_get_monotonic_time() < deadline) {
+            if (!g_main_context_iteration(context, FALSE))
+                g_usleep(10 * 1000);
+        }
+    }
+
     if (self->bus != NULL)
         clawt_event_bus_emit(self->bus, "daemon.stopped", NULL);
 
@@ -12168,7 +12195,14 @@ clawt_daemon_setting_needs_a_new_session(const gchar *key)
          * region, so the running process keeps the listing it started
          * with until it is started again.
          */
-        "prompt.tools_listing"
+        "prompt.tools_listing",
+
+        /*
+         * The CLI's tool flags are fixed when it is spawned, and the
+         * prompt that tells a confined agent where its files are is part
+         * of an identity a resumed session never re-reads (VENTURE #431).
+         */
+        "computer.confine_tools"
     };
     gsize i;
 
@@ -12935,6 +12969,8 @@ clawt_daemon_add_agent_object(ClawtDaemon *self, JsonBuilder *builder,
          * using now. See clawt_daemon_add_container_limits().
          */
         clawt_daemon_add_container_limits(builder, agent);
+        clawt_daemon_add_computer_disk(self, builder,
+                                       clawt_agent_get_id(agent));
     }
 
     /*
@@ -13087,6 +13123,26 @@ clawt_daemon_add_agent_object(ClawtDaemon *self, JsonBuilder *builder,
     json_builder_add_boolean_value(
         builder, !clawt_agent_confine_wanted(config) ||
                  clawt_agent_confine_available());
+
+    /*
+     * Confined tools (VENTURE #431): whether they are on, for the switch
+     * and the "confined" badge, and why they could not be turned on, for
+     * the switch's disabled state -- asked whatever the current value is,
+     * so a client can say before somebody tries.  The CLI answer is
+     * cached per CLI, so a listing pays for no probe.
+     */
+    json_builder_set_member_name(builder, "confine_tools");
+    json_builder_add_boolean_value(builder,
+                                   clawt_agent_confine_tools_wanted(config));
+    {
+        g_autofree gchar *refusal = clawt_agent_confine_tools_refusal(config);
+
+        json_builder_set_member_name(builder, "confine_tools_refusal");
+        if (refusal != NULL)
+            json_builder_add_string_value(builder, refusal);
+        else
+            json_builder_add_null_value(builder);
+    }
 
     json_builder_set_member_name(builder, "enabled");
     json_builder_add_boolean_value(
@@ -16355,6 +16411,9 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
+    g_clear_pointer(&self->checkout_busy, g_hash_table_unref);
+    g_clear_pointer(&self->checkout_kept, g_hash_table_unref);
+    g_clear_pointer(&self->computer_disk, g_hash_table_unref);
     /*
      * Stop freed these, but agents and links that end during dispose
      * still signal the daemon, and both tables are made on first use, so

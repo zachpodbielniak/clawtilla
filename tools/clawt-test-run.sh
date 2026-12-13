@@ -524,6 +524,13 @@ main () {
 	HOME="${run_dir}/no-home"
 	export HOME
 
+	# GIO's file operations go to the desktop's gvfs daemon unless told
+	# otherwise, so a wedged gvfs on the machine timed out
+	# /disk/make-and-trash-stay-inside ("Timeout was reached") on every
+	# run.  The suite must not need anything the desktop runs.
+	GIO_USE_VFS=local
+	export GIO_USE_VFS
+
 	for path in "$@"
 	do
 		[[ -x "${path}" ]] || continue

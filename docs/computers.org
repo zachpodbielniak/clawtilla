@@ -517,6 +517,45 @@ is appended to clawtilla's, not instead of it.
 Host agents get a different line -- there is nothing to redirect, so
 what they are told instead is that this is somebody's real machine.
 
+*** ...unless ~computer.confine_tools~ is on (0.89.0)
+
+~computer.confine_tools: true~ (or ~defaults.confine_tools~ for the fleet) takes the agent's CLI's own tools away, so the agent works *only* through its computer. Off by default: an agent that never asked behaves exactly as above. Meant for the forge coders and security reviewers -- not for a chief or a team whose work is on the host.
+
+What changes for the agent:
+
+- *Its CLI is started without its shell and file tools.* libreclaw's ~ai.confine_tools~ sets ai-glib's =confine-tools= on every client it builds (primary, fallbacks, per-room overrides, prompt jobs). For claude-code and claude-tmux that is =--tools ToolSearch,TodoWrite=, a long =--disallowedTools= and deny rules merged into its settings, plus =--strict-mcp-config= naming the workspace's =.mcp.json= so only clawtilla's MCP (and relayed connectors) load. For grok-build it is =--tools todo_write=, path-scoped =--deny= rules and =--no-subagents=; for opencode a confined agent of ai-glib's own. Measured on claude 2.1.346 and grok 1.0.106: the shell and file tools are *hidden* from the model's tool list, not merely refused per call. ai-glib's =docs/confine-tools.org= has the flags.
+- *It gets the computer's file tools.* ~clawtilla_computer_read~ (line numbers, paged), ~clawtilla_computer_write~ (the content on the command's stdin, never in argv), ~clawtilla_computer_edit~ (exact text, unique or ~replace_all~), ~clawtilla_computer_glob~ (bash globstar, or =find=) and ~clawtilla_computer_grep~ (ripgrep when the computer has it, =grep -r= otherwise). They are commands the backend runs, so they go through the same confinement, mounts and =deny_paths= as ~clawtilla_computer_exec~ by the same code, and the same action rules: read for read, glob and grep, write for write and edit. Each runs on a worker; the daemon's loop never waits on one. Offered only to a confined agent.
+- *Its prompt says so.* The prompt suffix and the computer region of =TOOLS.org= (rewritten on every start) replace "your own tools run on the host" with which tools to use and where its workspace, a task's checkout (=<workspace>/tasks/<id>=) and its conversation's directory are *inside* the computer. =$CLAWT_SESSION_DIR= still holds the host spelling.
+
+What a confined agent can reach is exactly what its computer can: for a container or VM, the workspace mount -- which holds its task checkouts and conversation directories, mounted read-write at =/mnt/clawtilla/workspace= (or =/mnt/clawtilla/workspaces/<id>= on a shared machine) -- and its declared mounts. Nothing new is mounted for it.
+
+**** Fails closed
+
+The agent is disabled (shadow) with the reason, never run with its tools, when:
+
+| Refused | Because |
+|---------+---------|
+| provider =codex-cli= | no switch removes =apply_patch=, and its sandbox fences writes but still reads every file |
+| =cursor=, =antigravity=, =acp= | no verified way to take their tools away (ai-glib's =ai_cli_client_get_confine_tools_refusal()= gives each reason) |
+| a ~model.fallbacks~ entry on one of those | a failover would run the agent unconfined |
+| ~computer.type: none~ | no computer, so no shell and no files at all |
+| =distrobox= | it shares the home directory with the host: confining to it confines nothing |
+| =ssh= | the workspace, checkouts and conversation directories stay on this machine, and nothing mounts them over there |
+| a container or VM with ~computer.workspace: false~ | its checkouts and conversation directories are in the workspace |
+
+The CLI answers are asked of ai-glib (=ai_cli_client_can_confine_tools()=), so a CLI that gains the ability needs no change here. ~agent set~ refuses the same where it arrives, and a client draws the switch disabled with the reason (=confine_tools_refusal= on the agent). ai-glib refuses every turn on a CLI that cannot confine as a last layer.
+
+A host or display computer is allowed: its tools run on the host inside ~computer.host.confine~, which is narrower than what the CLI's tools reached -- but still the host. Prefer a container.
+
+**** It takes a reset
+
+The CLI's flags are fixed when it starts and the prompt is part of the identity a resumed session never re-reads, so ~agent set~ answers =restart_required= for a running agent and the clients offer the reset.
+
+**** Gaps, said plainly
+
+- grok still loads MCP servers from the user's own grok config (=$GROK_HOME/config.toml=, =~/.claude.json=); run confined grok agents on an account (~model.account~) whose config names none.
+- opencode's mapping is checked against its config schema, not a live opencode.
+
 *** Which image
 
 Defaults to ~registry.fedoraproject.org/fedora:45~ -- change it once for
@@ -848,6 +887,20 @@ For a container or distrobox agent, ~agent.list~ (and ~agent.show~) carry:
 *What the three clients show (VENTURE #26).* The agent editor draws the six keys beside the container image, and only when the daemon reported the ~container_*~ members -- a container or a distrobox, not a shared computer. Each field is the agent's own value, empty when unset, so saving does not pin an inherited one. The placeholder is about a quarter of ~host_cpus~ or ~host_memory~ for CPUs and memory; a line under the field names the team or fleet value being kept. Saving writes the agent's own keys through ~agent.set~, the same path as the image. The Fleet page and the Computer tab show the effective limits and the latest sample (CPU percent, memory used of the limit, process count) from ~container_limits~ and ~container_usage~. A machine at its memory limit, and an unresolved ~out-of-memory~ incident from ~incident.list~, are warnings on the Fleet page. The web pages are ordinary HTML; they do not need a script to say this.
 
 The same keys apply to a [[#distrobox-limits][distrobox]], which is a podman container underneath; its usage is not sampled.
+
+*** /tmp: a host directory, measured and aged out (since 0.89.0)
+:PROPERTIES:
+:CUSTOM_ID: container-tmp
+:END:
+
+A container's /tmp used to be in its writable layer.  It is not a tmpfs in a =clawt-*= container and the containers live for weeks, so the full clones and builds agents made there for comparisons grew without bound -- 72 GiB in one machine, 140 GiB across a fleet -- where nothing on the host could see them (VENTURE #430).
+
+- *The mount.*  A container is created with =<workspace>/tmp= on the host bound rw at /tmp, with the shared SELinux relabel the other mounts get, made mode 1777 so a non-root user in the image writes there too.  =TMPDIR= stays /tmp, which is now that directory.  A mount the agent declares at /tmp itself wins.  Its size shows from the host (=du=), and it survives a recreate only as long as clawtilla keeps it.
+- *Existing containers get it at their next rebuild* (=clawtilla computer rebuild=), never by being recreated behind the agent's back: the adoption's comparison counts the /tmp mount neither as added nor as removed.  Until then the status says "tmp not mounted, rebuild to apply", and the sweep reaches their /tmp through =podman exec=.
+- *The sweep.*  Hourly, for every container and VM computer, while the agent has no task pending or running: each top-level entry of /tmp with nothing in it modified for ~computer.tmp_keep_days~ (default 2) is removed -- from the host when /tmp is mounted (=clawt_disk_age_out()=, confined to that directory with =clawt_remove_tree()=), through =podman exec= in a running container that has no mount yet, and over the VM's own exec (ssh) in a running VM.  A stopped machine is never started for it.  The X11 and ICE socket directories are never touched.  A name that is not valid UTF-8 is handled like any other, and an entry that cannot be read or removed is logged and skipped, never a reason to stop.  0 turns it off.  A distrobox's /tmp is the host's own and is not swept.
+- *Scratch that belongs to a conversation* goes in =$CLAWT_SESSION_DIR=, which goes to the trash when the conversation ends, as before; agents are told so in =TOOLS.org=, and the checkout paragraph tells them to use =git worktree add= from the task's checkout for a before/after comparison, never a fresh full clone and build per variant.
+- *Status.*  The same pass measures /tmp (on the host, or =du -skx /tmp= inside a running machine) and a container's writable layer (=podman ps --size=, which can fail on an undecodable name; then it is left out rather than wrong).  ~agent.list~ and ~computer.status~ carry ~computer_disk~: ~tmp_bytes~ and ~layer_bytes~ (-1 when not measured), ~tmp_mounted~ (null for a VM or when podman could not say), ~warn_bytes~ and ~measured_at~.  =clawt_container_disk_summary()= words it -- "/tmp 3.2 GiB, writable layer 1.4 GiB -- tmp not mounted, rebuild to apply" -- and =clawt_container_agent_detail()= adds that line, so ~clawtilla computer status~, ~clawtilla agent show~, the Fleet page and the Computer tab in all three clients show it.  Past ~computer.tmp_warn_gb~ (default 20) it adds "over computer.tmp_warn_gb" and the daemon logs a warning.
+- On btrfs the space a sweep frees shows up later, and smaller, than =du= suggests: compression, and snapshots that still hold the blocks.
 
 *** Across daemon restarts: adopted, not recreated
 :PROPERTIES:

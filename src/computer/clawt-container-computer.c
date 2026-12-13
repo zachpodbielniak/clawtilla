@@ -8,6 +8,9 @@
  */
 
 #include "clawtilla.h"
+
+#include <errno.h>
+#include <glib/gstdio.h>
 #include "computer/clawt-container-computer.h"
 
 #include <json-glib/json-glib.h>
@@ -56,6 +59,9 @@ struct _ClawtContainerComputer {
 
     /* podman's init as PID 1; see clawt_container_computer_set_init(). */
     gboolean        init;
+
+    /* The host directory bound at /tmp, or NULL; see ..._set_tmp_dir(). */
+    gchar          *tmp_dir;
 
     /*
      * @lock guards what a worker thread writes and the main loop reads:
@@ -644,6 +650,44 @@ clawt_container_computer_get_init(ClawtContainerComputer *self)
     return self->init;
 }
 
+void
+clawt_container_computer_set_tmp_dir(ClawtContainerComputer *self,
+                                      const gchar            *tmp_dir)
+{
+    g_return_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self));
+
+    g_free(self->tmp_dir);
+    self->tmp_dir = (tmp_dir != NULL && *tmp_dir != '\0') ? g_strdup(tmp_dir)
+                                                          : NULL;
+}
+
+const gchar *
+clawt_container_computer_get_tmp_dir(ClawtContainerComputer *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self), NULL);
+
+    return self->tmp_dir;
+}
+
+/* Whether a mount the agent declared already claims @target. */
+static gboolean
+mounts_claim(GPtrArray *mounts, const gchar *target)
+{
+    guint i;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++) {
+        const gchar *have = clawt_mount_get_target(g_ptr_array_index(mounts,
+                                                                     i));
+        g_autofree gchar *clean = (have != NULL)
+            ? g_canonicalize_filename(have, NULL) : NULL;
+
+        if (g_strcmp0(clean, target) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 GHashTable *
 clawt_container_computer_build_create_params(ClawtContainerComputer *self)
 {
@@ -657,8 +701,39 @@ clawt_container_computer_build_create_params(ClawtContainerComputer *self)
     g_hash_table_insert(params, g_strdup("image"), g_strdup(self->image));
     g_hash_table_insert(params, g_strdup("name"), g_strdup(self->name));
 
-    mounts_json = clawt_container_computer_build_mount_json(
-        clawt_computer_get_mounts(CLAWT_COMPUTER(self)));
+    /*
+     * /tmp as a directory clawtilla owns on the host (VENTURE #430):
+     * scratch in the writable layer grew to 72 GiB in one container,
+     * where nothing on the host could see it.  Added here, at create,
+     * and not to the computer's mounts, which the adoption compares: an
+     * existing container gets it at its next rebuild rather than being
+     * recreated for it (mounts_changed() does not count it either way).
+     * A /tmp the agent declared itself wins.
+     */
+    if (self->tmp_dir != NULL &&
+        !mounts_claim(clawt_computer_get_mounts(CLAWT_COMPUTER(self)),
+                      "/tmp")) {
+        g_autoptr(GPtrArray) with_tmp =
+            g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+        GPtrArray *mounts = clawt_computer_get_mounts(CLAWT_COMPUTER(self));
+        ClawtMount *tmp = clawt_mount_new(self->tmp_dir, "/tmp");
+        guint i;
+
+        for (i = 0; mounts != NULL && i < mounts->len; i++)
+            g_ptr_array_add(with_tmp,
+                            clawt_mount_copy(g_ptr_array_index(mounts, i)));
+
+        clawt_mount_set_mode(tmp, CLAWT_MOUNT_MODE_RW);
+        clawt_mount_set_create(tmp, TRUE);
+        clawt_mount_set_relabel(tmp, CLAWT_RELABEL_SHARED);
+        clawt_mount_set_mount_type(tmp, CLAWT_MOUNT_BIND);
+        g_ptr_array_add(with_tmp, tmp);
+
+        mounts_json = clawt_container_computer_build_mount_json(with_tmp);
+    } else {
+        mounts_json = clawt_container_computer_build_mount_json(
+            clawt_computer_get_mounts(CLAWT_COMPUTER(self)));
+    }
     g_hash_table_insert(params, g_strdup("mounts"),
                         g_steal_pointer(&mounts_json));
 
@@ -912,6 +987,10 @@ mounts_changed(ClawtContainerComputer *self, JsonObject *inspected)
             continue;
 
         clean = g_canonicalize_filename(destination, NULL);
+
+        /* clawtilla's own /tmp (..._set_tmp_dir()), never a reason. */
+        if (self->tmp_dir != NULL && strcmp(clean, "/tmp") == 0)
+            continue;
 
         if (!g_hash_table_contains(wanted, clean))
             g_string_append_printf(changes, "%s-%s",
@@ -1209,6 +1288,18 @@ container_provision(ClawtComputer *computer, GError **error)
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_PROVISIONING,
                              NULL);
+
+    /*
+     * The host side of /tmp, made here rather than in the params, which
+     * a test builds without creating anything: 1777 as /tmp is, so a
+     * non-root user in the image writes there too.  Only the directory
+     * itself, never its parents: the workspace exists for any agent
+     * being created, and a create still running after its workspace was
+     * removed must not bring the workspace back.
+     */
+    if (self->tmp_dir != NULL &&
+        (g_mkdir(self->tmp_dir, 0700) == 0 || errno == EEXIST))
+        g_chmod(self->tmp_dir, 01777);
 
     /* Built where it can be tested; see ..._build_create_params(). */
     params = clawt_container_computer_build_create_params(self);
@@ -1981,6 +2072,102 @@ container_exec(ClawtComputer        *computer,
     return exec_result;
 }
 
+/*
+ * A command with text on its standard input (clawt_computer_exec_input()).
+ *
+ * podomation's exec attaches stdout and stderr and never stdin, so this
+ * runs `podman exec -i` itself -- the same CLI, reached through the same
+ * connection, that the limits and the adoption inspect already use.  The
+ * command is the one podomation's exec would run: `/bin/sh -c` with the
+ * arguments quoted back into a line and the directory a `cd` in front,
+ * as the default user, so the two routes into a container run a command
+ * identically.  The contents travel on stdin and never in an argument.
+ */
+static ClawtExecResult *
+container_exec_input(ClawtComputer        *computer,
+                     const gchar * const  *argv,
+                     const gchar          *working_dir,
+                     const gchar          *input,
+                     guint                 timeout_seconds,
+                     GCancellable         *cancellable,
+                     GError              **error)
+{
+    ClawtContainerComputer *self = CLAWT_CONTAINER_COMPUTER(computer);
+    g_autofree gchar *podman = NULL;
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *errors = NULL;
+    g_autofree gchar *bounded = NULL;
+    g_autofree gchar *bounded_errors = NULL;
+    g_auto(GStrv) prefix = NULL;
+    g_autoptr(GPtrArray) command = NULL;
+    g_autoptr(GString) joined = g_string_new(NULL);
+    ClawtExecResult *exec_result;
+    gboolean truncated = FALSE;
+    gboolean errors_truncated = FALSE;
+    gint status = -1;
+    gsize i;
+
+    if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+                            "the command was cancelled before it started");
+        return NULL;
+    }
+
+    podman = clawt_container_limits_find_podman();
+    if (podman == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the podman command is not on PATH or in "
+                            "/usr/bin (Fedora: podman), and only it can "
+                            "pass input into a container");
+        return NULL;
+    }
+
+    /* The line container_exec() hands podomation, built the same way. */
+    if (working_dir != NULL) {
+        g_autofree gchar *quoted_dir = g_shell_quote(working_dir);
+
+        g_string_append_printf(joined, "cd %s && ", quoted_dir);
+    }
+    for (i = 0; argv[i] != NULL; i++) {
+        g_autofree gchar *quoted = g_shell_quote(argv[i]);
+
+        if (i > 0)
+            g_string_append_c(joined, ' ');
+        g_string_append(joined, quoted);
+    }
+    line = g_string_free(g_steal_pointer(&joined), FALSE);
+
+    prefix = clawt_container_limits_podman_prefix(podman, self->connection);
+    command = g_ptr_array_new();
+    for (i = 0; prefix[i] != NULL; i++)
+        g_ptr_array_add(command, prefix[i]);
+    g_ptr_array_add(command, (gpointer)"exec");
+    g_ptr_array_add(command, (gpointer)"-i");
+    g_ptr_array_add(command, (gpointer)container_target(self));
+    g_ptr_array_add(command, (gpointer)"/bin/sh");
+    g_ptr_array_add(command, (gpointer)"-c");
+    g_ptr_array_add(command, line);
+    g_ptr_array_add(command, NULL);
+
+    if (!clawt_run_argv_bounded_input((const gchar * const *)command->pdata,
+                                      input != NULL ? input : "",
+                                      timeout_seconds, &status, &out,
+                                      &errors, error))
+        return NULL;
+
+    bounded = clawt_computer_truncate_output(out, CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
+                                             &truncated);
+    bounded_errors = clawt_computer_truncate_output(
+        errors, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &errors_truncated);
+    exec_result = clawt_exec_result_new(status, bounded != NULL ? bounded : "",
+                                        bounded_errors != NULL
+                                        ? bounded_errors : "");
+    clawt_exec_result_set_truncated(exec_result, truncated || errors_truncated);
+
+    return exec_result;
+}
+
 static gchar *
 container_describe(ClawtComputer *computer)
 {
@@ -2027,6 +2214,7 @@ clawt_container_computer_finalize(GObject *object)
     g_clear_pointer(&self->connection, g_free);
     g_clear_pointer(&self->command, g_free);
     g_clear_pointer(&self->env, g_free);
+    g_clear_pointer(&self->tmp_dir, g_free);
     g_clear_pointer(&self->ports, g_free);
     g_clear_pointer(&self->selinux_level, g_free);
     g_clear_pointer(&self->limits, clawt_container_limits_free);
@@ -2054,6 +2242,7 @@ clawt_container_computer_class_init(ClawtContainerComputerClass *klass)
     computer_class->stop = container_stop;
     computer_class->teardown = container_teardown;
     computer_class->exec = container_exec;
+    computer_class->exec_input = container_exec_input;
     computer_class->describe = container_describe;
     computer_class->get_computer_type = container_get_computer_type;
     computer_class->reconcile = container_reconcile;

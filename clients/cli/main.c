@@ -845,6 +845,13 @@ print_container_limits(JsonObject *agent)
                  json_object_get_boolean_member(usage, "at_memory_limit"))
                     ? " -- AT ITS MEMORY LIMIT" : "");
     }
+
+    if (json_object_has_member(agent, "computer_disk")) {
+        g_autofree gchar *disk = clawt_container_disk_summary(
+            json_object_get_object_member(agent, "computer_disk"));
+
+        g_print("disk:        %s\n", disk);
+    }
 }
 
 static void
@@ -1212,6 +1219,12 @@ cmd_agent(int argc, char *argv[])
                               : (activity != NULL) ? activity
                               : waiting ? "waiting" : NULL;
             gboolean on_fallback = json_object_has_member(agent, "failover");
+            /* Which agents cannot touch the host with their own tools (#431). */
+            gboolean confined = json_object_get_boolean_member_with_default(
+                agent, "confine_tools", FALSE);
+            g_autofree gchar *confined_badge = confined
+                ? g_strdup_printf("[%s] ", clawt_agent_confine_tools_badge())
+                : NULL;
 
             /* a helper says whose it is, and when it is waiting to be reaped */
             g_autofree gchar *helper = NULL;
@@ -1223,7 +1236,7 @@ cmd_agent(int argc, char *argv[])
                     json_object_get_boolean_member_with_default(agent,
                         "awaiting_reap", FALSE) ? ", done" : "");
 
-            g_print("%-20s %-10s %-18s %-6" G_GINT64_FORMAT " %-8s %s%s%s\n",
+            g_print("%-20s %-10s %-18s %-6" G_GINT64_FORMAT " %-8s %s%s%s%s\n",
                     member_or(agent, "id", "?"),
                     member_or(agent, "state", "?"),
                     work != NULL ? work : "-",
@@ -1232,6 +1245,7 @@ cmd_agent(int argc, char *argv[])
                         ? "up" : "-",
                     helper != NULL ? helper : "",
                     on_fallback ? "[on fallback] " : "",
+                    confined_badge != NULL ? confined_badge : "",
                     member_or(agent, "description", ""));
 
             if (waiting_line != NULL)
@@ -10241,8 +10255,20 @@ cmd_computer(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("state: %s\n\n%s\n",
-                member_or(json_node_get_object(reply), "state", "?"),
+        g_print("state: %s\n",
+                member_or(json_node_get_object(reply), "state", "?"));
+
+        /* What /tmp and the writable layer hold, once measured (#430). */
+        if (json_object_has_member(json_node_get_object(reply),
+                                   "computer_disk")) {
+            g_autofree gchar *disk = clawt_container_disk_summary(
+                json_object_get_object_member(json_node_get_object(reply),
+                                              "computer_disk"));
+
+            g_print("disk:  %s\n", disk);
+        }
+
+        g_print("\n%s\n",
                 member_or(json_node_get_object(reply), "description", ""));
 
         return EXIT_SUCCESS;

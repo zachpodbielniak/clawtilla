@@ -169,6 +169,17 @@ struct _ClawtDaemon {
     GSource            *task_prune;
     /* The hourly checkout sweep is on a worker (VENTURE #212). */
     gboolean            checkout_sweep_running;
+    /* Checkout paths a tidy or the sweep holds on a worker (#430) */
+    GHashTable         *checkout_busy;
+    /* task id -> the last "could not tell" said in its history (#430) */
+    GHashTable         *checkout_kept;
+    /* finish-time tidies still on a worker (#430) */
+    guint               checkout_tidies;
+    /* tests only: a cap in bytes, since the key's unit is a GiB (#430) */
+    guint64             checkout_cap_bytes_override;
+    /* agent id -> what its computer's /tmp holds (daemon-disk.c, #430) */
+    GHashTable         *computer_disk;
+    gboolean            tmp_sweep_running;
     /* task id -> gint64*: when its stopped assignee left it (#219) */
     GHashTable         *stop_requeued;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
@@ -1467,6 +1478,39 @@ clawt_daemon_add_container_limits(
 	JsonBuilder *builder,
 	ClawtAgent  *agent
 );
+
+/*
+ * clawt_daemon_computers_sweep_tmp:
+ * The hourly /tmp pass over container and VM computers (daemon-disk.c,
+ * VENTURE #430): measured, and aged out per computer.tmp_keep_days while
+ * the agent has no task pending or running, all on a worker.
+ */
+void clawt_daemon_computers_sweep_tmp(ClawtDaemon *self, gint64 now);
+
+/*
+ * clawt_daemon_computer_tmp_may_sweep:
+ * Whether @agent_id's /tmp may be aged out now: a keep set, and no task
+ * of its pending or running.  Memory only.
+ */
+gboolean clawt_daemon_computer_tmp_may_sweep(ClawtDaemon *self,
+                                             const gchar *agent_id,
+                                             gint64       keep_days);
+
+/*
+ * clawt_daemon_computers_tmp_sweep_running:
+ * Whether that pass is still out on its worker.
+ */
+gboolean clawt_daemon_computers_tmp_sweep_running(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_add_computer_disk:
+ * agent.list's `computer_disk` for @agent_id -- tmp_bytes, layer_bytes
+ * (-1 for unknown), tmp_mounted (null when not a container or unknown),
+ * warn_bytes and measured_at -- once a pass has measured it; nothing
+ * before.
+ */
+void clawt_daemon_add_computer_disk(ClawtDaemon *self, JsonBuilder *builder,
+                                    const gchar *agent_id);
 
 /*
  * team.list's warnings about limits: a value refused and not applied, a
@@ -3510,6 +3554,32 @@ gboolean clawt_daemon_tasks_remove_checkout_start(
  * started twice.
  */
 void clawt_daemon_tasks_sweep_checkouts(ClawtDaemon *self, gint64 now);
+
+/*
+ * clawt_daemon_tasks_checkout_finished:
+ * A task just finished: its checkout's ignored files are cleaned and its
+ * submodules released, per orchestration.checkout_clean_on_finish and
+ * _release_submodules, on a worker; the history lines are written back
+ * on the loop (VENTURE #430).  Nothing for a task without a checkout,
+ * one not finished, or a checkout the sweep holds right now.
+ */
+void clawt_daemon_tasks_checkout_finished(ClawtDaemon *self,
+                                          const gchar *task_id);
+
+/*
+ * clawt_daemon_tasks_checkout_tidying:
+ * Whether a finish-time tidy is still out on a worker.
+ */
+gboolean clawt_daemon_tasks_checkout_tidying(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_tasks_set_checkout_cap_bytes:
+ * For tests: the sweep's ceiling in bytes, overriding
+ * orchestration.checkout_max_total_gb (a GiB is more than a test should
+ * write).  0 goes back to the key.
+ */
+void clawt_daemon_tasks_set_checkout_cap_bytes(ClawtDaemon *self,
+                                               guint64      bytes);
 
 /*
  * clawt_daemon_stopped_tasks_expire:
