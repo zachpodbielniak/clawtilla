@@ -820,6 +820,16 @@ static gchar *
 computer_blurb(ClawtAgentConfig *agent)
 {
     const gchar *type = clawt_agent_config_get_string(agent, "computer.type");
+    g_autofree gchar *confined = clawt_workspace_confined_tools_text(agent);
+
+    /*
+     * A confined agent (VENTURE #431) is told what it has rather than the
+     * host-tools warning every other computer gets below: it has no host
+     * tools to be warned about.
+     */
+    if (confined != NULL)
+        return g_strdup(g_str_has_prefix(confined, "[clawtilla] ")
+                        ? confined + strlen("[clawtilla] ") : confined);
 
     if (type == NULL || g_strcmp0(type, "none") == 0)
         return g_strdup(
@@ -1272,6 +1282,28 @@ plan_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
         json_builder_set_member_name(builder,
                                      "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
         json_builder_add_string_value(builder, "1");
+        json_builder_end_object(builder);
+    }
+
+    /*
+     * A confined agent's CLI tools, denied in the settings themselves
+     * (VENTURE #431).  Claude Code enforces a deny rule without asking
+     * the hook, so this holds when the hook is killed or times out --
+     * which is a failure, and a failed hook lets the call run.  ai-glib
+     * merges the same names into this file's copy and removes the tools
+     * with --tools as well; this is the layer clawtilla can show.
+     */
+    if (claude && clawt_agent_confine_tools_wanted(agent)) {
+        const gchar * const *names = clawt_policy_confined_native_tools();
+        guint i;
+
+        json_builder_set_member_name(builder, "permissions");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "deny");
+        json_builder_begin_array(builder);
+        for (i = 0; names[i] != NULL; i++)
+            json_builder_add_string_value(builder, names[i]);
+        json_builder_end_array(builder);
         json_builder_end_object(builder);
     }
 
@@ -3254,18 +3286,103 @@ clawt_workspace_update_operator_profile(ClawtAgentConfig *agent,
     return clawt_file_plan_run(plan, NULL, error);
 }
 
+gchar *
+clawt_workspace_confined_tools_text(ClawtAgentConfig *agent)
+{
+    ClawtComputerType type;
+    const gchar *shared;
+    g_autofree gchar *home = NULL;
+    g_autofree gchar *sessions = NULL;
+    g_autofree gchar *where = NULL;
+
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    if (!clawt_agent_confine_tools_wanted(agent))
+        return NULL;
+
+    type = (ClawtComputerType)clawt_agent_config_get_enum(agent,
+                                                          "computer.type");
+    shared = clawt_agent_config_get_string(agent, "computer.use");
+
+    /*
+     * The workspace as the computer sees it: the rule file_home_for() in
+     * the tools follows, and guest_path_for() for a task's checkout.
+     */
+    if (type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY) {
+        home = clawt_agent_config_get_workspace(agent);
+        sessions = clawt_session_dir_root_for(agent);
+        where = g_strdup("this machine, inside the confinement your "
+                         "computer has (computer.host.confine)");
+    } else {
+        if (shared != NULL && *shared != '\0')
+            home = clawt_computer_shared_workspace_path(
+                clawt_agent_config_get_id(agent));
+        else
+            home = g_strdup(CLAWT_WORKSPACE_MOUNT_POINT);
+        sessions = clawt_session_dir_guest_root_for(agent);
+        where = g_strdup_printf("your computer, '%s'",
+                                (shared != NULL && *shared != '\0')
+                                    ? shared : clawt_agent_config_get_id(agent));
+    }
+
+    return g_strdup_printf(
+        "[clawtilla] Your own shell and file tools are turned off "
+        "(computer.confine_tools): you work only in %s. Run programs with "
+        "clawtilla_computer_exec; read, write and change files with "
+        "clawtilla_computer_read, clawtilla_computer_write and "
+        "clawtilla_computer_edit; find them with clawtilla_computer_glob "
+        "and clawtilla_computer_grep. Every path you give them is a path "
+        "there. Your workspace is %s, a task's checkout is under %s%stasks, "
+        "and this conversation's own directory is the same name under %s "
+        "($CLAWT_SESSION_DIR holds its name as the host spells it). "
+        "Anything that says your bash, read or write tools run on the host "
+        "is out of date for you.",
+        where, home != NULL ? home : "(none)",
+        home != NULL ? home : "", home != NULL ? G_DIR_SEPARATOR_S : "",
+        sessions != NULL ? sessions : "your workspace");
+}
+
 void
 clawt_workspace_plan_computer(ClawtAgentConfig *agent,
                               const gchar      *described,
                               ClawtFilePlan    *plan)
 {
     g_autofree gchar *section = NULL;
+    g_autofree gchar *confined = NULL;
 
     g_return_if_fail(agent != NULL);
     g_return_if_fail(plan != NULL);
 
     if (described == NULL || *described == '\0')
         return;
+
+    /*
+     * A confined agent gets the confined account at the top of the
+     * region, which is rewritten on every start: the scaffolded text
+     * above it says the agent's own tools run on the host, and a
+     * workspace made before the agent was confined keeps that text.
+     */
+    confined = clawt_workspace_confined_tools_text(agent);
+    if (confined != NULL) {
+        section = g_strdup_printf(
+            "%s\n"
+            "\n"
+            "%s\n"
+            "\n"
+            "The machine you work in, and the host directories shared with "
+            "it.\n"
+            "\n"
+            "%s\n"
+            "\n"
+            "Use the path on the *right* of an = with every tool; the left "
+            "is\n"
+            "where the same files are on the host, which you cannot reach.\n"
+            "%s\n",
+            COMPUTER_BEGIN, confined, described, COMPUTER_END);
+        plan_region(agent, plan, "TOOLS.org", COMPUTER_BEGIN, COMPUTER_END,
+                    section);
+        return;
+    }
 
     /*
      * The markers are part of the section.

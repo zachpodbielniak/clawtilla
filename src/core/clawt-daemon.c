@@ -12168,7 +12168,14 @@ clawt_daemon_setting_needs_a_new_session(const gchar *key)
          * region, so the running process keeps the listing it started
          * with until it is started again.
          */
-        "prompt.tools_listing"
+        "prompt.tools_listing",
+
+        /*
+         * The CLI's tool flags are fixed when it is spawned, and the
+         * prompt that tells a confined agent where its files are is part
+         * of an identity a resumed session never re-reads (VENTURE #431).
+         */
+        "computer.confine_tools"
     };
     gsize i;
 
@@ -13087,6 +13094,26 @@ clawt_daemon_add_agent_object(ClawtDaemon *self, JsonBuilder *builder,
     json_builder_add_boolean_value(
         builder, !clawt_agent_confine_wanted(config) ||
                  clawt_agent_confine_available());
+
+    /*
+     * Confined tools (VENTURE #431): whether they are on, for the switch
+     * and the "confined" badge, and why they could not be turned on, for
+     * the switch's disabled state -- asked whatever the current value is,
+     * so a client can say before somebody tries.  The CLI answer is
+     * cached per CLI, so a listing pays for no probe.
+     */
+    json_builder_set_member_name(builder, "confine_tools");
+    json_builder_add_boolean_value(builder,
+                                   clawt_agent_confine_tools_wanted(config));
+    {
+        g_autofree gchar *refusal = clawt_agent_confine_tools_refusal(config);
+
+        json_builder_set_member_name(builder, "confine_tools_refusal");
+        if (refusal != NULL)
+            json_builder_add_string_value(builder, refusal);
+        else
+            json_builder_add_null_value(builder);
+    }
 
     json_builder_set_member_name(builder, "enabled");
     json_builder_add_boolean_value(

@@ -927,9 +927,11 @@ clawt_lrg_agent_key_skipped(const gchar *key, const ClawtSchemaEntry *entry)
 gboolean
 clawt_lrg_agent_key_belongs_to_shared(const gchar *key, const gchar *use)
 {
+    /* computer.confine_tools is about the agent's CLI: the agent's own. */
     return use != NULL && *use != '\0' && key != NULL &&
            g_str_has_prefix(key, "computer.") &&
-           g_strcmp0(key, "computer.use") != 0;
+           g_strcmp0(key, "computer.use") != 0 &&
+           g_strcmp0(key, "computer.confine_tools") != 0;
 }
 
 gboolean
@@ -1219,6 +1221,11 @@ clawt_lrg_agent_form(JsonObject *settings)
         if (g_strcmp0(key, "runtime.confine") == 0) {
             field->label = g_strdup(clawt_agent_confine_label());
             field->hint = g_strdup(clawt_agent_confine_explanation());
+        } else if (g_strcmp0(key, "computer.confine_tools") == 0) {
+            /* VENTURE #431: named and explained by the library, as the
+             * other two clients do. */
+            field->label = g_strdup(clawt_agent_confine_tools_label());
+            field->hint = g_strdup(clawt_agent_confine_tools_explanation());
         } else if (friendly_field(key, &field->label, &field->hint)) {
             /* named for what it does, with the sentence that says how */
         } else if (g_strcmp0(key, "model.command") == 0) {

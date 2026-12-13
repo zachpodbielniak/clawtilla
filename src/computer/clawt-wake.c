@@ -143,6 +143,21 @@ clawt_run_argv_bounded(
 	gchar               **stderr_text,
 	GError              **error
 ){
+	return clawt_run_argv_bounded_input(argv, NULL, timeout_seconds,
+	                                    exit_status, stdout_text,
+	                                    stderr_text, error);
+}
+
+gboolean
+clawt_run_argv_bounded_input(
+	const gchar * const  *argv,
+	const gchar          *input,
+	guint                 timeout_seconds,
+	gint                 *exit_status,
+	gchar               **stdout_text,
+	gchar               **stderr_text,
+	GError              **error
+){
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GMainContext) context = NULL;
 	g_autoptr(GMainLoop) loop = NULL;
@@ -209,8 +224,8 @@ clawt_run_argv_bounded(
 
 	g_subprocess_wait_async(wait.process, NULL, on_bounded_exited, &wait);
 
-	/* Nothing to say on stdin; an empty write closes it at once. */
-	g_subprocess_communicate_utf8_async(wait.process, NULL, read_cancel,
+	/* The input, or nothing: an empty write closes stdin at once. */
+	g_subprocess_communicate_utf8_async(wait.process, input, read_cancel,
 	                                    on_bounded_read, &wait);
 	g_main_loop_run(loop);
 

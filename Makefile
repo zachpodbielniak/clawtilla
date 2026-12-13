@@ -192,6 +192,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/office/clawt-office-board.h \
 	$(SRCDIR)/agent/clawt-agent-confine.h \
 	$(SRCDIR)/computer/clawt-exec-result.h \
+	$(SRCDIR)/computer/clawt-computer-files.h \
 	$(SRCDIR)/computer/clawt-sandbox.h \
 	$(SRCDIR)/net/clawt-net-policy.h \
 	$(SRCDIR)/federation/clawt-fleet-key.h \
@@ -518,6 +519,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/office/clawt-office-board.c \
 	$(SRCDIR)/agent/clawt-agent-confine.c \
 	$(SRCDIR)/computer/clawt-exec-result.c \
+	$(SRCDIR)/computer/clawt-computer-files.c \
 	$(SRCDIR)/computer/clawt-sandbox.c \
 	$(SRCDIR)/net/clawt-net-policy.c \
 	$(SRCDIR)/net/clawt-egress-gate.c \

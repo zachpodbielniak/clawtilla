@@ -21,8 +21,9 @@ them ([mcp-tools.md](mcp-tools.md)); these are the operator's spellings.
 4. Validate a hand edit before reloading: `clawtilla config validate --file ~/.clawtilla/config.yaml --strict`.
 5. Make it take effect -- `agent set` says which:
    - "Restart it" (tool lists, computer, runtime keys): `clawtilla agent restart <agent>`;
-   - any `persona.*` key or an edited persona file: `clawtilla agent reset <agent>`
-     (a resumed session is never re-handed a system prompt);
+   - any `persona.*` key, `computer.confine_tools`, or an edited persona file:
+     `clawtilla agent reset <agent>` (a resumed session is never re-handed a
+     system prompt, and a confined CLI's flags are set at its start);
    - a listener (`daemon.webhook_enabled`, `daemon.tailscale`, `daemon.tcp_enabled`):
      restart the daemon -- safely, see "Pause the fleet" below.
 6. Undo: `clawtilla history config`, `clawtilla history diff <id>`, `clawtilla history restore <id>`.
@@ -38,6 +39,17 @@ them ([mcp-tools.md](mcp-tools.md)); these are the operator's spellings.
    `clawtilla computer stop scout --remove` is required when it would. See [computers.md](computers.md).
 
 Or `clawtilla agent new --ai "reads my notes and answers questions"` to have it designed.
+
+## Confine an agent's own tools to its computer
+
+For a coder or reviewer that must not touch the host (VENTURE #431).
+
+1. Give it a container or VM computer with the workspace mount on (the default) and a provider that can be confined: claude-code, claude-tmux, grok-build or opencode -- every `model.fallbacks` entry too.
+2. `clawtilla agent set <agent> computer.confine_tools true` -- refused, with the reason, if its provider, a fallback or its computer cannot carry it (codex-cli, cursor, antigravity, acp; none, distrobox, ssh; `computer.workspace: false`).
+3. `clawtilla agent reset <agent>`: the CLI's flags and its prompt change at a fresh session.
+4. Check: `clawtilla config render <agent>` shows `ai.confine_tools: true` and a prompt naming `clawtilla_computer_read`; the agent's tool list has `clawtilla_computer_read/_write/_edit/_glob/_grep` and no Bash.
+
+The whole fleet: `defaults.confine_tools: true` in `clawtilla config edit`; an agent opts out with `computer.confine_tools: false`.
 
 ## Make a chief of staff and a team with a lead
 

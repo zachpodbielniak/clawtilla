@@ -138,6 +138,37 @@ gboolean clawt_policy_provider_gates_native_tools(const gchar *provider);
 gboolean clawt_policy_native_is_clawtilla(const gchar *tool);
 
 /**
+ * clawt_policy_confined_native_tools:
+ *
+ * The CLI's own tool names `computer.confine_tools` refuses: its shell,
+ * its file tools, its subagents and its web fetch.  Claude Code's
+ * spelling, since only Claude Code has a hook and a settings file to
+ * write them into.  The one list, read by clawt_policy_mode_for() and by
+ * the settings writer, so the two layers cannot disagree.
+ *
+ * Returns: (transfer none) (array zero-terminated=1): the names
+ *
+ * Since: 0.89.0
+ */
+const gchar * const *clawt_policy_confined_native_tools(void);
+
+/**
+ * clawt_policy_tool_is_confined:
+ * @agent: (nullable): the agent asking
+ * @tool: (nullable): a tool name as the CLI reports it
+ *
+ * Whether @tool is one of the CLI's own that @agent may not use because
+ * it has `computer.confine_tools` on.  clawt_policy_mode_for() answers
+ * such a call with a refusal ahead of every rule of the agent's own.
+ *
+ * Returns: %TRUE when the tool is taken away from @agent
+ *
+ * Since: 0.89.0
+ */
+gboolean clawt_policy_tool_is_confined(ClawtAgentConfig *agent,
+                                       const gchar      *tool);
+
+/**
  * clawt_policy_tool_reads_locally:
  * @tool: a tool name as Claude Code reports it
  *

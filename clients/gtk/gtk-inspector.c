@@ -829,6 +829,49 @@ restore_fallbacks(ClawtWindow *self)
                                  "again.");
 }
 
+/*
+ * Confined tools changed on a running agent: its CLI's flags and its
+ * prompt are fixed at session start, so it takes a reset (VENTURE #431).
+ * Offered, not done: a reset ends the conversation the agent is in.
+ */
+static void
+on_confine_tools_reset(AdwAlertDialog *dialog, gchar *response,
+                       gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    const gchar *agent_id = g_object_get_data(G_OBJECT(dialog), "agent-id");
+    g_autoptr(JsonNode) reply = NULL;
+
+    if (g_strcmp0(response, "reset") != 0 || agent_id == NULL)
+        return;
+
+    reply = clawt_window_request(self, "agent.reset",
+                                 clawt_build_payload("agent", agent_id, NULL));
+    if (reply != NULL)
+        clawt_window_toast(self, "Reset. The agent starts a fresh session "
+                                 "with its tools as now configured.");
+    clawt_gtk_refresh_agents(self);
+}
+
+static void
+offer_confine_tools_reset(ClawtWindow *self)
+{
+    AdwAlertDialog *dialog = ADW_ALERT_DIALOG(
+        adw_alert_dialog_new("Saved", clawt_agent_confine_tools_reset_note()));
+
+    g_object_set_data_full(G_OBJECT(dialog), "agent-id",
+                           g_strdup(self->selected_agent), g_free);
+    adw_alert_dialog_add_response(dialog, "later", "Later");
+    adw_alert_dialog_add_response(dialog, "reset", "Reset");
+    adw_alert_dialog_set_response_appearance(dialog, "reset",
+                                             ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dialog, "later");
+    adw_alert_dialog_set_close_response(dialog, "later");
+    g_signal_connect(dialog, "response", G_CALLBACK(on_confine_tools_reset),
+                     self);
+    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+}
+
 static void
 on_save_agent(GtkButton *button, gpointer user_data)
 {
@@ -1096,6 +1139,21 @@ on_save_agent(GtkButton *button, gpointer user_data)
             ok &= clawt_gtk_apply_setting(self, "runtime.network", network);
     }
 
+    /* Only when changed, like the sandbox switch: a default stays one. */
+    self->confine_tools_saved = FALSE;
+    if (self->confine_tools_row != NULL) {
+        gboolean active = adw_switch_row_get_active(
+            ADW_SWITCH_ROW(self->confine_tools_row));
+
+        if (active != self->confine_tools_shown) {
+            gboolean applied = clawt_gtk_apply_setting(
+                self, "computer.confine_tools", active ? "true" : "false");
+
+            ok &= applied;
+            self->confine_tools_saved = applied;
+        }
+    }
+
     if (self->team_row != NULL && self->team_ids != NULL) {
         guint chosen = adw_combo_row_get_selected(
             ADW_COMBO_ROW(self->team_row));
@@ -1208,7 +1266,9 @@ on_save_agent(GtkButton *button, gpointer user_data)
      * its session -- and the agent then says, accurately, that it does
      * not have the tool.
      */
-    if (self->settings_need_restart) {
+    if (self->settings_need_restart && self->confine_tools_saved) {
+        offer_confine_tools_reset(self);
+    } else if (self->settings_need_restart) {
         clawt_window_toast(self,
                            "Saved. Restart the agent -- it lists its tools "
                            "when it starts, so it cannot see the change "
@@ -3888,6 +3948,43 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
     }
 
     /*
+     * Confining the agent's own tools to this computer (VENTURE #431).
+     * Beside the computer it confines them to.  The label, the help and
+     * the reason it cannot be turned on all come from the library and
+     * the daemon, so the three clients say the same thing.  Off with a
+     * refusal: greyed, the reason under it.  On with one (the agent is a
+     * shadow because of it): left live, so it can be turned off.
+     */
+    {
+        const gchar *refusal = clawt_json_string(agent,
+                                                 "confine_tools_refusal",
+                                                 NULL);
+
+        self->confine_tools_shown = clawt_json_boolean(agent, "confine_tools",
+                                                       FALSE);
+        self->confine_tools_row = switch_row(clawt_agent_confine_tools_label(),
+                                             clawt_agent_confine_tools_explanation(),
+                                             self->confine_tools_shown);
+        adw_action_row_set_subtitle_lines(
+            ADW_ACTION_ROW(self->confine_tools_row), 0);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
+                                  self->confine_tools_row);
+
+        if (refusal != NULL) {
+            GtkWidget *row = info_row(self->confine_tools_shown
+                                          ? "Disabled because of this"
+                                          : "Cannot be confined here",
+                                      refusal);
+
+            if (!self->confine_tools_shown)
+                gtk_widget_set_sensitive(self->confine_tools_row, FALSE);
+            adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 0);
+            gtk_widget_add_css_class(row, "warning");
+            adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+        }
+    }
+
+    /*
      * The image, for a container agent.  Built only when there is one:
      * an agent that is not a container has nothing to show, and the
      * inspector is rebuilt whenever the selection changes, so switching
@@ -4336,6 +4433,13 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
 
             adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(detail),
                                             "Computer");
+            /* The agent cannot touch the host with its own tools. */
+            if (clawt_json_boolean(agent, "confine_tools", FALSE))
+                adw_preferences_group_set_header_suffix(
+                    ADW_PREFERENCES_GROUP(detail),
+                    clawt_gtk_badge(clawt_agent_confine_tools_badge(),
+                                    "success",
+                                    clawt_agent_confine_tools_explanation()));
             if (caption != NULL)
                 adw_preferences_group_set_description(
                     ADW_PREFERENCES_GROUP(detail), caption);

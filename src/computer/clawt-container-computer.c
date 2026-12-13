@@ -1981,6 +1981,102 @@ container_exec(ClawtComputer        *computer,
     return exec_result;
 }
 
+/*
+ * A command with text on its standard input (clawt_computer_exec_input()).
+ *
+ * podomation's exec attaches stdout and stderr and never stdin, so this
+ * runs `podman exec -i` itself -- the same CLI, reached through the same
+ * connection, that the limits and the adoption inspect already use.  The
+ * command is the one podomation's exec would run: `/bin/sh -c` with the
+ * arguments quoted back into a line and the directory a `cd` in front,
+ * as the default user, so the two routes into a container run a command
+ * identically.  The contents travel on stdin and never in an argument.
+ */
+static ClawtExecResult *
+container_exec_input(ClawtComputer        *computer,
+                     const gchar * const  *argv,
+                     const gchar          *working_dir,
+                     const gchar          *input,
+                     guint                 timeout_seconds,
+                     GCancellable         *cancellable,
+                     GError              **error)
+{
+    ClawtContainerComputer *self = CLAWT_CONTAINER_COMPUTER(computer);
+    g_autofree gchar *podman = NULL;
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *errors = NULL;
+    g_autofree gchar *bounded = NULL;
+    g_autofree gchar *bounded_errors = NULL;
+    g_auto(GStrv) prefix = NULL;
+    g_autoptr(GPtrArray) command = NULL;
+    g_autoptr(GString) joined = g_string_new(NULL);
+    ClawtExecResult *exec_result;
+    gboolean truncated = FALSE;
+    gboolean errors_truncated = FALSE;
+    gint status = -1;
+    gsize i;
+
+    if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+                            "the command was cancelled before it started");
+        return NULL;
+    }
+
+    podman = clawt_container_limits_find_podman();
+    if (podman == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the podman command is not on PATH or in "
+                            "/usr/bin (Fedora: podman), and only it can "
+                            "pass input into a container");
+        return NULL;
+    }
+
+    /* The line container_exec() hands podomation, built the same way. */
+    if (working_dir != NULL) {
+        g_autofree gchar *quoted_dir = g_shell_quote(working_dir);
+
+        g_string_append_printf(joined, "cd %s && ", quoted_dir);
+    }
+    for (i = 0; argv[i] != NULL; i++) {
+        g_autofree gchar *quoted = g_shell_quote(argv[i]);
+
+        if (i > 0)
+            g_string_append_c(joined, ' ');
+        g_string_append(joined, quoted);
+    }
+    line = g_string_free(g_steal_pointer(&joined), FALSE);
+
+    prefix = clawt_container_limits_podman_prefix(podman, self->connection);
+    command = g_ptr_array_new();
+    for (i = 0; prefix[i] != NULL; i++)
+        g_ptr_array_add(command, prefix[i]);
+    g_ptr_array_add(command, (gpointer)"exec");
+    g_ptr_array_add(command, (gpointer)"-i");
+    g_ptr_array_add(command, (gpointer)container_target(self));
+    g_ptr_array_add(command, (gpointer)"/bin/sh");
+    g_ptr_array_add(command, (gpointer)"-c");
+    g_ptr_array_add(command, line);
+    g_ptr_array_add(command, NULL);
+
+    if (!clawt_run_argv_bounded_input((const gchar * const *)command->pdata,
+                                      input != NULL ? input : "",
+                                      timeout_seconds, &status, &out,
+                                      &errors, error))
+        return NULL;
+
+    bounded = clawt_computer_truncate_output(out, CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
+                                             &truncated);
+    bounded_errors = clawt_computer_truncate_output(
+        errors, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &errors_truncated);
+    exec_result = clawt_exec_result_new(status, bounded != NULL ? bounded : "",
+                                        bounded_errors != NULL
+                                        ? bounded_errors : "");
+    clawt_exec_result_set_truncated(exec_result, truncated || errors_truncated);
+
+    return exec_result;
+}
+
 static gchar *
 container_describe(ClawtComputer *computer)
 {
@@ -2054,6 +2150,7 @@ clawt_container_computer_class_init(ClawtContainerComputerClass *klass)
     computer_class->stop = container_stop;
     computer_class->teardown = container_teardown;
     computer_class->exec = container_exec;
+    computer_class->exec_input = container_exec_input;
     computer_class->describe = container_describe;
     computer_class->get_computer_type = container_get_computer_type;
     computer_class->reconcile = container_reconcile;

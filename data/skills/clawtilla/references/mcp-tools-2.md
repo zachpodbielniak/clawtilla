@@ -84,6 +84,11 @@ yourself. See [skills-and-teach.md](skills-and-teach.md).
 |---|---|---|---|---|
 | `clawtilla_computer_exec` | run one program on your computer -- not a shell | command*, working_dir, timeout | computer | exec |
 | `clawtilla_computer_state` | what your computer is and what it can reach | -- | computer | read |
+| `clawtilla_computer_read` | read a file inside the computer, line-numbered, paged | path*, offset, limit | confined-computer | read |
+| `clawtilla_computer_write` | write a whole file inside the computer; content on stdin, never argv | path*, content* | confined-computer | write |
+| `clawtilla_computer_edit` | exact-text replace inside the computer; unique unless `replace_all` | path*, old_string*, new_string*, replace_all | confined-computer | write |
+| `clawtilla_computer_glob` | find files by pattern (bash globstar, or find) | pattern*, path, offset, limit | confined-computer | read |
+| `clawtilla_computer_grep` | search contents (ripgrep, or grep -r) | pattern*, path, glob, ignore_case, files_only, context, offset, limit | confined-computer | read |
 | `clawtilla_display_screenshot` | picture of your virtual display, in screen pixels | -- | display | read |
 | `clawtilla_display_windows` | windows open on your virtual display | -- | display | read |
 | `clawtilla_display_launch` | start a GUI app on the display, same confinement | command* | display-spawn | exec |
@@ -96,7 +101,16 @@ yourself. See [skills-and-teach.md](skills-and-teach.md).
 | `clawtilla_request_rebuild` | file a decision asking the operator to rebuild your machine | reason* | rebuild | read |
 
 - An agent's own `bash`, `read` and `write` run on the **host**; only
-  `clawtilla_computer_exec` enters a container or VM.
+  `clawtilla_computer_exec` enters a container or VM -- unless
+  `computer.confine_tools` is on: then the CLI has no shell or file tools
+  and the five `clawtilla_computer_read/_write/_edit/_glob/_grep` tools
+  (gate *confined-computer*: a computer **and** `confine_tools`) do that
+  work inside the computer. Relative paths start at the workspace inside
+  (`/mnt/clawtilla/workspace`, or `/mnt/clawtilla/workspaces/<id>` on a
+  shared machine; the workspace itself on host/display). They run on a
+  worker and go through the same confinement, mounts, `deny_paths` and
+  action rules as exec; a write into a `mode: ro` mount is refused on
+  every backend.
 - `computer_exec` takes a command, not a shell line: a line using `|`, `>`,
   `;`, `&&`, `$(...)` or `$VAR` is refused, naming the construct -- wrap it
   in `bash -c "..."`. Globs pass through unexpanded.

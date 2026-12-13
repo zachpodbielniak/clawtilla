@@ -235,6 +235,20 @@ display_exec(ClawtComputer *computer, const gchar * const *argv,
                                timeout_seconds, cancellable, error);
 }
 
+/* Input too goes through the host computer, and its confinement. */
+static ClawtExecResult *
+display_exec_input(ClawtComputer *computer, const gchar * const *argv,
+                   const gchar *working_dir, const gchar *input,
+                   guint timeout_seconds, GCancellable *cancellable,
+                   GError **error)
+{
+    ClawtDisplayComputer *self = CLAWT_DISPLAY_COMPUTER(computer);
+
+    return clawt_computer_exec_input(CLAWT_COMPUTER(self->host), argv,
+                                     working_dir, input, timeout_seconds,
+                                     cancellable, error);
+}
+
 static gboolean
 display_put_file(ClawtComputer *computer, const gchar *local_path,
                  const gchar *remote_path, GError **error)
@@ -440,6 +454,7 @@ clawt_display_computer_class_init(ClawtDisplayComputerClass *klass)
     computer_class->stop = display_stop;
     computer_class->teardown = display_teardown;
     computer_class->exec = display_exec;
+    computer_class->exec_input = display_exec_input;
     computer_class->put_file = display_put_file;
     computer_class->get_file = display_get_file;
     computer_class->describe = display_describe;

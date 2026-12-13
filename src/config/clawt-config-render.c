@@ -1121,7 +1121,14 @@ render_agent(ClawtConfig       *config,
      * standing rule of ours should not silently discard one of theirs.
      */
     {
-        g_autofree gchar *computer = render_computer_directive(agent);
+        /*
+         * A confined agent's account replaces the computer directive
+         * (VENTURE #431): that one says its own tools run on the host,
+         * and for this agent there are none.
+         */
+        g_autofree gchar *confined = clawt_workspace_confined_tools_text(agent);
+        g_autofree gchar *computer = confined != NULL
+            ? g_steal_pointer(&confined) : render_computer_directive(agent);
         g_autofree gchar *directive = NULL;
         /*
          * The memory nudge rides here rather than being a mechanism of
@@ -1147,7 +1154,12 @@ render_agent(ClawtConfig       *config,
          * spending turns looking for a file it was never given.
          */
         if (clawt_agent_confine_wanted(agent)) {
-            const gchar *sandboxed =
+            /*
+             * A confined agent has no bash, read or write of its own for
+             * the box to hold, so it is told only that the box is there.
+             */
+            const gchar *sandboxed = clawt_agent_confine_tools_wanted(agent)
+                ? "[clawtilla] Your CLI runs in a bubblewrap sandbox." :
                 "[clawtilla] Your own bash, read and write tools run in a "
                 "bubblewrap sandbox. Your workspace, your mounts and your "
                 "CLI login are there; /usr and /etc are read-only; /tmp "
@@ -1259,6 +1271,15 @@ render_agent(ClawtConfig       *config,
                      clawt_agent_config_get_string(agent, "model.model"));
     append_key_value(out, 2, "default_effort",
                      clawt_agent_config_get_string(agent, "model.effort"));
+    /*
+     * libreclaw 0.40.0's ai.confine_tools (VENTURE #431): the CLI started
+     * without its own shell and file tools.  Written only when on, so an
+     * agent that never asked renders exactly what it did before; the
+     * validator has already disabled an agent whose CLI or computer
+     * cannot carry it.
+     */
+    if (clawt_agent_confine_tools_wanted(agent))
+        append_key_bool(out, 2, "confine_tools", TRUE);
     /*
      * The program an acp agent is (libreclaw's ai.command, since 0.28.0),
      * only for that provider: another CLI has nothing to start it with.

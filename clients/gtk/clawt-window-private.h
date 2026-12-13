@@ -519,6 +519,9 @@ struct _ClawtWindow {
     GtkWidget         *autostart_row;
     GtkWidget         *confine_row;   /* runtime.confine, as a switch */
     gboolean           confine_shown; /* what it held when drawn */
+    GtkWidget         *confine_tools_row;   /* computer.confine_tools */
+    gboolean           confine_tools_shown; /* what it held when drawn */
+    gboolean           confine_tools_saved; /* changed by this save */
     GtkWidget         *network_row;   /* runtime.network, as a combo */
     guint              network_shown; /* the enum index drawn */
     GtkWidget         *chief_row;
