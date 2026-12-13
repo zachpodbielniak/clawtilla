@@ -3619,11 +3619,50 @@ clawt_mailbox_turn_hand_back(
 	return clawt_mailbox_turn_hand_back_full(self, room_id, 0, model, error);
 }
 
+static guint hand_back(ClawtMailbox *self, const gchar *room_id, gint64 turn,
+	gboolean keep_model, const gchar *model, GError **error);
+
 guint
 clawt_mailbox_turn_hand_back_full(
 	ClawtMailbox  *self,
 	const gchar   *room_id,
 	gint64         turn,
+	const gchar   *model,
+	GError       **error
+){
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), 0);
+
+	return hand_back(self, room_id, turn, FALSE, model, error);
+}
+
+guint
+clawt_mailbox_turn_return_untaken(
+	ClawtMailbox  *self,
+	gint64         turn,
+	GError       **error
+){
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), 0);
+	g_return_val_if_fail(turn > 0, 0);
+
+	/*
+	 * The model the items were queued with stays: a delivery that was
+	 * never taken is handed over again exactly as it was, a routine's or
+	 * a delegation's per-turn model included (VENTURE #429).
+	 */
+	return hand_back(self, NULL, turn, TRUE, NULL, error);
+}
+
+/*
+ * The one transaction both hand-backs are: the items back to pending,
+ * the record gone.  @keep_model leaves each item's model as it was;
+ * otherwise @model replaces it.
+ */
+static guint
+hand_back(
+	ClawtMailbox  *self,
+	const gchar   *room_id,
+	gint64         turn,
+	gboolean       keep_model,
 	const gchar   *model,
 	GError       **error
 ){
@@ -3633,8 +3672,6 @@ clawt_mailbox_turn_hand_back_full(
 	sqlite3_stmt *stmt = NULL;
 	guint returned = 0;
 	guint i;
-
-	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), 0);
 
 	open = clawt_mailbox_turn_list_open(self);
 
@@ -3682,9 +3719,11 @@ clawt_mailbox_turn_hand_back_full(
 		return 0;
 
 	for (i = 0; record->items[i] != NULL; i++) {
-		if (sqlite3_prepare_v2(self->db,
-				"UPDATE items SET state = ?, model = ?, not_before = 0,"
-				" lease_expires_at = 0 WHERE id = ? AND state = ?",
+		if (sqlite3_prepare_v2(self->db, keep_model
+				? "UPDATE items SET state = ?1, not_before = 0,"
+				  " lease_expires_at = 0 WHERE id = ?3 AND state = ?4"
+				: "UPDATE items SET state = ?1, model = ?2, not_before = 0,"
+				  " lease_expires_at = 0 WHERE id = ?3 AND state = ?4",
 				-1, &stmt, NULL) != SQLITE_OK) {
 			set_sqlite_error(error, self->db, "handing a turn back");
 			exec_simple(self, "ROLLBACK", NULL);
@@ -3692,7 +3731,8 @@ clawt_mailbox_turn_hand_back_full(
 		}
 
 		sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_PENDING);
-		sqlite3_bind_text(stmt, 2, model, -1, SQLITE_TRANSIENT);
+		if (!keep_model)
+			sqlite3_bind_text(stmt, 2, model, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(stmt, 3, record->items[i], -1, SQLITE_TRANSIENT);
 		sqlite3_bind_int(stmt, 4, CLAWT_MAILBOX_ACKED);
 

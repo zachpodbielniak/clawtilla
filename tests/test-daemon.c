@@ -10639,6 +10639,217 @@ test_notice_list_keeps_the_loop(void)
 
 
 /*
+ * VENTURE #369: every write to notices.db ran on the daemon's context --
+ * a row per alert-tier event on the bus, and the read, dismiss, clear,
+ * mute and unmute verbs.  They are store-writer jobs now.  Each write is
+ * slowed to 1.2 s inside the store itself, so the old code would sleep
+ * on the loop: over the real socket a 50 ms tick keeps firing through
+ * every verb (socket_ask() asserts ten in the first second), and each
+ * answer is the one the synchronous form gave.
+ *
+ * And durability is unchanged: an answer is sent only once the write is
+ * committed, so a second connection to the file sees the mute the
+ * moment the reply arrives, and `notice.changed` for a recorded event
+ * goes out only once its row is there.
+ */
+typedef struct {
+    gint64 added;     /* the id notice.changed announced, 0 before */
+} NoticeSeen;
+
+static void
+on_notice_changed(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+    NoticeSeen *seen = user_data;
+    const gchar *id;
+
+    (void)bus;
+
+    if (g_strcmp0(clawt_event_get_kind(event), "notice.changed") != 0 ||
+        g_strcmp0(clawt_event_get_detail(event, "reason"), "added") != 0)
+        return;
+
+    id = clawt_event_get_detail(event, "id");
+    seen->added = id != NULL ? g_ascii_strtoll(id, NULL, 10) : -1;
+}
+
+typedef struct {
+    ClawtEventBus *bus;
+    ClawtEvent    *event;
+} PublishLater;
+
+static gboolean
+publish_later(gpointer user_data)
+{
+    PublishLater *later = user_data;
+
+    clawt_event_bus_publish(later->bus, later->event);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_notice_writes_keep_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(ClawtNoticeStore) second = NULL;
+    g_autoptr(ClawtEvent) event = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autofree gchar *payload = NULL;
+    NoticeSeen seen = { 0 };
+    GSource *ticker;
+    guint ticks = 0;
+    guint at_start;
+    gint64 measure_until;
+    gulong handler;
+
+    fixture_setup(&fixture, "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_assert_nonnull(fixture.daemon->notices);
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    handler = g_signal_connect(fixture.daemon->bus, "event",
+                               G_CALLBACK(on_notice_changed), &seen);
+
+    clawt_store_writer_flush();
+    clawt_notice_store_set_write_delay(1200);
+
+    /*
+     * An alert-tier event, published from the loop itself -- as the
+     * daemon's own events are -- inside the measured second: recorded
+     * off the loop, announced once there.
+     */
+    event = clawt_event_new("turn.timed_out", "worker");
+    clawt_event_set_detail(event, "message", "worker's turn timed out");
+    {
+        PublishLater later = { fixture.daemon->bus, event };
+        GSource *idle = g_idle_source_new();
+
+        g_source_set_callback(idle, publish_later, &later, NULL);
+        g_source_attach(idle, fixture.context);
+        g_source_unref(idle);
+
+        at_start = ticks;
+        measure_until = g_get_monotonic_time() + G_USEC_PER_SEC;
+        while (g_get_monotonic_time() < measure_until)
+            g_main_context_iteration(fixture.context, TRUE);
+        g_assert_cmpuint(ticks - at_start, >=, 10);
+    }
+
+    /* bounded: a test that can hang is worse than one that fails */
+    measure_until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (seen.added == 0 && g_get_monotonic_time() < measure_until)
+        g_main_context_iteration(fixture.context, FALSE);
+    g_assert_cmpint(seen.added, >, 0);
+
+    /* a second connection to the file: committed before it was announced */
+    db_path = g_build_filename(fixture.dir, "state", "notices.db", NULL);
+    second = clawt_notice_store_new(db_path, &error);
+    g_assert_no_error(error);
+    {
+        g_autoptr(ClawtNotice) row = clawt_notice_store_get(second,
+                                                            seen.added);
+
+        g_assert_nonnull(row);
+        g_assert_cmpstr(row->agent, ==, "worker");
+    }
+
+    reply = socket_ask(&fixture, connection, "notice.mute",
+                       "{\"agent\":\"worker\"}", &ticks);
+    g_assert_nonnull(strstr(reply, "\"muted\":true"));
+    g_assert_true(clawt_notice_store_is_muted(second, "worker", 1));
+    g_assert_true(clawt_daemon_notices_is_muted(fixture.daemon, "worker",
+                                                clawt_daemon_notices_now(
+                                                    fixture.daemon)));
+    g_clear_pointer(&reply, g_free);
+
+    reply = socket_ask(&fixture, connection, "notice.read",
+                       "{\"all\":true}", &ticks);
+    g_assert_nonnull(strstr(reply, "\"read\":1"));
+    g_assert_cmpuint(clawt_notice_store_count_unread(second, NULL), ==, 0);
+    g_clear_pointer(&reply, g_free);
+
+    payload = g_strdup_printf("{\"id\":%" G_GINT64_FORMAT "}", seen.added);
+    reply = socket_ask(&fixture, connection, "notice.dismiss", payload,
+                       &ticks);
+    g_assert_nonnull(strstr(reply, "\"dismissed\":1"));
+    g_clear_pointer(&reply, g_free);
+
+    /* the refusal the synchronous form gave, from the writer's answer */
+    reply = socket_ask(&fixture, connection, "notice.dismiss", payload,
+                       &ticks);
+    g_assert_nonnull(strstr(reply, "no notice showing"));
+    g_clear_pointer(&reply, g_free);
+
+    reply = socket_ask(&fixture, connection, "notice.unmute",
+                       "{\"agent\":\"worker\"}", &ticks);
+    g_assert_nonnull(strstr(reply, "\"muted\":false"));
+    g_assert_false(clawt_notice_store_is_muted(second, "worker", 1));
+    g_clear_pointer(&reply, g_free);
+
+    clawt_notice_store_set_write_delay(0);
+
+    g_signal_handler_disconnect(fixture.daemon->bus, handler);
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * In-process there is nobody to answer later, so a verb waits for the
+ * writer and answers at once -- with what was committed.
+ */
+static void
+test_notice_writes_in_process(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) request = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonObject) payload = json_object_new();
+    gboolean handled = FALSE;
+    JsonObject *body;
+
+    fixture_setup(&fixture, "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    json_object_set_string_member(payload, "agent", "worker");
+    request = clawt_ipc_request_new("notice.mute", "in-1");
+    reply = clawt_daemon_handle_notice(fixture.daemon, "notice.mute",
+                                       request, payload, &handled);
+    g_assert_true(handled);
+    g_assert_nonnull(reply);
+    body = clawt_ipc_frame_get_payload(reply);
+    g_assert_nonnull(body);
+    g_assert_true(json_object_get_boolean_member(body, "muted"));
+    g_assert_true(clawt_daemon_notices_is_muted(fixture.daemon, "worker",
+                                                clawt_daemon_notices_now(
+                                                    fixture.daemon)));
+
+    fixture_teardown(&fixture);
+}
+
+
+/*
  * VENTURE #416: agent.avatar read the picture -- up to
  * defaults.avatar_max_bytes -- on the daemon's context every time a
  * client drew a list, and agent.avatar_set and agent.avatar_clear wrote
@@ -18113,6 +18324,10 @@ main(int argc, char *argv[])
                     test_persona_reads_keep_the_loop);
     g_test_add_func("/daemon/notice-list-keeps-the-loop",
                     test_notice_list_keeps_the_loop);
+    g_test_add_func("/daemon/notice-writes-keep-the-loop",
+                    test_notice_writes_keep_the_loop);
+    g_test_add_func("/daemon/notice-writes-in-process",
+                    test_notice_writes_in_process);
     g_test_add_func("/daemon/avatar-io-keeps-the-loop",
                     test_avatar_io_keeps_the_loop);
     g_test_add_func("/daemon/has-avatar-keeps-the-loop",

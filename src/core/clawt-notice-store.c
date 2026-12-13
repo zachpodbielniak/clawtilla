@@ -271,6 +271,26 @@ clawt_notice_list_mutes(JsonObject *reply)
     return set;
 }
 
+/* ── The test hook's slow disk ───────────────────────────────────── */
+
+static guint notice_write_delay_ms;
+
+void
+clawt_notice_store_set_write_delay(guint milliseconds)
+{
+    g_atomic_int_set(&notice_write_delay_ms, milliseconds);
+}
+
+/* Sleeps for clawt_notice_store_set_write_delay(), on the calling thread. */
+static void
+write_delay(void)
+{
+    guint delay = (guint)g_atomic_int_get(&notice_write_delay_ms);
+
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+}
+
 /* ── The store ───────────────────────────────────────────────────── */
 
 static void
@@ -416,6 +436,8 @@ clawt_notice_store_add(ClawtNoticeStore   *self,
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), 0);
     g_return_val_if_fail(notice != NULL, 0);
 
+    write_delay();
+
     if (notice->title == NULL || notice->event_kind == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                             "a notice needs a kind and words");
@@ -555,6 +577,8 @@ clawt_notice_store_mark_read(ClawtNoticeStore *self, gint64 id)
 {
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), 0);
 
+    write_delay();
+
     return run_change(self,
                       "UPDATE notices SET read = 1"
                       " WHERE read = 0 AND (?1 = 0 OR id = ?1)",
@@ -565,6 +589,8 @@ gboolean
 clawt_notice_store_dismiss(ClawtNoticeStore *self, gint64 id)
 {
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), FALSE);
+
+    write_delay();
 
     if (id <= 0)
         return FALSE;
@@ -579,6 +605,8 @@ guint
 clawt_notice_store_clear(ClawtNoticeStore *self, const gchar *agent)
 {
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), 0);
+
+    write_delay();
 
     return run_change(self,
                       "UPDATE notices SET dismissed = 1, read = 1"
@@ -631,6 +659,8 @@ clawt_notice_store_prune(ClawtNoticeStore *self,
     guint removed = 0;
 
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), 0);
+
+    write_delay();
 
     /*
      * By age first, then by count: the order does not change the result,
@@ -690,6 +720,8 @@ clawt_notice_store_mute(ClawtNoticeStore  *self,
 
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), FALSE);
 
+    write_delay();
+
     if (agent == NULL || *agent == '\0') {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                             "which agent should be muted?");
@@ -726,6 +758,8 @@ clawt_notice_store_unmute(ClawtNoticeStore *self, const gchar *agent)
     gboolean changed = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), FALSE);
+
+    write_delay();
 
     if (agent == NULL)
         return FALSE;

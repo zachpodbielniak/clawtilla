@@ -287,6 +287,14 @@ clawt_alert_tier_for_event(ClawtEvent *event)
         return CLAWT_ALERT_ERROR;
 
     /*
+     * A message an agent was handed and never started a turn on (VENTURE
+     * #429).  An error: whoever sent it is waiting on an answer that is
+     * not coming, and the agent reads as working on it.
+     */
+    if (g_strcmp0(kind, "turn.untaken") == 0)
+        return CLAWT_ALERT_ERROR;
+
+    /*
      * Two processes serving one agent id.  An error rather than a
      * notice, and the reason is the opposite of the usual one: nothing
      * about this agent looks wrong.  It is running, it has a link and

@@ -36,6 +36,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-store-writer.h"
 
 /* The file the list lives in, under the state directory. */
 #define NOTICES_DATABASE_NAME "notices.db"
@@ -60,16 +61,96 @@ clawt_daemon_notices_now(ClawtDaemon *self)
     return g_get_real_time() / G_USEC_PER_SEC;
 }
 
+/* ── The mutes, held here (VENTURE #369) ─────────────────────────── */
+
+/*
+ * The file is written only on the store writer, so a mute is read from
+ * this table, never from notices.db: every recorded event asks whether
+ * its agent is muted, and so does every notification on its way to a
+ * phone.  Loaded once when the list is opened, and changed only once the
+ * writer has committed the change, so the table never says something the
+ * file does not.
+ */
+static GHashTable *
+mutes_table(ClawtDaemon *self)
+{
+    if (self->notices_mutes == NULL)
+        self->notices_mutes = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, g_free);
+    return self->notices_mutes;
+}
+
+/* @until is 0 for "until unmuted". */
+static void
+mutes_set(ClawtDaemon *self, const gchar *agent, gint64 until)
+{
+    gint64 *value = g_new(gint64, 1);
+
+    *value = until;
+    g_hash_table_replace(mutes_table(self), g_strdup(agent), value);
+}
+
+/* Forgets every mute that has lapsed by @now; returns how many. */
+static guint
+mutes_drop_lapsed(ClawtDaemon *self, gint64 now)
+{
+    GHashTableIter iter;
+    gpointer value;
+    guint dropped = 0;
+
+    if (self->notices_mutes == NULL)
+        return 0;
+
+    g_hash_table_iter_init(&iter, self->notices_mutes);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        gint64 until = *(gint64 *)value;
+
+        if (until != 0 && until <= now) {
+            g_hash_table_iter_remove(&iter);
+            dropped++;
+        }
+    }
+
+    return dropped;
+}
+
+/* When the soonest timed mute lapses after @now, or 0 when none will. */
+static gint64
+mutes_next_lapse(ClawtDaemon *self, gint64 now)
+{
+    GHashTableIter iter;
+    gpointer value;
+    gint64 next = 0;
+
+    if (self->notices_mutes == NULL)
+        return 0;
+
+    g_hash_table_iter_init(&iter, self->notices_mutes);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        gint64 until = *(gint64 *)value;
+
+        if (until > now && (next == 0 || until < next))
+            next = until;
+    }
+
+    return next;
+}
+
 gboolean
 clawt_daemon_notices_is_muted(ClawtDaemon *self, const gchar *agent,
                               gint64 now)
 {
+    const gint64 *until;
+
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
-    if (self->notices == NULL || agent == NULL)
+    if (self->notices == NULL || agent == NULL ||
+        self->notices_mutes == NULL)
         return FALSE;
 
-    return clawt_notice_store_is_muted(self->notices, agent, now);
+    until = g_hash_table_lookup(self->notices_mutes, agent);
+
+    return until != NULL && (*until == 0 || *until > now);
 }
 
 /*
@@ -97,9 +178,310 @@ publish_changed(ClawtDaemon *self, const gchar *reason, const gchar *agent,
     clawt_event_bus_publish(self->bus, event);
 }
 
+static void arm_lapse(ClawtDaemon *self);
+
+/* ── Writing the list, on the store writer (VENTURE #369) ────────── */
+
+/*
+ * Every write to notices.db is one of these, run on the store writer --
+ * the daemon's one serial thread for its stores -- in the order it was
+ * pushed, and finished back on the daemon's context.  They used to run
+ * where they were asked for: a row per alert-tier event on the bus, the
+ * hourly prune, and the read, dismiss, clear, mute and unmute verbs, so
+ * a slow disk stalled every agent, timer and client behind one notice.
+ *
+ * Durability is what it was.  Nothing that depends on a write is said
+ * before the write is committed: `notice.changed` is published from the
+ * finish, after the commit, and a verb's answer is deferred
+ * (clawt_ipc_server_defer()) and sent from there too -- so a client told
+ * "read: 3" or "muted" can read it back.  A request made in-process has
+ * nobody to answer later, so it waits for the writer instead.
+ */
+typedef enum {
+    NOTICE_JOB_ADD,
+    NOTICE_JOB_READ,
+    NOTICE_JOB_DISMISS,
+    NOTICE_JOB_CLEAR,
+    NOTICE_JOB_MUTE,
+    NOTICE_JOB_UNMUTE,
+    NOTICE_JOB_PRUNE,
+    NOTICE_JOB_LAPSE
+} NoticeJobKind;
+
+typedef struct {
+    NoticeJobKind     kind;
+    GWeakRef          daemon;
+    GMainContext     *context;
+    ClawtNoticeStore *store;
+    ClawtIpcPending  *pending;    /* a deferred answer, or NULL */
+    JsonNode         *request;    /* answered in place: the request */
+    gboolean          in_place;   /* the caller waits and finishes it */
+
+    /* what to do */
+    ClawtNotice      *notice;
+    gboolean          read;
+    gint64            id;
+    gchar            *agent;
+    gint64            until;
+    gint64            now;
+    guint             keep;
+    guint             days;
+
+    /* what the writer made of it */
+    gint64            added;
+    guint             count;
+    gboolean          ok;
+    GError           *error;
+    JsonNode         *reply;      /* answered in place: the answer */
+} NoticeJob;
+
+static void
+notice_job_free(gpointer data)
+{
+    NoticeJob *job = data;
+
+    /* never answered (the daemon went first): let go, not leaked */
+    if (job->pending != NULL)
+        clawt_ipc_pending_respond(job->pending, NULL);
+    g_weak_ref_clear(&job->daemon);
+    g_clear_pointer(&job->context, g_main_context_unref);
+    g_clear_object(&job->store);
+    g_clear_pointer(&job->request, json_node_unref);
+    g_clear_pointer(&job->notice, clawt_notice_free);
+    g_free(job->agent);
+    g_clear_error(&job->error);
+    g_clear_pointer(&job->reply, json_node_unref);
+    g_free(job);
+}
+
+static JsonNode *
+reply_count(JsonNode *request, const gchar *member, guint count)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, member);
+    json_builder_add_int_value(builder, count);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static JsonNode *
+reply_muted(ClawtDaemon *self, JsonNode *request, const gchar *agent)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agent");
+    json_builder_add_string_value(builder, agent);
+    json_builder_set_member_name(builder, "muted");
+    json_builder_add_boolean_value(
+        builder, clawt_daemon_notices_is_muted(self, agent,
+                                               clawt_daemon_notices_now(self)));
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/*
+ * On the daemon's context, once the write is committed (or refused):
+ * the table, the event and the answer, in that order, so a client that
+ * hears the event and asks again is answered from what was committed.
+ */
+static void
+notice_job_finish(ClawtDaemon *self, NoticeJob *job)
+{
+    JsonNode *request = (job->pending != NULL)
+        ? clawt_ipc_pending_get_request(job->pending) : job->request;
+    JsonNode *reply = NULL;
+    gboolean open = self->notices != NULL;
+
+    switch (job->kind) {
+    case NOTICE_JOB_ADD:
+        if (job->added == 0)
+            g_warning("notices: could not record %s: %s",
+                      job->notice->event_kind,
+                      job->error != NULL ? job->error->message : "unknown");
+        else
+            publish_changed(self, "added", job->notice->agent, job->added);
+        break;
+
+    case NOTICE_JOB_READ:
+        if (job->count > 0)
+            publish_changed(self, "read", NULL, job->id);
+        reply = reply_count(request, "read", job->count);
+        break;
+
+    case NOTICE_JOB_DISMISS:
+        if (!job->ok) {
+            reply = clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                        "there is no notice showing by "
+                                        "that id");
+            break;
+        }
+        publish_changed(self, "dismissed", NULL, job->id);
+        reply = reply_count(request, "dismissed", 1);
+        break;
+
+    case NOTICE_JOB_CLEAR:
+        if (job->count > 0)
+            publish_changed(self, "cleared", job->agent, 0);
+        reply = reply_count(request, "cleared", job->count);
+        break;
+
+    case NOTICE_JOB_MUTE:
+        if (!job->ok) {
+            reply = clawt_ipc_error_new(request,
+                                        job->error != NULL
+                                            ? job->error->code
+                                            : CLAWT_ERROR_FAILED,
+                                        job->error != NULL
+                                            ? job->error->message
+                                            : "the mute was not saved");
+            break;
+        }
+        if (open)
+            mutes_set(self, job->agent, job->until);
+        arm_lapse(self);
+        publish_changed(self, "muted", job->agent, 0);
+        reply = reply_muted(self, request, job->agent);
+        break;
+
+    case NOTICE_JOB_UNMUTE:
+        if (self->notices_mutes != NULL)
+            g_hash_table_remove(self->notices_mutes, job->agent);
+        arm_lapse(self);
+        publish_changed(self, "unmuted", job->agent, 0);
+        reply = reply_muted(self, request, job->agent);
+        break;
+
+    case NOTICE_JOB_PRUNE:
+        break;
+
+    case NOTICE_JOB_LAPSE:
+        publish_changed(self, "unmuted", NULL, 0);
+        break;
+    }
+
+    if (reply == NULL)
+        return;
+
+    if (job->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
+    else
+        job->reply = reply;
+}
+
+static gboolean
+on_notice_job_done(gpointer data)
+{
+    NoticeJob *job = data;
+    g_autoptr(ClawtDaemon) self = g_weak_ref_get(&job->daemon);
+
+    /* the daemon went first: notice_job_free() lets the answer go */
+    if (self == NULL)
+        return G_SOURCE_REMOVE;
+
+    /* the context is pushed: see clawt_store_writer_return() */
+    notice_job_finish(self, job);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* On the store writer: the one statement, and nothing of the daemon's. */
+static void
+notice_job_run(gpointer data)
+{
+    NoticeJob *job = data;
+
+    switch (job->kind) {
+    case NOTICE_JOB_ADD:
+        job->added = clawt_notice_store_add(job->store, job->notice,
+                                            job->read, &job->error);
+        break;
+    case NOTICE_JOB_READ:
+        job->count = clawt_notice_store_mark_read(job->store, job->id);
+        break;
+    case NOTICE_JOB_DISMISS:
+        job->ok = clawt_notice_store_dismiss(job->store, job->id);
+        break;
+    case NOTICE_JOB_CLEAR:
+        job->count = clawt_notice_store_clear(job->store, job->agent);
+        break;
+    case NOTICE_JOB_MUTE:
+        job->ok = clawt_notice_store_mute(job->store, job->agent, job->until,
+                                          &job->error);
+        break;
+    case NOTICE_JOB_UNMUTE:
+        job->ok = clawt_notice_store_unmute(job->store, job->agent);
+        break;
+    case NOTICE_JOB_PRUNE:
+        job->count = clawt_notice_store_prune(job->store, job->keep,
+                                              job->days, job->now);
+        break;
+    case NOTICE_JOB_LAPSE:
+        job->count = clawt_notice_store_prune(job->store, 0, 0, job->now);
+        break;
+    }
+
+    /* answered in place: the caller is waiting in a flush */
+    if (job->in_place)
+        return;
+
+    clawt_store_writer_return(job->context, on_notice_job_done, job,
+                              notice_job_free);
+}
+
+static NoticeJob *
+notice_job_new(NoticeJobKind kind)
+{
+    NoticeJob *job = g_new0(NoticeJob, 1);
+
+    job->kind = kind;
+    return job;
+}
+
+/*
+ * Queues @job (taking it) behind every write pushed before it.  For a
+ * verb, @request is what it answers: deferred over a connection, and
+ * then this returns NULL; in-process there is nobody to answer later, so
+ * the write is waited for here and the answer returned.
+ */
+static JsonNode *
+notice_job_start(ClawtDaemon *self, NoticeJob *job, JsonNode *request)
+{
+    JsonNode *reply;
+
+    g_weak_ref_init(&job->daemon, self);
+    job->context = (self->main_context != NULL)
+        ? g_main_context_ref(self->main_context)
+        : g_main_context_ref_thread_default();
+    job->store = g_object_ref(self->notices);
+
+    if (request != NULL && self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server))
+        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (request == NULL || job->pending != NULL) {
+        clawt_store_writer_push(notice_job_run, job, NULL);
+        return NULL;
+    }
+
+    job->in_place = TRUE;
+    job->request = json_node_ref(request);
+    clawt_store_writer_push(notice_job_run, job, NULL);
+    clawt_store_writer_flush();
+    notice_job_finish(self, job);
+    reply = g_steal_pointer(&job->reply);
+    notice_job_free(job);
+
+    return reply;
+}
+
 /* ── Recording ───────────────────────────────────────────────────── */
 
-gint64
+gboolean
 clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event, gint64 now)
 {
     ClawtNotice notice = { 0 };
@@ -107,15 +489,13 @@ clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event, gint64 now)
     g_autofree gchar *title = NULL;
     g_autofree gchar *source = NULL;
     g_autofree gchar *agent = NULL;
-    g_autoptr(GError) error = NULL;
-    gboolean read;
-    gint64 id;
+    NoticeJob *job;
 
-    g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
-    g_return_val_if_fail(event != NULL, 0);
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(event != NULL, FALSE);
 
     if (self->notices == NULL)
-        return 0;
+        return FALSE;
 
     /*
      * Only the two loud tiers.  The routine stream is the event log's
@@ -126,22 +506,12 @@ clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event, gint64 now)
     tier = clawt_alert_tier_for_event(event);
 
     if (tier != CLAWT_ALERT_ERROR && tier != CLAWT_ALERT_NOTICE)
-        return 0;
+        return FALSE;
 
     title = clawt_alert_text_for_event(event, &source, &agent);
 
     if (title == NULL)
-        return 0;
-
-    /*
-     * Arrives read when nothing would count it, or when its agent is
-     * muted: it is still recorded -- the list is the record -- but it
-     * does not reach the bell.  The surface is never "showing" from
-     * here; whether somebody is looking is a client's to say, by opening
-     * its panel, which reads everything.
-     */
-    read = clawt_alert_arrives_read(FALSE, tier) ||
-           clawt_daemon_notices_is_muted(self, agent, now);
+        return FALSE;
 
     notice.agent = agent;
     notice.tier = tier;
@@ -152,18 +522,22 @@ clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event, gint64 now)
     notice.created_at = clawt_event_happened_at(event, now * G_USEC_PER_SEC) /
                         G_USEC_PER_SEC;
 
-    id = clawt_notice_store_add(self->notices, &notice, read, &error);
+    job = notice_job_new(NOTICE_JOB_ADD);
+    job->notice = clawt_notice_copy(&notice);
 
-    if (id == 0) {
-        g_warning("notices: could not record %s: %s",
-                  clawt_event_get_kind(event),
-                  error != NULL ? error->message : "unknown");
-        return 0;
-    }
+    /*
+     * Arrives read when nothing would count it, or when its agent is
+     * muted: it is still recorded -- the list is the record -- but it
+     * does not reach the bell.  The surface is never "showing" from
+     * here; whether somebody is looking is a client's to say, by opening
+     * its panel, which reads everything.
+     */
+    job->read = clawt_alert_arrives_read(FALSE, tier) ||
+                clawt_daemon_notices_is_muted(self, agent, now);
 
-    publish_changed(self, "added", agent, id);
+    notice_job_start(self, job, NULL);
 
-    return id;
+    return TRUE;
 }
 
 static void
@@ -178,44 +552,54 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
 /* ── Pruning, and mutes lapsing ──────────────────────────────────── */
 
-guint
+void
 clawt_daemon_notices_prune(ClawtDaemon *self, gint64 now)
 {
     gint64 keep;
     gint64 days;
+    NoticeJob *job;
 
-    g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
 
     if (self->notices == NULL)
-        return 0;
+        return;
 
     keep = clawt_config_get_int(self->config, "notices.keep");
     days = clawt_config_get_int(self->config, "notices.keep_days");
 
-    return clawt_notice_store_prune(self->notices,
-                                    (guint)CLAMP(keep, 0, G_MAXINT),
-                                    (guint)CLAMP(days, 0, 36500), now);
-}
+    /* the table at once; the file behind every write before it */
+    mutes_drop_lapsed(self, now);
 
-static void arm_lapse(ClawtDaemon *self);
+    job = notice_job_new(NOTICE_JOB_PRUNE);
+    job->keep = (guint)CLAMP(keep, 0, G_MAXINT);
+    job->days = (guint)CLAMP(days, 0, 36500);
+    job->now = now;
+    notice_job_start(self, job, NULL);
+}
 
 /*
  * The soonest timed mute has lapsed.  Said at once, rather than at the
  * next hourly prune, because a client draws the agent dimmed and its
- * counts left out for exactly as long as the mute holds.
+ * counts left out for exactly as long as the mute holds.  The table
+ * forgets it now -- a lapsed mute is lapsed whatever the file says --
+ * and `notice.changed` goes out once the file has forgotten it too.
  */
 static gboolean
 on_lapse(gpointer user_data)
 {
     ClawtDaemon *self = user_data;
+    gint64 now = clawt_daemon_notices_now(self);
 
     g_clear_pointer(&self->notices_lapse, g_source_unref);
 
-    if (self->notices != NULL)
-        clawt_notice_store_prune(self->notices, 0, 0,
-                                 clawt_daemon_notices_now(self));
+    if (self->notices != NULL) {
+        NoticeJob *job = notice_job_new(NOTICE_JOB_LAPSE);
 
-    publish_changed(self, "unmuted", NULL, 0);
+        mutes_drop_lapsed(self, now);
+        job->now = now;
+        notice_job_start(self, job, NULL);
+    }
+
     arm_lapse(self);
 
     return G_SOURCE_REMOVE;
@@ -236,7 +620,7 @@ arm_lapse(ClawtDaemon *self)
         return;
 
     now = clawt_daemon_notices_now(self);
-    next = clawt_notice_store_next_lapse(self->notices, now);
+    next = mutes_next_lapse(self, now);
 
     if (next <= now)
         return;
@@ -253,6 +637,9 @@ clawt_daemon_notices_setup(ClawtDaemon *self)
 {
     g_autofree gchar *path = NULL;
     g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) mutes = NULL;
+    gint64 now;
+    guint i;
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
@@ -274,7 +661,20 @@ clawt_daemon_notices_setup(ClawtDaemon *self)
         return;
     }
 
-    clawt_daemon_notices_prune(self, clawt_daemon_notices_now(self));
+    /*
+     * The mutes, read once while the daemon starts -- the way the
+     * mailboxes are -- so nothing after this reads them from the file.
+     */
+    now = clawt_daemon_notices_now(self);
+    mutes = clawt_notice_store_list_mutes(self->notices, now);
+
+    for (i = 0; mutes != NULL && i < mutes->len; i++) {
+        ClawtNoticeMute *mute = g_ptr_array_index(mutes, i);
+
+        mutes_set(self, mute->agent, mute->until);
+    }
+
+    clawt_daemon_notices_prune(self, now);
 
     if (self->bus != NULL)
         self->notices_bus_handler = g_signal_connect(
@@ -299,6 +699,7 @@ clawt_daemon_notices_teardown(ClawtDaemon *self)
     }
 
     g_clear_object(&self->notices);
+    g_clear_pointer(&self->notices_mutes, g_hash_table_unref);
 }
 
 /* ── The one door to the notifiers ───────────────────────────────── */
@@ -806,19 +1207,6 @@ handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
 /* ── The handler ─────────────────────────────────────────────────── */
 
-static JsonNode *
-reply_count(JsonNode *request, const gchar *member, guint count)
-{
-    g_autoptr(JsonBuilder) builder = json_builder_new();
-
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, member);
-    json_builder_add_int_value(builder, count);
-    json_builder_end_object(builder);
-
-    return clawt_ipc_response_new(request, json_builder_get_root(builder));
-}
-
 JsonNode *
 clawt_daemon_handle_notice(ClawtDaemon  *self,
                            const gchar  *kind,
@@ -845,52 +1233,44 @@ clawt_daemon_handle_notice(ClawtDaemon  *self,
     if (g_strcmp0(kind, "notice.read") == 0) {
         gint64 id = payload_number(payload, "id", 0);
         gboolean all = clawt_ipc_payload_boolean(payload, "all", FALSE);
-        guint changed;
+        NoticeJob *job;
 
         if (id <= 0 && !all)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "say which notice: \"id\", or "
                                        "\"all\": true");
 
-        changed = clawt_notice_store_mark_read(self->notices,
-                                               all ? 0 : id);
+        job = notice_job_new(NOTICE_JOB_READ);
+        job->id = all ? 0 : id;
 
-        if (changed > 0)
-            publish_changed(self, "read", NULL, all ? 0 : id);
-
-        return reply_count(request, "read", changed);
+        return notice_job_start(self, job, request);
     }
 
     if (g_strcmp0(kind, "notice.dismiss") == 0) {
         gint64 id = payload_number(payload, "id", 0);
+        NoticeJob *job;
 
         if (id <= 0)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "say which notice: \"id\"");
 
-        if (!clawt_notice_store_dismiss(self->notices, id))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                       "there is no notice showing by "
-                                       "that id");
+        job = notice_job_new(NOTICE_JOB_DISMISS);
+        job->id = id;
 
-        publish_changed(self, "dismissed", NULL, id);
-
-        return reply_count(request, "dismissed", 1);
+        return notice_job_start(self, job, request);
     }
 
     if (g_strcmp0(kind, "notice.clear") == 0) {
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
-        guint cleared;
+        NoticeJob *job;
 
         if (agent != NULL && *agent == '\0')
             agent = NULL;
 
-        cleared = clawt_notice_store_clear(self->notices, agent);
+        job = notice_job_new(NOTICE_JOB_CLEAR);
+        job->agent = g_strdup(agent);
 
-        if (cleared > 0)
-            publish_changed(self, "cleared", agent, 0);
-
-        return reply_count(request, "cleared", cleared);
+        return notice_job_start(self, job, request);
     }
 
     if (g_strcmp0(kind, "notice.mute") == 0 ||
@@ -898,7 +1278,7 @@ clawt_daemon_handle_notice(ClawtDaemon  *self,
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
         gboolean mute = g_strcmp0(kind, "notice.mute") == 0;
         gint64 now = clawt_daemon_notices_now(self);
-        g_autoptr(JsonBuilder) builder = NULL;
+        NoticeJob *job;
 
         if (agent == NULL || *agent == '\0')
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -906,7 +1286,6 @@ clawt_daemon_handle_notice(ClawtDaemon  *self,
 
         if (mute) {
             gint64 until = payload_number(payload, "until", 0);
-            g_autoptr(GError) error = NULL;
 
             /*
              * Only an agent the fleet has: a mute for a typo would sit
@@ -923,27 +1302,15 @@ clawt_daemon_handle_notice(ClawtDaemon  *self,
                     "\"until\" is in the past; leave it out to mute "
                     "until unmuted");
 
-            if (!clawt_notice_store_mute(self->notices, agent, until,
-                                         &error))
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
+            job = notice_job_new(NOTICE_JOB_MUTE);
+            job->until = until;
         } else {
-            clawt_notice_store_unmute(self->notices, agent);
+            job = notice_job_new(NOTICE_JOB_UNMUTE);
         }
 
-        arm_lapse(self);
-        publish_changed(self, mute ? "muted" : "unmuted", agent, 0);
+        job->agent = g_strdup(agent);
 
-        builder = json_builder_new();
-        json_builder_begin_object(builder);
-        add_string(builder, "agent", agent);
-        json_builder_set_member_name(builder, "muted");
-        json_builder_add_boolean_value(
-            builder, clawt_notice_store_is_muted(self->notices, agent, now));
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request,
-                                      json_builder_get_root(builder));
+        return notice_job_start(self, job, request);
     }
 
     {

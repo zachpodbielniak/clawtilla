@@ -23,6 +23,7 @@
 
 #include "clawtilla.h"
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 #include "core/clawt-daemon-private.h"
 
 #include <gio/gio.h>
@@ -288,6 +289,9 @@ test_drain_cap_posts_a_notice(void)
 	g_assert_nonnull(strstr(g_ptr_array_index(seen, 0), "alpha"));
 	g_assert_nonnull(strstr(g_ptr_array_index(seen, 0),
 		"restart_drain_seconds"));
+
+	/* the notice is written on the store writer (VENTURE #369) */
+	clawt_store_writer_flush();
 
 	if (fixture.daemon->notices != NULL) {
 		g_autoptr(GPtrArray) notices = clawt_notice_store_list(
