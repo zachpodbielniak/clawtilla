@@ -11,6 +11,7 @@
 
 #include "clawtilla.h"
 #include "chat/clawt-read-store.h"
+#include "clawt-store-writer.h"
 
 /*
  * One row per room.  `updated_at` is not read by anything yet; it is
@@ -25,11 +26,36 @@ static const gchar *SCHEMA_SQL =
     "  updated_at INTEGER NOT NULL DEFAULT 0"
     ");";
 
+/* One room's mark, as the store holds it in memory. */
+typedef struct {
+    gchar  *last_id;
+    gint64  last_ts;
+} ReadMark;
+
+static void
+read_mark_free(gpointer data)
+{
+    ReadMark *mark = data;
+
+    g_free(mark->last_id);
+    g_free(mark);
+}
+
 struct _ClawtReadStore {
     GObject   parent_instance;
     sqlite3  *db;
     gchar    *path;
     gboolean  created;
+
+    /*
+     * Every mark, read once when the store opens (VENTURE #416).  A get
+     * answers from here and a set changes it here, then writes the file
+     * on the store writer: the rooms' badges are asked about every time
+     * a client draws a list, and each was a SQLite read on the daemon's
+     * context, each mark moved a write.  The connection is the writer's
+     * after the open.
+     */
+    GHashTable *marks;   /* room id -> ReadMark * */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtReadStore, clawt_read_store, G_TYPE_OBJECT)
@@ -62,15 +88,55 @@ clawt_read_store_dispose(GObject *object)
 }
 
 static void
+clawt_read_store_finalize(GObject *object)
+{
+    ClawtReadStore *self = CLAWT_READ_STORE(object);
+
+    g_clear_pointer(&self->marks, g_hash_table_unref);
+
+    G_OBJECT_CLASS(clawt_read_store_parent_class)->finalize(object);
+}
+
+static void
 clawt_read_store_class_init(ClawtReadStoreClass *klass)
 {
     G_OBJECT_CLASS(klass)->dispose = clawt_read_store_dispose;
+    G_OBJECT_CLASS(klass)->finalize = clawt_read_store_finalize;
 }
+
 
 static void
 clawt_read_store_init(ClawtReadStore *self)
 {
-    (void)self;
+    self->marks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        read_mark_free);
+}
+
+/* Every mark in the file, into memory.  At open, before any job runs. */
+static void
+load_marks(ClawtReadStore *self)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "SELECT room, last_id, last_ts FROM read_marks",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return;
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        ReadMark *mark = g_new0(ReadMark, 1);
+
+        if (sqlite3_column_type(stmt, 1) != SQLITE_NULL)
+            mark->last_id = g_strdup(
+                (const gchar *)sqlite3_column_text(stmt, 1));
+        mark->last_ts = (gint64)sqlite3_column_int64(stmt, 2);
+        g_hash_table_replace(self->marks,
+                             g_strdup((const gchar *)sqlite3_column_text(stmt,
+                                                                        0)),
+                             mark);
+    }
+
+    sqlite3_finalize(stmt);
 }
 
 ClawtReadStore *
@@ -122,6 +188,8 @@ clawt_read_store_new(const gchar *path, GError **error)
         return NULL;
     }
 
+    load_marks(self);
+
     return g_steal_pointer(&self);
 }
 
@@ -139,8 +207,7 @@ clawt_read_store_get(ClawtReadStore *self,
                      gchar         **out_last_id,
                      gint64         *out_last_ts)
 {
-    sqlite3_stmt *stmt = NULL;
-    gboolean found = FALSE;
+    ReadMark *mark;
 
     if (out_last_id != NULL)
         *out_last_id = NULL;
@@ -150,32 +217,83 @@ clawt_read_store_get(ClawtReadStore *self,
 
     g_return_val_if_fail(CLAWT_IS_READ_STORE(self), FALSE);
 
-    if (room_id == NULL || self->db == NULL)
+    if (room_id == NULL)
         return FALSE;
 
-    if (sqlite3_prepare_v2(self->db,
-                           "SELECT last_id, last_ts FROM read_marks"
-                           " WHERE room = ?1",
-                           -1, &stmt, NULL) != SQLITE_OK)
+    mark = g_hash_table_lookup(self->marks, room_id);
+    if (mark == NULL)
         return FALSE;
 
-    sqlite3_bind_text(stmt, 1, room_id, -1, SQLITE_TRANSIENT);
+    if (out_last_id != NULL)
+        *out_last_id = g_strdup(mark->last_id);
 
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        found = TRUE;
+    if (out_last_ts != NULL)
+        *out_last_ts = mark->last_ts;
 
-        if (out_last_id != NULL &&
-            sqlite3_column_type(stmt, 0) != SQLITE_NULL)
-            *out_last_id = g_strdup(
-                (const gchar *)sqlite3_column_text(stmt, 0));
+    return TRUE;
+}
 
-        if (out_last_ts != NULL)
-            *out_last_ts = (gint64)sqlite3_column_int64(stmt, 1);
+/* One mark for the file, written on the store writer. */
+typedef struct {
+    ClawtReadStore *store;     /* owned: its connection outlives the job */
+    gchar          *room_id;
+    gchar          *last_id;
+    gint64          last_ts;
+    gint64          updated_at;
+} MarkWrite;
+
+static void
+mark_write_free(gpointer data)
+{
+    MarkWrite *write = data;
+
+    g_object_unref(write->store);
+    g_free(write->room_id);
+    g_free(write->last_id);
+    g_free(write);
+}
+
+static void
+mark_write_run(gpointer data)
+{
+    MarkWrite *write = data;
+    sqlite3 *db = write->store->db;
+    sqlite3_stmt *stmt = NULL;
+    gint rc;
+
+    if (db == NULL)
+        return;
+
+    if (sqlite3_prepare_v2(db,
+                           "INSERT INTO read_marks"
+                           " (room, last_id, last_ts, updated_at)"
+                           " VALUES (?1, ?2, ?3, ?4)"
+                           " ON CONFLICT(room) DO UPDATE SET"
+                           "  last_id = excluded.last_id,"
+                           "  last_ts = excluded.last_ts,"
+                           "  updated_at = excluded.updated_at",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("read marks: %s's mark was not written: %s",
+                  write->room_id, sqlite3_errmsg(db));
+        return;
     }
 
+    sqlite3_bind_text(stmt, 1, write->room_id, -1, SQLITE_STATIC);
+
+    if (write->last_id != NULL)
+        sqlite3_bind_text(stmt, 2, write->last_id, -1, SQLITE_STATIC);
+    else
+        sqlite3_bind_null(stmt, 2);
+
+    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)write->last_ts);
+    sqlite3_bind_int64(stmt, 4, (sqlite3_int64)write->updated_at);
+
+    rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 
-    return found;
+    if (rc != SQLITE_DONE)
+        g_warning("read marks: %s's mark was not written: %s",
+                  write->room_id, sqlite3_errmsg(db));
 }
 
 gboolean
@@ -185,8 +303,8 @@ clawt_read_store_set(ClawtReadStore *self,
                      gint64          last_ts,
                      GError        **error)
 {
-    sqlite3_stmt *stmt = NULL;
-    gint rc;
+    ReadMark *mark;
+    MarkWrite *write;
 
     g_return_val_if_fail(CLAWT_IS_READ_STORE(self), FALSE);
 
@@ -196,37 +314,19 @@ clawt_read_store_set(ClawtReadStore *self,
         return FALSE;
     }
 
-    if (sqlite3_prepare_v2(self->db,
-                           "INSERT INTO read_marks"
-                           " (room, last_id, last_ts, updated_at)"
-                           " VALUES (?1, ?2, ?3, ?4)"
-                           " ON CONFLICT(room) DO UPDATE SET"
-                           "  last_id = excluded.last_id,"
-                           "  last_ts = excluded.last_ts,"
-                           "  updated_at = excluded.updated_at",
-                           -1, &stmt, NULL) != SQLITE_OK) {
-        set_sqlite_error(error, self->db, "preparing a read mark");
-        return FALSE;
-    }
+    mark = g_new0(ReadMark, 1);
+    mark->last_id = g_strdup(last_id);
+    mark->last_ts = last_ts;
+    g_hash_table_replace(self->marks, g_strdup(room_id), mark);
 
-    sqlite3_bind_text(stmt, 1, room_id, -1, SQLITE_TRANSIENT);
-
-    if (last_id != NULL)
-        sqlite3_bind_text(stmt, 2, last_id, -1, SQLITE_TRANSIENT);
-    else
-        sqlite3_bind_null(stmt, 2);
-
-    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)last_ts);
-    sqlite3_bind_int64(stmt, 4,
-                       (sqlite3_int64)(g_get_real_time() / G_USEC_PER_SEC));
-
-    rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    if (rc != SQLITE_DONE) {
-        set_sqlite_error(error, self->db, "writing a read mark");
-        return FALSE;
-    }
+    /* the file after, in the order the marks moved */
+    write = g_new0(MarkWrite, 1);
+    write->store = g_object_ref(self);
+    write->room_id = g_strdup(room_id);
+    write->last_id = g_strdup(last_id);
+    write->last_ts = last_ts;
+    write->updated_at = g_get_real_time() / G_USEC_PER_SEC;
+    clawt_store_writer_push(mark_write_run, write, mark_write_free);
 
     return TRUE;
 }
@@ -234,22 +334,7 @@ clawt_read_store_set(ClawtReadStore *self,
 guint
 clawt_read_store_count(ClawtReadStore *self)
 {
-    sqlite3_stmt *stmt = NULL;
-    guint count = 0;
-
     g_return_val_if_fail(CLAWT_IS_READ_STORE(self), 0);
 
-    if (self->db == NULL)
-        return 0;
-
-    if (sqlite3_prepare_v2(self->db, "SELECT COUNT(*) FROM read_marks", -1,
-                           &stmt, NULL) != SQLITE_OK)
-        return 0;
-
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-        count = (guint)sqlite3_column_int64(stmt, 0);
-
-    sqlite3_finalize(stmt);
-
-    return count;
+    return g_hash_table_size(self->marks);
 }

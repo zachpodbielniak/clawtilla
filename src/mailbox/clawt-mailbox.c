@@ -22,6 +22,7 @@ enum {
     SIGNAL_ITEM_ACKED,
     SIGNAL_ITEM_DEAD_LETTERED,
     SIGNAL_DEPTH_CHANGED,
+    SIGNAL_OPENED,
     N_SIGNALS
 };
 
@@ -94,6 +95,16 @@ struct _ClawtMailbox {
      */
     HeldTable    *held;
     GMainContext *context;
+
+    /*
+     * A mailbox opened with clawt_mailbox_new_deferred() (VENTURE #416):
+     * its file is opened, migrated and read on the store writer, and
+     * until that lands the copy holds only what was written to it since.
+     * @writes_pushed counts the commits sent to the file, so a snapshot
+     * of the file can tell whether the copy moved on while it was taken.
+     */
+    gboolean      loading;
+    gint          writes_pushed;
 
     guint               max_depth;
     ClawtOverflowPolicy overflow;
@@ -590,18 +601,21 @@ step_write(ClawtMailbox  *self,
  * looked at afterwards.
  */
 static gboolean
-quarantine_and_recreate(ClawtMailbox *self, GError **error)
+file_quarantine_and_recreate(const gchar  *agent_id,
+                             const gchar  *db_path,
+                             sqlite3     **db,
+                             GError      **error)
 {
     g_autofree gchar *quarantine = NULL;
     gint64 stamp = now_seconds();
 
     quarantine = g_strdup_printf("%s.corrupt-%" G_GINT64_FORMAT,
-                                 self->db_path, stamp);
+                                 db_path, stamp);
 
     g_warning("mailbox %s: the queue could not be opened; moving it to %s "
-              "and starting a fresh one", self->agent_id, quarantine);
+              "and starting a fresh one", agent_id, quarantine);
 
-    if (g_rename(self->db_path, quarantine) != 0) {
+    if (g_rename(db_path, quarantine) != 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not move the unreadable mailbox aside: %s",
                     g_strerror(errno));
@@ -614,19 +628,26 @@ quarantine_and_recreate(ClawtMailbox *self, GError **error)
      * works on it -- so overwriting the pointer would strand the whole
      * connection, page cache included, for the life of the process.
      */
-    if (self->db != NULL) {
-        sqlite3_close_v2(self->db);
-        self->db = NULL;
+    if (*db != NULL) {
+        sqlite3_close_v2(*db);
+        *db = NULL;
     }
 
-    if (sqlite3_open(self->db_path, &self->db) != SQLITE_OK) {
-        set_sqlite_error(error, self->db, "reopening the mailbox");
+    if (sqlite3_open(db_path, db) != SQLITE_OK) {
+        set_sqlite_error(error, *db, "reopening the mailbox");
         return FALSE;
     }
 
-    set_busy_timeout(self->db);
+    set_busy_timeout(*db);
 
-    return apply_schema(self->db, error);
+    return apply_schema(*db, error);
+}
+
+static gboolean
+quarantine_and_recreate(ClawtMailbox *self, GError **error)
+{
+    return file_quarantine_and_recreate(self->agent_id, self->db_path,
+                                        &self->db, error);
 }
 
 /* ── The copy and the file (VENTURE #361) ───────────────────────── */
@@ -1195,6 +1216,7 @@ on_copy_commit(
 		posting->taken = TRUE;
 	}
 
+	g_atomic_int_inc(&self->writes_pushed);
 	clawt_store_writer_push(mailbox_write_run, write, mailbox_write_free);
 
 	return 0;   /* zero: the commit goes ahead */
@@ -1265,55 +1287,20 @@ held_release_row(
 }
 
 /*
- * Moves @self onto an in-memory copy of the file it has open.  The file's
- * connection goes to self->file, for the writer.
+ * Makes self->db the copy: its held list, and the trace and hooks that
+ * send what it writes to the file.
  */
 static gboolean
-open_copy(
+install_copy(
 	ClawtMailbox  *self,
 	GError       **error
 ){
-	sqlite3 *copy = NULL;
-	sqlite3_backup *backup;
-	gint status;
-
-	/*
-	 * FULLMUTEX: clawt_mailbox_turn_set_cli_session() is documented as
-	 * callable from any thread, and now writes through the copy.
-	 */
-	if (sqlite3_open_v2(":memory:", &copy,
-	                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-	                    SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
-		set_sqlite_error(error, copy, "making the mailbox's working copy");
-		sqlite3_close_v2(copy);
-		return FALSE;
-	}
-
-	backup = sqlite3_backup_init(copy, "main", self->db, "main");
-	if (backup == NULL) {
-		set_sqlite_error(error, copy, "loading the mailbox");
-		sqlite3_close_v2(copy);
-		return FALSE;
-	}
-	sqlite3_backup_step(backup, -1);
-	status = sqlite3_backup_finish(backup);
-	if (status != SQLITE_OK) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "loading the mailbox: %s", sqlite3_errstr(status));
-		sqlite3_close_v2(copy);
-		return FALSE;
-	}
-
-	self->file = g_new0(MailboxFile, 1);
-	self->file->db = self->db;
-	self->file->agent_id = g_strdup(self->agent_id);
-	self->db = copy;
-
 	/* before the trace goes on, though the trace would skip it anyway */
 	if (!create_held_table(self->db, error))
 		return FALSE;
 
-	self->batch = g_ptr_array_new_with_free_func(g_free);
+	if (self->batch == NULL)
+		self->batch = g_ptr_array_new_with_free_func(g_free);
 	sqlite3_trace_v2(self->db, SQLITE_TRACE_STMT,
 	                 (gint (*)(guint, gpointer, gpointer, gpointer))
 	                 on_copy_statement, self);
@@ -1322,6 +1309,81 @@ open_copy(
 	                      self);
 
 	return TRUE;
+}
+
+/* A fresh in-memory database, for a copy or a snapshot of the file. */
+static sqlite3 *
+memory_db_new(
+	GError **error
+){
+	sqlite3 *db = NULL;
+
+	/*
+	 * FULLMUTEX: clawt_mailbox_turn_set_cli_session() is documented as
+	 * callable from any thread, and now writes through the copy.
+	 */
+	if (sqlite3_open_v2(":memory:", &db,
+	                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+	                    SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "making the mailbox's working copy");
+		sqlite3_close_v2(db);
+		return NULL;
+	}
+
+	return db;
+}
+
+/* The whole of @from, read into a fresh in-memory database. */
+static sqlite3 *
+snapshot_of(
+	sqlite3  *from,
+	GError  **error
+){
+	sqlite3 *copy = memory_db_new(error);
+	sqlite3_backup *backup;
+	gint status;
+
+	if (copy == NULL)
+		return NULL;
+
+	backup = sqlite3_backup_init(copy, "main", from, "main");
+	if (backup == NULL) {
+		set_sqlite_error(error, copy, "loading the mailbox");
+		sqlite3_close_v2(copy);
+		return NULL;
+	}
+	sqlite3_backup_step(backup, -1);
+	status = sqlite3_backup_finish(backup);
+	if (status != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "loading the mailbox: %s", sqlite3_errstr(status));
+		sqlite3_close_v2(copy);
+		return NULL;
+	}
+
+	return copy;
+}
+
+/*
+ * Moves @self onto an in-memory copy of the file it has open.  The file's
+ * connection goes to self->file, for the writer.
+ */
+static gboolean
+open_copy(
+	ClawtMailbox  *self,
+	GError       **error
+){
+	sqlite3 *copy = snapshot_of(self->db, error);
+
+	if (copy == NULL)
+		return FALSE;
+
+	self->file = g_new0(MailboxFile, 1);
+	self->file->db = self->db;
+	self->file->agent_id = g_strdup(self->agent_id);
+	self->db = copy;
+
+	return install_copy(self, error);
 }
 
 /* A mailbox with no file of its own has nothing to copy or write back. */
@@ -1382,6 +1444,306 @@ clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
     }
 
     return self;
+}
+
+/* ── Opening on the store writer (VENTURE #416) ─────────────────── */
+
+/*
+ * One step of a deferred open, on the writer and then back on the
+ * mailbox's context.  The first is the open itself; a later one is
+ * only a fresh snapshot of the file (see open_landed()).
+ */
+typedef struct {
+	MailboxFile  *file;       /* not owned: the close job comes after */
+	gchar        *db_path;
+	gboolean      first;      /* the open, not a snapshot */
+	gint          writes_at;  /* the copy's commits pushed before it */
+	GWeakRef      mailbox;
+	GMainContext *context;    /* owned */
+
+	/* the answer */
+	gboolean      ok;
+	gchar        *error;
+	gint64        rows;       /* in the file when it opened */
+	sqlite3      *snapshot;   /* owned until taken */
+} MailboxOpen;
+
+static void
+mailbox_open_free(
+	gpointer data
+){
+	MailboxOpen *open = data;
+
+	g_free(open->db_path);
+	g_weak_ref_clear(&open->mailbox);
+	g_clear_pointer(&open->context, g_main_context_unref);
+	g_free(open->error);
+	if (open->snapshot != NULL)
+		sqlite3_close_v2(open->snapshot);
+	g_free(open);
+}
+
+static gboolean open_landed(gpointer data);
+
+/* How many rows the file holds that a copy would have to be given. */
+static gint64
+file_rows(
+	sqlite3 *db
+){
+	sqlite3_stmt *stmt = NULL;
+	gint64 rows = 0;
+
+	if (sqlite3_prepare_v2(db,
+	        "SELECT (SELECT COUNT(*) FROM items) +"
+	        "       (SELECT COUNT(*) FROM turns)", -1, &stmt,
+	        NULL) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_ROW)
+		rows = sqlite3_column_int64(stmt, 0);
+	sqlite3_finalize(stmt);
+
+	return rows;
+}
+
+/*
+ * On the writer: what clawt_mailbox_new() does on its caller's thread --
+ * the directory, the open, the schema (or a quarantine), the mode -- and
+ * a snapshot when the file holds anything.  Ahead of every write the
+ * copy makes, because this job was pushed first.
+ */
+static void
+mailbox_open_run(
+	gpointer data
+){
+	MailboxOpen *open = data;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = NULL;
+	sqlite3 *db = NULL;
+
+	if (open->first) {
+		dir = g_path_get_dirname(open->db_path);
+		if (!clawt_ensure_dir(dir, 0700, &error))
+			goto refused;
+
+		if (sqlite3_open(open->db_path, &db) == SQLITE_OK)
+			set_busy_timeout(db);
+
+		if (!apply_schema(db, NULL) &&
+		    !file_quarantine_and_recreate(open->file->agent_id,
+		                                  open->db_path, &db, &error)) {
+			if (db != NULL)
+				sqlite3_close_v2(db);
+			goto refused;
+		}
+
+		/* Mailboxes hold conversations, so nobody else gets to read them. */
+		g_chmod(open->db_path, 0600);
+
+		/* the jobs behind this one write through it */
+		open->file->db = db;
+		open->rows = file_rows(db);
+	}
+
+	if (open->file->db == NULL) {
+		g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "the mailbox file is not open");
+		goto refused;
+	}
+
+	if (!open->first || open->rows > 0) {
+		open->snapshot = snapshot_of(open->file->db, &error);
+		if (open->snapshot == NULL)
+			goto refused;
+	}
+
+	open->ok = TRUE;
+	clawt_store_writer_return(open->context, open_landed, open,
+	                          mailbox_open_free);
+	return;
+
+refused:
+	open->error = g_strdup(error != NULL ? error->message : "unknown error");
+	clawt_store_writer_return(open->context, open_landed, open,
+	                          mailbox_open_free);
+}
+
+static void
+mailbox_open_push(
+	ClawtMailbox *self,
+	gboolean      first
+){
+	MailboxOpen *open = g_new0(MailboxOpen, 1);
+
+	open->file = self->file;
+	open->db_path = g_strdup(self->db_path);
+	open->first = first;
+	open->writes_at = g_atomic_int_get(&self->writes_pushed);
+	g_weak_ref_init(&open->mailbox, self);
+	open->context = g_main_context_ref(self->context);
+
+	/* the destroy notify is the landing's: the job only hands it on */
+	clawt_store_writer_push(mailbox_open_run, open, NULL);
+}
+
+/*
+ * The copy replaced by @loaded, a snapshot of the file taken after
+ * every write the copy had pushed: the same rows, plus what the file had
+ * before.  The held list is the copy's own and moves across.
+ */
+static void
+swap_copy(
+	ClawtMailbox *self,
+	sqlite3      *loaded
+){
+	sqlite3 *old = self->db;
+	g_autoptr(GPtrArray) held = g_ptr_array_new_with_free_func(g_free);
+	sqlite3_stmt *stmt = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	if (sqlite3_prepare_v2(old, "SELECT id FROM temp.held", -1, &stmt,
+	                       NULL) == SQLITE_OK)
+		while (sqlite3_step(stmt) == SQLITE_ROW)
+			g_ptr_array_add(held, g_strdup(column_text(stmt, 0)));
+	sqlite3_finalize(stmt);
+
+	sqlite3_trace_v2(old, 0, NULL, NULL);
+	sqlite3_commit_hook(old, NULL, NULL);
+	sqlite3_rollback_hook(old, NULL, NULL);
+
+	self->db = loaded;
+	if (!install_copy(self, &error))
+		g_warning("mailbox %s: its loaded copy has no held list: %s",
+		          self->agent_id, error->message);
+	for (i = 0; i < held->len; i++)
+		held_row(self, g_ptr_array_index(held, i), TRUE);
+
+	sqlite3_close_v2(old);
+}
+
+/* The pending items a copy that just gained the file's rows now holds. */
+static void
+announce_pending(
+	ClawtMailbox *self
+){
+	g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+	sqlite3_stmt *stmt = NULL;
+	guint i;
+
+	if (sqlite3_prepare_v2(self->db,
+	        "SELECT id FROM items WHERE state = ?"
+	        " ORDER BY priority DESC, created_at ASC", -1, &stmt,
+	        NULL) == SQLITE_OK) {
+		sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_PENDING);
+		while (sqlite3_step(stmt) == SQLITE_ROW)
+			g_ptr_array_add(ids, g_strdup(column_text(stmt, 0)));
+	}
+	sqlite3_finalize(stmt);
+
+	emit_depth_changed(self);
+	for (i = 0; i < ids->len; i++)
+		g_signal_emit(self, signals[SIGNAL_ITEM_ADDED], 0,
+		              g_ptr_array_index(ids, i));
+}
+
+/*
+ * On the mailbox's context: a step of the open has answered.
+ *
+ * A file with nothing in it is exactly the copy, which started empty
+ * with the same schema, so there is nothing to load.  One with rows is
+ * loaded by swapping in a snapshot -- but only a snapshot taken after
+ * every write the copy has pushed, or the swap would lose them.  When
+ * the copy wrote meanwhile, another snapshot is asked for, behind those
+ * writes; it converges as soon as one lands between two writes, which
+ * for a mailbox nobody has started is at once.
+ */
+static gboolean
+open_landed(
+	gpointer data
+){
+	MailboxOpen *open = data;
+	g_autoptr(ClawtMailbox) self = g_weak_ref_get(&open->mailbox);
+
+	if (self == NULL)
+		return G_SOURCE_REMOVE;
+
+	if (!open->ok) {
+		self->loading = FALSE;
+		g_warning("agent %s: its mailbox could not be opened: %s",
+		          self->agent_id, open->error);
+		g_signal_emit(self, signals[SIGNAL_OPENED], 0, FALSE, open->error);
+		return G_SOURCE_REMOVE;
+	}
+
+	if (open->snapshot != NULL) {
+		if (g_atomic_int_get(&self->writes_pushed) != open->writes_at) {
+			mailbox_open_push(self, FALSE);
+			return G_SOURCE_REMOVE;
+		}
+
+		swap_copy(self, g_steal_pointer(&open->snapshot));
+		self->loading = FALSE;
+		announce_pending(self);
+	} else {
+		self->loading = FALSE;
+	}
+
+	g_signal_emit(self, signals[SIGNAL_OPENED], 0, TRUE, NULL);
+	return G_SOURCE_REMOVE;
+}
+
+ClawtMailbox *
+clawt_mailbox_new_deferred(const gchar *agent_id, const gchar *db_path)
+{
+	ClawtMailbox *self;
+	g_autoptr(GError) error = NULL;
+
+	g_return_val_if_fail(agent_id != NULL, NULL);
+	g_return_val_if_fail(db_path != NULL, NULL);
+
+	/* nothing to defer: no file */
+	if (path_is_memory(db_path))
+		return clawt_mailbox_new(agent_id, db_path, NULL);
+
+	self = g_object_new(CLAWT_TYPE_MAILBOX, NULL);
+	self->agent_id = g_strdup(agent_id);
+	self->db_path = clawt_expand_path(db_path);
+
+	/*
+	 * The copy, empty and with the schema, at once: in memory, so no
+	 * disk is touched here.  The file it will be written to is opened
+	 * on the writer, by the job pushed below -- ahead of the first write
+	 * the copy sends there.
+	 */
+	self->db = memory_db_new(&error);
+	if (self->db == NULL || !apply_schema(self->db, &error)) {
+		g_warning("agent %s: its mailbox could not be made: %s", agent_id,
+		          error != NULL ? error->message : "unknown");
+		g_object_unref(self);
+		return NULL;
+	}
+
+	self->file = g_new0(MailboxFile, 1);
+	self->file->agent_id = g_strdup(agent_id);
+	self->loading = TRUE;
+
+	if (!install_copy(self, &error)) {
+		g_warning("agent %s: its mailbox could not be made: %s", agent_id,
+		          error->message);
+		g_object_unref(self);
+		return NULL;
+	}
+
+	mailbox_open_push(self, TRUE);
+
+	return self;
+}
+
+gboolean
+clawt_mailbox_is_loading(ClawtMailbox *self)
+{
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+
+	return self->loading;
 }
 
 void
@@ -2464,9 +2826,37 @@ clawt_mailbox_turn_open(
 	if (!exec_simple(self, "BEGIN IMMEDIATE", error))
 		return 0;
 
-	if (sqlite3_prepare_v2(self->db,
+	/*
+	 * A copy still waiting for its file (clawt_mailbox_new_deferred())
+	 * does not know the ids the file has given its turns, so the id the
+	 * copy would pick is not the one the file would: the record is
+	 * written with an id of its own, from a range no file reaches by
+	 * counting, and both agree on it.  Otherwise the file picks the same
+	 * id the copy does, and the statement is what it always was.
+	 */
+	if (self->loading) {
+		sqlite3_stmt *max = NULL;
+		gint64 next = G_GINT64_CONSTANT(1) << 40;
+
+		if (sqlite3_prepare_v2(self->db, "SELECT MAX(id) FROM turns", -1,
+		                       &max, NULL) == SQLITE_OK &&
+		    sqlite3_step(max) == SQLITE_ROW &&
+		    sqlite3_column_int64(max, 0) >= next)
+			next = sqlite3_column_int64(max, 0) + 1;
+		sqlite3_finalize(max);
+
+		if (sqlite3_prepare_v2(self->db,
+				"INSERT INTO turns (room, replays, opened_at, id)"
+				" VALUES (?, ?, ?, ?)",
+				-1, &stmt, NULL) == SQLITE_OK)
+			sqlite3_bind_int64(stmt, 4, next);
+	} else {
+		sqlite3_prepare_v2(self->db,
 			"INSERT INTO turns (room, replays, opened_at) VALUES (?, ?, ?)",
-			-1, &stmt, NULL) != SQLITE_OK) {
+			-1, &stmt, NULL);
+	}
+
+	if (stmt == NULL) {
 		set_sqlite_error(error, self->db, "recording a turn");
 		exec_simple(self, "ROLLBACK", NULL);
 		return 0;
@@ -3328,6 +3718,23 @@ clawt_mailbox_class_init(ClawtMailboxClass *klass)
     signals[SIGNAL_DEPTH_CHANGED] =
         g_signal_new("depth-changed", CLAWT_TYPE_MAILBOX, G_SIGNAL_RUN_LAST,
                      0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_UINT);
+
+    /**
+     * ClawtMailbox::opened:
+     * @self: the mailbox
+     * @ok: whether its file opened
+     * @error: (nullable): why not, when it did not
+     *
+     * A mailbox made with clawt_mailbox_new_deferred() has opened its
+     * file on the store writer and loaded what it held, or could not.
+     * Never emitted by one made with clawt_mailbox_new().
+     *
+     * Since: 0.87.0
+     */
+    signals[SIGNAL_OPENED] =
+        g_signal_new("opened", CLAWT_TYPE_MAILBOX, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_BOOLEAN,
+                     G_TYPE_STRING);
 }
 
 static void

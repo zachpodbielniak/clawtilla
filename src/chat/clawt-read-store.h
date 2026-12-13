@@ -95,7 +95,12 @@ gboolean clawt_read_store_get(ClawtReadStore *self,
  * asks it (see `room.read` in daemon-room.c, which never moves a mark
  * backwards) and only then writes.
  *
- * Returns: %TRUE unless the write failed
+ * The mark is held in memory at once -- clawt_read_store_get() answers
+ * from there -- and written to the file on the store writer, in order
+ * (VENTURE #416).  A write the file refuses is logged there; the mark
+ * stands for this daemon's life.
+ *
+ * Returns: %TRUE, or %FALSE with @error when no room is named
  */
 gboolean clawt_read_store_set(ClawtReadStore *self,
                               const gchar    *room_id,

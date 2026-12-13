@@ -674,6 +674,8 @@ test_reap_rules(void)
     child = spawn(&fixture, "kudu", "{\"description\":\"x\"}", &error);
     g_assert_no_error(error);
     workspace = clawt_agent_config_get_workspace(agent(&fixture, child));
+    /* scaffolded by the render worker (VENTURE #416): after it has run */
+    clawt_daemon_render_flush(fixture.daemon);
     g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
 
     g_assert_false(clawt_daemon_ephemeral_reap(fixture.daemon, "chief", child,
