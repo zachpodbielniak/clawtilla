@@ -850,7 +850,7 @@ as before 0.83.0.
 
 - Type: integer
 - Default: `120`
-- Since: 0.87.2
+- Since: 0.88.0
 
 How long a message handed to an agent may wait for a turn to take it
 before clawtilla says so, in seconds.

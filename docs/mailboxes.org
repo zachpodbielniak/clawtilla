@@ -625,7 +625,7 @@ answer is lost as before.  A container command that pushes over the
 network is not outward by this table, because the sandbox is the
 filesystem's and not the network's.
 
-** A delivery the agent never took (since 0.87.2, VENTURE #429)
+** A delivery the agent never took (since 0.88.0, VENTURE #429)
 
 A delivery is acknowledged when its frame reaches the agent's socket, and libreclaw sends nothing back until the turn the message starts raises its typing indicator: there is no "received" frame.  So a frame written into a link that went before libreclaw read it was lost with nothing saying so.  The router had marked the agent working for the sender, the turn record stayed open, and the process lived on, so turn recovery (above) never ran.  The agent read as working until somebody restarted it.  That is what libreclaw's channel did every fifteen seconds while its connect timeout was left on the socket (VENTURE #429).  Two things now catch it, both in =src/core/daemon-untaken.c=.
 

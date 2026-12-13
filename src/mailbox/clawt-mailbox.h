@@ -671,7 +671,7 @@ guint clawt_mailbox_turn_hand_back_full(ClawtMailbox  *self,
  *
  * Returns: how many items went back, or 0 with @error set
  *
- * Since: 0.87.2
+ * Since: 0.88.0
  */
 guint clawt_mailbox_turn_return_untaken(ClawtMailbox  *self,
                                         gint64         turn,

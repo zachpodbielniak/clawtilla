@@ -988,7 +988,7 @@ GPtrArray *clawt_agent_dup_running_rooms(ClawtAgent *self);
  *
  * Returns: how many mailbox items went back to the queue
  *
- * Since: 0.87.2
+ * Since: 0.88.0
  */
 guint clawt_agent_return_untaken(ClawtAgent *self);
 
@@ -1008,7 +1008,7 @@ guint clawt_agent_return_untaken(ClawtAgent *self);
  * Returns: (transfer full) (element-type utf8): the rooms of the newly
  *   overdue deliveries, "" for one made with no room
  *
- * Since: 0.87.2
+ * Since: 0.88.0
  */
 GPtrArray *clawt_agent_take_untaken_overdue(ClawtAgent *self,
                                             gint64      now,

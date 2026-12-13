@@ -451,7 +451,7 @@ GHashTable *clawt_notice_store_muted_set(ClawtNoticeStore *self,
  * slow -- and, with the daemon's code reverted to writing in place,
  * that it does not.
  *
- * Since: 0.87.2
+ * Since: 0.88.0
  */
 void clawt_notice_store_set_write_delay(guint milliseconds);
 

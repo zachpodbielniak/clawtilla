@@ -1463,7 +1463,7 @@ static const ClawtSchemaEntry schema[] = {
   "an error, and is not handed over again: with the link up that could run\n"
   "it twice. A link that goes, or is replaced, puts every delivery no turn\n"
   "took back in the queue whatever this says. 0 turns the report off.",
-  "0.87.2" },
+  "0.88.0" },
 
 { "orchestration.max_waits_per_agent", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_PER_AGENT, "10", NULL,
