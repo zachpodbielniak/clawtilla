@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: software documentation
 #+created: [2026-08-21 Fri]
-#+updated: [2026-08-26 Wed]
+#+updated: [2026-12-13 Sun]
 #+version: 0.1.0
 
 * Development
@@ -15,12 +15,13 @@ make                    # build/release
 make DEBUG=1            # build/debug, -O0 -g3
 make clean all
 make tests              # build every test binary and stop
-make test               # build them and run them
+make test               # build them and run them, TEST_JOBS=N at a time
 make test-verbose
 make test-integration   # needs real podman / libvirt / gowl
 make config-files       # regenerate data/*.yaml and the docs table
 make docs-check         # undocumented public API, stale doc references
 make parity             # the two graphical clients cover the same daemon
+make gate               # the release gate: every step above, fail-fast
 make help               # every target, with a line each
 #+end_src
 
@@ -110,6 +111,131 @@ list": a message naming no sanitiser, no previous build and no dep, on a
 target several layers from anything the person had changed.  ~deps~ now
 pins ~DEBUG=0 ASAN=0 UBSAN=0~.  Pinning one of three reads as "we pin the
 build type" and is not.
+
+** Running the suite
+
+~make test~ runs every test binary and every ~tests/test-*.sh~ side by
+side, one per core (~TEST_JOBS=N~ to change it; ~TEST_TIMEOUT~ seconds
+per test, default 1800), through ~tools/clawt-test-run.sh~.  Each test
+writes to its own log, ~build/<type>/test-logs/<name>.log~, and has a
+private ~TMPDIR~ of its own under the run's (~/tmp/clawt-run-*/<n>~).
+The run ends with a summary: how many passed, the five slowest, and
+every test that did not pass with its verdict, the path of its log and
+the first line of that log saying what went wrong.
+
+#+begin_example
+Test summary: 287 passed, 1 skipped, 1 failed (logs: build/debug/test-logs)
+  did not pass:
+    test-fed-roster           CRASH(signal-6)    build/debug/test-logs/test-fed-roster.log
+        not ok /fed-roster/many-agents-keep-the-loop - Clawtilla:ERROR:...
+#+end_example
+
+The verdicts are ~PASS~, ~SKIP~ (a shell test's exit 77), ~FAIL(exit-N)~,
+~CRASH(signal-N)~ (a binary that aborted or segfaulted -- by name, rather
+than as one more line in an interleaved stream), ~TIMEOUT~ (killed at
+~TEST_TIMEOUT~), ~LITTER~ (it passed and left a temporary directory
+behind) and ~NO-VERDICT~ (the runner itself died).  Until VENTURE #426
+the suite ran one binary after another into one stream; the 0.87.1 gate
+needed an awk pass comparing each binary's TAP plan with what it ran,
+and a core dump, to find the binary that had died, and the two suites
+took about thirty of the gate's thirty-six minutes.
+
+The longest tests start first.  The times come from the last run, kept
+in ~build/test-times/<type>.times~ -- outside ~build/<type>/~, so the
+gate's ~clean~ does not throw them away -- with the size of a test's
+source standing in for a test that has never run.
+
+*** A wall-clock bound runs alone
+
+A test that asserts an upper bound on elapsed time -- the reply came
+back before the slow write finished, the loop never paused for 150 ms --
+measures the machine as well as the code, and twenty binaries at once
+make a loaded machine.  Such a test case says so in a comment beside it:
+
+#+begin_src c
+/*
+ * The reply does not wait for the disk.
+ *
+ * clawt-test: serial /store/reply-does-not-wait
+ */
+#+end_src
+
+The runner skips it (~-s~) in the parallel run and runs it on its own
+(~-p~) once everything else has finished, as the whole suite used to
+run.  A marker with no path makes the whole binary serial
+(~test-store-offloop~, ~test-ipc-server-write-stall~).  A marked path
+that the binary does not list fails the run before anything starts: a
+renamed test would otherwise go back into the parallel run while the
+serial run ran nothing and passed.
+
+Mark a test, do not loosen it.  A bound that is the claim -- "the loop
+did not stall for a whole write" -- stays exactly as tight; what changes
+is that nothing else is running while it is measured.  The other
+answer, where the claim allows it, is a bound the load cannot reach:
+count the loop's ticks against the number expected and accept a quarter
+of them, since a blocked loop fires its overdue timer once.  A test that
+fails in the parallel run and passes alone is a test that needs one of
+the two, not a retry.
+
+*** Litter and the floor, per test
+
+~tools/clawt-test-litter.sh~ snapshots each test's private ~TMPDIR~
+before it starts and checks it after it passes, so a directory left
+behind is charged to the binary that left it.  A failing test is not
+checked: its directories are the evidence.  ~tools/clawt-test-floor.sh~
+is handed the number of binaries that ran, as before.
+
+Running side by side found two fixtures that littered only when the
+machine was busy, both because they removed their tree while something
+was still writing into it: ~test-room-rounds~ removed its directory
+while the store writer still had transcript lines queued, and the writer
+re-created ~rooms/~ a moment later; ~test-display~'s real-gowl case
+removed its runtime directory while zenity, which dies *after* gowl,
+was still starting up and wrote ~run/gvfs~ into it.
+~clawt_test_remove_tree()~ now waits for the store writer before it
+removes anything, and the gowl case waits for the app's pid to go.
+
+The first parallel gates found more of the same kind -- races that were
+always there and that a busy machine turns from rare into routine:
+
+- A daemon fixture's last iteration ran before the Grok store's open
+  finished, and ASan reported the context, the task and the Grok as
+  leaked.  Every ~clawt_daemon_stop()~ in the suite is followed by
+  ~clawt_test_daemon_stopped()~, which waits for that worker as
+  ~clawt_daemon_run()~ does.
+- ~test-session-fork~ read a transcript back before the store writer had
+  written it; it flushes first.
+- ~test-context-bound~'s digest check, "one second short of the window",
+  was one second short of a clock that went on running, so a second
+  turning over between the post and the check sent the digest early.
+  The clock is pinned to the oldest notice's stamp.
+- Two imports into one office character at once each rewrote
+  ~character.yaml~, and the second lost the first's asset -- a real bug
+  since the two roads moved to pool threads (VENTURE #416), not a test's.
+  The manifest changes in ~clawt-office-pack.c~ take one lock.
+
+** The release gate
+
+~make gate~ (~tools/clawt-gate.sh~) is the gate AGENTS.md's "Versioning"
+asks for before a tag, in order, each step logged to
+~build/gate/<step>.log~:
+
+| Step | Command |
+|------+---------|
+| ~build~ | ~make -jN clean all~ |
+| ~test~ | ~make -jN test TEST_JOBS=N~ |
+| ~asan-build~ | ~make -jN DEBUG=1 ASAN=1 clean all~ |
+| ~asan-test~ | ~make -jN DEBUG=1 ASAN=1 test TEST_JOBS=N~ |
+| ~docs-check~ | ~make docs-check~ |
+| ~parity~ | ~make parity~ |
+
+It stops at the first step that exits non-zero *or prints a compiler
+warning* -- make exits 0 on a warning and the gate's promise is that
+there are none -- and ends with each step's wall time.  ~GATE_JOBS=N~
+sets ~N~ (default: one per core); ~tools/clawt-gate.sh --from asan-build~
+starts part-way, after fixing what stopped the last run.  The script
+runs its own makes with ~MAKEFLAGS~ dropped, so ~make gate DEBUG=1~
+cannot turn the release half into a debug build.
 
 ** The three-file build system
 
@@ -415,9 +541,10 @@ spelling.  A directory that belongs to the whole binary --- an
 ~g_test_run()~ returns, not by any one test, because nothing before that
 may take it away.
 
-~tools/clawt-test-litter.sh~ enforces this: ~make test~ lists the
-temporary directories before the run and again after, and a *green* run
-that added any fails, naming each one.  It compares the same run against
+~tools/clawt-test-litter.sh~ enforces this: ~make test~ lists each
+test's temporary directories before it runs and again after, and a
+*green* test that added any fails, naming each one (see "Litter and the
+floor, per test" above).  It compares the same run against
 itself rather than asking whether the temporary directory is empty,
 because a previous *failing* run leaves its directories behind on
 purpose --- they are the evidence, and GTest aborts on a failed

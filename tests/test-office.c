@@ -565,6 +565,7 @@ test_daemon_office(void)
                                                   "world"), ==, "good");
 
     clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
     g_object_unref(daemon);
     while (g_main_context_iteration(context, FALSE))
         ;
@@ -640,6 +641,7 @@ test_daemon_file_stays_in_the_pack(void)
     }
 
     clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
     g_object_unref(daemon);
     while (g_main_context_iteration(context, FALSE))
         ;
@@ -839,7 +841,9 @@ test_two_fleets_visit(void)
     }
 
     clawt_daemon_stop(a);
+    clawt_test_daemon_stopped();
     clawt_daemon_stop(b);
+    clawt_test_daemon_stopped();
     g_object_unref(a);
     g_object_unref(b);
     while (g_main_context_iteration(context, FALSE))
@@ -906,6 +910,7 @@ test_peer_in_flight_at_stop(void)
 
     /* stop with the hello unanswered, then run whatever it left behind */
     clawt_daemon_stop(a);
+    clawt_test_daemon_stopped();
     g_object_unref(a);
     deadline = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
     while (g_get_monotonic_time() < deadline)

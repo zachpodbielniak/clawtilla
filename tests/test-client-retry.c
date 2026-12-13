@@ -199,7 +199,13 @@ test_a_retry_gets_through_once_the_loop_runs(void)
     fixture_teardown(&fixture);
 }
 
-/* A socket with nobody on it is retried too, and given up on in time. */
+/*
+ * A socket with nobody on it is retried too, and given up on in time.
+ *
+ * clawt-test: serial /client-retry/no-daemon-gives-up
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
+ */
 static void
 test_no_daemon_gives_up_within_the_budget(void)
 {

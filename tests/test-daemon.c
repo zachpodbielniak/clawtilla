@@ -148,6 +148,7 @@ fixture_teardown(Fixture *fixture)
 {
     if (fixture->daemon != NULL) {
         clawt_daemon_stop(fixture->daemon);
+        clawt_test_daemon_stopped();
         g_clear_object(&fixture->daemon);
     }
 
@@ -308,6 +309,7 @@ test_stopping_releases_the_state_lock(void)
 
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
 
     g_assert_true(clawt_daemon_start(fixture.daemon, &error));
     g_assert_no_error(error);
@@ -1316,6 +1318,7 @@ test_room_read_is_shared_and_survives_a_restart(void)
 
     /* and a restart in the same state directory forgets none of it */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture.daemon);
 
     while (g_main_context_iteration(fixture.context, FALSE))
@@ -1394,6 +1397,7 @@ test_stop_removes_the_sockets(void)
     g_assert_true(g_file_test(socket_path, G_FILE_TEST_EXISTS));
 
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
 
     g_assert_false(g_file_test(socket_path, G_FILE_TEST_EXISTS));
 
@@ -2953,6 +2957,7 @@ test_direct_rooms_come_back_after_a_restart(void)
 
     /* Stop, and come up again on the same state directory. */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture.daemon);
 
     while (g_main_context_iteration(fixture.context, FALSE))
@@ -12805,6 +12810,10 @@ test_a_held_agent_is_degraded_and_not_fed(void)
  * how many agents it holds -- not eight "is degraded" ones -- and it is
  * sent once the hold has lasted the alert delay.  An agent on another
  * account held for less than that (a blip) is no alert at all.
+ *
+ * clawt-test: serial /daemon/failover/held-account-is-one-alert
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_held_account_is_one_alert(void)
@@ -17158,6 +17167,10 @@ test_a_waiting_tool_is_served_over_the_link(void)
  * without waiting for its revision, and revision.list after it -- over
  * the socket, with a 50 ms timer running -- is answered once the record
  * ahead of it has run, and lists it.
+ *
+ * clawt-test: serial /daemon/the-history-does-not-hold-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_the_history_does_not_hold_the_loop(void)
@@ -17853,6 +17866,10 @@ test_listing_skill_tests_does_not_hold_the_loop(void)
  * rows on a worker thread.  With that taking 400 ms, a reset over the
  * socket is answered after it, with the aside directory named, while a
  * 50 ms timer fires throughout and another request is answered at once.
+ *
+ * clawt-test: serial /daemon/a-reset-does-not-hold-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_reset_does_not_hold_the_loop(void)
@@ -17990,6 +18007,7 @@ test_stop_writes_the_queued_tags(void)
 	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon), "message",
 		"worker", "dm:user:worker", "Done", clawt_task_get_id(task));
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	clawt_usage_ledger_set_write_delay(0);
 
 	g_assert_true(g_file_test(ledger_path, G_FILE_TEST_EXISTS));

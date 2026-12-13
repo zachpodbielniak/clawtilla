@@ -4393,6 +4393,10 @@ test_the_mcp_key_is_checked_from_memory(void)
  * worker; every reply queued before it is still written, in order; the
  * close runs after them; and nothing is written after stop -- a reply
  * the agent says once the daemon has stopped is not queued at all.
+ *
+ * clawt-test: serial /grok/stop/drains-queued-keeps
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_stop_drains_the_store_queue(void)

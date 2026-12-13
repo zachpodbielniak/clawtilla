@@ -123,6 +123,35 @@ clawt_daemon_ephemeral_load(ClawtDaemon *self)
         g_debug("ephemeral agents: %u restored from %s", added, path);
 }
 
+/*
+ * A reload's ephemeral agents come from the configuration it replaces,
+ * not from the store on disk.  The store is written on the store writer
+ * (VENTURE #416), so a reload straight after a spawn read the file before
+ * the spawn's write had landed: the new agent was missing from the
+ * running configuration, and the next save of the store wrote it out of
+ * existence (VENTURE #426, /ephemeral/persists-and-reparents under load).
+ * What the old configuration holds is what the store will say once its
+ * write lands -- clawt_daemon_ephemeral_save() writes exactly this text --
+ * so it is parsed here instead, with the same refusals for an entry the
+ * new file no longer allows (a parent removed by hand, say).
+ */
+void
+clawt_daemon_ephemeral_carry(ClawtDaemon *self, ClawtConfig *previous)
+{
+    g_autofree gchar *text = NULL;
+    g_autoptr(GPtrArray) skipped = g_ptr_array_new_with_free_func(g_free);
+    guint i;
+
+    if (self->config == NULL || previous == NULL)
+        return;
+
+    text = clawt_config_ephemeral_to_string(previous);
+    (void)clawt_config_ephemeral_load(self->config, text, skipped);
+    for (i = 0; i < skipped->len; i++)
+        g_warning("ephemeral agents: an agent was not carried across the "
+                  "reload: %s", (const gchar *)g_ptr_array_index(skipped, i));
+}
+
 /* ── Who is whose ───────────────────────────────────────────────── */
 
 static GPtrArray *

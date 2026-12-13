@@ -1416,6 +1416,7 @@ daemon_teardown(
 ){
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 
@@ -1616,6 +1617,7 @@ test_daemon_keeps_a_run_across_a_restart(void)
 
 	/* The restart: a new daemon on the same state, nothing carried over. */
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture.daemon);
 	while (g_main_context_iteration(fixture.context, FALSE))
 		;

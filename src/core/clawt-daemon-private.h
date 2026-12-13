@@ -2455,6 +2455,9 @@ JsonNode *clawt_daemon_handle_ephemeral(ClawtDaemon *self,
 /* queued on the store writer (VENTURE #416); a failure is logged there */
 gboolean clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error);
 void     clawt_daemon_ephemeral_load(ClawtDaemon *self);
+/* a reload's: the ephemeral agents @previous held, into self->config */
+void     clawt_daemon_ephemeral_carry(ClawtDaemon *self,
+                                      ClawtConfig *previous);
 gboolean clawt_daemon_ephemeral_has_children(ClawtDaemon *self,
                                              const gchar *parent_id);
 /* the new agent's id, or NULL with @error set */

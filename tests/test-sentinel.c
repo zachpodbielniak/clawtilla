@@ -514,6 +514,7 @@ test_the_daemon_runs_it_out_of_process(
 	}
 
 	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&daemon);
 
 	while (g_main_context_iteration(context, FALSE))

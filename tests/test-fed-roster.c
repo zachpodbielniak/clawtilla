@@ -146,7 +146,9 @@ pair_down(
     g_object_unref(p->ca);
     g_object_unref(p->cb);
     clawt_daemon_stop(p->a);
+    clawt_test_daemon_stopped();
     clawt_daemon_stop(p->b);
+    clawt_test_daemon_stopped();
     g_object_unref(p->a);
     g_object_unref(p->b);
     while (g_main_context_iteration(p->context, FALSE))
@@ -660,6 +662,13 @@ many_000_changed(
                                   data) == 0;
 }
 
+/*
+ * clawt-test: serial /fed-roster/many-agents-keep-the-loop
+ * Five hundred agents re-rendered inside the client's 20-second answer,
+ * with a timer that must tick within a second throughout: under ASan
+ * with the suite running beside it, agent.set took longer than the
+ * client waits (VENTURE #426), so it runs alone after the parallel run.
+ */
 static void
 test_many_agents_keep_the_loop(void)
 {

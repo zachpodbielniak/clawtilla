@@ -121,7 +121,9 @@ pair_down(
     g_object_unref(p->ca);
     g_object_unref(p->cb);
     clawt_daemon_stop(p->a);
+    clawt_test_daemon_stopped();
     clawt_daemon_stop(p->b);
+    clawt_test_daemon_stopped();
     g_object_unref(p->a);
     g_object_unref(p->b);
     while (g_main_context_iteration(p->context, FALSE))
@@ -2432,6 +2434,11 @@ peers_file_says(
     return g_file_get_contents(path, &text, NULL, NULL) && strstr(text, needle) != NULL;
 }
 
+/*
+ * clawt-test: serial /fed-link/revoke-save-off-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
+ */
 static void
 test_revoke_save_off_loop(void)
 {
@@ -2500,6 +2507,10 @@ a_secret(
  * slowed to SLOW_SAVE_MS, a 50 ms tick keeps firing while the rotation is
  * on its way to disk; the reply comes once the files are written, the
  * new key is in use, and B -- told with the old key -- still answers.
+ *
+ * clawt-test: serial /fed-link/rotate-off-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_rotate_off_loop(void)

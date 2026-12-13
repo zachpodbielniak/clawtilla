@@ -346,6 +346,7 @@ test_the_daemon_offers_and_withdraws(
 	g_signal_handlers_disconnect_by_data(clawt_daemon_get_event_bus(daemon),
 		&seen);
 	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&daemon);
 
 	while (g_main_context_iteration(context, FALSE))
@@ -622,6 +623,7 @@ test_stop_and_switch_through_the_daemon(
 	g_signal_handlers_disconnect_by_data(clawt_daemon_get_event_bus(daemon),
 		&seen);
 	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&daemon);
 
 	while (g_main_context_iteration(context, FALSE))

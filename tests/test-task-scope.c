@@ -218,6 +218,7 @@ fixture_teardown(Fixture *fixture, gconstpointer data)
 
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 	if (fixture->context != NULL) {
@@ -1185,6 +1186,11 @@ stall_beat(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/*
+ * clawt-test: serial /task-scope/the-loop-keeps-firing
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
+ */
 static void
 test_the_loop_keeps_firing(void)
 {

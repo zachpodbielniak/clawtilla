@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "agent/clawt-session-dir-private.h"
+#include "clawt-store-writer.h"
 
 /*
  * Removes a temporary directory and everything in it.
@@ -28,7 +29,7 @@
  * ever.  Deleting the tree is what the fixtures always meant.
  */
 static inline void
-clawt_test_remove_tree(const gchar *path)
+clawt_test_remove_tree_now(const gchar *path)
 {
     GDir *dir;
     const gchar *name;
@@ -49,7 +50,7 @@ clawt_test_remove_tree(const gchar *path)
              */
             if (g_file_test(child, G_FILE_TEST_IS_DIR) &&
                 !g_file_test(child, G_FILE_TEST_IS_SYMLINK))
-                clawt_test_remove_tree(child);
+                clawt_test_remove_tree_now(child);
             else
                 g_unlink(child);
 
@@ -60,6 +61,57 @@ clawt_test_remove_tree(const gchar *path)
     }
 
     g_rmdir(path);
+}
+
+/*
+ * The writes still queued on the store writer land first.  Transcript
+ * lines and other stores are appended on that thread (VENTURE #416), so
+ * a fixture that removed its tree straight after the last append had the
+ * writer re-create the directory a moment later -- a room's
+ * rooms/<id>.ndjson in a tree already deleted, reported as litter from a
+ * green run, and only when the machine was loaded enough for the writer
+ * to fall behind (VENTURE #426, test-room-rounds).  Waiting here covers
+ * every fixture rather than the one that was noticed.  The writer
+ * cannot wait for itself, and nothing on it removes a fixture.
+ */
+static inline void
+clawt_test_remove_tree(const gchar *path)
+{
+    if (path == NULL)
+        return;
+
+    if (!clawt_store_writer_is_current())
+        clawt_store_writer_flush();
+
+    clawt_test_remove_tree_now(path);
+}
+
+/*
+ * Declared in core/clawt-daemon-private.h, which not every test that
+ * stops a daemon includes; a test that does sees the same declaration
+ * twice, and the compiler checks that the two agree.
+ */
+gboolean clawt_daemon_grok_wait_closed(gint64 timeout_usec);
+
+/*
+ * After clawt_daemon_stop(), before the fixture's last iteration of the
+ * daemon's context: wait for the Grok store worker, as
+ * clawt_daemon_run() does after its loop.  Stop does not wait for it,
+ * by design, and the store's open is queued at start.  On a loaded
+ * machine the open finished after a fixture's last iteration, its GTask
+ * attached the completion to a context nobody iterated again, and the
+ * context, the task and the Grok it held kept each other alive -- 3321
+ * bytes in 54 allocations reported by ASan from test-daemon and
+ * test-group-room in the parallel gate (VENTURE #426).  Every
+ * clawt_daemon_stop() in the suite is followed by this, except in
+ * test-grok, which holds the worker on purpose and waits for it itself.
+ */
+static inline void
+clawt_test_daemon_stopped(void)
+{
+    if (!clawt_daemon_grok_wait_closed(30 * G_USEC_PER_SEC))
+        g_test_message("the Grok store worker had not finished 30 s "
+                       "after the daemon stopped");
 }
 
 /*

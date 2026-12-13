@@ -622,6 +622,10 @@ count_notify_tick(gpointer data)
  * VENTURE #245: a slow backend does not hold the caller's loop.  A
  * command that takes a second to deliver: the send returns at once, and
  * a 50 ms timer keeps firing until the command is done.
+ *
+ * clawt-test: serial /notify/slow-backend-does-not-hold-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_slow_backend_does_not_hold_the_loop(void)

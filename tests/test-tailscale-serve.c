@@ -674,6 +674,7 @@ daemon_teardown(
 	/* pushed while a cancelled request unwinds, as everywhere else */
 	g_main_context_push_thread_default(fixture->context);
 	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture->daemon);
 
 	while (g_main_context_iteration(fixture->context, FALSE))
@@ -1424,6 +1425,7 @@ test_waiting_answered(
 	g_main_context_pop_thread_default(fixture.context);
 	g_assert_cmpuint(fixture.daemon->broker_serve_waiting->len, ==, 1);
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 
 	for (;;) {
 		gssize n = g_input_stream_read(
