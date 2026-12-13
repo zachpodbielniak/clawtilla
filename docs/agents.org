@@ -929,6 +929,17 @@ sniffing those bytes, not from anything the client claims about them.
 so the zero-configuration path keeps resolving to the file that is
 actually there.
 
+All three do their file work on a pool thread when the request came
+over a connection that can be answered later, and the reply (and
+the ~agent.changed~ event a set or a clear makes) goes out from the
+daemon's context once it is done (VENTURE #416): a picture is up to
+~defaults.avatar_max_bytes~, and a client asks for it whenever it draws
+a list, so reading it on the daemon's context held every agent, timer
+and client behind the disk.  An in-process caller still does the work
+where it calls.  The ~has_avatar~ member of an agent listing is still a
+handful of ~stat()~ calls on the daemon's context; no bytes are read
+there.
+
 Both clients decode the picture once per agent, at a fixed size well
 above anything either draws it at, and cache the result -- the
 ~GtkPicture~/~AdwAvatar~-has-no-maximum-size trap CLAUDE.md already
