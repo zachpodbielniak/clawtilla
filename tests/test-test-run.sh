@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# test-test-run.sh - The parallel runner names what failed, and how
+#
+# tools/clawt-test-run.sh is what `make test` runs (VENTURE #426).  Its
+# whole reason to exist is that a failure says which binary and where
+# its log is, so that is checked against fake binaries in a tree of
+# their own: one that passes, one that fails, one that crashes, one that
+# hangs past the timeout and one that passes and leaves a temporary
+# directory behind.  Then the serial markers: a marked case is skipped
+# in the parallel run and run alone afterwards, and a marker naming a
+# test the binary does not have is refused before anything runs.
+#
+# Each fake is a shell script standing in for a GTest binary; its
+# tests/<name>.c holds only what the runner and the litter check read
+# from a source -- markers and g_dir_make_tmp() templates.
+
+set -eu
+
+CDPATH='' cd "$(dirname "$0")/.."
+root="$(pwd)"
+fixture="$(mktemp -d "${TMPDIR:-/tmp}/clawt-test-run-XXXXXX")"
+
+cleanup () {
+	rm -rf -- "${fixture}"
+}
+trap cleanup EXIT
+
+fail () {
+	echo "test-test-run: ${1}" >&2
+	if [[ -f "${fixture}/out.log" ]]
+	then
+		sed 's/^/  | /' "${fixture}/out.log" >&2
+	fi
+	exit 1
+}
+
+mkdir -p "${fixture}/tools" "${fixture}/tests" "${fixture}/build/fake/tests" \
+	"${fixture}/runs"
+cp "${root}/tools/clawt-test-run.sh" "${root}/tools/clawt-test-litter.sh" \
+	"${root}/tools/clawt-test-floor.sh" "${fixture}/tools/"
+bin="${fixture}/build/fake/tests"
+export CLAWT_TEST_RUN_ROOT="${fixture}/runs"
+
+# fake <name> <body>: an executable test and an empty source for it.
+fake () {
+	printf '#!/bin/sh\n%s\n' "${2}" > "${bin}/${1}"
+	chmod +x "${bin}/${1}"
+	: > "${fixture}/tests/${1}.c"
+}
+
+fake test-good 'exit 0'
+fake test-bad 'echo "not ok 1 /bad/case"; exit 1'
+fake test-crash 'kill -SEGV $$'
+fake test-hang 'exec sleep 60'
+# shellcheck disable=SC2016 # expanded by the fake, not here
+fake test-litter 'mkdir "${TMPDIR}/clawt-fake-litter-abc123"; exit 0'
+printf '%s\n' 'g_dir_make_tmp("clawt-fake-litter-XXXXXX", NULL);' \
+	> "${fixture}/tests/test-litter.c"
+
+cd "${fixture}"
+
+# ── Every way to fail, each named with its log ─────────────────────────
+
+if bash tools/clawt-test-run.sh -j 4 -t 3 -b build/fake \
+	"${bin}/test-good" "${bin}/test-bad" "${bin}/test-crash" \
+	"${bin}/test-hang" "${bin}/test-litter" > out.log 2>&1
+then
+	fail 'a run with four failures passed'
+fi
+
+logs="build/fake/test-logs"
+grep -qE "test-bad +FAIL\(exit-1\) +${logs}/test-bad.log" out.log ||
+	fail 'the failing binary is not named with its log'
+grep -qE "test-crash +CRASH\(signal-11\) +${logs}/test-crash.log" out.log ||
+	fail 'the crashing binary is not named as a crash'
+grep -qE "test-hang +TIMEOUT +${logs}/test-hang.log" out.log ||
+	fail 'the hanging binary is not named as a timeout'
+grep -qE "test-litter +LITTER +${logs}/test-litter.log" out.log ||
+	fail 'the littering binary is not named'
+grep -q 'clawt-fake-litter-abc123' "${logs}/test-litter.log" ||
+	fail 'the litter log does not name the directory left behind'
+grep -qE 'did not pass:' out.log || fail 'no failure list'
+sed -n '/did not pass:/,$p' out.log > failed.log
+if grep -q 'test-good' failed.log
+then
+	fail 'the passing binary is listed as a failure'
+fi
+grep -q '^not ok 1 /bad/case' "${logs}/test-bad.log" ||
+	fail "the failing binary's own output is not in its log"
+grep -q '1 passed, 0 skipped, 4 failed' out.log ||
+	fail 'the counts are wrong'
+
+# ── A green run still has to clear the floor ──────────────────────────
+
+if bash tools/clawt-test-run.sh -b build/fake "${bin}/test-good" > out.log 2>&1
+then
+	fail 'one binary cleared a floor of over a hundred'
+fi
+grep -q 'test-floor: only 1 test binaries ran' out.log ||
+	fail 'the floor was not what refused the run'
+
+# ── A serial case: skipped in the pool, run alone after ───────────────
+
+cat > "${bin}/test-timed" << 'EOF'
+#!/bin/sh
+# Lists two cases for -l; otherwise records how it was asked to run.
+if [ "${1:-}" = "-l" ]
+then
+	printf '# /timed/fast\n# /timed/wall-clock\n'
+	exit 0
+fi
+echo "$*" >> "${0}.calls"
+exit 0
+EOF
+chmod +x "${bin}/test-timed"
+printf '%s\n' '/*' ' * clawt-test: serial /timed/wall-clock' ' */' \
+	> "${fixture}/tests/test-timed.c"
+
+bash tools/clawt-test-run.sh -b build/fake "${bin}/test-timed" > out.log 2>&1 || true
+grep -qxF -- '-s /timed/wall-clock' "${bin}/test-timed.calls" ||
+	fail 'the serial case was not skipped in the parallel run'
+grep -qxF -- '-p /timed/wall-clock' "${bin}/test-timed.calls" ||
+	fail 'the serial case was not run on its own'
+[[ "$(wc -l < "${bin}/test-timed.calls")" -eq 2 ]] ||
+	fail 'the binary was not run exactly twice'
+grep -q 'Running 1 timing-sensitive tests one at a time' out.log ||
+	fail 'the serial run did not happen'
+
+# ── A marker naming no test is refused before anything runs ──────────
+
+rm -f "${bin}/test-timed.calls"
+printf '%s\n' '/* clawt-test: serial /timed/renamed-away */' \
+	> "${fixture}/tests/test-timed.c"
+if bash tools/clawt-test-run.sh -b build/fake "${bin}/test-timed" > out.log 2>&1
+then
+	fail 'a marker naming no test was accepted'
+fi
+grep -q 'marks /timed/renamed-away serial, and test-timed has no such test' out.log ||
+	fail 'the stale marker was not named'
+[[ ! -e "${bin}/test-timed.calls" ]] ||
+	fail 'a test ran before the stale marker was refused'
+
+echo 'test-test-run: OK'

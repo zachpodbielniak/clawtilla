@@ -20,10 +20,15 @@ make clean-deps
 # everything from nothing (about two minutes)
 make clean-all
 
-# Run the hermetic test suite
+# Run the hermetic test suite: every binary side by side (TEST_JOBS=N),
+# one log each in build/<type>/test-logs/, a summary naming what failed
 make test
 make DEBUG=1 test
 make test-verbose
+
+# The release gate (see Versioning): both clean builds, both suites,
+# docs-check and parity, in order, stopping at the first failure
+make gate
 
 # Tests that need real podman / libvirt / gowl
 make test-integration
@@ -187,9 +192,14 @@ lands together bumps once (minor if any is a major feature, else micro).
 - **Every landing is released at once.** Each landing on master that
   changes the build bumps, is tagged and is pushed immediately with its
   tag; nothing that changes the build waits on master untagged. Tag only
-  after `make clean all`, `make test`, `make DEBUG=1 ASAN=1 clean all test`,
-  `make docs-check` and `make parity` pass with zero warnings; a fix a later
-  run needs lands as its own micro.
+  after `make gate` passes: it runs `make clean all`, `make test`,
+  `make DEBUG=1 ASAN=1 clean all`, `make DEBUG=1 ASAN=1 test`,
+  `make docs-check` and `make parity` in that order, with `-j` on the builds
+  and the test binaries side by side, and stops at the first step that
+  fails or prints a warning (`tools/clawt-gate.sh`, logs in `build/gate/`).
+  A failing test is named in the summary with its log under
+  `build/<type>/test-logs/`; `tools/clawt-gate.sh --from <step>` resumes.
+  A fix a later run needs lands as its own micro.
 - **Working directly on master** (the usual case here -- clawtilla is the
   exception to the worktree habit): bump `config.mk` in the change's own
   commit, or for a run of commits in the last one, then tag that commit and
@@ -197,8 +207,7 @@ lands together bumps once (minor if any is a major feature, else micro).
 
   ```bash
   $EDITOR config.mk                        # bump VERSION_MINOR or VERSION_MICRO
-  make clean all && make test && make DEBUG=1 ASAN=1 clean all test
-  make docs-check && make parity
+  make gate                                # the whole gate, fail-fast
   git commit                               # the message names the new version
   git tag -a v0.3.0 -m 'v0.3.0'
   git push origin master v0.3.0
@@ -342,14 +351,24 @@ directory behind. Clean up with `clawt_test_remove_tree()`: `g_rmdir()`
 does nothing to a non-empty directory and `g_unlink()` on the file leaves
 the directory above it, so a fixture ending in either looks tidy and is
 not -- three did, and 2710 directories built up in `/tmp` over six days
-of green runs. It compares the same run against itself, because a
-*failing* run's directories are evidence and must stay. It sees only this run's
-directories: `make test` runs under a private `TMPDIR` and
-`g_get_tmp_dir()` honours it, so two worktrees building at once cannot
-see each other's fixtures. Sharing `/tmp` made every parallel build a
-false failure. A `g_test_add()`
+of green runs. It compares each test against itself, because a
+*failing* test's directories are evidence and must stay. It sees only that
+test's directories: `make test` gives every test a private `TMPDIR` of its
+own and `g_get_tmp_dir()` honours it, so two tests running side by side,
+or two worktrees building at once, cannot see each other's fixtures.
+Sharing `/tmp` made every parallel build a false failure. A `g_test_add()`
 teardown is not the answer: a failed `g_assert` aborts, so no teardown
-runs on that path either.
+runs on that path either. `clawt_test_remove_tree()` waits for the store
+writer first: a tree removed with transcript lines still queued was
+re-created by the writer a moment later, but only on a loaded machine.
+
+`make test` runs the binaries side by side (`tools/clawt-test-run.sh`), so
+a test case asserting an upper bound on wall-clock time is marked
+`clawt-test: serial /its/path` in a comment beside it and runs alone after
+the rest; a marker with no path makes the whole binary serial. Mark such a
+test rather than loosen it, and a test that fails in the parallel run and
+passes alone needs a marker or a load-proof bound, never a retry. A marker
+naming a path the binary does not list fails the run.
 
 ## Architecture
 

@@ -1458,34 +1458,34 @@ $(OUTDIR)/tests/test-routine-set-when: $(CLI_BIN_TARGET)
 # grok setup --routine-key - runs the real CLI against the test's daemon.
 $(OUTDIR)/tests/test-grok: $(CLI_BIN_TARGET)
 
-.PHONY: test  ## Build and run the hermetic test suite
+# Each binary runs on its own, TEST_JOBS at a time (default: one per
+# core), with its own log under $(OUTDIR)/test-logs/ and its own private
+# TMPDIR; the run ends with a summary naming every binary that did not
+# pass and its log.  A test file marked `clawt-test: serial` runs alone
+# afterwards, because it asserts a wall-clock bound a loaded machine
+# would break.  Litter and the floor are checked as before -- see
+# tools/clawt-test-run.sh (VENTURE #426).
+TEST_JOBS ?=
+TEST_TIMEOUT ?= 1800
+
+.PHONY: test  ## Build and run the hermetic test suite (TEST_JOBS=N binaries at once)
 test: $(TEST_BINARIES) test-plugins plugins $(DAEMON_BIN_TARGET)
-	@echo "Running tests..."
-	@TMPDIR=$$(mktemp -d /tmp/clawt-run-XXXXXX); export TMPDIR; \
-	HOME="$$TMPDIR/no-home"; export HOME; \
-	LSAN_OPTIONS="suppressions=$(CURDIR)/$(TESTDIR)/lsan-upstream.supp:print_suppressions=0"; export LSAN_OPTIONS; \
-	sh $(TOOLSDIR)/clawt-test-litter.sh snapshot $(OUTDIR)/test-litter; \
-	fail=0; ran=0; \
-	for t in $(TEST_BINARIES); do \
-		[ -x "$$t" ] || continue; \
-		ran=$$((ran+1)); \
-		echo "  --> $$(basename $$t)"; \
-		"$$t" || fail=1; \
-	done; \
-	if [ $$ran -eq 0 ]; then echo "No tests found in $(TESTDIR)/"; fi; \
-	for s in $(wildcard $(TESTDIR)/test-*.sh); do \
-		echo "  --> $$(basename $$s)"; \
-		CLAWT_BUILD_DIR=$(OUTDIR) \
-			CLAWT_POD_MODULE_DIR=$(abspath $(CLAWT_POD_MODULE_DIR)) \
-			sh "$$s"; rc=$$?; \
-		if [ $$rc -eq 77 ]; then echo "  --> $$(basename $$s) skipped (exit 77)"; \
-		elif [ $$rc -ne 0 ]; then fail=1; fi; \
-	done; \
-	if [ $$fail -ne 0 ]; then echo "TESTS FAILED"; exit 1; fi; \
-	sh $(TOOLSDIR)/clawt-test-floor.sh $$ran || exit 1; \
-	sh $(TOOLSDIR)/clawt-test-litter.sh check $(OUTDIR)/test-litter || exit 1; \
-	rmdir "$$TMPDIR" 2>/dev/null || true; \
-	echo "All tests passed."
+	@LSAN_OPTIONS="suppressions=$(CURDIR)/$(TESTDIR)/lsan-upstream.supp:print_suppressions=0" \
+		bash $(TOOLSDIR)/clawt-test-run.sh -j "$(TEST_JOBS)" \
+			-t "$(TEST_TIMEOUT)" -b $(OUTDIR) \
+			-p $(abspath $(CLAWT_POD_MODULE_DIR)) $(TEST_BINARIES)
+
+# The release gate AGENTS.md ("Versioning") asks for before a tag: the
+# five steps in order, each logged under build/gate/, stopping at the
+# first that fails or warns, with each step's wall time at the end.
+# The script runs its own makes; MAKEFLAGS is dropped so that a
+# `make gate DEBUG=1` cannot turn the release half into a debug build.
+GATE_JOBS ?=
+
+.PHONY: gate  ## The release gate: clean builds, both suites, docs-check, parity (fail-fast)
+gate:
+	@env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL \
+		bash $(TOOLSDIR)/clawt-gate.sh -j "$(GATE_JOBS)"
 
 .PHONY: test-verbose  ## Same as test, with each binary's own output
 test-verbose: $(TEST_BINARIES) test-plugins plugins

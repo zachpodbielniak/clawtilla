@@ -1303,6 +1303,10 @@ end_turn(Fixture *fixture, const gchar *room)
  * later (here a second) runs in the background: held on its worker for
  * four seconds, and the delivery that started it, and one while it runs,
  * still go at once.
+ *
+ * clawt-test: serial /session-dir/daemon/failed-make-goes-without
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_failed_make_never_holds(void)
@@ -1393,6 +1397,10 @@ test_a_failed_make_never_holds(void)
  * A make that hangs is waited for SESSION_DIR_WAIT_MS at most (here
  * 300 ms): the turn then goes without the directory, and the make
  * carries on.  Once it has finished, the room's next turn names it.
+ *
+ * clawt-test: serial /session-dir/daemon/wait-is-bounded
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_slow_make_is_waited_for_a_bounded_time(void)

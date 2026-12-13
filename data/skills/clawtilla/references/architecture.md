@@ -162,7 +162,7 @@ Outside state_dir: `$XDG_DATA_HOME/clawtilla/vms/<id>/` (overlay, seed, key, `ss
 | `QRENCODE=0`, `POPPLER=0` | turn off auto-detected QR codes / PDF thumbnails |
 | `PREFIX=` | install prefix (default `/usr/local`) |
 
-Key targets: `make`, `make test`, `make tests` (build only: the zero-warning check), `make test-integration`, `make config-files`, `make docs-check`, `make parity`, `make clean` (keeps deps), `make clean-deps`, `make clean-all`, `make install-deps`, `make help`.
+Key targets: `make`, `make test` (binaries side by side, one log each in `build/<type>/test-logs/`, a summary naming every failure), `make gate` (the release gate, fail-fast), `make tests` (build only: the zero-warning check), `make test-integration`, `make config-files`, `make docs-check`, `make parity`, `make clean` (keeps deps), `make clean-deps`, `make clean-all`, `make install-deps`, `make help`.
 
 ## Changing the code: rules that are not optional
 
@@ -173,7 +173,7 @@ Key targets: `make`, `make test`, `make tests` (build only: the zero-warning che
 - **Tests hermetic**: no network, podman, libvirt or compositor; real infra behind `CLAWT_TEST_INTEGRATION=1`.
 - `make test` does not relink `clawtillad`; plain `make` does not relink tests. Rebuild the binary you are checking.
 - **Versioning** (`config.mk` `VERSION_MAJOR/MINOR/MICRO`): micro +1 for any landing that changes the build (fix, perf, small feat, refactor); minor +1 (micro to 0) for a major feature or anything breaking an IPC frame/member, config key, C API/ABI, GIR or CLI output; major never without asking. docs/test/ci/chore-only changes do not bump. One bump per landing.
-- **Every landing is released at once**: after `make clean all`, `make test`, `make DEBUG=1 ASAN=1 clean all test`, `make docs-check`, `make parity` pass, commit (message names the version), `git tag -a vX.Y.Z -m vX.Y.Z`, `git push origin master vX.Y.Z`. Never move or delete a pushed tag. Anything else still waits for the user to ask before pushing.
+- **Every landing is released at once**: after `make gate` passes (it runs `make clean all`, `make test`, `make DEBUG=1 ASAN=1 clean all`, `make DEBUG=1 ASAN=1 test`, `make docs-check`, `make parity` in order and stops at the first failure or warning), commit (message names the version), `git tag -a vX.Y.Z -m vX.Y.Z`, `git push origin master vX.Y.Z`. Never move or delete a pushed tag. Anything else still waits for the user to ask before pushing.
 - Dependencies: `deps/libreclaw` bumped to a tagged release only (`build(deps): libreclaw vX.Y.Z -- why`); an upstream change lands and is tagged there first.
 
 ## Further reading in the source tree

@@ -12805,6 +12805,10 @@ test_a_held_agent_is_degraded_and_not_fed(void)
  * how many agents it holds -- not eight "is degraded" ones -- and it is
  * sent once the hold has lasted the alert delay.  An agent on another
  * account held for less than that (a blip) is no alert at all.
+ *
+ * clawt-test: serial /daemon/failover/held-account-is-one-alert
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_held_account_is_one_alert(void)
@@ -17853,6 +17857,10 @@ test_listing_skill_tests_does_not_hold_the_loop(void)
  * rows on a worker thread.  With that taking 400 ms, a reset over the
  * socket is answered after it, with the aside directory named, while a
  * 50 ms timer fires throughout and another request is answered at once.
+ *
+ * clawt-test: serial /daemon/a-reset-does-not-hold-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_reset_does_not_hold_the_loop(void)

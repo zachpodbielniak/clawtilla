@@ -314,6 +314,10 @@ test_an_old_format_line_still_loads(void)
  * daemon's context.  It is a store job now.  With the writer slowed, the
  * append returns at once and the file does not have the line yet; once
  * the writer runs it does, in order.
+ *
+ * clawt-test: serial /transcript/append-is-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_append_is_off_the_loop(void)

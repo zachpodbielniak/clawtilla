@@ -523,6 +523,10 @@ test_spawn_records_and_lists(void)
  * helper's workspace on the daemon's context.  With the store writer
  * slowed, the spawn returns in less than one slow job and the file does
  * not name the helper yet; after a flush it does.
+ *
+ * clawt-test: serial /ephemeral/spawn-writes-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_spawn_writes_off_the_loop(void)

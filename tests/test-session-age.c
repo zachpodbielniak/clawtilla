@@ -383,6 +383,10 @@ on_tick(gpointer user_data)
  * delivery that was waiting arrives only once the clear is over,
  * opening with the brief.  The clear takes the kept start time with it,
  * and the new session's first turn is kept in its place.
+ *
+ * clawt-test: serial /session-age/daemon/clear-does-not-hold-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_the_clear_does_not_hold_the_loop(void)

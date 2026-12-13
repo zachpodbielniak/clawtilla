@@ -1185,6 +1185,11 @@ stall_beat(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/*
+ * clawt-test: serial /task-scope/the-loop-keeps-firing
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
+ */
 static void
 test_the_loop_keeps_firing(void)
 {

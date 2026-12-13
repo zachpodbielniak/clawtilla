@@ -3075,6 +3075,10 @@ spin_probe(
  * VENTURE #362: creating a delegation's checkout does not hold the loop.
  * git sleeps two seconds; a 50 ms timer on the daemon's context keeps
  * firing, and the assignee's mailbox stays empty until the checkout exists.
+ *
+ * clawt-test: serial /task-store/checkouts/open-does-not-block-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_open_does_not_block_the_loop(void)
@@ -3252,6 +3256,10 @@ test_open_refuses_like_before(void)
 /*
  * Cancelled while git is still in the wrapper's sleep: no delivery,
  * the task stays cancelled, and the callback still runs.
+ *
+ * clawt-test: serial /task-store/checkouts/cancel-during-open
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_cancel_during_open(void)
@@ -5040,6 +5048,10 @@ test_writes_do_not_wait_for_the_disk(void)
  * delegated under it, failed, completed and cancelled are all answered at
  * once, and a 50 ms timer keeps firing while the rows are written.  After
  * a restart each is in the state it was left in.
+ *
+ * clawt-test: serial /task-store/thread/loop-runs-through-slow-writes
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_the_loop_runs_through_slow_task_writes(void)

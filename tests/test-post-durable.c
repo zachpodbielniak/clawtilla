@@ -336,6 +336,11 @@ typedef void (*SendFunc)(Fixture *fixture, Confirm *confirm);
 /*
  * The sender hears "queued" only once the row is in the file, and the
  * daemon's context goes on ticking while the post waits for the disk.
+ *
+ * clawt-test: serial /post-durable/msg-send/confirmed-after-the-file
+ * clawt-test: serial /post-durable/message-agent/confirmed-after-the-file
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 check_confirmed_after_the_file(
