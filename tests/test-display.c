@@ -22,6 +22,8 @@
 
 #include <clawtilla.h>
 #include <glib/gstdio.h>
+#include <errno.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2301,6 +2303,7 @@ test_real_gowl(void)
     g_autoptr(GHashTable) env = NULL;
     struct stat before;
     gboolean had = FALSE;
+    gint app = 0;
     guint w = 0;
     guint h = 0;
 
@@ -2355,7 +2358,7 @@ test_real_gowl(void)
         guint waited;
 
         g_assert_true(clawt_display_server_launch(
-            server, "zenity --info --text clawt-test", NULL, NULL, NULL,
+            server, "zenity --info --text clawt-test", NULL, NULL, &app,
             &error));
         g_assert_no_error(error);
         for (waited = 0; waited < 10000; waited += 200) {
@@ -2377,6 +2380,25 @@ test_real_gowl(void)
     }
 
     clawt_display_server_stop(server);
+
+    /*
+     * The app dies with gowl, but after it: on a loaded machine zenity
+     * was still starting up when the tree went, and wrote run/gvfs into
+     * a directory clawt_test_remove_tree() had already emptied -- litter
+     * from a green run (VENTURE #426).  Wait for it to be gone.  A gowl
+     * that spawned through MCP named no pid, and there is nothing to
+     * wait on.
+     */
+    if (app > 0) {
+        guint gone;
+
+        for (gone = 0; gone < 10000; gone += 50) {
+            if (kill(app, 0) != 0 && errno == ESRCH)
+                break;
+            g_usleep(50 * 1000);
+        }
+        g_assert_cmpuint(gone, <, 10000);
+    }
 
     if (had) {
         struct stat after;
