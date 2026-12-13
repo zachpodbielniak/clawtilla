@@ -859,6 +859,26 @@ void clawt_workspace_plan_operator_profile(ClawtAgentConfig      *agent,
                                            const gchar           *profile,
                                            struct _ClawtFilePlan *plan);
 /**
+ * clawt_workspace_plan_operator_profile_deferred: (skip)
+ * @agent: the agent
+ * @render: works the profile out, on the render worker; %NULL or an
+ *   empty profile removes the region
+ * @data: (transfer full): for @render
+ * @destroy: (nullable): frees @data
+ * @plan: where the write goes
+ *
+ * clawt_workspace_plan_operator_profile() with the profile read where
+ * the plan is applied rather than where it is made: reading OPERATOR.org
+ * and the fleet's memory store is I/O, and the plan is made on the
+ * daemon's main context.
+ */
+void clawt_workspace_plan_operator_profile_deferred(
+    ClawtAgentConfig      *agent,
+    gchar               *(*render)(gpointer data),
+    gpointer               data,
+    GDestroyNotify         destroy,
+    struct _ClawtFilePlan *plan);
+/**
  * clawt_workspace_plan_projects: (skip)
  * @agent: the agent
  * @described: (nullable): its projects; %NULL removes the region

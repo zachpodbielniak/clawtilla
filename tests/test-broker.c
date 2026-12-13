@@ -1099,6 +1099,62 @@ test_daemon_on_without_podman(
 	daemon_teardown(&fixture);
 }
 
+/*
+ * A stop that arrives while a container START is still on its worker
+ * waits for it, rather than racing it.
+ *
+ * broker.serve restarts the broker to tell the gateway its new URL, and
+ * a daemon's broker is still starting for as long as podman takes to
+ * answer -- here, until this context is iterated.  The stop used to run
+ * its STOP chain beside the START: against a podman that is not there
+ * the STOP failed too, and its "did not stop" warning about a container
+ * that never existed killed /tailscale-serve/daemon/serve about once in
+ * seventeen runs under load.  With a real podman the STOP could land
+ * first and the START then make a container nothing stopped.
+ *
+ * Fatal warnings are the assertion: any "did not stop" aborts this.
+ */
+static void
+wait_for_broker_state(
+	DaemonFixture    *fixture,
+	ClawtBrokerState  state
+){
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+	while (clawt_broker_get_state(fixture->daemon->broker) != state) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(1000);
+	}
+}
+
+static void
+test_stop_waits_for_a_start_in_flight(
+	void
+){
+	DaemonFixture fixture = { 0 };
+
+	/* A stop: STOPPING until the start answers, then STOPPED. */
+	daemon_setup(&fixture, "  enabled: true\n");
+	g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), ==,
+	                CLAWT_BROKER_STATE_STARTING);
+	clawt_broker_stop(fixture.daemon->broker);
+	g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), ==,
+	                CLAWT_BROKER_STATE_STOPPING);
+	wait_for_broker_state(&fixture, CLAWT_BROKER_STATE_STOPPED);
+	daemon_teardown(&fixture);
+
+	/* A restart: the queued start runs once the stop has settled. */
+	daemon_setup(&fixture, "  enabled: true\n");
+	clawt_broker_restart(fixture.daemon->broker);
+	g_assert_cmpint(clawt_broker_get_state(fixture.daemon->broker), ==,
+	                CLAWT_BROKER_STATE_STOPPING);
+	wait_for_broker_state(&fixture, CLAWT_BROKER_STATE_ERROR);
+	g_assert_nonnull(strstr(clawt_broker_get_detail(fixture.daemon->broker),
+	                        "did not start"));
+	daemon_teardown(&fixture);
+}
+
 /* ── Logs and the watch, against a canned podman ─────────────────── */
 
 /*
@@ -1879,6 +1935,8 @@ main(
 	g_test_add_func("/broker/logs/text", test_logs_print_the_text);
 	g_test_add_func("/broker/watch/inspect", test_watch_reads_inspect);
 	g_test_add_func("/broker/watch/states", test_container_states);
+	g_test_add_func("/broker/daemon/stop-waits-for-start",
+	                test_stop_waits_for_a_start_in_flight);
 	g_test_add_func("/broker/watch/restart-per-exit",
 	                test_restart_policy_per_exit);
 	g_test_add_func("/broker/watch/restart-without-exit",

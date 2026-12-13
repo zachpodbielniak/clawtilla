@@ -217,6 +217,44 @@ void clawt_file_plan_region(ClawtFilePlan       *self,
                             ClawtFilePlanRegion  flavour);
 
 /**
+ * ClawtFilePlanSectionFunc: (skip)
+ * @data: what the op was given
+ *
+ * Works out a region's section on the render worker.
+ *
+ * Returns: (transfer full) (nullable): the whole region, markers
+ *   included; %NULL or "" removes it
+ */
+typedef gchar *(*ClawtFilePlanSectionFunc)(gpointer data);
+
+/**
+ * clawt_file_plan_region_deferred: (skip)
+ * @self: a plan
+ * @path: the file
+ * @begin_marker: the region's first line
+ * @end_marker: its last
+ * @func: works the section out, on the worker
+ * @data: (transfer full): for @func
+ * @destroy: (nullable): frees @data, wherever the plan is freed
+ * @flavour: where it goes when the markers are not there
+ *
+ * clawt_file_plan_region() for a section that takes I/O to work out: the
+ * operator profile reads OPERATOR.org and the fleet's memory store, and
+ * reading them while planning held the daemon's main context for every
+ * agent start (and every agent of a fleet render).  @func runs where the
+ * plan is applied -- the render worker -- and must touch only what @data
+ * holds, which must be safe to read from that thread.
+ */
+void clawt_file_plan_region_deferred(ClawtFilePlan            *self,
+                                     const gchar              *path,
+                                     const gchar              *begin_marker,
+                                     const gchar              *end_marker,
+                                     ClawtFilePlanSectionFunc  func,
+                                     gpointer                  data,
+                                     GDestroyNotify            destroy,
+                                     ClawtFilePlanRegion       flavour);
+
+/**
  * clawt_file_plan_region_slot: (skip)
  * @self: a plan
  * @token: text in the last region's section to replace

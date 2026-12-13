@@ -116,6 +116,34 @@ license () {
 	echo '(at your option) any later version.'
 }
 
+# The run's own directory, gone, when nothing in it is evidence: every
+# passing test's directory was removed as it passed (a littering one is
+# LITTER, not a pass), so what is left is the run's own furniture -- the
+# listing directory and HOME.
+#
+# HOME is a path that did not exist, but it does not stay that way:
+# crispy compiles podomation's scripts into ~/.cache/crispy, ccache
+# keeps ~/.cache/ccache, and something makes ~/.local/state.  The old
+# `rmdir no-home` could never remove that, so every green run left a
+# /tmp/clawt-run-*/no-home behind -- hundreds of them.  Removed by its
+# known path under the mktemp directory, never through $HOME, and only
+# here, so a failing run keeps it beside its other evidence.
+#
+# Returns non-zero when the directory still holds something else.
+remove_run_dir () {
+	[[ -n "${run_dir}" && -d "${run_dir}" ]] || return 0
+	case "${run_dir}" in
+		*/clawt-run-??????)
+			;;
+		*)
+			echo "clawt-test-run.sh: not removing ${run_dir}: not a run directory" >&2
+			return 1
+			;;
+	esac
+	rm -rf -- "${run_dir}/no-home" "${run_dir}/list"
+	rmdir -- "${run_dir}" 2> /dev/null
+}
+
 # Read a binary's serial markers into whole_serial, skip_args and
 # only_args.  Returns non-zero when a marked path is not one of the
 # binary's tests.
@@ -146,7 +174,12 @@ read_markers () {
 
 	# Otherwise each marker names one test path.
 	marked="$(sed -n "s|.*${SERIAL_MARKER} *\(/[^ *]*\).*|\1|p" "${source}" | sort -u)"
-	listed="$(TMPDIR="${run_dir}" "${path}" -l 2> /dev/null | sed -n 's|^# \(/.*\)|\1|p')"
+	# Listed under a directory of its own, removed with the run: a
+	# binary whose main() makes its fixtures before g_test_run() leaves
+	# them behind when -l returns early, and they used to land loose in
+	# the run's directory, which then outlived every green run.
+	mkdir -p "${run_dir}/list"
+	listed="$(TMPDIR="${run_dir}/list" "${path}" -l 2> /dev/null | sed -n 's|^# \(/.*\)|\1|p')"
 	while IFS= read -r case_path
 	do
 		[[ -n "${case_path}" ]] || continue
@@ -512,7 +545,7 @@ main () {
 	if [[ "${rc}" -ne 0 ]]
 	then
 		echo 'TESTS FAILED: a serial marker names no test'
-		rmdir "${run_dir}" 2> /dev/null || true
+		remove_run_dir
 		exit 1
 	fi
 
@@ -548,7 +581,12 @@ main () {
 
 	sh tools/clawt-test-floor.sh "$(cat "${log_dir}/ran")" || exit 1
 
-	rmdir "${run_dir}/no-home" "${run_dir}" 2> /dev/null || true
+	if ! remove_run_dir
+	then
+		echo "TESTS FAILED: the run's directory ${run_dir} still holds:"
+		find "${run_dir}" -mindepth 1 -maxdepth 2 | sed 's/^/        /'
+		exit 1
+	fi
 	echo "All tests passed."
 	exit 0
 }

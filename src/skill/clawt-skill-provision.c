@@ -136,39 +136,98 @@ origin_uses_manifest(const gchar *origin)
 /* ── Asking the registry ─────────────────────────────────────────── */
 
 /*
- * The directories this origin searches *inside* @workspace.
+ * Where an origin's project directories sit, relative to whatever
+ * workspace it runs in -- `.claude/skills`, `.agents/skills` -- learnt
+ * once per origin and kind and kept for the life of the process.
  *
- * The registry answers with project directories first and then the
- * user's own; only the project ones are ours to write into.  Filtering
- * by containment rather than by counting is what makes that robust
- * against the table gaining a row.
+ * The registry can only answer for a working directory it has been
+ * given, and giving it one rescans: ai_resource_registry_set_working_
+ * directory() walks every project *and* user directory of every origin
+ * and reads each resource in them.  Asked per agent, twice (skills and
+ * commands), at every render, that was two full scans of the agent's
+ * workspace and of the operator's ~/.claude and ~/.agents per agent on
+ * the daemon's loop -- the larger share of planning a 50-agent fleet at
+ * start, for an answer that is string concatenation.  The layout does
+ * not depend on the workspace, so it is asked once, of a registry rooted
+ * at a directory that does not exist, which also makes that one scan
+ * cheap on the project side.
+ *
+ * The same order as the registry's own (project directories first), and
+ * nothing from outside the root: a user directory is never ours to write
+ * into, which is what the containment test below always enforced.
+ *
+ * Under a lock: provisioning is planned on the daemon's context, but
+ * nothing about the answer is tied to it.
+ */
+#define LAYOUT_ROOT "/nonexistent/clawtilla-provision-layout"
+
+static GMutex layout_lock;
+static GHashTable *layouts;     /* "<origin>/<kind>" -> GStrv, under the lock */
+
+static GStrv
+project_layout(const gchar *origin, AiResourceKind kind)
+{
+    g_autofree gchar *key = g_strdup_printf("%s/%d", origin, (gint)kind);
+    GStrv layout;
+
+    g_mutex_lock(&layout_lock);
+
+    if (layouts == NULL)
+        layouts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        (GDestroyNotify)g_strfreev);
+
+    layout = g_hash_table_lookup(layouts, key);
+
+    if (layout == NULL) {
+        g_autoptr(AiResourceRegistry) registry = ai_resource_registry_new();
+        g_auto(GStrv) all = NULL;
+        g_autoptr(GStrvBuilder) relative = g_strv_builder_new();
+        gsize prefix = strlen(LAYOUT_ROOT "/");
+        gsize i;
+
+        ai_resource_registry_set_working_directory(registry, LAYOUT_ROOT);
+        all = ai_resource_registry_get_search_paths_for_origin(registry,
+                                                               origin, kind);
+
+        for (i = 0; all != NULL && all[i] != NULL; i++) {
+            if (!clawt_path_is_within(all[i], LAYOUT_ROOT) ||
+                strlen(all[i]) <= prefix)
+                continue;
+
+            g_strv_builder_add(relative, all[i] + prefix);
+        }
+
+        layout = g_strv_builder_end(relative);
+        g_hash_table_insert(layouts, g_steal_pointer(&key), layout);
+    }
+
+    layout = g_strdupv(layout);
+    g_mutex_unlock(&layout_lock);
+
+    return layout;
+}
+
+/*
+ * The directories this origin searches *inside* @workspace: its project
+ * directories, joined to it.  Only those are ours to write into.
  */
 static GStrv
 paths_for(const gchar    *workspace,
           const gchar    *origin,
           AiResourceKind  kind)
 {
-    g_autoptr(AiResourceRegistry) registry = NULL;
-    g_auto(GStrv) all = NULL;
+    g_auto(GStrv) layout = NULL;
     GPtrArray *out;
     gsize i;
 
     if (workspace == NULL || origin == NULL)
         return NULL;
 
-    registry = ai_resource_registry_new();
-    ai_resource_registry_set_working_directory(registry, workspace);
-
-    all = ai_resource_registry_get_search_paths_for_origin(registry, origin,
-                                                           kind);
+    layout = project_layout(origin, kind);
     out = g_ptr_array_new();
 
-    for (i = 0; all != NULL && all[i] != NULL; i++) {
-        if (!clawt_path_is_within(all[i], workspace))
-            continue;
-
-        g_ptr_array_add(out, g_strdup(all[i]));
-    }
+    for (i = 0; layout[i] != NULL; i++)
+        g_ptr_array_add(out, g_build_filename(workspace, layout[i], NULL));
 
     if (out->len == 0) {
         g_ptr_array_free(out, TRUE);

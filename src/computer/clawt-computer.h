@@ -482,6 +482,22 @@ gchar *clawt_computer_shared_workspace_path(const gchar *agent_id);
  */
 void clawt_computer_describe_mounts(ClawtComputer *self, GString *out);
 
+/**
+ * clawt_computer_set_described_sources:
+ * @self: a #ClawtComputer
+ * @sources: (nullable) (element-type utf8 utf8): mount source as written
+ *   -> its clawt_mount_resolve_path(), or %NULL to clear
+ *
+ * What clawt_computer_describe_mounts() says a mount's host path is,
+ * instead of resolving it there: an agent start resolves its mount
+ * sources on a worker (a realpath() under a hung network mount does not
+ * return) and describes the computer on the main context between this
+ * and a call with %NULL.  For the description only; nothing that checks
+ * or provisions a mount reads it.
+ */
+void clawt_computer_set_described_sources(ClawtComputer *self,
+                                          GHashTable    *sources);
+
 void clawt_computer_add_mount(ClawtComputer *self, ClawtMount *mount);
 
 /**

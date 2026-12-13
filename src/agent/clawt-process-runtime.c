@@ -82,6 +82,15 @@ struct _ClawtProcessRuntime {
     gboolean          exited;
 
     /*
+     * Guards `exited` for a stop that cannot iterate the context the exit
+     * arrives on, because another thread owns it: that stop waits on
+     * @exit_cond, which on_process_exited() broadcasts.  See
+     * wait_for_exit().
+     */
+    GMutex            exit_lock;
+    GCond             exit_cond;
+
+    /*
      * The context the child's exit will arrive on.
      *
      * g_subprocess_wait_async() completes on whatever was thread-default
@@ -103,20 +112,18 @@ struct _ClawtProcessRuntime {
 };
 
 /*
- * How long a child gets to act on SIGTERM before it is killed, as a
- * number of short polls -- 5 seconds, in 50ms steps.  Long enough for
- * libreclaw to close its channels, short enough that stopping an agent is
- * not something you wait on.
+ * How long a child gets to act on SIGTERM before it is killed: 5
+ * seconds.  Long enough for libreclaw to close its channels, short enough
+ * that stopping an agent is not something you wait on.
  */
-#define STOP_TICK_USEC   (50 * 1000)
-#define STOP_GRACE_TICKS (100)
+#define STOP_GRACE_USEC  (5 * G_USEC_PER_SEC)
 
 /*
  * How long to wait for a SIGKILLed child to be reaped.  Short, because
  * SIGKILL cannot be caught: anything that outlasts this is in
  * uninterruptible sleep and is not going to be helped by waiting longer.
  */
-#define KILL_REAP_TICKS  (40)
+#define KILL_REAP_USEC   (2 * G_USEC_PER_SEC)
 
 G_DEFINE_FINAL_TYPE(ClawtProcessRuntime, clawt_process_runtime,
                     CLAWT_TYPE_AGENT_RUNTIME)
@@ -326,7 +333,7 @@ on_process_exited(GObject *source, GAsyncResult *result, gpointer user_data)
      * showed its process perfectly healthy.
      *
      * The way there in production is a child that will not die promptly.
-     * process_runtime_stop() waits KILL_REAP_TICKS for the kill to be
+     * process_runtime_stop() waits KILL_REAP_USEC for the kill to be
      * observed, warns that the child is "probably in uninterruptible
      * sleep", and returns with `running` cleared -- leaving this wait
      * outstanding while the next start() installs a replacement.  When
@@ -347,7 +354,10 @@ on_process_exited(GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
     self->running = FALSE;
+    g_mutex_lock(&self->exit_lock);
     self->exited = TRUE;
+    g_cond_broadcast(&self->exit_cond);
+    g_mutex_unlock(&self->exit_lock);
     revoke_broker_token(self);
 
     clean = g_subprocess_get_successful(process);
@@ -909,7 +919,9 @@ process_runtime_start(ClawtAgentRuntime *runtime, GError **error)
      * long-lived agent that occasionally crashes leaked one per cycle.
      */
     g_clear_object(&self->process);
+    g_mutex_lock(&self->exit_lock);
     self->exited = FALSE;
+    g_mutex_unlock(&self->exit_lock);
     self->process = g_subprocess_launcher_spawnv(
         launcher, (const gchar * const *)argv, error);
     if (self->process == NULL) {
@@ -968,6 +980,97 @@ clawt_process_runtime_get_superseded_exits(ClawtProcessRuntime *self)
     return self->superseded_exits;
 }
 
+/* The ceiling below fired: the iteration it woke has returned. */
+static gboolean
+on_wait_ceiling(gpointer user_data)
+{
+    gboolean *fired = user_data;
+
+    *fired = TRUE;
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Waits up to @budget_usec for the child's exit to be observed, without
+ * sleeping.
+ *
+ * This used to be a poll: one non-blocking iteration of the context, then
+ * g_usleep() for 50 ms, a hundred times.  A stop is reached from an IPC
+ * handler on the daemon's main context, so every one of those sleeps was
+ * the daemon's loop standing still -- a timer due during one fired up to
+ * 50 ms late, and a frame arriving waited for the next poll.  Waiting
+ * *inside* GLib instead keeps everything on the loop running at its own
+ * time: a blocking iteration returns as soon as anything is dispatched,
+ * the exit included, and a timeout source is the ceiling so the
+ * iteration cannot outlast the budget.
+ *
+ * The ceiling is remade if it fires early, because an iteration that
+ * blocks with no ceiling attached would wait for ever on a child that
+ * never goes.
+ *
+ * A stop on a thread that cannot own the context -- another thread is
+ * running it -- cannot dispatch the exit itself.  That thread will, and
+ * on_process_exited() broadcasts @exit_cond, so the wait is on the
+ * condition rather than on a context this thread may not iterate.
+ *
+ * Returns: whether the child has exited.
+ */
+static gboolean
+wait_for_exit(ClawtProcessRuntime *self, gint64 budget_usec)
+{
+    GMainContext *context = self->context;
+    gint64 deadline = g_get_monotonic_time() + budget_usec;
+    gboolean exited;
+
+    if (context == NULL)
+        context = g_main_context_default();
+
+    if (g_main_context_acquire(context)) {
+        GSource *ceiling = NULL;
+        gboolean fired = FALSE;
+
+        while (!self->exited) {
+            gint64 left = deadline - g_get_monotonic_time();
+
+            if (left <= 0)
+                break;
+
+            if (ceiling == NULL || fired) {
+                if (ceiling != NULL) {
+                    g_source_destroy(ceiling);
+                    g_source_unref(ceiling);
+                }
+                fired = FALSE;
+                ceiling = g_timeout_source_new(
+                    (guint)MAX((left + 999) / 1000, 1));
+                g_source_set_callback(ceiling, on_wait_ceiling, &fired,
+                                      NULL);
+                g_source_attach(ceiling, context);
+            }
+
+            g_main_context_iteration(context, TRUE);
+        }
+
+        if (ceiling != NULL) {
+            g_source_destroy(ceiling);
+            g_source_unref(ceiling);
+        }
+        g_main_context_release(context);
+
+        return self->exited;
+    }
+
+    g_mutex_lock(&self->exit_lock);
+    while (!self->exited &&
+           g_cond_wait_until(&self->exit_cond, &self->exit_lock, deadline))
+        ;
+    exited = self->exited;
+    g_mutex_unlock(&self->exit_lock);
+
+    return exited;
+}
+
 static void
 process_runtime_stop(ClawtAgentRuntime *runtime)
 {
@@ -1014,23 +1117,14 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
      * "stopped - exited with status 0" while the original went on running,
      * now tracked by nothing.
      *
-     * The context is iterated rather than slept through, because the exit
-     * arrives on it -- a plain sleep would wait the full grace period
-     * every time and then kill a child that had gone in milliseconds.
+     * The context is waited on rather than slept through, because the
+     * exit arrives on it -- a plain sleep would wait the full grace
+     * period every time and then kill a child that had gone in
+     * milliseconds.  And waited on inside GLib, not polled between
+     * sleeps: the poll held the daemon's loop still for 50 ms at a time
+     * (wait_for_exit()).
      */
-    {
-        GMainContext *context = self->context;
-        guint waited;
-
-        if (context == NULL)
-            context = g_main_context_default();
-
-        for (waited = 0; waited < STOP_GRACE_TICKS && !self->exited;
-             waited++) {
-            g_main_context_iteration(context, FALSE);
-            g_usleep(STOP_TICK_USEC);
-        }
-    }
+    wait_for_exit(self, STOP_GRACE_USEC);
 
     /*
      * A child that will not go is killed rather than left.  Leaving it is
@@ -1038,17 +1132,11 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
      * exactly the one that most needs stopping.
      */
     if (!self->exited) {
-        GMainContext *context = self->context;
-        guint waited;
-
         g_warning("agent runtime: pid %d did not stop within %d seconds of "
                   "SIGTERM; killing it",
                   (gint)clawt_agent_runtime_get_pid(runtime),
-                  STOP_GRACE_TICKS * STOP_TICK_USEC / 1000000);
+                  (gint)(STOP_GRACE_USEC / G_USEC_PER_SEC));
         g_subprocess_force_exit(self->process);
-
-        if (context == NULL)
-            context = g_main_context_default();
 
         /*
          * And then wait for the kill to be *observed*, not merely sent.
@@ -1064,12 +1152,7 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
          * at once; a child stuck in uninterruptible sleep is the kernel's
          * problem and must not become a hung daemon.
          */
-        for (waited = 0; waited < KILL_REAP_TICKS && !self->exited; waited++) {
-            g_main_context_iteration(context, FALSE);
-            g_usleep(STOP_TICK_USEC);
-        }
-
-        if (!self->exited)
+        if (!wait_for_exit(self, KILL_REAP_USEC))
             g_warning("agent runtime: pid %d has not been reaped after "
                       "SIGKILL; it is probably in uninterruptible sleep",
                       (gint)clawt_agent_runtime_get_pid(runtime));
@@ -1352,6 +1435,8 @@ clawt_process_runtime_finalize(GObject *object)
     g_clear_pointer(&self->gate_socket, g_free);
     g_clear_pointer(&self->relay, g_free);
     g_clear_pointer(&self->context, g_main_context_unref);
+    g_mutex_clear(&self->exit_lock);
+    g_cond_clear(&self->exit_cond);
 
     G_OBJECT_CLASS(clawt_process_runtime_parent_class)->finalize(object);
 }
@@ -1377,4 +1462,6 @@ static void
 clawt_process_runtime_init(ClawtProcessRuntime *self)
 {
     self->running = FALSE;
+    g_mutex_init(&self->exit_lock);
+    g_cond_init(&self->exit_cond);
 }

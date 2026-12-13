@@ -42,6 +42,13 @@ typedef struct {
     guint64             start_generation;
     gboolean            start_ok;
     GError             *start_error;
+
+    /*
+     * Mount source as written -> resolved, for describing only: set by
+     * clawt_computer_set_described_sources() around a description whose
+     * realpath()s were done on a worker.
+     */
+    GHashTable         *described_sources;
 } ClawtComputerPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE(ClawtComputer, clawt_computer,
@@ -755,7 +762,13 @@ clawt_computer_describe_mounts(ClawtComputer *self, GString *out)
 
     for (i = 0; i < mounts->len; i++) {
         ClawtMount *mount = g_ptr_array_index(mounts, i);
-        g_autofree gchar *source = clawt_mount_resolved_source(mount);
+        const gchar *resolved = (PRIV(self)->described_sources != NULL &&
+                                 clawt_mount_get_source(mount) != NULL)
+            ? g_hash_table_lookup(PRIV(self)->described_sources,
+                                  clawt_mount_get_source(mount))
+            : NULL;
+        g_autofree gchar *source = resolved != NULL
+            ? g_strdup(resolved) : clawt_mount_resolved_source(mount);
 
         g_string_append_printf(out, "%s %s = %s (%s)",
                                i > 0 ? "," : "",
@@ -770,6 +783,20 @@ clawt_computer_describe_mounts(ClawtComputer *self, GString *out)
         ". Your read and write tools run on the host, so use the host path "
         "with those and the inside path only as an argument to a command "
         "you run in there.");
+}
+
+void
+clawt_computer_set_described_sources(ClawtComputer *self,
+                                      GHashTable    *sources)
+{
+    ClawtComputerPrivate *priv;
+
+    g_return_if_fail(CLAWT_IS_COMPUTER(self));
+
+    priv = PRIV(self);
+    g_clear_pointer(&priv->described_sources, g_hash_table_unref);
+    if (sources != NULL)
+        priv->described_sources = g_hash_table_ref(sources);
 }
 
 void
@@ -895,6 +922,7 @@ clawt_computer_finalize(GObject *object)
     g_clear_pointer(&priv->last_error, g_free);
     g_clear_pointer(&priv->mounts, g_ptr_array_unref);
     g_clear_error(&priv->start_error);
+    g_clear_pointer(&priv->described_sources, g_hash_table_unref);
     g_mutex_clear(&priv->start_lock);
     g_cond_clear(&priv->start_done);
 

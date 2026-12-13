@@ -11,7 +11,7 @@
 PROJECT_NAME = clawtilla
 VERSION_MAJOR = 0
 VERSION_MINOR = 88
-VERSION_MICRO = 1
+VERSION_MICRO = 2
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # Installation paths
@@ -105,6 +105,11 @@ endif
 LIBRECLAW_DIR    = deps/libreclaw
 LIBRECLAW_OUTDIR = $(LIBRECLAW_DIR)/build/release
 LIBRECLAW_STATIC = $(LIBRECLAW_OUTDIR)/liblc-1.0.a
+
+# Which commits the dep archives were built from (tools/clawt-deps-stamp.sh).
+# Inside libreclaw's own build tree, so it goes with the archives: a clean
+# of that tree takes the record too, and a missing record rebuilds the lot.
+DEPS_STAMP       = $(LIBRECLAW_OUTDIR)/clawtilla-deps.stamp
 
 # libreclaw's own bundled deps, whose headers we also use directly:
 #   ai-glib    - AiToolExecutor / AiTool, for the agent designer

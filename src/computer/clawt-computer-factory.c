@@ -147,7 +147,15 @@ build_sandbox(ClawtAgentConfig *agent_config)
     if (root == NULL)
         root = clawt_agent_config_get_workspace(agent_config);
 
-    sandbox = clawt_sandbox_new(mode, root);
+    /*
+     * Deferred: the root, the allow and deny lists and the mounts below
+     * are all realpath()ed, and this runs on the daemon's main context.
+     * The daemon resolves it on a worker before the agent's computer is
+     * described or started (start_probes_run()); any reader that gets
+     * there first resolves it itself, so nothing ever compares against a
+     * path that was not normalised.
+     */
+    sandbox = clawt_sandbox_new_deferred(mode, root);
 
     allow = clawt_agent_config_get_string_list(agent_config,
                                                "computer.host.allow_paths");

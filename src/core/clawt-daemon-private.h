@@ -174,6 +174,12 @@ struct _ClawtDaemon {
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
+    /*
+     * agent id -> itself: an agent start whose socket bind is on a
+     * worker (start_probes_run()), so a second start racing it does not
+     * bind the same path and find the first one listening.
+     */
+    GHashTable         *agent_socket_binds;
     /* group id -> GSource, one-shot best-of deadlines.  The value's
      * unref is the hash's; the callback must not unref the running
      * source out from under the context. */
@@ -4611,10 +4617,12 @@ void clawt_daemon_policy_abandon(ClawtDaemon *self, const gchar *agent_id);
  * sockets.  Once, after the operator socket is bound.
  */
 void     clawt_daemon_agent_sockets_setup(ClawtDaemon *self);
-/* Listens on @agent_id's own socket; nothing happens when it already is. */
-gboolean clawt_daemon_agent_socket_open(ClawtDaemon  *self,
-                                        const gchar  *agent_id,
-                                        GError      **error);
+/*
+ * Opening one is part of an agent start: bound on a worker by the start
+ * probes (clawt_ipc_agent_socket_bind()) and served from the main
+ * context (clawt_ipc_server_adopt_agent_socket()) -- see
+ * start_probes_run() in clawt-daemon.c.
+ */
 /* Closes it, and every connection on it, and unlinks it. */
 void     clawt_daemon_agent_socket_close(ClawtDaemon *self,
                                          const gchar *agent_id);

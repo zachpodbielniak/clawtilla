@@ -139,6 +139,19 @@ gchar *clawt_mount_tag(const gchar *target);
 gchar *clawt_mount_resolved_source(ClawtMount *self);
 
 /**
+ * clawt_mount_resolve_path:
+ * @source: (nullable): a mount source as written
+ *
+ * clawt_mount_resolved_source() for a bare path, with no mount to hold:
+ * safe on any thread, so an agent start can resolve its computer's mount
+ * sources on a worker before the computer is described.
+ *
+ * Returns: (transfer full) (nullable): the real path, the expanded one
+ *   when it cannot be resolved, or %NULL for %NULL
+ */
+gchar *clawt_mount_resolve_path(const gchar *source);
+
+/**
  * clawt_mount_relabel_refusal:
  * @self: a #ClawtMount
  *

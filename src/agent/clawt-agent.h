@@ -391,6 +391,22 @@ ClawtDesktop *clawt_agent_get_desktop(ClawtAgent *self);
 gchar *clawt_agent_describe_computer(ClawtAgent *self);
 
 /**
+ * clawt_agent_describe_computer_probed:
+ * @self: a #ClawtAgent
+ * @desktop_backend: what clawt_desktop_probe_backend() answered for the
+ *   agent's desktop; ignored when it has none
+ *
+ * clawt_agent_describe_computer() with the desktop's backend already
+ * probed, so describing does no I/O: an agent start probes on a worker
+ * and describes on the main context.
+ *
+ * Returns: (transfer full): the description
+ */
+gchar *clawt_agent_describe_computer_probed(
+    ClawtAgent          *self,
+    ClawtDesktopBackend  desktop_backend);
+
+/**
  * clawt_agent_computer_text_for_operator:
  * @computer_type: (nullable): the agent's `computer` as agent.list and
  *   agent.show report it -- "none" when it has none

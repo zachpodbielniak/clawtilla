@@ -86,7 +86,7 @@ client msg.send / agent tool call / agent reply on its link
 
 ## Threading
 
-Single-threaded on one `GMainContext`. The only work moved to a worker is starting an agent's computer (`clawt_computer_lifecycle_async()`, `clawt_computer_exec_async()`). An IPC handler must never wait on the network; long work uses `clawt_ipc_server_defer()` + `clawt_ipc_pending_respond()`. Timers use `clawt_timeout_add_seconds()`; never `g_timeout_add*()`/`g_idle_add()` (they miss an embedded daemon's context).
+Single-threaded on one `GMainContext`. Work that waits goes to a worker: starting an agent's computer (`clawt_computer_lifecycle_async()`, `clawt_computer_exec_async()`), its rendered files (the render worker, which also reads the operator profile), and an agent start's own probes -- its IPC socket's bind, the exchange directories, its host sandbox's `realpath()`s and the gowl `connect()` (`start_probes_run()`). An agent stop waits for the child's exit inside GLib (no `g_usleep()` on the loop). Still on the loop: a `runtime.confine: bwrap` box's path checks at launch, and the machine stop when `agent stop` takes the machine down. An IPC handler must never wait on the network; long work uses `clawt_ipc_server_defer()` + `clawt_ipc_pending_respond()`. Timers use `clawt_timeout_add_seconds()`; never `g_timeout_add*()`/`g_idle_add()` (they miss an embedded daemon's context).
 
 ## Files on disk
 
