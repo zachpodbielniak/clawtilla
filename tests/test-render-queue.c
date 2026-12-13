@@ -600,6 +600,108 @@ test_fleet_reply_waits_for_the_pass(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * What a request queued can land before its reply reaches the gate.
+ * agent.set waits for its config save, and turns the loop while it
+ * does, so the fleet pass it queued can plan, refuse an agent and land
+ * in that time; the settle that followed then found nothing pending and
+ * added nothing, and the reply said nobody was refused -- one run in
+ * seven under load.  A slow save makes it every run.
+ */
+static void
+count_refused_warnings(const gchar    *domain,
+                       GLogLevelFlags  level,
+                       const gchar    *message,
+                       gpointer        data)
+{
+    (void)domain;
+    (void)level;
+    (void)message;
+    (*(guint *)data)++;
+}
+
+static void
+test_fleet_refusal_outlives_the_pass(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) request = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonNode) direct = NULL;
+    JsonObject *payload;
+    JsonArray *refused;
+    GLogLevelFlags was_fatal;
+    guint handler;
+    guint warned = 0;
+    guint64 stamp;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: healthy\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n"
+        "  - id: broken\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n"
+        "    libreclaw:\n"
+        "      session:\n"
+        "        persist_dir: /tmp/somewhere-else\n");
+
+    was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla",
+                                G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+                                G_LOG_FLAG_RECURSION,
+                                count_refused_warnings, &warned);
+
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    /* The save outlasts the pass: the loop turns all the while. */
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 500);
+
+    request = clawt_ipc_request_new("agent.set", "t1");
+    clawt_ipc_frame_set_payload(request,
+        json_from_string("{\"agent\":\"healthy\",\"key\":\"model.model\","
+                         "\"value\":\"a-particular-model\"}", NULL));
+    reply = clawt_daemon_handle_request(fixture.daemon, request);
+    g_assert_nonnull(reply);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    payload = clawt_ipc_frame_get_payload(reply);
+    refused = json_object_get_array_member(payload, "refused");
+    g_assert_cmpuint(json_array_get_length(refused), ==, 1);
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(refused, 0), "agent"),
+                    ==, "broken");
+
+    /*
+     * The IPC server's door: a reply whose renders have all landed is
+     * sent at once, with the refusals they left.
+     */
+    clawt_config_set_save_delay_for_testing(
+        clawt_daemon_get_config(fixture.daemon), 0);
+    stamp = clawt_daemon_render_stamp(fixture.daemon);
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    settle(&fixture);
+    g_assert_false(clawt_daemon_render_pending_since(fixture.daemon, stamp));
+
+    direct = clawt_ipc_response_new(request,
+        json_from_string("{\"refused\":[]}", NULL));
+    g_assert_false(clawt_daemon_render_reply_gate(NULL, stamp, direct,
+                                                  fixture.daemon));
+    payload = clawt_ipc_frame_get_payload(direct);
+    refused = json_object_get_array_member(payload, "refused");
+    g_assert_cmpuint(json_array_get_length(refused), ==, 1);
+
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
+    g_assert_cmpuint(warned, >=, 1);
+
+    fixture_teardown(&fixture);
+}
+
 /* ── An agent starts from the files its start wrote ──────────────── */
 
 #define STALE_REGION "STALE-INTEGRATIONS-REGION"
@@ -1089,6 +1191,8 @@ main(int argc, char *argv[])
                     test_fleet_passes_coalesce);
     g_test_add_func("/render-queue/fleet-reply-waits-for-the-pass",
                     test_fleet_reply_waits_for_the_pass);
+    g_test_add_func("/render-queue/fleet-refusal-outlives-the-pass",
+                    test_fleet_refusal_outlives_the_pass);
     g_test_add_func("/render-queue/start-waits-for-its-render",
                     test_start_waits_for_its_render);
     g_test_add_func("/render-queue/two-changes-one-write",
