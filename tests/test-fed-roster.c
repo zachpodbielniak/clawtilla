@@ -660,6 +660,13 @@ many_000_changed(
                                   data) == 0;
 }
 
+/*
+ * clawt-test: serial /fed-roster/many-agents-keep-the-loop
+ * Five hundred agents re-rendered inside the client's 20-second answer,
+ * with a timer that must tick within a second throughout: under ASan
+ * with the suite running beside it, agent.set took longer than the
+ * client waits (VENTURE #426), so it runs alone after the parallel run.
+ */
 static void
 test_many_agents_keep_the_loop(void)
 {
