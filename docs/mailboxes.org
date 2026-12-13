@@ -336,11 +336,18 @@ other agent, timer and client behind them.  Now:
   which already holds every write before it, so a listing never misses
   a write that is still queued for the file.
 - Dropping a mailbox (an agent removed, the daemon stopping) queues the
-  file's close behind its writes and waits for the writer to reach it:
-  once that returns everything is on disk, a mailbox opened on the same
-  file sees all of it, and nothing is written after the close.  That
-  wait is the one blocking call left, and it only happens when a
-  mailbox goes away.  ~clawt_daemon_stop()~ flushes the writer as well.
+  file's close behind its writes and returns (VENTURE #416): the writes
+  still reach the file, in order, and nothing is written after the
+  close.  Removing an agent used to wait here for the writer, which
+  stalled the daemon's context for as long as the writer took.  A
+  mailbox opened again on the same file before the close has run still
+  sees all of it: one opened on the writer
+  (~clawt_mailbox_new_deferred()~) is queued behind the close, and
+  ~clawt_mailbox_new()~ waits for the writer when -- and only when --
+  that file's close is still queued, which is an agent removed and
+  added again at once.  A post held for its file is answered when its
+  write lands, whether or not the mailbox is still there.
+  ~clawt_daemon_stop()~ flushes the writer.
 
 A write the file refuses (a full disk, a lock held past the busy
 timeout) is logged as ~mailbox <id>: a write did not reach the file~;

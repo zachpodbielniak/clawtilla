@@ -145,6 +145,8 @@ clawtilla agent git-init [agent]
 
 `profile-picture.{png,jpg,jpeg,webp}` in the workspace is used automatically; `avatar` overrides. Otherwise a generated face (`face`: pebble, cloud, cushion, clover, star, bean, flower, drop, gem, petal, puff, squircle, wedge, bloom, or `initials`), painted in `color`.
 
+The daemon keeps whether each agent has a picture (`has_avatar` in `agent.list`) instead of checking the disk per listing. `agent avatar set`/`clear` update it at once; a picture copied into a workspace by hand is noticed at the next `clawtilla config reload` or daemon start (a probe off the loop, then `agent.changed`).
+
 ```bash
 clawtilla agent avatar show|set|clear ID [FILE]
 clawtilla agent face --list ; clawtilla agent face ID cloud --color '#22b573' ; clawtilla agent face ID random

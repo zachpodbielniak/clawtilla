@@ -519,10 +519,20 @@ in the file being read. There is no ~WHERE~ clause to get wrong.
 Where the file is read (VENTURE #416).  The ~clawtilla_memory_*~ tools
 are deferred calls: the store, the permission and the limit are decided
 on the daemon's context, and the SQLite read or write runs on a pool
-thread, the answer following.  Every store holds its own lock around
-each call, so the IPC verbs that still read on the daemon's context
-(~memory.list~ and its kin) and a tool call never use one connection at
-once.  An agent added while the daemon serves -- created, reloaded,
+thread, the answer following.  The client verbs are split the same way
+(~clawt_daemon_memory_answer()~): ~memory.list~, ~memory.search~,
+~memory.journal~, ~memory.undo~, ~memory.proposals~,
+~memory.proposal_accept~ and ~memory.proposal_reject~ choose their
+stores on the daemon's context and read or write them on a pool thread,
+deferring the reply, when the request came over a connection; an
+in-process caller has the work done where it calls.  Every store holds
+its own lock around each call, so two of these and a tool call never
+use one connection at once, and a proposals file is read, changed and
+written under one lock, so settling a proposal and a review pass
+finishing cannot each write the list the other had not seen.  Starting
+a review pass (~memory.review~ and the review's own tick) still reads
+the agent's batch and the proposals files on the daemon's context.  An
+agent added while the daemon serves -- created, reloaded,
 spawned as a helper, a scratch or rehearsal copy -- has its
 ~memory.db~, and a team's or the fleet's, opened where it is first
 used rather than when the agent is built; a read before anything was
@@ -948,9 +958,22 @@ daemon's context once it is done (VENTURE #416): a picture is up to
 ~defaults.avatar_max_bytes~, and a client asks for it whenever it draws
 a list, so reading it on the daemon's context held every agent, timer
 and client behind the disk.  An in-process caller still does the work
-where it calls.  The ~has_avatar~ member of an agent listing is still a
-handful of ~stat()~ calls on the daemon's context; no bytes are read
-there.
+where it calls.
+
+The ~has_avatar~ member of an agent listing is an answer the daemon
+keeps rather than a handful of ~stat()~ calls made on its context per
+agent per listing (VENTURE #416).  A set or a clear records it as it
+writes; otherwise a probe on the store writer finds it (the writer,
+because ~clawt_daemon_stop()~ flushes it, so no probe outlives the
+daemon) -- at daemon start
+for every agent, for an agent the daemon has no answer for yet, after
+its ~agents.avatar~ or workspace changes, and after a reload.  Until the
+probe answers, a listing gives the last answer (=false= for an agent
+never probed), and ~agent.changed~ goes out when the probe finds
+something different, so a client draws the picture as soon as it is
+known.  A picture dropped into a workspace by hand is therefore seen
+after the next reload (=clawtilla config reload=) or daemon start, not
+at the next listing.
 
 Both clients decode the picture once per agent, at a fixed size well
 above anything either draws it at, and cache the result -- the

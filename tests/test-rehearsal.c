@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "clawt-store-writer.h"
 #include "clawt-test-util.h"
 
 #include "core/clawt-daemon-private.h"
@@ -1144,7 +1145,13 @@ test_report_and_teardown(void)
 	g_assert_true(json_object_has_member(report, "transcripts"));
 	g_assert_true(json_object_has_member(report, "workspace_diffs"));
 
-	/* Torn down: the copy's workspace and configuration are gone. */
+	/*
+	 * Torn down: the copy's workspace and configuration are gone.  The
+	 * tree is removed on the store writer, which nothing here waited
+	 * for -- the copy's mailbox close used to flush it, and no longer
+	 * does (VENTURE #416) -- so wait for it before looking.
+	 */
+	clawt_store_writer_flush();
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 	g_assert_null(clawt_config_get_agent(fixture.daemon->config, copy));
 	g_assert_cmpuint(events_of(&fixture, "rehearsal.finished"), ==, 1);
@@ -1217,6 +1224,7 @@ test_report_and_teardown(void)
 	g_clear_pointer(&got, json_node_unref);
 	got = ask_daemon(&fixture, "rehearsal.delete", payload);
 	g_free(payload);
+	clawt_store_writer_flush();   /* the directory goes on the writer */
 	g_assert_false(g_file_test(report_path, G_FILE_TEST_EXISTS));
 
 	fixture_teardown(&fixture);

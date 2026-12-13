@@ -565,6 +565,61 @@ ledger_rows(GHashTable *table, const gchar *key, gboolean *looked_up)
     return rows;
 }
 
+/*
+ * One commit's turn cost, looked up on a worker before the join
+ * (VENTURE #416).  clawt_usage_turn_cost() opens the agent's usage
+ * ledger and libreclaw's database; on the daemon's context that was two
+ * SQLite opens per commit while an answer was built.  The paths are
+ * worked out here from the config; the lookup runs in
+ * why_prepare_thread(); add_answer() only reads the result.
+ */
+typedef struct {
+    gchar    *agent;
+    gchar    *turn;
+    gchar    *ledger_path;
+    gchar    *db_path;
+    gboolean  looked_up;  /* clawt_usage_turn_cost() answered */
+    gboolean  found;
+    gboolean  unpriced;
+    gint64    micros;
+} WhyCost;
+
+static void
+why_cost_free(gpointer data)
+{
+    WhyCost *cost = data;
+
+    g_free(cost->agent);
+    g_free(cost->turn);
+    g_free(cost->ledger_path);
+    g_free(cost->db_path);
+    g_free(cost);
+}
+
+static const WhyCost *
+why_cost_find(GPtrArray *costs, const gchar *agent, const gchar *turn)
+{
+    guint i;
+
+    for (i = 0; costs != NULL && i < costs->len; i++) {
+        const WhyCost *cost = g_ptr_array_index(costs, i);
+
+        if (g_strcmp0(cost->agent, agent) == 0 &&
+            g_strcmp0(cost->turn, turn) == 0)
+            return cost;
+    }
+
+    return NULL;
+}
+
+static guint why_cost_delay_ms;
+
+void
+clawt_daemon_provenance_set_cost_delay(guint milliseconds)
+{
+    g_atomic_int_set(&why_cost_delay_ms, milliseconds);
+}
+
 /* Whether a ledger row's path names @relative, the file blamed. */
 static gboolean
 row_names_file(const ClawtProvenanceStep *row, const gchar *relative)
@@ -979,7 +1034,8 @@ root_of(ClawtDaemon *self, ClawtTask *task)
  */
 static void
 add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
-           JsonObject *commit, const gchar *relative, const gchar *viewer)
+           GPtrArray *costs, JsonObject *commit, const gchar *relative,
+           const gchar *viewer)
 {
     g_autoptr(GPtrArray) checks = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(ClawtTask) task = NULL;
@@ -1045,25 +1101,16 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
                trailer_last(trailers, CLAWT_PROVENANCE_TRAILER_REQUEST, NULL));
     json_builder_end_object(builder);
 
+    /* the turn's cost, looked up on the worker (why_prepare_thread()) */
     if (turn_id != NULL && agent_id != NULL) {
-        g_autofree gchar *state_dir = clawt_config_agent_state_dir(
-            self->config, agent_id);
+        const WhyCost *cost = why_cost_find(costs, agent_id, turn_id);
 
-        if (state_dir != NULL) {
-            g_autofree gchar *ledger_path = clawt_usage_ledger_path(state_dir);
-            g_autofree gchar *db_path = clawt_usage_database_path(state_dir);
-            gint64 micros = 0;
-            gboolean found = FALSE;
-            gboolean unpriced = FALSE;
-
-            if (clawt_usage_turn_cost(ledger_path, db_path, turn_id, &micros,
-                                      &found, &unpriced, NULL)) {
-                if (found)
-                    add_int(builder, "cost_micros", micros);
-                else if (unpriced) {
-                    json_builder_set_member_name(builder, "unpriced");
-                    json_builder_add_boolean_value(builder, TRUE);
-                }
+        if (cost != NULL && cost->looked_up) {
+            if (cost->found)
+                add_int(builder, "cost_micros", cost->micros);
+            else if (cost->unpriced) {
+                json_builder_set_member_name(builder, "unpriced");
+                json_builder_add_boolean_value(builder, TRUE);
             }
         }
     }
@@ -1288,7 +1335,7 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
  */
 static JsonNode *
 build_answer(ClawtDaemon *self, JsonObject *blame, const WhyLedger *ledger,
-             const gchar *viewer)
+             GPtrArray *costs, const gchar *viewer)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
     JsonArray *commits = json_object_has_member(blame, "commits")
@@ -1313,7 +1360,7 @@ build_answer(ClawtDaemon *self, JsonObject *blame, const WhyLedger *ledger,
             json_node_get_object(node) == NULL)
             continue;
 
-        add_answer(self, builder, ledger, json_node_get_object(node),
+        add_answer(self, builder, ledger, costs, json_node_get_object(node),
                    relative, viewer);
     }
 
@@ -1368,6 +1415,9 @@ typedef struct {
     GPtrArray       *want_turns;     /* gchar* */
     GPtrArray       *want_tasks;     /* gchar* */
     WhyLedger        ledger;
+
+    /* each commit's turn cost, looked up on the worker too */
+    GPtrArray       *costs;          /* WhyCost */
 } WhyJob;
 
 typedef struct {
@@ -1418,6 +1468,7 @@ why_job_free(WhyJob *job)
     g_clear_object(&job->provenance);
     g_clear_pointer(&job->want_turns, g_ptr_array_unref);
     g_clear_pointer(&job->want_tasks, g_ptr_array_unref);
+    g_clear_pointer(&job->costs, g_ptr_array_unref);
     g_clear_pointer(&job->ledger.turns, g_hash_table_unref);
     g_clear_pointer(&job->ledger.tasks, g_hash_table_unref);
     g_clear_object(&job->daemon);
@@ -1494,7 +1545,8 @@ why_join(WhyJob *job)
 {
     g_autoptr(JsonNode) answer = build_answer(
         job->daemon, json_node_get_object(job->blame),
-        job->provenance != NULL ? &job->ledger : NULL, job->viewer);
+        job->provenance != NULL ? &job->ledger : NULL, job->costs,
+        job->viewer);
 
     why_finish(job, answer, NULL);
     why_job_free(job);
@@ -1543,6 +1595,20 @@ why_prepare_thread(GTask        *task,
                       clawt_provenance_is_ancestor_within(
                           repo, check->sha, check->base,
                           (const gchar * const *)job->read_roots);
+    }
+
+    /* Each commit's turn cost: the agent's usage files, opened here. */
+    for (i = 0; job->costs != NULL && i < job->costs->len; i++) {
+        WhyCost *cost = g_ptr_array_index(job->costs, i);
+        guint delay = (guint)g_atomic_int_get(&why_cost_delay_ms);
+
+        /* the test hook's slow disk */
+        if (delay > 0)
+            g_usleep((gulong)delay * 1000);
+
+        cost->looked_up = clawt_usage_turn_cost(
+            cost->ledger_path, cost->db_path, cost->turn, &cost->micros,
+            &cost->found, &cost->unpriced, NULL);
     }
 
     /* The ledger has a reading lock of its own; this thread may read. */
@@ -1635,6 +1701,7 @@ why_after_blame(WhyJob *job)
     job->branch_checks = g_ptr_array_new_with_free_func(branch_check_free);
     job->want_turns = g_ptr_array_new_with_free_func(g_free);
     job->want_tasks = g_ptr_array_new_with_free_func(g_free);
+    job->costs = g_ptr_array_new_with_free_func(why_cost_free);
 
     if (job->daemon->provenance != NULL)
         job->provenance = g_object_ref(job->daemon->provenance);
@@ -1653,6 +1720,31 @@ why_after_blame(WhyJob *job)
         /* The ledger keys: the commit's turns, else its task(s). */
         trailers = json_object_has_member(commit, "trailers")
             ? json_object_get_object_member(commit, "trailers") : NULL;
+
+        /*
+         * The turn add_answer() prices: the last turn trailer, with the
+         * agent's paths worked out here, where the config is read.
+         */
+        {
+            const gchar *agent = trailer_last(
+                trailers, CLAWT_PROVENANCE_TRAILER_AGENT, NULL);
+            const gchar *turn = trailer_last(
+                trailers, CLAWT_PROVENANCE_TRAILER_TURN, NULL);
+            g_autofree gchar *state_dir = NULL;
+
+            if (agent != NULL && turn != NULL &&
+                why_cost_find(job->costs, agent, turn) == NULL &&
+                (state_dir = clawt_config_agent_state_dir(
+                     job->daemon->config, agent)) != NULL) {
+                WhyCost *cost = g_new0(WhyCost, 1);
+
+                cost->agent = g_strdup(agent);
+                cost->turn = g_strdup(turn);
+                cost->ledger_path = clawt_usage_ledger_path(state_dir);
+                cost->db_path = clawt_usage_database_path(state_dir);
+                g_ptr_array_add(job->costs, cost);
+            }
+        }
 
         if (trailers != NULL) {
             JsonArray *turns = json_object_has_member(
@@ -1696,7 +1788,8 @@ why_after_blame(WhyJob *job)
         }
     }
 
-    if (job->branch_checks->len == 0 && job->provenance == NULL) {
+    if (job->branch_checks->len == 0 && job->provenance == NULL &&
+        job->costs->len == 0) {
         why_join(job);
         return;
     }

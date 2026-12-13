@@ -11162,6 +11162,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      */
     clawt_agent_manager_set_open_deferred(self->agents, TRUE);
 
+    /* each agent's has_avatar, found on a pool thread (VENTURE #416) */
+    clawt_daemon_avatar_prime(self);
+
     clawt_event_bus_emit(self->bus, "daemon.started", NULL);
     g_signal_emit(self, signals[SIGNAL_STARTED], 0);
 
@@ -11423,6 +11426,12 @@ reload_with(ClawtDaemon *self, GPtrArray *refusals, gboolean from_saved,
     g_autoptr(GHashTable) levels_before = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /*
+     * A picture put in a workspace by hand is found by the next probe:
+     * every has_avatar answer is checked again at its next listing.
+     */
+    clawt_daemon_avatar_forget_all(self);
 
     /*
      * Parsed before anything is replaced.  Swapping in a config and then
@@ -12306,22 +12315,15 @@ clawt_daemon_add_agent_object(ClawtDaemon *self, JsonBuilder *builder,
      * Never the raw "avatar" string above: that is the *setting*, and an
      * agent with none configured can still have a picture through
      * auto-detection.  This is the answer clawt_avatar_resolve_path()
-     * would give, cheaply -- a handful of stats, no bytes read and no
-     * etag computed, which is why the etag is only ever reported by
-     * `agent.avatar` itself.
+     * would give, kept by the daemon (clawt_daemon_avatar_known()) so a
+     * listing does no stat() on the daemon's context (VENTURE #416) --
+     * no bytes read and no etag computed, which is why the etag is only
+     * ever reported by `agent.avatar` itself.
      */
-    {
-        g_autofree gchar *workspace = clawt_agent_config_get_workspace(config);
-        g_autofree gchar *resolved =
-            (workspace != NULL)
-                ? clawt_avatar_resolve_path(
-                      clawt_agent_config_get_string(config, "avatar"),
-                      workspace)
-                : NULL;
-
-        json_builder_set_member_name(builder, "has_avatar");
-        json_builder_add_boolean_value(builder, resolved != NULL);
-    }
+    json_builder_set_member_name(builder, "has_avatar");
+    json_builder_add_boolean_value(
+        builder, clawt_daemon_avatar_known(self, clawt_agent_get_id(agent),
+                                           config));
 
     /*
      * Reported so a client can show it beside chief_of_staff. The two
@@ -15912,6 +15914,7 @@ clawt_daemon_finalize(GObject *object)
     ClawtDaemon *self = CLAWT_DAEMON(object);
 
     g_clear_pointer(&self->drafts, g_hash_table_unref);
+    g_clear_pointer(&self->avatar_known, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     /*

@@ -693,6 +693,14 @@ struct _ClawtDaemon {
     GHashTable        *why_running;
 
     /*
+     * Whether each agent has a profile picture (daemon-agent.c, VENTURE
+     * #416): agent id -> what clawt_avatar_resolve_path() last said, and
+     * what it was said about, so an agent listing does no stat() on the
+     * daemon's context.  Main loop only.  NULL until first used.
+     */
+    GHashTable        *avatar_known;
+
+    /*
      * Where clawt_daemon_notify() sends a notification instead of the
      * notifiers: a test's recorder, since a hermetic suite has nobody to
      * buzz.  NULL is the operator's path.
@@ -3067,6 +3075,14 @@ void clawt_daemon_notices_teardown(ClawtDaemon *self);
 void clawt_daemon_provenance_setup(ClawtDaemon *self);
 void clawt_daemon_provenance_teardown(ClawtDaemon *self);
 
+/*
+ * A test hook: how long each commit's turn-cost lookup in a `why` answer
+ * sleeps first on its worker -- a slow disk, so a test can show the
+ * daemon's context keeps running while the usage files are read
+ * (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_provenance_set_cost_delay(guint milliseconds);
+
 /* provenance.keep_days, queued for the ledger's own thread. */
 void clawt_daemon_provenance_prune(ClawtDaemon *self);
 
@@ -3117,6 +3133,56 @@ void clawt_daemon_notice_set_read_delay(guint milliseconds);
  * while a picture is read or written (VENTURE #416).  0 for none.
  */
 void clawt_daemon_avatar_set_io_delay(guint milliseconds);
+
+/*
+ * clawt_daemon_avatar_known:
+ * @self: the daemon
+ * @agent_id: the agent
+ * @config: its configuration
+ *
+ * Whether @agent_id has a profile picture, as an agent listing's
+ * has_avatar says it, from what the daemon already knows -- never a
+ * stat() here (VENTURE #416).  An agent it has no answer for, or whose
+ * agents.avatar or workspace changed, is probed on the store writer; the
+ * last answer (FALSE when there is none) stands meanwhile, and
+ * agent.changed goes out if the probe finds otherwise.
+ *
+ * Returns: whether a picture is known to be there
+ */
+gboolean clawt_daemon_avatar_known(ClawtDaemon *self, const gchar *agent_id,
+                                   ClawtAgentConfig *config);
+
+/*
+ * clawt_daemon_avatar_note:
+ * @self: the daemon
+ * @agent_id: the agent
+ * @configured: (nullable): agents.avatar as it was when the picture
+ *   was written or cleared
+ * @workspace: the agent's workspace
+ * @present: whether a picture is there now
+ *
+ * Records the answer the daemon has just made true itself, by writing
+ * or clearing a picture, so the next listing says it without a probe.
+ */
+void clawt_daemon_avatar_note(ClawtDaemon *self, const gchar *agent_id,
+                              const gchar *configured,
+                              const gchar *workspace, gboolean present);
+
+/*
+ * Marks every recorded answer to be probed again at its next listing,
+ * keeping it until the probe answers: a reload, after which a picture
+ * may have been put in a workspace by hand.
+ */
+void clawt_daemon_avatar_forget_all(ClawtDaemon *self);
+
+/* Probes every configured agent's picture, off the loop: daemon start. */
+void clawt_daemon_avatar_prime(ClawtDaemon *self);
+
+/*
+ * A test hook: how long each has_avatar probe sleeps first on its pool
+ * thread -- a slow disk (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_avatar_set_probe_delay(guint milliseconds);
 
 /*
  * A test hook: how long a rehearsal copy's clone (cp, VACUUM INTO, the
@@ -4127,6 +4193,52 @@ ClawtRoom *clawt_daemon_create_room(ClawtDaemon  *self,
                                     GError      **error);
 
 void clawt_daemon_turn_sweep_now(ClawtDaemon *self);
+
+/*
+ * ClawtDaemonMemoryRun:
+ * @data: the verb's own data, decided on the daemon's context
+ * @changed: (out): set when the verb changed a memory or a proposal
+ * @error: why not, when the answer is an error
+ *
+ * One memory.* verb's store work (daemon-memory.c, VENTURE #416): reads
+ * and writes the stores and files named in @data and builds the reply's
+ * payload, touching nothing of the daemon's.  May run on a pool thread.
+ *
+ * Returns: (transfer full) (nullable): the payload, or %NULL with @error
+ */
+typedef JsonNode *(*ClawtDaemonMemoryRun)(gpointer   data,
+                                          gboolean  *changed,
+                                          GError   **error);
+
+/*
+ * clawt_daemon_memory_answer:
+ * @self: the daemon
+ * @request: the request being answered
+ * @agent_id: (nullable): whose memories memory.changed names, when the
+ *   verb says it changed something
+ * @run: the store work
+ * @data: (transfer full): @run's data
+ * @data_free: frees @data
+ *
+ * Runs @run on a pool thread and defers the reply when the request came
+ * over a connection that can be answered later (%NULL comes back); an
+ * in-process caller gets the reply here, @run done where it called.
+ * memory.changed goes out from the daemon's context in both cases.
+ *
+ * Returns: (transfer full) (nullable): the reply, or %NULL when deferred
+ */
+JsonNode *clawt_daemon_memory_answer(ClawtDaemon          *self,
+                                     JsonNode             *request,
+                                     const gchar          *agent_id,
+                                     ClawtDaemonMemoryRun  run,
+                                     gpointer              data,
+                                     GDestroyNotify        data_free);
+
+/*
+ * A test hook: how long each memory.* verb's store work sleeps first,
+ * wherever it runs -- a slow disk (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_memory_set_io_delay(guint milliseconds);
 
 /* memory.journal and memory.undo; see daemon-memory.c. */
 JsonNode *clawt_daemon_memory_journal(ClawtDaemon *self, JsonNode *request,
