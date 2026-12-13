@@ -372,6 +372,10 @@ test_a_hold_is_not_an_account_pause(void)
  * VENTURE #245: a record is written behind the caller.  With a disk that
  * takes 400 ms a write, saving returns at once, the file appears when the
  * write lands, and the last of two saves is what stays.
+ *
+ * clawt-test: serial /hold/written-behind-the-caller
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_record_is_written_behind_the_caller(void)

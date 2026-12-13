@@ -2707,6 +2707,10 @@ test_operator_checkouts(void)
  * loaded disk does; while the sweep runs the loop keeps firing a 50 ms
  * timer and an IPC request is answered at once.  A sweep with git itself
  * then removes the checkout, and its history says so.
+ *
+ * clawt-test: serial /task-store/checkouts/sweep-does-not-block-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_the_sweep_does_not_block_the_loop(void)
@@ -4942,6 +4946,10 @@ on_got(GObject *source, GAsyncResult *result, gpointer data)
  * caller needs answered (the note's id, the link, the delivery) is
  * answered from memory.  A read queued after them sees them all, and a
  * reopened store has every row.
+ *
+ * clawt-test: serial /task-store/thread/writes-do-not-wait
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_writes_do_not_wait_for_the_disk(void)

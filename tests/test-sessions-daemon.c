@@ -958,6 +958,10 @@ test_deleted_row_stays_on_busy(void)
  * context.  Those are store jobs now: with the writer slowed, a message
  * is recorded at once and the session still has its default name; after
  * a flush it is named from what the operator said, and the room with it.
+ *
+ * clawt-test: serial /sessions/naming-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_session_naming_off_the_loop(void)

@@ -17162,6 +17162,10 @@ test_a_waiting_tool_is_served_over_the_link(void)
  * without waiting for its revision, and revision.list after it -- over
  * the socket, with a 50 ms timer running -- is answered once the record
  * ahead of it has run, and lists it.
+ *
+ * clawt-test: serial /daemon/the-history-does-not-hold-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_the_history_does_not_hold_the_loop(void)

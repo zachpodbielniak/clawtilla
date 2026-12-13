@@ -1051,6 +1051,10 @@ test_wake_once_per_wave(
 /*
  * Each caller is charged only the time it waited: one that joined half
  * way through a one-second wake waited about half a second, not one.
+ *
+ * clawt-test: serial /wake/charges-each-caller-its-wait
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_wake_charges_each_caller_its_own_wait(

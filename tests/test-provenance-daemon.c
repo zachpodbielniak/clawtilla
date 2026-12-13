@@ -1914,6 +1914,10 @@ test_ledger_keeps_no_cut_secrets(void)
 /*
  * Finding 5: a commit with a hundred thousand Clawtilla-Turn trailers is
  * answered without stalling the daemon's loop, and says it was cut.
+ *
+ * clawt-test: serial /provenance/daemon/many-trailers-do-not-stall
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_many_trailers_do_not_stall(void)
@@ -1974,6 +1978,10 @@ test_many_trailers_do_not_stall(void)
  * database) on the daemon's context while it built the answer.  The
  * lookup is the worker's now.  Slowed to 1.5 s there, a 20 ms tick never
  * waits 300 ms, and the answer still names the commit's turn.
+ *
+ * clawt-test: serial /provenance/daemon/turn-cost-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_turn_cost_off_the_loop(void)

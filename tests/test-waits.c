@@ -724,6 +724,10 @@ wait_file_text(ManagerFixture *fixture, ClawtWait *wait)
  * changed what was seen return at once; the record lands afterwards,
  * coalesced to the last look, and a wait that then ends is removed
  * after its writes, not before them.
+ *
+ * clawt-test: serial /waits/manager/look-written-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_a_look_is_written_off_the_loop(void)

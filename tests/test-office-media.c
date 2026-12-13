@@ -575,6 +575,11 @@ note_gap(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/*
+ * clawt-test: serial /office-media/import-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
+ */
 static void
 test_import_is_off_the_loop(void)
 {

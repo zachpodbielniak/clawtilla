@@ -322,6 +322,10 @@ on_tick(gpointer user_data)
  * take at least ten seconds of disk.  On the main loop that is ten
  * seconds in which nothing else is dispatched; on the worker, the 50 ms
  * timer never notices.
+ *
+ * clawt-test: serial /render-queue/fleet-render-keeps-the-loop-turning
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_fleet_render_keeps_the_loop_turning(void)
