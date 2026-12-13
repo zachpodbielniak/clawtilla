@@ -119,6 +119,52 @@ clawt_store_writer_push(
 	}
 }
 
+/* A job's answer on its way back, and where it is going. */
+typedef struct {
+	GMainContext   *context;   /* owned; NULL for the global default */
+	GSourceFunc     func;
+	gpointer        data;
+	GDestroyNotify  destroy;
+} StoreReturn;
+
+static void
+store_return_free(
+	gpointer data
+){
+	StoreReturn *back = data;
+
+	if (back->destroy != NULL)
+		back->destroy(back->data);
+	if (back->context != NULL)
+		g_main_context_unref(back->context);
+	g_free(back);
+}
+
+/*
+ * Runs the answer with its context pushed as the thread-default.
+ * Dispatching a source does not push the source's context, and anything
+ * the answer starts that is async -- an IPC reply's write, a GTask --
+ * takes the thread-default for its completion.  Unpushed, that was the
+ * global default, which nobody runs in an embedded daemon or a test: a
+ * deferred notice reply was written and its completion never ran, so
+ * every later reply to that client queued behind it (VENTURE #369).
+ */
+static gboolean
+store_return_run(
+	gpointer data
+){
+	StoreReturn *back = data;
+	gboolean again;
+
+	if (back->context != NULL)
+		g_main_context_push_thread_default(back->context);
+	again = back->func(back->data);
+	if (back->context != NULL)
+		g_main_context_pop_thread_default(back->context);
+
+	return again;
+}
+
 void
 clawt_store_writer_return(
 	GMainContext   *context,
@@ -126,13 +172,20 @@ clawt_store_writer_return(
 	gpointer        data,
 	GDestroyNotify  destroy
 ){
+	StoreReturn *back;
 	GSource *source;
 
 	g_return_if_fail(func != NULL);
 
+	back = g_new0(StoreReturn, 1);
+	back->context = context != NULL ? g_main_context_ref(context) : NULL;
+	back->func = func;
+	back->data = data;
+	back->destroy = destroy;
+
 	source = g_idle_source_new();
 	g_source_set_priority(source, G_PRIORITY_DEFAULT);
-	g_source_set_callback(source, func, data, destroy);
+	g_source_set_callback(source, store_return_run, back, store_return_free);
 	g_source_set_static_name(source, "clawt-store-writer-return");
 	g_source_attach(source, context);
 	g_source_unref(source);

@@ -63,6 +63,9 @@ void clawt_store_writer_push(ClawtStoreJobFunc run,
  * Not g_main_context_invoke(), which runs @func on the calling thread
  * when it can acquire @context -- for a job, the writer thread, whenever
  * the daemon's context is the global default and is between iterations.
+ * @func runs with @context pushed as the thread-default (VENTURE #369),
+ * so an async call it starts completes there and not on a loop nobody
+ * runs.
  */
 void clawt_store_writer_return(GMainContext   *context,
                                GSourceFunc     func,
