@@ -95,6 +95,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/clawt-enums.h \
 	$(SRCDIR)/clawt-error.h \
 	$(SRCDIR)/clawt-util.h \
+	$(SRCDIR)/clawt-disk.h \
 	$(SRCDIR)/clawt-backup.h \
 	$(SRCDIR)/clawt-qr.h \
 	$(SRCDIR)/config/clawt-config-schema.h \
@@ -335,6 +336,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-enums.c \
 	$(SRCDIR)/clawt-error.c \
 	$(SRCDIR)/clawt-util.c \
+	$(SRCDIR)/clawt-disk.c \
 	$(SRCDIR)/clawt-git-remote.c \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \

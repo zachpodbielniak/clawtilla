@@ -1156,6 +1156,43 @@ orchestration:
   # # task's Changes. 0 keeps every checkout.
   # checkout_keep_days: 14
 
+  # # Whether a finished task's checkout loses its build output.
+  # #
+  # # When a task with a checkout is completed (or accepted), cancelled or
+  # # failed, `git clean -fdX` runs in it and in every populated submodule:
+  # # only files the repository's own .gitignore files and
+  # # .git/info/exclude ignore -- build/, objects, caches. Commits, the
+  # # branch, changes to tracked files and untracked files that are not
+  # # ignored all stay, so the diff and a review are unchanged. Never while
+  # # the task is pending, running or in review. The hourly sweep cleans
+  # # any finished checkout this missed. The task's history says how much
+  # # went ("ignored files cleaned: N MiB"). false leaves the build output
+  # # until the checkout is removed.
+  # checkout_clean_on_finish: true
+
+  # # Whether a finished task's checkout gives back its submodules.
+  # #
+  # # When a task with a checkout finishes, and at each hourly sweep, every
+  # # populated submodule in its checkout is emptied (its directory stays,
+  # # so it reads as uninitialised and the checkout stays clean) and the
+  # # checkout's own modules directory is removed. The gitlinks, the branch
+  # # and every commit are untouched; `git submodule update --init` brings
+  # # them back for rework. The operator's own .git/modules is never
+  # # touched. The task's history says how much went ("submodules
+  # # released: N MiB"). false keeps them until the checkout is removed.
+  # checkout_release_submodules: true
+
+  # # A ceiling on the disk all task checkouts take together, in GiB.
+  # #
+  # # At the hourly sweep, when the agents' tasks/ directories together hold
+  # # more than this, finished tasks' checkouts are removed oldest finish
+  # # first -- before orchestration.checkout_keep_days is up -- until they
+  # # fit. Only clean ones: a checkout with uncommitted changes, or one git
+  # # cannot read, is never removed this way. Branches are kept, as with
+  # # every removal, and each removal is logged and said in the task's
+  # # history. 0 sets no ceiling.
+  # checkout_max_total_gb: 0
+
   # # How long a task waits for an agent that was stopped, in hours.
   # #
   # # Stopping an agent -- `clawtilla agent stop`, an idle stop, a computer
@@ -2334,6 +2371,22 @@ checkout:
   # agent's even when the commit's trailers and branch are gone. Applies to
   # checkouts made after the change.
   author_email: "{agent}@clawtilla.invalid"
+
+  # Whether a cloned checkout's submodules are cloned from the
+  # repository's own copies when it is made.
+  #
+  # A clone is the checkout of an agent in a container, VM, distrobox or
+  # bwrap box. For each top-level submodule whose git directory the
+  # repository has under .git/modules, holding the commit the checkout
+  # needs, the checkout's copy is a local clone of it -- hard-linked, no
+  # network -- and its url is then set back to the one in .gitmodules, so
+  # the agent's own fetches go to the real remote. Others, and nested
+  # submodules, are left uninitialised for the agent, as before. false
+  # leaves all of them to the agent. A worktree never has its submodules
+  # populated by clawtilla: in a worktree `git submodule init` writes to
+  # the configuration it shares with the repository. Applies to checkouts
+  # made after the change.
+  submodules_from_repository: true
 
 # The office: the fleet drawn as people in a building.
 #

@@ -169,6 +169,14 @@ struct _ClawtDaemon {
     GSource            *task_prune;
     /* The hourly checkout sweep is on a worker (VENTURE #212). */
     gboolean            checkout_sweep_running;
+    /* Checkout paths a tidy or the sweep holds on a worker (#430) */
+    GHashTable         *checkout_busy;
+    /* task id -> the last "could not tell" said in its history (#430) */
+    GHashTable         *checkout_kept;
+    /* finish-time tidies still on a worker (#430) */
+    guint               checkout_tidies;
+    /* tests only: a cap in bytes, since the key's unit is a GiB (#430) */
+    guint64             checkout_cap_bytes_override;
     /* task id -> gint64*: when its stopped assignee left it (#219) */
     GHashTable         *stop_requeued;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
@@ -3510,6 +3518,32 @@ gboolean clawt_daemon_tasks_remove_checkout_start(
  * started twice.
  */
 void clawt_daemon_tasks_sweep_checkouts(ClawtDaemon *self, gint64 now);
+
+/*
+ * clawt_daemon_tasks_checkout_finished:
+ * A task just finished: its checkout's ignored files are cleaned and its
+ * submodules released, per orchestration.checkout_clean_on_finish and
+ * _release_submodules, on a worker; the history lines are written back
+ * on the loop (VENTURE #430).  Nothing for a task without a checkout,
+ * one not finished, or a checkout the sweep holds right now.
+ */
+void clawt_daemon_tasks_checkout_finished(ClawtDaemon *self,
+                                          const gchar *task_id);
+
+/*
+ * clawt_daemon_tasks_checkout_tidying:
+ * Whether a finish-time tidy is still out on a worker.
+ */
+gboolean clawt_daemon_tasks_checkout_tidying(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_tasks_set_checkout_cap_bytes:
+ * For tests: the sweep's ceiling in bytes, overriding
+ * orchestration.checkout_max_total_gb (a GiB is more than a test should
+ * write).  0 goes back to the key.
+ */
+void clawt_daemon_tasks_set_checkout_cap_bytes(ClawtDaemon *self,
+                                               guint64      bytes);
 
 /*
  * clawt_daemon_stopped_tasks_expire:

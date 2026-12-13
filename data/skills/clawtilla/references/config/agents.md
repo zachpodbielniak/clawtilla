@@ -1208,6 +1208,40 @@ from inside goes somewhere the host never looks.
 Turn it off for an agent whose computer should hold nothing of
 clawtilla's.
 
+### `agents.computer.tmp_keep_days`
+
+- Type: integer
+- Default: `2`
+- Since: 0.89.0
+
+How long scratch in the computer's /tmp is kept, in days.
+
+A container computer's /tmp is a directory clawtilla owns,
+<workspace>/tmp on the host, bind-mounted with the SELinux relabel the
+other mounts get -- so its size shows from the host and it does not
+grow unseen in the container's writable layer. A container made before
+0.89.0 gets the mount at its next `computer rebuild`, never by being
+recreated behind the agent's back; until then its status says "tmp
+not mounted, rebuild to apply". At the hourly sweep, each top-level
+entry of /tmp with nothing in it modified for this many days is
+removed: from the host when it is mounted, through `podman exec` in a
+running container that is not, and over the VM's own exec (ssh) in a
+running VM. Never while the agent has a task pending or running.
+Prefer $CLAWT_SESSION_DIR for scratch that belongs to a conversation:
+it goes when the conversation ends. 0 never ages /tmp out.
+
+### `agents.computer.tmp_warn_gb`
+
+- Type: integer
+- Default: `20`
+- Since: 0.89.0
+
+Past this many GiB in its /tmp, an agent's computer status warns.
+
+The size is measured at the hourly sweep and shown with the computer's
+status in `clawtilla computer` and every client, with the container's
+writable layer where podman can say. 0 never warns.
+
 ### `agents.computer.default_mounts`
 
 - Type: boolean

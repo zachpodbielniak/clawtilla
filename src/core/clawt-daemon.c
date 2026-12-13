@@ -2543,6 +2543,14 @@ on_task_changed(ClawtTaskManager *manager,
      */
     clawt_daemon_activity_task_changed(self, task_id);
 
+    /*
+     * A finished task's checkout gives back its build output and its
+     * submodules, on a worker (VENTURE #430).  Never pending, running or
+     * in review: none of those is finished.
+     */
+    if (clawt_task_state_is_finished((ClawtTaskState)state))
+        clawt_daemon_tasks_checkout_finished(self, task_id);
+
     {
         g_autoptr(ClawtEvent) event = clawt_event_new("task.changed",
                                                       task_id);
@@ -16355,6 +16363,8 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
+    g_clear_pointer(&self->checkout_busy, g_hash_table_unref);
+    g_clear_pointer(&self->checkout_kept, g_hash_table_unref);
     /*
      * Stop freed these, but agents and links that end during dispose
      * still signal the daemon, and both tables are made on first use, so
