@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include "computer/clawt-container-computer.h"
 
@@ -1291,10 +1292,13 @@ container_provision(ClawtComputer *computer, GError **error)
     /*
      * The host side of /tmp, made here rather than in the params, which
      * a test builds without creating anything: 1777 as /tmp is, so a
-     * non-root user in the image writes there too.
+     * non-root user in the image writes there too.  Only the directory
+     * itself, never its parents: the workspace exists for any agent
+     * being created, and a create still running after its workspace was
+     * removed must not bring the workspace back.
      */
     if (self->tmp_dir != NULL &&
-        g_mkdir_with_parents(self->tmp_dir, 0700) == 0)
+        (g_mkdir(self->tmp_dir, 0700) == 0 || errno == EEXIST))
         g_chmod(self->tmp_dir, 01777);
 
     /* Built where it can be tested; see ..._build_create_params(). */
