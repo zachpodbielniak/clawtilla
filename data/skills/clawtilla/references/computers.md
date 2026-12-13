@@ -4,7 +4,19 @@ Sources: `docs/computers.org`, `docs/browser.org`, AGENTS.md ("Computers"). All 
 
 ## The rule that explains most confusion
 
-An agent's own `bash`/`read`/`write` run **on the host** (as libreclaw's CLI). Only `clawtilla_computer_exec` (and `clawtilla computer exec`) enters the container/VM/remote machine. So every share has two names: the host path (for the agent's own tools) and the guest path (for exec arguments). `TOOLS.org`'s `# BEGIN clawtilla computer` region lists them as `host path = path inside`; the left side is the host's. A file made inside a VM is reachable by the agent's tools only through a share (`/mnt/clawtilla/workspace`, the exchange).
+An agent's own `bash`/`read`/`write` run **on the host** (as libreclaw's CLI) -- unless `computer.confine_tools` is on (see "Confined tools" below). Only `clawtilla_computer_exec` (and `clawtilla computer exec`) enters the container/VM/remote machine. So every share has two names: the host path (for the agent's own tools) and the guest path (for exec arguments). `TOOLS.org`'s `# BEGIN clawtilla computer` region lists them as `host path = path inside`; the left side is the host's. A file made inside a VM is reachable by the agent's tools only through a share (`/mnt/clawtilla/workspace`, the exchange).
+
+## Confined tools (`computer.confine_tools`, since 0.89.0)
+
+`computer.confine_tools: true` (fleet: `defaults.confine_tools`; default **false**) takes the agent's CLI's own shell/file/fetch tools away and gives it `clawtilla_computer_read/_write/_edit/_glob/_grep`, which run **inside** the computer. For forge coders and reviewers; not for agents whose work is on the host.
+
+- How the CLI loses them: libreclaw `ai.confine_tools` -> ai-glib `confine-tools`. claude-code/claude-tmux: `--tools ToolSearch,TodoWrite`, `--disallowedTools`, deny rules, `--strict-mcp-config` + the workspace `.mcp.json`. grok-build: `--tools todo_write`, `--deny Bash` + path-scoped Read/Edit/Grep, `--no-subagents`. opencode: a confined agent defined at spawn. The tools are **hidden** from the model (claude 2.1.346, grok 1.0.106).
+- Second layer (claude): `permissions.deny` in `<state_dir>/claude-settings.json` and the policy refusing `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Task`, `WebFetch`... ahead of the agent's rules (rule `computer.confine_tools`); the hook is installed. A killed hook cannot reopen them -- the flags and the deny rules do not ask it.
+- **Shadow with the reason** (and `agent set` refuses at arrival) when: provider or any `model.fallbacks` entry is `codex-cli` (no switch for apply_patch; its sandbox reads everything), `cursor`, `antigravity` or `acp`; `computer.type` is `none`, `distrobox` (shares $HOME) or `ssh` (cannot see the workspace); or a container/VM has `computer.workspace: false`. A host/display computer is allowed (tools run on the host inside `computer.host.confine`).
+- Paths: the workspace mount holds task checkouts (`<ws>/tasks/<id>`) and conversation directories; the prompt suffix and the `TOOLS.org` computer region name their in-computer paths. `$CLAWT_SESSION_DIR` keeps the host spelling.
+- Takes effect at the next **reset** (`agent reset`): the CLI flags and the prompt change. `agent set` answers `restart_required`.
+- Clients: a switch in the agent's Computer settings (disabled with `confine_tools_refusal` when it cannot be on), and a `confined` badge. Agent JSON: `confine_tools`, `confine_tools_refusal`.
+- Gaps: grok still loads MCP servers from the user's grok config; opencode unverified live.
 
 ## Types (`computer.type`, default from `defaults.computer` = `none`)
 

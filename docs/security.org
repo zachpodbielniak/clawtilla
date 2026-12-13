@@ -1549,8 +1549,21 @@ A rule that does not parse makes the agent a shadow, with the rule in the reason
 | a connector | the connector relay asking ~policy.check~ per call | every backend, stdio connectors; a connector reached by URL is filtered against its tool list but not gated per call |
 | a guest desktop | the desktop relay asking ~policy.check~ before ~computer.control~ | every backend |
 | the CLI's own tools (~Bash~, ~Write~, ...) | a Claude Code =PreToolUse= hook running ~clawtilla policy-hook~ | claude-code and claude-tmux only |
+| the CLI's own tools, with ~computer.confine_tools~ | the CLI's own flags: the tools are not in its tool list at all | claude-code, claude-tmux, grok-build, opencode; every other CLI is refused |
 
-The last row is the honest gap. codex, grok, opencode, cursor and antigravity run their own tools inside their own process with nothing clawtilla can intercept, so a rule about ~exec~ on a codex agent governs ~clawtilla_computer_exec~ and nothing else. It is said here rather than implied away.
+The fourth row is the honest gap. codex, grok, opencode, cursor and antigravity run their own tools inside their own process with nothing clawtilla can intercept, so a rule about ~exec~ on a codex agent governs ~clawtilla_computer_exec~ and nothing else. It is said here rather than implied away.
+
+~computer.confine_tools~ (0.89.0, [[file:computers.org][computers.org]]) closes it for the CLIs that can be told to: the shell, file and fetch tools are taken away by the CLI's own static flags, so no per-call hook decides and no hook timeout can reopen them. Per backend:
+
+| CLI | Confined by | Measured |
+|-----+-------------+----------|
+| claude-code, claude-tmux | =--tools ToolSearch,TodoWrite=, =--disallowedTools=, deny rules in the settings, =--strict-mcp-config= with the workspace's =.mcp.json= | claude 2.1.346: shell and file tools hidden; MCP tools callable |
+| grok-build | =--tools todo_write=, =--deny Bash= and path-scoped =Read=, =Edit=, =Grep= rules, =--no-subagents= | grok 1.0.106: hidden; MCP gateways kept. Host MCP servers in the user's grok config still load |
+| opencode | a confined agent defined at spawn, tools off and denied by name, =--pure= | config only; no opencode on the build machine |
+| codex-cli | refused: no switch for =apply_patch=, and its sandbox still reads every file | -- |
+| cursor, antigravity, acp | refused: no verified tool switch | -- |
+
+For a confined Claude agent the deny rules are written into =<state_dir>/claude-settings.json= itself (its ~permissions.deny~ list, =clawt_policy_confined_native_tools()=), which Claude Code enforces without asking the hook, and the policy refuses the same names ahead of the agent's own rules (rule =computer.confine_tools=). Three layers; the flags are the one that does not depend on a process answering in time.
 
 *** Read-only routine runs
 
@@ -1560,7 +1573,7 @@ A routine with ~read_only~ or ~proactive~ set runs in a room where every non-~re
 
 *** The Claude hook
 
-For an agent with any rules, the daemon writes =<state_dir>/claude-settings.json= with a =PreToolUse= hook and names it as ~ai.claude.settings_path~ in the agent's generated config; libreclaw hands it to claude-code as =--settings= and merges it into claude-tmux's own settings. With no rules there is no hook and nothing runs per call.
+For an agent with any rules -- or with ~computer.confine_tools~ on -- the daemon writes =<state_dir>/claude-settings.json= with a =PreToolUse= hook and names it as ~ai.claude.settings_path~ in the agent's generated config; libreclaw hands it to claude-code as =--settings= and merges it into claude-tmux's own settings. With no rules there is no hook and nothing runs per call.
 
 The same file carries an =env= block for every agent whose CLI is Claude Code (claude-code or claude-tmux), rules or not: =CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1=. That takes =run_in_background= off Bash and the sub-agent tools, and stops the CLI moving a slow command to the background at its timeout. A turn that ends with a background job still running stays open until the job reports back, for up to ~runtime.background_wait_ms~, and holds every message for that session behind it; on one fleet that was the largest single cause of late messages. A long job is run with ~systemd-run --user --unit=NAME~ instead, and ~clawtilla_wait_until~ says when it ended. It is in the settings rather than the agent's =env:= so that it reaches the CLI under the embedded runtime too. An agent on any other CLI with no rules gets no file.
 

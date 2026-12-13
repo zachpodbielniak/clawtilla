@@ -1212,6 +1212,12 @@ cmd_agent(int argc, char *argv[])
                               : (activity != NULL) ? activity
                               : waiting ? "waiting" : NULL;
             gboolean on_fallback = json_object_has_member(agent, "failover");
+            /* Which agents cannot touch the host with their own tools (#431). */
+            gboolean confined = json_object_get_boolean_member_with_default(
+                agent, "confine_tools", FALSE);
+            g_autofree gchar *confined_badge = confined
+                ? g_strdup_printf("[%s] ", clawt_agent_confine_tools_badge())
+                : NULL;
 
             /* a helper says whose it is, and when it is waiting to be reaped */
             g_autofree gchar *helper = NULL;
@@ -1223,7 +1229,7 @@ cmd_agent(int argc, char *argv[])
                     json_object_get_boolean_member_with_default(agent,
                         "awaiting_reap", FALSE) ? ", done" : "");
 
-            g_print("%-20s %-10s %-18s %-6" G_GINT64_FORMAT " %-8s %s%s%s\n",
+            g_print("%-20s %-10s %-18s %-6" G_GINT64_FORMAT " %-8s %s%s%s%s\n",
                     member_or(agent, "id", "?"),
                     member_or(agent, "state", "?"),
                     work != NULL ? work : "-",
@@ -1232,6 +1238,7 @@ cmd_agent(int argc, char *argv[])
                         ? "up" : "-",
                     helper != NULL ? helper : "",
                     on_fallback ? "[on fallback] " : "",
+                    confined_badge != NULL ? confined_badge : "",
                     member_or(agent, "description", ""));
 
             if (waiting_line != NULL)

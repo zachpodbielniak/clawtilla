@@ -410,14 +410,6 @@ clawt_computer_exec_input(ClawtComputer        *self,
                              cancellable, error);
 }
 
-gboolean
-clawt_computer_can_take_input(ClawtComputer *self)
-{
-    g_return_val_if_fail(CLAWT_IS_COMPUTER(self), FALSE);
-
-    return CLAWT_COMPUTER_GET_CLASS(self)->exec_input != NULL;
-}
-
 /*
  * One command, on its way to a thread.
  *

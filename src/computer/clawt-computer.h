@@ -364,7 +364,7 @@ ClawtExecResult *clawt_computer_exec(ClawtComputer        *self,
  *
  * Blocking; call it on a worker thread.  A backend that cannot pass
  * input refuses with %CLAWT_ERROR_NOT_SUPPORTED rather than running the
- * command with none (clawt_computer_can_take_input()).
+ * command with none.
  *
  * Returns: (transfer full) (nullable): what happened, or %NULL if it could
  *   not be run at all
@@ -378,18 +378,6 @@ ClawtExecResult *clawt_computer_exec_input(ClawtComputer        *self,
                                            guint                 timeout_seconds,
                                            GCancellable         *cancellable,
                                            GError              **error);
-
-/**
- * clawt_computer_can_take_input:
- * @self: a #ClawtComputer
- *
- * Whether clawt_computer_exec_input() can run on this backend.
- *
- * Returns: %TRUE when the backend passes standard input to a command
- *
- * Since: 0.89.0
- */
-gboolean clawt_computer_can_take_input(ClawtComputer *self);
 
 /**
  * clawt_computer_exec_async:

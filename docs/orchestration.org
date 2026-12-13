@@ -1087,6 +1087,7 @@ Served over each agent's link as an MCP endpoint.
 | ~clawtilla_react~ / ~clawtilla_unreact~ | put an emoji reaction on a message, or take it back; see [[#reactions][Reactions]] |
 | ~clawtilla_mailbox_list~ / ~clawtilla_mailbox_read~ / ~clawtilla_mailbox_ack~ / ~clawtilla_mailbox_reply~ | your own mail |
 | ~clawtilla_computer_exec~, ~clawtilla_computer_state~ | your computer |
+| ~clawtilla_computer_read~ / ~clawtilla_computer_write~ / ~clawtilla_computer_edit~ / ~clawtilla_computer_glob~ / ~clawtilla_computer_grep~ | files inside your computer, for an agent with ~computer.confine_tools~ (no shell or file tools of its own); see [[file:computers.org][computers.org]] |
 | ~clawtilla_request_rebuild~ | ask the operator to rebuild your stuck computer; files a decision that says what a rebuild destroys, and never rebuilds by itself -- see ~docs/computers.org~, "An agent asking for a rebuild" |
 | ~clawtilla_memory_*~ | six tools over your own searchable memories |
 | ~clawtilla_message_user~ | reach the operator; replying does not |
