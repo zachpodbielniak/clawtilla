@@ -2069,6 +2069,20 @@ struct _ClawtBroker {
 	 */
 	gboolean          up;
 
+	/*
+	 * A container START on its worker, and a stop that is waiting for it
+	 * to come back.  A stop used to run its STOP chain beside a START
+	 * still in flight on the same container: the stop could reach podman
+	 * first and the start then create a container nothing would stop,
+	 * and when the start was going to fail anyway (no podman, no
+	 * module) the stop failed the same way and warned about a container
+	 * that never existed -- which killed /tailscale-serve/daemon/serve
+	 * about once in seventeen runs under load, its broker.serve
+	 * restarting a broker whose first start had not answered yet.
+	 */
+	gboolean          start_in_flight;
+	gboolean          stop_pending;
+
 	GSource          *watch;
 	guint             watch_interval;
 	gboolean          probing;
@@ -2264,6 +2278,8 @@ step_computer(
 	return g_ptr_array_index(self->computers, step->index);
 }
 
+static void stop_now(ClawtBroker *self);
+
 static void
 on_step_done(
 	GObject      *source,
@@ -2276,7 +2292,22 @@ on_step_done(
 	g_autoptr(GError) error = NULL;
 	gboolean ok = clawt_computer_lifecycle_finish(computer, result, &error);
 
+	if (step->op == CLAWT_COMPUTER_LIFECYCLE_START)
+		self->start_in_flight = FALSE;
+
 	if (step->generation != self->generation) {
+		/*
+		 * The stop that superseded this start was waiting for it: a
+		 * container it made is one to stop, and a start that failed
+		 * leaves nothing to ask podman about.
+		 */
+		if (step->op == CLAWT_COMPUTER_LIFECYCLE_START &&
+		    self->stop_pending) {
+			if (ok)
+				self->up = TRUE;
+			self->stop_pending = FALSE;
+			stop_now(self);
+		}
 		step_free(step);
 		return;
 	}
@@ -2356,6 +2387,7 @@ run_step(
 			? "its image" : "nothing");
 
 		set_state(step->self, CLAWT_BROKER_STATE_STARTING, detail);
+		step->self->start_in_flight = TRUE;
 	}
 
 	clawt_computer_lifecycle_async(computer, step->op, step->self->context,
@@ -2428,6 +2460,26 @@ clawt_broker_stop(
 	stop_watch(self);
 
 	/*
+	 * A START still on its worker is waited for, never raced: its
+	 * answer, stale by the generation above, runs the stop
+	 * (on_step_done()).  STOPPING meanwhile, so a start or restart
+	 * pressed now queues behind it as it would behind any stop.
+	 */
+	if (self->start_in_flight) {
+		self->stop_pending = TRUE;
+		set_state(self, CLAWT_BROKER_STATE_STOPPING, NULL);
+		return;
+	}
+
+	stop_now(self);
+}
+
+/* The stop itself, once no START is in flight. */
+static void
+stop_now(
+	ClawtBroker *self
+){
+	/*
 	 * Nothing this daemon started is nothing to stop.  Building the
 	 * containers just to stop them would make <state_dir>/broker and its
 	 * secrets for a broker nobody turned on, and ask podman about it.  A
@@ -2439,16 +2491,21 @@ clawt_broker_stop(
 	 * had a container.  The synchronous stop already returns in that
 	 * case.  This one used to run the chain anyway, and the warning
 	 * from that request is dispatched by whatever next iterates this
-	 * context.  A stop while STARTING still runs the chain: the worker
-	 * may already have created the container.
+	 * context.  A START that was in flight has answered by now (see
+	 * clawt_broker_stop()), and set up if it made a container, so up is
+	 * the whole answer.
 	 */
-	if (self->computers == NULL ||
-	    (!self->up && self->state != CLAWT_BROKER_STATE_STARTING)) {
+	if (self->computers == NULL || !self->up) {
 		set_state(self,
 		          (self->config != NULL &&
 		           self->flavour->enabled(self->config))
 		          ? CLAWT_BROKER_STATE_STOPPED
 		          : CLAWT_BROKER_STATE_DISABLED, NULL);
+
+		if (self->start_after_stop) {
+			self->start_after_stop = FALSE;
+			broker_begin_start(self);
+		}
 		return;
 	}
 
@@ -2480,6 +2537,7 @@ clawt_broker_stop_sync(
 
 	self->generation++;
 	self->start_after_stop = FALSE;
+	self->stop_pending = FALSE;
 	stop_watch(self);
 
 	if (self->computers == NULL || !self->up)
