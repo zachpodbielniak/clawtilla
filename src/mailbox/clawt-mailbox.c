@@ -44,6 +44,75 @@ typedef struct {
 } MailboxFile;
 
 /*
+ * The files whose close is still queued on the writer (VENTURE #416):
+ * expanded path -> how many closes.  A mailbox going away no longer
+ * waits for the writer to reach its close, so for a moment its file is
+ * still open there with writes ahead of the close.  A mailbox opened on
+ * the writer (clawt_mailbox_new_deferred()) is ordered behind those
+ * writes anyway; one opened on the calling thread (clawt_mailbox_new())
+ * would read the file before they land, so it asks this table and
+ * waits for the writer only when the same file is still closing --
+ * an agent removed and added again at once, never a delivery.
+ */
+static GMutex      closing_lock;
+static GHashTable *closing_paths;
+
+/* The close job's data: the file, and the path it is closing for. */
+typedef struct {
+    MailboxFile *file;
+    gchar       *path;
+} MailboxClose;
+
+static void
+closing_note(
+	const gchar *path
+){
+	guint count;
+
+	g_mutex_lock(&closing_lock);
+	if (closing_paths == NULL)
+		closing_paths = g_hash_table_new_full(g_str_hash, g_str_equal,
+		                                      g_free, NULL);
+	count = GPOINTER_TO_UINT(g_hash_table_lookup(closing_paths, path));
+	g_hash_table_replace(closing_paths, g_strdup(path),
+	                     GUINT_TO_POINTER(count + 1));
+	g_mutex_unlock(&closing_lock);
+}
+
+static void
+closing_done(
+	const gchar *path
+){
+	guint count;
+
+	g_mutex_lock(&closing_lock);
+	count = (closing_paths != NULL)
+		? GPOINTER_TO_UINT(g_hash_table_lookup(closing_paths, path)) : 0;
+	if (count <= 1) {
+		if (closing_paths != NULL)
+			g_hash_table_remove(closing_paths, path);
+	} else {
+		g_hash_table_replace(closing_paths, g_strdup(path),
+		                     GUINT_TO_POINTER(count - 1));
+	}
+	g_mutex_unlock(&closing_lock);
+}
+
+static gboolean
+closing_pending(
+	const gchar *path
+){
+	gboolean pending;
+
+	g_mutex_lock(&closing_lock);
+	pending = closing_paths != NULL &&
+	          g_hash_table_contains(closing_paths, path);
+	g_mutex_unlock(&closing_lock);
+
+	return pending;
+}
+
+/*
  * Held posts (VENTURE #361 follow-up): see clawt-mailbox-private.h.
  *
  * One entry per post the file does not have yet.  The writer thread sets
@@ -686,9 +755,11 @@ quarantine_and_recreate(ClawtMailbox *self, GError **error)
  * listing never misses a write that was still queued.
  *
  * Closing pushes a job that closes the file, behind every write, and
- * waits for the writer to reach it (clawt_mailbox_finalize()), so a
- * mailbox opened again on the same file sees all of it, and nothing is
- * written after the close.
+ * does not wait for it (clawt_mailbox_finalize(), VENTURE #416): nothing
+ * is written after the close, and a mailbox opened again on the same
+ * file sees all of it -- on the writer because it is queued behind the
+ * close, on the calling thread because clawt_mailbox_new() waits for the
+ * writer while that file is still closing.
  *
  * What it costs: a write the writer has not run yet is not on disk.  A
  * process killed outright loses the writes still queued -- in practice
@@ -870,8 +941,37 @@ held_landing_free(
 ){
 	HeldLanding *landing = data;
 
+	guint i;
+
 	if (landing == NULL)
 		return;
+
+	/*
+	 * A landing that never reached the main context (the context went
+	 * first) still owes its senders an answer.  held_landed() takes
+	 * each post it answers out of the table, so anything left here was
+	 * never told: refused, since nobody can say it landed.
+	 */
+	for (i = 0; i < landing->ids->len; i++) {
+		gpointer key = NULL;
+		gpointer value = NULL;
+		gboolean found;
+
+		g_mutex_lock(&landing->held->lock);
+		found = g_hash_table_steal_extended(landing->held->posts,
+		            g_ptr_array_index(landing->ids, i), &key, &value);
+		g_mutex_unlock(&landing->held->lock);
+
+		if (found) {
+			HeldPost *post = value;
+
+			held_answer(g_steal_pointer(&post->waiters), HELD_REFUSED,
+			            post->error);
+			g_free(key);
+			held_post_free(post);
+		}
+	}
+
 	g_ptr_array_unref(landing->ids);
 	held_table_unref(landing->held);
 	g_weak_ref_clear(&landing->mailbox);
@@ -1108,7 +1208,27 @@ mailbox_close_run(
 	gpointer data
 ){
 	(void)data;
-	/* the destroy notify, mailbox_file_free(), closes it */
+	/* the destroy notify, mailbox_close_free(), closes it */
+}
+
+static void mailbox_file_free(gpointer data);
+
+/*
+ * Closes the file, then says the path is free -- in that order, so a
+ * mailbox opened on it after closing_pending() says no reads a closed
+ * file with every write in it.
+ */
+static void
+mailbox_close_free(
+	gpointer data
+){
+	MailboxClose *close = data;
+
+	mailbox_file_free(close->file);
+	if (close->path != NULL)
+		closing_done(close->path);
+	g_free(close->path);
+	g_free(close);
 }
 
 /*
@@ -1407,6 +1527,16 @@ clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
     self = g_object_new(CLAWT_TYPE_MAILBOX, NULL);
     self->agent_id = g_strdup(agent_id);
     self->db_path = clawt_expand_path(db_path);
+
+    /*
+     * The same file, still closing behind a mailbox that went away (an
+     * agent removed and added again): its last writes are queued ahead
+     * of the close, and reading the file now would miss them.  Waits
+     * for the writer only then -- never on the writer itself, which
+     * would wait for its own job.
+     */
+    if (closing_pending(self->db_path) && !clawt_store_writer_is_current())
+        clawt_store_writer_flush();
 
     dir = g_path_get_dirname(self->db_path);
     if (!clawt_ensure_dir(dir, 0700, error)) {
@@ -3624,28 +3754,37 @@ clawt_mailbox_finalize(GObject *object)
     ClawtMailbox *self = CLAWT_MAILBOX(object);
 
     /*
-     * The file's last job, behind every write the copy made, then a wait
-     * for the writer to reach it (VENTURE #361).  Deterministic: once
-     * this returns every write is on disk and the file is closed, so a
-     * mailbox opened on it again reads everything, and nothing is
-     * written after the close.  The one blocking wait in the mailbox,
-     * on a mailbox going away -- an agent removed, a daemon stopping --
-     * never on a delivery.
+     * The file's last job, behind every write the copy made (VENTURE
+     * #361), and no wait for it (VENTURE #416).  The writer runs its
+     * jobs in the order they were pushed, so every write still reaches
+     * the file and nothing is written after the close -- what the wait
+     * used to buy.  The wait itself was a stall of the daemon's context
+     * for as long as the writer took to get there, on every agent
+     * removed.  A mailbox opened on the same file before the close has
+     * run is the one thing that can tell the difference: one opened on
+     * the writer is ordered behind it, and clawt_mailbox_new() waits
+     * for it (closing_pending()).
      */
     if (self->file != NULL) {
-        clawt_store_writer_push(mailbox_close_run, g_steal_pointer(&self->file),
-                                mailbox_file_free);
-        if (!clawt_store_writer_is_current())
-            clawt_store_writer_flush();
+        MailboxClose *close = g_new0(MailboxClose, 1);
+
+        close->file = g_steal_pointer(&self->file);
+        if (self->db_path != NULL && !path_is_memory(self->db_path)) {
+            close->path = g_strdup(self->db_path);
+            closing_note(close->path);
+        }
+        clawt_store_writer_push(mailbox_close_run, close, mailbox_close_free);
     }
     g_clear_pointer(&self->batch, g_ptr_array_unref);
 
     /*
-     * Held posts whose news has not reached the main context yet.  After
-     * the flush every one has its answer (or never will, if the writer
-     * is this thread), so the senders hear it now -- from an idle, not
-     * from inside a finalize -- and the landing that arrives later finds
-     * nothing left to do.
+     * Held posts.  One the writer has not reached is answered by its own
+     * landing, which holds the table and answers from the main context
+     * whether or not the mailbox is still there (held_landed()), or as
+     * refused if it never gets there (held_landing_free()).  One the
+     * writer has answered but whose news has not reached the main
+     * context yet is answered now, from an idle rather than from inside
+     * a finalize; its landing then finds nothing left to do.
      */
     if (self->held != NULL) {
         GHashTableIter iter;
@@ -3657,6 +3796,8 @@ clawt_mailbox_finalize(GObject *object)
         while (g_hash_table_iter_next(&iter, &key, &value)) {
             HeldPost *post = value;
 
+            if (post->state == HELD_WAITING)
+                continue;
             if (post->waiters != NULL)
                 held_answer_later(self->context, post);
             g_hash_table_iter_steal(&iter);

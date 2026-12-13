@@ -61,8 +61,11 @@ struct _ClawtMailboxFilter {
  * The file is read once, here, into an in-memory copy that every later
  * call reads and writes; the copy's writes reach the file on the store
  * writer thread, in order (VENTURE #361).  Dropping the last reference
- * waits for the writer to finish this mailbox's writes and closes the
- * file.  A @db_path of ":memory:" has no file and no writer.
+ * queues the file's close behind this mailbox's writes without waiting
+ * for it (VENTURE #416).  Opening a file whose close is still queued
+ * waits for the writer first, so a mailbox made again on the same file
+ * reads every write.  A @db_path of ":memory:" has no file and no
+ * writer.
  *
  * Returns: (transfer full) (nullable): the mailbox, or %NULL
  */

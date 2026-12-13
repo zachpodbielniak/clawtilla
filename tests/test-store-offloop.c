@@ -854,9 +854,10 @@ test_ack_then_lease_in_order(void)
 }
 
 /*
- * Closing a mailbox with writes queued: the close waits for them, and
- * nothing reaches the file afterwards -- the file is the same a moment
- * later as when the close returned.
+ * Closing a mailbox with writes queued (VENTURE #416): the close returns
+ * without waiting for the slow store, every queued write still reaches
+ * the file, and nothing reaches it after the close -- once the writer
+ * has drained, the file is the same a moment later.
  */
 static void
 test_close_drains_then_stops(void)
@@ -868,6 +869,7 @@ test_close_drains_then_stops(void)
 	g_autoptr(GError) error = NULL;
 	GStatBuf closed;
 	GStatBuf later;
+	gint64 start;
 	guint i;
 
 	mailbox = clawt_mailbox_new("worker", path, &error);
@@ -883,7 +885,12 @@ test_close_drains_then_stops(void)
 		g_assert_nonnull(id);
 	}
 
+	/* five writes and a close queued at 30 ms each: none of it waited */
+	start = g_get_monotonic_time();
 	g_clear_object(&mailbox);
+	g_assert_cmpint(g_get_monotonic_time() - start, <, 30 * 1000);
+
+	clawt_store_writer_flush();
 	g_assert_cmpint(g_stat(path, &closed), ==, 0);
 	g_usleep(150 * 1000);
 	g_assert_cmpint(g_stat(path, &later), ==, 0);
@@ -897,6 +904,157 @@ test_close_drains_then_stops(void)
 
 	g_clear_object(&reopened);
 	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A mailbox made again on a file whose close is still queued -- an agent
+ * removed and added back at once -- reads every write the old one
+ * queued: clawt_mailbox_new() waits for the writer only then.
+ */
+static void
+test_reopen_while_closing(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-reopen-XXXXXX",
+	                                       NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(ClawtMailbox) reopened = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	mailbox = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	for (i = 0; i < 3; i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("user",
+			"worker", "still queued at the close");
+		g_autofree gchar *id = clawt_mailbox_post(mailbox, item, &error);
+
+		g_assert_no_error(error);
+	}
+	g_clear_object(&mailbox);
+
+	/* straight away, with all three writes and the close still queued */
+	reopened = clawt_mailbox_new("worker", path, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_depth(reopened), ==, 3);
+	clawt_store_writer_set_delay(0);
+
+	g_clear_object(&reopened);
+	clawt_store_writer_flush();
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * VENTURE #416: removing an agent dropped its mailbox, and the mailbox's
+ * close waited for the store writer to reach it -- on the daemon's
+ * context, behind every write still queued.  With the store slowed and
+ * writes queued, agent.remove answers at once, a 50 ms tick keeps
+ * firing, and the agent added back under the same id reads every write
+ * the removed one queued.
+ */
+typedef struct {
+	Fixture  *fixture;
+	gint64    took;
+	gboolean  done;
+	gboolean  ok;
+} Removal;
+
+static void on_opened(ClawtMailbox *mailbox, gboolean ok, const gchar *error,
+                      gpointer data);
+
+static gboolean
+remove_worker(
+	gpointer data
+){
+	Removal *removal = data;
+	g_autoptr(JsonNode) request = clawt_ipc_request_new("agent.remove", "r1");
+	g_autoptr(JsonNode) reply = NULL;
+	gint64 start = g_get_monotonic_time();
+
+	clawt_ipc_frame_set_payload(request,
+		clawt_ipc_payload_new("agent", "worker", NULL));
+	reply = clawt_daemon_handle_request(removal->fixture->daemon, request);
+	removal->took = g_get_monotonic_time() - start;
+	removal->ok = reply != NULL && !clawt_ipc_frame_is_error(reply);
+	removal->done = TRUE;
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+test_agent_removal_keeps_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	Removal removal = { 0 };
+	Ticker ticker;
+	GSource *tick;
+	GSource *idle;
+	gint opened = 0;
+	guint i;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	g_main_context_push_thread_default(fixture.context);
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	agent = clawt_agent_manager_get(fixture.daemon->agents, "worker");
+	mailbox = clawt_agent_get_mailbox(agent);
+	g_assert_nonnull(mailbox);
+
+	/* five writes queued behind a slow disk, then the removal */
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	for (i = 0; i < 5; i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("user",
+			"worker", "queued when the agent was removed");
+		g_autofree gchar *id = clawt_mailbox_post(mailbox, item, &error);
+
+		g_assert_no_error(error);
+	}
+	mailbox = NULL;
+	agent = NULL;
+
+	removal.fixture = &fixture;
+	tick = ticker_attach(fixture.context, &ticker);
+	idle = g_idle_source_new();
+	g_source_set_callback(idle, remove_worker, &removal, NULL);
+	g_source_attach(idle, fixture.context);
+	g_source_unref(idle);
+
+	run_for(fixture.context, 3 * STORE_DELAY_MS * 1000, &removal.done);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("agent.remove took %" G_GINT64_FORMAT " us, longest gap %"
+	               G_GINT64_FORMAT " us over %u ticks", removal.took,
+	               ticker.max_gap, ticker.ticks);
+	g_assert_true(removal.ok);
+	g_assert_null(clawt_agent_manager_get(fixture.daemon->agents, "worker"));
+	g_assert_cmpint(removal.took, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+
+	/* added back at once: opened behind the close, with all five */
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config, "worker",
+	                                        &error));
+	g_assert_no_error(error);
+	clawt_agent_manager_load(fixture.daemon->agents, NULL);
+	agent = clawt_agent_manager_get(fixture.daemon->agents, "worker");
+	g_assert_nonnull(agent);
+	mailbox = clawt_agent_get_mailbox(agent);
+	if (clawt_mailbox_is_loading(mailbox)) {
+		g_signal_connect(mailbox, "opened", G_CALLBACK(on_opened), &opened);
+		run_for(fixture.context, 0, (const gboolean *)&opened);
+		g_assert_cmpint(opened, ==, 1);
+	}
+	clawt_store_writer_set_delay(0);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 5);
+
+	g_main_context_pop_thread_default(fixture.context);
+	fixture_teardown(&fixture);
 }
 
 /* ── A mailbox opened on the writer (VENTURE #416) ───────────────── */
@@ -1378,6 +1536,10 @@ main(int argc, char *argv[])
 	                test_lease_ack_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/mailbox/ack-then-lease-in-order",
 	                test_ack_then_lease_in_order);
+	g_test_add_func("/store-offloop/mailbox/reopen-while-closing",
+	                test_reopen_while_closing);
+	g_test_add_func("/store-offloop/agent/removal-keeps-the-loop",
+	                test_agent_removal_keeps_the_loop);
 	g_test_add_func("/store-offloop/mailbox/close-drains-then-stops",
 	                test_close_drains_then_stops);
 	g_test_add_func("/store-offloop/mailbox/deferred-open-new-file",
