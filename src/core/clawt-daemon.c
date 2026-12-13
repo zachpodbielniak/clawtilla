@@ -11598,8 +11598,11 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
         self->config = g_steal_pointer(&reloaded);
         clawt_daemon_skill_tests_readd(self, previous);
         clawt_daemon_rehearsal_readd(self, previous);
-        /* ...and neither are ephemeral agents: their store says who */
-        clawt_daemon_ephemeral_load(self);
+        /*
+         * ...and neither are ephemeral agents: carried from memory, which
+         * is ahead of their store while its write is queued.
+         */
+        clawt_daemon_ephemeral_carry(self, previous);
         g_clear_object(&previous);
     }
 

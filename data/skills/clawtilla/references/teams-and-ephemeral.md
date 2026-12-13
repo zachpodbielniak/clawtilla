@@ -145,7 +145,7 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 
 ### Persistence
 
-Never written to `clawtilla.yaml` (no save, revision, export or fleet pack). Stored in `<state_dir>/ephemeral.yaml` (0600), restored at start and after every reload; an unrestorable entry is skipped with a warning. `clawtilla agent list` marks them `[ephemeral, <parent>'s]`, plus `done` when awaiting reap.
+Never written to `clawtilla.yaml` (no save, revision, export or fleet pack). Stored in `<state_dir>/ephemeral.yaml` (0600), restored at start and carried over in memory by every reload (the store's write is queued, so a reload never reads it back); an unrestorable entry is skipped with a warning. `clawtilla agent list` marks them `[ephemeral, <parent>'s]`, plus `done` when awaiting reap.
 
 ### Troubleshooting
 

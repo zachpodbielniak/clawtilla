@@ -108,7 +108,7 @@ Removing a helper with ~agent.remove~ (the clients' Delete, ~clawtilla agent rm~
 :CUSTOM_ID: persistence
 :END:
 
-Helpers survive a daemon restart and a config reload, until they are reaped.  They are never written to ~clawtilla.yaml~ -- no save, revision, export or fleet pack contains one -- but to their own store, ~<state_dir>/ephemeral.yaml~ (mode 0600, since an entry copies its parent's settings), written on every change and read back at start and after every reload.  An entry that cannot be restored (an id now taken by a file agent, a malformed entry) is skipped with a warning naming why; the rest are restored.
+Helpers survive a daemon restart and a config reload, until they are reaped.  They are never written to ~clawtilla.yaml~ -- no save, revision, export or fleet pack contains one -- but to their own store, ~<state_dir>/ephemeral.yaml~ (mode 0600, since an entry copies its parent's settings), written on every change (on the store writer) and read back at start.  A reload carries them over from the configuration it replaces rather than reading the store again: the store's write is queued, and a reload straight after a spawn read the file before it had landed, dropped the new helper from the running fleet, and the next write of the store lost it for good (VENTURE #426).  An entry that cannot be restored or carried over (an id now taken by a file agent, a malformed entry) is skipped with a warning naming why; the rest are restored.
 
 ** Configuration
 :PROPERTIES:
