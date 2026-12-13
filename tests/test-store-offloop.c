@@ -962,7 +962,11 @@ test_deferred_open_new_file(void)
 	g_clear_object(&mailbox);
 	reopened = clawt_mailbox_new("fresh", path, &error);
 	g_assert_no_error(error);
-	g_assert_nonnull(clawt_mailbox_get(reopened, id));
+	{
+		g_autoptr(ClawtMailboxItem) kept = clawt_mailbox_get(reopened, id);
+
+		g_assert_nonnull(kept);
+	}
 	g_assert_cmpuint(clawt_mailbox_depth(reopened), ==, 1);
 
 	g_clear_object(&reopened);
@@ -1051,7 +1055,12 @@ test_deferred_open_loads_the_file(void)
 
 	/* the old and the new, and the old pending one announced */
 	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 2);
-	g_assert_nonnull(clawt_mailbox_get(mailbox, old_id));
+	{
+		g_autoptr(ClawtMailboxItem) loaded = clawt_mailbox_get(mailbox,
+		                                                       old_id);
+
+		g_assert_nonnull(loaded);
+	}
 	g_assert_true(g_ptr_array_find_with_equal_func(added, old_id,
 	                                               g_str_equal, NULL));
 	turns = clawt_mailbox_turn_list_open(mailbox);
