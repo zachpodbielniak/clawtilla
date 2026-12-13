@@ -129,6 +129,25 @@ guint clawt_agent_manager_start_all(ClawtAgentManager *self);
 void clawt_agent_manager_stop_all(ClawtAgentManager *self);
 
 /**
+ * clawt_agent_manager_set_open_deferred:
+ * @self: a #ClawtAgentManager
+ * @deferred: whether an agent built from now on opens its files off the
+ *   calling thread
+ *
+ * When set, clawt_agent_manager_load() builds each agent it adds with
+ * a mailbox from clawt_mailbox_new_deferred() and a memory store that
+ * opens on first use, so adding an agent while the daemon serves reads
+ * and writes no file on the daemon's context (VENTURE #416).  Off by
+ * default, and off for the load at daemon start, where what an agent's
+ * files hold must be there before turns are recovered and tasks are
+ * reconciled.
+ *
+ * Since: 0.87.0
+ */
+void clawt_agent_manager_set_open_deferred(ClawtAgentManager *self,
+                                           gboolean           deferred);
+
+/**
  * clawt_agent_manager_set_state_dir:
  * @self: a #ClawtAgentManager
  * @state_dir: where mailboxes and per-agent state live

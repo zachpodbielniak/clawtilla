@@ -39,6 +39,7 @@
 #include "core/clawt-notice-store.h"
 #include "decision/clawt-decision-store.h"
 #include "task/clawt-handoff-store.h"
+#include "clawt-store-writer.h"
 
 #define WRITES 20
 
@@ -432,6 +433,7 @@ test_read_store(void)
 
     g_assert_no_error(error);
     g_assert_true(clawt_read_store_set(store, "dm:a:b", "m-0", 1, &error));
+    clawt_store_writer_flush();
 
     sync_count = 0;
     for (i = 1; i <= WRITES; i++) {
@@ -442,6 +444,8 @@ test_read_store(void)
         g_assert_no_error(error);
     }
 
+    /* written on the store writer (VENTURE #416): counted once they are */
+    clawt_store_writer_flush();
     g_assert_cmpuint(sync_count, ==, 0);
 
     g_clear_object(&store);

@@ -24,6 +24,13 @@ struct _ClawtMemoryStore {
 
     /* memories.journal_keep: journal rows kept, 0 for all of them. */
     guint journal_keep;
+
+    /*
+     * Held around every call (VENTURE #416): a store is used from the
+     * daemon's context and from the pool thread the clawtilla_memory_*
+     * tools run on.  Recursive, because one call makes another.
+     */
+    GRecMutex lock;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtMemoryStore, clawt_memory_store, G_TYPE_OBJECT)
@@ -307,39 +314,31 @@ journal_write(ClawtMemoryStore *self, const gchar *action,
     return row;
 }
 
-ClawtMemoryStore *
-clawt_memory_store_new(const gchar *path, GError **error)
+/*
+ * The file opened: its directory made, the schema applied, full text
+ * found or not.  On whichever thread first needs it, under the lock.
+ * A failure leaves no connection, so the next call tries again.
+ */
+static gboolean
+store_open(ClawtMemoryStore *self, GError **error)
 {
-    g_autoptr(ClawtMemoryStore) self = NULL;
-    g_autofree gchar *dir = NULL;
+    g_autofree gchar *dir = g_path_get_dirname(self->path);
     gchar *message = NULL;
 
-    g_return_val_if_fail(path != NULL, NULL);
-
-    self = g_object_new(CLAWT_TYPE_MEMORY_STORE, NULL);
-    self->path = g_strdup(path);
-
-    dir = g_path_get_dirname(path);
-
     if (!clawt_ensure_dir(dir, 0700, error))
-        return NULL;
+        return FALSE;
 
-    if (sqlite3_open(path, &self->db) != SQLITE_OK) {
+    if (sqlite3_open(self->path, &self->db) != SQLITE_OK) {
         fail(self, error, "could not open the memory store");
-        return NULL;
+        goto failed;
     }
 
-    /*
-     * The connection is usable even when open fails -- that is how
-     * sqlite3_errmsg() works on it -- so it is closed by dispose either
-     * way rather than stranded.
-     */
     if (sqlite3_exec(self->db, SCHEMA, NULL, NULL, &message) != SQLITE_OK) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not create the memory schema: %s",
                     message != NULL ? message : "unknown");
         sqlite3_free(message);
-        return NULL;
+        goto failed;
     }
 
     /*
@@ -356,11 +355,74 @@ clawt_memory_store_new(const gchar *path, GError **error)
         sqlite3_free(message);
     }
 
+    return TRUE;
+
+failed:
+    /*
+     * The connection is usable even when open fails -- that is how
+     * sqlite3_errmsg() works on it -- so it is closed here rather than
+     * stranded.
+     */
+    sqlite3_close_v2(self->db);
+    self->db = NULL;
+    return FALSE;
+}
+
+/*
+ * Whether the store can answer: open already, or opened now.  A read of
+ * a lazy store whose file is not there sets @absent rather than making
+ * the file, because sqlite3_open() creates what it is given -- the same
+ * reason clawt_memory_scopes_open_for_read() asks before it opens.
+ */
+static gboolean
+store_ready(ClawtMemoryStore *self, gboolean write, gboolean *absent,
+            GError **error)
+{
+    if (absent != NULL)
+        *absent = FALSE;
+
+    if (self->db != NULL)
+        return TRUE;
+
+    if (!write && !g_file_test(self->path, G_FILE_TEST_EXISTS)) {
+        if (absent != NULL)
+            *absent = TRUE;
+        return FALSE;
+    }
+
+    return store_open(self, error);
+}
+
+ClawtMemoryStore *
+clawt_memory_store_new_lazy(const gchar *path)
+{
+    ClawtMemoryStore *self;
+
+    g_return_val_if_fail(path != NULL, NULL);
+
+    self = g_object_new(CLAWT_TYPE_MEMORY_STORE, NULL);
+    self->path = g_strdup(path);
+
+    return self;
+}
+
+ClawtMemoryStore *
+clawt_memory_store_new(const gchar *path, GError **error)
+{
+    g_autoptr(ClawtMemoryStore) self = NULL;
+
+    g_return_val_if_fail(path != NULL, NULL);
+
+    self = clawt_memory_store_new_lazy(path);
+
+    if (!store_open(self, error))
+        return NULL;
+
     return g_steal_pointer(&self);
 }
 
-gchar *
-clawt_memory_store_add(ClawtMemoryStore *self, ClawtMemory *memory,
+static gchar *
+store_add(ClawtMemoryStore *self, ClawtMemory *memory,
                        GError **error)
 {
     sqlite3_stmt *stmt = NULL;
@@ -473,8 +535,8 @@ clawt_memory_store_add(ClawtMemoryStore *self, ClawtMemory *memory,
     return g_strdup(id);
 }
 
-GPtrArray *
-clawt_memory_store_search(ClawtMemoryStore *self, const gchar *query,
+static GPtrArray *
+store_search(ClawtMemoryStore *self, const gchar *query,
                           const gchar *category, guint limit,
                           GError **error)
 {
@@ -573,8 +635,8 @@ clawt_memory_store_search(ClawtMemoryStore *self, const gchar *query,
     return g_steal_pointer(&out);
 }
 
-GPtrArray *
-clawt_memory_store_list(ClawtMemoryStore *self, const gchar *category,
+static GPtrArray *
+store_list(ClawtMemoryStore *self, const gchar *category,
                         gboolean pinned_only, guint limit, GError **error)
 {
     g_autoptr(GPtrArray) out = NULL;
@@ -619,8 +681,8 @@ clawt_memory_store_list(ClawtMemoryStore *self, const gchar *category,
     return g_steal_pointer(&out);
 }
 
-ClawtMemory *
-clawt_memory_store_get(ClawtMemoryStore *self, const gchar *id, GError **error)
+static ClawtMemory *
+store_get(ClawtMemoryStore *self, const gchar *id, GError **error)
 {
     g_autoptr(GPtrArray) one = NULL;
     ClawtMemory *memory = NULL;
@@ -686,15 +748,15 @@ set_flag(ClawtMemoryStore *self, const gchar *sql, const gchar *id,
     return ok;
 }
 
-gboolean
-clawt_memory_store_forget(ClawtMemoryStore *self, const gchar *id,
+static gboolean
+store_forget(ClawtMemoryStore *self, const gchar *id,
                           GError **error)
 {
     return clawt_memory_store_forget_as(self, id, NULL, error);
 }
 
-gboolean
-clawt_memory_store_forget_as(ClawtMemoryStore *self, const gchar *id,
+static gboolean
+store_forget_as(ClawtMemoryStore *self, const gchar *id,
                              const gchar *actor, GError **error)
 {
     gboolean was_pinned = FALSE;
@@ -717,15 +779,15 @@ clawt_memory_store_forget_as(ClawtMemoryStore *self, const gchar *id,
     return TRUE;
 }
 
-gboolean
-clawt_memory_store_pin(ClawtMemoryStore *self, const gchar *id,
+static gboolean
+store_pin(ClawtMemoryStore *self, const gchar *id,
                        gboolean pinned, GError **error)
 {
     return clawt_memory_store_pin_as(self, id, pinned, NULL, error);
 }
 
-gboolean
-clawt_memory_store_pin_as(ClawtMemoryStore *self, const gchar *id,
+static gboolean
+store_pin_as(ClawtMemoryStore *self, const gchar *id,
                           gboolean pinned, const gchar *actor,
                           GError **error)
 {
@@ -754,7 +816,9 @@ clawt_memory_store_set_journal_keep(ClawtMemoryStore *self, guint keep)
 {
     g_return_if_fail(CLAWT_IS_MEMORY_STORE(self));
 
+    g_rec_mutex_lock(&self->lock);
     self->journal_keep = keep;
+    g_rec_mutex_unlock(&self->lock);
 }
 
 /*
@@ -835,8 +899,8 @@ journal_from_row(ClawtMemoryStore *self, sqlite3_stmt *stmt)
     return entry;
 }
 
-GPtrArray *
-clawt_memory_store_journal(ClawtMemoryStore *self, const gchar *actor,
+static GPtrArray *
+store_journal(ClawtMemoryStore *self, const gchar *actor,
                            guint limit, GError **error)
 {
     g_autoptr(GPtrArray) out = NULL;
@@ -883,8 +947,8 @@ clawt_memory_store_journal(ClawtMemoryStore *self, const gchar *actor,
     return g_steal_pointer(&out);
 }
 
-gboolean
-clawt_memory_store_undo(ClawtMemoryStore *self, gint64 entry_id,
+static gboolean
+store_undo(ClawtMemoryStore *self, gint64 entry_id,
                         const gchar *actor, GError **error)
 {
     sqlite3_stmt *stmt = NULL;
@@ -1008,8 +1072,8 @@ clawt_memory_store_undo(ClawtMemoryStore *self, gint64 entry_id,
     return TRUE;
 }
 
-guint
-clawt_memory_store_count(ClawtMemoryStore *self, gboolean include_archived)
+static guint
+store_count(ClawtMemoryStore *self, gboolean include_archived)
 {
     sqlite3_stmt *stmt = NULL;
     guint count = 0;
@@ -1032,8 +1096,8 @@ clawt_memory_store_count(ClawtMemoryStore *self, gboolean include_archived)
     return count;
 }
 
-gboolean
-clawt_memory_store_has_full_text(ClawtMemoryStore *self)
+static gboolean
+store_has_full_text(ClawtMemoryStore *self)
 {
     g_return_val_if_fail(CLAWT_IS_MEMORY_STORE(self), FALSE);
 
@@ -1061,13 +1125,177 @@ clawt_memory_store_dispose(GObject *object)
 }
 
 static void
+clawt_memory_store_finalize(GObject *object)
+{
+    ClawtMemoryStore *self = CLAWT_MEMORY_STORE(object);
+
+    g_rec_mutex_clear(&self->lock);
+
+    G_OBJECT_CLASS(clawt_memory_store_parent_class)->finalize(object);
+}
+
+static void
 clawt_memory_store_class_init(ClawtMemoryStoreClass *klass)
 {
     G_OBJECT_CLASS(klass)->dispose = clawt_memory_store_dispose;
+    G_OBJECT_CLASS(klass)->finalize = clawt_memory_store_finalize;
 }
 
 static void
 clawt_memory_store_init(ClawtMemoryStore *self)
 {
     self->journal_keep = CLAWT_MEMORY_JOURNAL_KEEP_DEFAULT;
+    g_rec_mutex_init(&self->lock);
+}
+
+/* ── The calls, each under the lock and on an open store ──────────── */
+
+#define STORE_LOCK(self_) \
+    g_autoptr(GRecMutexLocker) locker = g_rec_mutex_locker_new(&(self_)->lock)
+
+static GPtrArray *
+no_memories(void)
+{
+    return g_ptr_array_new_with_free_func((GDestroyNotify)clawt_memory_free);
+}
+
+gchar *
+clawt_memory_store_add(ClawtMemoryStore *self, ClawtMemory *memory,
+                       GError **error)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, TRUE, NULL, error))
+        return NULL;
+    return store_add(self, memory, error);
+}
+
+GPtrArray *
+clawt_memory_store_search(ClawtMemoryStore *self, const gchar *query,
+                          const gchar *category, guint limit, GError **error)
+{
+    gboolean absent = FALSE;
+    STORE_LOCK(self);
+
+    if (!store_ready(self, FALSE, &absent, error))
+        return absent ? no_memories() : NULL;
+    return store_search(self, query, category, limit, error);
+}
+
+GPtrArray *
+clawt_memory_store_list(ClawtMemoryStore *self, const gchar *category,
+                        gboolean pinned_only, guint limit, GError **error)
+{
+    gboolean absent = FALSE;
+    STORE_LOCK(self);
+
+    if (!store_ready(self, FALSE, &absent, error))
+        return absent ? no_memories() : NULL;
+    return store_list(self, category, pinned_only, limit, error);
+}
+
+ClawtMemory *
+clawt_memory_store_get(ClawtMemoryStore *self, const gchar *id,
+                       GError **error)
+{
+    gboolean absent = FALSE;
+    STORE_LOCK(self);
+
+    if (!store_ready(self, FALSE, &absent, error)) {
+        if (absent)
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                        "no memory %s", id != NULL ? id : "");
+        return NULL;
+    }
+    return store_get(self, id, error);
+}
+
+gboolean
+clawt_memory_store_forget(ClawtMemoryStore *self, const gchar *id,
+                          GError **error)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, TRUE, NULL, error))
+        return FALSE;
+    return store_forget(self, id, error);
+}
+
+gboolean
+clawt_memory_store_forget_as(ClawtMemoryStore *self, const gchar *id,
+                             const gchar *actor, GError **error)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, TRUE, NULL, error))
+        return FALSE;
+    return store_forget_as(self, id, actor, error);
+}
+
+gboolean
+clawt_memory_store_pin(ClawtMemoryStore *self, const gchar *id,
+                       gboolean pinned, GError **error)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, TRUE, NULL, error))
+        return FALSE;
+    return store_pin(self, id, pinned, error);
+}
+
+gboolean
+clawt_memory_store_pin_as(ClawtMemoryStore *self, const gchar *id,
+                          gboolean pinned, const gchar *actor,
+                          GError **error)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, TRUE, NULL, error))
+        return FALSE;
+    return store_pin_as(self, id, pinned, actor, error);
+}
+
+GPtrArray *
+clawt_memory_store_journal(ClawtMemoryStore *self, const gchar *actor,
+                           guint limit, GError **error)
+{
+    gboolean absent = FALSE;
+    STORE_LOCK(self);
+
+    if (!store_ready(self, FALSE, &absent, error))
+        return absent ? g_ptr_array_new_with_free_func(
+                            (GDestroyNotify)clawt_memory_journal_entry_free)
+                      : NULL;
+    return store_journal(self, actor, limit, error);
+}
+
+gboolean
+clawt_memory_store_undo(ClawtMemoryStore *self, gint64 entry_id,
+                        const gchar *actor, GError **error)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, TRUE, NULL, error))
+        return FALSE;
+    return store_undo(self, entry_id, actor, error);
+}
+
+guint
+clawt_memory_store_count(ClawtMemoryStore *self, gboolean include_archived)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, FALSE, NULL, NULL))
+        return 0;
+    return store_count(self, include_archived);
+}
+
+gboolean
+clawt_memory_store_has_full_text(ClawtMemoryStore *self)
+{
+    STORE_LOCK(self);
+
+    if (!store_ready(self, FALSE, NULL, NULL))
+        return FALSE;
+    return store_has_full_text(self);
 }

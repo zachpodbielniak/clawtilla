@@ -198,6 +198,15 @@ struct _Rehearsal {
 
 	gboolean     finishing;
 	guint        save_source;
+
+	/*
+	 * Copies being cloned on a thread (VENTURE #416), by live agent: the
+	 * CopyMaking is the task's, named here so a second ask waits for it.
+	 * And why a clone that ran there did not go in, for a resolve that
+	 * asks again on a route that cannot wait.
+	 */
+	GHashTable  *making;          /* live -> CopyMaking *, borrowed */
+	GHashTable  *refused;         /* live -> gchar *why */
 };
 
 static void remove_source(ClawtDaemon *self, guint id);
@@ -209,6 +218,8 @@ rehearsal_free(Rehearsal *r)
 		remove_source(r->daemon, r->save_source);
 
 	g_hash_table_unref(r->pipes);
+	g_hash_table_unref(r->making);
+	g_hash_table_unref(r->refused);
 	g_ptr_array_unref(r->copies);
 	g_ptr_array_unref(r->calls);
 	g_ptr_array_unref(r->notes);
@@ -858,7 +869,8 @@ clone_workspace(const gchar  *from,
  * The live file is read once, here, and never opened by the copy.
  */
 static void
-copy_memories(Rehearsal *r, const gchar *live_state, const gchar *copy_state)
+copy_memories(GPtrArray *notes, const gchar *live_state,
+              const gchar *copy_state)
 {
 	g_autofree gchar *from = g_build_filename(live_state, "memory.db", NULL);
 	g_autofree gchar *into = g_build_filename(copy_state, "memory.db", NULL);
@@ -873,7 +885,7 @@ copy_memories(Rehearsal *r, const gchar *live_state, const gchar *copy_state)
 	uri = g_strdup_printf("file:%s?mode=ro", from);
 	if (sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
 	                    NULL) != SQLITE_OK) {
-		g_ptr_array_add(r->notes, g_strdup_printf(
+		g_ptr_array_add(notes, g_strdup_printf(
 			"%s's memories could not be read (%s); its copy starts "
 			"without them", live_state, db != NULL ? sqlite3_errmsg(db)
 			                                       : "no database"));
@@ -883,7 +895,7 @@ copy_memories(Rehearsal *r, const gchar *live_state, const gchar *copy_state)
 
 	sql = sqlite3_mprintf("VACUUM INTO %Q", into);
 	if (sqlite3_exec(db, sql, NULL, NULL, &message) != SQLITE_OK) {
-		g_ptr_array_add(r->notes, g_strdup_printf(
+		g_ptr_array_add(notes, g_strdup_printf(
 			"memories were not copied: %s", message != NULL ? message : "?"));
 		sqlite3_free(message);
 	}
@@ -1056,14 +1068,11 @@ login_copy(const gchar *from, const gchar *to, guint depth, gsize *budget,
  * refreshed token, a hook, a server -- stays there and goes with it.
  */
 static void
-copy_login(Rehearsal *r, Copy *copy, ClawtAgentConfig *live_config,
-           const gchar *copy_state)
+copy_login(GPtrArray *notes, Copy *copy, const gchar *copy_state)
 {
 	gsize budget = REHEARSAL_LOGIN_MAX;
 	gboolean clipped = FALSE;
 	guint i;
-
-	copy->logins = clawt_agent_confine_login_paths(live_config);
 
 	for (i = 0; copy->logins != NULL && copy->logins[i] != NULL; i++) {
 		g_autofree gchar *mine = clawt_agent_confine_private_login_path(
@@ -1075,13 +1084,13 @@ copy_login(Rehearsal *r, Copy *copy, ClawtAgentConfig *live_config,
 
 		if (g_mkdir_with_parents(parent, 0700) != 0 ||
 		    !login_copy(copy->logins[i], mine, 0, &budget, &clipped))
-			g_ptr_array_add(r->notes, g_strdup_printf(
+			g_ptr_array_add(notes, g_strdup_printf(
 				"%s's login %s could not be copied for its copy, which "
 				"starts without it", copy->live, copy->logins[i]));
 	}
 
 	if (clipped)
-		g_ptr_array_add(r->notes, g_strdup_printf(
+		g_ptr_array_add(notes, g_strdup_printf(
 			"%s's login is larger than a copy's may be; its copy has the "
 			"files that fit", copy->live));
 }
@@ -1114,18 +1123,74 @@ on_copy_started(ClawtDaemon  *self,
 		copy_remove(self, r, copy);
 }
 
-static Copy *
-copy_make(ClawtDaemon  *self,
-          Rehearsal    *r,
-          const gchar  *live,
-          GError      **error)
+/*
+ * Making a copy, in three parts (VENTURE #416).
+ *
+ * copy_begin() decides, on the daemon's context, from what is in
+ * memory: whether @live may be copied, the copy's id, its paths and the
+ * live logins it is given a copy of.  copy_clone_run() does the disk
+ * work -- the workspace cloned with cp, its memories with VACUUM INTO,
+ * its login copied file by file -- and touches nothing of the daemon's,
+ * so it runs on a pool thread.  copy_finish() puts the copy in the fleet,
+ * back on the daemon's context.  copy_make() runs the three in a row for
+ * a caller that cannot wait; copy_make_async() runs the middle one on a
+ * thread, which is what routing, rehearsal.start and clawtilla_rehearse
+ * use: a clone of a large workspace is seconds of cp, and on the
+ * daemon's context it held every agent, timer and client behind it.
+ */
+typedef struct {
+	gchar     *rid;
+	Copy      *copy;        /* owned until copy_finish() hands it over */
+	gchar     *live_state;
+	gchar     *copy_state;
+	GPtrArray *notes;       /* gathered by the clone, said in the report */
+	GError    *error;       /* the clone's own failure */
+	GSList    *waiters;     /* CopyWaiter: told when the copy is made */
+} CopyMaking;
+
+typedef void (*CopyMadeFunc)(ClawtDaemon  *self,
+                             const gchar  *rid,
+                             Copy         *copy,
+                             const GError *error,
+                             gpointer      data);
+
+typedef struct {
+	CopyMadeFunc   func;
+	gpointer       data;
+	GDestroyNotify destroy;
+} CopyWaiter;
+
+static guint copy_clone_delay_ms;
+
+void
+clawt_daemon_rehearsal_set_clone_delay(guint milliseconds)
+{
+	g_atomic_int_set(&copy_clone_delay_ms, milliseconds);
+}
+
+static void
+copy_making_free(CopyMaking *making)
+{
+	g_free(making->rid);
+	if (making->copy != NULL)
+		copy_free(making->copy);
+	g_free(making->live_state);
+	g_free(making->copy_state);
+	g_ptr_array_unref(making->notes);
+	g_clear_error(&making->error);
+	g_slist_free_full(making->waiters, g_free);
+	g_free(making);
+}
+
+static CopyMaking *
+copy_begin(ClawtDaemon  *self,
+           Rehearsal    *r,
+           const gchar  *live,
+           GError      **error)
 {
 	ClawtAgentConfig *live_config;
-	ClawtAgentConfig *copy_config;
 	g_autofree gchar *computer = NULL;
-	g_autofree gchar *live_state = NULL;
-	g_autofree gchar *copy_state = NULL;
-	g_auto(GStrv) hosts = NULL;
+	CopyMaking *making;
 	Copy *copy;
 
 	if (!clawt_daemon_rehearsal_can_copy(self, live, &computer, error))
@@ -1141,34 +1206,101 @@ copy_make(ClawtDaemon  *self,
 	copy->live_workspace = clawt_agent_config_get_workspace(live_config);
 	copy->manifest = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                       g_free);
+	/* its own login, never the live one (security review of #148) */
+	copy->logins = clawt_agent_confine_login_paths(live_config);
 
-	if (!clone_workspace(copy->live_workspace, copy->workspace, error)) {
-		clawt_remove_tree(copy->workspace, r->dir, NULL);
-		copy_free(copy);
-		return NULL;
-	}
+	making = g_new0(CopyMaking, 1);
+	making->rid = g_strdup(r->id);
+	making->copy = copy;
+	making->live_state = clawt_config_agent_state_dir(self->config, live);
+	making->copy_state = clawt_config_agent_state_dir(self->config,
+	                                                  copy->copy);
+	making->notes = g_ptr_array_new_with_free_func(g_free);
+
+	return making;
+}
+
+/* The disk work, on whichever thread: nothing of the daemon's touched. */
+static void
+copy_clone_run(CopyMaking *making)
+{
+	Copy *copy = making->copy;
+	guint delay = (guint)g_atomic_int_get(&copy_clone_delay_ms);
+
+	/* the test hook's slow disk */
+	if (delay > 0)
+		g_usleep((gulong)delay * 1000);
+
+	if (!clone_workspace(copy->live_workspace, copy->workspace,
+	                     &making->error))
+		return;
 	manifest_walk(copy->manifest, copy->workspace, NULL);
 
-	if (clawt_config_add_rehearsal_agent(self->config, copy->copy, live, r->id,
-	                                     copy->workspace, copy->computer,
-	                                     error) == NULL) {
-		clawt_remove_tree(copy->workspace, r->dir, NULL);
-		copy_free(copy);
+	/* Its memories, into its own state directory, and its own login. */
+	if (making->copy_state != NULL &&
+	    clawt_ensure_dir(making->copy_state, 0700, NULL)) {
+		if (making->live_state != NULL)
+			copy_memories(making->notes, making->live_state,
+			              making->copy_state);
+		copy_login(making->notes, copy, making->copy_state);
+	}
+}
+
+/*
+ * What a clone left on disk, for a copy that is not going into the
+ * fleet after all.  On the store writer: never the daemon's context.
+ */
+static void
+copy_clone_discard(ClawtDaemon *self, CopyMaking *making)
+{
+	g_autofree gchar *parent = g_path_get_dirname(making->copy->workspace);
+	g_autofree gchar *agents_root = g_build_filename(self->state_dir,
+	                                                 "agents", NULL);
+
+	clawt_store_writer_remove_tree(making->copy->workspace, parent,
+	                               "a rehearsal copy's clone");
+	if (making->copy_state != NULL)
+		clawt_store_writer_remove_tree(making->copy_state, agents_root,
+		                               "a rehearsal copy's state");
+}
+
+/*
+ * Puts a cloned copy in the fleet: configured, loaded, its network
+ * narrowed and started.  Takes the copy out of @making.
+ */
+static Copy *
+copy_finish(ClawtDaemon  *self,
+            Rehearsal    *r,
+            CopyMaking   *making,
+            GError      **error)
+{
+	ClawtAgentConfig *copy_config;
+	g_auto(GStrv) hosts = NULL;
+	Copy *copy;
+	guint i;
+
+	if (making->error != NULL) {
+		if (error != NULL)
+			*error = g_error_copy(making->error);
+		copy_clone_discard(self, making);
 		return NULL;
 	}
 
+	copy = making->copy;
+
+	if (clawt_config_add_rehearsal_agent(self->config, copy->copy, copy->live,
+	                                     r->id, copy->workspace,
+	                                     copy->computer, error) == NULL) {
+		copy_clone_discard(self, making);
+		return NULL;
+	}
+
+	making->copy = NULL;
 	g_ptr_array_add(r->copies, copy);
 
-	/* Its memories, into its own state directory. */
-	live_state = clawt_config_agent_state_dir(self->config, live);
-	copy_state = clawt_config_agent_state_dir(self->config, copy->copy);
-	if (copy_state != NULL && clawt_ensure_dir(copy_state, 0700, NULL) &&
-	    live_state != NULL)
-		copy_memories(r, live_state, copy_state);
-
-	/* And its own login, never the live one (security review of #148). */
-	if (copy_state != NULL)
-		copy_login(r, copy, live_config, copy_state);
+	for (i = 0; i < making->notes->len; i++)
+		g_ptr_array_add(r->notes,
+		                g_strdup(g_ptr_array_index(making->notes, i)));
 
 	if (g_strcmp0(copy->computer, "container") == 0)
 		g_ptr_array_add(r->notes, g_strdup_printf(
@@ -1176,7 +1308,7 @@ copy_make(ClawtDaemon  *self,
 			"image, made only on first use, with none of the live "
 			"container's state -- and clawtilla_computer_exec there is "
 			"contained, because the container cannot be taken off the "
-			"network in this version", live));
+			"network in this version", copy->live));
 
 	clawt_agent_manager_load(self->agents, NULL);
 	clawt_event_bus_emit(self->bus, "agent.created", copy->copy);
@@ -1217,6 +1349,160 @@ copy_make(ClawtDaemon  *self,
 	                              g_strdup(r->id), g_free);
 
 	return copy;
+}
+
+/*
+ * A copy of @live in @r, cloned, configured and started, on the calling
+ * thread: for a caller that cannot be answered later.  Refused, with the
+ * reason, for anything clawt_daemon_rehearsal_can_copy() refuses.
+ */
+static Copy *
+copy_make(ClawtDaemon  *self,
+          Rehearsal    *r,
+          const gchar  *live,
+          GError      **error)
+{
+	CopyMaking *making;
+	Copy *copy;
+
+	/* one already on its way on a thread would be made twice */
+	if (g_hash_table_contains(r->making, live)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s's copy is still being made; try again in a moment",
+		            live);
+		return NULL;
+	}
+
+	making = copy_begin(self, r, live, error);
+	if (making == NULL)
+		return NULL;
+
+	copy_clone_run(making);
+	copy = copy_finish(self, r, making, error);
+	copy_making_free(making);
+
+	return copy;
+}
+
+/* Back on the daemon's context: the clone is done, or failed. */
+static void
+on_copy_cloned(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	ClawtDaemon *self = CLAWT_DAEMON(user_data);
+	CopyMaking *making = g_task_get_task_data(G_TASK(result));
+	g_autoptr(GError) error = NULL;
+	Rehearsal *r = find(self, making->rid);
+	g_autofree gchar *live = g_strdup(making->copy->live);
+	Copy *copy = NULL;
+	GSList *waiters;
+	GSList *l;
+
+	(void)source;
+
+	if (r != NULL)
+		g_hash_table_remove(r->making, live);
+
+	/* The rehearsal ended while the clone ran: nothing goes in. */
+	if (r == NULL || !rehearsal_is_running(r)) {
+		g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "the rehearsal ended while %s's copy was made",
+		            making->copy->live);
+		copy_clone_discard(self, making);
+	} else {
+		copy = copy_finish(self, r, making, &error);
+
+		/* for a synchronous resolve that asks again, not to clone again */
+		if (copy == NULL && error != NULL)
+			g_hash_table_replace(r->refused, g_strdup(live),
+			                     g_strdup(error->message));
+	}
+
+	waiters = g_steal_pointer(&making->waiters);
+	for (l = waiters; l != NULL; l = l->next) {
+		CopyWaiter *waiter = l->data;
+
+		waiter->func(self, making->rid, copy, error, waiter->data);
+		if (waiter->destroy != NULL)
+			waiter->destroy(waiter->data);
+	}
+	g_slist_free_full(waiters, g_free);
+
+	g_object_unref(self);
+}
+
+static void
+copy_clone_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+	(void)source;
+	(void)cancellable;
+
+	copy_clone_run(data);
+	g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * A copy of @live in @r, cloned on a pool thread; @func is told on the
+ * daemon's context, with the copy or the reason there is none.  A second
+ * ask for the same agent while the first is cloning waits for it rather
+ * than cloning again.  @func may be called before this returns, for a
+ * refusal decided from memory.
+ */
+static void
+copy_make_async(ClawtDaemon    *self,
+                Rehearsal      *r,
+                const gchar    *live,
+                CopyMadeFunc    func,
+                gpointer        data,
+                GDestroyNotify  destroy)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GTask) task = NULL;
+	CopyWaiter *waiter = g_new0(CopyWaiter, 1);
+	CopyMaking *making;
+	Copy *done;
+
+	waiter->func = func;
+	waiter->data = data;
+	waiter->destroy = destroy;
+
+	making = g_hash_table_lookup(r->making, live);
+	if (making != NULL) {
+		making->waiters = g_slist_append(making->waiters, waiter);
+		return;
+	}
+
+	done = copy_of_live(r, live);
+	if (done == NULL) {
+		making = copy_begin(self, r, live, &error);
+		if (making == NULL) {
+			func(self, r->id, NULL, error, data);
+			if (destroy != NULL)
+				destroy(data);
+			g_free(waiter);
+			return;
+		}
+	} else {
+		func(self, r->id, done, NULL, data);
+		if (destroy != NULL)
+			destroy(data);
+		g_free(waiter);
+		return;
+	}
+
+	g_hash_table_remove(r->refused, live);
+	making->waiters = g_slist_append(making->waiters, waiter);
+	g_hash_table_insert(r->making, g_strdup(live), making);
+
+	if (self->main_context != NULL)
+		g_main_context_push_thread_default(self->main_context);
+	task = g_task_new(NULL, NULL, on_copy_cloned, g_object_ref(self));
+	if (self->main_context != NULL)
+		g_main_context_pop_thread_default(self->main_context);
+
+	/* r->making only names it: the task owns it, past the rehearsal */
+	g_task_set_task_data(task, making, (GDestroyNotify)copy_making_free);
+	g_task_run_in_thread(task, copy_clone_thread);
 }
 
 /* A copy and everything it left, gone: stopped, unsaved, removed. */
@@ -1269,7 +1555,8 @@ may_copy(Rehearsal *r, const gchar *live, gchar **why)
 		return FALSE;
 	}
 
-	if ((gint64)r->copies->len >= r->max_agents) {
+	if ((gint64)(r->copies->len + g_hash_table_size(r->making)) >=
+	    r->max_agents) {
 		*why = g_strdup_printf("the rehearsal already has its %"
 		                       G_GINT64_FORMAT " copies (rehearsal.max_agents)",
 		                       r->max_agents);
@@ -1317,10 +1604,28 @@ hook_resolve(const gchar  *agent_id,
 		return NULL;
 	}
 
+	/*
+	 * Cloned on a thread for this call (VENTURE #416, hook_make_copies())
+	 * and refused there: said, and not cloned again here.
+	 */
+	{
+		const gchar *refused = g_hash_table_lookup(r->refused, target);
+
+		if (refused != NULL) {
+			*why = g_strdup(refused);
+			g_ptr_array_add(r->notes, g_strdup_printf(
+				"%s was named and not copied: %s", target, refused));
+			return NULL;
+		}
+	}
+
 	if (!may_copy(r, target, why))
 		return NULL;
 
-	/* Made lazily, on the first delegation that names it. */
+	/*
+	 * Made lazily, on the first delegation that names it -- here only
+	 * for a route that cannot wait; the deferred one has made it already.
+	 */
 	copy = copy_make(self, r, target, &error);
 	if (copy == NULL) {
 		*why = g_strdup(error->message);
@@ -1331,6 +1636,97 @@ hook_resolve(const gchar  *agent_id,
 
 	rehearsal_save_later(r);
 	return g_strdup(copy->copy);
+}
+
+/*
+ * Whether naming @target from @agent_id would make a copy: a live agent
+ * of the fleet, not yet copied in that rehearsal and allowed to be.  The
+ * tools then take the deferred route, and hook_make_copies() clones it
+ * on a thread before the call is judged (VENTURE #416).
+ */
+static gboolean
+hook_wants_copy(const gchar *agent_id,
+                const gchar *target,
+                gpointer     user_data)
+{
+	ClawtDaemon *self = user_data;
+	Rehearsal *r = rehearsal_of_agent(self, agent_id);
+	g_autofree gchar *why = NULL;
+
+	if (r == NULL || target == NULL || !rehearsal_is_running(r) ||
+	    clawt_daemon_rehearsal_of(self, target) != NULL ||
+	    copy_of_live(r, target) != NULL ||
+	    clawt_config_get_agent(self->config, target) == NULL)
+		return FALSE;
+
+	if (g_hash_table_contains(r->making, target))
+		return TRUE;
+
+	return may_copy(r, target, &why);
+}
+
+typedef struct {
+	guint                    waiting;
+	ClawtMcpRehearsalReady   done;
+	gpointer                 data;
+} CopiesWait;
+
+static void
+on_one_copy_made(ClawtDaemon  *self,
+                 const gchar  *rid,
+                 Copy         *copy,
+                 const GError *error,
+                 gpointer      data)
+{
+	CopiesWait *wait = data;
+	Rehearsal *r = find(self, rid);
+
+	/* told in the words the resolve that follows will use */
+	(void)error;
+
+	if (copy != NULL && r != NULL)
+		rehearsal_save_later(r);
+
+	if (--wait->waiting > 0)
+		return;
+
+	wait->done(wait->data);
+	g_free(wait);
+}
+
+/*
+ * The copies @targets would need, cloned on a thread; @done once every
+ * one is made or refused.  What became of each is what the resolve that
+ * follows finds: the copy, or the refusal in r->refused.
+ */
+static void
+hook_make_copies(const gchar             *agent_id,
+                 const gchar * const     *targets,
+                 ClawtMcpRehearsalReady   done,
+                 gpointer                 done_data,
+                 gpointer                 user_data)
+{
+	ClawtDaemon *self = user_data;
+	Rehearsal *r = rehearsal_of_agent(self, agent_id);
+	CopiesWait *wait = g_new0(CopiesWait, 1);
+	guint i;
+
+	wait->done = done;
+	wait->data = done_data;
+	wait->waiting = 1;   /* held across the loop: a refusal answers at once */
+
+	for (i = 0; r != NULL && targets != NULL && targets[i] != NULL; i++) {
+		if (!hook_wants_copy(agent_id, targets[i], self))
+			continue;
+		wait->waiting++;
+		copy_make_async(self, r, targets[i], on_one_copy_made, wait, NULL);
+	}
+
+	if (--wait->waiting > 0)
+		return;
+
+	done(done_data);
+	g_free(wait);
 }
 
 static const gchar *
@@ -2211,23 +2607,24 @@ spec_limit(JsonObject   *spec,
 	return TRUE;
 }
 
+/*
+ * A rehearsal, decided from memory: its source, limits and allowed
+ * agents checked and its id given, in `preparing`.  Its directory and
+ * first copy are not made yet.  Not registered: the caller does that.
+ */
 static Rehearsal *
-rehearsal_start(ClawtDaemon  *self,
-                             JsonObject   *spec,
-                             const gchar  *started_by,
-                             const gchar  *notify_room,
-                             GError      **error)
+rehearsal_prepare(ClawtDaemon  *self,
+                  JsonObject   *spec,
+                  const gchar  *started_by,
+                  const gchar  *notify_room,
+                  GError      **error)
 {
 	g_autofree gchar *root = rehearsal_root(self);
-	g_autofree gchar *body = NULL;
 	const gchar *agents;
 	gdouble fleet_budget;
 	gint64 fleet_turns;
 	gint64 fleet_agents;
-	ClawtRoom *room;
-	ClawtTask *task;
 	Rehearsal *r;
-	Copy *first;
 
 	if (self->rehearsals == NULL)
 		self->rehearsals = g_hash_table_new_full(
@@ -2241,6 +2638,9 @@ rehearsal_start(ClawtDaemon  *self,
 	r->notes = g_ptr_array_new_with_free_func(g_free);
 	r->pipes = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
 	                                 (GDestroyNotify)pipe_free);
+	r->making = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	r->refused = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                   g_free);
 	r->state = g_strdup("preparing");
 	r->created_at = g_get_real_time() / G_USEC_PER_SEC;
 	r->started_by = g_strdup(started_by != NULL ? started_by : "user");
@@ -2302,20 +2702,24 @@ rehearsal_start(ClawtDaemon  *self,
 
 	r->id = new_id(self);
 	r->dir = g_build_filename(root, r->id, NULL);
-	if (!clawt_ensure_dir(root, 0700, error) ||
-	    !clawt_ensure_dir(r->dir, 0700, error)) {
-		rehearsal_free(r);
-		return NULL;
-	}
 
-	g_hash_table_insert(self->rehearsals, r->id, r);
+	return r;
+}
 
-	first = copy_make(self, r, r->agent, error);
-	if (first == NULL) {
-		clawt_remove_tree(r->dir, root, NULL);
-		g_hash_table_remove(self->rehearsals, r->id);
-		return NULL;
-	}
+/*
+ * A prepared rehearsal whose first copy is made: its room, its task,
+ * running, and the work delivered.  %NULL when that fails, and then the
+ * rehearsal is finished as failed -- @r is gone.
+ */
+static Rehearsal *
+rehearsal_launch(ClawtDaemon  *self,
+                 Rehearsal    *r,
+                 Copy         *first,
+                 GError      **error)
+{
+	g_autofree gchar *body = NULL;
+	ClawtRoom *room;
+	ClawtTask *task;
 
 	/* A room of its own, and the work as a task the copy is given. */
 	room = clawt_room_manager_get_rehearsal(self->rooms, r->id, first->copy);
@@ -2362,6 +2766,131 @@ rehearsal_start(ClawtDaemon  *self,
 	return r;
 }
 
+/* A rehearsal made on the calling thread, for a caller that cannot wait. */
+static Rehearsal *
+rehearsal_start(ClawtDaemon  *self,
+                JsonObject   *spec,
+                const gchar  *started_by,
+                const gchar  *notify_room,
+                GError      **error)
+{
+	g_autofree gchar *root = rehearsal_root(self);
+	Rehearsal *r;
+	Copy *first;
+
+	r = rehearsal_prepare(self, spec, started_by, notify_room, error);
+	if (r == NULL)
+		return NULL;
+
+	if (!clawt_ensure_dir(root, 0700, error) ||
+	    !clawt_ensure_dir(r->dir, 0700, error)) {
+		rehearsal_free(r);
+		return NULL;
+	}
+
+	g_hash_table_insert(self->rehearsals, r->id, r);
+
+	first = copy_make(self, r, r->agent, error);
+	if (first == NULL) {
+		clawt_remove_tree(r->dir, root, NULL);
+		g_hash_table_remove(self->rehearsals, r->id);
+		return NULL;
+	}
+
+	return rehearsal_launch(self, r, first, error);
+}
+
+/* A rehearsal started off the loop: told once it runs, or why not. */
+typedef void (*RehearsalStartedFunc)(ClawtDaemon  *self,
+                                     Rehearsal    *r,
+                                     const GError *error,
+                                     gpointer      data);
+
+typedef struct {
+	RehearsalStartedFunc func;
+	gpointer             data;
+	GDestroyNotify       destroy;
+} RehearsalStarting;
+
+static void
+rehearsal_starting_free(gpointer data)
+{
+	RehearsalStarting *starting = data;
+
+	if (starting->destroy != NULL)
+		starting->destroy(starting->data);
+	g_free(starting);
+}
+
+static void
+on_first_copy_made(ClawtDaemon  *self,
+                   const gchar  *rid,
+                   Copy         *copy,
+                   const GError *error,
+                   gpointer      data)
+{
+	RehearsalStarting *starting = data;
+	g_autoptr(GError) failed = NULL;
+	Rehearsal *r = find(self, rid);
+
+	if (r == NULL) {
+		g_set_error_literal(&failed, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "the rehearsal was cancelled while it started");
+		starting->func(self, NULL, failed, starting->data);
+		return;
+	}
+
+	/* No first copy: nothing was started, so nothing is reported. */
+	if (copy == NULL) {
+		g_autofree gchar *root = rehearsal_root(self);
+
+		clawt_store_writer_remove_tree(r->dir, root, "a rehearsal's directory");
+		g_hash_table_remove(self->rehearsals, rid);
+		starting->func(self, NULL, error, starting->data);
+		return;
+	}
+
+	r = rehearsal_launch(self, r, copy, &failed);
+	starting->func(self, r, failed, starting->data);
+}
+
+/*
+ * rehearsal_start(), with the first copy cloned on a pool thread
+ * (VENTURE #416): @func is told on the daemon's context, with the
+ * rehearsal running or the reason it is not -- the same answers, in the
+ * same words, as the synchronous form.  A refusal decided from memory
+ * is told before this returns.
+ */
+static void
+rehearsal_start_async(ClawtDaemon          *self,
+                      JsonObject           *spec,
+                      const gchar          *started_by,
+                      const gchar          *notify_room,
+                      RehearsalStartedFunc  func,
+                      gpointer              data,
+                      GDestroyNotify        destroy)
+{
+	g_autoptr(GError) error = NULL;
+	RehearsalStarting *starting = g_new0(RehearsalStarting, 1);
+	Rehearsal *r;
+
+	starting->func = func;
+	starting->data = data;
+	starting->destroy = destroy;
+
+	r = rehearsal_prepare(self, spec, started_by, notify_room, &error);
+	if (r == NULL) {
+		func(self, NULL, error, data);
+		rehearsal_starting_free(starting);
+		return;
+	}
+
+	/* its directories are made by the clone, on the thread */
+	g_hash_table_insert(self->rehearsals, r->id, r);
+	copy_make_async(self, r, r->agent, on_first_copy_made, starting,
+	                rehearsal_starting_free);
+}
+
 const gchar *
 clawt_daemon_rehearsal_begin(ClawtDaemon  *self,
                              JsonObject   *spec,
@@ -2374,6 +2903,18 @@ clawt_daemon_rehearsal_begin(ClawtDaemon  *self,
 
 	r = rehearsal_start(self, spec, started_by, NULL, error);
 	return r != NULL ? r->id : NULL;
+}
+
+/* What clawtilla_rehearse says of a rehearsal that is running. */
+static gchar *
+rehearse_started_text(Rehearsal *r)
+{
+	return g_strdup_printf(
+		"Rehearsal %s started: %s's copy has the work, with a budget of "
+		"$%.2f and %" G_GINT64_FORMAT " turns. Nothing it does leaves the "
+		"fleet. Its report arrives as a message when it ends; finish your "
+		"turn rather than waiting.", r->id, r->agent, r->budget_usd,
+		r->max_turns);
 }
 
 /* clawtilla_rehearse: started by an agent, reported back to it. */
@@ -2400,12 +2941,57 @@ hook_rehearse(const gchar *agent_id,
 		                       error->message);
 	}
 
-	return g_strdup_printf(
-		"Rehearsal %s started: %s's copy has the work, with a budget of "
-		"$%.2f and %" G_GINT64_FORMAT " turns. Nothing it does leaves the "
-		"fleet. Its report arrives as a message when it ends; finish your "
-		"turn rather than waiting.", r->id, r->agent, r->budget_usd,
-		r->max_turns);
+	return rehearse_started_text(r);
+}
+
+/* clawtilla_rehearse off the loop: the same words, once it runs. */
+typedef struct {
+	ClawtMcpRehearseDone done;
+	gpointer             data;
+} RehearseWait;
+
+static void
+on_tool_rehearsal_started(ClawtDaemon  *self,
+                          Rehearsal    *r,
+                          const GError *error,
+                          gpointer      data)
+{
+	RehearseWait *wait = data;
+	g_autofree gchar *text = NULL;
+
+	(void)self;
+
+	if (r == NULL)
+		text = g_strdup_printf("The rehearsal was not started: %s",
+		                       error != NULL ? error->message : "unknown");
+	else
+		text = rehearse_started_text(r);
+
+	wait->done(text, r == NULL, wait->data);
+}
+
+static void
+hook_rehearse_async(const gchar          *agent_id,
+                    const gchar          *room,
+                    JsonObject           *arguments,
+                    ClawtMcpRehearseDone  done,
+                    gpointer              done_data,
+                    gpointer              user_data)
+{
+	ClawtDaemon *self = user_data;
+	RehearseWait *wait;
+
+	if (clawt_daemon_rehearsal_of(self, agent_id) != NULL) {
+		done("A rehearsal's copy cannot start a rehearsal.", TRUE,
+		     done_data);
+		return;
+	}
+
+	wait = g_new0(RehearseWait, 1);
+	wait->done = done;
+	wait->data = done_data;
+	rehearsal_start_async(self, arguments, agent_id, room,
+	                      on_tool_rehearsal_started, wait, g_free);
 }
 
 /* ── Connectors, through a relay the daemon runs ──────────────────── */
@@ -2897,6 +3483,37 @@ handle_list(ClawtDaemon *self, JsonNode *request)
 	return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
+/* rehearsal.start's deferred answer: the summary, or the refusal. */
+static void
+on_ipc_rehearsal_started(ClawtDaemon  *self,
+                         Rehearsal    *r,
+                         const GError *error,
+                         gpointer      data)
+{
+	ClawtIpcPending *pending = data;
+	JsonNode *request = clawt_ipc_pending_get_request(pending);
+	g_autoptr(JsonBuilder) builder = NULL;
+
+	(void)self;
+
+	if (r == NULL) {
+		clawt_ipc_pending_respond(pending,
+			clawt_ipc_error_new(request,
+			                    error != NULL ? error->code
+			                                  : CLAWT_ERROR_FAILED,
+			                    error != NULL ? error->message
+			                                  : "the rehearsal did not start"));
+		return;
+	}
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	add_summary(builder, r, TRUE);
+	json_builder_end_object(builder);
+	clawt_ipc_pending_respond(pending,
+		clawt_ipc_response_new(request, json_builder_get_root(builder)));
+}
+
 JsonNode *
 clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
                               const gchar  *kind,
@@ -2924,6 +3541,17 @@ clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 	if (g_strcmp0(kind, "rehearsal.start") == 0) {
 		g_autoptr(GError) error = NULL;
 		g_autoptr(JsonBuilder) builder = json_builder_new();
+
+		/* the first copy cloned on a thread when the answer can wait */
+		if (self->ipc_server != NULL &&
+		    clawt_ipc_server_can_defer(self->ipc_server)) {
+			rehearsal_start_async(self, payload, "user", NULL,
+			                      on_ipc_rehearsal_started,
+			                      clawt_ipc_server_defer(self->ipc_server,
+			                                             request),
+			                      NULL);
+			return NULL;
+		}
 
 		r = rehearsal_start(self, payload, "user", NULL, &error);
 		if (r == NULL)
@@ -3295,6 +3923,9 @@ clawt_daemon_rehearsal_setup(ClawtDaemon *self)
 	hooks.record = hook_record;
 	hooks.resolve = hook_resolve;
 	hooks.rehearse = hook_rehearse;
+	hooks.wants_copy = hook_wants_copy;
+	hooks.make_copies = hook_make_copies;
+	hooks.rehearse_async = hook_rehearse_async;
 
 	if (self->mcp_tools != NULL)
 		clawt_mcp_tools_set_rehearsal_hooks(self->mcp_tools, &hooks, self,

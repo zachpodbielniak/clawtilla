@@ -17,6 +17,13 @@ struct _ClawtMemoryScopes {
 
     gchar      *state_dir;
     GHashTable *stores;   /* path -> ClawtMemoryStore*, owned */
+
+    /*
+     * Around @stores (VENTURE #416): a search fans out from the pool
+     * thread the clawtilla_memory_* tools run on as well as from the
+     * daemon's context.
+     */
+    GMutex      lock;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtMemoryScopes, clawt_memory_scopes, G_TYPE_OBJECT)
@@ -87,15 +94,20 @@ clawt_memory_scopes_path_for(ClawtMemoryScopes *self, ClawtMemoryScope scope,
 static ClawtMemoryStore *
 open_cached(ClawtMemoryScopes *self, const gchar *path, GError **error)
 {
+    g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->lock);
     ClawtMemoryStore *store = g_hash_table_lookup(self->stores, path);
 
     if (store != NULL)
         return store;
 
-    store = clawt_memory_store_new(path, error);
-
-    if (store == NULL)
-        return NULL;
+    /*
+     * Opened where it is first used (VENTURE #416): a team's or the
+     * fleet's store is resolved on the daemon's context and read or
+     * written on whichever thread runs the call.  A file that will not
+     * open fails that call, not this one.
+     */
+    (void)error;
+    store = clawt_memory_store_new_lazy(path);
 
     g_hash_table_insert(self->stores, g_strdup(path), store);
 
@@ -147,7 +159,9 @@ clawt_memory_scopes_open_for_read(ClawtMemoryScopes *self,
     if (path == NULL)
         return NULL;
 
+    g_mutex_lock(&self->lock);
     store = g_hash_table_lookup(self->stores, path);
+    g_mutex_unlock(&self->lock);
 
     if (store != NULL)
         return store;
@@ -393,14 +407,24 @@ clawt_memory_scopes_dispose(GObject *object)
 }
 
 static void
+clawt_memory_scopes_finalize(GObject *object)
+{
+    g_mutex_clear(&CLAWT_MEMORY_SCOPES(object)->lock);
+
+    G_OBJECT_CLASS(clawt_memory_scopes_parent_class)->finalize(object);
+}
+
+static void
 clawt_memory_scopes_class_init(ClawtMemoryScopesClass *klass)
 {
     G_OBJECT_CLASS(klass)->dispose = clawt_memory_scopes_dispose;
+    G_OBJECT_CLASS(klass)->finalize = clawt_memory_scopes_finalize;
 }
 
 static void
 clawt_memory_scopes_init(ClawtMemoryScopes *self)
 {
+    g_mutex_init(&self->lock);
     self->stores = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          g_object_unref);
 }

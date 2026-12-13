@@ -37,6 +37,13 @@ struct _ClawtAgentManager {
      * a fleet's shared memories somewhere nobody reads.
      */
     ClawtMemoryScopes *scopes;
+
+    /*
+     * Whether an agent added from now on opens its files off the calling
+     * thread (VENTURE #416): set once the daemon serves, so the fleet it
+     * starts with is read whole before anything asks.
+     */
+    gboolean open_deferred;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtAgentManager, clawt_agent_manager, G_TYPE_OBJECT)
@@ -328,6 +335,25 @@ configure_mailbox(ClawtAgentManager *self,
                                "orchestration.mailbox.default_ttl_seconds"));
 }
 
+/* A deferred mailbox's file would not open: the agent is a shadow. */
+static void
+on_mailbox_opened(ClawtMailbox *mailbox,
+                  gboolean      ok,
+                  const gchar  *error,
+                  gpointer      data)
+{
+    ClawtAgent *agent = data;
+
+    (void)mailbox;
+
+    if (ok)
+        return;
+
+    g_warning("agent %s: its mailbox could not be opened: %s",
+              clawt_agent_get_id(agent), error != NULL ? error : "unknown");
+    clawt_agent_mark_shadow(agent, "its mailbox could not be opened");
+}
+
 /*
  * Builds one agent from its configuration.
  *
@@ -345,7 +371,21 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
     db_path = g_build_filename(self->state_dir, "agents", agent_id,
                                "mailbox.db", NULL);
 
-    mailbox = clawt_mailbox_new(agent_id, db_path, &mailbox_error);
+    /*
+     * Off the calling thread once the daemon serves (VENTURE #416): the
+     * copy at once, the file opened on the store writer.  A file that
+     * then refuses to open makes the agent a shadow, from
+     * on_mailbox_opened(), as one that refuses here does.
+     */
+    if (self->open_deferred) {
+        mailbox = clawt_mailbox_new_deferred(agent_id, db_path);
+        if (mailbox == NULL)
+            g_set_error_literal(&mailbox_error, CLAWT_ERROR,
+                                CLAWT_ERROR_FAILED,
+                                "its working copy could not be made");
+    } else {
+        mailbox = clawt_mailbox_new(agent_id, db_path, &mailbox_error);
+    }
 
     /*
      * A mailbox that cannot be opened costs that agent, not the fleet.
@@ -362,6 +402,9 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
 
     if (mailbox == NULL)
         clawt_agent_mark_shadow(agent, "its mailbox could not be opened");
+    else if (clawt_mailbox_is_loading(mailbox))
+        g_signal_connect_object(mailbox, "opened",
+                                G_CALLBACK(on_mailbox_opened), agent, 0);
 
     /*
      * Its memory, beside its mailbox and no further.  One database per
@@ -380,7 +423,10 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
 
         memory_path = g_build_filename(self->state_dir, "agents", agent_id,
                                        "memory.db", NULL);
-        memory = clawt_memory_store_new(memory_path, &memory_error);
+        /* opened where it is first used, once the daemon serves */
+        memory = self->open_deferred
+            ? clawt_memory_store_new_lazy(memory_path)
+            : clawt_memory_store_new(memory_path, &memory_error);
 
         if (memory == NULL)
             g_warning("agent %s: its memory could not be opened: %s",
@@ -394,6 +440,15 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
                      G_CALLBACK(on_agent_state_changed), self);
 
     return agent;
+}
+
+void
+clawt_agent_manager_set_open_deferred(ClawtAgentManager *self,
+                                      gboolean           deferred)
+{
+    g_return_if_fail(CLAWT_IS_AGENT_MANAGER(self));
+
+    self->open_deferred = deferred;
 }
 
 void

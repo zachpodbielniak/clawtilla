@@ -71,6 +71,47 @@ ClawtMailbox *clawt_mailbox_new(const gchar  *agent_id,
                                 GError      **error);
 
 /**
+ * clawt_mailbox_new_deferred:
+ * @agent_id: the agent this belongs to
+ * @db_path: where to keep the queue
+ *
+ * clawt_mailbox_new() without touching the disk on the calling thread
+ * (VENTURE #416).  The in-memory copy is made at once, empty, and every
+ * call works on it straight away; the file is opened, migrated (or
+ * quarantined and recreated) and read on the store writer, ahead of the
+ * first write the copy sends there.  A file with nothing in it is the
+ * copy already.  One that held items or turn records is loaded into the
+ * copy once a snapshot of it lands with no write of the copy's
+ * outstanding, and #ClawtMailbox::item-added is emitted for each pending
+ * item it brought; until then a listing or a lease does not see them.
+ * #ClawtMailbox::opened says when that is done, or that the file could
+ * not be opened -- the copy then goes on, and its writes are refused at
+ * the file.
+ *
+ * Use it where a mailbox is made while the daemon serves; at daemon
+ * start, where what the file held must be there before anything reads
+ * it, use clawt_mailbox_new().
+ *
+ * Returns: (transfer full) (nullable): the mailbox, or %NULL when not
+ *   even the copy could be made
+ *
+ * Since: 0.87.0
+ */
+ClawtMailbox *clawt_mailbox_new_deferred(const gchar *agent_id,
+                                         const gchar *db_path);
+
+/**
+ * clawt_mailbox_is_loading:
+ * @self: a #ClawtMailbox
+ *
+ * Returns: %TRUE while a mailbox made with clawt_mailbox_new_deferred()
+ *   has not yet loaded its file
+ *
+ * Since: 0.87.0
+ */
+gboolean clawt_mailbox_is_loading(ClawtMailbox *self);
+
+/**
  * clawt_mailbox_set_policy:
  * @self: a #ClawtMailbox
  * @max_depth: how many undelivered items to hold, or 0 for no limit

@@ -10637,6 +10637,89 @@ test_notice_list_keeps_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+
+/*
+ * VENTURE #416: agent.avatar read the picture -- up to
+ * defaults.avatar_max_bytes -- on the daemon's context every time a
+ * client drew a list, and agent.avatar_set and agent.avatar_clear wrote
+ * and unlinked it there.  The file work is a pool thread's now.  Slowed
+ * to 1.5 s there, over the real socket a 50 ms tick keeps firing through
+ * each of the three, and each answer is the one the synchronous form
+ * gives.
+ */
+static void
+test_avatar_io_keeps_the_loop(void)
+{
+    static const guchar png[16] = {
+        0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+        0, 0, 0, 13, 'I', 'H', 'D', 'R'
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *encoded = NULL;
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *set_reply = NULL;
+    g_autofree gchar *read_reply = NULL;
+    g_autofree gchar *clear_reply = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *picture = NULL;
+    GSource *ticker;
+    guint ticks = 0;
+
+    fixture_setup(&fixture, "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    clawt_daemon_render_flush(fixture.daemon);
+
+    workspace = clawt_agent_config_get_workspace(
+        clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                               "worker"));
+    picture = g_build_filename(workspace, "profile-picture.png", NULL);
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    clawt_daemon_avatar_set_io_delay(1500);
+
+    encoded = g_base64_encode(png, sizeof png);
+    payload = g_strdup_printf("{\"agent\":\"worker\",\"data\":\"%s\"}",
+                              encoded);
+    set_reply = socket_ask(&fixture, connection, "agent.avatar_set",
+                           payload, &ticks);
+    g_assert_nonnull(strstr(set_reply, "\"image/png\""));
+    g_assert_true(g_file_test(picture, G_FILE_TEST_IS_REGULAR));
+
+    read_reply = socket_ask(&fixture, connection, "agent.avatar",
+                            "{\"agent\":\"worker\"}", &ticks);
+    g_assert_nonnull(strstr(read_reply, encoded));
+    g_assert_nonnull(strstr(read_reply, "\"etag\""));
+
+    clear_reply = socket_ask(&fixture, connection, "agent.avatar_clear",
+                             "{\"agent\":\"worker\"}", &ticks);
+    g_assert_nonnull(strstr(clear_reply, "\"removed\":true"));
+    g_assert_false(g_file_test(picture, G_FILE_TEST_EXISTS));
+
+    clawt_daemon_avatar_set_io_delay(0);
+
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
 /* ── The operator's own computer.exec ────────────────────────────── */
 
 /*
@@ -17838,6 +17921,8 @@ main(int argc, char *argv[])
                     test_persona_reads_keep_the_loop);
     g_test_add_func("/daemon/notice-list-keeps-the-loop",
                     test_notice_list_keeps_the_loop);
+    g_test_add_func("/daemon/avatar-io-keeps-the-loop",
+                    test_avatar_io_keeps_the_loop);
     g_test_add_func("/daemon/loop-runs-while-an-operator-exec-is-outstanding",
                     test_the_loop_runs_while_an_operator_exec_is_outstanding);
     g_test_add_func("/daemon/operator-exec-is-recorded-once-when-it-ends",

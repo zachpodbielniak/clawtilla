@@ -1070,6 +1070,202 @@ read_file_into_reply(ClawtDaemon *self, JsonNode *request,
     deferred_read_start(self, read, file_read_thread, on_file_read);
 }
 
+/* ── A profile picture's bytes, on a pool thread (VENTURE #416) ──── */
+
+/*
+ * agent.avatar, agent.avatar_set and agent.avatar_clear read, write or
+ * unlink a file in the agent's workspace -- a picture up to
+ * defaults.avatar_max_bytes, which a client asks for whenever it draws a
+ * list.  On the daemon's context that is every other agent, timer and
+ * client waiting on the disk.  Over a connection that can be answered
+ * later the file work runs on a pool thread and the reply is built back
+ * here; in-process callers keep the synchronous form.
+ */
+typedef enum {
+    AVATAR_READ,
+    AVATAR_WRITE,
+    AVATAR_CLEAR
+} AvatarOp;
+
+typedef struct {
+    ClawtDaemon     *daemon;     /* owned */
+    ClawtIpcPending *pending;
+    AvatarOp         op;
+    gchar           *agent_id;
+    gchar           *configured; /* agents.avatar, for a read */
+    gchar           *workspace;
+    gint64           max_bytes;
+    guchar          *bytes;      /* a write's input, a read's output */
+    gsize            length;
+    gchar           *mime;
+    gchar           *etag;
+    gboolean         removed;
+    GError          *error;
+} AvatarJob;
+
+static guint avatar_io_delay_ms;
+
+void
+clawt_daemon_avatar_set_io_delay(guint milliseconds)
+{
+    g_atomic_int_set(&avatar_io_delay_ms, milliseconds);
+}
+
+static void
+avatar_job_free(gpointer data)
+{
+    AvatarJob *job = data;
+
+    /* never answered (the daemon went first): released, not leaked */
+    if (job->pending != NULL)
+        clawt_ipc_pending_respond(job->pending, NULL);
+    g_clear_object(&job->daemon);
+    g_free(job->agent_id);
+    g_free(job->configured);
+    g_free(job->workspace);
+    g_free(job->bytes);
+    g_free(job->mime);
+    g_free(job->etag);
+    g_clear_error(&job->error);
+    g_free(job);
+}
+
+/*
+ * The file work, and nothing of the daemon's: on the pool thread, or
+ * inline for a caller that cannot be answered later.
+ */
+static void
+avatar_run(AvatarJob *job)
+{
+    guint delay = (guint)g_atomic_int_get(&avatar_io_delay_ms);
+
+    /* the test hook's slow disk */
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+
+    switch (job->op) {
+    case AVATAR_READ: {
+        guchar *bytes = NULL;
+
+        if (clawt_avatar_read(job->configured, job->workspace,
+                              job->max_bytes, &bytes, &job->length,
+                              &job->mime, &job->etag, &job->error))
+            job->bytes = bytes;
+        break;
+    }
+    case AVATAR_WRITE:
+        clawt_avatar_write(job->workspace, job->bytes, job->length,
+                           &job->mime, &job->error);
+        break;
+    case AVATAR_CLEAR:
+        job->removed = clawt_avatar_clear(job->workspace);
+        break;
+    }
+}
+
+static void
+avatar_thread(GTask *task, gpointer source, gpointer data,
+              GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    avatar_run(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+/* On the daemon's context: the reply, and the event a change makes. */
+static JsonNode *
+avatar_reply(ClawtDaemon *self, AvatarJob *job, JsonNode *request)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    if (job->error != NULL)
+        return clawt_ipc_error_new(request, job->error->code,
+                                   job->error->message);
+
+    json_builder_begin_object(builder);
+    switch (job->op) {
+    case AVATAR_READ: {
+        g_autofree gchar *encoded = g_base64_encode(job->bytes, job->length);
+
+        json_builder_set_member_name(builder, "mime");
+        json_builder_add_string_value(builder, job->mime);
+        json_builder_set_member_name(builder, "bytes");
+        json_builder_add_int_value(builder, (gint64)job->length);
+        json_builder_set_member_name(builder, "base64");
+        json_builder_add_string_value(builder, encoded);
+        json_builder_set_member_name(builder, "etag");
+        json_builder_add_string_value(builder, job->etag);
+        break;
+    }
+    case AVATAR_WRITE:
+        clawt_event_bus_emit(self->bus, "agent.changed", job->agent_id);
+        json_builder_set_member_name(builder, "mime");
+        json_builder_add_string_value(builder, job->mime);
+        json_builder_set_member_name(builder, "bytes");
+        json_builder_add_int_value(builder, (gint64)job->length);
+        break;
+    case AVATAR_CLEAR:
+        if (job->removed)
+            clawt_event_bus_emit(self->bus, "agent.changed",
+                                 job->agent_id);
+        json_builder_set_member_name(builder, "removed");
+        json_builder_add_boolean_value(builder, job->removed);
+        break;
+    }
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+on_avatar_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    AvatarJob *job = g_task_get_task_data(G_TASK(result));
+    JsonNode *request = clawt_ipc_pending_get_request(job->pending);
+
+    (void)source;
+    (void)user_data;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
+                              avatar_reply(job->daemon, job, request));
+}
+
+/*
+ * Takes @job.  Over a connection that can be answered later the work is
+ * the pool thread's and %NULL comes back, the request deferred; an
+ * in-process caller gets the reply here, the work done inline.
+ */
+static JsonNode *
+avatar_answer(ClawtDaemon *self, JsonNode *request, AvatarJob *job)
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (self->ipc_server == NULL ||
+        !clawt_ipc_server_can_defer(self->ipc_server)) {
+        JsonNode *reply;
+
+        avatar_run(job);
+        reply = avatar_reply(self, job, request);
+        avatar_job_free(job);
+        return reply;
+    }
+
+    job->daemon = g_object_ref(self);
+    job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_avatar_done, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, job, avatar_job_free);
+    g_task_run_in_thread(task, avatar_thread);
+    return NULL;
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -1452,12 +1648,7 @@ clawt_daemon_handle_agent(
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         ClawtAgentConfig *config = (agent_id != NULL)
             ? clawt_config_get_agent(self->config, agent_id) : NULL;
-        g_autofree gchar *workspace = NULL;
-        g_autofree guchar *bytes = NULL;
-        g_autofree gchar *mime = NULL;
-        g_autofree gchar *etag = NULL;
-        g_autofree gchar *encoded = NULL;
-        gsize length = 0;
+        AvatarJob *job;
 
         /*
          * Bytes, never a path -- attachment.get already wrote down why:
@@ -1469,33 +1660,24 @@ clawt_daemon_handle_agent(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
-        workspace = clawt_agent_config_get_workspace(config);
+        job = g_new0(AvatarJob, 1);
+        job->op = AVATAR_READ;
+        job->agent_id = g_strdup(agent_id);
+        job->workspace = clawt_agent_config_get_workspace(config);
 
-        if (workspace == NULL)
+        if (job->workspace == NULL) {
+            avatar_job_free(job);
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "this agent has no workspace");
+        }
 
-        if (!clawt_avatar_read(
-                clawt_agent_config_get_string(config, "avatar"), workspace,
-                clawt_config_get_int(self->config,
-                                     "defaults.avatar_max_bytes"),
-                &bytes, &length, &mime, &etag, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
+        job->configured = g_strdup(
+            clawt_agent_config_get_string(config, "avatar"));
+        job->max_bytes = clawt_config_get_int(self->config,
+                                              "defaults.avatar_max_bytes");
 
-        encoded = g_base64_encode(bytes, length);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "mime");
-        json_builder_add_string_value(builder, mime);
-        json_builder_set_member_name(builder, "bytes");
-        json_builder_add_int_value(builder, (gint64)length);
-        json_builder_set_member_name(builder, "base64");
-        json_builder_add_string_value(builder, encoded);
-        json_builder_set_member_name(builder, "etag");
-        json_builder_add_string_value(builder, etag);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        /* the read on a pool thread when the answer can wait for it */
+        return avatar_answer(self, request, job);
     }
 
     if (g_strcmp0(kind, "agent.avatar_set") == 0) {
@@ -1505,9 +1687,9 @@ clawt_daemon_handle_agent(
             ? clawt_config_get_agent(self->config, agent_id) : NULL;
         g_autofree gchar *workspace = NULL;
         g_autofree guchar *bytes = NULL;
-        g_autofree gchar *mime = NULL;
         gsize length = 0;
         gint64 max_bytes;
+        AvatarJob *job;
 
         /*
          * Bytes and never a path -- deliberately.  A "path" parameter
@@ -1554,55 +1736,43 @@ clawt_daemon_handle_agent(
          * somebody's ~/Pictures breaks the moment the fleet is reached
          * from a laptop, and this directory is what a client actually
          * has to draw from wherever it is.
-         */
-        if (!clawt_avatar_write(workspace, bytes, length, &mime, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        /*
+         *
          * agents.avatar is left alone (and normally unset): the picture
-         * now lives at the auto-detected name, so the zero-config path
+         * then lives at the auto-detected name, so the zero-config path
          * keeps resolving to it without clawtilla.yaml being touched.
+         * agent.changed goes out once it is written.
          */
-        clawt_event_bus_emit(self->bus, "agent.changed", agent_id);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "mime");
-        json_builder_add_string_value(builder, mime);
-        json_builder_set_member_name(builder, "bytes");
-        json_builder_add_int_value(builder, (gint64)length);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        job = g_new0(AvatarJob, 1);
+        job->op = AVATAR_WRITE;
+        job->agent_id = g_strdup(agent_id);
+        job->workspace = g_steal_pointer(&workspace);
+        job->bytes = g_steal_pointer(&bytes);
+        job->length = length;
+        return avatar_answer(self, request, job);
     }
 
     if (g_strcmp0(kind, "agent.avatar_clear") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         ClawtAgentConfig *config = (agent_id != NULL)
             ? clawt_config_get_agent(self->config, agent_id) : NULL;
-        g_autofree gchar *workspace = NULL;
-        gboolean removed;
+        AvatarJob *job;
 
         if (config == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
-        workspace = clawt_agent_config_get_workspace(config);
+        job = g_new0(AvatarJob, 1);
+        job->op = AVATAR_CLEAR;
+        job->agent_id = g_strdup(agent_id);
+        job->workspace = clawt_agent_config_get_workspace(config);
 
-        if (workspace == NULL)
+        if (job->workspace == NULL) {
+            avatar_job_free(job);
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "this agent has no workspace");
+        }
 
-        removed = clawt_avatar_clear(workspace);
-
-        if (removed)
-            clawt_event_bus_emit(self->bus, "agent.changed", agent_id);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "removed");
-        json_builder_add_boolean_value(builder, removed);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return avatar_answer(self, request, job);
     }
 
     if (g_strcmp0(kind, "agent.files") == 0) {

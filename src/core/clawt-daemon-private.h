@@ -3111,6 +3111,22 @@ gint64 clawt_daemon_notices_now(ClawtDaemon *self);
 void clawt_daemon_notice_set_read_delay(guint milliseconds);
 
 /*
+ * A test hook: how long agent.avatar, agent.avatar_set and
+ * agent.avatar_clear's file work sleeps first on its pool thread -- a
+ * slow disk, so a test can show the daemon's context keeps running
+ * while a picture is read or written (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_avatar_set_io_delay(guint milliseconds);
+
+/*
+ * A test hook: how long a rehearsal copy's clone (cp, VACUUM INTO, the
+ * login) sleeps first, on whichever thread does it -- a slow disk, so a
+ * test can show the daemon's context keeps running while a copy is made
+ * (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_rehearsal_set_clone_delay(guint milliseconds);
+
+/*
  * clawt_daemon_notices_record:
  * @self: the daemon
  * @event: an event from the bus

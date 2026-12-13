@@ -31,6 +31,7 @@
 
 #include "core/clawt-daemon-private.h"
 #include "usage/clawt-usage-private.h"
+#include "chat/clawt-read-store.h"
 
 /* How slow the disk is made, and how often the main context must answer. */
 #define STORE_DELAY_MS    (200)
@@ -898,6 +899,319 @@ test_close_drains_then_stops(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── A mailbox opened on the writer (VENTURE #416) ───────────────── */
+
+static void
+on_opened(
+	ClawtMailbox *mailbox,
+	gboolean      ok,
+	const gchar  *error,
+	gpointer      data
+){
+	gint *opened = data;
+
+	(void)mailbox;
+	(void)error;
+
+	*opened = ok ? 1 : -1;
+}
+
+/*
+ * clawt_mailbox_new_deferred() on a file that is not there: it returns
+ * without waiting on the slow store, a post works on the copy at once,
+ * and the file exists only once the writer has run -- with the post in
+ * it.  The copy started empty, so there is nothing to load.
+ */
+static void
+test_deferred_open_new_file(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-dfr-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "agents", "fresh",
+	                                          "mailbox.db", NULL);
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(ClawtMailbox) reopened = NULL;
+	g_autoptr(ClawtMailboxItem) item = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+	gint opened = 0;
+	gint64 start;
+
+	g_main_context_push_thread_default(context);
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	start = g_get_monotonic_time();
+
+	mailbox = clawt_mailbox_new_deferred("fresh", path);
+	g_assert_nonnull(mailbox);
+	g_signal_connect(mailbox, "opened", G_CALLBACK(on_opened), &opened);
+	g_assert_true(clawt_mailbox_is_loading(mailbox));
+
+	item = clawt_mailbox_item_new("user", "fresh", "hello");
+	id = clawt_mailbox_post(mailbox, item, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+	g_assert_cmpint(g_get_monotonic_time() - start, <, STORE_DELAY_MS * 1000);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+
+	run_for(context, 0, (const gboolean *)&opened);
+	g_assert_cmpint(opened, ==, 1);
+	g_assert_false(clawt_mailbox_is_loading(mailbox));
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+
+	clawt_store_writer_set_delay(0);
+	g_clear_object(&mailbox);
+	reopened = clawt_mailbox_new("fresh", path, &error);
+	g_assert_no_error(error);
+	{
+		g_autoptr(ClawtMailboxItem) kept = clawt_mailbox_get(reopened, id);
+
+		g_assert_nonnull(kept);
+	}
+	g_assert_cmpuint(clawt_mailbox_depth(reopened), ==, 1);
+
+	g_clear_object(&reopened);
+	g_main_context_pop_thread_default(context);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A file that already holds a pending item and an open turn record,
+ * opened deferred behind a slow store.  Until it lands the copy has
+ * neither; a post and a turn record made meanwhile are not lost; once it
+ * lands the copy has the old and the new, item-added is said for the
+ * pending ones, and the file -- reopened -- agrees on every id,
+ * including the turn record opened before the load, whose id the file
+ * did not choose.
+ */
+static void
+on_item_added(
+	ClawtMailbox *mailbox,
+	const gchar  *id,
+	gpointer      data
+){
+	GPtrArray *ids = data;
+
+	(void)mailbox;
+	g_ptr_array_add(ids, g_strdup(id));
+}
+
+static void
+test_deferred_open_loads_the_file(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-dfl-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtMailbox) before = NULL;
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(ClawtMailbox) reopened = NULL;
+	g_autoptr(ClawtMailboxItem) old_item = NULL;
+	g_autoptr(ClawtMailboxItem) new_item = NULL;
+	g_autoptr(GPtrArray) added = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) turns = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *old_id = NULL;
+	g_autofree gchar *new_id = NULL;
+	const gchar *old_items[2] = { NULL, NULL };
+	const gchar *new_items[2] = { NULL, NULL };
+	gint64 old_turn;
+	gint64 new_turn;
+	gint opened = 0;
+	guint i;
+	gboolean saw_old = FALSE;
+	gboolean saw_new = FALSE;
+
+	g_main_context_push_thread_default(context);
+
+	/* what an earlier life of this agent left */
+	before = clawt_mailbox_new("again", path, &error);
+	g_assert_no_error(error);
+	old_item = clawt_mailbox_item_new("user", "again", "left over");
+	old_id = clawt_mailbox_post(before, old_item, &error);
+	g_assert_no_error(error);
+	old_items[0] = old_id;
+	old_turn = clawt_mailbox_turn_open(before, "room-a", old_items, 0, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(old_turn, >, 0);
+	g_clear_object(&before);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	mailbox = clawt_mailbox_new_deferred("again", path);
+	g_signal_connect(mailbox, "opened", G_CALLBACK(on_opened), &opened);
+	g_signal_connect(mailbox, "item-added", G_CALLBACK(on_item_added), added);
+
+	/* not loaded yet: the copy has only what is written to it now */
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 0);
+	new_item = clawt_mailbox_item_new("user", "again", "new");
+	new_id = clawt_mailbox_post(mailbox, new_item, &error);
+	g_assert_no_error(error);
+	new_items[0] = new_id;
+	new_turn = clawt_mailbox_turn_open(mailbox, "room-b", new_items, 0,
+	                                   &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(new_turn, !=, old_turn);
+
+	run_for(context, 0, (const gboolean *)&opened);
+	g_assert_cmpint(opened, ==, 1);
+
+	/* the old and the new, and the old pending one announced */
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 2);
+	{
+		g_autoptr(ClawtMailboxItem) loaded = clawt_mailbox_get(mailbox,
+		                                                       old_id);
+
+		g_assert_nonnull(loaded);
+	}
+	g_assert_true(g_ptr_array_find_with_equal_func(added, old_id,
+	                                               g_str_equal, NULL));
+	turns = clawt_mailbox_turn_list_open(mailbox);
+	for (i = 0; i < turns->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(turns, i);
+
+		saw_old |= record->id == old_turn;
+		saw_new |= record->id == new_turn;
+	}
+	g_assert_true(saw_old);
+	g_assert_true(saw_new);
+	g_clear_pointer(&turns, g_ptr_array_unref);
+
+	/* and the file says the same, ids and all */
+	clawt_store_writer_set_delay(0);
+	g_clear_object(&mailbox);
+	reopened = clawt_mailbox_new("again", path, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_depth(reopened), ==, 2);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(reopened), ==, 2);
+	g_assert_true(clawt_mailbox_turn_close(reopened, new_turn, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(reopened), ==, 1);
+
+	g_clear_object(&reopened);
+	g_main_context_pop_thread_default(context);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * An agent added while the daemon serves -- clawt_agent_manager_load()
+ * after a configuration change, as agent.create, a reload, a scratch,
+ * ephemeral or rehearsal agent does -- opened its mailbox and memory on
+ * the daemon's context.  With the store slowed the load returns at once,
+ * a 50 ms tick keeps firing, the agent is there with a mailbox that is
+ * loading, and its memory file is not opened until it is used.
+ */
+static void
+test_added_agent_opens_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *memory_path = NULL;
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	Ticker ticker;
+	GSource *tick;
+	gint opened = 0;
+	gint64 start;
+
+	fixture_setup(&fixture, "memories:\n  enabled: true\n"
+	                        "agents:\n  - id: worker\n");
+	g_main_context_push_thread_default(fixture.context);
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config, "late",
+	                                        &error));
+	g_assert_no_error(error);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	tick = ticker_attach(fixture.context, &ticker);
+
+	start = g_get_monotonic_time();
+	clawt_agent_manager_load(fixture.daemon->agents, NULL);
+	g_assert_cmpint(g_get_monotonic_time() - start, <, STORE_DELAY_MS * 1000);
+
+	agent = clawt_agent_manager_get(fixture.daemon->agents, "late");
+	g_assert_nonnull(agent);
+	mailbox = clawt_agent_get_mailbox(agent);
+	g_assert_nonnull(mailbox);
+	g_assert_true(clawt_mailbox_is_loading(mailbox));
+	g_signal_connect(mailbox, "opened", G_CALLBACK(on_opened), &opened);
+
+	run_for(fixture.context, 2 * STORE_DELAY_MS * 1000,
+	        (const gboolean *)&opened);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+
+	g_test_message("longest gap %" G_GINT64_FORMAT " us over %u ticks",
+	               ticker.max_gap, ticker.ticks);
+	g_assert_cmpint(opened, ==, 1);
+	g_assert_cmpint(ticker.max_gap, <, MAX_GAP_USEC);
+	g_assert_cmpuint(clawt_agent_get_state(agent), !=,
+	                 CLAWT_AGENT_STATE_SHADOW);
+
+	/* its memory: no file until it is first used */
+	memory_path = g_build_filename(fixture.dir, "state", "agents", "late",
+	                               "memory.db", NULL);
+	g_assert_nonnull(clawt_agent_get_memory(agent));
+	g_assert_false(g_file_test(memory_path, G_FILE_TEST_EXISTS));
+	{
+		g_autoptr(ClawtMemory) memory = clawt_memory_new("a fact");
+		g_autofree gchar *id = clawt_memory_store_add(
+			clawt_agent_get_memory(agent), memory, &error);
+
+		g_assert_no_error(error);
+		g_assert_nonnull(id);
+	}
+	g_assert_true(g_file_test(memory_path, G_FILE_TEST_EXISTS));
+
+	g_main_context_pop_thread_default(fixture.context);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * VENTURE #416: a read mark was a SQLite read on the daemon's context
+ * every time a client drew a room's badge, and a write each time a room
+ * was read.  The marks are held in memory and written on the store
+ * writer: with it slowed, a set returns at once and a get answers with
+ * it; the file has it once the writer has run.
+ */
+static void
+test_read_marks_off_the_loop(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-rd-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "reads.db", NULL);
+	g_autoptr(ClawtReadStore) store = NULL;
+	g_autoptr(ClawtReadStore) reopened = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *last_id = NULL;
+	g_autofree gchar *again_id = NULL;
+	gint64 last_ts = 0;
+	gint64 start;
+
+	store = clawt_read_store_new(path, &error);
+	g_assert_no_error(error);
+
+	clawt_store_writer_set_delay(STORE_DELAY_MS);
+	start = g_get_monotonic_time();
+	g_assert_true(clawt_read_store_set(store, "dm:a:b", "m-7", 7, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_read_store_get(store, "dm:a:b", &last_id, &last_ts));
+	g_assert_cmpint(g_get_monotonic_time() - start, <, STORE_DELAY_MS * 1000);
+	g_assert_cmpstr(last_id, ==, "m-7");
+	g_assert_cmpint(last_ts, ==, 7);
+	g_assert_cmpuint(clawt_read_store_count(store), ==, 1);
+
+	clawt_store_writer_set_delay(0);
+	clawt_store_writer_flush();
+	reopened = clawt_read_store_new(path, &error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_read_store_get(reopened, "dm:a:b", &again_id, NULL));
+	g_assert_cmpstr(again_id, ==, "m-7");
+
+	g_clear_object(&reopened);
+	g_clear_object(&store);
+	clawt_store_writer_flush();
+	clawt_test_remove_tree(dir);
+}
+
 /* ── (c) An office character's media spend ───────────────────────── */
 
 typedef struct {
@@ -1066,6 +1380,14 @@ main(int argc, char *argv[])
 	                test_ack_then_lease_in_order);
 	g_test_add_func("/store-offloop/mailbox/close-drains-then-stops",
 	                test_close_drains_then_stops);
+	g_test_add_func("/store-offloop/mailbox/deferred-open-new-file",
+	                test_deferred_open_new_file);
+	g_test_add_func("/store-offloop/mailbox/deferred-open-loads-the-file",
+	                test_deferred_open_loads_the_file);
+	g_test_add_func("/store-offloop/agent/added-agent-opens-off-the-loop",
+	                test_added_agent_opens_off_the_loop);
+	g_test_add_func("/store-offloop/reads/marks-off-the-loop",
+	                test_read_marks_off_the_loop);
 	g_test_add_func("/store-offloop/media/spend-keeps-the-loop-running",
 	                test_media_spend_keeps_the_loop_running);
 	g_test_add_func("/store-offloop/daemon/stop-drains-queued-jobs",

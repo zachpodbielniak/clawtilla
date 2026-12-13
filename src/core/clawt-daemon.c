@@ -11153,6 +11153,15 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * first `model.list refresh: true` instead, which is a client
      * actually asking.
      */
+    /*
+     * From here an agent is added while the daemon serves -- a create, a
+     * reload, a scratch, ephemeral or rehearsal agent -- and its mailbox
+     * and memory are opened off the daemon's context (VENTURE #416).
+     * Not before: the fleet the daemon starts with is read whole, so the
+     * turns recovered and the tasks reconciled above saw every record.
+     */
+    clawt_agent_manager_set_open_deferred(self->agents, TRUE);
+
     clawt_event_bus_emit(self->bus, "daemon.started", NULL);
     g_signal_emit(self, signals[SIGNAL_STARTED], 0);
 

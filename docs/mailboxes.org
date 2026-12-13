@@ -295,10 +295,26 @@ the mailbox is written several times per turn -- and those writes used
 to run on the daemon's main context, where a slow disk froze every
 other agent, timer and client behind them.  Now:
 
-- When a mailbox opens (an agent is added, the daemon starts), the file
-  is opened, checked, migrated and loaded once into an in-memory SQLite
-  database.  That load is still on the calling thread; it is not a
-  delivery path.
+- When a mailbox opens, the file is opened, checked, migrated and loaded
+  once into an in-memory SQLite database.  At daemon start that is done
+  on the calling thread (~clawt_mailbox_new()~), so the turns recovered
+  and the tasks reconciled there see every record.  For an agent added
+  while the daemon serves (VENTURE #416) it is not:
+  ~clawt_mailbox_new_deferred()~ makes the copy at once -- empty, with
+  the schema, in memory -- and the file is opened, migrated (or
+  quarantined) and read on the store writer, by a job pushed ahead of
+  any write the copy sends there.  An empty file is the copy already.
+  A file that held items or turn records (an agent removed and added
+  back) is loaded by swapping in a snapshot taken on the writer, but
+  only one taken after every write the copy had pushed; when the copy
+  wrote meanwhile, another snapshot is asked for behind those writes.
+  The pending items it brings are announced with ~item-added~, so a
+  running agent drains them.  Until then a listing or a lease does not
+  see them.  A turn record opened before the load gets an id of its own
+  from a range no file reaches by counting (2^40 up), because the copy
+  cannot know the ids the file has given.  ~opened~ says when it is
+  done; a file that will not open makes the agent a shadow then, as
+  it does when ~clawt_mailbox_new()~ refuses.
 - Every call after that -- post, lease, ack, nack, list, depth, the turn
   records -- runs the same statements it always did, against the
   in-memory copy.  So priorities, ~not_before~, expiry, leases, retry

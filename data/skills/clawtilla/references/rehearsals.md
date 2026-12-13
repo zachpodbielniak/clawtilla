@@ -43,7 +43,7 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
 | Disposition | Meaning |
 |-------------|---------|
 | `run` | run for real: a read, or a write to the copy's own memory, mailbox or tasks |
-| `route` | a message, question or delegation to an agent, sent to that agent's **copy** instead (made on first use, up to `rehearsal.max_agents`) |
+| `route` | a message, question or delegation to an agent, sent to that agent's **copy** instead (made on first use, up to `rehearsal.max_agents`; the call waits while the copy is cloned off the daemon's loop) |
 | `stub` | would reach outside the fleet; answered `{"rehearsal": true, "would_have": ...}` and never made |
 | `contained` | inward but would touch the live fleet (a decision card, a live room, a routine, a new agent, an agent outside the rehearsal); answered like a stub and never made |
 | `denied` | refused, as it would have been for real |

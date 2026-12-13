@@ -1019,6 +1019,30 @@ guint clawt_mcp_tools_tool_count(void);
 const gchar *clawt_mcp_tools_tool_nth(guint n);
 
 /**
+ * ClawtMcpRehearsalReady:
+ * @data: what was handed to #ClawtMcpRehearsalHooks.make_copies
+ *
+ * The copies a call needs are made, or refused.
+ *
+ * Since: 0.87.0
+ */
+typedef void (*ClawtMcpRehearsalReady)(gpointer data);
+
+/**
+ * ClawtMcpRehearseDone:
+ * @text: the text for the model
+ * @is_error: whether the rehearsal was refused
+ * @data: what was handed to #ClawtMcpRehearsalHooks.rehearse_async
+ *
+ * clawtilla_rehearse's answer, once the first copy is made.
+ *
+ * Since: 0.87.0
+ */
+typedef void (*ClawtMcpRehearseDone)(const gchar *text,
+                                     gboolean     is_error,
+                                     gpointer     data);
+
+/**
  * ClawtMcpRehearsalHooks:
  * @of_agent: the rehearsal @agent_id is a copy for, or %NULL for a live
  *   agent; the string is the daemon's
@@ -1029,10 +1053,23 @@ const gchar *clawt_mcp_tools_tool_nth(guint n);
  *   rehearsal may not reach @target
  * @rehearse: starts a rehearsal for clawtilla_rehearse; returns the text
  *   for the model, setting @is_error on a refusal
+ * @wants_copy: (nullable): whether naming @target from @agent_id would
+ *   clone a copy -- a live agent not yet copied in that rehearsal and
+ *   allowed to be.  Such a call takes the deferred route (Since: 0.87.0)
+ * @make_copies: (nullable): clones the copies @targets need on a thread
+ *   and calls @done on the daemon's context once each is made or
+ *   refused; @resolve then answers from what became of them, without
+ *   cloning (Since: 0.87.0)
+ * @rehearse_async: (nullable): @rehearse with the first copy cloned on
+ *   a thread; @done gets the same text and error flag @rehearse returns.
+ *   Set, clawtilla_rehearse takes the deferred route (Since: 0.87.0)
  *
  * What the daemon supplies for rehearsals (VENTURE #148).  Unset, no
  * agent is anybody's copy and clawtilla_rehearse says rehearsals are not
- * run.
+ * run.  A copy is a clone of the live workspace, its memories and its
+ * login -- seconds of disk -- so a route that can wait makes it with
+ * @make_copies and @rehearse_async rather than on the calling context
+ * (VENTURE #416).
  *
  * Since: 0.82.0
  */
@@ -1055,6 +1092,20 @@ typedef struct {
                        JsonObject  *arguments,
                        gboolean    *is_error,
                        gpointer     user_data);
+    gboolean (*wants_copy)(const gchar *agent_id,
+                           const gchar *target,
+                           gpointer     user_data);
+    void (*make_copies)(const gchar            *agent_id,
+                        const gchar * const    *targets,
+                        ClawtMcpRehearsalReady  done,
+                        gpointer                done_data,
+                        gpointer                user_data);
+    void (*rehearse_async)(const gchar            *agent_id,
+                           const gchar            *room,
+                           JsonObject             *arguments,
+                           ClawtMcpRehearseDone    done,
+                           gpointer                done_data,
+                           gpointer                user_data);
 } ClawtMcpRehearsalHooks;
 
 /**
@@ -1624,6 +1675,19 @@ JsonNode *clawt_mcp_tools_call(ClawtMcpTools *self,
                                const gchar   *agent_id,
                                const gchar   *room_id,
                                JsonNode      *request);
+
+/**
+ * clawt_mcp_tools_set_memory_delay:
+ * @milliseconds: how long, 0 for none
+ *
+ * A test hook: how long a clawtilla_memory_* tool's store work sleeps
+ * first, on whichever thread does it -- a slow disk, so a test can show
+ * the calling context keeps running while a memory is read or written
+ * (VENTURE #416).
+ *
+ * Since: 0.87.0
+ */
+void clawt_mcp_tools_set_memory_delay(guint milliseconds);
 
 /**
  * clawt_mcp_tools_call_defers: (skip)
