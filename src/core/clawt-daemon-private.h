@@ -1362,8 +1362,7 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
                           GError                 **error);
 
 gboolean
-clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
-                             GError **error);
+clawt_daemon_reload_internal(ClawtDaemon *self, GError **error);
 
 void
 clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
@@ -1658,6 +1657,54 @@ JsonNode *clawt_daemon_render_settle_in_process(ClawtDaemon *self,
  * the queue (VENTURE #370).  The tool list region only.
  */
 void clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id);
+
+/*
+ * Plans one agent's fleet render -- its files and every region clawtilla
+ * owns -- and queues it.  @done (nullable: the default records the
+ * persona's history) runs as clawt_daemon_render_enqueue()'s does.  A
+ * render the config refuses is warned about and its reason put in
+ * @refused (nullable); the regions are planned regardless.  Returns
+ * %FALSE, with @data not taken, for an agent that is gone or a shadow.
+ */
+gboolean clawt_daemon_render_plan_agent(ClawtDaemon           *self,
+                                        const gchar           *agent_id,
+                                        ClawtDaemonRenderDone  done,
+                                        gpointer               data,
+                                        GDestroyNotify         destroy,
+                                        gchar                **refused);
+
+/* What a landed fleet render of @agent_id does on the main context. */
+void clawt_daemon_render_agent_landed(ClawtDaemon *self,
+                                      const gchar *agent_id);
+
+/*
+ * Re-renders every agent, off the loop's back (VENTURE #370): a render
+ * hold is taken now, so a reply to the request that called this waits
+ * for it through the reply gate (an in-process one through
+ * clawt_daemon_render_settle_in_process()), and the agents are planned a
+ * few milliseconds at a time from an idle on the daemon's context.  A
+ * pass not yet begun takes later calls with it; one under way is
+ * followed by exactly one more.  A render the config refuses reaches the
+ * waiting reply's `refused` list late, like a worker failure.  Every
+ * fleet re-render reached from the loop goes through here; only the
+ * daemon's own start plans the fleet inline.
+ */
+void clawt_daemon_render_fleet_queue(ClawtDaemon *self);
+
+/*
+ * Plans whatever a pending fleet pass has not reached yet, inline.  For
+ * the daemon's stop, which drains the worker next: a change already
+ * answered must still reach the files.
+ */
+void clawt_daemon_render_fleet_finish(ClawtDaemon *self);
+
+/*
+ * Tests only: @hook runs on the main context before each agent a fleet
+ * pass plans -- a slow planner, to show the loop turns between agents.
+ */
+typedef void (*ClawtDaemonRenderPlanHook)(gpointer data);
+void clawt_daemon_render_set_plan_hook(ClawtDaemonRenderPlanHook hook,
+                                       gpointer                  data);
 
 /* Drains the worker and releases the queue.  Safe to call twice. */
 void clawt_daemon_render_teardown(ClawtDaemon *self);

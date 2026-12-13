@@ -1089,7 +1089,6 @@ saved_and_rendered(
 	const gchar *project_id
 ){
 	g_autoptr(GError) error = NULL;
-	g_autoptr(GPtrArray) refusals = NULL;
 
 	if (!clawt_config_save(self->config, &error))
 		return clawt_ipc_error_new(request, error->code, error->message);
@@ -1110,13 +1109,12 @@ saved_and_rendered(
 			cached->read_at = G_MININT64 / 2;
 	}
 
-	refusals = clawt_daemon_render_refusals_new();
-	clawt_daemon_render_all_agents_into(self, refusals);
+	clawt_daemon_render_fleet_queue(self);
 	clawt_event_bus_emit(self->bus, "project.changed", project_id);
 
 	json_builder_begin_object(builder);
 	clawt_daemon_add_string_member(builder, "project", project_id);
-	clawt_daemon_add_render_refusals(builder, refusals);
+	clawt_daemon_add_render_refusals(builder, NULL);
 	json_builder_end_object(builder);
 
 	return clawt_ipc_response_new(request, json_builder_get_root(builder));

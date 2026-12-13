@@ -317,13 +317,12 @@ clawt_daemon_handle_control(
     }
 
     if (g_strcmp0(kind, "control.reload") == 0) {
-        g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
         g_autoptr(GHashTable) levels_before =
             clawt_daemon_selinux_snapshot(self);
         g_autoptr(GPtrArray) recreate = NULL;
         guint i;
 
-        if (!clawt_daemon_reload_internal(self, refusals, &error))
+        if (!clawt_daemon_reload_internal(self, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         /*
@@ -343,10 +342,12 @@ clawt_daemon_handle_control(
          * rather than a bare success and a warning in the journal.
          *
          * The array is always present, so a client can tell "nothing was
-         * refused" from "this daemon does not report refusals".
+         * refused" from "this daemon does not report refusals".  Empty
+         * here: the fleet render is queued, and the reply gate fills it
+         * once the render has been planned and written (VENTURE #370).
          */
         json_builder_begin_object(builder);
-        clawt_daemon_add_render_refusals(builder, refusals);
+        clawt_daemon_add_render_refusals(builder, NULL);
 
         json_builder_set_member_name(builder, "restart_required");
         json_builder_add_boolean_value(builder, recreate->len > 0);

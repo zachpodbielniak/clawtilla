@@ -51,6 +51,12 @@
 /* How many recent failures are kept for the reply gate to report. */
 #define RENDER_FAILURES_KEPT (256)
 
+/*
+ * How long a fleet pass plans in one dispatch before it lets the loop
+ * turn.  At least one agent is planned per dispatch whatever it costs.
+ */
+#define RENDER_FLEET_SLICE_USEC (4000)
+
 typedef struct {
     ClawtDaemonRenderDone  done;
     gpointer               data;
@@ -85,6 +91,23 @@ typedef struct {
     ClawtFilePlanReport  report;
 } Failure;
 
+/*
+ * One fleet re-render, planned a slice at a time on the main context
+ * (VENTURE #370).  Referenced by the queue while it plans and by each
+ * plan it queued until that plan lands; its holds are let go when both
+ * are over.  Main context only.
+ */
+typedef struct {
+    gint         ref;
+    ClawtDaemon *daemon;    /* not owned */
+    GPtrArray   *ids;       /* agent ids, taken at the first slice */
+    guint        next;      /* the next of @ids to plan */
+    GPtrArray   *holds;     /* render holds; released, never freed here */
+    guint64      seq;       /* the newest hold's number */
+    guint        pending;   /* plans queued and not yet landed */
+    gboolean     planned;   /* every agent of @ids planned */
+} FleetPass;
+
 struct _ClawtDaemonRender {
     ClawtDaemon  *daemon;       /* not owned: the daemon owns this */
     GMainContext *context;      /* owned: where results are delivered */
@@ -105,6 +128,10 @@ struct _ClawtDaemonRender {
     GPtrArray    *waiters;      /* Waiter*, main only */
     GPtrArray    *failures;     /* Failure*, main only */
     gboolean      delivering;   /* main only */
+
+    FleetPass    *fleet;        /* main only: the pass being planned */
+    GSource      *fleet_source; /* main only: its next slice */
+    GPtrArray    *fleet_again;  /* main only: holds for the pass after */
 };
 
 static void
@@ -150,6 +177,7 @@ failure_free(gpointer data)
 /* ── The worker ──────────────────────────────────────────────────── */
 
 static gboolean deliver_idle(gpointer user_data);
+static void fleet_cancel(ClawtDaemonRender *render);
 
 /* Called with the lock held. */
 static void
@@ -393,6 +421,13 @@ clawt_daemon_render_teardown(ClawtDaemon *self)
     render = self->render;
     if (render == NULL)
         return;
+
+    /*
+     * A fleet pass still to plan is dropped (the stop planned what it
+     * had left first, clawt_daemon_render_fleet_finish()), and its holds
+     * let go while the queue that owns them is still here.
+     */
+    fleet_cancel(render);
 
     /*
      * Drained, not dropped: every plan already queued is written before
@@ -663,6 +698,334 @@ clawt_daemon_render_release(ClawtDaemon *self, gpointer hold)
         g_cond_broadcast(&render->cond);
     }
     g_mutex_unlock(&render->lock);
+}
+
+/* ── The fleet pass ──────────────────────────────────────────────── */
+
+static ClawtDaemonRenderPlanHook plan_hook;
+static gpointer plan_hook_data;
+
+void
+clawt_daemon_render_set_plan_hook(ClawtDaemonRenderPlanHook hook,
+                                  gpointer                  data)
+{
+    plan_hook = hook;
+    plan_hook_data = data;
+}
+
+static FleetPass *
+fleet_pass_new(ClawtDaemon *daemon)
+{
+    FleetPass *pass = g_new0(FleetPass, 1);
+
+    pass->ref = 1;
+    pass->daemon = daemon;
+    pass->holds = g_ptr_array_new();
+
+    return pass;
+}
+
+static FleetPass *
+fleet_pass_ref(FleetPass *pass)
+{
+    pass->ref++;
+    return pass;
+}
+
+/*
+ * Never releases a hold: by the time the last reference goes at a
+ * teardown the queue may have freed them, and fleet_cancel() has
+ * already let go of the ones it could.
+ */
+static void
+fleet_pass_unref(gpointer data)
+{
+    FleetPass *pass = data;
+
+    if (--pass->ref > 0)
+        return;
+
+    g_clear_pointer(&pass->ids, g_ptr_array_unref);
+    g_ptr_array_unref(pass->holds);
+    g_free(pass);
+}
+
+static void
+fleet_pass_add_hold(FleetPass *pass, gpointer hold)
+{
+    Job *job = hold;
+
+    g_ptr_array_add(pass->holds, hold);
+    pass->seq = MAX(pass->seq, job->max_seq);
+}
+
+/* Both over -- every agent planned, every plan landed: holds let go. */
+static void
+fleet_pass_settle(FleetPass *pass)
+{
+    guint i;
+
+    if (!pass->planned || pass->pending > 0)
+        return;
+
+    for (i = 0; i < pass->holds->len; i++)
+        clawt_daemon_render_release(pass->daemon,
+                                    g_ptr_array_index(pass->holds, i));
+    g_ptr_array_set_size(pass->holds, 0);
+}
+
+static void
+on_fleet_plan_landed(ClawtDaemon                *self,
+                     const gchar                *agent_id,
+                     const ClawtFilePlanOutcome *outcome,
+                     gpointer                    data)
+{
+    FleetPass *pass = data;
+
+    (void)outcome;
+
+    clawt_daemon_render_agent_landed(self, agent_id);
+
+    if (pass->pending > 0)
+        pass->pending--;
+    fleet_pass_settle(pass);
+}
+
+/*
+ * A refusal by the config, kept as a failure numbered with the pass's
+ * newest hold: every reply the pass is holding was stamped before that,
+ * so the gate's late `refused` list carries it (add_late_refusals()).
+ */
+static void
+fleet_note_refusal(ClawtDaemonRender *render, FleetPass *pass,
+                   const gchar *agent_id, const gchar *message)
+{
+    Failure *kept = g_new0(Failure, 1);
+
+    kept->min_seq = kept->max_seq = pass->seq;
+    kept->agent_id = g_strdup(agent_id);
+    kept->message = g_strdup(message);
+    kept->report = CLAWT_FILE_PLAN_REPORT_REFUSE;
+    g_ptr_array_add(render->failures, kept);
+
+    if (render->failures->len > RENDER_FAILURES_KEPT)
+        g_ptr_array_remove_range(render->failures, 0,
+                                 render->failures->len -
+                                 RENDER_FAILURES_KEPT);
+}
+
+/*
+ * The agents a pass will plan, read when it begins rather than when it
+ * was asked for: one created in between is part of the fleet the
+ * waiting replies describe.
+ */
+static void
+fleet_pass_begin(FleetPass *pass)
+{
+    GPtrArray *agents;
+    guint i;
+
+    pass->ids = g_ptr_array_new_with_free_func(g_free);
+
+    agents = (pass->daemon->agents != NULL)
+        ? clawt_agent_manager_list(pass->daemon->agents) : NULL;
+
+    for (i = 0; agents != NULL && i < agents->len; i++)
+        g_ptr_array_add(pass->ids,
+                        g_strdup(clawt_agent_get_id(
+                            g_ptr_array_index(agents, i))));
+}
+
+/* Plans the pass's next agent; FALSE once there is none. */
+static gboolean
+fleet_plan_next(ClawtDaemonRender *render, FleetPass *pass)
+{
+    const gchar *agent_id;
+    g_autofree gchar *refused = NULL;
+
+    if (pass->ids == NULL)
+        fleet_pass_begin(pass);
+
+    if (pass->next >= pass->ids->len)
+        return FALSE;
+
+    agent_id = g_ptr_array_index(pass->ids, pass->next);
+    pass->next++;
+
+    if (plan_hook != NULL)
+        plan_hook(plan_hook_data);
+
+    /* Counted first: nothing lands inside the call, but say so anyway. */
+    pass->pending++;
+    if (!clawt_daemon_render_plan_agent(render->daemon, agent_id,
+                                        on_fleet_plan_landed,
+                                        fleet_pass_ref(pass),
+                                        fleet_pass_unref, &refused)) {
+        pass->pending--;
+        fleet_pass_unref(pass);
+    }
+
+    if (refused != NULL)
+        fleet_note_refusal(render, pass, agent_id, refused);
+
+    return TRUE;
+}
+
+static void fleet_schedule(ClawtDaemonRender *render);
+
+/*
+ * The pass that has planned its last agent leaves the queue -- its plans
+ * still hold it until they land -- and the calls that arrived while it
+ * was planning start the one after it.
+ */
+static void
+fleet_pass_planned(ClawtDaemonRender *render)
+{
+    FleetPass *pass = g_steal_pointer(&render->fleet);
+
+    pass->planned = TRUE;
+    fleet_pass_settle(pass);
+    fleet_pass_unref(pass);
+
+    if (render->fleet_again != NULL && render->fleet_again->len > 0) {
+        GPtrArray *again = g_steal_pointer(&render->fleet_again);
+        guint i;
+
+        render->fleet = fleet_pass_new(render->daemon);
+        for (i = 0; i < again->len; i++)
+            fleet_pass_add_hold(render->fleet, g_ptr_array_index(again, i));
+        g_ptr_array_unref(again);
+        fleet_schedule(render);
+    }
+}
+
+static gboolean
+fleet_slice(gpointer user_data)
+{
+    ClawtDaemonRender *render = user_data;
+    gint64 began = g_get_monotonic_time();
+
+    g_object_ref(render->daemon);
+
+    while (fleet_plan_next(render, render->fleet)) {
+        if (g_get_monotonic_time() - began >= RENDER_FLEET_SLICE_USEC) {
+            g_object_unref(render->daemon);
+            return G_SOURCE_CONTINUE;
+        }
+    }
+
+    g_clear_pointer(&render->fleet_source, g_source_unref);
+    fleet_pass_planned(render);
+    g_object_unref(render->daemon);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * On the daemon's context by name, not the ambient one: an embedded
+ * daemon's loop is not the default (AGENTS.md, main contexts).
+ */
+static void
+fleet_schedule(ClawtDaemonRender *render)
+{
+    if (render->fleet_source != NULL)
+        return;
+
+    render->fleet_source = g_idle_source_new();
+    g_source_set_priority(render->fleet_source, G_PRIORITY_DEFAULT);
+    g_source_set_callback(render->fleet_source, fleet_slice, render, NULL);
+    g_source_set_static_name(render->fleet_source, "clawtilla fleet render");
+    g_source_attach(render->fleet_source, render->context);
+}
+
+static void
+fleet_cancel(ClawtDaemonRender *render)
+{
+    guint i;
+
+    if (render->fleet_source != NULL) {
+        g_source_destroy(render->fleet_source);
+        g_clear_pointer(&render->fleet_source, g_source_unref);
+    }
+
+    if (render->fleet != NULL) {
+        FleetPass *pass = g_steal_pointer(&render->fleet);
+
+        for (i = 0; i < pass->holds->len; i++)
+            clawt_daemon_render_release(render->daemon,
+                                        g_ptr_array_index(pass->holds, i));
+        g_ptr_array_set_size(pass->holds, 0);
+        fleet_pass_unref(pass);
+    }
+
+    if (render->fleet_again != NULL) {
+        for (i = 0; i < render->fleet_again->len; i++)
+            clawt_daemon_render_release(render->daemon,
+                                        g_ptr_array_index(render->fleet_again,
+                                                          i));
+        g_clear_pointer(&render->fleet_again, g_ptr_array_unref);
+    }
+}
+
+void
+clawt_daemon_render_fleet_queue(ClawtDaemon *self)
+{
+    ClawtDaemonRender *render;
+    gpointer hold;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    render = render_get(self);
+    hold = clawt_daemon_render_hold(self);
+
+    /*
+     * Not begun: this call's change is read when it does, so it rides
+     * along -- two quick changes are one pass, and one write per file.
+     */
+    if (render->fleet == NULL) {
+        render->fleet = fleet_pass_new(self);
+        fleet_pass_add_hold(render->fleet, hold);
+        fleet_schedule(render);
+        return;
+    }
+
+    if (render->fleet->ids == NULL) {
+        fleet_pass_add_hold(render->fleet, hold);
+        return;
+    }
+
+    /*
+     * Under way: agents it has already planned were planned before this
+     * change, so one more pass follows it, whatever arrives meanwhile.
+     */
+    if (render->fleet_again == NULL)
+        render->fleet_again = g_ptr_array_new();
+    g_ptr_array_add(render->fleet_again, hold);
+}
+
+void
+clawt_daemon_render_fleet_finish(ClawtDaemon *self)
+{
+    ClawtDaemonRender *render;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    render = self->render;
+    if (render == NULL)
+        return;
+
+    while (render->fleet != NULL) {
+        while (fleet_plan_next(render, render->fleet))
+            ;
+
+        if (render->fleet_source != NULL) {
+            g_source_destroy(render->fleet_source);
+            g_clear_pointer(&render->fleet_source, g_source_unref);
+        }
+
+        /* A pass queued behind it is planned now too. */
+        fleet_pass_planned(render);
+    }
 }
 
 /* ── Waiting ─────────────────────────────────────────────────────── */

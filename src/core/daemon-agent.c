@@ -3493,13 +3493,12 @@ clawt_daemon_handle_agent(
          * the one that reaches the agent's prompt.
          */
         {
-            g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "agent.changed", agent_id);
 
             json_builder_begin_object(builder);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
         }
 
         json_builder_set_member_name(builder, "agent");

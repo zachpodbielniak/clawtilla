@@ -425,13 +425,12 @@ team_saved:
          * second answer to what the team is for.
          */
         {
-            g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "team.changed", team_id);
 
             json_builder_begin_object(builder);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
@@ -616,11 +615,10 @@ team_saved:
          */
         {
             GPtrArray *agents;
-            g_autoptr(GPtrArray) refusals = clawt_daemon_render_refusals_new();
             guint orphaned = 0;
             guint i;
 
-            clawt_daemon_render_all_agents_into(self, refusals);
+            clawt_daemon_render_fleet_queue(self);
             clawt_event_bus_emit(self->bus, "team.changed", team_id);
 
             agents = clawt_agent_manager_list(self->agents);
@@ -637,7 +635,7 @@ team_saved:
             json_builder_begin_object(builder);
             json_builder_set_member_name(builder, "orphaned");
             json_builder_add_int_value(builder, orphaned);
-            clawt_daemon_add_render_refusals(builder, refusals);
+            clawt_daemon_add_render_refusals(builder, NULL);
             json_builder_end_object(builder);
         }
 
@@ -668,7 +666,6 @@ team_saved:
 
     if (g_strcmp0(kind, "account.remove") == 0) {
         const gchar *account_id = clawt_ipc_payload_string(payload, "id");
-        g_autoptr(GPtrArray) refusals = NULL;
         GPtrArray *agents;
         guint using = 0;
         guint i;
@@ -701,14 +698,13 @@ team_saved:
             }
         }
 
-        refusals = clawt_daemon_render_refusals_new();
-        clawt_daemon_render_all_agents_into(self, refusals);
+        clawt_daemon_render_fleet_queue(self);
         clawt_event_bus_emit(self->bus, "account.changed", account_id);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "agents_using");
         json_builder_add_int_value(builder, using);
-        clawt_daemon_add_render_refusals(builder, refusals);
+        clawt_daemon_add_render_refusals(builder, NULL);
         json_builder_end_object(builder);
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }

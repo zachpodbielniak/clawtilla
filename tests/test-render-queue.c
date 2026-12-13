@@ -406,6 +406,200 @@ test_fleet_render_keeps_the_loop_turning(void)
     fixture_teardown(&fixture);
 }
 
+/* ── The fleet planned a few agents at a time (VENTURE #370) ──────── */
+
+typedef struct {
+    guint  planned;
+    gint   delay_ms;
+} PlanProbe;
+
+static void
+on_plan(gpointer data)
+{
+    PlanProbe *probe = data;
+
+    probe->planned++;
+    if (probe->delay_ms > 0)
+        g_usleep((gulong)probe->delay_ms * 1000);
+}
+
+static void
+fleet_fixture(Fixture *fixture, guint count)
+{
+    g_autoptr(GString) agents = g_string_new("agents:\n");
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    for (i = 0; i < count; i++)
+        g_string_append_printf(agents,
+            "  - id: agent%02u\n"
+            "    runtime:\n      autostart: false\n"
+            "    computer:\n      type: none\n", i);
+
+    fixture_setup(fixture, agents->str);
+    g_assert_true(clawt_daemon_start(fixture->daemon, &error));
+    g_assert_no_error(error);
+    settle(fixture);
+}
+
+/*
+ * Planning is string work, but it is the fleet's: about a millisecond an
+ * agent held a 500-agent fleet's loop for most of a second on every
+ * agent.set, team change or reload.  With each agent's planning slowed
+ * to 20 ms, 50 agents are a second of it -- in one dispatch that is a
+ * second with no timer fired; a pass that plans a few milliseconds at a
+ * time lets the 50 ms timer through all the way.
+ */
+static void
+test_fleet_planning_keeps_the_loop_turning(void)
+{
+    Fixture fixture = { 0 };
+    PlanProbe probe = { 0, 20 };
+    Ticker ticker = { 0 };
+    GSource *timer;
+    gint64 started;
+    gint64 returned;
+
+    fleet_fixture(&fixture, 50);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, on_tick, &ticker, NULL);
+    g_source_attach(timer, fixture.context);
+    clawt_daemon_render_set_plan_hook(on_plan, &probe);
+
+    started = g_get_monotonic_time();
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    returned = g_get_monotonic_time();
+
+    /* Queued, not planned: the call is quick, and planned nothing. */
+    g_assert_cmpuint(probe.planned, ==, 0);
+
+    ticker.last = returned;
+    settle(&fixture);
+
+    g_test_message("queue returned after %" G_GINT64_FORMAT " ms; "
+                   "%u planned in %" G_GINT64_FORMAT " ms, %u ticks, "
+                   "longest gap %" G_GINT64_FORMAT " ms",
+                   (returned - started) / 1000, probe.planned,
+                   (g_get_monotonic_time() - started) / 1000,
+                   ticker.ticks, ticker.longest_gap / 1000);
+
+    clawt_daemon_render_set_plan_hook(NULL, NULL);
+
+    g_assert_cmpuint(probe.planned, ==, 50);
+    g_assert_cmpint(returned - started, <, G_USEC_PER_SEC / 10);
+    /* A second of planning: twenty ticks due, ten is plenty under load. */
+    g_assert_cmpuint(ticker.ticks, >=, 10);
+    g_assert_cmpint(ticker.longest_gap, <, G_USEC_PER_SEC / 2);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Two changes before the pass begins are one pass, and the file says
+ * the second; a change while a pass is under way gets exactly one more
+ * pass, however many arrive, because agents already planned were
+ * planned before it.
+ */
+static void
+test_fleet_passes_coalesce(void)
+{
+    Fixture fixture = { 0 };
+    PlanProbe probe = { 0, 0 };
+    g_autofree gchar *config_yaml = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *scope = NULL;
+    ClawtAgentConfig *first;
+    gint64 deadline;
+
+    fleet_fixture(&fixture, 10);
+    first = clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                   "agent00");
+    config_yaml = agent_state_file(&fixture, "agent00", "config.yaml");
+    scope = g_build_filename(fixture.dir, "state", NULL);
+    slow_disk(scope, 0);
+    clawt_daemon_render_set_plan_hook(on_plan, &probe);
+
+    /* Not begun: both ride one pass, and one write says the second. */
+    clawt_agent_config_set_from_string(first, "model.model", "first-model");
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    clawt_agent_config_set_from_string(first, "model.model", "second-model");
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    settle(&fixture);
+
+    g_assert_cmpuint(probe.planned, ==, 10);
+    g_assert_cmpuint(renames_of(config_yaml), ==, 1);
+    g_assert_true(g_file_get_contents(config_yaml, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "second-model"));
+    g_assert_null(strstr(text, "first-model"));
+
+    /* Under way: three more calls are one more pass, not three. */
+    probe.planned = 0;
+    probe.delay_ms = 2;
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (probe.planned == 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+    g_assert_cmpuint(probe.planned, <, 10);
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    settle(&fixture);
+
+    g_assert_cmpuint(probe.planned, ==, 20);
+
+    clawt_daemon_render_set_plan_hook(NULL, NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A request that re-renders the fleet is answered once the pass has
+ * planned and written it: agent.set's reply, in-process here, finds the
+ * fleet's files already saying the change -- the last agent's too, with
+ * planning slowed so the pass spans many turns of the loop.
+ */
+static void
+test_fleet_reply_waits_for_the_pass(void)
+{
+    Fixture fixture = { 0 };
+    PlanProbe probe = { 0, 10 };
+    g_autoptr(JsonNode) request = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *config_yaml = NULL;
+    g_autofree gchar *text = NULL;
+    JsonObject *payload;
+
+    fleet_fixture(&fixture, 20);
+    config_yaml = agent_state_file(&fixture, "agent19", "config.yaml");
+    clawt_daemon_render_set_plan_hook(on_plan, &probe);
+
+    request = clawt_ipc_request_new("agent.set", "t1");
+    clawt_ipc_frame_set_payload(request,
+        json_from_string("{\"agent\":\"agent19\",\"key\":\"model.model\","
+                         "\"value\":\"answered-model\"}", NULL));
+    reply = clawt_daemon_handle_request(fixture.daemon, request);
+    clawt_daemon_render_set_plan_hook(NULL, NULL);
+    g_assert_nonnull(reply);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    payload = json_object_get_object_member(json_node_get_object(reply),
+                                            "payload");
+    g_assert_true(json_object_has_member(payload, "refused"));
+    g_assert_cmpuint(json_array_get_length(
+        json_object_get_array_member(payload, "refused")), ==, 0);
+
+    /* No settle: the reply was the wait. */
+    g_assert_cmpuint(probe.planned, ==, 20);
+    g_assert_true(g_file_get_contents(config_yaml, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "answered-model"));
+
+    fixture_teardown(&fixture);
+}
+
 /* ── An agent starts from the files its start wrote ──────────────── */
 
 #define STALE_REGION "STALE-INTEGRATIONS-REGION"
@@ -889,6 +1083,12 @@ main(int argc, char *argv[])
 
     g_test_add_func("/render-queue/fleet-render-keeps-the-loop-turning",
                     test_fleet_render_keeps_the_loop_turning);
+    g_test_add_func("/render-queue/fleet-planning-keeps-the-loop-turning",
+                    test_fleet_planning_keeps_the_loop_turning);
+    g_test_add_func("/render-queue/fleet-passes-coalesce",
+                    test_fleet_passes_coalesce);
+    g_test_add_func("/render-queue/fleet-reply-waits-for-the-pass",
+                    test_fleet_reply_waits_for_the_pass);
     g_test_add_func("/render-queue/start-waits-for-its-render",
                     test_start_waits_for_its_render);
     g_test_add_func("/render-queue/two-changes-one-write",
