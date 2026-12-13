@@ -1278,11 +1278,17 @@ clawt_daemon_render_reply_gate(ClawtIpcPending *pending,
     HeldReply *held;
 
     /*
-     * Nothing queued since the request arrived: nothing it could depend
-     * on is still being written, and it goes at once.  Most replies.
+     * Nothing queued since the request arrived is still being written:
+     * it goes at once.  Most replies.  But what it queued may already
+     * have landed -- a reply deferred until its config save, or a fleet
+     * pass that ran while something else turned the loop -- and the
+     * failures that left behind are still this reply's: "nothing
+     * pending" is not "nothing refused" (VENTURE #370).
      */
-    if (!clawt_daemon_render_pending_since(self, stamp))
+    if (!clawt_daemon_render_pending_since(self, stamp)) {
+        add_late_refusals(self, response, stamp);
         return FALSE;
+    }
 
     held = g_new0(HeldReply, 1);
     held->pending = pending;
@@ -1303,10 +1309,18 @@ clawt_daemon_render_settle_in_process(ClawtDaemon *self,
 {
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), reply);
 
-    if (reply == NULL || !clawt_daemon_render_pending_since(self, stamp))
+    if (reply == NULL)
         return reply;
 
-    clawt_daemon_render_flush(self);
+    /*
+     * Added whether or not anything is still pending: a request that
+     * waited for its config save turned the loop meanwhile, and the
+     * fleet pass it queued can have planned, refused and landed before
+     * this is reached -- which, under load, left agent.set answering an
+     * empty `refused` list one run in seven (VENTURE #370).
+     */
+    if (clawt_daemon_render_pending_since(self, stamp))
+        clawt_daemon_render_flush(self);
     add_late_refusals(self, reply, stamp);
 
     return reply;
