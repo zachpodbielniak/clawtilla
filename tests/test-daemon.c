@@ -152,6 +152,17 @@ fixture_teardown(Fixture *fixture)
     }
 
     /*
+     * Wait for the Grok store worker before the last iteration, as
+     * clawt_daemon_run() does after its loop.  Stop does not wait for
+     * it, and the store's open is queued at start: on a loaded machine
+     * the open finished after the iteration below, its GTask attached
+     * its completion to a context nobody would iterate again, and the
+     * context, the task and the Grok it held were reported as leaked by
+     * the first test of an ASan run (VENTURE #426).
+     */
+    g_assert_true(clawt_daemon_grok_wait_closed(30 * G_USEC_PER_SEC));
+
+    /*
      * Iterate once after stopping.  Closing a GSocketListener finishes
      * its outstanding accept on the *next* loop iteration, and until that
      * runs the listener, its sources and its sockets are all still
