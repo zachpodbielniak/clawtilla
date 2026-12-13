@@ -527,6 +527,7 @@ run_case(
 	g_assert_null(strstr(probe, "connector-theirs"));
 
 	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
 	soup_server_disconnect(server);
 
 	while (g_main_context_iteration(context, FALSE))

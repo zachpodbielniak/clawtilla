@@ -375,6 +375,7 @@ static void
 daemon_teardown(DaemonFixture *fixture)
 {
     clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture->daemon);
     while (g_main_context_iteration(fixture->context, FALSE))
         ;
@@ -530,6 +531,7 @@ test_ask_dismissed_after_restart(void)
 
     /* The same state directory, a new daemon. */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture.daemon);
     g_assert_true(reply.replied);
     path = g_build_filename(fixture.dir, "config.yaml", NULL);

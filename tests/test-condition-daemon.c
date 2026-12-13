@@ -271,6 +271,7 @@ fixture_teardown(
 	/* the shutdown case stops and drops the daemon itself */
 	if (fixture->daemon != NULL)
 		clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 
 	g_clear_object(&fixture->daemon);
 
@@ -1517,6 +1518,7 @@ test_routine_test_survives_shutdown(void)
 
 	started = g_get_monotonic_time();
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	elapsed_ms = (g_get_monotonic_time() - started) / 1000;
 	g_assert_cmpint(elapsed_ms, <, 4000);
 	g_assert_cmpuint(clawt_routine_runner_tests_running(runner), <=, 1);

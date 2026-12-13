@@ -326,6 +326,7 @@ static void
 daemon_teardown(DaemonFixture *fixture)
 {
     clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture->daemon);
     while (g_main_context_iteration(fixture->context, FALSE))
         ;
@@ -452,6 +453,7 @@ test_readings_survive_a_restart(void)
 
     /* a new daemon on the same state */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture.daemon);
     while (g_main_context_iteration(fixture.context, FALSE))
         ;

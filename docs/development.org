@@ -195,6 +195,25 @@ was still starting up and wrote ~run/gvfs~ into it.
 ~clawt_test_remove_tree()~ now waits for the store writer before it
 removes anything, and the gowl case waits for the app's pid to go.
 
+The first parallel gates found more of the same kind -- races that were
+always there and that a busy machine turns from rare into routine:
+
+- A daemon fixture's last iteration ran before the Grok store's open
+  finished, and ASan reported the context, the task and the Grok as
+  leaked.  Every ~clawt_daemon_stop()~ in the suite is followed by
+  ~clawt_test_daemon_stopped()~, which waits for that worker as
+  ~clawt_daemon_run()~ does.
+- ~test-session-fork~ read a transcript back before the store writer had
+  written it; it flushes first.
+- ~test-context-bound~'s digest check, "one second short of the window",
+  was one second short of a clock that went on running, so a second
+  turning over between the post and the check sent the digest early.
+  The clock is pinned to the oldest notice's stamp.
+- Two imports into one office character at once each rewrote
+  ~character.yaml~, and the second lost the first's asset -- a real bug
+  since the two roads moved to pool threads (VENTURE #416), not a test's.
+  The manifest changes in ~clawt-office-pack.c~ take one lock.
+
 ** The release gate
 
 ~make gate~ (~tools/clawt-gate.sh~) is the gate AGENTS.md's "Versioning"

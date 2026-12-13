@@ -699,12 +699,14 @@ critical fired.
   call.
 - Iterate the context after stopping a `GSocketService`, or the whole socket
   stack reports as leaked.
-- A daemon fixture calls `clawt_daemon_grok_wait_closed()` before that last
-  iteration. Stop does not wait for the Grok store worker, and an open
-  queued at start that finishes after the iteration attaches its GTask's
-  completion to a context nobody iterates again: context, source and task
-  hold each other, and ASan reports them as leaked -- only on a loaded
-  machine, which the parallel suite is.
+- Every `clawt_daemon_stop()` in a test is followed by
+  `clawt_test_daemon_stopped()` (`tests/clawt-test-util.h`), before that
+  last iteration. Stop does not wait for the Grok store worker, and an
+  open queued at start that finishes after the iteration attaches its
+  GTask's completion to a context nobody iterates again: context, source
+  and task hold each other, and ASan reports them as leaked -- only on a
+  loaded machine, which the parallel suite is. test-grok, which holds the
+  worker on purpose, is the exception.
 - A thread parked in `accept()` outlives an autoptr listener. Cancel and
   `g_thread_join()` before the listener goes.
 - `g_setenv()` does **not** reach an agent's child -- the runtime builds the

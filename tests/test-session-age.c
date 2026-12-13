@@ -115,6 +115,7 @@ fixture_stop_daemon(Fixture *fixture)
 	g_assert_cmpuint(fixture->daemon->session_jobs, ==, 0);
 
 	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 	while (g_main_context_iteration(fixture->context, FALSE))
 		;
 	g_clear_object(&fixture->daemon);

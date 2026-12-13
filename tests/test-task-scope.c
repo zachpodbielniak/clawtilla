@@ -218,6 +218,7 @@ fixture_teardown(Fixture *fixture, gconstpointer data)
 
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 	if (fixture->context != NULL) {

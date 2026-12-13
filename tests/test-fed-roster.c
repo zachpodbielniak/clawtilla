@@ -146,7 +146,9 @@ pair_down(
     g_object_unref(p->ca);
     g_object_unref(p->cb);
     clawt_daemon_stop(p->a);
+    clawt_test_daemon_stopped();
     clawt_daemon_stop(p->b);
+    clawt_test_daemon_stopped();
     g_object_unref(p->a);
     g_object_unref(p->b);
     while (g_main_context_iteration(p->context, FALSE))

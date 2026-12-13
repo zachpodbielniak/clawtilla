@@ -145,6 +145,7 @@ fixture_teardown(Fixture *fixture)
 {
     if (fixture->daemon != NULL) {
         clawt_daemon_stop(fixture->daemon);
+        clawt_test_daemon_stopped();
         g_clear_object(&fixture->daemon);
     }
 
@@ -874,6 +875,7 @@ test_socket_lifecycle(void)
     g_assert_true(g_file_test(own, G_FILE_TEST_EXISTS));
 
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_assert_false(g_file_test(own, G_FILE_TEST_EXISTS));
 
     fixture_teardown(&fixture);

@@ -153,6 +153,7 @@ fixture_teardown(
 
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 
@@ -1502,6 +1503,7 @@ test_stop_drains_queued_jobs(void)
 	                                       jobs);
 
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	g_assert_cmpint(spent_micros(&fixture, &calls), ==, 5000);
 	g_assert_cmpint(calls, ==, 1);
 

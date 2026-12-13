@@ -254,6 +254,7 @@ fixture_teardown(Fixture *fixture)
 
     if (fixture->daemon != NULL) {
         clawt_daemon_stop(fixture->daemon);
+        clawt_test_daemon_stopped();
         g_clear_object(&fixture->daemon);
     }
 
@@ -1018,6 +1019,7 @@ test_stop_drains(void)
 
     /* Stopped at once, with both renders still queued or in flight. */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
 
     /* Written before stop returned: what the daemon last decided. */
     written = renames_total();

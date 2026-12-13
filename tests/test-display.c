@@ -1554,6 +1554,7 @@ daemon_teardown(DaemonFixture *fixture)
     if (computer != NULL)
         clawt_computer_stop(computer, NULL);
     clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture->daemon);
     while (g_main_context_iteration(fixture->context, FALSE))
         ;

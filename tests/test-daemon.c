@@ -148,19 +148,9 @@ fixture_teardown(Fixture *fixture)
 {
     if (fixture->daemon != NULL) {
         clawt_daemon_stop(fixture->daemon);
+        clawt_test_daemon_stopped();
         g_clear_object(&fixture->daemon);
     }
-
-    /*
-     * Wait for the Grok store worker before the last iteration, as
-     * clawt_daemon_run() does after its loop.  Stop does not wait for
-     * it, and the store's open is queued at start: on a loaded machine
-     * the open finished after the iteration below, its GTask attached
-     * its completion to a context nobody would iterate again, and the
-     * context, the task and the Grok it held were reported as leaked by
-     * the first test of an ASan run (VENTURE #426).
-     */
-    g_assert_true(clawt_daemon_grok_wait_closed(30 * G_USEC_PER_SEC));
 
     /*
      * Iterate once after stopping.  Closing a GSocketListener finishes
@@ -319,6 +309,7 @@ test_stopping_releases_the_state_lock(void)
 
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
 
     g_assert_true(clawt_daemon_start(fixture.daemon, &error));
     g_assert_no_error(error);
@@ -1327,6 +1318,7 @@ test_room_read_is_shared_and_survives_a_restart(void)
 
     /* and a restart in the same state directory forgets none of it */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture.daemon);
 
     while (g_main_context_iteration(fixture.context, FALSE))
@@ -1405,6 +1397,7 @@ test_stop_removes_the_sockets(void)
     g_assert_true(g_file_test(socket_path, G_FILE_TEST_EXISTS));
 
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
 
     g_assert_false(g_file_test(socket_path, G_FILE_TEST_EXISTS));
 
@@ -2964,6 +2957,7 @@ test_direct_rooms_come_back_after_a_restart(void)
 
     /* Stop, and come up again on the same state directory. */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture.daemon);
 
     while (g_main_context_iteration(fixture.context, FALSE))
@@ -18013,6 +18007,7 @@ test_stop_writes_the_queued_tags(void)
 	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon), "message",
 		"worker", "dm:user:worker", "Done", clawt_task_get_id(task));
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	clawt_usage_ledger_set_write_delay(0);
 
 	g_assert_true(g_file_test(ledger_path, G_FILE_TEST_EXISTS));

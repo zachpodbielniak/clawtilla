@@ -358,6 +358,7 @@ static void
 daemon_stop(DaemonFixture *fixture)
 {
     clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture->daemon);
     while (g_main_context_iteration(fixture->context, FALSE))
         ;

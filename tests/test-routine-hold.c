@@ -88,6 +88,7 @@ fixture_teardown(
 	Fixture *fixture
 ){
 	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture->daemon);
 	drain(fixture);
 	g_clear_pointer(&fixture->context, g_main_context_unref);
