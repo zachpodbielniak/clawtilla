@@ -12647,7 +12647,13 @@ test_a_held_account_is_one_alert(void)
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     fixture.daemon->notify_sink = collect_notification;
     fixture.daemon->notify_sink_data = notified;
-    fixture.daemon->held_alert_delay_ms = 400;
+    /*
+     * Long enough that linking nine agents and pumping ten frames ends
+     * inside it: at 400 ms an ASan run took longer than the delay to get
+     * there, the real alert had fired, and "nothing until the delay" read
+     * 1 instead of 0.
+     */
+    fixture.daemon->held_alert_delay_ms = 3000;
     g_signal_connect(clawt_daemon_get_event_bus(fixture.daemon), "event",
                      G_CALLBACK(on_kind_event), &failovers);
 
@@ -12670,7 +12676,7 @@ test_a_held_account_is_one_alert(void)
 
     /* nothing until the delay has passed */
     g_assert_cmpuint(notified->len, ==, 0);
-    pump_for(&fixture, 900);
+    pump_for(&fixture, 3500);
 
     g_assert_cmpuint(notified->len, ==, 1);
     g_assert_nonnull(strstr(g_ptr_array_index(notified, 0), "team-b"));
