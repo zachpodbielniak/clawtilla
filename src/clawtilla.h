@@ -68,6 +68,7 @@
 #include "computer/clawt-saved-steps.h"
 #include "computer/clawt-takeover.h"
 #include "computer/clawt-computer.h"
+#include "computer/clawt-computer-files.h"
 #include "computer/clawt-observer.h"
 #include "computer/clawt-null-computer.h"
 #include "computer/clawt-host-computer.h"

@@ -641,6 +641,15 @@ static const ClawtSchemaEntry schema[] = {
   "disabled with that reason rather than run unconfined; give it\n"
   "runtime.confine: none of its own to keep it embedded.", "0.14.0" },
 
+{ "defaults.confine_tools", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "Whether agents' own CLI tools are taken away, so they work only\n"
+  "through their computer.\n"
+  "\n"
+  "The fleet-wide answer for agents.computer.confine_tools, which an\n"
+  "agent may override either way. Off by default: turning it on changes\n"
+  "what every agent that says nothing itself can do.", "0.89.0" },
+
 /* ── ai_assist ───────────────────────────────────────────────────── */
 { "defaults.avatar_max_bytes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "4194304", NULL,
@@ -5327,6 +5336,32 @@ static const ClawtSchemaEntry schema[] = {
   "Desktop control is not a type -- it is the desktop block below, and\n"
   "works alongside any of these.", "0.1.0" },
 
+{ "agents.computer.confine_tools", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Take the agent's own shell and file tools away, so it works only\n"
+  "inside its computer. Defaults to defaults.confine_tools.\n"
+  "\n"
+  "An agent is a CLI process on the host: its own Bash, Read, Write,\n"
+  "Edit, Glob, Grep and Task act on the host as the daemon's user,\n"
+  "whatever the computer is. With this on, the CLI is started without\n"
+  "them -- removed from its tool list by its own flags, with deny rules\n"
+  "as a second layer -- and the agent gets clawtilla_computer_read,\n"
+  "_write, _edit, _glob and _grep, which run inside the computer under\n"
+  "the same confinement, mounts and action rules as\n"
+  "clawtilla_computer_exec.\n"
+  "\n"
+  "Fails closed. A provider whose CLI cannot be confined (codex-cli,\n"
+  "cursor, antigravity, acp), a fallback on one, an agent with no\n"
+  "computer, a distrobox computer -- which shares the home directory\n"
+  "with the host, so confining to it confines nothing -- an ssh computer\n"
+  "and a container or VM with computer.workspace off -- neither can see\n"
+  "the agent's task checkouts -- are refused: the agent is disabled with\n"
+  "the reason, never run with its tools.\n"
+  "\n"
+  "The CLI's flags and the agent's prompt change, so it takes effect at\n"
+  "the agent's next reset. The agent's own, not the shared machine's,\n"
+  "when computer.use is set.", "0.89.0" },
+
 { "agents.computer.start", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "on_agent_start", clawt_computer_start_get_type,
   "When the machine is started: with the agent, or the first time\n"
@@ -6890,6 +6925,7 @@ static const ClawtSchemaAgentKey agent_keys[] = {
     { "runtime.stream_steps",       "defaults.stream_steps" },
     { "runtime.restart",            "defaults.restart" },
     { "runtime.confine",            "defaults.confine" },
+    { "computer.confine_tools",     "defaults.confine_tools" },
     { "computer.container.image",   "defaults.container_image" }
 };
 

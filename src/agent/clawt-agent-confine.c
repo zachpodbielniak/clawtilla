@@ -26,6 +26,184 @@ clawt_agent_confine_wanted(ClawtAgentConfig *config)
 }
 
 gboolean
+clawt_agent_confine_tools_wanted(ClawtAgentConfig *config)
+{
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    return clawt_agent_config_get_boolean(config, "computer.confine_tools");
+}
+
+/*
+ * The answer per CLI, kept: it is a class datum and cannot change while
+ * the process runs, and every agent listing asks it for every agent.
+ * The value is the refusal, or "" for a CLI that can be confined.
+ */
+G_LOCK_DEFINE_STATIC(confine_tools_answers);
+static GHashTable *confine_tools_answers;
+
+gchar *
+clawt_confine_tools_provider_refusal(const gchar *provider)
+{
+    const gchar *cli = lc_provider_type_normalize(provider, "agent");
+    const gchar *known;
+    gchar *answer;
+
+    /* A provider libreclaw does not run is refused elsewhere, by name. */
+    if (cli == NULL)
+        return g_strdup_printf("provider '%s' is not one libreclaw runs",
+                               provider != NULL ? provider : "(none)");
+
+    G_LOCK(confine_tools_answers);
+    if (confine_tools_answers == NULL)
+        confine_tools_answers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                      g_free, g_free);
+    known = g_hash_table_lookup(confine_tools_answers, cli);
+    if (known != NULL) {
+        answer = (*known != '\0') ? g_strdup(known) : NULL;
+        G_UNLOCK(confine_tools_answers);
+        return answer;
+    }
+    G_UNLOCK(confine_tools_answers);
+
+    /*
+     * A probe client, built and dropped: what it can do is a class datum,
+     * and building one starts nothing.  The same route the account check
+     * takes for config_dir support.
+     */
+    {
+        g_autoptr(AiCliClient) probe =
+            lc_client_factory_new(cli, NULL, NULL, NULL, FALSE);
+
+        if (probe == NULL)
+            answer = g_strdup_printf("libreclaw could not build a %s client",
+                                     cli);
+        else if (ai_cli_client_can_confine_tools(probe))
+            answer = NULL;
+        else
+            answer = g_strdup_printf(
+                "%s cannot have its own tools taken away: %s", cli,
+                ai_cli_client_get_confine_tools_refusal(probe));
+    }
+
+    G_LOCK(confine_tools_answers);
+    g_hash_table_replace(confine_tools_answers, g_strdup(cli),
+                         g_strdup(answer != NULL ? answer : ""));
+    G_UNLOCK(confine_tools_answers);
+
+    return answer;
+}
+
+const gchar *
+clawt_confine_tools_computer_refusal(ClawtComputerType type)
+{
+    /*
+     * No default: below, so -Wswitch names the next computer type and
+     * somebody decides whether it can hold a confined agent.  The
+     * permissive answer here is the dangerous one.
+     */
+    switch (type) {
+    case CLAWT_COMPUTER_CONTAINER:
+    case CLAWT_COMPUTER_VM:
+        return NULL;
+
+    case CLAWT_COMPUTER_SSH:
+        /*
+         * Its workspace, its task checkouts and its conversation
+         * directories are on this machine, and nothing mounts them over
+         * there: a confined agent could reach none of its own work.
+         */
+        return "an ssh computer cannot see the agent's workspace, task "
+               "checkouts or conversation directories, which stay on this "
+               "machine; use a container or a VM";
+
+    case CLAWT_COMPUTER_HOST:
+    case CLAWT_COMPUTER_DISPLAY:
+        /*
+         * The tools run on the host, inside computer.host.confine -- so
+         * the agent is confined to what that mode lets clawtilla's own
+         * tools reach, which is narrower than what its CLI's tools
+         * reached.  Allowed; docs/computers.org says what it buys.
+         */
+        return NULL;
+
+    case CLAWT_COMPUTER_DISTROBOX:
+        return "a distrobox shares the home directory with the host, so "
+               "confining the agent's tools to it would confine nothing; "
+               "use a container or a VM";
+
+    case CLAWT_COMPUTER_NONE:
+        return "the agent has no computer, so with its own tools taken "
+               "away it would have no shell and no files at all; give it "
+               "a container or a VM";
+    }
+
+    return "this computer type has not been checked for confined tools";
+}
+
+gchar *
+clawt_agent_confine_tools_refusal(ClawtAgentConfig *config)
+{
+    g_autoptr(GPtrArray) fallbacks = NULL;
+    ClawtComputerType type;
+    const gchar *computer;
+    gchar *why;
+    guint i;
+
+    g_return_val_if_fail(config != NULL, NULL);
+
+    type = (ClawtComputerType)clawt_agent_config_get_enum(config,
+                                                          "computer.type");
+    computer = clawt_confine_tools_computer_refusal(type);
+    if (computer != NULL)
+        return g_strdup_printf("computer.confine_tools: %s", computer);
+
+    /*
+     * A container or VM reaches the agent's checkouts and conversation
+     * directories through the workspace mount (they live under the
+     * workspace); without it the agent could work on nothing of its own.
+     */
+    if ((type == CLAWT_COMPUTER_CONTAINER || type == CLAWT_COMPUTER_VM) &&
+        !clawt_agent_config_get_boolean(config, "computer.workspace"))
+        return g_strdup("computer.confine_tools: needs computer.workspace "
+                        "on -- the agent's task checkouts and conversation "
+                        "directories are in its workspace, and without the "
+                        "mount its computer cannot see them");
+
+    why = clawt_confine_tools_provider_refusal(
+        clawt_agent_config_get_string(config, "model.provider"));
+    if (why != NULL) {
+        g_autofree gchar *owned = why;
+
+        return g_strdup_printf("computer.confine_tools: %s", owned);
+    }
+
+    /*
+     * Every fallback too: libreclaw switches to one on its own when the
+     * primary is out of quota, and a confined agent that failed over onto
+     * a CLI with its tools would be unconfined from then on.  ai-glib
+     * refuses that run anyway; saying so here makes it a refusal at
+     * start rather than a turn that fails at 3 a.m.
+     */
+    fallbacks = clawt_agent_config_get_fallbacks(config);
+    for (i = 0; i < fallbacks->len; i++) {
+        const ClawtModelFallback *entry = g_ptr_array_index(fallbacks, i);
+
+        why = clawt_confine_tools_provider_refusal(entry->provider);
+        if (why != NULL) {
+            g_autofree gchar *owned = why;
+
+            return g_strdup_printf("computer.confine_tools: model.fallbacks "
+                                   "entry %u (%s/%s): %s", i + 1,
+                                   entry->provider,
+                                   entry->model != NULL ? entry->model : "",
+                                   owned);
+        }
+    }
+
+    return NULL;
+}
+
+gboolean
 clawt_agent_confine_available(void)
 {
     g_autofree gchar *bwrap = g_find_program_in_path("bwrap");
@@ -1101,6 +1279,34 @@ clawt_agent_confine_explanation(void)
            "workspace, its mounts and its login. Takes effect at its next "
            "start. Without bubblewrap installed the agent is disabled "
            "(shadow), never run unconfined.";
+}
+
+const gchar *
+clawt_agent_confine_tools_label(void)
+{
+    return "Confine the agent's own tools to this computer";
+}
+
+const gchar *
+clawt_agent_confine_tools_explanation(void)
+{
+    return "The agent's built-in shell and file tools are turned off; it "
+           "works only through its computer. For claude-code, claude-tmux, "
+           "grok-build and opencode, on a container, VM or host computer. "
+           "Takes effect at the agent's next reset.";
+}
+
+const gchar *
+clawt_agent_confine_tools_reset_note(void)
+{
+    return "Its CLI's tools and its prompt change, so this takes effect when "
+           "the agent is reset. Reset it now?";
+}
+
+const gchar *
+clawt_agent_confine_tools_badge(void)
+{
+    return "confined";
 }
 
 const gchar *

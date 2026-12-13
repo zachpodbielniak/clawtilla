@@ -490,6 +490,14 @@ defaults:
   # runtime.confine: none of its own to keep it embedded.
   confine: "none"
 
+  # Whether agents' own CLI tools are taken away, so they work only
+  # through their computer.
+  #
+  # The fleet-wide answer for agents.computer.confine_tools, which an
+  # agent may override either way. Off by default: turning it on changes
+  # what every agent that says nothing itself can do.
+  confine_tools: false
+
   # # Largest profile picture the daemon will read and serve.
   # #
   # # A picture crosses IPC as bytes rather than as a path, because a

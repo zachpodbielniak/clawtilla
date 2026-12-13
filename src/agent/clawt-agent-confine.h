@@ -73,6 +73,58 @@ gboolean clawt_agent_confine_check(ClawtAgentConfig  *config,
                                    GError           **error);
 
 /**
+ * clawt_agent_confine_tools_wanted:
+ * @config: an agent's configuration
+ *
+ * Whether @config asks for its CLI's own tools to be taken away
+ * (`computer.confine_tools`, after `defaults.confine_tools`).
+ *
+ * Returns: %TRUE when the agent is to work only through its computer
+ */
+gboolean clawt_agent_confine_tools_wanted(ClawtAgentConfig *config);
+
+/**
+ * clawt_confine_tools_provider_refusal:
+ * @provider: (nullable): a `model.provider`, as written
+ *
+ * Why the CLI @provider runs on cannot have its own tools taken away,
+ * asked of the ai-glib client itself (ai_cli_client_can_confine_tools())
+ * rather than of a list here, so a CLI that gains the ability needs no
+ * edit in clawtilla.
+ *
+ * Returns: (transfer full) (nullable): the reason, naming the provider,
+ *   or %NULL when it can be confined
+ */
+gchar *clawt_confine_tools_provider_refusal(const gchar *provider);
+
+/**
+ * clawt_confine_tools_computer_refusal:
+ * @type: a computer type
+ *
+ * Why an agent on a computer of @type cannot be confined to it: the
+ * computer-routed tools need somewhere to run, and the place has to be
+ * somewhere other than the host the agent is being kept off.
+ *
+ * Returns: (transfer none) (nullable): the reason, or %NULL when @type
+ *   can carry a confined agent
+ */
+const gchar *clawt_confine_tools_computer_refusal(ClawtComputerType type);
+
+/**
+ * clawt_agent_confine_tools_refusal:
+ * @config: an agent's configuration
+ *
+ * Whether @config can run with `computer.confine_tools` on, whatever it
+ * says now: its computer type, its provider's CLI and every fallback's.
+ * The one answer for the shadow decision, the clients' disabled toggle
+ * and agent.set's refusal, so the three cannot disagree.
+ *
+ * Returns: (transfer full) (nullable): the first reason it cannot, or
+ *   %NULL when it can
+ */
+gchar *clawt_agent_confine_tools_refusal(ClawtAgentConfig *config);
+
+/**
  * clawt_agent_confine_default_login_paths:
  * @provider: (nullable): the agent's `model.provider`
  *
@@ -213,6 +265,55 @@ ClawtSandbox *clawt_agent_confine_build(ClawtAgentConfig     *config,
                                         const gchar * const  *sockets,
                                         const gchar          *libreclaw,
                                         GError              **error);
+
+/**
+ * clawt_agent_confine_tools_label:
+ *
+ * The label every client gives the `computer.confine_tools` switch, in
+ * the agent's Computer settings.  From the library so the three clients
+ * say the same thing.
+ *
+ * Returns: (transfer none): the label
+ *
+ * Since: 0.89.0
+ */
+const gchar *clawt_agent_confine_tools_label(void);
+
+/**
+ * clawt_agent_confine_tools_explanation:
+ *
+ * The line of help under the switch: what it does, where it works and
+ * when it takes effect.
+ *
+ * Returns: (transfer none): the sentence
+ *
+ * Since: 0.89.0
+ */
+const gchar *clawt_agent_confine_tools_explanation(void);
+
+/**
+ * clawt_agent_confine_tools_reset_note:
+ *
+ * What a client says after the switch changes on a running agent, when
+ * it offers the reset that makes it take effect.
+ *
+ * Returns: (transfer none): the sentence
+ *
+ * Since: 0.89.0
+ */
+const gchar *clawt_agent_confine_tools_reset_note(void);
+
+/**
+ * clawt_agent_confine_tools_badge:
+ *
+ * The word every client's fleet list and agent card show beside an agent
+ * that cannot touch the host with its own tools.
+ *
+ * Returns: (transfer none): the badge text
+ *
+ * Since: 0.89.0
+ */
+const gchar *clawt_agent_confine_tools_badge(void);
 
 /**
  * clawt_agent_confine_label:

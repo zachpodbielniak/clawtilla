@@ -82,6 +82,7 @@ see security.md).
 | `defaults.autostart` | boolean | `false` | `runtime.autostart` | Whether new agents start with the daemon. |
 | `defaults.stream_steps` | boolean | `true` | `runtime.stream_steps` | Whether agents report what they are doing while a turn runs. |
 | `defaults.confine` | enum | `none` | `runtime.confine` | Whether agents' own CLIs run inside a bubblewrap sandbox: none or bwrap. |
+| `defaults.confine_tools` | boolean | `false` | `computer.confine_tools` | Whether agents' own CLI tools are taken away, so they work only through their computer. |
 | `defaults.avatar_max_bytes` | integer | `4194304` |  | Largest profile picture the daemon will read and serve. |
 | `defaults.skills` | list of strings |  | `skills` | Skills every agent gets unless it says otherwise. |
 | `defaults.policy` | section |  |  | What agents may do without asking. |
@@ -698,6 +699,7 @@ see security.md).
 | `agents.computer` | section |  |  | What the agent can run commands on. |
 | `agents.computer.use` | string |  |  | Share a machine declared under computers: instead of having one of this agent's own. |
 | `agents.computer.type` | enum |  |  | Which kind of computer this agent gets. |
+| `agents.computer.confine_tools` | boolean |  |  | Take the agent's own shell and file tools away, so it works only inside its computer. |
 | `agents.computer.start` | enum | `on_agent_start` |  | When the machine is started: with the agent, or the first time something runs in it. |
 | `agents.computer.exchange` | boolean | `true` |  | Whether the shared exchange directory is visible to this agent. |
 | `agents.computer.workspace` | boolean | `true` |  | Whether the agent's own workspace is mounted into its computer at /mnt/clawtilla/workspace. |

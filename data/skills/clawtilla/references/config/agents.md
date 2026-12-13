@@ -1148,6 +1148,36 @@ already gone stale by omitting distrobox.
 Desktop control is not a type -- it is the desktop block below, and
 works alongside any of these.
 
+### `agents.computer.confine_tools`
+
+- Type: boolean
+- Default: unset
+- Since: 0.89.0
+
+Take the agent's own shell and file tools away, so it works only
+inside its computer. Defaults to defaults.confine_tools.
+
+An agent is a CLI process on the host: its own Bash, Read, Write,
+Edit, Glob, Grep and Task act on the host as the daemon's user,
+whatever the computer is. With this on, the CLI is started without
+them -- removed from its tool list by its own flags, with deny rules
+as a second layer -- and the agent gets clawtilla_computer_read,
+_write, _edit, _glob and _grep, which run inside the computer under
+the same confinement, mounts and action rules as
+clawtilla_computer_exec.
+
+Fails closed. A provider whose CLI cannot be confined (codex-cli,
+cursor, antigravity, acp), a fallback on one, an agent with no
+computer, a distrobox computer -- which shares the home directory
+with the host, so confining to it confines nothing -- an ssh computer
+and a container or VM with computer.workspace off -- neither can see
+the agent's task checkouts -- are refused: the agent is disabled with
+the reason, never run with its tools.
+
+The CLI's flags and the agent's prompt change, so it takes effect at
+the agent's next reset. The agent's own, not the shared machine's,
+when computer.use is set.
+
 ### `agents.computer.start`
 
 - Type: enum

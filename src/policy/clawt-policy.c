@@ -99,6 +99,17 @@ clawt_policy_mode_for(ClawtAgentConfig  *agent,
     if (agent == NULL)
         return CLAWT_POLICY_ALLOW;
 
+    /*
+     * Ahead of every rule of the agent's own (VENTURE #431): a confined
+     * agent's CLI was started without these tools, so a call to one is
+     * the CLI's own flags failing, and no `Bash=allow` may answer it.
+     */
+    if (clawt_policy_tool_is_confined(agent, tool)) {
+        if (out_rule != NULL)
+            *out_rule = g_strdup("computer.confine_tools");
+        return CLAWT_POLICY_DENY;
+    }
+
     rules = clawt_agent_config_get_string_list(agent, "policy.rules");
 
     for (i = 0; rules != NULL && rules[i] != NULL; i++) {
@@ -145,6 +156,33 @@ clawt_policy_routine_is_read_only(ClawtRoutine *routine)
             clawt_routine_get_boolean(routine, "proactive"));
 }
 
+/*
+ * The CLI's own tools a confined agent loses.  Longer than ai-glib's
+ * settings deny list on purpose: this one is matched by name in the hook
+ * and the policy, where an unknown name costs nothing.
+ */
+static const gchar *const CONFINED_NATIVE_TOOLS[] = {
+    "Bash", "BashOutput", "KillShell", "PowerShell", "Read", "Write", "Edit",
+    "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS", "Task", "Agent",
+    "WebFetch", NULL
+};
+
+const gchar * const *
+clawt_policy_confined_native_tools(void)
+{
+    return CONFINED_NATIVE_TOOLS;
+}
+
+gboolean
+clawt_policy_tool_is_confined(ClawtAgentConfig *agent, const gchar *tool)
+{
+    if (agent == NULL || tool == NULL ||
+        !g_strv_contains(CONFINED_NATIVE_TOOLS, tool))
+        return FALSE;
+
+    return clawt_agent_confine_tools_wanted(agent);
+}
+
 gboolean
 clawt_policy_agent_needs_hook(ClawtAgentConfig *agent)
 {
@@ -153,6 +191,13 @@ clawt_policy_agent_needs_hook(ClawtAgentConfig *agent)
     guint i;
 
     if (clawt_policy_agent_has_rules(agent))
+        return TRUE;
+
+    /*
+     * A confined agent: the hook is the second layer behind the CLI's own
+     * flags (VENTURE #431), and refuses its shell and file tools.
+     */
+    if (agent != NULL && clawt_agent_confine_tools_wanted(agent))
         return TRUE;
 
     fleet = agent != NULL ? clawt_agent_config_get_config(agent) : NULL;

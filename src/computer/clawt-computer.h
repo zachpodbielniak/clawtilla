@@ -68,6 +68,9 @@ G_DECLARE_DERIVABLE_TYPE(ClawtComputer, clawt_computer,
  * @get_file: copy a file out
  * @describe: a sentence for the agent's prompt
  * @get_computer_type: which backend this is
+ * @reconcile: make the remembered state agree with the backend
+ * @exec_input: run a command with text on its standard input and wait
+ *   for it; %NULL for a backend that cannot (Since: 0.89.0)
  *
  * The vtable a backend implements.
  */
@@ -106,8 +109,16 @@ struct _ClawtComputerClass {
     gboolean          (*reconcile)  (ClawtComputer        *self,
                                      GError              **error);
 
+    ClawtExecResult * (*exec_input) (ClawtComputer        *self,
+                                     const gchar * const  *argv,
+                                     const gchar          *working_dir,
+                                     const gchar          *input,
+                                     guint                 timeout_seconds,
+                                     GCancellable         *cancellable,
+                                     GError              **error);
+
     /*< private >*/
-    gpointer _padding[7];
+    gpointer _padding[6];
 };
 
 /**
@@ -331,6 +342,54 @@ ClawtExecResult *clawt_computer_exec(ClawtComputer        *self,
                                      guint                 timeout_seconds,
                                      GCancellable         *cancellable,
                                      GError              **error);
+
+/**
+ * clawt_computer_exec_input:
+ * @self: a #ClawtComputer
+ * @argv: (array zero-terminated=1): the command
+ * @working_dir: (nullable): where to run it
+ * @input: (nullable): UTF-8 text for the command's standard input; %NULL
+ *   is an empty one
+ * @timeout_seconds: give up after this long, or 0 for no limit
+ * @cancellable: (nullable): a #GCancellable
+ * @error: (out) (optional): return location for a #GError
+ *
+ * As clawt_computer_exec(), with @input on the command's standard input.
+ *
+ * The route a file's contents take into the computer: on stdin, never in
+ * an argument -- an argv is readable by every process on the machine and
+ * bounded by MAX_ARG_STRLEN, and a file is neither.  The command is
+ * checked and confined exactly as clawt_computer_exec() checks and
+ * confines one, by the same backend code.
+ *
+ * Blocking; call it on a worker thread.  A backend that cannot pass
+ * input refuses with %CLAWT_ERROR_NOT_SUPPORTED rather than running the
+ * command with none (clawt_computer_can_take_input()).
+ *
+ * Returns: (transfer full) (nullable): what happened, or %NULL if it could
+ *   not be run at all
+ *
+ * Since: 0.89.0
+ */
+ClawtExecResult *clawt_computer_exec_input(ClawtComputer        *self,
+                                           const gchar * const  *argv,
+                                           const gchar          *working_dir,
+                                           const gchar          *input,
+                                           guint                 timeout_seconds,
+                                           GCancellable         *cancellable,
+                                           GError              **error);
+
+/**
+ * clawt_computer_can_take_input:
+ * @self: a #ClawtComputer
+ *
+ * Whether clawt_computer_exec_input() can run on this backend.
+ *
+ * Returns: %TRUE when the backend passes standard input to a command
+ *
+ * Since: 0.89.0
+ */
+gboolean clawt_computer_can_take_input(ClawtComputer *self);
 
 /**
  * clawt_computer_exec_async:

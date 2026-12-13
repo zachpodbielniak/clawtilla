@@ -826,6 +826,24 @@ void clawt_workspace_plan_tool_list(ClawtAgentConfig      *agent,
                                     const gchar           *listing,
                                     struct _ClawtFilePlan *plan);
 /**
+ * clawt_workspace_confined_tools_text:
+ * @agent: the agent
+ *
+ * What an agent with `computer.confine_tools` on is told about where it
+ * works: its own shell and file tools are gone, which clawtilla tools do
+ * the work, and where its workspace, a task's checkout and its
+ * conversation's directory are inside the computer.  One text for the
+ * prompt suffix and the computer region of TOOLS.org, so the two cannot
+ * disagree.
+ *
+ * Returns: (transfer full) (nullable): the text, or %NULL for an agent
+ *   that is not confined
+ *
+ * Since: 0.89.0
+ */
+gchar *clawt_workspace_confined_tools_text(ClawtAgentConfig *agent);
+
+/**
  * clawt_workspace_plan_computer: (skip)
  * @agent: the agent
  * @described: (nullable): its computer; nothing is planned without one

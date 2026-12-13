@@ -1307,12 +1307,13 @@ ssh_teardown(ClawtComputer *computer, GError **error)
 }
 
 static ClawtExecResult *
-ssh_exec(ClawtComputer        *computer,
-         const gchar * const  *argv,
-         const gchar          *working_dir,
-         guint                 timeout_seconds,
-         GCancellable         *cancellable,
-         GError              **error)
+ssh_exec_full(ClawtComputer        *computer,
+              const gchar * const  *argv,
+              const gchar          *working_dir,
+              const gchar          *input,
+              guint                 timeout_seconds,
+              GCancellable         *cancellable,
+              GError              **error)
 {
     ClawtSshComputer *self = CLAWT_SSH_COMPUTER(computer);
     g_autofree gchar *binary = NULL;
@@ -1375,7 +1376,8 @@ ssh_exec(ClawtComputer        *computer,
     if (!ssh_wake_if_asleep(self, &waited, error))
         return NULL;
 
-    if (!run_prepared((const gchar * const *)command, NULL, timeout_seconds,
+    /* Input crosses the connection on ssh's own stdin; none is /dev/null. */
+    if (!run_prepared((const gchar * const *)command, input, timeout_seconds,
                       cancellable, &exit_status, &stdout_text, &stderr_text,
                       error))
         return NULL;
@@ -1393,6 +1395,32 @@ ssh_exec(ClawtComputer        *computer,
     clawt_exec_result_set_wake_usec(result, waited);
 
     return result;
+}
+
+static ClawtExecResult *
+ssh_exec(ClawtComputer        *computer,
+         const gchar * const  *argv,
+         const gchar          *working_dir,
+         guint                 timeout_seconds,
+         GCancellable         *cancellable,
+         GError              **error)
+{
+    return ssh_exec_full(computer, argv, working_dir, NULL, timeout_seconds,
+                         cancellable, error);
+}
+
+static ClawtExecResult *
+ssh_exec_input(ClawtComputer        *computer,
+               const gchar * const  *argv,
+               const gchar          *working_dir,
+               const gchar          *input,
+               guint                 timeout_seconds,
+               GCancellable         *cancellable,
+               GError              **error)
+{
+    return ssh_exec_full(computer, argv, working_dir,
+                         input != NULL ? input : "", timeout_seconds,
+                         cancellable, error);
 }
 
 /*
@@ -1611,6 +1639,7 @@ clawt_ssh_computer_class_init(ClawtSshComputerClass *klass)
     computer_class->stop = ssh_stop;
     computer_class->teardown = ssh_teardown;
     computer_class->exec = ssh_exec;
+    computer_class->exec_input = ssh_exec_input;
     computer_class->put_file = ssh_put_file;
     computer_class->get_file = ssh_get_file;
     computer_class->describe = ssh_describe;

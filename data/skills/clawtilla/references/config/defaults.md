@@ -461,6 +461,20 @@ confined. An embedded agent cannot be -- it is the daemon -- and is
 disabled with that reason rather than run unconfined; give it
 runtime.confine: none of its own to keep it embedded.
 
+### `defaults.confine_tools`
+
+- Type: boolean
+- Default: `false`
+- Inside an agent: `computer.confine_tools`
+- Since: 0.89.0
+
+Whether agents' own CLI tools are taken away, so they work only
+through their computer.
+
+The fleet-wide answer for agents.computer.confine_tools, which an
+agent may override either way. Off by default: turning it on changes
+what every agent that says nothing itself can do.
+
 ### `defaults.avatar_max_bytes`
 
 - Type: integer

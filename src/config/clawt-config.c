@@ -714,6 +714,27 @@ agent_validate(ClawtAgentConfig *self)
     }
 
     /*
+     * Confined tools fail closed (VENTURE #431).  An agent that asked for
+     * its CLI's own tools to be taken away and cannot have that -- its
+     * provider or a fallback cannot be confined, or its computer is none
+     * or a distrobox -- is a shadow with the reason, never an agent
+     * started with the tools its configuration says it does not have.
+     */
+    if (clawt_agent_confine_tools_wanted(self)) {
+        g_autofree gchar *why = clawt_agent_confine_tools_refusal(self);
+
+        if (why != NULL) {
+            gboolean own = clawt_agent_config_has_key(self,
+                                                      "computer.confine_tools");
+
+            agent_mark_shadow(self, "%s%s. The agent is not run with its "
+                              "own tools instead", why,
+                              own ? "" : " (from defaults.confine_tools)");
+            return;
+        }
+    }
+
+    /*
      * A rule that does not parse is a shadow, not a skipped line: an
      * agent whose `exec=ask` was misspelt would otherwise run every
      * command unasked while its config says it asks.
@@ -1276,8 +1297,14 @@ agent_node_for_key(ClawtAgentConfig *self, const gchar *key, const gchar **out_k
         return entry;
     }
 
+    /*
+     * computer.confine_tools stays the agent's own as well: it is about
+     * the agent's CLI, not the machine, and one agent on a shared box
+     * being confined says nothing about the others.
+     */
     if (self->config == NULL || key == NULL || !g_str_has_prefix(key, "computer.") ||
-        g_strcmp0(key, "computer.use") == 0)
+        g_strcmp0(key, "computer.use") == 0 ||
+        g_strcmp0(key, "computer.confine_tools") == 0)
         return self->node;
 
     entry = computer_entry(self->config, lookup_string(self->node, "computer.use"));
