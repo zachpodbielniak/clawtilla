@@ -52,6 +52,45 @@ ClawtSandbox *clawt_sandbox_new(ClawtConfineMode  mode,
                                 const gchar      *root);
 
 /**
+ * clawt_sandbox_new_deferred:
+ * @mode: how much of the machine to allow
+ * @root: (nullable): the working directory
+ *
+ * clawt_sandbox_new() with every path kept as given until
+ * clawt_sandbox_resolve(), so the realpath() each one needs can be done
+ * on a worker thread.  An agent's computer is built on the daemon's main
+ * context, and a mount source under a hung network filesystem made that
+ * realpath() -- and the whole daemon -- wait with it.
+ *
+ * Nothing reads an unresolved path: every function that compares or
+ * hands out stored paths resolves the sandbox first, on whatever thread
+ * it is called from.  Resolving early only moves where that happens.
+ *
+ * Returns: (transfer full): a new #ClawtSandbox
+ */
+ClawtSandbox *clawt_sandbox_new_deferred(ClawtConfineMode  mode,
+                                         const gchar      *root);
+
+/**
+ * clawt_sandbox_resolve:
+ * @self: a #ClawtSandbox
+ *
+ * Normalises the paths a deferred sandbox holds, through realpath(), as
+ * every sandbox made any other way does as each one is added.  Safe on
+ * any thread and idempotent; nothing for a sandbox that is not deferred.
+ */
+void clawt_sandbox_resolve(ClawtSandbox *self);
+
+/**
+ * clawt_sandbox_is_resolved:
+ * @self: a #ClawtSandbox
+ *
+ * Returns: %FALSE for a deferred sandbox whose paths are not resolved
+ *   yet
+ */
+gboolean clawt_sandbox_is_resolved(ClawtSandbox *self);
+
+/**
  * clawt_sandbox_new_remote:
  * @mode: how much of that machine to allow
  * @root: (nullable): the working directory, spelled as it is over there

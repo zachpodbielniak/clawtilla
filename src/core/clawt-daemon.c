@@ -5576,8 +5576,118 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 
 /* ── Agents ──────────────────────────────────────────────────────── */
 
+/*
+ * The I/O an agent start does before its files are rendered, gathered so
+ * it can run on a worker rather than on the daemon's main context:
+ *
+ *  - its own IPC socket bound (a mkdir, and a connect probe of a stale
+ *    path that can wait on somebody else's listener);
+ *  - the exchange's directories made and its cap enforced (a walk of
+ *    the whole exchange);
+ *  - its computer's sandbox resolved (a realpath() per root, grant and
+ *    mount source, which waits as long as a hung network mount does);
+ *  - its desktop's backend probed (a connect() to gowl's socket).
+ *
+ * start_agent_prepare() says what is needed, start_probes_run() does it
+ * on any thread and start_probes_apply() acts on the answers back on the
+ * main context.  Every input is a copy or a reference to something safe
+ * on a worker; nothing of the daemon's is read while it runs.
+ */
+typedef struct {
+    gchar               *agent_id;
+
+    gchar               *socket_path;     /* NULL: nothing to bind */
+    gboolean             socket_claimed;  /* in agent_socket_binds */
+    GSocket             *socket;
+    GError              *socket_error;
+
+    ClawtExchange       *exchange;        /* NULL: nothing to prepare */
+    GError              *exchange_error;
+
+    ClawtSandbox        *sandbox;         /* NULL: nothing to resolve */
+
+    gboolean             describe;        /* the computer is new: say so */
+    ClawtDesktop        *desktop;         /* NULL: none to probe */
+    ClawtDesktopBackend  backend;
+    GStrv                mount_sources;   /* as written, to describe */
+    GHashTable          *resolved;        /* source -> resolved */
+} StartProbes;
+
 static void
-apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer)
+start_probes_free(StartProbes *probes)
+{
+    if (probes == NULL)
+        return;
+
+    /* A socket bound and never adopted is nobody's: its file goes. */
+    if (probes->socket != NULL) {
+        g_socket_close(probes->socket, NULL);
+        g_unlink(probes->socket_path);
+        g_object_unref(probes->socket);
+    }
+    g_free(probes->agent_id);
+    g_free(probes->socket_path);
+    g_clear_error(&probes->socket_error);
+    g_clear_object(&probes->exchange);
+    g_clear_error(&probes->exchange_error);
+    g_clear_object(&probes->sandbox);
+    g_clear_object(&probes->desktop);
+    g_strfreev(probes->mount_sources);
+    g_clear_pointer(&probes->resolved, g_hash_table_unref);
+    g_free(probes);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(StartProbes, start_probes_free)
+
+/* Waits, on whichever thread it is called from. */
+static void
+start_probes_run(StartProbes *probes)
+{
+    if (probes->socket_path != NULL)
+        probes->socket = clawt_ipc_agent_socket_bind(probes->socket_path,
+                                                     &probes->socket_error);
+
+    if (probes->exchange != NULL)
+        clawt_exchange_prepare(probes->exchange, probes->agent_id,
+                               &probes->exchange_error);
+
+    if (probes->sandbox != NULL)
+        clawt_sandbox_resolve(probes->sandbox);
+
+    if (probes->desktop != NULL)
+        probes->backend = clawt_desktop_probe_backend(probes->desktop);
+
+    if (probes->mount_sources != NULL) {
+        guint i;
+
+        probes->resolved = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, g_free);
+        for (i = 0; probes->mount_sources[i] != NULL; i++)
+            g_hash_table_replace(
+                probes->resolved, g_strdup(probes->mount_sources[i]),
+                clawt_mount_resolve_path(probes->mount_sources[i]));
+    }
+}
+
+/* The sandbox a computer checks paths with, if it is one that has one. */
+static ClawtSandbox *
+computer_sandbox(ClawtComputer *computer)
+{
+    if (CLAWT_IS_DISPLAY_COMPUTER(computer))
+        return clawt_host_computer_get_sandbox(
+            clawt_display_computer_get_host(
+                CLAWT_DISPLAY_COMPUTER(computer)));
+
+    if (CLAWT_IS_HOST_COMPUTER(computer))
+        return clawt_host_computer_get_sandbox(
+            CLAWT_HOST_COMPUTER(computer));
+
+    return NULL;
+}
+
+static void
+apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer,
+             StartProbes *probes)
 {
     ClawtAgentConfig *config = clawt_agent_get_config(agent);
     guint i;
@@ -5603,26 +5713,27 @@ apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer)
      * appear on another machine, so adding it would tell an agent about
      * /mnt/clawtilla/exchange over there and leave it looking for files
      * its peers had "handed" it.
+     *
+     * The mounts are added here and the directories made by the start
+     * probes, before the computer is started (start_probes_run()):
+     * making them -- and the cap's walk of the whole exchange -- was
+     * main-context I/O on every first start.  A directory that could not
+     * be made is warned about there, as it was here; the mounts carry
+     * `create`, so the backend's own start makes or refuses them too.
      */
     if (self->exchange != NULL &&
         clawt_computer_type_shares_host_paths(
             clawt_computer_get_computer_type(computer)) &&
         clawt_agent_config_get_boolean(config, "computer.exchange")) {
-        g_autoptr(GError) error = NULL;
+        g_autoptr(GPtrArray) exchange_mounts =
+            clawt_exchange_get_mounts(self->exchange,
+                                      clawt_agent_get_id(agent));
 
-        if (clawt_exchange_prepare(self->exchange, clawt_agent_get_id(agent),
-                                   &error)) {
-            g_autoptr(GPtrArray) exchange_mounts =
-                clawt_exchange_get_mounts(self->exchange,
-                                          clawt_agent_get_id(agent));
+        for (i = 0; i < exchange_mounts->len; i++)
+            clawt_computer_add_mount(
+                computer, g_ptr_array_index(exchange_mounts, i));
 
-            for (i = 0; i < exchange_mounts->len; i++)
-                clawt_computer_add_mount(
-                    computer, g_ptr_array_index(exchange_mounts, i));
-        } else {
-            g_warning("agent %s: the exchange is unavailable: %s",
-                      clawt_agent_get_id(agent), error->message);
-        }
+        g_set_object(&probes->exchange, self->exchange);
     }
 }
 
@@ -5879,6 +5990,13 @@ clawt_daemon_refresh_projects_regions(ClawtDaemon *self)
  * prompt is worse than a fresh one and better than an agent that will
  * not start.
  */
+/* On the render worker: what the fleet knows about its operator. */
+static gchar *
+render_operator_profile(gpointer data)
+{
+    return clawt_operator_profile_render(CLAWT_OPERATOR_PROFILE(data), 0);
+}
+
 static void
 plan_agent_regions(ClawtDaemon      *self,
                    const gchar      *agent_id,
@@ -5977,16 +6095,26 @@ plan_agent_regions(ClawtDaemon      *self,
      * behind in a prompt that is already written.
      */
     if (self->operator_profile != NULL) {
-        g_autofree gchar *profile = NULL;
-
-        if (clawt_config_get_boolean(self->config,
-                                     "memories.operator_profile"))
-            profile = clawt_operator_profile_render(
-                self->operator_profile, 0);
-
         clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
                                     prefix);
-        clawt_workspace_plan_operator_profile(config, profile, plan);
+
+        /*
+         * Read by the render worker, not here.  The profile is
+         * OPERATOR.org plus the fleet's memory store, a sqlite read, and
+         * this runs on the main context for every agent start and every
+         * agent of a fleet render -- so a slow disk under the store held
+         * the loop once per agent.  ClawtOperatorProfile is safe to read
+         * from the worker: its path is fixed at construction and the
+         * memory scopes take their own lock.
+         */
+        if (clawt_config_get_boolean(self->config,
+                                     "memories.operator_profile"))
+            clawt_workspace_plan_operator_profile_deferred(
+                config, render_operator_profile,
+                g_object_ref(self->operator_profile), g_object_unref,
+                plan);
+        else
+            clawt_workspace_plan_operator_profile(config, NULL, plan);
     }
 }
 
@@ -6343,6 +6471,7 @@ start_agent_prepare(ClawtDaemon    *self,
                     gchar         **config_path_out,
                     ClawtComputer **pending,
                     ClawtFilePlan **plan_out,
+                    StartProbes   **probes_out,
                     GError        **error)
 {
     ClawtAgent *agent;
@@ -6350,6 +6479,7 @@ start_agent_prepare(ClawtDaemon    *self,
     g_autofree gchar *config_path = NULL;
     g_autoptr(GError) local = NULL;
     g_autoptr(ClawtFilePlan) plan = NULL;
+    g_autoptr(StartProbes) probes = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
     g_return_val_if_fail(agent_id != NULL, FALSE);
@@ -6380,16 +6510,32 @@ start_agent_prepare(ClawtDaemon    *self,
     if (!clawt_integration_validate(config, error))
         return FALSE;
 
+    probes = g_new0(StartProbes, 1);
+    probes->agent_id = g_strdup(agent_id);
+
     /*
-     * Its own IPC socket, before anything that names it: the .mcp.json
-     * and the hook settings rendered next point the agent's clients at
-     * it, and a confined agent's box binds it -- bwrap refuses a bind
-     * whose source is not there.  Every agent gets one, confined or not:
-     * the rendered config is the same either way, and an unconfined
-     * agent's tools then go through the same gate (docs/security.org).
+     * Its own IPC socket, before the process exists: a confined agent's
+     * box binds it -- bwrap refuses a bind whose source is not there --
+     * and its tools dial it.  Every agent gets one, confined or not: the
+     * rendered config is the same either way, and an unconfined agent's
+     * tools then go through the same gate (docs/security.org).  The
+     * rendered files only name the path, which is fixed by the config,
+     * so the bind waits for the start probes rather than for nothing.
+     *
+     * Not when it is already listening there, and not when another
+     * start's bind for this agent is still on its worker: that one
+     * would find this one's listener and call it another daemon.
      */
-    if (!clawt_daemon_agent_socket_open(self, agent_id, error))
-        return FALSE;
+    if (self->ipc_server != NULL &&
+        (self->agent_socket_binds == NULL ||
+         !g_hash_table_contains(self->agent_socket_binds, agent_id))) {
+        g_autofree gchar *socket_path =
+            clawt_config_agent_socket_path(self->config, agent_id);
+
+        if (!clawt_ipc_server_has_agent_socket(self->ipc_server, agent_id,
+                                               socket_path))
+            probes->socket_path = clawt_expand_path(socket_path);
+    }
 
     /*
      * Planned, not written: the files go to the render worker, and the
@@ -6474,7 +6620,7 @@ start_agent_prepare(ClawtDaemon    *self,
         }
 
         if (!shared)
-            apply_mounts(self, agent, computer);
+            apply_mounts(self, agent, computer, probes);
 
         /*
          * The desktop is an add-on to whatever computer that turned out
@@ -6499,8 +6645,11 @@ start_agent_prepare(ClawtDaemon    *self,
         clawt_agent_set_computer(agent, computer);
 
         /*
-         * And write what that computer turned out to be into the
-         * agent's own TOOLS.org, before the child is spawned to read it.
+         * And what that computer turned out to be goes into the agent's
+         * own TOOLS.org, before the child is spawned to read it --
+         * described once the start probes have resolved its paths and
+         * probed its desktop (start_probes_apply()), so describing does
+         * no I/O of its own.
          *
          * Here rather than in the fleet render
          * (clawt_daemon_render_plan_agent()), which also runs for a
@@ -6520,18 +6669,27 @@ start_agent_prepare(ClawtDaemon    *self,
          */
         if (clawt_computer_get_computer_type(computer) !=
             CLAWT_COMPUTER_NONE) {
-            g_autofree gchar *described =
-                clawt_agent_describe_computer(agent);
+            GPtrArray *mounts = clawt_computer_get_mounts(computer);
+            g_autoptr(GPtrArray) sources =
+                g_ptr_array_new_with_free_func(g_free);
+            guint m;
 
-            if (described != NULL) {
-                g_autofree gchar *prefix =
-                    g_strdup_printf("agent %s: ", agent_id);
+            probes->describe = TRUE;
+            if (clawt_agent_get_desktop(agent) != NULL)
+                probes->desktop =
+                    g_object_ref(clawt_agent_get_desktop(agent));
 
-                clawt_file_plan_begin_group(plan,
-                                            CLAWT_FILE_PLAN_REPORT_WARN,
-                                            prefix);
-                clawt_workspace_plan_computer(config, described, plan);
+            /* each realpath()ed by the probes, for the description */
+            for (m = 0; mounts != NULL && m < mounts->len; m++) {
+                const gchar *source = clawt_mount_get_source(
+                    g_ptr_array_index(mounts, m));
+
+                if (source != NULL)
+                    g_ptr_array_add(sources, g_strdup(source));
             }
+            g_ptr_array_add(sources, NULL);
+            probes->mount_sources =
+                (GStrv)g_ptr_array_free(g_steal_pointer(&sources), FALSE);
         }
 
         /*
@@ -6592,6 +6750,108 @@ start_agent_prepare(ClawtDaemon    *self,
     }
 
     /*
+     * Its paths resolved by the probes, whichever start built it: a
+     * sandbox already resolved costs nothing to ask again.
+     */
+    if (*pending != NULL && computer_sandbox(*pending) != NULL)
+        probes->sandbox = g_object_ref(computer_sandbox(*pending));
+
+    *config_path_out = g_steal_pointer(&config_path);
+    *plan_out = g_steal_pointer(&plan);
+    *probes_out = g_steal_pointer(&probes);
+
+    return TRUE;
+}
+
+/*
+ * Back on the main context with what the start probes found: the
+ * socket served, the computer described into the plan, and the persona
+ * measured.  A socket that could not be bound fails the start, as it
+ * always did; an exchange that could not be made is warned about, as it
+ * always was.
+ */
+static gboolean
+start_probes_apply(ClawtDaemon    *self,
+                   StartProbes    *probes,
+                   ClawtFilePlan  *plan,
+                   GError        **error)
+{
+    ClawtAgent *agent;
+    ClawtAgentConfig *config;
+    const gchar *agent_id = probes->agent_id;
+
+    if (probes->socket_claimed && self->agent_socket_binds != NULL)
+        g_hash_table_remove(self->agent_socket_binds, agent_id);
+    probes->socket_claimed = FALSE;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    if (agent == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no agent called '%s'", agent_id);
+        return FALSE;
+    }
+
+    config = clawt_agent_get_config(agent);
+
+    if (probes->socket_path != NULL) {
+        if (probes->socket == NULL) {
+            g_set_error(error, CLAWT_ERROR,
+                        probes->socket_error != NULL
+                            ? probes->socket_error->code
+                            : CLAWT_ERROR_FAILED,
+                        "agent %s: its own daemon socket: %s", agent_id,
+                        probes->socket_error != NULL
+                            ? probes->socket_error->message
+                            : "it could not be bound");
+            return FALSE;
+        }
+
+        if (self->ipc_server != NULL) {
+            if (!clawt_ipc_server_adopt_agent_socket(self->ipc_server,
+                                                     agent_id,
+                                                     probes->socket_path,
+                                                     probes->socket,
+                                                     error)) {
+                g_prefix_error(error, "agent %s: its own daemon socket: ",
+                               agent_id);
+                /* the server's failure path unlinked it already */
+                g_clear_object(&probes->socket);
+                return FALSE;
+            }
+
+            /* The server serves it and unlinks it now. */
+            g_clear_object(&probes->socket);
+        }
+    }
+
+    if (probes->exchange_error != NULL)
+        g_warning("agent %s: the exchange is unavailable: %s", agent_id,
+                  probes->exchange_error->message);
+
+    if (probes->describe) {
+        ClawtComputer *computer = clawt_agent_get_computer(agent);
+        g_autofree gchar *described = NULL;
+
+        /* Described from what the probes resolved, with no I/O here. */
+        if (computer != NULL)
+            clawt_computer_set_described_sources(computer, probes->resolved);
+        described = clawt_agent_describe_computer_probed(agent,
+                                                         probes->backend);
+        if (computer != NULL)
+            clawt_computer_set_described_sources(computer, NULL);
+
+        if (described != NULL) {
+            g_autofree gchar *prefix =
+                g_strdup_printf("agent %s: ", agent_id);
+
+            clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN,
+                                        prefix);
+            clawt_workspace_plan_computer(config, described, plan);
+        }
+    }
+
+    /*
      * Last, so it measures what this start will load: the persona as the
      * writes above leave it (report_identity()).
      */
@@ -6602,9 +6862,6 @@ start_agent_prepare(ClawtDaemon    *self,
         clawt_file_plan_measure(plan, workspace,
                                 (const gchar * const *)names);
     }
-
-    *config_path_out = g_steal_pointer(&config_path);
-    *plan_out = g_steal_pointer(&plan);
 
     return TRUE;
 }
@@ -7049,6 +7306,7 @@ clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
     g_autofree gchar *config_path = NULL;
     g_autoptr(ClawtComputer) pending = NULL;
     g_autoptr(ClawtFilePlan) plan = NULL;
+    g_autoptr(StartProbes) probes = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
@@ -7073,7 +7331,19 @@ clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
     }
 
     if (!start_agent_prepare(self, agent_id, &config_path, &pending, &plan,
-                             error))
+                             &probes, error))
+        return FALSE;
+
+    /*
+     * The probes on the calling thread too, for the same reason as the
+     * files below: this start waits for the agent, and every one of its
+     * callers is waiting on that answer.  The fleet's starts, and every
+     * IPC verb's, go through the asynchronous form, which runs them on a
+     * worker (daemon_start_agent_async()).
+     */
+    start_probes_run(probes);
+
+    if (!start_probes_apply(self, probes, plan, error))
         return FALSE;
 
     /*
@@ -7148,6 +7418,14 @@ typedef struct {
     guint                    secret_timeout;
     GHashTable              *credentials;
     GError                  *credential_error;
+
+    /*
+     * Held between the start probes and the render: the plan finished
+     * with what the probes found, and the probes themselves, owned here
+     * so a start abandoned in between frees them.
+     */
+    ClawtFilePlan           *plan;
+    StartProbes             *probes;
 } StartAgentJob;
 
 static void
@@ -7165,6 +7443,8 @@ start_agent_job_free(gpointer data)
     g_free(job->secrets_dir);
     g_clear_pointer(&job->credentials, g_hash_table_unref);
     g_clear_error(&job->credential_error);
+    g_clear_pointer(&job->plan, clawt_file_plan_free);
+    g_clear_pointer(&job->probes, start_probes_free);
     g_free(job);
 }
 
@@ -7350,6 +7630,48 @@ start_agent_on_rendered(ClawtDaemon                *self,
     g_task_run_in_thread(task, start_agent_worker);
 }
 
+/* The start probes, on a worker: everything they touch is their own. */
+static void
+start_agent_probe_thread(GTask *task, gpointer source, gpointer data,
+                         GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    start_probes_run(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * Back on the main context from the probes: the socket served and the
+ * plan finished, then the files to the render worker -- and the rest of
+ * the start waits for them: the process reads TOOLS.org as it starts,
+ * so it is spawned only once this agent's render has landed (VENTURE
+ * #358).  start_agent_on_rendered() carries on from there.
+ */
+static void
+start_agent_on_probed(GObject *source, GAsyncResult *result,
+                      gpointer user_data)
+{
+    ClawtDaemon *self = CLAWT_DAEMON(source);
+    g_autoptr(GTask) task = user_data;
+    StartAgentJob *job = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+
+    (void)result;
+
+    if (!start_probes_apply(self, job->probes, job->plan, &error)) {
+        start_agent_job_failed(job, g_steal_pointer(&error));
+        clawt_daemon_routine_wake_done(self, job->agent_id);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    clawt_daemon_render_enqueue(self, g_steal_pointer(&job->plan),
+                                start_agent_on_rendered,
+                                g_object_ref(task), start_agent_render_release);
+}
+
 /*
  * Start an agent without holding the main loop while its computer comes
  * up.
@@ -7373,10 +7695,12 @@ daemon_start_agent_async(ClawtDaemon             *self,
                          GDestroyNotify           then_destroy)
 {
     g_autoptr(GTask) task = NULL;
+    g_autoptr(GTask) probe = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *config_path = NULL;
     g_autoptr(ClawtComputer) pending = NULL;
     g_autoptr(ClawtFilePlan) plan = NULL;
+    StartProbes *probes = NULL;
     StartAgentJob *job = g_new0(StartAgentJob, 1);
 
     /*
@@ -7406,7 +7730,7 @@ daemon_start_agent_async(ClawtDaemon             *self,
     g_task_set_task_data(task, job, start_agent_job_free);
 
     if (!start_agent_prepare(self, agent_id, &config_path, &pending, &plan,
-                             &error)) {
+                             &probes, &error)) {
         start_agent_job_failed(job, g_steal_pointer(&error));
         /*
          * Not a computer failure, so nothing to count -- but a routine
@@ -7428,15 +7752,37 @@ daemon_start_agent_async(ClawtDaemon             *self,
                      !clawt_computer_get_start_on_first_use(pending))
                     ? g_object_ref(pending) : NULL;
 
+    job->plan = g_steal_pointer(&plan);
+    job->probes = probes;
+
     /*
-     * The files go to the render worker, and the rest of the start waits
-     * for them: the process reads TOOLS.org as it starts, so it is
-     * spawned only once this agent's render has landed (VENTURE #358).
-     * start_agent_on_rendered() carries on from here.
+     * The probes' socket bind is this start's until they come back:
+     * another start of the same agent meanwhile leaves it alone.
      */
-    clawt_daemon_render_enqueue(self, g_steal_pointer(&plan),
-                                start_agent_on_rendered,
-                                g_object_ref(task), start_agent_render_release);
+    if (probes->socket_path != NULL) {
+        if (self->agent_socket_binds == NULL)
+            self->agent_socket_binds = g_hash_table_new_full(
+                g_str_hash, g_str_equal, g_free, NULL);
+        g_hash_table_add(self->agent_socket_binds, g_strdup(agent_id));
+        probes->socket_claimed = TRUE;
+    }
+
+    /*
+     * The start's own I/O on a worker (start_probes_run()), and the rest
+     * of the start from start_agent_on_probed() once it is done.  The
+     * task named on the daemon's context, for the reason given above.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    probe = g_task_new(self, NULL, start_agent_on_probed,
+                       g_object_ref(task));
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(probe, probes, NULL);
+    g_task_run_in_thread(probe, start_agent_probe_thread);
 }
 
 /*
@@ -16007,6 +16353,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->drafts, g_hash_table_unref);
     g_clear_pointer(&self->avatar_known, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
+    g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     /*
      * Stop freed these, but agents and links that end during dispose

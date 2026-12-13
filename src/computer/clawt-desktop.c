@@ -243,14 +243,19 @@ gnome_server_is_installed(void)
 }
 
 ClawtDesktopBackend
-clawt_desktop_resolve_backend(ClawtDesktop *self, GError **error)
+clawt_desktop_probe_backend(ClawtDesktop *self)
 {
     g_return_val_if_fail(CLAWT_IS_DESKTOP(self), CLAWT_DESKTOP_BACKEND_AUTO);
 
-    if (self->backend != CLAWT_DESKTOP_BACKEND_AUTO) {
-        self->resolved = self->backend;
-        return self->resolved;
-    }
+    /*
+     * Reads only what the desktop was built with -- the configured
+     * backend, whether there is a guest, the socket path -- and writes
+     * nothing, which is what lets an agent start ask this on a worker:
+     * the gowl probe is a connect(), and the daemon's main context must
+     * not wait on one.
+     */
+    if (self->backend != CLAWT_DESKTOP_BACKEND_AUTO)
+        return self->backend;
 
     /*
      * The agent's own VM first, when it has one.
@@ -260,33 +265,37 @@ clawt_desktop_resolve_backend(ClawtDesktop *self, GError **error)
      * exists to be driven.  An agent that misjudges a click in its own VM
      * has broken its own VM.
      */
-    if (self->guest_available) {
-        self->resolved = CLAWT_DESKTOP_BACKEND_GUEST;
-        return self->resolved;
-    }
+    if (self->guest_available)
+        return CLAWT_DESKTOP_BACKEND_GUEST;
 
     /*
      * gowl next: it is native, needs no Python and no shell extension, and
      * speaks the richer vocabulary.  GNOME is the fallback for sessions not
      * running it.
      */
-    if (gowl_socket_answers(self)) {
-        self->resolved = CLAWT_DESKTOP_BACKEND_GOWL;
-        return self->resolved;
-    }
+    if (gowl_socket_answers(self))
+        return CLAWT_DESKTOP_BACKEND_GOWL;
 
-    if (gnome_server_is_installed()) {
-        self->resolved = CLAWT_DESKTOP_BACKEND_GNOME;
-        return self->resolved;
-    }
+    if (gnome_server_is_installed())
+        return CLAWT_DESKTOP_BACKEND_GNOME;
 
-    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
-                "no desktop control is available: gowl's MCP socket is not "
-                "answering at %s (is gowl built with MCP=1 and modules.mcp "
-                "enabled?) and gnome-desktop-mcp is not installed",
-                self->socket_path);
+    return CLAWT_DESKTOP_BACKEND_AUTO;
+}
 
-    self->resolved = CLAWT_DESKTOP_BACKEND_AUTO;
+ClawtDesktopBackend
+clawt_desktop_resolve_backend(ClawtDesktop *self, GError **error)
+{
+    g_return_val_if_fail(CLAWT_IS_DESKTOP(self), CLAWT_DESKTOP_BACKEND_AUTO);
+
+    self->resolved = clawt_desktop_probe_backend(self);
+
+    if (self->resolved == CLAWT_DESKTOP_BACKEND_AUTO)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                    "no desktop control is available: gowl's MCP socket is "
+                    "not answering at %s (is gowl built with MCP=1 and "
+                    "modules.mcp enabled?) and gnome-desktop-mcp is not "
+                    "installed",
+                    self->socket_path);
 
     return self->resolved;
 }
@@ -484,12 +493,27 @@ clawt_desktop_tool_is_recording(const gchar *tool_name)
     return FALSE;
 }
 
+static gchar *describe_resolved(ClawtDesktop *self);
+
+gchar *
+clawt_desktop_describe_probed(ClawtDesktop        *self,
+                              ClawtDesktopBackend  probed)
+{
+    g_return_val_if_fail(CLAWT_IS_DESKTOP(self), NULL);
+
+    /*
+     * The answer clawt_desktop_probe_backend() gave, taken as the
+     * resolution clawt_desktop_resolve_backend() would have made here --
+     * the same function made it, only on another thread.
+     */
+    self->resolved = probed;
+
+    return describe_resolved(self);
+}
+
 gchar *
 clawt_desktop_describe(ClawtDesktop *self)
 {
-    const gchar *backend_name;
-    const gchar *recording = "";
-
     g_return_val_if_fail(CLAWT_IS_DESKTOP(self), NULL);
 
     /*
@@ -507,6 +531,16 @@ clawt_desktop_describe(ClawtDesktop *self)
      * its own VM is merely timid, but this was the reverse of that.
      */
     clawt_desktop_resolve_backend(self, NULL);
+
+    return describe_resolved(self);
+}
+
+/* The description, for whatever `resolved` now says. */
+static gchar *
+describe_resolved(ClawtDesktop *self)
+{
+    const gchar *backend_name;
+    const gchar *recording = "";
 
     /*
      * The guest desktop is described separately, and differently on

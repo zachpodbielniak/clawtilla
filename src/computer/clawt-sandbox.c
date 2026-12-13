@@ -60,6 +60,16 @@ struct _ClawtSandbox {
     guint             mutations;
 
     /*
+     * A deferred sandbox (clawt_sandbox_new_deferred()) holds its paths
+     * as given until clawt_sandbox_resolve(): set until then, read with
+     * g_atomic_int_get() so a reader that finds it clear takes no lock.
+     * @resolve_lock serialises the resolve with an add arriving while it
+     * is still pending.
+     */
+    gint              pending;
+    GMutex            resolve_lock;
+
+    /*
      * Decided by clawt_sandbox_wrap_argv(), in the parent, and read by
      * clawt_sandbox_enter() in the child: whether to put the child in a
      * Landlock domain scoped against abstract unix sockets.
@@ -110,6 +120,69 @@ sandbox_normalize(ClawtSandbox *self, const gchar *path)
     return clawt_normalize_path_lexically(path);
 }
 
+/* Every stored path of a deferred sandbox, normalised in place. */
+static void
+normalize_all(ClawtSandbox *self, GPtrArray *paths)
+{
+    guint i;
+
+    for (i = 0; i < paths->len; i++) {
+        gchar *raw = g_ptr_array_index(paths, i);
+
+        paths->pdata[i] = sandbox_normalize(self, raw);
+        g_free(raw);
+    }
+}
+
+/*
+ * The paths a deferred sandbox was given, resolved by whichever thread
+ * gets here first.  The daemon resolves an agent's sandbox on a worker
+ * before anything reads it (clawt_daemon's start probes); this is the
+ * backstop that keeps every reader correct if something reads one first
+ * -- a sandbox that compared candidates resolved by realpath() against
+ * stored paths that were not would let a symlinked deny entry lose.
+ */
+static void
+ensure_resolved(ClawtSandbox *self)
+{
+    if (!g_atomic_int_get(&self->pending))
+        return;
+
+    g_mutex_lock(&self->resolve_lock);
+    if (g_atomic_int_get(&self->pending)) {
+        gchar *root = self->root;
+
+        self->root = sandbox_normalize(self, root);
+        g_free(root);
+        normalize_all(self, self->allow_paths);
+        normalize_all(self, self->mount_paths);
+        normalize_all(self, self->deny_paths);
+        normalize_all(self, self->bind_sources);
+        g_atomic_int_set(&self->pending, 0);
+    }
+    g_mutex_unlock(&self->resolve_lock);
+}
+
+/*
+ * Stores @path in @into: normalised now, or as given while the sandbox is
+ * deferred, for ensure_resolved() to normalise with the rest.
+ */
+static void
+store_path(ClawtSandbox *self, GPtrArray *into, const gchar *path)
+{
+    if (g_atomic_int_get(&self->pending)) {
+        g_mutex_lock(&self->resolve_lock);
+        if (g_atomic_int_get(&self->pending)) {
+            g_ptr_array_add(into, g_strdup(path));
+            g_mutex_unlock(&self->resolve_lock);
+            return;
+        }
+        g_mutex_unlock(&self->resolve_lock);
+    }
+
+    g_ptr_array_add(into, sandbox_normalize(self, path));
+}
+
 /*
  * Programs that hand an agent another user's authority.
  *
@@ -154,6 +227,39 @@ clawt_sandbox_new(ClawtConfineMode mode, const gchar *root)
 }
 
 ClawtSandbox *
+clawt_sandbox_new_deferred(ClawtConfineMode mode, const gchar *root)
+{
+    ClawtSandbox *self = g_object_new(CLAWT_TYPE_SANDBOX, NULL);
+
+    /*
+     * The root kept as given: normalising it is realpath(), which on a
+     * path under a hung network mount does not return, and this is built
+     * on the daemon's main context when an agent's computer is.
+     */
+    self->mode = mode;
+    self->root = g_strdup(root);
+    g_atomic_int_set(&self->pending, 1);
+
+    return self;
+}
+
+void
+clawt_sandbox_resolve(ClawtSandbox *self)
+{
+    g_return_if_fail(CLAWT_IS_SANDBOX(self));
+
+    ensure_resolved(self);
+}
+
+gboolean
+clawt_sandbox_is_resolved(ClawtSandbox *self)
+{
+    g_return_val_if_fail(CLAWT_IS_SANDBOX(self), FALSE);
+
+    return !g_atomic_int_get(&self->pending);
+}
+
+ClawtSandbox *
 clawt_sandbox_new_remote(ClawtConfineMode mode, const gchar *root)
 {
     ClawtSandbox *self = g_object_new(CLAWT_TYPE_SANDBOX, NULL);
@@ -188,7 +294,7 @@ clawt_sandbox_add_mount_path(ClawtSandbox *self, const gchar *path,
     if (path == NULL)
         return;
 
-    g_ptr_array_add(self->mount_paths, sandbox_normalize(self, path));
+    store_path(self, self->mount_paths, path);
     g_array_append_val(self->mount_writable, writable);
 }
 
@@ -207,7 +313,7 @@ clawt_sandbox_add_bind(ClawtSandbox *self,
      * inside looks -- $HOME/.claude, not wherever a symlink on the host
      * points it.
      */
-    g_ptr_array_add(self->bind_sources, sandbox_normalize(self, source));
+    store_path(self, self->bind_sources, source);
     g_ptr_array_add(self->bind_dests, g_strdup(dest));
     g_array_append_val(self->bind_writable, writable);
 }
@@ -222,6 +328,8 @@ clawt_sandbox_remove_mount_path(ClawtSandbox *self, const gchar *path)
 
     if (path == NULL)
         return;
+
+    ensure_resolved(self);
 
     /* Backwards, so a removal does not skip the entry after it. */
     normal = sandbox_normalize(self, path);
@@ -249,7 +357,7 @@ clawt_sandbox_add_allow_path(ClawtSandbox *self, const gchar *path)
     g_return_if_fail(CLAWT_IS_SANDBOX(self));
     g_return_if_fail(path != NULL);
 
-    g_ptr_array_add(self->allow_paths, sandbox_normalize(self, path));
+    store_path(self, self->allow_paths, path);
 }
 
 void
@@ -258,7 +366,7 @@ clawt_sandbox_add_deny_path(ClawtSandbox *self, const gchar *path)
     g_return_if_fail(CLAWT_IS_SANDBOX(self));
     g_return_if_fail(path != NULL);
 
-    g_ptr_array_add(self->deny_paths, sandbox_normalize(self, path));
+    store_path(self, self->deny_paths, path);
 }
 
 void
@@ -275,6 +383,7 @@ clawt_sandbox_add_symlink(ClawtSandbox *self, const gchar *path)
     if (path == NULL || !g_file_test(path, G_FILE_TEST_IS_SYMLINK))
         return;
 
+    ensure_resolved(self);
     target = sandbox_normalize(self, path);
 
     /*
@@ -529,6 +638,8 @@ clawt_sandbox_check_links(ClawtSandbox *self, GError **error)
 
     g_return_val_if_fail(CLAWT_IS_SANDBOX(self), FALSE);
 
+    ensure_resolved(self);
+
     if (self->mode != CLAWT_CONFINE_BWRAP)
         return TRUE;
 
@@ -709,6 +820,8 @@ clawt_sandbox_path_is_allowed(ClawtSandbox *self, const gchar *path)
 
     g_return_val_if_fail(CLAWT_IS_SANDBOX(self), FALSE);
 
+    ensure_resolved(self);
+
     if (path == NULL)
         return TRUE;
 
@@ -871,6 +984,8 @@ clawt_sandbox_check_argv(ClawtSandbox        *self,
     g_return_val_if_fail(CLAWT_IS_SANDBOX(self), FALSE);
     g_return_val_if_fail(argv != NULL && argv[0] != NULL, FALSE);
 
+    ensure_resolved(self);
+
     if (!check_escalation(self, argv, error))
         return FALSE;
 
@@ -988,6 +1103,8 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
 
     g_return_val_if_fail(CLAWT_IS_SANDBOX(self), NULL);
     g_return_val_if_fail(argv != NULL, NULL);
+
+    ensure_resolved(self);
 
     if (self->mode != CLAWT_CONFINE_BWRAP) {
         out = g_ptr_array_new_with_free_func(g_free);
@@ -1289,6 +1406,8 @@ clawt_sandbox_describe(ClawtSandbox *self)
 
     g_return_val_if_fail(CLAWT_IS_SANDBOX(self), NULL);
 
+    ensure_resolved(self);
+
     out = g_string_new(NULL);
 
     switch (self->mode) {
@@ -1423,6 +1542,7 @@ clawt_sandbox_finalize(GObject *object)
     g_clear_pointer(&self->bind_sources, g_ptr_array_unref);
     g_clear_pointer(&self->bind_dests, g_ptr_array_unref);
     g_clear_pointer(&self->bind_writable, g_array_unref);
+    g_mutex_clear(&self->resolve_lock);
 
     G_OBJECT_CLASS(clawt_sandbox_parent_class)->finalize(object);
 }
@@ -1446,4 +1566,5 @@ clawt_sandbox_init(ClawtSandbox *self)
     self->bind_writable = g_array_new(FALSE, FALSE, sizeof(gboolean));
     self->allow_network = TRUE;
     self->allow_sudo = FALSE;
+    g_mutex_init(&self->resolve_lock);
 }

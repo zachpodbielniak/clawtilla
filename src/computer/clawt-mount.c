@@ -233,15 +233,21 @@ clawt_mount_set_required(ClawtMount *self, gboolean required)
 gchar *
 clawt_mount_resolved_source(ClawtMount *self)
 {
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return clawt_mount_resolve_path(self->source);
+}
+
+gchar *
+clawt_mount_resolve_path(const gchar *source)
+{
     g_autofree gchar *expanded = NULL;
     gchar *real;
 
-    g_return_val_if_fail(self != NULL, NULL);
-
-    if (self->source == NULL)
+    if (source == NULL)
         return NULL;
 
-    expanded = clawt_expand_path(self->source);
+    expanded = clawt_expand_path(source);
 
     /*
      * realpath() rather than the literal string, because the resolved path

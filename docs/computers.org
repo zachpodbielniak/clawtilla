@@ -3240,7 +3240,10 @@ where a misjudged click lands somewhere recoverable.
 
 ~auto~ picks ~guest~ whenever the agent has a VM, and otherwise probes
 gowl and then GNOME.  An agent with a machine of its own should be
-driving that screen rather than yours.
+driving that screen rather than yours.  The gowl probe is a ~connect()~
+to its socket; at an agent's start it runs on a worker beside the rest
+of the start's I/O, and the agent's =TOOLS.org= describes whatever it
+found (docs/architecture.org).
 
 ~guest~ named on a computer that has no guest --- a container, a host,
 an ssh machine --- gets *no desktop at all*, with a warning naming the

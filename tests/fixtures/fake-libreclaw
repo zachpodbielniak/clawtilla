@@ -14,11 +14,21 @@
 #   FAKE_LIBRECLAW_EXIT_CODE  exit with this status (default 0)
 #   FAKE_LIBRECLAW_SLEEP      stay alive this many seconds first
 #   FAKE_LIBRECLAW_OUTPUT     print this instead of the default line
+#   FAKE_LIBRECLAW_STOP_DELAY with FAKE_LIBRECLAW_SLEEP: take this many
+#                             seconds to go after SIGTERM, as a real agent
+#                             closing its channels does
 #
 # The default line names this shell's pid, so a test can tell which child
 # spoke: a restarted child that has printed it has finished its exec.
 
 set -eu
+
+# The trap before the line, so a test that has seen the line knows a
+# SIGTERM from then on is handled here rather than by the default.
+if [ -n "${FAKE_LIBRECLAW_SLEEP:-}" ]
+then
+    trap 'sleep "${FAKE_LIBRECLAW_STOP_DELAY:-0}"; exit 0' TERM INT
+fi
 
 echo "${FAKE_LIBRECLAW_OUTPUT:-fake-libreclaw $$: started with $*}"
 
@@ -29,7 +39,6 @@ then
     # agent asked to stop took the runtime's full grace period and was
     # SIGKILLed -- a warning about a hung child, from a fixture that was
     # only meant to stay up.  `wait` is interruptible; `sleep` is not.
-    trap 'exit 0' TERM INT
     sleep "${FAKE_LIBRECLAW_SLEEP}" &
     wait $!
 fi

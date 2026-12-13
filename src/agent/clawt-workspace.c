@@ -3134,6 +3134,34 @@ static const gchar OPERATOR_BEGIN[] =
 static const gchar OPERATOR_END[] =
     "# END clawtilla operator profile";
 
+/* The region for @profile: "" when there is none, which removes it. */
+static gchar *
+operator_section(const gchar *profile)
+{
+    /*
+     * An empty profile removes the region rather than leaving a heading
+     * with nothing under it.  The markers are part of the section, so a
+     * section that omits them takes them out -- which is exactly what is
+     * wanted here, and exactly the bug the computer region hit when it
+     * was not.
+     */
+    if (profile == NULL || *profile == '\0')
+        return g_strdup("");
+
+    return g_strdup_printf(
+        "%s\n"
+        "\n"
+        "What the fleet knows about your operator, gathered from\n"
+        "~%s~ and from fleet-scope memories in the '"
+        CLAWT_OPERATOR_CATEGORY "' category. It is\n"
+        "the same for every agent, and the operator can read and edit\n"
+        "all of it.\n"
+        "\n"
+        "%s\n"
+        "%s\n",
+        OPERATOR_BEGIN, "OPERATOR.org", profile, OPERATOR_END);
+}
+
 void
 clawt_workspace_plan_operator_profile(ClawtAgentConfig *agent,
                                       const gchar      *profile,
@@ -3144,31 +3172,71 @@ clawt_workspace_plan_operator_profile(ClawtAgentConfig *agent,
     g_return_if_fail(agent != NULL);
     g_return_if_fail(plan != NULL);
 
-    /*
-     * An empty profile removes the region rather than leaving a heading
-     * with nothing under it.  The markers are part of the section, so a
-     * section that omits them takes them out -- which is exactly what is
-     * wanted here, and exactly the bug the computer region hit when it
-     * was not.
-     */
-    if (profile == NULL || *profile == '\0')
-        section = g_strdup("");
-    else
-        section = g_strdup_printf(
-            "%s\n"
-            "\n"
-            "What the fleet knows about your operator, gathered from\n"
-            "~%s~ and from fleet-scope memories in the '"
-            CLAWT_OPERATOR_CATEGORY "' category. It is\n"
-            "the same for every agent, and the operator can read and edit\n"
-            "all of it.\n"
-            "\n"
-            "%s\n"
-            "%s\n",
-            OPERATOR_BEGIN, "OPERATOR.org", profile, OPERATOR_END);
+    section = operator_section(profile);
 
     plan_region(agent, plan, "USER.org", OPERATOR_BEGIN, OPERATOR_END,
                 section);
+}
+
+/* What the deferred region carries to the worker. */
+typedef struct {
+    gchar          *(*render)(gpointer data);
+    gpointer         data;
+    GDestroyNotify   destroy;
+} OperatorDeferred;
+
+static void
+operator_deferred_free(gpointer data)
+{
+    OperatorDeferred *deferred = data;
+
+    if (deferred->destroy != NULL && deferred->data != NULL)
+        deferred->destroy(deferred->data);
+    g_free(deferred);
+}
+
+/* On the render worker: the profile read, and made a region. */
+static gchar *
+operator_deferred_section(gpointer data)
+{
+    OperatorDeferred *deferred = data;
+    g_autofree gchar *profile = deferred->render(deferred->data);
+
+    return operator_section(profile);
+}
+
+void
+clawt_workspace_plan_operator_profile_deferred(
+    ClawtAgentConfig      *agent,
+    gchar               *(*render)(gpointer data),
+    gpointer               data,
+    GDestroyNotify         destroy,
+    ClawtFilePlan         *plan)
+{
+    g_autofree gchar *path = NULL;
+    OperatorDeferred *deferred;
+
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(render != NULL);
+    g_return_if_fail(plan != NULL);
+
+    path = clawt_workspace_file_path(agent, "USER.org");
+
+    if (path == NULL) {
+        if (destroy != NULL && data != NULL)
+            destroy(data);
+        return;
+    }
+
+    deferred = g_new0(OperatorDeferred, 1);
+    deferred->render = render;
+    deferred->data = data;
+    deferred->destroy = destroy;
+
+    clawt_file_plan_region_deferred(plan, path, OPERATOR_BEGIN, OPERATOR_END,
+                                    operator_deferred_section, deferred,
+                                    operator_deferred_free,
+                                    CLAWT_FILE_PLAN_REGION_APPEND);
 }
 
 gboolean
