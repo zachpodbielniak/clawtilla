@@ -47,6 +47,8 @@ Stuck-queue checklist (in order): anything queued? (`mailbox list`; 0 usually me
 
 **Turn records** (`mailbox.db`): every delivery is recorded until its turn ends. After a crash or daemon restart, `clawt_daemon_turns_recover()` reruns a cut turn **once** if nothing outward is known of it (prefixed with a `[clawtilla]` rerun line), otherwise posts an *interrupted* notice. Outward = `clawtilla_message_user`, exec on host/distrobox, external/desktop-input/exec-class tools, connector writes. Peer messages are inward. `agent stop` (and an approved rebuild) ends turns as interrupted with no rerun; `agent restart` reruns.
 
+**Untaken deliveries** (since 0.87.2): a delivery is acked when it reaches the socket, and libreclaw says nothing until the turn's typing indicator rises. If the agent's link drops or is replaced while the agent has no turn running, every delivery no turn took goes back to `pending` (same message, no rerun line, per-turn model kept) and the next link's drain hands it over. Mid-turn nothing goes back, because libreclaw may already have it queued. If the link stays up and no turn takes a delivery within `orchestration.untaken_delivery_seconds` (120, 0 = off), the daemon publishes `turn.untaken` once (an error in every client's notifications, with the room) and does not resend. Remedy: `clawtilla agent restart AGENT`, or send the message again. An agent shown "working" with nothing in `agent logs` and no `turn.untaken` is not this case.
+
 ## Rooms
 
 Agents are managed as chats; every conversation is a room. Transcripts persist per message to `<state_dir>/transcripts/<room>.ndjson` and are kept when a room is removed.

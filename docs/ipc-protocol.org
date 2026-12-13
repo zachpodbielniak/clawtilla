@@ -2932,7 +2932,7 @@ Every kind published, by subject:
 | the daemon | ~device.paired~ (~device~, ~name~), ~device.revoked~ (~device~), ~device.expired~ (~device~) |
 | an agent | ~computer.exec~ |
 | an agent | ~browser.secret_filled~ (~name~, ~kind~, ~host~, ~session~: never the value) |
-| an agent | ~turn.timed_out~, ~turn.repeating~, ~message.steered~, ~turn.steered~ |
+| an agent | ~turn.timed_out~, ~turn.repeating~, ~turn.untaken~, ~message.steered~, ~turn.steered~ |
 | an agent | ~egress.refused~ (the gate refused one of its connections; agent.show's ~egress~ has the detail) |
 | an agent | ~turn.step~ (~step_kind~, ~room_id~, ~text~, ~tool~, ~detail~, ~failed~) |
 | a task | ~handoff.queued~, ~handoff.settled~ |
@@ -3039,6 +3039,15 @@ stalled room as needing attention rather than as one more rejection.
 nothing within ~agents.runtime.turn_timeout_seconds~, or when a member
 spends a room's whole ~rooms.turn_timeout_seconds~.  Subject the agent,
 with ~reason~ and ~detail~ carrying the sentence written into the thread.
+
+~turn.untaken~ (since 0.87.2) is published when a message handed to an
+agent has waited ~orchestration.untaken_delivery_seconds~ for a turn to
+take it while the agent had none running.  Subject the agent, with
+~agent~, ~room~, ~seconds~ and ~message~, the sentence every client
+shows.  An error: whoever sent the message is waiting on an answer that
+is not coming.  Said once per delivery.  A link that goes puts such a
+delivery back in the queue instead; see "A delivery the agent never
+took" in [[file:mailboxes.org][mailboxes.org]].
 
 ~turn.repeating~ is published when one turn makes the same tool call a
 number of times that lands on ~orchestration.repeat_thresholds~.  Subject

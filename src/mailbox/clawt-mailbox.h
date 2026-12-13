@@ -653,6 +653,31 @@ guint clawt_mailbox_turn_hand_back_full(ClawtMailbox  *self,
                                         GError       **error);
 
 /**
+ * clawt_mailbox_turn_return_untaken:
+ * @self: a #ClawtMailbox
+ * @turn: the record of a delivery the agent never started a turn on
+ * @error: return location for a #GError
+ *
+ * Puts the items of @turn back in the queue, as they were queued, for a
+ * delivery the agent's link lost before the agent took it (VENTURE
+ * #429): the frame reached the socket, so the items were acknowledged,
+ * and the connection went before libreclaw read it.  Not a crash rerun
+ * and not a person's retry: the replay count and the item's per-turn
+ * model are left as they were.
+ *
+ * Refused, with the reason, as clawt_mailbox_turn_hand_back_full() is:
+ * a turn that acted outside the fleet, items no longer in the queue, or
+ * no such open record.  The items and the record are one transaction.
+ *
+ * Returns: how many items went back, or 0 with @error set
+ *
+ * Since: 0.87.2
+ */
+guint clawt_mailbox_turn_return_untaken(ClawtMailbox  *self,
+                                        gint64         turn,
+                                        GError       **error);
+
+/**
  * clawt_mailbox_turn_hand_back:
  * @self: a #ClawtMailbox
  * @room_id: the room whose running turn is handed back

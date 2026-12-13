@@ -179,6 +179,7 @@ see security.md).
 | `orchestration.task_retention_days` | integer | `180` |  | How long a finished task is kept, in days. |
 | `orchestration.task_amend_minutes` | integer | `60` |  | How long after a task was closed by its assignee's turn ending the assignee may still replace the result, in minutes. |
 | `orchestration.turn_reply_settle_ms` | integer | `1500` |  | How long the daemon waits for more of a turn's reply, when it cannot tell whether the part it has is the last, in milliseconds. |
+| `orchestration.untaken_delivery_seconds` | integer | `120` |  | How long a message handed to an agent may wait for a turn to take it before clawtilla says so, in seconds. |
 | `orchestration.max_waits_per_agent` | integer | `10` | `max_waits` | How many pending waits one agent may have. |
 | `orchestration.incidents` | section |  |  | Reports of runs that broke, sent to whoever leads the team. |
 | `orchestration.incidents.enabled` | boolean | `true` |  | Whether broken runs open incidents at all. |

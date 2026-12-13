@@ -443,6 +443,17 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
 
 	prime_agent_usage(self, agent_id);
     link = clawt_link_server_get_link(self->link_server, agent_id);
+
+    /*
+     * A new link in place of one the daemon never saw close: whatever
+     * went down the old one and was not taken is lost with it, as when
+     * a link is removed (VENTURE #429) -- back to the mailbox, for the
+     * drain below.
+     */
+    if (clawt_agent_get_link(agent) != NULL &&
+        clawt_agent_get_link(agent) != link)
+        clawt_daemon_untaken_link_lost(self, agent_id);
+
     clawt_agent_set_link(agent, link);
 
     if (link != NULL)
@@ -657,6 +668,14 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
 
     if (agent != NULL)
         clawt_agent_set_link(agent, NULL);
+
+    /*
+     * What it was handed and never took goes back to its mailbox: the
+     * frame reached the socket, so it was acknowledged, and the link
+     * went before libreclaw read it (VENTURE #429).  The next link's
+     * drain hands it over again.
+     */
+    clawt_daemon_untaken_link_lost(self, agent_id);
 
     /*
      * Which backend a process is on dies with the process.  An agent
@@ -8258,6 +8277,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_session_dirs_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_untaken_teardown(self);
     clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
@@ -10960,6 +10980,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * starts listening to the bus here.
      */
     clawt_daemon_notices_setup(self);
+
+    /* Deliveries no turn takes, timed from mailbox.delivered (#429). */
+    clawt_daemon_untaken_setup(self);
     /*
      * The provenance ledger, after the bus (it listens for
      * computer.exec) and the tools (it hooks their calls).
@@ -11259,6 +11282,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_session_dirs_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_untaken_teardown(self);
     clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);

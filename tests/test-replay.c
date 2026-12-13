@@ -788,6 +788,185 @@ test_notice_is_marked_on_the_wire(void)
 	g_assert_true(clawt_message_get_interrupted(copy));
 }
 
+/* ── Deliveries the agent never took (VENTURE #429) ──────────────── */
+
+/*
+ * The #429 failure: a message reached the agent's socket, so the router
+ * acknowledged it and marked the agent working, and the link went before
+ * libreclaw read it.  The process lived on, so turn recovery never ran,
+ * and the agent read as working on a message it did not have until
+ * somebody restarted it.  Now the link going puts the delivery back in
+ * the mailbox, and the next link is handed it -- as the same message,
+ * not as a rerun.
+ */
+static void
+test_untaken_goes_back_when_the_link_drops(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *user_room = clawt_room_manager_direct_id("user", "beta");
+	g_autofree gchar *handed = NULL;
+	g_autoptr(GError) error = NULL;
+
+	daemon_setup(&fixture);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	mailbox = clawt_agent_get_mailbox(beta);
+	give_link(&fixture, "beta");
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "beta", "lost in the link", NULL, 0, &error), >=, 0);
+	g_assert_no_error(error);
+	handed = read_all(&fixture);
+	g_assert_nonnull(strstr(handed, "lost in the link"));
+	g_clear_pointer(&handed, g_free);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 0);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 1);
+	g_assert_true(clawt_agent_get_busy(beta));
+
+	/* The link goes -- what on_link_removed() does -- with no typing seen. */
+	clawt_agent_set_link(beta, NULL);
+	g_assert_cmpuint(clawt_daemon_untaken_link_lost(fixture.daemon, "beta"),
+		==, 1);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
+	g_assert_false(clawt_agent_get_busy(beta));
+
+	/* Nothing left to give back the second time. */
+	g_assert_cmpuint(clawt_daemon_untaken_link_lost(fixture.daemon, "beta"),
+		==, 0);
+
+	/* The next link is handed it, as the message it was. */
+	give_link(&fixture, "beta");
+	clawt_mailbox_router_drain(fixture.daemon->router, "beta");
+	handed = read_all(&fixture);
+	g_assert_nonnull(strstr(handed, "lost in the link"));
+	g_assert_null(strstr(handed, "handed to you a second time"));
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 1);
+
+	/* Its own turn takes it: one record, the new delivery's. */
+	clawt_agent_note_typing(beta, user_room, TRUE);
+	g_assert_cmpint(clawt_agent_get_turn_record_in(beta, user_room), >, 0);
+	clawt_agent_note_typing(beta, user_room, FALSE);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Mid-turn, a delivery may be in libreclaw's queue behind the running
+ * turn, and that queue outlives a link: handing it back would run it
+ * twice.  So nothing goes back while a turn is running.
+ */
+static void
+test_untaken_mid_turn_is_left(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *user_room = clawt_room_manager_direct_id("user", "beta");
+	g_autoptr(GError) error = NULL;
+
+	daemon_setup(&fixture);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	mailbox = clawt_agent_get_mailbox(beta);
+	give_link(&fixture, "beta");
+
+	clawt_mailbox_router_send_to(fixture.daemon->router, "user", "beta",
+		"first", NULL, 0, &error);
+	clawt_agent_note_typing(beta, user_room, TRUE);
+	clawt_mailbox_router_send_to(fixture.daemon->router, "alpha", "beta",
+		"second, queued behind the first", NULL, 1, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 2);
+
+	clawt_agent_set_link(beta, NULL);
+	g_assert_cmpuint(clawt_daemon_untaken_link_lost(fixture.daemon, "beta"),
+		==, 0);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 0);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 2);
+
+	daemon_teardown(&fixture);
+}
+
+static void
+on_untaken_event(
+	ClawtEventBus *bus,
+	ClawtEvent    *event,
+	gpointer       user_data
+){
+	GPtrArray *seen = user_data;
+
+	(void)bus;
+
+	if (g_strcmp0(clawt_event_get_kind(event), "turn.untaken") == 0)
+		g_ptr_array_add(seen, g_strdup(clawt_event_get_detail(event,
+			"room")));
+}
+
+static void
+iterate_ms(
+	DaemonFixture *fixture,
+	guint          milliseconds
+){
+	gint64 until = g_get_monotonic_time() + (gint64)milliseconds * 1000;
+
+	while (g_get_monotonic_time() < until) {
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(5 * 1000);
+	}
+}
+
+/*
+ * With the link up and still no turn, the delivery is said once, as an
+ * error-tier event naming the room, instead of the agent reading as
+ * working for ever.  A delivery a turn takes in time is never said.
+ */
+static void
+test_untaken_is_reported_once(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	g_autofree gchar *user_room = clawt_room_manager_direct_id("user", "beta");
+	g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtEvent) probe = clawt_event_new("turn.untaken", "beta");
+	gulong handler;
+
+	daemon_setup(&fixture);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	give_link(&fixture, "beta");
+	clawt_daemon_untaken_set_budget_ms(fixture.daemon, 150);
+	handler = g_signal_connect(fixture.daemon->bus, "event",
+		G_CALLBACK(on_untaken_event), seen);
+
+	/* An error in every client's list, not a routine event. */
+	g_assert_cmpint(clawt_alert_tier_for_event(probe), ==, CLAWT_ALERT_ERROR);
+
+	/* Taken in time: nothing said. */
+	clawt_mailbox_router_send_to(fixture.daemon->router, "user", "beta",
+		"answered promptly", NULL, 0, &error);
+	g_assert_no_error(error);
+	clawt_agent_note_typing(beta, user_room, TRUE);
+	iterate_ms(&fixture, 400);
+	g_assert_cmpuint(seen->len, ==, 0);
+	clawt_agent_note_typing(beta, user_room, FALSE);
+
+	/* Never taken: said once, naming the room. */
+	clawt_mailbox_router_send_to(fixture.daemon->router, "user", "beta",
+		"never taken", NULL, 0, &error);
+	g_assert_no_error(error);
+	iterate_ms(&fixture, 400);
+	g_assert_cmpuint(seen->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(seen, 0), ==, user_room);
+
+	iterate_ms(&fixture, 400);
+	g_assert_cmpuint(seen->len, ==, 1);
+
+	g_signal_handler_disconnect(fixture.daemon->bus, handler);
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -812,6 +991,12 @@ main(int argc, char *argv[])
 		test_interrupted_notice_membership);
 	g_test_add_func("/replay/notice-is-marked",
 		test_notice_is_marked_on_the_wire);
+	g_test_add_func("/replay/untaken-goes-back-when-the-link-drops",
+		test_untaken_goes_back_when_the_link_drops);
+	g_test_add_func("/replay/untaken-mid-turn-is-left",
+		test_untaken_mid_turn_is_left);
+	g_test_add_func("/replay/untaken-is-reported-once",
+		test_untaken_is_reported_once);
 
 	return g_test_run();
 }

@@ -682,6 +682,16 @@ struct _ClawtDaemon {
     GHashTable        *notices_mutes;
 
     /*
+     * Deliveries the agent never took (daemon-untaken.c, VENTURE #429):
+     * one timer per agent with a delivery waiting (agent id -> GSource,
+     * owned), the bus handler that arms them, and a test's budget in
+     * milliseconds (0: orchestration.untaken_delivery_seconds).
+     */
+    GHashTable        *untaken_timers;
+    gulong             untaken_bus_handler;
+    guint              untaken_budget_ms;
+
+    /*
      * The provenance ledger (daemon-provenance.c, VENTURE #149):
      * <state_dir>/provenance.db, fed from turn steps, the bus's
      * computer.exec and the tools' tool.rpc calls.  NULL when it would
@@ -4552,6 +4562,25 @@ void  clawt_daemon_turns_recover_all(ClawtDaemon *self);
  */
 void  clawt_daemon_turns_abandon(ClawtDaemon *self, const gchar *agent_id,
                                  const gchar *why);
+
+/* -- Deliveries the agent never took (daemon-untaken.c) ---------- */
+
+/*
+ * The agent's link went, or a new one replaced it: puts back in its
+ * mailbox every delivery no turn took (clawt_agent_return_untaken()),
+ * for the next link's drain.  Returns how many items went back.
+ */
+guint clawt_daemon_untaken_link_lost(ClawtDaemon *self,
+                                     const gchar *agent_id);
+/* Starts listening for deliveries to time; and the reverse. */
+void  clawt_daemon_untaken_setup(ClawtDaemon *self);
+void  clawt_daemon_untaken_teardown(ClawtDaemon *self);
+/*
+ * A test hook: the untaken-delivery budget in milliseconds, in place of
+ * orchestration.untaken_delivery_seconds.  0 goes back to the key.
+ */
+void  clawt_daemon_untaken_set_budget_ms(ClawtDaemon *self,
+                                         guint        milliseconds);
 
 /* -- An agent asking for a rebuild (src/core/daemon-rebuild.c) --- */
 
