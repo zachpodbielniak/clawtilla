@@ -67,6 +67,14 @@ set_sqlite_error(GError **error, sqlite3 *db, const gchar *what)
                 "%s: %s", what, sqlite3_errmsg(db));
 }
 
+/* On the writer: the file's last job. */
+static void
+read_file_close(gpointer data)
+{
+    /* _v2: see the comment in the dispose below */
+    sqlite3_close_v2(data);
+}
+
 static void
 clawt_read_store_dispose(GObject *object)
 {
@@ -77,9 +85,17 @@ clawt_read_store_dispose(GObject *object)
      * SQLITE_BUSY while a statement is outstanding and leaves the
      * connection allocated.
      */
+    /*
+     * Closed on the store writer, behind every mark still queued, and
+     * waited for (VENTURE #416): a store opened again on the same file
+     * then reads every mark this one set, as it did when each set was
+     * written where it was made.
+     */
     if (self->db != NULL) {
-        sqlite3_close_v2(self->db);
-        self->db = NULL;
+        clawt_store_writer_push(read_file_close, g_steal_pointer(&self->db),
+                                NULL);
+        if (!clawt_store_writer_is_current())
+            clawt_store_writer_flush();
     }
 
     g_clear_pointer(&self->path, g_free);
@@ -235,7 +251,7 @@ clawt_read_store_get(ClawtReadStore *self,
 
 /* One mark for the file, written on the store writer. */
 typedef struct {
-    ClawtReadStore *store;     /* owned: its connection outlives the job */
+    sqlite3        *db;        /* closed by a job pushed after this one */
     gchar          *room_id;
     gchar          *last_id;
     gint64          last_ts;
@@ -247,7 +263,6 @@ mark_write_free(gpointer data)
 {
     MarkWrite *write = data;
 
-    g_object_unref(write->store);
     g_free(write->room_id);
     g_free(write->last_id);
     g_free(write);
@@ -257,7 +272,7 @@ static void
 mark_write_run(gpointer data)
 {
     MarkWrite *write = data;
-    sqlite3 *db = write->store->db;
+    sqlite3 *db = write->db;
     sqlite3_stmt *stmt = NULL;
     gint rc;
 
@@ -321,7 +336,7 @@ clawt_read_store_set(ClawtReadStore *self,
 
     /* the file after, in the order the marks moved */
     write = g_new0(MarkWrite, 1);
-    write->store = g_object_ref(self);
+    write->db = self->db;
     write->room_id = g_strdup(room_id);
     write->last_id = g_strdup(last_id);
     write->last_ts = last_ts;
