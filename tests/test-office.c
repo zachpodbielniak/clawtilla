@@ -16,6 +16,7 @@
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
 
+#include <gio/gunixsocketaddress.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -848,6 +849,75 @@ test_two_fleets_visit(void)
 }
 
 /*
+ * A peer still being dialled when the daemon stops.  The connect and
+ * snapshot callbacks were handed the Peer itself, so a stop or a reload
+ * while one was in flight ran it on freed memory: the end of
+ * /office/two-fleets-visit crashed in peer_set_error() about one run in
+ * twenty.  The peer here listens and never answers, so its hello is
+ * always in flight when A stops; ASan reports the use after free
+ * without the cancellable in peer_free().
+ */
+static void
+test_peer_in_flight_at_stop(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-peers-XXXXXX", NULL);
+    g_autofree gchar *a_path = g_build_filename(dir, "a.yaml", NULL);
+    g_autofree gchar *mute = g_build_filename(dir, "mute.sock", NULL);
+    g_autofree gchar *worlds = g_build_filename(CLAWT_TEST_FIXTURES, "..", "..", "data",
+                                                "office", "worlds", NULL);
+    g_autofree gchar *a_yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/a\"\n"
+        "  socket: \"%s/a.sock\"\n  automation_dir: \"%s/a-pods\"\n"
+        "defaults:\n  workspace_root: \"%s/a-agents\"\n"
+        "office:\n  enabled: true\n  world: modern-office\n  world_dirs: [\"%s\"]\n"
+        "  peers: [\"mute=%s\"]\n  peer_poll_seconds: 1\n"
+        "agents:\n  - id: kudu\n    runtime:\n      autostart: false\n",
+        dir, dir, dir, dir, worlds, mute);
+    GMainContext *context = g_main_context_new();
+    g_autoptr(GSocket) listener = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    ClawtDaemon *a;
+    gint64 deadline;
+
+    /* listens, never accepts: the kernel completes the connect and holds the hello */
+    listener = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+                            G_SOCKET_PROTOCOL_DEFAULT, &error);
+    g_assert_no_error(error);
+    address = g_unix_socket_address_new(mute);
+    g_assert_true(g_socket_bind(listener, address, FALSE, &error));
+    g_assert_true(g_socket_listen(listener, &error));
+
+    g_assert_true(g_file_set_contents(a_path, a_yaml, -1, &error));
+    a = clawt_daemon_new(a_path, context);
+    clawt_daemon_start(a, &error);
+    g_assert_no_error(error);
+
+    /* asking for the layout dials the peer; let the dial get under way */
+    {
+        g_autoptr(JsonNode) layout = office_request(a, "office.layout");
+
+        g_assert_nonnull(layout);
+    }
+    g_assert_nonnull(a->office_peers);
+    deadline = g_get_monotonic_time() + 200 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline)
+        g_main_context_iteration(context, FALSE);
+
+    /* stop with the hello unanswered, then run whatever it left behind */
+    clawt_daemon_stop(a);
+    g_object_unref(a);
+    deadline = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline)
+        g_main_context_iteration(context, FALSE);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_socket_close(listener, NULL);
+    g_main_context_unref(context);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * More people than a zone has seats stand in rows in front of them, each
  * in a place of its own.  Standing room used to be the last seat for
  * everybody: ten visitors from a real fleet drew as three, the other
@@ -1004,6 +1074,7 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office/daemon", test_daemon_office);
     g_test_add_func("/office/peer-answers-are-sanitized", test_peer_answers_are_sanitized);
     g_test_add_func("/office/two-fleets-visit", test_two_fleets_visit);
+    g_test_add_func("/office/peer-in-flight-at-stop", test_peer_in_flight_at_stop);
     g_test_add_func("/office/a-full-zone-stands-in-rows", test_a_full_zone_stands_in_rows);
     g_test_add_func("/office/shipped-worlds-seat-two-hundred",
                     test_shipped_worlds_seat_two_hundred);

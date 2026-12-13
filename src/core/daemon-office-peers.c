@@ -42,6 +42,7 @@ typedef struct {
     gchar       *name;
     gchar       *target;          /* a socket path, or host:port */
     ClawtClient *client;
+    GCancellable *cancel;         /* cancelled when the peer is freed */
     gboolean     connecting;
     gboolean     in_flight;
     gchar       *fleet;           /* theirs, as they said it */
@@ -53,6 +54,14 @@ typedef struct {
 static void
 peer_free(Peer *peer)
 {
+    /*
+     * A connect or a snapshot still in flight is handed this Peer, and
+     * its callback ran after the free: a reload or a stop while a peer
+     * was being asked crashed the daemon in peer_set_error().  Cancel
+     * first, and the callbacks return on CANCELLED without touching it.
+     */
+    g_cancellable_cancel(peer->cancel);
+    g_clear_object(&peer->cancel);
     if (peer->client != NULL)
         clawt_client_disconnect(peer->client);
     g_clear_object(&peer->client);
@@ -267,6 +276,9 @@ on_snapshot(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autofree gchar *fleet = NULL;
     JsonArray *visitors;
 
+    /* the peer was freed: see peer_free() */
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        return;
     peer->in_flight = FALSE;
     if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply)) {
         peer_set_error(peer, error != NULL ? error->message : "it answered nothing");
@@ -293,7 +305,8 @@ ask(Peer *peer)
     if (peer->in_flight || peer->client == NULL || !clawt_client_is_connected(peer->client))
         return;
     peer->in_flight = TRUE;
-    clawt_client_request_async(peer->client, "office.snapshot", NULL, NULL, on_snapshot, peer);
+    clawt_client_request_async(peer->client, "office.snapshot", NULL, peer->cancel,
+                               on_snapshot, peer);
 }
 
 static void
@@ -301,9 +314,13 @@ on_connected(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     Peer *peer = user_data;
     g_autoptr(GError) error = NULL;
+    gboolean connected = clawt_client_connect_finish(CLAWT_CLIENT(source), result, &error);
 
+    /* the peer was freed: see peer_free() */
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        return;
     peer->connecting = FALSE;
-    if (!clawt_client_connect_finish(CLAWT_CLIENT(source), result, &error)) {
+    if (!connected) {
         peer_set_error(peer, error->message);
         /* dialled fresh next poll: a dead client is not kept */
         g_clear_object(&peer->client);
@@ -338,7 +355,7 @@ dial(Peer *peer)
         memset(token, 0, strlen(token));
     }
     peer->connecting = TRUE;
-    clawt_client_connect_async(peer->client, NULL, on_connected, peer);
+    clawt_client_connect_async(peer->client, peer->cancel, on_connected, peer);
 }
 
 static gboolean
@@ -390,6 +407,7 @@ clawt_daemon_office_peers_touch(ClawtDaemon *self)
         peer->daemon = self;
         peer->name = name;
         peer->target = target;
+        peer->cancel = g_cancellable_new();
         g_ptr_array_add(self->office_peers, peer);
     }
     if (self->office_peers->len == 0)
