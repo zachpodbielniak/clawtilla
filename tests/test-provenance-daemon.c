@@ -1485,6 +1485,10 @@ test_provenance_off_records_each_commit(void)
  * VENTURE #366: the record's git read runs on a worker.  With git held
  * back for 1.5 seconds, ending the turn returns at once and a 10 ms timer
  * on the daemon's context keeps firing until the record is written.
+ *
+ * clawt-test: serial /provenance/daemon/commit-record-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_commit_record_off_the_loop(void)

@@ -454,6 +454,10 @@ fleet_fixture(Fixture *fixture, guint count)
  * to 20 ms, 50 agents are a second of it -- in one dispatch that is a
  * second with no timer fired; a pass that plans a few milliseconds at a
  * time lets the 50 ms timer through all the way.
+ *
+ * clawt-test: serial /render-queue/fleet-planning-keeps-the-loop-turning
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_fleet_planning_keeps_the_loop_turning(void)
