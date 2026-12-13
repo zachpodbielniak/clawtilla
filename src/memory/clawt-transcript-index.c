@@ -245,6 +245,16 @@ clawt_transcript_index_new(const gchar *path, GError **error)
         return NULL;
     }
 
+    /*
+     * Wait out another connection's write rather than failing on it.
+     * The index is written on the store writer (VENTURE #416), so a
+     * daemon restarted in the same state directory could find the last
+     * one's queued write holding the file, and with no timeout the
+     * schema step failed at once with "database is locked" -- a restart
+     * with no transcript search.  Every other store waits the same 2 s.
+     */
+    sqlite3_busy_timeout(self->db, 2000);
+
     if (!apply_schema(self, error))
         return NULL;
 

@@ -16,6 +16,7 @@
 
 #include <clawtilla.h>
 
+#include <sqlite3.h>
 #include <string.h>
 
 #include "clawt-test-util.h"
@@ -408,11 +409,68 @@ test_a_secret_cannot_be_searched_for(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Another connection writing the file when the index opens: it waits
+ * for the lock instead of failing.  With no busy timeout this was
+ * "could not create the transcript schema: database is locked" on a
+ * daemon restarted while the last one's store writer still held the
+ * file (/daemon/room-read-shared-and-durable, once in a full run).
+ */
+typedef struct {
+    sqlite3 *db;
+} Holder;
+
+static gpointer
+release_lock_later(gpointer data)
+{
+    Holder *holder = data;
+
+    g_usleep(200 * G_TIME_SPAN_MILLISECOND);
+    sqlite3_close_v2(holder->db);
+    holder->db = NULL;
+    return NULL;
+}
+
+static void
+test_waits_for_a_writer(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-transcript-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "transcripts.db", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtTranscriptIndex) index = NULL;
+    Holder holder = { NULL };
+    GThread *thread;
+
+    /* a first index makes the file, then another connection locks it */
+    index = clawt_transcript_index_new(path, &error);
+    g_assert_no_error(error);
+    g_clear_object(&index);
+    g_assert_cmpint(sqlite3_open(path, &holder.db), ==, SQLITE_OK);
+    /*
+     * The file is WAL, where a write transaction does not stop a reader;
+     * exclusive locking mode holds the file whole until the connection
+     * closes, which is what a closing connection's checkpoint does.
+     */
+    g_assert_cmpint(sqlite3_exec(holder.db, "PRAGMA locking_mode=EXCLUSIVE;"
+                                 "BEGIN EXCLUSIVE; COMMIT;", NULL, NULL, NULL), ==,
+                    SQLITE_OK);
+    thread = g_thread_new("lock-holder", release_lock_later, &holder);
+
+    index = clawt_transcript_index_new(path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(index);
+
+    g_thread_join(thread);
+    g_clear_object(&index);
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/transcript/waits-for-a-writer", test_waits_for_a_writer);
     g_test_add_func("/transcript/across-rooms",
                     test_recall_reaches_across_rooms);
     g_test_add_func("/transcript/room-permission",
