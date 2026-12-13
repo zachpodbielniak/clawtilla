@@ -21,8 +21,10 @@
 
 #include <clawtilla.h>
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -905,6 +907,64 @@ test_the_tools_org_region_does_not_duplicate(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Asking where an agent's skills go reads nothing.
+ *
+ * The answer is the workspace joined to a directory the harness names,
+ * and it used to be had by giving a fresh ai-glib registry the agent's
+ * workspace -- which rescans every project and user directory of every
+ * harness, reading each skill in them.  Planning a render asks twice per
+ * agent, so a 50-agent daemon start walked the fleet's workspaces and
+ * the operator's ~/.claude a hundred times on its loop, and that was
+ * the larger share of planning (/render-queue/fleet-render-keeps-the-
+ * loop-turning).  inotify reports a directory being opened, which is
+ * what a scan does first and what a string join never does.
+ */
+static void
+test_asking_the_paths_reads_nothing(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *linked = NULL;
+    gint fd;
+    gint watch;
+    gint round;
+    gchar events[4096];
+    gssize got;
+
+    fixture_setup(&fixture, "claude-code");
+    write_skill(&fixture, "release");
+    g_assert_true(provision(&fixture, NULL));
+
+    workspace = clawt_agent_config_get_workspace(builder(&fixture));
+    linked = g_build_filename(workspace, ".claude", "skills", NULL);
+    g_assert_true(g_file_test(linked, G_FILE_TEST_IS_DIR));
+
+    fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    g_assert_cmpint(fd, >=, 0);
+    watch = inotify_add_watch(fd, linked, IN_OPEN | IN_ACCESS);
+    g_assert_cmpint(watch, >=, 0);
+
+    for (round = 0; round < 3; round++) {
+        g_auto(GStrv) skills = clawt_skill_provision_paths(builder(&fixture),
+                                                           FALSE);
+        g_auto(GStrv) commands = clawt_skill_provision_paths(
+            builder(&fixture), TRUE);
+
+        g_assert_nonnull(skills);
+        g_assert_cmpstr(skills[0], ==, linked);
+        g_assert_nonnull(commands);
+    }
+
+    got = read(fd, events, sizeof(events));
+    if (got > 0)
+        g_error("asking the skill paths opened %s: it was scanned", linked);
+    g_assert_cmpint(errno, ==, EAGAIN);
+
+    g_assert_cmpint(close(fd), ==, 0);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -912,6 +972,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/skill-provision/paths",
                     test_each_provider_gets_its_own_paths);
+    g_test_add_func("/skill-provision/paths-read-nothing",
+                    test_asking_the_paths_reads_nothing);
     g_test_add_func("/skill-provision/unknown-provider",
                     test_an_unknown_provider_follows_libreclaw);
     g_test_add_func("/skill-provision/link",

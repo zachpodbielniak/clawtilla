@@ -119,6 +119,13 @@ side, one per core (~TEST_JOBS=N~ to change it; ~TEST_TIMEOUT~ seconds
 per test, default 1800), through ~tools/clawt-test-run.sh~.  Each test
 writes to its own log, ~build/<type>/test-logs/<name>.log~, and has a
 private ~TMPDIR~ of its own under the run's (~/tmp/clawt-run-*/<n>~).
+~HOME~ is ~<run>/no-home~, which does not exist when the run starts but
+is written to during it (crispy's compile cache and ccache's land under
+~~/.cache~).  A green run removes the whole ~clawt-run-*~ directory --
+each passing test's directory as it passes, then ~no-home~ and the
+listing directory the serial markers are read under -- and fails if
+anything else is left in it.  A failing run keeps all of it, as
+evidence.
 The run ends with a summary: how many passed, the five slowest, and
 every test that did not pass with its verdict, the path of its log and
 the first line of that log saying what went wrong.
@@ -648,6 +655,20 @@ update~ to run; it *warns* when the checkout is behind the recorded
 gitlink -- the failure that prevents is building against one version and
 shipping a gitlink to another.  Being ahead is silent, because that is
 what upgrading looks like from inside.
+
+Moving the pin also rebuilds the deps, which ~make clean all~ alone did
+not do.  libreclaw builds each bundled dep's archive with a rule that has
+no prerequisites, so an archive already on disk is never revisited: after
+the move to libreclaw v0.39.3 (htmx-glib v1.0.1) the v1.0.0 archive was
+linked and two web tests failed until somebody ran ~make clean-deps~.
+~make deps~ now records the commit of ~deps/libreclaw~ and of every
+submodule under it in ~deps/libreclaw/build/release/clawtilla-deps.stamp~
+(~tools/clawt-deps-stamp.sh~), and when that list differs -- or there is
+no record yet -- it runs ~clean-deps~ first and says which submodules
+moved.  The record is written only after the build succeeds, and lives in
+libreclaw's own build tree so that cleaning that tree takes it too.  It
+compares commits, not uncommitted edits inside a dep: a dep under
+development is rebuilt by hand in its own tree.
 
 ** Commits
 

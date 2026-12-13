@@ -97,7 +97,12 @@ nothing for whichever harnesses it left out, and nothing would say so:
 the harness would simply not have the skill.
 
 So the paths come from ai-glib's resource registry, per provider, per
-workspace.  What that produces today:
+workspace.  The registry is asked once per provider and kind for where
+its project directories sit relative to a workspace, and the answer is
+joined to each agent's workspace: giving a registry a working directory
+rescans every project and user directory it knows, and doing that twice
+per agent on every render was the larger part of planning a fleet's
+files at daemon start.  What that produces today:
 
 | Provider | Skill link | Command file |
 |----------+------------+--------------|
