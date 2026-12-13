@@ -276,8 +276,14 @@ clawt_notice_list_mutes(JsonObject *reply)
 static void
 set_sqlite_error(GError **error, sqlite3 *db, const gchar *what)
 {
+    /*
+     * The extended code too: "disk I/O error" alone failed a daemon's
+     * first open of a fresh notices.db once, under heavy load, and did
+     * not say which of SQLite's dozen I/O failures it was.
+     */
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                "%s: %s", what, sqlite3_errmsg(db));
+                "%s: %s (sqlite %d)", what, sqlite3_errmsg(db),
+                sqlite3_extended_errcode(db));
 }
 
 static void
@@ -341,6 +347,8 @@ clawt_notice_store_new(const gchar *path, GError **error)
      * (tests/test-store-sync.c).  A power cut can lose the last commits;
      * it cannot corrupt the file.
      */
+    /* wait out another connection's write, as every other store does */
+    sqlite3_busy_timeout(self->db, 2000);
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
