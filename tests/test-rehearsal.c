@@ -198,6 +198,7 @@ fixture_teardown(Fixture *fixture)
 		g_signal_handler_disconnect(fixture->daemon->bus,
 		                            fixture->bus_handler);
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 
@@ -1364,6 +1365,7 @@ test_sweep(void)
 
 	fixture_setup(&fixture);
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture.daemon);
 
 	/* What a daemon that died mid-rehearsal leaves. */

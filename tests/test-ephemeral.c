@@ -358,6 +358,7 @@ static void
 daemon_stop(DaemonFixture *fixture)
 {
     clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture->daemon);
     while (g_main_context_iteration(fixture->context, FALSE))
         ;
@@ -523,6 +524,10 @@ test_spawn_records_and_lists(void)
  * helper's workspace on the daemon's context.  With the store writer
  * slowed, the spawn returns in less than one slow job and the file does
  * not name the helper yet; after a flush it does.
+ *
+ * clawt-test: serial /ephemeral/spawn-writes-off-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_spawn_writes_off_the_loop(void)
@@ -701,6 +706,35 @@ test_reap_rules(void)
     daemon_teardown(&fixture);
 }
 
+/*
+ * A reload straight after a spawn keeps the helper.  Its store is written
+ * on the store writer, and a reload used to read that store back -- before
+ * the write had landed, under load, so the helper vanished from the
+ * running fleet (VENTURE #426).  The writer is slowed so the write is
+ * certainly still queued when the reload runs.
+ */
+static void
+test_reload_before_the_store_lands(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *child = NULL;
+
+    daemon_setup(&fixture, 5);
+    clawt_store_writer_set_delay(300);
+    child = spawn(&fixture, "kudu", "{\"description\":\"x\"}", &error);
+    g_assert_no_error(error);
+
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_assert_nonnull(agent(&fixture, child));
+    g_assert_true(clawt_agent_config_is_ephemeral(agent(&fixture, child)));
+
+    clawt_store_writer_set_delay(0);
+    clawt_store_writer_flush();
+    daemon_teardown(&fixture);
+}
+
 /* A reload and a restart both keep it; removing the parent hands it on. */
 static void
 test_persists_and_reparents(void)
@@ -820,6 +854,8 @@ main(gint argc, gchar *argv[])
                     test_shared_machine_is_not_inherited);
     g_test_add_func("/ephemeral/reap-rules", test_reap_rules);
     g_test_add_func("/ephemeral/persists-and-reparents", test_persists_and_reparents);
+    g_test_add_func("/ephemeral/reload-before-the-store-lands",
+                    test_reload_before_the_store_lands);
     g_test_add_func("/ephemeral/reminder-once", test_reminder_once);
 
     return g_test_run();

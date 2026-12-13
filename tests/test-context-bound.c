@@ -37,6 +37,7 @@ typedef struct {
 	ClawtMailboxRouter *router;
 	GHashTable         *far_ends;   /* agent id -> GSocket */
 	gint64              offset;     /* the router's clock, ahead of real */
+	gint64              pinned;     /* if set, the clock's real part */
 	guint               fresh_calls;
 	gchar              *fresh_agent;
 } Fixture;
@@ -46,7 +47,31 @@ fixture_clock(gpointer user_data)
 {
 	Fixture *fixture = user_data;
 
+	if (fixture->pinned != 0)
+		return fixture->pinned + fixture->offset;
+
 	return g_get_real_time() / G_USEC_PER_SEC + fixture->offset;
+}
+
+/*
+ * Pin the clock's real part to when the oldest item in @mailbox was
+ * made, so `offset` counts from it exactly.  An item is stamped with
+ * real seconds, so with a clock that went on following real time a
+ * check one second short of a window saw the window up whenever a
+ * second turned over between the post and the check: under ASan it did,
+ * in one gate run of twenty (VENTURE #426).
+ */
+static void
+pin_clock_to_oldest(Fixture *fixture, ClawtMailbox *mailbox)
+{
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(mailbox, NULL);
+	guint i;
+
+	g_assert_cmpuint(items->len, >, 0);
+	fixture->pinned = G_MAXINT64;
+	for (i = 0; i < items->len; i++)
+		fixture->pinned = MIN(fixture->pinned,
+		    clawt_mailbox_item_get_created_at(g_ptr_array_index(items, i)));
 }
 
 static void
@@ -288,6 +313,7 @@ test_notices_in_one_window_are_one_turn(void)
 	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 3);
 
 	/* One second short of the window: still held, by a drain or a sweep. */
+	pin_clock_to_oldest(&fixture, mailbox);
 	fixture.offset = 599;
 	g_assert_cmpuint(clawt_mailbox_router_drain(fixture.router, "lead"),
 	                 ==, 0);

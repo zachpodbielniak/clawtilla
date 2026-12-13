@@ -429,6 +429,7 @@ test_bundled_skill_stays_out_of_the_library(void)
     g_assert_null(strstr(clawt_skill_get_directory(skill), "/library/"));
 
     clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&daemon);
     while (g_main_context_iteration(context, FALSE))
         ;

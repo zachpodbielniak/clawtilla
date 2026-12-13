@@ -113,6 +113,7 @@ test_a_flat_credential_moves_at_start(
 	g_assert_nonnull(strstr(saved, chosen));
 
 	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
 
 	while (g_main_context_iteration(context, FALSE))
 		;

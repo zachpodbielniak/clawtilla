@@ -426,6 +426,7 @@ test_daemon_starts_a_gated_agent(void)
 	g_assert_true(g_file_test(gate_socket, G_FILE_TEST_EXISTS));
 
 	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
 
 	while (g_main_context_iteration(context, FALSE))
 		;

@@ -254,6 +254,7 @@ fixture_teardown(Fixture *fixture)
 
     if (fixture->daemon != NULL) {
         clawt_daemon_stop(fixture->daemon);
+        clawt_test_daemon_stopped();
         g_clear_object(&fixture->daemon);
     }
 
@@ -322,6 +323,10 @@ on_tick(gpointer user_data)
  * take at least ten seconds of disk.  On the main loop that is ten
  * seconds in which nothing else is dispatched; on the worker, the 50 ms
  * timer never notices.
+ *
+ * clawt-test: serial /render-queue/fleet-render-keeps-the-loop-turning
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_fleet_render_keeps_the_loop_turning(void)
@@ -449,6 +454,10 @@ fleet_fixture(Fixture *fixture, guint count)
  * to 20 ms, 50 agents are a second of it -- in one dispatch that is a
  * second with no timer fired; a pass that plans a few milliseconds at a
  * time lets the 50 ms timer through all the way.
+ *
+ * clawt-test: serial /render-queue/fleet-planning-keeps-the-loop-turning
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_fleet_planning_keeps_the_loop_turning(void)
@@ -1014,6 +1023,7 @@ test_stop_drains(void)
 
     /* Stopped at once, with both renders still queued or in flight. */
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
 
     /* Written before stop returned: what the daemon last decided. */
     written = renames_total();

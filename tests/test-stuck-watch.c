@@ -138,6 +138,10 @@ heard_line(Watch *w, guint i)
  * Idle with an open task: said once, at the budget and not before, with
  * the time it went idle -- and not again however long it stays that way.
  * Then the timer is gone: a reported stall costs nothing either.
+ *
+ * clawt-test: serial /stuck/orphaned/fires-once
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_orphaned_fires_once(void)
@@ -572,6 +576,7 @@ static void
 daemon_teardown(DaemonFixture *fixture)
 {
 	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture->daemon);
 	while (g_main_context_iteration(fixture->context, FALSE))
 		;
@@ -1314,6 +1319,7 @@ test_daemon_nudge_cap_survives_a_restart(void)
 	/* the same state directory, a new daemon */
 	path = g_build_filename(fixture.dir, "config.yaml", NULL);
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture.daemon);
 	while (g_main_context_iteration(fixture.context, FALSE))
 		;

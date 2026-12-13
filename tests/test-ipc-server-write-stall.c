@@ -31,6 +31,13 @@
  * dropping it with the write in flight (VENTURE #363).
  */
 
+/*
+ * clawt-test: serial
+ * Nearly every case here bounds wall-clock time -- the loop kept turning,
+ * the call came back before the slow write did -- which a loaded machine
+ * breaks, so the binary runs alone after the parallel run (VENTURE #426).
+ */
+
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 

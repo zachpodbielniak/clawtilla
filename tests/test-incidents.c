@@ -92,6 +92,7 @@ fixture_teardown(
 ){
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 

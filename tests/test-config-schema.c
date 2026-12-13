@@ -830,6 +830,10 @@ test_a_documented_inheritance_has_a_relation(void)
  * with that key, a computers.* key through its agents.computer.* row,
  * and nothing for a key the table lacks.  A hundred thousand lookups
  * take well under a second.
+ *
+ * clawt-test: serial /schema/lookup-is-indexed-and-exact
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_lookup_is_indexed_and_exact(void)

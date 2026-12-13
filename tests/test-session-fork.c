@@ -98,6 +98,7 @@ fixture_teardown(Fixture *fixture)
 {
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 
@@ -474,6 +475,12 @@ test_fork_copies_up_to_the_message(void)
 		g_autoptr(GPtrArray) back = NULL;
 		ClawtRoom *again;
 
+		/*
+		 * Lines are appended on the store writer (VENTURE #416), so
+		 * the file is read once the writer has caught up: on a busy
+		 * machine the fork's room was not on disk yet (VENTURE #426).
+		 */
+		clawt_store_writer_flush();
 		reread = clawt_room_manager_new(dir);
 		clawt_room_manager_load_direct(reread);
 		again = clawt_room_manager_get(reread,

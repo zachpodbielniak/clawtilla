@@ -331,6 +331,10 @@ on_disconnected(ClawtClient *client, gpointer user_data)
  * KiB returns at once, and a timer on the same context still fires on
  * time.  Before the fix the first request to find the buffer full
  * blocked inside g_output_stream_write_all() until the peer hung up.
+ *
+ * clawt-test: serial /client-write-stall/loop-keeps-turning
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_loop_keeps_turning(void)

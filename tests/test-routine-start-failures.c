@@ -686,6 +686,7 @@ daemon_teardown(
 ){
 	g_signal_handlers_disconnect_by_data(fixture->daemon->bus, fixture);
 	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture->daemon);
 
 	while (g_main_context_iteration(fixture->context, FALSE))

@@ -859,6 +859,7 @@ daemon_stop(
 	DaemonFixture *fixture
 ){
 	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
 	g_clear_object(&fixture->daemon);
 
 	while (g_main_context_iteration(fixture->context, FALSE))
@@ -2707,6 +2708,10 @@ test_operator_checkouts(void)
  * loaded disk does; while the sweep runs the loop keeps firing a 50 ms
  * timer and an IPC request is answered at once.  A sweep with git itself
  * then removes the checkout, and its history says so.
+ *
+ * clawt-test: serial /task-store/checkouts/sweep-does-not-block-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_the_sweep_does_not_block_the_loop(void)
@@ -3075,6 +3080,10 @@ spin_probe(
  * VENTURE #362: creating a delegation's checkout does not hold the loop.
  * git sleeps two seconds; a 50 ms timer on the daemon's context keeps
  * firing, and the assignee's mailbox stays empty until the checkout exists.
+ *
+ * clawt-test: serial /task-store/checkouts/open-does-not-block-the-loop
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_open_does_not_block_the_loop(void)
@@ -3252,6 +3261,10 @@ test_open_refuses_like_before(void)
 /*
  * Cancelled while git is still in the wrapper's sleep: no delivery,
  * the task stays cancelled, and the callback still runs.
+ *
+ * clawt-test: serial /task-store/checkouts/cancel-during-open
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_cancel_during_open(void)
@@ -4934,6 +4947,10 @@ on_got(GObject *source, GAsyncResult *result, gpointer data)
  * caller needs answered (the note's id, the link, the delivery) is
  * answered from memory.  A read queued after them sees them all, and a
  * reopened store has every row.
+ *
+ * clawt-test: serial /task-store/thread/writes-do-not-wait
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_writes_do_not_wait_for_the_disk(void)
@@ -5036,11 +5053,27 @@ test_writes_do_not_wait_for_the_disk(void)
 }
 
 /*
- * The daemon's side: with every store job taking 300 ms, a task created,
- * delegated under it, failed, completed and cancelled are all answered at
- * once, and a 50 ms timer keeps firing while the rows are written.  After
- * a restart each is in the state it was left in.
+ * The daemon's side: with every store job taking SLOW_TASK_WRITE_MS, a
+ * task created, delegated under it, failed, completed and cancelled are
+ * all answered at once, and a 50 ms timer keeps firing while the rows are
+ * written.  After a restart each is in the state it was left in.
+ *
+ * "At once" is "in less time than one write": a call that waited for any
+ * of its rows took at least that long.  The write was 300 ms and the
+ * bound 250 ms, and seven calls under ASan on a busy machine took 336,
+ * 357 and 459 ms with nothing waiting at all, alone as well as beside
+ * the suite (VENTURE #416, #426); 0.88.0 raised the bound to a second
+ * over 300 ms writes, which a call waiting for up to three of them
+ * would pass.  A second-long write keeps the claim
+ * exactly -- no call may wait for a write -- and puts it out of reach of
+ * the machine's own slowness.
+ *
+ * clawt-test: serial /task-store/thread/loop-runs-through-slow-writes
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
+#define SLOW_TASK_WRITE_MS (1000)
+
 static void
 test_the_loop_runs_through_slow_task_writes(void)
 {
@@ -5057,7 +5090,8 @@ test_the_loop_runs_through_slow_task_writes(void)
 
 	daemon_setup(&fixture);
 	tasks = fixture.daemon->tasks;
-	clawt_task_store_set_delay_for_testing(fixture.daemon->task_store, 300);
+	clawt_task_store_set_delay_for_testing(fixture.daemon->task_store,
+	                                       SLOW_TASK_WRITE_MS);
 	source = g_timeout_add(50, count_tick, &ticks);
 
 	started = g_get_monotonic_time();
@@ -5080,13 +5114,13 @@ test_the_loop_runs_through_slow_task_writes(void)
 	                                           "user"), >=, 1);
 
 	/*
-	 * Seven or more writes at 300 ms each; the calls took none of it.
-	 * Written synchronously they would take 2.1 s at least, so 1 s
-	 * still tells the two apart; 250 ms did not survive ASan at a load
-	 * of 27, where the calls themselves measured 459 ms.
+	 * Seven or more writes at a second each; the calls took none of it.
+	 * A call that waited for any one write took at least that write.
 	 */
+	g_test_message("the calls returned after %" G_GINT64_FORMAT " ms",
+	               (g_get_monotonic_time() - started) / 1000);
 	g_assert_cmpint(g_get_monotonic_time() - started, <,
-	                1000 * G_TIME_SPAN_MILLISECOND);
+	                SLOW_TASK_WRITE_MS * G_TIME_SPAN_MILLISECOND);
 	g_assert_cmpuint(clawt_task_store_get_pending(fixture.daemon->task_store),
 	                 >, 0);
 

@@ -20,6 +20,13 @@
  * on the main context shows a gap of at least the delay.
  */
 
+/*
+ * clawt-test: serial
+ * Nearly every case here bounds wall-clock time -- the loop kept turning,
+ * the call came back before the slow write did -- which a loaded machine
+ * breaks, so the binary runs alone after the parallel run (VENTURE #426).
+ */
+
 #include <clawtilla.h>
 
 #include <glib/gstdio.h>
@@ -146,6 +153,7 @@ fixture_teardown(
 
 	if (fixture->daemon != NULL) {
 		clawt_daemon_stop(fixture->daemon);
+		clawt_test_daemon_stopped();
 		g_clear_object(&fixture->daemon);
 	}
 
@@ -1495,6 +1503,7 @@ test_stop_drains_queued_jobs(void)
 	                                       jobs);
 
 	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
 	g_assert_cmpint(spent_micros(&fixture, &calls), ==, 5000);
 	g_assert_cmpint(calls, ==, 1);
 

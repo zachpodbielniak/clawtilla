@@ -6318,6 +6318,10 @@ test_exec_async_answers_on_the_named_context(void)
  * answer cannot see: the synchronous form answers correctly too, it just
  * holds the caller while it does.  Measured against a command that sleeps
  * for a second, so a return that waited would be unmistakable.
+ *
+ * clawt-test: serial /computer/exec-async-returns-before-the-command-ends
+ * Its bound is on wall-clock time, which a loaded machine breaks,
+ * so it runs alone after the parallel run (VENTURE #426).
  */
 static void
 test_exec_async_returns_before_the_command_ends(void)

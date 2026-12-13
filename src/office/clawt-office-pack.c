@@ -403,15 +403,27 @@ clawt_office_pack_import_asset(const gchar  *pack,
                        out_sha256, error);
 }
 
-gboolean
-clawt_office_character_import_asset(const gchar  *characters,
-                                    const gchar  *agent_id,
-                                    const gchar  *source_path,
-                                    const gchar  *relative,
-                                    const gchar  *license,
-                                    const gchar  *provenance,
-                                    gchar       **out_sha256,
-                                    GError      **error)
+/*
+ * Every change to a character's manifest is a read, a change and a
+ * rewrite of character.yaml, and two of them at once lose one: the
+ * office's two roads (VENTURE #416) import a sheet and a model on two
+ * pool threads, and the one that wrote second dropped the other's asset
+ * -- a character made with no mesh, or refused with "not an imported
+ * file of its character" (VENTURE #426, found when the suite first ran
+ * side by side).  One process-wide lock around each change; recursive,
+ * so a change that makes another is not a deadlock.
+ */
+static GRecMutex character_lock;
+
+static gboolean
+character_import_asset_locked(const gchar  *characters,
+                              const gchar  *agent_id,
+                              const gchar  *source_path,
+                              const gchar  *relative,
+                              const gchar  *license,
+                              const gchar  *provenance,
+                              gchar       **out_sha256,
+                              GError      **error)
 {
     g_autofree gchar *dir = NULL;
     g_autofree gchar *manifest = NULL;
@@ -440,6 +452,25 @@ clawt_office_character_import_asset(const gchar  *characters,
     }
     return import_into(dir, "character.yaml", source_path, relative, license, provenance,
                        out_sha256, error);
+}
+
+gboolean
+clawt_office_character_import_asset(const gchar  *characters,
+                                    const gchar  *agent_id,
+                                    const gchar  *source_path,
+                                    const gchar  *relative,
+                                    const gchar  *license,
+                                    const gchar  *provenance,
+                                    gchar       **out_sha256,
+                                    GError      **error)
+{
+    gboolean done;
+
+    g_rec_mutex_lock(&character_lock);
+    done = character_import_asset_locked(characters, agent_id, source_path, relative,
+                                         license, provenance, out_sha256, error);
+    g_rec_mutex_unlock(&character_lock);
+    return done;
 }
 
 /* ── Characters ──────────────────────────────────────────────────── */
@@ -746,14 +777,14 @@ animation_name_is_valid(const gchar *name)
     return TRUE;
 }
 
-gboolean
-clawt_office_character_set_sheet(const gchar  *characters,
-                                 const gchar  *agent_id,
-                                 const gchar  *sheet,
-                                 guint         frame_width,
-                                 guint         frame_height,
-                                 JsonObject   *animations,
-                                 GError      **error)
+static gboolean
+character_set_sheet_locked(const gchar  *characters,
+                           const gchar  *agent_id,
+                           const gchar  *sheet,
+                           guint         frame_width,
+                           guint         frame_height,
+                           JsonObject   *animations,
+                           GError      **error)
 {
     g_autofree gchar *dir = NULL;
     g_autofree gchar *manifest = NULL;
@@ -870,6 +901,24 @@ clawt_office_character_set_sheet(const gchar  *characters,
 }
 
 gboolean
+clawt_office_character_set_sheet(const gchar  *characters,
+                                 const gchar  *agent_id,
+                                 const gchar  *sheet,
+                                 guint         frame_width,
+                                 guint         frame_height,
+                                 JsonObject   *animations,
+                                 GError      **error)
+{
+    gboolean done;
+
+    g_rec_mutex_lock(&character_lock);
+    done = character_set_sheet_locked(characters, agent_id, sheet, frame_width,
+                                      frame_height, animations, error);
+    g_rec_mutex_unlock(&character_lock);
+    return done;
+}
+
+gboolean
 clawt_office_character_is_whole(const ClawtOfficeCharacter *character)
 {
     g_return_val_if_fail(character != NULL, FALSE);
@@ -892,11 +941,11 @@ mesh_kind_is_known(const gchar *path)
     return FALSE;
 }
 
-gboolean
-clawt_office_character_set_mesh(const gchar  *characters,
-                                const gchar  *agent_id,
-                                const gchar  *mesh,
-                                GError      **error)
+static gboolean
+character_set_mesh_locked(const gchar  *characters,
+                          const gchar  *agent_id,
+                          const gchar  *mesh,
+                          GError      **error)
 {
     g_autofree gchar *dir = NULL;
     g_autofree gchar *manifest = NULL;
@@ -973,6 +1022,20 @@ clawt_office_character_set_mesh(const gchar  *characters,
 }
 
 gboolean
+clawt_office_character_set_mesh(const gchar  *characters,
+                                const gchar  *agent_id,
+                                const gchar  *mesh,
+                                GError      **error)
+{
+    gboolean done;
+
+    g_rec_mutex_lock(&character_lock);
+    done = character_set_mesh_locked(characters, agent_id, mesh, error);
+    g_rec_mutex_unlock(&character_lock);
+    return done;
+}
+
+gboolean
 clawt_office_character_background_is_valid(const gchar *background)
 {
     guint i;
@@ -987,11 +1050,11 @@ clawt_office_character_background_is_valid(const gchar *background)
     return TRUE;
 }
 
-gboolean
-clawt_office_character_set_background(const gchar  *characters,
-                                      const gchar  *agent_id,
-                                      const gchar  *background,
-                                      GError      **error)
+static gboolean
+character_set_background_locked(const gchar  *characters,
+                                const gchar  *agent_id,
+                                const gchar  *background,
+                                GError      **error)
 {
     g_autofree gchar *dir = NULL;
     g_autofree gchar *manifest = NULL;
@@ -1041,6 +1104,20 @@ clawt_office_character_set_background(const gchar  *characters,
     if (text == NULL)
         return FALSE;
     return clawt_office_pack_write_file(dir, "character.yaml", text, length, error);
+}
+
+gboolean
+clawt_office_character_set_background(const gchar  *characters,
+                                      const gchar  *agent_id,
+                                      const gchar  *background,
+                                      GError      **error)
+{
+    gboolean done;
+
+    g_rec_mutex_lock(&character_lock);
+    done = character_set_background_locked(characters, agent_id, background, error);
+    g_rec_mutex_unlock(&character_lock);
+    return done;
 }
 
 /* Is the pixel at @p opaque and within the tolerance of @key? */

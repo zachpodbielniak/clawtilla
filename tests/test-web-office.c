@@ -126,6 +126,7 @@ fixture_teardown(OfficeFixture *fixture)
     g_clear_object(&fixture->client);
     g_main_context_pop_thread_default(fixture->context);
     clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
     g_clear_object(&fixture->daemon);
     while (g_main_context_iteration(fixture->context, FALSE))
         ;
