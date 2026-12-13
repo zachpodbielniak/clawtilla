@@ -334,8 +334,10 @@ use_choices(ClawtWebApp *app, GStrv *out_ids, GStrv *out_names)
 static gboolean
 key_belongs_to_shared(const gchar *key, const gchar *use)
 {
+    /* computer.confine_tools is about the agent's CLI: the agent's own. */
     return use != NULL && *use != '\0' &&
-           g_str_has_prefix(key, "computer.") && g_strcmp0(key, "computer.use") != 0;
+           g_str_has_prefix(key, "computer.") && g_strcmp0(key, "computer.use") != 0 &&
+           g_strcmp0(key, "computer.confine_tools") != 0;
 }
 
 /*
@@ -731,6 +733,33 @@ control_for(ClawtWebApp *app, const gchar *agent_id, const ClawtSchemaEntry *ent
     }
 
     /*
+     * Confining the agent's own tools to its computer (VENTURE #431), in
+     * the library's words.  Off with a refusal from the daemon: disabled,
+     * the reason following it in the card -- a disabled box is not
+     * posted, and its hidden twin posts the "off" it already has.  On
+     * with one (the agent is a shadow because of it): left live, so it
+     * can be turned off.
+     */
+    if (g_strcmp0(key, "computer.confine_tools") == 0) {
+        gboolean on = g_strcmp0(value, "true") == 0;
+        HtmxDiv *field = clawt_web_switch_field(
+            clawt_agent_confine_tools_label(), field_name,
+            clawt_agent_confine_tools_explanation(), on);
+        GList *l;
+
+        if (!on && agent != NULL &&
+            clawt_web_member(agent, "confine_tools_refusal", NULL) != NULL) {
+            for (l = htmx_node_get_children(HTMX_NODE(field)); l != NULL;
+                 l = l->next)
+                if (G_TYPE_CHECK_INSTANCE_TYPE(l->data, HTMX_TYPE_INPUT))
+                    htmx_element_set_attribute(HTMX_ELEMENT(l->data),
+                                               "disabled", "disabled");
+        }
+
+        return HTMX_ELEMENT(field);
+    }
+
+    /*
      * Where the agent may connect, with the library's names for the
      * choices ("Through clawtilla's gate") over the enum's own values.
      * Disabled while the sandbox is off -- a disabled select is not
@@ -899,6 +928,22 @@ add_summary_card(HtmxElement *parent, JsonObject *agent,
         "Model", clawt_web_member(agent, "model", "—")));
     clawt_web_add(body, clawt_web_row(
         "Computer", clawt_web_member(agent, "computer", "none")));
+
+    /* Its own tools taken away: it cannot touch the host (VENTURE #431). */
+    if (clawt_web_member_bool(agent, "confine_tools", FALSE)) {
+        g_autoptr(HtmxDiv) note = htmx_div_new();
+        HtmxSpan *badge = clawt_web_badge(clawt_agent_confine_tools_badge(),
+                                          "good");
+
+        htmx_element_add_class(HTMX_ELEMENT(note), "clawt-confined");
+        htmx_element_set_attribute(HTMX_ELEMENT(badge), "title",
+                                   clawt_agent_confine_tools_explanation());
+        clawt_web_add(HTMX_ELEMENT(note), badge);
+        clawt_web_add(HTMX_ELEMENT(note), clawt_web_text(
+            clawt_agent_confine_tools_explanation(), "small"));
+        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(note));
+    }
+
     clawt_web_add(body, clawt_web_row(
         "Team", clawt_web_member(agent, "team", "—")));
 
@@ -1528,6 +1573,37 @@ clawt_web_agent_body(ClawtWebApp *app, const gchar *agent_id)
                 }
 
                 /*
+                 * Why confined tools cannot be turned on here, and the
+                 * reset that makes a change take effect on a running
+                 * agent -- its CLI's tools are fixed when its session
+                 * starts (VENTURE #431).
+                 */
+                if (g_strcmp0(key, "computer.confine_tools") == 0) {
+                    const gchar *refusal = clawt_web_member(
+                        agent, "confine_tools_refusal", NULL);
+
+                    if (refusal != NULL)
+                        clawt_web_add(group_body,
+                                      clawt_web_notice(refusal, "bad"));
+
+                    if (g_strcmp0(clawt_web_member(agent, "state", ""),
+                                  "running") == 0) {
+                        g_autofree gchar *reset_id =
+                            g_uri_escape_string(agent_id, NULL, FALSE);
+                        g_autofree gchar *reset_to =
+                            g_strdup_printf("/a/%s/reset", reset_id);
+                        g_autoptr(HtmxDiv) row = htmx_div_new();
+
+                        htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+                        clawt_web_add(row, clawt_web_post_button(
+                            "Reset to apply", reset_to, "default",
+                            clawt_agent_confine_tools_reset_note()));
+                        htmx_node_add_child(HTMX_NODE(group_body),
+                                            HTMX_NODE(row));
+                    }
+                }
+
+                /*
                  * The steer level, in libclawt's words: which messages
                  * reach the running turn instead of waiting for one.
                  */
@@ -1693,6 +1769,7 @@ clawt_web_agent_body(ClawtWebApp *app, const gchar *agent_id)
 static guint
 apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
            JsonObject *agent, JsonObject *settings, gboolean *out_restart,
+           gboolean *out_reset,
            GError **error)
 {
     const ClawtSchemaEntry *schema;
@@ -1702,6 +1779,7 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
     gboolean swap_first = FALSE;
 
     *out_restart = FALSE;
+    *out_reset = FALSE;
     schema = clawt_config_schema_get(&n_entries);
 
     /*
@@ -1877,8 +1955,11 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
             return changed;
 
         if (clawt_web_member_bool(clawt_web_root(reply), "restart_required",
-                                  FALSE))
+                                  FALSE)) {
             *out_restart = TRUE;
+            if (g_strcmp0(key, "computer.confine_tools") == 0)
+                *out_reset = TRUE;
+        }
 
         changed++;
     }
@@ -1894,6 +1975,7 @@ on_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(JsonNode) current = clawt_web_find_agent(app, agent_id);
     g_autoptr(GError) error = NULL;
     gboolean restart = FALSE;
+    gboolean reset = FALSE;
     guint changed;
     g_autofree gchar *said = NULL;
 
@@ -1902,7 +1984,7 @@ on_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                                  "agent"),
                          clawt_web_member_object(clawt_web_root(current),
                                                  "settings"),
-                         &restart, &error);
+                         &restart, &reset, &error);
 
     if (error != NULL)
         return clawt_web_error_page(app, request, agent_id,
@@ -1910,6 +1992,12 @@ on_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     if (changed == 0)
         said = g_strdup("Nothing changed.");
+    else if (reset)
+        /* The offer is the "Reset to apply" button beside the switch. */
+        said = g_strdup_printf("Saved %u setting%s. %s Use \"Reset to "
+                               "apply\" under the switch.", changed,
+                               changed == 1 ? "" : "s",
+                               clawt_agent_confine_tools_reset_note());
     else if (restart)
         /*
          * An AI CLI lists its tools once, when its session starts. A

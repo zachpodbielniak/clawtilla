@@ -227,6 +227,11 @@ draw_glance(ClawtLrgApp *app, JsonNode *reply)
     if (fallback != NULL)
         clawt_lrg_take(badges, clawt_lrg_badge(fallback, "warn"));
 
+    /* Its own tools taken away: it cannot touch the host (VENTURE #431). */
+    if (clawt_ipc_payload_boolean(agent, "confine_tools", FALSE))
+        clawt_lrg_take(badges, clawt_lrg_badge(
+            clawt_agent_confine_tools_badge(), "good"));
+
     clawt_lrg_take(badges, clawt_lrg_badge(
         clawt_ipc_payload_boolean(agent, "connected", FALSE)
             ? "linked" : "not linked",
@@ -1516,10 +1521,13 @@ typedef struct {
     guint       next;
     guint       sent;
     gboolean    restart;
+    gboolean    confine_reset;  /* computer.confine_tools needs a reset */
     gchar      *agent_id;
     JsonObject *settings;   /* agent.show's, from before the save */
     SavePhase   phase;
 } SaveJob;
+
+static void on_reset_confirmed(ClawtLrgApp *app, gpointer user_data);
 
 static void
 save_job_free(SaveJob *job)
@@ -1589,8 +1597,14 @@ on_saved_one(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     }
 
     if (clawt_ipc_payload_boolean(clawt_ipc_reply_object(reply),
-                                  "restart_required", FALSE))
+                                  "restart_required", FALSE)) {
+        ClawtLrgAgentSetting *done = g_ptr_array_index(job->plan,
+                                                       job->next - 1);
+
         job->restart = TRUE;
+        if (g_strcmp0(done->key, "computer.confine_tools") == 0)
+            job->confine_reset = TRUE;
+    }
 
     job->sent++;
     save_next(app, job);
@@ -1625,6 +1639,16 @@ save_next(ClawtLrgApp *app, SaveJob *job)
          * a reload does not restart running agents on purpose.
          */
         clawt_lrg_toast(app, said);
+
+        /*
+         * Confined tools changed on a running agent: its CLI's flags and
+         * its prompt are fixed at session start (VENTURE #431), so the
+         * reset that applies them is offered, not done.
+         */
+        if (job->confine_reset)
+            clawt_lrg_confirm(app, "Reset the agent?",
+                              clawt_agent_confine_tools_reset_note(),
+                              "Reset", FALSE, on_reset_confirmed, NULL, NULL);
         if (ins.save != NULL)
             lrg_widget_set_enabled(ins.save, TRUE);
         save_job_free(job);
@@ -1781,6 +1805,30 @@ build_form(ClawtLrgApp *app, guint index)
                     clawt_lrg_take(outer, clawt_lrg_badge(
                         "cannot be sandboxed here", "warn"));
                     clawt_lrg_take(outer, clawt_lrg_paragraph(notice,
+                                                              "caption"));
+                }
+            }
+
+            /*
+             * Why confined tools cannot be turned on here (VENTURE #431):
+             * greyed while off, with the daemon's reason; left live while
+             * on, so an agent that became a shadow over it can be fixed.
+             */
+            if (g_strcmp0(field->key, "computer.confine_tools") == 0) {
+                JsonObject *agent = shown_object("agent");
+                const gchar *refusal = clawt_ipc_payload_string(
+                    agent, "confine_tools_refusal");
+                gboolean on = clawt_ipc_payload_boolean(agent,
+                                                        "confine_tools",
+                                                        FALSE);
+
+                if (refusal != NULL) {
+                    if (!on && view->control != NULL)
+                        lrg_widget_set_enabled(view->control, FALSE);
+                    clawt_lrg_take(outer, clawt_lrg_badge(
+                        on ? "disabled because of this"
+                           : "cannot be confined here", "warn"));
+                    clawt_lrg_take(outer, clawt_lrg_paragraph(refusal,
                                                               "caption"));
                 }
             }

@@ -267,6 +267,16 @@ agent_row(JsonObject *agent, const gchar *selected, ClawtPage view,
     if (g_strcmp0(state, "external") == 0)
         clawt_web_add(line, clawt_web_badge("external", "neutral"));
 
+    /* its own tools taken away: it cannot touch the host (VENTURE #431) */
+    if (clawt_web_member_bool(agent, "confine_tools", FALSE)) {
+        HtmxSpan *badge = clawt_web_badge(clawt_agent_confine_tools_badge(),
+                                          "good");
+
+        htmx_element_set_attribute(HTMX_ELEMENT(badge), "title",
+                                   clawt_agent_confine_tools_explanation());
+        clawt_web_add(line, badge);
+    }
+
     /* an ephemeral helper, amber once its work is done and it awaits reaping */
     {
         const gchar *tone = NULL;

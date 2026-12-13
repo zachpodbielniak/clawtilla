@@ -551,6 +551,13 @@ agent_row(ClawtWindow *self, JsonObject *agent, guint unread)
         break;
     }
 
+    /* its own tools taken away: it cannot touch the host (VENTURE #431) */
+    if (clawt_json_boolean(agent, "confine_tools", FALSE))
+        gtk_box_append(GTK_BOX(box),
+                       clawt_gtk_badge(clawt_agent_confine_tools_badge(),
+                                       "success",
+                                       clawt_agent_confine_tools_explanation()));
+
     /* an ephemeral helper, amber once its work is done and it awaits reaping */
     {
         const gchar *tone = NULL;
